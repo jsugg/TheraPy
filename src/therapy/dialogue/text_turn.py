@@ -81,6 +81,9 @@ _TEXT_RECALL_DEADLINE_S = 1.5
 #: Bounded hold matching the WebRTC path before answering HTTP text ahead of
 #: an earlier still-transcribing voice intake.
 _HTTP_VOICE_HOLD_DEADLINE_S = 8.0
+#: Bounded grace waiting for an earlier live reply stream to finish before
+#: proceeding with its committed on-air prefix projected into history.
+_HTTP_LIVE_STREAM_HOLD_DEADLINE_S = 2.0
 _BACKGROUND_OBSERVATION_TASKS: set[asyncio.Task[object]] = set()
 _BACKGROUND_RELEASE_TASKS: set[asyncio.Task[object]] = set()
 _HTTP_VOICE_STILL_TRANSCRIBING_NOTE = (
@@ -399,7 +402,11 @@ class TextTurnService:
         loop = asyncio.get_running_loop()
         accepted_at = loop.time()
         voice_hold_deadline = accepted_at + _HTTP_VOICE_HOLD_DEADLINE_S
-        deadline = accepted_at + recognized_reply_observation_s()
+        observation_s = recognized_reply_observation_s()
+        deadline = accepted_at + observation_s
+        stream_hold_deadline = accepted_at + min(
+            _HTTP_LIVE_STREAM_HOLD_DEADLINE_S, max(0.0, observation_s * 0.25)
+        )
 
         async def _retry_store_read[T](
             fn: Callable[..., T],
@@ -531,6 +538,7 @@ class TextTurnService:
                         raise last_store_error
                     raise AnswerMembershipConflict("The HTTP question already has an active attempt")
                 allow_pending_voice = now_mono >= voice_hold_deadline
+                allow_active_streams = now_mono >= stream_hold_deadline
                 attempt = uuid.uuid4().hex
                 provider_budget = min(remaining, FOREGROUND_REPLY_DEADLINE_S)
                 hold_s = min(
@@ -542,6 +550,7 @@ class TextTurnService:
                     refund_window_seconds=warm_timeout_s(),
                     expected_generation=generation,
                     allow_earlier_pending_voice=allow_pending_voice,
+                    allow_earlier_active_streams=allow_active_streams,
                     reap_queue_display=hosted_for_reap,
                 )
                 last_store_error = None
@@ -560,6 +569,7 @@ class TextTurnService:
                         active, accepted.turn_id, text, language, generation, attempt,
                         loop.time() + provider_budget,
                         allow_pending_voice=allow_pending_voice,
+                        allow_active_streams=allow_active_streams,
                         typed_pseq=typed_pseq,
                     )
                 except _ProviderAttemptFailed:
@@ -687,6 +697,8 @@ class TextTurnService:
             sleep_for = min(0.05, remaining)
             if not allow_pending_voice:
                 sleep_for = min(sleep_for, max(0.0, voice_hold_deadline - now_mono))
+            if not allow_active_streams:
+                sleep_for = min(sleep_for, max(0.0, stream_hold_deadline - now_mono))
             await asyncio.sleep(sleep_for)
         if not obs_task.done():
             # Give the local observation write a bounded grace without blocking
@@ -733,6 +745,7 @@ class TextTurnService:
         refund_window_seconds: float,
         expected_generation: str,
         allow_earlier_pending_voice: bool = False,
+        allow_earlier_active_streams: bool = False,
         track_display: bool = True,
         reap_queue_display: bool = True,
     ) -> bool:
@@ -752,6 +765,7 @@ class TextTurnService:
                     attempt,
                     language=language,
                     never_dispatched=True,
+                    reap_queue_display=self._is_session_hosted(owner, session_id),
                 )
 
         def _admit_worker() -> bool:
@@ -765,6 +779,7 @@ class TextTurnService:
                 expected_generation=expected_generation,
                 oldest_first=True,
                 allow_earlier_pending_voice=allow_earlier_pending_voice,
+                allow_earlier_active_streams=allow_earlier_active_streams,
                 reap_queue_display=reap_queue_display,
             )
             if not acquired:
@@ -809,6 +824,7 @@ class TextTurnService:
         generation: str, attempt: str, deadline: float,
         *,
         allow_pending_voice: bool = False,
+        allow_active_streams: bool = False,
         typed_pseq: int | None = None,
         track_display: bool = True,
     ) -> tuple[VoiceReplyWriteResult, bool]:
@@ -872,13 +888,26 @@ class TextTurnService:
 
                 hosted_for_reap = self._is_session_hosted(owner, session_id)
                 async with asyncio.timeout_at(deadline):
-                    # Reap any dead earlier stream first, and wait cleanly while
-                    # an earlier unexpired stream is still live so a follow-up
-                    # turn is never answered without its committed prefix (or
-                    # final canonical reply) in history. `admit_reconnect_answer`
-                    # already enforces oldest-first admission on the normal path;
-                    # this gate also guards direct `_answer` calls and races.
-                    while True:
+                    # Wait briefly while an earlier unexpired stream is still live
+                    # so a short finishing stream lands its full final text. Once
+                    # the bounded hold passes (or when already admitted behind a
+                    # live stream), proceed immediately: the history snapshot below
+                    # projects the live stream's committed on-air text atomically
+                    # in the same WAL read view so the responder never misses S1
+                    # and never stalls until the admission deadline (HTTP 409).
+                    stream_wait_until = (
+                        loop.time()
+                        if allow_active_streams
+                        else min(
+                            deadline,
+                            loop.time()
+                            + min(
+                                _HTTP_LIVE_STREAM_HOLD_DEADLINE_S,
+                                max(0.0, deadline - loop.time()) * 0.5,
+                            ),
+                        )
+                    )
+                    while loop.time() < stream_wait_until:
                         earlier_streams = await run_in_thread(
                             WorkloadClass.REALTIME,
                             self.store.earlier_active_reply_streams,
@@ -888,7 +917,10 @@ class TextTurnService:
                         )
                         if not earlier_streams:
                             break
-                        await asyncio.sleep(0.05)
+                        rem_stream = stream_wait_until - loop.time()
+                        if rem_stream <= 0:
+                            break
+                        await asyncio.sleep(min(0.05, rem_stream))
                         hosted_for_reap = self._is_session_hosted(owner, session_id)
                     history, history_has_pending_voice = await run_in_thread(
                         WorkloadClass.REALTIME,
@@ -1146,6 +1178,7 @@ class TextTurnService:
                             attempt,
                             language=language,
                             never_dispatched=never_dispatched,
+                            reap_queue_display=self._is_session_hosted(owner, session_id),
                         )
 
                 release_task = _schedule_background_release(
@@ -1177,11 +1210,8 @@ class TextTurnService:
     def _history_with_pending_voice(
         self, session_id: str, *, before_turn_id: int, reap_queue_display: bool = True
     ) -> tuple[list[Message], bool]:
-        self.store.reap_dead_reply_streams(
-            session_id=session_id, queue_display=reap_queue_display
-        )
         turns, has_pending = self.store.resolved_http_history_with_pending_voice(
-            session_id, before_turn_id
+            session_id, before_turn_id, reap_queue_display=reap_queue_display
         )
         return (
             [

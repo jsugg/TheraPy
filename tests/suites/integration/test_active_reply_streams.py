@@ -31,6 +31,7 @@ from tests.suites.unit.test_data_operations import ownership as ownership
 from therapy import data_operations as operations
 from therapy import extensions
 from therapy.data import DataSovereignty
+from therapy.dialogue import text_turn as text_turn_mod
 from therapy.dialogue.text_turn import TextTurnService
 from therapy.extensions import AssistantTurnCommit, WorkerPolicy
 from therapy.knowledge.context import ContextAssembler
@@ -301,7 +302,6 @@ def test_cross_worker_sigkill_race_with_shared_allocator_and_unhosted_http_turn(
             language="en",
             client_turn_ids=["c-race-1"],
             claim_token=tok1,
-            safety_action=True,
             publisher_owner=dead_owner,
         )
         assert stream is not None
@@ -413,10 +413,10 @@ def test_cross_worker_sigkill_race_with_shared_allocator_and_unhosted_http_turn(
         )
     ]
 
-    # Extension commit hook received A1 with safety_action=True (and A2 with False).
+    # Extension commit hook received A1 with safety_action=False (safety actions never stream).
     a1_commits = [c for c in commits if c.turn_id == a1["id"]]
     assert len(a1_commits) == 1
-    assert a1_commits[0].safety_action is True
+    assert a1_commits[0].safety_action is False
     assert a1_commits[0].session_id == sid
     assert a1_commits[0].generation == generation
 
@@ -476,21 +476,15 @@ def test_voice_recovery_promotion_queues_display_and_orders_outbox_by_presentati
     tok_c = uuid.uuid4().hex
     # C1 has lower id but higher pseq -> MUST wait behind A1!
     assert store.reserve_answer_display(sid, c1_id, tok_c, gen) == "wait"
-    assert store.reserve_answer_display(sid, a1["id"], tok_a, gen) == "reserved"
 
-    # Simulate A1's display publisher dying before ack: recoverable_answer_display(before=c1_id) finds A1!
-    with closing(sqlite3.connect(store.db_path)) as conn, conn:
-        conn.execute(
-            "UPDATE answer_display_outbox SET publisher_owner = ? WHERE answer_id = ?",
-            (uuid.uuid4().hex, a1["id"]),
-        )
+    # Immediately after crash promotion (with NO manual publisher_owner UPDATE),
+    # recoverable_answer_display(before=c1_id) finds A1 so a live worker can publish it.
     recoverable = store.recoverable_answer_display(sid, gen, before=c1_id)
     assert recoverable is not None
     assert recoverable.turn_id == a1["id"]
 
-    tok_a2 = uuid.uuid4().hex
-    assert store.reserve_answer_display(sid, a1["id"], tok_a2, gen) == "reserved"
-    assert store.acknowledge_answer_display(sid, a1["id"], tok_a2, gen)
+    assert store.reserve_answer_display(sid, a1["id"], tok_a, gen) == "reserved"
+    assert store.acknowledge_answer_display(sid, a1["id"], tok_a, gen)
     assert store.reserve_answer_display(sid, c1_id, tok_c, gen) == "reserved"
 
 
@@ -991,7 +985,6 @@ def test_durable_assistant_commit_outbox_survives_crash_and_replays_idempotently
         u1,
         committed_text="Committed prefix.",
         language="en",
-        safety_action=True,
         publisher_owner=uuid.uuid4().hex,
     )
 
@@ -1007,7 +1000,7 @@ def test_durable_assistant_commit_outbox_survives_crash_and_replays_idempotently
     assert len(pending) == 1
     event = pending[0]
     assert event.turn_id == promoted[0].turn_id
-    assert event.safety_action is True
+    assert event.safety_action is False
     assert event.interrupted_reason == "publisher_lost"
     assert event.attempts == 0
     assert event.delivered_at is None
@@ -1036,7 +1029,7 @@ def test_durable_assistant_commit_outbox_survives_crash_and_replays_idempotently
     assert reopened.drain_assistant_commit_outbox(session_id=sid) == 0
     assert len(received) == 1
     assert received[0].turn_id == promoted[0].turn_id
-    assert received[0].safety_action is True
+    assert received[0].safety_action is False
 
 
 @pytest.mark.parametrize(
@@ -1276,3 +1269,606 @@ def test_commit_voice_reply_conflicts_while_live_and_loses_after_death(tmp_path:
     assert lost.text == "Streamed voice S1."
     assert not lost.has_audio
 
+
+def test_hosted_sigkill_promotion_is_immediately_recoverable_without_manual_owner(
+    tmp_path: Path,
+) -> None:
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    gen = store.transcript_generation()
+    u1, tok1, _ = _seed_transcribed_voice_turn(store, sid, "c-sig-1", "Spoken U1")
+
+    proc, dead_owner = _spawn_live_publisher(tmp_path)
+    try:
+        stream = store.reserve_reply_stream(
+            sid,
+            u1,
+            committed_text="Spoken prefix A1.",
+            language="en",
+            client_turn_ids=["c-sig-1"],
+            claim_token=tok1,
+            publisher_owner=dead_owner,
+        )
+        assert stream is not None
+        assert stream.presentation_seq == 2
+        _kill_publisher(proc)
+    finally:
+        _kill_publisher(proc)
+
+    promoted = store.reap_dead_reply_streams(session_id=sid, queue_display=True)
+    assert len(promoted) == 1
+    a1_id = promoted[0].turn_id
+
+    u2 = store.add_turn(sid, "user", "text", "en", "Typed U2")
+    with track_display_delivery(True):
+        a2_id = store.commit_answer(sid, u2, "text", "en", "Reply A2").turn_id
+
+    tok_a2 = uuid.uuid4().hex
+    assert store.reserve_answer_display(sid, a2_id, tok_a2, gen) == "wait"
+
+    # Real hosted recovery path: no manual UPDATE on answer_display_outbox.
+    recoverable = store.recoverable_answer_display(sid, gen, before=a2_id)
+    assert recoverable is not None
+    assert recoverable.turn_id == a1_id
+
+    tok_a1 = uuid.uuid4().hex
+    assert store.reserve_answer_display(sid, a1_id, tok_a1, gen) == "reserved"
+    assert store.acknowledge_answer_display(sid, a1_id, tok_a1, gen)
+    assert store.reserve_answer_display(sid, a2_id, tok_a2, gen) == "reserved"
+
+
+def test_u2_admitted_behind_untranscribed_u1_sees_s1_reserved_before_history_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    gen = store.transcript_generation()
+    owner = publisher_identity(tmp_path)
+
+    # U1 is an earlier voice intake still being transcribed when U2 is admitted.
+    store.accept_voice_intake(sid, "c-late-s1", PCM, 16_000)
+    claimed = store.claim_voice_intake("c-late-s1", claimant="voice-worker")
+    assert claimed is not None
+    assert claimed.claim_token is not None
+    tok1 = claimed.claim_token
+    _, u2_w, _, _ = store.accept_http_turn(
+        sid, "Did you catch that?", "en", submission_id="late-u2", expected_generation=gen
+    )
+    attempt = uuid.uuid4().hex
+    assert store.admit_reconnect_answer(
+        sid,
+        u2_w.turn_id,
+        attempt,
+        hold_seconds=10.0,
+        oldest_first=True,
+        allow_earlier_pending_voice=True,
+    )
+
+    # Between admission/gate and the history read, U1 finishes transcribing and reserves live S1.
+    orig_hist = store.resolved_http_history_with_pending_voice
+    injected = False
+
+    def _inject_s1_then_read(
+        session_id: str, before_turn_id: int, *args: object, **kwargs: object
+    ) -> tuple[list[dict[str, object]], bool]:
+        nonlocal injected
+        if not injected:
+            injected = True
+            u1_w = store.add_turn_once(
+                sid, "user", "voice", "en", "Earlier spoken U1",
+                client_turn_id="c-late-s1", voice_intake_claim=tok1,
+            )
+            reserved = store.reserve_reply_stream(
+                sid,
+                u1_w.turn_id,
+                committed_text="Live prefix S1.",
+                language="en",
+                client_turn_ids=["c-late-s1"],
+                claim_token=tok1,
+                publisher_owner=owner,
+            )
+            assert reserved is not None
+        return orig_hist(session_id, before_turn_id, *args, **kwargs)  # type: ignore[arg-type,return-value]
+
+    monkeypatch.setattr(store, "resolved_http_history_with_pending_voice", _inject_s1_then_read)
+    responder = _SpyResponder("Reply to U2")
+    service = _make_text_service(tmp_path, store, responder, hosted=False)
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        answer, _ = await asyncio.wait_for(
+            service._answer(  # pyright: ignore[reportPrivateUsage]
+                sid, u2_w.turn_id, "Did you catch that?", "en", gen, attempt,
+                loop.time() + 5.0, allow_pending_voice=True, track_display=False,
+            ),
+            timeout=5.0,
+        )
+        assert answer.text == "Reply to U2"
+
+    asyncio.run(scenario())
+    assert injected
+    assert responder.calls == [
+        (
+            "Did you catch that?",
+            [
+                {"role": "user", "content": "Earlier spoken U1"},
+                {"role": "assistant", "content": "Live prefix S1."},
+            ],
+        )
+    ]
+
+
+def test_u2_answers_with_live_s1_projected_without_timing_out_into_409(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    owner = publisher_identity(tmp_path)
+    u1, tok1, _ = _seed_transcribed_voice_turn(store, sid, "c-live-s1", "First spoken U1")
+    stream = store.reserve_reply_stream(
+        sid,
+        u1,
+        committed_text="Already on air S1.",
+        language="en",
+        client_turn_ids=["c-live-s1"],
+        claim_token=tok1,
+        publisher_owner=owner,
+        lease_ttl_s=30.0,
+    )
+    assert stream is not None
+
+    # Tight admission observation window: S1 stays live the entire time.
+    monkeypatch.setattr(text_turn_mod, "recognized_reply_observation_s", lambda: 0.4)
+    responder = _SpyResponder("Reply to U2 while S1 live")
+    service = _make_text_service(tmp_path, store, responder, hosted=False)
+    result = asyncio.run(
+        asyncio.wait_for(service.turn("Follow up U2", "en", session_id=sid), timeout=3.0)
+    )
+    assert result.reply == "Reply to U2 while S1 live"
+    assert not result.deferred
+    assert responder.calls == [
+        (
+            "Follow up U2",
+            [
+                {"role": "user", "content": "First spoken U1"},
+                {"role": "assistant", "content": "Already on air S1."},
+            ],
+        )
+    ]
+    # S1 itself remains untouched in active_reply_streams (turns still append-only).
+    assert store.get_reply_stream(stream.stream_id) is not None
+    assert _raw_turn(store, result.answer_id)["presentation_seq"] > stream.presentation_seq
+
+
+def test_unhosted_history_read_does_not_queue_display_when_publisher_dies_mid_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    u1, tok1, _ = _seed_transcribed_voice_turn(store, sid, "c-unh-1", "Spoken U1")
+    proc, owner = _spawn_live_publisher(tmp_path)
+    try:
+        stream = store.reserve_reply_stream(
+            sid,
+            u1,
+            committed_text="Died between reaps.",
+            language="en",
+            client_turn_ids=["c-unh-1"],
+            claim_token=tok1,
+            publisher_owner=owner,
+        )
+        assert stream is not None
+        u2 = store.add_turn(sid, "user", "text", "en", "Typed U2")
+
+        orig_reap = store.reap_dead_reply_streams
+
+        def _kill_after_first_reap(*args: object, **kwargs: object) -> list[Any]:
+            res = orig_reap(*args, **kwargs)
+            _kill_publisher(proc)
+            return res
+
+        monkeypatch.setattr(store, "reap_dead_reply_streams", _kill_after_first_reap)
+        orig_hist = store.resolved_http_history_with_pending_voice
+
+        def _kill_before_hist(*args: object, **kwargs: object) -> tuple[list[dict[str, object]], bool]:
+            _kill_publisher(proc)
+            return orig_hist(*args, **kwargs)  # type: ignore[arg-type,return-value]
+
+        monkeypatch.setattr(store, "resolved_http_history_with_pending_voice", _kill_before_hist)
+        service = _make_text_service(tmp_path, store, _SpyResponder(), hosted=False)
+        history, _ = service._history_with_pending_voice(  # pyright: ignore[reportPrivateUsage]
+            sid, before_turn_id=u2, reap_queue_display=False
+        )
+    finally:
+        _kill_publisher(proc)
+
+    a1 = store.reconnect_answer(sid, u1)
+    assert a1 is not None
+    assert _count_rows(store, "answer_display_outbox", "answer_id = ?", (a1.turn_id,)) == 0
+    assert history == [
+        {"role": "user", "content": "Spoken U1"},
+        {"role": "assistant", "content": "Died between reaps."},
+    ]
+
+
+def test_reconnect_cleanup_and_shared_failure_charge_fenced_against_active_stream(
+    tmp_path: Path,
+) -> None:
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    gen = store.transcript_generation()
+
+    # 1. release_reconnect_answer on the last attempt after S1 is reserved must not
+    # write a failure note or poison takeover.
+    u1 = store.add_turn(sid, "user", "text", "en", "Question 1")
+    attempt_tok = uuid.uuid4().hex
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.execute(
+            "UPDATE turns SET reconnect_attempt_count = ? WHERE id = ?",
+            (VOICE_RECOVERY_ATTEMPTS - 1, u1),
+        )
+    assert store.admit_reconnect_answer(sid, u1, attempt_tok, hold_seconds=10.0)
+    proc1, owner1 = _spawn_live_publisher(tmp_path)
+    try:
+        s1 = store.reserve_reply_stream(
+            sid,
+            u1,
+            committed_text="Released S1.",
+            language="en",
+            reconnect_token=attempt_tok,
+            publisher_owner=owner1,
+        )
+        assert s1 is not None
+        assert (
+            store.release_reconnect_answer(sid, u1, attempt_tok, language="en", never_dispatched=False)
+            is None
+        )
+        row_u1 = _raw_turn(store, u1)
+        assert row_u1["reconnect_failure_turn"] is None
+        assert row_u1["reconnect_attempt_token"] == attempt_tok
+        _kill_publisher(proc1)
+    finally:
+        _kill_publisher(proc1)
+
+    promoted1 = store.takeover_reply_stream(
+        s1.stream_id,
+        publisher_owner=owner1,
+        lease_epoch=s1.lease_epoch,
+        owner_generation=gen,
+        queue_display=False,
+    )
+    assert promoted1 is not None
+    assert promoted1.text == "Released S1."
+    assert _raw_turn(store, u1)["reconnect_failure_turn"] is None
+
+    # 2. charge_failed_shared_member on a turn owned by an active stream must not
+    # increment attempts or record a failure note; and if dead, reaps first.
+    u2 = store.add_turn(sid, "user", "text", "en", "Question 2")
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.execute(
+            "UPDATE turns SET reconnect_attempt_count = ? WHERE id = ?",
+            (VOICE_RECOVERY_ATTEMPTS - 1, u2),
+        )
+    proc2, owner2 = _spawn_live_publisher(tmp_path)
+    try:
+        s2 = store.reserve_reply_stream(
+            sid, u2, committed_text="Released S2.", language="en", publisher_owner=owner2
+        )
+        assert s2 is not None
+        assert store.charge_failed_shared_member(sid, u2, language="en") is None
+        row_u2 = _raw_turn(store, u2)
+        assert row_u2["reconnect_attempt_count"] == VOICE_RECOVERY_ATTEMPTS - 1
+        assert row_u2["reconnect_failure_turn"] is None
+        _kill_publisher(proc2)
+    finally:
+        _kill_publisher(proc2)
+
+    # Dead publisher: charge_failed_shared_member reaps S2 first and writes no failure note.
+    assert store.charge_failed_shared_member(sid, u2, language="en") is None
+    assert store.get_reply_stream(s2.stream_id) is None
+    assert _raw_turn(store, u2)["reconnect_failure_turn"] is None
+    ans2 = store.reconnect_answer(sid, u2)
+    assert ans2 is not None
+    assert ans2.text == "Released S2."
+
+
+def test_normal_finalize_succeeds_words_only_after_intake_claim_expires(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    gen = store.transcript_generation()
+    owner = publisher_identity(tmp_path)
+    u1, tok1, _ = _seed_transcribed_voice_turn(store, sid, "c-exp-1", "Voice question")
+
+    t0 = 20_000.0
+    stream = store.reserve_reply_stream(
+        sid,
+        u1,
+        committed_text="First clause.",
+        language="en",
+        modality="voice",
+        client_turn_ids=["c-exp-1"],
+        claim_token=tok1,
+        publisher_owner=owner,
+        lease_ttl_s=15.0,
+        now=t0,
+    )
+    assert stream is not None
+
+    # Expire the underlying voice_intake claim while the stream lease remains current.
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.execute(
+            "UPDATE voice_intake SET claim_expires_at = ?, recovery_due = ? WHERE client_turn_id = ?",
+            (t0 - 10.0, t0 - 10.0, "c-exp-1"),
+        )
+
+    fin = store.finalize_reply_stream(
+        stream.stream_id,
+        publisher_owner=owner,
+        lease_epoch=stream.lease_epoch,
+        owner_generation=gen,
+        final_text="First clause. Complete answer.",
+        queue_display=False,
+        now=t0 + 2.0,
+    )
+    assert fin is not None
+    assert fin.modality == "voice"
+    assert fin.text == "First clause. Complete answer."
+    assert fin.interrupted_reason is None
+    assert store.get_reply_stream(stream.stream_id) is None
+    row = _raw_turn(store, fin.turn_id)
+    assert row["audio_path"] is None
+    assert row["modality"] == "voice"
+    intake = _raw_intake(store, "c-exp-1")
+    assert intake["state"] == "completed"
+    assert intake["assistant_turn_id"] == fin.turn_id
+    assert intake["claim_token"] is None
+    assert store.claim_pending_voice_replies(sid, claimant="worker-2") == []
+
+
+def test_crash_promotion_settles_covered_secondary_voice_intake(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    u_voice, _, _ = _seed_transcribed_voice_turn(store, sid, "c-sec-1", "Spoken earlier")
+    u_text = store.add_turn(sid, "user", "text", "en", "Typed primary")
+    dead_owner = uuid.uuid4().hex
+
+    # Reserve text primary covering the voice turn without listing c-sec-1 in client_turn_ids.
+    stream = store.reserve_reply_stream(
+        sid,
+        u_text,
+        committed_text="Answering both turns.",
+        language="en",
+        modality="text",
+        covered_turn_ids=[u_voice],
+        publisher_owner=dead_owner,
+    )
+    assert stream is not None
+
+    promoted = store.reap_dead_reply_streams(session_id=sid, queue_display=False)
+    assert len(promoted) == 1
+    a_id = promoted[0].turn_id
+
+    intake = _raw_intake(store, "c-sec-1")
+    assert intake["state"] == "completed"
+    assert intake["assistant_turn_id"] == a_id
+    assert intake["claim_token"] is None
+    assert _raw_turn(store, u_voice)["covered_by_reply"] == a_id
+
+    # Voice queue is unblocked for a subsequent intake.
+    store.accept_voice_intake(sid, "c-sec-2", PCM, 16_000)
+    assert [r.client_turn_id for r in store.claim_pending_voice_intakes(sid, claimant="worker-2")] == [
+        "c-sec-2"
+    ]
+
+
+def test_assistant_commit_outbox_drains_over_100_and_retries_on_traffic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    gen = store.transcript_generation()
+    dead_owner = uuid.uuid4().hex
+
+    # 1. Enqueue 125 pending outbox rows (exceeding single batch of 100) directly via turns/outbox.
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        for idx in range(125):
+            row = conn.execute(
+                "INSERT INTO turns (session_id, ts, role, modality, language, text, presentation_seq) "
+                "VALUES (?, '2026-12-17T00:00:00+00:00', 'assistant', 'text', 'en', ?, ?) RETURNING id",
+                (sid, f"Reply {idx}", idx + 1),
+            ).fetchone()
+            assert row is not None
+            conn.execute(
+                "INSERT INTO assistant_commit_outbox "
+                "(account_id, owner_generation, session_id, turn_id, safety_action, created_at) "
+                "VALUES ('default', ?, ?, ?, 0, ?)",
+                (gen, sid, int(row[0]), f"2026-12-17T00:00:{idx:06d}+00:00"),
+            )
+
+    delivered_ids: list[int] = []
+    monkeypatch.setattr(
+        extensions,
+        "_worker_policies",
+        (WorkerPolicy(on_assistant_turn_committed=lambda c: delivered_ids.append(c.turn_id)),),
+    )
+    assert store.drain_assistant_commit_outbox() == 125
+    assert len(delivered_ids) == 125
+    assert store.pending_assistant_commits() == []
+
+    # 2. Transient hook failure during reap retries on normal traffic (no reboot/recover_voice_intakes).
+    u1 = store.add_turn(sid, "user", "text", "en", "Trigger transient")
+    store.reserve_reply_stream(
+        sid, u1, committed_text="Prefix.", language="en", publisher_owner=dead_owner
+    )
+    fail_now = True
+    retried: list[int] = []
+
+    def _flaky_hook(commit: AssistantTurnCommit) -> None:
+        if fail_now:
+            raise RuntimeError("temporary outage")
+        retried.append(commit.turn_id)
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(on_assistant_turn_committed=_flaky_hook),))
+    promoted = store.reap_dead_reply_streams(session_id=sid, queue_display=False)
+    assert len(promoted) == 1
+    assert retried == []
+    assert len(store.pending_assistant_commits(session_id=sid)) == 1
+
+    # Next drain while still failing must attempt the row once (no infinite loop).
+    assert store.drain_assistant_commit_outbox(session_id=sid) == 0
+    assert store.pending_assistant_commits(session_id=sid)[0].attempts == 2
+
+    # Once the hook recovers, normal claim traffic drains the pending event.
+    fail_now = False
+    store.claim_recognized_voice_intakes(sid, claimant="worker-2")
+    assert retried == [promoted[0].turn_id]
+    assert store.pending_assistant_commits(session_id=sid) == []
+
+
+def test_safety_action_stream_reservation_is_rejected(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    u1 = store.add_turn(sid, "user", "text", "en", "Need help")
+    with pytest.raises(ValueError, match="safety-action"):
+        store.reserve_reply_stream(
+            sid, u1, committed_text="Crisis reply.", language="en", safety_action=True
+        )
+    assert store.active_reply_streams(sid) == []
+
+    # DB CHECK constraint also blocks safety_action = 1 directly.
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                """
+                INSERT INTO active_reply_streams (
+                    stream_id, session_id, answers_turn_id, covered_turn_ids_json,
+                    client_turn_ids_json, voice_reply_id, claim_token, presentation_seq,
+                    language, committed_text, safety_action, publisher_owner,
+                    owner_generation, lease_epoch, started_at, lease_expires_at
+                ) VALUES (?, ?, ?, ?, '[]', NULL, NULL, 99, 'en', 'raw', 1, ?, ?, 1, 1.0, 9999999999.0)
+                """,
+                (uuid.uuid4().hex, sid, u1, json.dumps([u1]), publisher_identity(tmp_path), store.transcript_generation()),
+            )
+
+
+def test_mixed_null_display_sequences_are_cycle_free(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    gen = store.transcript_generation()
+
+    # Create three pending answers with (id, presentation_seq) = (1, 100), (2, NULL), (3, 10).
+    ids: list[int] = []
+    for pseq in (100, None, 10):
+        with closing(sqlite3.connect(store.db_path)) as conn, conn:
+            row = conn.execute(
+                "INSERT INTO turns (session_id, ts, role, modality, language, text, presentation_seq) "
+                "VALUES (?, '2026-12-17T00:00:00+00:00', 'assistant', 'text', 'en', 'msg', ?) RETURNING id",
+                (sid, pseq),
+            ).fetchone()
+            assert row is not None
+            aid = int(row[0])
+            conn.execute(
+                "INSERT INTO answer_display_outbox (answer_id, session_id, deadline) VALUES (?, ?, ?)",
+                (aid, sid, time.time() + 300.0),
+            )
+            ids.append(aid)
+    a_100, a_null, a_10 = ids
+
+    # Strict total order (presentation_seq IS NULL, presentation_seq, answer_id):
+    # a_10 (0, 10, id3) < a_100 (0, 100, id1) < a_null (1, NULL, id2).
+    assert store.reserve_answer_display(sid, a_100, uuid.uuid4().hex, gen) == "wait"
+    assert store.reserve_answer_display(sid, a_null, uuid.uuid4().hex, gen) == "wait"
+    tok_10 = uuid.uuid4().hex
+    assert store.reserve_answer_display(sid, a_10, tok_10, gen) == "reserved"
+    assert store.acknowledge_answer_display(sid, a_10, tok_10, gen)
+
+    assert store.reserve_answer_display(sid, a_null, uuid.uuid4().hex, gen) == "wait"
+    tok_100 = uuid.uuid4().hex
+    assert store.reserve_answer_display(sid, a_100, tok_100, gen) == "reserved"
+    assert store.acknowledge_answer_display(sid, a_100, tok_100, gen)
+
+    tok_null = uuid.uuid4().hex
+    assert store.reserve_answer_display(sid, a_null, tok_null, gen) == "reserved"
+    assert store.acknowledge_answer_display(sid, a_null, tok_null, gen)
+
+
+def test_deleting_secondary_covered_turn_does_not_strand_stream(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    u_sec = store.add_turn(sid, "user", "text", "en", "Secondary turn")
+    u_pri = store.add_turn(sid, "user", "text", "en", "Primary turn")
+    dead_owner = uuid.uuid4().hex
+
+    stream = store.reserve_reply_stream(
+        sid,
+        u_pri,
+        committed_text="Covers both.",
+        language="en",
+        modality="text",
+        covered_turn_ids=[u_sec, u_pri],
+        publisher_owner=dead_owner,
+    )
+    assert stream is not None
+
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("DELETE FROM turns WHERE id = ?", (u_sec,))
+
+    promoted = store.reap_dead_reply_streams(session_id=sid, queue_display=False)
+    assert len(promoted) == 1
+    assert promoted[0].answers_turn_id == u_pri
+    assert promoted[0].covered_turn_ids == (u_pri,)
+    assert store.active_reply_streams(sid) == []
+    ans = store.reconnect_answer(sid, u_pri)
+    assert ans is not None
+    assert ans.text == "Covers both."
+
+
+def test_normal_finalize_rejects_dead_publisher_before_expiry(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    gen = store.transcript_generation()
+    u1 = store.add_turn(sid, "user", "text", "en", "Hello")
+
+    proc, dead_owner = _spawn_live_publisher(tmp_path)
+    t0 = 30_000.0
+    try:
+        stream = store.reserve_reply_stream(
+            sid,
+            u1,
+            committed_text="Partial.",
+            language="en",
+            publisher_owner=dead_owner,
+            lease_ttl_s=60.0,
+            now=t0,
+        )
+        assert stream is not None
+        _kill_publisher(proc)
+    finally:
+        _kill_publisher(proc)
+
+    # Lease is not expired (t0 + 1 < t0 + 60), yet publisher is dead -> normal finalize rejected.
+    assert (
+        store.finalize_reply_stream(
+            stream.stream_id,
+            publisher_owner=dead_owner,
+            lease_epoch=stream.lease_epoch,
+            owner_generation=gen,
+            final_text="Should not finalize as uninterrupted.",
+            queue_display=False,
+            now=t0 + 1.0,
+        )
+        is None
+    )
+    assert store.get_reply_stream(stream.stream_id) is not None
+    # Takeover still promotes cleanly as interrupted.
+    promoted = store.takeover_reply_stream(
+        stream.stream_id,
+        publisher_owner=dead_owner,
+        lease_epoch=stream.lease_epoch,
+        owner_generation=gen,
+        queue_display=False,
+        now=t0 + 1.0,
+    )
+    assert promoted is not None
+    assert promoted.interrupted_reason == "publisher_lost"

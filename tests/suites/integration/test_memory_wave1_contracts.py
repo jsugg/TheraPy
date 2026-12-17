@@ -3889,14 +3889,14 @@ def test_r15_erasure_binding_roles_cancellation_html_history_and_offline_filenam
     hist_on_loop: list[bool] = []
     orig_hist6 = data6.store.resolved_http_history_with_pending_voice
 
-    def _spy_hist(s: str, tid: int) -> tuple[list[RowDict], bool]:
+    def _spy_hist(s: str, tid: int, *, reap_queue_display: bool = True) -> tuple[list[RowDict], bool]:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
             hist_on_loop.append(False)
         else:
             hist_on_loop.append(True)
-        return orig_hist6(s, tid)
+        return orig_hist6(s, tid, reap_queue_display=reap_queue_display)
 
     svc6 = TextTurnService(
         store=data6.store,

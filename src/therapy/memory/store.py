@@ -32,7 +32,7 @@ from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from io import BufferedReader, BytesIO
 from pathlib import Path
@@ -403,6 +403,8 @@ class AnswerMemberWriteError(sqlite3.IntegrityError):
 
 #: Default short TTL for an `active_reply_streams` lease (renewed on progress).
 ACTIVE_REPLY_STREAM_LEASE_S: Final[float] = 15.0
+#: Retention window for delivered `assistant_commit_outbox` rows before opportunistic pruning.
+ASSISTANT_COMMIT_OUTBOX_RETENTION_S: Final[float] = 7 * 24 * 3600.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -965,6 +967,9 @@ def _active_stream_covers_turn(alias: str) -> str:
         f"WHERE stream.session_id = {alias}.session_id "
         f"AND (stream.answers_turn_id = {alias}.id "
         "OR EXISTS ("
+        "SELECT 1 FROM active_reply_stream_members AS member "
+        f"WHERE member.stream_id = stream.stream_id AND member.turn_id = {alias}.id"
+        ") OR EXISTS ("
         "SELECT 1 FROM json_each(stream.covered_turn_ids_json) AS cov "
         f"WHERE cov.value = {alias}.id"
         "))"
@@ -988,6 +993,9 @@ def _active_stream_covers_intake(alias: str) -> str:
         "AND spoken.role = 'user' "
         "AND (stream.answers_turn_id = spoken.id "
         "OR EXISTS ("
+        "SELECT 1 FROM active_reply_stream_members AS member "
+        "WHERE member.stream_id = stream.stream_id AND member.turn_id = spoken.id"
+        ") OR EXISTS ("
         "SELECT 1 FROM json_each(stream.covered_turn_ids_json) AS cov "
         "WHERE cov.value = spoken.id"
         "))"
@@ -1832,7 +1840,7 @@ class MemoryStore:
                     language TEXT NOT NULL,
                     modality TEXT NOT NULL DEFAULT 'voice' CHECK(modality IN ('voice', 'text')),
                     committed_text TEXT NOT NULL,
-                    safety_action INTEGER NOT NULL DEFAULT 0,
+                    safety_action INTEGER NOT NULL DEFAULT 0 CHECK(safety_action = 0),
                     publisher_owner TEXT NOT NULL,
                     owner_generation TEXT NOT NULL DEFAULT '',
                     lease_epoch INTEGER NOT NULL DEFAULT 1,
@@ -1842,6 +1850,11 @@ class MemoryStore:
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS active_reply_streams_session_seq_idx
                 ON active_reply_streams(session_id, presentation_seq);
+                CREATE TABLE IF NOT EXISTS active_reply_stream_members (
+                    stream_id TEXT NOT NULL REFERENCES active_reply_streams(stream_id) ON DELETE CASCADE,
+                    turn_id INTEGER NOT NULL UNIQUE REFERENCES turns(id) ON DELETE CASCADE,
+                    PRIMARY KEY (stream_id, turn_id)
+                );
 
                 -- Durable at-least-once outbox for assistant-turn commit hooks
                 -- so a worker dying between SQLite commit and hook delivery
@@ -1974,6 +1987,61 @@ class MemoryStore:
                                 "UPDATE turns SET observation_state = 'recorded' "
                                 "WHERE role = 'user'"
                             )
+            # Ensure any pre-existing `active_reply_streams` table without the
+            # `safety_action = 0` CHECK constraint is rebuilt if empty or rejected
+            # via reserve_reply_stream; active_reply_streams is purely ephemeral.
+            stream_sql_row = connection.execute(
+                "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'active_reply_streams'"
+            ).fetchone()
+            if (
+                stream_sql_row is not None
+                and isinstance(stream_sql_row["sql"], str)
+                and "safety_action = 0" not in stream_sql_row["sql"]
+            ):
+                with _voice_write(connection):
+                    if (
+                        connection.execute("SELECT 1 FROM active_reply_streams LIMIT 1").fetchone()
+                        is None
+                    ):
+                        connection.execute("DROP TABLE IF EXISTS active_reply_stream_members")
+                        connection.execute("DROP TABLE active_reply_streams")
+                        connection.execute(
+                            """
+                            CREATE TABLE active_reply_streams (
+                                stream_id TEXT PRIMARY KEY,
+                                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                                answers_turn_id INTEGER NOT NULL UNIQUE REFERENCES turns(id) ON DELETE CASCADE,
+                                covered_turn_ids_json TEXT NOT NULL,
+                                client_turn_ids_json TEXT NOT NULL,
+                                voice_reply_id TEXT UNIQUE,
+                                claim_token TEXT,
+                                presentation_seq INTEGER NOT NULL,
+                                language TEXT NOT NULL,
+                                modality TEXT NOT NULL DEFAULT 'voice' CHECK(modality IN ('voice', 'text')),
+                                committed_text TEXT NOT NULL,
+                                safety_action INTEGER NOT NULL DEFAULT 0 CHECK(safety_action = 0),
+                                publisher_owner TEXT NOT NULL,
+                                owner_generation TEXT NOT NULL DEFAULT '',
+                                lease_epoch INTEGER NOT NULL DEFAULT 1,
+                                segment_ordinal INTEGER NOT NULL DEFAULT 1,
+                                started_at REAL NOT NULL,
+                                lease_expires_at REAL NOT NULL
+                            )
+                            """
+                        )
+                        connection.execute(
+                            "CREATE UNIQUE INDEX IF NOT EXISTS active_reply_streams_session_seq_idx "
+                            "ON active_reply_streams(session_id, presentation_seq)"
+                        )
+                        connection.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS active_reply_stream_members (
+                                stream_id TEXT NOT NULL REFERENCES active_reply_streams(stream_id) ON DELETE CASCADE,
+                                turn_id INTEGER NOT NULL UNIQUE REFERENCES turns(id) ON DELETE CASCADE,
+                                PRIMARY KEY (stream_id, turn_id)
+                            )
+                            """
+                        )
             # Last, so a new and an upgraded database list the columns in one order.
             if "interrupted_reason" not in turns_columns:
                 self._add_column(connection, "turns", "interrupted_reason", "TEXT")
@@ -2806,8 +2874,7 @@ class MemoryStore:
                     promoted=promoted,
                 )
         self._dispatch_promoted_commits(promoted)
-        if self._has_pending_assistant_commits():
-            self.drain_assistant_commit_outbox()
+        self._maybe_drain_assistant_commit_outbox()
         return settled
 
     def release_expired_voice_intake_claims(self) -> int:
@@ -3171,56 +3238,61 @@ class MemoryStore:
                     (session_id, now, now, *held_back_ids, *within_ids, *epochs),
                 ).fetchone()
                 if row is None:
-                    return []
-                turn_id = cast(str, row["client_turn_id"])
-                if departure is not None and not departure.reserve((turn_id,)):
-                    return []
-                claim_token = f"{claimant}:{uuid.uuid4().hex}"
-                claimed = connection.execute(
-                    """
-                    UPDATE voice_intake
-                    SET claim_token = ?, claim_expires_at = ?,
-                        attempts = attempts + 1, updated_at = ?,
-                        recovery_placement_paused_at = NULL,
-                        recovery_phase = 'claimed', recovery_seq = 0,
-                        recovery_observed_at = NULL, recovery_due = ?
-                    WHERE client_turn_id = ? AND state = 'transcribed'
-                      AND assistant_turn_id IS NULL AND claim_token IS NULL
-                      AND attempts < ?
-                    """,
-                    (
-                        claim_token,
-                        now + lease_seconds,
-                        _utc_now(),
-                        now + lease_seconds,
-                        turn_id,
-                        VOICE_RECOVERY_ATTEMPTS,
-                    ),
-                )
-                if claimed.rowcount != 1:
-                    return []
-                # A transcript an earlier build stored before it owed observations
-                # owes one now, durably, whatever becomes of this claim.
-                if observation_seal_current(connection, self.data_dir):
-                    connection.execute(
-                        "UPDATE turns SET observation_state = 'pending' "
-                        "WHERE role = 'user' AND modality = 'voice' AND client_turn_id = ? "
-                        "AND session_id = ? AND observation_state IS NULL",
-                        (turn_id, session_id),
-                    )
-                claimed_row = connection.execute(
-                    """
-                    SELECT client_turn_id, session_id, session_ordinal, NULL AS pcm,
-                           sample_rate, sample_count, sha256, state, attempts,
-                           synthesis_attempts,
-                           created_at, updated_at, outcome, claim_token,
-                           claim_expires_at, assistant_turn_id, revision
-                    FROM voice_intake WHERE client_turn_id = ?
-                    """,
-                    (turn_id,),
-                ).fetchone()
-        assert claimed_row is not None
-        return [_voice_intake_record(claimed_row)]
+                    claimed_result: list[VoiceIntakeRecord] = []
+                else:
+                    turn_id = cast(str, row["client_turn_id"])
+                    if departure is not None and not departure.reserve((turn_id,)):
+                        claimed_result = []
+                    else:
+                        claim_token = f"{claimant}:{uuid.uuid4().hex}"
+                        claimed = connection.execute(
+                            """
+                            UPDATE voice_intake
+                            SET claim_token = ?, claim_expires_at = ?,
+                                attempts = attempts + 1, updated_at = ?,
+                                recovery_placement_paused_at = NULL,
+                                recovery_phase = 'claimed', recovery_seq = 0,
+                                recovery_observed_at = NULL, recovery_due = ?
+                            WHERE client_turn_id = ? AND state = 'transcribed'
+                              AND assistant_turn_id IS NULL AND claim_token IS NULL
+                              AND attempts < ?
+                            """,
+                            (
+                                claim_token,
+                                now + lease_seconds,
+                                _utc_now(),
+                                now + lease_seconds,
+                                turn_id,
+                                VOICE_RECOVERY_ATTEMPTS,
+                            ),
+                        )
+                        if claimed.rowcount != 1:
+                            claimed_result = []
+                        else:
+                            # A transcript an earlier build stored before it owed observations
+                            # owes one now, durably, whatever becomes of this claim.
+                            if observation_seal_current(connection, self.data_dir):
+                                connection.execute(
+                                    "UPDATE turns SET observation_state = 'pending' "
+                                    "WHERE role = 'user' AND modality = 'voice' AND client_turn_id = ? "
+                                    "AND session_id = ? AND observation_state IS NULL",
+                                    (turn_id, session_id),
+                                )
+                            claimed_row = connection.execute(
+                                """
+                                SELECT client_turn_id, session_id, session_ordinal, NULL AS pcm,
+                                       sample_rate, sample_count, sha256, state, attempts,
+                                       synthesis_attempts,
+                                       created_at, updated_at, outcome, claim_token,
+                                       claim_expires_at, assistant_turn_id, revision
+                                FROM voice_intake WHERE client_turn_id = ?
+                                """,
+                                (turn_id,),
+                            ).fetchone()
+                            assert claimed_row is not None
+                            claimed_result = [_voice_intake_record(claimed_row)]
+        self._maybe_drain_assistant_commit_outbox(session_id=session_id)
+        return claimed_result
 
     @_traced_storage("memory", "claim_voice_intake")
     def renew_voice_intake_claims(
@@ -5913,21 +5985,39 @@ class MemoryStore:
             if self._display_publisher_holds(row, now):
                 return "reserved" if row["token"] == token else "wait"
             target_seq = cast(int | None, row["presentation_seq"])
+            target_seq_null = 1 if target_seq is None else 0
             if connection.execute(
                 """
                 SELECT 1
                 FROM answer_display_outbox AS other
                 JOIN turns AS other_turn ON other_turn.id = other.answer_id
                 WHERE other.session_id = ? AND other.state = 'pending' AND other.answer_id <> ?
-                  AND CASE
-                      WHEN other_turn.presentation_seq IS NOT NULL AND ? IS NOT NULL
-                           AND other_turn.presentation_seq <> ?
-                      THEN other_turn.presentation_seq < ?
-                      ELSE other.answer_id < ?
-                  END
+                  AND (
+                      (other_turn.presentation_seq IS NULL) < ?
+                      OR (
+                          (other_turn.presentation_seq IS NULL) = ?
+                          AND (
+                              (? = 0 AND other_turn.presentation_seq < ?)
+                              OR (
+                                  (? = 1 OR other_turn.presentation_seq = ?)
+                                  AND other.answer_id < ?
+                              )
+                          )
+                      )
+                  )
                 LIMIT 1
                 """,
-                (session_id, answer_id, target_seq, target_seq, target_seq, answer_id),
+                (
+                    session_id,
+                    answer_id,
+                    target_seq_null,
+                    target_seq_null,
+                    target_seq_null,
+                    target_seq,
+                    target_seq_null,
+                    target_seq,
+                    answer_id,
+                ),
             ).fetchone() is not None:
                 return "wait"
             connection.execute(
@@ -5964,6 +6054,7 @@ class MemoryStore:
                 ).fetchone()
                 if before_row is not None:
                     before_seq = cast(int | None, before_row["presentation_seq"])
+            before_seq_null = 1 if before_seq is None else 0
             row = connection.execute(
                 """
                 SELECT outbox.answer_id, outbox.token, outbox.publisher_owner, outbox.publisher_expires
@@ -5972,17 +6063,35 @@ class MemoryStore:
                 WHERE outbox.session_id = ? AND outbox.state = 'pending' AND outbox.deadline > ?
                   AND (
                       ? IS NULL
-                      OR CASE
-                          WHEN outbox_turn.presentation_seq IS NOT NULL AND ? IS NOT NULL
-                               AND outbox_turn.presentation_seq <> ?
-                          THEN outbox_turn.presentation_seq < ?
-                          ELSE outbox.answer_id < ?
-                      END
+                      OR (
+                          (outbox_turn.presentation_seq IS NULL) < ?
+                          OR (
+                              (outbox_turn.presentation_seq IS NULL) = ?
+                              AND (
+                                  (? = 0 AND outbox_turn.presentation_seq < ?)
+                                  OR (
+                                      (? = 1 OR outbox_turn.presentation_seq = ?)
+                                      AND outbox.answer_id < ?
+                                  )
+                              )
+                          )
+                      )
                   )
-                ORDER BY COALESCE(outbox_turn.presentation_seq, outbox.answer_id), outbox.answer_id
+                ORDER BY (outbox_turn.presentation_seq IS NULL), outbox_turn.presentation_seq, outbox.answer_id
                 LIMIT 1
                 """,
-                (session_id, now, before, before_seq, before_seq, before_seq, before),
+                (
+                    session_id,
+                    now,
+                    before,
+                    before_seq_null,
+                    before_seq_null,
+                    before_seq_null,
+                    before_seq,
+                    before_seq_null,
+                    before_seq,
+                    before,
+                ),
             ).fetchone()
             if row is None or row["publisher_owner"] is None or self._display_publisher_holds(row, now):
                 return None
@@ -6309,6 +6418,7 @@ class MemoryStore:
         self, session_id: str, user_turn_id: int, token: str, *,
         hold_seconds: float, refund_window_seconds: float = 0.0, expected_generation: str | None = None,
         oldest_first: bool = False, allow_earlier_pending_voice: bool = False,
+        allow_earlier_active_streams: bool = False,
         reap_queue_display: bool = True,
     ) -> bool:
         """Reserve a reply attempt and retain the first verified-refund horizon."""
@@ -6347,6 +6457,7 @@ class MemoryStore:
                                 AND older.reconnect_history_settled = 0 AND older.covered_by_reply IS NULL
                                 AND older.reconnect_failure_turn IS NULL
                                 AND NOT EXISTS (SELECT 1 FROM turns WHERE answers_turn_id = older.id)
+                                AND (NOT ? OR NOT ({_active_stream_covers_turn("older")}))
                           )
                           AND (? OR NOT EXISTS (
                               SELECT 1 FROM voice_intake AS intake
@@ -6359,7 +6470,7 @@ class MemoryStore:
                     (
                         token, now + hold_seconds, now + refund_window_seconds,
                         user_turn_id, session_id, VOICE_RECOVERY_ATTEMPTS, now,
-                        oldest_first, allow_earlier_pending_voice,
+                        oldest_first, allow_earlier_active_streams, allow_earlier_pending_voice,
                     ),
                 ).rowcount == 1
                 if admitted:
@@ -6384,7 +6495,8 @@ class MemoryStore:
                         if len(self._admitted_pending_voice) > 512:
                             oldest_key = next(iter(self._admitted_pending_voice))
                             self._admitted_pending_voice.pop(oldest_key, None)
-                return admitted
+        self._maybe_drain_assistant_commit_outbox(session_id=session_id)
+        return admitted
 
     def consume_admitted_pending_voice(self, token: str) -> bool | None:
         """Consume whether an earlier pending voice intake existed inside the admission transaction."""
@@ -6447,45 +6559,80 @@ class MemoryStore:
 
     def charge_failed_shared_member(
         self, session_id: str, user_turn_id: int, *, language: str,
+        reap_queue_display: bool = True,
     ) -> tuple[int, str] | None:
         """After shared rollback, count only the identified unclaimed write failure."""
-        with self._connect() as connection, _voice_write(connection):
-            row = connection.execute(
-                """
-                UPDATE turns AS question
-                SET reconnect_attempt_count = reconnect_attempt_count + 1
-                WHERE id = ? AND session_id = ? AND role = 'user'
-                  AND reconnect_attempt_token IS NULL AND reconnect_failure_turn IS NULL
-                  AND reconnect_history_settled = 0 AND covered_by_reply IS NULL
-                  AND reconnect_attempt_count < ?
-                  AND NOT EXISTS (SELECT 1 FROM turns WHERE answers_turn_id = question.id)
-                RETURNING reconnect_attempt_count
-                """,
-                (user_turn_id, session_id, VOICE_RECOVERY_ATTEMPTS),
-            ).fetchone()
-            if row is None or row["reconnect_attempt_count"] < VOICE_RECOVERY_ATTEMPTS:
-                return None
-            return _record_reconnect_failure(connection, session_id, user_turn_id, language)
+        with self._promoted_commits() as promoted, self._connect() as connection:
+            account_id = self._account_id_for_active_streams(connection, session_id=session_id)
+            with _voice_write(connection):
+                _reap_dead_reply_streams(
+                    connection,
+                    self.data_dir,
+                    session_id=session_id,
+                    queue_display=reap_queue_display,
+                    account_id=account_id,
+                    promoted=promoted,
+                )
+                row = connection.execute(
+                    f"""
+                    UPDATE turns AS question
+                    SET reconnect_attempt_count = reconnect_attempt_count + 1
+                    WHERE id = ? AND session_id = ? AND role = 'user'
+                      AND reconnect_attempt_token IS NULL AND reconnect_failure_turn IS NULL
+                      AND reconnect_history_settled = 0 AND covered_by_reply IS NULL
+                      AND reconnect_attempt_count < ?
+                      AND NOT EXISTS (SELECT 1 FROM turns WHERE answers_turn_id = question.id)
+                      AND NOT ({_active_stream_covers_turn("question")})
+                    RETURNING reconnect_attempt_count
+                    """,  # noqa: S608 - fixed active-stream predicate
+                    (user_turn_id, session_id, VOICE_RECOVERY_ATTEMPTS),
+                ).fetchone()
+                if row is None or row["reconnect_attempt_count"] < VOICE_RECOVERY_ATTEMPTS:
+                    return None
+                return _record_reconnect_failure(connection, session_id, user_turn_id, language)
 
     def release_reconnect_answer(
         self, session_id: str, user_turn_id: int, token: str, *,
         language: str, never_dispatched: bool = False,
+        reap_queue_display: bool = True,
     ) -> tuple[int, str] | None:
         """Release this token, refund verified nondispatch, and settle exhaustion."""
-        with self._connect() as connection, _voice_write(connection):
-            attempt = connection.execute(
-                """
-                UPDATE turns SET reconnect_attempt_token = NULL, reconnect_attempt_expires = NULL,
-                    reconnect_attempt_count = reconnect_attempt_count -
-                        CASE WHEN ? AND reconnect_refund_until > ? THEN 1 ELSE 0 END
-                WHERE id = ? AND session_id = ? AND reconnect_attempt_token = ?
-                RETURNING reconnect_attempt_count
-                """,
-                (never_dispatched, time.time(), user_turn_id, session_id, token),
-            ).fetchone()
-            if attempt is None or attempt["reconnect_attempt_count"] < VOICE_RECOVERY_ATTEMPTS:
-                return None
-            return _record_reconnect_failure(connection, session_id, user_turn_id, language)
+        with self._promoted_commits() as promoted, self._connect() as connection:
+            account_id = self._account_id_for_active_streams(connection, session_id=session_id)
+            with _voice_write(connection):
+                now = time.time()
+                _reap_dead_reply_streams(
+                    connection,
+                    self.data_dir,
+                    session_id=session_id,
+                    queue_display=reap_queue_display,
+                    account_id=account_id,
+                    now=now,
+                    promoted=promoted,
+                )
+                if connection.execute(
+                    f"""
+                    SELECT 1 FROM turns AS question
+                    WHERE question.id = ? AND question.session_id = ?
+                      AND ({_active_stream_covers_turn("question")})
+                    LIMIT 1
+                    """,  # noqa: S608 - fixed active-stream predicate
+                    (user_turn_id, session_id),
+                ).fetchone() is not None:
+                    return None
+                attempt = connection.execute(
+                    """
+                    UPDATE turns SET reconnect_attempt_token = NULL, reconnect_attempt_expires = NULL,
+                        reconnect_attempt_count = reconnect_attempt_count -
+                            CASE WHEN ? AND reconnect_refund_until > ? THEN 1 ELSE 0 END
+                    WHERE id = ? AND session_id = ? AND reconnect_attempt_token = ?
+                    RETURNING reconnect_attempt_count
+                    """,
+                    (never_dispatched, now, user_turn_id, session_id, token),
+                ).fetchone()
+                if attempt is None or attempt["reconnect_attempt_count"] < VOICE_RECOVERY_ATTEMPTS:
+                    return None
+                return _record_reconnect_failure(connection, session_id, user_turn_id, language)
 
     def defer_reconnect_reply(self, session_id: str, turn_id: int) -> None:
         """Remember the exact question whose reconnect reply yielded."""
@@ -6631,6 +6778,19 @@ class MemoryStore:
                 """,
                 (before_turn_id, session_id, session_id, before_turn_id),
             ).fetchall()
+            live_streams = connection.execute(
+                """
+                SELECT stream.stream_id, stream.answers_turn_id, stream.covered_turn_ids_json,
+                       stream.presentation_seq, stream.committed_text
+                FROM active_reply_streams AS stream
+                JOIN turns AS target ON target.id = ? AND target.session_id = stream.session_id
+                JOIN turns AS question ON question.id = stream.answers_turn_id
+                WHERE stream.session_id = ?
+                  AND (question.presentation_seq, question.id) < (target.presentation_seq, target.id)
+                ORDER BY stream.presentation_seq ASC, stream.started_at ASC, stream.stream_id ASC
+                """,
+                (before_turn_id, session_id),
+            ).fetchall()
             has_pending_voice = (
                 connection.execute(
                     """
@@ -6647,6 +6807,69 @@ class MemoryStore:
                 is not None
             )
             raw = [dict(row) for row in rows]
+            if live_streams:
+                existing_ids = {
+                    cast(int, item["id"]) for item in raw if isinstance(item.get("id"), int)
+                }
+                existing_answered = {
+                    cast(int, item["answers_turn_id"])
+                    for item in raw
+                    if item.get("role") == "assistant"
+                    and isinstance(item.get("answers_turn_id"), int)
+                }
+                next_synthetic_id = max(existing_ids, default=before_turn_id) + 1
+                missing_user_cover: dict[int, int] = {}
+                projected: list[dict[str, object]] = []
+                for srow in live_streams:
+                    ans_tid = cast(int, srow["answers_turn_id"])
+                    if ans_tid in existing_answered:
+                        continue
+                    covered_raw = cast(
+                        list[int], json.loads(cast(str, srow["covered_turn_ids_json"]))
+                    )
+                    covered_ids = {ans_tid, *(int(cid) for cid in covered_raw)}
+                    synthetic_id = max(next_synthetic_id, max(covered_ids) + 1)
+                    next_synthetic_id = synthetic_id + 1
+                    for cid in covered_ids:
+                        if cid not in existing_ids:
+                            missing_user_cover[cid] = synthetic_id
+                    projected.append(
+                        {
+                            "id": synthetic_id,
+                            "role": "assistant",
+                            "text": cast(str, srow["committed_text"]),
+                            "presentation_seq": cast(int, srow["presentation_seq"]),
+                            "answers_turn_id": ans_tid,
+                            "covered_by_reply": None,
+                        }
+                    )
+                if missing_user_cover:
+                    m_ids = tuple(sorted(missing_user_cover))
+                    placeholders = ", ".join("?" for _ in m_ids)
+                    for urow in connection.execute(
+                        f"""
+                        SELECT question.id, question.role, question.text, question.presentation_seq
+                        FROM turns AS question
+                        JOIN turns AS target ON target.id = ? AND target.session_id = question.session_id
+                        WHERE question.session_id = ? AND question.role = 'user'
+                          AND question.id IN ({placeholders})
+                          AND (question.presentation_seq, question.id) < (target.presentation_seq, target.id)
+                        ORDER BY question.presentation_seq, question.id
+                        """,  # noqa: S608 - placeholders match bounded active stream members
+                        (before_turn_id, session_id, *m_ids),
+                    ):
+                        uid = cast(int, urow["id"])
+                        raw.append(
+                            {
+                                "id": uid,
+                                "role": urow["role"],
+                                "text": urow["text"],
+                                "presentation_seq": urow["presentation_seq"],
+                                "answers_turn_id": None,
+                                "covered_by_reply": missing_user_cover[uid],
+                            }
+                        )
+                raw.extend(projected)
         # Order turns in O(N log N) preserving causal reply order, co-covered
         # presentation_seq groups, and late-arriving voice turns answered separately.
         from bisect import bisect_right
@@ -7219,6 +7442,20 @@ class MemoryStore:
             return False
         return True
 
+    def _maybe_drain_assistant_commit_outbox(
+        self,
+        *,
+        session_id: str | None = None,
+        exclude_turn_ids: Collection[int] = (),
+    ) -> None:
+        """Opportunistically drain pending outbox rows outside any write lock."""
+        with suppress(DurableWritesRevoked, sqlite3.Error, OSError):
+            if self._has_pending_assistant_commits(session_id=session_id):
+                self.drain_assistant_commit_outbox(
+                    session_id=session_id,
+                    exclude_turn_ids=exclude_turn_ids,
+                )
+
     def _dispatch_promoted_commits(self, promoted: Sequence[PromotedStream]) -> None:
         for item in promoted:
             if item.inserted:
@@ -7255,6 +7492,8 @@ class MemoryStore:
         """
         if cancelled is not None and cancelled.is_set():
             return None
+        if safety_action:
+            raise ValueError("safety-action replies must be published whole")
         _validate_turn("assistant", modality, 16_000)
         if not committed_text or not committed_text.strip():
             raise ValueError("committed_text must not be empty")
@@ -7525,6 +7764,24 @@ class MemoryStore:
                         raise ReplyStreamConflictError(
                             "voice reply boundary already exists"
                         )
+                ordered_stored_clients = tuple(ordered_client_ids)
+                if all_client_ids_set - set(ordered_stored_clients):
+                    extra_clients = [
+                        cast(str, erow["client_turn_id"])
+                        for erow in connection.execute(
+                            f"""
+                            SELECT client_turn_id FROM voice_intake
+                            WHERE session_id = ?
+                              AND client_turn_id IN ({", ".join("?" for _ in all_client_ids_set)})
+                              AND assistant_turn_id IS NULL
+                            ORDER BY session_ordinal ASC, client_turn_id ASC
+                            """,  # noqa: S608 - placeholders match bounded covered turns
+                            (session_id, *sorted(all_client_ids_set)),
+                        )
+                    ]
+                    ordered_stored_clients = tuple(
+                        dict.fromkeys((*ordered_stored_clients, *extra_clients))
+                    )
                 presentation_seq = _next_presentation_seq(connection, session_id)
                 resolved_stream_id = stream_id or uuid.uuid4().hex
                 lease_expires_at = wall_now + lease_ttl_s
@@ -7544,19 +7801,23 @@ class MemoryStore:
                             session_id,
                             answers_turn_id,
                             covered_json,
-                            json.dumps(list(ordered_client_ids)),
+                            json.dumps(list(ordered_stored_clients)),
                             voice_reply_id,
                             resolved_claim_token,
                             presentation_seq,
                             language,
                             modality,
                             committed_text,
-                            int(bool(safety_action)),
+                            0,
                             owner,
                             generation,
                             wall_now,
                             lease_expires_at,
                         ),
+                    )
+                    connection.executemany(
+                        "INSERT INTO active_reply_stream_members (stream_id, turn_id) VALUES (?, ?)",
+                        [(resolved_stream_id, tid) for tid in all_covered],
                     )
                 except sqlite3.IntegrityError as exc:
                     raise ReplyStreamConflictError(
@@ -7567,7 +7828,7 @@ class MemoryStore:
                     session_id=session_id,
                     answers_turn_id=answers_turn_id,
                     covered_turn_ids=all_covered,
-                    client_turn_ids=ordered_client_ids,
+                    client_turn_ids=ordered_stored_clients,
                     voice_reply_id=voice_reply_id,
                     claim_token=resolved_claim_token,
                     presentation_seq=presentation_seq,
@@ -7795,7 +8056,12 @@ class MemoryStore:
                     now=now,
                 )
                 promoted.extend(reaped)
-                return list(reaped)
+        if deliver_commits:
+            self._maybe_drain_assistant_commit_outbox(
+                session_id=session_id,
+                exclude_turn_ids={item.turn_id for item in reaped if item.inserted},
+            )
+        return list(reaped)
 
     def get_reply_stream(self, stream_id: str) -> ActiveReplyStream | None:
         """Read one `active_reply_streams` row by id without mutating state."""
@@ -7880,34 +8146,104 @@ class MemoryStore:
         return [_assistant_commit_event_from_row(row) for row in rows]
 
     def drain_assistant_commit_outbox(
-        self, *, session_id: str | None = None, limit: int = 100
+        self,
+        *,
+        session_id: str | None = None,
+        limit: int | None = None,
+        batch_size: int = 100,
+        exclude_turn_ids: Collection[int] = (),
+        retention_s: float = ASSISTANT_COMMIT_OUTBOX_RETENTION_S,
     ) -> int:
-        """Replay pending `assistant_commit_outbox` events at least once outside write locks."""
-        events = self.pending_assistant_commits(session_id=session_id, limit=limit)
-        if not events:
+        """Replay pending `assistant_commit_outbox` events at least once outside write locks.
+
+        Loops across batches of `batch_size` using a `(created_at, turn_id)` cursor
+        so every pending row is attempted at most once per call (even when `limit`
+        is omitted and >100 rows are queued, and without spinning on a failing hook).
+        Delivered rows are retained for idempotency auditing (and excluded from reads
+        by the `WHERE delivered_at IS NULL` partial index) and pruned once older than
+        `retention_s`.
+        """
+        if batch_size <= 0 or (limit is not None and limit <= 0):
             return 0
         current_gen = self.transcript_generation()
+        excluded = set(exclude_turn_ids)
         delivered = 0
-        for event in events:
-            if event.owner_generation != current_gen:
-                with suppress(DurableWritesRevoked, sqlite3.Error):
-                    with self._connect() as connection, _voice_write(connection):
-                        connection.execute(
-                            """
-                            DELETE FROM assistant_commit_outbox
-                            WHERE account_id = ? AND owner_generation = ?
-                              AND session_id = ? AND turn_id = ?
-                            """,
-                            (
-                                event.account_id,
-                                event.owner_generation,
-                                event.session_id,
-                                event.turn_id,
-                            ),
-                        )
-                continue
-            if self._deliver_outbox_event(event.to_commit()):
-                delivered += 1
+        attempted = 0
+        cursor_created: str | None = None
+        cursor_turn_id = 0
+        while True:
+            page_limit = batch_size if limit is None else min(batch_size, limit - attempted)
+            if page_limit <= 0:
+                break
+            with self._connect() as connection:
+                clauses = ["delivered_at IS NULL"]
+                params: list[object] = []
+                if session_id is not None:
+                    clauses.append("session_id = ?")
+                    params.append(session_id)
+                if cursor_created is not None:
+                    clauses.append("(created_at > ? OR (created_at = ? AND turn_id > ?))")
+                    params.extend((cursor_created, cursor_created, cursor_turn_id))
+                params.append(page_limit)
+                rows = connection.execute(
+                    f"""
+                    SELECT * FROM assistant_commit_outbox
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY created_at ASC, turn_id ASC
+                    LIMIT ?
+                    """,  # noqa: S608 - fixed predicates, values bound separately
+                    params,
+                ).fetchall()
+            if not rows:
+                break
+            events = [_assistant_commit_event_from_row(row) for row in rows]
+            for event in events:
+                cursor_created = event.created_at
+                cursor_turn_id = event.turn_id
+                if event.turn_id in excluded:
+                    continue
+                attempted += 1
+                if event.owner_generation != current_gen:
+                    with suppress(DurableWritesRevoked, sqlite3.Error):
+                        with self._connect() as connection, _voice_write(connection):
+                            connection.execute(
+                                """
+                                DELETE FROM assistant_commit_outbox
+                                WHERE account_id = ? AND owner_generation = ?
+                                  AND session_id = ? AND turn_id = ?
+                                """,
+                                (
+                                    event.account_id,
+                                    event.owner_generation,
+                                    event.session_id,
+                                    event.turn_id,
+                                ),
+                            )
+                    continue
+                if self._deliver_outbox_event(event.to_commit()):
+                    delivered += 1
+                if limit is not None and attempted >= limit:
+                    break
+            if len(events) < page_limit:
+                break
+        if retention_s >= 0 and (delivered > 0 or limit is None):
+            cutoff = (datetime.now(UTC) - timedelta(seconds=retention_s)).isoformat(
+                timespec="microseconds"
+            )
+            with suppress(DurableWritesRevoked, sqlite3.Error):
+                with self._connect() as connection:
+                    has_old = connection.execute(
+                        "SELECT 1 FROM assistant_commit_outbox "
+                        "WHERE delivered_at IS NOT NULL AND delivered_at <= ? LIMIT 1",
+                        (cutoff,),
+                    ).fetchone()
+                    if has_old is not None:
+                        with _voice_write(connection):
+                            connection.execute(
+                                "DELETE FROM assistant_commit_outbox "
+                                "WHERE delivered_at IS NOT NULL AND delivered_at <= ?",
+                                (cutoff,),
+                            )
         return delivered
 
     def export_all(self) -> dict[str, object]:
@@ -7935,6 +8271,8 @@ class MemoryStore:
                     connection.execute(f"DELETE FROM {EMOTION_READINGS}")
                 if self._has_pending_session_deletes(connection):
                     connection.execute(f"DELETE FROM {PENDING_SER_DELETES}")
+                if _table_present(connection, "active_reply_stream_members"):
+                    connection.execute("DELETE FROM active_reply_stream_members")
                 if _table_present(connection, "active_reply_streams"):
                     connection.execute("DELETE FROM active_reply_streams")
                 if _table_present(connection, "assistant_commit_outbox"):
@@ -8977,12 +9315,19 @@ def _queue_answer_display(
     answer_id: int,
     *,
     enabled: bool | None = None,
+    publisher_owner: str | None = None,
 ) -> None:
     should_queue = _track_display_delivery.get() if enabled is None else enabled
     if should_queue:
         connection.execute(
-            "INSERT INTO answer_display_outbox (answer_id, session_id, deadline) VALUES (?, ?, ?)",
-            (answer_id, session_id, _display_wall_time() + VOICE_REPLY_OUTER_BOUND_S),
+            "INSERT INTO answer_display_outbox "
+            "(answer_id, session_id, deadline, publisher_owner) VALUES (?, ?, ?, ?)",
+            (
+                answer_id,
+                session_id,
+                _display_wall_time() + VOICE_REPLY_OUTER_BOUND_S,
+                publisher_owner,
+            ),
         )
 
 
@@ -8995,15 +9340,16 @@ def _record_reconnect_failure(
         "ru": "Не удалось обработать ваш вопрос.",
     }.get(language, "Your question couldn't be processed.")
     row = connection.execute(
-        """
+        f"""
         INSERT INTO turns (session_id, ts, role, modality, language, text, presentation_seq)
         SELECT session_id, ?, 'assistant', 'text', ?, ?, ?
         FROM turns AS question
         WHERE question.id = ? AND question.session_id = ?
           AND question.reconnect_history_settled = 0 AND question.covered_by_reply IS NULL
           AND NOT EXISTS (SELECT 1 FROM turns WHERE answers_turn_id = question.id)
+          AND NOT ({_active_stream_covers_turn("question")})
         RETURNING id
-        """,
+        """,  # noqa: S608 - fixed active-stream predicate
         (_utc_now(), language, text, _next_presentation_seq(connection, session_id), user_turn_id, session_id),
     ).fetchone()
     if row is None:
@@ -9091,6 +9437,7 @@ def _answer_user_turn(
     reserved_presentation_seq: int | None = None,
     interrupted_reason: str | None = None,
     queue_display: bool | None = None,
+    display_publisher_owner: str | None = None,
     allow_expired_claims: bool = False,
     settle_words_only: bool = False,
     published_by_claim: str | None = None,
@@ -9328,7 +9675,13 @@ def _answer_user_turn(
     if inserted is None:
         raise RuntimeError("SQLite did not return the answer's id")
     answer_id = cast(int, inserted["id"])
-    _queue_answer_display(connection, session_id, answer_id, enabled=queue_display)
+    _queue_answer_display(
+        connection,
+        session_id,
+        answer_id,
+        enabled=queue_display,
+        publisher_owner=display_publisher_owner,
+    )
     _settle_answer_members(
         connection, session_id, answer_id, answers_turn_id,
         (*covered_turn_ids, *claimed_members.values()),
@@ -9480,6 +9833,8 @@ def _materialize_reply_stream(
     else:
         if stream.lease_expires_at <= wall_now:
             return None
+        if not publisher_alive(data_dir, stream.publisher_owner):
+            return None
         effective_reason = interrupted_reason
 
     effective_text = stream.committed_text if final_text is None else final_text
@@ -9487,6 +9842,55 @@ def _materialize_reply_stream(
         raise ValueError("final_text must not be empty")
     effective_modality = stream.modality if modality is None else modality
     _validate_turn("assistant", effective_modality, 16_000)
+
+    # Intersect covered_turn_ids against still-existing user turns (if a secondary
+    # turn was deleted while the stream was live, settle the remaining valid members
+    # instead of raising AnswerMembershipConflict and stranding the stream).
+    candidate_covered = tuple(
+        sorted({stream.answers_turn_id, *stream.covered_turn_ids})
+    )
+    existing_covered = tuple(
+        sorted(
+            cast(int, crow["id"])
+            for crow in connection.execute(
+                f"""
+                SELECT id FROM turns
+                WHERE session_id = ? AND role = 'user'
+                  AND id IN ({", ".join("?" for _ in candidate_covered)})
+                """,  # noqa: S608 - placeholders match bounded covered turn ids
+                (stream.session_id, *candidate_covered),
+            )
+        )
+    )
+    if stream.answers_turn_id not in existing_covered:
+        connection.execute(
+            f"DELETE FROM active_reply_streams WHERE {cas_where}",  # noqa: S608 - fixed CAS clause
+            cas_params,
+        )
+        return None
+
+    # Discover every voice_intake row belonging to answers_turn_id or any covered
+    # turn (in addition to client_turn_ids_json) so secondary covered voice turns
+    # are never left transcribed with assistant_turn_id IS NULL.
+    covered_client_ids = [
+        cast(str, irow["client_turn_id"])
+        for irow in connection.execute(
+            f"""
+            SELECT DISTINCT intake.client_turn_id
+            FROM voice_intake AS intake
+            JOIN turns AS spoken
+              ON spoken.session_id = intake.session_id
+             AND spoken.client_turn_id = intake.client_turn_id
+             AND spoken.role = 'user'
+            WHERE intake.session_id = ?
+              AND spoken.id IN ({", ".join("?" for _ in existing_covered)})
+              AND intake.assistant_turn_id IS NULL
+            ORDER BY intake.session_ordinal ASC, intake.client_turn_id ASC
+            """,  # noqa: S608 - placeholders match bounded covered turn ids
+            (stream.session_id, *existing_covered),
+        )
+    ]
+    all_client_ids = tuple(dict.fromkeys((*stream.client_turn_ids, *covered_client_ids)))
 
     deleted = connection.execute(
         f"DELETE FROM active_reply_streams WHERE {cas_where}",  # noqa: S608 - fixed CAS clause
@@ -9508,25 +9912,76 @@ def _materialize_reply_stream(
     )
 
     claim_tokens = {
-        cid: (stream.claim_token or "") for cid in stream.client_turn_ids
+        cid: (stream.claim_token or "") for cid in all_client_ids
     }
     is_interrupted = effective_reason is not None
+    # Once a stream lease is verified live under CAS, it authorizes the canonical
+    # commit even if the underlying voice_intake claim has lapsed (or a covered
+    # secondary voice intake held a different/expired claim). Check whether every
+    # bound intake still holds the stream's live claim; if not, fall back to
+    # atomic words-only settlement under _ANY_CLAIM so the released reply is never
+    # rolled back and the voice queue never stalls.
+    claims_all_current = True
+    if all_client_ids:
+        if not stream.claim_token:
+            claims_all_current = False
+        else:
+            intake_check = connection.execute(
+                f"""
+                SELECT COUNT(*) AS total,
+                       SUM(
+                           CASE
+                               WHEN state = 'transcribed'
+                                AND assistant_turn_id IS NULL
+                                AND claim_token = ?
+                                AND {_CLAIM_UNTIL} > ?
+                               THEN 1 ELSE 0
+                           END
+                       ) AS current_count
+                FROM voice_intake
+                WHERE session_id = ?
+                  AND client_turn_id IN ({", ".join("?" for _ in all_client_ids)})
+                """,  # noqa: S608 - fixed predicate, placeholders match bound ids
+                (stream.claim_token, wall_now, stream.session_id, *all_client_ids),
+            ).fetchone()
+            if (
+                intake_check is None
+                or cast(int, intake_check["total"]) != len(all_client_ids)
+                or cast(int, intake_check["current_count"] or 0) != len(all_client_ids)
+            ):
+                claims_all_current = False
+    allow_expired = takeover or is_interrupted or not claims_all_current
+    words_only = is_interrupted or not claims_all_current
     effective_queue_display = (
         _track_display_delivery.get() if queue_display is None else queue_display
     )
+    # On crash takeover, stamp a dead publisher_owner (with token=NULL) so
+    # recoverable_answer_display picks A1 up immediately instead of skipping
+    # unowned rows while later answers wait until the display deadline.
+    # For lease_expired takeover where the original publisher is still alive,
+    # synthesize a fresh dead owner hex (no flock marker) so the row is also
+    # immediately recoverable without stealing from an active display reservation.
+    promoted_display_owner: str | None = None
+    if takeover and effective_queue_display:
+        promoted_display_owner = (
+            stream.publisher_owner
+            if not publisher_alive(data_dir, stream.publisher_owner)
+            else uuid.uuid4().hex
+        )
     result = _answer_user_turn(
         connection,
         stream.session_id,
         answers_turn_id=stream.answers_turn_id,
         claim_tokens=claim_tokens,
         answer=_NewAnswer(effective_modality, stream.language, effective_text),
-        covered_turn_ids=stream.covered_turn_ids,
+        covered_turn_ids=existing_covered,
         reserved_presentation_seq=stream.presentation_seq,
         interrupted_reason=effective_reason,
         queue_display=effective_queue_display,
-        allow_expired_claims=takeover or is_interrupted,
-        settle_words_only=is_interrupted,
-        published_by_claim=None if takeover else stream.claim_token,
+        display_publisher_owner=promoted_display_owner,
+        allow_expired_claims=allow_expired,
+        settle_words_only=words_only,
+        published_by_claim=None if (takeover or not claims_all_current) else stream.claim_token,
         reap_dead_streams=False,
         now_wall=wall_now,
     )
@@ -9554,8 +10009,8 @@ def _materialize_reply_stream(
         session_id=stream.session_id,
         turn_id=result.turn_id,
         answers_turn_id=stream.answers_turn_id,
-        covered_turn_ids=stream.covered_turn_ids,
-        client_turn_ids=stream.client_turn_ids,
+        covered_turn_ids=existing_covered,
+        client_turn_ids=all_client_ids,
         presentation_seq=stream.presentation_seq,
         modality=result.modality,
         language=result.language,
