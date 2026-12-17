@@ -1,4 +1,4 @@
-"""Audio-first streamed replies through `active_reply_streams` (OSS PR 4a).
+"""Audio-first streamed replies through `active_reply_streams`.
 
 The relay voices a reply's first finished sentence (S1) before the model has
 finished, reserving its stream at that moment, and commits one canonical turn at
@@ -20,7 +20,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Final, cast
 
 import httpx
 import numpy as np
@@ -78,6 +78,9 @@ _RATE = 24_000
 S1 = "I hear how heavy this week has been for you."
 S2 = " Let us take one small piece of it together."
 S3 = " What feels most pressing right now?"
+#: S2's first word, which confirms S1 has ended: a model streams it with S1.
+_S2_HEAD = " Let"
+_S2_REST = S2.removeprefix(_S2_HEAD)
 _PCM = b"\x10\x27\xf0\xd8"
 
 
@@ -259,24 +262,26 @@ def _rig(
     streams.reserve = reserve  # type: ignore[method-assign]
 
     def record(
-        text: str, recovery: VoiceReplyRecovery | None, _generation: int | None,
+        text: str, recovery: VoiceReplyRecovery | None, generation: int | None,
         _covered: tuple[int, ...], _safety: bool,
     ) -> pipeline.RecordedReply:
-        """A reply held whole is stored through the store's own commit, as run_bot does;
-        a re-voice is the reply already stored."""
+        """A reply held whole is stored through the store's own commit, as run_bot does,
+        answering its own generation's recording; a re-voice is the reply already stored."""
         if recovery is not None:
             return pipeline.PersistedVoiceTurn(
                 id=recovery.assistant_turn_id, session_id=session_id, text=recovery.text,
                 language=recovery.language, audio_claim=recovery.claim_token,
                 synthesis_id=f"revoice-{recovery.assistant_turn_id}",
             )
+        client_turn_id = f"c-stream-{generation or 1}"
+        owed = seeded[client_turn_id][1]
         write = store.commit_voice_reply(
-            session_id, ["c-stream-1"], {"c-stream-1": claim}, "voice", "en", text,
+            session_id, [client_turn_id], {client_turn_id: owed}, "voice", "en", text,
         )
         return pipeline.PersistedVoiceTurn(
             id=write.turn_id, session_id=session_id, text=text, language="en",
-            audio_claim=claim, synthesis_id=f"whole-{write.turn_id}",
-            client_turn_id="c-stream-1", reply_to_voice_turn_ids=("c-stream-1",),
+            audio_claim=owed, synthesis_id=f"whole-{write.turn_id}",
+            client_turn_id=client_turn_id, reply_to_voice_turn_ids=(client_turn_id,),
         )
 
     relay = pipeline.BotTextRelay(
@@ -388,14 +393,14 @@ def test_the_first_sentence_is_heard_before_the_model_finishes(tmp_path: Path) -
     marks: dict[str, float] = {}
 
     async def drive(worker: PipelineWorker) -> None:
-        await worker.queue_frames([_start(), LLMTextFrame(text=S1)])
+        await worker.queue_frames([_start(), LLMTextFrame(text=S1 + _S2_HEAD)])
         marks["s1_sent"] = time.monotonic()
         await asyncio.wait_for(rig.heard.first_audio.wait(), timeout=4.0)
         marks["s1_heard"] = time.monotonic()
         held_until = marks["s1_sent"] + 4.0
         await asyncio.sleep(max(0.0, held_until - time.monotonic()))
         marks["eof"] = time.monotonic()
-        await worker.queue_frames([LLMTextFrame(text=S2), LLMTextFrame(text=S3), _end()])
+        await worker.queue_frames([LLMTextFrame(text=_S2_REST), LLMTextFrame(text=S3), _end()])
         await _until(
             lambda: bool(rig.archived) and bool(rig.heard.messages("transcript")),
             "the turn archived",
@@ -458,13 +463,13 @@ async def _first_audio_before_end(rig: _Rig, start: LLMFullResponseStartFrame) -
 
     async def drive(worker: PipelineWorker) -> None:
         nonlocal early
-        await worker.queue_frames([start, LLMTextFrame(text=S1)])
+        await worker.queue_frames([start, LLMTextFrame(text=S1 + _S2_HEAD)])
         try:
             await asyncio.wait_for(rig.heard.first_audio.wait(), timeout=0.8)
             early = True
         except TimeoutError:
             early = False
-        await worker.queue_frames([LLMTextFrame(text=S2), _end()])
+        await worker.queue_frames([LLMTextFrame(text=_S2_REST), _end()])
         await _until(lambda: bool(rig.heard.messages("transcript")), "the reply shown")
 
     await _run(_processors(rig), drive)
@@ -543,7 +548,7 @@ def test_a_reply_with_no_start_frame_is_released_as_one_with_a_start(
     heard_early: list[bool] = []
 
     async def drive(worker: PipelineWorker) -> None:
-        await worker.queue_frames([LLMTextFrame(text=S1)])
+        await worker.queue_frames([LLMTextFrame(text=S1 + _S2_HEAD)])
         # With nothing recorded, the archiver keeps no unreserved audio: what this
         # relay released is what reached the voice.
         voiced = rig.voice.voiced
@@ -552,7 +557,7 @@ def test_a_reply_with_no_start_frame_is_released_as_one_with_a_start(
         heard_early.append(bool(voiced))
         if how == "streamed":
             await _until(rig.heard.first_audio.is_set, "the opening heard before the end")
-        await worker.queue_frames([LLMTextFrame(text=S2), LLMFullResponseEndFrame()])
+        await worker.queue_frames([LLMTextFrame(text=_S2_REST), LLMFullResponseEndFrame()])
         await _until(
             lambda: any(isinstance(f, LLMFullResponseEndFrame) for _, f in rig.heard.frames),
             "the reply's end",
@@ -612,7 +617,7 @@ def test_talking_over_a_streamed_reply_stops_it_and_keeps_only_what_was_released
     rig = _rig(tmp_path)
 
     async def drive(worker: PipelineWorker) -> None:
-        await worker.queue_frames([_start(), LLMTextFrame(text=S1)])
+        await worker.queue_frames([_start(), LLMTextFrame(text=S1 + _S2_HEAD)])
         await asyncio.wait_for(rig.heard.first_audio.wait(), timeout=3.0)
         assert rig.relay.streaming_released
         await worker.queue_frame(
@@ -620,7 +625,7 @@ def test_talking_over_a_streamed_reply_stops_it_and_keeps_only_what_was_released
         )
         await _until(lambda: bool(rig.heard.messages("transcript")), "the cut reply shown")
         # The model's tail arrives after the cut and is never voiced or kept.
-        await worker.queue_frames([LLMTextFrame(text=S2), _end()])
+        await worker.queue_frames([LLMTextFrame(text=_S2_REST), _end()])
         await asyncio.sleep(0.3)
 
     asyncio.run(_run(_processors(rig), drive))
@@ -656,7 +661,7 @@ def test_a_streamed_reply_cut_short_upstream_is_closed_once_as_words(
     closed_in: list[float] = []
 
     async def drive(worker: PipelineWorker) -> None:
-        await worker.queue_frames([_start(), LLMTextFrame(text=S1)])
+        await worker.queue_frames([_start(), LLMTextFrame(text=S1 + _S2_HEAD)])
         await asyncio.wait_for(rig.heard.first_audio.wait(), timeout=3.0)
         began = time.monotonic()
         if ending == "deadline":
@@ -708,14 +713,14 @@ def test_a_pause_between_sentences_keeps_the_reply_speaking_and_whole(tmp_path: 
     during_gap: list[str] = []
 
     async def drive(worker: PipelineWorker) -> None:
-        await worker.queue_frames([_start(), LLMTextFrame(text=S1)])
+        await worker.queue_frames([_start(), LLMTextFrame(text=S1 + _S2_HEAD)])
         await asyncio.wait_for(rig.heard.first_audio.wait(), timeout=3.0)
         await worker.queue_frames([BotStartedSpeakingFrame()])
         await _until(lambda: "speaking" in states, "the bot speaking")
         await worker.queue_frames([BotStoppedSpeakingFrame()])
         await asyncio.sleep(0.5)
         during_gap.extend(states[states.index("speaking"):])
-        await worker.queue_frames([LLMTextFrame(text=S2), _end()])
+        await worker.queue_frames([LLMTextFrame(text=_S2_REST), _end()])
         await _until(lambda: bool(rig.archived), "the reply archived")
         await worker.queue_frames([BotStoppedSpeakingFrame()])
         await _until(lambda: states[-1] == "listening", "listening once it is over")
@@ -740,13 +745,13 @@ def test_an_interruption_while_the_stream_is_reserved_lets_nothing_out(tmp_path:
     rig = _rig(tmp_path, reserve_gate=gate)
 
     async def drive(worker: PipelineWorker) -> None:
-        await worker.queue_frames([_start(), LLMTextFrame(text=S1)])
+        await worker.queue_frames([_start(), LLMTextFrame(text=S1 + _S2_HEAD)])
         await _until(lambda: bool(rig.cancelled), "the reservation under way")
         await worker.queue_frame(InterruptionFrame())
         await _until(lambda: rig.cancelled[0].is_set(), "the reservation cancelled")
         gate.set()
         await asyncio.sleep(0.4)
-        await worker.queue_frames([LLMTextFrame(text=S2), _end()])
+        await worker.queue_frames([LLMTextFrame(text=_S2_REST), _end()])
         await asyncio.sleep(0.4)
 
     asyncio.run(_run(_processors(rig), drive))
@@ -767,13 +772,13 @@ def test_an_interruption_after_the_store_reserved_commits_only_what_was_released
     rig = _rig(tmp_path, reserved_gate=gate)
 
     async def drive(worker: PipelineWorker) -> None:
-        await worker.queue_frames([_start(), LLMTextFrame(text=S1)])
+        await worker.queue_frames([_start(), LLMTextFrame(text=S1 + _S2_HEAD)])
         await _until(lambda: _open_streams(rig.store) == 1, "the stream reserved")
         await worker.queue_frame(InterruptionFrame())
         await _until(lambda: rig.cancelled[0].is_set(), "the reservation cancelled")
         gate.set()
         await _until(lambda: _open_streams(rig.store) == 0, "the stream committed")
-        await worker.queue_frames([LLMTextFrame(text=S2), _end()])
+        await worker.queue_frames([LLMTextFrame(text=_S2_REST), _end()])
         await asyncio.sleep(0.3)
 
     asyncio.run(_run(_processors(rig), drive))
@@ -791,7 +796,7 @@ def test_a_pipeline_ending_mid_stream_commits_what_was_released(tmp_path: Path) 
     rig = _rig(tmp_path)
 
     async def drive(worker: PipelineWorker) -> None:
-        await worker.queue_frames([_start(), LLMTextFrame(text=S1)])
+        await worker.queue_frames([_start(), LLMTextFrame(text=S1 + _S2_HEAD)])
         await asyncio.wait_for(rig.heard.first_audio.wait(), timeout=3.0)
 
     asyncio.run(_run(_processors(rig), drive))
@@ -823,9 +828,9 @@ def test_reply_timing_carries_no_words(tmp_path: Path, monkeypatch: pytest.Monke
     s1 = f"I hear the {_CANARY} in what you said today. "
 
     async def drive(worker: PipelineWorker) -> None:
-        await worker.queue_frames([_start(), LLMTextFrame(text=s1)])
+        await worker.queue_frames([_start(), LLMTextFrame(text=s1 + "And")])
         await asyncio.wait_for(rig.heard.first_audio.wait(), timeout=3.0)
-        await worker.queue_frames([LLMTextFrame(text=f"And {_CANARY} again."), _end()])
+        await worker.queue_frames([LLMTextFrame(text=f" {_CANARY} again."), _end()])
         await _until(lambda: bool(rig.archived), "the reply archived")
 
     processors = _processors(rig)
@@ -1002,7 +1007,7 @@ def test_the_running_pipeline_streams_as_its_flag_says(
         )
         await asyncio.sleep(0.3)
 
-    _streaming_scene(monkeypatch, mode, script, words=[S1, S2])
+    _streaming_scene(monkeypatch, mode, script, words=[S1 + _S2_HEAD, _S2_REST])
     assert heard_early == [early]
     turns = _stored_assistant(turn)
     assert [(t["text"], t["interrupted_reason"]) for t in turns] == [((S1 + S2).strip(), None)]
@@ -1036,7 +1041,7 @@ def test_the_running_pipeline_holds_a_reply_with_no_start_frame_whole(
         )
         await asyncio.sleep(0.3)
 
-    _streaming_scene(monkeypatch, mode, script, words=[S1, S2], start_frame=False)
+    _streaming_scene(monkeypatch, mode, script, words=[S1 + _S2_HEAD, _S2_REST], start_frame=False)
     assert heard_early == [False]
     turns = _stored_assistant(turn)
     assert [(t["text"], t["interrupted_reason"]) for t in turns] == [((S1 + S2).strip(), None)]
@@ -1084,7 +1089,7 @@ def test_the_owner_talking_over_a_streamed_reply_stops_it_at_once(
         scene.gate.set()
         await asyncio.sleep(0.5)
 
-    _streaming_scene(monkeypatch, mode, script, words=[S1, S2])
+    _streaming_scene(monkeypatch, mode, script, words=[S1 + _S2_HEAD, _S2_REST])
     turns = _stored_assistant(turn)
     assert [(t["text"], t["interrupted_reason"]) for t in turns] == [(S1.strip(), "barge_in")]
     assert _StreamingTestTTS.instances[0].voiced == [S1]
@@ -1116,7 +1121,7 @@ def test_a_stalled_streamed_reply_ends_at_its_deadline_without_an_apology(
         scene.gate.set()
         await asyncio.sleep(0.3)
 
-    _streaming_scene(monkeypatch, "ptt", script, words=[S1, S2])
+    _streaming_scene(monkeypatch, "ptt", script, words=[S1 + _S2_HEAD, _S2_REST])
     turns = _stored_assistant(turn)
     assert [(t["text"], t["interrupted_reason"]) for t in turns] == [(S1.strip(), "deadline")]
     shown = [str(cast(Mapping[str, object], m).get("text")) for m in scenario._recorded_assistant_transcripts()]  # pyright: ignore[reportPrivateUsage]
@@ -1165,7 +1170,7 @@ def test_a_whole_streamed_conversation_reports_its_timing_without_words(
         await asyncio.sleep(0.3)
 
     _streaming_scene(
-        monkeypatch, "ptt", script, words=[s1, f" And {_CANARY} again."],
+        monkeypatch, "ptt", script, words=[s1 + " And", f" {_CANARY} again."],
         user_words=f"My {_CANARY} week was long.",
     )
     stages = {event["stage"] for event in events}
@@ -1371,7 +1376,7 @@ def test_the_production_voice_speaks_the_first_sentence_while_the_model_writes(
     before_s2: list[str] = []
 
     async def drive(worker: PipelineWorker) -> None:
-        await worker.queue_frames([_start(), LLMTextFrame(text=S1)])
+        await worker.queue_frames([_start(), LLMTextFrame(text=S1 + _S2_HEAD)])
         marks["s1_sent"] = time.monotonic()
         with suppress(TimeoutError):
             await asyncio.wait_for(rig.heard.first_audio.wait(), timeout=2.0)
@@ -1379,7 +1384,7 @@ def test_the_production_voice_speaks_the_first_sentence_while_the_model_writes(
         before_s2.extend(voice.requests())
         await asyncio.sleep(max(0.0, marks["s1_sent"] + 1.5 - time.monotonic()))
         marks["s2_sent"] = time.monotonic()
-        await worker.queue_frames([LLMTextFrame(text=S2), LLMTextFrame(text=S3), _end()])
+        await worker.queue_frames([LLMTextFrame(text=_S2_REST), LLMTextFrame(text=S3), _end()])
         await _until(
             lambda: bool(rig.archived) and bool(rig.heard.messages("transcript")),
             "the turn archived",
@@ -1411,6 +1416,73 @@ def test_the_production_voice_speaks_the_first_sentence_while_the_model_writes(
         assert "next_text" not in bodies[1]
         assert bodies[2]["previous_text"] == S2.strip()
         assert "next_text" not in bodies[2]
+
+
+#: Each reply as the model writes it, a pause after each piece, and the segments its voice
+#: must be asked for: a period, ellipsis or newline the next word has not yet confirmed
+#: as an ending is never a cut.
+_SEGMENTED_REPLIES: Final = {
+    "decimal": (
+        ["You told me you sleep about 6.", "5 hours a night.", " That is not enough rest."],
+        ["You told me you sleep about 6.5 hours a night.", "That is not enough rest."],
+    ),
+    "title": (
+        ["I am glad you went to see Dr.", " Smith about the pain.", " How did it go?"],
+        ["I am glad you went to see Dr. Smith about the pain.", "How did it go?"],
+    ),
+    "e.g.": (
+        ["Small things can help, e.g.", " a short walk after dinner.", " Would that work?"],
+        ["Small things can help, e.g. a short walk after dinner.", "Would that work?"],
+    ),
+    "p.m.": (
+        ["We could talk again at 3 p.m.", " Tomorrow", " works for me too.", " Would that help?"],
+        ["We could talk again at 3 p.m. Tomorrow works for me too.", "Would that help?"],
+    ),
+    "ellipsis": (
+        ["I see… That sounds like a lot to carry", "… It really does.", " Tell me more."],
+        ["I see… That sounds like a lot to carry… It really does.", "Tell me more."],
+    ),
+    "no trailing space": (
+        [S1, S2, S3],
+        [S1.strip(), S2.strip(), S3.strip()],
+    ),
+}
+
+
+@pytest.mark.parametrize("provider", ["kokoro", "elevenlabs"])
+@pytest.mark.parametrize("case", list(_SEGMENTED_REPLIES))
+def test_the_production_voice_is_asked_only_for_whole_sentences(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, case: str,
+) -> None:
+    """A reply written a piece at a time, each piece ending on a period that may or may
+    not end its sentence: the voice is asked for whole sentences only, each once, the
+    last one at the reply's end though nothing follows it, and the owner hears exactly
+    those. Reddening values: "about 6." then "5 hours"; "Dr." apart from "Smith"; a cut
+    after "e.g.", "3 p.m." or an ellipsis; the last sentence never voiced."""
+    voice = _real_voice(monkeypatch, tmp_path, provider)
+    rig = _rig(tmp_path)
+    pieces, segments = _SEGMENTED_REPLIES[case]
+
+    async def drive(worker: PipelineWorker) -> None:
+        await worker.queue_frame(_start())
+        for piece in pieces:
+            await worker.queue_frame(LLMTextFrame(text=piece))
+            await asyncio.sleep(0.3)
+        await worker.queue_frame(_end())
+        await _until(
+            lambda: bool(rig.archived) and bool(rig.heard.messages("transcript")),
+            "the turn archived",
+        )
+
+    asyncio.run(_run(_processors(rig, voice=voice.service), drive))
+    assert voice.requests() == segments
+    expected = b"".join(voice.pcm(segment) for segment in segments)
+    assert rig.heard.audio() == expected
+    whole = "".join(pieces).strip()
+    turns = _assistant_turns(rig.store, rig.session_id)
+    assert [(t["text"], t["interrupted_reason"]) for t in turns] == [(whole, None)]
+    [(_turn, _claim, pcm)] = rig.archived
+    assert pcm == expected
 
 
 _NEXT_REPLY = "Sure, we can start there."
@@ -1445,7 +1517,7 @@ def test_a_reply_cut_short_lends_nothing_to_the_next_through_the_production_voic
         return frame
 
     async def drive(worker: PipelineWorker) -> None:
-        await worker.queue_frames([_start(), LLMTextFrame(text=S1)])
+        await worker.queue_frames([_start(), LLMTextFrame(text=S1 + _S2_HEAD)])
         with suppress(TimeoutError):
             await asyncio.wait_for(rig.heard.first_audio.wait(), timeout=2.0)
         if ending == "deadline":
@@ -1456,7 +1528,7 @@ def test_a_reply_cut_short_lends_nothing_to_the_next_through_the_production_voic
             await worker.queue_frames([ErrorFrame(error="provider dropped")])
             await worker.queue_frames([_end()])
         else:
-            await worker.queue_frames([LLMTextFrame(text=S2), _end()])
+            await worker.queue_frames([LLMTextFrame(text=_S2_REST), _end()])
             await _until(lambda: bool(taken_over), "the stream lost")
             # The publisher that took the lease over commits what it held.
             [lost] = taken_over
@@ -1529,9 +1601,9 @@ def test_talking_over_a_reply_while_its_stream_commits_settles_it_as_words(
     entered, release = _gate_finalize(rig)
 
     async def drive(worker: PipelineWorker) -> None:
-        await worker.queue_frames([_start(), LLMTextFrame(text=S1)])
+        await worker.queue_frames([_start(), LLMTextFrame(text=S1 + _S2_HEAD)])
         await asyncio.wait_for(rig.heard.first_audio.wait(), timeout=3.0)
-        await worker.queue_frames([LLMTextFrame(text=S2), _end()])
+        await worker.queue_frames([LLMTextFrame(text=_S2_REST), _end()])
         await _until(entered.is_set, "the commit under way")
         await worker.queue_frame(
             pipeline._BargeInInterruptionFrame(replies=frozenset())  # pyright: ignore[reportPrivateUsage]
@@ -1647,10 +1719,10 @@ def test_a_slow_healthy_stream_keeps_the_voice_open_between_its_sentences(
     )
 
     async def drive(worker: PipelineWorker) -> None:
-        await worker.queue_frames([_start(), LLMTextFrame(text=S1)])
+        await worker.queue_frames([_start(), LLMTextFrame(text=S1 + _S2_HEAD)])
         await asyncio.wait_for(rig.heard.first_audio.wait(), timeout=2.0)
         await asyncio.sleep(1.2)
-        await worker.queue_frames([LLMTextFrame(text=S2), _end()])
+        await worker.queue_frames([LLMTextFrame(text=_S2_REST), _end()])
         await _until(lambda: bool(rig.archived), "the turn archived")
 
     asyncio.run(_run(_processors(rig, voice=voice.service), drive))
@@ -1742,7 +1814,7 @@ def test_the_owner_talking_over_a_reply_as_its_stream_commits_is_heard(
 
     context: list[dict[str, Any]] = []
     _streaming_scene(
-        monkeypatch, "ptt", script, words=[S1, S2], later_words=[later_reply],
+        monkeypatch, "ptt", script, words=[S1 + _S2_HEAD, _S2_REST], later_words=[later_reply],
     )
     whole = (S1 + S2).strip()
     said = [str(m.get("content")) for m in context if m.get("role") == "assistant"]
@@ -1812,7 +1884,7 @@ def test_a_reply_waits_for_an_owner_who_took_the_floor_before_its_first_sentence
         )
         await asyncio.sleep(0.5)
 
-    _streaming_scene(monkeypatch, "on", script, words=[S1, S2], hold_opening=True)
+    _streaming_scene(monkeypatch, "on", script, words=[S1 + _S2_HEAD, _S2_REST], hold_opening=True)
     assert seen["unconfirmed"] == []
     assert seen["confirmed"] == []
     turns = _stored_assistant(turn)
@@ -1859,7 +1931,7 @@ def test_an_owner_who_speaks_while_the_stream_is_reserved_is_never_talked_over(
         scene.gate.set()
         await asyncio.sleep(0.5)
 
-    _streaming_scene(monkeypatch, "on", script, words=[S1, S2])
+    _streaming_scene(monkeypatch, "on", script, words=[S1 + _S2_HEAD, _S2_REST])
     assert seen["cancelled"] is True
     assert seen["voiced"] == []
 
@@ -1887,7 +1959,7 @@ def test_a_recording_of_unknown_capture_is_never_streamed_under_ptt(
         )
         await asyncio.sleep(0.3)
 
-    _streaming_scene(monkeypatch, "ptt", script, words=[S1, S2])
+    _streaming_scene(monkeypatch, "ptt", script, words=[S1 + _S2_HEAD, _S2_REST])
     assert heard_early == [False]
     turns = _stored_assistant(turn)
     assert [t["text"] for t in turns] == [(S1 + S2).strip()]

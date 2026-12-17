@@ -201,6 +201,7 @@ from pipecat.turns.user_stop.base_user_turn_stop_strategy import (
     BaseUserTurnStopStrategy,
 )
 from pipecat.utils.env import env_truthy
+from pipecat.utils.string import match_endofsentence
 from pipecat.utils.text.base_text_aggregator import (
     Aggregation,
     AggregationType,
@@ -4660,6 +4661,20 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
             return None
         return Aggregation(text=" ".join(rendered), type=last_type)
 
+    async def flush_whole(self, text: str) -> Aggregation | None:
+        """What is held and `text`, sanitized, as one aggregation never split at a
+        sentence: for words already cut at a confirmed sentence end."""
+        sanitized = self._sanitizer.feed(text) + self._sanitizer.flush()
+        modified = self._sanitizer.take_modified() or self._modified
+        held = await self._inner.flush()
+        self._sanitizer.reset()
+        self._modified = False
+        whole = " ".join(
+            part for part in ("" if held is None else held.text, sanitized.strip(" ")) if part
+        )
+        formatted = self._format(Aggregation(text=whole, type=AggregationType.SENTENCE), modified)
+        return formatted if formatted is not None and formatted.text else None
+
     async def handle_interruption(self) -> None:
         self._sanitizer.reset()
         self._modified = False
@@ -5307,14 +5322,15 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         ):
             epoch_token = _tts_call_epoch.set(self._interruption_epoch)
         try:
-            await super().process_frame(frame, direction)
             if (
                 direction == FrameDirection.DOWNSTREAM
                 and isinstance(frame, LLMTextFrame)
                 and not frame.skip_tts
                 and frame.metadata.get(_STREAMED_SEGMENT) is True
             ):
-                await self._voice_streamed_segment()
+                await self._voice_streamed_segment(frame, direction)
+            else:
+                await super().process_frame(frame, direction)
         finally:
             if canonical_key is not None and isinstance(frame, _CanonicalReplyEndFrame):
                 self._canonical_reply_epochs.pop(canonical_key, None)
@@ -5331,11 +5347,15 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         if self._turn_context_id is not None:
             self._refresh_audio_context(self._turn_context_id)
 
-    async def _voice_streamed_segment(self) -> None:
-        """Voice a streamed reply's committed segment now, through the markup sanitizer:
-        Kokoro's sentence lookahead and ElevenLabs's whole-reply buffer would hold it
-        for the next segment or the reply's end."""
-        remaining = await self._text_aggregator.flush()
+    async def _voice_streamed_segment(self, frame: LLMTextFrame, direction: FrameDirection) -> None:
+        """Voice a streamed reply's committed segment now and whole, through the markup
+        sanitizer only. The relay cut it at a confirmed sentence end: Kokoro's sentence
+        splitter would cut it again at "e.g.", and ElevenLabs's whole-reply buffer would
+        hold it for the reply's end."""
+        await FrameProcessor.process_frame(self, frame, direction)
+        assert isinstance(self._text_aggregator, _MarkupSanitizingTextAggregator)
+        await self.start_text_aggregation_metrics()
+        remaining = await self._text_aggregator.flush_whole(frame.text)
         if remaining:
             await self.stop_text_aggregation_metrics()
             await self._push_tts_frames(
@@ -10355,6 +10375,48 @@ def _decode_hold_s() -> float:
 
 #: What ends a sentence, and so what is safe to start speaking.
 _SENTENCE_ENDINGS = (".", "!", "?", "…", "\n")
+#: Words whose period does not end a sentence, whatever follows it.
+_ABBREVIATIONS: Final = frozenset(
+    {
+        "dr", "dra", "mr", "mrs", "ms", "prof", "sr", "sra", "srta", "jr", "st", "ud", "uds",
+        "vs", "etc", "approx", "aprox", "cf", "e.g", "i.e", "p.ej", "p.ex", "a.m", "p.m",
+    }
+)
+
+
+def _sentence_end(text: str) -> int:
+    """Where the last sentence of `text` that a later word already follows ends, 0 if
+    none does. An ending is confirmed as Pipecat's own aggregator confirms it, by the
+    next word (`match_endofsentence`), so "6.5" and "Dr. Smith" are never cut; a period
+    after an abbreviation or before a lowercase word is not an ending either."""
+    end = at = 0
+    while True:
+        rest = text[at:]
+        body = rest.lstrip()
+        found = match_endofsentence(body)
+        if not found:
+            return end
+        cut = at + len(rest) - len(body) + found
+        after = text[cut:]
+        if not after[:1].isspace() or not after.strip():
+            return end
+        if not _period_runs_on(text[at:cut], after):
+            end = cut
+        at = cut
+
+
+def _period_runs_on(sentence: str, after: str) -> bool:
+    """Whether the period closing `sentence` belongs to an abbreviation or an initial, or
+    runs on into a lowercase word."""
+    if not sentence.endswith("."):
+        return False
+    if after.lstrip()[:1].islower():
+        return True
+    words = sentence[:-1].split()
+    word = words[-1].lstrip("(\"'¿¡").lower() if words else ""
+    return word in _ABBREVIATIONS or (len(word) == 1 and word.isalpha())
+
+
 #: Below this, a "sentence" is a fragment — "Yes." says almost nothing about
 #: which language it is in, and the voice is chosen from that reading. Waiting
 #: for a little more is cheap; being sent out in the wrong accent is not.
@@ -12314,10 +12376,13 @@ class BotTextRelay(FrameProcessor):
         """The part of what has arrived that is safe to start saying, if any."""
         if len(pending.strip()) < _ENOUGH_TO_JUDGE_CHARS:
             return None
-        cut = max(pending.rfind(ending) for ending in _SENTENCE_ENDINGS)
-        if cut < 0:
-            return None
-        return pending[: cut + 1]
+        if self._reply_streams is None:
+            # The voice's own aggregation joins what follows onto it.
+            cut = max(pending.rfind(ending) for ending in _SENTENCE_ENDINGS) + 1
+        else:
+            # A stream's segments are voiced as they are cut: only a confirmed end.
+            cut = _sentence_end(pending)
+        return pending[:cut] if cut else None
 
     async def _set_tts_language(self, language: str, direction: FrameDirection) -> None:
         if language != self._tts_language:
@@ -12498,7 +12563,7 @@ class BotTextRelay(FrameProcessor):
         else:
             if stream.closed:
                 return
-            cut = max(pending.rfind(ending) for ending in _SENTENCE_ENDINGS) + 1
+            cut = self._spoken_chars + _sentence_end(pending[self._spoken_chars :])
             if cut <= self._spoken_chars:
                 return
             unsaid = pending[self._spoken_chars : cut]
