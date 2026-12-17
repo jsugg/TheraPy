@@ -75,6 +75,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     playbackAudio: null,
     playbackSelection: null,
     activePlayButton: null,
+    autoAdvanceBlockedSessionId: null,
+    autoAdvanceBlockedAll: false,
     speaking: false, // the reply is being spoken live over the downlink
     speechStartedAt: 0,
     speechBound: false, // a bubble already took this stretch of speech
@@ -737,17 +739,40 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       safeCall(callbacks.onMicMode, state.micMode, true);
     });
     document.addEventListener("therapy:session-open", (event) => {
+      const nextId = typeof event.detail?.sessionId === "string" ? event.detail.sessionId : null;
+      const mountedId = document.querySelector("#chat .msg[data-session-id]")?.getAttribute("data-session-id")
+        || state.playbackSelection?.sessionId
+        || null;
+      if (mountedId && (!nextId || mountedId !== nextId)) {
+        state.autoAdvanceBlockedSessionId = mountedId;
+        state.autoAdvanceBlockedAll = false;
+      } else if (!nextId) {
+        state.autoAdvanceBlockedAll = true;
+      } else {
+        state.autoAdvanceBlockedSessionId = null;
+        state.autoAdvanceBlockedAll = false;
+      }
       const selection = state.playbackSelection;
       if (!selection) return;
-      const nextId = event.detail?.sessionId;
-      if (!selection.sessionId || typeof nextId !== "string" || nextId !== selection.sessionId) {
+      if (!selection.sessionId || !nextId || nextId !== selection.sessionId) {
         selection.autoAdvanceEnabled = false;
       }
     });
     document.addEventListener("therapy:persona-picked", () => {
+      if (state.transport === "idle" || state.transport === "offline") return;
+      const mountedId = document.querySelector("#chat .msg[data-session-id]")?.getAttribute("data-session-id")
+        || state.playbackSelection?.sessionId
+        || null;
+      state.autoAdvanceBlockedSessionId = mountedId;
+      state.autoAdvanceBlockedAll = !mountedId;
       if (state.playbackSelection) state.playbackSelection.autoAdvanceEnabled = false;
     });
     document.addEventListener("therapy:session-new", () => {
+      const mountedId = document.querySelector("#chat .msg[data-session-id]")?.getAttribute("data-session-id")
+        || state.playbackSelection?.sessionId
+        || null;
+      state.autoAdvanceBlockedSessionId = mountedId;
+      state.autoAdvanceBlockedAll = !mountedId;
       stopPlayback();
       state.playbackSelection = null;
     });
@@ -805,6 +830,13 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
           durationMs: Number(msg.dataset.audioDurationMs),
           transcript: msg.dataset.transcript || "",
         });
+      }
+        if (live && msg.dataset.sessionId && state.autoAdvanceBlockedSessionId
+          && msg.dataset.sessionId !== state.autoAdvanceBlockedSessionId) {
+        state.autoAdvanceBlockedSessionId = null;
+        state.autoAdvanceBlockedAll = false;
+      } else if (live && state.autoAdvanceBlockedAll && msg.dataset.sessionId) {
+        state.autoAdvanceBlockedAll = false;
       }
       if (msg.classList.contains("assistant")) {
         decorateAssistant(msg);
@@ -1112,11 +1144,18 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       && audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
       && state.playbackSelection?.button === button && audio.currentSrc === resolvedUrl;
     const msgEl = button.closest(".msg");
+    const sessionId = msgEl?.dataset?.sessionId || null;
+    if (state.autoAdvanceBlockedAll && msgEl && !sessionId) {
+      // keep blocked until a message from another session mounts or session-open settles
+    } else if (sessionId && state.autoAdvanceBlockedSessionId && sessionId !== state.autoAdvanceBlockedSessionId) {
+      state.autoAdvanceBlockedSessionId = null;
+      state.autoAdvanceBlockedAll = false;
+    }
     const selection = resume ? state.playbackSelection : {
       button,
       url: resolvedUrl,
       container: button.closest("#chat, #session-turns") || msgEl?.parentElement || null,
-      sessionId: msgEl?.dataset?.sessionId || null,
+      sessionId,
       autoAdvanceEnabled: options.autoAdvanceEnabled !== false,
       intendedToPlay: true,
     };
@@ -1166,10 +1205,13 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   // waiting sublines, retry prompts) without ever skipping a real text-only `.msg`.
   function nextAutoAdvanceTarget(selection) {
     if (!selection || selection.autoAdvanceEnabled === false || liveSpeakingNow() || liveAudioPlaying()) return null;
+    if (state.autoAdvanceBlockedAll) return null;
     const button = selection.button;
     if (!button?.isConnected) return null;
     const currentMsg = button.closest(".msg");
     if (!currentMsg?.isConnected) return null;
+    const currentSession = currentMsg.dataset.sessionId || selection.sessionId || null;
+    if (state.autoAdvanceBlockedSessionId && currentSession === state.autoAdvanceBlockedSessionId) return null;
     if (selection.container && !selection.container.contains(currentMsg)) return null;
     let sibling = currentMsg.nextElementSibling;
     while (sibling && !sibling.classList.contains("msg")) {

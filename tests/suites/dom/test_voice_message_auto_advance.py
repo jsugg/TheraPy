@@ -1107,24 +1107,42 @@ def test_reader_scrolled_away_is_not_pulled_back_on_auto_advance(app: AppHarness
 def test_slow_session_switch_disarms_auto_advance_before_old_transcript_unmounts(
     app: AppHarness,
 ) -> None:
-    """Dispatching therapy:session-open while clip 1 plays must stop clip 2 even if switch hangs."""
-    turns = [
-        _turn(1, "user", "Old clip 1", has_audio=True, duration_ms=400),
-        _turn(2, "assistant", "Old clip 2", has_audio=True, duration_ms=400),
-    ]
-    _route_audio(app, {1: 0.4, 2: 0.4})
+    """Holding /api/voice/disconnect leaves the old transcript mounted; neither a playing clip nor a newly tapped clip may auto-advance."""
+    app.start_conversation()
+    app.open_channel()
+    app.drive("connected")
+    _route_audio(app, {1: 0.4, 2: 0.4, 3: 0.4}, session_id="test-session")
     _install_playback_recorder(app)
-    _open_session(app, SESSION, turns)
-    app.page.wait_for_function(
-        """() => {
-            const portrait = document.querySelector('.companion-portrait');
-            return !portrait || portrait.getBoundingClientRect().height < 1;
-        }"""
-    )
-    held: list[Route] = []
-    app.page.route("**/api/sessions/slow-next-session", lambda r: held.append(r))
+    for tid in (1, 2, 3):
+        app.receive({
+            "type": "transcript",
+            "role": "assistant" if tid % 2 == 0 else "user",
+            "id": tid,
+            "session_id": "test-session",
+            "text": f"Old clip {tid}",
+            "language": "en",
+            "has_audio": True,
+            "audio_duration_ms": 400,
+        })
+        app.receive({
+            "type": "transcript_audio",
+            "role": "assistant" if tid % 2 == 0 else "user",
+            "id": tid,
+            "session_id": "test-session",
+            "has_audio": True,
+            "audio_duration_ms": 400,
+        })
+    expect(app.page.locator('#chat .msg[data-turn-id="3"] .play-button')).to_have_count(1)
 
-    _msg(app, 1).locator(".play-button").click()
+    app.api["/api/sessions/slow-next-session"] = {
+        "session": {"id": "slow-next-session", "title": "Next", "persona": "luna"},
+        "turns": [],
+    }
+    held_disconnect: list[Route] = []
+    app.page.route("**/api/voice/disconnect**", lambda r: held_disconnect.append(r))
+
+    # 1. Start clip 1, then open another conversation while disconnect hangs (old transcript stays mounted!).
+    app.page.locator('#chat .msg[data-turn-id="1"] .play-button').click()
     app.page.wait_for_function(
         "() => { const a = document.querySelector('audio[hidden]'); return a && !a.paused && a.src.includes('/turns/1/audio'); }",
         timeout=8_000,
@@ -1132,14 +1150,33 @@ def test_slow_session_switch_disarms_auto_advance_before_old_transcript_unmounts
     app.page.evaluate(
         "() => document.dispatchEvent(new CustomEvent('therapy:session-open', { detail: { sessionId: 'slow-next-session' } }))"
     )
+    for _ in range(40):
+        if held_disconnect:
+            break
+        app.page.wait_for_timeout(50)
+    assert held_disconnect, "expected /api/voice/disconnect to be held"
+    expect(app.page.locator('#chat .msg[data-turn-id="2"]')).to_have_count(1)
     app.page.wait_for_function(
         "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && a.src.includes('/turns/1/audio'); }",
         timeout=8_000,
     )
     app.page.wait_for_timeout(300)
-    assert _played_turn_ids(app) == [1], f"auto-advanced during slow switch: {_played_turn_ids(app)}"
-    for r in held:
-        r.abort()
+    assert _played_turn_ids(app) == [1], f"clip 1 auto-advanced during slow switch: {_played_turn_ids(app)}"
+
+    # 2. Tap clip 2 while the old transcript is STILL mounted and disconnect is still held -> must NOT auto-advance to clip 3!
+    app.page.locator('#chat .msg[data-turn-id="2"] .play-button').click()
+    app.page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && a.src.includes('/turns/2/audio'); }",
+        timeout=8_000,
+    )
+    app.page.wait_for_timeout(300)
+    assert _played_turn_ids(app) == [1, 2], f"clip 2 started mid-switch auto-advanced to 3: {_played_turn_ids(app)}"
+
+    for r in held_disconnect:
+        try:
+            r.fulfill(status=200, content_type="application/json", body='{"ok":true}')
+        except Exception:
+            pass
 
 
 def test_play_message_auto_advance_false_honored_on_resume_and_already_playing(
@@ -1220,12 +1257,33 @@ def test_paused_seek_to_end_does_not_auto_advance(app: AppHarness) -> None:
     _msg(app, 1).locator(".play-button").click()
     app.page.wait_for_function("() => document.querySelector('audio[hidden]').paused", timeout=8_000)
 
+    app.page.evaluate(
+        """() => {
+            window.__pausedEndReceipts = [];
+            const orig = window.PresentationReceipts;
+            if (orig) {
+                window.PresentationReceipts = Object.freeze({
+                    ...orig,
+                    audioCompleted(node, audio) {
+                        window.__pausedEndReceipts.push(Number(node?.dataset?.turnId || 0));
+                        return orig.audioCompleted(node, audio);
+                    },
+                });
+            }
+        }"""
+    )
     bars = _msg(app, 1).locator(".wave-bars")
     bars.focus()
     app.page.keyboard.press("End")
+    app.page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && Number.isFinite(a.duration) && a.currentTime >= a.duration - 0.05; }",
+        timeout=8_000,
+    )
     app.page.wait_for_timeout(350)
     assert _played_turn_ids(app) == [1], f"paused End seek auto-advanced to clip 2: {_played_turn_ids(app)}"
     assert app.page.evaluate("() => document.querySelector('audio[hidden]').paused") is True
+    assert app.page.evaluate("() => window.__pausedEndReceipts") == []
+    assert int(bars.get_attribute("aria-valuenow") or "0") >= 95
 
 
 @pytest.mark.parametrize("dom_browser", ["chromium"], indirect=True)
