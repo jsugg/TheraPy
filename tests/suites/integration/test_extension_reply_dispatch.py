@@ -363,7 +363,7 @@ def test_guarded_voice_style_preferences_are_read_off_the_event_loop(
     monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
     monkeypatch.setattr(MemoryStore, "get_conversation_style_state", checked_style)
     monkeypatch.setattr(extensions, "worker_policies", lambda: (WorkerPolicy(
-        reply_policy=lambda _context: ReplyPolicyOverride(),
+        reply_policy=lambda _context: ReplyPolicyOverride(requires_draft_qualification=False),
     ),))
 
     async def ask(handler: _AppMessageHandler, transport: object) -> None:
@@ -514,6 +514,7 @@ def test_metadata_capture_contains_no_prompt_or_error_echo(
             capture_policy=CapturePolicy(metadata_only=True, template_id="synthetic"),
             policy_revision="r3",
             allow_opaque_failover=False,
+            requires_draft_qualification=False,
         )
 
     monkeypatch.setattr(
@@ -610,7 +611,10 @@ def test_admitted_messages_adapter_keeps_provider_output_out_of_capture(
     monkeypatch.setenv("THERAPY_LLM_RETENTION_POLICY", "none")
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", receive)
     monkeypatch.setattr(extensions, "worker_policies", lambda: (WorkerPolicy(
-        reply_policy=lambda _context: ReplyPolicyOverride(capture_policy=CapturePolicy(True)),
+        reply_policy=lambda _context: ReplyPolicyOverride(
+            capture_policy=CapturePolicy(True),
+            requires_draft_qualification=False,
+        ),
         admit_provider=admit,
     ),))
     store = MemoryStore(tmp_path)
@@ -774,7 +778,14 @@ def test_scoped_provider_admission_leaves_other_accounts_on_the_regular_adapter(
     admitted: list[ProviderIdentity] = []
 
     def policy(context: ReplyPolicyContext) -> ReplyPolicyOverride | None:
-        return ReplyPolicyOverride(capture_policy=CapturePolicy(True)) if context.account_id == "b" else None
+        return (
+            ReplyPolicyOverride(
+                capture_policy=CapturePolicy(True),
+                requires_draft_qualification=False,
+            )
+            if context.account_id == "b"
+            else None
+        )
 
     def admit(_context: ReplyPolicyContext, provider: ProviderIdentity) -> bool:
         admitted.append(provider)
@@ -938,7 +949,10 @@ def test_openrouter_private_dispatch_pins_the_backend_and_checks_the_model(
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", receive)
     monkeypatch.setattr(extensions, "worker_policies", lambda: (WorkerPolicy(
-        reply_policy=lambda _context: ReplyPolicyOverride(capture_policy=CapturePolicy(True)),
+        reply_policy=lambda _context: ReplyPolicyOverride(
+            capture_policy=CapturePolicy(True),
+            requires_draft_qualification=False,
+        ),
         admit_provider=admit,
     ),))
     monkeypatch.setenv("THERAPY_LLM_MODEL_REVISION", "maker/model:exact")
@@ -1013,7 +1027,11 @@ def test_unavailable_route_at_connect_still_commits_a_spoken_turn(
     _simulate_stt_on_release(monkeypatch, "I want to slow down.", recognizer="faster-whisper")
     monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
         resolve_llm=revoked,
-        reply_policy=lambda _context: ReplyPolicyOverride(fallback_reply=fallback, safety_action=True),
+        reply_policy=lambda _context: ReplyPolicyOverride(
+            fallback_reply=fallback,
+            safety_action=True,
+            requires_draft_qualification=False,
+        ),
     ),))
 
     async def deliver(handler: _AppMessageHandler, incoming: object) -> None:

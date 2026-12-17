@@ -340,8 +340,9 @@ def test_background_completion_never_disables_thinking_on_opus_5_5(
     assert (
         cast(dict[str, object], payload.get("thinking", {})).get("type") != "disabled"
     )
-    assert payload.get("thinking") == (
-        {"type": "adaptive"} if thinking_mode == "adaptive" else None
+    assert payload.get("thinking") == {"type": "adaptive"}
+    assert payload.get("output_config") == (
+        None if thinking_mode == "adaptive" else {"effort": "low"}
     )
 
 
