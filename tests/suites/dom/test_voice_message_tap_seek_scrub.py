@@ -1281,6 +1281,26 @@ def test_second_tap_during_stalled_seek_applies_latest_target_and_invalid_wav_re
     )
     bars2 = _bubble_turn(page, 982).locator(".wave-bars")
     expect(bars2).to_have_count(1)
-    _tap_wave(page, bars2, 0.90)
-    expect(bars2).to_have_attribute("aria-valuenow", "0", timeout=8_000)
+    # Count readiness listeners added/removed across 3 corrupt-WAV retries to ensure zero leaks.
+    page.evaluate(
+        """() => {
+          const a = document.querySelector('audio[hidden]');
+          window.__listenerDelta = 0;
+          const origAdd = a.addEventListener.bind(a);
+          const origRem = a.removeEventListener.bind(a);
+          a.addEventListener = (type, fn, opts) => {
+            if (['loadeddata', 'canplay', 'seeked', 'error', 'abort'].includes(type)) window.__listenerDelta += 1;
+            return origAdd(type, fn, opts);
+          };
+          a.removeEventListener = (type, fn, opts) => {
+            if (['loadeddata', 'canplay', 'seeked', 'error', 'abort'].includes(type)) window.__listenerDelta -= 1;
+            return origRem(type, fn, opts);
+          };
+        }"""
+    )
+    for _ in range(3):
+        _tap_wave(page, bars2, 0.90)
+        expect(bars2).to_have_attribute("aria-valuenow", "0", timeout=8_000)
+        page.wait_for_timeout(100)
     expect(_bubble_turn(page, 982).locator(".wave-bar.played")).to_have_count(0)
+    assert page.evaluate("() => window.__listenerDelta") == 0

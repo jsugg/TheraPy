@@ -77,6 +77,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     activePlayButton: null,
     conversationSwitching: false,
     switchTargetSessionId: null,
+    clearPendingSeekListeners: null,
     speaking: false, // the reply is being spoken live over the downlink
     speechStartedAt: 0,
     speechBound: false, // a bubble already took this stretch of speech
@@ -1138,6 +1139,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     const resumeAt = fromAutoAdvance ? 0 : Number(button.dataset.resumeAt);
     if (fromAutoAdvance) delete button.dataset.resumeAt;
     if (!resume) {
+      state.clearPendingSeekListeners?.();
       audio.pause();
       state.playbackSelection = selection;
       audio.src = url;
@@ -1252,6 +1254,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     if (sameSelected && !wasLiveSelf
         && audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
         && audio.currentSrc === resolvedUrl) {
+      state.clearPendingSeekListeners?.();
       const selection = state.playbackSelection;
       const playing = !audio.paused && !audio.ended;
       const token = (selection.pendingSeekToken || 0) + 1;
@@ -1318,6 +1321,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     if (!anySession && sessionId !== null && selection.sessionId && selection.sessionId === sessionId) return;
     selection.awaitingLoad = false;
     selection.pendingSeekToken = (selection.pendingSeekToken || 0) + 1;
+    state.clearPendingSeekListeners?.();
     window.VoiceWave?.clearPendingProgress?.(selection.button, { restore: true });
     setPlayButton(selection.button, false);
     state.playbackSelection = null;
@@ -1417,6 +1421,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
 
   // Seeking before the first frame is decoded stalls playback on Android Chrome.
   function seekWhenLoaded(audio, selection, target, options = {}) {
+    state.clearPendingSeekListeners?.();
     const token = options.token ?? (selection.pendingSeekToken = (selection.pendingSeekToken || 0) + 1);
     const seek = () => {
       if (state.playbackSelection !== selection || selection.pendingSeekToken !== token) return;
@@ -1437,19 +1442,28 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       seek();
       return;
     }
+    const cleanup = () => {
+      audio.removeEventListener("loadeddata", onReady);
+      audio.removeEventListener("canplay", onReady);
+      audio.removeEventListener("seeked", onReady);
+      audio.removeEventListener("error", cleanup);
+      audio.removeEventListener("abort", cleanup);
+      if (state.clearPendingSeekListeners === cleanup) state.clearPendingSeekListeners = null;
+    };
     const onReady = () => {
       if (state.playbackSelection === selection && selection.pendingSeekToken === token
           && audio.readyState < HTMLMediaElement.HAVE_CURRENT_DATA && !selection.hasLoadedData) {
         return;
       }
-      audio.removeEventListener("loadeddata", onReady);
-      audio.removeEventListener("canplay", onReady);
-      audio.removeEventListener("seeked", onReady);
+      cleanup();
       seek();
     };
+    state.clearPendingSeekListeners = cleanup;
     audio.addEventListener("loadeddata", onReady);
     audio.addEventListener("canplay", onReady);
     audio.addEventListener("seeked", onReady);
+    audio.addEventListener("error", cleanup);
+    audio.addEventListener("abort", cleanup);
   }
 
   function playbackDiagnostics(audio) {
@@ -1498,6 +1512,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     });
     audio.addEventListener("error", () => {
       if (audio.error) {
+        state.clearPendingSeekListeners?.();
         if (state.playbackSelection) state.playbackSelection.intendedToPlay = false;
         const failedButton = state.activePlayButton || state.playbackSelection?.button || null;
         if (failedButton) window.VoiceWave?.clearPendingProgress?.(failedButton, { restore: true });
