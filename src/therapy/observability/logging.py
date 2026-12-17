@@ -67,6 +67,24 @@ RECOVERY_RETIREMENT_REASONS: Final = frozenset(
 #: (`voice.pipeline_cancel_forced`). `reason` is admitted from this set too.
 PIPELINE_FORCED_END_REASONS: Final = frozenset({"cancel_never_reached_the_sink"})
 
+#: A streamed reply's milestones (`voice.reply_timing`); `stage` is admitted only from
+#: this set, and `capture_mode` and `streaming_mode` only from theirs.
+REPLY_TIMING_STAGES: Final = frozenset(
+    {
+        "stt_done",
+        "llm_ttft",
+        "s1_ready",
+        "llm_eof",
+        "qualifier_done",
+        "tts_headers",
+        "first_pcm_sent",
+        "floor_hold_parked",
+        "barge_in",
+    }
+)
+REPLY_CAPTURE_MODES: Final = frozenset({"manual", "hands_free", "text"})
+REPLY_STREAMING_MODES: Final = frozenset({"off", "ptt", "on"})
+
 #: Why a held turn was refused or left to retry (`voice.turn_admission_sent`).
 AUDIO_TURN_ADMISSION_REASONS: Final = frozenset(
     {
@@ -362,6 +380,11 @@ _ALLOWED_EVENT_FIELDS: Final = frozenset(
         # The native call a lent slot runs beside, past its suspect time, from
         # `INFERENCE_NATIVE_OPERATIONS` only.
         "suspect_operation",
+        # A streamed reply's milestone and the capture and flag it ran under, each
+        # from a fixed set: timing for the hands-free quiet window, never content.
+        "stage",
+        "capture_mode",
+        "streaming_mode",
     }
 )
 
@@ -620,6 +643,9 @@ def emit_event(
     probe_ms: float | None = None,
     probe_end_ns: int | None = None,
     suspect_operation: str | None = None,
+    stage: str | None = None,
+    capture_mode: str | None = None,
+    streaming_mode: str | None = None,
 ) -> None:
     """The only owned broad-log entry point: fixed name, bounded fields.
 
@@ -858,6 +884,12 @@ def emit_event(
         extra["probe_end_ns"] = probe_end_ns
     if suspect_operation in INFERENCE_NATIVE_OPERATIONS:
         extra["suspect_operation"] = suspect_operation
+    if stage in REPLY_TIMING_STAGES:
+        extra["stage"] = stage
+    if capture_mode in REPLY_CAPTURE_MODES:
+        extra["capture_mode"] = capture_mode
+    if streaming_mode in REPLY_STREAMING_MODES:
+        extra["streaming_mode"] = streaming_mode
     if turn_id:
         try:
             extra["turn_id"] = str(uuid.UUID(turn_id))

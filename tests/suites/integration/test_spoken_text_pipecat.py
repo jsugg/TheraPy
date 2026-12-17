@@ -169,8 +169,9 @@ def test_every_spoken_reply_path_reaches_the_shared_synthesis_seam() -> None:
         if isinstance(node, ast.AsyncFunctionDef | ast.FunctionDef)
     }
     routes = {
-        "_start_speaking_if_ready": "LLMTextFrame",
-        "_say_what_is_left": "LLMTextFrame",
+        "_voice_opening": "LLMTextFrame",
+        "_voice_onward": "LLMTextFrame",
+        "_end_stream": "LLMTextFrame",
         "_finish_intake_at_deadline": "LLMTextFrame",
         "_finish_at_deadline": "LLMTextFrame",
         "_canonical_reply_response_frames": "_CanonicalReplyTextFrame",
