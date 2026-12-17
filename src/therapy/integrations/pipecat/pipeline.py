@@ -11878,6 +11878,8 @@ class ReplyStreamPublisher(Protocol):
         self, turn: PersistedVoiceTurn, execution_id: str
     ) -> PersistedVoiceTurn: ...
 
+    def withdraw(self, stream: ActiveReplyStream) -> bool: ...
+
 
 class MemoryStoreReplyStreams:
     """`ReplyStreamPublisher` over a `MemoryStore` session's `active_reply_streams`.
@@ -12017,6 +12019,16 @@ class MemoryStoreReplyStreams:
                 )
         return replace(turn, expects_audio=False, audio_claim=None, synthesis_id=None)
 
+    def withdraw(self, stream: ActiveReplyStream) -> bool:
+        """Drop the stream with nothing committed: what it answers is still owed."""
+        self._generations.pop(stream.stream_id, None)
+        return self._store.withdraw_reply_stream(
+            stream.stream_id,
+            publisher_owner=stream.publisher_owner,
+            lease_epoch=stream.lease_epoch,
+            owner_generation=stream.owner_generation,
+        )
+
 
 @dataclass(eq=False)
 class _ReplyStreamHandle:
@@ -12034,6 +12046,8 @@ class _ReplyStreamHandle:
     reserving: asyncio.Future[ActiveReplyStream | None] | None = None
     renewal: asyncio.Task[None] | None = None
     cut_reason: str | None = None
+    #: The pipeline ended under it: dropped from the store, never committed.
+    withdrawn: bool = False
     #: The relay is done with it: committing, committed, or lost.
     closed: bool = False
     finalized: bool = False
@@ -12632,7 +12646,10 @@ class BotTextRelay(FrameProcessor):
         with stream.lock:
             stream.stream = reserved
             if reserved is not None and stream.cancelled.is_set():
-                self._finalize_locked(stream, None, stream.cut_reason or "cancelled")
+                if stream.withdrawn:
+                    self._withdraw_locked(stream)
+                else:
+                    self._finalize_locked(stream, None, stream.cut_reason or "cancelled")
         return reserved
 
     def _append_stream(self, stream: _ReplyStreamHandle, text: str) -> bool:
@@ -12699,6 +12716,31 @@ class BotTextRelay(FrameProcessor):
         )
         return stream.committed
 
+    def _withdraw_from_store(self, stream: _ReplyStreamHandle) -> None:
+        with stream.lock:
+            try:
+                self._withdraw_locked(stream)
+            except Exception as error:
+                emit_event(
+                    "voice.reply_stream",
+                    severity=logging.ERROR,
+                    component="voice",
+                    operation="withdraw",
+                    outcome="error",
+                    error_type=type(error).__name__,
+                    owned_failure=True,
+                    pc_id=self._pc_id,
+                )
+
+    def _withdraw_locked(self, stream: _ReplyStreamHandle) -> None:
+        """Drop the stream once, under `stream.lock`, with nothing committed from it."""
+        if stream.finalized or stream.stream is None:
+            return
+        stream.finalized = True
+        publisher = self._reply_streams
+        assert publisher is not None
+        publisher.withdraw(stream.stream)
+
     def _report_stream_end(self, stream: _ReplyStreamHandle, *, handed_on: bool) -> None:
         if stream.generation is None:
             return
@@ -12708,16 +12750,14 @@ class BotTextRelay(FrameProcessor):
         if self._reply_ended is not None:
             self._reply_ended(stream.generation, handed_on)
 
-    async def _cut_stream(
-        self, reason: str, direction: FrameDirection, *, hand_on: bool = True
-    ) -> None:
+    async def _cut_stream(self, reason: str, direction: FrameDirection) -> None:
         """A released reply is cut before the model finished it: committed once as the
         words it released, its partial voice never kept, the rest of it dropped."""
         stream = self._stream
         if stream is None:
             return
         if stream.finalizing is not None:
-            await self._cut_while_committing(stream, reason, direction, hand_on=hand_on)
+            await self._cut_while_committing(stream, reason, direction, hand_on=True)
             return
         if stream.closed:
             return
@@ -12737,12 +12777,43 @@ class BotTextRelay(FrameProcessor):
         persisted = await asyncio.shield(
             run_in_thread(WorkloadClass.REALTIME, self._finalize_stream, stream, None, reason)
         )
-        if hand_on:
-            end = LLMFullResponseEndFrame()
-            if stream.generation is not None:
-                end.metadata[_REPLY_GENERATION] = stream.generation
-            await self._hand_on_stream(stream, persisted, reason, end, direction)
+        end = LLMFullResponseEndFrame()
+        if stream.generation is not None:
+            end.metadata[_REPLY_GENERATION] = stream.generation
+        await self._hand_on_stream(stream, persisted, reason, end, direction)
         self._report_stream_end(stream, handed_on=persisted is not None)
+
+    async def _withdraw_stream(self) -> None:
+        """The pipeline is ending under a released reply the model has not finished: it
+        is dropped from the store, none of it committed as the answer, and what it
+        answers is owed again, as a reply held whole is when its pipeline ends. One
+        whose whole commit already began is left to it."""
+        stream = self._stream
+        if stream is None:
+            return
+        if stream.finalizing is not None:
+            await self._cut_while_committing(
+                stream, "cancelled", FrameDirection.DOWNSTREAM, hand_on=False
+            )
+            return
+        if stream.closed:
+            return
+        stream.closed = True
+        stream.cut_reason = "cancelled"
+        stream.withdrawn = True
+        stream.cancelled.set()
+        if stream.renewal is not None:
+            stream.renewal.cancel()
+        self._dropping = True
+        self._stream = None
+        if stream.stream is None and stream.reserving is not None:
+            with suppress(Exception):
+                await asyncio.shield(stream.reserving)
+        if stream.stream is not None:
+            await asyncio.shield(
+                run_in_thread(WorkloadClass.REALTIME, self._withdraw_from_store, stream)
+            )
+        self._report_stream_end(stream, handed_on=False)
 
     async def _end_stream(self, frame: LLMFullResponseEndFrame, direction: FrameDirection) -> None:
         """The model's end of a released reply: its unsaid tail committed and voiced,
@@ -13042,9 +13113,7 @@ class BotTextRelay(FrameProcessor):
         elif isinstance(frame, ErrorFrame):
             await self._cut_stream("error", FrameDirection.DOWNSTREAM)
         elif isinstance(frame, (CancelFrame, EndFrame)):
-            # The pipeline is ending: what the stream released is committed here,
-            # nothing more handed on, rather than left to its lease's reaper.
-            await self._cut_stream("cancelled", FrameDirection.DOWNSTREAM, hand_on=False)
+            await self._withdraw_stream()
         if (
             isinstance(frame, InterruptionFrame)
             and direction == FrameDirection.DOWNSTREAM

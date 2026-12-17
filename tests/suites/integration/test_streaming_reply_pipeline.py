@@ -789,11 +789,17 @@ def test_an_interruption_after_the_store_reserved_commits_only_what_was_released
     assert rig.archived == []
 
 
-def test_a_pipeline_ending_mid_stream_commits_what_was_released(tmp_path: Path) -> None:
-    """The pipeline ends while a released reply waits for the model: the stream is
-    committed then, as the words it released, not left open for its lease to lapse.
-    Reddening value: an active stream left after the end."""
-    rig = _rig(tmp_path)
+def test_a_pipeline_ending_mid_stream_leaves_its_turn_owed(tmp_path: Path) -> None:
+    """The pipeline ends while a released reply waits for the model: its stream is
+    dropped then, not left open for its lease to lapse, and none of it is stored as the
+    answer; the turn stays owed under its claim, and nothing is shown or archived.
+    Reddening values: an active stream left after the end; S1 stored as the answer."""
+    ended: list[tuple[int, bool]] = []
+
+    def reply_ended(generation: int, handed_on: bool) -> None:
+        ended.append((generation, handed_on))
+
+    rig = _rig(tmp_path, relay_options={"reply_ended": reply_ended})
 
     async def drive(worker: PipelineWorker) -> None:
         await worker.queue_frames([_start(), LLMTextFrame(text=S1 + _S2_HEAD)])
@@ -801,8 +807,13 @@ def test_a_pipeline_ending_mid_stream_commits_what_was_released(tmp_path: Path) 
 
     asyncio.run(_run(_processors(rig), drive))
     assert _open_streams(rig.store) == 0
-    turns = _assistant_turns(rig.store, rig.session_id)
-    assert [(t["text"], t["interrupted_reason"]) for t in turns] == [(S1, "cancelled")]
+    assert _rows(rig.store, "SELECT * FROM active_reply_stream_members") == []
+    assert _assistant_turns(rig.store, rig.session_id) == []
+    intake = rig.store.voice_intake("c-stream-1", include_pcm=False)
+    assert intake is not None
+    assert (intake.state, intake.claim_token) == ("transcribed", rig.claim)
+    assert ended == [(1, False)]
+    assert rig.heard.messages("transcript") == []
     assert rig.archived == []
 
 
@@ -856,6 +867,8 @@ class _Scene:
     requests: list[list[dict[str, Any]]] = field(default_factory=list[list[dict[str, Any]]])
     #: Set, the model holds its first words until it is.
     opening: asyncio.Event | None = None
+    #: The pipeline's worker, for a script that ends the connection under a reply.
+    workers: list[PipelineWorker] = field(default_factory=list[PipelineWorker])
 
 
 class _StreamingTestTTS(pipeline._DeterministicTestTTS):  # pyright: ignore[reportPrivateUsage]
@@ -919,6 +932,7 @@ def _streaming_scene(
     hold_opening: bool = False,
     later_words: list[str] | None = None,
     start_frame: bool = True,
+    resume_session_id: str | None = None,
 ) -> list[float]:
     """Run test mode with `THERAPY_REPLY_STREAMING=mode`; the model writes `words[0]`,
     waits on the scene's gate, then the rest. Returns when each LLM frame was sent."""
@@ -957,12 +971,25 @@ def _streaming_scene(
             await self.push_frame(LLMFullResponseEndFrame())
 
     monkeypatch.setattr(pipeline, "make_llm_service", Model)
+    workers: list[PipelineWorker] = []
+
+    class Runner(WorkerRunner):
+        async def add_workers(self, *added: Any) -> None:
+            workers.extend(added)
+            await super().add_workers(*added)
+
+    monkeypatch.setattr(scenario, "WorkerRunner", Runner)
 
     async def deliver(handler: scenario._AppMessageHandler, transport: object) -> None:  # pyright: ignore[reportPrivateUsage]
-        await script(_Scene(handler, transport, gate, _StreamingTestTTS.instances, requests, opening))
+        await script(
+            _Scene(handler, transport, gate, _StreamingTestTTS.instances, requests, opening, workers)
+        )
 
     with finalizing_runner(10.0) as runner:
-        scenario._run_bot_with_delivery(monkeypatch, deliver, runner=runner)  # pyright: ignore[reportPrivateUsage]
+        scenario._run_bot_with_delivery(  # pyright: ignore[reportPrivateUsage]
+            monkeypatch, deliver, runner=runner, new_session=resume_session_id is None,
+            resume_session_id=resume_session_id,
+        )
     return sent
 
 
@@ -1957,6 +1984,60 @@ def test_the_owner_talking_over_a_committed_reply_before_its_voice_is_bound_stop
     assert intake.state == "completed"
     [row] = _rows(store, "SELECT audio_path FROM turns WHERE id = ?", (turns[0]["id"],))
     assert row["audio_path"] is None
+
+
+@pytest.mark.usefixtures("fixed_session_artifacts")
+def test_a_reply_cut_by_a_lost_connection_is_answered_again_whole(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+) -> None:
+    """S1 is voiced and the connection drops, cancelling the pipeline, while the model
+    still writes: what it released is not stored as the answer, no stream is left open,
+    and the turn is still owed. The next connection answers it once, whole. Reddening
+    values: S1 stored as the answer, marked `cancelled`; the turn taken for answered and
+    never answered again; two assistant turns."""
+    del data_dir
+    monkeypatch.setattr(pipeline, "_REPLY_OBLIGATION_GRACE_S", 0.05)
+    turn = f"stream-{uuid.uuid4().hex}"
+    whole = (S1 + S2).strip()
+    after_drop: dict[str, object] = {}
+
+    async def drop(scene: _Scene) -> None:
+        await scenario._deliver_audio_turn(  # pyright: ignore[reportPrivateUsage]
+            scene.handler, scene.transport, turn, capture_mode="manual",
+        )
+        await scenario._until(  # pyright: ignore[reportPrivateUsage]
+            lambda: bool(scene.voice) and _voice(scene).first_audio_at is not None,
+            "S1 voiced", 10.0,
+        )
+        [worker] = scene.workers
+        await worker.cancel()
+
+    _streaming_scene(monkeypatch, "ptt", drop, words=[S1 + _S2_HEAD, _S2_REST])
+    store = MemoryStore()
+    intake = store.voice_intake(turn, include_pcm=False)
+    assert intake is not None
+    after_drop["turns"] = _stored_assistant(turn)
+    after_drop["streams"] = _open_streams(store)
+    after_drop["intake"] = intake.state
+
+    async def reconnect(scene: _Scene) -> None:
+        scene.gate.set()
+        await scenario._until(lambda: bool(_stored_assistant(turn)), "the turn answered", 10.0)  # pyright: ignore[reportPrivateUsage]
+        await asyncio.sleep(0.5)
+
+    _streaming_scene(
+        monkeypatch, "ptt", reconnect, words=[S1 + _S2_HEAD, _S2_REST],
+        resume_session_id=intake.session_id,
+    )
+    assert after_drop == {"turns": [], "streams": 0, "intake": "transcribed"}
+    turns = _stored_assistant(turn)
+    assert [(t["text"], t["interrupted_reason"]) for t in turns] == [(whole, None)]
+    assert _open_streams(MemoryStore()) == 0
+    shown = [
+        cast(Mapping[str, object], m).get("text")
+        for m in scenario._recorded_assistant_transcripts()  # pyright: ignore[reportPrivateUsage]
+    ]
+    assert shown == [whole]
 
 
 @pytest.mark.usefixtures("fixed_session_artifacts")
