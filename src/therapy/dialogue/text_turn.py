@@ -725,6 +725,9 @@ class TextTurnService:
                         active,
                         before_answer_id=answer.turn_id,
                         expected_generation=generation,
+                        should_defer=lambda: not self._is_session_hosted(
+                            owner_for_release, active
+                        ),
                     )
 
         await _reconcile_unhosted_promoted()

@@ -3000,6 +3000,70 @@ def test_orphaned_promoted_display_after_late_host_loss_does_not_stall_http(
     assert recoverable is not None
     assert recoverable.turn_id == promoted_h[0].turn_id
 
+    # Host-reattachment race: HTTP samples unhosted on the event loop, then a host
+    # attaches before the deferral worker writes. A1 must stay pending and recoverable.
+    sid_reattach = store.create_session()
+    gen_r = store.transcript_generation()
+    u1_r, tok1_r, _ = _seed_transcribed_voice_turn(store, sid_reattach, "c-reattach-u1", "Reattach U1")
+    dead_owner_r = uuid.uuid4().hex
+    stream_r = store.reserve_reply_stream(
+        sid_reattach,
+        u1_r,
+        committed_text="Reattach A1 partial.",
+        language="en",
+        client_turn_ids=["c-reattach-u1"],
+        claim_token=tok1_r,
+        publisher_owner=dead_owner_r,
+        lease_ttl_s=30.0,
+    )
+    assert stream_r is not None
+    promoted_r = store.reap_dead_reply_streams(session_id=sid_reattach, queue_display=True)
+    assert len(promoted_r) == 1
+    a1_r = promoted_r[0].turn_id
+
+    hosted_r = False
+    reattached = False
+    orig_defer = store.defer_orphaned_promoted_displays
+
+    def _reattach_before_defer(*args: object, **kwargs: object) -> int:
+        nonlocal hosted_r, reattached
+        if not reattached and args and args[0] == sid_reattach:
+            reattached = True
+            hosted_r = True
+            # Simulate the newly attached host recovering and acknowledging A1 once
+            # HTTP keeps it pending instead of deferring it.
+            rec = store.recoverable_answer_display(sid_reattach, gen_r)
+            result_count = orig_defer(*args, **kwargs)  # type: ignore[arg-type]
+            if result_count == 0 and rec is not None:
+                tok_rec = uuid.uuid4().hex
+                assert store.reserve_answer_display(sid_reattach, rec.turn_id, tok_rec, gen_r) == "reserved"
+                assert store.acknowledge_answer_display(sid_reattach, rec.turn_id, tok_rec, gen_r)
+            return result_count
+        return orig_defer(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(store, "defer_orphaned_promoted_displays", _reattach_before_defer)
+    service_r = _make_text_service(
+        tmp_path,
+        store,
+        _SpyResponder("Reply after reattach"),
+        hosted=lambda _owner, _sid: hosted_r,
+    )
+    res_r = asyncio.run(
+        asyncio.wait_for(service_r.turn("Follow-up after reattach", "en", session_id=sid_reattach), timeout=3.0)
+    )
+    assert reattached
+    assert res_r.deferred is False
+    assert res_r.reply == "Reply after reattach"
+    assert (
+        _count_rows(
+            store,
+            "answer_display_outbox",
+            "answer_id = ? AND state = 'delivered'",
+            (a1_r,),
+        )
+        == 1
+    )
+
 
 def test_two_live_streams_synthetic_ids_do_not_collide_with_real_turn_ids(
     tmp_path: Path,

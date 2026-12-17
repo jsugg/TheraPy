@@ -6190,19 +6190,24 @@ class MemoryStore:
         *,
         before_answer_id: int | None = None,
         expected_generation: str | None = None,
+        should_defer: Callable[[], bool] | None = None,
     ) -> int:
         """Defer pending crash-promoted display entries when no host can recover them.
 
         Only reconciles unreserved (`token IS NULL`) stream-takeover rows
         (`interrupted_reason IN ('publisher_lost', 'lease_expired')`) whose
         stamped `publisher_owner` is dead, leaving live-publisher rows and
-        non-promoted replies untouched.
+        non-promoted replies untouched. When `should_defer` is provided, it is
+        re-evaluated inside `_voice_write` immediately before updating so a host
+        attaching in flight preserves recovery of pending promoted entries.
         """
         with self._connect() as connection, _voice_write(connection):
             if (
                 expected_generation is not None
                 and expected_generation != owner_generation(connection)
             ):
+                return 0
+            if should_defer is not None and not should_defer():
                 return 0
             before_seq: int | None = None
             if before_answer_id is not None:
@@ -6258,6 +6263,8 @@ class MemoryStore:
                 if not publisher_alive(self.data_dir, cast(str, row["publisher_owner"]))
             ]
             if not orphaned_ids:
+                return 0
+            if should_defer is not None and not should_defer():
                 return 0
             placeholders = ", ".join("?" for _ in orphaned_ids)
             updated = connection.execute(
