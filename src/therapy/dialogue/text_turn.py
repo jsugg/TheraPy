@@ -595,6 +595,7 @@ class TextTurnService:
                             generation,
                             owner_for_release,
                             True,
+                            reap_queue_display=self._is_session_hosted(owner_for_release, active),
                         )
                 if own_retired:
                     continue
@@ -611,6 +612,7 @@ class TextTurnService:
                         self.store.oldest_blocking_user_turn,
                         active,
                         before_turn_id=accepted.turn_id,
+                        allow_earlier_active_streams=allow_active_streams,
                         reap_queue_display=blocker_hosted,
                     )
                 now_wall = time.time()
@@ -630,6 +632,7 @@ class TextTurnService:
                             generation,
                             owner_for_release,
                             False,
+                            reap_queue_display=self._is_session_hosted(owner_for_release, active),
                         )
                     if blocker_retired:
                         continue
@@ -668,8 +671,11 @@ class TextTurnService:
                                 refund_window_seconds=warm_timeout_s(),
                                 expected_generation=generation,
                                 allow_earlier_pending_voice=allow_pending_voice,
+                                allow_earlier_active_streams=allow_active_streams,
                                 track_display=False,
-                                reap_queue_display=blocker_hosted,
+                                reap_queue_display=self._is_session_hosted(
+                                    owner_for_release, active
+                                ),
                             )
                         except (OSError, sqlite3.Error):
                             e_admitted = False
@@ -690,6 +696,7 @@ class TextTurnService:
                                     e_attempt,
                                     loop.time() + e_budget,
                                     allow_pending_voice=allow_pending_voice,
+                                    allow_active_streams=allow_active_streams,
                                     typed_pseq=e_pseq,
                                     track_display=False,
                                 )
@@ -747,7 +754,7 @@ class TextTurnService:
         allow_earlier_pending_voice: bool = False,
         allow_earlier_active_streams: bool = False,
         track_display: bool = True,
-        reap_queue_display: bool = True,
+        reap_queue_display: bool,
     ) -> bool:
         """Reserve an attempt off-loop and release/refund it if cancelled before transfer."""
         admit_lock = threading.Lock()
@@ -908,6 +915,7 @@ class TextTurnService:
                         )
                     )
                     while loop.time() < stream_wait_until:
+                        hosted_for_reap = self._is_session_hosted(owner, session_id)
                         earlier_streams = await run_in_thread(
                             WorkloadClass.REALTIME,
                             self.store.earlier_active_reply_streams,
@@ -921,7 +929,7 @@ class TextTurnService:
                         if rem_stream <= 0:
                             break
                         await asyncio.sleep(min(0.05, rem_stream))
-                        hosted_for_reap = self._is_session_hosted(owner, session_id)
+                    hosted_for_reap = self._is_session_hosted(owner, session_id)
                     history, history_has_pending_voice = await run_in_thread(
                         WorkloadClass.REALTIME,
                         self._history_with_pending_voice,
@@ -1194,13 +1202,26 @@ class TextTurnService:
                     await asyncio.shield(release_task)
 
     def _retire_exhausted(
-        self, session_id: str, turn_id: int, generation: str, owner: str, track_display: bool,
+        self,
+        session_id: str,
+        turn_id: int,
+        generation: str,
+        owner: str,
+        track_display: bool,
+        *,
+        reap_queue_display: bool | None = None,
     ) -> bool:
+        resolved_reap = (
+            self._is_session_hosted(owner, session_id)
+            if reap_queue_display is None
+            else reap_queue_display
+        )
         failure = self.store.retire_exhausted_reconnect_answer(
             session_id,
             turn_id=turn_id,
             expected_generation=generation,
             track_display=track_display,
+            reap_queue_display=resolved_reap,
         )
         if failure is None:
             return False
@@ -1208,7 +1229,7 @@ class TextTurnService:
         return True
 
     def _history_with_pending_voice(
-        self, session_id: str, *, before_turn_id: int, reap_queue_display: bool = True
+        self, session_id: str, *, before_turn_id: int, reap_queue_display: bool
     ) -> tuple[list[Message], bool]:
         turns, has_pending = self.store.resolved_http_history_with_pending_voice(
             session_id, before_turn_id, reap_queue_display=reap_queue_display

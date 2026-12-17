@@ -977,6 +977,26 @@ def _active_stream_covers_turn(alias: str) -> str:
     )
 
 
+def _stream_covers_turn_before(stream_alias: str, target_alias: str) -> str:
+    """SQL predicate: `{stream_alias}` covers any user turn ordered before `{target_alias}`."""
+    return (
+        "EXISTS ("
+        "SELECT 1 FROM turns AS question "
+        f"WHERE question.session_id = {stream_alias}.session_id "
+        "AND question.role = 'user' "
+        f"AND (question.presentation_seq, question.id) < ({target_alias}.presentation_seq, {target_alias}.id) "
+        f"AND ({stream_alias}.answers_turn_id = question.id "
+        "OR EXISTS ("
+        "SELECT 1 FROM active_reply_stream_members AS member "
+        f"WHERE member.stream_id = {stream_alias}.stream_id AND member.turn_id = question.id"
+        ") OR EXISTS ("
+        f"SELECT 1 FROM json_each({stream_alias}.covered_turn_ids_json) AS cov "
+        "WHERE cov.value = question.id"
+        "))"
+        ")"
+    )
+
+
 def _active_stream_covers_intake(alias: str) -> str:
     """SQL predicate: an `active_reply_streams` row owns `voice_intake` `{alias}`."""
     return (
@@ -1498,6 +1518,9 @@ class MemoryStore:
         self._thread_local = threading.local()
         self._admitted_pending_voice_lock = threading.Lock()
         self._admitted_pending_voice: dict[str, bool] = {}
+        self._commit_outbox_drain_lock = threading.Lock()
+        self._commit_outbox_inflight_lock = threading.Lock()
+        self._commit_outbox_inflight: set[tuple[str, str, str, int]] = set()
         self._init_schema()
         self._quality_archive = (self._db_path.absolute(), self.data_dir.absolute())
         self._quality_wake_root = deployment_root(self.data_dir)
@@ -1564,11 +1587,23 @@ class MemoryStore:
             connection.execute(
                 "BEGIN IMMEDIATE" if _snapshot_immediate.get() else "BEGIN"
             )
+            depth = int(getattr(self._thread_local, "read_snapshot_depth", 0))
+            self._thread_local.read_snapshot_depth = depth + 1
             try:
                 yield
             finally:
+                self._thread_local.read_snapshot_depth = depth
                 if getattr(self._thread_local, "conn", None) is connection:
                     connection.rollback()
+
+    def _in_active_transaction(self) -> bool:
+        if int(getattr(self._thread_local, "read_snapshot_depth", 0)) > 0:
+            return True
+        connection = cast(sqlite3.Connection | None, getattr(self._thread_local, "conn", None))
+        return connection is not None and bool(connection.in_transaction)
+
+    def _in_outbox_delivery(self) -> bool:
+        return int(getattr(self._thread_local, "delivering_outbox", 0)) > 0
 
     def durability_mode(self) -> int:
         """Return this thread's SQLite synchronous mode for durability checks."""
@@ -6318,6 +6353,7 @@ class MemoryStore:
     def retire_exhausted_reconnect_answer(
         self, session_id: str, *, turn_id: int | None = None,
         expected_generation: str | None = None, track_display: bool | None = None,
+        reap_queue_display: bool = True,
     ) -> tuple[int, str] | None:
         """Settle the exhausted head if its last admitted worker died."""
         with self._promoted_commits() as promoted, self._connect() as connection:
@@ -6329,7 +6365,7 @@ class MemoryStore:
                     connection,
                     self.data_dir,
                     session_id=session_id,
-                    queue_display=_track_display_delivery.get() if track_display is None else track_display,
+                    queue_display=reap_queue_display,
                     account_id=account_id,
                     promoted=promoted,
                 )
@@ -6687,7 +6723,12 @@ class MemoryStore:
         return None if row is None else cast(int, row["id"])
 
     def oldest_blocking_user_turn(
-        self, session_id: str, *, before_turn_id: int, reap_queue_display: bool = True
+        self,
+        session_id: str,
+        *,
+        before_turn_id: int,
+        allow_earlier_active_streams: bool = False,
+        reap_queue_display: bool = True,
     ) -> BlockingUserTurn | None:
         """The earlier question that `admit_reconnect_answer(oldest_first=True)` waits behind."""
         with self._promoted_commits() as promoted, self._connect() as connection:
@@ -6716,10 +6757,11 @@ class MemoryStore:
                   AND older.reconnect_history_settled = 0 AND older.covered_by_reply IS NULL
                   AND older.reconnect_failure_turn IS NULL
                   AND NOT EXISTS (SELECT 1 FROM turns WHERE answers_turn_id = older.id)
+                  AND (NOT ? OR NOT ({_active_stream_covers_turn("older")}))
                 ORDER BY older.presentation_seq, older.id
                 LIMIT 1
                 """,  # noqa: S608 - fixed active-stream predicate
-                (before_turn_id, session_id),
+                (before_turn_id, session_id, allow_earlier_active_streams),
             ).fetchone()
         if row is None:
             return None
@@ -6779,16 +6821,15 @@ class MemoryStore:
                 (before_turn_id, session_id, session_id, before_turn_id),
             ).fetchall()
             live_streams = connection.execute(
-                """
+                f"""
                 SELECT stream.stream_id, stream.answers_turn_id, stream.covered_turn_ids_json,
                        stream.presentation_seq, stream.committed_text
                 FROM active_reply_streams AS stream
                 JOIN turns AS target ON target.id = ? AND target.session_id = stream.session_id
-                JOIN turns AS question ON question.id = stream.answers_turn_id
                 WHERE stream.session_id = ?
-                  AND (question.presentation_seq, question.id) < (target.presentation_seq, target.id)
+                  AND {_stream_covers_turn_before("stream", "target")}
                 ORDER BY stream.presentation_seq ASC, stream.started_at ASC, stream.stream_id ASC
-                """,
+                """,  # noqa: S608 - fixed active-stream predicate
                 (before_turn_id, session_id),
             ).fetchall()
             has_pending_voice = (
@@ -6817,6 +6858,17 @@ class MemoryStore:
                     if item.get("role") == "assistant"
                     and isinstance(item.get("answers_turn_id"), int)
                 }
+                stream_ids = tuple(cast(str, srow["stream_id"]) for srow in live_streams)
+                member_placeholders = ", ".join("?" for _ in stream_ids)
+                members_by_stream: dict[str, set[int]] = {}
+                for mrow in connection.execute(
+                    f"SELECT stream_id, turn_id FROM active_reply_stream_members "
+                    f"WHERE stream_id IN ({member_placeholders})",  # noqa: S608 - bounded stream placeholders
+                    stream_ids,
+                ):
+                    members_by_stream.setdefault(cast(str, mrow["stream_id"]), set()).add(
+                        cast(int, mrow["turn_id"])
+                    )
                 next_synthetic_id = max(existing_ids, default=before_turn_id) + 1
                 missing_user_cover: dict[int, int] = {}
                 projected: list[dict[str, object]] = []
@@ -6824,10 +6876,15 @@ class MemoryStore:
                     ans_tid = cast(int, srow["answers_turn_id"])
                     if ans_tid in existing_answered:
                         continue
+                    sid_key = cast(str, srow["stream_id"])
                     covered_raw = cast(
                         list[int], json.loads(cast(str, srow["covered_turn_ids_json"]))
                     )
-                    covered_ids = {ans_tid, *(int(cid) for cid in covered_raw)}
+                    covered_ids = {
+                        ans_tid,
+                        *(int(cid) for cid in covered_raw),
+                        *members_by_stream.get(sid_key, ()),
+                    }
                     synthetic_id = max(next_synthetic_id, max(covered_ids) + 1)
                     next_synthetic_id = synthetic_id + 1
                     for cid in covered_ids:
@@ -6965,6 +7022,61 @@ class MemoryStore:
             return (unanswered_anchor, 0, pseq, tid)
 
         raw.sort(key=_order_key)
+        # Keep assistant turns carrying an earlier reserved presentation_seq
+        # (live projected streams or replies finalized after a later turn) in
+        # exact presentation_seq order without crossing ahead of any user turn
+        # they cover or splitting a late-reply group.
+        movable_ids: list[tuple[int, int]] = []
+        max_seen_pseq: int | None = None
+        for item in raw:
+            raw_pseq = item.get("presentation_seq")
+            if not isinstance(raw_pseq, int):
+                continue
+            if (
+                item.get("role") == "assistant"
+                and max_seen_pseq is not None
+                and raw_pseq < max_seen_pseq
+            ):
+                movable_ids.append((raw_pseq, cast(int, item["id"])))
+            if max_seen_pseq is None or raw_pseq > max_seen_pseq:
+                max_seen_pseq = raw_pseq
+        if movable_ids:
+            reply_pseq: dict[int, int] = {
+                cast(int, item["id"]): cast(int, item["presentation_seq"])
+                for item in raw
+                if item.get("role") == "assistant"
+                and isinstance(item.get("id"), int)
+                and isinstance(item.get("presentation_seq"), int)
+            }
+            movable_ids.sort()
+            for target_pseq, move_tid in movable_ids:
+                cur_idx = next(
+                    idx for idx, item in enumerate(raw) if item.get("id") == move_tid
+                )
+                floor_idx = 0
+                for idx in range(cur_idx):
+                    other = raw[idx]
+                    if other.get("role") == "user":
+                        oid = other.get("id")
+                        if isinstance(oid, int) and reply_for_user.get(oid) == move_tid:
+                            floor_idx = idx + 1
+                dest_idx = cur_idx
+                for idx in range(floor_idx, cur_idx):
+                    other = raw[idx]
+                    other_raw_pseq = other.get("presentation_seq")
+                    if not isinstance(other_raw_pseq, int):
+                        continue
+                    other_eff_pseq = other_raw_pseq
+                    if other.get("role") == "user":
+                        oid = other.get("id")
+                        other_rid = reply_for_user.get(oid) if isinstance(oid, int) else None
+                        if other_rid is not None and other_rid in late_replies:
+                            other_eff_pseq = reply_pseq.get(other_rid, other_raw_pseq)
+                    if other_eff_pseq > target_pseq:
+                        dest_idx = idx
+                        break
+                if dest_idx < cur_idx:
+                    raw.insert(dest_idx, raw.pop(cur_idx))
         return [{"role": item["role"], "text": item["text"]} for item in raw], has_pending_voice
 
     def active_later_reconnect_turn_ids(
@@ -7347,7 +7459,7 @@ class MemoryStore:
         now: float | None = None,
     ) -> list[PromotedStream]:
         """Read-first reap: take no write lock when no stream is dead or expired."""
-        if connection.in_transaction:
+        if connection.in_transaction or self._in_active_transaction():
             return []
         if session_id is None:
             rows = connection.execute(
@@ -7395,52 +7507,76 @@ class MemoryStore:
 
     def _deliver_outbox_event(self, commit: AssistantTurnCommit) -> bool:
         """Deliver one durable outbox event outside any write transaction."""
+        if self._in_active_transaction():
+            return False
+        key = (commit.account_id, commit.generation, commit.session_id, commit.turn_id)
+        with self._commit_outbox_inflight_lock:
+            if key in self._commit_outbox_inflight:
+                return False
+            self._commit_outbox_inflight.add(key)
+        depth = int(getattr(self._thread_local, "delivering_outbox", 0))
+        self._thread_local.delivering_outbox = depth + 1
         try:
-            deliver_assistant_commit(commit)
-        except Exception as exc:
-            error_name = type(exc).__name__
-            with suppress(DurableWritesRevoked, sqlite3.Error):
+            try:
+                with self._connect() as connection:
+                    if owner_generation(connection) != commit.generation:
+                        return False
+            except (DurableWritesRevoked, sqlite3.Error):
+                return False
+            try:
+                deliver_assistant_commit(commit)
+            except Exception as exc:
+                error_name = type(exc).__name__
+                with suppress(DurableWritesRevoked, sqlite3.Error):
+                    with self._connect() as connection, _voice_write(connection):
+                        if owner_generation(connection) != commit.generation:
+                            return False
+                        connection.execute(
+                            """
+                            UPDATE assistant_commit_outbox
+                            SET attempts = attempts + 1, last_error = ?
+                            WHERE account_id = ? AND owner_generation = ?
+                              AND session_id = ? AND turn_id = ? AND delivered_at IS NULL
+                            """,
+                            (
+                                error_name,
+                                commit.account_id,
+                                commit.generation,
+                                commit.session_id,
+                                commit.turn_id,
+                            ),
+                        )
+                return False
+            try:
                 with self._connect() as connection, _voice_write(connection):
-                    connection.execute(
+                    if owner_generation(connection) != commit.generation:
+                        return False
+                    result = connection.execute(
                         """
                         UPDATE assistant_commit_outbox
-                        SET attempts = attempts + 1, last_error = ?
+                        SET delivered_at = ?, attempts = attempts + 1, last_error = NULL
                         WHERE account_id = ? AND owner_generation = ?
                           AND session_id = ? AND turn_id = ? AND delivered_at IS NULL
                         """,
                         (
-                            error_name,
+                            _utc_now(),
                             commit.account_id,
                             commit.generation,
                             commit.session_id,
                             commit.turn_id,
                         ),
                     )
-            return False
-        try:
-            with self._connect() as connection, _voice_write(connection):
-                connection.execute(
-                    """
-                    UPDATE assistant_commit_outbox
-                    SET delivered_at = ?, attempts = attempts + 1, last_error = NULL
-                    WHERE account_id = ? AND owner_generation = ?
-                      AND session_id = ? AND turn_id = ? AND delivered_at IS NULL
-                    """,
-                    (
-                        _utc_now(),
-                        commit.account_id,
-                        commit.generation,
-                        commit.session_id,
-                        commit.turn_id,
-                    ),
+            except (DurableWritesRevoked, sqlite3.Error) as exc:
+                _LOG.warning(
+                    "Could not mark assistant commit outbox delivered (%s)",
+                    type(exc).__name__,
                 )
-        except (DurableWritesRevoked, sqlite3.Error) as exc:
-            _LOG.warning(
-                "Could not mark assistant commit outbox delivered (%s)",
-                type(exc).__name__,
-            )
-            return False
-        return True
+                return False
+            return result.rowcount == 1
+        finally:
+            self._thread_local.delivering_outbox = depth
+            with self._commit_outbox_inflight_lock:
+                self._commit_outbox_inflight.discard(key)
 
     def _maybe_drain_assistant_commit_outbox(
         self,
@@ -7449,6 +7585,12 @@ class MemoryStore:
         exclude_turn_ids: Collection[int] = (),
     ) -> None:
         """Opportunistically drain pending outbox rows outside any write lock."""
+        if (
+            self._in_active_transaction()
+            or self._in_outbox_delivery()
+            or self._commit_outbox_drain_lock.locked()
+        ):
+            return
         with suppress(DurableWritesRevoked, sqlite3.Error, OSError):
             if self._has_pending_assistant_commits(session_id=session_id):
                 self.drain_assistant_commit_outbox(
@@ -8092,7 +8234,7 @@ class MemoryStore:
         *,
         reap_queue_display: bool = True,
     ) -> list[ActiveReplyStream]:
-        """Reap dead streams, then return live streams answering turns before `before_turn_id`."""
+        """Reap dead streams, then return live streams covering turns before `before_turn_id`."""
         with self._promoted_commits() as promoted, self._connect() as connection:
             promoted.extend(
                 self._reap_dead_reply_streams_if_needed(
@@ -8102,16 +8244,14 @@ class MemoryStore:
                 )
             )
             rows = connection.execute(
-                """
+                f"""
                 SELECT stream.*
                 FROM active_reply_streams AS stream
                 JOIN turns AS target ON target.id = ? AND target.session_id = stream.session_id
-                JOIN turns AS question ON question.id = stream.answers_turn_id
                 WHERE stream.session_id = ?
-                  AND (question.presentation_seq, question.id)
-                      < (target.presentation_seq, target.id)
+                  AND {_stream_covers_turn_before("stream", "target")}
                 ORDER BY stream.presentation_seq ASC, stream.started_at ASC, stream.stream_id ASC
-                """,
+                """,  # noqa: S608 - fixed active-stream predicate
                 (before_turn_id, session_id),
             ).fetchall()
         return [_active_reply_stream_from_row(row) for row in rows]
@@ -8165,86 +8305,116 @@ class MemoryStore:
         """
         if batch_size <= 0 or (limit is not None and limit <= 0):
             return 0
-        current_gen = self.transcript_generation()
-        excluded = set(exclude_turn_ids)
-        delivered = 0
-        attempted = 0
-        cursor_created: str | None = None
-        cursor_turn_id = 0
-        while True:
-            page_limit = batch_size if limit is None else min(batch_size, limit - attempted)
-            if page_limit <= 0:
-                break
-            with self._connect() as connection:
-                clauses = ["delivered_at IS NULL"]
-                params: list[object] = []
-                if session_id is not None:
-                    clauses.append("session_id = ?")
-                    params.append(session_id)
-                if cursor_created is not None:
-                    clauses.append("(created_at > ? OR (created_at = ? AND turn_id > ?))")
-                    params.extend((cursor_created, cursor_created, cursor_turn_id))
-                params.append(page_limit)
-                rows = connection.execute(
-                    f"""
-                    SELECT * FROM assistant_commit_outbox
-                    WHERE {' AND '.join(clauses)}
-                    ORDER BY created_at ASC, turn_id ASC
-                    LIMIT ?
-                    """,  # noqa: S608 - fixed predicates, values bound separately
-                    params,
-                ).fetchall()
-            if not rows:
-                break
-            events = [_assistant_commit_event_from_row(row) for row in rows]
-            for event in events:
-                cursor_created = event.created_at
-                cursor_turn_id = event.turn_id
-                if event.turn_id in excluded:
-                    continue
-                attempted += 1
-                if event.owner_generation != current_gen:
-                    with suppress(DurableWritesRevoked, sqlite3.Error):
-                        with self._connect() as connection, _voice_write(connection):
-                            connection.execute(
-                                """
-                                DELETE FROM assistant_commit_outbox
-                                WHERE account_id = ? AND owner_generation = ?
-                                  AND session_id = ? AND turn_id = ?
-                                """,
-                                (
-                                    event.account_id,
-                                    event.owner_generation,
-                                    event.session_id,
-                                    event.turn_id,
-                                ),
-                            )
-                    continue
-                if self._deliver_outbox_event(event.to_commit()):
-                    delivered += 1
-                if limit is not None and attempted >= limit:
+        if self._in_active_transaction() or self._in_outbox_delivery():
+            return 0
+        if not self._commit_outbox_drain_lock.acquire(blocking=False):
+            return 0
+        try:
+            initial_gen: str | None = None
+            generation_changed = False
+            excluded = set(exclude_turn_ids)
+            delivered = 0
+            attempted = 0
+            cursor_created: str | None = None
+            cursor_turn_id = 0
+            while True:
+                page_limit = batch_size if limit is None else min(batch_size, limit - attempted)
+                if page_limit <= 0:
                     break
-            if len(events) < page_limit:
-                break
-        if retention_s >= 0 and (delivered > 0 or limit is None):
-            cutoff = (datetime.now(UTC) - timedelta(seconds=retention_s)).isoformat(
-                timespec="microseconds"
-            )
-            with suppress(DurableWritesRevoked, sqlite3.Error):
-                with self._connect() as connection:
-                    has_old = connection.execute(
-                        "SELECT 1 FROM assistant_commit_outbox "
-                        "WHERE delivered_at IS NOT NULL AND delivered_at <= ? LIMIT 1",
-                        (cutoff,),
-                    ).fetchone()
-                    if has_old is not None:
-                        with _voice_write(connection):
-                            connection.execute(
-                                "DELETE FROM assistant_commit_outbox "
-                                "WHERE delivered_at IS NOT NULL AND delivered_at <= ?",
+                with self.read_snapshot(), self._connect() as connection:
+                    page_gen = owner_generation(connection)
+                    if initial_gen is None:
+                        initial_gen = page_gen
+                    elif page_gen != initial_gen:
+                        generation_changed = True
+                        break
+                    clauses = ["delivered_at IS NULL"]
+                    params: list[object] = []
+                    if session_id is not None:
+                        clauses.append("session_id = ?")
+                        params.append(session_id)
+                    if cursor_created is not None:
+                        clauses.append("(created_at > ? OR (created_at = ? AND turn_id > ?))")
+                        params.extend((cursor_created, cursor_created, cursor_turn_id))
+                    params.append(page_limit)
+                    rows = connection.execute(
+                        f"""
+                        SELECT * FROM assistant_commit_outbox
+                        WHERE {' AND '.join(clauses)}
+                        ORDER BY created_at ASC, turn_id ASC
+                        LIMIT ?
+                        """,  # noqa: S608 - fixed predicates, values bound separately
+                        params,
+                    ).fetchall()
+                if not rows:
+                    break
+                events = [_assistant_commit_event_from_row(row) for row in rows]
+                for event_index, event in enumerate(events):
+                    cursor_created = event.created_at
+                    cursor_turn_id = event.turn_id
+                    if event.turn_id in excluded:
+                        continue
+                    if event_index > 0 and self.transcript_generation() != initial_gen:
+                        generation_changed = True
+                        break
+                    attempted += 1
+                    if event.owner_generation != initial_gen:
+                        with suppress(DurableWritesRevoked, sqlite3.Error):
+                            with self._connect() as connection, _voice_write(connection):
+                                live_gen = owner_generation(connection)
+                                if live_gen != initial_gen:
+                                    generation_changed = True
+                                elif event.owner_generation != live_gen:
+                                    connection.execute(
+                                        """
+                                        DELETE FROM assistant_commit_outbox
+                                        WHERE account_id = ? AND owner_generation = ?
+                                          AND session_id = ? AND turn_id = ?
+                                        """,
+                                        (
+                                            event.account_id,
+                                            event.owner_generation,
+                                            event.session_id,
+                                            event.turn_id,
+                                        ),
+                                    )
+                        if generation_changed:
+                            break
+                        continue
+                    if self._deliver_outbox_event(event.to_commit()):
+                        delivered += 1
+                    if limit is not None and attempted >= limit:
+                        break
+                if generation_changed or len(events) < page_limit:
+                    break
+            if (
+                not generation_changed
+                and initial_gen is not None
+                and retention_s >= 0
+                and (delivered > 0 or limit is None)
+            ):
+                cutoff = (datetime.now(UTC) - timedelta(seconds=retention_s)).isoformat(
+                    timespec="microseconds"
+                )
+                with suppress(DurableWritesRevoked, sqlite3.Error):
+                    with self._connect() as connection:
+                        if owner_generation(connection) == initial_gen:
+                            has_old = connection.execute(
+                                "SELECT 1 FROM assistant_commit_outbox "
+                                "WHERE delivered_at IS NOT NULL AND delivered_at <= ? LIMIT 1",
                                 (cutoff,),
-                            )
-        return delivered
+                            ).fetchone()
+                            if has_old is not None:
+                                with _voice_write(connection):
+                                    if owner_generation(connection) == initial_gen:
+                                        connection.execute(
+                                            "DELETE FROM assistant_commit_outbox "
+                                            "WHERE delivered_at IS NOT NULL AND delivered_at <= ?",
+                                            (cutoff,),
+                                        )
+            return delivered
+        finally:
+            self._commit_outbox_drain_lock.release()
 
     def export_all(self) -> dict[str, object]:
         """Return a JSON-serializable snapshot of sessions and turns."""

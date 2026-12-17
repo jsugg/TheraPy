@@ -1872,3 +1872,592 @@ def test_normal_finalize_rejects_dead_publisher_before_expiry(tmp_path: Path) ->
     )
     assert promoted is not None
     assert promoted.interrupted_reason == "publisher_lost"
+
+
+def test_outbox_delivery_prevents_reentrancy_and_skips_read_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+
+    # 1. Same-thread recursion from reap_dead_reply_streams -> hook -> reap/drain.
+    u1 = store.add_turn(sid, "user", "text", "en", "Recurse on reap")
+    store.reserve_reply_stream(
+        sid, u1, committed_text="Reaped once.", language="en", publisher_owner=uuid.uuid4().hex
+    )
+    seen_reap: list[int] = []
+
+    def _reentrant_reap_hook(commit: AssistantTurnCommit) -> None:
+        seen_reap.append(commit.turn_id)
+        if len(seen_reap) <= 3:
+            store.reap_dead_reply_streams(session_id=sid, queue_display=False)
+            assert store.drain_assistant_commit_outbox(session_id=sid) == 0
+
+    monkeypatch.setattr(
+        extensions, "_worker_policies", (WorkerPolicy(on_assistant_turn_committed=_reentrant_reap_hook),)
+    )
+    promoted1 = store.reap_dead_reply_streams(session_id=sid, queue_display=False)
+    assert len(promoted1) == 1
+    assert seen_reap == [promoted1[0].turn_id]
+    assert store.pending_assistant_commits(session_id=sid) == []
+
+    # 2. Same-thread recursion from drain_assistant_commit_outbox -> hook -> reap/drain.
+    u2 = store.add_turn(sid, "user", "text", "en", "Recurse on drain")
+    store.reserve_reply_stream(
+        sid, u2, committed_text="Drained once.", language="en", publisher_owner=uuid.uuid4().hex
+    )
+    promoted2 = store.reap_dead_reply_streams(session_id=sid, queue_display=False, deliver_commits=False)
+    assert len(promoted2) == 1
+    seen_drain: list[int] = []
+
+    def _reentrant_drain_hook(commit: AssistantTurnCommit) -> None:
+        seen_drain.append(commit.turn_id)
+        if len(seen_drain) <= 3:
+            store.reap_dead_reply_streams(session_id=sid, queue_display=False)
+            assert store.drain_assistant_commit_outbox(session_id=sid) == 0
+
+    monkeypatch.setattr(
+        extensions, "_worker_policies", (WorkerPolicy(on_assistant_turn_committed=_reentrant_drain_hook),)
+    )
+    assert store.drain_assistant_commit_outbox(session_id=sid) == 1
+    assert seen_drain == [promoted2[0].turn_id]
+    assert store.pending_assistant_commits(session_id=sid) == []
+
+    # 3. Concurrent in-process thread cannot deliver the same still-pending event twice.
+    u3 = store.add_turn(sid, "user", "text", "en", "Concurrent drain")
+    store.reserve_reply_stream(
+        sid, u3, committed_text="Concurrent once.", language="en", publisher_owner=uuid.uuid4().hex
+    )
+    promoted3 = store.reap_dead_reply_streams(session_id=sid, queue_display=False, deliver_commits=False)
+    assert len(promoted3) == 1
+    entered = threading.Event()
+    release = threading.Event()
+    seen_concurrent: list[int] = []
+
+    def _blocking_hook(commit: AssistantTurnCommit) -> None:
+        seen_concurrent.append(commit.turn_id)
+        entered.set()
+        release.wait(timeout=5.0)
+
+    monkeypatch.setattr(
+        extensions, "_worker_policies", (WorkerPolicy(on_assistant_turn_committed=_blocking_hook),)
+    )
+    t1_result: list[int] = []
+    t1 = threading.Thread(
+        target=lambda: t1_result.append(store.drain_assistant_commit_outbox(session_id=sid))
+    )
+    t1.start()
+    try:
+        assert entered.wait(timeout=5.0)
+        assert store.drain_assistant_commit_outbox(session_id=sid) == 0
+        assert store.reap_dead_reply_streams(session_id=sid, queue_display=False) == []
+    finally:
+        release.set()
+        t1.join(timeout=5.0)
+    assert t1_result == [1]
+    assert seen_concurrent == [promoted3[0].turn_id]
+
+    # 3b. Concurrent thread draining while reap_dead_reply_streams dispatches a promoted event.
+    u3b = store.add_turn(sid, "user", "text", "en", "Concurrent reap dispatch")
+    store.reserve_reply_stream(
+        sid, u3b, committed_text="Dispatched once.", language="en", publisher_owner=uuid.uuid4().hex
+    )
+    entered_b = threading.Event()
+    release_b = threading.Event()
+    seen_concurrent_b: list[int] = []
+
+    def _blocking_hook_b(commit: AssistantTurnCommit) -> None:
+        seen_concurrent_b.append(commit.turn_id)
+        entered_b.set()
+        release_b.wait(timeout=5.0)
+
+    monkeypatch.setattr(
+        extensions, "_worker_policies", (WorkerPolicy(on_assistant_turn_committed=_blocking_hook_b),)
+    )
+    t2_reaped: list[int] = []
+    t2 = threading.Thread(
+        target=lambda: t2_reaped.extend(
+            item.turn_id for item in store.reap_dead_reply_streams(session_id=sid, queue_display=False)
+        )
+    )
+    t2.start()
+    try:
+        assert entered_b.wait(timeout=5.0)
+        assert store.drain_assistant_commit_outbox(session_id=sid) == 0
+    finally:
+        release_b.set()
+        t2.join(timeout=5.0)
+    assert len(t2_reaped) == 1
+    assert seen_concurrent_b == t2_reaped
+
+    # 4. Reaping or draining inside read_snapshot() skips hook delivery and keeps snapshot pinned.
+    u4 = store.add_turn(sid, "user", "text", "en", "Pending inside snapshot")
+    store.reserve_reply_stream(
+        sid, u4, committed_text="Snapshot pending.", language="en", publisher_owner=uuid.uuid4().hex
+    )
+    promoted4 = store.reap_dead_reply_streams(session_id=sid, queue_display=False, deliver_commits=False)
+    assert len(promoted4) == 1
+    u_dead = store.add_turn(sid, "user", "text", "en", "Dead inside snapshot")
+    store.reserve_reply_stream(
+        sid, u_dead, committed_text="Unreaped inside snapshot.", language="en", publisher_owner=uuid.uuid4().hex
+    )
+    seen_snap: list[int] = []
+    monkeypatch.setattr(
+        extensions,
+        "_worker_policies",
+        (WorkerPolicy(on_assistant_turn_committed=lambda c: seen_snap.append(c.turn_id)),),
+    )
+
+    with store.read_snapshot():
+        # Pin the WAL read view on this thread's connection.
+        before_count = len(store.session_transcript(sid, include_audio_duration=False))
+        snap_conn = store._thread_local.conn  # pyright: ignore[reportPrivateUsage]
+        assert snap_conn.in_transaction
+        with closing(sqlite3.connect(store.db_path)) as other, other:
+            other.execute(
+                "INSERT INTO turns (session_id, ts, role, modality, language, text, presentation_seq) "
+                "VALUES (?, '2026-12-17T00:00:00+00:00', 'user', 'text', 'en', 'Committed later', 999)",
+                (sid,),
+            )
+        assert store.reap_dead_reply_streams(session_id=sid, queue_display=False) == []
+        assert store.drain_assistant_commit_outbox(session_id=sid) == 0
+        assert seen_snap == []
+        assert store._thread_local.conn is snap_conn  # pyright: ignore[reportPrivateUsage]
+        assert snap_conn.in_transaction
+        assert len(store.session_transcript(sid, include_audio_duration=False)) == before_count
+
+    assert len(store.session_transcript(sid, include_audio_duration=False)) == before_count + 1
+    assert [ev.turn_id for ev in store.pending_assistant_commits(session_id=sid)] == [promoted4[0].turn_id]
+    assert store.drain_assistant_commit_outbox(session_id=sid) == 1
+    assert seen_snap == [promoted4[0].turn_id]
+
+
+def test_outbox_drain_stops_and_preserves_new_event_after_restore_snapshot(
+    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from therapy.memory import store as store_mod
+
+    src_root = tmp_path_factory.mktemp("outbox_restore_src")
+    src = DataSovereignty(src_root)
+    sid_snap = src.store.create_session()
+    u_snap = src.store.add_turn(sid_snap, "user", "text", "en", "Restored question")
+    u_snap_done = src.store.add_turn(sid_snap, "user", "text", "en", "Restored done question")
+    snapshot = json.loads(src.export_json())
+
+    dst = DataSovereignty(tmp_path)
+    store = dst.store
+    gen1 = store.transcript_generation()
+    sid1 = store.create_session()
+    u1 = store.add_turn(sid1, "user", "text", "en", "Pre-restore 1")
+    u2 = store.add_turn(sid1, "user", "text", "en", "Pre-restore 2")
+    store.reserve_reply_stream(
+        sid1, u1, committed_text="Old 1.", language="en", publisher_owner=uuid.uuid4().hex
+    )
+    old_promoted = store.reap_dead_reply_streams(session_id=sid1, queue_display=False, deliver_commits=False)
+    store.reserve_reply_stream(
+        sid1, u2, committed_text="Old 2.", language="en", publisher_owner=uuid.uuid4().hex
+    )
+    old_promoted.extend(
+        store.reap_dead_reply_streams(session_id=sid1, queue_display=False, deliver_commits=False)
+    )
+    assert len(old_promoted) == 2
+
+    # 1. Restore snapshot between drain pages (batch_size=1) and queue a new G2 commit.
+    new_turn_ids: list[int] = []
+    delivered_g2_turn_ids: list[int] = []
+    seen: list[int] = []
+
+    orig_voice_write = store_mod._voice_write  # pyright: ignore[reportPrivateUsage]
+    in_restore_setup = False
+    post_restore_writes = 0
+
+    def _count_post_restore_writes(connection: sqlite3.Connection, *, enforce_process: bool = True) -> Any:
+        nonlocal post_restore_writes
+        if new_turn_ids and not in_restore_setup:
+            post_restore_writes += 1
+        return orig_voice_write(connection, enforce_process=enforce_process)
+
+    def _restore_on_first(commit: AssistantTurnCommit) -> None:
+        nonlocal in_restore_setup
+        seen.append(commit.turn_id)
+        if not new_turn_ids:
+            in_restore_setup = True
+            try:
+                dst.restore_snapshot(snapshot)
+                assert store.transcript_generation() != gen1
+                store.reserve_reply_stream(
+                    sid_snap,
+                    u_snap,
+                    committed_text="Post-restore valid.",
+                    language="en",
+                    publisher_owner=uuid.uuid4().hex,
+                )
+                fresh = store.reap_dead_reply_streams(
+                    session_id=sid_snap, queue_display=False, deliver_commits=False
+                )
+                assert len(fresh) == 1
+                new_turn_ids.append(fresh[0].turn_id)
+                store.reserve_reply_stream(
+                    sid_snap,
+                    u_snap_done,
+                    committed_text="Post-restore already delivered.",
+                    language="en",
+                    publisher_owner=uuid.uuid4().hex,
+                )
+                fresh_done = store.reap_dead_reply_streams(
+                    session_id=sid_snap, queue_display=False, deliver_commits=False
+                )
+                assert len(fresh_done) == 1
+                delivered_g2_turn_ids.append(fresh_done[0].turn_id)
+                with closing(sqlite3.connect(store.db_path)) as conn, conn:
+                    conn.execute(
+                        "UPDATE assistant_commit_outbox SET delivered_at = '2020-01-01T00:00:00+00:00' "
+                        "WHERE turn_id = ?",
+                        (fresh_done[0].turn_id,),
+                    )
+            finally:
+                in_restore_setup = False
+
+    monkeypatch.setattr(store_mod, "_voice_write", _count_post_restore_writes)
+    monkeypatch.setattr(
+        extensions, "_worker_policies", (WorkerPolicy(on_assistant_turn_committed=_restore_on_first),)
+    )
+    assert store.drain_assistant_commit_outbox(batch_size=1, retention_s=0.0) == 0
+    monkeypatch.setattr(store_mod, "_voice_write", orig_voice_write)
+    # Only the in-flight page-1 event's write-lock check may run after restore; page 2
+    # must stop at its generation re-read without scanning or acquiring a write lock for E_new.
+    assert post_restore_writes == 1
+    assert seen == [old_promoted[0].turn_id]
+    pending = store.pending_assistant_commits(session_id=sid_snap)
+    assert len(pending) == 1
+    assert pending[0].turn_id == new_turn_ids[0]
+    assert pending[0].owner_generation == store.transcript_generation()
+    assert pending[0].attempts == 0
+    assert (
+        _count_rows(store, "assistant_commit_outbox", "turn_id = ?", (delivered_g2_turn_ids[0],)) == 1
+    )
+
+    # A subsequent drain in the restored generation delivers the new commit once.
+    seen.clear()
+    assert store.drain_assistant_commit_outbox(session_id=sid_snap, retention_s=3600.0) == 1
+    assert seen == new_turn_ids
+    assert store.pending_assistant_commits(session_id=sid_snap) == []
+
+    # 2. Restore right before the stale-row DELETE acquires _voice_write must not delete the new row.
+    future_gen = uuid.uuid4().hex
+    assert future_gen != store.transcript_generation()
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO assistant_commit_outbox "
+            "(account_id, owner_generation, session_id, turn_id, safety_action, created_at) "
+            "VALUES ('default', ?, ?, ?, 0, '2026-12-17T00:00:00.000000+00:00')",
+            (future_gen, sid_snap, u_snap),
+        )
+    restored_before_delete = False
+
+    def _restore_before_stale_delete(connection: sqlite3.Connection, *, enforce_process: bool = True) -> Any:
+        nonlocal restored_before_delete
+        if not restored_before_delete:
+            restored_before_delete = True
+            # Restore via a separate DataSovereignty handle so `connection` stays open
+            # (mirroring a concurrent worker restoring right before the write lock).
+            DataSovereignty(tmp_path).restore_snapshot(snapshot, target_restore_token=future_gen)
+            with closing(sqlite3.connect(store.db_path)) as conn, conn:
+                conn.execute(
+                    "INSERT INTO assistant_commit_outbox "
+                    "(account_id, owner_generation, session_id, turn_id, safety_action, created_at) "
+                    "VALUES ('default', ?, ?, ?, 0, '2026-12-17T00:00:01.000000+00:00')",
+                    (future_gen, sid_snap, u_snap),
+                )
+        return orig_voice_write(connection, enforce_process=enforce_process)
+
+    monkeypatch.setattr(store_mod, "_voice_write", _restore_before_stale_delete)
+    assert store.drain_assistant_commit_outbox(batch_size=10) == 0
+    assert restored_before_delete
+    surviving = store.pending_assistant_commits(session_id=sid_snap)
+    assert len(surviving) == 1
+    assert surviving[0].owner_generation == future_gen
+    assert surviving[0].turn_id == u_snap
+
+
+def test_orphaned_u2_behind_live_s1_allows_u3_without_409(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    owner = publisher_identity(tmp_path)
+    u1, tok1, _ = _seed_transcribed_voice_turn(store, sid, "c-live-s1-f3", "Spoken U1")
+    stream = store.reserve_reply_stream(
+        sid,
+        u1,
+        committed_text="Live S1 prefix.",
+        language="en",
+        client_turn_ids=["c-live-s1-f3"],
+        claim_token=tok1,
+        publisher_owner=owner,
+        lease_ttl_s=30.0,
+    )
+    assert stream is not None
+    u2 = store.add_turn(sid, "user", "text", "en", "Orphaned U2")
+
+    class _PerPromptResponder(_SpyResponder):
+        async def respond(
+            self,
+            text: str,
+            context: object,
+            *,
+            history: list[Any],
+            language: str = "en",
+            persona: str | None = None,
+            style: Any = None,
+        ) -> str:
+            await super().respond(text, context, history=history, language=language, persona=persona, style=style)
+            return f"Reply to: {text}"
+
+    monkeypatch.setattr(text_turn_mod, "recognized_reply_observation_s", lambda: 0.8)
+    responder = _PerPromptResponder()
+    service = _make_text_service(tmp_path, store, responder, hosted=False)
+    result = asyncio.run(
+        asyncio.wait_for(service.turn("Follow-up U3", "en", session_id=sid), timeout=3.0)
+    )
+    assert result.reply == "Reply to: Follow-up U3"
+    assert not result.deferred
+    assert not result.processing_failed
+    assert store.get_reply_stream(stream.stream_id) is not None
+    a2 = store.reconnect_answer(sid, u2)
+    assert a2 is not None
+    assert a2.text == "Reply to: Orphaned U2"
+    assert _count_rows(store, "answer_display_outbox", "answer_id = ?", (a2.turn_id,)) == 0
+    assert responder.calls == [
+        (
+            "Orphaned U2",
+            [
+                {"role": "user", "content": "Spoken U1"},
+                {"role": "assistant", "content": "Live S1 prefix."},
+            ],
+        ),
+        (
+            "Follow-up U3",
+            [
+                {"role": "user", "content": "Spoken U1"},
+                {"role": "assistant", "content": "Live S1 prefix."},
+                {"role": "user", "content": "Orphaned U2"},
+                {"role": "assistant", "content": "Reply to: Orphaned U2"},
+            ],
+        ),
+    ]
+
+    # Direct blocker query skips stream-owned U1 only when allow_earlier_active_streams=True.
+    u4_orphan = store.add_turn(sid, "user", "text", "en", "Orphaned U4")
+    u5_probe = store.add_turn(sid, "user", "text", "en", "Probe U5")
+    b_strict = store.oldest_blocking_user_turn(sid, before_turn_id=u5_probe, reap_queue_display=False)
+    assert b_strict is not None
+    assert b_strict.turn_id == u1
+    assert b_strict.has_active_stream is True
+    b_skip = store.oldest_blocking_user_turn(
+        sid, before_turn_id=u5_probe, allow_earlier_active_streams=True, reap_queue_display=False
+    )
+    assert b_skip is not None
+    assert b_skip.turn_id == u4_orphan
+    assert b_skip.has_active_stream is False
+
+
+def test_live_stream_covering_u1_and_u3_visible_in_u2_history_and_gate(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+    owner = publisher_identity(tmp_path)
+    gen = store.transcript_generation()
+
+    # 1. S1 has primary answers_turn_id=U3 and also covers earlier U1; U2 lies between them.
+    sid = store.create_session()
+    u1 = store.add_turn(sid, "user", "text", "en", "First U1")
+    u2 = store.add_turn(sid, "user", "text", "en", "Middle U2")
+    u3 = store.add_turn(sid, "user", "text", "en", "Third U3")
+    s1 = store.reserve_reply_stream(
+        sid,
+        u3,
+        committed_text="Combined S1.",
+        language="en",
+        modality="text",
+        covered_turn_ids=[u1, u3],
+        publisher_owner=owner,
+        lease_ttl_s=30.0,
+    )
+    assert s1 is not None
+
+    assert [s.stream_id for s in store.earlier_active_reply_streams(sid, u2, reap_queue_display=False)] == [
+        s1.stream_id
+    ]
+    assert store.earlier_active_reply_streams(sid, u1, reap_queue_display=False) == []
+    assert not store.admit_reconnect_answer(
+        sid, u2, uuid.uuid4().hex, hold_seconds=5.0, oldest_first=True, reap_queue_display=False
+    )
+    expected = [
+        {"role": "user", "text": "First U1"},
+        {"role": "assistant", "text": "Combined S1."},
+    ]
+    live_history, has_pending = store.resolved_http_history_with_pending_voice(
+        sid, u2, reap_queue_display=False
+    )
+    assert has_pending is False
+    assert live_history == expected
+
+    finalized = store.finalize_reply_stream(
+        s1.stream_id,
+        publisher_owner=owner,
+        lease_epoch=s1.lease_epoch,
+        owner_generation=gen,
+        final_text="Combined S1.",
+        queue_display=False,
+    )
+    assert finalized is not None
+    final_history, _ = store.resolved_http_history_with_pending_voice(sid, u2, reap_queue_display=False)
+    assert final_history == expected
+
+    # A stream covering only U3 (not U1) must not appear before U2.
+    sid_later = store.create_session()
+    l_u2 = store.add_turn(sid_later, "user", "text", "en", "Only U2")
+    l_u3 = store.add_turn(sid_later, "user", "text", "en", "Only U3")
+    store.reserve_reply_stream(
+        sid_later, l_u3, committed_text="Later only.", language="en", modality="text", publisher_owner=owner
+    )
+    assert store.earlier_active_reply_streams(sid_later, l_u2, reap_queue_display=False) == []
+    assert store.resolved_http_history(sid_later, l_u2) == []
+
+    # 2. Projected S1 covering [U1, U3] stays in exact presentation_seq order before later-committed A1b.
+    sid2 = store.create_session()
+    p_u1 = store.add_turn(sid2, "user", "text", "en", "P U1")
+    p_u1b = store.add_turn(sid2, "user", "text", "en", "P U1b")
+    p_u2 = store.add_turn(sid2, "user", "text", "en", "P U2")
+    p_u3 = store.add_turn(sid2, "user", "text", "en", "P U3")
+    p_s1 = store.reserve_reply_stream(
+        sid2,
+        p_u3,
+        committed_text="P S1.",
+        language="en",
+        modality="text",
+        covered_turn_ids=[p_u1, p_u3],
+        publisher_owner=owner,
+        lease_ttl_s=30.0,
+    )
+    assert p_s1 is not None
+    p_a1b = store.commit_answer(sid2, p_u1b, "text", "en", "P A1b.", reap_queue_display=False)
+    assert p_s1.presentation_seq < _raw_turn(store, p_a1b.turn_id)["presentation_seq"]
+    expected_ordered = [
+        {"role": "user", "text": "P U1"},
+        {"role": "user", "text": "P U1b"},
+        {"role": "assistant", "text": "P S1."},
+        {"role": "assistant", "text": "P A1b."},
+    ]
+    assert store.resolved_http_history(sid2, p_u2) == expected_ordered
+
+    p_final = store.finalize_reply_stream(
+        p_s1.stream_id,
+        publisher_owner=owner,
+        lease_epoch=p_s1.lease_epoch,
+        owner_generation=gen,
+        final_text="P S1.",
+        queue_display=False,
+    )
+    assert p_final is not None
+    assert store.resolved_http_history(sid2, p_u2) == expected_ordered
+
+
+def test_unhosted_exhaustion_cleanup_does_not_queue_a1_on_sigkill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    gen = store.transcript_generation()
+    u1, tok1, _ = _seed_transcribed_voice_turn(store, sid, "c-exh-1", "Spoken U1")
+    proc, owner = _spawn_live_publisher(tmp_path)
+    killed = False
+    try:
+        stream = store.reserve_reply_stream(
+            sid,
+            u1,
+            committed_text="On air before exhaustion SIGKILL.",
+            language="en",
+            client_turn_ids=["c-exh-1"],
+            claim_token=tok1,
+            publisher_owner=owner,
+            lease_ttl_s=30.0,
+        )
+        assert stream is not None
+        _, u2_write, _, _ = store.accept_http_turn(
+            sid, "Exhausted U2", "en", submission_id="sub-exh-u2", expected_generation=gen
+        )
+        with closing(sqlite3.connect(store.db_path)) as conn, conn:
+            conn.execute(
+                "UPDATE turns SET reconnect_attempt_count = ?, reconnect_attempt_token = NULL, "
+                "reconnect_attempt_expires = NULL WHERE id = ?",
+                (VOICE_RECOVERY_ATTEMPTS, u2_write.turn_id),
+            )
+
+        orig_exhausted = store.is_turn_exhausted
+
+        def _kill_after_exhausted_check(session_id: str, turn_id: int) -> bool:
+            nonlocal killed
+            result = orig_exhausted(session_id, turn_id)
+            if result and turn_id == u2_write.turn_id and not killed:
+                killed = True
+                _kill_publisher(proc)
+            return result
+
+        monkeypatch.setattr(store, "is_turn_exhausted", _kill_after_exhausted_check)
+        monkeypatch.setattr(text_turn_mod, "recognized_reply_observation_s", lambda: 1.0)
+        service = _make_text_service(tmp_path, store, _SpyResponder(), hosted=False)
+        result = asyncio.run(
+            asyncio.wait_for(
+                service.turn("Exhausted U2", "en", session_id=sid, submission_id="sub-exh-u2"),
+                timeout=2.5,
+            )
+        )
+    finally:
+        _kill_publisher(proc)
+
+    assert killed
+    assert result.processing_failed is True
+    assert result.deferred is False
+    assert "couldn't be processed" in result.reply
+    a1 = store.reconnect_answer(sid, u1)
+    assert a1 is not None
+    assert _count_rows(store, "answer_display_outbox", "answer_id = ?", (a1.turn_id,)) == 0
+    assert (
+        _count_rows(
+            store,
+            "answer_display_outbox",
+            "answer_id = ? AND state = 'delivered'",
+            (result.answer_id,),
+        )
+        == 1
+    )
+
+    # Hosted blocker retirement keeps track_display=False for the failure note while still queueing A1.
+    sid_hosted = store.create_session()
+    hu1, htok1, _ = _seed_transcribed_voice_turn(store, sid_hosted, "c-exh-h1", "Hosted U1")
+    store.reserve_reply_stream(
+        sid_hosted,
+        hu1,
+        committed_text="Hosted dead stream.",
+        language="en",
+        client_turn_ids=["c-exh-h1"],
+        claim_token=htok1,
+        publisher_owner=uuid.uuid4().hex,
+    )
+    hu2 = store.add_turn(sid_hosted, "user", "text", "en", "Hosted exhausted blocker")
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.execute(
+            "UPDATE turns SET reconnect_attempt_count = ?, reconnect_attempt_token = NULL, "
+            "reconnect_attempt_expires = NULL WHERE id = ?",
+            (VOICE_RECOVERY_ATTEMPTS, hu2),
+        )
+    hosted_service = _make_text_service(tmp_path, store, _SpyResponder(), hosted=True)
+    assert hosted_service._retire_exhausted(  # pyright: ignore[reportPrivateUsage]
+        sid_hosted, hu2, gen, "default", False
+    )
+    ha1 = store.reconnect_answer(sid_hosted, hu1)
+    assert ha1 is not None
+    assert _count_rows(store, "answer_display_outbox", "answer_id = ?", (ha1.turn_id,)) == 1
+    hf2 = _raw_turn(store, hu2)["reconnect_failure_turn"]
+    assert hf2 is not None
+    assert _count_rows(store, "answer_display_outbox", "answer_id = ?", (hf2,)) == 0
