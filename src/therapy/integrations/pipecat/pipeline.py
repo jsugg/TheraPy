@@ -13204,7 +13204,10 @@ class BotTextRelay(FrameProcessor):
 
     async def _relay_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
-        if isinstance(frame, InterruptionFrame) and direction == FrameDirection.DOWNSTREAM:
+        interrupting = isinstance(frame, InterruptionFrame) and direction == FrameDirection.DOWNSTREAM
+        if interrupting:
+            # The voice stops now; the cut's store work, and its turn handed on, follow.
+            await self.push_frame(frame, direction)
             await self._cut_stream(
                 "barge_in" if isinstance(frame, _BargeInInterruptionFrame) else "interrupted",
                 direction,
@@ -13282,6 +13285,8 @@ class BotTextRelay(FrameProcessor):
             # A reply cut off partway through is not a reply to go on adding
             # to: whatever comes next belongs to the next one.
             self._begin_reply()
+        if interrupting:
+            return
         if direction != FrameDirection.DOWNSTREAM:
             await self.push_frame(frame, direction)
             return
