@@ -80,6 +80,12 @@ class CapturePolicy:
         }
 
 
+type EgressGateMode = Literal["whole", "prefix_g2"]
+type TTSUsageDisposition = Literal[
+    "delivered", "speculative", "speculative_delivered", "speculative_discarded",
+]
+
+
 @dataclass(frozen=True, slots=True)
 class ReplyPolicyContext:
     account_id: str
@@ -92,6 +98,8 @@ class ReplyPolicyContext:
     capture_mode: Literal["manual", "hands_free", "text"] = "text"
     user_turn_id: int | None = None
     generation: str | None = None
+    attempt: Literal[1, 2] = field(default=1, kw_only=True)
+    continuation_prefix: str | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +112,10 @@ class ReplyPolicyOverride:
     allow_opaque_failover: bool = True
     fallback_reply: str | None = None
     safety_action: bool = False
+    direct_reply: str | None = field(default=None, kw_only=True)
+    requires_draft_qualification: bool = field(default=True, kw_only=True)
+    egress_gate_mode: EgressGateMode = field(default="whole", kw_only=True)
+    allow_speculative_tts: bool = field(default=False, kw_only=True)
 
 
 type InferencePurpose = Literal["chat", "background"]
@@ -212,6 +224,7 @@ class TTSUsageReport:
     characters: int
     provider_cost_units: float | None = None
     provider_request_id: str | None = None
+    disposition: TTSUsageDisposition = field(default="delivered", kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,6 +315,11 @@ class WorkerPolicy:
     )
     record_llm_usage: Callable[[LLMUsageReport], None] | None = field(default=None, kw_only=True)
     record_tts_usage: Callable[[TTSUsageReport], None] | None = field(default=None, kw_only=True)
+    abort_draft_prefix: Callable[[ReplyPolicyContext, str], bool] | None = field(default=None, kw_only=True)
+    qualify_reply_prefix: (
+        Callable[[ReplyDraft], Awaitable[bool | ReplyQualification] | bool | ReplyQualification]
+        | None
+    ) = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)

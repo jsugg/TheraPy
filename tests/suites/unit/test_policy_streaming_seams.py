@@ -1,0 +1,1182 @@
+"""Unit tests for policy streaming seams, dispatch updates, and stream_policy_reply."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator
+from dataclasses import replace
+from typing import Literal
+
+import httpx
+import pytest
+
+from therapy import extensions
+from therapy.dialogue.dispatch import (
+    ProviderNotAdmitted,
+    ReplyDispatch,
+    abort_draft_prefix,
+    qualified_reply_outcome,
+    qualify_reply_prefix,
+    reply_dispatch_scope,
+    resolve_reply_dispatch,
+)
+from therapy.dialogue.llm_transport import llm_request_scope
+from therapy.dialogue.policy_completion import (
+    ProviderRequestFailed,
+    check_completion_policy,
+    stream_complete_with_metadata,
+)
+from therapy.dialogue.responder import complete_policy_reply, stream_policy_reply
+from therapy.extensions import (
+    CapturePolicy,
+    Extension,
+    LLMRoute,
+    LLMUsageReport,
+    ProviderIdentity,
+    ReplyDraft,
+    ReplyPolicyContext,
+    ReplyPolicyOverride,
+    ReplyQualification,
+    TTSUsageReport,
+    WorkerPolicy,
+)
+
+pytestmark = pytest.mark.unit
+
+
+def _context(
+    *,
+    attempt: Literal[1, 2] = 1,
+    continuation_prefix: str | None = None,
+) -> ReplyPolicyContext:
+    return ReplyPolicyContext(
+        account_id="acct-1",
+        session_id="sess-1",
+        locale="en",
+        country=None,
+        style="standard",
+        style_user_set=False,
+        user_text="Can we slow down?",
+        capture_mode="manual",
+        attempt=attempt,
+        continuation_prefix=continuation_prefix,
+    )
+
+
+class _ChunkedByteStream(httpx.AsyncByteStream):
+    """Stream SSE chunks asynchronously with optional per-chunk barriers."""
+
+    def __init__(
+        self,
+        chunks: list[tuple[bytes, asyncio.Event | None]],
+        *,
+        on_chunk_yielded: list[int] | None = None,
+    ) -> None:
+        self._chunks = chunks
+        self._on_chunk_yielded = on_chunk_yielded
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for idx, (chunk, gate) in enumerate(self._chunks):
+            if gate is not None:
+                await gate.wait()
+            if self._on_chunk_yielded is not None:
+                self._on_chunk_yielded.append(idx)
+            yield chunk
+
+    async def aclose(self) -> None:
+        return None
+
+
+def _sse_data(payload: object) -> bytes:
+    if isinstance(payload, str):
+        return f"data: {payload}\n\n".encode()
+    return f"data: {json.dumps(payload)}\n\n".encode()
+
+
+def _anthropic_sse(events: list[dict[str, object]]) -> bytes:
+    return "".join(
+        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
+    ).encode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# 1. Extension contract defaults & kw-only fields
+# ---------------------------------------------------------------------------
+
+
+def test_extension_contract_defaults_are_fail_closed() -> None:
+    ctx = ReplyPolicyContext("acct", "sess", "en", None, "standard", False)
+    assert ctx.attempt == 1
+    assert ctx.continuation_prefix is None
+
+    ctx2 = replace(ctx, attempt=2, continuation_prefix="First sentence.")
+    assert ctx2.attempt == 2
+    assert ctx2.continuation_prefix == "First sentence."
+
+    override = ReplyPolicyOverride()
+    assert override.direct_reply is None
+    assert override.requires_draft_qualification is True
+    assert override.egress_gate_mode == "whole"
+    assert override.allow_speculative_tts is False
+
+    report = TTSUsageReport(
+        account_id="acct",
+        attempt_id="att-1",
+        provider="elevenlabs",
+        model="m1",
+        credential_ref="ref-1",
+        route_id="r-1",
+        route_stamp="stamp-1",
+        characters=42,
+    )
+    assert report.disposition == "delivered"
+
+    spec_report = replace(report, disposition="speculative_discarded")
+    assert spec_report.disposition == "speculative_discarded"
+
+    policy = WorkerPolicy(
+        abort_draft_prefix=lambda _ctx, text: "STOP" in text,
+        qualify_reply_prefix=lambda draft: "BAD" not in draft.text,
+    )
+    ext = Extension(
+        abort_draft_prefix=policy.abort_draft_prefix,
+        qualify_reply_prefix=policy.qualify_reply_prefix,
+    )
+    assert ext.abort_draft_prefix is policy.abort_draft_prefix
+    assert ext.qualify_reply_prefix is policy.qualify_reply_prefix
+
+
+# ---------------------------------------------------------------------------
+# 2. resolve_reply_dispatch multi-hook & fail-closed normalization
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_reply_dispatch_forces_qualification_and_whole_when_hooks_disagree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def second_qualifier(_draft: ReplyDraft) -> bool:
+        return True
+
+    primary = WorkerPolicy(
+        reply_policy=lambda _ctx: ReplyPolicyOverride(
+            requires_draft_qualification=False,
+            allow_speculative_tts=True,
+            egress_gate_mode="prefix_g2",
+        ),
+    )
+    unoverridden = WorkerPolicy(qualify_reply=second_qualifier)
+    monkeypatch.setattr(extensions, "worker_policies", lambda: (primary, unoverridden))
+
+    dispatch = resolve_reply_dispatch(_context())
+    assert dispatch is not None
+    assert dispatch.override.requires_draft_qualification is True
+    assert dispatch.override.allow_speculative_tts is False
+    assert dispatch.override.egress_gate_mode == "whole"
+
+
+def test_resolve_reply_dispatch_disables_speculation_and_prefix_g2_on_direct_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def qualify(_draft: ReplyDraft) -> bool:
+        return True
+
+    policy = WorkerPolicy(
+        reply_policy=lambda _ctx: ReplyPolicyOverride(
+            direct_reply="Deterministic response.",
+            allow_speculative_tts=True,
+            egress_gate_mode="prefix_g2",
+        ),
+        qualify_reply=qualify,
+        qualify_reply_prefix=qualify,
+    )
+    monkeypatch.setattr(extensions, "worker_policies", lambda: (policy,))
+
+    dispatch = resolve_reply_dispatch(_context())
+    assert dispatch is not None
+    assert dispatch.override.direct_reply == "Deterministic response."
+    assert dispatch.override.allow_speculative_tts is False
+    assert dispatch.override.egress_gate_mode == "whole"
+
+
+def test_resolve_reply_dispatch_requires_prefix_qualifier_for_prefix_g2(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def qualify(_draft: ReplyDraft) -> bool:
+        return True
+
+    without_prefix = WorkerPolicy(
+        reply_policy=lambda _ctx: ReplyPolicyOverride(
+            allow_speculative_tts=True,
+            egress_gate_mode="prefix_g2",
+        ),
+        qualify_reply=qualify,
+    )
+    monkeypatch.setattr(extensions, "worker_policies", lambda: (without_prefix,))
+    dispatch_whole = resolve_reply_dispatch(_context())
+    assert dispatch_whole is not None
+    assert dispatch_whole.override.egress_gate_mode == "whole"
+    assert dispatch_whole.override.allow_speculative_tts is True
+
+    with_prefix = WorkerPolicy(
+        reply_policy=lambda _ctx: ReplyPolicyOverride(
+            allow_speculative_tts=True,
+            egress_gate_mode="prefix_g2",
+        ),
+        qualify_reply=qualify,
+        qualify_reply_prefix=lambda draft: bool(draft.text.strip()),
+    )
+    monkeypatch.setattr(extensions, "worker_policies", lambda: (with_prefix,))
+    dispatch_g2 = resolve_reply_dispatch(_context())
+    assert dispatch_g2 is not None
+    assert dispatch_g2.override.egress_gate_mode == "prefix_g2"
+    assert dispatch_g2.override.allow_speculative_tts is True
+
+
+def test_dispatch_prefix_helpers_handle_sync_and_async_hooks() -> None:
+    async def async_prefix(draft: ReplyDraft) -> ReplyQualification:
+        return ReplyQualification(approved="OK" in draft.text, safety_action="SAFE" in draft.text)
+
+    dispatch = ReplyDispatch(
+        _context(),
+        ReplyPolicyOverride(egress_gate_mode="prefix_g2"),
+        (
+            WorkerPolicy(
+                abort_draft_prefix=lambda _ctx, text: "ABORT_TOKEN" in text,
+                qualify_reply_prefix=lambda draft: "BLOCK" not in draft.text,
+            ),
+            WorkerPolicy(qualify_reply_prefix=async_prefix),
+        ),
+    )
+    assert abort_draft_prefix(dispatch, "fine text") is False
+    assert abort_draft_prefix(dispatch, "has ABORT_TOKEN here") is True
+
+    approved = asyncio.run(qualify_reply_prefix(dispatch, "OK SAFE prefix.", "tok-1", 1))
+    assert approved == ReplyQualification(True, safety_action=True)
+
+    rejected = asyncio.run(qualify_reply_prefix(dispatch, "OK BLOCK prefix.", "tok-2", 1))
+    assert rejected.approved is False
+
+
+# ---------------------------------------------------------------------------
+# 3. qualified_reply_outcome: direct_reply & attempt=2 refresh
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("verdict", "expected_text", "expected_safety"),
+    [
+        (ReplyQualification(True, safety_action=True), "Precomputed guidance.", True),
+        (ReplyQualification(False, replacement="Replaced guidance.", safety_action=True), "Replaced guidance.", True),
+        (ReplyQualification(False), "Safe fallback.", False),
+    ],
+)
+def test_direct_reply_skips_llm_and_still_qualifies(
+    verdict: ReplyQualification,
+    expected_text: str,
+    expected_safety: bool,
+) -> None:
+    llm_calls = 0
+    qualified_drafts: list[ReplyDraft] = []
+
+    async def generate(_dispatch: ReplyDispatch) -> str:
+        nonlocal llm_calls
+        llm_calls += 1
+        return "LLM should never be called."
+
+    async def qualify(draft: ReplyDraft) -> ReplyQualification:
+        qualified_drafts.append(draft)
+        return verdict
+
+    dispatch = ReplyDispatch(
+        _context(),
+        ReplyPolicyOverride(
+            direct_reply="Precomputed guidance.",
+            requires_draft_qualification=True,
+            fallback_reply="Safe fallback.",
+        ),
+        (WorkerPolicy(qualify_reply=qualify),),
+    )
+
+    async def run() -> tuple[str, bool]:
+        deadline = asyncio.get_running_loop().time() + 5.0
+        outcome = await qualified_reply_outcome(
+            dispatch, generate, lambda: dispatch, deadline=deadline
+        )
+        return outcome.text, outcome.safety_action
+
+    text, safety_action = asyncio.run(run())
+    assert llm_calls == 0
+    assert len(qualified_drafts) == 1
+    assert qualified_drafts[0].text == "Precomputed guidance."
+    assert text == expected_text
+    assert safety_action is expected_safety
+
+
+def test_direct_reply_without_qualification_skips_llm_and_qualifier() -> None:
+    llm_calls = 0
+    qualify_calls = 0
+
+    async def generate(_dispatch: ReplyDispatch) -> str:
+        nonlocal llm_calls
+        llm_calls += 1
+        return "LLM output."
+
+    async def qualify(_draft: ReplyDraft) -> bool:
+        nonlocal qualify_calls
+        qualify_calls += 1
+        return False
+
+    dispatch = ReplyDispatch(
+        _context(),
+        ReplyPolicyOverride(
+            direct_reply="Direct unverified copy.",
+            requires_draft_qualification=False,
+        ),
+        (WorkerPolicy(qualify_reply=qualify),),
+    )
+
+    async def run() -> str:
+        deadline = asyncio.get_running_loop().time() + 5.0
+        outcome = await qualified_reply_outcome(
+            dispatch, generate, lambda: dispatch, deadline=deadline
+        )
+        return outcome.text
+
+    assert asyncio.run(run()) == "Direct unverified copy."
+    assert llm_calls == 0
+    assert qualify_calls == 0
+
+
+def test_qualified_reply_outcome_passes_attempt_2_to_refresh() -> None:
+    seen_refresh_attempts: list[int] = []
+    seen_generate_attempts: list[int] = []
+
+    async def qualify(draft: ReplyDraft) -> bool:
+        return draft.attempt == 2 and draft.context.attempt == 2
+
+    def make_dispatch(attempt: Literal[1, 2]) -> ReplyDispatch:
+        return ReplyDispatch(
+            _context(attempt=attempt),
+            ReplyPolicyOverride(
+                extra_prompt_sections=("retry-clean",) if attempt == 2 else ("initial",),
+            ),
+            (WorkerPolicy(qualify_reply=qualify),),
+        )
+
+    async def refresh(attempt: Literal[1, 2]) -> ReplyDispatch:
+        seen_refresh_attempts.append(attempt)
+        return make_dispatch(attempt)
+
+    async def generate(effective: ReplyDispatch) -> str:
+        seen_generate_attempts.append(effective.context.attempt)
+        return f"Draft from attempt {effective.context.attempt}."
+
+    async def run() -> str:
+        deadline = asyncio.get_running_loop().time() + 5.0
+        outcome = await qualified_reply_outcome(
+            make_dispatch(1), generate, refresh, deadline=deadline
+        )
+        return outcome.text
+
+    assert asyncio.run(run()) == "Draft from attempt 2."
+    assert seen_generate_attempts == [1, 2]
+    assert seen_refresh_attempts == [2, 2]
+
+
+# ---------------------------------------------------------------------------
+# 4. OpenRouter ZDR SSE fail-closed verification
+# ---------------------------------------------------------------------------
+
+
+def _openrouter_route(
+    *,
+    model: str = "maker/model:exact",
+    tag: str = "azure",
+    provider_name: str | None = None,
+) -> LLMRoute:
+    return LLMRoute(
+        provider="openrouter",
+        model=model,
+        model_revision=model,
+        api_key="or-synthetic-key",
+        credential_ref="or-ref",
+        credential_generation="gen-1",
+        retention_policy="zero_retention",
+        provider_tag=tag,
+        provider_name=provider_name,
+        allow_opaque_failover=False,
+        route_id="route-or",
+        route_stamp="or:1:gen-1:1",
+    )
+
+
+def _openrouter_dispatch(
+    route: LLMRoute,
+    *,
+    usage_reports: list[LLMUsageReport] | None = None,
+) -> ReplyDispatch:
+    def admit(_ctx: ReplyPolicyContext, identity: ProviderIdentity) -> bool:
+        return (
+            identity.gateway_pinned
+            and identity.pinned_backend == route.provider_tag
+            and identity.resolved_model_revision == route.model_revision
+        )
+
+    return ReplyDispatch(
+        _context(),
+        ReplyPolicyOverride(
+            capture_policy=CapturePolicy(metadata_only=True, template_id="private"),
+            policy_revision="rev-1",
+            allow_opaque_failover=False,
+        ),
+        (
+            WorkerPolicy(
+                admit_provider=admit,
+                record_llm_usage=usage_reports.append if usage_reports is not None else None,
+            ),
+        ),
+    )
+
+
+def test_openrouter_sse_early_confirmation_streams_live_before_eof(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    route = _openrouter_route()
+    usage_reports: list[LLMUsageReport] = []
+    dispatch = _openrouter_dispatch(route, usage_reports=usage_reports)
+    monkeypatch.setattr(extensions, "worker_policies", lambda: dispatch.hooks)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    sent_requests: list[httpx.Request] = []
+    release_chunk_2 = asyncio.Event()
+
+    async def handle(
+        _transport: httpx.AsyncHTTPTransport, request: httpx.Request
+    ) -> httpx.Response:
+        sent_requests.append(request)
+        stream = _ChunkedByteStream(
+            [
+                (b": OPENROUTER PROCESSING\n\n", None),
+                (
+                    _sse_data(
+                        {
+                            "id": "gen-100",
+                            "model": "maker/model:exact",
+                            "provider": "Azure",
+                            "choices": [{"delta": {"content": "Hello "}}],
+                        }
+                    ),
+                    None,
+                ),
+                (
+                    _sse_data(
+                        {
+                            "id": "gen-100",
+                            "choices": [{"delta": {"content": "world."}}],
+                            "usage": {
+                                "prompt_tokens": 20,
+                                "completion_tokens": 5,
+                                "cost": 0.0012,
+                            },
+                        }
+                    ),
+                    release_chunk_2,
+                ),
+                (_sse_data("[DONE]"), None),
+            ]
+        )
+        return httpx.Response(
+            200, stream=stream, headers={"content-type": "text/event-stream"}
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+
+    received: list[str] = []
+
+    async def run() -> None:
+        with (
+            reply_dispatch_scope(dispatch),
+            llm_request_scope("acct-1", "chat"),
+        ):
+            async for delta in stream_policy_reply(
+                lambda: [{"role": "user", "content": "Hi"}], route
+            ):
+                received.append(delta)
+                if len(received) == 1:
+                    # First delta arrived while chunk 2 is still gated!
+                    assert not release_chunk_2.is_set()
+                    release_chunk_2.set()
+
+    asyncio.run(run())
+    assert received == ["Hello ", "world."]
+    [req] = sent_requests
+    body = json.loads(req.content)
+    assert body["stream"] is True
+    assert body["stream_options"] == {"include_usage": True}
+    assert body["provider"] == {
+        "only": ["azure"],
+        "order": ["azure"],
+        "allow_fallbacks": False,
+        "require_parameters": True,
+        "data_collection": "deny",
+        "zdr": True,
+    }
+    assert "models" not in body
+    assert "route" not in body
+    assert req.headers.get("x-openrouter-metadata") == "enabled"
+    assert len(usage_reports) == 1
+    assert usage_reports[0].input_tokens == 20
+    assert usage_reports[0].output_tokens == 5
+    assert usage_reports[0].reported_cost_usd is not None
+    assert abs(usage_reports[0].reported_cost_usd - 0.0012) < 1e-9
+
+
+def test_openrouter_sse_late_confirmation_buffers_until_metadata_chunk_then_flushes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    route = _openrouter_route(tag="amazon-bedrock/global")
+    dispatch = _openrouter_dispatch(route)
+    monkeypatch.setattr(extensions, "worker_policies", lambda: dispatch.hooks)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    yielded_source_chunks: list[int] = []
+
+    async def handle(
+        _transport: httpx.AsyncHTTPTransport, _request: httpx.Request
+    ) -> httpx.Response:
+        stream = _ChunkedByteStream(
+            [
+                (
+                    _sse_data(
+                        {
+                            "id": "gen-200",
+                            "model": "maker/model:exact",
+                            "choices": [{"delta": {"content": "Part one. "}}],
+                        }
+                    ),
+                    None,
+                ),
+                (
+                    _sse_data(
+                        {
+                            "id": "gen-200",
+                            "choices": [{"delta": {"content": "Part two."}}],
+                        }
+                    ),
+                    None,
+                ),
+                (
+                    _sse_data(
+                        {
+                            "id": "gen-200",
+                            "choices": [],
+                            "openrouter_metadata": {
+                                "selected": {
+                                    "model": "maker/model:exact",
+                                    "provider": "Amazon Bedrock",
+                                },
+                                "attempts": [
+                                    {
+                                        "model": "maker/model:exact",
+                                        "provider": "Amazon Bedrock",
+                                        "status": "succeeded",
+                                    }
+                                ],
+                            },
+                        }
+                    ),
+                    None,
+                ),
+                (_sse_data("[DONE]"), None),
+            ],
+            on_chunk_yielded=yielded_source_chunks,
+        )
+        return httpx.Response(
+            200, stream=stream, headers={"content-type": "text/event-stream"}
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+
+    observed_source_count_at_first_yield: list[int] = []
+    received: list[str] = []
+
+    async def run() -> None:
+        with reply_dispatch_scope(dispatch), llm_request_scope("acct-1", "chat"):
+            async for delta in stream_policy_reply(
+                lambda: [{"role": "user", "content": "Hi"}], route
+            ):
+                if not received:
+                    observed_source_count_at_first_yield.append(len(yielded_source_chunks))
+                received.append(delta)
+
+    asyncio.run(run())
+    assert received == ["Part one. ", "Part two."]
+    # Chunks 0, 1, and 2 (final metadata chunk) were all read BEFORE first yield!
+    assert observed_source_count_at_first_yield == [3]
+
+
+@pytest.mark.parametrize(
+    ("case", "chunks", "expected_exc"),
+    [
+        (
+            "missing_provider",
+            [
+                _sse_data({"id": "g1", "model": "maker/model:exact", "choices": [{"delta": {"content": "secret"}}]}),
+                _sse_data("[DONE]"),
+            ],
+            ProviderNotAdmitted,
+        ),
+        (
+            "missing_model",
+            [
+                _sse_data({"id": "g1", "provider": "Azure", "choices": [{"delta": {"content": "secret"}}]}),
+                _sse_data("[DONE]"),
+            ],
+            ProviderNotAdmitted,
+        ),
+        (
+            "requested_only_metadata_insufficient",
+            [
+                _sse_data({"id": "g1", "model": "maker/model:exact", "choices": [{"delta": {"content": "secret"}}]}),
+                _sse_data(
+                    {
+                        "id": "g1",
+                        "choices": [],
+                        "openrouter_metadata": {
+                            "requested": "maker/model:exact",
+                            "summary": "Azure",
+                            "candidates": [{"provider": "Azure"}],
+                        },
+                    }
+                ),
+                _sse_data("[DONE]"),
+            ],
+            ProviderNotAdmitted,
+        ),
+        (
+            "conflicting_attempt_in_metadata",
+            [
+                _sse_data({"id": "g1", "model": "maker/model:exact", "choices": [{"delta": {"content": "secret"}}]}),
+                _sse_data(
+                    {
+                        "id": "g1",
+                        "choices": [],
+                        "openrouter_metadata": {
+                            "selected": {"model": "maker/model:exact", "provider": "Azure"},
+                            "attempts": [
+                                {"model": "maker/model:exact", "provider": "OtherBackend", "status": "failed"},
+                                {"model": "maker/model:exact", "provider": "Azure", "status": "succeeded"},
+                            ],
+                        },
+                    }
+                ),
+                _sse_data("[DONE]"),
+            ],
+            ProviderNotAdmitted,
+        ),
+        (
+            "mismatched_model",
+            [
+                _sse_data({"id": "g1", "model": "other/model", "provider": "Azure", "choices": [{"delta": {"content": "bad"}}]}),
+                _sse_data("[DONE]"),
+            ],
+            ProviderNotAdmitted,
+        ),
+        (
+            "mismatched_provider",
+            [
+                _sse_data({"id": "g1", "model": "maker/model:exact", "provider": "WrongBackend", "choices": [{"delta": {"content": "bad"}}]}),
+                _sse_data("[DONE]"),
+            ],
+            ProviderNotAdmitted,
+        ),
+        (
+            "generation_id_switch",
+            [
+                _sse_data({"id": "g1", "model": "maker/model:exact", "choices": [{"delta": {"content": "part1"}}]}),
+                _sse_data({"id": "g2", "model": "maker/model:exact", "provider": "Azure", "choices": [{"delta": {"content": "part2"}}]}),
+                _sse_data("[DONE]"),
+            ],
+            ProviderNotAdmitted,
+        ),
+        (
+            "error_chunk",
+            [
+                _sse_data({"id": "g1", "model": "maker/model:exact", "choices": [{"delta": {"content": "part1"}}]}),
+                _sse_data({"error": {"code": 502, "message": "upstream failure"}}),
+            ],
+            ProviderRequestFailed,
+        ),
+    ],
+)
+def test_openrouter_sse_fails_closed_with_zero_unconfirmed_deltas(
+    case: str,
+    chunks: list[bytes],
+    expected_exc: type[Exception],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del case
+    route = _openrouter_route()
+    dispatch = _openrouter_dispatch(route)
+    monkeypatch.setattr(extensions, "worker_policies", lambda: dispatch.hooks)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    async def handle(
+        _transport: httpx.AsyncHTTPTransport, _request: httpx.Request
+    ) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_ChunkedByteStream([(chunk, None) for chunk in chunks]),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    emitted: list[str] = []
+
+    async def run() -> None:
+        with reply_dispatch_scope(dispatch), llm_request_scope("acct-1", "chat"):
+            async for delta in stream_policy_reply(
+                lambda: [{"role": "user", "content": "Hi"}], route
+            ):
+                emitted.append(delta)
+
+    with pytest.raises(expected_exc):
+        asyncio.run(run())
+    assert emitted == []
+
+
+def test_openrouter_sse_aborts_on_midstream_provider_drift_before_bad_delta(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    route = _openrouter_route()
+    dispatch = _openrouter_dispatch(route)
+    monkeypatch.setattr(extensions, "worker_policies", lambda: dispatch.hooks)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    async def handle(
+        _transport: httpx.AsyncHTTPTransport, _request: httpx.Request
+    ) -> httpx.Response:
+        chunks = [
+            _sse_data({"id": "g1", "model": "maker/model:exact", "provider": "Azure", "choices": [{"delta": {"content": "good "}}]}),
+            _sse_data({"id": "g1", "model": "maker/model:exact", "provider": "Other", "choices": [{"delta": {"content": "bad"}}]}),
+            _sse_data("[DONE]"),
+        ]
+        return httpx.Response(
+            200,
+            stream=_ChunkedByteStream([(c, None) for c in chunks]),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    emitted: list[str] = []
+
+    async def run() -> None:
+        with reply_dispatch_scope(dispatch), llm_request_scope("acct-1", "chat"):
+            async for delta in stream_policy_reply(
+                lambda: [{"role": "user", "content": "Hi"}], route
+            ):
+                emitted.append(delta)
+
+    with pytest.raises(ProviderNotAdmitted):
+        asyncio.run(run())
+    assert emitted == ["good "]
+
+
+def test_openrouter_sse_enforces_unconfirmed_buffer_byte_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    route = _openrouter_route()
+    dispatch = _openrouter_dispatch(route)
+    monkeypatch.setattr(extensions, "worker_policies", lambda: dispatch.hooks)
+    endpoint = "https://openrouter.ai/api/v1/chat/completions"
+
+    async def handle(
+        _transport: httpx.AsyncHTTPTransport, _request: httpx.Request
+    ) -> httpx.Response:
+        chunks = [
+            _sse_data({"id": "g1", "model": "maker/model:exact", "choices": [{"delta": {"content": "x" * 64}}]}),
+            _sse_data({"id": "g1", "model": "maker/model:exact", "provider": "Azure", "choices": [{"delta": {"content": "y"}}]}),
+            _sse_data("[DONE]"),
+        ]
+        return httpx.Response(
+            200,
+            stream=_ChunkedByteStream([(c, None) for c in chunks]),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    emitted: list[str] = []
+
+    async def run() -> None:
+        with reply_dispatch_scope(dispatch), llm_request_scope("acct-1", "chat"):
+            check_completion_policy(endpoint, route, api_key=route.api_key)
+            async for delta in stream_complete_with_metadata(
+                endpoint,
+                {"messages": [{"role": "user", "content": "Hi"}]},
+                headers={"Authorization": f"Bearer {route.api_key}"},
+                route=route,
+                max_unconfirmed_bytes=32,
+            ):
+                emitted.append(delta)
+
+    with pytest.raises(ProviderNotAdmitted):
+        asyncio.run(run())
+    assert emitted == []
+
+
+def test_non_pinned_route_streams_without_provider_field(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    route = LLMRoute(
+        provider="openai_compatible",
+        model="compat-model",
+        model_revision="compat-model",
+        api_key="compat-key",
+        base_url="https://compat.invalid/v1",
+        credential_ref="compat-ref",
+        credential_generation="g1",
+        retention_policy="zero_retention",
+    )
+    dispatch = ReplyDispatch(
+        _context(),
+        ReplyPolicyOverride(
+            capture_policy=CapturePolicy(metadata_only=True, template_id="compat"),
+            policy_revision="r1",
+        ),
+        (
+            WorkerPolicy(
+                admit_provider=lambda _ctx, ident: ident.endpoint == "https://compat.invalid/v1/chat/completions",
+            ),
+        ),
+    )
+    monkeypatch.setattr(extensions, "worker_policies", lambda: dispatch.hooks)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    async def handle(
+        _transport: httpx.AsyncHTTPTransport, _request: httpx.Request
+    ) -> httpx.Response:
+        chunks = [
+            _sse_data({"id": "c1", "model": "compat-model", "choices": [{"delta": {"content": "Hi "}}]}),
+            _sse_data({"id": "c1", "choices": [{"delta": {"content": "there."}}]}),
+            _sse_data("[DONE]"),
+        ]
+        return httpx.Response(
+            200,
+            stream=_ChunkedByteStream([(c, None) for c in chunks]),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    emitted: list[str] = []
+
+    async def run() -> None:
+        with reply_dispatch_scope(dispatch), llm_request_scope("acct-1", "chat"):
+            async for delta in stream_policy_reply(
+                lambda: [{"role": "user", "content": "Hello"}], route
+            ):
+                emitted.append(delta)
+
+    asyncio.run(run())
+    assert emitted == ["Hi ", "there."]
+
+
+# ---------------------------------------------------------------------------
+# 5. Anthropic direct SSE & effort: "low" parity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("thinking_mode", "expect_effort_low"),
+    [("default", True), ("off", True), ("adaptive", False)],
+)
+def test_anthropic_complete_and_stream_policy_reply_set_effort_low_parity(
+    thinking_mode: Literal["default", "off", "adaptive"],
+    expect_effort_low: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = "claude-opus-5-5"
+    route = LLMRoute(
+        provider="anthropic",
+        model=model,
+        model_revision=model,
+        api_key="ant-key",
+        base_url="https://anthropic.invalid",
+        credential_ref="ant-ref",
+        credential_generation="g1",
+        retention_policy="zero_retention",
+        thinking_mode=thinking_mode,
+    )
+    usage_reports: list[LLMUsageReport] = []
+    dispatch = ReplyDispatch(
+        _context(),
+        ReplyPolicyOverride(
+            capture_policy=CapturePolicy(metadata_only=True, template_id="ant"),
+            policy_revision="r1",
+        ),
+        (
+            WorkerPolicy(
+                admit_provider=lambda _ctx, ident: ident.resolved_model_revision == model,
+                record_llm_usage=usage_reports.append,
+            ),
+        ),
+    )
+    monkeypatch.setattr(extensions, "worker_policies", lambda: dispatch.hooks)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    sent_bodies: list[dict[str, object]] = []
+
+    async def handle(
+        _transport: httpx.AsyncHTTPTransport, request: httpx.Request
+    ) -> httpx.Response:
+        body = json.loads(request.content)
+        sent_bodies.append(body)
+        if body.get("stream"):
+            sse = _anthropic_sse(
+                [
+                    {
+                        "type": "message_start",
+                        "message": {
+                            "id": "msg_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "model": model,
+                            "content": [],
+                            "usage": {
+                                "input_tokens": 30,
+                                "cache_creation_input_tokens": 4,
+                                "cache_read_input_tokens": 6,
+                                "output_tokens": 0,
+                            },
+                        },
+                    },
+                    {
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {"type": "thinking", "thinking": ""},
+                    },
+                    {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {"type": "thinking_delta", "thinking": "private chain"},
+                    },
+                    {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {"type": "signature_delta", "signature": "sig-123"},
+                    },
+                    {"type": "content_block_stop", "index": 0},
+                    {
+                        "type": "content_block_start",
+                        "index": 1,
+                        "content_block": {"type": "text", "text": ""},
+                    },
+                    {
+                        "type": "content_block_delta",
+                        "index": 1,
+                        "delta": {"type": "text_delta", "text": "Calm "},
+                    },
+                    {
+                        "type": "content_block_delta",
+                        "index": 1,
+                        "delta": {"type": "text_delta", "text": "reply."},
+                    },
+                    {"type": "content_block_stop", "index": 1},
+                    {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "end_turn"},
+                        "usage": {"output_tokens": 12},
+                    },
+                    {"type": "message_stop"},
+                ]
+            )
+            return httpx.Response(
+                200,
+                stream=_ChunkedByteStream([(sse, None)]),
+                headers={"content-type": "text/event-stream"},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": model,
+                "content": [{"type": "text", "text": "Calm reply."}],
+                "usage": {"input_tokens": 30, "output_tokens": 12},
+            },
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    streamed: list[str] = []
+
+    async def run() -> str:
+        with reply_dispatch_scope(dispatch), llm_request_scope("acct-1", "chat"):
+            completed = await complete_policy_reply(
+                lambda: [
+                    {"role": "system", "content": "Be calm."},
+                    {"role": "user", "content": "Hello"},
+                ],
+                route,
+            )
+            async for delta in stream_policy_reply(
+                lambda: [
+                    {"role": "system", "content": "Be calm."},
+                    {"role": "user", "content": "Hello"},
+                ],
+                route,
+            ):
+                streamed.append(delta)
+            return completed
+
+    assert asyncio.run(run()) == "Calm reply."
+    assert streamed == ["Calm ", "reply."]
+    assert len(sent_bodies) == 2
+    for body in sent_bodies:
+        assert body["thinking"] == {"type": "adaptive"}
+        if expect_effort_low:
+            assert body.get("output_config") == {"effort": "low"}
+        else:
+            assert "output_config" not in body
+    assert sent_bodies[1]["stream"] is True
+    # Usage recorded from message_start + message_delta on streaming call
+    stream_usage = usage_reports[-1]
+    assert stream_usage.input_tokens == 30
+    assert stream_usage.output_tokens == 12
+    assert stream_usage.cache_creation_tokens == 4
+    assert stream_usage.cache_read_tokens == 6
+
+
+@pytest.mark.parametrize(
+    ("case", "events", "expected_exc"),
+    [
+        (
+            "wrong_model_in_message_start",
+            [
+                {"type": "message_start", "message": {"id": "m1", "model": "claude-other"}},
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "no"}},
+                {"type": "message_stop"},
+            ],
+            ProviderNotAdmitted,
+        ),
+        (
+            "delta_before_message_start",
+            [
+                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "no"}},
+                {"type": "message_stop"},
+            ],
+            ProviderNotAdmitted,
+        ),
+        (
+            "truncated_without_message_stop",
+            [
+                {"type": "message_start", "message": {"id": "m1", "model": "claude-opus-5-5"}},
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "partial"}},
+            ],
+            ProviderRequestFailed,
+        ),
+        (
+            "error_event",
+            [
+                {"type": "message_start", "message": {"id": "m1", "model": "claude-opus-5-5"}},
+                {"type": "error", "error": {"type": "overloaded_error", "message": "busy"}},
+            ],
+            ProviderRequestFailed,
+        ),
+    ],
+)
+def test_anthropic_sse_fails_closed_on_model_mismatch_or_truncation(
+    case: str,
+    events: list[dict[str, object]],
+    expected_exc: type[Exception],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = "claude-opus-5-5"
+    route = LLMRoute(
+        provider="anthropic",
+        model=model,
+        model_revision=model,
+        api_key="ant-key",
+        base_url="https://anthropic.invalid",
+        credential_ref="ant-ref",
+        credential_generation="g1",
+        retention_policy="zero_retention",
+    )
+    dispatch = ReplyDispatch(
+        _context(),
+        ReplyPolicyOverride(
+            capture_policy=CapturePolicy(metadata_only=True, template_id="ant"),
+            policy_revision="r1",
+        ),
+        (WorkerPolicy(admit_provider=lambda _ctx, ident: ident.resolved_model_revision == model),),
+    )
+    monkeypatch.setattr(extensions, "worker_policies", lambda: dispatch.hooks)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    async def handle(
+        _transport: httpx.AsyncHTTPTransport, _request: httpx.Request
+    ) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_ChunkedByteStream([(_anthropic_sse(events), None)]),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    emitted: list[str] = []
+
+    async def run() -> None:
+        with reply_dispatch_scope(dispatch), llm_request_scope("acct-1", "chat"):
+            async for delta in stream_policy_reply(
+                lambda: [{"role": "user", "content": "Hello"}], route
+            ):
+                emitted.append(delta)
+
+    with pytest.raises(expected_exc):
+        asyncio.run(run())
+    if case in ("wrong_model_in_message_start", "delta_before_message_start"):
+        assert emitted == []
+
+
+def test_stream_policy_reply_blocks_revoked_route_before_http_send(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.extensions import InferenceRouteUnavailable
+
+    route = _openrouter_route()
+    dispatch = ReplyDispatch(
+        _context(),
+        ReplyPolicyOverride(
+            capture_policy=CapturePolicy(metadata_only=True, template_id="private"),
+            policy_revision="rev-1",
+            allow_opaque_failover=False,
+        ),
+        (
+            WorkerPolicy(
+                admit_provider=lambda _ctx, _ident: True,
+                is_route_current=lambda _acct, _slot, _stamp: False,
+            ),
+        ),
+    )
+    monkeypatch.setattr(extensions, "worker_policies", lambda: dispatch.hooks)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+    sent: list[httpx.Request] = []
+
+    async def handle(
+        _transport: httpx.AsyncHTTPTransport, request: httpx.Request
+    ) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, text="data: [DONE]\n\n")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+
+    async def run() -> None:
+        with reply_dispatch_scope(dispatch), llm_request_scope("acct-1", "chat"):
+            async for _delta in stream_policy_reply(
+                lambda: [{"role": "user", "content": "Hi"}], route
+            ):
+                pass
+
+    with pytest.raises(InferenceRouteUnavailable, match="route_revoked"):
+        asyncio.run(run())
+    assert sent == []
+

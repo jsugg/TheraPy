@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
 import httpx
@@ -28,6 +28,7 @@ from therapy.dialogue.dispatch import (
 from therapy.dialogue.llm_transport import (
     current_request_scope,
     denial_from_response,
+    open_completion_stream,
     post_completion,
 )
 from therapy.dialogue.policy import (
@@ -41,6 +42,10 @@ from therapy.dialogue.policy_completion import (
     check_completion_policy,
     complete_with_metadata,
     messages_with_metadata,
+    stream_anthropic_sse_response,
+    stream_complete_with_metadata,
+    stream_messages_with_metadata,
+    stream_openai_sse_response,
 )
 from therapy.dialogue.styles import DEFAULT_CONVERSATION_STYLE, ConversationStyle
 from therapy.extensions import (
@@ -153,6 +158,9 @@ class _DeterministicResponder:
         del messages
         return "I'm with you. What feels most useful to notice here?"
 
+    async def stream_messages(self, messages: list[Message]) -> AsyncIterator[str]:
+        yield await self.complete_messages(messages)
+
 
 class _AnthropicResponder:
     """Claude over the Anthropic Messages API, request/response.
@@ -258,6 +266,63 @@ class _AnthropicResponder:
             block.text for block in message.content if block.type == "text"
         ).strip()
 
+    async def stream_messages(self, messages: list[Message]) -> AsyncIterator[str]:
+        system = "\n\n".join(message["content"] for message in messages if message["role"] == "system")
+        conversation = [message for message in messages if message["role"] in ("user", "assistant")]
+        route = self._route
+        max_tokens = (route.max_tokens if route else None) or 1_024
+        if active_metadata_capture.get() is not None or route is not None:
+            if route is not None:
+                self.check_policy()
+            identity = active_admitted_provider.get()
+            if identity is None:
+                raise ProviderNotAdmitted("Provider admission denied")
+            async for delta in stream_messages_with_metadata(
+                identity.endpoint, system, conversation, max_tokens=max_tokens, route=route,
+            ):
+                yield delta
+            return
+        key = llm_key("anthropic")
+        if not key:
+            raise InferenceRouteUnavailable("credential_unavailable")
+        thinking = os.getenv("THERAPY_LLM_THINKING_MODE", "off")
+        payload: dict[str, object] = {
+            "model": self._model,
+            "system": system,
+            "messages": conversation,
+            "max_tokens": max_tokens,
+            "stream": True,
+        }
+        if llm_defaults.anthropic_thinking_always_on(self._model):
+            payload["thinking"] = {"type": "adaptive"}
+            if thinking != "adaptive":
+                payload["output_config"] = {"effort": "low"}
+        elif thinking == "adaptive":
+            payload["thinking"] = {"type": "adaptive"}
+        headers = {
+            "x-api-key": key,
+            "anthropic-version": "2023-06-01",
+            "accept": "text/event-stream",
+        }
+        try:
+            async with open_completion_stream(self._endpoint, payload, headers, route=None) as response:
+                async for delta in stream_anthropic_sse_response(
+                    response, self._endpoint, payload,
+                    expected_model=self._model, route=None,
+                ):
+                    yield delta
+        except (
+            ProviderNotAdmitted,
+            ProviderQuotaOrAuthError,
+            InferenceRouteUnavailable,
+            ProviderRequestFailed,
+        ):
+            raise
+        except httpx.HTTPStatusError as exc:
+            raise ProviderRequestFailed(exc.response.status_code) from None
+        except Exception:
+            raise ProviderRequestFailed(None) from None
+
 
 class _OpenAICompatibleResponder:
     """OpenRouter or Ollama over the OpenAI chat-completions surface they share.
@@ -333,6 +398,50 @@ class _OpenAICompatibleResponder:
             raise failure
         assert response is not None
         return str(response.json()["choices"][0]["message"]["content"]).strip()
+
+    async def stream_messages(self, messages: list[Message]) -> AsyncIterator[str]:
+        route = self._route
+        endpoint = self._base_url.rstrip("/") + "/chat/completions"
+        payload: dict[str, object] = {"model": self._model, "messages": messages}
+        if self._thinking_off:
+            payload["reasoning_effort"] = "none"
+        if self._max_tokens is not None:
+            payload["max_tokens"] = self._max_tokens
+        api_key = route.api_key if route is not None else self._api_key
+        if route is not None and route.credential_ref is not None and not api_key:
+            raise InferenceRouteUnavailable("credential_unavailable")
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        if active_metadata_capture.get() is not None or route is not None:
+            if route is not None:
+                self.check_policy()
+            async for delta in stream_complete_with_metadata(
+                endpoint, payload, headers=headers, route=route,
+            ):
+                yield delta
+            return
+        stream_payload = {**payload, "stream": True}
+        if not self._thinking_off:
+            stream_payload["stream_options"] = {"include_usage": True}
+        try:
+            async with open_completion_stream(
+                endpoint, stream_payload, headers, route=None, ollama_compat=self._thinking_off,
+            ) as response:
+                async for delta in stream_openai_sse_response(
+                    response, endpoint, stream_payload,
+                    identity=None, route=None, ollama_compat=self._thinking_off,
+                ):
+                    yield delta
+        except (
+            ProviderNotAdmitted,
+            ProviderQuotaOrAuthError,
+            InferenceRouteUnavailable,
+            ProviderRequestFailed,
+        ):
+            raise
+        except httpx.HTTPStatusError as exc:
+            raise ProviderRequestFailed(exc.response.status_code) from None
+        except Exception:
+            raise ProviderRequestFailed(None) from None
 
 
 def make_text_responder(route: LLMRoute | None = None) -> _DeterministicResponder | _AnthropicResponder | _OpenAICompatibleResponder:
@@ -411,4 +520,21 @@ async def complete_policy_reply(
     return await responder.complete_messages(messages())
 
 
-__all__ = ["Message", "TextResponder", "make_text_responder", "system_text"]
+async def stream_policy_reply(
+    messages: Callable[[], list[Message]], route: LLMRoute | None = None,
+) -> AsyncIterator[str]:
+    responder = make_text_responder() if route is None else make_text_responder(route)
+    if route is None:
+        responder.check_policy()
+    async for delta in responder.stream_messages(messages()):
+        yield delta
+
+
+__all__ = [
+    "Message",
+    "TextResponder",
+    "complete_policy_reply",
+    "make_text_responder",
+    "stream_policy_reply",
+    "system_text",
+]

@@ -29,7 +29,7 @@ from therapy.inference_routing import (
     require_credential,
     require_route_current,
 )
-from therapy.llm_compat import post_ollama_completion
+from therapy.llm_compat import post_ollama_completion, rejects_reasoning_effort
 from therapy.observability.telemetry import outbound_tls_context
 
 
@@ -250,3 +250,115 @@ async def post_completion(
             await asyncio.to_thread(report_provider_status, "llm", ref, generation, denial)
             raise denial
     raise AssertionError("Completion attempt did not settle")
+
+
+async def record_stream_usage(
+    endpoint: str,
+    payload: dict[str, object],
+    *,
+    route: LLMRoute | None,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    cache_creation_tokens: int = 0,
+    cache_read_tokens: int = 0,
+    reported_cost_usd: float | None = None,
+    ollama_compat: bool = False,
+) -> None:
+    scope = _request_scope.get()
+    ref = route.credential_ref if route else default_credential_ref("llm")
+    model = route.model if route else payload.get("model")
+    cost = (
+        float(reported_cost_usd)
+        if reported_cost_usd is not None and math.isfinite(reported_cost_usd)
+        else None
+    )
+    report = LLMUsageReport(
+        account_id=scope.account_id if scope else "default",
+        purpose=scope.purpose if scope else "background",
+        provider=route.provider if route else _completion_provider(
+            httpx.URL(endpoint), ollama=ollama_compat,
+        ),
+        model=model if isinstance(model, str) else "",
+        credential_ref=ref,
+        route_id=route.route_id if route else "",
+        input_tokens=_token_count(input_tokens),
+        output_tokens=_token_count(output_tokens),
+        cache_creation_tokens=_token_count(cache_creation_tokens),
+        cache_read_tokens=_token_count(cache_read_tokens),
+        reported_cost_usd=cost,
+    )
+    try:
+        await asyncio.to_thread(report_llm_usage, report)
+    except Exception:
+        pass
+
+
+@asynccontextmanager
+async def open_completion_stream(
+    endpoint: str,
+    payload: dict[str, object],
+    headers: dict[str, str] | None,
+    *,
+    route: LLMRoute | None,
+    ollama_compat: bool = False,
+) -> AsyncGenerator[httpx.Response]:
+    """Open an SSE completion stream through the pooled route-bound HTTP client."""
+    scope = _request_scope.get()
+    ref = route.credential_ref if route else default_credential_ref("llm")
+    generation = route.credential_generation if route else ""
+
+    async def before_send() -> None:
+        await asyncio.to_thread(require_credential, "llm", ref, generation)
+        if scope is not None:
+            await asyncio.to_thread(
+                require_route_current,
+                scope.account_id,
+                scope.purpose,
+                route.route_stamp if route is not None else "",
+            )
+
+    request_payload = dict(payload)
+    async with _http_client(route, endpoint) as http:
+        for attempt in range(2):
+            await before_send()
+            async with http.stream(
+                "POST", endpoint, json=request_payload, headers=headers
+            ) as response:
+                if ollama_compat and response.status_code == 400:
+                    await response.aread()
+                    if rejects_reasoning_effort(response):
+                        fallback_payload = dict(request_payload)
+                        fallback_payload.pop("reasoning_effort", None)
+                        await before_send()
+                        async with http.stream(
+                            "POST", endpoint, json=fallback_payload, headers=headers
+                        ) as retry_response:
+                            retry_denial = denial_from_response(retry_response)
+                            if retry_denial is not None:
+                                await asyncio.to_thread(
+                                    report_provider_status, "llm", ref, generation, retry_denial
+                                )
+                                raise retry_denial
+                            retry_response.raise_for_status()
+                            yield retry_response
+                            return
+                denial = denial_from_response(response)
+                if denial is None:
+                    response.raise_for_status()
+                    yield response
+                    return
+                delay = denial.retry_after_s
+                remaining = (
+                    scope.deadline - asyncio.get_running_loop().time()
+                    if scope and scope.deadline
+                    else 0.0
+                )
+                if attempt == 0 and denial.status == 429 and delay is not None and delay <= 5 and delay < remaining:
+                    retry_delay = delay
+                else:
+                    await asyncio.to_thread(
+                        report_provider_status, "llm", ref, generation, denial
+                    )
+                    raise denial
+            await asyncio.sleep(retry_delay)
+    raise AssertionError("Streaming completion attempt did not settle")

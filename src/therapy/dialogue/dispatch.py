@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import uuid
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Protocol, cast
 
 from therapy import extensions
 from therapy.extensions import (
+    EgressGateMode,
     InferenceRouteUnavailable,
     ProviderIdentity,
     ProviderQuotaOrAuthError,
@@ -40,6 +42,7 @@ class ReplyDispatch:
 
 def resolve_reply_dispatch(context: ReplyPolicyContext) -> ReplyDispatch | None:
     selected: ReplyPolicyOverride | None = None
+    selected_owner: WorkerPolicy | None = None
     hooks: list[WorkerPolicy] = []
     for hook in extensions.worker_policies():
         if hook.reply_policy is not None:
@@ -49,10 +52,53 @@ def resolve_reply_dispatch(context: ReplyPolicyContext) -> ReplyDispatch | None:
             if selected is not None:
                 raise ProviderNotAdmitted("Multiple reply overrides apply")
             selected = override
-        elif hook.qualify_reply is None and hook.admit_provider is None:
+            selected_owner = hook
+        elif (
+            hook.qualify_reply is None
+            and hook.qualify_reply_prefix is None
+            and hook.abort_draft_prefix is None
+            and hook.admit_provider is None
+        ):
             continue
         hooks.append(hook)
-    return ReplyDispatch(context, selected or ReplyPolicyOverride(), tuple(hooks)) if hooks else None
+    if not hooks:
+        return None
+    override = selected or ReplyPolicyOverride()
+    other_hooks = tuple(hook for hook in hooks if hook is not selected_owner)
+    force_qualification = any(
+        hook.qualify_reply is not None or hook.qualify_reply_prefix is not None
+        for hook in other_hooks
+    )
+    all_hooks_agree = selected_owner is not None and not other_hooks
+    requires_qualification = override.requires_draft_qualification or force_qualification
+    allow_speculative_tts = (
+        override.allow_speculative_tts
+        and all_hooks_agree
+        and override.direct_reply is None
+    )
+    egress_gate_mode: EgressGateMode = (
+        override.egress_gate_mode
+        if all_hooks_agree and override.direct_reply is None
+        else "whole"
+    )
+    if (
+        egress_gate_mode == "prefix_g2"
+        and requires_qualification
+        and any(hook.qualify_reply is not None and hook.qualify_reply_prefix is None for hook in hooks)
+    ):
+        egress_gate_mode = "whole"
+    if (
+        requires_qualification != override.requires_draft_qualification
+        or allow_speculative_tts != override.allow_speculative_tts
+        or egress_gate_mode != override.egress_gate_mode
+    ):
+        override = replace(
+            override,
+            requires_draft_qualification=requires_qualification,
+            allow_speculative_tts=allow_speculative_tts,
+            egress_gate_mode=egress_gate_mode,
+        )
+    return ReplyDispatch(context, override, tuple(hooks))
 
 
 active_reply_dispatch: ContextVar[ReplyDispatch | None] = ContextVar(
@@ -126,6 +172,43 @@ async def qualify_reply(
     return ReplyQualification(True, safety_action=safety_action)
 
 
+def abort_draft_prefix(dispatch: ReplyDispatch, prefix: str) -> bool:
+    """Run synchronous, no-I/O draft-prefix abort predicates across hooks."""
+    for hook in dispatch.hooks:
+        if hook.abort_draft_prefix is None:
+            continue
+        if hook.abort_draft_prefix(dispatch.context, prefix):
+            return True
+    return False
+
+
+async def qualify_reply_prefix(
+    dispatch: ReplyDispatch, text: str, attempt_token: str, attempt: Literal[1, 2],
+) -> ReplyQualification:
+    if not text.strip():
+        return ReplyQualification(False)
+    if dispatch.override.requires_draft_qualification and any(
+        hook.qualify_reply is not None and hook.qualify_reply_prefix is None
+        for hook in dispatch.hooks
+    ):
+        return ReplyQualification(False)
+    draft = ReplyDraft(dispatch.context, text, attempt_token, attempt)
+    safety_action = False
+    with reply_dispatch_scope(dispatch):
+        for hook in dispatch.hooks:
+            if hook.qualify_reply_prefix is None:
+                continue
+            raw = hook.qualify_reply_prefix(draft)
+            result = await raw if isinstance(raw, Awaitable) else raw
+            if isinstance(result, ReplyQualification):
+                if not result.approved:
+                    return result
+                safety_action |= result.safety_action
+            elif not result:
+                return ReplyQualification(False)
+    return ReplyQualification(True, safety_action=safety_action)
+
+
 _REPLY_FALLBACKS = {
     "en": "I'm here with you. Can you tell me what you need most right now?",
     "es": "Sigo aquí contigo. ¿Qué es lo que más necesitas ahora?",
@@ -158,10 +241,70 @@ class QualifiedReply:
     safety_action: bool = False
 
 
+class _KeywordAttemptRefresh(Protocol):
+    def __call__(
+        self, *, attempt: Literal[1, 2],
+    ) -> ReplyDispatch | None | Awaitable[ReplyDispatch | None]: ...
+
+
+type ReplyDispatchRefresh = (
+    Callable[[], ReplyDispatch | None | Awaitable[ReplyDispatch | None]]
+    | Callable[[Literal[1, 2]], ReplyDispatch | None | Awaitable[ReplyDispatch | None]]
+    | _KeywordAttemptRefresh
+)
+
+
+def refresh_accepts_attempt(
+    refresh: Callable[..., object],
+) -> Literal["none", "positional", "keyword"]:
+    try:
+        signature = inspect.signature(refresh)
+    except (TypeError, ValueError):
+        return "none"
+    params = list(signature.parameters.values())
+    if not params:
+        return "none"
+    for param in params:
+        if param.name == "attempt":
+            if param.kind == inspect.Parameter.POSITIONAL_ONLY:
+                return "positional"
+            return "keyword"
+    if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params):
+        return "keyword"
+    if any(
+        param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.VAR_POSITIONAL,
+        )
+        for param in params
+    ):
+        return "positional"
+    return "none"
+
+
+async def invoke_dispatch_refresh(
+    refresh: ReplyDispatchRefresh, attempt: Literal[1, 2],
+) -> ReplyDispatch | None:
+    mode = refresh_accepts_attempt(refresh)
+    raw_refresh = cast(
+        Callable[..., ReplyDispatch | None | Awaitable[ReplyDispatch | None]], refresh
+    )
+    if mode == "keyword":
+        refreshed = raw_refresh(attempt=attempt)
+    elif mode == "positional":
+        refreshed = raw_refresh(attempt)
+    else:
+        refreshed = raw_refresh()
+    if isinstance(refreshed, Awaitable):
+        return await refreshed
+    return refreshed
+
+
 async def qualified_reply(
     dispatch: ReplyDispatch,
     generate: Callable[[ReplyDispatch], Awaitable[str]],
-    refresh: Callable[[], ReplyDispatch | None | Awaitable[ReplyDispatch | None]],
+    refresh: ReplyDispatchRefresh,
     *,
     deadline: float,
 ) -> str:
@@ -171,7 +314,7 @@ async def qualified_reply(
 async def qualified_reply_outcome(
     dispatch: ReplyDispatch,
     generate: Callable[[ReplyDispatch], Awaitable[str]],
-    refresh: Callable[[], ReplyDispatch | None | Awaitable[ReplyDispatch | None]],
+    refresh: ReplyDispatchRefresh,
     *,
     deadline: float,
 ) -> QualifiedReply:
@@ -181,19 +324,55 @@ async def qualified_reply_outcome(
         async with asyncio.timeout_at(deadline):
             for attempt in (1, 2):
                 attempt_token = uuid.uuid4().hex
+                if dispatch.override.direct_reply is not None:
+                    candidate = dispatch.override.direct_reply
+                    if not candidate.strip():
+                        return QualifiedReply(reply_fallback(dispatch.context.locale, dispatch), safety_action)
+                    if dispatch.override.requires_draft_qualification:
+                        result = await qualify_reply(dispatch, candidate, attempt_token, attempt)
+                    else:
+                        result = ReplyQualification(True)
+                    refreshed = await invoke_dispatch_refresh(refresh, attempt)
+                    if refreshed is None:
+                        return QualifiedReply(reply_fallback(dispatch.context.locale), safety_action)
+                    if refreshed.context == dispatch.context and refreshed.override == dispatch.override:
+                        if result.approved:
+                            return QualifiedReply(candidate, safety_action or result.safety_action)
+                        if result.replacement and result.replacement.strip():
+                            return QualifiedReply(result.replacement, safety_action or result.safety_action)
+                        return QualifiedReply(reply_fallback(dispatch.context.locale, dispatch), safety_action)
+                    if attempt == 1 and refresh_accepts_attempt(refresh) != "none":
+                        refreshed = await invoke_dispatch_refresh(refresh, 2)
+                        if refreshed is None:
+                            return QualifiedReply(reply_fallback(dispatch.context.locale), safety_action)
+                    dispatch = refreshed
+                    safety_action |= dispatch.override.safety_action
+                    continue
+
                 with reply_dispatch_scope(dispatch):
                     draft = await generate(dispatch)
-                result = await qualify_reply(dispatch, draft, attempt_token, attempt)
-                refreshed = refresh()
-                if isinstance(refreshed, Awaitable):
-                    refreshed = await refreshed
-                if refreshed is None:
-                    return QualifiedReply(reply_fallback(dispatch.context.locale), safety_action)
-                if refreshed.context == dispatch.context and refreshed.override == dispatch.override:
-                    if result.approved:
-                        return QualifiedReply(draft, safety_action or result.safety_action)
-                    if result.replacement and result.replacement.strip():
-                        return QualifiedReply(result.replacement, safety_action or result.safety_action)
+                if dispatch.override.requires_draft_qualification:
+                    result = await qualify_reply(dispatch, draft, attempt_token, attempt)
+                else:
+                    result = ReplyQualification(bool(draft.strip()))
+                can_publish = result.approved or bool(result.replacement and result.replacement.strip())
+                if can_publish:
+                    refreshed = await invoke_dispatch_refresh(refresh, attempt)
+                    if refreshed is None:
+                        return QualifiedReply(reply_fallback(dispatch.context.locale), safety_action)
+                    if refreshed.context == dispatch.context and refreshed.override == dispatch.override:
+                        if result.approved:
+                            return QualifiedReply(draft, safety_action or result.safety_action)
+                        if result.replacement and result.replacement.strip():
+                            return QualifiedReply(result.replacement, safety_action or result.safety_action)
+                    if attempt == 1 and refresh_accepts_attempt(refresh) != "none":
+                        refreshed = await invoke_dispatch_refresh(refresh, 2)
+                        if refreshed is None:
+                            return QualifiedReply(reply_fallback(dispatch.context.locale), safety_action)
+                else:
+                    refreshed = await invoke_dispatch_refresh(refresh, 2)
+                    if refreshed is None:
+                        return QualifiedReply(reply_fallback(dispatch.context.locale), safety_action)
                 dispatch = refreshed
                 safety_action |= dispatch.override.safety_action
     except (InferenceRouteUnavailable, ProviderQuotaOrAuthError):
