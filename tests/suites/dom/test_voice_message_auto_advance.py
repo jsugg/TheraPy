@@ -223,6 +223,12 @@ def test_consecutive_voice_messages_auto_advance_across_roles_and_dividers(
     _route_audio(app, {1: 0.35, 2: 0.35, 3: 0.35, 4: 0.35})
     _install_playback_recorder(app)
     _open_session(app, SESSION, turns)
+    app.page.wait_for_function(
+        """() => {
+            const portrait = document.querySelector('.companion-portrait');
+            return !portrait || portrait.getBoundingClientRect().height < 1;
+        }"""
+    )
 
     # Confirm a real language divider sits between turns 2 and 3 (must be skipped).
     expect(app.page.locator("#chat .lang-divider")).to_have_count(1)
@@ -234,6 +240,24 @@ def test_consecutive_voice_messages_auto_advance_across_roles_and_dividers(
             marker.className = "merged-voice-piece";
             marker.hidden = true;
             first.after(marker);
+        }"""
+    )
+
+    # Record PresentationReceipts.audioCompleted calls so removing it fails this test.
+    app.page.evaluate(
+        """() => {
+            window.__audioCompletedIds = [];
+            const orig = window.PresentationReceipts;
+            if (orig) {
+                window.PresentationReceipts = Object.freeze({
+                    ...orig,
+                    audioCompleted(node, audio) {
+                        const tid = Number(node?.dataset?.turnId || 0);
+                        if (tid) window.__audioCompletedIds.push({ tid, ended: Boolean(audio?.ended) });
+                        return orig.audioCompleted(node, audio);
+                    },
+                });
+            }
         }"""
     )
 
@@ -283,9 +307,15 @@ def test_consecutive_voice_messages_auto_advance_across_roles_and_dividers(
     )
     assert all(t == 0 for t in times_at_call), f"clip did not start from 0: {times_at_call}"
 
-    # Every finished message is cleanly reset to Play + 0% waveform.
+    # Every finished message is cleanly reset to Play + 0% waveform, and each completed clip reports audioCompleted once.
     for tid in (1, 2, 3, 4):
         _expect_reset_idle(_msg(app, tid))
+    assert app.page.evaluate("() => window.__audioCompletedIds") == [
+        {"tid": 1, "ended": True},
+        {"tid": 2, "ended": True},
+        {"tid": 3, "ended": True},
+        {"tid": 4, "ended": True},
+    ]
 
 
 def test_auto_advance_stops_immediately_at_text_only_message(app: AppHarness) -> None:
@@ -299,6 +329,12 @@ def test_auto_advance_stops_immediately_at_text_only_message(app: AppHarness) ->
     _route_audio(app, {1: 0.3, 2: 0.3, 4: 0.3})
     _install_playback_recorder(app)
     _open_session(app, SESSION, turns)
+    app.page.wait_for_function(
+        """() => {
+            const portrait = document.querySelector('.companion-portrait');
+            return !portrait || portrait.getBoundingClientRect().height < 1;
+        }"""
+    )
 
     _msg(app, 1).locator(".play-button").click()
 
@@ -330,6 +366,12 @@ def test_auto_advance_stops_at_pending_or_unplayable_msg_bubble(app: AppHarness)
     _route_audio(app, {1: 0.3, 2: 0.3})
     _install_playback_recorder(app)
     _open_session(app, SESSION, turns)
+    app.page.wait_for_function(
+        """() => {
+            const portrait = document.querySelector('.companion-portrait');
+            return !portrait || portrait.getBoundingClientRect().height < 1;
+        }"""
+    )
 
     # Insert a pending voice bubble (`.msg.user[data-voice-pending]`) between 1 and 2.
     app.page.evaluate(
@@ -367,6 +409,12 @@ def test_manual_pause_and_stop_playback_halt_auto_advance(app: AppHarness) -> No
     _route_audio(app, {1: 4.0, 2: 4.0})
     _install_playback_recorder(app)
     _open_session(app, SESSION, turns)
+    app.page.wait_for_function(
+        """() => {
+            const portrait = document.querySelector('.companion-portrait');
+            return !portrait || portrait.getBoundingClientRect().height < 1;
+        }"""
+    )
 
     btn1 = _msg(app, 1).locator(".play-button")
     btn1.click()
@@ -505,6 +553,12 @@ def test_audio_error_on_next_clip_stops_cleanly_without_skipping(app: AppHarness
     _route_audio(app, {1: 0.3, 2: None, 3: 0.3})
     _install_playback_recorder(app)
     _open_session(app, SESSION, turns)
+    app.page.wait_for_function(
+        """() => {
+            const portrait = document.querySelector('.companion-portrait');
+            return !portrait || portrait.getBoundingClientRect().height < 1;
+        }"""
+    )
 
     _msg(app, 1).locator(".play-button").click()
 
@@ -533,6 +587,12 @@ def test_auto_advance_ignores_stale_resume_at_on_next_clip(app: AppHarness) -> N
     _route_audio(app, {1: 0.3, 2: 1.5})
     _install_playback_recorder(app)
     _open_session(app, SESSION, turns)
+    app.page.wait_for_function(
+        """() => {
+            const portrait = document.querySelector('.companion-portrait');
+            return !portrait || portrait.getBoundingClientRect().height < 1;
+        }"""
+    )
 
     # Plant a stale data-resume-at on turn 2 (e.g. from an earlier interrupted live stream).
     app.page.evaluate(
@@ -575,6 +635,12 @@ def test_auto_advance_scrolls_offscreen_next_message_into_view_only_when_needed(
     _route_audio(app, {idx: 0.35 for idx in range(1, 21)})
     _install_playback_recorder(app)
     _open_session(app, SESSION, turns)
+    app.page.wait_for_function(
+        """() => {
+            const portrait = document.querySelector('.companion-portrait');
+            return !portrait || portrait.getBoundingClientRect().height < 1;
+        }"""
+    )
 
     # Scroll to top so turn 1 is visible, then measure the last visible turn and the one just below it.
     target_pair = cast(
@@ -749,6 +815,12 @@ def test_v61_legacy_shell_auto_advances_and_stops_on_text(
     _route_audio(app, {1: 0.3, 2: 0.3, 4: 0.3})
     _install_playback_recorder(app)
     _open_session(app, SESSION, turns)
+    app.page.wait_for_function(
+        """() => {
+            const portrait = document.querySelector('.companion-portrait');
+            return !portrait || portrait.getBoundingClientRect().height < 1;
+        }"""
+    )
 
     _msg(app, 1).locator(".play-button").click()
     app.page.wait_for_function(
@@ -779,6 +851,12 @@ def test_play_message_honors_auto_advance_enabled_option(
     _route_audio(app, {1: 0.3, 2: 0.3})
     _install_playback_recorder(app)
     _open_session(app, SESSION, turns)
+    app.page.wait_for_function(
+        """() => {
+            const portrait = document.querySelector('.companion-portrait');
+            return !portrait || portrait.getBoundingClientRect().height < 1;
+        }"""
+    )
 
     # First perform a user click on body so strict autoplay gesture is satisfied.
     app.page.locator("body").click(position={"x": 10, "y": 10})
@@ -826,6 +904,12 @@ def test_session_new_and_session_deleted_halt_playback_and_chain(app: AppHarness
     _route_audio(app, {1: 1.5, 2: 1.5})
     _install_playback_recorder(app)
     _open_session(app, SESSION, turns)
+    app.page.wait_for_function(
+        """() => {
+            const portrait = document.querySelector('.companion-portrait');
+            return !portrait || portrait.getBoundingClientRect().height < 1;
+        }"""
+    )
 
     _msg(app, 1).locator(".play-button").click()
     app.page.wait_for_function(
@@ -864,6 +948,12 @@ def test_auto_advance_restarts_finished_clip_from_zero_and_respects_reduced_moti
     _route_audio(app, {1: 0.3, 2: 0.3})
     _install_playback_recorder(app)
     _open_session(app, SESSION, turns)
+    app.page.wait_for_function(
+        """() => {
+            const portrait = document.querySelector('.companion-portrait');
+            return !portrait || portrait.getBoundingClientRect().height < 1;
+        }"""
+    )
 
     # Play clip 2 alone first and let it finish cleanly.
     _msg(app, 2).locator(".play-button").click()
@@ -887,3 +977,306 @@ def test_auto_advance_restarts_finished_clip_from_zero_and_respects_reduced_moti
     assert all(t == 0 for t in times), f"replayed clip did not start from 0: {times}"
     _expect_reset_idle(_msg(app, 1))
     _expect_reset_idle(_msg(app, 2))
+
+
+def test_reduced_motion_offscreen_auto_advance_uses_auto_behavior(app: AppHarness) -> None:
+    """Offscreen auto-advance under prefers-reduced-motion: reduce must pass behavior='auto'."""
+    app.page.emulate_media(reduced_motion="reduce")
+    app.page.set_viewport_size({"width": 390, "height": 740})
+    turns = [
+        _turn(idx, "user" if idx % 2 else "assistant", f"Turn {idx} text.", has_audio=True, duration_ms=500)
+        for idx in range(1, 22)
+    ]
+    _route_audio(app, {idx: 0.5 for idx in range(1, 22)})
+    _install_playback_recorder(app)
+    _open_session(app, SESSION, turns)
+    app.page.wait_for_function(
+        """() => {
+            const portrait = document.querySelector('.companion-portrait');
+            return !portrait || portrait.getBoundingClientRect().height < 1;
+        }"""
+    )
+
+    pair = cast(
+        "dict[str, int] | None",
+        app.page.evaluate(
+            """() => {
+                window.__scrollCalls = [];
+                const orig = Element.prototype.scrollIntoView;
+                Element.prototype.scrollIntoView = function(opts) {
+                    window.__scrollCalls.push({
+                        turnId: Number(this.dataset?.turnId || 0),
+                        behavior: opts?.behavior,
+                        block: opts?.block,
+                    });
+                    return orig.call(this, opts);
+                };
+                const chat = document.getElementById('chat');
+                chat.scrollTop = 0;
+                const box = chat.getBoundingClientRect();
+                const msgs = [...chat.querySelectorAll('.msg[data-turn-id]')];
+                for (let i = 0; i < msgs.length - 1; i += 1) {
+                    const cur = msgs[i].getBoundingClientRect();
+                    const nxt = msgs[i + 1].getBoundingClientRect();
+                    if (cur.top >= box.top && cur.bottom <= box.bottom + 4 && nxt.bottom > box.bottom + 10) {
+                        return { edge: Number(msgs[i].dataset.turnId), next: Number(msgs[i + 1].dataset.turnId) };
+                    }
+                }
+                for (let i = 0; i < msgs.length - 1; i += 1) {
+                    const cur = msgs[i].getBoundingClientRect();
+                    const nxt = msgs[i + 1].getBoundingClientRect();
+                    if (cur.bottom > box.top && cur.top < box.bottom && nxt.bottom > box.bottom + 10) {
+                        return { edge: Number(msgs[i].dataset.turnId), next: Number(msgs[i + 1].dataset.turnId) };
+                    }
+                }
+                return null;
+            }"""
+        ),
+    )
+    assert pair is not None
+    _msg(app, pair["edge"]).locator(".play-button").evaluate("btn => btn.click()")
+    app.page.evaluate(
+        """() => {
+            const chat = document.getElementById('chat');
+            chat.scrollTop = 0;
+            window.__scrollCalls = [];
+        }"""
+    )
+    # Also verify `pair["edge"]` stays visible while `pair["next"]` is offscreen right after scrollTop=0.
+    diag = cast(
+        "dict[str, object]",
+        app.page.evaluate(
+            """({ edge, next }) => {
+                const chat = document.getElementById('chat');
+                const box = chat.getBoundingClientRect();
+                const cur = document.querySelector(`#chat .msg[data-turn-id="${edge}"]`).getBoundingClientRect();
+                const nxt = document.querySelector(`#chat .msg[data-turn-id="${next}"]`).getBoundingClientRect();
+                return { boxBottom: box.bottom, curTop: cur.top, curBottom: cur.bottom, nxtTop: nxt.top, nxtBottom: nxt.bottom, winH: window.innerHeight };
+            }""",
+            pair,
+        ),
+    )
+    app.page.wait_for_function(
+        "(tid) => { const a = document.querySelector('audio[hidden]'); return a && a.src.includes(`/turns/${tid}/audio`) && !a.paused; }",
+        arg=pair["next"],
+        timeout=8_000,
+    )
+    app.page.evaluate("() => window.Companion.stopPlayback()")
+    calls = cast("list[dict[str, object]]", app.page.evaluate("() => window.__scrollCalls"))
+    matching = [c for c in calls if c["turnId"] == pair["next"]]
+    assert matching, (calls, diag, pair)
+    assert all(c["behavior"] == "auto" for c in matching), calls
+
+
+def test_reader_scrolled_away_is_not_pulled_back_on_auto_advance(app: AppHarness) -> None:
+    """When the reader scrolls far up away from the playing clip, advancing does not hijack scroll."""
+    app.page.set_viewport_size({"width": 390, "height": 520})
+    turns = [
+        _turn(idx, "user" if idx % 2 else "assistant", f"Message {idx} padding text.", has_audio=True, duration_ms=450)
+        for idx in range(1, 21)
+    ]
+    _route_audio(app, {idx: 0.45 for idx in range(1, 21)})
+    _install_playback_recorder(app)
+    _open_session(app, SESSION, turns)
+    app.page.wait_for_function(
+        """() => {
+            const portrait = document.querySelector('.companion-portrait');
+            return !portrait || portrait.getBoundingClientRect().height < 1;
+        }"""
+    )
+    app.page.evaluate("() => { const c = document.getElementById('chat'); c.scrollTop = c.scrollHeight; }")
+
+    _msg(app, 19).locator(".play-button").click()
+    app.page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && a.src.includes('/turns/19/audio') && !a.paused; }",
+        timeout=8_000,
+    )
+    app.page.evaluate("() => { const c = document.getElementById('chat'); c.scrollTop = 0; }")
+    assert cast("float", app.page.evaluate("() => document.getElementById('chat').scrollTop")) == 0
+
+    app.page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && a.src.includes('/turns/20/audio') && !a.paused; }",
+        timeout=8_000,
+    )
+    app.page.evaluate("() => window.Companion.stopPlayback()")
+    app.page.wait_for_timeout(150)
+    after = cast("float", app.page.evaluate("() => document.getElementById('chat').scrollTop"))
+    assert after <= 1.0, f"auto-advance pulled reader away from top of history: scrollTop={after}"
+
+
+def test_slow_session_switch_disarms_auto_advance_before_old_transcript_unmounts(
+    app: AppHarness,
+) -> None:
+    """Dispatching therapy:session-open while clip 1 plays must stop clip 2 even if switch hangs."""
+    turns = [
+        _turn(1, "user", "Old clip 1", has_audio=True, duration_ms=400),
+        _turn(2, "assistant", "Old clip 2", has_audio=True, duration_ms=400),
+    ]
+    _route_audio(app, {1: 0.4, 2: 0.4})
+    _install_playback_recorder(app)
+    _open_session(app, SESSION, turns)
+    app.page.wait_for_function(
+        """() => {
+            const portrait = document.querySelector('.companion-portrait');
+            return !portrait || portrait.getBoundingClientRect().height < 1;
+        }"""
+    )
+    held: list[Route] = []
+    app.page.route("**/api/sessions/slow-next-session", lambda r: held.append(r))
+
+    _msg(app, 1).locator(".play-button").click()
+    app.page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && !a.paused && a.src.includes('/turns/1/audio'); }",
+        timeout=8_000,
+    )
+    app.page.evaluate(
+        "() => document.dispatchEvent(new CustomEvent('therapy:session-open', { detail: { sessionId: 'slow-next-session' } }))"
+    )
+    app.page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && a.src.includes('/turns/1/audio'); }",
+        timeout=8_000,
+    )
+    app.page.wait_for_timeout(300)
+    assert _played_turn_ids(app) == [1], f"auto-advanced during slow switch: {_played_turn_ids(app)}"
+    for r in held:
+        r.abort()
+
+
+def test_play_message_auto_advance_false_honored_on_resume_and_already_playing(
+    app: AppHarness,
+) -> None:
+    """Passing autoAdvanceEnabled=false to playMessage must override an existing paused or active selection."""
+    turns = [
+        _turn(1, "assistant", "Clip 1", has_audio=True, duration_ms=500),
+        _turn(2, "assistant", "Clip 2", has_audio=True, duration_ms=500),
+    ]
+    _route_audio(app, {1: 0.5, 2: 0.5})
+    _install_playback_recorder(app)
+    _open_session(app, SESSION, turns)
+    app.page.wait_for_function(
+        """() => {
+            const portrait = document.querySelector('.companion-portrait');
+            return !portrait || portrait.getBoundingClientRect().height < 1;
+        }"""
+    )
+
+    _msg(app, 1).locator(".play-button").click()
+    app.page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && !a.paused && a.readyState >= 2; }",
+        timeout=8_000,
+    )
+    _msg(app, 1).locator(".play-button").click()
+    app.page.wait_for_function("() => document.querySelector('audio[hidden]').paused", timeout=8_000)
+
+    resumed = app.page.evaluate(
+        "() => window.Companion.playMessage(document.querySelector('#chat .msg[data-turn-id=\"1\"]'), { autoAdvanceEnabled: false })"
+    )
+    assert resumed is True
+    app.page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && a.src.includes('/turns/1/audio'); }",
+        timeout=8_000,
+    )
+    app.page.wait_for_timeout(300)
+    assert _played_turn_ids(app) == [1, 1], f"resume ignored autoAdvanceEnabled=false: {_played_turn_ids(app)}"
+
+    _msg(app, 1).locator(".play-button").click()
+    app.page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && !a.paused && !a.ended && a.src.includes('/turns/1/audio'); }",
+        timeout=8_000,
+    )
+    already = app.page.evaluate(
+        "() => window.Companion.playMessage(document.querySelector('#chat .msg[data-turn-id=\"1\"]'), { autoAdvanceEnabled: false })"
+    )
+    assert already is True
+    app.page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && a.src.includes('/turns/1/audio'); }",
+        timeout=8_000,
+    )
+    app.page.wait_for_timeout(300)
+    assert _played_turn_ids(app) == [1, 1, 1], f"already-playing ignored autoAdvanceEnabled=false: {_played_turn_ids(app)}"
+
+
+def test_paused_seek_to_end_does_not_auto_advance(app: AppHarness) -> None:
+    """Pressing End on a paused waveform must not start clip 2 even when WebKit fires ended."""
+    turns = [
+        _turn(1, "user", "Clip 1", has_audio=True, duration_ms=600),
+        _turn(2, "assistant", "Clip 2", has_audio=True, duration_ms=600),
+    ]
+    _route_audio(app, {1: 0.6, 2: 0.6})
+    _install_playback_recorder(app)
+    _open_session(app, SESSION, turns)
+    app.page.wait_for_function(
+        """() => {
+            const portrait = document.querySelector('.companion-portrait');
+            return !portrait || portrait.getBoundingClientRect().height < 1;
+        }"""
+    )
+
+    _msg(app, 1).locator(".play-button").click()
+    app.page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && !a.paused && a.currentTime > 0.05; }",
+        timeout=8_000,
+    )
+    _msg(app, 1).locator(".play-button").click()
+    app.page.wait_for_function("() => document.querySelector('audio[hidden]').paused", timeout=8_000)
+
+    bars = _msg(app, 1).locator(".wave-bars")
+    bars.focus()
+    app.page.keyboard.press("End")
+    app.page.wait_for_timeout(350)
+    assert _played_turn_ids(app) == [1], f"paused End seek auto-advanced to clip 2: {_played_turn_ids(app)}"
+    assert app.page.evaluate("() => document.querySelector('audio[hidden]').paused") is True
+
+
+@pytest.mark.parametrize("dom_browser", ["chromium"], indirect=True)
+def test_v62_hands_free_admission_stops_archive_playback(app: AppHarness) -> None:
+    """Speaking in hands-free mode in v62 (ledger promote -> userSpeakingBegan) pauses archive playback."""
+    import os
+
+    from tests.suites.dom.ramp_microphone import WAIT_MS, go_live
+    from tests.suites.dom.test_a_hands_free_turn_ends_when_the_microphone_stops_delivering import (
+        _PAGE_AUDIO_MICROPHONE,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    app.page.add_init_script(_PAGE_AUDIO_MICROPHONE)
+    app.reopen()
+    app.page.locator("body").click(position={"x": 10, "y": 10})
+    kind = "worklet" if os.environ.get("THERAPY_DOM_CAPTURE_WORKLET") == "1" else "mstp"
+    go_live(app, kind=kind)
+    _route_audio(app, {1: 10.0, 2: 1.0}, session_id="test-session")
+    _install_playback_recorder(app)
+    app.receive({
+        "type": "transcript",
+        "role": "assistant",
+        "id": 1,
+        "session_id": "test-session",
+        "text": "Long archived reply.",
+        "language": "en",
+        "has_audio": True,
+        "audio_duration_ms": 10_000,
+    })
+    app.receive({
+        "type": "transcript_audio",
+        "role": "assistant",
+        "id": 1,
+        "session_id": "test-session",
+        "has_audio": True,
+        "audio_duration_ms": 10_000,
+    })
+    btn = app.page.locator('#chat .msg[data-turn-id="1"] .play-button')
+    expect(btn).to_have_count(1)
+    btn.click()
+    app.page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && !a.paused && a.currentTime > 0.05; }",
+        timeout=8_000,
+    )
+
+    app.page.click("#hands-free")
+    app.page.wait_for_function(
+        """() => captureGraph.ledger ? !pushToTalk && captureSource !== null
+          : captureStreamMode === 'pre-roll'""",
+        timeout=WAIT_MS,
+    )
+    app.page.evaluate("() => { void window.__playPageTone(0.8); }")
+    app.page.wait_for_function("() => window.Turn.state === 'capturing'", timeout=WAIT_MS)
+    assert app.page.evaluate("() => document.querySelector('audio[hidden]').paused") is True

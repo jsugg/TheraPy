@@ -709,6 +709,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       ? "open" : "push";
     document.addEventListener("therapy:voice-start", (event) => {
       if (event.detail?.mode === "hands-free" || !event.defaultPrevented) {
+        if (state.playbackSelection) state.playbackSelection.intendedToPlay = false;
         const audio = state.playbackAudio;
         if (audio && !audio.paused) {
           audio.pause();
@@ -734,6 +735,17 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     document.addEventListener("therapy:hands-free", (event) => {
       state.micMode = event.detail?.enabled === true ? "open" : "push";
       safeCall(callbacks.onMicMode, state.micMode, true);
+    });
+    document.addEventListener("therapy:session-open", (event) => {
+      const selection = state.playbackSelection;
+      if (!selection) return;
+      const nextId = event.detail?.sessionId;
+      if (!selection.sessionId || typeof nextId !== "string" || nextId !== selection.sessionId) {
+        selection.autoAdvanceEnabled = false;
+      }
+    });
+    document.addEventListener("therapy:persona-picked", () => {
+      if (state.playbackSelection) state.playbackSelection.autoAdvanceEnabled = false;
     });
     document.addEventListener("therapy:session-new", () => {
       stopPlayback();
@@ -1071,6 +1083,9 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     if (!button) return Promise.resolve(false);
     const audio = sharedPlaybackAudio();
     if (!audio.paused && audio.src === new URL(button.dataset.audioUrl, document.baseURI).href) {
+      if (options.autoAdvanceEnabled !== undefined && state.playbackSelection) {
+        state.playbackSelection.autoAdvanceEnabled = options.autoAdvanceEnabled !== false;
+      }
       return Promise.resolve(true);
     }
     return playAudio(button.dataset.audioUrl, button, options);
@@ -1084,6 +1099,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     if (state.speaking) interruptLiveSpeaking();
     else endLiveSpeaking();
     if (!audio.paused && state.playbackSelection?.button === button && audio.src === resolvedUrl) {
+      state.playbackSelection.intendedToPlay = false;
       audio.pause();
       setPlayButton(button, false);
       return Promise.resolve(false);
@@ -1102,7 +1118,12 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       container: button.closest("#chat, #session-turns") || msgEl?.parentElement || null,
       sessionId: msgEl?.dataset?.sessionId || null,
       autoAdvanceEnabled: options.autoAdvanceEnabled !== false,
+      intendedToPlay: true,
     };
+    if (resume && options.autoAdvanceEnabled !== undefined) {
+      selection.autoAdvanceEnabled = options.autoAdvanceEnabled !== false;
+    }
+    selection.intendedToPlay = true;
     const fromAutoAdvance = options.autoAdvance === true;
     const resumeAt = fromAutoAdvance ? 0 : Number(button.dataset.resumeAt);
     if (fromAutoAdvance) delete button.dataset.resumeAt;
@@ -1120,7 +1141,9 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     state.activePlayButton = button;
     const started = audio.play();
     setPlayButton(button, true);
-    if (fromAutoAdvance) scrollMessageIntoViewIfOffscreen(button.closest(".msg"));
+    if (fromAutoAdvance && options.scrollIntoView !== false) {
+      scrollMessageIntoViewIfOffscreen(button.closest(".msg"));
+    }
     // Where Luna stopped is kept until a play gets past it, not lost to one that never started.
     return started.then(() => {
       if (state.playbackSelection !== selection) return false;
@@ -1129,6 +1152,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     }, (error) => {
       console.debug("message audio did not start", error?.name, playbackDiagnostics(audio));
       if (state.playbackSelection === selection) {
+        selection.intendedToPlay = false;
         if (!audio.paused) audio.pause();
         setPlayButton(selection.button, false);
         window.VoiceWave?.resetProgress?.(selection.button);
@@ -1164,6 +1188,19 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     return { button: nextButton, url: safeUrl };
   }
 
+  function isMessageVisibleInContainer(msgEl) {
+    if (!(msgEl instanceof HTMLElement) || !msgEl.isConnected) return false;
+    const container = msgEl.closest("#chat, #session-turns");
+    const msgRect = msgEl.getBoundingClientRect();
+    if (msgRect.width === 0 && msgRect.height === 0) return false;
+    const bounds = container
+      ? container.getBoundingClientRect()
+      : { top: 0, bottom: window.innerHeight };
+    const topEdge = Math.max(0, bounds.top);
+    const bottomEdge = Math.min(window.innerHeight, bounds.bottom);
+    return msgRect.bottom > topEdge && msgRect.top < bottomEdge;
+  }
+
   function scrollMessageIntoViewIfOffscreen(msgEl) {
     if (!(msgEl instanceof HTMLElement) || !msgEl.isConnected) return;
     const container = msgEl.closest("#chat, #session-turns");
@@ -1183,6 +1220,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   // picks up there; dismissing live progress while nothing is spoken would hide the next reply's.
   function stopPlayback() {
     if (state.speaking) interruptLiveSpeaking();
+    if (state.playbackSelection) state.playbackSelection.intendedToPlay = false;
     const audio = state.playbackAudio;
     if (!audio) return;
     if (audio.paused) {
@@ -1226,15 +1264,18 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     audio.addEventListener("ended", () => {
       if (!audio.ended) return;
       const selection = state.playbackSelection;
+      const wasIntended = selection?.intendedToPlay === true;
+      if (selection) selection.intendedToPlay = false;
       const finishedButton = state.activePlayButton || selection?.button || null;
-      if (selection?.url === audio.currentSrc && !selection.wasInaudible) {
+      const previousWasVisible = isMessageVisibleInContainer(finishedButton?.closest(".msg"));
+      if (selection?.url === audio.currentSrc && !selection.wasInaudible && wasIntended) {
         window.PresentationReceipts?.audioCompleted(selection.button.closest(".msg"), audio);
       }
       setPlayButton(finishedButton, false);
-      if (finishedButton) window.VoiceWave?.resetProgress?.(finishedButton);
-      if (!selection || selection.url !== audio.currentSrc) return;
+      if (finishedButton && wasIntended) window.VoiceWave?.resetProgress?.(finishedButton);
+      if (!selection || !wasIntended || selection.url !== audio.currentSrc) return;
       const next = nextAutoAdvanceTarget(selection);
-      if (next) void playAudio(next.url, next.button, { autoAdvance: true });
+      if (next) void playAudio(next.url, next.button, { autoAdvance: true, scrollIntoView: previousWasVisible });
     });
     const noteInaudible = () => {
       if ((audio.muted || audio.volume === 0) && state.playbackSelection) {
@@ -1242,12 +1283,21 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       }
     };
     audio.addEventListener("volumechange", noteInaudible);
-    audio.addEventListener("play", noteInaudible);
+    audio.addEventListener("play", () => {
+      if (state.playbackSelection?.url === audio.currentSrc) {
+        state.playbackSelection.intendedToPlay = true;
+      }
+      noteInaudible();
+    });
     audio.addEventListener("pause", () => {
+      if (audio.paused && !audio.ended && state.playbackSelection?.url === audio.currentSrc) {
+        state.playbackSelection.intendedToPlay = false;
+      }
       if (audio.paused) setPlayButton(state.activePlayButton, false);
     });
     audio.addEventListener("error", () => {
       if (audio.error) {
+        if (state.playbackSelection) state.playbackSelection.intendedToPlay = false;
         if (!audio.paused) audio.pause();
         const failedButton = state.activePlayButton || state.playbackSelection?.button || null;
         setPlayButton(failedButton, false);

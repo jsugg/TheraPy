@@ -1972,6 +1972,7 @@ function sendUserSpeaking(active, reason) {
 
 function userSpeakingBegan(turnId) {
   interruptLivePlayout();
+  window.Companion?.stopPlayback?.();
   if (userSpeaking?.turnId === turnId) return;
   userSpeakingEnded(userSpeaking?.turnId, "cancelled");
   userSpeaking = {turnId, seq: 0, timer: setInterval(() => sendUserSpeaking(true, "heartbeat"), USER_SPEAKING_HEARTBEAT_MS)};
