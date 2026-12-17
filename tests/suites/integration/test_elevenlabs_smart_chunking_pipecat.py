@@ -2579,6 +2579,191 @@ def test_interruption_overtaking_execution_and_canonical_start_does_not_misattri
     assert archived == [(98, "claim-b", pcm_b, 24_000)]
 
 
+@pytest.mark.parametrize("provider", ["elevenlabs", "kokoro"])
+def test_cancelling_interrupted_canonical_execution_does_not_mute_next_reply(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    """Pausing `BotTextRelay` while pushing `_SynthesisExecutionFrame` for reply 97,
+    letting `InterruptionFrame` pass TTS, then resuming must let `_CancelSynthesisFrame`
+    cancel reply 97 without setting `_response_cancelled` across into fresh reply 98,
+    on both ElevenLabs and Kokoro paths."""
+    from therapy.memory.store import VoiceReplyRecovery
+
+    reply_a = "Primeira resposta interrompida durante envio da execução."
+    reply_b = "Segunda resposta fresca que precisa falar e arquivar."
+    pcm_a = _tone_pcm(0.06, amplitude=1500)
+    pcm_b = _tone_pcm(0.08, amplitude=2600)
+    reports: list[TTSUsageReport] = []
+
+    def answer(request: httpx.Request, idx: int) -> httpx.Response:
+        body = json.loads(request.content)
+        pcm = pcm_a if reply_a in body["text"] else pcm_b
+        return _pcm_response(
+            pcm,
+            packet_bytes=len(pcm),
+            headers={"character-cost": str(len(body["text"])), "request-id": f"req-cancel-{idx}"},
+        )
+
+    recorder = _TimedRecorder(answer)
+    if provider == "elevenlabs":
+        voice, synthesis = _elevenlabs_service(monkeypatch, recorder, reports=reports)
+    else:
+        synthesis = _AnsweringKokoro()
+        _delegated_voice(monkeypatch, synthesis)
+        monkeypatch.setattr(extensions, "_extensions", ())
+        monkeypatch.setattr(extensions, "_worker_policies", ())
+        voice = pipeline._bind_connection_voice(
+            KokoroTTSSettings(voice="af_heart", language=Language.PT),
+            persona="luna",
+            account_id="acct-test",
+            route=None,
+        )
+        vars(voice)["_sample_rate"] = PCM_SAMPLE_RATE
+        vars(voice)["_resampler"] = _PassthroughResampler()
+
+    paused_pushing_exec = asyncio.Event()
+    release_exec_push = asyncio.Event()
+    interruption_passed_tts = asyncio.Event()
+    archived: list[tuple[int, str | None, bytes, int]] = []
+    archived_event = asyncio.Event()
+
+    real_voice_process = voice.process_frame
+
+    async def watching_voice_process(frame: Frame, direction: FrameDirection) -> None:
+        await real_voice_process(frame, direction)
+        if direction == FrameDirection.DOWNSTREAM and isinstance(frame, InterruptionFrame):
+            interruption_passed_tts.set()
+
+    monkeypatch.setattr(voice, "process_frame", watching_voice_process)
+
+    def persist_reply(
+        text: str,
+        recovery: VoiceReplyRecovery | None,
+        _generation: int | None,
+        _covered: tuple[int, ...],
+        _safety: bool,
+    ) -> pipeline.RecordedReply:
+        assert recovery is not None
+        return pipeline.PersistedVoiceTurn(
+            id=recovery.assistant_turn_id,
+            session_id=recovery.session_id,
+            expects_audio=True,
+            text=text,
+            language=recovery.language,
+            audio_claim=recovery.claim_token,
+            synthesis_id=f"synth-cancel-{recovery.assistant_turn_id}",
+        )
+
+    class _ExecPausingRelay(pipeline.BotTextRelay):
+        def __init__(self) -> None:
+            super().__init__(
+                get_language=lambda: "pt",
+                recorder=persist_reply,
+                may_stream=lambda: False,
+            )
+            self._paused_exec = False
+
+        async def push_frame(
+            self,
+            frame: Frame,
+            direction: FrameDirection = FrameDirection.DOWNSTREAM,
+        ) -> None:
+            if (
+                not self._paused_exec
+                and direction == FrameDirection.DOWNSTREAM
+                and isinstance(frame, pipeline._SynthesisExecutionFrame)
+                and frame.turn_id == 97
+            ):
+                self._paused_exec = True
+                paused_pushing_exec.set()
+                await release_exec_push.wait()
+            await super().push_frame(frame, direction)
+
+    def _archive_persist(
+        turn_id: int, claim_token: str | None, pcm: bytes, sample_rate: int
+    ) -> bool:
+        archived.append((turn_id, claim_token, pcm, sample_rate))
+        archived_event.set()
+        return True
+
+    archiver = pipeline.AssistantVoiceArchiver(persist=_archive_persist)
+
+    class _Watcher(FrameProcessor):
+        def __init__(self) -> None:
+            pipeline._initialize_frame_processor(self)
+            self.audio: list[bytes] = []
+
+        async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+            await super().process_frame(frame, direction)
+            if isinstance(frame, TTSAudioRawFrame) and frame.audio:
+                self.audio.append(frame.audio)
+            await self.push_frame(frame, direction)
+
+    relay = _ExecPausingRelay()
+    watcher = _Watcher()
+    rec_a = VoiceReplyRecovery(
+        assistant_turn_id=97,
+        session_id="sess-cancel-mute",
+        client_turn_ids=("c-97",),
+        claim_token="claim-a",
+        synthesis_attempts=1,
+        language="pt",
+        text=reply_a,
+    )
+    rec_b = VoiceReplyRecovery(
+        assistant_turn_id=98,
+        session_id="sess-cancel-mute",
+        client_turn_ids=("c-98",),
+        claim_token="claim-b",
+        synthesis_attempts=1,
+        language="pt",
+        text=reply_b,
+    )
+
+    async def run() -> None:
+        async def drive(worker: PipelineWorker) -> None:
+            try:
+                await worker.queue_frames(
+                    list(pipeline._canonical_reply_response_frames(rec_a))
+                )
+                await asyncio.wait_for(paused_pushing_exec.wait(), timeout=2.0)
+                await worker.queue_frame(InterruptionFrame())
+                await asyncio.wait_for(interruption_passed_tts.wait(), timeout=2.0)
+                release_exec_push.set()
+                await asyncio.sleep(0.08)
+                assert recorder.requests == []
+                assert synthesis.requests == []
+                assert watcher.audio == []
+                await worker.queue_frames(
+                    [*pipeline._canonical_reply_response_frames(rec_b), EndFrame()]
+                )
+                await asyncio.wait_for(archived_event.wait(), timeout=2.0)
+            except BaseException:
+                release_exec_push.set()
+                raise
+
+        await _run_pipeline([relay, voice, watcher, archiver], drive, timeout_s=5.0)
+        await pipeline.drain_tts_usage_reports(timeout_s=5.0)
+
+    asyncio.run(run())
+    if provider == "elevenlabs":
+        assert [b["text"] for b in recorder.bodies()] == [reply_b]
+        assert [r.characters for r in reports] == [len(reply_b)]
+        assert synthesis.requests == []
+        assert watcher.audio == [pcm_b]
+        assert archived == [(98, "claim-b", pcm_b, 24_000)]
+    else:
+        assert recorder.requests == []
+        assert [req["text"] for req in synthesis.requests] == [reply_b]
+        assert len(watcher.audio) == 1
+        assert watcher.audio[0]
+        assert len(archived) == 1
+        assert archived[0][:2] == (98, "claim-b")
+        assert archived[0][2] == watcher.audio[0]
+        assert archived[0][3] == 24_000
+
+
 @pytest.mark.parametrize("slow_stage", ["http_response", "stream_read", "admission"])
 def test_slow_second_chunk_error_does_not_archive_partial_audio_as_complete(
     monkeypatch: pytest.MonkeyPatch,
