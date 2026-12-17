@@ -1648,6 +1648,58 @@ _SEGMENTED_REPLIES: Final = {
         ["Hablaste con el dpto.", " de personal ayer por la tarde.", " ¿Qué te dijeron?"],
         ["Hablaste con el dpto. de personal ayer por la tarde.", "¿Qué te dijeron?"],
     ),
+    "Psic.": (
+        ["Eso te lo explicó la Psic.", " María López en la consulta.", " ¿Te sirvió?"],
+        ["Eso te lo explicó la Psic. María López en la consulta.", "¿Te sirvió?"],
+    ),
+    "Mtro.": (
+        ["Ayer te escribió el Mtro.", " Hernández sobre la tarea.", " ¿Qué te dijo?"],
+        ["Ayer te escribió el Mtro. Hernández sobre la tarea.", "¿Qué te dijo?"],
+    ),
+    "Mtra.": (
+        ["Eso te lo enseñó la Mtra.", " Gómez en la escuela.", " ¿La recuerdas?"],
+        ["Eso te lo enseñó la Mtra. Gómez en la escuela.", "¿La recuerdas?"],
+    ),
+    "Lcdo.": (
+        ["Te llamó por la tarde el Lcdo.", " Torres por el contrato.", " ¿Lo llamaste?"],
+        ["Te llamó por la tarde el Lcdo. Torres por el contrato.", "¿Lo llamaste?"],
+    ),
+    "Lcda.": (
+        ["Me contaste que la Lcda.", " Pérez te ayudó mucho.", " ¿Cómo fue?"],
+        ["Me contaste que la Lcda. Pérez te ayudó mucho.", "¿Cómo fue?"],
+    ),
+    "Avda.": (
+        ["Ella vive ahora en la Avda.", " Libertador, cerca del parque.", " ¿La visitas?"],
+        ["Ella vive ahora en la Avda. Libertador, cerca del parque.", "¿La visitas?"],
+    ),
+    "Sres.": (
+        ["Ayer vinieron a verte los Sres.", " García con sus hijos.", " ¿Cómo te sentiste?"],
+        ["Ayer vinieron a verte los Sres. García con sus hijos.", "¿Cómo te sentiste?"],
+    ),
+    "Sras.": (
+        ["Te saludaron en la calle las Sras.", " Pérez y Gómez.", " ¿Te alegró?"],
+        ["Te saludaron en la calle las Sras. Pérez y Gómez.", "¿Te alegró?"],
+    ),
+    "Dres.": (
+        ["Te atendieron en el hospital los Dres.", " Ruiz y Gómez.", " ¿Qué te dijeron?"],
+        ["Te atendieron en el hospital los Dres. Ruiz y Gómez.", "¿Qué te dijeron?"],
+    ),
+    "Dras.": (
+        ["Te revisaron en la clínica las Dras.", " Silva y Costa.", " ¿Cómo te fue?"],
+        ["Te revisaron en la clínica las Dras. Silva y Costa.", "¿Cómo te fue?"],
+    ),
+    "Dpto.": (
+        ["Ayer hablaste con el Dpto.", " Jurídico de la empresa.", " ¿Qué te dijeron?"],
+        ["Ayer hablaste con el Dpto. Jurídico de la empresa.", "¿Qué te dijeron?"],
+    ),
+    "Depto.": (
+        ["Ella trabaja ahora en el Depto.", " Comercial de su empresa.", " ¿Le gusta?"],
+        ["Ella trabaja ahora en el Depto. Comercial de su empresa.", "¿Le gusta?"],
+    ),
+    "Univ.": (
+        ["Tu hermano estudia en la Univ.", " Nacional desde marzo.", " ¿Lo visitas?"],
+        ["Tu hermano estudia en la Univ. Nacional desde marzo.", "¿Lo visitas?"],
+    ),
     "Sí. first": (
         ["Sí.", " Entiendo lo que dices y me parece importante.", " Cuéntame más."],
         ["Sí.", "Entiendo lo que dices y me parece importante.", "Cuéntame más."],

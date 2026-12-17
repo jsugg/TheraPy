@@ -10404,7 +10404,8 @@ _ABBREVIATIONS: Final = frozenset(
         "sgt", "capt", "gov", "sen", "rep", "pres", "hon", "rev", "dept", "corp", "inc",
         "ltd", "ltda", "co", "cia", "cía", "fig", "figs", "vol", "vols", "ch", "pp", "pg",
         "pág", "pag", "núm", "num", "tel", "ext", "ed", "sept", "vs", "etc", "approx",
-        "aprox", "cf", "e.g", "i.e", "p.ej", "p.ex", "a.m", "p.m",
+        "aprox", "cf", "e.g", "i.e", "p.ej", "p.ex", "a.m", "p.m", "psic", "mtro", "mtra",
+        "lcdo", "lcda", "avda", "sres", "sras", "dres", "dras", "dpto", "depto", "univ",
     }
 )
 #: A capitalised word this short before a period is read as an abbreviation ("Lic.",
