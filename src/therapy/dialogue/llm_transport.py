@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
+import weakref
 from collections import OrderedDict
-from collections.abc import AsyncGenerator, Generator
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Generator
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -69,6 +71,121 @@ type _ClientKey = tuple[str, tuple[str, str, int | None], str, str]
 _clients: OrderedDict[_ClientKey, _Client] = OrderedDict()
 _client_loop: asyncio.AbstractEventLoop | None = None
 _MAX_CLIENTS = 16
+_STREAM_CLOSE_GRACE_S = 0.5
+_SHIELDED_CLOSE_TASKS: weakref.WeakSet[asyncio.Task[object]] = weakref.WeakSet()
+
+
+async def _await_shielded_close[T](
+    awaitable: Awaitable[T],
+    *,
+    grace_s: float | None = None,
+) -> T | None:
+    """Finish an async close within a bounded grace period before re-raising cancellation."""
+    current = asyncio.current_task()
+    if current is not None and current in _SHIELDED_CLOSE_TASKS:
+        return await awaitable
+
+    async def _run_close() -> T:
+        return await awaitable
+
+    effective_grace = _STREAM_CLOSE_GRACE_S if grace_s is None else max(0.0, grace_s)
+    loop = asyncio.get_running_loop()
+    ctx = current.get_context() if current is not None else None
+    close_task: asyncio.Task[T] = loop.create_task(_run_close(), context=ctx)
+    _SHIELDED_CLOSE_TASKS.add(cast("asyncio.Task[object]", close_task))
+    cancelled = False
+    grace_deadline: float | None = (
+        loop.time() + effective_grace
+        if current is not None and current.cancelling() > 0
+        else None
+    )
+    while not close_task.done():
+        try:
+            if grace_deadline is None:
+                await asyncio.shield(close_task)
+            else:
+                if loop.time() >= grace_deadline:
+                    break
+                async with asyncio.timeout_at(grace_deadline):
+                    await asyncio.shield(close_task)
+        except asyncio.CancelledError:
+            if close_task.done() and not (current is not None and current.cancelling() > 0):
+                raise
+            cancelled = True
+            if grace_deadline is None:
+                grace_deadline = loop.time() + effective_grace
+        except TimeoutError:
+            break
+        except BaseException:
+            if cancelled or (current is not None and current.cancelling() > 0):
+                raise asyncio.CancelledError from None
+            raise
+    if not close_task.done():
+        close_task.cancel()
+        with contextlib.suppress(BaseException):
+            await close_task
+    elif not close_task.cancelled():
+        exc = close_task.exception()
+        if exc is not None and not (cancelled or (current is not None and current.cancelling() > 0)):
+            raise exc
+    if cancelled or (current is not None and current.cancelling() > 0):
+        raise asyncio.CancelledError
+    if close_task.cancelled():
+        raise asyncio.CancelledError
+    return close_task.result()
+
+
+@asynccontextmanager
+async def _shielded_async_context[T](
+    cm: AbstractAsyncContextManager[T],
+    *,
+    grace_s: float | None = None,
+) -> AsyncGenerator[T]:
+    resource = await cm.__aenter__()
+    try:
+        yield resource
+    except BaseException as exc:
+        suppressed = await _await_shielded_close(
+            cm.__aexit__(type(exc), exc, exc.__traceback__),
+            grace_s=grace_s,
+        )
+        if not suppressed:
+            raise
+    else:
+        await _await_shielded_close(cm.__aexit__(None, None, None), grace_s=grace_s)
+
+
+class _ShieldedAsyncByteStream(httpx.AsyncByteStream):
+    """Shield EOF-triggered ``Response.aiter_raw() -> aclose()`` with the same grace."""
+
+    def __init__(self, inner: httpx.AsyncByteStream) -> None:
+        self._inner = inner
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self._inner.__aiter__()
+
+    async def aclose(self) -> None:
+        await _await_shielded_close(self._inner.aclose())
+
+
+@asynccontextmanager
+async def _shielded_stream(
+    http: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    json: dict[str, object],
+    headers: dict[str, str] | None,
+) -> AsyncGenerator[httpx.Response]:
+    async with _shielded_async_context(
+        http.stream(method, url, json=json, headers=headers)
+    ) as response:
+        raw_stream = getattr(response, "stream", None)
+        if isinstance(raw_stream, httpx.AsyncByteStream) and not isinstance(
+            raw_stream, _ShieldedAsyncByteStream
+        ):
+            response.stream = _ShieldedAsyncByteStream(raw_stream)
+        yield response
 
 
 def _new_client() -> httpx.AsyncClient:
@@ -82,13 +199,13 @@ async def _http_client(route: LLMRoute | None, endpoint: str) -> AsyncGenerator[
     global _client_loop
     loop = asyncio.get_running_loop()
     if route is None or not (route.credential_ref and route.credential_generation):
-        async with _new_client() as http:
+        async with _shielded_async_context(_new_client()) as http:
             yield http
         return
     if _client_loop is None:
         _client_loop = loop
     if _client_loop is not loop:
-        async with _new_client() as http:
+        async with _shielded_async_context(_new_client()) as http:
             yield http
         return
     key = (route.provider, origin(endpoint), route.credential_ref, route.credential_generation)
@@ -103,12 +220,12 @@ async def _http_client(route: LLMRoute | None, endpoint: str) -> AsyncGenerator[
             _, evicted = _clients.popitem(last=False)
             evicted.retired = True
             if not evicted.uses:
-                await evicted.http.aclose()
+                await _await_shielded_close(evicted.http.aclose())
         yield client.http
     finally:
         client.uses -= 1
         if client.retired and not client.uses:
-            await client.http.aclose()
+            await _await_shielded_close(client.http.aclose())
 
 
 async def close_llm_clients() -> None:
@@ -321,8 +438,8 @@ async def open_completion_stream(
     async with _http_client(route, endpoint) as http:
         for attempt in range(2):
             await before_send()
-            async with http.stream(
-                "POST", endpoint, json=request_payload, headers=headers
+            async with _shielded_stream(
+                http, "POST", endpoint, json=request_payload, headers=headers
             ) as response:
                 if ollama_compat and response.status_code == 400:
                     await response.aread()
@@ -330,8 +447,8 @@ async def open_completion_stream(
                         fallback_payload = dict(request_payload)
                         fallback_payload.pop("reasoning_effort", None)
                         await before_send()
-                        async with http.stream(
-                            "POST", endpoint, json=fallback_payload, headers=headers
+                        async with _shielded_stream(
+                            http, "POST", endpoint, json=fallback_payload, headers=headers
                         ) as retry_response:
                             retry_denial = denial_from_response(retry_response)
                             if retry_denial is not None:

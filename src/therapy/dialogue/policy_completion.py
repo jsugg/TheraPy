@@ -474,6 +474,8 @@ def _backend_model_compatible(backend_model: str, identity: ProviderIdentity) ->
     if "/" in expected:
         expected_vendor, expected_rest = expected.split("/", 1)
         expected_vendor = expected_vendor.strip().casefold()
+        if not expected_vendor:
+            return False
     else:
         expected_vendor, expected_rest = "", expected
     expected_base = expected_rest.split(":", 1)[0]
@@ -501,7 +503,7 @@ def _backend_model_compatible(backend_model: str, identity: ProviderIdentity) ->
         if bedrock_match is not None:
             actual_vendor = bedrock_match.group(1).casefold()
             actual_slug = bedrock_match.group(2)
-    if expected_vendor and actual_vendor and actual_vendor != expected_vendor:
+    if expected_vendor and actual_vendor != expected_vendor:
         return False
     expected_parsed = _parse_model_signature(expected_base, allow_bedrock_revision=False)
     actual_parsed = _parse_model_signature(actual_slug, allow_bedrock_revision=True)
@@ -671,18 +673,22 @@ async def stream_openai_sse_response(
                     buffered_deltas.clear()
                     raise ProviderRequestFailed()
 
+                chunk_id: str | None = None
                 if "id" in chunk and chunk["id"] is not None:
                     raw_id = chunk["id"]
-                    if not isinstance(raw_id, str) or not raw_id:
+                    if not isinstance(raw_id, str) or not raw_id.strip():
                         if require_pin:
                             buffered_deltas.clear()
                             raise ProviderNotAdmitted("Routing gateway returned invalid generation id")
                     elif response_id is None:
                         response_id = raw_id
+                        chunk_id = raw_id
                     elif raw_id != response_id:
                         if require_pin:
                             buffered_deltas.clear()
                             raise ProviderNotAdmitted("Routing gateway switched generation mid-stream")
+                    else:
+                        chunk_id = raw_id
 
                 if require_pin:
                     assert identity is not None
@@ -717,32 +723,40 @@ async def stream_openai_sse_response(
                             buffered_deltas.clear()
                             raise ProviderRequestFailed()
 
+                content: str | None = None
+                if first_choice is not None:
+                    raw_delta = first_choice.get("delta")
+                    if isinstance(raw_delta, dict):
+                        raw_content = cast(dict[str, object], raw_delta).get("content")
+                        if isinstance(raw_content, str) and raw_content:
+                            content = raw_content
+
+                if require_pin and content is not None and chunk_id is None:
+                    buffered_deltas.clear()
+                    raise ProviderNotAdmitted("Routing gateway omitted generation id on content chunk")
+
                 if require_pin and confirmed_model and confirmed_provider and buffered_deltas:
                     for pending in buffered_deltas:
                         yield pending
                     buffered_deltas.clear()
                     buffered_bytes = 0
 
-                if first_choice is not None:
-                    raw_delta = first_choice.get("delta")
-                    if isinstance(raw_delta, dict):
-                        content = cast(dict[str, object], raw_delta).get("content")
-                        if isinstance(content, str) and content:
-                            if require_pin and not (confirmed_model and confirmed_provider):
-                                delta_bytes = len(content.encode("utf-8"))
-                                if buffered_bytes + delta_bytes > max_unconfirmed_bytes:
-                                    buffered_deltas.clear()
-                                    raise ProviderNotAdmitted(
-                                        "Unconfirmed gateway stream exceeded buffer limit"
-                                    )
-                                buffered_deltas.append(content)
-                                buffered_bytes += delta_bytes
-                            else:
-                                yield content
+                if content is not None:
+                    if require_pin and not (confirmed_model and confirmed_provider):
+                        delta_bytes = len(content.encode("utf-8"))
+                        if buffered_bytes + delta_bytes > max_unconfirmed_bytes:
+                            buffered_deltas.clear()
+                            raise ProviderNotAdmitted(
+                                "Unconfirmed gateway stream exceeded buffer limit"
+                            )
+                        buffered_deltas.append(content)
+                        buffered_bytes += delta_bytes
+                    else:
+                        yield content
     finally:
         buffered_deltas.clear()
 
-    if require_pin and not (confirmed_model and confirmed_provider):
+    if require_pin and (response_id is None or not (confirmed_model and confirmed_provider)):
         raise ProviderNotAdmitted("Routing gateway did not confirm model and provider")
     if not saw_done:
         raise ProviderRequestFailed()

@@ -2438,3 +2438,704 @@ def test_round3_openrouter_sse_rejects_vendor_prefix_spoof(
     with pytest.raises(ProviderNotAdmitted):
         asyncio.run(run())
     assert emitted == []
+
+
+# ---------------------------------------------------------------------------
+# 7. Round-4 hardening regressions (findings 1, 2, 3, 4)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "gen_to_direct_flag_cleared",
+        "gen_to_direct_hooks_dropped",
+        "gen_to_gen_flag_cleared",
+        "gen_to_gen_hooks_dropped_flag_true",
+        "gen_to_gen_hooks_dropped_flag_false",
+        "gen_to_gen_mid_attempt2_swap_flag_cleared",
+        "direct_to_different_direct_flag_cleared",
+        "qualifier_only_attempt1_to_direct_empty",
+        "unguarded_turn_remains_allowed",
+    ],
+)
+def test_round4_qualified_reply_outcome_latches_qualification_across_retry_and_reply_types(
+    case: Literal[
+        "gen_to_direct_flag_cleared",
+        "gen_to_direct_hooks_dropped",
+        "gen_to_gen_flag_cleared",
+        "gen_to_gen_hooks_dropped_flag_true",
+        "gen_to_gen_hooks_dropped_flag_false",
+        "gen_to_gen_mid_attempt2_swap_flag_cleared",
+        "direct_to_different_direct_flag_cleared",
+        "qualifier_only_attempt1_to_direct_empty",
+        "unguarded_turn_remains_allowed",
+    ],
+) -> None:
+    gen_calls = 0
+    reject_calls = 0
+    refresh_calls = 0
+
+    async def generate(_dispatch: ReplyDispatch) -> str:
+        nonlocal gen_calls
+        gen_calls += 1
+        return f"Unsafe draft {gen_calls}."
+
+    async def reject(_draft: ReplyDraft) -> ReplyQualification:
+        nonlocal reject_calls
+        reject_calls += 1
+        return ReplyQualification(approved=False, safety_action=(reject_calls == 1))
+
+    async def approve(_draft: ReplyDraft) -> bool:
+        return True
+
+    if case == "direct_to_different_direct_flag_cleared":
+        attempt1 = ReplyDispatch(
+            _context(attempt=1),
+            ReplyPolicyOverride(
+                direct_reply="First blocked direct.",
+                requires_draft_qualification=True,
+                fallback_reply="Safe fallback.",
+                policy_revision="rev-1",
+            ),
+            (WorkerPolicy(qualify_reply=reject),),
+        )
+        attempt2 = ReplyDispatch(
+            _context(attempt=2),
+            ReplyPolicyOverride(
+                direct_reply="Second blocked direct.",
+                requires_draft_qualification=False,
+                fallback_reply="Safe fallback.",
+                policy_revision="rev-2",
+            ),
+            (WorkerPolicy(qualify_reply=reject),),
+        )
+    elif case == "qualifier_only_attempt1_to_direct_empty":
+        attempt1 = ReplyDispatch(
+            _context(attempt=1),
+            ReplyPolicyOverride(
+                requires_draft_qualification=False,
+                fallback_reply="Safe fallback.",
+                policy_revision="rev-1",
+            ),
+            (WorkerPolicy(qualify_reply=approve),),
+        )
+        attempt2 = ReplyDispatch(
+            _context(attempt=2),
+            ReplyPolicyOverride(
+                direct_reply="Bypass direct.",
+                requires_draft_qualification=False,
+                fallback_reply="Safe fallback.",
+                policy_revision="rev-2",
+            ),
+            (),
+        )
+    elif case == "unguarded_turn_remains_allowed":
+        attempt1 = ReplyDispatch(
+            _context(attempt=1),
+            ReplyPolicyOverride(
+                requires_draft_qualification=False,
+                policy_revision="rev-1",
+            ),
+            (),
+        )
+        attempt2 = ReplyDispatch(
+            _context(attempt=2),
+            ReplyPolicyOverride(
+                direct_reply="Unguarded direct.",
+                requires_draft_qualification=False,
+                policy_revision="rev-2",
+            ),
+            (),
+        )
+    else:
+        attempt1 = ReplyDispatch(
+            _context(attempt=1),
+            ReplyPolicyOverride(
+                requires_draft_qualification=True,
+                fallback_reply="Safe fallback.",
+                policy_revision="rev-1",
+            ),
+            (WorkerPolicy(qualify_reply=reject),),
+        )
+        direct2 = "Unsafe draft 1." if case.startswith("gen_to_direct") else None
+        req2 = case == "gen_to_gen_hooks_dropped_flag_true"
+        if case in (
+            "gen_to_direct_hooks_dropped",
+            "gen_to_gen_hooks_dropped_flag_true",
+            "gen_to_gen_hooks_dropped_flag_false",
+        ):
+            hooks2: tuple[WorkerPolicy, ...] = ()
+        elif case == "gen_to_gen_mid_attempt2_swap_flag_cleared":
+            hooks2 = (WorkerPolicy(qualify_reply=approve),)
+        else:
+            hooks2 = (WorkerPolicy(qualify_reply=reject),)
+        attempt2 = ReplyDispatch(
+            _context(attempt=2),
+            ReplyPolicyOverride(
+                direct_reply=direct2,
+                requires_draft_qualification=req2,
+                fallback_reply="Safe fallback.",
+                policy_revision="rev-2",
+            ),
+            hooks2,
+        )
+
+    swapped_reject = ReplyDispatch(
+        attempt2.context,
+        attempt2.override,
+        (WorkerPolicy(qualify_reply=reject),),
+    )
+
+    def refresh(_attempt: Literal[1, 2]) -> ReplyDispatch:
+        nonlocal refresh_calls
+        refresh_calls += 1
+        if case == "gen_to_gen_mid_attempt2_swap_flag_cleared" and refresh_calls >= 2:
+            return swapped_reject
+        return attempt2
+
+    async def run() -> tuple[str, bool]:
+        outcome = await qualified_reply_outcome(
+            attempt1,
+            generate,
+            refresh,
+            deadline=asyncio.get_running_loop().time() + 5.0,
+        )
+        return outcome.text, outcome.safety_action
+
+    text, safety_action = asyncio.run(run())
+    if case == "unguarded_turn_remains_allowed":
+        assert text == "Unguarded direct."
+        assert safety_action is False
+        assert gen_calls == 1
+        return
+
+    assert text == "Safe fallback."
+    if case == "qualifier_only_attempt1_to_direct_empty":
+        assert gen_calls == 1
+        return
+    assert safety_action is True
+    if case in (
+        "gen_to_direct_flag_cleared",
+        "gen_to_gen_flag_cleared",
+        "gen_to_gen_mid_attempt2_swap_flag_cleared",
+        "direct_to_different_direct_flag_cleared",
+    ):
+        assert reject_calls == 2
+    if case in (
+        "gen_to_direct_hooks_dropped",
+        "gen_to_gen_hooks_dropped_flag_true",
+        "gen_to_gen_hooks_dropped_flag_false",
+    ):
+        assert gen_calls == 1
+
+
+def test_round4_open_completion_stream_aclose_grace_is_bounded_and_handles_eof(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.dialogue import llm_transport as llm_transport_mod
+
+    monkeypatch.setattr(llm_transport_mod, "_STREAM_CLOSE_GRACE_S", 0.05, raising=False)
+    monkeypatch.setattr(llm_transport_mod, "outbound_tls_context", lambda: False)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    hang_entered = asyncio.Event()
+    hang_cancelled = False
+
+    class _HangingCloseStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield _sse_data({"choices": [{"delta": {"content": "Hi"}}]})
+            yield _sse_data("[DONE]")
+
+        async def aclose(self) -> None:
+            nonlocal hang_cancelled
+            hang_entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                hang_cancelled = True
+                raise
+
+    route = LLMRoute(
+        provider="openai_compatible",
+        model="compat-model",
+        model_revision="compat-model",
+        api_key="compat-key",
+        base_url="https://compat.invalid/v1",
+        credential_ref="compat-ref",
+        credential_generation="g1",
+        retention_policy="zero_retention",
+    )
+    dispatch = ReplyDispatch(
+        _context(),
+        ReplyPolicyOverride(
+            capture_policy=CapturePolicy(metadata_only=True, template_id="compat"),
+            policy_revision="r1",
+        ),
+        (WorkerPolicy(admit_provider=lambda _ctx, _ident: True),),
+    )
+    monkeypatch.setattr(extensions, "worker_policies", lambda: dispatch.hooks)
+
+    async def handle_hang(
+        _transport: httpx.AsyncHTTPTransport, _request: httpx.Request,
+    ) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_HangingCloseStream(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle_hang)
+
+    async def run_bounded() -> float:
+        try:
+            with reply_dispatch_scope(dispatch), llm_request_scope("acct-1", "chat"):
+                async def consume() -> None:
+                    async for _delta in stream_policy_reply(
+                        lambda: [{"role": "user", "content": "Hi"}], route
+                    ):
+                        pass
+
+                task = asyncio.create_task(consume())
+                await asyncio.wait_for(hang_entered.wait(), timeout=1.0)
+                started = asyncio.get_running_loop().time()
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=1.0)
+                return asyncio.get_running_loop().time() - started
+        finally:
+            await llm_transport_mod.close_llm_clients()
+
+    elapsed = asyncio.run(run_bounded())
+    assert hang_cancelled is True
+    assert elapsed >= 0.04
+    assert elapsed < 0.4
+
+    eof_entered = asyncio.Event()
+    eof_finished = asyncio.Event()
+    eof_cancelled = False
+
+    class _SlowEofCloseStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield _sse_data({"choices": [{"delta": {"content": "Hi"}}]})
+            yield b"data: [DONE]"
+
+        async def aclose(self) -> None:
+            nonlocal eof_cancelled
+            eof_entered.set()
+            try:
+                await asyncio.sleep(0.03)
+            except asyncio.CancelledError:
+                eof_cancelled = True
+                raise
+            eof_finished.set()
+
+    monkeypatch.setattr(llm_transport_mod, "_STREAM_CLOSE_GRACE_S", 0.3, raising=False)
+
+    async def handle_eof(
+        _transport: httpx.AsyncHTTPTransport, _request: httpx.Request,
+    ) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_SlowEofCloseStream(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle_eof)
+
+    async def run_eof() -> None:
+        try:
+            with reply_dispatch_scope(dispatch), llm_request_scope("acct-1", "chat"):
+                async def consume() -> None:
+                    async for _delta in stream_policy_reply(
+                        lambda: [{"role": "user", "content": "Hi"}], route
+                    ):
+                        pass
+
+                task = asyncio.create_task(consume())
+                await asyncio.wait_for(eof_entered.wait(), timeout=1.0)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=1.0)
+        finally:
+            await llm_transport_mod.close_llm_clients()
+
+    asyncio.run(run_eof())
+    assert eof_finished.is_set() is True
+    assert eof_cancelled is False
+
+
+@pytest.mark.parametrize(
+    ("case", "chunks", "expected_emitted"),
+    [
+        (
+            "all_chunks_omit_id",
+            [
+                _sse_data(
+                    {
+                        "model": "maker/model:exact",
+                        "provider": "Azure",
+                        "choices": [{"delta": {"content": "unbound"}}],
+                    }
+                ),
+                _sse_data("[DONE]"),
+            ],
+            [],
+        ),
+        (
+            "anonymous_content_before_identified_chunk",
+            [
+                _sse_data({"choices": [{"delta": {"content": "anon "}}]}),
+                _sse_data(
+                    {
+                        "id": "gen-1",
+                        "model": "maker/model:exact",
+                        "provider": "Azure",
+                        "choices": [{"delta": {"content": "ok"}}],
+                    }
+                ),
+                _sse_data("[DONE]"),
+            ],
+            [],
+        ),
+        (
+            "anonymous_content_after_buffered_identified_chunk",
+            [
+                _sse_data(
+                    {
+                        "id": "gen-1",
+                        "model": "maker/model:exact",
+                        "choices": [{"delta": {"content": "buffered "}}],
+                    }
+                ),
+                _sse_data(
+                    {
+                        "provider": "Azure",
+                        "choices": [{"delta": {"content": "anon"}}],
+                    }
+                ),
+                _sse_data("[DONE]"),
+            ],
+            [],
+        ),
+        (
+            "anonymous_content_after_confirmed_identified_chunk",
+            [
+                _sse_data(
+                    {
+                        "id": "gen-1",
+                        "model": "maker/model:exact",
+                        "provider": "Azure",
+                        "choices": [{"delta": {"content": "ok "}}],
+                    }
+                ),
+                _sse_data({"choices": [{"delta": {"content": "anon"}}]}),
+                _sse_data("[DONE]"),
+            ],
+            ["ok "],
+        ),
+        (
+            "null_id_on_content",
+            [
+                _sse_data(
+                    {
+                        "id": None,
+                        "model": "maker/model:exact",
+                        "provider": "Azure",
+                        "choices": [{"delta": {"content": "unbound"}}],
+                    }
+                ),
+                _sse_data("[DONE]"),
+            ],
+            [],
+        ),
+        (
+            "empty_id_on_content",
+            [
+                _sse_data(
+                    {
+                        "id": "",
+                        "model": "maker/model:exact",
+                        "provider": "Azure",
+                        "choices": [{"delta": {"content": "unbound"}}],
+                    }
+                ),
+                _sse_data("[DONE]"),
+            ],
+            [],
+        ),
+        (
+            "blank_whitespace_id_on_content",
+            [
+                _sse_data(
+                    {
+                        "id": "   ",
+                        "model": "maker/model:exact",
+                        "provider": "Azure",
+                        "choices": [{"delta": {"content": "unbound"}}],
+                    }
+                ),
+                _sse_data("[DONE]"),
+            ],
+            [],
+        ),
+        (
+            "non_string_id_on_content",
+            [
+                _sse_data(
+                    {
+                        "id": 42,
+                        "model": "maker/model:exact",
+                        "provider": "Azure",
+                        "choices": [{"delta": {"content": "unbound"}}],
+                    }
+                ),
+                _sse_data("[DONE]"),
+            ],
+            [],
+        ),
+        (
+            "mismatched_id_on_metadata_chunk",
+            [
+                _sse_data(
+                    {
+                        "id": "gen-1",
+                        "model": "maker/model:exact",
+                        "choices": [{"delta": {"content": "buffered"}}],
+                    }
+                ),
+                _sse_data(
+                    {
+                        "id": "gen-2",
+                        "choices": [],
+                        "openrouter_metadata": {
+                            "selected": {"model": "maker/model:exact", "provider": "Azure"},
+                        },
+                    }
+                ),
+                _sse_data("[DONE]"),
+            ],
+            [],
+        ),
+        (
+            "zero_id_empty_stream",
+            [
+                _sse_data(
+                    {
+                        "model": "maker/model:exact",
+                        "provider": "Azure",
+                        "choices": [],
+                    }
+                ),
+                _sse_data("[DONE]"),
+            ],
+            [],
+        ),
+    ],
+)
+def test_round4_pinned_openrouter_rejects_missing_or_blank_generation_id_on_content(
+    case: str,
+    chunks: list[bytes],
+    expected_emitted: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del case
+    route = _openrouter_route()
+    dispatch = _openrouter_dispatch(route)
+    monkeypatch.setattr(extensions, "worker_policies", lambda: dispatch.hooks)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    async def handle(
+        _transport: httpx.AsyncHTTPTransport, _request: httpx.Request,
+    ) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_ChunkedByteStream([(c, None) for c in chunks]),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    emitted: list[str] = []
+
+    async def run() -> None:
+        with reply_dispatch_scope(dispatch), llm_request_scope("acct-1", "chat"):
+            async for delta in stream_policy_reply(
+                lambda: [{"role": "user", "content": "Hi"}], route
+            ):
+                emitted.append(delta)
+
+    with pytest.raises(ProviderNotAdmitted):
+        asyncio.run(run())
+    assert emitted == expected_emitted
+
+
+def test_round4_pinned_openrouter_accepts_live_haiku_matching_generation_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    route = _openrouter_route(
+        model="anthropic/claude-haiku-4.5",
+        tag="amazon-bedrock/global",
+        provider_name="Amazon Bedrock",
+    )
+    dispatch = _openrouter_dispatch(route)
+    monkeypatch.setattr(extensions, "worker_policies", lambda: dispatch.hooks)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    chunks = [
+        _sse_data(
+            {
+                "id": "gen-live-haiku-1",
+                "model": "anthropic/claude-haiku-4.5",
+                "provider": "Amazon Bedrock",
+                "choices": [{"delta": {"role": "assistant", "content": "Hello."}}],
+            }
+        ),
+        _sse_data(
+            {
+                "id": "gen-live-haiku-1",
+                "model": "anthropic/claude-haiku-4.5",
+                "provider": "Amazon Bedrock",
+                "choices": [],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+                "openrouter_metadata": {
+                    "requested": "anthropic/claude-haiku-4.5",
+                    "attempt": 1,
+                    "endpoints": {
+                        "available": [
+                            {
+                                "provider": "Amazon Bedrock",
+                                "model": "anthropic/claude-4.5-haiku-20251001",
+                                "selected": True,
+                            }
+                        ]
+                    },
+                },
+            }
+        ),
+        _sse_data("[DONE]"),
+    ]
+
+    async def handle(
+        _transport: httpx.AsyncHTTPTransport, _request: httpx.Request,
+    ) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_ChunkedByteStream([(c, None) for c in chunks]),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    emitted: list[str] = []
+
+    async def run() -> None:
+        with reply_dispatch_scope(dispatch), llm_request_scope("acct-1", "chat"):
+            async for delta in stream_policy_reply(
+                lambda: [{"role": "user", "content": "Hi"}], route
+            ):
+                emitted.append(delta)
+
+    asyncio.run(run())
+    assert emitted == ["Hello."]
+
+
+@pytest.mark.parametrize(
+    ("expected_model", "backend_model", "compatible"),
+    [
+        ("anthropic/claude-haiku-4.5", "claude-4.5-haiku-20251001", False),
+        ("anthropic/claude-haiku-4.5", "claude-haiku-4-5-20251001", False),
+        ("anthropic/claude-haiku-4.5", "claude-haiku-4.5", False),
+        ("anthropic/claude-haiku-4.5:beta", "claude-4.5-haiku-20251001", False),
+        ("openai/gpt-4o", "gpt-4o-2024-11-20", False),
+        ("anthropic/claude-haiku-4.5", "us.claude-haiku-4-5-20251001-v1:0", False),
+        ("anthropic/claude-haiku-4.5", "anthropic/claude-4.5-haiku-20251001", True),
+        ("anthropic/claude-haiku-4.5", "global.anthropic.claude-haiku-4-5-20251001-v1:0", True),
+        ("claude-haiku-4.5", "claude-4.5-haiku-20251001", True),
+        ("/claude-haiku-4.5", "claude-4.5-haiku-20251001", False),
+    ],
+)
+def test_round4_backend_model_compatible_rejects_omitted_vendor(
+    expected_model: str,
+    backend_model: str,
+    compatible: bool,
+) -> None:
+    from therapy.dialogue import policy_completion as policy_completion_mod
+
+    identity = ProviderIdentity(
+        endpoint="https://openrouter.ai/api/v1/chat/completions",
+        resolved_model_revision=expected_model,
+        retention_policy="zero_retention",
+        pinned_backend="amazon-bedrock/global",
+        gateway_pinned=True,
+        pinned_provider_name="Amazon Bedrock",
+    )
+    assert (
+        policy_completion_mod._backend_model_compatible(  # pyright: ignore[reportPrivateUsage]
+            backend_model, identity
+        )
+        is compatible
+    )
+
+
+def test_round4_openrouter_sse_rejects_unvendored_selected_backend_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    route = _openrouter_route(
+        model="anthropic/claude-haiku-4.5",
+        tag="amazon-bedrock/global",
+        provider_name="Amazon Bedrock",
+    )
+    dispatch = _openrouter_dispatch(route)
+    monkeypatch.setattr(extensions, "worker_policies", lambda: dispatch.hooks)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    chunks = [
+        _sse_data(
+            {
+                "id": "gen-bare-slug",
+                "model": "anthropic/claude-haiku-4.5",
+                "choices": [{"delta": {"content": "Must not flush."}}],
+            }
+        ),
+        _sse_data(
+            {
+                "id": "gen-bare-slug",
+                "openrouter_metadata": {
+                    "requested": "anthropic/claude-haiku-4.5",
+                    "attempt": 1,
+                    "endpoints": {
+                        "available": [
+                            {
+                                "provider": "Amazon Bedrock",
+                                "model": "claude-4.5-haiku-20251001",
+                                "selected": True,
+                            }
+                        ]
+                    },
+                },
+            }
+        ),
+        _sse_data("[DONE]"),
+    ]
+
+    async def handle(
+        _transport: httpx.AsyncHTTPTransport, _request: httpx.Request,
+    ) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_ChunkedByteStream([(c, None) for c in chunks]),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    emitted: list[str] = []
+
+    async def run() -> None:
+        with reply_dispatch_scope(dispatch), llm_request_scope("acct-1", "chat"):
+            async for delta in stream_policy_reply(
+                lambda: [{"role": "user", "content": "Hi"}], route
+            ):
+                emitted.append(delta)
+
+    with pytest.raises(ProviderNotAdmitted):
+        asyncio.run(run())
+    assert emitted == []

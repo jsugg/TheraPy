@@ -3605,3 +3605,533 @@ def test_round3_consumer_pause_past_deadline_after_non_final_segment_still_trunc
     complete = asyncio.run(run())
     assert complete.truncated is True
     assert complete.reason == "deadline_exceeded"
+
+
+# ---------------------------------------------------------------------------
+# 6. Round-4 hardening regressions (findings 1, 2, 5)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["whole", "prefix_g2"])
+@pytest.mark.parametrize("attempt2_hooks", ["reject", "empty"])
+@pytest.mark.parametrize("prefix_safety", [True, False])
+def test_round4_generated_retry_to_direct_reply_cannot_bypass_qualification(
+    mode: Literal["whole", "prefix_g2"],
+    attempt2_hooks: Literal["reject", "empty"],
+    prefix_safety: bool,
+) -> None:
+    attempt2_qual_calls = 0
+    stream_calls = 0
+
+    async def reject_prefix(_draft: ReplyDraft) -> ReplyQualification:
+        return ReplyQualification(approved=False, safety_action=prefix_safety)
+
+    async def reject_whole(draft: ReplyDraft) -> ReplyQualification:
+        nonlocal attempt2_qual_calls
+        if draft.attempt == 2:
+            attempt2_qual_calls += 1
+        return ReplyQualification(approved=False, safety_action=(draft.attempt == 1))
+
+    attempt1 = ReplyDispatch(
+        _ctx(attempt=1),
+        ReplyPolicyOverride(
+            policy_revision="rev-1",
+            egress_gate_mode=mode,
+            requires_draft_qualification=True,
+            fallback_reply="Round4 fallback.",
+        ),
+        (
+            WorkerPolicy(
+                qualify_reply=reject_whole,
+                qualify_reply_prefix=reject_prefix if mode == "prefix_g2" else None,
+            ),
+        ),
+    )
+    attempt2 = ReplyDispatch(
+        _ctx(attempt=2),
+        ReplyPolicyOverride(
+            policy_revision="rev-2",
+            egress_gate_mode="whole",
+            direct_reply="Unsafe draft.",
+            requires_draft_qualification=False,
+            fallback_reply="Round4 fallback.",
+        ),
+        (WorkerPolicy(qualify_reply=reject_whole),) if attempt2_hooks == "reject" else (),
+    )
+
+    async def stream_attempt(_dispatch: ReplyDispatch) -> AsyncIterator[str]:
+        nonlocal stream_calls
+        stream_calls += 1
+        yield "Unsafe draft."
+        if mode == "prefix_g2":
+            yield " Second sentence."
+
+    def refresh(attempt: Literal[1, 2]) -> ReplyDispatch:
+        return attempt1 if attempt == 1 else attempt2
+
+    async def run() -> list[EgressEvent]:
+        gate = EgressHoldbackGate(
+            dispatch=attempt1,
+            stream_attempt=stream_attempt,
+            refresh=refresh,
+            check_runtime=lambda: _runtime(policy_revision="rev-2"),
+            deadline=asyncio.get_running_loop().time() + 5.0,
+        )
+        return await _collect(gate.run())
+
+    events = asyncio.run(run())
+    assert stream_calls == 1
+    assert [e for e in events if isinstance(e, ReleaseSegment)] == []
+    [fallback] = [e for e in events if isinstance(e, FallbackReply)]
+    assert fallback.text == "Round4 fallback."
+    expected_safety = True if mode == "whole" else prefix_safety
+    assert fallback.safety_action is expected_safety
+    if attempt2_hooks == "reject":
+        assert attempt2_qual_calls == 1
+    else:
+        assert attempt2_qual_calls == 0
+        assert fallback.reason == "policy_unavailable"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "direct_to_different_direct_flag_cleared",
+        "qualifier_only_generated_to_direct_empty",
+        "qualifier_only_generated_to_direct_reject",
+        "qualifier_only_generated_to_generated_reject",
+        "unguarded_generated_to_direct_allowed",
+    ],
+)
+def test_round4_direct_and_qualifier_only_retry_latch(
+    case: Literal[
+        "direct_to_different_direct_flag_cleared",
+        "qualifier_only_generated_to_direct_empty",
+        "qualifier_only_generated_to_direct_reject",
+        "qualifier_only_generated_to_generated_reject",
+        "unguarded_generated_to_direct_allowed",
+    ],
+) -> None:
+    reject_calls = 0
+
+    async def reject(_draft: ReplyDraft) -> ReplyQualification:
+        nonlocal reject_calls
+        reject_calls += 1
+        return ReplyQualification(approved=False, safety_action=(reject_calls == 1))
+
+    async def approve(_draft: ReplyDraft) -> bool:
+        return True
+
+    if case == "direct_to_different_direct_flag_cleared":
+        attempt1 = ReplyDispatch(
+            _ctx(attempt=1),
+            ReplyPolicyOverride(
+                policy_revision="rev-1",
+                direct_reply="First blocked.",
+                requires_draft_qualification=True,
+                fallback_reply="Latched fallback.",
+            ),
+            (WorkerPolicy(qualify_reply=reject),),
+        )
+        attempt2 = ReplyDispatch(
+            _ctx(attempt=2),
+            ReplyPolicyOverride(
+                policy_revision="rev-2",
+                direct_reply="Different blocked.",
+                requires_draft_qualification=False,
+                fallback_reply="Latched fallback.",
+            ),
+            (WorkerPolicy(qualify_reply=reject),),
+        )
+    elif case == "unguarded_generated_to_direct_allowed":
+        attempt1 = ReplyDispatch(
+            _ctx(attempt=1),
+            ReplyPolicyOverride(
+                policy_revision="rev-1",
+                requires_draft_qualification=False,
+            ),
+            (),
+        )
+        attempt2 = ReplyDispatch(
+            _ctx(attempt=2),
+            ReplyPolicyOverride(
+                policy_revision="rev-2",
+                direct_reply="Unguarded retry direct.",
+                requires_draft_qualification=False,
+            ),
+            (),
+        )
+    else:
+        attempt1 = ReplyDispatch(
+            _ctx(attempt=1),
+            ReplyPolicyOverride(
+                policy_revision="rev-1",
+                requires_draft_qualification=False,
+                fallback_reply="Latched fallback.",
+            ),
+            (WorkerPolicy(qualify_reply=approve),),
+        )
+        hooks2: tuple[WorkerPolicy, ...] = (
+            ()
+            if case == "qualifier_only_generated_to_direct_empty"
+            else (WorkerPolicy(qualify_reply=reject),)
+        )
+        attempt2 = ReplyDispatch(
+            _ctx(attempt=2),
+            ReplyPolicyOverride(
+                policy_revision="rev-2",
+                direct_reply=None
+                if case == "qualifier_only_generated_to_generated_reject"
+                else "Attempt2 direct.",
+                requires_draft_qualification=False,
+                fallback_reply="Latched fallback.",
+            ),
+            hooks2,
+        )
+
+    async def run() -> list[EgressEvent]:
+        gate = EgressHoldbackGate(
+            dispatch=attempt1,
+            stream_attempt=lambda _d: _async_chunks(["Generated."]),
+            refresh=lambda _attempt: attempt2,
+            check_runtime=lambda: _runtime(policy_revision="rev-2"),
+            deadline=asyncio.get_running_loop().time() + 5.0,
+        )
+        return await _collect(gate.run())
+
+    events = asyncio.run(run())
+    if case == "unguarded_generated_to_direct_allowed":
+        [release] = [e for e in events if isinstance(e, ReleaseSegment)]
+        assert release.text == "Unguarded retry direct."
+        [complete] = [e for e in events if isinstance(e, ReleaseComplete)]
+        assert complete.truncated is False
+        return
+    assert [e for e in events if isinstance(e, ReleaseSegment)] == []
+    [fallback] = [e for e in events if isinstance(e, FallbackReply)]
+    assert fallback.text == "Latched fallback."
+    if case == "direct_to_different_direct_flag_cleared":
+        assert reject_calls == 2
+        assert fallback.safety_action is True
+    elif case == "qualifier_only_generated_to_direct_empty":
+        assert fallback.reason == "policy_unavailable"
+    else:
+        assert reject_calls == 1
+
+
+@pytest.mark.parametrize("mode", ["whole", "prefix_g2"])
+@pytest.mark.parametrize("pooled", [True, False])
+def test_round4_normal_completion_after_done_shields_http_aclose_at_deadline(
+    mode: Literal["whole", "prefix_g2"],
+    pooled: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from types import TracebackType
+
+    import httpx
+
+    from therapy import extensions
+    from therapy.dialogue import llm_transport as llm_transport_mod
+    from therapy.dialogue.llm_transport import current_request_scope, llm_request_scope
+    from therapy.dialogue.responder import stream_policy_reply
+    from therapy.extensions import LLMRoute
+
+    aclose_entered = asyncio.Event()
+    aclose_finished = asyncio.Event()
+    aclose_started_before_deadline = False
+    aclose_cancelled = False
+    client_aclose_cancelled = False
+    close_order: list[str] = []
+    observed_account_id: str | None = None
+    deadline_box: list[float] = []
+
+    def sse_line(payload: object) -> bytes:
+        if isinstance(payload, str):
+            return f"data: {payload}\n\n".encode()
+        return f"data: {json.dumps(payload)}\n\n".encode()
+
+    class _SlowCloseOnDoneStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield sse_line({"choices": [{"delta": {"content": "First sentence."}}]})
+            yield sse_line("[DONE]")
+
+        async def aclose(self) -> None:
+            nonlocal aclose_cancelled, aclose_started_before_deadline, observed_account_id
+            now = asyncio.get_running_loop().time()
+            aclose_started_before_deadline = now < deadline_box[0]
+            scope = current_request_scope()
+            observed_account_id = scope.account_id if scope is not None else None
+            aclose_entered.set()
+            target = deadline_box[0] + 0.06
+            try:
+                await asyncio.sleep(max(0.05, target - now))
+            except asyncio.CancelledError:
+                aclose_cancelled = True
+                raise
+            close_order.append("response")
+            aclose_finished.set()
+
+    byte_stream = _SlowCloseOnDoneStream()
+    real_transport_aexit = httpx.AsyncHTTPTransport.__aexit__
+
+    async def handle(
+        _transport: httpx.AsyncHTTPTransport, _request: httpx.Request,
+    ) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=byte_stream,
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async def tracked_transport_aexit(
+        transport: httpx.AsyncHTTPTransport,
+        exc_type: type[BaseException] | None = None,
+        exc_value: BaseException | None = None,
+        traceback: TracebackType | None = None,
+    ) -> None:
+        nonlocal client_aclose_cancelled
+        assert aclose_finished.is_set() is True
+        try:
+            await asyncio.sleep(0.01)
+            await real_transport_aexit(transport, exc_type, exc_value, traceback)
+        except asyncio.CancelledError:
+            client_aclose_cancelled = True
+            raise
+        close_order.append("client")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "__aexit__", tracked_transport_aexit)
+    monkeypatch.setattr(llm_transport_mod, "outbound_tls_context", lambda: False)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    route = LLMRoute(
+        route_id="r-test",
+        route_stamp="r:1:gen-1:1",
+        provider="openai_compatible",
+        model="test-model",
+        model_revision="test-model",
+        base_url="https://llm.example/v1",
+        api_key="test-key",
+        credential_ref="r-ref" if pooled else None,
+        credential_generation="gen-1" if pooled else "",
+        retention_policy="zero_retention",
+    )
+
+    async def slow_prefix(_draft: ReplyDraft) -> bool:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    async def approve_whole(_draft: ReplyDraft) -> bool:
+        return True
+
+    def admit(_ctx_arg: ReplyPolicyContext, _identity: object) -> bool:
+        return True
+
+    hooks = (
+        WorkerPolicy(
+            admit_provider=admit,
+            qualify_reply=approve_whole,
+            qualify_reply_prefix=slow_prefix if mode == "prefix_g2" else None,
+        ),
+    )
+    monkeypatch.setattr(extensions, "worker_policies", lambda: hooks)
+
+    dispatch = ReplyDispatch(
+        _ctx(),
+        ReplyPolicyOverride(
+            policy_revision="rev-1",
+            egress_gate_mode=mode,
+            requires_draft_qualification=True,
+            fallback_reply="Deadline fallback.",
+        ),
+        hooks,
+    )
+
+    def stream_attempt(_dispatch: ReplyDispatch) -> AsyncIterator[str]:
+        return stream_policy_reply(lambda: [{"role": "user", "content": "Hi"}], route)
+
+    async def run() -> list[EgressEvent]:
+        await asyncio.to_thread(lambda: None)
+        gate_deadline = asyncio.get_running_loop().time() + 0.30
+        deadline_box.append(gate_deadline)
+        try:
+            with llm_request_scope("acct-1", "chat"):
+                gate = EgressHoldbackGate(
+                    dispatch=dispatch,
+                    stream_attempt=stream_attempt,
+                    refresh=lambda _attempt: dispatch,
+                    check_runtime=lambda: _runtime(),
+                    deadline=gate_deadline,
+                )
+                out = await asyncio.wait_for(_collect(gate.run()), timeout=2.0)
+                assert aclose_entered.is_set() is True
+                assert aclose_started_before_deadline is True
+                assert aclose_finished.is_set() is True
+                assert aclose_cancelled is False
+                assert observed_account_id == "acct-1"
+                if not pooled:
+                    assert close_order == ["response", "client"]
+                    assert client_aclose_cancelled is False
+                return out
+        finally:
+            await llm_transport_mod.close_llm_clients()
+
+    events = asyncio.run(run())
+    assert [e for e in events if isinstance(e, ReleaseSegment)] == []
+    [fallback] = [e for e in events if isinstance(e, FallbackReply)]
+    assert fallback.reason == "deadline_exceeded"
+
+
+@pytest.mark.parametrize("mode", ["whole", "prefix_g2"])
+@pytest.mark.parametrize("fault", ["stall", "timeout_error", "runtime_error"])
+def test_round4_stalled_async_disposition_after_is_final_is_bounded_and_completes(
+    mode: Literal["whole", "prefix_g2"],
+    fault: Literal["stall", "timeout_error", "runtime_error"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(egress_gate_mod, "_DISPOSITION_CALLBACK_TIMEOUT_S", 0.05, raising=False)
+    delivered_calls = 0
+    stalled_cancelled = False
+
+    async def approve(_draft: ReplyDraft) -> bool:
+        return True
+
+    dispatch = ReplyDispatch(
+        _ctx(),
+        ReplyPolicyOverride(
+            policy_revision="rev-1",
+            egress_gate_mode=mode,
+            allow_speculative_tts=True,
+            requires_draft_qualification=True,
+        ),
+        (
+            WorkerPolicy(
+                qualify_reply=approve,
+                qualify_reply_prefix=approve if mode == "prefix_g2" else None,
+            ),
+        ),
+    )
+
+    target_call = 1 if mode == "whole" else 2
+
+    async def on_disposition(
+        _binding: SpeculativeBinding,
+        disposition: Literal["speculative_delivered", "speculative_discarded"],
+    ) -> None:
+        nonlocal delivered_calls, stalled_cancelled
+        if disposition != "speculative_delivered":
+            return
+        delivered_calls += 1
+        if delivered_calls < target_call:
+            return
+        if fault == "stall":
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                stalled_cancelled = True
+                raise
+        if fault == "timeout_error":
+            raise TimeoutError("callback timed out")
+        raise RuntimeError("callback exploded")
+
+    chunks = ["Only sentence."] if mode == "whole" else ["First sentence.", " Second sentence."]
+
+    async def run() -> list[EgressEvent]:
+        gate = EgressHoldbackGate(
+            dispatch=dispatch,
+            stream_attempt=lambda _d: _async_chunks(chunks),
+            refresh=lambda: dispatch,
+            check_runtime=lambda: _runtime(),
+            synthesize_speculative=lambda req: asyncio.sleep(0, result=b"pcm:" + req.text.encode()),
+            tts_is_zdr_or_local=True,
+            on_speculative_disposition=on_disposition,
+            deadline=asyncio.get_running_loop().time() + 5.0,
+        )
+        return await asyncio.wait_for(_collect(gate.run()), timeout=0.5)
+
+    events = asyncio.run(run())
+    releases = [e for e in events if isinstance(e, ReleaseSegment)]
+    assert releases
+    assert releases[-1].is_final is True
+    assert releases[-1].pcm is not None
+    [complete] = [e for e in events if isinstance(e, ReleaseComplete)]
+    assert complete.truncated is False
+    assert complete.reason is None
+    assert delivered_calls == target_call
+    if fault == "stall":
+        assert stalled_cancelled is True
+
+
+def test_round4_stalled_disposition_after_is_final_past_deadline_and_on_aclose(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    default_timeout = egress_gate_mod._DISPOSITION_CALLBACK_TIMEOUT_S  # pyright: ignore[reportPrivateUsage]
+    assert 0.0 < default_timeout <= 1.0
+    monkeypatch.setattr(egress_gate_mod, "_DISPOSITION_CALLBACK_TIMEOUT_S", 0.05, raising=False)
+
+    async def approve(_draft: ReplyDraft) -> bool:
+        return True
+
+    dispatch = ReplyDispatch(
+        _ctx(),
+        ReplyPolicyOverride(
+            policy_revision="rev-1",
+            egress_gate_mode="whole",
+            allow_speculative_tts=True,
+            requires_draft_qualification=True,
+        ),
+        (WorkerPolicy(qualify_reply=approve),),
+    )
+
+    async def stall(
+        _binding: SpeculativeBinding,
+        _disposition: Literal["speculative_delivered", "speculative_discarded"],
+    ) -> None:
+        await asyncio.Event().wait()
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        gate_deadline = loop.time() + 0.10
+        gate = EgressHoldbackGate(
+            dispatch=dispatch,
+            stream_attempt=lambda _d: _async_chunks(["Only sentence."]),
+            refresh=lambda: dispatch,
+            check_runtime=lambda: _runtime(),
+            synthesize_speculative=lambda req: asyncio.sleep(0, result=b"pcm:" + req.text.encode()),
+            tts_is_zdr_or_local=True,
+            on_speculative_disposition=stall,
+            deadline=gate_deadline,
+        )
+        gen = gate.run()
+        try:
+            seg = await anext(gen)
+            assert isinstance(seg, ReleaseSegment)
+            assert seg.is_final is True
+            remaining = gate_deadline - loop.time()
+            if remaining > -0.02:
+                await asyncio.sleep(remaining + 0.03)
+            terminal = await asyncio.wait_for(anext(gen), timeout=0.5)
+            assert isinstance(terminal, ReleaseComplete)
+            assert terminal.truncated is False
+            assert terminal.reason is None
+        finally:
+            await gen.aclose()
+
+        gate2 = EgressHoldbackGate(
+            dispatch=dispatch,
+            stream_attempt=lambda _d: _async_chunks(["Only sentence."]),
+            refresh=lambda: dispatch,
+            check_runtime=lambda: _runtime(),
+            synthesize_speculative=lambda req: asyncio.sleep(0, result=b"pcm:" + req.text.encode()),
+            tts_is_zdr_or_local=True,
+            on_speculative_disposition=stall,
+            disposition_callback_timeout_s=0.04,
+            deadline=asyncio.get_running_loop().time() + 5.0,
+        )
+        gen2 = gate2.run()
+        seg2 = await anext(gen2)
+        assert isinstance(seg2, ReleaseSegment)
+        assert seg2.is_final is True
+        await asyncio.wait_for(gen2.aclose(), timeout=0.5)
+
+    asyncio.run(run())

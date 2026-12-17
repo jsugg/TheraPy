@@ -46,6 +46,7 @@ from therapy.extensions import (
 MAX_SPECULATIVE_CHARS = 350
 _PREFIX_CHECK_STRIDE_CHARS = 80
 _STREAM_CLOSE_GRACE_S = 0.5
+_DISPOSITION_CALLBACK_TIMEOUT_S = 0.5
 _CANCELLED_TASKS: weakref.WeakSet[asyncio.Task[object]] = weakref.WeakSet()
 _SENTENCE_END_CHARS = frozenset(".!?。！？\n")
 _CLAUSE_CHECK_CHARS = frozenset(".!?。！？,;:—\n")
@@ -386,13 +387,30 @@ async def _drain_cancelled_tasks(*tasks: asyncio.Task[object] | None) -> None:
 
 async def _await_notifications(
     notifications: list[Awaitable[None]] | tuple[Awaitable[None] | None, ...],
+    *,
+    timeout_s: float | None = None,
 ) -> None:
     first_cancel: asyncio.CancelledError | None = None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.0, timeout_s) if timeout_s is not None else None
     for pending in notifications:
         if pending is None:
             continue
+        if deadline is not None and loop.time() >= deadline:
+            if isinstance(pending, asyncio.Future):
+                if not pending.done():
+                    pending.cancel()
+            else:
+                close = getattr(pending, "close", None)
+                if callable(close):
+                    close()
+            continue
         try:
-            await pending
+            if deadline is None:
+                await pending
+            else:
+                async with asyncio.timeout_at(deadline):
+                    await pending
         except asyncio.CancelledError as exc:
             if first_cancel is None:
                 first_cancel = exc
@@ -500,6 +518,7 @@ class EgressHoldbackGate:
         tail_regen_timeout_s: float | None = None,
         max_speculative_chars: int = MAX_SPECULATIVE_CHARS,
         on_speculative_disposition: SpeculativeDispositionCallback | None = None,
+        disposition_callback_timeout_s: float | None = None,
     ) -> None:
         self._dispatch = dispatch
         self._stream_attempt = stream_attempt
@@ -512,10 +531,20 @@ class EgressHoldbackGate:
         self._tail_regen_timeout_s = tail_regen_timeout_s
         self._max_speculative_chars = min(max_speculative_chars, MAX_SPECULATIVE_CHARS)
         self._on_disposition = on_speculative_disposition
+        self._disposition_callback_timeout_s = disposition_callback_timeout_s
         self._active_slots: list[_SpeculativeSlot] = []
-        self._turn_safety_action = False
-        self._turn_requires_qualification = False
-        self._turn_had_qualifier = False
+        self._turn_safety_action: bool = False
+        self._turn_requires_qualification: bool = False
+        self._turn_had_qualifier: bool = False
+
+    def _effective_disposition_timeout_s(self) -> float:
+        if self._disposition_callback_timeout_s is not None:
+            return self._disposition_callback_timeout_s
+        return _DISPOSITION_CALLBACK_TIMEOUT_S
+
+    @property
+    def _turn_required_qualification(self) -> bool:
+        return self._turn_requires_qualification or self._turn_had_qualifier
 
     def _latch_qualification_requirement(self, dispatch: ReplyDispatch) -> bool:
         has_prefix = bool(prefix_qualifiers(dispatch))
@@ -556,7 +585,7 @@ class EgressHoldbackGate:
             else:
                 if isinstance(raw, Awaitable):
                     pending.append(raw)
-        await _await_notifications(pending)
+        await _await_notifications(pending, timeout_s=self._effective_disposition_timeout_s())
         if first_cancel is not None:
             current = asyncio.current_task()
             if current is not None and current.cancelling() > 0:
@@ -777,6 +806,10 @@ class EgressHoldbackGate:
     ) -> tuple[list[EgressEvent], ReplyDispatch | None, bool]:
         candidate = dispatch.override.direct_reply
         assert candidate is not None
+        safety_action |= dispatch.override.safety_action | self._turn_safety_action
+        self._turn_safety_action |= safety_action
+        self._latch_qualification_requirement(dispatch)
+        attempt_requires_qualification = attempt == 2 and self._turn_required_qualification
         if not candidate.strip():
             return (
                 [
@@ -789,7 +822,10 @@ class EgressHoldbackGate:
                 None,
                 safety_action,
             )
-        if direct_reply_missing_qualifiers(dispatch, required_direct_replies):
+        direct_required = direct_reply_requires_qualification(
+            dispatch, required_direct_replies, required=attempt_requires_qualification,
+        )
+        if direct_required and not reply_qualifiers(dispatch):
             return (
                 [
                     FallbackReply(
@@ -802,11 +838,14 @@ class EgressHoldbackGate:
                 safety_action,
             )
         attempt_token = uuid.uuid4().hex
-        if direct_reply_requires_qualification(dispatch, required_direct_replies):
+        if direct_required:
             required_direct_replies.add(candidate)
+            self._turn_requires_qualification = True
             result = await qualify_reply(dispatch, candidate, attempt_token, attempt)
             safety_action |= result.safety_action
             self._turn_safety_action |= safety_action
+            if not result.approved:
+                self._turn_requires_qualification = True
         else:
             result = ReplyQualification(True)
         stable, refreshed, runtime = await self._policy_is_stable(dispatch, attempt)
@@ -824,7 +863,12 @@ class EgressHoldbackGate:
             )
         safety_action |= refreshed.override.safety_action
         self._turn_safety_action |= safety_action
-        if direct_reply_missing_qualifiers(refreshed, required_direct_replies):
+        self._latch_qualification_requirement(refreshed)
+        if direct_reply_missing_qualifiers(
+            refreshed,
+            required_direct_replies,
+            required=attempt_requires_qualification or direct_required,
+        ):
             return (
                 [
                     FallbackReply(
@@ -924,7 +968,12 @@ class EgressHoldbackGate:
                 )
             safety_action |= refreshed.override.safety_action
             self._turn_safety_action |= safety_action
-            if direct_reply_missing_qualifiers(refreshed, required_direct_replies):
+            self._latch_qualification_requirement(refreshed)
+            if direct_reply_missing_qualifiers(
+                refreshed,
+                required_direct_replies,
+                required=self._turn_required_qualification,
+            ):
                 return (
                     [
                         FallbackReply(
@@ -962,6 +1011,7 @@ class EgressHoldbackGate:
         safety_action: bool,
         outcome: _FinalizeOutcome,
     ) -> AsyncGenerator[EgressEvent]:
+        safety_action |= dispatch.override.safety_action | self._turn_safety_action
         self._turn_safety_action |= safety_action
         if self._missing_whole_verifier(dispatch):
             discard = await self._discard_slot(spec_slot, "policy_unavailable")
@@ -974,11 +1024,14 @@ class EgressHoldbackGate:
             )
             outcome.done = True
             return
-        if self._turn_requires_qualification:
+        if self._turn_requires_qualification or (attempt == 2 and self._turn_required_qualification):
             result = await qualify_reply(dispatch, full_text, attempt_token, attempt)
+            if not result.approved:
+                self._turn_requires_qualification = True
         else:
             result = ReplyQualification(True)
-        self._turn_safety_action |= result.safety_action
+        safety_action |= result.safety_action
+        self._turn_safety_action |= safety_action
 
         can_publish = result.approved or bool(result.replacement and result.replacement.strip())
         if can_publish:
@@ -1172,6 +1225,7 @@ class EgressHoldbackGate:
         started_direct = dispatch.override.direct_reply is not None
         required_direct_replies: set[str] = set()
         for attempt in attempts:
+            safety_action |= dispatch.override.safety_action | self._turn_safety_action
             self._turn_safety_action |= safety_action
             if started_direct and dispatch.override.direct_reply is None:
                 yield FallbackReply(
@@ -1350,7 +1404,7 @@ class EgressHoldbackGate:
         yield FallbackReply(
             text=reply_fallback(dispatch.context.locale, dispatch),
             reason="draft_rejected",
-            safety_action=safety_action,
+            safety_action=safety_action | self._turn_safety_action,
         )
 
     async def _run_prefix_g2(
@@ -1521,6 +1575,8 @@ class EgressHoldbackGate:
                 )
                 s1_result = await prefix_qual_task
                 prefix_qual_task = None
+                if not s1_result.approved:
+                    self._turn_requires_qualification = True
             else:
                 s1_result = ReplyQualification(True)
 
