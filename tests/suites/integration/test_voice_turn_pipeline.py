@@ -15026,34 +15026,85 @@ def test_a_reply_cut_off_before_its_words_were_spoken_enters_the_context_once(
     assert in_context == 1, f"R's words in W2's context: {in_context}"
 
 
-def test_the_canonical_reply_guard_refuses_a_relay_that_streams() -> None:
-    """Fable P3 (review-752c7f6), change 5: the assistant aggregator's re-voice guard
-    is filled when a reply is stored, so it holds only if every reply is held whole
-    until then. That is the aggregator's stated precondition, and its constructor
-    enforces it: a relay that streams is refused, one that holds whole replies taken.
+def test_the_canonical_reply_guard_holds_per_reply_with_a_streaming_relay() -> None:
+    """Decision 2 (streamed replies, PR 4a) replaces the constructor-global precondition
+    of Fable P3 change 5 with a per-reply contract. A streaming relay is taken. A
+    streamed reply, its first sentence passing and then cut, enters the context once,
+    at its end, as the words its stream committed; a re-voice of it, held whole, adds
+    nothing. Reddening values: a streaming relay refused; the streamed words entering
+    as they pass, or twice; the re-voice added again."""
+    from pipecat.pipeline.pipeline import Pipeline
+    from pipecat.pipeline.worker import PipelineParams
 
-    Observation window: the constructor calls, synchronous. Reddening value: a
-    streaming relay accepted. Mutation: the constructor's check removed -> RED."""
+    from therapy.integrations.pipecat.dialogue_context import DialogueContext
+
     aggregator_value: object = vars(pipeline)["_CanonicalReplyAwareAssistantAggregator"]
     replies_value: object = vars(pipeline)["_RepliesInContext"]
     assert isinstance(aggregator_value, type)
     assert isinstance(replies_value, type)
-    context = LLMContext()
-
-    def build(relay: pipeline.BotTextRelay) -> object:
-        return aggregator_value(
+    context = DialogueContext(LLMContext())
+    holds: set[int] = set()
+    replies = replies_value()
+    aggregator = cast(
+        FrameProcessor,
+        aggregator_value(
             context,
             LLMUserAggregator(context),
-            holds_canonical_reply=set(),
-            replies_from=relay,
-            replies=replies_value(),
-        )
-
-    with pytest.raises(ValueError, match="whole, unstreamed replies"):
-        build(pipeline.BotTextRelay(get_language=lambda: "en", may_stream=lambda: True))
-    assert build(
-        pipeline.BotTextRelay(get_language=lambda: "en", may_stream=lambda: False)
+            holds_canonical_reply=holds,
+            replies_from=pipeline.BotTextRelay(get_language=lambda: "en", may_stream=lambda: True),
+            replies=replies,
+        ),
     )
+    committed = "I hear how heavy this week has been for you."
+    start = LLMFullResponseStartFrame()
+    start.metadata["therapy.streamed_reply"] = "stream:pc:1"
+    end = LLMFullResponseEndFrame()
+    end.skip_tts = True
+    end.metadata["therapy.stored_reply_id"] = 51
+    end.metadata["therapy.streamed_reply"] = "stream:pc:1"
+    end.metadata["therapy.stream_final_text"] = committed
+    recovery = VoiceReplyRecovery(
+        assistant_turn_id=51, session_id="s", client_turn_ids=("c",), claim_token="k",
+        synthesis_attempts=0, language="en", text=committed,
+    )
+
+    def assistant_words() -> list[str]:
+        return [
+            str(message.get("content")) for message in context.get_messages()
+            if isinstance(message, dict) and message.get("role") == "assistant"
+        ]
+
+    seen: dict[str, list[str]] = {}
+
+    async def run() -> None:
+        worker = PipelineWorker(
+            Pipeline([aggregator]), params=PipelineParams(), enable_rtvi=False,
+            cancel_timeout_secs=1.0,
+        )
+        runner = WorkerRunner(handle_sigint=False)
+        await runner.add_workers(worker)
+        running = asyncio.create_task(runner.run())
+        await worker.queue_frames([start, LLMTextFrame(text=committed)])
+        await asyncio.sleep(0.1)
+        seen["passing"] = assistant_words()
+        await worker.queue_frame(InterruptionFrame())
+        await worker.queue_frames([LLMTextFrame(text=" never voiced"), end])
+        await asyncio.sleep(0.1)
+        seen["committed"] = assistant_words()
+        holds.add(51)
+        await worker.queue_frames(list(pipeline._canonical_reply_response_frames(recovery)))  # pyright: ignore[reportPrivateUsage]
+        await asyncio.sleep(0.1)
+        seen["revoiced"] = assistant_words()
+        await worker.queue_frame(EndFrame())
+        await asyncio.wait_for(running, 5.0)
+
+    asyncio.run(run())
+    assert seen["passing"] == []
+    assert seen["committed"] == [committed]
+    assert context.holds(51)
+    assert replies.holds(51)
+    assert seen["revoiced"] == [committed]
+    assert holds == set()
 
 
 async def _barge_in(

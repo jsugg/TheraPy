@@ -8396,6 +8396,25 @@ class MemoryStore:
                     promoted.append(result)
                 return result
 
+    def withdraw_reply_stream(
+        self,
+        stream_id: str,
+        *,
+        publisher_owner: str,
+        lease_epoch: int,
+        owner_generation: str,
+    ) -> bool:
+        """Drop a live stream under CAS with no turn committed from it: the turns it
+        answered stay unanswered, their intakes still under their claims. Whether it was
+        still this publisher's to drop."""
+        with self._connect() as connection, _voice_write(connection):
+            deleted = connection.execute(
+                "DELETE FROM active_reply_streams WHERE stream_id = ? AND publisher_owner = ? "
+                "AND lease_epoch = ? AND owner_generation = ?",
+                (stream_id, publisher_owner, lease_epoch, owner_generation),
+            )
+            return deleted.rowcount == 1
+
     def takeover_reply_stream(
         self,
         stream_id: str,

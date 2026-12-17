@@ -545,6 +545,46 @@ def test_reap_queue_display_is_explicit_not_contextvar(tmp_path: Path) -> None:
     assert _count_rows(store, "answer_display_outbox", "answer_id = ?", (promoted2[0].turn_id,)) == 1
 
 
+def test_a_withdrawn_stream_leaves_its_turn_owed_under_its_claim(tmp_path: Path) -> None:
+    """A stream withdrawn by its publisher commits nothing: no turn, no stream or member
+    row, its intake still transcribed under its claim, and the turn free for one whole
+    answer. A stale lease withdraws nothing."""
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    owner = publisher_identity(tmp_path)
+    u1, tok1, _ = _seed_transcribed_voice_turn(store, sid, "c-withdraw-1", "Hello")
+    stream = store.reserve_reply_stream(
+        sid, u1, committed_text="S1.", language="en", client_turn_ids=["c-withdraw-1"],
+        claim_token=tok1, publisher_owner=owner,
+    )
+    assert stream is not None
+    extended = store.append_reply_stream(
+        stream.stream_id, " S2.", publisher_owner=owner, lease_epoch=stream.lease_epoch,
+        owner_generation=stream.owner_generation, segment_ordinal=2,
+    )
+    assert extended is not None
+    assert not store.withdraw_reply_stream(
+        stream.stream_id, publisher_owner=owner, lease_epoch=stream.lease_epoch,
+        owner_generation=stream.owner_generation,
+    )
+    assert store.withdraw_reply_stream(
+        extended.stream_id, publisher_owner=owner, lease_epoch=extended.lease_epoch,
+        owner_generation=extended.owner_generation,
+    )
+    assert store.active_reply_streams(sid) == []
+    assert _count_rows(store, "active_reply_stream_members") == 0
+    assert _count_rows(store, "turns", "role = 'assistant'") == 0
+    intake = _raw_intake(store, "c-withdraw-1")
+    assert (intake["state"], intake["claim_token"], intake["assistant_turn_id"]) == (
+        "transcribed", tok1, None,
+    )
+    write = store.commit_voice_reply(
+        sid, ["c-withdraw-1"], {"c-withdraw-1": tok1}, "voice", "en", "S1. S2. S3.",
+    )
+    assert write.inserted
+    assert _count_rows(store, "turns", "role = 'assistant'") == 1
+
+
 def test_append_renew_finalize_takeover_cas_and_cancellation(tmp_path: Path) -> None:
     store = MemoryStore(tmp_path)
     sid = store.create_session()
