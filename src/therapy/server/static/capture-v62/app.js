@@ -9269,7 +9269,8 @@ async function openInterfaceLanguageSheet() {
 async function endConversation() {
   conversationInterruptedByHide = false;
   conversationWaitsForUnlock = false;
-  conversationSwitchSequence += 1;
+  const sequence = ++conversationSwitchSequence;
+  window.Companion?.setConversationSwitching?.(true);
   captureRuntime?.cutoffParked();
   const endedScreenSessionId = openSessionId;
   const endedScreenToken = conversationOwnershipToken;
@@ -9301,6 +9302,10 @@ async function endConversation() {
     Toast.show({
       message, duration: 6000, noticeKey: "connection-failed",
     });
+  } finally {
+    if (sequence === conversationSwitchSequence) {
+      window.Companion?.setConversationSwitching?.(false);
+    }
   }
 }
 

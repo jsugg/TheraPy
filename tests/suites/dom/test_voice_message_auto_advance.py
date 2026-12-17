@@ -1134,6 +1134,18 @@ def test_slow_session_switch_disarms_auto_advance_before_old_transcript_unmounts
         })
     expect(app.page.locator('#chat .msg[data-turn-id="3"] .play-button')).to_have_count(1)
 
+    # 0. Completing a persona pick while the live conversation is connected and has turns (no switch triggered) leaves auto-advance intact.
+    app.page.evaluate(
+        "() => document.dispatchEvent(new CustomEvent('therapy:persona-picked', { detail: { persona: 'nico' } }))"
+    )
+    app.page.locator('#chat .msg[data-turn-id="2"] .play-button').click()
+    app.page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && a.src.includes('/turns/3/audio'); }",
+        timeout=8_000,
+    )
+    assert _played_turn_ids(app) == [2, 3], f"non-switching live persona pick blocked auto-advance: {_played_turn_ids(app)}"
+    app.page.evaluate("() => { window.__playbackLog = []; }")
+
     app.api["/api/sessions/slow-next-session"] = {
         "session": {"id": "slow-next-session", "title": "Next", "persona": "luna"},
         "turns": [],
@@ -1172,12 +1184,21 @@ def test_slow_session_switch_disarms_auto_advance_before_old_transcript_unmounts
     app.page.wait_for_timeout(300)
     assert _played_turn_ids(app) == [1, 2], f"clip 2 started mid-switch auto-advanced to 3: {_played_turn_ids(app)}"
 
-    for r in held_disconnect:
+    # 3. Trigger More -> End conversation while the switch is still pending, then fail /api/voice/disconnect with HTTP 500.
+    app.page.evaluate("() => document.dispatchEvent(new CustomEvent('therapy:session-end-live', { detail: {} }))")
+    app.page.wait_for_timeout(50)
+    for r in list(held_disconnect):
         try:
             r.fulfill(status=500, content_type="application/json", body='{"detail":"disconnect failed"}')
         except Exception:
             pass
-    # 3. After disconnect fails (HTTP 500) and session A remains mounted, newly tapped clips auto-advance again!
+    app.page.wait_for_timeout(150)
+    for r in list(held_disconnect):
+        try:
+            r.fulfill(status=500, content_type="application/json", body='{"detail":"disconnect failed"}')
+        except Exception:
+            pass
+    app.page.unroute("**/api/voice/disconnect**")
     app.page.wait_for_timeout(200)
     expect(app.page.locator('#chat .msg[data-turn-id="2"]')).to_have_count(1)
     app.page.locator('#chat .msg[data-turn-id="2"] .play-button').click()
@@ -1185,18 +1206,7 @@ def test_slow_session_switch_disarms_auto_advance_before_old_transcript_unmounts
         "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && a.src.includes('/turns/3/audio'); }",
         timeout=8_000,
     )
-    assert _played_turn_ids(app) == [1, 2, 2, 3], f"failed switch left auto-advance blocked: {_played_turn_ids(app)}"
-
-    # 4. Completing a persona pick in a settled live conversation (no switch triggered) leaves auto-advance intact!
-    app.page.evaluate(
-        "() => document.dispatchEvent(new CustomEvent('therapy:persona-picked', { detail: { persona: 'nico' } }))"
-    )
-    app.page.locator('#chat .msg[data-turn-id="2"] .play-button').click()
-    app.page.wait_for_function(
-        "() => { const a = document.querySelector('audio[hidden]'); return window.__playbackLog.length >= 6 && a && a.ended && a.src.includes('/turns/3/audio'); }",
-        timeout=8_000,
-    )
-    assert _played_turn_ids(app) == [1, 2, 2, 3, 2, 3], f"non-switching persona pick blocked auto-advance: {_played_turn_ids(app)}"
+    assert _played_turn_ids(app) == [1, 2, 2, 3], f"failed overlapped End left auto-advance blocked: {_played_turn_ids(app)}"
 
 
 def test_play_message_auto_advance_false_honored_on_resume_and_already_playing(

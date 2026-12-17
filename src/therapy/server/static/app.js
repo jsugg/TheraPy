@@ -8150,7 +8150,8 @@ async function openInterfaceLanguageSheet() {
 }
 
 async function endConversation() {
-  conversationSwitchSequence += 1;
+  const sequence = ++conversationSwitchSequence;
+  window.Companion?.setConversationSwitching?.(true);
   const endedScreenSessionId = openSessionId;
   const endedScreenToken = conversationOwnershipToken;
   const finalizedSessionId = peerConnectionId ? null : resumableSessionId;
@@ -8181,6 +8182,10 @@ async function endConversation() {
     Toast.show({
       message, duration: 6000, noticeKey: "connection-failed",
     });
+  } finally {
+    if (sequence === conversationSwitchSequence) {
+      window.Companion?.setConversationSwitching?.(false);
+    }
   }
 }
 
