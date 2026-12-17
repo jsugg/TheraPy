@@ -397,13 +397,74 @@ def _check_selected_gateway_mapping(
     return confirmed_model, confirmed_provider
 
 
+_BEDROCK_MODEL_RE = re.compile(
+    r"^(?:(?:us|eu|ap|apac|ca|sa|me|af|global)\.)?([a-z][a-z0-9-]*)\.([a-z][a-z0-9._:@-]*)$",
+    re.IGNORECASE,
+)
+_BEDROCK_REVISION_SUFFIX_RE = re.compile(r"-v\d+:\d+$", re.IGNORECASE)
+_SNAPSHOT_DATE_SUFFIX_RE = re.compile(
+    r"[@-](20\d{2})(?:-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])|(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01]))$"
+)
+_MODEL_CORE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+_CLAUDE_TIER_FIRST_RE = re.compile(r"^claude-([a-z]+)-(\d+(?:[.-]\d+)*)$")
+_CLAUDE_VERSION_FIRST_RE = re.compile(r"^claude-(\d+(?:[.-]\d+)*)-([a-z]+)$")
+
+
+def _parse_version_tuple(raw: str) -> tuple[int, ...] | None:
+    parts = re.split(r"[.-]", raw)
+    if not parts or any(not part or (len(part) > 1 and part.startswith("0")) for part in parts):
+        return None
+    return tuple(int(part) for part in parts)
+
+
+def _parse_model_signature(
+    slug: str, *, allow_bedrock_revision: bool,
+) -> tuple[tuple[object, ...], str | None] | None:
+    cleaned = slug.strip()
+    if not cleaned:
+        return None
+    if allow_bedrock_revision:
+        cleaned = _BEDROCK_REVISION_SUFFIX_RE.sub("", cleaned)
+    date_snapshot: str | None = None
+    date_match = _SNAPSHOT_DATE_SUFFIX_RE.search(cleaned)
+    if date_match is not None:
+        month = date_match.group(2) or date_match.group(4)
+        day = date_match.group(3) or date_match.group(5)
+        date_snapshot = f"{date_match.group(1)}{month}{day}"
+        cleaned = cleaned[: date_match.start()]
+    core = cleaned.casefold()
+    if not _MODEL_CORE_RE.fullmatch(core):
+        return None
+    claude_match = _CLAUDE_TIER_FIRST_RE.fullmatch(core)
+    if claude_match is not None:
+        version = _parse_version_tuple(claude_match.group(2))
+        if version is None:
+            return None
+        return ("claude", claude_match.group(1), version), date_snapshot
+    claude_rev_match = _CLAUDE_VERSION_FIRST_RE.fullmatch(core)
+    if claude_rev_match is not None:
+        version = _parse_version_tuple(claude_rev_match.group(1))
+        if version is None:
+            return None
+        return ("claude", claude_rev_match.group(2), version), date_snapshot
+    raw_tokens = re.findall(r"[a-z]+|\d+", core)
+    if not raw_tokens:
+        return None
+    tokens: tuple[object, ...] = tuple(
+        int(tok) if tok.isdigit() and not (len(tok) > 1 and tok.startswith("0")) else tok
+        for tok in raw_tokens
+    )
+    return ("generic", tokens), date_snapshot
+
+
 def _backend_model_compatible(backend_model: str, identity: ProviderIdentity) -> bool:
     """Check a backend snapshot slug against the admitted gateway model alias.
 
     Gateway model aliases (e.g. ``anthropic/claude-haiku-4.5``) differ in format from
     backend snapshot slugs (e.g. ``anthropic/claude-4.5-haiku-20251001`` or Bedrock
     inference IDs), so exact alias confirmation stays bound to the top-level ``model``
-    field while this helper rejects unrelated vendors or model families/versions.
+    field while this helper requires an exact vendor, family, and version match (plus
+    exact snapshot date whenever the admitted alias specifies one).
     """
     expected = identity.resolved_model_revision
     if not expected:
@@ -416,28 +477,46 @@ def _backend_model_compatible(backend_model: str, identity: ProviderIdentity) ->
     else:
         expected_vendor, expected_rest = "", expected
     expected_base = expected_rest.split(":", 1)[0]
-    if "/" in backend_model:
-        parts = [part.strip() for part in backend_model.split("/") if part.strip()]
+    actual_vendor = ""
+    actual_slug = backend_model.strip()
+    if "/" in actual_slug:
+        raw_parts = actual_slug.split("/")
+        if any(not part.strip() for part in raw_parts):
+            return False
+        parts = [part.strip() for part in raw_parts]
         if (
-            len(parts) >= 4
+            len(parts) == 4
             and parts[0].casefold() in ("publishers", "accounts")
             and parts[2].casefold() == "models"
         ):
             actual_vendor = parts[1].casefold()
-        elif parts:
+            actual_slug = parts[3]
+        elif len(parts) == 2:
             actual_vendor = parts[0].casefold()
+            actual_slug = parts[1]
         else:
             return False
-        if expected_vendor and actual_vendor != expected_vendor:
-            exp_root = _provider_slug(expected_vendor).split("-", 1)[0]
-            act_root = _provider_slug(actual_vendor).split("-", 1)[0]
-            if act_root != exp_root and not _provider_matches(actual_vendor, identity):
-                return False
-    core_tokens = set(re.findall(r"[a-z]+|\d+", expected_base.casefold()))
-    if not core_tokens:
+    else:
+        bedrock_match = _BEDROCK_MODEL_RE.fullmatch(actual_slug)
+        if bedrock_match is not None:
+            actual_vendor = bedrock_match.group(1).casefold()
+            actual_slug = bedrock_match.group(2)
+    if expected_vendor and actual_vendor and actual_vendor != expected_vendor:
+        exp_root = _provider_slug(expected_vendor).split("-", 1)[0]
+        act_root = _provider_slug(actual_vendor).split("-", 1)[0]
+        if act_root != exp_root and not _provider_matches(actual_vendor, identity):
+            return False
+    expected_parsed = _parse_model_signature(expected_base, allow_bedrock_revision=False)
+    actual_parsed = _parse_model_signature(actual_slug, allow_bedrock_revision=True)
+    if expected_parsed is None or actual_parsed is None:
         return False
-    actual_tokens = set(re.findall(r"[a-z]+|\d+", backend_model.casefold()))
-    return core_tokens.issubset(actual_tokens)
+    expected_sig, expected_date = expected_parsed
+    actual_sig, actual_date = actual_parsed
+    if expected_sig != actual_sig:
+        return False
+    if expected_date is not None and actual_date != expected_date:
+        return False
+    return True
 
 
 def _verify_selected_available_endpoints(
@@ -513,14 +592,12 @@ def _verify_openrouter_metadata(
     fields = cast(dict[str, object], meta)
     if fields.get("fallback_used") is True or fields.get("used_fallback") is True:
         raise ProviderNotAdmitted("Routing gateway reported fallback execution")
-    if "attempt" in fields and fields["attempt"] is not None:
-        raw_attempt_num = fields["attempt"]
-        if (
-            isinstance(raw_attempt_num, bool)
-            or not isinstance(raw_attempt_num, int)
-            or raw_attempt_num != 1
-        ):
-            raise ProviderNotAdmitted("Routing gateway reported an unexpected attempt number")
+    raw_attempt_num = fields.get("attempt")
+    if raw_attempt_num is not None and (
+        type(raw_attempt_num) is not int or raw_attempt_num != 1
+    ):
+        raise ProviderNotAdmitted("Routing gateway reported an unexpected attempt number")
+    has_explicit_first_attempt = type(raw_attempt_num) is int and raw_attempt_num == 1
     if "attempts" in fields and fields["attempts"] is not None:
         raw_attempts = fields["attempts"]
         if not isinstance(raw_attempts, list):
@@ -549,7 +626,9 @@ def _verify_openrouter_metadata(
         confirmed_model |= sel_model
         confirmed_provider |= sel_provider
     if "endpoints" in fields and fields["endpoints"] is not None:
-        confirmed_provider |= _verify_selected_available_endpoints(fields["endpoints"], identity)
+        endpoint_confirmed = _verify_selected_available_endpoints(fields["endpoints"], identity)
+        if has_explicit_first_attempt:
+            confirmed_provider |= endpoint_confirmed
     return confirmed_model, confirmed_provider
 
 

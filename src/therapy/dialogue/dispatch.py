@@ -6,7 +6,7 @@ import asyncio
 import inspect
 import os
 import uuid
-from collections.abc import Awaitable, Callable, Generator, Sequence
+from collections.abc import Awaitable, Callable, Collection, Generator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -55,6 +55,26 @@ def reply_qualifiers(dispatch: ReplyDispatch) -> tuple[object, ...]:
     return tuple(
         hook.qualify_reply for hook in dispatch.hooks if hook.qualify_reply is not None
     )
+
+
+def prefix_qualifiers(dispatch: ReplyDispatch) -> tuple[object, ...]:
+    """Return the ordered tuple of configured prefix verifier callables."""
+    return tuple(
+        hook.qualify_reply_prefix
+        for hook in dispatch.hooks
+        if hook.qualify_reply_prefix is not None
+    )
+
+
+def direct_reply_missing_qualifiers(
+    dispatch: ReplyDispatch,
+    prior_required_replies: Collection[str] = (),
+) -> bool:
+    """Return True when a direct reply requires qualification but has zero verifiers."""
+    candidate = dispatch.override.direct_reply
+    if candidate is None or reply_qualifiers(dispatch):
+        return False
+    return dispatch.override.requires_draft_qualification or candidate in prior_required_replies
 
 
 def resolve_reply_dispatch(context: ReplyPolicyContext) -> ReplyDispatch | None:
@@ -281,7 +301,10 @@ def refresh_accepts_attempt(
     if not params:
         return "none"
     for param in params:
-        if param.name == "attempt":
+        if param.name == "attempt" and param.kind not in (
+            inspect.Parameter.VAR_POSITIONAL,
+            inspect.Parameter.VAR_KEYWORD,
+        ):
             if param.kind == inspect.Parameter.POSITIONAL_ONLY:
                 return "positional"
             return "keyword"
@@ -346,6 +369,7 @@ async def qualified_reply_outcome(
     """Stage a draft privately and retry once while the original claim is held."""
     safety_action = dispatch.override.safety_action
     started_direct = dispatch.override.direct_reply is not None
+    required_direct_replies: set[str] = set()
     try:
         async with asyncio.timeout_at(deadline):
             for attempt in (1, 2):
@@ -356,7 +380,10 @@ async def qualified_reply_outcome(
                     candidate = dispatch.override.direct_reply
                     if not candidate.strip():
                         return QualifiedReply(reply_fallback(dispatch.context.locale, dispatch), safety_action)
+                    if direct_reply_missing_qualifiers(dispatch, required_direct_replies):
+                        return QualifiedReply(reply_fallback(dispatch.context.locale, dispatch), safety_action)
                     if dispatch.override.requires_draft_qualification:
+                        required_direct_replies.add(candidate)
                         result = await qualify_reply(dispatch, candidate, attempt_token, attempt)
                         safety_action |= result.safety_action
                     else:
@@ -365,15 +392,15 @@ async def qualified_reply_outcome(
                     if refreshed is None:
                         return QualifiedReply(reply_fallback(dispatch.context.locale), safety_action)
                     safety_action |= refreshed.override.safety_action
+                    if direct_reply_missing_qualifiers(refreshed, required_direct_replies):
+                        return QualifiedReply(
+                            reply_fallback(refreshed.context.locale, refreshed), safety_action
+                        )
                     if refreshed.context == dispatch.context and refreshed.override == dispatch.override:
                         qualifiers_stable = True
                         if refreshed.override.requires_draft_qualification and (
                             reply_qualifiers(refreshed) != reply_qualifiers(dispatch)
                         ):
-                            if reply_qualifiers(dispatch) and not reply_qualifiers(refreshed):
-                                return QualifiedReply(
-                                    reply_fallback(refreshed.context.locale, refreshed), safety_action
-                                )
                             result = await qualify_reply(refreshed, candidate, attempt_token, attempt)
                             safety_action |= result.safety_action
                             if result.approved or bool(result.replacement and result.replacement.strip()):
@@ -383,6 +410,10 @@ async def qualified_reply_outcome(
                                         reply_fallback(dispatch.context.locale), safety_action
                                     )
                                 safety_action |= rechecked.override.safety_action
+                                if direct_reply_missing_qualifiers(rechecked, required_direct_replies):
+                                    return QualifiedReply(
+                                        reply_fallback(rechecked.context.locale, rechecked), safety_action
+                                    )
                                 if (
                                     rechecked.context != refreshed.context
                                     or rechecked.override != refreshed.override
@@ -407,6 +438,10 @@ async def qualified_reply_outcome(
                         if refreshed is None:
                             return QualifiedReply(reply_fallback(dispatch.context.locale), safety_action)
                         safety_action |= refreshed.override.safety_action
+                        if direct_reply_missing_qualifiers(refreshed, required_direct_replies):
+                            return QualifiedReply(
+                                reply_fallback(refreshed.context.locale, refreshed), safety_action
+                            )
                         if refreshed.override.direct_reply is None:
                             return QualifiedReply(
                                 reply_fallback(refreshed.context.locale, refreshed), safety_action

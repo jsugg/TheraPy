@@ -21,8 +21,10 @@ from therapy.dialogue.dispatch import (
     ReplyDispatch,
     ReplyDispatchRefresh,
     abort_draft_prefix,
+    direct_reply_missing_qualifiers,
     has_prefix_qualification,
     invoke_dispatch_refresh,
+    prefix_qualifiers,
     qualify_reply,
     qualify_reply_prefix,
     refresh_accepts_attempt,
@@ -223,6 +225,7 @@ class _ResolvedSlot:
     stable: bool
     refreshed: ReplyDispatch | None
     runtime: GateRuntimeState
+    delivered_binding: SpeculativeBinding | None = None
 
 
 @dataclass(slots=True)
@@ -338,7 +341,14 @@ def _refresh_accepts_continuation(refresh: Callable[..., object]) -> bool:
     except (TypeError, ValueError):
         return False
     return any(
-        param.name == "continuation_prefix" or param.kind == inspect.Parameter.VAR_KEYWORD
+        (
+            param.name == "continuation_prefix"
+            and param.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+        )
+        or param.kind == inspect.Parameter.VAR_KEYWORD
         for param in signature.parameters.values()
     )
 
@@ -426,26 +436,38 @@ class EgressHoldbackGate:
             return await raw
         return raw
 
-    def _start_notify_disposition(
+    async def _notify_dispositions_safe(
         self,
-        binding: SpeculativeBinding,
+        bindings: list[SpeculativeBinding] | tuple[SpeculativeBinding, ...],
         disposition: Literal["speculative_delivered", "speculative_discarded"],
-    ) -> Awaitable[None] | None:
-        if self._on_disposition is None:
-            return None
-        raw = self._on_disposition(binding, disposition)
-        if isinstance(raw, Awaitable):
-            return raw
-        return None
+    ) -> None:
+        if self._on_disposition is None or not bindings:
+            return
+        pending: list[Awaitable[None]] = []
+        first_cancel: asyncio.CancelledError | None = None
+        for binding in bindings:
+            try:
+                raw = self._on_disposition(binding, disposition)
+            except asyncio.CancelledError as exc:
+                if first_cancel is None:
+                    first_cancel = exc
+            except Exception:
+                continue
+            else:
+                if isinstance(raw, Awaitable):
+                    pending.append(raw)
+        await _await_notifications(pending)
+        if first_cancel is not None:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling() > 0:
+                raise first_cancel
 
-    async def _notify_disposition(
+    async def _notify_disposition_safe(
         self,
         binding: SpeculativeBinding,
         disposition: Literal["speculative_delivered", "speculative_discarded"],
     ) -> None:
-        pending = self._start_notify_disposition(binding, disposition)
-        if pending is not None:
-            await pending
+        await self._notify_dispositions_safe((binding,), disposition)
 
     def _can_speculate(self, dispatch: ReplyDispatch) -> bool:
         return (
@@ -459,7 +481,7 @@ class EgressHoldbackGate:
         slots: tuple[_SpeculativeSlot | None, ...],
         *extra_tasks: asyncio.Task[object] | None,
     ) -> None:
-        pending_notifications: list[Awaitable[None]] = []
+        discarded_bindings: list[SpeculativeBinding] = []
         tasks: list[asyncio.Task[object] | None] = list(extra_tasks)
         for slot in slots:
             if slot is None:
@@ -471,15 +493,14 @@ class EgressHoldbackGate:
                     self._active_slots.remove(slot)
                 if not slot.task.done():
                     slot.task.cancel()
-                pending = self._start_notify_disposition(
-                    slot.binding, "speculative_discarded",
-                )
-                if pending is not None:
-                    pending_notifications.append(pending)
+                discarded_bindings.append(slot.binding)
+        for task in extra_tasks:
+            if task is not None and not task.done():
+                task.cancel()
         try:
             await _drain_cancelled_tasks(*tasks)
         finally:
-            await _await_notifications(pending_notifications)
+            await self._notify_dispositions_safe(discarded_bindings, "speculative_discarded")
 
     async def _discard_slot_on_cancel(self, slot: _SpeculativeSlot | None) -> None:
         if slot is None or slot.settled:
@@ -557,8 +578,7 @@ class EgressHoldbackGate:
         try:
             await _cancel_task(cast("asyncio.Task[object]", slot.task))
         finally:
-            pending = self._start_notify_disposition(slot.binding, "speculative_discarded")
-            await _await_notifications((pending,))
+            await self._notify_disposition_safe(slot.binding, "speculative_discarded")
         return DiscardSpeculative(binding=slot.binding, reason=reason)
 
     async def _resolve_slot(
@@ -606,8 +626,9 @@ class EgressHoldbackGate:
                 slot.settled = True
                 if slot in self._active_slots:
                     self._active_slots.remove(slot)
-                await self._notify_disposition(slot.binding, "speculative_delivered")
-                return _ResolvedSlot(pcm, slot.binding.attempt_id, None, True, refreshed, runtime)
+                return _ResolvedSlot(
+                    pcm, slot.binding.attempt_id, None, True, refreshed, runtime, slot.binding,
+                )
             reason = "binding_mismatch" if not matches else "speculative_failed"
             discard = await self._discard_slot(slot, reason)
             return _ResolvedSlot(None, None, discard, True, refreshed, runtime)
@@ -640,6 +661,8 @@ class EgressHoldbackGate:
             refreshed is not None
             and refreshed.context == dispatch.context
             and refreshed.override == dispatch.override
+            and reply_qualifiers(refreshed) == reply_qualifiers(dispatch)
+            and prefix_qualifiers(refreshed) == prefix_qualifiers(dispatch)
             and runtime.claim_valid
             and runtime.route_valid
             and runtime.policy_revision == dispatch.override.policy_revision
@@ -651,6 +674,7 @@ class EgressHoldbackGate:
         dispatch: ReplyDispatch,
         attempt: Literal[1, 2],
         safety_action: bool,
+        required_direct_replies: set[str],
     ) -> tuple[list[EgressEvent], ReplyDispatch | None, bool]:
         candidate = dispatch.override.direct_reply
         assert candidate is not None
@@ -666,10 +690,24 @@ class EgressHoldbackGate:
                 None,
                 safety_action,
             )
+        if direct_reply_missing_qualifiers(dispatch, required_direct_replies):
+            return (
+                [
+                    FallbackReply(
+                        text=reply_fallback(dispatch.context.locale, dispatch),
+                        reason="policy_unavailable",
+                        safety_action=safety_action,
+                    )
+                ],
+                None,
+                safety_action,
+            )
         attempt_token = uuid.uuid4().hex
         if dispatch.override.requires_draft_qualification:
+            required_direct_replies.add(candidate)
             result = await qualify_reply(dispatch, candidate, attempt_token, attempt)
             safety_action |= result.safety_action
+            self._turn_safety_action |= safety_action
         else:
             result = ReplyQualification(True)
         stable, refreshed, runtime = await self._policy_is_stable(dispatch, attempt)
@@ -686,105 +724,79 @@ class EgressHoldbackGate:
                 safety_action,
             )
         safety_action |= refreshed.override.safety_action
+        self._turn_safety_action |= safety_action
+        if direct_reply_missing_qualifiers(refreshed, required_direct_replies):
+            return (
+                [
+                    FallbackReply(
+                        text=reply_fallback(refreshed.context.locale, refreshed),
+                        reason="policy_unavailable",
+                        safety_action=safety_action,
+                    )
+                ],
+                None,
+                safety_action,
+            )
         if stable:
-            qualifiers_stable = True
-            if refreshed.override.requires_draft_qualification and (
-                reply_qualifiers(refreshed) != reply_qualifiers(dispatch)
-            ):
-                if reply_qualifiers(dispatch) and not reply_qualifiers(refreshed):
-                    return (
-                        [
-                            FallbackReply(
-                                text=reply_fallback(refreshed.context.locale, refreshed),
-                                reason="policy_unavailable",
-                                safety_action=safety_action,
-                            )
-                        ],
-                        None,
-                        safety_action,
-                    )
-                result = await qualify_reply(refreshed, candidate, attempt_token, attempt)
-                safety_action |= result.safety_action
-                if result.approved or bool(result.replacement and result.replacement.strip()):
-                    re_stable, rechecked, re_runtime = await self._policy_is_stable(
-                        refreshed, attempt,
-                    )
-                    if rechecked is None or not re_runtime.claim_valid or not re_runtime.route_valid:
-                        return (
-                            [
-                                FallbackReply(
-                                    text=reply_fallback(dispatch.context.locale),
-                                    reason="policy_unavailable",
-                                    safety_action=safety_action,
-                                )
-                            ],
-                            None,
-                            safety_action,
-                        )
-                    safety_action |= rechecked.override.safety_action
-                    if not re_stable or reply_qualifiers(rechecked) != reply_qualifiers(refreshed):
-                        qualifiers_stable = False
-                    refreshed = rechecked
-            if qualifiers_stable:
-                if result.approved:
-                    return (
-                        [
-                            ReleaseSegment(
-                                text=candidate,
-                                segment_index=0,
-                                attempt=attempt,
-                                attempt_id=attempt_token,
-                                pcm=None,
-                                disposition=None,
-                                is_final=True,
-                                safety_action=safety_action,
-                                previous_text=None,
-                            ),
-                            ReleaseComplete(
-                                text=candidate,
-                                attempt=attempt,
-                                truncated=False,
-                                safety_action=safety_action,
-                            ),
-                        ],
-                        None,
-                        safety_action,
-                    )
-                if result.replacement and result.replacement.strip():
-                    return (
-                        [
-                            ReleaseSegment(
-                                text=result.replacement,
-                                segment_index=0,
-                                attempt=attempt,
-                                attempt_id=attempt_token,
-                                pcm=None,
-                                disposition=None,
-                                is_final=True,
-                                safety_action=safety_action,
-                                previous_text=None,
-                            ),
-                            ReleaseComplete(
-                                text=result.replacement,
-                                attempt=attempt,
-                                truncated=False,
-                                safety_action=safety_action,
-                            ),
-                        ],
-                        None,
-                        safety_action,
-                    )
+            if result.approved:
                 return (
                     [
-                        FallbackReply(
-                            text=reply_fallback(refreshed.context.locale, refreshed),
-                            reason="direct_reply_rejected",
+                        ReleaseSegment(
+                            text=candidate,
+                            segment_index=0,
+                            attempt=attempt,
+                            attempt_id=attempt_token,
+                            pcm=None,
+                            disposition=None,
+                            is_final=True,
                             safety_action=safety_action,
-                        )
+                            previous_text=None,
+                        ),
+                        ReleaseComplete(
+                            text=candidate,
+                            attempt=attempt,
+                            truncated=False,
+                            safety_action=safety_action,
+                        ),
                     ],
                     None,
                     safety_action,
                 )
+            if result.replacement and result.replacement.strip():
+                return (
+                    [
+                        ReleaseSegment(
+                            text=result.replacement,
+                            segment_index=0,
+                            attempt=attempt,
+                            attempt_id=attempt_token,
+                            pcm=None,
+                            disposition=None,
+                            is_final=True,
+                            safety_action=safety_action,
+                            previous_text=None,
+                        ),
+                        ReleaseComplete(
+                            text=result.replacement,
+                            attempt=attempt,
+                            truncated=False,
+                            safety_action=safety_action,
+                        ),
+                    ],
+                    None,
+                    safety_action,
+                )
+            return (
+                [
+                    FallbackReply(
+                        text=reply_fallback(refreshed.context.locale, refreshed),
+                        reason="direct_reply_rejected",
+                        safety_action=safety_action,
+                    )
+                ],
+                None,
+                safety_action,
+            )
         if refreshed.override.direct_reply is None:
             return (
                 [
@@ -812,6 +824,19 @@ class EgressHoldbackGate:
                     safety_action,
                 )
             safety_action |= refreshed.override.safety_action
+            self._turn_safety_action |= safety_action
+            if direct_reply_missing_qualifiers(refreshed, required_direct_replies):
+                return (
+                    [
+                        FallbackReply(
+                            text=reply_fallback(refreshed.context.locale, refreshed),
+                            reason="policy_unavailable",
+                            safety_action=safety_action,
+                        )
+                    ],
+                    None,
+                    safety_action,
+                )
             if refreshed.override.direct_reply is None:
                 return (
                     [
@@ -842,6 +867,7 @@ class EgressHoldbackGate:
             result = await qualify_reply(dispatch, full_text, attempt_token, attempt)
         else:
             result = ReplyQualification(True)
+        self._turn_safety_action |= safety_action | result.safety_action
 
         can_publish = result.approved or bool(result.replacement and result.replacement.strip())
         if can_publish:
@@ -870,17 +896,23 @@ class EgressHoldbackGate:
                             runtime = resolved.runtime
                         elif resolved.pcm is not None and resolved.attempt_id is not None:
                             remainder = full_text[len(s1_text) :].strip()
-                            yield ReleaseSegment(
-                                text=s1_text,
-                                segment_index=0,
-                                attempt=attempt,
-                                attempt_id=resolved.attempt_id,
-                                pcm=resolved.pcm,
-                                disposition="speculative_delivered",
-                                is_final=not remainder,
-                                safety_action=final_safety,
-                                previous_text=None,
-                            )
+                            try:
+                                yield ReleaseSegment(
+                                    text=s1_text,
+                                    segment_index=0,
+                                    attempt=attempt,
+                                    attempt_id=resolved.attempt_id,
+                                    pcm=resolved.pcm,
+                                    disposition="speculative_delivered",
+                                    is_final=not remainder,
+                                    safety_action=final_safety,
+                                    previous_text=None,
+                                )
+                            finally:
+                                if resolved.delivered_binding is not None:
+                                    await self._notify_disposition_safe(
+                                        resolved.delivered_binding, "speculative_delivered",
+                                    )
                             if remainder:
                                 stable_rem, _, _ = await self._policy_is_stable(dispatch, attempt)
                                 if not stable_rem:
@@ -995,10 +1027,12 @@ class EgressHoldbackGate:
                     return
             outcome.next_dispatch = refreshed
             outcome.safety_action = safety_action | refreshed.override.safety_action
+            self._turn_safety_action |= outcome.safety_action
             return
 
         # Whole-draft qualification rejected candidate.
         safety_action |= result.safety_action
+        self._turn_safety_action |= safety_action
         discard = await self._discard_slot(spec_slot, "draft_rejected")
         if discard is not None:
             yield discard
@@ -1013,6 +1047,7 @@ class EgressHoldbackGate:
             return
         outcome.next_dispatch = refreshed
         outcome.safety_action = safety_action | refreshed.override.safety_action
+        self._turn_safety_action |= outcome.safety_action
 
     async def _run_whole_attempts(
         self,
@@ -1021,9 +1056,12 @@ class EgressHoldbackGate:
         start_attempt: Literal[1, 2],
         safety_action: bool,
     ) -> AsyncGenerator[EgressEvent]:
+        self._turn_safety_action |= safety_action
         attempts: tuple[Literal[1, 2], ...] = (1, 2) if start_attempt == 1 else (2,)
         started_direct = dispatch.override.direct_reply is not None
+        required_direct_replies: set[str] = set()
         for attempt in attempts:
+            self._turn_safety_action |= safety_action
             if started_direct and dispatch.override.direct_reply is None:
                 yield FallbackReply(
                     text=reply_fallback(dispatch.context.locale, dispatch),
@@ -1033,7 +1071,7 @@ class EgressHoldbackGate:
                 return
             if dispatch.override.direct_reply is not None:
                 events, next_dispatch, safety_action = await self._run_direct_reply(
-                    dispatch, attempt, safety_action,
+                    dispatch, attempt, safety_action, required_direct_replies,
                 )
                 for event in events:
                     yield event
@@ -1206,9 +1244,10 @@ class EgressHoldbackGate:
         queue: asyncio.Queue[_PumpItem] = asyncio.Queue()
 
         async def _pump() -> None:
-            stream = self._stream_attempt(dispatch)
+            stream: AsyncIterator[str] | None = None
             try:
                 with reply_dispatch_scope(dispatch):
+                    stream = self._stream_attempt(dispatch)
                     async for delta in stream:
                         if delta:
                             await queue.put(_StreamChunk(delta))
@@ -1218,7 +1257,8 @@ class EgressHoldbackGate:
                     raise
                 await queue.put(_StreamError(exc))
             finally:
-                await _close_async_iter(stream)
+                if stream is not None:
+                    await _close_async_iter(stream)
 
         pump_task: asyncio.Task[None] = asyncio.create_task(_pump())
         s1_slot: _SpeculativeSlot | None = None
@@ -1288,6 +1328,16 @@ class EgressHoldbackGate:
                 # Stream hit EOF without sentence punctuation: run one whole-draft verdict.
                 full_eof_text = "".join(seen_chunks).strip()
                 await _cancel_task(cast("asyncio.Task[object]", pump_task))
+                if (
+                    dispatch.override.requires_draft_qualification
+                    or prefix_qualifiers(dispatch)
+                ) and not reply_qualifiers(dispatch):
+                    yield FallbackReply(
+                        text=reply_fallback(dispatch.context.locale, dispatch),
+                        reason="policy_unavailable",
+                        safety_action=safety_action or self._turn_safety_action,
+                    )
+                    return
                 if not full_eof_text or abort_draft_prefix(dispatch, full_eof_text):
                     refreshed = await invoke_dispatch_refresh(self._refresh, 2)
                     if refreshed is None:
@@ -1350,8 +1400,101 @@ class EgressHoldbackGate:
             else:
                 s1_result = ReplyQualification(True)
 
+            safety_action |= s1_result.safety_action
+            self._turn_safety_action |= safety_action
+
+            # Decision B2: hold S1 and switch to whole-draft qualification on ANY safety verdict.
+            if safety_action:
+                held_safety = True
+                drain_acc = _ClauseAccumulator()
+                drain_lexical_abort = False
+                if tail_chunks:
+                    existing_tail = "".join(tail_chunks)
+                    drain_acc.feed(existing_tail)
+                    if abort_draft_prefix(dispatch, _join_prefix_and_tail(s1_text, existing_tail)):
+                        drain_lexical_abort = True
+                        await _cancel_task(cast("asyncio.Task[object]", pump_task))
+                        stream_done = True
+                while not stream_done:
+                    item = await queue.get()
+                    if isinstance(item, _StreamError):
+                        raise item.error
+                    if isinstance(item, _StreamEnd):
+                        stream_done = True
+                        break
+                    tail_chunks.append(item.delta)
+                    check_due = drain_acc.feed(item.delta)
+                    if check_due and abort_draft_prefix(
+                        dispatch, _join_prefix_and_tail(s1_text, "".join(tail_chunks))
+                    ):
+                        drain_lexical_abort = True
+                        await _cancel_task(cast("asyncio.Task[object]", pump_task))
+                        stream_done = True
+                        break
+                full_held = _join_prefix_and_tail(s1_text, "".join(tail_chunks))
+                if drain_lexical_abort or (full_held and abort_draft_prefix(dispatch, full_held)):
+                    discard = await self._discard_slot(s1_slot, "prefix_aborted")
+                    if discard is not None:
+                        yield discard
+                    refreshed = await invoke_dispatch_refresh(self._refresh, 2)
+                    if refreshed is None:
+                        yield FallbackReply(
+                            text=reply_fallback(dispatch.context.locale),
+                            reason="policy_unavailable",
+                            safety_action=held_safety,
+                        )
+                        return
+                    async with contextlib.aclosing(
+                        self._run_whole_attempts(
+                            refreshed,
+                            start_attempt=2,
+                            safety_action=held_safety | refreshed.override.safety_action,
+                        )
+                    ) as retry_iter:
+                        async for event in retry_iter:
+                            yield event
+                    return
+                if (
+                    dispatch.override.requires_draft_qualification
+                    or prefix_qualifiers(dispatch)
+                ) and not reply_qualifiers(dispatch):
+                    discard = await self._discard_slot(s1_slot, "policy_unavailable")
+                    if discard is not None:
+                        yield discard
+                    yield FallbackReply(
+                        text=reply_fallback(dispatch.context.locale, dispatch),
+                        reason="policy_unavailable",
+                        safety_action=held_safety,
+                    )
+                    return
+                held_outcome = _FinalizeOutcome()
+                async with contextlib.aclosing(
+                    self._finalize_whole_draft(
+                        dispatch,
+                        full_held,
+                        s1_text=s1_text,
+                        spec_slot=s1_slot,
+                        attempt=1,
+                        attempt_token=attempt_token,
+                        safety_action=held_safety,
+                        outcome=held_outcome,
+                    )
+                ) as final_iter:
+                    async for event in final_iter:
+                        yield event
+                if not held_outcome.done and held_outcome.next_dispatch is not None:
+                    async with contextlib.aclosing(
+                        self._run_whole_attempts(
+                            held_outcome.next_dispatch,
+                            start_attempt=2,
+                            safety_action=held_outcome.safety_action,
+                        )
+                    ) as retry_iter:
+                        async for event in retry_iter:
+                            yield event
+                return
+
             if not s1_result.approved:
-                safety_action |= s1_result.safety_action
                 await _cancel_task(cast("asyncio.Task[object]", pump_task))
                 if s1_result.replacement and s1_result.replacement.strip():
                     discard = await self._discard_slot(s1_slot, "replacement_text")
@@ -1407,89 +1550,11 @@ class EgressHoldbackGate:
                         yield event
                 return
 
-            # Decision B2: hold S1 and switch to whole-draft qualification on safety_action=True.
-            if safety_action or s1_result.safety_action:
-                held_safety = safety_action or s1_result.safety_action
-                self._turn_safety_action |= held_safety
-                drain_acc = _ClauseAccumulator()
-                drain_lexical_abort = False
-                if tail_chunks:
-                    existing_tail = "".join(tail_chunks)
-                    drain_acc.feed(existing_tail)
-                    if abort_draft_prefix(dispatch, _join_prefix_and_tail(s1_text, existing_tail)):
-                        drain_lexical_abort = True
-                        await _cancel_task(cast("asyncio.Task[object]", pump_task))
-                        stream_done = True
-                while not stream_done:
-                    item = await queue.get()
-                    if isinstance(item, _StreamError):
-                        raise item.error
-                    if isinstance(item, _StreamEnd):
-                        stream_done = True
-                        break
-                    tail_chunks.append(item.delta)
-                    check_due = drain_acc.feed(item.delta)
-                    if check_due and abort_draft_prefix(
-                        dispatch, _join_prefix_and_tail(s1_text, "".join(tail_chunks))
-                    ):
-                        drain_lexical_abort = True
-                        await _cancel_task(cast("asyncio.Task[object]", pump_task))
-                        stream_done = True
-                        break
-                full_held = _join_prefix_and_tail(s1_text, "".join(tail_chunks))
-                if drain_lexical_abort or (full_held and abort_draft_prefix(dispatch, full_held)):
-                    discard = await self._discard_slot(s1_slot, "prefix_aborted")
-                    if discard is not None:
-                        yield discard
-                    refreshed = await invoke_dispatch_refresh(self._refresh, 2)
-                    if refreshed is None:
-                        yield FallbackReply(
-                            text=reply_fallback(dispatch.context.locale),
-                            reason="policy_unavailable",
-                            safety_action=held_safety,
-                        )
-                        return
-                    async with contextlib.aclosing(
-                        self._run_whole_attempts(
-                            refreshed,
-                            start_attempt=2,
-                            safety_action=held_safety | refreshed.override.safety_action,
-                        )
-                    ) as retry_iter:
-                        async for event in retry_iter:
-                            yield event
-                    return
-                held_outcome = _FinalizeOutcome()
-                async with contextlib.aclosing(
-                    self._finalize_whole_draft(
-                        dispatch,
-                        full_held,
-                        s1_text=s1_text,
-                        spec_slot=s1_slot,
-                        attempt=1,
-                        attempt_token=attempt_token,
-                        safety_action=held_safety,
-                        outcome=held_outcome,
-                    )
-                ) as final_iter:
-                    async for event in final_iter:
-                        yield event
-                if not held_outcome.done and held_outcome.next_dispatch is not None:
-                    async with contextlib.aclosing(
-                        self._run_whole_attempts(
-                            held_outcome.next_dispatch,
-                            start_attempt=2,
-                            safety_action=held_outcome.safety_action,
-                        )
-                    ) as retry_iter:
-                        async for event in retry_iter:
-                            yield event
-                return
-
             # S1 approved by prefix qualifier — recheck policy/route/claim before release!
             stable, refreshed, runtime = await self._policy_is_stable(dispatch, 1)
             s1_pcm: bytes | None = None
             s1_resolved_id: str | None = None
+            s1_delivered_binding: SpeculativeBinding | None = None
             if stable and s1_slot is not None and not s1_slot.settled:
                 resolved_s1 = await self._resolve_slot(
                     s1_slot,
@@ -1508,6 +1573,7 @@ class EgressHoldbackGate:
                 elif resolved_s1.pcm is not None and resolved_s1.attempt_id is not None:
                     s1_pcm = resolved_s1.pcm
                     s1_resolved_id = resolved_s1.attempt_id
+                    s1_delivered_binding = resolved_s1.delivered_binding
                 else:
                     stable, refreshed, runtime = await self._policy_is_stable(dispatch, 1)
             if not stable:
@@ -1545,17 +1611,23 @@ class EgressHoldbackGate:
             s1_safety = safety_action
             already_final = stream_done and not "".join(tail_chunks).strip()
             released_s1 = True
-            yield ReleaseSegment(
-                text=s1_text,
-                segment_index=0,
-                attempt=1,
-                attempt_id=s1_resolved_id or attempt_token,
-                pcm=s1_pcm,
-                disposition="speculative_delivered" if s1_pcm is not None else None,
-                is_final=already_final,
-                safety_action=s1_safety,
-                previous_text=None,
-            )
+            try:
+                yield ReleaseSegment(
+                    text=s1_text,
+                    segment_index=0,
+                    attempt=1,
+                    attempt_id=s1_resolved_id or attempt_token,
+                    pcm=s1_pcm,
+                    disposition="speculative_delivered" if s1_pcm is not None else None,
+                    is_final=already_final,
+                    safety_action=s1_safety,
+                    previous_text=None,
+                )
+            finally:
+                if s1_delivered_binding is not None:
+                    await self._notify_disposition_safe(
+                        s1_delivered_binding, "speculative_delivered",
+                    )
             if already_final:
                 yield ReleaseComplete(
                     text=s1_text,
@@ -1677,9 +1749,13 @@ class EgressHoldbackGate:
             whole_safety = s1_safety
             if tail_stream_error is None and not tail_lexical_abort:
                 if dispatch.override.requires_draft_qualification:
-                    whole_result = await qualify_reply(dispatch, full_draft, attempt_token, 1)
+                    if not reply_qualifiers(dispatch):
+                        whole_result = ReplyQualification(False)
+                    else:
+                        whole_result = await qualify_reply(dispatch, full_draft, attempt_token, 1)
                 else:
                     whole_result = ReplyQualification(True)
+                self._turn_safety_action |= whole_result.safety_action
                 stable_post, _, runtime_post = await self._policy_is_stable(dispatch, 1)
                 if not stable_post or runtime_post.policy_revision != s1_policy_revision:
                     discard = await self._discard_slot(s2_slot, "policy_changed")
@@ -1719,17 +1795,23 @@ class EgressHoldbackGate:
                         s2_stable = False
                     elif resolved_s2.pcm is not None and resolved_s2.attempt_id is not None:
                         tail_remainder = tail_text[len(s2_text) :].strip()
-                        yield ReleaseSegment(
-                            text=s2_text,
-                            segment_index=1,
-                            attempt=1,
-                            attempt_id=resolved_s2.attempt_id,
-                            pcm=resolved_s2.pcm,
-                            disposition="speculative_delivered",
-                            is_final=not tail_remainder,
-                            safety_action=whole_safety,
-                            previous_text=s1_text,
-                        )
+                        try:
+                            yield ReleaseSegment(
+                                text=s2_text,
+                                segment_index=1,
+                                attempt=1,
+                                attempt_id=resolved_s2.attempt_id,
+                                pcm=resolved_s2.pcm,
+                                disposition="speculative_delivered",
+                                is_final=not tail_remainder,
+                                safety_action=whole_safety,
+                                previous_text=s1_text,
+                            )
+                        finally:
+                            if resolved_s2.delivered_binding is not None:
+                                await self._notify_disposition_safe(
+                                    resolved_s2.delivered_binding, "speculative_delivered",
+                                )
                         if tail_remainder:
                             stable_rem, _, runtime_rem = await self._policy_is_stable(dispatch, 1)
                             if not stable_rem or runtime_rem.policy_revision != s1_policy_revision:
@@ -1843,6 +1925,179 @@ class EgressHoldbackGate:
                 cast("asyncio.Task[object] | None", pump_task),
             )
 
+    async def _plan_tail_regeneration(
+        self,
+        *,
+        s1_text: str,
+        s1_policy_revision: str,
+        s1_safety: bool,
+        tail_attempt_token: str,
+    ) -> list[EgressEvent]:
+        tail_safety = s1_safety
+        tail_dispatch = await _invoke_tail_refresh(self._refresh, s1_text)
+        if tail_dispatch is not None:
+            tail_safety |= tail_dispatch.override.safety_action
+            self._turn_safety_action |= tail_safety
+        if (
+            tail_dispatch is None
+            or tail_dispatch.override.policy_revision != s1_policy_revision
+            or tail_dispatch.override.direct_reply is not None
+            or tail_dispatch.override.safety_action
+        ):
+            return [
+                ReleaseComplete(
+                    text=s1_text,
+                    attempt=1,
+                    truncated=True,
+                    reason="policy_changed",
+                    safety_action=tail_safety,
+                )
+            ]
+
+        if not reply_qualifiers(tail_dispatch):
+            return [
+                ReleaseComplete(
+                    text=s1_text,
+                    attempt=1,
+                    truncated=True,
+                    reason="tail_regen_unverified",
+                    safety_action=tail_safety,
+                )
+            ]
+
+        s2_prime = await self._collect_tail(tail_dispatch)
+        s2_prime_clean = s2_prime.strip()
+        if not s2_prime_clean:
+            return [
+                ReleaseComplete(
+                    text=s1_text,
+                    attempt=1,
+                    truncated=True,
+                    reason="tail_regen_empty",
+                    safety_action=tail_safety,
+                )
+            ]
+
+        combined_prime = _join_prefix_and_tail(s1_text, s2_prime_clean)
+        if abort_draft_prefix(tail_dispatch, combined_prime):
+            return [
+                ReleaseComplete(
+                    text=s1_text,
+                    attempt=1,
+                    truncated=True,
+                    reason="tail_regen_aborted",
+                    safety_action=tail_safety,
+                )
+            ]
+
+        # Always require a whole-draft verdict on S1 + regenerated_tail, even if the
+        # attempt-2 override drops requires_draft_qualification.
+        tail_qual = await qualify_reply(
+            tail_dispatch, combined_prime, tail_attempt_token, 2,
+        )
+        tail_safety |= tail_qual.safety_action
+        self._turn_safety_action |= tail_safety
+
+        refreshed_after = await _invoke_tail_refresh(self._refresh, s1_text)
+        runtime_after = await self._read_runtime()
+        if refreshed_after is not None:
+            tail_safety |= refreshed_after.override.safety_action
+            self._turn_safety_action |= tail_safety
+        still_valid = (
+            refreshed_after is not None
+            and refreshed_after.context == tail_dispatch.context
+            and refreshed_after.override == tail_dispatch.override
+            and refreshed_after.override.policy_revision == s1_policy_revision
+            and refreshed_after.override.direct_reply is None
+            and not refreshed_after.override.safety_action
+            and runtime_after.claim_valid
+            and runtime_after.route_valid
+            and runtime_after.policy_revision == s1_policy_revision
+        )
+        if not still_valid:
+            return [
+                ReleaseComplete(
+                    text=s1_text,
+                    attempt=1,
+                    truncated=True,
+                    reason="policy_changed",
+                    safety_action=tail_safety,
+                )
+            ]
+        assert refreshed_after is not None
+        if reply_qualifiers(refreshed_after) != reply_qualifiers(tail_dispatch):
+            if not reply_qualifiers(refreshed_after):
+                return [
+                    ReleaseComplete(
+                        text=s1_text,
+                        attempt=1,
+                        truncated=True,
+                        reason="tail_regen_unverified",
+                        safety_action=tail_safety,
+                    )
+                ]
+            tail_qual = await qualify_reply(
+                refreshed_after, combined_prime, tail_attempt_token, 2,
+            )
+            tail_safety |= tail_qual.safety_action
+            self._turn_safety_action |= tail_safety
+            refreshed_final = await _invoke_tail_refresh(self._refresh, s1_text)
+            runtime_final = await self._read_runtime()
+            if refreshed_final is not None:
+                tail_safety |= refreshed_final.override.safety_action
+                self._turn_safety_action |= tail_safety
+            if (
+                refreshed_final is None
+                or refreshed_final.context != refreshed_after.context
+                or refreshed_final.override != refreshed_after.override
+                or refreshed_final.override.policy_revision != s1_policy_revision
+                or reply_qualifiers(refreshed_final) != reply_qualifiers(refreshed_after)
+                or prefix_qualifiers(refreshed_final) != prefix_qualifiers(refreshed_after)
+                or not runtime_final.claim_valid
+                or not runtime_final.route_valid
+                or runtime_final.policy_revision != s1_policy_revision
+            ):
+                return [
+                    ReleaseComplete(
+                        text=s1_text,
+                        attempt=1,
+                        truncated=True,
+                        reason="policy_changed",
+                        safety_action=tail_safety,
+                    )
+                ]
+
+        if tail_qual.approved:
+            return [
+                ReleaseSegment(
+                    text=s2_prime_clean,
+                    segment_index=1,
+                    attempt=2,
+                    attempt_id=tail_attempt_token,
+                    pcm=None,
+                    disposition=None,
+                    is_final=True,
+                    safety_action=tail_safety,
+                    previous_text=s1_text,
+                ),
+                ReleaseComplete(
+                    text=combined_prime,
+                    attempt=2,
+                    truncated=False,
+                    safety_action=tail_safety,
+                ),
+            ]
+
+        return [
+            ReleaseComplete(
+                text=s1_text,
+                attempt=1,
+                truncated=True,
+                reason="tail_regen_rejected",
+                safety_action=tail_safety,
+            )
+        ]
+
     async def _run_tail_regeneration(
         self,
         *,
@@ -1877,175 +2132,40 @@ class EgressHoldbackGate:
             return
 
         tail_attempt_token = uuid.uuid4().hex
+        # Keep asyncio.timeout_at strictly outside any yield so consumer awaits cannot be cancelled.
+        events: list[EgressEvent]
         try:
             async with asyncio.timeout_at(regen_deadline):
-                tail_dispatch = await _invoke_tail_refresh(self._refresh, s1_text)
-                if (
-                    tail_dispatch is None
-                    or tail_dispatch.override.policy_revision != s1_policy_revision
-                    or tail_dispatch.override.direct_reply is not None
-                    or tail_dispatch.override.safety_action
-                ):
-                    yield ReleaseComplete(
-                        text=s1_text,
-                        attempt=1,
-                        truncated=True,
-                        reason="policy_changed",
-                        safety_action=s1_safety
-                        or (
-                            tail_dispatch.override.safety_action
-                            if tail_dispatch is not None
-                            else False
-                        ),
-                    )
-                    return
-
-                if not reply_qualifiers(tail_dispatch):
-                    yield ReleaseComplete(
-                        text=s1_text,
-                        attempt=1,
-                        truncated=True,
-                        reason="tail_regen_unverified",
-                        safety_action=s1_safety,
-                    )
-                    return
-
-                s2_prime = await self._collect_tail(tail_dispatch)
-                s2_prime_clean = s2_prime.strip()
-                if not s2_prime_clean:
-                    yield ReleaseComplete(
-                        text=s1_text,
-                        attempt=1,
-                        truncated=True,
-                        reason="tail_regen_empty",
-                        safety_action=s1_safety,
-                    )
-                    return
-
-                combined_prime = _join_prefix_and_tail(s1_text, s2_prime_clean)
-                if abort_draft_prefix(tail_dispatch, combined_prime):
-                    yield ReleaseComplete(
-                        text=s1_text,
-                        attempt=1,
-                        truncated=True,
-                        reason="tail_regen_aborted",
-                        safety_action=s1_safety,
-                    )
-                    return
-
-                # Always require a whole-draft verdict on S1 + regenerated_tail, even if the
-                # attempt-2 override drops requires_draft_qualification.
-                tail_qual = await qualify_reply(
-                    tail_dispatch, combined_prime, tail_attempt_token, 2,
+                events = await self._plan_tail_regeneration(
+                    s1_text=s1_text,
+                    s1_policy_revision=s1_policy_revision,
+                    s1_safety=s1_safety,
+                    tail_attempt_token=tail_attempt_token,
                 )
-
-                refreshed_after = await _invoke_tail_refresh(self._refresh, s1_text)
-                runtime_after = await self._read_runtime()
-                still_valid = (
-                    refreshed_after is not None
-                    and refreshed_after.context == tail_dispatch.context
-                    and refreshed_after.override == tail_dispatch.override
-                    and refreshed_after.override.policy_revision == s1_policy_revision
-                    and refreshed_after.override.direct_reply is None
-                    and not refreshed_after.override.safety_action
-                    and runtime_after.claim_valid
-                    and runtime_after.route_valid
-                    and runtime_after.policy_revision == s1_policy_revision
-                )
-                if not still_valid:
-                    yield ReleaseComplete(
-                        text=s1_text,
-                        attempt=1,
-                        truncated=True,
-                        reason="policy_changed",
-                        safety_action=s1_safety
-                        or (
-                            refreshed_after.override.safety_action
-                            if refreshed_after is not None
-                            else False
-                        ),
-                    )
-                    return
-                assert refreshed_after is not None
-                if reply_qualifiers(refreshed_after) != reply_qualifiers(tail_dispatch):
-                    if not reply_qualifiers(refreshed_after):
-                        yield ReleaseComplete(
-                            text=s1_text,
-                            attempt=1,
-                            truncated=True,
-                            reason="tail_regen_unverified",
-                            safety_action=s1_safety,
-                        )
-                        return
-                    tail_qual = await qualify_reply(
-                        refreshed_after, combined_prime, tail_attempt_token, 2,
-                    )
-                    refreshed_final = await _invoke_tail_refresh(self._refresh, s1_text)
-                    runtime_final = await self._read_runtime()
-                    if (
-                        refreshed_final is None
-                        or refreshed_final.context != refreshed_after.context
-                        or refreshed_final.override != refreshed_after.override
-                        or refreshed_final.override.policy_revision != s1_policy_revision
-                        or not runtime_final.claim_valid
-                        or not runtime_final.route_valid
-                        or runtime_final.policy_revision != s1_policy_revision
-                    ):
-                        yield ReleaseComplete(
-                            text=s1_text,
-                            attempt=1,
-                            truncated=True,
-                            reason="policy_changed",
-                            safety_action=s1_safety,
-                        )
-                        return
-
-                if tail_qual.approved:
-                    final_safety = s1_safety or tail_qual.safety_action
-                    yield ReleaseSegment(
-                        text=s2_prime_clean,
-                        segment_index=1,
-                        attempt=2,
-                        attempt_id=tail_attempt_token,
-                        pcm=None,
-                        disposition=None,
-                        is_final=True,
-                        safety_action=final_safety,
-                        previous_text=s1_text,
-                    )
-                    yield ReleaseComplete(
-                        text=combined_prime,
-                        attempt=2,
-                        truncated=False,
-                        safety_action=final_safety,
-                    )
-                    return
-
-                yield ReleaseComplete(
+        except TimeoutError:
+            events = [
+                ReleaseComplete(
                     text=s1_text,
                     attempt=1,
                     truncated=True,
-                    reason="tail_regen_rejected",
-                    safety_action=s1_safety or tail_qual.safety_action,
+                    reason="tail_regen_timeout",
+                    safety_action=s1_safety or self._turn_safety_action,
                 )
-        except TimeoutError:
-            yield ReleaseComplete(
-                text=s1_text,
-                attempt=1,
-                truncated=True,
-                reason="tail_regen_timeout",
-                safety_action=s1_safety,
-            )
+            ]
         except Exception as exc:
             if _is_fatal_store_conflict(exc):
                 raise
-            yield ReleaseComplete(
-                text=s1_text,
-                attempt=1,
-                truncated=True,
-                reason="tail_regen_failed",
-                safety_action=s1_safety,
-            )
+            events = [
+                ReleaseComplete(
+                    text=s1_text,
+                    attempt=1,
+                    truncated=True,
+                    reason="tail_regen_failed",
+                    safety_action=s1_safety or self._turn_safety_action,
+                )
+            ]
+        for event in events:
+            yield event
 
     async def _collect_tail(self, tail_dispatch: ReplyDispatch) -> str:
         continuation_prefix = tail_dispatch.context.continuation_prefix
@@ -2087,26 +2207,36 @@ class EgressHoldbackGate:
         self._turn_safety_action = safety_action
         released_any = False
         released_text = ""
+        loop = asyncio.get_running_loop()
+        mode = self._effective_mode(dispatch)
+        if mode == "prefix_g2":
+            iterator = self._run_prefix_g2(dispatch, safety_action=safety_action)
+        else:
+            iterator = self._run_whole_attempts(
+                dispatch, start_attempt=1, safety_action=safety_action,
+            )
         try:
-            async with asyncio.timeout_at(self._deadline):
-                mode = self._effective_mode(dispatch)
-                if mode == "prefix_g2":
-                    iterator = self._run_prefix_g2(dispatch, safety_action=safety_action)
-                else:
-                    iterator = self._run_whole_attempts(
-                        dispatch, start_attempt=1, safety_action=safety_action,
-                    )
-                async with contextlib.aclosing(iterator) as events:
-                    async for event in events:
-                        if isinstance(event, ReleaseSegment):
-                            released_any = True
-                            safety_action |= event.safety_action
-                            released_text = (
-                                _join_prefix_and_tail(released_text, event.text)
-                                if released_text
-                                else event.text
-                            )
-                        yield event
+            async with contextlib.aclosing(iterator) as events:
+                while True:
+                    if loop.time() >= self._deadline:
+                        raise TimeoutError
+                    try:
+                        # Scope timeout strictly to advancing the gate, never across yield.
+                        async with asyncio.timeout_at(self._deadline):
+                            event = await anext(events)
+                    except StopAsyncIteration:
+                        break
+                    if isinstance(event, ReleaseSegment):
+                        released_any = True
+                        safety_action |= event.safety_action
+                        released_text = (
+                            _join_prefix_and_tail(released_text, event.text)
+                            if released_text
+                            else event.text
+                        )
+                    yield event
+                    if isinstance(event, (ReleaseComplete, FallbackReply)):
+                        break
         except (InferenceRouteUnavailable, ProviderQuotaOrAuthError):
             final_safety = safety_action or self._turn_safety_action
             if released_any:
