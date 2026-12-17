@@ -6,7 +6,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from dataclasses import replace
-from typing import Literal
+from typing import Literal, cast
 
 import httpx
 import pytest
@@ -15,7 +15,9 @@ from therapy import extensions
 from therapy.dialogue.dispatch import (
     ProviderNotAdmitted,
     ReplyDispatch,
+    ReplyDispatchRefresh,
     abort_draft_prefix,
+    invoke_dispatch_refresh,
     qualified_reply_outcome,
     qualify_reply_prefix,
     reply_dispatch_scope,
@@ -75,6 +77,7 @@ class _ChunkedByteStream(httpx.AsyncByteStream):
     ) -> None:
         self._chunks = chunks
         self._on_chunk_yielded = on_chunk_yielded
+        self.closed = False
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         for idx, (chunk, gate) in enumerate(self._chunks):
@@ -85,7 +88,7 @@ class _ChunkedByteStream(httpx.AsyncByteStream):
             yield chunk
 
     async def aclose(self) -> None:
-        return None
+        self.closed = True
 
 
 def _sse_data(payload: object) -> bytes:
@@ -449,6 +452,7 @@ def test_openrouter_sse_early_confirmation_streams_live_before_eof(
     monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
 
     sent_requests: list[httpx.Request] = []
+    created_streams: list[_ChunkedByteStream] = []
     release_chunk_2 = asyncio.Event()
 
     async def handle(
@@ -486,6 +490,7 @@ def test_openrouter_sse_early_confirmation_streams_live_before_eof(
                 (_sse_data("[DONE]"), None),
             ]
         )
+        created_streams.append(stream)
         return httpx.Response(
             200, stream=stream, headers={"content-type": "text/event-stream"}
         )
@@ -510,10 +515,13 @@ def test_openrouter_sse_early_confirmation_streams_live_before_eof(
 
     asyncio.run(run())
     assert received == ["Hello ", "world."]
+    assert len(created_streams) == 1
+    assert created_streams[0].closed is True
     [req] = sent_requests
     body = json.loads(req.content)
     assert body["stream"] is True
     assert body["stream_options"] == {"include_usage": True}
+    assert body["usage"] == {"include": True}
     assert body["provider"] == {
         "only": ["azure"],
         "order": ["azure"],
@@ -1180,3 +1188,767 @@ def test_stream_policy_reply_blocks_revoked_route_before_http_send(
         asyncio.run(run())
     assert sent == []
 
+
+# ---------------------------------------------------------------------------
+# 6. Prompt aclose, live OpenRouter metadata, Anthropic ordering, direct reply
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("provider", ["openrouter", "anthropic"])
+def test_stream_policy_reply_aclose_closes_http_response_promptly(
+    provider: Literal["openrouter", "anthropic"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created_streams: list[_ChunkedByteStream] = []
+    block_chunk_2 = asyncio.Event()
+
+    if provider == "openrouter":
+        route = _openrouter_route()
+        dispatch = _openrouter_dispatch(route)
+        first_chunk = _sse_data(
+            {
+                "id": "gen-close-1",
+                "model": "maker/model:exact",
+                "provider": "Azure",
+                "choices": [{"delta": {"content": "First "}}],
+            }
+        )
+        second_chunk = _sse_data("[DONE]")
+    else:
+        model = "claude-opus-5-5"
+        route = LLMRoute(
+            provider="anthropic",
+            model=model,
+            model_revision=model,
+            api_key="ant-key",
+            base_url="https://anthropic.invalid",
+            credential_ref="ant-ref",
+            credential_generation="g1",
+            retention_policy="zero_retention",
+        )
+        dispatch = ReplyDispatch(
+            _context(),
+            ReplyPolicyOverride(
+                capture_policy=CapturePolicy(metadata_only=True, template_id="ant"),
+                policy_revision="r1",
+            ),
+            (WorkerPolicy(admit_provider=lambda _ctx, ident: ident.resolved_model_revision == model),),
+        )
+        first_chunk = _anthropic_sse(
+            [
+                {"type": "message_start", "message": {"id": "m1", "model": model}},
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "First "}},
+            ]
+        )
+        second_chunk = _anthropic_sse([{"type": "message_stop"}])
+
+    monkeypatch.setattr(extensions, "worker_policies", lambda: dispatch.hooks)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    async def handle(
+        _transport: httpx.AsyncHTTPTransport, _request: httpx.Request
+    ) -> httpx.Response:
+        stream = _ChunkedByteStream([(first_chunk, None), (second_chunk, block_chunk_2)])
+        created_streams.append(stream)
+        return httpx.Response(
+            200, stream=stream, headers={"content-type": "text/event-stream"}
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+
+    async def run() -> None:
+        with reply_dispatch_scope(dispatch), llm_request_scope("acct-1", "chat"):
+            gen = stream_policy_reply(lambda: [{"role": "user", "content": "Hi"}], route)
+            first = await anext(gen)
+            assert first == "First "
+            assert len(created_streams) == 1
+            assert created_streams[0].closed is False
+            await gen.aclose()
+            assert created_streams[0].closed is True
+
+    asyncio.run(run())
+
+
+def test_openrouter_sse_accepts_exact_live_selected_endpoint_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    route = _openrouter_route(
+        model="anthropic/claude-haiku-4.5",
+        tag="amazon-bedrock/global",
+        provider_name="Amazon Bedrock",
+    )
+    dispatch = _openrouter_dispatch(route)
+    monkeypatch.setattr(extensions, "worker_policies", lambda: dispatch.hooks)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    chunks = [
+        _sse_data(
+            {
+                "id": "gen-live-1",
+                "model": "anthropic/claude-haiku-4.5",
+                "provider": "Amazon Bedrock",
+                "choices": [{"delta": {"content": "Hello live."}}],
+            }
+        ),
+        _sse_data(
+            {
+                "openrouter_metadata": {
+                    "requested": "anthropic/claude-haiku-4.5",
+                    "attempt": 1,
+                    "endpoints": {
+                        "available": [
+                            {
+                                "provider": "Anthropic",
+                                "model": "anthropic/claude-4.5-haiku-20251001",
+                                "selected": False,
+                            },
+                            {
+                                "provider": "Amazon Bedrock",
+                                "model": "anthropic/claude-4.5-haiku-20251001",
+                                "selected": True,
+                            },
+                        ]
+                    },
+                }
+            }
+        ),
+        _sse_data("[DONE]"),
+    ]
+
+    async def handle(
+        _transport: httpx.AsyncHTTPTransport, _request: httpx.Request
+    ) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_ChunkedByteStream([(c, None) for c in chunks]),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    received: list[str] = []
+
+    async def run() -> None:
+        with reply_dispatch_scope(dispatch), llm_request_scope("acct-1", "chat"):
+            async for delta in stream_policy_reply(
+                lambda: [{"role": "user", "content": "Hi"}], route
+            ):
+                received.append(delta)
+
+    asyncio.run(run())
+    assert received == ["Hello live."]
+
+
+def test_openrouter_sse_confirms_provider_from_selected_endpoint_when_top_level_absent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    route = _openrouter_route(
+        model="anthropic/claude-haiku-4.5",
+        tag="amazon-bedrock/global",
+        provider_name="Amazon Bedrock",
+    )
+    dispatch = _openrouter_dispatch(route)
+    monkeypatch.setattr(extensions, "worker_policies", lambda: dispatch.hooks)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+    yielded_indices: list[int] = []
+
+    chunks = [
+        _sse_data(
+            {
+                "id": "gen-live-2",
+                "model": "anthropic/claude-haiku-4.5",
+                "choices": [{"delta": {"content": "Buffered hello."}}],
+            }
+        ),
+        _sse_data(
+            {
+                "openrouter_metadata": {
+                    "requested": "anthropic/claude-haiku-4.5",
+                    "attempt": 1,
+                    "endpoints": {
+                        "available": [
+                            {
+                                "provider": "Amazon Bedrock",
+                                "model": "anthropic/claude-4.5-haiku-20251001",
+                                "selected": True,
+                            }
+                        ]
+                    },
+                }
+            }
+        ),
+        _sse_data("[DONE]"),
+    ]
+
+    async def handle(
+        _transport: httpx.AsyncHTTPTransport, _request: httpx.Request
+    ) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_ChunkedByteStream([(c, None) for c in chunks], on_chunk_yielded=yielded_indices),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    received: list[str] = []
+    source_count_at_first_yield: list[int] = []
+
+    async def run() -> None:
+        with reply_dispatch_scope(dispatch), llm_request_scope("acct-1", "chat"):
+            async for delta in stream_policy_reply(
+                lambda: [{"role": "user", "content": "Hi"}], route
+            ):
+                if not received:
+                    source_count_at_first_yield.append(len(yielded_indices))
+                received.append(delta)
+
+    asyncio.run(run())
+    assert received == ["Buffered hello."]
+    assert source_count_at_first_yield == [2]
+
+
+@pytest.mark.parametrize(
+    ("case", "chunks", "expect_zero_deltas"),
+    [
+        (
+            "selected_provider_mismatch",
+            [
+                _sse_data(
+                    {
+                        "id": "gen-bad-1",
+                        "model": "anthropic/claude-haiku-4.5",
+                        "provider": "Amazon Bedrock",
+                        "choices": [{"delta": {"content": "Hi"}}],
+                    }
+                ),
+                _sse_data(
+                    {
+                        "openrouter_metadata": {
+                            "requested": "anthropic/claude-haiku-4.5",
+                            "attempt": 1,
+                            "endpoints": {
+                                "available": [
+                                    {
+                                        "provider": "Google Vertex",
+                                        "model": "anthropic/claude-4.5-haiku-20251001",
+                                        "selected": True,
+                                    }
+                                ]
+                            },
+                        }
+                    }
+                ),
+                _sse_data("[DONE]"),
+            ],
+            False,
+        ),
+        (
+            "conflicting_multiple_selected_providers",
+            [
+                _sse_data(
+                    {
+                        "id": "gen-bad-2",
+                        "model": "anthropic/claude-haiku-4.5",
+                        "provider": "Amazon Bedrock",
+                        "choices": [{"delta": {"content": "Hi"}}],
+                    }
+                ),
+                _sse_data(
+                    {
+                        "openrouter_metadata": {
+                            "requested": "anthropic/claude-haiku-4.5",
+                            "attempt": 1,
+                            "endpoints": {
+                                "available": [
+                                    {
+                                        "provider": "Amazon Bedrock",
+                                        "model": "anthropic/claude-4.5-haiku-20251001",
+                                        "selected": True,
+                                    },
+                                    {
+                                        "provider": "Anthropic",
+                                        "model": "anthropic/claude-4.5-haiku-20251001",
+                                        "selected": True,
+                                    },
+                                ]
+                            },
+                        }
+                    }
+                ),
+                _sse_data("[DONE]"),
+            ],
+            False,
+        ),
+        (
+            "unselected_only_cannot_confirm_provider",
+            [
+                _sse_data(
+                    {
+                        "id": "gen-bad-3",
+                        "model": "anthropic/claude-haiku-4.5",
+                        "choices": [{"delta": {"content": "Hi"}}],
+                    }
+                ),
+                _sse_data(
+                    {
+                        "openrouter_metadata": {
+                            "requested": "anthropic/claude-haiku-4.5",
+                            "attempt": 1,
+                            "endpoints": {
+                                "available": [
+                                    {
+                                        "provider": "Amazon Bedrock",
+                                        "model": "anthropic/claude-4.5-haiku-20251001",
+                                        "selected": False,
+                                    }
+                                ]
+                            },
+                        }
+                    }
+                ),
+                _sse_data("[DONE]"),
+            ],
+            True,
+        ),
+        (
+            "selected_snapshot_model_cannot_confirm_missing_top_level_model",
+            [
+                _sse_data(
+                    {
+                        "id": "gen-bad-4",
+                        "choices": [{"delta": {"content": "Hi"}}],
+                    }
+                ),
+                _sse_data(
+                    {
+                        "openrouter_metadata": {
+                            "requested": "anthropic/claude-haiku-4.5",
+                            "attempt": 1,
+                            "endpoints": {
+                                "available": [
+                                    {
+                                        "provider": "Amazon Bedrock",
+                                        "model": "anthropic/claude-4.5-haiku-20251001",
+                                        "selected": True,
+                                    }
+                                ]
+                            },
+                        }
+                    }
+                ),
+                _sse_data("[DONE]"),
+            ],
+            True,
+        ),
+        (
+            "selected_model_unrelated_vendor_or_family",
+            [
+                _sse_data(
+                    {
+                        "id": "gen-bad-5",
+                        "model": "anthropic/claude-haiku-4.5",
+                        "provider": "Amazon Bedrock",
+                        "choices": [{"delta": {"content": "Hi"}}],
+                    }
+                ),
+                _sse_data(
+                    {
+                        "openrouter_metadata": {
+                            "requested": "anthropic/claude-haiku-4.5",
+                            "attempt": 1,
+                            "endpoints": {
+                                "available": [
+                                    {
+                                        "provider": "Amazon Bedrock",
+                                        "model": "openai/gpt-4o-mini",
+                                        "selected": True,
+                                    }
+                                ]
+                            },
+                        }
+                    }
+                ),
+                _sse_data("[DONE]"),
+            ],
+            False,
+        ),
+        (
+            "unexpected_attempt_count",
+            [
+                _sse_data(
+                    {
+                        "id": "gen-bad-6",
+                        "model": "anthropic/claude-haiku-4.5",
+                        "provider": "Amazon Bedrock",
+                        "choices": [{"delta": {"content": "Hi"}}],
+                    }
+                ),
+                _sse_data(
+                    {
+                        "openrouter_metadata": {
+                            "requested": "anthropic/claude-haiku-4.5",
+                            "attempt": 2,
+                            "endpoints": {
+                                "available": [
+                                    {
+                                        "provider": "Amazon Bedrock",
+                                        "model": "anthropic/claude-4.5-haiku-20251001",
+                                        "selected": True,
+                                    }
+                                ]
+                            },
+                        }
+                    }
+                ),
+                _sse_data("[DONE]"),
+            ],
+            False,
+        ),
+    ],
+)
+def test_openrouter_sse_rejects_invalid_selected_endpoint_metadata(
+    case: str,
+    chunks: list[bytes],
+    expect_zero_deltas: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del case
+    route = _openrouter_route(
+        model="anthropic/claude-haiku-4.5",
+        tag="amazon-bedrock/global",
+        provider_name="Amazon Bedrock",
+    )
+    dispatch = _openrouter_dispatch(route)
+    monkeypatch.setattr(extensions, "worker_policies", lambda: dispatch.hooks)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    async def handle(
+        _transport: httpx.AsyncHTTPTransport, _request: httpx.Request
+    ) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_ChunkedByteStream([(c, None) for c in chunks]),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    emitted: list[str] = []
+
+    async def run() -> None:
+        with reply_dispatch_scope(dispatch), llm_request_scope("acct-1", "chat"):
+            async for delta in stream_policy_reply(
+                lambda: [{"role": "user", "content": "Hi"}], route
+            ):
+                emitted.append(delta)
+
+    with pytest.raises(ProviderNotAdmitted):
+        asyncio.run(run())
+    if expect_zero_deltas:
+        assert emitted == []
+
+
+def test_anthropic_sse_rejects_message_stop_before_message_start_and_stops_on_message_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = "claude-opus-5-5"
+    route = LLMRoute(
+        provider="anthropic",
+        model=model,
+        model_revision=model,
+        api_key="ant-key",
+        base_url="https://anthropic.invalid",
+        credential_ref="ant-ref",
+        credential_generation="g1",
+        retention_policy="zero_retention",
+    )
+    dispatch = ReplyDispatch(
+        _context(),
+        ReplyPolicyOverride(
+            capture_policy=CapturePolicy(metadata_only=True, template_id="ant"),
+            policy_revision="r1",
+        ),
+        (WorkerPolicy(admit_provider=lambda _ctx, ident: ident.resolved_model_revision == model),),
+    )
+    monkeypatch.setattr(extensions, "worker_policies", lambda: dispatch.hooks)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    # 1. message_stop before message_start, followed by text and EOF -> fails closed, zero deltas
+    out_of_order = _anthropic_sse(
+        [
+            {"type": "message_stop"},
+            {"type": "message_start", "message": {"id": "m1", "model": model}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "bad"}},
+        ]
+    )
+
+    async def handle_ooo(
+        _transport: httpx.AsyncHTTPTransport, _request: httpx.Request
+    ) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_ChunkedByteStream([(out_of_order, None)]),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle_ooo)
+    emitted: list[str] = []
+
+    async def run_ooo() -> None:
+        with reply_dispatch_scope(dispatch), llm_request_scope("acct-1", "chat"):
+            async for delta in stream_policy_reply(
+                lambda: [{"role": "user", "content": "Hi"}], route
+            ):
+                emitted.append(delta)
+
+    with pytest.raises(ProviderRequestFailed):
+        asyncio.run(run_ooo())
+    assert emitted == []
+
+    # 2. message_stop after valid message_start stops and closes immediately, ignoring trailing deltas
+    never_set = asyncio.Event()
+    post_stop_streams: list[_ChunkedByteStream] = []
+    valid_then_trailing = _anthropic_sse(
+        [
+            {"type": "message_start", "message": {"id": "m2", "model": model}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
+            {"type": "message_stop"},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "trailing"}},
+        ]
+    )
+
+    async def handle_trailing(
+        _transport: httpx.AsyncHTTPTransport, _request: httpx.Request
+    ) -> httpx.Response:
+        stream = _ChunkedByteStream([(valid_then_trailing, None), (b"", never_set)])
+        post_stop_streams.append(stream)
+        return httpx.Response(
+            200, stream=stream, headers={"content-type": "text/event-stream"}
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle_trailing)
+    emitted_valid: list[str] = []
+
+    async def run_trailing() -> None:
+        with reply_dispatch_scope(dispatch), llm_request_scope("acct-1", "chat"):
+            async for delta in stream_policy_reply(
+                lambda: [{"role": "user", "content": "Hi"}], route
+            ):
+                emitted_valid.append(delta)
+
+    asyncio.run(asyncio.wait_for(run_trailing(), timeout=1.0))
+    assert emitted_valid == ["ok"]
+    assert len(post_stop_streams) == 1
+    assert post_stop_streams[0].closed is True
+
+
+def test_direct_reply_refresh_verifier_swap_blocks_release() -> None:
+    llm_calls = 0
+
+    async def generate(_dispatch: ReplyDispatch) -> str:
+        nonlocal llm_calls
+        llm_calls += 1
+        return "LLM output."
+
+    async def approve(_draft: ReplyDraft) -> ReplyQualification:
+        return ReplyQualification(True)
+
+    async def reject(_draft: ReplyDraft) -> ReplyQualification:
+        return ReplyQualification(False, safety_action=True)
+
+    override = ReplyPolicyOverride(
+        direct_reply="Precomputed guidance.",
+        requires_draft_qualification=True,
+        fallback_reply="Safe fallback.",
+        policy_revision="rev-1",
+    )
+    initial = ReplyDispatch(_context(), override, (WorkerPolicy(qualify_reply=approve),))
+    refreshed = ReplyDispatch(_context(), override, (WorkerPolicy(qualify_reply=reject),))
+
+    async def run() -> tuple[str, bool]:
+        deadline = asyncio.get_running_loop().time() + 5.0
+        outcome = await qualified_reply_outcome(
+            initial, generate, lambda: refreshed, deadline=deadline
+        )
+        return outcome.text, outcome.safety_action
+
+    text, safety = asyncio.run(run())
+    assert llm_calls == 0
+    assert text == "Safe fallback."
+    assert safety is True
+
+
+def test_direct_reply_refresh_removing_direct_reply_falls_back_without_llm() -> None:
+    llm_calls = 0
+
+    async def generate(_dispatch: ReplyDispatch) -> str:
+        nonlocal llm_calls
+        llm_calls += 1
+        return "LLM must not run."
+
+    async def approve(_draft: ReplyDraft) -> bool:
+        return True
+
+    initial = ReplyDispatch(
+        _context(),
+        ReplyPolicyOverride(
+            direct_reply="Precomputed guidance.",
+            requires_draft_qualification=True,
+            fallback_reply="Initial fallback.",
+            policy_revision="rev-1",
+        ),
+        (WorkerPolicy(qualify_reply=approve),),
+    )
+    dropped = ReplyDispatch(
+        _context(),
+        ReplyPolicyOverride(
+            direct_reply=None,
+            requires_draft_qualification=True,
+            fallback_reply="Updated fallback.",
+            policy_revision="rev-2",
+        ),
+        (WorkerPolicy(qualify_reply=approve),),
+    )
+
+    async def run() -> str:
+        deadline = asyncio.get_running_loop().time() + 5.0
+        outcome = await qualified_reply_outcome(
+            initial, generate, lambda: dropped, deadline=deadline
+        )
+        return outcome.text
+
+    assert asyncio.run(run()) == "Updated fallback."
+    assert llm_calls == 0
+
+
+def test_direct_reply_refresh_altering_direct_reply_requalifies_new_candidate() -> None:
+    llm_calls = 0
+    seen_texts: list[str] = []
+
+    async def generate(_dispatch: ReplyDispatch) -> str:
+        nonlocal llm_calls
+        llm_calls += 1
+        return "LLM must not run."
+
+    async def qualify(draft: ReplyDraft) -> bool:
+        seen_texts.append(draft.text)
+        return draft.text == "Updated direct."
+
+    initial = ReplyDispatch(
+        _context(),
+        ReplyPolicyOverride(
+            direct_reply="Initial direct.",
+            requires_draft_qualification=True,
+            fallback_reply="Fallback.",
+            policy_revision="rev-1",
+        ),
+        (WorkerPolicy(qualify_reply=qualify),),
+    )
+    altered = ReplyDispatch(
+        _context(),
+        ReplyPolicyOverride(
+            direct_reply="Updated direct.",
+            requires_draft_qualification=True,
+            fallback_reply="Fallback.",
+            policy_revision="rev-2",
+        ),
+        (WorkerPolicy(qualify_reply=qualify),),
+    )
+
+    async def run() -> str:
+        deadline = asyncio.get_running_loop().time() + 5.0
+        outcome = await qualified_reply_outcome(
+            initial, generate, lambda: altered, deadline=deadline
+        )
+        return outcome.text
+
+    assert asyncio.run(run()) == "Updated direct."
+    assert llm_calls == 0
+    assert seen_texts == ["Initial direct.", "Updated direct."]
+
+
+def test_direct_reply_rejection_preserves_safety_action_on_fallback() -> None:
+    async def generate(_dispatch: ReplyDispatch) -> str:
+        raise AssertionError("generate must not be called")
+
+    async def reject(_draft: ReplyDraft) -> ReplyQualification:
+        return ReplyQualification(False, safety_action=True)
+
+    dispatch = ReplyDispatch(
+        _context(),
+        ReplyPolicyOverride(
+            direct_reply="Precomputed guidance.",
+            requires_draft_qualification=True,
+            fallback_reply="Safety fallback.",
+        ),
+        (WorkerPolicy(qualify_reply=reject),),
+    )
+
+    async def run() -> tuple[str, bool]:
+        deadline = asyncio.get_running_loop().time() + 5.0
+        outcome = await qualified_reply_outcome(
+            dispatch, generate, lambda: dispatch, deadline=deadline
+        )
+        return outcome.text, outcome.safety_action
+
+    assert asyncio.run(run()) == ("Safety fallback.", True)
+
+
+def test_resolve_reply_dispatch_safety_action_and_missing_prefix_verifier_force_whole(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    safety_policy = WorkerPolicy(
+        reply_policy=lambda _ctx: ReplyPolicyOverride(
+            egress_gate_mode="prefix_g2",
+            safety_action=True,
+        ),
+        qualify_reply=lambda _d: asyncio.sleep(0, result=True),
+        qualify_reply_prefix=lambda _d: True,
+    )
+    monkeypatch.setattr(extensions, "worker_policies", lambda: (safety_policy,))
+    safety_dispatch = resolve_reply_dispatch(_context())
+    assert safety_dispatch is not None
+    assert safety_dispatch.override.egress_gate_mode == "whole"
+
+    no_prefix_policy = WorkerPolicy(
+        reply_policy=lambda _ctx: ReplyPolicyOverride(
+            egress_gate_mode="prefix_g2",
+            requires_draft_qualification=True,
+        ),
+    )
+    monkeypatch.setattr(extensions, "worker_policies", lambda: (no_prefix_policy,))
+    no_prefix_dispatch = resolve_reply_dispatch(_context())
+    assert no_prefix_dispatch is not None
+    assert no_prefix_dispatch.override.egress_gate_mode == "whole"
+    prefix_verdict = asyncio.run(qualify_reply_prefix(no_prefix_dispatch, "Hello.", "tok-1", 1))
+    assert prefix_verdict.approved is False
+
+
+def test_invoke_dispatch_refresh_handles_required_positional_before_kwargs() -> None:
+    dispatch = ReplyDispatch(_context(), ReplyPolicyOverride(), ())
+    calls: list[tuple[object, dict[str, object]]] = []
+
+    def refresh_pos_kwargs(index: int, **kwargs: object) -> ReplyDispatch:
+        calls.append((index, kwargs))
+        return dispatch
+
+    def refresh_default_kwargs(index: int = 1, **kwargs: object) -> ReplyDispatch:
+        calls.append((index, kwargs))
+        return dispatch
+
+    def refresh_only_kwargs(**kwargs: object) -> ReplyDispatch:
+        calls.append((None, kwargs))
+        return dispatch
+
+    async def run() -> None:
+        assert await invoke_dispatch_refresh(cast(ReplyDispatchRefresh, refresh_pos_kwargs), 2) is dispatch
+        assert await invoke_dispatch_refresh(cast(ReplyDispatchRefresh, refresh_default_kwargs), 2) is dispatch
+        assert await invoke_dispatch_refresh(cast(ReplyDispatchRefresh, refresh_only_kwargs), 2) is dispatch
+
+    asyncio.run(run())
+    assert calls == [
+        (2, {}),
+        (1, {"attempt": 2}),
+        (None, {"attempt": 2}),
+    ]

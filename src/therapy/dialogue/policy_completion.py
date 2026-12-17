@@ -7,8 +7,8 @@ import json
 import math
 import os
 import re
-from collections.abc import AsyncIterator, Callable, Mapping
-from contextlib import nullcontext
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from contextlib import aclosing, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -328,30 +328,38 @@ def _verify_gateway_response(response: httpx.Response, identity: ProviderIdentit
         raise ProviderNotAdmitted("Routing gateway did not confirm the provider")
 
 
-async def _iter_sse_events(response: httpx.Response) -> AsyncIterator[tuple[str | None, str]]:
+async def _iter_sse_events(response: httpx.Response) -> AsyncGenerator[tuple[str | None, str]]:
     event_name: str | None = None
     data_lines: list[str] = []
-    async for raw_line in response.aiter_lines():
-        line = raw_line.rstrip("\r")
-        if not line:
-            if data_lines:
-                yield event_name, "\n".join(data_lines)
-                data_lines.clear()
-            event_name = None
-            continue
-        if line.startswith(":"):
-            continue
-        field, sep, value = line.partition(":")
-        if not sep:
-            continue
-        if value.startswith(" "):
-            value = value[1:]
-        if field == "event":
-            event_name = value
-        elif field == "data":
-            data_lines.append(value)
-    if data_lines:
-        yield event_name, "\n".join(data_lines)
+    lines = response.aiter_lines()
+    try:
+        async for raw_line in lines:
+            line = raw_line.rstrip("\r")
+            if not line:
+                if data_lines:
+                    yield event_name, "\n".join(data_lines)
+                    data_lines.clear()
+                event_name = None
+                continue
+            if line.startswith(":"):
+                continue
+            field, sep, value = line.partition(":")
+            if not sep:
+                continue
+            if value.startswith(" "):
+                value = value[1:]
+            if field == "event":
+                event_name = value
+            elif field == "data":
+                data_lines.append(value)
+        if data_lines:
+            yield event_name, "\n".join(data_lines)
+    finally:
+        aclose = getattr(lines, "aclose", None)
+        if callable(aclose):
+            result = aclose()
+            if isinstance(result, Awaitable):
+                await result
 
 
 def _token_int(value: object) -> int:
@@ -389,6 +397,113 @@ def _check_selected_gateway_mapping(
     return confirmed_model, confirmed_provider
 
 
+def _backend_model_compatible(backend_model: str, identity: ProviderIdentity) -> bool:
+    """Check a backend snapshot slug against the admitted gateway model alias.
+
+    Gateway model aliases (e.g. ``anthropic/claude-haiku-4.5``) differ in format from
+    backend snapshot slugs (e.g. ``anthropic/claude-4.5-haiku-20251001`` or Bedrock
+    inference IDs), so exact alias confirmation stays bound to the top-level ``model``
+    field while this helper rejects unrelated vendors or model families/versions.
+    """
+    expected = identity.resolved_model_revision
+    if not expected:
+        return False
+    if backend_model == expected:
+        return True
+    if "/" in expected:
+        expected_vendor, expected_rest = expected.split("/", 1)
+        expected_vendor = expected_vendor.strip().casefold()
+    else:
+        expected_vendor, expected_rest = "", expected
+    expected_base = expected_rest.split(":", 1)[0]
+    if "/" in backend_model:
+        parts = [part.strip() for part in backend_model.split("/") if part.strip()]
+        if (
+            len(parts) >= 4
+            and parts[0].casefold() in ("publishers", "accounts")
+            and parts[2].casefold() == "models"
+        ):
+            actual_vendor = parts[1].casefold()
+        elif parts:
+            actual_vendor = parts[0].casefold()
+        else:
+            return False
+        if expected_vendor and actual_vendor != expected_vendor:
+            exp_root = _provider_slug(expected_vendor).split("-", 1)[0]
+            act_root = _provider_slug(actual_vendor).split("-", 1)[0]
+            if act_root != exp_root and not _provider_matches(actual_vendor, identity):
+                return False
+    core_tokens = set(re.findall(r"[a-z]+|\d+", expected_base.casefold()))
+    if not core_tokens:
+        return False
+    actual_tokens = set(re.findall(r"[a-z]+|\d+", backend_model.casefold()))
+    return core_tokens.issubset(actual_tokens)
+
+
+def _verify_selected_available_endpoints(
+    raw_endpoints: object, identity: ProviderIdentity,
+) -> bool:
+    """Validate ``openrouter_metadata.endpoints.available`` entries with ``selected is True``.
+
+    Returns True when at least one selected entry positively confirms the pinned provider.
+    Never treats the backend snapshot slug in ``model`` as gateway-alias confirmation.
+    """
+    if not isinstance(raw_endpoints, dict):
+        raise ProviderNotAdmitted("Routing gateway endpoints metadata was malformed")
+    endpoints = cast(dict[str, object], raw_endpoints)
+    if "available" not in endpoints or endpoints["available"] is None:
+        return False
+    raw_available = endpoints["available"]
+    if not isinstance(raw_available, list):
+        raise ProviderNotAdmitted("Routing gateway available endpoints metadata was malformed")
+    selected_providers: list[str] = []
+    for raw_entry in cast(list[object], raw_available):
+        if not isinstance(raw_entry, dict):
+            raise ProviderNotAdmitted("Routing gateway endpoint entry was malformed")
+        entry = cast(dict[str, object], raw_entry)
+        raw_selected = entry.get("selected")
+        if raw_selected is not None and not isinstance(raw_selected, bool):
+            raise ProviderNotAdmitted("Routing gateway endpoint selection flag was malformed")
+        if raw_selected is not True:
+            continue
+        entry_slug: str | None = None
+        entry_base: str | None = None
+        for key in ("provider", "provider_name", "provider_slug", "tag"):
+            if key in entry and entry[key] is not None:
+                raw_provider = entry[key]
+                if not _provider_matches(raw_provider, identity):
+                    raise ProviderNotAdmitted(
+                        "Routing gateway selected endpoint reported unexpected provider"
+                    )
+                assert isinstance(raw_provider, str)
+                slug = _provider_slug(raw_provider)
+                base = slug.split("/", 1)[0]
+                if entry_base is None:
+                    entry_base = base
+                    entry_slug = slug
+                elif base != entry_base:
+                    raise ProviderNotAdmitted(
+                        "Routing gateway selected endpoint reported conflicting providers"
+                    )
+                elif key == "provider":
+                    entry_slug = slug
+        if entry_slug is not None:
+            selected_providers.append(entry_slug)
+        if "model" in entry and entry["model"] is not None:
+            raw_ep_model = entry["model"]
+            if not isinstance(raw_ep_model, str) or not raw_ep_model.strip():
+                raise ProviderNotAdmitted("Routing gateway selected endpoint reported invalid model")
+            if not _backend_model_compatible(raw_ep_model, identity):
+                raise ProviderNotAdmitted(
+                    "Routing gateway selected endpoint reported incompatible model"
+                )
+    if not selected_providers:
+        return False
+    if len(set(selected_providers)) > 1:
+        raise ProviderNotAdmitted("Routing gateway reported multiple conflicting selected providers")
+    return True
+
+
 def _verify_openrouter_metadata(
     meta: object, identity: ProviderIdentity,
 ) -> tuple[bool, bool]:
@@ -398,6 +513,14 @@ def _verify_openrouter_metadata(
     fields = cast(dict[str, object], meta)
     if fields.get("fallback_used") is True or fields.get("used_fallback") is True:
         raise ProviderNotAdmitted("Routing gateway reported fallback execution")
+    if "attempt" in fields and fields["attempt"] is not None:
+        raw_attempt_num = fields["attempt"]
+        if (
+            isinstance(raw_attempt_num, bool)
+            or not isinstance(raw_attempt_num, int)
+            or raw_attempt_num != 1
+        ):
+            raise ProviderNotAdmitted("Routing gateway reported an unexpected attempt number")
     if "attempts" in fields and fields["attempts"] is not None:
         raw_attempts = fields["attempts"]
         if not isinstance(raw_attempts, list):
@@ -425,6 +548,8 @@ def _verify_openrouter_metadata(
         )
         confirmed_model |= sel_model
         confirmed_provider |= sel_provider
+    if "endpoints" in fields and fields["endpoints"] is not None:
+        confirmed_provider |= _verify_selected_available_endpoints(fields["endpoints"], identity)
     return confirmed_model, confirmed_provider
 
 
@@ -437,7 +562,7 @@ async def stream_openai_sse_response(
     route: LLMRoute | None,
     ollama_compat: bool = False,
     max_unconfirmed_bytes: int = MAX_UNCONFIRMED_STREAM_BYTES,
-) -> AsyncIterator[str]:
+) -> AsyncGenerator[str]:
     """Parse an OpenAI/OpenRouter SSE stream with fail-closed gateway identity gating."""
     require_pin = identity is not None and identity.gateway_pinned
     confirmed_model = False
@@ -449,94 +574,95 @@ async def stream_openai_sse_response(
     last_usage: dict[str, object] | None = None
 
     try:
-        async for _event_name, raw_data in _iter_sse_events(response):
-            stripped = raw_data.strip()
-            if not stripped:
-                continue
-            if stripped == "[DONE]":
-                saw_done = True
-                break
-            try:
-                parsed: object = json.loads(stripped)
-            except ValueError:
-                buffered_deltas.clear()
-                raise ProviderRequestFailed() from None
-            if not isinstance(parsed, dict):
-                buffered_deltas.clear()
-                raise ProviderRequestFailed()
-            chunk = cast(dict[str, object], parsed)
-            if "error" in chunk and chunk["error"] is not None:
-                buffered_deltas.clear()
-                raise ProviderRequestFailed()
+        async with aclosing(_iter_sse_events(response)) as events:
+            async for _event_name, raw_data in events:
+                stripped = raw_data.strip()
+                if not stripped:
+                    continue
+                if stripped == "[DONE]":
+                    saw_done = True
+                    break
+                try:
+                    parsed: object = json.loads(stripped)
+                except ValueError:
+                    buffered_deltas.clear()
+                    raise ProviderRequestFailed() from None
+                if not isinstance(parsed, dict):
+                    buffered_deltas.clear()
+                    raise ProviderRequestFailed()
+                chunk = cast(dict[str, object], parsed)
+                if "error" in chunk and chunk["error"] is not None:
+                    buffered_deltas.clear()
+                    raise ProviderRequestFailed()
 
-            if "id" in chunk and chunk["id"] is not None:
-                raw_id = chunk["id"]
-                if not isinstance(raw_id, str) or not raw_id:
-                    if require_pin:
-                        buffered_deltas.clear()
-                        raise ProviderNotAdmitted("Routing gateway returned invalid generation id")
-                elif response_id is None:
-                    response_id = raw_id
-                elif raw_id != response_id:
-                    if require_pin:
-                        buffered_deltas.clear()
-                        raise ProviderNotAdmitted("Routing gateway switched generation mid-stream")
+                if "id" in chunk and chunk["id"] is not None:
+                    raw_id = chunk["id"]
+                    if not isinstance(raw_id, str) or not raw_id:
+                        if require_pin:
+                            buffered_deltas.clear()
+                            raise ProviderNotAdmitted("Routing gateway returned invalid generation id")
+                    elif response_id is None:
+                        response_id = raw_id
+                    elif raw_id != response_id:
+                        if require_pin:
+                            buffered_deltas.clear()
+                            raise ProviderNotAdmitted("Routing gateway switched generation mid-stream")
 
-            if require_pin:
-                assert identity is not None
-                if "model" in chunk and chunk["model"] is not None:
-                    if not _model_matches(chunk["model"], identity):
-                        buffered_deltas.clear()
-                        raise ProviderNotAdmitted("Routing gateway did not confirm the model")
-                    confirmed_model = True
-                if "provider" in chunk and chunk["provider"] is not None:
-                    if not _provider_matches(chunk["provider"], identity):
-                        buffered_deltas.clear()
-                        raise ProviderNotAdmitted("Routing gateway did not confirm the provider")
-                    confirmed_provider = True
-                if "openrouter_metadata" in chunk and chunk["openrouter_metadata"] is not None:
-                    meta_model, meta_provider = _verify_openrouter_metadata(
-                        chunk["openrouter_metadata"], identity,
-                    )
-                    confirmed_model |= meta_model
-                    confirmed_provider |= meta_provider
+                if require_pin:
+                    assert identity is not None
+                    if "model" in chunk and chunk["model"] is not None:
+                        if not _model_matches(chunk["model"], identity):
+                            buffered_deltas.clear()
+                            raise ProviderNotAdmitted("Routing gateway did not confirm the model")
+                        confirmed_model = True
+                    if "provider" in chunk and chunk["provider"] is not None:
+                        if not _provider_matches(chunk["provider"], identity):
+                            buffered_deltas.clear()
+                            raise ProviderNotAdmitted("Routing gateway did not confirm the provider")
+                        confirmed_provider = True
+                    if "openrouter_metadata" in chunk and chunk["openrouter_metadata"] is not None:
+                        meta_model, meta_provider = _verify_openrouter_metadata(
+                            chunk["openrouter_metadata"], identity,
+                        )
+                        confirmed_model |= meta_model
+                        confirmed_provider |= meta_provider
 
-            raw_usage = chunk.get("usage")
-            if isinstance(raw_usage, dict) and raw_usage:
-                last_usage = cast(dict[str, object], raw_usage)
+                raw_usage = chunk.get("usage")
+                if isinstance(raw_usage, dict) and raw_usage:
+                    last_usage = cast(dict[str, object], raw_usage)
 
-            raw_choices = chunk.get("choices")
-            first_choice: dict[str, object] | None = None
-            if isinstance(raw_choices, list) and raw_choices:
-                first = cast(list[object], raw_choices)[0]
-                if isinstance(first, dict):
-                    first_choice = cast(dict[str, object], first)
-                    if first_choice.get("finish_reason") == "error":
-                        buffered_deltas.clear()
-                        raise ProviderRequestFailed()
+                raw_choices = chunk.get("choices")
+                first_choice: dict[str, object] | None = None
+                if isinstance(raw_choices, list) and raw_choices:
+                    first = cast(list[object], raw_choices)[0]
+                    if isinstance(first, dict):
+                        first_choice = cast(dict[str, object], first)
+                        if first_choice.get("finish_reason") == "error":
+                            buffered_deltas.clear()
+                            raise ProviderRequestFailed()
 
-            if require_pin and confirmed_model and confirmed_provider and buffered_deltas:
-                for pending in buffered_deltas:
-                    yield pending
-                buffered_deltas.clear()
-                buffered_bytes = 0
+                if require_pin and confirmed_model and confirmed_provider and buffered_deltas:
+                    for pending in buffered_deltas:
+                        yield pending
+                    buffered_deltas.clear()
+                    buffered_bytes = 0
 
-            if first_choice is not None:
-                raw_delta = first_choice.get("delta")
-                if isinstance(raw_delta, dict):
-                    content = cast(dict[str, object], raw_delta).get("content")
-                    if isinstance(content, str) and content:
-                        if require_pin and not (confirmed_model and confirmed_provider):
-                            delta_bytes = len(content.encode("utf-8"))
-                            if buffered_bytes + delta_bytes > max_unconfirmed_bytes:
-                                buffered_deltas.clear()
-                                raise ProviderNotAdmitted(
-                                    "Unconfirmed gateway stream exceeded buffer limit"
-                                )
-                            buffered_deltas.append(content)
-                            buffered_bytes += delta_bytes
-                        else:
-                            yield content
+                if first_choice is not None:
+                    raw_delta = first_choice.get("delta")
+                    if isinstance(raw_delta, dict):
+                        content = cast(dict[str, object], raw_delta).get("content")
+                        if isinstance(content, str) and content:
+                            if require_pin and not (confirmed_model and confirmed_provider):
+                                delta_bytes = len(content.encode("utf-8"))
+                                if buffered_bytes + delta_bytes > max_unconfirmed_bytes:
+                                    buffered_deltas.clear()
+                                    raise ProviderNotAdmitted(
+                                        "Unconfirmed gateway stream exceeded buffer limit"
+                                    )
+                                buffered_deltas.append(content)
+                                buffered_bytes += delta_bytes
+                            else:
+                                yield content
     finally:
         buffered_deltas.clear()
 
@@ -584,7 +710,7 @@ async def stream_anthropic_sse_response(
     *,
     expected_model: str | None,
     route: LLMRoute | None,
-) -> AsyncIterator[str]:
+) -> AsyncGenerator[str]:
     """Parse an Anthropic direct SSE stream, yielding only verified text_delta blocks."""
     confirmed_model = False
     message_stopped = False
@@ -612,72 +738,81 @@ async def stream_anthropic_sse_response(
                 cache_read_tokens, _token_int(usage["cache_read_input_tokens"])
             )
 
-    async for event_name, raw_data in _iter_sse_events(response):
-        stripped = raw_data.strip()
-        if not stripped:
-            continue
-        try:
-            parsed: object = json.loads(stripped)
-        except ValueError:
-            raise ProviderRequestFailed() from None
-        if not isinstance(parsed, dict):
-            raise ProviderRequestFailed()
-        event = cast(dict[str, object], parsed)
-        raw_type = event.get("type")
-        etype = raw_type if isinstance(raw_type, str) else event_name
-        if etype == "ping":
-            continue
-        if etype == "error" or ("error" in event and event["error"] is not None):
-            raise ProviderRequestFailed()
-        if etype == "message_start":
-            if confirmed_model:
-                raise ProviderNotAdmitted("Anthropic stream emitted duplicate message_start")
-            raw_msg = event.get("message")
-            if not isinstance(raw_msg, dict):
-                raise ProviderNotAdmitted("Anthropic stream omitted message_start payload")
-            msg = cast(dict[str, object], raw_msg)
-            model = msg.get("model")
-            if expected_model and (not isinstance(model, str) or model != expected_model):
-                raise ProviderNotAdmitted("Anthropic stream did not confirm the model")
-            confirmed_model = True
-            _merge_usage(msg.get("usage"))
-        elif etype == "content_block_start":
-            if not confirmed_model:
-                raise ProviderNotAdmitted("Anthropic content block arrived before message_start")
-            raw_index = event.get("index")
-            raw_block = event.get("content_block")
-            if isinstance(raw_block, dict):
-                block = cast(dict[str, object], raw_block)
-                raw_block_type = block.get("type")
-                if isinstance(raw_index, int) and not isinstance(raw_index, bool) and isinstance(raw_block_type, str):
-                    block_types[raw_index] = raw_block_type
-                if raw_block_type == "text":
-                    initial_text = block.get("text")
-                    if isinstance(initial_text, str) and initial_text:
-                        yield initial_text
-        elif etype == "content_block_delta":
-            if not confirmed_model:
-                raise ProviderNotAdmitted("Anthropic delta arrived before message_start")
-            raw_index = event.get("index")
-            if (
-                isinstance(raw_index, int)
-                and not isinstance(raw_index, bool)
-                and block_types.get(raw_index) in ("thinking", "redacted_thinking", "tool_use")
-            ):
+    async with aclosing(_iter_sse_events(response)) as events:
+        async for event_name, raw_data in events:
+            stripped = raw_data.strip()
+            if not stripped:
                 continue
-            raw_delta = event.get("delta")
-            if isinstance(raw_delta, dict):
-                delta = cast(dict[str, object], raw_delta)
-                if delta.get("type") == "text_delta":
-                    text = delta.get("text")
-                    if isinstance(text, str) and text:
-                        yield text
-        elif etype == "message_delta":
-            if not confirmed_model:
-                raise ProviderNotAdmitted("Anthropic message_delta arrived before message_start")
-            _merge_usage(event.get("usage"))
-        elif etype == "message_stop":
-            message_stopped = True
+            try:
+                parsed: object = json.loads(stripped)
+            except ValueError:
+                raise ProviderRequestFailed() from None
+            if not isinstance(parsed, dict):
+                raise ProviderRequestFailed()
+            event = cast(dict[str, object], parsed)
+            raw_type = event.get("type")
+            etype = raw_type if isinstance(raw_type, str) else event_name
+            if etype == "ping":
+                continue
+            if etype == "error" or ("error" in event and event["error"] is not None):
+                raise ProviderRequestFailed()
+            if etype == "message_start":
+                if confirmed_model:
+                    raise ProviderNotAdmitted("Anthropic stream emitted duplicate message_start")
+                raw_msg = event.get("message")
+                if not isinstance(raw_msg, dict):
+                    raise ProviderNotAdmitted("Anthropic stream omitted message_start payload")
+                msg = cast(dict[str, object], raw_msg)
+                model = msg.get("model")
+                if expected_model and (not isinstance(model, str) or model != expected_model):
+                    raise ProviderNotAdmitted("Anthropic stream did not confirm the model")
+                confirmed_model = True
+                _merge_usage(msg.get("usage"))
+            elif etype == "content_block_start":
+                if not confirmed_model:
+                    raise ProviderNotAdmitted("Anthropic content block arrived before message_start")
+                raw_index = event.get("index")
+                raw_block = event.get("content_block")
+                if isinstance(raw_block, dict):
+                    block = cast(dict[str, object], raw_block)
+                    raw_block_type = block.get("type")
+                    if isinstance(raw_index, int) and not isinstance(raw_index, bool) and isinstance(raw_block_type, str):
+                        block_types[raw_index] = raw_block_type
+                    if raw_block_type == "text":
+                        initial_text = block.get("text")
+                        if isinstance(initial_text, str) and initial_text:
+                            yield initial_text
+            elif etype == "content_block_delta":
+                if not confirmed_model:
+                    raise ProviderNotAdmitted("Anthropic delta arrived before message_start")
+                raw_index = event.get("index")
+                if (
+                    isinstance(raw_index, int)
+                    and not isinstance(raw_index, bool)
+                    and block_types.get(raw_index) in ("thinking", "redacted_thinking", "tool_use")
+                ):
+                    continue
+                raw_delta = event.get("delta")
+                if isinstance(raw_delta, dict):
+                    delta = cast(dict[str, object], raw_delta)
+                    if delta.get("type") == "text_delta":
+                        text = delta.get("text")
+                        if isinstance(text, str) and text:
+                            yield text
+            elif etype == "content_block_stop":
+                if not confirmed_model:
+                    raise ProviderNotAdmitted(
+                        "Anthropic content block stop arrived before message_start"
+                    )
+            elif etype == "message_delta":
+                if not confirmed_model:
+                    raise ProviderNotAdmitted("Anthropic message_delta arrived before message_start")
+                _merge_usage(event.get("usage"))
+            elif etype == "message_stop":
+                if not confirmed_model:
+                    raise ProviderRequestFailed()
+                message_stopped = True
+                break
 
     if not confirmed_model:
         raise ProviderNotAdmitted("Anthropic stream ended without model confirmation")
@@ -715,13 +850,14 @@ async def stream_complete_with_metadata(
     headers: dict[str, str] | None = None,
     route: LLMRoute | None = None,
     max_unconfirmed_bytes: int = MAX_UNCONFIRMED_STREAM_BYTES,
-) -> AsyncIterator[str]:
+) -> AsyncGenerator[str]:
     prepared = _prepare_metadata_request(endpoint, payload, headers=headers, route=route)
     dispatch = active_reply_dispatch.get()
     body = {**prepared.body, "stream": True}
     request_headers = dict(headers) if headers else {}
     if _is_openrouter_endpoint(endpoint, route) or prepared.identity.gateway_pinned:
         body["stream_options"] = {"include_usage": True}
+        body["usage"] = {"include": True}
         request_headers["X-OpenRouter-Metadata"] = "enabled"
     elif route is None or route.provider != "ollama":
         body.setdefault("stream_options", {"include_usage": True})
@@ -735,14 +871,17 @@ async def stream_complete_with_metadata(
                     active_endpoint, body, request_headers,
                     route=route, ollama_compat=prepared.ollama_compat,
                 ) as response:
-                    async for delta in stream_openai_sse_response(
-                        response, active_endpoint, body,
-                        identity=prepared.identity, route=route,
-                        ollama_compat=prepared.ollama_compat,
-                        max_unconfirmed_bytes=max_unconfirmed_bytes,
-                    ):
-                        yielded_any = True
-                        yield delta
+                    async with aclosing(
+                        stream_openai_sse_response(
+                            response, active_endpoint, body,
+                            identity=prepared.identity, route=route,
+                            ollama_compat=prepared.ollama_compat,
+                            max_unconfirmed_bytes=max_unconfirmed_bytes,
+                        )
+                    ) as deltas:
+                        async for delta in deltas:
+                            yielded_any = True
+                            yield delta
                     return
             except (httpx.HTTPStatusError, httpx.TransportError) as exc:
                 if (
@@ -761,13 +900,16 @@ async def stream_complete_with_metadata(
                 active_endpoint, body, request_headers,
                 route=route, ollama_compat=prepared.ollama_compat,
             ) as response:
-                async for delta in stream_openai_sse_response(
-                    response, active_endpoint, body,
-                    identity=prepared.identity, route=route,
-                    ollama_compat=prepared.ollama_compat,
-                    max_unconfirmed_bytes=max_unconfirmed_bytes,
-                ):
-                    yield delta
+                async with aclosing(
+                    stream_openai_sse_response(
+                        response, active_endpoint, body,
+                        identity=prepared.identity, route=route,
+                        ollama_compat=prepared.ollama_compat,
+                        max_unconfirmed_bytes=max_unconfirmed_bytes,
+                    )
+                ) as deltas:
+                    async for delta in deltas:
+                        yield delta
     except (
         ProviderNotAdmitted,
         ProviderQuotaOrAuthError,
@@ -827,7 +969,7 @@ async def stream_messages_with_metadata(
     max_tokens: int,
     route: LLMRoute | None = None,
     api_key: str | None = None,
-) -> AsyncIterator[str]:
+) -> AsyncGenerator[str]:
     key = (
         route.api_key if route is not None
         else (api_key if api_key is not None else (_active_admitted_key.get() or llm_key("anthropic")))
@@ -852,12 +994,15 @@ async def stream_messages_with_metadata(
             async with open_completion_stream(
                 endpoint, prepared.body, headers, route=route,
             ) as response:
-                async for delta in stream_anthropic_sse_response(
-                    response, endpoint, prepared.body,
-                    expected_model=prepared.identity.resolved_model_revision,
-                    route=route,
-                ):
-                    yield delta
+                async with aclosing(
+                    stream_anthropic_sse_response(
+                        response, endpoint, prepared.body,
+                        expected_model=prepared.identity.resolved_model_revision,
+                        route=route,
+                    )
+                ) as deltas:
+                    async for delta in deltas:
+                        yield delta
     except (
         ProviderNotAdmitted,
         ProviderQuotaOrAuthError,

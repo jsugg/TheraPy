@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing
 from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
 import httpx
@@ -158,7 +159,7 @@ class _DeterministicResponder:
         del messages
         return "I'm with you. What feels most useful to notice here?"
 
-    async def stream_messages(self, messages: list[Message]) -> AsyncIterator[str]:
+    async def stream_messages(self, messages: list[Message]) -> AsyncGenerator[str]:
         yield await self.complete_messages(messages)
 
 
@@ -266,7 +267,7 @@ class _AnthropicResponder:
             block.text for block in message.content if block.type == "text"
         ).strip()
 
-    async def stream_messages(self, messages: list[Message]) -> AsyncIterator[str]:
+    async def stream_messages(self, messages: list[Message]) -> AsyncGenerator[str]:
         system = "\n\n".join(message["content"] for message in messages if message["role"] == "system")
         conversation = [message for message in messages if message["role"] in ("user", "assistant")]
         route = self._route
@@ -277,10 +278,13 @@ class _AnthropicResponder:
             identity = active_admitted_provider.get()
             if identity is None:
                 raise ProviderNotAdmitted("Provider admission denied")
-            async for delta in stream_messages_with_metadata(
-                identity.endpoint, system, conversation, max_tokens=max_tokens, route=route,
-            ):
-                yield delta
+            async with aclosing(
+                stream_messages_with_metadata(
+                    identity.endpoint, system, conversation, max_tokens=max_tokens, route=route,
+                )
+            ) as deltas:
+                async for delta in deltas:
+                    yield delta
             return
         key = llm_key("anthropic")
         if not key:
@@ -306,11 +310,14 @@ class _AnthropicResponder:
         }
         try:
             async with open_completion_stream(self._endpoint, payload, headers, route=None) as response:
-                async for delta in stream_anthropic_sse_response(
-                    response, self._endpoint, payload,
-                    expected_model=self._model, route=None,
-                ):
-                    yield delta
+                async with aclosing(
+                    stream_anthropic_sse_response(
+                        response, self._endpoint, payload,
+                        expected_model=self._model, route=None,
+                    )
+                ) as deltas:
+                    async for delta in deltas:
+                        yield delta
         except (
             ProviderNotAdmitted,
             ProviderQuotaOrAuthError,
@@ -399,7 +406,7 @@ class _OpenAICompatibleResponder:
         assert response is not None
         return str(response.json()["choices"][0]["message"]["content"]).strip()
 
-    async def stream_messages(self, messages: list[Message]) -> AsyncIterator[str]:
+    async def stream_messages(self, messages: list[Message]) -> AsyncGenerator[str]:
         route = self._route
         endpoint = self._base_url.rstrip("/") + "/chat/completions"
         payload: dict[str, object] = {"model": self._model, "messages": messages}
@@ -414,10 +421,13 @@ class _OpenAICompatibleResponder:
         if active_metadata_capture.get() is not None or route is not None:
             if route is not None:
                 self.check_policy()
-            async for delta in stream_complete_with_metadata(
-                endpoint, payload, headers=headers, route=route,
-            ):
-                yield delta
+            async with aclosing(
+                stream_complete_with_metadata(
+                    endpoint, payload, headers=headers, route=route,
+                )
+            ) as deltas:
+                async for delta in deltas:
+                    yield delta
             return
         stream_payload = {**payload, "stream": True}
         if not self._thinking_off:
@@ -426,11 +436,14 @@ class _OpenAICompatibleResponder:
             async with open_completion_stream(
                 endpoint, stream_payload, headers, route=None, ollama_compat=self._thinking_off,
             ) as response:
-                async for delta in stream_openai_sse_response(
-                    response, endpoint, stream_payload,
-                    identity=None, route=None, ollama_compat=self._thinking_off,
-                ):
-                    yield delta
+                async with aclosing(
+                    stream_openai_sse_response(
+                        response, endpoint, stream_payload,
+                        identity=None, route=None, ollama_compat=self._thinking_off,
+                    )
+                ) as deltas:
+                    async for delta in deltas:
+                        yield delta
         except (
             ProviderNotAdmitted,
             ProviderQuotaOrAuthError,
@@ -522,12 +535,13 @@ async def complete_policy_reply(
 
 async def stream_policy_reply(
     messages: Callable[[], list[Message]], route: LLMRoute | None = None,
-) -> AsyncIterator[str]:
+) -> AsyncGenerator[str]:
     responder = make_text_responder() if route is None else make_text_responder(route)
     if route is None:
         responder.check_policy()
-    async for delta in responder.stream_messages(messages()):
-        yield delta
+    async with aclosing(responder.stream_messages(messages())) as deltas:
+        async for delta in deltas:
+            yield delta
 
 
 __all__ = [
