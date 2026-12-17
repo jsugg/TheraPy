@@ -196,6 +196,7 @@ from pipecat.turns.user_stop.base_user_turn_stop_strategy import (
 from pipecat.utils.env import env_truthy
 from pipecat.utils.text.base_text_aggregator import (
     Aggregation,
+    AggregationType,
     BaseTextAggregator,
 )
 from pipecat.utils.time import time_now_iso8601
@@ -353,6 +354,7 @@ from therapy.perception.stt import (
     whisper_model,
 )
 from therapy.speech import espeak_copies
+from therapy.speech.chunking import chunk_elevenlabs_text
 from therapy.speech.providers import (
     ElevenLabsProvider,
     KokoroProvider,
@@ -4473,6 +4475,49 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
         await self._inner.reset()
 
 
+#: Remaining buffered PCM runway at which the next ElevenLabs chunk dispatches.
+#: 350 ms absorbs ~125-200 ms ElevenLabs TTFB for a 0 ms audible gap while
+#: keeping later paragraphs unrequested and unbilled if the user barges in.
+_ELEVENLABS_PACING_LEAD_S: Final = 0.35
+#: Maximum interval between audio-context keepalives during a paced wait.
+_ELEVENLABS_PACING_KEEPALIVE_S: Final = 5.0
+
+
+class _WholeReplyTextAggregator(BaseTextAggregator):
+    """Buffer an entire reply without sentence splitting until `flush()`.
+
+    Used for ElevenLabs so Pipecat's `SimpleTextAggregator` never slices
+    replies on `.`/`!`/`?` into isolated micro-sentences before `run_tts`
+    applies paragraph-aware chunking and `previous_text`/`next_text`.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(aggregation_type=AggregationType.SENTENCE)
+        self._text = ""
+
+    @property
+    def text(self) -> Aggregation:
+        return Aggregation(text=self._text.strip(" "), type=self._aggregation_type)
+
+    async def aggregate(self, text: str) -> AsyncIterator[Aggregation]:
+        self._text += text
+        if False:  # pragma: no cover - marks async generator
+            yield Aggregation(text="", type=self._aggregation_type)
+
+    async def flush(self) -> Aggregation | None:
+        if not self._text:
+            return None
+        result = self._text.strip(" ")
+        self._text = ""
+        return Aggregation(text=result, type=self._aggregation_type) if result else None
+
+    async def handle_interruption(self) -> None:
+        self._text = ""
+
+    async def reset(self) -> None:
+        self._text = ""
+
+
 class _SharedVoiceKokoroTTSService(KokoroTTSService):
     """A Kokoro voice that borrows the process-wide ONNX session."""
 
@@ -4500,6 +4545,8 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         self.get_synthesis_speed: Callable[[], float] | None = None
         self._context_speeds: dict[str, float] = {}
         self._speech_cutoffs: set[str] = set()
+        self._speech_aborts: dict[str, asyncio.Event] = {}
+        self._elevenlabs_pacing_lead_s: float = _ELEVENLABS_PACING_LEAD_S
         if _uses_inference_service():
             self._initialize_delegated_voice(settings)
         else:
@@ -4507,7 +4554,12 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                 super().__init__(  # pyright: ignore[reportUnknownMemberType]
                     settings=settings, stop_frame_timeout_s=_SYNTHESIS_GAP_S
                 )
-        self._text_aggregator = _MarkupSanitizingTextAggregator(self._text_aggregator)
+        inner_aggregator: BaseTextAggregator = (
+            _WholeReplyTextAggregator()
+            if isinstance(self._speech, ElevenLabsProvider)
+            else self._text_aggregator
+        )
+        self._text_aggregator = _MarkupSanitizingTextAggregator(inner_aggregator)
         self._first_audio_metrics: dict[str, FrameProcessorMetrics] = {}
         self._first_audio_context: str | None = None
         self._first_audio_reported = False
@@ -4600,14 +4652,21 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         await super().remove_audio_context(context_id)
 
     async def on_audio_context_interrupted(self, context_id: str) -> None:
+        if (abort := self._speech_aborts.pop(context_id, None)) is not None:
+            abort.set()
         self._discard_context_ttfb_metrics(context_id)
+        self._context_runways.pop(context_id, None)
         self._context_speeds.pop(context_id, None)
         self._speech_cutoffs.discard(context_id)
         await super().on_audio_context_interrupted(context_id)
 
     async def cancel(self, frame: CancelFrame) -> None:
+        for abort in self._speech_aborts.values():
+            abort.set()
+        self._speech_aborts.clear()
         self._first_audio_metrics.clear()
         self._first_audio_context = None
+        self._context_runways.clear()
         self._context_speeds.clear()
         self._speech_cutoffs.clear()
         await super().cancel(frame)
@@ -4712,6 +4771,9 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                 producer.cancel()
             if producers:
                 await asyncio.gather(*producers, return_exceptions=True)
+            for abort in self._speech_aborts.values():
+                abort.set()
+            self._speech_aborts.clear()
             self._execution_contexts.clear()
             self._context_executions.clear()
             self._context_consumers.clear()
@@ -4991,6 +5053,57 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
             context_id=context_id,
         )
 
+    async def _wait_for_elevenlabs_runway(
+        self, context_id: str, runway: _ContextRunway, abort: asyncio.Event
+    ) -> bool:
+        """Pace the next ElevenLabs chunk until buffered audio reaches the lead window.
+
+        Returns False if the context was cut off or aborted while waiting (without
+        raising `CancelledError`, so interrupting an uninterruptible canonical reply
+        never kills Pipecat's serial frame-processing task). Keeps Pipecat's audio
+        context idle timer refreshed and pauses the execution supervisor's quiet
+        clock so long paragraphs never trigger premature timeouts.
+        """
+        if abort.is_set() or context_id in self._speech_cutoffs:
+            return False
+        if not session_is_live():
+            return True
+        lead_s = max(0.0, self._elevenlabs_pacing_lead_s)
+        remaining_s = runway.remaining_ms(time.monotonic()) / 1000.0
+        if remaining_s - lead_s <= 0.0:
+            return True
+        keepalive_s = max(
+            0.01,
+            min(self._stop_frame_timeout_s / 3.0, _ELEVENLABS_PACING_KEEPALIVE_S),
+        )
+        supervised = context_id in self._context_executions
+        paused = False
+        if supervised:
+            self._report_phase(context_id, "held")
+            paused = True
+        try:
+            while True:
+                if abort.is_set() or context_id in self._speech_cutoffs:
+                    paused = False
+                    return False
+                if not session_is_live():
+                    self._refresh_audio_context(context_id)
+                    return True
+                remaining_s = runway.remaining_ms(time.monotonic()) / 1000.0
+                wait_s = remaining_s - lead_s
+                if wait_s <= 0.0:
+                    self._refresh_audio_context(context_id)
+                    return True
+                self._refresh_audio_context(context_id)
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(abort.wait(), timeout=min(wait_s, keepalive_s))
+        except asyncio.CancelledError:
+            paused = False
+            raise
+        finally:
+            if paused:
+                self._report_phase(context_id, "running")
+
     @_traced_tts
     async def run_tts(
         self, text: str, context_id: str
@@ -5079,17 +5192,106 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                     from therapy.speech.providers import elevenlabs_before_request
 
                     with elevenlabs_before_request(_authorize_tts), elevenlabs_usage(_record_usage):
-                        async with aclosing(
-                            speech.synthesize_stream(
-                                text, voice=voice, language=language,
-                                **({"speed": speed} if speed != 1.0 else {}),
+                        if isinstance(speech, ElevenLabsProvider):
+                            el_chunks = chunk_elevenlabs_text(text)
+                            if not el_chunks:
+                                return
+                            runway = self._context_runways.setdefault(
+                                context_id, _ContextRunway()
                             )
-                        ) as chunks:
-                            async for pcm in chunks:
-                                if _authorize_tts is not None:
-                                    await _authorize_tts()
-                                spoke = True
-                                yield await self._pcm_frame(pcm, speech.sample_rate, context_id)
+                            abort = asyncio.Event()
+                            self._speech_aborts[context_id] = abort
+                            try:
+                                for chunk_idx, chunk_text in enumerate(el_chunks):
+                                    if abort.is_set() or context_id in self._speech_cutoffs:
+                                        return
+                                    if chunk_idx > 0:
+                                        if not await self._wait_for_elevenlabs_runway(
+                                            context_id, runway, abort
+                                        ):
+                                            return
+                                        if not speech.available:
+                                            raise SpeechProviderError(
+                                                speech.name, "provider_resting"
+                                            )
+                                    prev_chunk = (
+                                        el_chunks[chunk_idx - 1] if chunk_idx > 0 else None
+                                    )
+                                    next_chunk = (
+                                        el_chunks[chunk_idx + 1]
+                                        if chunk_idx + 1 < len(el_chunks)
+                                        else None
+                                    )
+                                    if prev_chunk is not None or next_chunk is not None:
+                                        stream = (
+                                            speech.synthesize_stream(
+                                                chunk_text,
+                                                voice=voice,
+                                                language=language,
+                                                speed=speed,
+                                                previous_text=prev_chunk,
+                                                next_text=next_chunk,
+                                            )
+                                            if speed != 1.0
+                                            else speech.synthesize_stream(
+                                                chunk_text,
+                                                voice=voice,
+                                                language=language,
+                                                previous_text=prev_chunk,
+                                                next_text=next_chunk,
+                                            )
+                                        )
+                                    else:
+                                        stream = (
+                                            speech.synthesize_stream(
+                                                chunk_text,
+                                                voice=voice,
+                                                language=language,
+                                                speed=speed,
+                                            )
+                                            if speed != 1.0
+                                            else speech.synthesize_stream(
+                                                chunk_text,
+                                                voice=voice,
+                                                language=language,
+                                            )
+                                        )
+                                    async with aclosing(stream) as pcm_chunks:
+                                        async for pcm in pcm_chunks:
+                                            if abort.is_set() or context_id in self._speech_cutoffs:
+                                                return
+                                            if _authorize_tts is not None:
+                                                await _authorize_tts()
+                                            spoke = True
+                                            if pcm and speech.sample_rate > 0:
+                                                runway.delivered(
+                                                    time.monotonic(),
+                                                    len(pcm) / (2 * speech.sample_rate),
+                                                )
+                                            yield await self._pcm_frame(
+                                                pcm, speech.sample_rate, context_id
+                                            )
+                            finally:
+                                if self._speech_aborts.get(context_id) is abort:
+                                    self._speech_aborts.pop(context_id, None)
+                        else:
+                            other_stream = (
+                                speech.synthesize_stream(
+                                    text, voice=voice, language=language, speed=speed
+                                )
+                                if speed != 1.0
+                                else speech.synthesize_stream(
+                                    text, voice=voice, language=language
+                                )
+                            )
+                            async with aclosing(other_stream) as chunks:
+                                async for pcm in chunks:
+                                    if _authorize_tts is not None:
+                                        await _authorize_tts()
+                                    spoke = True
+                                    yield await self._pcm_frame(
+                                        pcm, speech.sample_rate, context_id
+                                    )
                     if spoke:
                         return
                 except (SpeechProviderError, InferenceRouteUnavailable) as failure:
@@ -5290,6 +5492,8 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                 return False
             raise
         finally:
+            if not consumer.done():
+                consumer.cancel()
             if self._context_consumers.get(context_id) is consumer:
                 self._context_consumers.pop(context_id, None)
 
