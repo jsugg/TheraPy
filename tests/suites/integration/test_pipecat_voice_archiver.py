@@ -2612,6 +2612,7 @@ def test_cancel_without_running_consumer_releases_synthesis(
     service._external_spoke_contexts = set()  # pyright: ignore[reportPrivateUsage]
     service._local_spoke_contexts = set()  # pyright: ignore[reportPrivateUsage]
     service._interrupted_contexts = pipeline._CancelledExecutions()  # pyright: ignore[reportPrivateUsage]
+    service._turn_context_id = None  # pyright: ignore[reportPrivateUsage]
     with monkeypatch.context() as delegated:
         delegated.setattr(pipeline, "_uses_inference_service", lambda: True)
         fresh = pipeline._SharedVoiceKokoroTTSService(  # pyright: ignore[reportPrivateUsage]

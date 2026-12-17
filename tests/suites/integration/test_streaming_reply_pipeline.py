@@ -9,17 +9,21 @@ keeps, the transcript messages, the stored turn, and what the model is told next
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
+import json
 import sqlite3
 import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
+import httpx
+import numpy as np
 import pytest
 
 pytest.importorskip("pipecat")
@@ -46,14 +50,26 @@ from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMUserAggregator
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.services.kokoro.tts import KokoroTTSSettings
+from pipecat.transcriptions.language import Language
 
 from tests.suites.integration import test_voice_turn_pipeline as scenario
 from tests.suites.integration.test_voice_turn_pipeline import (
     fixed_session_artifacts as fixed_session_artifacts,
 )
+from tests.utils.pipecat_frames_harness import (
+    _SERVICE_DONE,
+    _delegated_voice,
+    _DelegatedSynthesis,
+    _service_audio,
+)
 from tests.utils.voice_pipeline_scenario import finalizing_runner
+from therapy import extensions
+from therapy.extensions import TTSRoute, WorkerPolicy
+from therapy.inference.client import SynthesisStream
 from therapy.integrations.pipecat import pipeline
 from therapy.memory.store import MemoryStore, VoiceReplyRecovery
+from therapy.speech.providers import PCM_SAMPLE_RATE, ElevenLabsProvider
 
 pytestmark = pytest.mark.integration
 
@@ -192,6 +208,8 @@ class _Rig:
     voice: _StreamingVoice
     reserve_gate: threading.Event | None = None
     cancelled: list[threading.Event] = field(default_factory=list[threading.Event])
+    archiver: pipeline.AssistantVoiceArchiver | None = None
+    seed: Callable[[str], tuple[int, str]] | None = None
 
 
 def _rig(
@@ -201,15 +219,26 @@ def _rig(
     capture_streams: Callable[[str | None], bool] = lambda _mode: True,
     reserve_gate: threading.Event | None = None,
     reserved_gate: threading.Event | None = None,
+    relay_options: Mapping[str, Any] | None = None,
 ) -> _Rig:
+    """The owner's recording `c-stream-1` is seeded; reply generation `n` answers
+    `c-stream-<n>`, seeded later (`_Rig.seed`)."""
     store = MemoryStore(tmp_path)
     session_id = store.create_session()
-    user_turn, claim = _seed_voice_turn(store, session_id, "c-stream-1")
+    seeded = {"c-stream-1": _seed_voice_turn(store, session_id, "c-stream-1")}
+    user_turn, claim = seeded["c-stream-1"]
     cancelled: list[threading.Event] = []
 
-    def target(_start: LLMFullResponseStartFrame | None) -> pipeline.ReplyStreamTarget:
+    def seed(client_turn_id: str) -> tuple[int, str]:
+        seeded[client_turn_id] = _seed_voice_turn(store, session_id, client_turn_id)
+        return seeded[client_turn_id]
+
+    def target(start: LLMFullResponseStartFrame | None) -> pipeline.ReplyStreamTarget:
+        generation = 1 if start is None else pipeline._reply_generation(start) or 1  # pyright: ignore[reportPrivateUsage]
+        answers, owed = seeded[f"c-stream-{generation}"]
         return pipeline.ReplyStreamTarget(
-            client_turn_ids=("c-stream-1",), claim_token=claim, answers_turn_id=user_turn,
+            client_turn_ids=(f"c-stream-{generation}",), claim_token=owed,
+            answers_turn_id=answers,
         )
 
     streams = pipeline.MemoryStoreReplyStreams(store, session_id, target=target)
@@ -257,14 +286,17 @@ def _rig(
         may_stream_capture=capture_streams,
         reply_streams=streams,
         pc_id="pc-stream",
+        **(relay_options or {}),
     )
     return _Rig(
         store, session_id, user_turn, claim, relay, _Heard(), [], LLMContext(),
-        _StreamingVoice(), reserve_gate, cancelled,
+        _StreamingVoice(), reserve_gate, cancelled, seed=seed,
     )
 
 
-def _processors(rig: _Rig, holds: set[int] | None = None) -> list[FrameProcessor]:
+def _processors(
+    rig: _Rig, holds: set[int] | None = None, *, voice: FrameProcessor | None = None,
+) -> list[FrameProcessor]:
     replies = pipeline._RepliesInContext()  # pyright: ignore[reportPrivateUsage]
     aggregator = pipeline._CanonicalReplyAwareAssistantAggregator(  # pyright: ignore[reportPrivateUsage]
         rig.context, LLMUserAggregator(rig.context),
@@ -276,7 +308,8 @@ def _processors(rig: _Rig, holds: set[int] | None = None) -> list[FrameProcessor
             rig.archived.append((turn_id, claim, pcm)) is None
         ),
     )
-    return [rig.relay, rig.voice, archiver, _Output(rig.heard), aggregator]
+    rig.archiver = archiver
+    return [rig.relay, voice or rig.voice, archiver, _Output(rig.heard), aggregator]
 
 
 async def _run(
@@ -760,6 +793,10 @@ class _Scene:
     transport: object
     gate: asyncio.Event
     voice: list[_StreamingTestTTS]
+    #: Each request's context messages, as the model received them.
+    requests: list[list[dict[str, Any]]] = field(default_factory=list[list[dict[str, Any]]])
+    #: Set, the model holds its first words until it is.
+    opening: asyncio.Event | None = None
 
 
 class _StreamingTestTTS(pipeline._DeterministicTestTTS):  # pyright: ignore[reportPrivateUsage]
@@ -820,6 +857,8 @@ def _streaming_scene(
     *,
     words: list[str],
     user_words: str = "Tell me about my week.",
+    hold_opening: bool = False,
+    later_words: list[str] | None = None,
 ) -> list[float]:
     """Run test mode with `THERAPY_REPLY_STREAMING=mode`; the model writes `words[0]`,
     waits on the scene's gate, then the rest. Returns when each LLM frame was sent."""
@@ -830,6 +869,8 @@ def _streaming_scene(
     _StreamingTestTTS.instances = []
     monkeypatch.setattr(pipeline, "_DeterministicTestTTS", _StreamingTestTTS)
     gate = asyncio.Event()
+    opening = asyncio.Event() if hold_opening else None
+    requests: list[list[dict[str, Any]]] = []
     sent: list[float] = []
 
     class Model(pipeline.DeterministicTestLLM):
@@ -838,11 +879,18 @@ def _streaming_scene(
                 await super().process_frame(frame, direction)
                 return
             await FrameProcessor.process_frame(self, frame, direction)
+            requests.append([
+                dict(message) for message in frame.context.get_messages()
+                if isinstance(message, dict)
+            ])
+            written = words if len(requests) == 1 or later_words is None else later_words
             await self.push_frame(LLMFullResponseStartFrame())
-            await self.push_frame(LLMTextFrame(text=words[0]))
+            if opening is not None:
+                await opening.wait()
+            await self.push_frame(LLMTextFrame(text=written[0]))
             sent.append(time.monotonic())
             await gate.wait()
-            for text in words[1:]:
+            for text in written[1:]:
                 await self.push_frame(LLMTextFrame(text=text))
             sent.append(time.monotonic())
             await self.push_frame(LLMFullResponseEndFrame())
@@ -850,7 +898,7 @@ def _streaming_scene(
     monkeypatch.setattr(pipeline, "make_llm_service", Model)
 
     async def deliver(handler: scenario._AppMessageHandler, transport: object) -> None:  # pyright: ignore[reportPrivateUsage]
-        await script(_Scene(handler, transport, gate, _StreamingTestTTS.instances))
+        await script(_Scene(handler, transport, gate, _StreamingTestTTS.instances, requests, opening))
 
     with finalizing_runner(10.0) as runner:
         scenario._run_bot_with_delivery(monkeypatch, deliver, runner=runner)  # pyright: ignore[reportPrivateUsage]
@@ -1110,3 +1158,648 @@ def test_the_remaining_milestones_are_reported_without_words(
     for event in events:
         assert set(event) <= pipeline.REPLY_TIMING_FIELDS | {"name"}, event
         assert _CANARY not in repr(event), event
+
+
+# The production voice: `_SharedVoiceKokoroTTSService` over Kokoro and ElevenLabs -------
+
+
+def _samples_for(text: str) -> np.ndarray[Any, np.dtype[np.float32]]:
+    """Never-silent float samples for one synthesis request, 40 ms keyed by its words."""
+    digest = hashlib.sha256(text.strip().encode()).digest()
+    values = np.array([0.05 + (byte % 64) / 256 for byte in digest], dtype=np.float32)
+    return np.resize(values, _RATE // 25)
+
+
+class _AnsweredSynthesis(_DelegatedSynthesis):
+    """The inference service Kokoro runs in: each request answered at once with audio
+    keyed by its words."""
+
+    def synthesize(self, text: str, **kwargs: Any) -> SynthesisStream:
+        stream = super().synthesize(text, **kwargs)
+        loop = asyncio.get_running_loop()
+        loop.call_soon(stream.deliver, _service_audio(0, _samples_for(text)))
+        loop.call_soon(stream.deliver, _SERVICE_DONE)
+        return stream
+
+
+class _SameRate:
+    async def resample(self, audio: bytes, input_rate: int, output_rate: int) -> bytes:
+        assert input_rate == output_rate == _RATE
+        return audio
+
+
+@dataclass
+class _RealVoice:
+    """The production voice and what its provider was asked for."""
+
+    provider: str
+    service: pipeline._SharedVoiceKokoroTTSService  # pyright: ignore[reportPrivateUsage]
+    synthesis: _AnsweredSynthesis
+    posted: list[tuple[float, dict[str, Any]]] = field(default_factory=list[tuple[float, dict[str, Any]]])
+
+    def requests(self) -> list[str]:
+        if self.provider == "kokoro":
+            return [request["text"].strip() for request in self.synthesis.requests]
+        return [body["text"] for _at, body in self.posted]
+
+    def pcm(self, text: str) -> bytes:
+        """The audio its provider answers `text` with."""
+        if self.provider == "kokoro":
+            return (_samples_for(text) * 32767).astype(np.int16).tobytes()
+        return _pcm_for(text.strip())
+
+
+def _real_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str) -> _RealVoice:
+    """The voice `run_bot` builds: Kokoro delegated to its inference service, or ElevenLabs
+    over HTTP (mocked at the transport), each behind its own text aggregation."""
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path / "voice-data"))
+    synthesis = _AnsweredSynthesis()
+    _delegated_voice(monkeypatch, synthesis)
+    settings = KokoroTTSSettings(voice="af_heart", language=Language.EN)
+    if provider == "kokoro":
+        service = pipeline._SharedVoiceKokoroTTSService(settings=settings)  # pyright: ignore[reportPrivateUsage]
+        voice = _RealVoice(provider, service, synthesis)
+    else:
+        monkeypatch.setattr(extensions, "_extensions", ())
+        def route_is_current(_account: str, _kind: str, _stamp: str) -> bool:
+            return True
+
+        monkeypatch.setattr(
+            extensions, "_worker_policies", (WorkerPolicy(is_route_current=route_is_current),),
+        )
+        route = TTSRoute(
+            "elevenlabs", api_key="sk-test-secret-0123456789", model="eleven_v4_turbo",
+            credential_ref="tts-key", route_id="voice-route", route_stamp="voice:1:1:1",
+            allow_local_fallback=False,
+        )
+        service = pipeline._bind_connection_voice(  # pyright: ignore[reportPrivateUsage]
+            settings, persona="luna", account_id="acct-test", route=route,
+        )
+        voice = _RealVoice(provider, service, synthesis)
+        speech = service._speech  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(speech, ElevenLabsProvider)
+        assert speech.sample_rate == PCM_SAMPLE_RATE == _RATE
+
+        def answer(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            voice.posted.append((time.monotonic(), body))
+            return httpx.Response(
+                200, content=_pcm_for(body["text"]),
+                headers={"character-cost": str(len(body["text"]))},
+            )
+
+        speech._transport = httpx.MockTransport(answer)  # pyright: ignore[reportPrivateUsage]
+    vars(service)["_sample_rate"] = _RATE
+    vars(service)["_resampler"] = _SameRate()
+    return voice
+
+
+def _audio_after(heard: _Heard, moment: float) -> bytes:
+    return b"".join(
+        f.audio for at, f in heard.frames if at >= moment and isinstance(f, TTSAudioRawFrame)
+    )
+
+
+def _first_audio_after(heard: _Heard, moment: float) -> float | None:
+    return next(
+        (at for at, f in heard.frames if at >= moment and isinstance(f, TTSAudioRawFrame) and f.audio),
+        None,
+    )
+
+
+@pytest.mark.parametrize("provider", ["kokoro", "elevenlabs"])
+def test_the_production_voice_speaks_the_first_sentence_while_the_model_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """Through the real voice, S1 is synthesized and heard before the model writes S2,
+    each later sentence voiced in the same context with the one before as ElevenLabs's
+    `previous_text`, and the turn archived as exactly those segments in order.
+    Reddening values: S1 held in Kokoro's sentence lookahead or ElevenLabs's whole-reply
+    buffer until S2 or the end; S2 sent without S1 as context; a segment dropped,
+    repeated, swapped or padded."""
+    voice = _real_voice(monkeypatch, tmp_path, provider)
+    rig = _rig(tmp_path)
+    marks: dict[str, float] = {}
+    before_s2: list[str] = []
+
+    async def drive(worker: PipelineWorker) -> None:
+        await worker.queue_frames([_start(), LLMTextFrame(text=S1)])
+        marks["s1_sent"] = time.monotonic()
+        with suppress(TimeoutError):
+            await asyncio.wait_for(rig.heard.first_audio.wait(), timeout=2.0)
+            marks["s1_heard"] = time.monotonic()
+        before_s2.extend(voice.requests())
+        await asyncio.sleep(max(0.0, marks["s1_sent"] + 1.5 - time.monotonic()))
+        marks["s2_sent"] = time.monotonic()
+        await worker.queue_frames([LLMTextFrame(text=S2), LLMTextFrame(text=S3), _end()])
+        await _until(
+            lambda: bool(rig.archived) and bool(rig.heard.messages("transcript")),
+            "the turn archived",
+        )
+
+    asyncio.run(_run(_processors(rig, voice=voice.service), drive))
+
+    assert "s1_heard" in marks, "S1 was not voiced before the model wrote S2"
+    assert before_s2 == [S1.strip()]
+    assert voice.requests() == [S1.strip(), S2.strip(), S3.strip()]
+    expected = voice.pcm(S1) + voice.pcm(S2) + voice.pcm(S3)
+    assert rig.heard.audio() == expected
+    whole = (S1 + S2 + S3).strip()
+    turns = _assistant_turns(rig.store, rig.session_id)
+    assert [(t["text"], t["interrupted_reason"]) for t in turns] == [(whole, None)]
+    [(turn_id, claim, pcm)] = rig.archived
+    assert (turn_id, claim) == (turns[0]["id"], rig.claim)
+    assert pcm == expected
+    [transcript] = rig.heard.messages("transcript")
+    assert transcript["id"] == turns[0]["id"]
+    assert _assistant_context(rig) == [whole]
+    assert voice.service._text_aggregator._text == ""  # pyright: ignore[reportPrivateUsage]
+    if provider == "elevenlabs":
+        bodies = [body for _at, body in voice.posted]
+        assert voice.posted[0][0] < marks["s2_sent"]
+        assert "previous_text" not in bodies[0]
+        assert "next_text" not in bodies[0]
+        assert bodies[1]["previous_text"] == S1.strip()
+        assert "next_text" not in bodies[1]
+        assert bodies[2]["previous_text"] == S2.strip()
+        assert "next_text" not in bodies[2]
+
+
+_NEXT_REPLY = "Sure, we can start there."
+
+
+@pytest.mark.parametrize("provider", ["kokoro", "elevenlabs"])
+@pytest.mark.parametrize("ending", ["deadline", "error", "lost"])
+def test_a_reply_cut_short_lends_nothing_to_the_next_through_the_production_voice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, ending: str,
+) -> None:
+    """Reply 1 is cut after S1 (its deadline, a provider error, or its stream lost to
+    another publisher); reply 2 is then voiced at once, alone: its provider is asked for
+    its words only, the owner hears its audio only, and only it is archived. Reply 1
+    leaves its words, never a .wav, and nothing pending. Reddening values: S1 glued onto
+    reply 2; reply 2 queued behind reply 1's open context; a .wav for reply 1."""
+    voice = _real_voice(monkeypatch, tmp_path, provider)
+    rig = _rig(tmp_path)
+    taken_over: list[Any] = []
+    if ending == "lost":
+        streams = rig.relay._reply_streams  # pyright: ignore[reportPrivateUsage]
+        assert streams is not None
+
+        def lose(stream: Any, _text: str) -> None:
+            taken_over.append(stream)
+
+        streams.append = lose  # type: ignore[method-assign]
+    marks: dict[str, float] = {}
+    asked_before: list[int] = []
+
+    def generation(frame: Frame, number: int) -> Frame:
+        frame.metadata[pipeline._REPLY_GENERATION] = number  # pyright: ignore[reportPrivateUsage]
+        return frame
+
+    async def drive(worker: PipelineWorker) -> None:
+        await worker.queue_frames([_start(), LLMTextFrame(text=S1)])
+        with suppress(TimeoutError):
+            await asyncio.wait_for(rig.heard.first_audio.wait(), timeout=2.0)
+        if ending == "deadline":
+            end = _end({pipeline._STREAM_INTERRUPTED_REASON: "deadline"})  # pyright: ignore[reportPrivateUsage]
+            end.skip_tts = True
+            await worker.queue_frames([end])
+        elif ending == "error":
+            await worker.queue_frames([ErrorFrame(error="provider dropped")])
+            await worker.queue_frames([_end()])
+        else:
+            await worker.queue_frames([LLMTextFrame(text=S2), _end()])
+            await _until(lambda: bool(taken_over), "the stream lost")
+            # The publisher that took the lease over commits what it held.
+            [lost] = taken_over
+            await asyncio.to_thread(
+                rig.store.finalize_reply_stream, lost.stream_id,
+                publisher_owner=lost.publisher_owner, lease_epoch=lost.lease_epoch,
+                owner_generation=lost.owner_generation, final_text=lost.committed_text,
+                interrupted_reason="publisher_lost", queue_display=False,
+            )
+        await asyncio.sleep(0.4)
+        assert rig.seed is not None
+        await asyncio.to_thread(rig.seed, "c-stream-2")
+        asked_before.append(len(voice.requests()))
+        marks["next_sent"] = time.monotonic()
+        await worker.queue_frames([
+            generation(_start(), 2), LLMTextFrame(text=_NEXT_REPLY), generation(_end(), 2),
+        ])
+        await _until(
+            lambda: any(m.get("text") == _NEXT_REPLY for m in rig.heard.messages("transcript"))
+            and bool(rig.archived),
+            "the next reply voiced and archived", 8.0,
+        )
+        assert rig.archiver is not None
+        await _until(lambda: not rig.archiver.answer_pending, "nothing left pending", 3.0)  # pyright: ignore[reportOptionalMemberAccess]
+
+    asyncio.run(_run(_processors(rig, voice=voice.service), drive, timeout_s=30.0))
+
+    assert voice.requests()[asked_before[0]:] == [_NEXT_REPLY]
+    assert _audio_after(rig.heard, marks["next_sent"]) == voice.pcm(_NEXT_REPLY)
+    heard_at = _first_audio_after(rig.heard, marks["next_sent"])
+    assert heard_at is not None
+    assert heard_at - marks["next_sent"] < 3.0
+    turns = _assistant_turns(rig.store, rig.session_id)
+    assert [(t["text"], t["interrupted_reason"]) for t in turns] == [
+        (S1.strip(), "publisher_lost" if ending == "lost" else ending), (_NEXT_REPLY, None),
+    ]
+    assert [(turn_id, pcm) for turn_id, _claim, pcm in rig.archived] == [
+        (turns[-1]["id"], voice.pcm(_NEXT_REPLY))
+    ]
+    shown = [m.get("text") for m in rig.heard.messages("transcript")]
+    assert shown == ([] if ending == "lost" else [S1.strip()]) + [_NEXT_REPLY]
+
+
+def _gate_finalize(rig: _Rig) -> tuple[threading.Event, threading.Event]:
+    """Hold the stream's whole commit in its store call until released."""
+    streams = rig.relay._reply_streams  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(streams, pipeline.MemoryStoreReplyStreams)
+    real_finalize = streams.finalize
+    entered, release = threading.Event(), threading.Event()
+
+    def finalize(stream: Any, **kwargs: Any) -> object:
+        if kwargs.get("interrupted_reason") is None:
+            entered.set()
+            assert release.wait(5.0)
+        return real_finalize(stream, **kwargs)
+
+    streams.finalize = finalize  # type: ignore[method-assign]
+    return entered, release
+
+
+def test_talking_over_a_reply_while_its_stream_commits_settles_it_as_words(
+    tmp_path: Path,
+) -> None:
+    """The owner talks over the reply while its whole commit is in the store: once it
+    lands, its one transcript is shown, its words join the context once, its claim
+    settles as words, and none of its voice is kept to be voiced again. Reddening
+    values: no transcript; the context without the reply; the intake left
+    `transcribed` for recovery to re-voice; a partial .wav."""
+    rig = _rig(tmp_path)
+    entered, release = _gate_finalize(rig)
+
+    async def drive(worker: PipelineWorker) -> None:
+        await worker.queue_frames([_start(), LLMTextFrame(text=S1)])
+        await asyncio.wait_for(rig.heard.first_audio.wait(), timeout=3.0)
+        await worker.queue_frames([LLMTextFrame(text=S2), _end()])
+        await _until(entered.is_set, "the commit under way")
+        await worker.queue_frame(
+            pipeline._BargeInInterruptionFrame(replies=frozenset())  # pyright: ignore[reportPrivateUsage]
+        )
+        await asyncio.sleep(0.3)
+        release.set()
+        await _until(lambda: bool(rig.heard.messages("transcript")), "the reply shown", 3.0)
+        await asyncio.sleep(0.3)
+
+    asyncio.run(_run(_processors(rig), drive))
+    whole = (S1 + S2).strip()
+    turns = _assistant_turns(rig.store, rig.session_id)
+    assert [t["text"] for t in turns] == [whole]
+    [transcript] = rig.heard.messages("transcript")
+    assert transcript["id"] == turns[0]["id"]
+    assert transcript.get("audio_pending") is not True
+    assert _assistant_context(rig) == [whole]
+    assert rig.archived == []
+    intake = rig.store.voice_intake("c-stream-1", include_pcm=False)
+    assert intake is not None
+    assert intake.state == "completed"
+    [row] = _rows(rig.store, "SELECT audio_path FROM turns WHERE id = ?", (turns[0]["id"],))
+    assert row["audio_path"] is None
+    assert _open_streams(rig.store) == 0
+
+
+def test_a_streamed_voice_cancelled_after_it_stopped_leaves_nothing_pending() -> None:
+    """A streamed reply's voice stops before its turn is bound, then is cancelled (its
+    stream lost): the archiver lets it go and owes nothing. Reddening value: the voice
+    kept waiting for a bind that never comes, `answer_pending` true for good."""
+    archived: list[int] = []
+    archiver = pipeline.AssistantVoiceArchiver(
+        persist=lambda turn_id, _claim, _pcm, _rate: archived.append(turn_id) is None,
+    )
+    pending: list[bool] = []
+
+    async def drive(worker: PipelineWorker) -> None:
+        await worker.queue_frames([
+            pipeline._SynthesisExecutionFrame(  # pyright: ignore[reportPrivateUsage]
+                turn_id=None, claim_token="claim", execution_id="stream:x", stream_id="s-x",
+            ),
+            TTSStartedFrame(context_id="ctx-x"),
+            TTSAudioRawFrame(audio=_pcm_for(S1), sample_rate=_RATE, num_channels=1, context_id="ctx-x"),
+            TTSStoppedFrame(context_id="ctx-x"),
+        ])
+        await _until(lambda: bool(archiver._awaiting_bind), "waiting for its bind")  # pyright: ignore[reportPrivateUsage]
+        await worker.queue_frame(
+            pipeline._CancelSynthesisFrame(execution_id="stream:x")  # pyright: ignore[reportPrivateUsage]
+        )
+        await asyncio.sleep(0.3)
+        pending.append(archiver.answer_pending)
+
+    asyncio.run(_run([archiver, _Output(_Heard())], drive))
+    assert pending == [False]
+    assert archiver._awaiting_bind == {}  # pyright: ignore[reportPrivateUsage]
+    assert archived == []
+
+
+def test_an_invalid_streaming_flag_is_warned_of_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unknown `THERAPY_REPLY_STREAMING` reads as `off` and is reported once, not at
+    every milestone of every turn. Reddening value: one warning per milestone."""
+    monkeypatch.setenv(pipeline.REPLY_STREAMING_ENV, "bogus")
+    monkeypatch.setattr(pipeline, "_WARNED_STREAMING_MODES", set[str](), raising=False)
+    warned: list[dict[str, object]] = []
+    real_emit = pipeline.emit_event
+
+    def record(name: str, **fields: Any) -> None:
+        if name == "voice.reply_streaming_mode":
+            warned.append(fields)
+        real_emit(name, **fields)
+
+    monkeypatch.setattr(pipeline, "emit_event", record)
+    for stage in ("stt_done", "llm_ttft", "s1_ready", "tts_headers", "first_pcm_sent", "llm_eof"):
+        pipeline._reply_timing(stage)  # pyright: ignore[reportPrivateUsage]
+    assert pipeline.reply_streaming_mode() == "off"
+    assert len(warned) == 1, warned
+
+
+def test_a_barge_in_noted_for_one_stream_is_never_credited_to_another() -> None:
+    """What the owner heard of a streamed reply they talked over is kept for that stream
+    alone: dropped when it commits otherwise, never handed to a later stream cut by
+    another barge-in. Reddening value: the note left behind and credited to the next."""
+    notes = pipeline._StreamedBargeIns()  # pyright: ignore[reportPrivateUsage]
+    notes.note("stream:a", "turn-1", 600)
+    assert notes.take("stream:a", barged_in=False) is None
+    assert notes.take("stream:b", barged_in=True) is None
+    notes.note("stream:c", "turn-2", 300)
+    assert notes.take("stream:d", barged_in=True) is None
+    assert notes.take("stream:c", barged_in=True) == ("turn-2", 300)
+    assert notes.take("stream:c", barged_in=True) is None
+    for index in range(40):
+        notes.note(f"stream:{index}", "turn-3", index)
+    assert len(notes) <= 8
+
+
+def test_a_slow_healthy_stream_keeps_the_voice_open_between_its_sentences(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The model pauses past the voice's idle timeout between S1 and S2 while its stream
+    stays healthy: each renewal keeps the voice's context open, so S2 is voiced in it
+    and the turn archived whole. Reddening value: the context closed mid-reply, S2 lost
+    or archived apart from S1."""
+    voice = _real_voice(monkeypatch, tmp_path, "kokoro")
+    voice.service._stop_frame_timeout_s = 0.4  # pyright: ignore[reportPrivateUsage]
+    progress: list[float] = []
+
+    def note_progress() -> None:
+        progress.append(time.monotonic())
+        pipeline._keep_streaming_voice_open(voice.service)  # pyright: ignore[reportPrivateUsage]
+
+    rig = _rig(
+        tmp_path, relay_options={"lease_renew_s": 0.1, "on_stream_progress": note_progress},
+    )
+
+    async def drive(worker: PipelineWorker) -> None:
+        await worker.queue_frames([_start(), LLMTextFrame(text=S1)])
+        await asyncio.wait_for(rig.heard.first_audio.wait(), timeout=2.0)
+        await asyncio.sleep(1.2)
+        await worker.queue_frames([LLMTextFrame(text=S2), _end()])
+        await _until(lambda: bool(rig.archived), "the turn archived")
+
+    asyncio.run(_run(_processors(rig, voice=voice.service), drive))
+    assert len(progress) >= 5
+    expected = voice.pcm(S1) + voice.pcm(S2)
+    assert rig.heard.audio() == expected
+    [(_turn, _claim, pcm)] = rig.archived
+    assert pcm == expected
+
+
+@pytest.mark.usefixtures("fixed_session_artifacts")
+@pytest.mark.parametrize("how", ["audio_turn", "user_speaking"])
+def test_the_owner_talking_over_a_reply_as_its_stream_commits_is_heard(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, how: str,
+) -> None:
+    """In the running pipeline the owner talks over a streamed reply while its whole
+    commit is held in the store: once it lands its transcript is shown once, its
+    intake settles, no voice of it is kept, and the next request carries it as the
+    owner had it: whole for a later turn, unheard for the one that talked over it.
+    Reddening values: no transcript; the reply missing from the next request or
+    handed whole to the turn that cut it off; the intake left `transcribed` for
+    recovery to voice again."""
+    del data_dir
+    entered, release = threading.Event(), threading.Event()
+    real_finalize = MemoryStore.finalize_reply_stream
+
+    def finalize(self: MemoryStore, stream_id: str, **kwargs: Any) -> object:
+        if kwargs.get("interrupted_reason") is None and not entered.is_set():
+            entered.set()
+            assert release.wait(10.0)
+        return real_finalize(self, stream_id, **kwargs)
+
+    monkeypatch.setattr(MemoryStore, "finalize_reply_stream", finalize)
+    turn = f"stream-{uuid.uuid4().hex}"
+    later = f"later-{turn}"
+    later_reply = "Thank you for telling me more."
+
+    async def script(scene: _Scene) -> None:
+        await scenario._deliver_audio_turn(  # pyright: ignore[reportPrivateUsage]
+            scene.handler, scene.transport, turn, capture_mode="manual",
+        )
+        await scenario._until(  # pyright: ignore[reportPrivateUsage]
+            lambda: bool(scene.voice) and _voice(scene).first_audio_at is not None,
+            "S1 voiced", 10.0,
+        )
+        scene.gate.set()
+        await scenario._until(entered.is_set, "the commit under way", 10.0)  # pyright: ignore[reportPrivateUsage]
+        if how == "audio_turn":
+            await scene.handler(
+                scene.transport,
+                {"type": "audio_turn", "phase": "begin", "seq": 0, "rate": 16_000, "turn_id": later},
+                "test-client",
+            )
+        else:
+            await scene.handler(
+                scene.transport,
+                {
+                    "type": "user_speaking", "active": True, "turn_id": later, "seq": 1,
+                    "reason": "onset", "client_heard_ms": 600,
+                },
+                "test-client",
+            )
+        await asyncio.sleep(0.5)
+        release.set()
+        await scenario._until(  # pyright: ignore[reportPrivateUsage]
+            lambda: len(scenario._recorded_assistant_transcripts()) >= 1, "the reply shown", 10.0,  # pyright: ignore[reportPrivateUsage]
+        )
+        if how == "user_speaking":
+            await scene.handler(
+                scene.transport,
+                {"type": "user_speaking", "active": False, "turn_id": later, "seq": 2, "reason": "cancelled"},
+                "test-client",
+            )
+            await scenario._deliver_audio_turn(  # pyright: ignore[reportPrivateUsage]
+                scene.handler, scene.transport, f"third-{turn}", capture_mode="manual",
+            )
+        else:
+            # The recording the owner began over the reply, finished once they stop.
+            await asyncio.sleep(0.5)
+            pcm = base64.b64encode(b"\x10\x27\xf0\xd8" * 800).decode("ascii")
+            for message in (
+                {"type": "audio_turn", "phase": "chunk", "seq": 1, "rate": 16_000, "turn_id": later, "pcm": pcm},
+                {"type": "audio_turn", "phase": "end", "seq": 2, "rate": 16_000, "turn_id": later},
+            ):
+                await scene.handler(scene.transport, message, "test-client")
+        await scenario._until(lambda: len(scene.requests) >= 2, "the next request", 10.0)  # pyright: ignore[reportPrivateUsage]
+        context.extend(scene.requests[1])
+        await asyncio.sleep(0.5)
+
+    context: list[dict[str, Any]] = []
+    _streaming_scene(
+        monkeypatch, "ptt", script, words=[S1, S2], later_words=[later_reply],
+    )
+    whole = (S1 + S2).strip()
+    said = [str(m.get("content")) for m in context if m.get("role") == "assistant"]
+    noted = [str(m.get("content")) for m in context if m.get("role") == "system"]
+    if how == "audio_turn":
+        # The turn that talked over it is told it went unheard, never handed it whole.
+        assert pipeline._UNHEARD_CUT_OFF_NOTE in noted  # pyright: ignore[reportPrivateUsage]
+        assert not any(S1.strip() in words for words in said), said
+    else:
+        assert said.count(whole) == 1, said
+    turns = _stored_assistant(turn)
+    assert turns[0]["text"] == whole
+    shown = [
+        cast(Mapping[str, object], m) for m in scenario._recorded_assistant_transcripts()  # pyright: ignore[reportPrivateUsage]
+    ]
+    assert [m.get("text") for m in shown].count(whole) == 1
+    assert next(m for m in shown if m.get("text") == whole).get("audio_pending") is not True
+    store = MemoryStore()
+    intake = store.voice_intake(turn, include_pcm=False)
+    assert intake is not None
+    assert intake.state == "completed"
+    [row] = _rows(store, "SELECT audio_path FROM turns WHERE id = ?", (turns[0]["id"],))
+    assert row["audio_path"] is None
+
+
+@pytest.mark.usefixtures("fixed_session_artifacts")
+def test_a_reply_waits_for_an_owner_who_took_the_floor_before_its_first_sentence(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+) -> None:
+    """Under `on`, the owner says they are speaking before the reply's first sentence,
+    and the model writes the whole reply within the 1.2 s it takes to confirm them:
+    nothing of it is voiced while they hold the floor; it waits, whole, and answers
+    once they let it go. Reddening value: S1 and S2 voiced over the owner."""
+    del data_dir
+    turn = f"stream-{uuid.uuid4().hex}"
+    seen: dict[str, list[str]] = {}
+
+    async def script(scene: _Scene) -> None:
+        await scenario._deliver_audio_turn(  # pyright: ignore[reportPrivateUsage]
+            scene.handler, scene.transport, turn, capture_mode="hands_free",
+        )
+        await scenario._until(lambda: bool(scene.requests), "the request", 10.0)  # pyright: ignore[reportPrivateUsage]
+        await scene.handler(
+            scene.transport,
+            {"type": "user_speaking", "active": True, "turn_id": f"next-{turn}", "seq": 1, "reason": "onset"},
+            "test-client",
+        )
+        assert scene.opening is not None
+        scene.opening.set()
+        scene.gate.set()
+        await asyncio.sleep(1.0)
+        seen["unconfirmed"] = list(_voice(scene).voiced) if scene.voice else []
+        await scene.handler(
+            scene.transport,
+            {"type": "user_speaking", "active": True, "turn_id": f"next-{turn}", "seq": 2, "reason": "onset"},
+            "test-client",
+        )
+        await asyncio.sleep(0.8)
+        seen["confirmed"] = list(_voice(scene).voiced) if scene.voice else []
+        await scene.handler(
+            scene.transport,
+            {"type": "user_speaking", "active": False, "turn_id": f"next-{turn}", "seq": 3, "reason": "cancelled"},
+            "test-client",
+        )
+        await scenario._until(  # pyright: ignore[reportPrivateUsage]
+            lambda: len(scenario._recorded_assistant_transcripts()) >= 1, "the reply shown", 10.0,  # pyright: ignore[reportPrivateUsage]
+        )
+        await asyncio.sleep(0.5)
+
+    _streaming_scene(monkeypatch, "on", script, words=[S1, S2], hold_opening=True)
+    assert seen["unconfirmed"] == []
+    assert seen["confirmed"] == []
+    turns = _stored_assistant(turn)
+    assert [(t["text"], t["interrupted_reason"]) for t in turns] == [((S1 + S2).strip(), None)]
+    assert "".join(_StreamingTestTTS.instances[0].voiced).strip() == (S1 + S2).strip()
+
+
+@pytest.mark.usefixtures("fixed_session_artifacts")
+def test_an_owner_who_speaks_while_the_stream_is_reserved_is_never_talked_over(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+) -> None:
+    """The owner says they are speaking while S1's reservation is in the store: it is
+    cancelled there, and nothing of the reply is voiced over them. Reddening values:
+    the reservation left to land; S1 voiced."""
+    del data_dir
+    entered, release = threading.Event(), threading.Event()
+    cancels: list[threading.Event] = []
+    real_reserve = MemoryStore.reserve_reply_stream
+
+    def reserve(self: MemoryStore, *args: Any, **kwargs: Any) -> object:
+        cancels.append(kwargs["cancelled"])
+        entered.set()
+        assert release.wait(10.0)
+        return real_reserve(self, *args, **kwargs)
+
+    monkeypatch.setattr(MemoryStore, "reserve_reply_stream", reserve)
+    turn = f"stream-{uuid.uuid4().hex}"
+    seen: dict[str, object] = {}
+
+    async def script(scene: _Scene) -> None:
+        await scenario._deliver_audio_turn(  # pyright: ignore[reportPrivateUsage]
+            scene.handler, scene.transport, turn, capture_mode="hands_free",
+        )
+        await scenario._until(entered.is_set, "the reservation under way", 10.0)  # pyright: ignore[reportPrivateUsage]
+        await scene.handler(
+            scene.transport,
+            {"type": "user_speaking", "active": True, "turn_id": f"next-{turn}", "seq": 1, "reason": "onset"},
+            "test-client",
+        )
+        seen["cancelled"] = cancels[0].is_set()
+        release.set()
+        await asyncio.sleep(1.0)
+        seen["voiced"] = list(_voice(scene).voiced) if scene.voice else []
+        scene.gate.set()
+        await asyncio.sleep(0.5)
+
+    _streaming_scene(monkeypatch, "on", script, words=[S1, S2])
+    assert seen["cancelled"] is True
+    assert seen["voiced"] == []
+
+
+@pytest.mark.usefixtures("fixed_session_artifacts")
+def test_a_recording_of_unknown_capture_is_never_streamed_under_ptt(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+) -> None:
+    """A recording whose capture the pipeline never heard (an outbox upload, an ingested
+    stream) is not taken for push-to-talk: under `ptt` its reply is held whole.
+    Reddening value: an unknown capture read as `manual` and streamed."""
+    del data_dir
+    heard_early: list[bool] = []
+    turn = f"stream-{uuid.uuid4().hex}"
+
+    async def script(scene: _Scene) -> None:
+        await scenario._deliver_audio_turn(scene.handler, scene.transport, turn)  # pyright: ignore[reportPrivateUsage]
+        await scenario._until(lambda: bool(scene.voice), "the voice built", 5.0)  # pyright: ignore[reportPrivateUsage]
+        await scenario._until(lambda: bool(scene.requests), "the request", 10.0)  # pyright: ignore[reportPrivateUsage]
+        await asyncio.sleep(1.0)
+        heard_early.append(_voice(scene).first_audio_at is not None)
+        scene.gate.set()
+        await scenario._until(  # pyright: ignore[reportPrivateUsage]
+            lambda: len(scenario._recorded_assistant_transcripts()) == 1, "the reply shown", 10.0,  # pyright: ignore[reportPrivateUsage]
+        )
+        await asyncio.sleep(0.3)
+
+    _streaming_scene(monkeypatch, "ptt", script, words=[S1, S2])
+    assert heard_early == [False]
+    turns = _stored_assistant(turn)
+    assert [t["text"] for t in turns] == [(S1 + S2).strip()]
