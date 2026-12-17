@@ -11371,6 +11371,10 @@ class BotTextRelay(FrameProcessor):
         self._canonical_reply_epochs: dict[str, int] = {}
         self._interrupted_canonical_keys = _CancelledExecutions()
         self._seen_canonical_interruptions: set[int] = set()
+        #: Canonical replies suspended inside a relay await (e.g. `_record`,
+        #: `_set_tts_language`, or `push_frame` of downstream frames), NOT
+        #: merely queued/buffered awaiting their own `_CanonicalReplyEndFrame`.
+        self._active_canonical_keys: set[str] = set()
 
     @property
     def reply_in_flight(self) -> bool:
@@ -11405,7 +11409,7 @@ class BotTextRelay(FrameProcessor):
             return
         self._canonical_epoch += 1
         for key, epoch in list(self._canonical_reply_epochs.items()):
-            if epoch < self._canonical_epoch:
+            if epoch < self._canonical_epoch and key in self._active_canonical_keys:
                 self._interrupted_canonical_keys.add(key)
                 self._canonical_reply_epochs.pop(key, None)
 
@@ -11418,10 +11422,7 @@ class BotTextRelay(FrameProcessor):
     def _canonical_is_interrupted(self, key: str | None) -> bool:
         if key is None:
             return False
-        return key in self._interrupted_canonical_keys or (
-            key in self._canonical_reply_epochs
-            and self._canonical_reply_epochs[key] != self._canonical_epoch
-        )
+        return key in self._interrupted_canonical_keys
 
     async def queue_frame(
         self,
@@ -11569,16 +11570,28 @@ class BotTextRelay(FrameProcessor):
         canonical_key = _canonical_key_for_recovery(recovery)
         if self._canonical_is_interrupted(canonical_key):
             return
-        await self._set_tts_language(actual, direction)
-        if self._canonical_is_interrupted(canonical_key):
-            return
-        if buffered_start is not None:
-            if self._buffered_start is buffered_start:
-                self._buffered_start = None
-            await self.push_frame(buffered_start, direction)
-        if self._canonical_is_interrupted(canonical_key):
-            return
-        await self.push_frame(self._text_frame(opening, recovery), direction)
+        if canonical_key is not None:
+            self._active_canonical_keys.add(canonical_key)
+        try:
+            await self._set_tts_language(actual, direction)
+            if self._canonical_is_interrupted(canonical_key):
+                return
+            if buffered_start is not None:
+                if self._buffered_start is buffered_start:
+                    self._buffered_start = None
+                await self.push_frame(buffered_start, direction)
+            if self._canonical_is_interrupted(canonical_key):
+                return
+            resolved = recovery or self._reply_recovery
+            opening_frame: LLMTextFrame = (
+                _CanonicalReplyTextFrame(text=opening, recovery=resolved)
+                if resolved is not None
+                else LLMTextFrame(text=opening)
+            )
+            await self.push_frame(opening_frame, direction)
+        finally:
+            if canonical_key is not None:
+                self._active_canonical_keys.discard(canonical_key)
         # The hold is over: everything since the model's first word was this
         # relay waiting for a sentence long enough to read the language off.
         self._turn_clock.mark("reply_gate")
@@ -11612,7 +11625,13 @@ class BotTextRelay(FrameProcessor):
         self._spoken_chars = len(pending)
         if not unsaid:
             return False
-        await self.push_frame(self._text_frame(unsaid, recovery), direction)
+        resolved = recovery or self._reply_recovery
+        unsaid_frame: LLMTextFrame = (
+            _CanonicalReplyTextFrame(text=unsaid, recovery=resolved)
+            if resolved is not None
+            else LLMTextFrame(text=unsaid)
+        )
+        await self.push_frame(unsaid_frame, direction)
         return True
 
     async def _finish_spoken_reply(
@@ -11783,6 +11802,7 @@ class BotTextRelay(FrameProcessor):
         elif isinstance(frame, (CancelFrame, EndFrame)):
             self._canonical_epoch += 1
             self._canonical_reply_epochs.clear()
+            self._active_canonical_keys.clear()
             self._seen_canonical_interruptions.clear()
             self._interrupted_canonical_keys.forget_at(frame)
         # An error belongs here with the three that stop a reply, because it
@@ -11940,138 +11960,229 @@ class BotTextRelay(FrameProcessor):
                 self._speaking = False
                 await self.push_frame(frame, direction)
                 return
-            text = "".join(self._parts).strip()
-            if self._speaking:
-                await self._finish_spoken_reply(text, frame, direction)
-                return
-            self._parts = []
-            expected_language = self._get_language()
-            if expected_language not in LANGUAGE_ENUM:
-                expected_language = "en"
-            actual_language = label_language(text, fallback=expected_language)
-            # Two very different things used to be one comparison. A reply I
-            # cannot speak has to go, and so does one that ignores the language
-            # they asked me for outright. But with nothing pinned, the language
-            # I expected is only my guess at what they were speaking — and that
-            # guess is the half that gets Spanish wrong, hearing it as
-            # Portuguese. Their companion's real words outrank my guess: I say
-            # them, tagged honestly, rather than replacing them with a refusal
-            # that is both a lie and written in the language I got wrong.
-            pinned_language = self._get_pinned()
-            output_mismatch = actual_language not in LANGUAGE_ENUM or (
-                pinned_language is not None and actual_language != pinned_language
-            )
-            reply_language = expected_language if output_mismatch else actual_language
-            self._on_reply_language(reply_language)
-            output_text = text
-            if not output_text:
-                # The model returned nothing. That is my failure, not theirs,
-                # but from where they sit an empty answer and being ignored are
-                # the same thing — and they may have just said something hard
-                # out loud. So I say I am still here and ask again. The turn is
-                # still counted incomplete below, because it was: this keeps the
-                # owner company without telling the dashboards a story.
-                output_text = _EMPTY_REPLY_NOTES.get(
-                    reply_language, _EMPTY_REPLY_NOTES["en"]
+            if canonical_key is not None:
+                self._active_canonical_keys.add(canonical_key)
+            try:
+                await self._relay_response_end(
+                    frame, direction, buffered_start, recovery, canonical_key
                 )
-            if output_mismatch:
-                output_text = {
-                    "en": "I can reply only in English, Spanish, or Portuguese.",
-                    "es": "Solo puedo responder en inglés, español o portugués.",
-                    "pt": "Só posso responder em inglês, espanhol ou português.",
-                }.get(
-                    expected_language,
-                    "I can reply only in English, Spanish, or Portuguese.",
-                )
-            generation = _reply_generation(frame)
-            if (
-                output_text
-                and generation is not None
-                and self._hold_for_the_floor is not None
-                and self._hold_for_the_floor(
-                    generation, _StagedReply(self._buffered_start, output_text, frame)
-                )
-            ):
-                # The owner holds the floor: the finished words wait, unrecorded, never
-                # awaited here, where an interruption would cut their claim loose.
-                self._held_for_the_floor = generation
-                self._buffering = False
-                self._buffered_start = None
-                return
-            from therapy.observability.model import (
-                LanguageGroup,
-                Modality,
-                normalize_enum,
-            )
-            from therapy.observability.telemetry import record_metric
+            finally:
+                if canonical_key is not None:
+                    self._active_canonical_keys.discard(canonical_key)
+            return
+        await self.push_frame(frame, direction)
 
+    async def _relay_response_end(
+        self,
+        frame: LLMFullResponseEndFrame,
+        direction: FrameDirection,
+        buffered_start: LLMFullResponseStartFrame | None,
+        recovery: VoiceReplyRecovery | None,
+        canonical_key: str | None,
+    ) -> None:
+        text = "".join(self._parts).strip()
+        if self._speaking:
+            await self._finish_spoken_reply(text, frame, direction)
+            return
+        self._parts = []
+        expected_language = self._get_language()
+        if expected_language not in LANGUAGE_ENUM:
+            expected_language = "en"
+        actual_language = label_language(text, fallback=expected_language)
+        # Two very different things used to be one comparison. A reply I
+        # cannot speak has to go, and so does one that ignores the language
+        # they asked me for outright. But with nothing pinned, the language
+        # I expected is only my guess at what they were speaking — and that
+        # guess is the half that gets Spanish wrong, hearing it as
+        # Portuguese. Their companion's real words outrank my guess: I say
+        # them, tagged honestly, rather than replacing them with a refusal
+        # that is both a lie and written in the language I got wrong.
+        pinned_language = self._get_pinned()
+        output_mismatch = actual_language not in LANGUAGE_ENUM or (
+            pinned_language is not None and actual_language != pinned_language
+        )
+        reply_language = expected_language if output_mismatch else actual_language
+        self._on_reply_language(reply_language)
+        output_text = text
+        if not output_text:
+            # The model returned nothing. That is my failure, not theirs,
+            # but from where they sit an empty answer and being ignored are
+            # the same thing — and they may have just said something hard
+            # out loud. So I say I am still here and ask again. The turn is
+            # still counted incomplete below, because it was: this keeps the
+            # owner company without telling the dashboards a story.
+            output_text = _EMPTY_REPLY_NOTES.get(
+                reply_language, _EMPTY_REPLY_NOTES["en"]
+            )
+        if output_mismatch:
+            output_text = {
+                "en": "I can reply only in English, Spanish, or Portuguese.",
+                "es": "Solo puedo responder en inglés, español o portugués.",
+                "pt": "Só posso responder em inglês, espanhol ou português.",
+            }.get(
+                expected_language,
+                "I can reply only in English, Spanish, or Portuguese.",
+            )
+        generation = _reply_generation(frame)
+        if (
+            output_text
+            and generation is not None
+            and self._hold_for_the_floor is not None
+            and self._hold_for_the_floor(
+                generation, _StagedReply(self._buffered_start, output_text, frame)
+            )
+        ):
+            # The owner holds the floor: the finished words wait, unrecorded, never
+            # awaited here, where an interruption would cut their claim loose.
+            self._held_for_the_floor = generation
+            self._buffering = False
+            self._buffered_start = None
+            return
+        from therapy.observability.model import (
+            LanguageGroup,
+            Modality,
+            normalize_enum,
+        )
+        from therapy.observability.telemetry import record_metric
+
+        record_metric(
+            "therapy_conversation_turns_total",
+            1,
+            {
+                "modality": normalize_enum(
+                    self._get_modality(), Modality, Modality.UNKNOWN
+                ).value,
+                "language_group": normalize_enum(
+                    actual_language,
+                    LanguageGroup,
+                    LanguageGroup.UNKNOWN,
+                ).value,
+                "outcome": "success" if text else "incomplete",
+            },
+        )
+        if output_mismatch:
             record_metric(
-                "therapy_conversation_turns_total",
+                "therapy_language_transitions_total",
                 1,
-                {
-                    "modality": normalize_enum(
-                        self._get_modality(), Modality, Modality.UNKNOWN
-                    ).value,
-                    "language_group": normalize_enum(
-                        actual_language,
-                        LanguageGroup,
-                        LanguageGroup.UNKNOWN,
-                    ).value,
-                    "outcome": "success" if text else "incomplete",
-                },
+                {"kind": "reply_output", "outcome": "mismatch"},
             )
-            if output_mismatch:
-                record_metric(
-                    "therapy_language_transitions_total",
-                    1,
-                    {"kind": "reply_output", "outcome": "mismatch"},
-                )
-            persisted = await self._record(output_text, frame) if output_text else None
-            if isinstance(persisted, SupersededReply):
-                # Another answer to the turn is the one stored: this one is dropped
-                # whole, its words never shown, never spoken, never in the context,
-                # and the page is given the stored answer in its place.
-                await self.give_the_stored_answer(persisted)
-                self._buffering = False
-                self._buffered_start = None
-                return
-            if isinstance(persisted, WithdrawnReply):
-                # Let go of before its record: its turns are owed again or answered
-                # elsewhere, and none of its words is said, shown or stored.
-                self._buffering = False
-                self._buffered_start = None
-                return
-            parked: _ParkedReply | None = None
-            if isinstance(persisted, _ParkedReply):
-                parked, persisted = persisted, None
-            # The recording decision governs every completed reply.
-            expects_audio = (
-                persisted.expects_audio
-                if persisted is not None
-                else parked is not None and parked.expects_audio
+        persisted = await self._record(output_text, frame) if output_text else None
+        if isinstance(persisted, SupersededReply):
+            # Another answer to the turn is the one stored: this one is dropped
+            # whole, its words never shown, never spoken, never in the context,
+            # and the page is given the stored answer in its place.
+            await self.give_the_stored_answer(persisted)
+            self._buffering = False
+            self._buffered_start = None
+            return
+        if isinstance(persisted, WithdrawnReply):
+            # Let go of before its record: its turns are owed again or answered
+            # elsewhere, and none of its words is said, shown or stored.
+            self._buffering = False
+            self._buffered_start = None
+            return
+        parked: _ParkedReply | None = None
+        if isinstance(persisted, _ParkedReply):
+            parked, persisted = persisted, None
+        # The recording decision governs every completed reply.
+        expects_audio = (
+            persisted.expects_audio
+            if persisted is not None
+            else parked is not None and parked.expects_audio
+        )
+        if persisted is not None:
+            output_text = persisted.text or output_text
+            reply_language = persisted.language or reply_language
+            # Which stored reply these words are, for the context's record of them.
+            frame.metadata[_STORED_REPLY] = persisted.id
+            if self._buffered_start is not None:
+                self._buffered_start.metadata[_STORED_REPLY] = persisted.id
+        # The original start flag determined whether TTS handed an
+        # unfinished fragment into the context before the recorder set mute.
+        if (
+            expects_audio
+            or output_text != text
+            or (
+                self._buffered_start is not None
+                and self._buffered_start.skip_tts is not True
             )
+        ):
+            frame.metadata.pop(_PARTIAL_DEADLINE, None)
+        frame.skip_tts = not expects_audio
+        if buffered_start is not None:
+            buffered_start.skip_tts = frame.skip_tts
+        if self._canonical_is_interrupted(canonical_key):
+            frame.skip_tts = True
+            frame.metadata[_CANONICAL_INTERRUPTED] = True
+            if canonical_key is not None:
+                self._canonical_reply_epochs.pop(canonical_key, None)
+            self._buffering = False
+            self._buffered_start = None
+            self._reply_recovery = None
+            await self.push_frame(frame, direction)
+            return
+        await self._set_tts_language(reply_language, direction)
+        if self._canonical_is_interrupted(canonical_key):
+            frame.skip_tts = True
+            frame.metadata[_CANONICAL_INTERRUPTED] = True
+            if canonical_key is not None:
+                self._canonical_reply_epochs.pop(canonical_key, None)
+            self._buffering = False
+            self._buffered_start = None
+            self._reply_recovery = None
+            await self.push_frame(frame, direction)
+            return
+        if output_text:
+            message: dict[str, object] = {
+                "type": "transcript",
+                "role": "assistant",
+                "language": reply_language,
+                "text": output_text,
+                "pc_id": self._pc_id,
+            }
+            if frame.metadata.get(_SAFETY_ACTION) is True:
+                message["safety_action"] = True
             if persisted is not None:
-                output_text = persisted.text or output_text
-                reply_language = persisted.language or reply_language
-                # Which stored reply these words are, for the context's record of them.
-                frame.metadata[_STORED_REPLY] = persisted.id
-                if self._buffered_start is not None:
-                    self._buffered_start.metadata[_STORED_REPLY] = persisted.id
-            # The original start flag determined whether TTS handed an
-            # unfinished fragment into the context before the recorder set mute.
-            if (
-                expects_audio
-                or output_text != text
-                or (
-                    self._buffered_start is not None
-                    and self._buffered_start.skip_tts is not True
+                message.update(
+                    {
+                        "id": persisted.id,
+                        "session_id": persisted.session_id,
+                        "audio_pending": persisted.expects_audio,
+                        "_audio_claim": persisted.audio_claim,
+                        "_synthesis_id": persisted.synthesis_id,
+                    }
                 )
-            ):
-                frame.metadata.pop(_PARTIAL_DEADLINE, None)
-            frame.skip_tts = not expects_audio
-            if buffered_start is not None:
-                buffered_start.skip_tts = frame.skip_tts
+                if persisted.retry_user_turn_id is not None:
+                    message["retry_user_turn_id"] = persisted.retry_user_turn_id
+                if persisted.reply_to_voice_turn_ids:
+                    message["reply_to_voice_turn_ids"] = list(persisted.reply_to_voice_turn_ids)
+                self._answer_handed_on()
+            intake_deadline_turn = frame.metadata.get("therapy.intake_deadline_turn_id")
+            if isinstance(intake_deadline_turn, str):
+                message["reply_to_voice_turn_ids"] = [intake_deadline_turn]
+            await self.push_frame(
+                OutputTransportMessageUrgentFrame(message=message)
+            )
+            if persisted is None and self._parked_answer_handed_on is not None:
+                generation = _reply_generation(frame)
+                if generation is not None:
+                    self._parked_answer_handed_on(generation)
+            _count_data_channel("transcript", "sent")
+            _record_reply_words_sent(output_text)
+        if self._buffering:
             if self._canonical_is_interrupted(canonical_key):
+                if (
+                    persisted is not None
+                    and persisted.expects_audio
+                    and persisted.synthesis_id is not None
+                ):
+                    await self.push_frame(
+                        _CancelSynthesisFrame(
+                            execution_id=persisted.synthesis_id,
+                            canonical_key=canonical_key,
+                        ),
+                        direction,
+                    )
                 frame.skip_tts = True
                 frame.metadata[_CANONICAL_INTERRUPTED] = True
                 if canonical_key is not None:
@@ -12081,8 +12192,63 @@ class BotTextRelay(FrameProcessor):
                 self._reply_recovery = None
                 await self.push_frame(frame, direction)
                 return
-            await self._set_tts_language(reply_language, direction)
+            execution: _SynthesisExecutionFrame | None = None
+            if (
+                persisted is not None
+                and persisted.expects_audio
+                and persisted.synthesis_id is not None
+            ):
+                execution = _SynthesisExecutionFrame(
+                    turn_id=persisted.id,
+                    claim_token=persisted.audio_claim,
+                    execution_id=persisted.synthesis_id,
+                    client_turn_id=persisted.client_turn_id,
+                )
+            elif parked is not None and parked.expects_audio and output_text:
+                execution = _SynthesisExecutionFrame(
+                    turn_id=None,
+                    claim_token=None,
+                    execution_id=f"live:{self._pc_id}:{uuid.uuid4().hex}",
+                    live_owner_id=self._pc_id,
+                )
+            if execution is not None:
+                if canonical_key is not None:
+                    execution.metadata[_CANONICAL_REPLY_KEY] = canonical_key
+                await self.push_frame(
+                    execution,
+                    direction,
+                )
+                if self._synthesis_handed_on is not None:
+                    self._synthesis_handed_on(execution)
             if self._canonical_is_interrupted(canonical_key):
+                if execution is not None:
+                    await self.push_frame(
+                        _CancelSynthesisFrame(
+                            execution_id=execution.execution_id,
+                            canonical_key=canonical_key,
+                        ),
+                        direction,
+                    )
+                frame.skip_tts = True
+                frame.metadata[_CANONICAL_INTERRUPTED] = True
+                if canonical_key is not None:
+                    self._canonical_reply_epochs.pop(canonical_key, None)
+                self._buffering = False
+                self._buffered_start = None
+                self._reply_recovery = None
+                await self.push_frame(frame, direction)
+                return
+            if buffered_start is not None:
+                await self.push_frame(buffered_start, direction)
+            if self._canonical_is_interrupted(canonical_key):
+                if execution is not None:
+                    await self.push_frame(
+                        _CancelSynthesisFrame(
+                            execution_id=execution.execution_id,
+                            canonical_key=canonical_key,
+                        ),
+                        direction,
+                    )
                 frame.skip_tts = True
                 frame.metadata[_CANONICAL_INTERRUPTED] = True
                 if canonical_key is not None:
@@ -12093,155 +12259,29 @@ class BotTextRelay(FrameProcessor):
                 await self.push_frame(frame, direction)
                 return
             if output_text:
-                message: dict[str, object] = {
-                    "type": "transcript",
-                    "role": "assistant",
-                    "language": reply_language,
-                    "text": output_text,
-                    "pc_id": self._pc_id,
-                }
-                if frame.metadata.get(_SAFETY_ACTION) is True:
-                    message["safety_action"] = True
-                if persisted is not None:
-                    message.update(
-                        {
-                            "id": persisted.id,
-                            "session_id": persisted.session_id,
-                            "audio_pending": persisted.expects_audio,
-                            "_audio_claim": persisted.audio_claim,
-                            "_synthesis_id": persisted.synthesis_id,
-                        }
-                    )
-                    if persisted.retry_user_turn_id is not None:
-                        message["retry_user_turn_id"] = persisted.retry_user_turn_id
-                    if persisted.reply_to_voice_turn_ids:
-                        message["reply_to_voice_turn_ids"] = list(persisted.reply_to_voice_turn_ids)
-                    self._answer_handed_on()
-                intake_deadline_turn = frame.metadata.get("therapy.intake_deadline_turn_id")
-                if isinstance(intake_deadline_turn, str):
-                    message["reply_to_voice_turn_ids"] = [intake_deadline_turn]
-                await self.push_frame(
-                    OutputTransportMessageUrgentFrame(message=message)
-                )
-                if persisted is None and self._parked_answer_handed_on is not None:
-                    generation = _reply_generation(frame)
-                    if generation is not None:
-                        self._parked_answer_handed_on(generation)
-                _count_data_channel("transcript", "sent")
-                _record_reply_words_sent(output_text)
-            if self._buffering:
-                if self._canonical_is_interrupted(canonical_key):
-                    if (
-                        persisted is not None
-                        and persisted.expects_audio
-                        and persisted.synthesis_id is not None
-                    ):
-                        await self.push_frame(
-                            _CancelSynthesisFrame(
-                                execution_id=persisted.synthesis_id,
-                                canonical_key=canonical_key,
-                            ),
-                            direction,
-                        )
-                    frame.skip_tts = True
-                    frame.metadata[_CANONICAL_INTERRUPTED] = True
-                    if canonical_key is not None:
-                        self._canonical_reply_epochs.pop(canonical_key, None)
-                    self._buffering = False
-                    self._buffered_start = None
-                    self._reply_recovery = None
-                    await self.push_frame(frame, direction)
-                    return
-                execution: _SynthesisExecutionFrame | None = None
-                if (
-                    persisted is not None
-                    and persisted.expects_audio
-                    and persisted.synthesis_id is not None
-                ):
-                    execution = _SynthesisExecutionFrame(
-                        turn_id=persisted.id,
-                        claim_token=persisted.audio_claim,
-                        execution_id=persisted.synthesis_id,
-                        client_turn_id=persisted.client_turn_id,
-                    )
-                elif parked is not None and parked.expects_audio and output_text:
-                    execution = _SynthesisExecutionFrame(
-                        turn_id=None,
-                        claim_token=None,
-                        execution_id=f"live:{self._pc_id}:{uuid.uuid4().hex}",
-                        live_owner_id=self._pc_id,
-                    )
+                text_frame = self._text_frame(output_text, recovery)
+                text_frame.skip_tts = frame.skip_tts
+                if frame.metadata.get(_PARTIAL_DEADLINE) is True:
+                    text_frame.append_to_context = False
+                await self.push_frame(text_frame, direction)
+            if self._canonical_is_interrupted(canonical_key):
                 if execution is not None:
-                    if canonical_key is not None:
-                        execution.metadata[_CANONICAL_REPLY_KEY] = canonical_key
                     await self.push_frame(
-                        execution,
+                        _CancelSynthesisFrame(
+                            execution_id=execution.execution_id,
+                            canonical_key=canonical_key,
+                        ),
                         direction,
                     )
-                    if self._synthesis_handed_on is not None:
-                        self._synthesis_handed_on(execution)
-                if self._canonical_is_interrupted(canonical_key):
-                    if execution is not None:
-                        await self.push_frame(
-                            _CancelSynthesisFrame(
-                                execution_id=execution.execution_id,
-                                canonical_key=canonical_key,
-                            ),
-                            direction,
-                        )
-                    frame.skip_tts = True
-                    frame.metadata[_CANONICAL_INTERRUPTED] = True
-                    if canonical_key is not None:
-                        self._canonical_reply_epochs.pop(canonical_key, None)
-                    self._buffering = False
-                    self._buffered_start = None
-                    self._reply_recovery = None
-                    await self.push_frame(frame, direction)
-                    return
-                if buffered_start is not None:
-                    await self.push_frame(buffered_start, direction)
-                if self._canonical_is_interrupted(canonical_key):
-                    if execution is not None:
-                        await self.push_frame(
-                            _CancelSynthesisFrame(
-                                execution_id=execution.execution_id,
-                                canonical_key=canonical_key,
-                            ),
-                            direction,
-                        )
-                    frame.skip_tts = True
-                    frame.metadata[_CANONICAL_INTERRUPTED] = True
-                    if canonical_key is not None:
-                        self._canonical_reply_epochs.pop(canonical_key, None)
-                    self._buffering = False
-                    self._buffered_start = None
-                    self._reply_recovery = None
-                    await self.push_frame(frame, direction)
-                    return
-                if output_text:
-                    text_frame = self._text_frame(output_text, recovery)
-                    text_frame.skip_tts = frame.skip_tts
-                    if frame.metadata.get(_PARTIAL_DEADLINE) is True:
-                        text_frame.append_to_context = False
-                    await self.push_frame(text_frame, direction)
-                if self._canonical_is_interrupted(canonical_key):
-                    if execution is not None:
-                        await self.push_frame(
-                            _CancelSynthesisFrame(
-                                execution_id=execution.execution_id,
-                                canonical_key=canonical_key,
-                            ),
-                            direction,
-                        )
-                    frame.skip_tts = True
-                    frame.metadata[_CANONICAL_INTERRUPTED] = True
-                if canonical_key is not None:
-                    self._canonical_reply_epochs.pop(canonical_key, None)
-                await self.push_frame(frame, direction)
-                self._buffering = False
-                self._buffered_start = None
-                self._reply_recovery = None
-                return
+                frame.skip_tts = True
+                frame.metadata[_CANONICAL_INTERRUPTED] = True
+            if canonical_key is not None:
+                self._canonical_reply_epochs.pop(canonical_key, None)
+            await self.push_frame(frame, direction)
+            self._buffering = False
+            self._buffered_start = None
+            self._reply_recovery = None
+            return
         await self.push_frame(frame, direction)
 
 
