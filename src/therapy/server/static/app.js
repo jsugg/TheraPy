@@ -8150,7 +8150,8 @@ async function openInterfaceLanguageSheet() {
 }
 
 async function endConversation() {
-  conversationSwitchSequence += 1;
+  const sequence = ++conversationSwitchSequence;
+  window.Companion?.setConversationSwitching?.(true);
   const endedScreenSessionId = openSessionId;
   const endedScreenToken = conversationOwnershipToken;
   const finalizedSessionId = peerConnectionId ? null : resumableSessionId;
@@ -8181,6 +8182,10 @@ async function endConversation() {
     Toast.show({
       message, duration: 6000, noticeKey: "connection-failed",
     });
+  } finally {
+    if (sequence === conversationSwitchSequence) {
+      window.Companion?.setConversationSwitching?.(false);
+    }
   }
 }
 
@@ -8197,8 +8202,9 @@ async function hangUpTheLivePeer() {
   }
 }
 
-async function runConversationSwitch(action) {
+async function runConversationSwitch(action, { targetSessionId = null } = {}) {
   const sequence = ++conversationSwitchSequence;
+  window.Companion?.setConversationSwitching?.(true, { targetSessionId });
   try {
     if (peerConnectionId) await hangUpTheLivePeer();
     if (sequence !== conversationSwitchSequence) return;
@@ -8213,12 +8219,19 @@ async function runConversationSwitch(action) {
     Toast.show({
       message, duration: 6000, noticeKey: "connection-failed",
     });
+  } finally {
+    if (sequence === conversationSwitchSequence) {
+      window.Companion?.setConversationSwitching?.(false);
+    }
   }
 }
 
 function switchConversation(options) {
   const conversationIntent = ownerConversationIntentFor(options);
-  return runConversationSwitch(() => startConversation(options, conversationIntent));
+  return runConversationSwitch(
+    () => startConversation(options, conversationIntent),
+    { targetSessionId: typeof options?.sessionId === "string" ? options.sessionId : null },
+  );
 }
 
 document.addEventListener("therapy:session-open", (event) => {
@@ -8229,7 +8242,7 @@ document.addEventListener("therapy:session-open", (event) => {
   void runConversationSwitch(() => {
     resumableSessionId = null;
     return readConversation(sessionId);
-  });
+  }, { targetSessionId: sessionId });
 });
 document.addEventListener("therapy:persona-picked", () => {
   if (conversationSettled() || (!peerConnectionId && !connectionAttempt)) return;

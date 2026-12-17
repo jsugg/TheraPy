@@ -1972,6 +1972,7 @@ function sendUserSpeaking(active, reason) {
 
 function userSpeakingBegan(turnId) {
   interruptLivePlayout();
+  window.Companion?.stopPlayback?.();
   if (userSpeaking?.turnId === turnId) return;
   userSpeakingEnded(userSpeaking?.turnId, "cancelled");
   userSpeaking = {turnId, seq: 0, timer: setInterval(() => sendUserSpeaking(true, "heartbeat"), USER_SPEAKING_HEARTBEAT_MS)};
@@ -9268,7 +9269,8 @@ async function openInterfaceLanguageSheet() {
 async function endConversation() {
   conversationInterruptedByHide = false;
   conversationWaitsForUnlock = false;
-  conversationSwitchSequence += 1;
+  const sequence = ++conversationSwitchSequence;
+  window.Companion?.setConversationSwitching?.(true);
   captureRuntime?.cutoffParked();
   const endedScreenSessionId = openSessionId;
   const endedScreenToken = conversationOwnershipToken;
@@ -9300,6 +9302,10 @@ async function endConversation() {
     Toast.show({
       message, duration: 6000, noticeKey: "connection-failed",
     });
+  } finally {
+    if (sequence === conversationSwitchSequence) {
+      window.Companion?.setConversationSwitching?.(false);
+    }
   }
 }
 
@@ -9316,10 +9322,11 @@ async function hangUpTheLivePeer() {
   }
 }
 
-async function runConversationSwitch(action) {
+async function runConversationSwitch(action, { targetSessionId = null } = {}) {
   conversationInterruptedByHide = false;
   conversationWaitsForUnlock = false;
   const sequence = ++conversationSwitchSequence;
+  window.Companion?.setConversationSwitching?.(true, { targetSessionId });
   captureRuntime?.cutoffParked();
   try {
     if (peerConnectionId) await hangUpTheLivePeer();
@@ -9335,12 +9342,19 @@ async function runConversationSwitch(action) {
     Toast.show({
       message, duration: 6000, noticeKey: "connection-failed",
     });
+  } finally {
+    if (sequence === conversationSwitchSequence) {
+      window.Companion?.setConversationSwitching?.(false);
+    }
   }
 }
 
 function switchConversation(options) {
   const conversationIntent = ownerConversationIntentFor(options);
-  return runConversationSwitch(() => startConversation(options, conversationIntent));
+  return runConversationSwitch(
+    () => startConversation(options, conversationIntent),
+    { targetSessionId: typeof options?.sessionId === "string" ? options.sessionId : null },
+  );
 }
 
 document.addEventListener("therapy:session-open", (event) => {
@@ -9353,7 +9367,7 @@ document.addEventListener("therapy:session-open", (event) => {
   void runConversationSwitch(() => {
     resumableSessionId = null;
     return readConversation(sessionId, {keptPermit});
-  });
+  }, { targetSessionId: sessionId });
 });
 document.addEventListener("therapy:session-deleted", (event) => {
   const sessionId = event.detail?.sessionId;

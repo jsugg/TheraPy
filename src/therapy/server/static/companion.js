@@ -75,6 +75,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     playbackAudio: null,
     playbackSelection: null,
     activePlayButton: null,
+    conversationSwitching: false,
+    switchTargetSessionId: null,
     speaking: false, // the reply is being spoken live over the downlink
     speechStartedAt: 0,
     speechBound: false, // a bubble already took this stretch of speech
@@ -115,8 +117,14 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     addPlayButton,
     playMessage,
     stopPlayback,
+    setConversationSwitching(switching, { targetSessionId = null } = {}) {
+      state.conversationSwitching = Boolean(switching);
+      state.switchTargetSessionId = state.conversationSwitching && typeof targetSessionId === "string"
+        ? targetSessionId
+        : null;
+    },
     isPlaying: () => liveSpeakingNow()
-      || Boolean(state.playbackAudio && !state.playbackAudio.paused && !state.playbackAudio.ended),
+      || Boolean(state.playbackAudio && !state.playbackAudio.paused && !state.playbackAudio.ended && !state.playbackAudio.error),
   };
 
   defineCallback("onHoldStart");
@@ -708,6 +716,14 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     state.micMode = byId("hands-free")?.getAttribute("aria-pressed") === "true"
       ? "open" : "push";
     document.addEventListener("therapy:voice-start", (event) => {
+      if (event.detail?.mode === "hands-free" || !event.defaultPrevented) {
+        if (state.playbackSelection) state.playbackSelection.intendedToPlay = false;
+        const audio = state.playbackAudio;
+        if (audio && !audio.paused) {
+          audio.pause();
+          setPlayButton(state.activePlayButton, false);
+        }
+      }
       const sequence = ++voiceStartSequence;
       queueMicrotask(() => {
         void Promise.resolve(event.detail?.admission ?? !event.defaultPrevented)
@@ -727,6 +743,18 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     document.addEventListener("therapy:hands-free", (event) => {
       state.micMode = event.detail?.enabled === true ? "open" : "push";
       safeCall(callbacks.onMicMode, state.micMode, true);
+    });
+    document.addEventListener("therapy:session-new", () => {
+      stopPlayback();
+      state.playbackSelection = null;
+    });
+    document.addEventListener("therapy:session-deleted", (event) => {
+      const deletedId = event.detail?.sessionId;
+      const selectionSession = state.playbackSelection?.sessionId;
+      if (!deletedId || (selectionSession && selectionSession === String(deletedId))) {
+        stopPlayback();
+        state.playbackSelection = null;
+      }
     });
   }
 
@@ -775,7 +803,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
           transcript: msg.dataset.transcript || "",
         });
       }
-      if (msg.classList.contains("assistant")) {
+        if (msg.classList.contains("assistant")) {
         decorateAssistant(msg);
         if (live) {
           if (!state.speaking || state.speechStartedAt !== state.silencedStretch) releaseLiveReply();
@@ -1024,6 +1052,9 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     if (!selection || !audio || selection.url !== button.dataset.audioUrl
         || selection.button.isConnected) return;
     selection.button = button;
+    const msgEl = button.closest(".msg");
+    selection.container = button.closest("#chat, #session-turns") || msgEl?.parentElement || null;
+    selection.sessionId = msgEl?.dataset?.sessionId || selection.sessionId || null;
     if (audio.currentSrc === selection.url) {
       window.VoiceWave?.setMediaDuration(button, audio.duration);
     }
@@ -1036,7 +1067,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   // Plays a message's own audio as its play button does, and settles true once the
   // audio is playing, false if it has none or cannot start (R34: a landing the page
   // never streamed is heard in focus mode before it is acknowledged).
-  function playMessage(msgEl) {
+  function playMessage(msgEl, options = {}) {
     if (!(msgEl instanceof HTMLElement)) return Promise.resolve(false);
     const url = msgEl.dataset.audioUrl
       || msgEl.querySelector("button.play-button")?.dataset.audioUrl;
@@ -1049,19 +1080,23 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     if (!button) return Promise.resolve(false);
     const audio = sharedPlaybackAudio();
     if (!audio.paused && audio.src === new URL(button.dataset.audioUrl, document.baseURI).href) {
+      if (options.autoAdvanceEnabled !== undefined && state.playbackSelection) {
+        state.playbackSelection.autoAdvanceEnabled = options.autoAdvanceEnabled !== false;
+      }
       return Promise.resolve(true);
     }
-    return playAudio(button.dataset.audioUrl, button);
+    return playAudio(button.dataset.audioUrl, button, options);
   }
 
   // Settles true once playback has started, false when it paused or failed instead.
-  function playAudio(url, button) {
+  function playAudio(url, button, options = {}) {
     const audio = sharedPlaybackAudio();
     const resolvedUrl = new URL(url, document.baseURI).href;
     silenceLiveReply();
     if (state.speaking) interruptLiveSpeaking();
     else endLiveSpeaking();
     if (!audio.paused && state.playbackSelection?.button === button && audio.src === resolvedUrl) {
+      state.playbackSelection.intendedToPlay = false;
       audio.pause();
       setPlayButton(button, false);
       return Promise.resolve(false);
@@ -1073,8 +1108,22 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     const resume = audio.paused && !audio.ended && !audio.error
       && audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
       && state.playbackSelection?.button === button && audio.currentSrc === resolvedUrl;
-    const selection = resume ? state.playbackSelection : { button, url: resolvedUrl };
-    const resumeAt = Number(button.dataset.resumeAt);
+    const msgEl = button.closest(".msg");
+    const selection = resume ? state.playbackSelection : {
+      button,
+      url: resolvedUrl,
+      container: button.closest("#chat, #session-turns") || msgEl?.parentElement || null,
+      sessionId: msgEl?.dataset?.sessionId || null,
+      autoAdvanceEnabled: options.autoAdvanceEnabled !== false,
+      intendedToPlay: true,
+    };
+    if (resume && options.autoAdvanceEnabled !== undefined) {
+      selection.autoAdvanceEnabled = options.autoAdvanceEnabled !== false;
+    }
+    selection.intendedToPlay = true;
+    const fromAutoAdvance = options.autoAdvance === true;
+    const resumeAt = fromAutoAdvance ? 0 : Number(button.dataset.resumeAt);
+    if (fromAutoAdvance) delete button.dataset.resumeAt;
     if (!resume) {
       audio.pause();
       state.playbackSelection = selection;
@@ -1089,24 +1138,97 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     state.activePlayButton = button;
     const started = audio.play();
     setPlayButton(button, true);
+    if (fromAutoAdvance && options.scrollIntoView !== false) {
+      scrollMessageIntoViewIfOffscreen(button.closest(".msg"));
+    }
     // Where Luna stopped is kept until a play gets past it, not lost to one that never started.
     return started.then(() => {
       if (state.playbackSelection !== selection) return false;
-      if (Number(button.dataset.resumeAt) === resumeAt) delete button.dataset.resumeAt;
+      if (!fromAutoAdvance && Number(button.dataset.resumeAt) === resumeAt) delete button.dataset.resumeAt;
       return true;
     }, (error) => {
       console.debug("message audio did not start", error?.name, playbackDiagnostics(audio));
-      if (state.playbackSelection === selection) setPlayButton(selection.button, false);
+      if (state.playbackSelection === selection) {
+        selection.intendedToPlay = false;
+        if (!audio.paused) audio.pause();
+        setPlayButton(selection.button, false);
+        window.VoiceWave?.resetProgress?.(selection.button);
+      }
       return false;
     });
+  }
+
+  // Finds the immediately following `.msg` sibling in the same conversation container,
+  // skipping non-message UI chrome (language dividers, hidden merged-voice markers,
+  // waiting sublines, retry prompts) without ever skipping a real text-only `.msg`.
+  function nextAutoAdvanceTarget(selection) {
+    if (!selection || selection.autoAdvanceEnabled === false || liveSpeakingNow() || liveAudioPlaying()) return null;
+    const button = selection.button;
+    if (!button?.isConnected) return null;
+    const currentMsg = button.closest(".msg");
+    if (!currentMsg?.isConnected) return null;
+    const currentSession = currentMsg.dataset.sessionId || selection.sessionId || null;
+    if (state.conversationSwitching
+        && (!state.switchTargetSessionId || !currentSession || currentSession !== state.switchTargetSessionId)) {
+      return null;
+    }
+    if (selection.container && !selection.container.contains(currentMsg)) return null;
+    let sibling = currentMsg.nextElementSibling;
+    while (sibling && !sibling.classList.contains("msg")) {
+      sibling = sibling.nextElementSibling;
+    }
+    if (!(sibling instanceof HTMLElement) || !sibling.isConnected) return null;
+    const nextMsgSession = sibling.dataset.sessionId || null;
+    if (selection.sessionId && nextMsgSession && nextMsgSession !== selection.sessionId) return null;
+    const url = sibling.dataset.audioUrl
+      || sibling.querySelector("button.play-button")?.dataset.audioUrl;
+    if (!url) return null;
+    const nextButton = sibling.querySelector("button.play-button");
+    if (!(nextButton instanceof HTMLButtonElement) || !nextButton.isConnected) return null;
+    const safeUrl = safeAudioUrl(nextButton.dataset.audioUrl || url);
+    if (!safeUrl) return null;
+    return { button: nextButton, url: safeUrl };
+  }
+
+  function isMessageVisibleInContainer(msgEl) {
+    if (!(msgEl instanceof HTMLElement) || !msgEl.isConnected) return false;
+    const container = msgEl.closest("#chat, #session-turns");
+    const msgRect = msgEl.getBoundingClientRect();
+    if (msgRect.width === 0 && msgRect.height === 0) return false;
+    const bounds = container
+      ? container.getBoundingClientRect()
+      : { top: 0, bottom: window.innerHeight };
+    const topEdge = Math.max(0, bounds.top);
+    const bottomEdge = Math.min(window.innerHeight, bounds.bottom);
+    return msgRect.bottom > topEdge && msgRect.top < bottomEdge;
+  }
+
+  function scrollMessageIntoViewIfOffscreen(msgEl) {
+    if (!(msgEl instanceof HTMLElement) || !msgEl.isConnected) return;
+    const container = msgEl.closest("#chat, #session-turns");
+    const msgRect = msgEl.getBoundingClientRect();
+    if (msgRect.width === 0 && msgRect.height === 0) return;
+    const bounds = container
+      ? container.getBoundingClientRect()
+      : { top: 0, bottom: window.innerHeight };
+    const topEdge = Math.max(0, bounds.top);
+    const bottomEdge = Math.min(window.innerHeight, bounds.bottom);
+    if (msgRect.top >= topEdge && msgRect.bottom <= bottomEdge) return;
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
+    msgEl.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "nearest" });
   }
 
   // Talk was pressed. A message still playing pauses where it is, so playing it again
   // picks up there; dismissing live progress while nothing is spoken would hide the next reply's.
   function stopPlayback() {
     if (state.speaking) interruptLiveSpeaking();
+    if (state.playbackSelection) state.playbackSelection.intendedToPlay = false;
     const audio = state.playbackAudio;
-    if (!audio || audio.paused) return;
+    if (!audio) return;
+    if (audio.paused) {
+      if (state.activePlayButton) setPlayButton(state.activePlayButton, false);
+      return;
+    }
     audio.pause();
     setPlayButton(state.activePlayButton, false);
   }
@@ -1144,10 +1266,18 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     audio.addEventListener("ended", () => {
       if (!audio.ended) return;
       const selection = state.playbackSelection;
-      if (selection?.url === audio.currentSrc && !selection.wasInaudible) {
+      const wasIntended = selection?.intendedToPlay === true;
+      if (selection) selection.intendedToPlay = false;
+      const finishedButton = state.activePlayButton || selection?.button || null;
+      const previousWasVisible = isMessageVisibleInContainer(finishedButton?.closest(".msg"));
+      if (selection?.url === audio.currentSrc && !selection.wasInaudible && wasIntended) {
         window.PresentationReceipts?.audioCompleted(selection.button.closest(".msg"), audio);
       }
-      setPlayButton(state.activePlayButton, false);
+      setPlayButton(finishedButton, false);
+      if (finishedButton && wasIntended) window.VoiceWave?.resetProgress?.(finishedButton);
+      if (!selection || !wasIntended || selection.url !== audio.currentSrc) return;
+      const next = nextAutoAdvanceTarget(selection);
+      if (next) void playAudio(next.url, next.button, { autoAdvance: true, scrollIntoView: previousWasVisible });
     });
     const noteInaudible = () => {
       if ((audio.muted || audio.volume === 0) && state.playbackSelection) {
@@ -1155,12 +1285,26 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       }
     };
     audio.addEventListener("volumechange", noteInaudible);
-    audio.addEventListener("play", noteInaudible);
+    audio.addEventListener("play", () => {
+      if (state.playbackSelection?.url === audio.currentSrc) {
+        state.playbackSelection.intendedToPlay = true;
+      }
+      noteInaudible();
+    });
     audio.addEventListener("pause", () => {
+      if (audio.paused && !audio.ended && state.playbackSelection?.url === audio.currentSrc) {
+        state.playbackSelection.intendedToPlay = false;
+      }
       if (audio.paused) setPlayButton(state.activePlayButton, false);
     });
     audio.addEventListener("error", () => {
-      if (audio.error) setPlayButton(state.activePlayButton, false);
+      if (audio.error) {
+        if (state.playbackSelection) state.playbackSelection.intendedToPlay = false;
+        if (!audio.paused) audio.pause();
+        const failedButton = state.activePlayButton || state.playbackSelection?.button || null;
+        setPlayButton(failedButton, false);
+        if (failedButton) window.VoiceWave?.resetProgress?.(failedButton);
+      }
     });
     const readDuration = () => {
       // Selection outlives pause. currentSrc belongs to the resource that

@@ -422,6 +422,9 @@ def app(
     serves_vad = _serves_vad(request)
 
     def handle(route: Route) -> None:
+        if route.request.url.startswith("blob:"):
+            route.continue_()
+            return
         url = route.request.url.split("localhost", 1)[-1]
         path = url.split("?", 1)[0].lstrip("/")
         endpoint = f"/{path}"

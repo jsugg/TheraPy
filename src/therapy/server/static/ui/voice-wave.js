@@ -9,7 +9,7 @@
   const selected = { button: null, audio: null };
   const live = { button: null, frame: null, startedAt: 0, durationMs: NaN, progress: 0 };
   window.VoiceWave = Object.freeze({
-    create, update, setMediaDuration, setPlayback, setLive, endLive,
+    create, update, setMediaDuration, setPlayback, setLive, endLive, resetProgress,
   });
 
   function create({ peaks, transcript = "", durationMs } = {}) {
@@ -194,6 +194,11 @@
       paintProgress(button, progress);
     }
     if (!audio.paused && !audio.ended) active.frame = requestAnimationFrame(frame);
+  }
+
+  function resetProgress(button) {
+    if (!(button instanceof HTMLButtonElement)) return;
+    paintProgress(button, 0);
   }
 
   function paintProgress(button, progress) {

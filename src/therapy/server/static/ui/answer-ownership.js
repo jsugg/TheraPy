@@ -933,7 +933,10 @@ async function hearLandingThenAcknowledge(landing, askedOn, viewGeneration, read
   noteLanding(landing, "playing");
   let heard = false;
   try {
-    heard = await (window.Companion?.playMessage?.(reply) ?? Promise.resolve(false));
+    heard = await (
+      window.Companion?.playMessage?.(reply, { autoAdvanceEnabled: false })
+      ?? Promise.resolve(false)
+    );
   } catch (error) {
     console.warn("[landing] could not play the answer it landed with", error);
   }
