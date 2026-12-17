@@ -15493,6 +15493,8 @@ class _StreamPlayout:
     segment_samples: int = 0
     sample_rate: int = 0
     played_at: float = 0.0
+    #: The stored turn it was committed as, once bound.
+    turn_id: int | None = None
 
     def heard(self, now: float) -> tuple[int, int]:
         """How long the owner has heard it, and how many of its words: the audio still
@@ -15559,6 +15561,7 @@ class AssistantVoiceArchiver(FrameProcessor):
         self._barged_in = barged_in
         #: The stored reply whose voice was last handed to the output, and its words.
         self._on_air: tuple[int, str] | None = None
+        self._on_air_execution: str | None = None
         #: Awaited once a spoken answer is archived, before it is shown and reported
         #: finished: where a test seam can hold an answer complete in the store.
         self._before_answer_reported = before_answer_reported
@@ -15749,19 +15752,11 @@ class AssistantVoiceArchiver(FrameProcessor):
         return None if playout is None else playout.heard(time.monotonic())
 
     def heard_of_streamed_turn(self, turn_id: int) -> tuple[int, int] | None:
-        """`heard_of_stream` for the streamed reply committed as `turn_id`."""
-        executions = (
-            *self._execution_queue,
-            *(context.execution for context in self._contexts.values()),
-            *(waiting.execution for waiting, _direction in self._awaiting_bind.values()),
-        )
-        for execution in executions:
-            if execution.turn_id == turn_id and execution.execution_id in self._stream_playouts:
-                return self.heard_of_stream(execution.execution_id)
-        for execution_id in self._pending_transcripts:
-            stored = self._stored_words(execution_id)
-            if stored is not None and stored[0] == turn_id:
-                return self.heard_of_stream(execution_id)
+        """`heard_of_stream` for the streamed reply committed as `turn_id`, archived or
+        not."""
+        for playout in reversed(self._stream_playouts.values()):
+            if playout.turn_id == turn_id:
+                return playout.heard(time.monotonic())
         return None
 
     async def _finish_playout(self, *, completed: bool) -> None:
@@ -15864,6 +15859,8 @@ class AssistantVoiceArchiver(FrameProcessor):
         waiting = self._awaiting_bind.pop(frame.execution_id, None)
         if waiting is not None:
             executions.append(waiting[0].execution)
+        if (playout := self._stream_playouts.get(frame.execution_id)) is not None:
+            playout.turn_id = frame.turn_id
         for execution in executions:
             if execution.execution_id != frame.execution_id:
                 continue
@@ -15990,6 +15987,7 @@ class AssistantVoiceArchiver(FrameProcessor):
                 context_id = frame.context_id or execution.execution_id
                 self._contexts[context_id] = _SynthesisBuffer(execution, [], frame.id)
                 self._on_air = self._stored_words(execution.execution_id)
+                self._on_air_execution = execution.execution_id
                 self._voicing_stream = None
                 if execution.stream_id is not None:
                     self._voice_stream(frame.context_id, execution)
@@ -16032,6 +16030,13 @@ class AssistantVoiceArchiver(FrameProcessor):
                 if not isinstance(execution_id, str):
                     return
                 self._pending_transcripts[execution_id] = frame
+                # A streamed reply is on air before it is stored, and its words can
+                # pass a busy voice ahead of its bind.
+                if (stored := self._stored_words(execution_id)) is not None:
+                    if execution_id == self._on_air_execution:
+                        self._on_air = stored
+                    if (playout := self._stream_playouts.get(execution_id)) is not None:
+                        playout.turn_id = stored[0]
                 self._track_publication(frame, direction, execution_id)
                 if execution_id in self._cancelled_executions:
                     # Its cancel came first, so its execution is dropped upstream:
@@ -16119,6 +16124,7 @@ class AssistantVoiceArchiver(FrameProcessor):
         self._awaiting_bind.clear()
         await self._finish_playout(completed=False)
         self._on_air = None
+        self._on_air_execution = None
         self._cancelled_executions.forget_at(frame)
         owned_flush_timed_out = bool(self._flush_timeouts)
         if not isinstance(frame, InterruptionFrame):
