@@ -1424,10 +1424,32 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
         if (selection.awaitingLoad) cancelQueuedPlayback({ anySession: true, force: true });
         return;
       }
+      selection.hasLoadedData = true;
       applySeek(audio, selection, target, { ...options, token });
     };
-    if (audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && audio.currentSrc === selection.url) seek();
-    else audio.addEventListener("loadeddata", seek, { once: true });
+    if (audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && audio.currentSrc === selection.url) {
+      seek();
+      return;
+    }
+    if (audio.currentSrc === selection.url && selection.hasLoadedData
+        && audio.readyState >= HTMLMediaElement.HAVE_METADATA) {
+      // Mid-seek buffering can drop readyState back to HAVE_METADATA after loadeddata already fired.
+      seek();
+      return;
+    }
+    const onReady = () => {
+      if (state.playbackSelection === selection && selection.pendingSeekToken === token
+          && audio.readyState < HTMLMediaElement.HAVE_CURRENT_DATA && !selection.hasLoadedData) {
+        return;
+      }
+      audio.removeEventListener("loadeddata", onReady);
+      audio.removeEventListener("canplay", onReady);
+      audio.removeEventListener("seeked", onReady);
+      seek();
+    };
+    audio.addEventListener("loadeddata", onReady);
+    audio.addEventListener("canplay", onReady);
+    audio.addEventListener("seeked", onReady);
   }
 
   function playbackDiagnostics(audio) {
@@ -1477,8 +1499,9 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     audio.addEventListener("error", () => {
       if (audio.error) {
         if (state.playbackSelection) state.playbackSelection.intendedToPlay = false;
-        if (!audio.paused) audio.pause();
         const failedButton = state.activePlayButton || state.playbackSelection?.button || null;
+        if (failedButton) window.VoiceWave?.clearPendingProgress?.(failedButton, { restore: true });
+        if (!audio.paused) audio.pause();
         setPlayButton(failedButton, false);
         if (failedButton) window.VoiceWave?.resetProgress?.(failedButton);
       }
@@ -1497,6 +1520,11 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
           && !selection.pendingSeekToken && !audio.seeking
           && audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
         selection.awaitingLoad = false;
+      }
+    });
+    audio.addEventListener("loadeddata", () => {
+      if (state.playbackSelection?.url === audio.currentSrc) {
+        state.playbackSelection.hasLoadedData = true;
       }
     });
     audio.addEventListener("loadedmetadata", readDuration);

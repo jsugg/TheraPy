@@ -1062,34 +1062,57 @@ def test_seek_waiting_for_target_byte_range_cancelled_on_session_switch_and_rest
 ) -> None:
     """Serve initial range (bytes=0-...), hold target range for 90%, switch away & back, release."""
     page = app.page
-    wav = _make_wav(60.0)
+    wav = _make_wav(120.0)
     held_target: list[Route] = []
 
     def handle_961(route: Route) -> None:
         rng = route.request.headers.get("range", "")
-        if rng and not rng.startswith("bytes=0-"):
-            held_target.append(route)
+        if not rng or rng.startswith("bytes=0-"):
+            end = min(327_679, len(wav) - 1)
+            route.fulfill(
+                status=206,
+                content_type="audio/wav",
+                headers={
+                    "Accept-Ranges": "bytes",
+                    "Content-Range": f"bytes 0-{end}/{len(wav)}",
+                    "Content-Length": str(end + 1),
+                },
+                body=wav[: end + 1],
+            )
             return
-        # Serve only the first 4096 bytes so seeking to 90% (~54s) requires a second byte-range request.
-        end = min(4095, len(wav) - 1)
-        route.fulfill(
-            status=206,
-            content_type="audio/wav",
-            headers={
-                "Accept-Ranges": "bytes",
-                "Content-Range": f"bytes 0-{end}/{len(wav)}",
-                "Content-Length": str(end + 1),
-            },
-            body=wav[: end + 1],
-        )
+        start = int(rng.removeprefix("bytes=").split("-", 1)[0])
+        if start < 500_000:
+            end = min(len(wav) - 1, start + 65_535)
+            chunk = wav[start : end + 1]
+            route.fulfill(
+                status=206,
+                content_type="audio/wav",
+                headers={
+                    "Accept-Ranges": "bytes",
+                    "Content-Range": f"bytes {start}-{end}/{len(wav)}",
+                    "Content-Length": str(len(chunk)),
+                },
+                body=chunk,
+            )
+            return
+        held_target.append(route)
 
     page.route("**/turns/961/audio", handle_961)
-    _open_session(app, [_voice_turn(961, duration_ms=60_000, text="Ranged clip")])
+    _open_session(app, [_voice_turn(961, duration_ms=120_000, text="Ranged clip")])
 
     bars = _bubble_turn(page, 961).locator(".wave-bars")
     _tap_wave(page, bars, 0.90)
-    page.wait_for_function("() => { const a = document.querySelector('audio[hidden]'); return Boolean(a && a.src); }")
-    page.wait_for_timeout(200)
+    # Confirm the initial header/data arrived and the target byte-range request is actively held while seeking.
+    deadline = 5.0
+    for _ in range(int(deadline / 0.05)):
+        seeking_now = page.evaluate(
+            "() => { const a = document.querySelector('audio[hidden]'); return Boolean(a && a.readyState >= 1 && a.seeking); }"
+        )
+        if held_target and seeking_now:
+            break
+        page.wait_for_timeout(50)
+    assert held_target, "expected Chromium to request a second byte range for 90% seek"
+    assert page.evaluate("() => Boolean(document.querySelector('audio[hidden]')?.seeking)") is True
 
     other_sid = "seek-ranged-other"
     app.api[f"/api/sessions/{other_sid}"] = {"session": {"id": other_sid, "title": "Other"}, "turns": []}
@@ -1160,3 +1183,104 @@ def test_native_bot_audio_playing_cancels_queued_seek_even_when_server_presence_
     # Waveform progress must restore to 0% (prior position), not stay stuck at 60%.
     expect(bubble.locator(".wave-bars")).to_have_attribute("aria-valuenow", "0")
     expect(bubble.locator(".wave-bar.played")).to_have_count(0)
+
+
+def test_second_tap_during_stalled_seek_applies_latest_target_and_invalid_wav_restores_progress(
+    app: AppHarness,
+) -> None:
+    """Tapping a second target while a seek is stalled applies the second target; invalid WAV restores 0%."""
+    page = app.page
+    wav = _make_wav(120.0)
+    held: list[Route] = []
+
+    def handle_981(route: Route) -> None:
+        rng = route.request.headers.get("range", "")
+        if not rng or rng.startswith("bytes=0-"):
+            end = min(327_679, len(wav) - 1)
+            route.fulfill(
+                status=206,
+                content_type="audio/wav",
+                headers={
+                    "Accept-Ranges": "bytes",
+                    "Content-Range": f"bytes 0-{end}/{len(wav)}",
+                    "Content-Length": str(end + 1),
+                },
+                body=wav[: end + 1],
+            )
+            return
+        start = int(rng.removeprefix("bytes=").split("-", 1)[0])
+        if start < 500_000:
+            end = min(len(wav) - 1, start + 65_535)
+            chunk = wav[start : end + 1]
+            route.fulfill(
+                status=206,
+                content_type="audio/wav",
+                headers={
+                    "Accept-Ranges": "bytes",
+                    "Content-Range": f"bytes {start}-{end}/{len(wav)}",
+                    "Content-Length": str(len(chunk)),
+                },
+                body=chunk,
+            )
+            return
+        held.append(route)
+
+    page.route("**/turns/981/audio", handle_981)
+    page.route(
+        "**/turns/982/audio",
+        lambda r: r.fulfill(status=200, content_type="audio/wav", body=b"not-a-valid-wav"),
+    )
+    _open_session(
+        app,
+        [
+            _voice_turn(981, duration_ms=120_000, text="Ranged clip"),
+            _voice_turn(982, duration_ms=20_000, text="Corrupt clip"),
+        ],
+    )
+
+    bars1 = _bubble_turn(page, 981).locator(".wave-bars")
+    _tap_wave(page, bars1, 0.90)
+    for _ in range(100):
+        if held and page.evaluate("() => Boolean(document.querySelector('audio[hidden]')?.seeking)"):
+            break
+        page.wait_for_timeout(50)
+    assert held, "first seek target range was never held"
+    assert page.evaluate("() => Boolean(document.querySelector('audio[hidden]')?.seeking)") is True
+
+    # Second tap to 40% while first seek is stalled (after loadeddata already fired, readyState may drop to HAVE_METADATA).
+    _tap_wave(page, bars1, 0.40)
+    # Switch to serving full ranged responses and release held requests.
+    page.unroute("**/turns/981/audio")
+    page.route("**/turns/981/audio", lambda r: _serve_ranged(r, wav))
+    for route in held:
+        try:
+            _serve_ranged(route, wav)
+        except Exception:
+            pass
+    page.wait_for_function(
+        """() => {
+          const a = document.querySelector('audio[hidden]');
+          return a && !a.paused && !a.seeking && a.currentTime >= 42.0 && a.currentTime <= 56.0;
+        }""",
+        timeout=8_000,
+    )
+    # Playback is now settled (not stuck as pending), so switching away & back keeps playing.
+    other_sid = "seek-second-tap-other"
+    app.api[f"/api/sessions/{other_sid}"] = {"session": {"id": other_sid, "title": "Other"}, "turns": []}
+    page.evaluate(
+        "sid => document.dispatchEvent(new CustomEvent('therapy:session-open', {detail: {sessionId: sid}}))",
+        other_sid,
+    )
+    expect(page.locator("#chat .msg")).to_have_count(0)
+    assert _audio_state(page).get("paused") is False
+
+    # Switch back and tap 90% on invalid WAV -> must restore waveform to 0%, not stay at 90%.
+    page.evaluate(
+        "sid => document.dispatchEvent(new CustomEvent('therapy:session-open', {detail: {sessionId: sid}}))",
+        SESSION,
+    )
+    bars2 = _bubble_turn(page, 982).locator(".wave-bars")
+    expect(bars2).to_have_count(1)
+    _tap_wave(page, bars2, 0.90)
+    expect(bars2).to_have_attribute("aria-valuenow", "0", timeout=8_000)
+    expect(_bubble_turn(page, 982).locator(".wave-bar.played")).to_have_count(0)
