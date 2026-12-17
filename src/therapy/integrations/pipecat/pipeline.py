@@ -11200,6 +11200,7 @@ class BotTextRelay(FrameProcessor):
         self._recorder = recorder
         self._buffering = False
         self._buffered_start: LLMFullResponseStartFrame | None = None
+        self._reply_recovery: VoiceReplyRecovery | None = None
         self._reply_in_flight = False
         #: The model has finished but its reply is still being stored and handed
         #: downstream; an owner leaving now still has an answer coming.
@@ -11328,9 +11329,18 @@ class BotTextRelay(FrameProcessor):
         self._withheld = False
         self._spoken_chars = 0
         self._reply_language = None
+        self._reply_recovery = None
         #: Whether the clock has been told the model started writing. The `llm`
         #: stage is that first word arriving, and only the first one is it.
         self._timed_first_word = False
+
+    def _text_frame(
+        self, text: str, recovery: VoiceReplyRecovery | None = None
+    ) -> LLMTextFrame:
+        resolved = recovery or self._reply_recovery
+        if resolved is not None:
+            return _CanonicalReplyTextFrame(text=text, recovery=resolved)
+        return LLMTextFrame(text=text)
 
     def _finished_sentence(self, pending: str) -> str | None:
         """The part of what has arrived that is safe to start saying, if any."""
@@ -11370,11 +11380,16 @@ class BotTextRelay(FrameProcessor):
             self._withheld = True
             return
         self._reply_language = actual
+        recovery = self._reply_recovery or (
+            _canonical_reply_recovery(self._buffered_start)
+            if self._buffered_start is not None
+            else None
+        )
         await self._set_tts_language(actual, direction)
         if self._buffered_start is not None:
             await self.push_frame(self._buffered_start, direction)
             self._buffered_start = None
-        await self.push_frame(LLMTextFrame(text=opening), direction)
+        await self.push_frame(self._text_frame(opening, recovery), direction)
         # The hold is over: everything since the model's first word was this
         # relay waiting for a sentence long enough to read the language off.
         self._turn_clock.mark("reply_gate")
@@ -11393,14 +11408,19 @@ class BotTextRelay(FrameProcessor):
         )
         self._tts_started_at = clock.now()
 
-    async def _say_what_is_left(self, direction: FrameDirection) -> bool:
+    async def _say_what_is_left(
+        self,
+        direction: FrameDirection,
+        *,
+        recovery: VoiceReplyRecovery | None = None,
+    ) -> bool:
         """Send on the part of the reply that has arrived but not gone out."""
         pending = "".join(self._parts)
         unsaid = pending[self._spoken_chars :]
         self._spoken_chars = len(pending)
         if not unsaid:
             return False
-        await self.push_frame(LLMTextFrame(text=unsaid), direction)
+        await self.push_frame(self._text_frame(unsaid, recovery), direction)
         return True
 
     async def _finish_spoken_reply(
@@ -11493,7 +11513,7 @@ class BotTextRelay(FrameProcessor):
                 self._parked_answer_handed_on(generation)
         _count_data_channel("transcript", "sent")
         _record_reply_words_sent(text)
-        await self._say_what_is_left(direction)
+        await self._say_what_is_left(direction, recovery=_canonical_reply_recovery(frame))
         await self.push_frame(frame, direction)
         # The tail has reached the peer: this reply's audio episode is done.
         # Its duration is the whole speak turn, from the opening sentence out to
@@ -11629,6 +11649,7 @@ class BotTextRelay(FrameProcessor):
             self._reply_in_flight = True
             self._begin_reply()
             self._buffered_start = frame
+            self._reply_recovery = _canonical_reply_recovery(frame)
             return
         elif isinstance(frame, LLMTextFrame):
             if not self._reply_in_flight:
@@ -11640,6 +11661,8 @@ class BotTextRelay(FrameProcessor):
                 self._timed_first_word = True
                 self._turn_clock.mark("llm")
             self._reply_in_flight = True
+            if self._reply_recovery is None:
+                self._reply_recovery = _canonical_reply_recovery(frame)
             self._parts.append(frame.text)
             # Some Pipecat providers omit FullResponseStart; never let an
             # unvalidated chunk reach TTS in that framing variant.
@@ -11651,10 +11674,11 @@ class BotTextRelay(FrameProcessor):
                 # because the cut after that opening sentence usually lands
                 # mid-whitespace and the words either side of it have to stay
                 # apart — "necessary.How did" is not what anyone wrote.
+                recovery = _canonical_reply_recovery(frame) or self._reply_recovery
                 await self._set_tts_language(
                     self._reply_language or DEFAULT_LANGUAGE, direction
                 )
-                await self._say_what_is_left(direction)
+                await self._say_what_is_left(direction, recovery=recovery)
                 return
             if not self._withheld and self._may_stream():
                 await self._start_speaking_if_ready(direction)
@@ -11861,10 +11885,20 @@ class BotTextRelay(FrameProcessor):
                     )
                     if self._synthesis_handed_on is not None:
                         self._synthesis_handed_on(execution)
-                if self._buffered_start is not None:
-                    await self.push_frame(self._buffered_start, direction)
+                buffered_start = self._buffered_start
+                recovery = (
+                    _canonical_reply_recovery(frame)
+                    or (
+                        _canonical_reply_recovery(buffered_start)
+                        if buffered_start is not None
+                        else None
+                    )
+                    or self._reply_recovery
+                )
+                if buffered_start is not None:
+                    await self.push_frame(buffered_start, direction)
                 if output_text:
-                    text_frame = LLMTextFrame(text=output_text)
+                    text_frame = self._text_frame(output_text, recovery)
                     text_frame.skip_tts = frame.skip_tts
                     if frame.metadata.get(_PARTIAL_DEADLINE) is True:
                         text_frame.append_to_context = False

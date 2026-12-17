@@ -2010,6 +2010,121 @@ def test_canonical_reply_paused_between_start_and_text_does_not_post_after_inter
     assert watcher.audio == [pcm_b]
 
 
+@pytest.mark.parametrize("may_stream", [False, True])
+def test_bot_text_relay_paused_after_canonical_start_does_not_leak_stale_text_after_interruption(
+    monkeypatch: pytest.MonkeyPatch,
+    may_stream: bool,
+) -> None:
+    """When BotTextRelay pauses right after forwarding `_CanonicalReplyStartFrame`
+    and an `InterruptionFrame` finishes through TTS before the relay resumes, the
+    relayed canonical text must keep its recovery identity so TTS drops it instead
+    of buffering it into the next reply's ElevenLabs request."""
+    from therapy.memory.store import VoiceReplyRecovery
+
+    reply_a = "Primeira resposta canônica pausada logo após o início no relay."
+    reply_b = "Segunda resposta canônica enviada depois que a interrupção terminou."
+    pcm_b = _tone_pcm(0.08, amplitude=2400)
+    reports: list[TTSUsageReport] = []
+
+    def answer(request: httpx.Request, idx: int) -> httpx.Response:
+        body = json.loads(request.content)
+        return _pcm_response(
+            pcm_b,
+            packet_bytes=len(pcm_b),
+            headers={"character-cost": str(len(body["text"])), "request-id": f"req-relay-{idx}"},
+        )
+
+    recorder = _TimedRecorder(answer)
+    voice, synthesis = _elevenlabs_service(monkeypatch, recorder, reports=reports)
+    start_forwarded = asyncio.Event()
+    release_after_start = asyncio.Event()
+    reply_b_audio = asyncio.Event()
+
+    class _PausingBotTextRelay(pipeline.BotTextRelay):
+        def __init__(self) -> None:
+            super().__init__(get_language=lambda: "pt", may_stream=lambda: may_stream)
+            self._paused_once = False
+
+        async def push_frame(
+            self,
+            frame: Frame,
+            direction: FrameDirection = FrameDirection.DOWNSTREAM,
+        ) -> None:
+            await super().push_frame(frame, direction)
+            if (
+                not self._paused_once
+                and direction == FrameDirection.DOWNSTREAM
+                and isinstance(frame, pipeline._CanonicalReplyStartFrame)
+            ):
+                self._paused_once = True
+                start_forwarded.set()
+                await release_after_start.wait()
+
+    class _Watcher(FrameProcessor):
+        def __init__(self) -> None:
+            pipeline._initialize_frame_processor(self)
+            self.audio: list[bytes] = []
+
+        async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+            await super().process_frame(frame, direction)
+            if isinstance(frame, TTSAudioRawFrame) and frame.audio:
+                self.audio.append(frame.audio)
+                if frame.audio == pcm_b:
+                    reply_b_audio.set()
+            await self.push_frame(frame, direction)
+
+    relay = _PausingBotTextRelay()
+    watcher = _Watcher()
+    rec_a = VoiceReplyRecovery(
+        assistant_turn_id=95,
+        session_id="sess-relay-canonical",
+        client_turn_ids=("c-95",),
+        claim_token="claim-95",
+        synthesis_attempts=1,
+        language="pt",
+        text=reply_a,
+    )
+    rec_b = VoiceReplyRecovery(
+        assistant_turn_id=96,
+        session_id="sess-relay-canonical",
+        client_turn_ids=("c-96",),
+        claim_token="claim-96",
+        synthesis_attempts=1,
+        language="pt",
+        text=reply_b,
+    )
+
+    async def run() -> None:
+        async def drive(worker: PipelineWorker) -> None:
+            try:
+                await worker.queue_frames(list(pipeline._canonical_reply_response_frames(rec_a)))
+                await asyncio.wait_for(start_forwarded.wait(), timeout=2.0)
+                await asyncio.sleep(0.05)
+                await worker.queue_frame(InterruptionFrame())
+                await asyncio.sleep(0.08)
+                release_after_start.set()
+                await asyncio.sleep(0.08)
+                assert recorder.requests == [], (
+                    f"Interrupted canonical reply through BotTextRelay posted: {recorder.bodies()!r}"
+                )
+                await worker.queue_frames(
+                    [*pipeline._canonical_reply_response_frames(rec_b), EndFrame()]
+                )
+                await asyncio.wait_for(reply_b_audio.wait(), timeout=2.0)
+            except BaseException:
+                release_after_start.set()
+                raise
+
+        await _run_pipeline([relay, voice, watcher], drive, timeout_s=5.0)
+        await pipeline.drain_tts_usage_reports(timeout_s=5.0)
+
+    asyncio.run(run())
+    assert [b["text"] for b in recorder.bodies()] == [reply_b]
+    assert [r.characters for r in reports] == [len(reply_b)]
+    assert synthesis.requests == []
+    assert watcher.audio == [pcm_b]
+
+
 @pytest.mark.parametrize("slow_stage", ["http_response", "stream_read", "admission"])
 def test_slow_second_chunk_error_does_not_archive_partial_audio_as_complete(
     monkeypatch: pytest.MonkeyPatch,
