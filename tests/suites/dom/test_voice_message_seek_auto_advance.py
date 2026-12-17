@@ -1825,6 +1825,7 @@ def test_rebuilding_full_transcript_during_deferred_end_still_auto_advances(
                 const node = orig.cloneNode(true);
                 node.querySelector('.voice-wave, .message-playback')?.remove();
                 delete node.dataset.companionDecorated;
+                if (tid === 1) delete node.dataset.audioDurationMs;
                 node.querySelector(':scope > .assistant-chip')?.remove();
                 return node;
             };
@@ -1841,6 +1842,7 @@ def test_rebuilding_full_transcript_during_deferred_end_still_auto_advances(
     )
     _expect_reset_idle(_msg(app, 1))
     _expect_reset_idle(_msg(app, 2))
+    assert _msg(app, 1).locator(".voice-duration").inner_text().strip() == "0:01"
     _assert_containment(page, 390, "after-full-transcript-rebuild-deferred-end")
 
 

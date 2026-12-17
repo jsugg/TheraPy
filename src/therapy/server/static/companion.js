@@ -1084,6 +1084,9 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     selection.container = button.closest("#chat, #session-turns") || msgEl?.parentElement || null;
     selection.sessionId = msgEl?.dataset?.sessionId || selection.sessionId || null;
     window.VoiceWave?.cancelScrubFor?.(previousButton);
+    if (audio.currentSrc === selection.url) {
+      window.VoiceWave?.setMediaDuration(button, audio.duration);
+    }
     const deferredEnd = selection.endedWhileScrubbing
       || (state.pendingReboundEnd?.selection === selection ? state.pendingReboundEnd.deferredEnd : null);
     if (deferredEnd) {
@@ -1108,9 +1111,6 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
         finish();
       }
       return;
-    }
-    if (audio.currentSrc === selection.url) {
-      window.VoiceWave?.setMediaDuration(button, audio.duration);
     }
     const transferredPending = window.VoiceWave?.transferPendingProgress?.(previousButton, button) === true;
     const pendingRatio = selection.pendingSeek?.target?.ratio;
