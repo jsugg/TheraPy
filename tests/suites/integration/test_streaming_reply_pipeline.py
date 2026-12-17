@@ -1513,6 +1513,56 @@ def test_the_production_voice_is_asked_only_for_whole_sentences(
     assert pcm == expected
 
 
+@pytest.mark.parametrize("ending", ["whole", "deadline"])
+def test_each_streamed_elevenlabs_request_is_billed_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str,
+) -> None:
+    """Each segment of a streamed reply is its own ElevenLabs request: each is billed
+    exactly once, under its own attempt, for the characters it sent and the cost its
+    response reported, whether the reply ends whole or is cut after S1. Reddening
+    values: a segment billed twice or not at all; two segments under one attempt."""
+    from therapy.extensions import TTSUsageReport, WorkerPolicy
+
+    voice = _real_voice(monkeypatch, tmp_path, "elevenlabs")
+    reports: list[TTSUsageReport] = []
+
+    def route_is_current(_account: str, _kind: str, _stamp: str) -> bool:
+        return True
+
+    monkeypatch.setattr(
+        extensions, "_worker_policies",
+        (WorkerPolicy(is_route_current=route_is_current, record_tts_usage=reports.append),),
+    )
+    rig = _rig(tmp_path)
+
+    async def drive(worker: PipelineWorker) -> None:
+        await worker.queue_frames([_start(), LLMTextFrame(text=S1 + _S2_HEAD)])
+        await asyncio.wait_for(rig.heard.first_audio.wait(), timeout=2.0)
+        if ending == "whole":
+            await worker.queue_frames([LLMTextFrame(text=_S2_REST), LLMTextFrame(text=S3), _end()])
+            await _until(lambda: bool(rig.archived), "the turn archived")
+        else:
+            end = _end({pipeline._STREAM_INTERRUPTED_REASON: "deadline"})  # pyright: ignore[reportPrivateUsage]
+            end.skip_tts = True
+            await worker.queue_frames([end])
+            await _until(lambda: bool(rig.heard.messages("transcript")), "the cut reply closed")
+        await asyncio.sleep(0.3)
+
+    async def run() -> None:
+        await _run(_processors(rig, voice=voice.service), drive)
+        await pipeline.drain_tts_usage_reports(timeout_s=5.0)
+
+    asyncio.run(run())
+    sent = voice.requests()
+    assert sent == ([S1.strip(), S2.strip(), S3.strip()] if ending == "whole" else [S1.strip()])
+    assert sorted(report.characters for report in reports) == sorted(len(text) for text in sent)
+    assert sorted(report.provider_cost_units or 0 for report in reports) == sorted(
+        float(len(text)) for text in sent
+    )
+    assert len({report.attempt_id for report in reports}) == len(sent)
+    assert {report.provider for report in reports} == {"elevenlabs"}
+
+
 _NEXT_REPLY = "Sure, we can start there."
 
 
@@ -1598,6 +1648,56 @@ def test_a_reply_cut_short_lends_nothing_to_the_next_through_the_production_voic
     ]
     shown = [m.get("text") for m in rig.heard.messages("transcript")]
     assert shown == ([] if ending == "lost" else [S1.strip()]) + [_NEXT_REPLY]
+
+
+@pytest.mark.parametrize("provider", ["kokoro", "elevenlabs"])
+def test_a_reply_right_behind_a_cut_stream_is_voiced_in_a_context_of_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """Reply 1 streams S1 and meets its deadline; reply 2 follows as soon as reply 1 is
+    committed: it is voiced and archived whole, in a context of its own. The voice
+    forgets the cut turn as Pipecat forgets a finished one, or Pipecat's context reuse
+    hands reply 2 the context reply 1 was cut in. Reddening value: reply 2 given reply
+    1's context id."""
+    voice = _real_voice(monkeypatch, tmp_path, provider)
+    rig = _rig(tmp_path)
+    contexts: list[str | None] = []
+    real_created = voice.service.on_turn_context_created
+
+    async def created(context_id: str) -> None:
+        contexts.append(context_id)
+        await real_created(context_id)
+
+    voice.service.on_turn_context_created = created
+
+    def generation(frame: Frame, number: int) -> Frame:
+        frame.metadata[pipeline._REPLY_GENERATION] = number  # pyright: ignore[reportPrivateUsage]
+        return frame
+
+    async def drive(worker: PipelineWorker) -> None:
+        await worker.queue_frames([_start(), LLMTextFrame(text=S1 + _S2_HEAD)])
+        await asyncio.wait_for(rig.heard.first_audio.wait(), timeout=2.0)
+        end = _end({pipeline._STREAM_INTERRUPTED_REASON: "deadline"})  # pyright: ignore[reportPrivateUsage]
+        end.skip_tts = True
+        await worker.queue_frames([end])
+        await _until(lambda: bool(_assistant_turns(rig.store, rig.session_id)), "reply 1 committed")
+        assert rig.seed is not None
+        await asyncio.to_thread(rig.seed, "c-stream-2")
+        await worker.queue_frames([
+            generation(_start(), 2), LLMTextFrame(text=_NEXT_REPLY), generation(_end(), 2),
+        ])
+        await _until(lambda: bool(rig.archived), "reply 2 archived", 8.0)
+
+    asyncio.run(_run(_processors(rig, voice=voice.service), drive, timeout_s=30.0))
+    assert len(contexts) == 2
+    assert contexts[0] != contexts[1]
+    turns = _assistant_turns(rig.store, rig.session_id)
+    assert [(t["text"], t["interrupted_reason"]) for t in turns] == [
+        (S1.strip(), "deadline"), (_NEXT_REPLY, None),
+    ]
+    assert [(turn_id, pcm) for turn_id, _claim, pcm in rig.archived] == [
+        (turns[-1]["id"], voice.pcm(_NEXT_REPLY))
+    ]
 
 
 def _gate_finalize(rig: _Rig) -> tuple[threading.Event, threading.Event]:
@@ -1824,6 +1924,48 @@ def test_a_slow_healthy_stream_keeps_the_voice_open_between_its_sentences(
     assert rig.heard.audio() == expected
     [(_turn, _claim, pcm)] = rig.archived
     assert pcm == expected
+
+
+@pytest.mark.usefixtures("fixed_session_artifacts")
+def test_the_running_pipeline_reports_each_step_of_a_stream_to_its_voice(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+) -> None:
+    """In the running pipeline each committed segment of a streamed reply reaches the
+    pipeline as progress, which tells the reply's own voice to keep its context open,
+    from S1 on, while the model still writes. Reddening value: the relay's progress
+    never wired to the pipeline, so a slow healthy stream's context closes at its idle
+    timeout and the voices waiting behind it are never renewed."""
+    del data_dir
+    kept_open: list[tuple[float, object]] = []
+    real_keep = pipeline._keep_streaming_voice_open  # pyright: ignore[reportPrivateUsage]
+
+    def keep(voice: FrameProcessor) -> None:
+        kept_open.append((time.monotonic(), voice))
+        real_keep(voice)
+
+    monkeypatch.setattr(pipeline, "_keep_streaming_voice_open", keep)
+    turn = f"stream-{uuid.uuid4().hex}"
+    before_the_rest: list[int] = []
+
+    async def script(scene: _Scene) -> None:
+        await scenario._deliver_audio_turn(  # pyright: ignore[reportPrivateUsage]
+            scene.handler, scene.transport, turn, capture_mode="manual",
+        )
+        await scenario._until(  # pyright: ignore[reportPrivateUsage]
+            lambda: bool(scene.voice) and _voice(scene).first_audio_at is not None,
+            "S1 voiced", 10.0,
+        )
+        await asyncio.sleep(0.2)
+        before_the_rest.append(len(kept_open))
+        scene.gate.set()
+        await scenario._until(  # pyright: ignore[reportPrivateUsage]
+            lambda: len(scenario._recorded_assistant_transcripts()) == 1, "the reply shown", 10.0,  # pyright: ignore[reportPrivateUsage]
+        )
+
+    _streaming_scene(monkeypatch, "ptt", script, words=[S1 + _S2_HEAD, _S2_REST, S3])
+    assert before_the_rest[0] >= 1
+    assert len(kept_open) >= 2
+    assert {id(voice) for _at, voice in kept_open} == {id(_StreamingTestTTS.instances[0])}
 
 
 @pytest.mark.usefixtures("fixed_session_artifacts")
