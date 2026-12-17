@@ -38,7 +38,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Collection, Generator
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Final, Literal, Protocol, cast
+from typing import Final, Literal, Protocol, cast, get_args
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from therapy.extensions import TTSUsageDisposition, TTSUsageReport
@@ -64,7 +64,7 @@ _BUSY_BACKOFF_CAP_S: Final = 0.25
 _READ_CHUNK_BYTES: Final = 65_536
 _SPOOL_IO_ERRORS: Final[tuple[type[Exception], ...]] = (OSError, DataVolumeRefused)
 _VALID_DISPOSITIONS: Final[frozenset[str]] = frozenset(
-    {"delivered", "speculative", "speculative_delivered", "speculative_discarded"}
+    get_args(TTSUsageDisposition.__value__)
 )
 
 _REQUIRED_STR_FIELDS: Final[tuple[str, ...]] = (
@@ -869,9 +869,8 @@ class TTSUsageSpoolDrain:
                 self._writer_running = False
             if self._writer_task is current:
                 self._writer_task = None
-        if not self.start() and self._on_idle is not None:
-            with suppress(Exception):
-                self._on_idle(self)
+        if not self.start():
+            self._notify_idle()
 
     def _flush_pending_writes_sync(self) -> None:
         with self._write_flush_lock:
@@ -961,13 +960,6 @@ class TTSUsageSpoolDrain:
             with suppress(*_SPOOL_IO_ERRORS):
                 self._spool.sync()
 
-    def _release_held_lease(self) -> None:
-        with self._state_lock:
-            lease = self._held_lease
-            self._held_lease = None
-        if lease is not None:
-            lease.release()
-
     def _deliver_pass(self, run_stop: threading.Event) -> tuple[_PassOutcome, bool]:
         with self._state_lock:
             if self._pass_in_flight:
@@ -1008,17 +1000,23 @@ class TTSUsageSpoolDrain:
                 self._flush_pending_acks(None)
         finally:
             # Unacknowledged deliveries keep the lease so no other drain redelivers them.
-            keep = (
-                not stopped
-                and result is not None
-                and result[0] == "retry"
-                and self._has_pending_acks()
-            )
+            # A lease being released is detached in the same step that ends the pass,
+            # so a pass starting next can never run on it.
+            lease: _DrainLease | None = None
             with self._state_lock:
                 self._pass_in_flight = False
-                release = not keep or run_stop.is_set()
-            if release:
-                self._release_held_lease()
+                keep = (
+                    not stopped
+                    and result is not None
+                    and result[0] == "retry"
+                    and bool(self._pending_acks)
+                    and not run_stop.is_set()
+                )
+                if not keep:
+                    lease = self._held_lease
+                    self._held_lease = None
+            if lease is not None:
+                lease.release()
 
     def _deliver_leased(self, run_stop: threading.Event) -> tuple[_PassOutcome, bool]:
         progressed = False
@@ -1142,7 +1140,15 @@ class TTSUsageSpoolDrain:
                 self._deliver(probe)
             except Exception as exc:
                 if not isinstance(exc, self._non_retryable_errors):
-                    return ("outage", progressed)
+                    # A probe failing `max_delivery_attempts` times may be bad itself;
+                    # probe past it so adjacent bad receipts cannot block the spool.
+                    probe_attempts = self._failure_counts.get(key, 0) + 1
+                    self._failure_counts[key] = min(
+                        probe_attempts, self._max_delivery_attempts
+                    )
+                    if probe_attempts < self._max_delivery_attempts:
+                        return ("outage", progressed)
+                    continue
                 attempts = self._failure_counts.get(key, 0) + 1
                 self._failure_counts[key] = attempts
                 verdict = self._dead_letter(
@@ -1235,15 +1241,18 @@ class TTSUsageSpoolDrain:
                 except TimeoutError:
                     delay = min(self._retry_max_s, delay * 2.0)
         finally:
+            lease: _DrainLease | None = None
             with self._state_lock:
                 if run_stop is not None:
                     run_stop.set()
                     if self._active_stop is run_stop:
                         self._active_stop = None
-                in_flight = self._pass_in_flight
-            # An in-flight pass sees `run_stop` and releases the lease itself.
-            if not in_flight:
-                self._release_held_lease()
+                # An in-flight pass sees `run_stop` and releases the lease itself.
+                if not self._pass_in_flight:
+                    lease = self._held_lease
+                    self._held_lease = None
+            if lease is not None:
+                lease.release()
             if self._worker is current:
                 self._worker = None
             self._wake = None

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import dataclasses
 import errno
@@ -20,7 +21,7 @@ import uuid
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, cast, get_args
 
 import httpx
 import pytest
@@ -2377,3 +2378,314 @@ def test_timed_out_drain_returns_promptly_while_the_final_sync_is_blocked(
     finally:
         release.set()
     assert elapsed < 0.35, f"drain(0.05) overshot to {elapsed:.2f} s"
+
+
+def test_adjacent_retryable_poison_receipts_are_dead_lettered_and_unblock_the_rest(
+    tmp_path: Path,
+) -> None:
+    spool = TTSUsageSpool(tmp_path / "adjacent-poison")
+    for attempt_id in ("bad-1", "bad-2", "ok-1", "ok-2"):
+        spool.append(_report(attempt_id))
+    attempts: dict[str, int] = {}
+    delivered: list[str] = []
+
+    def deliver(report: TTSUsageReport) -> None:
+        attempts[report.attempt_id] = attempts.get(report.attempt_id, 0) + 1
+        if report.attempt_id.startswith("bad-"):
+            raise RuntimeError("corrupt row")
+        delivered.append(report.attempt_id)
+
+    async def scenario() -> None:
+        drain = TTSUsageSpoolDrain(
+            spool,
+            deliver,
+            retry_base_s=0.001,
+            retry_max_s=0.005,
+            max_delivery_attempts=3,
+        )
+        await drain.drain(timeout_s=3.0)
+
+    asyncio.run(scenario())
+    assert delivered == ["ok-1", "ok-2"], "poison receipts blocked the healthy ones"
+    rows = spool.deadletter_path.read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["attempt_id"] for line in rows] == ["bad-1", "bad-2"]
+    assert not spool.has_pending()
+    # bad-1: five passes (three probing bad-2) plus the confirming retry.
+    # bad-2: three probes, one own attempt and its confirming retry.
+    assert attempts == {"bad-1": 6, "bad-2": 5, "ok-1": 1, "ok-2": 1}
+
+
+def test_poison_receipt_with_no_healthy_receipt_behind_it_stays_pending(
+    tmp_path: Path,
+) -> None:
+    spool = TTSUsageSpool(tmp_path / "poison-tail")
+    for attempt_id in ("bad-1", "bad-2", "ok-1"):
+        spool.append(_report(attempt_id))
+    delivered: list[str] = []
+
+    def deliver(report: TTSUsageReport) -> None:
+        if report.attempt_id.startswith("bad-"):
+            raise RuntimeError("corrupt row")
+        delivered.append(report.attempt_id)
+
+    def dead_lettered() -> list[str]:
+        if not spool.deadletter_path.exists():
+            return []
+        rows = spool.deadletter_path.read_text(encoding="utf-8").splitlines()
+        return [json.loads(line)["attempt_id"] for line in rows]
+
+    async def scenario() -> None:
+        drain = TTSUsageSpoolDrain(
+            spool,
+            deliver,
+            retry_base_s=0.001,
+            retry_max_s=0.005,
+            max_delivery_attempts=3,
+        )
+        await drain.drain(timeout_s=0.5)
+        assert delivered == ["ok-1"]
+        assert dead_lettered() == ["bad-1"]
+        assert [r.attempt_id for r in spool.read_pending()] == ["bad-2"], (
+            "bad-2 was dead-lettered without a healthy receipt proving the recorder"
+        )
+        drain.enqueue(_report("ok-2"))
+        await drain.drain(timeout_s=3.0)
+
+    asyncio.run(scenario())
+    assert delivered == ["ok-1", "ok-2"]
+    assert dead_lettered() == ["bad-1", "bad-2"]
+    assert not spool.has_pending()
+
+
+@pytest.mark.parametrize("failed_calls", [63, 200])
+def test_long_outage_on_many_receipts_with_low_max_attempts_dead_letters_nothing(
+    failed_calls: int,
+    tmp_path: Path,
+) -> None:
+    spool = TTSUsageSpool(tmp_path / "long-outage")
+    expected = [f"o-{i}" for i in range(5)]
+    for attempt_id in expected:
+        spool.append(_report(attempt_id))
+    calls = 0
+    delivered: list[str] = []
+
+    def deliver(report: TTSUsageReport) -> None:
+        nonlocal calls
+        calls += 1
+        if calls <= failed_calls:
+            raise ConnectionError("recorder unreachable")
+        delivered.append(report.attempt_id)
+
+    async def scenario() -> None:
+        drain = TTSUsageSpoolDrain(
+            spool,
+            deliver,
+            retry_base_s=0.001,
+            retry_max_s=0.002,
+            max_delivery_attempts=3,
+        )
+        await drain.drain(timeout_s=10.0)
+
+    asyncio.run(scenario())
+    assert failed_calls > 5 * 3
+    assert not spool.deadletter_path.exists(), "an outage dead-lettered receipts"
+    assert sorted(delivered) == expected
+    assert len(delivered) == len(expected), "a receipt was delivered twice"
+    assert not spool.has_pending()
+
+
+class _HookedLock:
+    """A `with`-only lock that runs `after_release` each time it is released."""
+
+    def __init__(self, after_release: Callable[[], None]) -> None:
+        self._inner = threading.Lock()
+        self._after_release = after_release
+
+    def __enter__(self) -> _HookedLock:
+        self._inner.acquire()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._inner.release()
+        self._after_release()
+
+
+def _start_rival_pass(
+    drain: TTSUsageSpoolDrain,
+    entered: threading.Event,
+    results: list[tuple[str, bool]],
+) -> threading.Thread:
+    rival = threading.Thread(
+        target=lambda: results.append(drain._deliver_pass(threading.Event()))
+    )
+    rival.start()
+    deadline = time.monotonic() + 5.0
+    while not entered.is_set() and rival.is_alive() and time.monotonic() < deadline:
+        time.sleep(0.005)
+    return rival
+
+
+def test_a_pass_starting_as_another_ends_never_delivers_without_the_drain_lease(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spool = TTSUsageSpool(tmp_path / "end-pass-handoff")
+    spool.append(_report("first"))
+    rival_entered = threading.Event()
+    release_rival = threading.Event()
+    delivered: list[str] = []
+
+    def deliver(report: TTSUsageReport) -> None:
+        delivered.append(report.attempt_id)
+        if report.attempt_id == "rival":
+            rival_entered.set()
+            release_rival.wait(timeout=10.0)
+
+    drain = TTSUsageSpoolDrain(spool, deliver, auto_start=False)
+    owner = threading.current_thread()
+    rival_results: list[tuple[str, bool]] = []
+    rivals: list[threading.Thread] = []
+
+    def after_release() -> None:
+        # The first state-lock release on the owner after its pass stops being in flight.
+        if rivals or drain._pass_in_flight or threading.current_thread() is not owner:
+            return
+        spool.append(_report("rival"))
+        rivals.append(_start_rival_pass(drain, rival_entered, rival_results))
+
+    monkeypatch.setattr(drain, "_state_lock", _HookedLock(after_release))
+    try:
+        assert drain._deliver_pass(threading.Event()) == ("empty", True)
+        assert rivals, "the hook never ran"
+        with spool.try_drain_lease() as held:
+            lease_free_while_rival_delivered = held is True and rival_entered.is_set()
+    finally:
+        release_rival.set()
+        for rival in rivals:
+            rival.join(timeout=5.0)
+    assert not lease_free_while_rival_delivered, (
+        "a pass delivered while the drain lease was free for another consumer"
+    )
+    assert rival_results == [("busy", False)]
+    assert delivered == ["first"]
+    assert drain._deliver_pass(threading.Event()) == ("empty", True)
+    assert delivered == ["first", "rival"]
+    assert not spool.has_pending()
+
+
+def test_a_pass_starting_as_the_drain_stops_never_delivers_without_the_drain_lease(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = tmp_path / "run-stop-handoff"
+    spool = TTSUsageSpool(data)
+    spool.append(_report("first"))
+    real_acknowledge = spool.acknowledge
+    ack_failing = True
+
+    def acknowledge(keys: Any, *, fsync: bool = True) -> int:
+        if ack_failing:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_acknowledge(keys, fsync=fsync)
+
+    spool.acknowledge = acknowledge
+    rival_entered = threading.Event()
+    release_rival = threading.Event()
+    delivered: list[str] = []
+
+    def deliver(report: TTSUsageReport) -> None:
+        delivered.append(report.attempt_id)
+        if report.attempt_id == "rival":
+            rival_entered.set()
+            release_rival.wait(timeout=10.0)
+
+    armed = False
+    rival_results: list[tuple[str, bool]] = []
+    rivals: list[threading.Thread] = []
+
+    async def scenario() -> bool:
+        nonlocal armed, ack_failing
+        drain = TTSUsageSpoolDrain(
+            spool,
+            deliver,
+            retry_base_s=0.2,
+            retry_max_s=0.2,
+            auto_start=False,
+        )
+        loop_thread = threading.current_thread()
+
+        def after_release() -> None:
+            # The worker's teardown: its stop handle is cleared, no pass in flight.
+            if (
+                not armed
+                or rivals
+                or drain._active_stop is not None
+                or drain._pass_in_flight
+                or threading.current_thread() is not loop_thread
+            ):
+                return
+            spool.append(_report("rival"))
+            rivals.append(_start_rival_pass(drain, rival_entered, rival_results))
+
+        monkeypatch.setattr(drain, "_state_lock", _HookedLock(after_release))
+        assert drain.start()
+        await _wait_for_condition(
+            lambda: (
+                delivered == ["first"]
+                and drain._held_lease is not None
+                and not drain._pass_in_flight
+            )
+        )
+        ack_failing = False
+        armed = True
+        worker = drain._worker
+        assert worker is not None
+        worker.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await worker
+        assert rivals, "the hook never ran"
+        with spool.try_drain_lease() as held:
+            return held is True and rival_entered.is_set()
+
+    try:
+        lease_free_while_rival_delivered = asyncio.run(scenario())
+    finally:
+        release_rival.set()
+        for rival in rivals:
+            rival.join(timeout=5.0)
+    assert not lease_free_while_rival_delivered, (
+        "a pass delivered while the drain lease was free for another consumer"
+    )
+    assert rival_results == [("busy", False)]
+    assert delivered == ["first"]
+
+
+def test_valid_dispositions_match_the_disposition_type() -> None:
+    assert usage_spool._VALID_DISPOSITIONS == frozenset(
+        get_args(TTSUsageDisposition.__value__)
+    )
+
+
+@pytest.mark.parametrize("acks_pending", [False, True])
+def test_deferred_writer_reports_idle_only_with_no_pending_acknowledgements(
+    acks_pending: bool,
+    tmp_path: Path,
+) -> None:
+    spool = TTSUsageSpool(tmp_path / "writer-idle")
+    idle: list[TTSUsageSpoolDrain] = []
+    drain = TTSUsageSpoolDrain(
+        spool,
+        lambda _report: None,
+        can_deliver=lambda: False,
+        on_idle=idle.append,
+        auto_start=False,
+    )
+    if acks_pending:
+        drain._pending_acks.add(("acked-unflushed", "delivered"))
+    drain._pending_writes.append(_report("deferred"))
+    drain._writer_running = True
+    asyncio.run(drain._run_writer())
+    assert [r.attempt_id for r in spool.read_pending()] == ["deferred"]
+    assert idle == ([] if acks_pending else [drain]), (
+        "the writer reported idle with acknowledgements still pending"
+    )
