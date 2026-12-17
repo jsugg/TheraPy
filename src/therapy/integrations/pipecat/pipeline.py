@@ -4641,6 +4641,8 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         self._interrupted_contexts = _CancelledExecutions()
         self._interrupted_canonical_keys = _CancelledExecutions()
         self._canonical_reply_epochs: dict[str, int] = {}
+        self._canonical_epoch = 0
+        self._seen_canonical_interruptions: set[int] = set()
         self._interruption_epoch = 0
         self._elevenlabs_pacing_lead_s: float = _ELEVENLABS_PACING_LEAD_S
         if _uses_inference_service():
@@ -4744,15 +4746,48 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                 active.add(candidate)
         return active
 
-    def _abort_active_speech_contexts(self) -> None:
+    def _advance_canonical_epoch(self, interruption: Frame | None = None) -> None:
+        if (
+            interruption is not None
+            and id(interruption) in self._seen_canonical_interruptions
+        ):
+            self._seen_canonical_interruptions.discard(id(interruption))
+            return
+        self._canonical_epoch += 1
+        for key, epoch in list(self._canonical_reply_epochs.items()):
+            if epoch < self._canonical_epoch:
+                self._interrupted_canonical_keys.add(key)
+                self._canonical_reply_epochs.pop(key, None)
+
+    def _abort_active_speech_contexts(self, interruption: Frame | None = None) -> None:
         self._interruption_epoch += 1
-        for key in list(self._canonical_reply_epochs):
-            self._interrupted_canonical_keys.add(key)
+        self._advance_canonical_epoch(interruption)
         for ctx_id in self._active_speech_context_ids():
             self._interrupted_contexts.add(ctx_id)
             self._speech_cutoffs.add(ctx_id)
         for abort in self._speech_aborts.values():
             abort.set()
+
+    async def queue_frame(
+        self,
+        frame: Frame,
+        direction: FrameDirection = FrameDirection.DOWNSTREAM,
+        callback: FrameCallback | None = None,
+    ) -> None:
+        if direction == FrameDirection.DOWNSTREAM:
+            if isinstance(frame, InterruptionFrame):
+                self._advance_canonical_epoch()
+                self._seen_canonical_interruptions.add(id(frame))
+            else:
+                canonical_key = self._canonical_frame_key(frame)
+                if (
+                    canonical_key is not None
+                    and canonical_key not in self._interrupted_canonical_keys
+                ):
+                    self._canonical_reply_epochs.setdefault(
+                        canonical_key, self._canonical_epoch
+                    )
+        await super().queue_frame(frame, direction, callback)
 
     def _canonical_frame_key(self, frame: Frame) -> str | None:
         recovery = _canonical_reply_recovery(frame)
@@ -4845,9 +4880,11 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
 
     async def cancel(self, frame: CancelFrame) -> None:
         self._interruption_epoch += 1
+        self._canonical_epoch += 1
         self._interrupted_contexts.forget_at(frame)
         self._interrupted_canonical_keys.forget_at(frame)
         self._canonical_reply_epochs.clear()
+        self._seen_canonical_interruptions.clear()
         for abort in self._speech_aborts.values():
             abort.set()
         self._speech_aborts.clear()
@@ -4864,7 +4901,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         """Bind durable executions and release only their cancelled context."""
         if direction == FrameDirection.DOWNSTREAM:
             if isinstance(frame, InterruptionFrame):
-                self._abort_active_speech_contexts()
+                self._abort_active_speech_contexts(frame)
             if isinstance(frame, TTSSpeakFrame):
                 standalone = _standalone_tts.set(True)
                 call_epoch = _tts_call_epoch.set(self._interruption_epoch)
@@ -4939,27 +4976,23 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         if direction == FrameDirection.DOWNSTREAM:
             canonical_key = self._canonical_frame_key(frame)
             if canonical_key is not None:
-                if isinstance(frame, _CanonicalReplyStartFrame):
-                    self._canonical_reply_epochs[canonical_key] = self._interruption_epoch
-                elif (
-                    canonical_key in self._interrupted_canonical_keys
-                    or self._canonical_reply_epochs.get(canonical_key, self._interruption_epoch)
-                    != self._interruption_epoch
+                if canonical_key in self._interrupted_canonical_keys or (
+                    canonical_key in self._canonical_reply_epochs
+                    and self._canonical_reply_epochs[canonical_key] != self._canonical_epoch
                 ):
                     if isinstance(frame, _CanonicalReplyEndFrame):
                         self._canonical_reply_epochs.pop(canonical_key, None)
                     await self.push_frame(frame, direction)
                     return
+                if isinstance(frame, _CanonicalReplyStartFrame):
+                    self._canonical_reply_epochs.setdefault(
+                        canonical_key, self._canonical_epoch
+                    )
         epoch_token: Token[int | None] | None = None
         if direction == FrameDirection.DOWNSTREAM and isinstance(
             frame, (LLMFullResponseEndFrame, EndFrame, TextFrame, AggregatedTextFrame)
         ):
-            bound_epoch = (
-                self._canonical_reply_epochs.get(canonical_key, self._interruption_epoch)
-                if canonical_key is not None
-                else self._interruption_epoch
-            )
-            epoch_token = _tts_call_epoch.set(bound_epoch)
+            epoch_token = _tts_call_epoch.set(self._interruption_epoch)
         try:
             await super().process_frame(frame, direction)
         finally:
@@ -4990,14 +5023,15 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         self._execution_queue.clear()
         self._response_cancelled = False
         if boundary == "abort":
-            self._interruption_epoch += 1
-            for key in list(self._canonical_reply_epochs):
-                self._interrupted_canonical_keys.add(key)
+            if not isinstance(frame, InterruptionFrame):
+                self._interruption_epoch += 1
+                self._advance_canonical_epoch()
             self._cancelled_executions.forget_at(frame)
             self._interrupted_contexts.forget_at(frame)
             self._interrupted_canonical_keys.forget_at(frame)
             if isinstance(frame, (CancelFrame, EndFrame)):
                 self._canonical_reply_epochs.clear()
+                self._seen_canonical_interruptions.clear()
             producers = [
                 producer
                 for work in self._context_native_work.values()
