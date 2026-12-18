@@ -11150,6 +11150,8 @@ class _ForegroundReplyFinalizer(FrameProcessor):
 
     async def retire_released_before_provider(self) -> None:
         """Suppress late provider frames for a released stream before InterruptionFrame cancels it."""
+        if not self._active or self._request is None or not self._released(self._request):
+            return
         stop = await self._retire_released()
         if stop is not None:
             self._pending_released_stop = stop
