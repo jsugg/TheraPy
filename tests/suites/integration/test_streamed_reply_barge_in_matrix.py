@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import sqlite3
 import threading
 import uuid
 from collections.abc import Mapping
@@ -93,7 +94,7 @@ def _spoken_samples(text: str) -> np.ndarray[Any, np.dtype[np.float32]]:
 def _run_cell(
     monkeypatch: pytest.MonkeyPatch, mode: str, capture: str, source: str, window: str,
     *, provider: str | None = None, data_dir: Path | None = None,
-    interference: str | None = None,
+    interference: str | None = None, withdraw_failures: int = 0,
 ) -> _Outcome:
     streamed = mode != "off"
     production = None
@@ -118,6 +119,18 @@ def _run_cell(
         monkeypatch.setattr(pipeline.BotTextRelay, "__init__", remember_relay)
     outcome = _Outcome()
     holds: dict[str, Any] = {}
+    withdrawals = 0
+    if withdraw_failures:
+        real_withdraw = pipeline.MemoryStoreReplyStreams.withdraw
+
+        def withdraw(self: pipeline.MemoryStoreReplyStreams, stream: Any) -> bool:
+            nonlocal withdrawals
+            withdrawals += 1
+            if withdrawals <= withdraw_failures:
+                raise sqlite3.OperationalError("database is locked")
+            return real_withdraw(self, stream)
+
+        monkeypatch.setattr(pipeline.MemoryStoreReplyStreams, "withdraw", withdraw)
     stopped_at_ms = 0
     interrupted = asyncio.Event()
     resume_audio = asyncio.Event()
@@ -526,6 +539,19 @@ def _run_cell(
             ),
             "the next answer shown",
         )
+        if withdraw_failures:
+            store = MemoryStore()
+            answered = (turn, later) if source == "audio_turn" else (turn,)
+            await _until(
+                lambda: all(
+                    (intake := store.voice_intake(cid, include_pcm=False)) is not None
+                    and intake.state == "completed"
+                    for cid in answered
+                ),
+                "the follow-up settled every recording it answered",
+            )
+            assert withdrawals == withdraw_failures + 1
+            assert len(scene.requests) == 2
 
     streaming._streaming_scene(  # pyright: ignore[reportPrivateUsage]
         monkeypatch, mode, script,
@@ -1057,3 +1083,116 @@ def test_barge_in_arriving_during_final_settlement_delivers_both_replies(
         interference="cut_during_settle",
     )
     _check_voice_barge_in(mode, source, "synthesizing_written", outcome)
+
+
+@pytest.mark.parametrize(
+    ("mode", "capture", "source"),
+    [
+        ("ptt", "manual", "audio_turn"),
+        ("on", "hands_free", "audio_turn"),
+        ("on", "hands_free", "user_speaking"),
+    ],
+)
+@pytest.mark.usefixtures("fixed_session_artifacts")
+def test_barge_in_during_bind_displays_both_answers_without_leaving_audio_pending(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, mode: str, capture: str, source: str,
+) -> None:
+    turn = f"first-{uuid.uuid4().hex}"
+    later = f"later-{turn}"
+    binding, release_bind, interrupted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    speaking, release_voice = asyncio.Event(), asyncio.Event()
+    relayed_transcripts: list[dict[str, Any]] = []
+    archivers: list[pipeline.AssistantVoiceArchiver] = []
+    real_push = pipeline.BotTextRelay.push_frame
+    real_archive = pipeline.AssistantVoiceArchiver.process_frame
+    voice_type = streaming._StreamingTestTTS  # pyright: ignore[reportPrivateUsage]
+    real_voice = voice_type.process_frame
+
+    async def push_frame(
+        self: pipeline.BotTextRelay, frame: Frame,
+        direction: FrameDirection = FrameDirection.DOWNSTREAM,
+    ) -> None:
+        if isinstance(frame, pipeline._BindSynthesisTurnFrame) and not binding.is_set():  # pyright: ignore[reportPrivateUsage]
+            binding.set()
+            await release_bind.wait()
+        if (
+            isinstance(frame, OutputTransportMessageUrgentFrame)
+            and frame.message.get("type") == "transcript" and frame.message.get("text") == (S1 + S2).strip()
+        ):
+            relayed_transcripts.append(dict(frame.message))
+        await real_push(self, frame, direction)
+
+    async def process_archive(
+        self: pipeline.AssistantVoiceArchiver, frame: Frame, direction: FrameDirection,
+    ) -> None:
+        await real_archive(self, frame, direction)
+        if isinstance(frame, InterruptionFrame):
+            archivers.append(self)
+            interrupted.set()
+
+    async def process_voice(self: Any, frame: Frame, direction: FrameDirection) -> None:
+        if isinstance(frame, LLMTextFrame) and frame.text == S1:
+            speaking.set()
+            await release_voice.wait()
+        await real_voice(self, frame, direction)
+
+    monkeypatch.setattr(pipeline.BotTextRelay, "push_frame", push_frame)
+    monkeypatch.setattr(pipeline.AssistantVoiceArchiver, "process_frame", process_archive)
+    monkeypatch.setattr(voice_type, "process_frame", process_voice)
+
+    async def script(scene: Any) -> None:
+        await scenario._deliver_audio_turn(  # pyright: ignore[reportPrivateUsage]
+            scene.handler, scene.transport, turn, capture_mode=capture,
+        )
+        scene.gate.set()
+        try:
+            await _until(speaking.is_set, "the first words at the voice")
+            await _until(binding.is_set, "the committed reply at the bind")
+            await streaming._talk_over(scene, later, source)  # pyright: ignore[reportPrivateUsage]
+            await _until(interrupted.is_set, "the interruption at the archiver")
+        finally:
+            release_bind.set()
+            release_voice.set()
+        await _until(lambda: bool(relayed_transcripts), "the first transcript at the relay")
+        [transcript] = relayed_transcripts
+        assert transcript["audio_pending"] is False
+        assert transcript["_audio_claim"] is None
+        await _until(lambda: (S1 + S2).strip() in _shown_texts(), "the first transcript shown")
+        archiver = archivers[-1]
+        await _until(lambda: not archiver.answer_pending, "the archive cleared the first reply")
+        if source == "user_speaking":
+            await asyncio.sleep(pipeline.USER_FLOOR_CONFIRMED_S)
+        await streaming._finish_recording(scene, later, source)  # pyright: ignore[reportPrivateUsage]
+        await _until(lambda: streaming._LATER_REPLY in _shown_texts(), "the follow-up shown")  # pyright: ignore[reportPrivateUsage]
+        await _until(lambda: not archiver.answer_pending, "the archive cleared the follow-up")
+        assert not archiver._contexts  # pyright: ignore[reportPrivateUsage]
+        assert not archiver._awaiting_bind  # pyright: ignore[reportPrivateUsage]
+        assert not archiver._pending_transcripts  # pyright: ignore[reportPrivateUsage]
+
+    streaming._streaming_scene(  # pyright: ignore[reportPrivateUsage]
+        monkeypatch, mode, script, words=[S1 + streaming._S2_HEAD, _S2_REST],  # pyright: ignore[reportPrivateUsage]
+        later_words=[streaming._LATER_REPLY],  # pyright: ignore[reportPrivateUsage]
+    )
+    first, follow_up = streaming._stored_assistant(turn)  # pyright: ignore[reportPrivateUsage]
+    assert (first["text"], follow_up["text"]) == ((S1 + S2).strip(), streaming._LATER_REPLY)  # pyright: ignore[reportPrivateUsage]
+    store = MemoryStore()
+    intake = store.voice_intake(turn, include_pcm=False)
+    assert intake is not None
+    assert intake.state == "completed"
+    [audio] = streaming._rows(store, "SELECT audio_path FROM turns WHERE id = ?", (first["id"],))  # pyright: ignore[reportPrivateUsage]
+    assert audio["audio_path"] is None
+
+
+@pytest.mark.parametrize("source", ["audio_turn", "typed"])
+@pytest.mark.parametrize("withdraw_failures", [2, 3])
+@pytest.mark.usefixtures("fixed_session_artifacts")
+def test_follow_up_dispatches_once_when_withdrawing_the_reservation_needs_retries(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, source: str, withdraw_failures: int,
+) -> None:
+    outcome = _run_cell(
+        monkeypatch, "ptt", "manual", source, "reserving_late", withdraw_failures=withdraw_failures,
+    )
+    if source == "typed":
+        _check_typed("ptt", "reserving_late", outcome)
+    else:
+        _check_voice_barge_in("ptt", source, "reserving_late", outcome)
