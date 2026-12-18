@@ -3984,3 +3984,77 @@ def test_orphan_withdrawer_does_not_drop_entries_above_64() -> None:
         time.sleep(0.02)
 
     assert completed == {f"stream-{idx}" for idx in range(total)}
+
+
+def test_enospc_during_orphan_handoff_still_enqueues_and_withdraws_after_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If creating the pending-withdrawal marker fails with ENOSPC during teardown,
+    the stream handle must not be dropped without enqueuing; once space returns and
+    the SQLite lock releases, the reservation must still be withdrawn."""
+    import errno
+    from collections.abc import Generator
+    from contextlib import contextmanager
+
+    rig = _rig(tmp_path)
+
+    async def capture(frame: Frame, direction: FrameDirection = DOWN) -> None:
+        del frame, direction
+
+    monkeypatch.setattr(rig.relay, "push_frame", capture)
+    db_path = rig.store.db_path
+    real_connect = rig.store._connect  # pyright: ignore[reportPrivateUsage]
+
+    @contextmanager
+    def short_timeout_connect() -> Generator[sqlite3.Connection]:
+        with real_connect() as conn:
+            conn.execute("PRAGMA busy_timeout = 50")
+            yield conn
+
+    monkeypatch.setattr(rig.store, "_connect", short_timeout_connect)
+
+    disk_full = True
+    real_note = rig.store.note_pending_reply_stream_withdrawal
+
+    def flaky_note(
+        stream_id: str,
+        *,
+        publisher_owner: str,
+        lease_epoch: int,
+        owner_generation: str,
+    ) -> None:
+        if disk_full:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real_note(
+            stream_id,
+            publisher_owner=publisher_owner,
+            lease_epoch=lease_epoch,
+            owner_generation=owner_generation,
+        )
+
+    monkeypatch.setattr(rig.store, "note_pending_reply_stream_withdrawal", flaky_note)
+    blocker = sqlite3.connect(db_path, isolation_level=None)
+
+    async def drive() -> None:
+        await rig.relay.process_frame(_start(), DOWN)
+        await rig.relay.process_frame(LLMTextFrame(text=S1 + _S2_HEAD), DOWN)
+        blocker.execute("BEGIN IMMEDIATE")
+        await rig.relay.process_frame(_end(), DOWN)
+        await rig.relay.process_frame(EndFrame(), DOWN)
+
+    try:
+        asyncio.run(drive())
+    finally:
+        disk_full = False
+        with suppress(sqlite3.Error):
+            blocker.execute("ROLLBACK")
+        with suppress(sqlite3.Error):
+            blocker.close()
+
+    deadline = time.monotonic() + 5.0
+    while rig.store.active_reply_streams(rig.session_id) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert rig.store.active_reply_streams(rig.session_id) == []
+    promoted = rig.store.reap_dead_reply_streams(now=time.time() + 60.0, queue_display=False)
+    assert promoted == []
+    assert _assistant_turns(rig.store, rig.session_id) == []

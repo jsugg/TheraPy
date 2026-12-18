@@ -2768,8 +2768,11 @@ class DataSovereignty:
 
     def _delete_private_files_and_backups(self) -> None:
         """Remove non-database private artifacts and migration backups."""
+        from therapy.memory.store import PENDING_STREAM_WITHDRAWALS_DIR
+
         self._remove_private_files()
         shutil.rmtree(self.data_dir / ".owner-keys", ignore_errors=True)
+        shutil.rmtree(self.data_dir / PENDING_STREAM_WITHDRAWALS_DIR, ignore_errors=True)
         with self._connect() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute("DROP TABLE IF EXISTS owner_restore_generation")

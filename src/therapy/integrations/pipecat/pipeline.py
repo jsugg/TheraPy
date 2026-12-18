@@ -429,7 +429,7 @@ from therapy.voice.recovery_policy import (
     ReplyAudioProgress,
     voice_commit_wait_s,
 )
-from therapy.write_fence import writes_permitted
+from therapy.write_fence import DurableWritesRevoked, writes_permitted
 
 if TYPE_CHECKING:
     from faster_whisper import Segment, WhisperModel
@@ -12181,6 +12181,8 @@ def _withdraw_active_sync(
 ) -> bool:
     try:
         withdraw()
+    except DurableWritesRevoked:
+        return True
     except Exception as error:
         emit_event(
             "voice.reply_stream",
@@ -12202,12 +12204,23 @@ def _detached_withdraw_callable(
     """Detach withdrawal from `MemoryStoreReplyStreams` closures that may capture a loop."""
     if isinstance(publisher, MemoryStoreReplyStreams):
         store = publisher._store  # pyright: ignore[reportPrivateUsage]
-        store.note_pending_reply_stream_withdrawal(
-            active.stream_id,
-            publisher_owner=active.publisher_owner,
-            lease_epoch=active.lease_epoch,
-            owner_generation=active.owner_generation,
-        )
+        try:
+            store.note_pending_reply_stream_withdrawal(
+                active.stream_id,
+                publisher_owner=active.publisher_owner,
+                lease_epoch=active.lease_epoch,
+                owner_generation=active.owner_generation,
+            )
+        except OSError as error:
+            emit_event(
+                "voice.reply_stream",
+                severity=logging.ERROR,
+                component="voice",
+                operation="note_pending_withdrawal",
+                outcome="error",
+                error_type=type(error).__name__,
+                owned_failure=True,
+            )
 
         def _withdraw_from_store() -> bool:
             if not store.db_path.exists():
@@ -12278,17 +12291,19 @@ def _schedule_orphan_stream_withdrawal(
 ) -> None:
     """Keep withdrawing an uncommitted reservation after its relay has torn down,
     holding only the store and frozen stream metadata so closed loops are never retained."""
-    if publisher is None:
+    if publisher is None or not writes_permitted():
         return
     with stream.lock:
         active = stream.stream
         if stream.finalized or active is None:
             return
+        try:
+            withdraw = _detached_withdraw_callable(publisher, active)
+        except DurableWritesRevoked:
+            return
+        _ORPHAN_STREAM_WITHDRAWER.enqueue(active.stream_id, withdraw, pc_id=pc_id)
         stream.finalized = True
         stream.stream = None
-    _ORPHAN_STREAM_WITHDRAWER.enqueue(
-        active.stream_id, _detached_withdraw_callable(publisher, active), pc_id=pc_id
-    )
 
 
 class BotTextRelay(FrameProcessor):
@@ -13226,13 +13241,13 @@ class BotTextRelay(FrameProcessor):
                 if self._called_off is pending:
                     self._called_off = None
             else:
+                _schedule_orphan_stream_withdrawal(
+                    self._reply_streams, pending, pc_id=self._pc_id
+                )
                 if pending in self._pending_withdrawals:
                     self._pending_withdrawals.remove(pending)
                 if self._called_off is pending:
                     self._called_off = None
-                _schedule_orphan_stream_withdrawal(
-                    self._reply_streams, pending, pc_id=self._pc_id
-                )
 
     async def cleanup(self) -> None:
         await self._withdraw_stream()

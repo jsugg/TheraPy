@@ -10528,7 +10528,7 @@ def _materialize_reply_stream(
     )
 
 
-_PENDING_STREAM_WITHDRAWALS_DIR: Final = ".pending-stream-withdrawals"
+PENDING_STREAM_WITHDRAWALS_DIR: Final = ".pending-stream-withdrawals"
 
 
 def _pending_withdrawal_marker(
@@ -10542,15 +10542,22 @@ def _pending_withdrawal_marker(
         f"{stream_id}\0{publisher_owner}\0{lease_epoch}\0{owner_generation}".encode(),
         digest_size=16,
     ).hexdigest()
-    return data_dir.resolve() / _PENDING_STREAM_WITHDRAWALS_DIR / digest
+    return data_dir.resolve() / PENDING_STREAM_WITHDRAWALS_DIR / digest
 
 
 def _note_pending_stream_withdrawal(marker: Path) -> None:
-    if not marker.parent.parent.exists():
-        return
-    marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    descriptor = os.open(marker, os.O_WRONLY | os.O_CREAT, 0o600)
-    os.close(descriptor)
+    with write_fence.durable():
+        try:
+            os.mkdir(marker.parent, 0o700)
+        except FileExistsError:
+            pass
+        except FileNotFoundError:
+            return
+        try:
+            descriptor = os.open(marker, os.O_WRONLY | os.O_CREAT, 0o600)
+        except FileNotFoundError:
+            return
+        os.close(descriptor)
 
 
 def _is_pending_stream_withdrawal(marker: Path) -> bool:
