@@ -23327,6 +23327,7 @@ async def run_bot(
                 notes_allowed=lambda: active_style != "short_clear",
                 typed_request_arrived=_a_typed_request_arrived,
                 barged_in=barge_ins.take,
+                prior_barged_in=barge_ins.remembered,
                 is_generation_open=reply_ledger.is_settling_or_delivering,
                 has_pending_delivery=reply_ledger.has_pending_context_delivery,
                 active_later_http_turns=lambda after_pseq: run_in_thread(
