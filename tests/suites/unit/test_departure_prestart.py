@@ -59,6 +59,39 @@ def test_departure_uses_only_its_frozen_actual_predecessor(
     asyncio.run(_exercise_departure(case, monkeypatch, data_dir))
 
 
+def test_expired_follower_cannot_start_when_predecessor_expires_in_same_pass(
+    monkeypatch: pytest.MonkeyPatch,
+    data_dir: Path,
+) -> None:
+    """When both an active predecessor A and its queued unstarted follower B expire in the
+    same scheduler pass, B must expire before A is cancelled so cancelling A cannot unblock
+    and publish the already-expired B."""
+    real_expire = MemoryStore.expire_voice_reply_recovery
+
+    def slow_unstarted_expire(
+        self: MemoryStore,
+        assistant_turn_id: int,
+        *,
+        claim_token: str,
+        permanent: bool,
+        retry_delay: float,
+        count_unstarted: int | None = None,
+    ) -> bool:
+        if count_unstarted is not None:
+            time.sleep(0.05)
+        return real_expire(
+            self,
+            assistant_turn_id,
+            claim_token=claim_token,
+            permanent=permanent,
+            retry_delay=retry_delay,
+            count_unstarted=count_unstarted,
+        )
+
+    monkeypatch.setattr(MemoryStore, "expire_voice_reply_recovery", slow_unstarted_expire)
+    asyncio.run(_exercise_departure("no-progress", monkeypatch, data_dir))
+
+
 async def _exercise_departure(
     case: Literal["frozen", "named-later", "no-progress"],
     monkeypatch: pytest.MonkeyPatch,

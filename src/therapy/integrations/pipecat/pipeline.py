@@ -24737,7 +24737,8 @@ async def run_bot(
         now: float,
         *,
         lapsed: bool = False,
-    ) -> None:
+        retire: bool = True,
+    ) -> bool:
         """End one reply voice's attempt here and in the store: its clock expired, or its
         hold lapsed (`lapsed`, B3). One that never started is counted as it ends, in the
         store's claim-fenced update (B2), and its pipeline retires (B4), unless its
@@ -24847,8 +24848,10 @@ async def run_bot(
                     session_id=recovery.session_id,
                 )
         _voiced(recovery.assistant_turn_id, recovery.claim_token)
-        if expired and retires:
+        should_retire = expired and retires
+        if should_retire and retire:
             await _retire_the_pipeline()
+        return should_retire
 
     async def _claim_on_scheduler[**P, T](
         operation: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs,
@@ -24895,14 +24898,23 @@ async def run_bot(
             # if it never started: a lapse never recycles it silently (B3).
             settling_claims_until.update(lapsed)
             try:
-                for recovery, reply_clock in active_reply_recoveries.copy().values():
+                lapsed_recoveries = [
+                    (recovery, reply_clock)
+                    for recovery, reply_clock in active_reply_recoveries.copy().values()
                     if (
                         recovery.claim_token in lapsed
                         and recovery.claim_token not in claim_holds.claims()
-                    ):
-                        await _expire_the_voice(
-                            recovery, reply_clock, time.monotonic(), lapsed=True
-                        )
+                    )
+                ]
+                retire_after_lapsed = False
+                for recovery, reply_clock in sorted(
+                    lapsed_recoveries, key=lambda item: not item[1].on_its_way
+                ):
+                    retire_after_lapsed |= await _expire_the_voice(
+                        recovery, reply_clock, time.monotonic(), lapsed=True, retire=False
+                    )
+                if retire_after_lapsed:
+                    await _retire_the_pipeline()
                 # Read under the lock, so a hold taken again meanwhile keeps its claim.
                 await _end_claims(lambda: frozenset(lapsed) - claim_holds.claims(), "hold")
             finally:
@@ -24968,8 +24980,15 @@ async def run_bot(
             )
             or (synthesizer_degraded and reply_clock.on_its_way)
         ]
-        for recovery, reply_clock in expired_recoveries:
-            await _expire_the_voice(recovery, reply_clock, now)
+        retire_after_expired = False
+        for recovery, reply_clock in sorted(
+            expired_recoveries, key=lambda item: not item[1].on_its_way
+        ):
+            retire_after_expired |= await _expire_the_voice(
+                recovery, reply_clock, now, retire=False
+            )
+        if retire_after_expired:
+            await _retire_the_pipeline()
         if _claims_nothing_more():
             return
         if (
