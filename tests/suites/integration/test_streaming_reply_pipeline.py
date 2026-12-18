@@ -3806,3 +3806,146 @@ def test_bot_text_relay_cleanup_joins_retry_task_and_transfers_pending_withdrawa
     )
     assert promoted == []
     assert _assistant_turns(rig.store, rig.session_id) == []
+
+
+def test_reaper_honors_pending_withdrawal_when_lock_outlasts_lease_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a SQLite writer lock outlasts both `EndFrame` retries and the stream lease,
+    and the reaper acquires the writer lock first right after unlock, the reaper must
+    delete the pending withdrawal instead of publishing S1 as an assistant turn."""
+    from collections.abc import Generator
+    from contextlib import contextmanager
+    from dataclasses import replace as dc_replace
+
+    ended: list[tuple[int, bool]] = []
+    rig = _rig(tmp_path, reply_ended=lambda gen, ok: ended.append((gen, ok)))
+
+    async def capture(frame: Frame, direction: FrameDirection = DOWN) -> None:
+        del frame, direction
+
+    monkeypatch.setattr(rig.relay, "push_frame", capture)
+    db_path = rig.store.db_path
+    real_connect = rig.store._connect  # pyright: ignore[reportPrivateUsage]
+
+    @contextmanager
+    def short_timeout_connect() -> Generator[sqlite3.Connection]:
+        with real_connect() as conn:
+            conn.execute("PRAGMA busy_timeout = 50")
+            yield conn
+
+    monkeypatch.setattr(rig.store, "_connect", short_timeout_connect)
+    import threading
+
+    blocker = sqlite3.connect(db_path, isolation_level=None)
+    reaper_done = threading.Event()
+    real_withdraw_active_sync = pipeline._withdraw_active_sync  # pyright: ignore[reportPrivateUsage]
+
+    def gated_withdraw_active_sync(
+        withdraw: Callable[[], bool], *, pc_id: str
+    ) -> bool:
+        reaper_done.wait(timeout=5.0)
+        return real_withdraw_active_sync(withdraw, pc_id=pc_id)
+
+    monkeypatch.setattr(pipeline, "_withdraw_active_sync", gated_withdraw_active_sync)
+
+    async def drive() -> None:
+        await rig.relay.process_frame(_start(), DOWN)
+        await rig.relay.process_frame(LLMTextFrame(text=S1 + _S2_HEAD), DOWN)
+        stream = rig.relay._stream  # pyright: ignore[reportPrivateUsage]
+        assert stream is not None
+        assert stream.stream is not None
+        stream.stream = dc_replace(stream.stream, lease_expires_at=time.time() - 5.0)
+        blocker.execute("BEGIN IMMEDIATE")
+        await rig.relay.process_frame(_end(), DOWN)
+        await rig.relay.process_frame(EndFrame(), DOWN)
+
+    try:
+        asyncio.run(drive())
+        assert len(rig.store.active_reply_streams(rig.session_id)) == 1
+        blocker.execute("ROLLBACK")
+        blocker.close()
+        promoted = rig.store.reap_dead_reply_streams(
+            now=time.time() + 60.0, queue_display=False,
+        )
+    finally:
+        reaper_done.set()
+        with suppress(sqlite3.Error):
+            blocker.execute("ROLLBACK")
+        with suppress(sqlite3.Error):
+            blocker.close()
+
+    assert promoted == []
+    assert rig.store.active_reply_streams(rig.session_id) == []
+    assert _assistant_turns(rig.store, rig.session_id) == []
+
+
+def test_orphan_withdrawal_does_not_retain_closed_event_loop(tmp_path: Path) -> None:
+    """An orphan withdrawal still retrying under a SQLite lock must hold zero strong
+    references to the closed event loop (even when the publisher's callbacks close over
+    that loop), so the loop is garbage-collected immediately and the reservation is still
+    withdrawn once the lock releases."""
+    import gc
+    import weakref
+    from collections.abc import Generator
+    from contextlib import contextmanager
+
+    store = MemoryStore(tmp_path)
+    db_path = store.db_path
+    blocker = sqlite3.connect(db_path, isolation_level=None)
+    session_id = ""
+
+    def run_on_ephemeral_loop() -> weakref.ref[asyncio.AbstractEventLoop]:
+        nonlocal session_id
+        rig = _rig(tmp_path)
+        session_id = rig.session_id
+        loop = asyncio.new_event_loop()
+        loop_ref = weakref.ref(loop)
+
+        async def capture(frame: Frame, direction: FrameDirection = DOWN) -> None:
+            del frame, direction
+
+        rig.relay.push_frame = capture
+        real_connect = rig.store._connect  # pyright: ignore[reportPrivateUsage]
+
+        @contextmanager
+        def short_timeout_connect() -> Generator[sqlite3.Connection]:
+            with real_connect() as conn:
+                conn.execute("PRAGMA busy_timeout = 50")
+                yield conn
+
+        rig.store._connect = short_timeout_connect  # type: ignore[method-assign]
+        publisher = rig.relay._reply_streams  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(publisher, pipeline.MemoryStoreReplyStreams)
+        # Mirror run_bot, where the publisher's committed callback closes over the loop.
+        publisher._committed = lambda *_args, _loop=loop: None  # type: ignore[assignment]
+
+        async def drive() -> None:
+            await rig.relay.process_frame(_start(), DOWN)
+            await rig.relay.process_frame(LLMTextFrame(text=S1 + _S2_HEAD), DOWN)
+            blocker.execute("BEGIN IMMEDIATE")
+            await rig.relay.process_frame(_end(), DOWN)
+            await rig.relay.process_frame(EndFrame(), DOWN)
+
+        try:
+            loop.run_until_complete(drive())
+        finally:
+            loop.close()
+        return loop_ref
+
+    try:
+        loop_ref = run_on_ephemeral_loop()
+        gc.collect()
+        gc.collect()
+        assert loop_ref() is None, "closed event loop was retained by orphan withdrawal"
+    finally:
+        with suppress(sqlite3.Error):
+            blocker.execute("ROLLBACK")
+        with suppress(sqlite3.Error):
+            blocker.close()
+
+    deadline = time.monotonic() + 5.0
+    while store.active_reply_streams(session_id) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert store.active_reply_streams(session_id) == []
+    assert _assistant_turns(store, session_id) == []

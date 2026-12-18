@@ -7687,33 +7687,48 @@ class MemoryStore:
             return []
         if session_id is None:
             rows = connection.execute(
-                "SELECT publisher_owner, lease_expires_at FROM active_reply_streams"
+                "SELECT stream_id, publisher_owner, lease_epoch, owner_generation, lease_expires_at "
+                "FROM active_reply_streams"
             ).fetchall()
         else:
             rows = connection.execute(
-                "SELECT publisher_owner, lease_expires_at FROM active_reply_streams "
-                "WHERE session_id = ?",
+                "SELECT stream_id, publisher_owner, lease_epoch, owner_generation, lease_expires_at "
+                "FROM active_reply_streams WHERE session_id = ?",
                 (session_id,),
             ).fetchall()
         if not rows:
             return []
         wall_now = time.time() if now is None else now
         if not any(
-            cast(float, row["lease_expires_at"]) <= wall_now
+            _is_pending_stream_withdrawal(
+                _pending_withdrawal_key(
+                    self.data_dir,
+                    cast(str, row["stream_id"]),
+                    cast(str, row["publisher_owner"]),
+                    cast(int, row["lease_epoch"]),
+                    cast(str, row["owner_generation"]),
+                )
+            )
+            or cast(float, row["lease_expires_at"]) <= wall_now
             or not publisher_alive(self.data_dir, cast(str, row["publisher_owner"]))
             for row in rows
         ):
             return []
         account_id = account_for_root(self.data_dir)
+        cleared: list[tuple[str, str, str, int, str]] = []
         with _voice_write(connection):
-            return _reap_dead_reply_streams(
+            reaped = _reap_dead_reply_streams(
                 connection,
                 self.data_dir,
                 session_id=session_id,
                 queue_display=queue_display,
                 account_id=account_id,
                 now=now,
+                cleared_withdrawals=cleared,
             )
+        for key in cleared:
+            _clear_pending_stream_withdrawal(key)
+        return reaped
 
     def _has_pending_assistant_commits(self, *, session_id: str | None = None) -> bool:
         with self._connect() as connection:
@@ -8396,6 +8411,22 @@ class MemoryStore:
                     promoted.append(result)
                 return result
 
+    def note_pending_reply_stream_withdrawal(
+        self,
+        stream_id: str,
+        *,
+        publisher_owner: str,
+        lease_epoch: int,
+        owner_generation: str,
+    ) -> None:
+        """Record that this publisher is withdrawing `stream_id` so the reaper deletes
+        the reservation instead of promoting it if the reaper acquires the write lock first."""
+        _note_pending_stream_withdrawal(
+            _pending_withdrawal_key(
+                self.data_dir, stream_id, publisher_owner, lease_epoch, owner_generation
+            )
+        )
+
     def withdraw_reply_stream(
         self,
         stream_id: str,
@@ -8407,13 +8438,19 @@ class MemoryStore:
         """Drop a live stream under CAS with no turn committed from it: the turns it
         answered stay unanswered, their intakes still under their claims. Whether it was
         still this publisher's to drop."""
+        key = _pending_withdrawal_key(
+            self.data_dir, stream_id, publisher_owner, lease_epoch, owner_generation
+        )
+        _note_pending_stream_withdrawal(key)
         with self._connect() as connection, _voice_write(connection):
             deleted = connection.execute(
                 "DELETE FROM active_reply_streams WHERE stream_id = ? AND publisher_owner = ? "
                 "AND lease_epoch = ? AND owner_generation = ?",
                 (stream_id, publisher_owner, lease_epoch, owner_generation),
             )
-            return deleted.rowcount == 1
+            result = deleted.rowcount == 1
+        _clear_pending_stream_withdrawal(key)
+        return result
 
     def takeover_reply_stream(
         self,
@@ -8428,6 +8465,18 @@ class MemoryStore:
         now: float | None = None,
     ) -> PromotedStream | None:
         """Promote a confirmed dead or expired stream under `(owner, lease_epoch, generation)` CAS."""
+        withdrawal_key = _pending_withdrawal_key(
+            self.data_dir, stream_id, publisher_owner, lease_epoch, owner_generation
+        )
+        if _is_pending_stream_withdrawal(withdrawal_key):
+            with self._connect() as connection, _voice_write(connection):
+                connection.execute(
+                    "DELETE FROM active_reply_streams WHERE stream_id = ? AND publisher_owner = ? "
+                    "AND lease_epoch = ? AND owner_generation = ?",
+                    (stream_id, publisher_owner, lease_epoch, owner_generation),
+                )
+            _clear_pending_stream_withdrawal(withdrawal_key)
+            return None
         account_id = account_for_root(self.data_dir)
         with self._promoted_commits(deliver=deliver_commits) as promoted:
             with self._connect() as connection, _voice_write(connection):
@@ -10464,6 +10513,44 @@ def _materialize_reply_stream(
     )
 
 
+_PENDING_STREAM_WITHDRAWALS_LOCK: Final = threading.Lock()
+_PENDING_STREAM_WITHDRAWALS: Final[dict[tuple[str, str, str, int, str], None]] = {}
+_PENDING_STREAM_WITHDRAWALS_MAX: Final = 256
+
+
+def _pending_withdrawal_key(
+    data_dir: Path,
+    stream_id: str,
+    publisher_owner: str,
+    lease_epoch: int,
+    owner_generation: str,
+) -> tuple[str, str, str, int, str]:
+    return (
+        os.path.abspath(os.fspath(data_dir)),
+        stream_id,
+        publisher_owner,
+        lease_epoch,
+        owner_generation,
+    )
+
+
+def _note_pending_stream_withdrawal(key: tuple[str, str, str, int, str]) -> None:
+    with _PENDING_STREAM_WITHDRAWALS_LOCK:
+        _PENDING_STREAM_WITHDRAWALS[key] = None
+        while len(_PENDING_STREAM_WITHDRAWALS) > _PENDING_STREAM_WITHDRAWALS_MAX:
+            del _PENDING_STREAM_WITHDRAWALS[next(iter(_PENDING_STREAM_WITHDRAWALS))]
+
+
+def _clear_pending_stream_withdrawal(key: tuple[str, str, str, int, str]) -> None:
+    with _PENDING_STREAM_WITHDRAWALS_LOCK:
+        _PENDING_STREAM_WITHDRAWALS.pop(key, None)
+
+
+def _is_pending_stream_withdrawal(key: tuple[str, str, str, int, str]) -> bool:
+    with _PENDING_STREAM_WITHDRAWALS_LOCK:
+        return key in _PENDING_STREAM_WITHDRAWALS
+
+
 def _reap_dead_reply_streams(
     connection: sqlite3.Connection,
     data_dir: Path,
@@ -10474,6 +10561,7 @@ def _reap_dead_reply_streams(
     account_id: str | None = None,
     now: float | None = None,
     promoted: list[PromotedStream] | None = None,
+    cleared_withdrawals: list[tuple[str, str, str, int, str]] | None = None,
 ) -> list[PromotedStream]:
     """Promote dead or expired `active_reply_streams` rows inside the write lock.
 
@@ -10507,7 +10595,22 @@ def _reap_dead_reply_streams(
     results: list[PromotedStream] = []
     resolved_account: str | None = account_id
     for row in rows:
+        stream_id = cast(str, row["stream_id"])
         owner = cast(str, row["publisher_owner"])
+        lease_epoch = cast(int, row["lease_epoch"])
+        generation = cast(str, row["owner_generation"])
+        withdrawal_key = _pending_withdrawal_key(
+            data_dir, stream_id, owner, lease_epoch, generation
+        )
+        if _is_pending_stream_withdrawal(withdrawal_key):
+            connection.execute(
+                "DELETE FROM active_reply_streams WHERE stream_id = ? AND publisher_owner = ? "
+                "AND lease_epoch = ? AND owner_generation = ?",
+                (stream_id, owner, lease_epoch, generation),
+            )
+            if cleared_withdrawals is not None:
+                cleared_withdrawals.append(withdrawal_key)
+            continue
         expired = cast(float, row["lease_expires_at"]) <= wall_now
         alive = publisher_alive(data_dir, owner)
         if alive and not expired:
@@ -10517,11 +10620,11 @@ def _reap_dead_reply_streams(
         item = _materialize_reply_stream(
             connection,
             data_dir,
-            stream_id=cast(str, row["stream_id"]),
+            stream_id=stream_id,
             account_id=resolved_account,
             publisher_owner=owner,
-            lease_epoch=cast(int, row["lease_epoch"]),
-            expected_owner_generation=cast(str, row["owner_generation"]),
+            lease_epoch=lease_epoch,
+            expected_owner_generation=generation,
             takeover=True,
             interrupted_reason="publisher_lost" if not alive else "lease_expired",
             queue_display=queue_display,

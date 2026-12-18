@@ -12176,69 +12176,124 @@ class _ReplyStreamHandle:
         return not self.closed and not self.called_off
 
 
-_ORPHAN_STREAM_WITHDRAWALS: Final[
-    WeakKeyDictionary[asyncio.AbstractEventLoop, set[asyncio.Task[None]]]
-] = WeakKeyDictionary()
+_ORPHAN_WITHDRAWALS_MAX: Final = 64
 
 
-def _withdraw_handle_sync(
-    publisher: ReplyStreamPublisher, stream: _ReplyStreamHandle, *, pc_id: str
+def _withdraw_active_sync(
+    withdraw: Callable[[], bool], *, pc_id: str
 ) -> bool:
-    with stream.lock:
-        if stream.finalized or stream.stream is None:
-            return True
-        try:
-            publisher.withdraw(stream.stream)
-        except Exception as error:
-            emit_event(
-                "voice.reply_stream",
-                severity=logging.ERROR,
-                component="voice",
-                operation="withdraw",
-                outcome="error",
-                error_type=type(error).__name__,
-                owned_failure=True,
-                pc_id=pc_id,
+    try:
+        withdraw()
+    except Exception as error:
+        emit_event(
+            "voice.reply_stream",
+            severity=logging.ERROR,
+            component="voice",
+            operation="withdraw",
+            outcome="error",
+            error_type=type(error).__name__,
+            owned_failure=True,
+            pc_id=pc_id,
+        )
+        return False
+    return True
+
+
+def _detached_withdraw_callable(
+    publisher: ReplyStreamPublisher, active: ActiveReplyStream
+) -> Callable[[], bool]:
+    """Detach withdrawal from `MemoryStoreReplyStreams` closures that may capture a loop."""
+    if isinstance(publisher, MemoryStoreReplyStreams):
+        store = publisher._store  # pyright: ignore[reportPrivateUsage]
+        store.note_pending_reply_stream_withdrawal(
+            active.stream_id,
+            publisher_owner=active.publisher_owner,
+            lease_epoch=active.lease_epoch,
+            owner_generation=active.owner_generation,
+        )
+
+        def _withdraw_from_store() -> bool:
+            if not store.db_path.exists():
+                return False
+            return store.withdraw_reply_stream(
+                active.stream_id,
+                publisher_owner=active.publisher_owner,
+                lease_epoch=active.lease_epoch,
+                owner_generation=active.owner_generation,
             )
-            return False
-        stream.finalized = True
-        stream.stream = None
-        return True
+
+        return _withdraw_from_store
+    return lambda: publisher.withdraw(active)
+
+
+class _OrphanStreamWithdrawer:
+    """Event-loop-free daemon queue that retires locked stream withdrawals past teardown."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._wake = threading.Condition(self._lock)
+        self._pending: deque[tuple[str, Callable[[], bool], str]] = deque()
+        self._thread: threading.Thread | None = None
+
+    def enqueue(
+        self, stream_id: str, withdraw: Callable[[], bool], *, pc_id: str
+    ) -> None:
+        with self._wake:
+            if any(item[0] == stream_id for item in self._pending):
+                return
+            while len(self._pending) >= _ORPHAN_WITHDRAWALS_MAX:
+                self._pending.popleft()
+            self._pending.append((stream_id, withdraw, pc_id))
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._run, name="therapy-orphan-stream-withdraw", daemon=True
+                )
+                self._thread.start()
+            self._wake.notify()
+
+    def _run(self) -> None:
+        delay = 0.02
+        while True:
+            with self._wake:
+                if not self._pending:
+                    self._thread = None
+                    return
+                batch = list(self._pending)
+            progressed = False
+            for entry in batch:
+                _stream_id, withdraw, pc_id = entry
+                if _withdraw_active_sync(withdraw, pc_id=pc_id):
+                    with self._wake:
+                        with suppress(ValueError):
+                            self._pending.remove(entry)
+                    progressed = True
+            with self._wake:
+                if not self._pending:
+                    self._thread = None
+                    return
+                delay = 0.02 if progressed else min(0.5, delay * 2)
+                self._wake.wait(timeout=delay)
+
+
+_ORPHAN_STREAM_WITHDRAWER: Final = _OrphanStreamWithdrawer()
 
 
 def _schedule_orphan_stream_withdrawal(
     publisher: ReplyStreamPublisher | None, stream: _ReplyStreamHandle, *, pc_id: str
 ) -> None:
-    """Keep withdrawing an uncommitted reservation after its relay has torn down."""
-    if publisher is None or stream.stream is None:
+    """Keep withdrawing an uncommitted reservation after its relay has torn down,
+    holding only the store and frozen stream metadata so closed loops are never retained."""
+    if publisher is None:
         return
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        _withdraw_handle_sync(publisher, stream, pc_id=pc_id)
-        return
-    deadline = stream.stream.lease_expires_at + 1.0
-
-    async def _retry() -> None:
-        delay = 0.05
-        while stream.stream is not None:
-            if await run_in_thread(
-                WorkloadClass.REALTIME,
-                _withdraw_handle_sync,
-                publisher,
-                stream,
-                pc_id=pc_id,
-            ):
-                return
-            if time.time() >= deadline:
-                return
-            await asyncio.sleep(delay)
-            delay = min(0.5, delay * 2)
-
-    tasks = _ORPHAN_STREAM_WITHDRAWALS.setdefault(loop, set())
-    task = loop.create_task(_retry(), name="therapy-orphan-stream-withdraw")
-    tasks.add(task)
-    task.add_done_callback(tasks.discard)
+    with stream.lock:
+        active = stream.stream
+        if stream.finalized or active is None:
+            return
+        stream.finalized = True
+        stream.stream = None
+    _ORPHAN_STREAM_WITHDRAWER.enqueue(
+        active.stream_id, _detached_withdraw_callable(publisher, active), pc_id=pc_id
+    )
 
 
 class BotTextRelay(FrameProcessor):
