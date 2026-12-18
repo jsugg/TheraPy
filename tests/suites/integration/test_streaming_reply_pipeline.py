@@ -3625,8 +3625,13 @@ def test_error_frame_during_tail_append_records_error_reason_and_discards_partia
                 [_start(), LLMTextFrame(text=S1 + _S2_HEAD), LLMTextFrame(text=_S2_REST), _end()]
             )
             await _until(entered_append.is_set, "tail append entered")
-            await worker.queue_frame(ErrorFrame(error="provider disconnected"))
-            await asyncio.sleep(0.05)
+            await worker.queue_frame(
+                ErrorFrame(error="provider disconnected"), FrameDirection.UPSTREAM
+            )
+            await _until(
+                lambda: (s := rig.relay._closing_stream) is not None and s.cut_reason == "error",  # pyright: ignore[reportPrivateUsage]
+                "relay recorded error cut",
+            )
         finally:
             release_append.set()
         await _until(lambda: bool(ended), "stream end reported")
@@ -3636,6 +3641,7 @@ def test_error_frame_during_tail_append_records_error_reason_and_discards_partia
     turns = _assistant_turns(rig.store, rig.session_id)
     assert len(turns) == 1
     assert turns[0]["interrupted_reason"] == "error"
+    assert rig.voice.voiced == [S1]
     assert rig.archived == []
 
 
@@ -3684,6 +3690,117 @@ def test_tail_append_sqlite_lock_retries_withdrawal_so_reaper_never_publishes_op
     asyncio.run(drive())
     assert ended == [(1, False)]
     assert rig.store.active_reply_streams(rig.session_id) == []
+    promoted = rig.store.reap_dead_reply_streams(
+        now=time.time() + 60.0, queue_display=False,
+    )
+    assert promoted == []
+    assert _assistant_turns(rig.store, rig.session_id) == []
+
+
+def test_lock_held_past_end_frame_retries_still_withdraws_after_unlock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a SQLite writer lock outlasts all inline teardown retries during `EndFrame`,
+    an orphan withdrawal owner must keep retrying after unlock so lease expiry never
+    publishes the undelivered opening."""
+    from collections.abc import Generator
+    from contextlib import contextmanager
+
+    ended: list[tuple[int, bool]] = []
+    rig = _rig(tmp_path, reply_ended=lambda gen, ok: ended.append((gen, ok)))
+
+    async def capture(frame: Frame, direction: FrameDirection = DOWN) -> None:
+        del frame, direction
+
+    monkeypatch.setattr(rig.relay, "push_frame", capture)
+    db_path = rig.store.db_path
+    real_connect = rig.store._connect  # pyright: ignore[reportPrivateUsage]
+
+    @contextmanager
+    def short_timeout_connect() -> Generator[sqlite3.Connection]:
+        with real_connect() as conn:
+            conn.execute("PRAGMA busy_timeout = 50")
+            yield conn
+
+    monkeypatch.setattr(rig.store, "_connect", short_timeout_connect)
+
+    async def drive() -> None:
+        await rig.relay.process_frame(_start(), DOWN)
+        await rig.relay.process_frame(LLMTextFrame(text=S1 + _S2_HEAD), DOWN)
+        blocker = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+            await rig.relay.process_frame(_end(), DOWN)
+            assert ended == [(1, False)]
+            # Hold the lock all the way through EndFrame's inline retry budget.
+            await rig.relay.process_frame(EndFrame(), DOWN)
+        finally:
+            blocker.execute("ROLLBACK")
+            blocker.close()
+        await _until(
+            lambda: rig.store.active_reply_streams(rig.session_id) == [],
+            "orphan withdrawal cleared reservation after unlock",
+            within_s=5.0,
+        )
+
+    asyncio.run(drive())
+    promoted = rig.store.reap_dead_reply_streams(
+        now=time.time() + 60.0, queue_display=False,
+    )
+    assert promoted == []
+    assert _assistant_turns(rig.store, rig.session_id) == []
+
+
+def test_bot_text_relay_cleanup_joins_retry_task_and_transfers_pending_withdrawal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Calling `BotTextRelay.cleanup()` without a terminal frame must stop and join the
+    relay's retry task before returning while transferring any still-locked withdrawal
+    so unlocking still deletes the reservation."""
+    from collections.abc import Generator
+    from contextlib import contextmanager
+
+    ended: list[tuple[int, bool]] = []
+    rig = _rig(tmp_path, reply_ended=lambda gen, ok: ended.append((gen, ok)))
+
+    async def capture(frame: Frame, direction: FrameDirection = DOWN) -> None:
+        del frame, direction
+
+    monkeypatch.setattr(rig.relay, "push_frame", capture)
+    db_path = rig.store.db_path
+    real_connect = rig.store._connect  # pyright: ignore[reportPrivateUsage]
+
+    @contextmanager
+    def short_timeout_connect() -> Generator[sqlite3.Connection]:
+        with real_connect() as conn:
+            conn.execute("PRAGMA busy_timeout = 50")
+            yield conn
+
+    monkeypatch.setattr(rig.store, "_connect", short_timeout_connect)
+
+    async def drive() -> None:
+        await rig.relay.process_frame(_start(), DOWN)
+        await rig.relay.process_frame(LLMTextFrame(text=S1 + _S2_HEAD), DOWN)
+        blocker = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+            await rig.relay.process_frame(_end(), DOWN)
+            retry_task = rig.relay._withdraw_retry_task  # pyright: ignore[reportPrivateUsage]
+            assert retry_task is not None
+            assert not retry_task.done()
+            await rig.relay.cleanup()
+            assert retry_task.done()
+            assert rig.relay._withdraw_retry_task is None  # pyright: ignore[reportPrivateUsage]
+        finally:
+            blocker.execute("ROLLBACK")
+            blocker.close()
+        await _until(
+            lambda: rig.store.active_reply_streams(rig.session_id) == [],
+            "transferred withdrawal cleared reservation after cleanup",
+            within_s=5.0,
+        )
+
+    asyncio.run(drive())
     promoted = rig.store.reap_dead_reply_streams(
         now=time.time() + 60.0, queue_display=False,
     )

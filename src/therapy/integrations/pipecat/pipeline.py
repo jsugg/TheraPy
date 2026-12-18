@@ -12176,6 +12176,71 @@ class _ReplyStreamHandle:
         return not self.closed and not self.called_off
 
 
+_ORPHAN_STREAM_WITHDRAWALS: Final[
+    WeakKeyDictionary[asyncio.AbstractEventLoop, set[asyncio.Task[None]]]
+] = WeakKeyDictionary()
+
+
+def _withdraw_handle_sync(
+    publisher: ReplyStreamPublisher, stream: _ReplyStreamHandle, *, pc_id: str
+) -> bool:
+    with stream.lock:
+        if stream.finalized or stream.stream is None:
+            return True
+        try:
+            publisher.withdraw(stream.stream)
+        except Exception as error:
+            emit_event(
+                "voice.reply_stream",
+                severity=logging.ERROR,
+                component="voice",
+                operation="withdraw",
+                outcome="error",
+                error_type=type(error).__name__,
+                owned_failure=True,
+                pc_id=pc_id,
+            )
+            return False
+        stream.finalized = True
+        stream.stream = None
+        return True
+
+
+def _schedule_orphan_stream_withdrawal(
+    publisher: ReplyStreamPublisher | None, stream: _ReplyStreamHandle, *, pc_id: str
+) -> None:
+    """Keep withdrawing an uncommitted reservation after its relay has torn down."""
+    if publisher is None or stream.stream is None:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        _withdraw_handle_sync(publisher, stream, pc_id=pc_id)
+        return
+    deadline = stream.stream.lease_expires_at + 1.0
+
+    async def _retry() -> None:
+        delay = 0.05
+        while stream.stream is not None:
+            if await run_in_thread(
+                WorkloadClass.REALTIME,
+                _withdraw_handle_sync,
+                publisher,
+                stream,
+                pc_id=pc_id,
+            ):
+                return
+            if time.time() >= deadline:
+                return
+            await asyncio.sleep(delay)
+            delay = min(0.5, delay * 2)
+
+    tasks = _ORPHAN_STREAM_WITHDRAWALS.setdefault(loop, set())
+    task = loop.create_task(_retry(), name="therapy-orphan-stream-withdraw")
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+
+
 class BotTextRelay(FrameProcessor):
     """Relay only replies in TheraPy's supported output languages.
 
@@ -13110,6 +13175,18 @@ class BotTextRelay(FrameProcessor):
                     self._pending_withdrawals.remove(pending)
                 if self._called_off is pending:
                     self._called_off = None
+            else:
+                if pending in self._pending_withdrawals:
+                    self._pending_withdrawals.remove(pending)
+                if self._called_off is pending:
+                    self._called_off = None
+                _schedule_orphan_stream_withdrawal(
+                    self._reply_streams, pending, pc_id=self._pc_id
+                )
+
+    async def cleanup(self) -> None:
+        await self._withdraw_stream()
+        await super().cleanup()
 
     async def _end_stream(self, frame: LLMFullResponseEndFrame, direction: FrameDirection) -> None:
         stream = self._stream
