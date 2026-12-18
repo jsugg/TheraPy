@@ -12154,10 +12154,14 @@ class _ReplyStreamHandle:
     lost: bool = False
     #: Its whole commit, in the store once the model's end arrived, and that end.
     finalizing: asyncio.Future[PersistedVoiceTurn | None] | None = None
+    settling: asyncio.Future[PersistedVoiceTurn] | None = None
+    handing_on: asyncio.Future[None] | None = None
     final_end: LLMFullResponseEndFrame | None = None
     barge_in_pending: bool = False
     #: Its turn, transcript and end were handed on.
     handed_on: bool = False
+    #: Its reply end callback already fired.
+    end_reported: bool = False
 
     @property
     def called_off(self) -> bool:
@@ -12888,14 +12892,16 @@ class BotTextRelay(FrameProcessor):
         """Drop the stream once, under `stream.lock`, with nothing committed from it."""
         if stream.finalized or stream.stream is None:
             return
-        stream.finalized = True
         publisher = self._reply_streams
         assert publisher is not None
         publisher.withdraw(stream.stream)
+        stream.finalized = True
+        stream.stream = None
 
     def _report_stream_end(self, stream: _ReplyStreamHandle, *, handed_on: bool) -> None:
-        if stream.generation is None:
+        if stream.end_reported or stream.generation is None:
             return
+        stream.end_reported = True
         self._ended_streams.add(stream.generation)
         while len(self._ended_streams) > 16:
             self._ended_streams.discard(min(self._ended_streams))
@@ -13038,32 +13044,52 @@ class BotTextRelay(FrameProcessor):
         """Cut while the reply's whole commit is in the store: once it lands, a reply the
         owner talked over is settled as words, never voiced again, and handed on cut;
         any other cut leaves the committed reply whole."""
-        if stream.handed_on or stream.cut_reason is not None:
+        if stream.handed_on and (stream.handing_on is None or stream.handing_on.done()):
+            if self._stream is stream:
+                self._stream = None
             return
-        stream.cut_reason = reason
+        if stream.cut_reason is None or (
+            reason in ("barge_in", "interrupted") and stream.cut_reason != "barge_in"
+        ):
+            stream.cut_reason = reason
         stream.cancelled.set()
         finalizing = stream.finalizing
         assert finalizing is not None
         persisted = await asyncio.shield(finalizing)
-        talked_over = reason in ("barge_in", "interrupted")
+        if stream.barge_in_pending:
+            stream.cut_reason = "barge_in"
+        effective_reason = stream.cut_reason or reason
+        talked_over = effective_reason in ("barge_in", "interrupted")
         if (
             talked_over
             and persisted is not None
             and persisted.expects_audio
             and persisted.audio_claim is not None
         ):
-            persisted = await asyncio.shield(
-                run_in_thread(
-                    WorkloadClass.REALTIME, self._settle_as_words, stream, persisted
+            if stream.settling is None:
+                stream.settling = asyncio.ensure_future(
+                    run_in_thread(
+                        WorkloadClass.REALTIME, self._settle_as_words, stream, persisted
+                    )
                 )
-            )
-        if hand_on and not stream.handed_on:
-            end = stream.final_end or LLMFullResponseEndFrame()
-            await self._hand_on_stream(
-                stream, persisted, reason if talked_over else None, end, direction
-            )
-        if stream.generation is not None and self._reply_ended is not None:
-            self._reply_ended(stream.generation, persisted is not None)
+            persisted = await asyncio.shield(stream.settling)
+        if hand_on:
+            if stream.handing_on is None and not stream.handed_on:
+                end = stream.final_end or LLMFullResponseEndFrame()
+                stream.handing_on = asyncio.ensure_future(
+                    self._hand_on_stream(
+                        stream,
+                        persisted,
+                        effective_reason if talked_over else None,
+                        end,
+                        direction,
+                    )
+                )
+            if stream.handing_on is not None:
+                await asyncio.shield(stream.handing_on)
+        elif self._stream is stream:
+            self._stream = None
+        self._report_stream_end(stream, handed_on=persisted is not None)
 
     def _settle_as_words(
         self, stream: _ReplyStreamHandle, turn: PersistedVoiceTurn
@@ -23359,7 +23385,6 @@ async def run_bot(
                 notes_allowed=lambda: active_style != "short_clear",
                 typed_request_arrived=_a_typed_request_arrived,
                 barged_in=barge_ins.take,
-                prior_barged_in=barge_ins.remembered,
                 is_generation_open=reply_ledger.is_settling_or_delivering,
                 has_pending_delivery=reply_ledger.has_pending_context_delivery,
                 active_later_http_turns=lambda after_pseq: run_in_thread(

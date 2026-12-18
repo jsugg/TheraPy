@@ -248,7 +248,7 @@ def _run_cell(
 
     if (
         streamed and window == "synthesizing_written" and source in ("audio_turn", "user_speaking")
-        and interference != "lagged_transcript"
+        and interference not in ("lagged_transcript", "cut_during_settle")
     ):
         at_relay = asyncio.Event()
         handed_on = asyncio.Event()
@@ -268,6 +268,32 @@ def _run_cell(
         monkeypatch.setattr(pipeline.BotTextRelay, "process_frame", receive_at_relay)
         monkeypatch.setattr(pipeline.BotTextRelay, "_hand_on_stream", hand_on)
         holds["barge_at_relay"] = at_relay
+
+    if interference == "cut_during_settle":
+        at_relay = asyncio.Event()
+        allow_relay_cut = asyncio.Event()
+        entered_s, release_s = threading.Event(), threading.Event()
+        relay_process = pipeline.BotTextRelay.process_frame
+        real_settle = pipeline.BotTextRelay._settle_as_words  # pyright: ignore[reportPrivateUsage]
+
+        def settle_as_words(self: Any, *args: Any) -> Any:
+            if not entered_s.is_set():
+                entered_s.set()
+                assert release_s.wait(15.0)
+            return real_settle(self, *args)
+
+        async def receive_cut_during_settle(
+            self: Any, frame: Frame, direction: FrameDirection
+        ) -> None:
+            if isinstance(frame, pipeline._BargeInInterruptionFrame):  # pyright: ignore[reportPrivateUsage]
+                at_relay.set()
+                await allow_relay_cut.wait()
+            await relay_process(self, frame, direction)
+
+        monkeypatch.setattr(pipeline.BotTextRelay, "_settle_as_words", settle_as_words)
+        monkeypatch.setattr(pipeline.BotTextRelay, "process_frame", receive_cut_during_settle)
+        holds["barge_at_relay"] = at_relay
+        holds["settle_cut"] = (entered_s, release_s, allow_relay_cut)
 
     if interference == "lagged_transcript":
         at_archiver, release_transcript = asyncio.Event(), asyncio.Event()
@@ -365,7 +391,7 @@ def _run_cell(
         elif streamed and window == "gap_short":
             await asyncio.sleep(0.6)
         elif streamed and window == "committed_tail":
-            await asyncio.sleep(_LAG_MS / 1000)
+            await asyncio.sleep((_LAG_MS + 80) / 1000)
 
     def release_all(scene: Any) -> None:
         if scene.opening is not None:
@@ -373,6 +399,9 @@ def _run_cell(
         for name in ("reserve", "finalize"):
             if name in holds:
                 holds[name][1].set()
+        if "settle_cut" in holds:
+            holds["settle_cut"][2].set()
+            holds["settle_cut"][1].set()
         if "voice" in holds:
             holds["voice"][1].set()
         scene.gate.set()
@@ -425,6 +454,12 @@ def _run_cell(
                 if "barge_at_relay" in holds:
                     await _until(holds["barge_at_relay"].is_set, "the barge-in reached the relay")
                     holds["finalize"][1].set()
+                if "settle_cut" in holds:
+                    entered_s, release_s, allow_relay_cut = holds["settle_cut"]
+                    await _until(entered_s.is_set, "settlement running in the store")
+                    allow_relay_cut.set()
+                    await _until(interrupted.is_set, "the interruption reached the output")
+                    release_s.set()
                 if window not in _UNVOICED and window != "playout_finished" and (
                     streamed or window not in _AT_THE_VOICE or source == "user_speaking"
                 ):
@@ -804,21 +839,27 @@ def test_two_successive_barge_ins_each_leave_a_new_answer(
     async def script(scene: Any) -> None:
         await _start_recording(scene, first, capture, live=True, close=True)
         scene.gate.set()
-        await _until(lambda: _played() >= 1500, "some of the first reply played")
+        await _until(lambda: _played() >= 1200, "some of the first reply played")
         await _start_recording(scene, second, capture, live=True, close=False)
         await _until(lambda: _reply_texts(first) == expected[:1], "the first reply cut")
+        before_second = _played()
         await _close_recording(scene, second)
-        await _until(lambda: _played() >= 3000, "some of the second reply played")
+        await _until(lambda: _played() >= before_second + 1200, "some of the second reply played")
         await _start_recording(scene, third, capture, live=True, close=False)
         await _until(lambda: _reply_texts(first) == expected[:2], "the second reply cut")
         await _close_recording(scene, third)
         await _until(lambda: _shown_texts() == expected, "the third answer shown")
-        for request, openings in zip(scene.requests[1:], (expected[:1], expected[:2]), strict=True):
-            told = streaming._told(request, "assistant")  # pyright: ignore[reportPrivateUsage]
-            assert len(told) == len(openings)
-            for line, opening in zip(told, openings, strict=True):
-                assert line.endswith(" [cut off as user kept talking]")
-                assert opening.startswith(line.removesuffix(" [cut off as user kept talking]"))
+        # Each barge-in request carries the reply it cut off as heard; earlier turns
+        # stay whole in the conversation history, matching flag-off behaviour.
+        told_1 = streaming._told(scene.requests[1], "assistant")  # pyright: ignore[reportPrivateUsage]
+        assert len(told_1) == 1
+        assert told_1[0].endswith(" [cut off as user kept talking]")
+        assert expected[0].startswith(told_1[0].removesuffix(" [cut off as user kept talking]"))
+        told_2 = streaming._told(scene.requests[2], "assistant")  # pyright: ignore[reportPrivateUsage]
+        assert len(told_2) == 2
+        assert told_2[0] == expected[0]
+        assert told_2[1].endswith(" [cut off as user kept talking]")
+        assert expected[1].startswith(told_2[1].removesuffix(" [cut off as user kept talking]"))
 
     streaming._streaming_scene(  # pyright: ignore[reportPrivateUsage]
         monkeypatch, mode, script, words=[S1 + " Let", no_end],
@@ -856,15 +897,20 @@ def test_talking_over_the_fifth_segment_credits_the_earlier_four(
         for i, gate in enumerate(gates, start=1):
             await _until(lambda i=i: len(streaming._voice(scene).voiced) == i, f"sentence {i} at the voice")  # pyright: ignore[reportPrivateUsage]
             gate.set()
-        await _until(lambda: _played() >= _spoken(four) + 1500, "part of the fifth segment played")
+        await _until(lambda: _played() >= _spoken(four) + 1200, "part of the fifth segment played")
         await _start_recording(scene, later, capture, live=True, close=True)
+        played_at_cut = _played()
         await _until(lambda: len(scene.requests) == 2, "the follow-up request")
         [text] = streaming._told(scene.requests[1], "assistant")  # pyright: ignore[reportPrivateUsage]
         assert text.endswith(" [interrupted by user]")
         heard = text.removesuffix(" [interrupted by user]")
         assert heard.startswith(four + " " + sentences[4].split()[0])
         assert whole.startswith(heard)
-        assert len(heard.split()) <= len(four.split()) + 3
+        heard_in_fifth = max(0, played_at_cut - _spoken(four) - _LAG_MS)
+        assert len(heard.split()) <= len(four.split()) + max(
+            1, heard_in_fifth // streaming._SPOKEN_MS_PER_WORD  # pyright: ignore[reportPrivateUsage]
+        )
+        assert len(heard.split()) < len(four.split()) + len(sentences[4].split())
         await _until(lambda: len(_shown_texts()) == 2, "the next answer shown")
 
     streaming._streaming_scene(  # pyright: ignore[reportPrivateUsage]
@@ -945,13 +991,38 @@ def test_elevenlabs_failure_after_the_opening_keeps_the_voice_and_heard_credit(
     assert _reply_texts(first) == [(S1 + S2).strip(), streaming._LATER_REPLY]  # pyright: ignore[reportPrivateUsage]
 
 
-@pytest.mark.parametrize(("mode", "capture"), [("ptt", "manual"), ("on", "hands_free")])
+@pytest.mark.parametrize(
+    ("mode", "capture", "source"),
+    [
+        ("ptt", "manual", "audio_turn"),
+        ("on", "hands_free", "audio_turn"),
+        ("on", "hands_free", "user_speaking"),
+    ],
+)
 @pytest.mark.usefixtures("fixed_session_artifacts")
 def test_a_voice_cut_before_the_committed_transcript_reaches_the_archiver(
-    monkeypatch: pytest.MonkeyPatch, data_dir: Path, mode: str, capture: str,
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, mode: str, capture: str, source: str,
 ) -> None:
     outcome = _run_cell(
-        monkeypatch, mode, capture, "audio_turn", "synthesizing_written",
+        monkeypatch, mode, capture, source, "synthesizing_written",
         interference="lagged_transcript",
     )
-    _check_voice_barge_in(mode, "audio_turn", "synthesizing_written", outcome)
+    _check_voice_barge_in(mode, source, "synthesizing_written", outcome)
+
+
+@pytest.mark.parametrize(
+    ("mode", "capture", "source"),
+    [("ptt", "manual", "audio_turn"), ("on", "hands_free", "user_speaking")],
+)
+@pytest.mark.usefixtures("fixed_session_artifacts")
+def test_barge_in_arriving_during_final_settlement_delivers_both_replies(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, mode: str, capture: str, source: str,
+) -> None:
+    """When the barge-in frame reaches the relay while `_settle_as_words` is running on
+    a store thread, the relay must resume that settlement rather than dropping reply 1's
+    transcript and leaving a closed stream handle that swallows reply 2."""
+    outcome = _run_cell(
+        monkeypatch, mode, capture, source, "synthesizing_written",
+        interference="cut_during_settle",
+    )
+    _check_voice_barge_in(mode, source, "synthesizing_written", outcome)

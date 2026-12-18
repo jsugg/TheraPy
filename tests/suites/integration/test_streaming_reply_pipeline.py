@@ -3014,3 +3014,150 @@ def test_a_recording_of_unknown_capture_is_never_streamed_under_ptt(
     assert heard_early == [False]
     turns = _stored_assistant(turn)
     assert [t["text"] for t in turns] == [(S1 + S2).strip()]
+
+
+def test_withdraw_locked_retries_after_transient_store_failure(tmp_path: Path) -> None:
+    """If withdrawing a called-off reservation fails once in SQLite, a later settlement
+    wait must retry and delete the row instead of leaving it stuck until lease expiry."""
+    store = MemoryStore(tmp_path)
+    session_id = uuid.uuid4().hex
+    user_turn_id, claim = _seed_voice_turn(store, session_id, "cid-withdraw-retry")
+    publisher = pipeline.MemoryStoreReplyStreams(
+        store,
+        session_id=session_id,
+        publisher_owner="pc-withdraw",
+        target=lambda _start: pipeline.ReplyStreamTarget(
+            client_turn_ids=("cid-withdraw-retry",),
+            claim_token=claim,
+            answers_turn_id=user_turn_id,
+            covered_turn_ids=(user_turn_id,),
+        ),
+    )
+    reserved = publisher.reserve(S1, "en", LLMFullResponseStartFrame(), threading.Event())
+    assert reserved is not None
+
+    calls = 0
+    real_withdraw = publisher.withdraw
+
+    def flaky_withdraw(stream: Any) -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real_withdraw(stream)
+
+    publisher.withdraw = flaky_withdraw
+    relay = pipeline.BotTextRelay(
+        get_language=lambda: "en",
+        may_stream=lambda: True,
+        reply_streams=publisher,
+    )
+    handle = pipeline._ReplyStreamHandle(  # pyright: ignore[reportPrivateUsage]
+        generation=1,
+        execution_id="stream:pc-withdraw:1",
+        opening=S1,
+        requested_voice="en",
+        stream=reserved,
+    )
+    relay._called_off = handle  # pyright: ignore[reportPrivateUsage]
+
+    relay._withdraw_from_store(handle)  # pyright: ignore[reportPrivateUsage]
+    assert calls == 1
+    assert store.active_reply_streams(session_id), "first failed withdraw left row in store"
+
+    asyncio.run(relay.called_off_reservation_settled())
+    assert calls == 2
+    assert store.active_reply_streams(session_id) == []
+
+
+def test_error_frame_during_final_commit_honors_pending_barge_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When an ErrorFrame meets a whole commit already in flight and a barge-in has been
+    noted for that stream, the relay must still settle the reply as words and hand it on
+    as barged in instead of leaving it whole."""
+    from dataclasses import replace as dc_replace
+
+    settled_calls: list[str] = []
+    pushed: list[Frame] = []
+    ended: list[tuple[int, bool]] = []
+
+    class _StubPublisher:
+        def reserve(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+        def append(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+        def renew(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+        def finalize(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+        def withdraw(self, *args: Any, **kwargs: Any) -> bool:
+            return True
+
+        def settle_as_words(
+            self, turn: pipeline.PersistedVoiceTurn, execution_id: str
+        ) -> pipeline.PersistedVoiceTurn:
+            settled_calls.append(execution_id)
+            return dc_replace(turn, expects_audio=False, audio_claim=None)
+
+    relay = pipeline.BotTextRelay(
+        get_language=lambda: "en",
+        may_stream=lambda: True,
+        reply_streams=cast(Any, _StubPublisher()),
+        reply_ended=lambda generation, handed_on: ended.append((generation, handed_on)),
+    )
+
+    async def capture_push(
+        frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM
+    ) -> None:
+        del direction
+        pushed.append(frame)
+
+    monkeypatch.setattr(relay, "push_frame", capture_push)
+
+    async def scenario_run() -> None:
+        finalizing: asyncio.Future[pipeline.PersistedVoiceTurn | None] = (
+            asyncio.get_running_loop().create_future()
+        )
+        handle = pipeline._ReplyStreamHandle(  # pyright: ignore[reportPrivateUsage]
+            generation=7,
+            execution_id="stream:pc:err-barge",
+            opening=S1,
+            requested_voice="en",
+            closed=True,
+            finalizing=finalizing,
+            final_end=LLMFullResponseEndFrame(),
+        )
+        relay._stream = handle  # pyright: ignore[reportPrivateUsage]
+        relay._committing = handle  # pyright: ignore[reportPrivateUsage]
+
+        cut_task = asyncio.create_task(
+            relay._cut_while_committing(handle, "error", DOWN, hand_on=True)  # pyright: ignore[reportPrivateUsage]
+        )
+        await asyncio.sleep(0.02)
+        relay.note_stream_barge_in()
+        finalizing.set_result(
+            pipeline.PersistedVoiceTurn(
+                id=42,
+                session_id="s-err-barge",
+                expects_audio=True,
+                text=(S1 + S2).strip(),
+                language="en",
+                audio_claim="claim-42",
+                synthesis_id=handle.execution_id,
+            )
+        )
+        await cut_task
+
+    asyncio.run(scenario_run())
+    assert settled_calls == ["stream:pc:err-barge"]
+    binds = [
+        frame for frame in pushed if isinstance(frame, pipeline._BindSynthesisTurnFrame)  # pyright: ignore[reportPrivateUsage]
+    ]
+    assert len(binds) == 1
+    assert binds[0].interrupted_reason == "barge_in"
+    assert ended == [(7, True)]
