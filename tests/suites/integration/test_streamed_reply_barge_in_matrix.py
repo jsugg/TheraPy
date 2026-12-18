@@ -30,6 +30,7 @@ from pipecat.frames.frames import (
     InterruptionFrame,
     LLMFullResponseEndFrame,
     LLMTextFrame,
+    OutputTransportMessageUrgentFrame,
     TTSAudioRawFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection
@@ -107,7 +108,7 @@ def _run_cell(
     next_reply = asyncio.Event()
     relay: list[pipeline.BotTextRelay] = []
     late_frames: asyncio.Queue[Frame] | None = asyncio.Queue() if interference == "late_tokens" else None
-    if interference is not None:
+    if interference in ("error", "late_tokens"):
         relay_init = pipeline.BotTextRelay.__init__
 
         def remember_relay(self: pipeline.BotTextRelay, *args: Any, **kwargs: Any) -> None:
@@ -245,7 +246,10 @@ def _run_cell(
         monkeypatch.setattr(pipeline.MemoryStoreReplyStreams, "finalize", finalize)
         holds["finalize"] = (entered_f, release_f)
 
-    if streamed and window == "synthesizing_written" and source in ("audio_turn", "user_speaking"):
+    if (
+        streamed and window == "synthesizing_written" and source in ("audio_turn", "user_speaking")
+        and interference != "lagged_transcript"
+    ):
         at_relay = asyncio.Event()
         handed_on = asyncio.Event()
         relay_process = pipeline.BotTextRelay.process_frame
@@ -264,6 +268,22 @@ def _run_cell(
         monkeypatch.setattr(pipeline.BotTextRelay, "process_frame", receive_at_relay)
         monkeypatch.setattr(pipeline.BotTextRelay, "_hand_on_stream", hand_on)
         holds["barge_at_relay"] = at_relay
+
+    if interference == "lagged_transcript":
+        at_archiver, release_transcript = asyncio.Event(), asyncio.Event()
+        archiver_process = pipeline.AssistantVoiceArchiver.process_frame
+
+        async def receive_transcript(self: Any, frame: Frame, direction: FrameDirection) -> None:
+            if (
+                isinstance(frame, OutputTransportMessageUrgentFrame)
+                and frame.message.get("type") == "transcript" and frame.message.get("text") == WHOLE
+            ):
+                at_archiver.set()
+                await release_transcript.wait()
+            await archiver_process(self, frame, direction)
+
+        monkeypatch.setattr(pipeline.AssistantVoiceArchiver, "process_frame", receive_transcript)
+        holds["transcript"] = (at_archiver, release_transcript)
 
     held_text = {
         "synthesizing": S1.strip() if streamed else WHOLE,
@@ -318,6 +338,8 @@ def _run_cell(
                 await _until(holds["finalize"][0].is_set, "the whole reply committed")
                 if "barge_at_relay" not in holds:
                     holds["finalize"][1].set()
+                if "transcript" in holds:
+                    await _until(holds["transcript"][0].is_set, "the committed transcript at the archiver")
             elif not streamed:
                 await _until(lambda: bool(streaming._stored_assistant(turn)), "committed")  # pyright: ignore[reportPrivateUsage]
             return
@@ -398,6 +420,8 @@ def _run_cell(
             if source == "typed" and (window in _UNVOICED or (streamed and window in _RELEASED)):
                 await _until(lambda: len(scene.requests) >= 2, "the typed turn taking the reply over")
             elif source in ("audio_turn", "user_speaking"):
+                if "transcript" in holds:
+                    holds["transcript"][1].set()
                 if "barge_at_relay" in holds:
                     await _until(holds["barge_at_relay"].is_set, "the barge-in reached the relay")
                     holds["finalize"][1].set()
@@ -919,3 +943,15 @@ def test_elevenlabs_failure_after_the_opening_keeps_the_voice_and_heard_credit(
         later_words=[streaming._LATER_REPLY], paced=True, voice=voice.service,  # pyright: ignore[reportPrivateUsage]
     )
     assert _reply_texts(first) == [(S1 + S2).strip(), streaming._LATER_REPLY]  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(("mode", "capture"), [("ptt", "manual"), ("on", "hands_free")])
+@pytest.mark.usefixtures("fixed_session_artifacts")
+def test_a_voice_cut_before_the_committed_transcript_reaches_the_archiver(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, mode: str, capture: str,
+) -> None:
+    outcome = _run_cell(
+        monkeypatch, mode, capture, "audio_turn", "synthesizing_written",
+        interference="lagged_transcript",
+    )
+    _check_voice_barge_in(mode, "audio_turn", "synthesizing_written", outcome)

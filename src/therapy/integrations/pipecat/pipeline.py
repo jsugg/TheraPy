@@ -12364,6 +12364,13 @@ class BotTextRelay(FrameProcessor):
         stream = self._stream
         return None if stream is None else stream.execution_id
 
+    @property
+    def committed_stream_voice(self) -> PersistedVoiceTurn | None:
+        stream = self._committing
+        if stream is None or not stream.handed_on or stream.cut_reason is not None:
+            return None
+        return stream.committed
+
     def note_stream_barge_in(self) -> None:
         stream = self._stream
         if stream is not None:
@@ -15911,13 +15918,20 @@ class AssistantVoiceArchiver(FrameProcessor):
     def streaming_voice(self) -> bool:
         """A streamed reply is still being voiced here, or its voice waits for its turn to
         be bound: the owner speaking now talks over it."""
-        return bool(self._awaiting_bind) or any(
-            execution.stream_id is not None
-            for execution in (
-                *self._execution_queue,
-                *(context.execution for context in self._contexts.values()),
-            )
-        )
+        return bool(self.streaming_executions())
+
+    def streaming_executions(self) -> set[str]:
+        return {
+            *self._awaiting_bind,
+            *(
+                execution.execution_id
+                for execution in (
+                    *self._execution_queue,
+                    *(context.execution for context in self._contexts.values()),
+                )
+                if execution.stream_id is not None
+            ),
+        }
 
     async def _bind(self, frame: _BindSynthesisTurnFrame) -> None:
         """A streamed reply's execution is its committed turn now; cut short, none of
@@ -21189,12 +21203,30 @@ async def run_bot(
                 heard_of(reply, words, index) for index, (reply, words) in enumerate(subjects)
             ),
         )
-        if streaming and not subjects and (
-            execution_id := bot_text_relay.active_stream_execution_id
-        ) is not None:
-            played = assistant_voice_archiver.heard_of_stream(execution_id)
-            streamed_barge_ins.note(execution_id, turn_id, *(played or (heard_ms, None)))
-            bot_text_relay.note_stream_barge_in()
+        if streaming and not subjects:
+            if (execution_id := bot_text_relay.active_stream_execution_id) is not None:
+                played = assistant_voice_archiver.heard_of_stream(execution_id)
+                streamed_barge_ins.note(execution_id, turn_id, *(played or (heard_ms, None)))
+                bot_text_relay.note_stream_barge_in()
+            elif (
+                (committed := bot_text_relay.committed_stream_voice) is not None
+                and committed.id not in barged_in_replies
+                and committed.text is not None
+                and committed.audio_claim is not None
+                and (execution_id := committed.synthesis_id) is not None
+                and execution_id in assistant_voice_archiver.streaming_executions()
+            ):
+                # The relay has the stored turn before the voice sees its transcript.
+                played_ms, played_words = assistant_voice_archiver.heard_of_stream(execution_id) or (0, 0)
+                barge_ins.note(turn_id, (
+                    _BargedInReply(committed.id, committed.text, played_ms, heard_words=played_words),
+                ))
+                barged_in_replies.add(committed.id)
+                subjects.append((committed.id, committed.text))
+                _release_off_the_loop(
+                    "therapy-barge-in-settlement", _settle_barged_in,
+                    ((committed.id, committed.audio_claim),),
+                )
         _reply_timing(
             "barge_in",
             capture_mode=capture_modes.get(turn_id),
