@@ -4429,3 +4429,88 @@ def test_round8_ollama_fallback_retry_gets_fresh_shared_close_deadline(
     assert total_close_elapsed < 0.165, (
         f"retry + unpooled client close exceeded single {grace_s:.2f}s grace: {total_close_elapsed:.3f}s"
     )
+
+
+@pytest.mark.parametrize(
+    ("provider", "retention", "logging_disabled", "fallback", "expected"),
+    [
+        ("kokoro", None, False, False, True),
+        (None, None, False, False, False),
+        (None, None, False, True, True),
+        ("elevenlabs", None, True, True, False),
+        ("elevenlabs", "standard", True, True, False),
+        ("elevenlabs", "zero_retention", False, True, False),
+        ("elevenlabs", "zero_retention", True, False, True),
+        ("elevenlabs", "zero_retention_cache_approved", True, False, True),
+        ("custom", "zero_retention", True, True, False),
+    ],
+)
+def test_voice_speculation_requires_local_or_enforced_zero_retention(
+    provider: str | None, retention: str | None, logging_disabled: bool,
+    fallback: bool, expected: bool,
+) -> None:
+    from typing import cast
+
+    from therapy.extensions import RetentionPolicy, TTSRoute
+    from therapy.integrations.pipecat import pipeline
+    from therapy.speech.providers import ElevenLabsProvider, SpeechProvider
+
+    speech: SpeechProvider | None = None
+    route: TTSRoute | None = None
+    if provider == "kokoro":
+        route = TTSRoute("kokoro", allow_local_fallback=fallback)
+    elif provider in ("elevenlabs", "custom"):
+        speech = (
+            ElevenLabsProvider("stub", zero_retention_params={"enable_logging": not logging_disabled})
+            if provider == "elevenlabs" else cast(SpeechProvider, object())
+        )
+        if retention is not None:
+            route = TTSRoute(
+                "elevenlabs", retention_policy=cast(RetentionPolicy, retention),
+                allow_local_fallback=fallback,
+            )
+    assert pipeline.tts_route_is_zdr_or_local(
+        route, speech, allow_local_fallback=fallback, language="en", persona="luna",
+    ) is expected
+
+
+@pytest.mark.parametrize("language", ["en", "es", "pt"])
+def test_continuation_instruction_identifies_words_already_heard(language: str) -> None:
+    from therapy.dialogue.policy import continuation_prompt_note
+
+    prefix = "I hear you."
+    note = continuation_prompt_note(prefix, language)
+    assert note.count(prefix) == 1
+    assert note != prefix
+    if language != "en":
+        assert note != continuation_prompt_note(prefix)
+
+
+def test_interruption_mapping_covers_every_gate_truncation_reason() -> None:
+    import ast
+    import inspect
+
+    from therapy.dialogue import egress_gate
+    from therapy.integrations.pipecat import pipeline
+
+    reasons: set[str] = set()
+    for node in ast.walk(ast.parse(inspect.getsource(egress_gate))):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+            continue
+        if node.func.id != "ReleaseComplete":
+            continue
+        args = {arg.arg: arg.value for arg in node.keywords}
+        truncated = args.get("truncated")
+        if not isinstance(truncated, ast.Constant) or truncated.value is not True:
+            continue
+        reasons.update(
+            value.value for value in ast.walk(args["reason"])
+            if isinstance(value, ast.Constant) and isinstance(value.value, str)
+        )
+
+    mapping = pipeline._GATE_TRUNCATION_INTERRUPTED_REASON  # pyright: ignore[reportPrivateUsage]
+    assert mapping.keys() == reasons
+    assert {reason: value for reason, value in mapping.items() if value is not None} == {
+        "deadline_exceeded": "deadline", "provider_unavailable": "error",
+        "tail_failed": "error", "tail_regen_failed": "error", "gate_failed": "error",
+    }

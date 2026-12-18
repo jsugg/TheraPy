@@ -3969,3 +3969,33 @@ def test_pending_withdrawal_marker_never_recreates_deleted_account_dir(
         )
     monkeypatch.undo()
     assert not account_root.exists()
+
+
+def test_finalizing_live_stream_can_latch_late_safety_action(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    user = store.add_turn(sid, "user", "text", "en", "Can we talk?")
+    owner = publisher_identity(tmp_path)
+    stream = store.reserve_reply_stream(
+        sid, user, committed_text="I hear you.", language="en", publisher_owner=owner,
+    )
+    assert stream is not None
+    assert not stream.safety_action
+    result = store.finalize_reply_stream(
+        stream.stream_id, publisher_owner=owner, lease_epoch=stream.lease_epoch,
+        owner_generation=stream.owner_generation, safety_action=True, deliver_commits=False,
+    )
+    assert result is not None
+    assert result.safety_action
+    [pending] = store.pending_assistant_commits(session_id=sid)
+    assert pending.safety_action
+    received: list[AssistantTurnCommit] = []
+    monkeypatch.setattr(
+        extensions, "_worker_policies", (WorkerPolicy(on_assistant_turn_committed=received.append),),
+    )
+    assert store.drain_assistant_commit_outbox(session_id=sid) == 1
+    [commit] = received
+    assert commit.turn_id == result.turn_id
+    assert commit.safety_action

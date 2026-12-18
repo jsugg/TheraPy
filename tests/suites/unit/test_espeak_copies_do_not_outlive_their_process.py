@@ -126,10 +126,11 @@ def test_a_starting_process_leaves_a_living_ones_copies_alone(tmp_path: Path) ->
 
 
 def test_the_synthesizer_phonemizes_only_through_the_owned_copies() -> None:
-    """Both of the pipeline's phonemize calls go through `espeak_copies.phonemize`.
+    """All three of the pipeline's phonemize calls go through `espeak_copies.phonemize`.
 
     Reddening value: a `.tokenizer.phonemize(` call left in the pipeline (at
-    e481663: two), whose wrapper would copy the library into the shared temp dir.
+    e481663: two; after speculative RAM PCM synthesis: three), whose wrapper
+    would copy the library into the shared temp dir.
     """
     source = (
         Path(__file__).resolve().parents[3]
@@ -157,7 +158,7 @@ def test_the_synthesizer_phonemizes_only_through_the_owned_copies() -> None:
         and call.func.value.id == "espeak_copies"
     ]
     assert direct == [], f"pipeline.py phonemizes around the owned copies at {direct}"
-    assert len(owned) == 2, owned
+    assert len(owned) == 3, owned
 
 
 _EARLIER_FINALIZER_CHILD: Final = """

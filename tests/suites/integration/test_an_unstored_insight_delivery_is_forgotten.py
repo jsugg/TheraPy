@@ -8,7 +8,6 @@ import pytest
 from tests.suites.integration.test_insight_delivery_after_deletion import (
     _proposal,  # pyright: ignore[reportPrivateUsage]
 )
-from tests.utils.type_contracts import HttpTestClient
 from tests.utils.voice_pipeline_scenario import finalizing_runner
 from therapy.memory.finalizer import FinalizesHere, drain_session_finalizers
 from therapy.voice.workers.dispatch_state import AccountId, SessionId, Slot, SlotAddress
@@ -106,8 +105,16 @@ def test_materialization_and_a_hosted_resume_keep_the_delivery_at_expiry(
 def test_an_insight_bound_to_a_live_hosted_conversation_cannot_be_deleted(
     data_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
-    client: HttpTestClient,
+    clean_app_singletons: None,
 ) -> None:
+    """A live hosted conversation refuses DELETE with 409 and keeps its insight.
+
+    Uses `clean_app_singletons` rather than `client`: `_hosted` installs its own
+    dispatcher on `app_mod._voice_gateway` and calls routes over ASGITransport
+    without lifespan, so a competing `TestClient` lifespan would race
+    `_build_the_voice_gateway` against `rig.dispatcher`.
+    """
+    del clean_app_singletons
     from tests.suites.integration.test_a_hosted_conversation_cannot_be_deleted_underneath_it import (
         _hosted,  # pyright: ignore[reportPrivateUsage]
     )

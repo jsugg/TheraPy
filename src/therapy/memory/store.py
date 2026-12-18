@@ -8399,6 +8399,7 @@ class MemoryStore:
         owner_generation: str,
         final_text: str | None = None,
         modality: str | None = None,
+        safety_action: bool = False,
         interrupted_reason: str | None = None,
         queue_display: bool | None = None,
         deliver_commits: bool = True,
@@ -8419,6 +8420,7 @@ class MemoryStore:
                     takeover=False,
                     final_text=final_text,
                     modality=modality,
+                    safety_action=safety_action,
                     interrupted_reason=interrupted_reason,
                     queue_display=queue_display,
                     now=now,
@@ -10291,6 +10293,7 @@ def _materialize_reply_stream(
     takeover: bool,
     final_text: str | None = None,
     modality: str | None = None,
+    safety_action: bool = False,
     interrupted_reason: str | None = None,
     queue_display: bool | Callable[[], bool] | None = None,
     now: float | None = None,
@@ -10323,6 +10326,7 @@ def _materialize_reply_stream(
     if owner_generation(connection) != expected_owner_generation:
         return None
     stream = _active_reply_stream_from_row(row)
+    effective_safety_action = stream.safety_action or (safety_action and not takeover)
     wall_now = time.time() if now is None else now
     if takeover:
         alive = publisher_alive(data_dir, stream.publisher_owner)
@@ -10503,7 +10507,7 @@ def _materialize_reply_stream(
                 resolved_generation,
                 stream.session_id,
                 result.turn_id,
-                int(stream.safety_action),
+                int(effective_safety_action),
                 effective_reason,
                 _utc_now(),
             ),
@@ -10519,7 +10523,7 @@ def _materialize_reply_stream(
         modality=result.modality,
         language=result.language,
         text=result.text,
-        safety_action=stream.safety_action,
+        safety_action=effective_safety_action,
         interrupted_reason=effective_reason,
         account_id=account_id,
         owner_generation=resolved_generation,
