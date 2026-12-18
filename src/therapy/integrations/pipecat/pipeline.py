@@ -11919,6 +11919,7 @@ class _ForegroundReplyDeadline(FrameProcessor):
         notes_allowed: Callable[[], bool] = lambda: True,
         typed_request_arrived: Callable[[], None] = lambda: None,
         barged_in: Callable[[Iterable[object]], tuple[_BargedInReply, ...]] = lambda _turns: (),
+        wait_stream_barge_in: Callable[[Iterable[object]], Awaitable[None]] | None = None,
         prior_barged_in: Callable[[], tuple[_BargedInReply, ...]] = lambda: (),
         prepare_voice_reply: Callable[[_ReplyRequestFrame], tuple[Frame, ...]] | None = None,
         validate_memory: Callable[[LLMContextFrame], Awaitable[None]] | None = None,
@@ -11941,6 +11942,7 @@ class _ForegroundReplyDeadline(FrameProcessor):
         self._typed_request_arrived = typed_request_arrived
         #: The replies the owner talked over with these turns, taken for their request.
         self._barged_in = barged_in
+        self._wait_stream_barge_in = wait_stream_barge_in
         self._prior_barged_in = prior_barged_in
         self._is_generation_open = is_generation_open
         self._has_pending_delivery = has_pending_delivery
@@ -11998,6 +12000,16 @@ class _ForegroundReplyDeadline(FrameProcessor):
         if self._floor is not None:
             self._floor.amend(generation, frame)
 
+    def _take_barged_in(self, frame: _ReplyRequestFrame) -> None:
+        taken = self._barged_in(frame.metadata.get("therapy.client_turn_ids") or ())
+        if not taken:
+            return
+        seen = {reply.assistant_turn_id for reply in frame.barged_in}
+        frame.barged_in = (
+            *frame.barged_in,
+            *(reply for reply in taken if reply.assistant_turn_id not in seen),
+        )
+
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         entered_at = time.monotonic()
         token = uuid.uuid4().hex
@@ -12020,10 +12032,22 @@ class _ForegroundReplyDeadline(FrameProcessor):
                 if frame.metadata.pop(_TYPED_REQUEST, False):
                     self._typed_request_arrived()
                 if isinstance(frame, _ReplyRequestFrame):
-                    frame.barged_in = (
-                        *frame.barged_in,
-                        *self._barged_in(frame.metadata.get("therapy.client_turn_ids") or ()),
-                    )
+                    client_turn_ids = frame.metadata.get("therapy.client_turn_ids") or ()
+                    if self._wait_stream_barge_in is not None and client_turn_ids:
+                        barge_headroom = (
+                            FOREGROUND_REPLY_FIRST_WORD_S - 4.0
+                            if FOREGROUND_REPLY_FIRST_WORD_S > 8.0
+                            else FOREGROUND_REPLY_FIRST_WORD_S * 0.5
+                        )
+                        barge_budget = min(
+                            FOREGROUND_REPLY_DEADLINE_S, max(0.2, barge_headroom)
+                        )
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(
+                                self._wait_stream_barge_in(client_turn_ids),
+                                timeout=barge_budget,
+                            )
+                    self._take_barged_in(frame)
                 if (
                     self._floor is not None
                     and generation is not None
@@ -12250,6 +12274,7 @@ class _ForegroundReplyDeadline(FrameProcessor):
                 set_pending_frame(epoch, frame)
             if generation is not None and isinstance(frame, _ReplyRequestFrame):
                 self._carry_what_it_took_over(generation, frame, self._finalizer.replaced_generation)
+                self._take_barged_in(frame)
             await self._reconcile(frame)
             if epoch != self._finalizer.dispatch_epoch:
                 return
@@ -12350,6 +12375,18 @@ class _StreamedBargeIns:
         with self._lock:
             noted = self._notes.pop(execution_id, None)
         return noted if barged_in else None
+
+    def execution_ids_for(self, turn_ids: Iterable[object]) -> tuple[str, ...]:
+        """Executions still waiting to credit a streamed barge-in for any of `turn_ids`."""
+        wanted = {turn_id for turn_id in turn_ids if isinstance(turn_id, str)}
+        if not wanted:
+            return ()
+        with self._lock:
+            return tuple(
+                execution_id
+                for execution_id, (turn_id, _ms, _words) in self._notes.items()
+                if turn_id in wanted
+            )
 
 
 def _keep_streaming_voice_open(voice: FrameProcessor) -> None:
@@ -12975,6 +13012,16 @@ class BotTextRelay(FrameProcessor):
         stream.cancelled.set()
         self._called_off = stream
         return True
+
+    @property
+    def closing_stream(self) -> bool:
+        return self._closing_stream is not None
+
+    def stream_in_flight(self, execution_id: str) -> bool:
+        return any(
+            stream is not None and stream.execution_id == execution_id
+            for stream in (self._pending_gated_stream, self._stream, self._closing_stream)
+        )
 
     async def wait_closing_stream(self) -> None:
         closing = self._closing_stream
@@ -23163,7 +23210,14 @@ async def run_bot(
         orders = _causal_turn_orders(turns)
         context.refresh_orders(orders)
         is_late_voice = False
-        reconcilable_coming: set[int] = set()
+        barged_ids: set[int] = (
+            {barged.assistant_turn_id for barged in request.barged_in}
+            if isinstance(request, _ReplyRequestFrame)
+            else set()
+        )
+        reconcilable_coming: set[int] = {
+            tid for tid in barged_ids if replies_in_context.is_coming(tid)
+        }
         if isinstance(request, _ReplyRequestFrame) and request.voice_turns:
             pseq_by_id: dict[int, int] = {}
             answered_user_pseqs: list[int] = []
@@ -23268,8 +23322,16 @@ async def run_bot(
                 )
             elif is_late_voice and through_order is not None:
                 request.context.merge(eligible, through_order=through_order)
+                if barged_ids:
+                    request.context.merge(
+                        [row for row in eligible if row.id in barged_ids]
+                    )
             elif through is not None:
                 request.context.merge(eligible, through=through)
+                if barged_ids:
+                    request.context.merge(
+                        [row for row in eligible if row.id in barged_ids]
+                    )
             if (
                 isinstance(request, _ReplyRequestFrame)
                 and request.history_excluding_rows
@@ -24711,6 +24773,20 @@ async def run_bot(
             store.hold_memory_revision_guard, _invoke, run_worker=run_in_thread,
         )
 
+    async def _wait_stream_barge_in(client_turn_ids: Iterable[object]) -> None:
+        while True:
+            pending = tuple(
+                eid
+                for eid in streamed_barge_ins.execution_ids_for(client_turn_ids)
+                if bot_text_relay.stream_in_flight(eid)
+            )
+            if not pending:
+                return
+            if bot_text_relay.closing_stream:
+                await bot_text_relay.wait_closing_stream()
+            else:
+                await asyncio.sleep(0.005)
+
     pipeline = Pipeline(
         stages
         + [
@@ -24748,6 +24824,7 @@ async def run_bot(
                 notes_allowed=lambda: active_style != "short_clear",
                 typed_request_arrived=_a_typed_request_arrived,
                 barged_in=barge_ins.take,
+                wait_stream_barge_in=_wait_stream_barge_in,
                 is_generation_open=reply_ledger.is_settling_or_delivering,
                 has_pending_delivery=reply_ledger.has_pending_context_delivery,
                 active_later_http_turns=lambda after_pseq: run_in_thread(

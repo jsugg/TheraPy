@@ -13,6 +13,7 @@ import base64
 import hashlib
 import sqlite3
 import threading
+import time
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -1220,3 +1221,62 @@ def test_follow_up_dispatches_once_when_withdrawing_the_reservation_needs_retrie
         _check_typed("ptt", "reserving_late", outcome)
     else:
         _check_voice_barge_in("ptt", source, "reserving_late", outcome)
+
+
+@pytest.mark.parametrize("lag_stage", ["settle", "handoff", "downstream_aggregator"])
+@pytest.mark.usefixtures("fixed_session_artifacts")
+def test_follow_up_keeps_interrupted_reply_when_settlement_or_handoff_lags(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, lag_stage: str,
+) -> None:
+    """When a barge-in lands during final_commit and settlement, handoff, or
+    downstream assistant delivery lags past the follow-up turn's arrival, the
+    follow-up request still carries the interrupted reply with its heard-prefix
+    marker.
+
+    Reddening values:
+    - settle: barge_ins.take ran before settle_as_words credited it, dropping
+      the assistant turn or sending the uninterrupted full reply.
+    - handoff: BotTextRelay._hand_on_stream lagged past the 50 ms grace while
+      the reply was still marked on_its_way, dropping the assistant turn ([]).
+    - downstream_aggregator: BotTextRelay finished closing, but the streamed
+      reply's end frame lagged downstream past the 50 ms grace while still
+      marked on_its_way, dropping the assistant turn ([]).
+    """
+    del data_dir
+    if lag_stage == "settle":
+        real_settle = pipeline.MemoryStoreReplyStreams.settle_as_words
+
+        def slow_settle(self: pipeline.MemoryStoreReplyStreams, *args: Any, **kwargs: Any) -> Any:
+            time.sleep(0.12)
+            return real_settle(self, *args, **kwargs)
+
+        monkeypatch.setattr(pipeline.MemoryStoreReplyStreams, "settle_as_words", slow_settle)
+    elif lag_stage == "handoff":
+        real_hand_on = pipeline.BotTextRelay._hand_on_stream  # pyright: ignore[reportPrivateUsage]
+
+        async def slow_hand_on(self: pipeline.BotTextRelay, *args: Any, **kwargs: Any) -> None:
+            await asyncio.sleep(0.12)
+            await real_hand_on(self, *args, **kwargs)
+
+        monkeypatch.setattr(pipeline.BotTextRelay, "_hand_on_stream", slow_hand_on)
+    else:
+        real_take_in = pipeline._CanonicalReplyAwareAssistantAggregator._take_in_streamed_reply  # pyright: ignore[reportPrivateUsage]
+
+        async def slow_take_in(self: Any, *args: Any, **kwargs: Any) -> None:
+            await asyncio.sleep(0.35)
+            await real_take_in(self, *args, **kwargs)
+
+        monkeypatch.setattr(
+            pipeline._CanonicalReplyAwareAssistantAggregator,  # pyright: ignore[reportPrivateUsage]
+            "_take_in_streamed_reply",
+            slow_take_in,
+        )
+
+    outcome = _run_cell(
+        monkeypatch, "on", "hands_free", "audio_turn", "final_commit", interference="error",
+    )
+    _check_voice_barge_in("on", "audio_turn", "final_commit", outcome)
+    assert [row[0] for row in outcome.stored] == [
+        WHOLE,
+        streaming._LATER_REPLY,  # pyright: ignore[reportPrivateUsage]
+    ]
