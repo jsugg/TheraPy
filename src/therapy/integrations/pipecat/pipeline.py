@@ -10605,6 +10605,7 @@ class _ForegroundReplyFinalizer(FrameProcessor):
         self._turn_lock = asyncio.Lock()
         self._deadline_task: asyncio.Task[None] | None = None
         self._provider_settled: asyncio.Event | None = None
+        self._pending_released_stop: tuple[int, asyncio.Event] | None = None
         self._owned_interruption_ids: set[int] = set()
         self._generation = 0
         self._active = False
@@ -11147,6 +11148,12 @@ class _ForegroundReplyFinalizer(FrameProcessor):
             self.voice_reply_language = None
         return end
 
+    async def retire_released_before_provider(self) -> None:
+        """Suppress late provider frames for a released stream before InterruptionFrame cancels it."""
+        stop = await self._retire_released()
+        if stop is not None:
+            self._pending_released_stop = stop
+
     async def _retire_released(self) -> tuple[int, asyncio.Event] | None:
         async with self._turn_lock:
             request = self._request
@@ -11172,6 +11179,7 @@ class _ForegroundReplyFinalizer(FrameProcessor):
             self._active = False
             self._active_user_pseq = None
             self._pending_request_frame = None
+            self._pending_released_stop = None
             self._idle_event.set()
             if self._request is not None and self._released(self._request):
                 # Its stream owns what it answers; the relay commits it.
@@ -11381,7 +11389,10 @@ class _ForegroundReplyFinalizer(FrameProcessor):
             # leaves that caller with neither the reply nor the deadline. A reply
             # past its release intent is the exception: the relay commits what it
             # released, so its provider is stopped and its generation retired here.
-            stop = await self._retire_released()
+            stop = self._pending_released_stop
+            self._pending_released_stop = None
+            if stop is None:
+                stop = await self._retire_released()
             await self.push_frame(frame, direction)
             if stop is not None:
                 await self._stop_provider(*stop)
@@ -11585,6 +11596,10 @@ class _ForegroundReplyDeadline(FrameProcessor):
         entered_at = time.monotonic()
         token = uuid.uuid4().hex
         await super().process_frame(frame, direction)
+        if direction == FrameDirection.DOWNSTREAM and isinstance(frame, InterruptionFrame):
+            await self._finalizer.retire_released_before_provider()
+            await self.push_frame(frame, direction)
+            return
         if direction == FrameDirection.DOWNSTREAM and isinstance(
             frame, LLMContextFrame
         ):

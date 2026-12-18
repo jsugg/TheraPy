@@ -171,7 +171,7 @@ def test_every_spoken_reply_path_reaches_the_shared_synthesis_seam() -> None:
     routes = {
         "_voice_opening": "LLMTextFrame",
         "_voice_onward": "LLMTextFrame",
-        "_end_stream": "LLMTextFrame",
+        "_run_stream_close": "LLMTextFrame",
         "_finish_intake_at_deadline": "LLMTextFrame",
         "_finish_at_deadline": "LLMTextFrame",
         "_canonical_reply_response_frames": "_CanonicalReplyTextFrame",
