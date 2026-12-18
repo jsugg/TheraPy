@@ -25463,6 +25463,7 @@ async def run_bot(
                         held_for_the_floor = True
                 if (
                     a_new_turn
+                    and message.get("live") is not False
                     and not held_for_the_floor
                     and floor_hold.held is None
                     and (
@@ -25473,9 +25474,7 @@ async def run_bot(
                     )
                 ):
                     assert isinstance(turn_ref, str)
-                    barge_in = (
-                        _a_barge_in(turn_ref, None) if message.get("live") is not False else None
-                    )
+                    barge_in = _a_barge_in(turn_ref, None)
                     if barge_in is not None or turn_ref not in barging_turns:
                         await worker.queue_frames([barge_in or InterruptionFrame()])
                 _count_app_message("audio_turn", "accepted")
