@@ -149,6 +149,7 @@ def test_successor_clock_runs_while_previous_provider_cancels(
                 await _deliver_audio_turn(handler, transport, "second-recording")
             await _until(lambda: len(boundaries) == 2, "successor boundary entered", 2.0)
             await cancelling.wait()
+            await _until(lambda: len(clock.waits) >= 2, "successor deadline armed", 2.0)
             entered = boundaries[1]
             if release == "one_ms_before":
                 await clock.advance(44.999)
@@ -176,7 +177,8 @@ def test_successor_clock_runs_while_previous_provider_cancels(
                 assert isclose(apology_commits[0] - entered, 45.1, abs_tol=1e-6)
                 assert len(_recorded_assistant_transcripts()) == 1
             else:
-                assert apology_commits == [entered + 45]
+                assert len(apology_commits) == 1
+                assert isclose(apology_commits[0], entered + 45, abs_tol=1e-6)
             store = MemoryStore()
             session = str(store.sessions()[0]["id"])
             assert len([row for row in store.session_turns(session) if row["role"] == "user"]) == 2

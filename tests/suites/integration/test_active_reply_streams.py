@@ -3644,3 +3644,328 @@ def test_defer_orphaned_promoted_display_serializes_with_dispatcher_slot_registr
             assert not step_done.wait(0.1), f"{label} ran while hosting_lock was held"
         step_thread.join(timeout=2.0)
         assert step_done.is_set(), f"{label} never finished after releasing hosting_lock"
+
+
+def test_takeover_rechecks_pending_withdrawal_inside_write_lock(tmp_path: Path) -> None:
+    """A takeover waiting behind `BEGIN IMMEDIATE` must recheck pending withdrawal intent
+    after acquiring the write lock so it deletes the reservation instead of promoting it."""
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    owner = publisher_identity(tmp_path)
+    u1, tok1, _ = _seed_transcribed_voice_turn(store, sid, "c-takeover-race", "Spoken U1")
+    stream = store.reserve_reply_stream(
+        sid,
+        u1,
+        committed_text="Undelivered opening.",
+        language="en",
+        client_turn_ids=["c-takeover-race"],
+        claim_token=tok1,
+        publisher_owner=owner,
+        lease_ttl_s=0.5,
+    )
+    assert stream is not None
+
+    blocker = sqlite3.connect(store.db_path, isolation_level=None)
+    started = threading.Event()
+    result_box: list[Any] = []
+    error_box: list[BaseException] = []
+
+    def _run_takeover() -> None:
+        started.set()
+        try:
+            result_box.append(
+                store.takeover_reply_stream(
+                    stream.stream_id,
+                    publisher_owner=stream.publisher_owner,
+                    lease_epoch=stream.lease_epoch,
+                    owner_generation=stream.owner_generation,
+                    interrupted_reason="lease_expired",
+                    queue_display=False,
+                    now=time.time() + 60.0,
+                )
+            )
+        except BaseException as exc:
+            error_box.append(exc)
+
+    blocker.execute("BEGIN IMMEDIATE")
+    worker = threading.Thread(target=_run_takeover, daemon=True)
+    try:
+        worker.start()
+        assert started.wait(timeout=2.0)
+        time.sleep(0.1)
+        assert worker.is_alive(), "takeover returned before write lock was released"
+        store.note_pending_reply_stream_withdrawal(
+            stream.stream_id,
+            publisher_owner=stream.publisher_owner,
+            lease_epoch=stream.lease_epoch,
+            owner_generation=stream.owner_generation,
+        )
+    finally:
+        blocker.execute("ROLLBACK")
+        blocker.close()
+    worker.join(timeout=5.0)
+    assert not worker.is_alive()
+    assert error_box == []
+    assert result_box == [None]
+    assert store.active_reply_streams(sid) == []
+    assert _count_rows(store, "turns", "session_id = ? AND role = 'assistant'", (sid,)) == 0
+
+
+def test_cross_process_reaper_honors_pending_withdrawal(tmp_path: Path) -> None:
+    """Withdrawal intent recorded in one worker process must be honored by a second
+    process reaping the expired lease."""
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    owner = publisher_identity(tmp_path)
+    u1, tok1, _ = _seed_transcribed_voice_turn(store, sid, "c-cross-proc", "Spoken U1")
+    stream = store.reserve_reply_stream(
+        sid,
+        u1,
+        committed_text="Cross-process withdrawn opening.",
+        language="en",
+        client_turn_ids=["c-cross-proc"],
+        claim_token=tok1,
+        publisher_owner=owner,
+        lease_ttl_s=0.5,
+    )
+    assert stream is not None
+
+    store.note_pending_reply_stream_withdrawal(
+        stream.stream_id,
+        publisher_owner=stream.publisher_owner,
+        lease_epoch=stream.lease_epoch,
+        owner_generation=stream.owner_generation,
+    )
+
+    reap_script = (
+        "import json, sys, time; "
+        "from pathlib import Path; "
+        "from therapy.memory.store import MemoryStore; "
+        "store = MemoryStore(Path(sys.argv[1])); "
+        "promoted = store.reap_dead_reply_streams(now=time.time() + 60.0, queue_display=False); "
+        "print(json.dumps(len(promoted)))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", reap_script, str(tmp_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.stdout.strip() == "0"
+    assert store.active_reply_streams(sid) == []
+    assert _count_rows(store, "turns", "session_id = ? AND role = 'assistant'", (sid,)) == 0
+
+
+def test_high_volume_pending_withdrawals_are_not_evicted_before_commit(tmp_path: Path) -> None:
+    """Recording more than 256 pending withdrawals must never evict an earlier live
+    withdrawal marker before its reservation is deleted."""
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    owner = publisher_identity(tmp_path)
+    u1, tok1, _ = _seed_transcribed_voice_turn(store, sid, "c-high-vol", "Spoken U1")
+    stream = store.reserve_reply_stream(
+        sid,
+        u1,
+        committed_text="First pending withdrawal.",
+        language="en",
+        client_turn_ids=["c-high-vol"],
+        claim_token=tok1,
+        publisher_owner=owner,
+        lease_ttl_s=0.5,
+    )
+    assert stream is not None
+
+    store.note_pending_reply_stream_withdrawal(
+        stream.stream_id,
+        publisher_owner=stream.publisher_owner,
+        lease_epoch=stream.lease_epoch,
+        owner_generation=stream.owner_generation,
+    )
+    for idx in range(260):
+        store.note_pending_reply_stream_withdrawal(
+            f"other-stream-{idx}",
+            publisher_owner=owner,
+            lease_epoch=1,
+            owner_generation=stream.owner_generation,
+        )
+
+    promoted = store.reap_dead_reply_streams(now=time.time() + 60.0, queue_display=False)
+    assert promoted == []
+    assert store.active_reply_streams(sid) == []
+    assert _count_rows(store, "turns", "session_id = ? AND role = 'assistant'", (sid,)) == 0
+
+
+def test_revoked_write_fence_withdraw_does_not_publish_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A worker whose durable write fence has been revoked must not publish a pending
+    withdrawal marker before hitting SQLite."""
+    from therapy import write_fence
+
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    owner = publisher_identity(tmp_path)
+    u1, tok1, _ = _seed_transcribed_voice_turn(store, sid, "c-revoked-fence", "Spoken U1")
+    stream = store.reserve_reply_stream(
+        sid,
+        u1,
+        committed_text="Opening from fenced worker.",
+        language="en",
+        client_turn_ids=["c-revoked-fence"],
+        claim_token=tok1,
+        publisher_owner=owner,
+        lease_ttl_s=0.5,
+    )
+    assert stream is not None
+
+    revoked_fence = write_fence.WriteFence()
+    revoked_fence.revoke()
+    monkeypatch.setattr(write_fence, "WRITES", revoked_fence)
+
+    with pytest.raises(write_fence.DurableWritesRevoked):
+        store.withdraw_reply_stream(
+            stream.stream_id,
+            publisher_owner=stream.publisher_owner,
+            lease_epoch=stream.lease_epoch,
+            owner_generation=stream.owner_generation,
+        )
+
+    marker_dir = tmp_path / ".pending-stream-withdrawals"
+    assert not marker_dir.exists() or list(marker_dir.iterdir()) == []
+
+    # A fresh unrevoked worker reaping the expired stream must still promote it
+    # rather than observing a marker published after fence revocation.
+    monkeypatch.setattr(write_fence, "WRITES", write_fence.WriteFence())
+    promoted = store.reap_dead_reply_streams(now=time.time() + 60.0, queue_display=False)
+    assert len(promoted) == 1
+    assert promoted[0].inserted is True
+
+
+def test_owner_erase_removes_pending_stream_withdrawal_markers(tmp_path: Path) -> None:
+    """Owner erase (`DataSovereignty.delete_all`) must remove leftover pending
+    stream-withdrawal marker files."""
+    data = DataSovereignty(tmp_path)
+    store = data.store
+    sid = store.create_session()
+    owner = publisher_identity(tmp_path)
+    u1, tok1, _ = _seed_transcribed_voice_turn(store, sid, "c-owner-erase", "Spoken U1")
+    stream = store.reserve_reply_stream(
+        sid,
+        u1,
+        committed_text="Opening before owner erase.",
+        language="en",
+        client_turn_ids=["c-owner-erase"],
+        claim_token=tok1,
+        publisher_owner=owner,
+    )
+    assert stream is not None
+    store.note_pending_reply_stream_withdrawal(
+        stream.stream_id,
+        publisher_owner=stream.publisher_owner,
+        lease_epoch=stream.lease_epoch,
+        owner_generation=stream.owner_generation,
+    )
+    marker_dir = tmp_path / ".pending-stream-withdrawals"
+    assert marker_dir.is_dir()
+    assert list(marker_dir.iterdir()) != []
+
+    data.delete_all()
+    assert not marker_dir.exists()
+
+
+def test_owner_erase_reports_partial_erase_when_pending_withdrawal_marker_cannot_be_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If removing pending withdrawal markers fails (e.g. unwritable directory),
+    `DataSovereignty.delete_all` must raise `DataPartialErase` rather than silently succeeding."""
+    import errno
+    import shutil
+
+    from therapy.data import DataPartialErase
+
+    data = DataSovereignty(tmp_path)
+    store = data.store
+    sid = store.create_session()
+    owner = publisher_identity(tmp_path)
+    u1, tok1, _ = _seed_transcribed_voice_turn(store, sid, "c-owner-erase-fail", "Spoken U1")
+    stream = store.reserve_reply_stream(
+        sid,
+        u1,
+        committed_text="Opening before unwritable erase.",
+        language="en",
+        client_turn_ids=["c-owner-erase-fail"],
+        claim_token=tok1,
+        publisher_owner=owner,
+    )
+    assert stream is not None
+    store.note_pending_reply_stream_withdrawal(
+        stream.stream_id,
+        publisher_owner=stream.publisher_owner,
+        lease_epoch=stream.lease_epoch,
+        owner_generation=stream.owner_generation,
+    )
+    marker_dir = tmp_path / ".pending-stream-withdrawals"
+    assert marker_dir.is_dir()
+    if os.geteuid() != 0:
+        marker_dir.chmod(0o500)
+    else:
+        real_rmtree = shutil.rmtree
+
+        def _deny_marker_rmtree(
+            path: str | os.PathLike[str],
+            ignore_errors: bool = False,
+        ) -> None:
+            if Path(os.fspath(path)).resolve() == marker_dir.resolve():
+                if ignore_errors:
+                    return
+                raise PermissionError(errno.EACCES, "Permission denied", os.fspath(path))
+            real_rmtree(path, ignore_errors=ignore_errors)
+
+        monkeypatch.setattr(shutil, "rmtree", _deny_marker_rmtree)
+    try:
+        with pytest.raises(DataPartialErase):
+            data.delete_all()
+        assert marker_dir.exists()
+    finally:
+        marker_dir.chmod(0o700)
+
+
+def test_pending_withdrawal_marker_never_recreates_deleted_account_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent member erase deleting the account root right after an existence check
+    must never have `note_pending_reply_stream_withdrawal` recreate the account directory."""
+    import shutil
+
+    account_root = tmp_path / "member-account"
+    account_root.mkdir()
+    store = MemoryStore(account_root)
+    real_exists = Path.exists
+    erased = False
+
+    def racing_exists(self_path: Path) -> bool:
+        nonlocal erased
+        if not erased and self_path.resolve() == account_root.resolve():
+            erased = True
+            shutil.rmtree(account_root)
+            return True
+        return real_exists(self_path)
+
+    monkeypatch.setattr(Path, "exists", racing_exists)
+    # If the implementation does not call Path.exists() at all, delete directly first.
+    store.note_pending_reply_stream_withdrawal(
+        "stream-after-member-erase",
+        publisher_owner="a" * 32,
+        lease_epoch=1,
+        owner_generation="gen-1",
+    )
+    if not erased:
+        shutil.rmtree(account_root)
+        store.note_pending_reply_stream_withdrawal(
+            "stream-after-member-erase-2",
+            publisher_owner="a" * 32,
+            lease_epoch=1,
+            owner_generation="gen-1",
+        )
+    monkeypatch.undo()
+    assert not account_root.exists()

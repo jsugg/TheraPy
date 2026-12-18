@@ -782,17 +782,38 @@ _INTAKE_CLAIM_UNTIL: Final = _voice_claim_until("intake.")
 _EXPIRED_CLAIM: Final = f"intake.claim_token IS NOT NULL AND {_INTAKE_CLAIM_UNTIL} <= :now"
 
 
+_POST_COMMIT_UNLINKS: Final = threading.local()
+
+
+def _schedule_post_commit_unlink(marker: Path) -> None:
+    pending: list[Path] | None = getattr(_POST_COMMIT_UNLINKS, "paths", None)
+    if pending is not None:
+        pending.append(marker)
+
+
 @contextmanager
 def _voice_write(connection: sqlite3.Connection, *, enforce_process: bool = True) -> Generator[None]:
     """Hold SQLite before the process fence; consult claim clocks only inside."""
     from therapy.database import release_same_thread_handoff
 
     release_same_thread_handoff()
-    with ExitStack() as process, connection:
-        connection.execute("BEGIN IMMEDIATE")
-        if enforce_process:
-            process.enter_context(write_fence.durable())
-        yield
+    previous: list[Path] | None = getattr(_POST_COMMIT_UNLINKS, "paths", None)
+    post_commit: list[Path] = []
+    _POST_COMMIT_UNLINKS.paths = post_commit
+    committed = False
+    try:
+        with ExitStack() as process, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if enforce_process:
+                process.enter_context(write_fence.durable())
+            yield
+        committed = True
+    finally:
+        _POST_COMMIT_UNLINKS.paths = previous
+    if committed:
+        for marker in post_commit:
+            with suppress(OSError):
+                marker.unlink(missing_ok=True)
 
 
 
@@ -7687,19 +7708,29 @@ class MemoryStore:
             return []
         if session_id is None:
             rows = connection.execute(
-                "SELECT publisher_owner, lease_expires_at FROM active_reply_streams"
+                "SELECT stream_id, publisher_owner, lease_epoch, owner_generation, lease_expires_at "
+                "FROM active_reply_streams"
             ).fetchall()
         else:
             rows = connection.execute(
-                "SELECT publisher_owner, lease_expires_at FROM active_reply_streams "
-                "WHERE session_id = ?",
+                "SELECT stream_id, publisher_owner, lease_epoch, owner_generation, lease_expires_at "
+                "FROM active_reply_streams WHERE session_id = ?",
                 (session_id,),
             ).fetchall()
         if not rows:
             return []
         wall_now = time.time() if now is None else now
         if not any(
-            cast(float, row["lease_expires_at"]) <= wall_now
+            _is_pending_stream_withdrawal(
+                _pending_withdrawal_marker(
+                    self.data_dir,
+                    cast(str, row["stream_id"]),
+                    cast(str, row["publisher_owner"]),
+                    cast(int, row["lease_epoch"]),
+                    cast(str, row["owner_generation"]),
+                )
+            )
+            or cast(float, row["lease_expires_at"]) <= wall_now
             or not publisher_alive(self.data_dir, cast(str, row["publisher_owner"]))
             for row in rows
         ):
@@ -8396,6 +8427,23 @@ class MemoryStore:
                     promoted.append(result)
                 return result
 
+    def note_pending_reply_stream_withdrawal(
+        self,
+        stream_id: str,
+        *,
+        publisher_owner: str,
+        lease_epoch: int,
+        owner_generation: str,
+    ) -> None:
+        """Record that this publisher is withdrawing `stream_id` so any worker's reaper
+        or takeover deletes the reservation instead of promoting it if it acquires the
+        write lock first."""
+        _note_pending_stream_withdrawal(
+            _pending_withdrawal_marker(
+                self.data_dir, stream_id, publisher_owner, lease_epoch, owner_generation
+            )
+        )
+
     def withdraw_reply_stream(
         self,
         stream_id: str,
@@ -8407,12 +8455,17 @@ class MemoryStore:
         """Drop a live stream under CAS with no turn committed from it: the turns it
         answered stay unanswered, their intakes still under their claims. Whether it was
         still this publisher's to drop."""
+        marker = _pending_withdrawal_marker(
+            self.data_dir, stream_id, publisher_owner, lease_epoch, owner_generation
+        )
+        _note_pending_stream_withdrawal(marker)
         with self._connect() as connection, _voice_write(connection):
             deleted = connection.execute(
                 "DELETE FROM active_reply_streams WHERE stream_id = ? AND publisher_owner = ? "
                 "AND lease_epoch = ? AND owner_generation = ?",
                 (stream_id, publisher_owner, lease_epoch, owner_generation),
             )
+            _schedule_post_commit_unlink(marker)
             return deleted.rowcount == 1
 
     def takeover_reply_stream(
@@ -8428,9 +8481,20 @@ class MemoryStore:
         now: float | None = None,
     ) -> PromotedStream | None:
         """Promote a confirmed dead or expired stream under `(owner, lease_epoch, generation)` CAS."""
+        marker = _pending_withdrawal_marker(
+            self.data_dir, stream_id, publisher_owner, lease_epoch, owner_generation
+        )
         account_id = account_for_root(self.data_dir)
         with self._promoted_commits(deliver=deliver_commits) as promoted:
             with self._connect() as connection, _voice_write(connection):
+                if _is_pending_stream_withdrawal(marker):
+                    connection.execute(
+                        "DELETE FROM active_reply_streams WHERE stream_id = ? AND publisher_owner = ? "
+                        "AND lease_epoch = ? AND owner_generation = ?",
+                        (stream_id, publisher_owner, lease_epoch, owner_generation),
+                    )
+                    _schedule_post_commit_unlink(marker)
+                    return None
                 result = _materialize_reply_stream(
                     connection,
                     self.data_dir,
@@ -10464,6 +10528,42 @@ def _materialize_reply_stream(
     )
 
 
+PENDING_STREAM_WITHDRAWALS_DIR: Final = ".pending-stream-withdrawals"
+
+
+def _pending_withdrawal_marker(
+    data_dir: Path,
+    stream_id: str,
+    publisher_owner: str,
+    lease_epoch: int,
+    owner_generation: str,
+) -> Path:
+    digest = hashlib.blake2s(
+        f"{stream_id}\0{publisher_owner}\0{lease_epoch}\0{owner_generation}".encode(),
+        digest_size=16,
+    ).hexdigest()
+    return data_dir.resolve() / PENDING_STREAM_WITHDRAWALS_DIR / digest
+
+
+def _note_pending_stream_withdrawal(marker: Path) -> None:
+    with write_fence.durable():
+        try:
+            os.mkdir(marker.parent, 0o700)
+        except FileExistsError:
+            pass
+        except FileNotFoundError:
+            return
+        try:
+            descriptor = os.open(marker, os.O_WRONLY | os.O_CREAT, 0o600)
+        except FileNotFoundError:
+            return
+        os.close(descriptor)
+
+
+def _is_pending_stream_withdrawal(marker: Path) -> bool:
+    return marker.exists()
+
+
 def _reap_dead_reply_streams(
     connection: sqlite3.Connection,
     data_dir: Path,
@@ -10507,7 +10607,21 @@ def _reap_dead_reply_streams(
     results: list[PromotedStream] = []
     resolved_account: str | None = account_id
     for row in rows:
+        stream_id = cast(str, row["stream_id"])
         owner = cast(str, row["publisher_owner"])
+        lease_epoch = cast(int, row["lease_epoch"])
+        generation = cast(str, row["owner_generation"])
+        withdrawal_marker = _pending_withdrawal_marker(
+            data_dir, stream_id, owner, lease_epoch, generation
+        )
+        if _is_pending_stream_withdrawal(withdrawal_marker):
+            connection.execute(
+                "DELETE FROM active_reply_streams WHERE stream_id = ? AND publisher_owner = ? "
+                "AND lease_epoch = ? AND owner_generation = ?",
+                (stream_id, owner, lease_epoch, generation),
+            )
+            _schedule_post_commit_unlink(withdrawal_marker)
+            continue
         expired = cast(float, row["lease_expires_at"]) <= wall_now
         alive = publisher_alive(data_dir, owner)
         if alive and not expired:
@@ -10517,11 +10631,11 @@ def _reap_dead_reply_streams(
         item = _materialize_reply_stream(
             connection,
             data_dir,
-            stream_id=cast(str, row["stream_id"]),
+            stream_id=stream_id,
             account_id=resolved_account,
             publisher_owner=owner,
-            lease_epoch=cast(int, row["lease_epoch"]),
-            expected_owner_generation=cast(str, row["owner_generation"]),
+            lease_epoch=lease_epoch,
+            expected_owner_generation=generation,
             takeover=True,
             interrupted_reason="publisher_lost" if not alive else "lease_expired",
             queue_display=queue_display,

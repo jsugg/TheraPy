@@ -230,6 +230,7 @@ def _rig(
     reserve_gate: threading.Event | None = None,
     reserved_gate: threading.Event | None = None,
     relay_options: Mapping[str, Any] | None = None,
+    reply_ended: Callable[[int, bool], None] | None = None,
 ) -> _Rig:
     """The owner's recording `c-stream-1` is seeded; reply generation `n` answers
     `c-stream-<n>`, seeded later (`_Rig.seed`)."""
@@ -298,6 +299,7 @@ def _rig(
         may_stream_capture=capture_streams,
         reply_streams=streams,
         pc_id="pc-stream",
+        reply_ended=reply_ended,
         **(relay_options or {}),
     )
     return _Rig(
@@ -806,7 +808,7 @@ def test_a_pipeline_ending_mid_stream_leaves_its_turn_owed(tmp_path: Path) -> No
     def reply_ended(generation: int, handed_on: bool) -> None:
         ended.append((generation, handed_on))
 
-    rig = _rig(tmp_path, relay_options={"reply_ended": reply_ended})
+    rig = _rig(tmp_path, reply_ended=reply_ended)
 
     async def drive(worker: PipelineWorker) -> None:
         await worker.queue_frames([_start(), LLMTextFrame(text=S1 + _S2_HEAD)])
@@ -966,16 +968,21 @@ def _streaming_scene(
     script: Callable[[_Scene], Awaitable[None]],
     *,
     words: list[str | asyncio.Event],
-    user_words: str = "Tell me about my week.",
+    user_words: str | tuple[str, ...] = "Tell me about my week.",
     hold_opening: bool = False,
     later_words: list[str] | None = None,
+    following: list[list[str | asyncio.Event]] | None = None,
+    later_gate: asyncio.Event | None = None,
+    after_cancel: asyncio.Queue[Frame] | None = None,
     start_frame: bool = True,
     resume_session_id: str | None = None,
     paced: bool = False,
+    voice: FrameProcessor | None = None,
 ) -> list[float]:
     """Run test mode with `THERAPY_REPLY_STREAMING=mode`; the model writes `words[0]`,
     waits on the scene's gate, then the rest, waiting on each event among them.
-    `paced`, the output plays each segment for as long as its words take to say.
+    `paced`, the output plays each segment for as long as its words take to say;
+    `voice`, the pipeline speaks through it rather than the test voice.
     Returns when each LLM frame was sent."""
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setenv("THERAPY_REPLY_STREAMING", mode)
@@ -986,7 +993,9 @@ def _streaming_scene(
         monkeypatch.setattr(pipeline, "SmallWebRTCTransport", scenario._RecordingTransport)  # pyright: ignore[reportPrivateUsage]
     scenario._simulate_stt_on_release(monkeypatch, user_words)  # pyright: ignore[reportPrivateUsage]
     _StreamingTestTTS.instances = []
-    monkeypatch.setattr(pipeline, "_DeterministicTestTTS", _StreamingTestTTS)
+    monkeypatch.setattr(
+        pipeline, "_DeterministicTestTTS", _StreamingTestTTS if voice is None else lambda: voice,
+    )
     gate = asyncio.Event()
     opening = asyncio.Event() if hold_opening else None
     requests: list[list[dict[str, Any]]] = []
@@ -1002,9 +1011,14 @@ def _streaming_scene(
                 dict(message) for message in frame.context.get_messages()
                 if isinstance(message, dict)
             ])
-            written: list[str | asyncio.Event] = (
-                words if len(requests) == 1 or later_words is None else [*later_words]
-            )
+            index = len(requests) - 1
+            if index and later_gate is not None:
+                await later_gate.wait()
+            written = words
+            if index and following is not None:
+                written = following[index - 1]
+            elif index and later_words is not None:
+                written = [*later_words]
             if start_frame:
                 await self.push_frame(LLMFullResponseStartFrame())
             if opening is not None:
@@ -1012,14 +1026,24 @@ def _streaming_scene(
             assert isinstance(written[0], str)
             await self.push_frame(LLMTextFrame(text=written[0]))
             sent.append(time.monotonic())
-            await gate.wait()
-            for text in written[1:]:
-                if isinstance(text, asyncio.Event):
-                    await text.wait()
-                    continue
-                await self.push_frame(LLMTextFrame(text=text))
-            sent.append(time.monotonic())
-            await self.push_frame(LLMFullResponseEndFrame())
+            try:
+                await gate.wait()
+                for text in written[1:]:
+                    if isinstance(text, asyncio.Event):
+                        await text.wait()
+                        continue
+                    await self.push_frame(LLMTextFrame(text=text))
+                sent.append(time.monotonic())
+                await self.push_frame(LLMFullResponseEndFrame())
+            except asyncio.CancelledError:
+                if index == 0 and after_cancel is not None and after_cancel.empty():
+                    for frame in (
+                        LLMTextFrame(text=" This should never be part of the answer."),
+                        LLMFullResponseEndFrame(),
+                    ):
+                        await self.push_frame(frame, direction)
+                        after_cancel.put_nowait(frame)
+                raise
 
     monkeypatch.setattr(pipeline, "make_llm_service", Model)
     workers: list[PipelineWorker] = []
@@ -1441,7 +1465,10 @@ class _RealVoice:
         return _pcm_for(text.strip())
 
 
-def _real_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str) -> _RealVoice:
+def _real_voice(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str,
+    *, fail_text: str | None = None,
+) -> _RealVoice:
     """The voice `run_bot` builds: Kokoro delegated to its inference service, or ElevenLabs
     over HTTP (mocked at the transport), each behind its own text aggregation."""
     monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path / "voice-data"))
@@ -1462,7 +1489,7 @@ def _real_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str) 
         route = TTSRoute(
             "elevenlabs", api_key="sk-test-secret-0123456789", model="eleven_v4_turbo",
             credential_ref="tts-key", route_id="voice-route", route_stamp="voice:1:1:1",
-            allow_local_fallback=False,
+            allow_local_fallback=fail_text is not None,
         )
         service = pipeline._bind_connection_voice(  # pyright: ignore[reportPrivateUsage]
             settings, persona="luna", account_id="acct-test", route=route,
@@ -1475,6 +1502,8 @@ def _real_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str) 
         def answer(request: httpx.Request) -> httpx.Response:
             body = json.loads(request.content)
             voice.posted.append((time.monotonic(), body))
+            if body["text"].strip() == fail_text:
+                return httpx.Response(500)
             return httpx.Response(
                 200, content=_pcm_for(body["text"]),
                 headers={"character-cost": str(len(body["text"]))},
@@ -1644,6 +1673,58 @@ _SEGMENTED_REPLIES: Final = {
         ["Hablaste con el dpto.", " de personal ayer por la tarde.", " ¿Qué te dijeron?"],
         ["Hablaste con el dpto. de personal ayer por la tarde.", "¿Qué te dijeron?"],
     ),
+    "Psic.": (
+        ["Eso te lo explicó la Psic.", " María López en la consulta.", " ¿Te sirvió?"],
+        ["Eso te lo explicó la Psic. María López en la consulta.", "¿Te sirvió?"],
+    ),
+    "Mtro.": (
+        ["Ayer te escribió el Mtro.", " Hernández sobre la tarea.", " ¿Qué te dijo?"],
+        ["Ayer te escribió el Mtro. Hernández sobre la tarea.", "¿Qué te dijo?"],
+    ),
+    "Mtra.": (
+        ["Eso te lo enseñó la Mtra.", " Gómez en la escuela.", " ¿La recuerdas?"],
+        ["Eso te lo enseñó la Mtra. Gómez en la escuela.", "¿La recuerdas?"],
+    ),
+    "Lcdo.": (
+        ["Te llamó por la tarde el Lcdo.", " Torres por el contrato.", " ¿Lo llamaste?"],
+        ["Te llamó por la tarde el Lcdo. Torres por el contrato.", "¿Lo llamaste?"],
+    ),
+    "Lcda.": (
+        ["Me contaste que la Lcda.", " Pérez te ayudó mucho.", " ¿Cómo fue?"],
+        ["Me contaste que la Lcda. Pérez te ayudó mucho.", "¿Cómo fue?"],
+    ),
+    "Avda.": (
+        ["Ella vive ahora en la Avda.", " Libertador, cerca del parque.", " ¿La visitas?"],
+        ["Ella vive ahora en la Avda. Libertador, cerca del parque.", "¿La visitas?"],
+    ),
+    "Sres.": (
+        ["Ayer vinieron a verte los Sres.", " García con sus hijos.", " ¿Cómo te sentiste?"],
+        ["Ayer vinieron a verte los Sres. García con sus hijos.", "¿Cómo te sentiste?"],
+    ),
+    "Sras.": (
+        ["Te saludaron en la calle las Sras.", " Pérez y Gómez.", " ¿Te alegró?"],
+        ["Te saludaron en la calle las Sras. Pérez y Gómez.", "¿Te alegró?"],
+    ),
+    "Dres.": (
+        ["Te atendieron en el hospital los Dres.", " Ruiz y Gómez.", " ¿Qué te dijeron?"],
+        ["Te atendieron en el hospital los Dres. Ruiz y Gómez.", "¿Qué te dijeron?"],
+    ),
+    "Dras.": (
+        ["Te revisaron en la clínica las Dras.", " Silva y Costa.", " ¿Cómo te fue?"],
+        ["Te revisaron en la clínica las Dras. Silva y Costa.", "¿Cómo te fue?"],
+    ),
+    "Dpto.": (
+        ["Ayer hablaste con el Dpto.", " Jurídico de la empresa.", " ¿Qué te dijeron?"],
+        ["Ayer hablaste con el Dpto. Jurídico de la empresa.", "¿Qué te dijeron?"],
+    ),
+    "Depto.": (
+        ["Ella trabaja ahora en el Depto.", " Comercial de su empresa.", " ¿Le gusta?"],
+        ["Ella trabaja ahora en el Depto. Comercial de su empresa.", "¿Le gusta?"],
+    ),
+    "Univ.": (
+        ["Tu hermano estudia en la Univ.", " Nacional desde marzo.", " ¿Lo visitas?"],
+        ["Tu hermano estudia en la Univ. Nacional desde marzo.", "¿Lo visitas?"],
+    ),
     "Sí. first": (
         ["Sí.", " Entiendo lo que dices y me parece importante.", " Cuéntame más."],
         ["Sí.", "Entiendo lo que dices y me parece importante.", "Cuéntame más."],
@@ -1752,6 +1833,47 @@ def test_a_long_reply_is_read_for_sentence_ends_about_once(
     assert "".join(rig.voice.voiced) == reply
     turns = _assistant_turns(rig.store, rig.session_id)
     assert [(t["text"], t["interrupted_reason"]) for t in turns] == [(reply, None)]
+
+
+_NEXT_REPLY_OPENING: Final = "Thank you for telling me that."
+_NEXT_REPLY_REST: Final = (
+    " It takes great courage to say something like that out loud, and I am really glad"
+    " that you trusted me with it today."
+)
+
+
+def test_a_reply_is_read_for_sentence_ends_from_its_own_start(tmp_path: Path) -> None:
+    """Reply 2 follows a streamed reply 1 and arrives first as more than reply 1 was
+    long, mid-sentence: it is voiced as its own two sentences. Reddening value: the
+    sentence reader keeping reply 1's place, so reply 2's opening is cut where reply
+    1's sentences ended, mid-word ("...out lou")."""
+    rig = _rig(tmp_path)
+    first_piece = _NEXT_REPLY_OPENING + _NEXT_REPLY_REST.removesuffix(" that you trusted me with it today.")
+
+    def generation(frame: Frame, number: int) -> Frame:
+        frame.metadata[pipeline._REPLY_GENERATION] = number  # pyright: ignore[reportPrivateUsage]
+        return frame
+
+    async def drive(worker: PipelineWorker) -> None:
+        await worker.queue_frames([_start(), LLMTextFrame(text=S1 + _S2_HEAD)])
+        await asyncio.wait_for(rig.heard.first_audio.wait(), timeout=3.0)
+        await worker.queue_frames([
+            LLMTextFrame(text=_S2_REST + " What"), LLMTextFrame(text=S3.removeprefix(" What")), _end(),
+        ])
+        await _until(lambda: bool(rig.archived), "reply 1 archived")
+        assert rig.seed is not None
+        await asyncio.to_thread(rig.seed, "c-stream-2")
+        await worker.queue_frames([generation(_start(), 2), LLMTextFrame(text=first_piece)])
+        await _until(lambda: len(rig.voice.voiced) == 4, "reply 2's opening voiced")
+        await worker.queue_frames([
+            LLMTextFrame(text=_NEXT_REPLY_REST.removeprefix(first_piece.removeprefix(_NEXT_REPLY_OPENING))),
+            generation(_end(), 2),
+        ])
+        await _until(lambda: len(rig.archived) == 2, "reply 2 archived")
+
+    asyncio.run(_run(_processors(rig), drive))
+    assert len(S1 + S2) < len(first_piece)
+    assert rig.voice.voiced == [S1, S2, S3, _NEXT_REPLY_OPENING, _NEXT_REPLY_REST]
 
 
 @pytest.mark.parametrize("ending", ["whole", "deadline"])
@@ -1941,7 +2063,7 @@ def test_a_reply_right_behind_a_cut_stream_is_voiced_in_a_context_of_its_own(
     ]
 
 
-def _gate_finalize(rig: _Rig) -> tuple[threading.Event, threading.Event]:
+def _gate_finalize(rig: _Rig, *, reason: str | None = None) -> tuple[threading.Event, threading.Event]:
     """Hold the stream's whole commit in its store call until released."""
     streams = rig.relay._reply_streams  # pyright: ignore[reportPrivateUsage]
     assert isinstance(streams, pipeline.MemoryStoreReplyStreams)
@@ -1949,7 +2071,7 @@ def _gate_finalize(rig: _Rig) -> tuple[threading.Event, threading.Event]:
     entered, release = threading.Event(), threading.Event()
 
     def finalize(stream: Any, **kwargs: Any) -> object:
-        if kwargs.get("interrupted_reason") is None:
+        if kwargs.get("interrupted_reason") == reason:
             entered.set()
             assert release.wait(5.0)
         return real_finalize(stream, **kwargs)
@@ -2095,17 +2217,42 @@ def test_a_streamed_reply_is_heard_as_far_as_its_output_played_it() -> None:
     words of an unplayed segment credited to a slow one."""
     rate = 24_000
     played = pipeline._StreamPlayout(  # pyright: ignore[reportPrivateUsage]
-        segment_words=[6, 3], played_segments=1, played_samples=rate * 21 // 10,
-        segment_samples=0, sample_rate=rate, played_at=100.0,
+        segment_words=[6, 3], segment_lengths=[rate * 21 // 10], played_segments=1,
+        played_samples=rate * 21 // 10, segment_samples=0, sample_rate=rate, played_at=100.0,
     )
     assert played.heard(101.0) == (2_100, 6)
-    assert played.heard(100.0) == (1_800, 6)
-    slow = pipeline._StreamPlayout(  # pyright: ignore[reportPrivateUsage]
-        segment_words=[6, 3, 5], played_segments=1, played_samples=rate * 5,
-        segment_samples=rate * 3, sample_rate=rate, played_at=100.0,
+    assert played.heard(100.0) == (1_800, 4)
+    slow =pipeline._StreamPlayout(  # pyright: ignore[reportPrivateUsage]
+        segment_words=[6, 3, 5], segment_lengths=[rate * 2], played_segments=1,
+        played_samples=rate * 5, segment_samples=rate * 3, sample_rate=rate, played_at=100.0,
     )
     assert slow.heard(101.0) == (5_000, 9)
     assert pipeline._StreamPlayout().heard(101.0) == (0, 0)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_the_end_of_a_segment_still_in_the_playout_is_not_yet_heard() -> None:
+    """A segment the output has just finished writing still has its last 300 ms on the
+    way to the owner: its last words are not heard until they play, as with audio
+    mid-segment. Reddening value: a segment credited whole the moment its words follow
+    its audio out."""
+    archiver = pipeline.AssistantVoiceArchiver(persist=lambda _turn, _claim, _pcm, _rate: True)
+    execution = pipeline._SynthesisExecutionFrame(  # pyright: ignore[reportPrivateUsage]
+        turn_id=None, claim_token="claim", execution_id="stream:one", stream_id="one",
+    )
+    archiver._voice_stream("voice-1", execution)  # pyright: ignore[reportPrivateUsage]
+    playout = archiver._stream_playouts["stream:one"]  # pyright: ignore[reportPrivateUsage]
+    playout.segment_words.extend([len(S1.split()), len(S2.split())])
+    output = [
+        TTSStartedFrame(context_id="voice-1"),
+        TTSAudioRawFrame(audio=b"\x01\x02" * (_RATE * 32 // 10), sample_rate=_RATE, num_channels=1),
+        LLMTextFrame(text=S1),
+    ]
+    for frame in output:
+        archiver._observe_stream_playout(frame)  # pyright: ignore[reportPrivateUsage]
+    playout.played_at = 100.0
+    assert playout.heard(100.0) == (2_900, 7)
+    assert playout.heard(100.25) == (3_150, 7)
+    assert playout.heard(100.5) == (3_200, 10)
 
 
 def test_a_barge_in_noted_for_one_stream_is_never_credited_to_another() -> None:
@@ -2869,3 +3016,1045 @@ def test_a_recording_of_unknown_capture_is_never_streamed_under_ptt(
     assert heard_early == [False]
     turns = _stored_assistant(turn)
     assert [t["text"] for t in turns] == [(S1 + S2).strip()]
+
+
+def test_withdraw_locked_retries_after_transient_store_failure(tmp_path: Path) -> None:
+    """An exhausted settlement keeps its reservation available for a later retry."""
+    store = MemoryStore(tmp_path)
+    session_id = uuid.uuid4().hex
+    user_turn_id, claim = _seed_voice_turn(store, session_id, "cid-withdraw-retry")
+    publisher = pipeline.MemoryStoreReplyStreams(
+        store,
+        session_id=session_id,
+        publisher_owner="pc-withdraw",
+        target=lambda _start: pipeline.ReplyStreamTarget(
+            client_turn_ids=("cid-withdraw-retry",),
+            claim_token=claim,
+            answers_turn_id=user_turn_id,
+            covered_turn_ids=(user_turn_id,),
+        ),
+    )
+    reserved = publisher.reserve(S1, "en", LLMFullResponseStartFrame(), threading.Event())
+    assert reserved is not None
+
+    calls = 0
+    real_withdraw = publisher.withdraw
+
+    def flaky_withdraw(stream: Any) -> bool:
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            raise sqlite3.OperationalError("database is locked")
+        return real_withdraw(stream)
+
+    publisher.withdraw = flaky_withdraw
+    relay = pipeline.BotTextRelay(
+        get_language=lambda: "en",
+        may_stream=lambda: True,
+        reply_streams=publisher,
+    )
+    handle = pipeline._ReplyStreamHandle(  # pyright: ignore[reportPrivateUsage]
+        generation=1,
+        execution_id="stream:pc-withdraw:1",
+        opening=S1,
+        requested_voice="en",
+        stream=reserved,
+    )
+    relay._called_off = handle  # pyright: ignore[reportPrivateUsage]
+
+    settled_first = asyncio.run(relay.called_off_reservation_settled(max_attempts=2))
+    assert settled_first is False
+    assert calls == 2
+    assert relay._called_off is handle  # pyright: ignore[reportPrivateUsage]
+    assert store.active_reply_streams(session_id), "second failed withdraw left row in store"
+
+    settled_second = asyncio.run(relay.called_off_reservation_settled())
+    assert settled_second is True
+    assert calls == 3
+    assert relay._called_off is None  # pyright: ignore[reportPrivateUsage]
+    assert store.active_reply_streams(session_id) == []
+
+
+@pytest.mark.parametrize(
+    "mode", ["normal_handoff", "cut_handoff", "reply2_during_handoff", "cancel_teardown"]
+)
+def test_interruption_or_cancel_during_hand_on_preserves_reply1_and_reply2(
+    monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    """Holding `_BindSynthesisTurnFrame` inside `_hand_on_stream` while an interruption
+    arrives must finish Reply 1's transcript and `_reply_ended` without letting Reply 1's
+    cleanup wipe Reply 2; a `CancelFrame` mid-handoff must stop the handoff task before
+    teardown completes so no frames are emitted afterwards."""
+    pushed: list[Frame] = []
+    ended: list[tuple[int, bool]] = []
+    bind_entered = asyncio.Event()
+    release_bind = asyncio.Event()
+    teardown_done = False
+    after_teardown: list[Frame] = []
+
+    class _StubPublisher:
+        def reserve(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+        def append(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+        def renew(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+        def finalize(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+        def withdraw(self, *args: Any, **kwargs: Any) -> bool:
+            return True
+
+        def settle_as_words(
+            self, turn: pipeline.PersistedVoiceTurn, execution_id: str
+        ) -> pipeline.PersistedVoiceTurn:
+            del execution_id
+            return turn
+
+    relay = pipeline.BotTextRelay(
+        get_language=lambda: "en",
+        may_stream=lambda: True,
+        reply_streams=cast(Any, _StubPublisher()),
+        reply_ended=lambda generation, handed_on: ended.append((generation, handed_on)),
+    )
+
+    async def capture_push(
+        frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM
+    ) -> None:
+        del direction
+        if isinstance(frame, pipeline._BindSynthesisTurnFrame) and not bind_entered.is_set():  # pyright: ignore[reportPrivateUsage]
+            bind_entered.set()
+            await release_bind.wait()
+        if teardown_done:
+            after_teardown.append(frame)
+        pushed.append(frame)
+
+    monkeypatch.setattr(relay, "push_frame", capture_push)
+
+    async def scenario_run() -> None:
+        nonlocal teardown_done
+        finalizing: asyncio.Future[pipeline.PersistedVoiceTurn | None] = (
+            asyncio.get_running_loop().create_future()
+        )
+        persisted = pipeline.PersistedVoiceTurn(
+            id=71,
+            session_id="s-handoff",
+            expects_audio=False,
+            text=(S1 + S2).strip(),
+            language="en",
+            audio_claim=None,
+            synthesis_id="stream:pc:handoff-1",
+        )
+        finalizing.set_result(persisted)
+        end_frame = LLMFullResponseEndFrame()
+        end_frame.metadata[pipeline._REPLY_GENERATION] = 11  # pyright: ignore[reportPrivateUsage]
+        handle = pipeline._ReplyStreamHandle(  # pyright: ignore[reportPrivateUsage]
+            generation=11,
+            execution_id="stream:pc:handoff-1",
+            opening=S1,
+            requested_voice="en",
+            closed=True,
+            committed=persisted,
+            finalizing=finalizing,
+            final_end=end_frame,
+        )
+        relay._stream = handle  # pyright: ignore[reportPrivateUsage]
+        relay._committing = handle  # pyright: ignore[reportPrivateUsage]
+
+        closing = relay._start_stream_close(  # pyright: ignore[reportPrivateUsage]
+            handle, final_text=None, reason=None if mode == "normal_handoff" else "barge_in",
+            end=end_frame, direction=DOWN,
+        )
+        starter = asyncio.create_task(relay._join_stream_close(closing))  # pyright: ignore[reportPrivateUsage]
+
+        await asyncio.wait_for(bind_entered.wait(), timeout=5.0)
+        if mode == "cancel_teardown":
+            starter.cancel()
+            with suppress(asyncio.CancelledError):
+                await starter
+            await relay._withdraw_stream()  # pyright: ignore[reportPrivateUsage]
+            teardown_done = True
+            release_bind.set()
+            await asyncio.sleep(0.05)
+            return
+
+        # Simulate Pipecat cancelling the non-system task when the interruption arrives.
+        starter.cancel()
+        with suppress(asyncio.CancelledError):
+            await starter
+        if mode == "reply2_during_handoff":
+            # Reply 2 starts while Reply 1's hand-on task is still held on bind.
+            start2 = LLMFullResponseStartFrame()
+            start2.metadata[pipeline._REPLY_GENERATION] = 12  # pyright: ignore[reportPrivateUsage]
+            r2_task = asyncio.create_task(relay.process_frame(start2, DOWN))
+            await asyncio.sleep(0.02)
+            assert not r2_task.done(), "Reply 2 must wait for Reply 1's hand-on before starting"
+            release_bind.set()
+            await asyncio.wait_for(r2_task, timeout=5.0)
+            await relay.process_frame(LLMTextFrame(text="Reply two survives."), DOWN)
+            assert "".join(relay._parts) == "Reply two survives."  # pyright: ignore[reportPrivateUsage]
+            return
+        cut_task = asyncio.create_task(relay._cut_stream("barge_in", DOWN))  # pyright: ignore[reportPrivateUsage]
+        await asyncio.sleep(0.02)
+        # Release Reply 1's bind frame; cut_task must wait for hand-on to finish.
+        release_bind.set()
+        await asyncio.wait_for(cut_task, timeout=5.0)
+
+        # Now Reply 2 arrives: its words must survive untouched.
+        start2 = LLMFullResponseStartFrame()
+        start2.metadata[pipeline._REPLY_GENERATION] = 12  # pyright: ignore[reportPrivateUsage]
+        await relay.process_frame(start2, DOWN)
+        await relay.process_frame(LLMTextFrame(text="Reply two survives."), DOWN)
+        assert "".join(relay._parts) == "Reply two survives."  # pyright: ignore[reportPrivateUsage]
+
+    asyncio.run(scenario_run())
+    if mode == "cancel_teardown":
+        assert after_teardown == [], f"emitted frames after teardown: {after_teardown}"
+    else:
+        transcripts = [
+            frame.message
+            for frame in pushed
+            if isinstance(frame, OutputTransportMessageUrgentFrame)
+            and frame.message.get("type") == "transcript"
+        ]
+        assert len(transcripts) == 1
+        assert transcripts[0]["text"] == (S1 + S2).strip()
+        assert ended == [(11, True)]
+
+
+def test_error_frame_during_final_commit_honors_pending_barge_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When an ErrorFrame meets a whole commit already in flight and a barge-in has been
+    noted for that stream, the relay must still settle the reply as words and hand it on
+    as barged in instead of leaving it whole."""
+    from dataclasses import replace as dc_replace
+
+    settled_calls: list[str] = []
+    pushed: list[Frame] = []
+    ended: list[tuple[int, bool]] = []
+
+    class _StubPublisher:
+        def reserve(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+        def append(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+        def renew(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+        def finalize(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+        def withdraw(self, *args: Any, **kwargs: Any) -> bool:
+            return True
+
+        def settle_as_words(
+            self, turn: pipeline.PersistedVoiceTurn, execution_id: str
+        ) -> pipeline.PersistedVoiceTurn:
+            settled_calls.append(execution_id)
+            return dc_replace(turn, expects_audio=False, audio_claim=None)
+
+    relay = pipeline.BotTextRelay(
+        get_language=lambda: "en",
+        may_stream=lambda: True,
+        reply_streams=cast(Any, _StubPublisher()),
+        reply_ended=lambda generation, handed_on: ended.append((generation, handed_on)),
+    )
+
+    async def capture_push(
+        frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM
+    ) -> None:
+        del direction
+        pushed.append(frame)
+
+    monkeypatch.setattr(relay, "push_frame", capture_push)
+
+    async def scenario_run() -> None:
+        finalizing: asyncio.Future[pipeline.PersistedVoiceTurn | None] = (
+            asyncio.get_running_loop().create_future()
+        )
+        handle = pipeline._ReplyStreamHandle(  # pyright: ignore[reportPrivateUsage]
+            generation=7,
+            execution_id="stream:pc:err-barge",
+            opening=S1,
+            requested_voice="en",
+            closed=True,
+            finalizing=finalizing,
+            final_end=LLMFullResponseEndFrame(),
+        )
+        relay._stream = handle  # pyright: ignore[reportPrivateUsage]
+        relay._committing = handle  # pyright: ignore[reportPrivateUsage]
+
+        end = LLMFullResponseEndFrame()
+        relay._start_stream_close(  # pyright: ignore[reportPrivateUsage]
+            handle, final_text=None, reason=None, end=end, direction=DOWN,
+        )
+        cut_task = asyncio.create_task(relay.process_frame(ErrorFrame(error="provider disconnected"), DOWN))
+        await asyncio.sleep(0.02)
+        relay.note_stream_barge_in()
+        finalizing.set_result(
+            pipeline.PersistedVoiceTurn(
+                id=42,
+                session_id="s-err-barge",
+                expects_audio=True,
+                text=(S1 + S2).strip(),
+                language="en",
+                audio_claim="claim-42",
+                synthesis_id=handle.execution_id,
+            )
+        )
+        await cut_task
+
+    asyncio.run(scenario_run())
+    assert settled_calls == ["stream:pc:err-barge"]
+    binds = [
+        frame for frame in pushed if isinstance(frame, pipeline._BindSynthesisTurnFrame)  # pyright: ignore[reportPrivateUsage]
+    ]
+    assert len(binds) == 1
+    assert binds[0].interrupted_reason == "barge_in"
+    assert ended == [(7, True)]
+
+
+def test_interruption_joins_the_cut_started_by_the_next_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ended: list[tuple[int, bool]] = []
+    rig = _rig(tmp_path, reply_ended=lambda gen, ok: ended.append((gen, ok)))
+    bind_entered, release_bind = asyncio.Event(), asyncio.Event()
+
+    async def capture(frame: Frame, direction: FrameDirection = DOWN) -> None:
+        if isinstance(frame, pipeline._BindSynthesisTurnFrame) and not bind_entered.is_set():  # pyright: ignore[reportPrivateUsage]
+            bind_entered.set()
+            await release_bind.wait()
+        if isinstance(frame, OutputTransportMessageUrgentFrame):
+            rig.heard.frames.append((time.monotonic(), frame))
+
+    monkeypatch.setattr(rig.relay, "push_frame", capture)
+    monkeypatch.setattr(rig.relay, "_enable_direct_mode", True)
+
+    async def drive() -> None:
+        await rig.relay.process_frame(_start(), DOWN)
+        await rig.relay.process_frame(LLMTextFrame(text=S1 + _S2_HEAD), DOWN)
+        generation_two = {pipeline._REPLY_GENERATION: 2}  # pyright: ignore[reportPrivateUsage]
+        second_start = asyncio.create_task(rig.relay.process_frame(_start(metadata=generation_two), DOWN))
+        await asyncio.wait_for(bind_entered.wait(), timeout=5)
+        second_start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second_start
+        interruption = asyncio.create_task(rig.relay.process_frame(InterruptionFrame(), DOWN))
+        await asyncio.sleep(0)
+        release_bind.set()
+        await asyncio.wait_for(interruption, timeout=5)
+        assert rig.seed is not None
+        await asyncio.to_thread(rig.seed, "c-stream-2")
+        await rig.relay.process_frame(_start(metadata=generation_two), DOWN)
+        await rig.relay.process_frame(LLMTextFrame(text=_LATER_REPLY), DOWN)
+        await rig.relay.process_frame(_end(generation_two), DOWN)
+
+    asyncio.run(drive())
+    assert [m["text"] for m in rig.heard.messages("transcript")] == [S1, _LATER_REPLY]
+    assert ended == [(1, True), (2, True)]
+
+
+@pytest.mark.parametrize("terminal", [EndFrame, CancelFrame])
+def test_teardown_stops_handoff_while_an_interruption_waits_for_the_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal: type[EndFrame] | type[CancelFrame],
+) -> None:
+    ended: list[tuple[int, bool]] = []
+    rig = _rig(tmp_path, reply_ended=lambda gen, ok: ended.append((gen, ok)))
+    entered, release = _gate_finalize(rig)
+    pushed: list[Frame] = []
+
+    async def capture(frame: Frame, direction: FrameDirection = DOWN) -> None:
+        pushed.append(frame)
+
+    monkeypatch.setattr(rig.relay, "push_frame", capture)
+    monkeypatch.setattr(rig.relay, "_enable_direct_mode", True)
+
+    async def drive() -> None:
+        await rig.relay.process_frame(_start(), DOWN)
+        await rig.relay.process_frame(LLMTextFrame(text=S1 + _S2_HEAD), DOWN)
+        ending = asyncio.create_task(rig.relay.process_frame(_end(), DOWN))
+        try:
+            await _until(entered.is_set, "the commit entered the store")
+            cut = asyncio.create_task(rig.relay.process_frame(InterruptionFrame(), DOWN))
+            await _until(lambda: any(isinstance(f, InterruptionFrame) for f in pushed), "interruption sent")
+            stopping = asyncio.create_task(rig.relay.process_frame(terminal(), DOWN))
+            await asyncio.sleep(0)
+        finally:
+            release.set()
+        await asyncio.wait_for(asyncio.gather(ending, cut, stopping), timeout=5)
+        assert any(isinstance(f, terminal) for f in pushed)
+
+    asyncio.run(drive())
+    assert [
+        f for f in pushed
+        if isinstance(f, (pipeline._BindSynthesisTurnFrame, LLMFullResponseEndFrame))  # pyright: ignore[reportPrivateUsage]
+        or (isinstance(f, OutputTransportMessageUrgentFrame) and f.message.get("type") == "transcript")
+    ] == []
+    assert ended == [(1, False)]
+    assert len(_assistant_turns(rig.store, rig.session_id)) == 1
+    assert _open_streams(rig.store) == 0
+
+
+def test_error_and_model_end_report_one_delivered_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ended: list[tuple[int, bool]] = []
+    rig = _rig(tmp_path, reply_ended=lambda gen, ok: ended.append((gen, ok)))
+    entered, release = _gate_finalize(rig, reason="error")
+
+    async def capture(frame: Frame, direction: FrameDirection = DOWN) -> None:
+        pass
+
+    monkeypatch.setattr(rig.relay, "push_frame", capture)
+
+    async def drive() -> None:
+        await rig.relay.process_frame(_start(), DOWN)
+        await rig.relay.process_frame(LLMTextFrame(text=S1 + _S2_HEAD), DOWN)
+        error = asyncio.create_task(rig.relay.process_frame(ErrorFrame(error="provider disconnected"), DOWN))
+        try:
+            await _until(entered.is_set, "the cut is committing")
+            ending = asyncio.create_task(rig.relay.process_frame(_end(), DOWN))
+            await asyncio.sleep(0)
+        finally:
+            release.set()
+        await asyncio.wait_for(asyncio.gather(error, ending), timeout=5)
+
+    asyncio.run(drive())
+    assert ended == [(1, True)]
+
+
+def test_cancelling_the_end_waiter_after_delivery_does_not_report_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ended: list[tuple[int, bool]] = []
+    rig = _rig(tmp_path, reply_ended=lambda gen, ok: ended.append((gen, ok)))
+    waiter: asyncio.Task[None] | None = None
+    sent: list[LLMFullResponseEndFrame] = []
+
+    async def capture(frame: Frame, direction: FrameDirection = DOWN) -> None:
+        if isinstance(frame, LLMFullResponseEndFrame):
+            sent.append(frame)
+            assert waiter is not None
+            waiter.cancel()
+
+    monkeypatch.setattr(rig.relay, "push_frame", capture)
+
+    async def drive() -> None:
+        nonlocal waiter
+        await rig.relay.process_frame(_start(), DOWN)
+        await rig.relay.process_frame(LLMTextFrame(text=S1 + _S2_HEAD), DOWN)
+        waiter = asyncio.create_task(rig.relay.process_frame(_end(), DOWN))
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(waiter, timeout=5)
+
+    asyncio.run(drive())
+    assert len(sent) == 1
+    assert ended == [(1, True)]
+
+
+@pytest.mark.parametrize("failure_kind", ["sqlite_error", "lost_lease_interrupted"])
+def test_tail_append_failure_closes_stream_clears_reservation_and_reports_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_kind: str,
+) -> None:
+    """A SQLite error during the final tail append, or an interruption during lost-lease
+    cleanup of that tail, must still close the stream, leave no open reservation, emit
+    a skip_tts end frame, and invoke `_reply_ended(1, False)` exactly once."""
+    ended: list[tuple[int, bool]] = []
+    rig = _rig(tmp_path, reply_ended=lambda gen, ok: ended.append((gen, ok)))
+    pushed: list[Frame] = []
+    cancel_pushed = asyncio.Event()
+    release_cancel = asyncio.Event()
+
+    async def capture(frame: Frame, direction: FrameDirection = DOWN) -> None:
+        del direction
+        if (
+            failure_kind == "lost_lease_interrupted"
+            and isinstance(frame, pipeline._CancelSynthesisFrame)  # pyright: ignore[reportPrivateUsage]
+            and not cancel_pushed.is_set()
+        ):
+            cancel_pushed.set()
+            await release_cancel.wait()
+        pushed.append(frame)
+
+    monkeypatch.setattr(rig.relay, "push_frame", capture)
+
+    def broken_append(
+        self: pipeline.MemoryStoreReplyStreams, stream: Any, text: str
+    ) -> Any:
+        del self, stream, text
+        if failure_kind == "sqlite_error":
+            raise sqlite3.OperationalError("database is locked")
+        return None
+
+    monkeypatch.setattr(pipeline.MemoryStoreReplyStreams, "append", broken_append)
+
+    async def drive() -> None:
+        await rig.relay.process_frame(_start(), DOWN)
+        await rig.relay.process_frame(LLMTextFrame(text=S1 + _S2_HEAD), DOWN)
+        if failure_kind == "sqlite_error":
+            await rig.relay.process_frame(_end(), DOWN)
+        else:
+            end_task = asyncio.create_task(rig.relay.process_frame(_end(), DOWN))
+            await _until(cancel_pushed.is_set, "lost-lease cancel pushed")
+            end_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await end_task
+            cut_task = asyncio.create_task(rig.relay._cut_stream("interrupted", DOWN))  # pyright: ignore[reportPrivateUsage]
+            await asyncio.sleep(0.02)
+            release_cancel.set()
+            await asyncio.wait_for(cut_task, timeout=5)
+
+    asyncio.run(drive())
+    assert ended == [(1, False)]
+    end_frames = [frame for frame in pushed if isinstance(frame, LLMFullResponseEndFrame)]
+    assert len(end_frames) == 1
+    assert end_frames[0].skip_tts is True
+    if failure_kind == "sqlite_error":
+        assert rig.store.active_reply_streams(rig.session_id) == []
+
+
+def test_cancelling_called_off_withdrawal_waiter_still_reports_generation_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When Reply 2's start cuts a called-off opening and an interruption cancels that
+    waiter while withdrawal runs in the store, withdrawal must still complete and
+    `_reply_ended(1, False)` must fire once."""
+    ended: list[tuple[int, bool]] = []
+    rig = _rig(tmp_path, reply_ended=lambda gen, ok: ended.append((gen, ok)))
+    entered_withdraw, release_withdraw = threading.Event(), threading.Event()
+    real_withdraw = pipeline.MemoryStoreReplyStreams.withdraw
+
+    def gated_withdraw(self: pipeline.MemoryStoreReplyStreams, stream: Any) -> bool:
+        entered_withdraw.set()
+        assert release_withdraw.wait(10.0)
+        return real_withdraw(self, stream)
+
+    monkeypatch.setattr(pipeline.MemoryStoreReplyStreams, "withdraw", gated_withdraw)
+
+    async def capture(frame: Frame, direction: FrameDirection = DOWN) -> None:
+        del frame, direction
+
+    monkeypatch.setattr(rig.relay, "push_frame", capture)
+
+    async def drive() -> None:
+        await rig.relay.process_frame(_start(), DOWN)
+        await rig.relay.process_frame(LLMTextFrame(text=S1 + _S2_HEAD), DOWN)
+        stream = rig.relay._stream  # pyright: ignore[reportPrivateUsage]
+        assert stream is not None
+        stream.cancelled.set()
+        start2 = _start(metadata={pipeline._REPLY_GENERATION: 2})  # pyright: ignore[reportPrivateUsage]
+        start2_task = asyncio.create_task(rig.relay.process_frame(start2, DOWN))
+        try:
+            await _until(entered_withdraw.is_set, "called-off withdrawal entered")
+            start2_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await start2_task
+            cut_task = asyncio.create_task(rig.relay._cut_stream("interrupted", DOWN))  # pyright: ignore[reportPrivateUsage]
+            await asyncio.sleep(0.02)
+            release_withdraw.set()
+            await asyncio.wait_for(cut_task, timeout=5)
+        finally:
+            release_withdraw.set()
+
+    asyncio.run(drive())
+    assert rig.store.active_reply_streams(rig.session_id) == []
+    assert ended == [(1, False)]
+
+
+def test_late_model_end_after_teardown_reports_undelivered_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A late `LLMFullResponseEndFrame` arriving after `EndFrame` teardown must emit no
+    transcript and report `_reply_ended(1, False)`, never `True`."""
+    ended: list[tuple[int, bool]] = []
+    rig = _rig(tmp_path, reply_ended=lambda gen, ok: ended.append((gen, ok)))
+    pushed: list[Frame] = []
+
+    async def capture(frame: Frame, direction: FrameDirection = DOWN) -> None:
+        del direction
+        pushed.append(frame)
+
+    monkeypatch.setattr(rig.relay, "push_frame", capture)
+
+    async def drive() -> None:
+        await rig.relay.process_frame(_start(), DOWN)
+        await rig.relay.process_frame(LLMTextFrame(text="Unfinished opening"), DOWN)
+        await rig.relay.process_frame(EndFrame(), DOWN)
+        await rig.relay.process_frame(_end(), DOWN)
+        await rig.relay.process_frame(_end(), DOWN)
+
+    asyncio.run(drive())
+    transcripts = [
+        frame
+        for frame in pushed
+        if isinstance(frame, OutputTransportMessageUrgentFrame)
+        and frame.message.get("type") == "transcript"
+    ]
+    assert transcripts == []
+    assert ended == [(1, False)]
+
+
+def test_error_frame_during_tail_append_records_error_reason_and_discards_partial_audio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When an ErrorFrame arrives while the final tail append is in progress and suppresses
+    voicing S2, the stored turn must carry `interrupted_reason='error'` and no truncated
+    one-sentence WAV may be archived."""
+    ended: list[tuple[int, bool]] = []
+    rig = _rig(tmp_path, reply_ended=lambda gen, ok: ended.append((gen, ok)))
+    entered_append, release_append = threading.Event(), threading.Event()
+    real_append = pipeline.MemoryStoreReplyStreams.append
+
+    def gated_append(self: pipeline.MemoryStoreReplyStreams, stream: Any, text: str) -> Any:
+        entered_append.set()
+        assert release_append.wait(10.0)
+        return real_append(self, stream, text)
+
+    monkeypatch.setattr(pipeline.MemoryStoreReplyStreams, "append", gated_append)
+
+    async def drive(worker: PipelineWorker) -> None:
+        try:
+            await worker.queue_frames(
+                [_start(), LLMTextFrame(text=S1 + _S2_HEAD), LLMTextFrame(text=_S2_REST), _end()]
+            )
+            await _until(entered_append.is_set, "tail append entered")
+            await worker.queue_frame(
+                ErrorFrame(error="provider disconnected"), FrameDirection.UPSTREAM
+            )
+            await _until(
+                lambda: (s := rig.relay._closing_stream) is not None and s.cut_reason == "error",  # pyright: ignore[reportPrivateUsage]
+                "relay recorded error cut",
+            )
+        finally:
+            release_append.set()
+        await _until(lambda: bool(ended), "stream end reported")
+        await asyncio.sleep(0.1)
+
+    asyncio.run(_run(_processors(rig), drive))
+    turns = _assistant_turns(rig.store, rig.session_id)
+    assert len(turns) == 1
+    assert turns[0]["interrupted_reason"] == "error"
+    assert rig.voice.voiced == [S1]
+    assert rig.archived == []
+
+
+def test_tail_append_sqlite_lock_retries_withdrawal_so_reaper_never_publishes_opening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a real SQLite writer lock causes both the tail append and the first withdrawal
+    attempt to fail, the relay must retain the reservation for retry so unlocking + EndFrame
+    removes it and lease expiry never publishes the undelivered opening."""
+    from collections.abc import Generator
+    from contextlib import contextmanager
+
+    ended: list[tuple[int, bool]] = []
+    rig = _rig(tmp_path, reply_ended=lambda gen, ok: ended.append((gen, ok)))
+    pushed: list[Frame] = []
+
+    async def capture(frame: Frame, direction: FrameDirection = DOWN) -> None:
+        del direction
+        pushed.append(frame)
+
+    monkeypatch.setattr(rig.relay, "push_frame", capture)
+    db_path = rig.store.db_path
+    real_connect = rig.store._connect  # pyright: ignore[reportPrivateUsage]
+
+    @contextmanager
+    def short_timeout_connect() -> Generator[sqlite3.Connection]:
+        with real_connect() as conn:
+            conn.execute("PRAGMA busy_timeout = 50")
+            yield conn
+
+    monkeypatch.setattr(rig.store, "_connect", short_timeout_connect)
+
+    async def drive() -> None:
+        await rig.relay.process_frame(_start(), DOWN)
+        await rig.relay.process_frame(LLMTextFrame(text=S1 + _S2_HEAD), DOWN)
+        blocker = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+            await rig.relay.process_frame(_end(), DOWN)
+            assert ended == [(1, False)]
+        finally:
+            blocker.execute("ROLLBACK")
+            blocker.close()
+        await rig.relay.process_frame(EndFrame(), DOWN)
+
+    asyncio.run(drive())
+    assert ended == [(1, False)]
+    assert rig.store.active_reply_streams(rig.session_id) == []
+    promoted = rig.store.reap_dead_reply_streams(
+        now=time.time() + 60.0, queue_display=False,
+    )
+    assert promoted == []
+    assert _assistant_turns(rig.store, rig.session_id) == []
+
+
+def test_lock_held_past_end_frame_retries_still_withdraws_after_unlock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a SQLite writer lock outlasts all inline teardown retries during `EndFrame`,
+    an orphan withdrawal owner must keep retrying after unlock so lease expiry never
+    publishes the undelivered opening."""
+    from collections.abc import Generator
+    from contextlib import contextmanager
+
+    ended: list[tuple[int, bool]] = []
+    rig = _rig(tmp_path, reply_ended=lambda gen, ok: ended.append((gen, ok)))
+
+    async def capture(frame: Frame, direction: FrameDirection = DOWN) -> None:
+        del frame, direction
+
+    monkeypatch.setattr(rig.relay, "push_frame", capture)
+    db_path = rig.store.db_path
+    real_connect = rig.store._connect  # pyright: ignore[reportPrivateUsage]
+
+    @contextmanager
+    def short_timeout_connect() -> Generator[sqlite3.Connection]:
+        with real_connect() as conn:
+            conn.execute("PRAGMA busy_timeout = 50")
+            yield conn
+
+    monkeypatch.setattr(rig.store, "_connect", short_timeout_connect)
+
+    async def drive() -> None:
+        await rig.relay.process_frame(_start(), DOWN)
+        await rig.relay.process_frame(LLMTextFrame(text=S1 + _S2_HEAD), DOWN)
+        blocker = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+            await rig.relay.process_frame(_end(), DOWN)
+            assert ended == [(1, False)]
+            # Hold the lock all the way through EndFrame's inline retry budget.
+            await rig.relay.process_frame(EndFrame(), DOWN)
+        finally:
+            blocker.execute("ROLLBACK")
+            blocker.close()
+        await _until(
+            lambda: rig.store.active_reply_streams(rig.session_id) == [],
+            "orphan withdrawal cleared reservation after unlock",
+            within_s=5.0,
+        )
+
+    asyncio.run(drive())
+    promoted = rig.store.reap_dead_reply_streams(
+        now=time.time() + 60.0, queue_display=False,
+    )
+    assert promoted == []
+    assert _assistant_turns(rig.store, rig.session_id) == []
+
+
+def test_bot_text_relay_cleanup_joins_retry_task_and_transfers_pending_withdrawal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Calling `BotTextRelay.cleanup()` without a terminal frame must stop and join the
+    relay's retry task before returning while transferring any still-locked withdrawal
+    so unlocking still deletes the reservation."""
+    from collections.abc import Generator
+    from contextlib import contextmanager
+
+    ended: list[tuple[int, bool]] = []
+    rig = _rig(tmp_path, reply_ended=lambda gen, ok: ended.append((gen, ok)))
+
+    async def capture(frame: Frame, direction: FrameDirection = DOWN) -> None:
+        del frame, direction
+
+    monkeypatch.setattr(rig.relay, "push_frame", capture)
+    db_path = rig.store.db_path
+    real_connect = rig.store._connect  # pyright: ignore[reportPrivateUsage]
+
+    @contextmanager
+    def short_timeout_connect() -> Generator[sqlite3.Connection]:
+        with real_connect() as conn:
+            conn.execute("PRAGMA busy_timeout = 50")
+            yield conn
+
+    monkeypatch.setattr(rig.store, "_connect", short_timeout_connect)
+
+    async def drive() -> None:
+        await rig.relay.process_frame(_start(), DOWN)
+        await rig.relay.process_frame(LLMTextFrame(text=S1 + _S2_HEAD), DOWN)
+        blocker = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+            await rig.relay.process_frame(_end(), DOWN)
+            retry_task = rig.relay._withdraw_retry_task  # pyright: ignore[reportPrivateUsage]
+            assert retry_task is not None
+            assert not retry_task.done()
+            await rig.relay.cleanup()
+            assert retry_task.done()
+            assert rig.relay._withdraw_retry_task is None  # pyright: ignore[reportPrivateUsage]
+        finally:
+            blocker.execute("ROLLBACK")
+            blocker.close()
+        await _until(
+            lambda: rig.store.active_reply_streams(rig.session_id) == [],
+            "transferred withdrawal cleared reservation after cleanup",
+            within_s=5.0,
+        )
+
+    asyncio.run(drive())
+    promoted = rig.store.reap_dead_reply_streams(
+        now=time.time() + 60.0, queue_display=False,
+    )
+    assert promoted == []
+    assert _assistant_turns(rig.store, rig.session_id) == []
+
+
+def test_reaper_honors_pending_withdrawal_when_lock_outlasts_lease_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a SQLite writer lock outlasts both `EndFrame` retries and the stream lease,
+    and the reaper acquires the writer lock first right after unlock, the reaper must
+    delete the pending withdrawal instead of publishing S1 as an assistant turn."""
+    from collections.abc import Generator
+    from contextlib import contextmanager
+    from dataclasses import replace as dc_replace
+
+    ended: list[tuple[int, bool]] = []
+    rig = _rig(tmp_path, reply_ended=lambda gen, ok: ended.append((gen, ok)))
+
+    async def capture(frame: Frame, direction: FrameDirection = DOWN) -> None:
+        del frame, direction
+
+    monkeypatch.setattr(rig.relay, "push_frame", capture)
+    db_path = rig.store.db_path
+    real_connect = rig.store._connect  # pyright: ignore[reportPrivateUsage]
+
+    @contextmanager
+    def short_timeout_connect() -> Generator[sqlite3.Connection]:
+        with real_connect() as conn:
+            conn.execute("PRAGMA busy_timeout = 50")
+            yield conn
+
+    monkeypatch.setattr(rig.store, "_connect", short_timeout_connect)
+    import threading
+
+    blocker = sqlite3.connect(db_path, isolation_level=None)
+    reaper_done = threading.Event()
+    real_withdraw_active_sync = pipeline._withdraw_active_sync  # pyright: ignore[reportPrivateUsage]
+
+    def gated_withdraw_active_sync(
+        withdraw: Callable[[], bool], *, pc_id: str
+    ) -> bool:
+        reaper_done.wait(timeout=5.0)
+        return real_withdraw_active_sync(withdraw, pc_id=pc_id)
+
+    monkeypatch.setattr(pipeline, "_withdraw_active_sync", gated_withdraw_active_sync)
+
+    async def drive() -> None:
+        await rig.relay.process_frame(_start(), DOWN)
+        await rig.relay.process_frame(LLMTextFrame(text=S1 + _S2_HEAD), DOWN)
+        stream = rig.relay._stream  # pyright: ignore[reportPrivateUsage]
+        assert stream is not None
+        assert stream.stream is not None
+        stream.stream = dc_replace(stream.stream, lease_expires_at=time.time() - 5.0)
+        blocker.execute("BEGIN IMMEDIATE")
+        await rig.relay.process_frame(_end(), DOWN)
+        await rig.relay.process_frame(EndFrame(), DOWN)
+
+    try:
+        asyncio.run(drive())
+        assert len(rig.store.active_reply_streams(rig.session_id)) == 1
+        blocker.execute("ROLLBACK")
+        blocker.close()
+        promoted = rig.store.reap_dead_reply_streams(
+            now=time.time() + 60.0, queue_display=False,
+        )
+    finally:
+        reaper_done.set()
+        with suppress(sqlite3.Error):
+            blocker.execute("ROLLBACK")
+        with suppress(sqlite3.Error):
+            blocker.close()
+
+    assert promoted == []
+    assert rig.store.active_reply_streams(rig.session_id) == []
+    assert _assistant_turns(rig.store, rig.session_id) == []
+
+
+def test_orphan_withdrawal_does_not_retain_closed_event_loop(tmp_path: Path) -> None:
+    """An orphan withdrawal still retrying under a SQLite lock must hold zero strong
+    references to the closed event loop (even when the publisher's callbacks close over
+    that loop), so the loop is garbage-collected immediately and the reservation is still
+    withdrawn once the lock releases."""
+    import gc
+    import weakref
+    from collections.abc import Generator
+    from contextlib import contextmanager
+
+    store = MemoryStore(tmp_path)
+    db_path = store.db_path
+    blocker = sqlite3.connect(db_path, isolation_level=None)
+    session_id = ""
+
+    def run_on_ephemeral_loop() -> weakref.ref[asyncio.AbstractEventLoop]:
+        nonlocal session_id
+        rig = _rig(tmp_path)
+        session_id = rig.session_id
+        loop = asyncio.new_event_loop()
+        loop_ref = weakref.ref(loop)
+
+        async def capture(frame: Frame, direction: FrameDirection = DOWN) -> None:
+            del frame, direction
+
+        rig.relay.push_frame = capture
+        real_connect = rig.store._connect  # pyright: ignore[reportPrivateUsage]
+
+        @contextmanager
+        def short_timeout_connect() -> Generator[sqlite3.Connection]:
+            with real_connect() as conn:
+                conn.execute("PRAGMA busy_timeout = 50")
+                yield conn
+
+        rig.store._connect = short_timeout_connect  # type: ignore[method-assign]
+        publisher = rig.relay._reply_streams  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(publisher, pipeline.MemoryStoreReplyStreams)
+        # Mirror run_bot, where the publisher's committed callback closes over the loop.
+        publisher._committed = lambda *_args, _loop=loop: None  # type: ignore[assignment]
+
+        async def drive() -> None:
+            await rig.relay.process_frame(_start(), DOWN)
+            await rig.relay.process_frame(LLMTextFrame(text=S1 + _S2_HEAD), DOWN)
+            blocker.execute("BEGIN IMMEDIATE")
+            await rig.relay.process_frame(_end(), DOWN)
+            await rig.relay.process_frame(EndFrame(), DOWN)
+
+        try:
+            loop.run_until_complete(drive())
+        finally:
+            loop.close()
+        return loop_ref
+
+    try:
+        loop_ref = run_on_ephemeral_loop()
+        gc.collect()
+        gc.collect()
+        assert loop_ref() is None, "closed event loop was retained by orphan withdrawal"
+    finally:
+        with suppress(sqlite3.Error):
+            blocker.execute("ROLLBACK")
+        with suppress(sqlite3.Error):
+            blocker.close()
+
+    deadline = time.monotonic() + 5.0
+    while store.active_reply_streams(session_id) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert store.active_reply_streams(session_id) == []
+    assert _assistant_turns(store, session_id) == []
+
+
+def test_orphan_withdrawer_does_not_drop_entries_above_64() -> None:
+    """Queueing more than 64 locked orphan withdrawals must preserve every entry
+    until it commits instead of evicting the oldest pending withdrawal."""
+    import threading
+
+    withdrawer = pipeline._OrphanStreamWithdrawer()  # pyright: ignore[reportPrivateUsage]
+    unlocked = threading.Event()
+    completed: set[str] = set()
+    completed_lock = threading.Lock()
+
+    def _make_withdraw(sid: str) -> Callable[[], bool]:
+        def _run() -> bool:
+            if not unlocked.is_set():
+                raise sqlite3.OperationalError("database is locked")
+            with completed_lock:
+                completed.add(sid)
+            return True
+
+        return _run
+
+    total = 70
+    for idx in range(total):
+        withdrawer.enqueue(f"stream-{idx}", _make_withdraw(f"stream-{idx}"), pc_id="pc-test")
+
+    unlocked.set()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        with completed_lock:
+            if len(completed) == total:
+                break
+        time.sleep(0.02)
+
+    assert completed == {f"stream-{idx}" for idx in range(total)}
+
+
+def test_enospc_during_orphan_handoff_still_enqueues_and_withdraws_after_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If creating the pending-withdrawal marker fails with ENOSPC during teardown,
+    the stream handle must not be dropped without enqueuing; once space returns and
+    the SQLite lock releases, the reservation must still be withdrawn."""
+    import errno
+    from collections.abc import Generator
+    from contextlib import contextmanager
+
+    rig = _rig(tmp_path)
+
+    async def capture(frame: Frame, direction: FrameDirection = DOWN) -> None:
+        del frame, direction
+
+    monkeypatch.setattr(rig.relay, "push_frame", capture)
+    db_path = rig.store.db_path
+    real_connect = rig.store._connect  # pyright: ignore[reportPrivateUsage]
+
+    @contextmanager
+    def short_timeout_connect() -> Generator[sqlite3.Connection]:
+        with real_connect() as conn:
+            conn.execute("PRAGMA busy_timeout = 50")
+            yield conn
+
+    monkeypatch.setattr(rig.store, "_connect", short_timeout_connect)
+
+    disk_full = True
+    real_note = rig.store.note_pending_reply_stream_withdrawal
+
+    def flaky_note(
+        stream_id: str,
+        *,
+        publisher_owner: str,
+        lease_epoch: int,
+        owner_generation: str,
+    ) -> None:
+        if disk_full:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real_note(
+            stream_id,
+            publisher_owner=publisher_owner,
+            lease_epoch=lease_epoch,
+            owner_generation=owner_generation,
+        )
+
+    monkeypatch.setattr(rig.store, "note_pending_reply_stream_withdrawal", flaky_note)
+    blocker = sqlite3.connect(db_path, isolation_level=None)
+
+    async def drive() -> None:
+        await rig.relay.process_frame(_start(), DOWN)
+        await rig.relay.process_frame(LLMTextFrame(text=S1 + _S2_HEAD), DOWN)
+        blocker.execute("BEGIN IMMEDIATE")
+        await rig.relay.process_frame(_end(), DOWN)
+        await rig.relay.process_frame(EndFrame(), DOWN)
+
+    try:
+        asyncio.run(drive())
+    finally:
+        disk_full = False
+        with suppress(sqlite3.Error):
+            blocker.execute("ROLLBACK")
+        with suppress(sqlite3.Error):
+            blocker.close()
+
+    deadline = time.monotonic() + 5.0
+    while rig.store.active_reply_streams(rig.session_id) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert rig.store.active_reply_streams(rig.session_id) == []
+    promoted = rig.store.reap_dead_reply_streams(now=time.time() + 60.0, queue_display=False)
+    assert promoted == []
+    assert _assistant_turns(rig.store, rig.session_id) == []

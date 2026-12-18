@@ -429,7 +429,7 @@ from therapy.voice.recovery_policy import (
     ReplyAudioProgress,
     voice_commit_wait_s,
 )
-from therapy.write_fence import writes_permitted
+from therapy.write_fence import DurableWritesRevoked, writes_permitted
 
 if TYPE_CHECKING:
     from faster_whisper import Segment, WhisperModel
@@ -10404,7 +10404,8 @@ _ABBREVIATIONS: Final = frozenset(
         "sgt", "capt", "gov", "sen", "rep", "pres", "hon", "rev", "dept", "corp", "inc",
         "ltd", "ltda", "co", "cia", "cía", "fig", "figs", "vol", "vols", "ch", "pp", "pg",
         "pág", "pag", "núm", "num", "tel", "ext", "ed", "sept", "vs", "etc", "approx",
-        "aprox", "cf", "e.g", "i.e", "p.ej", "p.ex", "a.m", "p.m",
+        "aprox", "cf", "e.g", "i.e", "p.ej", "p.ex", "a.m", "p.m", "psic", "mtro", "mtra",
+        "lcdo", "lcda", "avda", "sres", "sras", "dres", "dras", "dpto", "depto", "univ",
     }
 )
 #: A capitalised word this short before a period is read as an abbreviation ("Lic.",
@@ -10604,6 +10605,7 @@ class _ForegroundReplyFinalizer(FrameProcessor):
         self._turn_lock = asyncio.Lock()
         self._deadline_task: asyncio.Task[None] | None = None
         self._provider_settled: asyncio.Event | None = None
+        self._pending_released_stop: tuple[int, asyncio.Event] | None = None
         self._owned_interruption_ids: set[int] = set()
         self._generation = 0
         self._active = False
@@ -11146,6 +11148,14 @@ class _ForegroundReplyFinalizer(FrameProcessor):
             self.voice_reply_language = None
         return end
 
+    async def retire_released_before_provider(self) -> None:
+        """Suppress late provider frames for a released stream before InterruptionFrame cancels it."""
+        if not self._active or self._request is None or not self._released(self._request):
+            return
+        stop = await self._retire_released()
+        if stop is not None:
+            self._pending_released_stop = stop
+
     async def _retire_released(self) -> tuple[int, asyncio.Event] | None:
         async with self._turn_lock:
             request = self._request
@@ -11171,6 +11181,7 @@ class _ForegroundReplyFinalizer(FrameProcessor):
             self._active = False
             self._active_user_pseq = None
             self._pending_request_frame = None
+            self._pending_released_stop = None
             self._idle_event.set()
             if self._request is not None and self._released(self._request):
                 # Its stream owns what it answers; the relay commits it.
@@ -11380,7 +11391,10 @@ class _ForegroundReplyFinalizer(FrameProcessor):
             # leaves that caller with neither the reply nor the deadline. A reply
             # past its release intent is the exception: the relay commits what it
             # released, so its provider is stopped and its generation retired here.
-            stop = await self._retire_released()
+            stop = self._pending_released_stop
+            self._pending_released_stop = None
+            if stop is None:
+                stop = await self._retire_released()
             await self.push_frame(frame, direction)
             if stop is not None:
                 await self._stop_provider(*stop)
@@ -11584,6 +11598,10 @@ class _ForegroundReplyDeadline(FrameProcessor):
         entered_at = time.monotonic()
         token = uuid.uuid4().hex
         await super().process_frame(frame, direction)
+        if direction == FrameDirection.DOWNSTREAM and isinstance(frame, InterruptionFrame):
+            await self._finalizer.retire_released_before_provider()
+            await self.push_frame(frame, direction)
+            return
         if direction == FrameDirection.DOWNSTREAM and isinstance(
             frame, LLMContextFrame
         ):
@@ -12153,9 +12171,156 @@ class _ReplyStreamHandle:
     lost: bool = False
     #: Its whole commit, in the store once the model's end arrived, and that end.
     finalizing: asyncio.Future[PersistedVoiceTurn | None] | None = None
+    settling: asyncio.Future[PersistedVoiceTurn] | None = None
+    closing: asyncio.Task[None] | None = None
     final_end: LLMFullResponseEndFrame | None = None
-    #: Its turn, transcript and end were handed on.
+    barge_in_pending: bool = False
+    #: Barge-in now belongs to the committed turn.
     handed_on: bool = False
+    delivered: bool = False
+    #: Its reply end callback already fired.
+    end_reported: bool = False
+
+    @property
+    def called_off(self) -> bool:
+        """The owner took the floor while the store was reserving it: never voiced, it
+        is withdrawn and the reply held whole."""
+        return self.cancelled.is_set() and self.cut_reason is None
+
+    @property
+    def released(self) -> bool:
+        """Open, and not called off while the store was still reserving it."""
+        return not self.closed and not self.called_off
+
+
+def _withdraw_active_sync(
+    withdraw: Callable[[], bool], *, pc_id: str
+) -> bool:
+    try:
+        withdraw()
+    except DurableWritesRevoked:
+        return True
+    except Exception as error:
+        emit_event(
+            "voice.reply_stream",
+            severity=logging.ERROR,
+            component="voice",
+            operation="withdraw",
+            outcome="error",
+            error_type=type(error).__name__,
+            owned_failure=True,
+            pc_id=pc_id,
+        )
+        return False
+    return True
+
+
+def _detached_withdraw_callable(
+    publisher: ReplyStreamPublisher, active: ActiveReplyStream
+) -> Callable[[], bool]:
+    """Detach withdrawal from `MemoryStoreReplyStreams` closures that may capture a loop."""
+    if isinstance(publisher, MemoryStoreReplyStreams):
+        store = publisher._store  # pyright: ignore[reportPrivateUsage]
+        try:
+            store.note_pending_reply_stream_withdrawal(
+                active.stream_id,
+                publisher_owner=active.publisher_owner,
+                lease_epoch=active.lease_epoch,
+                owner_generation=active.owner_generation,
+            )
+        except OSError as error:
+            emit_event(
+                "voice.reply_stream",
+                severity=logging.ERROR,
+                component="voice",
+                operation="note_pending_withdrawal",
+                outcome="error",
+                error_type=type(error).__name__,
+                owned_failure=True,
+            )
+
+        def _withdraw_from_store() -> bool:
+            if not store.db_path.exists():
+                return False
+            return store.withdraw_reply_stream(
+                active.stream_id,
+                publisher_owner=active.publisher_owner,
+                lease_epoch=active.lease_epoch,
+                owner_generation=active.owner_generation,
+            )
+
+        return _withdraw_from_store
+    return lambda: publisher.withdraw(active)
+
+
+class _OrphanStreamWithdrawer:
+    """Event-loop-free daemon queue that retires locked stream withdrawals past teardown."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._wake = threading.Condition(self._lock)
+        self._pending: deque[tuple[str, Callable[[], bool], str]] = deque()
+        self._thread: threading.Thread | None = None
+
+    def enqueue(
+        self, stream_id: str, withdraw: Callable[[], bool], *, pc_id: str
+    ) -> None:
+        with self._wake:
+            if any(item[0] == stream_id for item in self._pending):
+                return
+            self._pending.append((stream_id, withdraw, pc_id))
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._run, name="therapy-orphan-stream-withdraw", daemon=True
+                )
+                self._thread.start()
+            self._wake.notify()
+
+    def _run(self) -> None:
+        delay = 0.02
+        while True:
+            with self._wake:
+                if not self._pending:
+                    self._thread = None
+                    return
+                batch = list(self._pending)
+            progressed = False
+            for entry in batch:
+                _stream_id, withdraw, pc_id = entry
+                if _withdraw_active_sync(withdraw, pc_id=pc_id):
+                    with self._wake:
+                        with suppress(ValueError):
+                            self._pending.remove(entry)
+                    progressed = True
+            with self._wake:
+                if not self._pending:
+                    self._thread = None
+                    return
+                delay = 0.02 if progressed else min(0.5, delay * 2)
+                self._wake.wait(timeout=delay)
+
+
+_ORPHAN_STREAM_WITHDRAWER: Final = _OrphanStreamWithdrawer()
+
+
+def _schedule_orphan_stream_withdrawal(
+    publisher: ReplyStreamPublisher | None, stream: _ReplyStreamHandle, *, pc_id: str
+) -> None:
+    """Keep withdrawing an uncommitted reservation after its relay has torn down,
+    holding only the store and frozen stream metadata so closed loops are never retained."""
+    if publisher is None or not writes_permitted():
+        return
+    with stream.lock:
+        active = stream.stream
+        if stream.finalized or active is None:
+            return
+        try:
+            withdraw = _detached_withdraw_callable(publisher, active)
+        except DurableWritesRevoked:
+            return
+        _ORPHAN_STREAM_WITHDRAWER.enqueue(active.stream_id, withdraw, pc_id=pc_id)
+        stream.finalized = True
+        stream.stream = None
 
 
 class BotTextRelay(FrameProcessor):
@@ -12222,12 +12387,17 @@ class BotTextRelay(FrameProcessor):
         self._stream_declined = False
         #: The reply past its release intent, until its stream is committed and handed on.
         self._stream: _ReplyStreamHandle | None = None
-        #: The last stream whose whole commit began, for the end that began it.
+        self._closing_stream: _ReplyStreamHandle | None = None
         self._committing: _ReplyStreamHandle | None = None
+        self._tearing_down = False
         #: A released reply was cut: the rest of what the model writes for it is dropped.
         self._dropping = False
-        #: Generations whose end this relay already reported, cut off or committed.
-        self._ended_streams: set[int] = set()
+        #: The last opening called off while the store reserved it.
+        self._called_off: _ReplyStreamHandle | None = None
+        #: Uncommitted stream reservations whose withdrawal failed under a store lock.
+        self._pending_withdrawals: list[_ReplyStreamHandle] = []
+        self._withdraw_retry_task: asyncio.Task[None] | None = None
+        self._stream_owned_generations: set[int] = set()
         self._capture_mode: str | None = None
         self._reply_started_at: float | None = None
         #: Asked, on the loop and without waiting, whether a finished reply waits for
@@ -12282,7 +12452,7 @@ class BotTextRelay(FrameProcessor):
         #: The model has finished but its reply is still being stored and handed
         #: downstream; an owner leaving now still has an answer coming.
         self._handing_on = False
-        self._reply_sequence = 0
+        self._reply_sequence: int = 0
         #: Set once the opening sentence has been judged and let through; from
         #: then on the rest of the reply follows it straight out.
         self._speaking = False
@@ -12311,18 +12481,18 @@ class BotTextRelay(FrameProcessor):
     @property
     def reply_in_flight(self) -> bool:
         """Return whether a reply is being written or not yet handed downstream."""
-        return self._reply_in_flight or self._handing_on
+        return self._reply_in_flight or self._handing_on or self._closing_stream is not None
 
     @property
     def reply_has_words(self) -> bool:
         """Return whether the reply in flight has a word written or handed on."""
-        return self._handing_on or (
+        return self._handing_on or self._closing_stream is not None or (
             self._reply_in_flight and any(part.strip() for part in self._parts)
         )
 
     def departure_phase(self) -> tuple[str, int] | None:
         """Separate writing from the bounded handoff of the same response."""
-        if self._handing_on:
+        if self._handing_on or self._closing_stream is not None:
             return "commit", self._reply_sequence
         return ("relay", self._reply_sequence) if self._reply_in_flight else None
 
@@ -12331,7 +12501,7 @@ class BotTextRelay(FrameProcessor):
         """The reply in flight is past its release intent: its first sentence is
         reserved or voiced, so the owner speaking now cuts it instead of holding it."""
         stream = self._stream
-        return self._speaking or (stream is not None and not stream.closed)
+        return self._speaking or (stream is not None and stream.released)
 
     @property
     def streaming_open(self) -> bool:
@@ -12341,23 +12511,104 @@ class BotTextRelay(FrameProcessor):
     def released(self, generation: int) -> bool:
         """Whether `generation`'s reply is past its release intent and not yet ended."""
         stream = self._stream
-        return stream is not None and not stream.closed and stream.generation == generation
+        return stream is not None and stream.released and stream.generation == generation
 
     @property
     def active_stream_execution_id(self) -> str | None:
         """The execution voicing the released reply, until it is handed on."""
         stream = self._stream
-        return None if stream is None else stream.execution_id
+        return None if stream is None or stream.handed_on else stream.execution_id
+
+    @property
+    def committed_stream_voice(self) -> PersistedVoiceTurn | None:
+        stream = self._closing_stream or self._committing
+        if stream is None or not stream.handed_on or stream.cut_reason is not None:
+            return None
+        return stream.committed
+
+    def note_stream_barge_in(self) -> None:
+        stream = self._stream
+        if stream is not None:
+            stream.barge_in_pending = True
+
+    def note_committed_barge_in(self, turn_id: int) -> None:
+        for stream in (self._closing_stream, self._stream, self._committing):
+            if stream is not None and stream.committed is not None and stream.committed.id == turn_id:
+                stream.barge_in_pending = True
 
     def cancel_pending_reservation(self) -> bool:
         """The owner took the floor: an opening whose reservation is still in the store
         is called off there, never voiced. Whether one was."""
         stream = self._stream
         reserving = None if stream is None else stream.reserving
-        if stream is None or stream.closed or reserving is None or reserving.done():
+        if stream is None or stream.closed or reserving is None:
             return False
         stream.cancelled.set()
+        self._called_off = stream
         return True
+
+    async def _withdraw_handle_with_retry(
+        self,
+        stream: _ReplyStreamHandle,
+        *,
+        max_attempts: int = 8,
+        retry_base_s: float = 0.02,
+        retry_max_s: float = 0.25,
+        ignore_teardown: bool = False,
+    ) -> bool:
+        if stream.reserving is not None:
+            with suppress(Exception):
+                await asyncio.shield(stream.reserving)
+        for attempt in range(max_attempts):
+            if stream.stream is None or (self._tearing_down and not ignore_teardown):
+                break
+            if attempt:
+                await asyncio.sleep(min(retry_max_s, retry_base_s * 2 ** (attempt - 1)))
+                if self._tearing_down and not ignore_teardown:
+                    break
+            await asyncio.shield(
+                run_in_thread(WorkloadClass.REALTIME, self._withdraw_from_store, stream)
+            )
+        return stream.stream is None
+
+    async def called_off_reservation_settled(
+        self, *, max_attempts: int = 8, retry_base_s: float = 0.02, retry_max_s: float = 0.25,
+    ) -> bool:
+        """Keep the next request pending while its called-off reservation is withdrawn."""
+        settled = True
+        for pending in list(self._pending_withdrawals):
+            if await self._withdraw_handle_with_retry(
+                pending,
+                max_attempts=max_attempts,
+                retry_base_s=retry_base_s,
+                retry_max_s=retry_max_s,
+            ):
+                if pending in self._pending_withdrawals:
+                    self._pending_withdrawals.remove(pending)
+            else:
+                settled = False
+        stream = self._called_off
+        if stream is None:
+            return settled
+        if not await self._withdraw_handle_with_retry(
+            stream,
+            max_attempts=max_attempts,
+            retry_base_s=retry_base_s,
+            retry_max_s=retry_max_s,
+        ):
+            if not self._tearing_down:
+                emit_event(
+                    "voice.reply_stream",
+                    severity=logging.WARNING,
+                    component="voice",
+                    operation="withdraw",
+                    outcome="exhausted",
+                    pc_id=self._pc_id,
+                )
+            return False
+        if self._called_off is stream:
+            self._called_off = None
+        return settled
 
     def _advance_canonical_epoch(self, interruption: Frame | None = None) -> None:
         if (
@@ -12410,7 +12661,7 @@ class BotTextRelay(FrameProcessor):
         for generation in self._ends_ahead_of.pop(id(interruption), ()):
             if generation in self._ends_queued:
                 self._ends_queued.remove(generation)
-                if self._reply_ended is not None:
+                if self._reply_ended is not None and not self._cut_reports_its_end(generation):
                     self._reply_ended(generation, False)
 
     async def _record(self, text: str, end: LLMFullResponseEndFrame) -> RecordedReply:
@@ -12596,14 +12847,18 @@ class BotTextRelay(FrameProcessor):
             reserved = None
         if stream.closed:
             return
+        if self._floor_holds():
+            self.cancel_pending_reservation()
+        if reserved is not None and stream.called_off:
+            await asyncio.shield(
+                run_in_thread(WorkloadClass.REALTIME, self._withdraw_from_store, stream)
+            )
+            reserved = None
+        stream.reserving = None
         if reserved is None:
-            self._stream = None
-            self._stream_declined = True
-            return
-        if stream.cancelled.is_set() or self._floor_holds():
-            # The owner took the floor while the store reserved it: none of it is
-            # voiced over them; what it reserved is committed as words.
-            await self._cut_stream(stream.cut_reason or "cancelled", direction)
+            if self._stream is stream:
+                self._stream = None
+                self._stream_declined = True
             return
         await self._voice_opening(opening, actual, start, stream, direction)
 
@@ -12713,7 +12968,7 @@ class BotTextRelay(FrameProcessor):
         stream.closed = True
         if stream.renewal is not None:
             stream.renewal.cancel()
-        if self._stream is stream:
+        if self._stream is stream and stream.closing is None:
             self._stream = None
         self._dropping = True
         emit_event(
@@ -12738,17 +12993,18 @@ class BotTextRelay(FrameProcessor):
     def _reserve_stream(
         self, stream: _ReplyStreamHandle, language: str, start: LLMFullResponseStartFrame | None
     ) -> ActiveReplyStream | None:
-        """On a store thread: reserve, and commit at once one cut while it reserved."""
+        """Reserve on a store thread and withdraw if the owner called it off."""
         publisher = self._reply_streams
         assert publisher is not None
         reserved = publisher.reserve(stream.opening, language, start, stream.cancelled)
         with stream.lock:
             stream.stream = reserved
-            if reserved is not None and stream.cancelled.is_set():
-                if stream.withdrawn:
-                    self._withdraw_locked(stream)
-                else:
-                    self._finalize_locked(stream, None, stream.cut_reason or "cancelled")
+            if reserved is not None and stream.called_off:
+                self._withdraw_locked(stream)
+                stream.stream = None
+                return None
+            if reserved is not None and stream.withdrawn:
+                self._withdraw_locked(stream)
         return reserved
 
     def _append_stream(self, stream: _ReplyStreamHandle, text: str) -> bool:
@@ -12835,172 +13091,362 @@ class BotTextRelay(FrameProcessor):
         """Drop the stream once, under `stream.lock`, with nothing committed from it."""
         if stream.finalized or stream.stream is None:
             return
-        stream.finalized = True
         publisher = self._reply_streams
         assert publisher is not None
         publisher.withdraw(stream.stream)
+        stream.finalized = True
+        stream.stream = None
+
+    def _own_stream_end(self, stream: _ReplyStreamHandle) -> None:
+        if stream.generation is not None:
+            self._stream_owned_generations.add(stream.generation)
+        if len(self._stream_owned_generations) > 16:
+            self._stream_owned_generations.remove(min(self._stream_owned_generations))
 
     def _report_stream_end(self, stream: _ReplyStreamHandle, *, handed_on: bool) -> None:
-        if stream.generation is None:
+        if stream.end_reported or stream.generation is None:
             return
-        self._ended_streams.add(stream.generation)
-        while len(self._ended_streams) > 16:
-            self._ended_streams.discard(min(self._ended_streams))
+        stream.end_reported = True
         if self._reply_ended is not None:
             self._reply_ended(stream.generation, handed_on)
 
+    async def _join_stream_close(self, closing: asyncio.Task[None]) -> None:
+        try:
+            await asyncio.shield(closing)
+        except asyncio.CancelledError:
+            if not self._tearing_down or not closing.cancelled():
+                raise
+
     async def _cut_stream(self, reason: str, direction: FrameDirection) -> None:
-        """A released reply is cut before the model finished it: committed once as the
-        words it released, its partial voice never kept, the rest of it dropped."""
-        stream = self._stream
-        if stream is None:
+        stream = self._stream or self._closing_stream
+        if stream is None or self._tearing_down:
             return
-        if stream.finalizing is not None:
-            await self._cut_while_committing(stream, reason, direction, hand_on=True)
+        self._own_stream_end(stream)
+        if stream.closing is not None:
+            if stream.cut_reason is None or (
+                reason in ("barge_in", "interrupted") and stream.cut_reason != "barge_in"
+            ):
+                stream.cut_reason = reason
+            if reason == "barge_in":
+                stream.barge_in_pending = True
+            stream.cancelled.set()
+            await self._join_stream_close(stream.closing)
             return
         if stream.closed:
             return
-        stream.closed = True
+        self._dropping = True
+        if stream.called_off:
+            await self._join_stream_close(self._start_called_off_close(stream))
+            return
         stream.cut_reason = reason
         stream.cancelled.set()
-        if stream.renewal is not None:
-            stream.renewal.cancel()
-        self._dropping = True
-        self._stream = None
-        if stream.stream is None and stream.reserving is not None:
-            with suppress(Exception):
-                await asyncio.shield(stream.reserving)
-        if stream.stream is None:
-            self._report_stream_end(stream, handed_on=False)
-            return
-        persisted = await asyncio.shield(
-            run_in_thread(WorkloadClass.REALTIME, self._finalize_stream, stream, None, reason)
-        )
         end = LLMFullResponseEndFrame()
         if stream.generation is not None:
             end.metadata[_REPLY_GENERATION] = stream.generation
-        await self._hand_on_stream(stream, persisted, reason, end, direction)
-        self._report_stream_end(stream, handed_on=persisted is not None)
+        await self._join_stream_close(
+            self._start_stream_close(stream, final_text=None, reason=reason, end=end, direction=direction)
+        )
 
-    async def _withdraw_stream(self) -> None:
-        """The pipeline is ending under a released reply the model has not finished: it
-        is dropped from the store, none of it committed as the answer, and what it
-        answers is owed again, as a reply held whole is when its pipeline ends. One
-        whose whole commit already began is left to it."""
-        stream = self._stream
-        if stream is None:
-            return
-        if stream.finalizing is not None:
-            await self._cut_while_committing(
-                stream, "cancelled", FrameDirection.DOWNSTREAM, hand_on=False
-            )
-            return
-        if stream.closed:
-            return
+    def _start_called_off_close(self, stream: _ReplyStreamHandle) -> asyncio.Task[None]:
         stream.closed = True
-        stream.cut_reason = "cancelled"
-        stream.withdrawn = True
-        stream.cancelled.set()
+        self._closing_stream = stream
         if stream.renewal is not None:
             stream.renewal.cancel()
-        self._dropping = True
-        self._stream = None
-        if stream.stream is None and stream.reserving is not None:
+        self._own_stream_end(stream)
+        stream.closing = asyncio.create_task(self._run_called_off_close(stream))
+        return stream.closing
+
+    async def _run_called_off_close(self, stream: _ReplyStreamHandle) -> None:
+        try:
+            await self._withdraw_uncommitted_stream(stream)
+        finally:
+            if self._stream is stream and not self._tearing_down:
+                self._stream = None
+                self._begin_reply()
+            if self._closing_stream is stream and not self._tearing_down:
+                self._closing_stream = None
+            self._report_stream_end(stream, handed_on=False)
+
+    def _ensure_withdrawal_retry(self) -> None:
+        if self._tearing_down or not self._pending_withdrawals:
+            return
+        if self._withdraw_retry_task is not None and not self._withdraw_retry_task.done():
+            return
+        self._withdraw_retry_task = asyncio.create_task(self._retry_pending_withdrawals())
+
+    async def _retry_pending_withdrawals(self) -> None:
+        delay = 0.02
+        try:
+            while self._pending_withdrawals and not self._tearing_down:
+                await asyncio.sleep(delay)
+                if self._tearing_down:
+                    return
+                progressed = False
+                for stream in list(self._pending_withdrawals):
+                    if stream.stream is None:
+                        self._pending_withdrawals.remove(stream)
+                        progressed = True
+                        continue
+                    await asyncio.shield(
+                        run_in_thread(WorkloadClass.REALTIME, self._withdraw_from_store, stream)
+                    )
+                    if getattr(stream, "stream", None) is None:
+                        if stream in self._pending_withdrawals:
+                            self._pending_withdrawals.remove(stream)
+                        progressed = True
+                delay = 0.02 if progressed else min(0.25, delay * 2)
+        finally:
+            if self._withdraw_retry_task is asyncio.current_task():
+                self._withdraw_retry_task = None
+
+    async def _withdraw_uncommitted_stream(self, stream: _ReplyStreamHandle) -> None:
+        if stream.reserving is not None:
             with suppress(Exception):
                 await asyncio.shield(stream.reserving)
         if stream.stream is not None:
             await asyncio.shield(
                 run_in_thread(WorkloadClass.REALTIME, self._withdraw_from_store, stream)
             )
-        self._report_stream_end(stream, handed_on=False)
+        if stream.stream is not None:
+            if stream not in self._pending_withdrawals:
+                self._pending_withdrawals.append(stream)
+            if not self._tearing_down:
+                self._ensure_withdrawal_retry()
+        elif stream in self._pending_withdrawals:
+            self._pending_withdrawals.remove(stream)
+
+    async def _withdraw_stream(self) -> None:
+        self._tearing_down = True
+        retry_task = self._withdraw_retry_task
+        if retry_task is not None:
+            if not retry_task.done():
+                retry_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await retry_task
+        stream = self._closing_stream or self._stream
+        if stream is not None:
+            self._own_stream_end(stream)
+            closing = stream.closing
+            if closing is not None:
+                if not closing.done():
+                    closing.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await closing
+            if stream.finalizing is None:
+                stream.closed = True
+                stream.withdrawn = True
+                stream.cancelled.set()
+                if stream.renewal is not None:
+                    stream.renewal.cancel()
+                await self._withdraw_uncommitted_stream(stream)
+            else:
+                for writing in (stream.finalizing, stream.settling):
+                    if writing is not None:
+                        with suppress(Exception):
+                            await asyncio.shield(writing)
+            if self._stream is stream:
+                self._stream = None
+            if self._closing_stream is stream:
+                self._closing_stream = None
+            self._report_stream_end(stream, handed_on=stream.delivered)
+        if self._called_off is not None and self._called_off not in self._pending_withdrawals:
+            self._pending_withdrawals.append(self._called_off)
+        for pending in list(self._pending_withdrawals):
+            if await self._withdraw_handle_with_retry(pending, ignore_teardown=True):
+                if pending in self._pending_withdrawals:
+                    self._pending_withdrawals.remove(pending)
+                if self._called_off is pending:
+                    self._called_off = None
+            else:
+                _schedule_orphan_stream_withdrawal(
+                    self._reply_streams, pending, pc_id=self._pc_id
+                )
+                if pending in self._pending_withdrawals:
+                    self._pending_withdrawals.remove(pending)
+                if self._called_off is pending:
+                    self._called_off = None
+
+    async def cleanup(self) -> None:
+        await self._withdraw_stream()
+        await super().cleanup()
 
     async def _end_stream(self, frame: LLMFullResponseEndFrame, direction: FrameDirection) -> None:
-        """The model's end of a released reply: its unsaid tail committed and voiced,
-        then the stream committed as one turn; or, ended short (`_STREAM_INTERRUPTED_REASON`),
-        committed as the words it released."""
         stream = self._stream
         assert stream is not None
+        if stream.generation is None:
+            stream.generation = _reply_generation(frame)
+        self._own_stream_end(stream)
+        if stream.closing is not None:
+            await self._join_stream_close(stream.closing)
+            return
         if stream.closed:
-            self._stream = None
+            if self._stream is stream:
+                self._stream = None
             frame.skip_tts = True
-            await self.push_frame(frame, direction)
-            self._begin_reply()
+            reply_sequence = self._reply_sequence
+            try:
+                await self.push_frame(frame, direction)
+            finally:
+                self._report_stream_end(stream, handed_on=False)
+                if self._reply_sequence == reply_sequence:
+                    self._begin_reply()
             return
         reason = frame.metadata.get(_STREAM_INTERRUPTED_REASON)
         reason = reason if isinstance(reason, str) else None
+        tail = ""
         final_text: str | None = None
         if reason is None:
             pending = "".join(self._parts)
             tail = pending[self._spoken_chars :]
-            if tail and not await self._commit_segment(stream, tail, direction):
-                if self._stream is stream:
-                    self._stream = None
-                frame.skip_tts = True
-                await self.push_frame(frame, direction)
-                self._begin_reply()
-                return
-            if tail:
-                await self._set_tts_language(self._reply_language or DEFAULT_LANGUAGE, direction)
-                segment = LLMTextFrame(text=tail)
-                segment.metadata[_STREAMED_SEGMENT] = True
-                await self.push_frame(segment, direction)
-                self._spoken_chars = len(pending)
             final_text = pending.strip()
         self._timing("llm_eof", outcome=reason or "complete")
-        stream.closed = True
-        if stream.renewal is not None:
-            stream.renewal.cancel()
-        # The commit runs to its end whatever cancels this frame's handling: an owner
-        # talking over the reply now finds it here (`_cut_while_committing`).
-        stream.final_end = frame
-        stream.finalizing = asyncio.ensure_future(
-            run_in_thread(
-                WorkloadClass.REALTIME, self._finalize_stream, stream, final_text, reason
+        await self._join_stream_close(
+            self._start_stream_close(
+                stream,
+                final_text=final_text,
+                tail=tail,
+                reason=reason,
+                end=frame,
+                direction=direction,
             )
         )
-        self._committing = stream
-        persisted = await asyncio.shield(stream.finalizing)
-        if stream.handed_on or stream.cut_reason is not None:
-            return
-        await self._hand_on_stream(stream, persisted, reason, frame, direction)
 
-    async def _cut_while_committing(
+    def _start_stream_close(
         self,
         stream: _ReplyStreamHandle,
-        reason: str,
-        direction: FrameDirection,
         *,
-        hand_on: bool,
+        final_text: str | None,
+        tail: str = "",
+        reason: str | None,
+        end: LLMFullResponseEndFrame,
+        direction: FrameDirection,
+    ) -> asyncio.Task[None]:
+        stream.closed = True
+        stream.final_end = end
+        self._closing_stream = stream
+        self._committing = stream
+        if stream.renewal is not None:
+            stream.renewal.cancel()
+        self._own_stream_end(stream)
+        stream.closing = asyncio.create_task(
+            self._run_stream_close(stream, final_text, tail, reason, direction)
+        )
+        return stream.closing
+
+    async def _run_stream_close(
+        self,
+        stream: _ReplyStreamHandle,
+        final_text: str | None,
+        tail: str,
+        reason: str | None,
+        direction: FrameDirection,
     ) -> None:
-        """Cut while the reply's whole commit is in the store: once it lands, a reply the
-        owner talked over is settled as words, never voiced again, and handed on cut;
-        any other cut leaves the committed reply whole."""
-        if stream.handed_on or stream.cut_reason is not None:
-            return
-        stream.cut_reason = reason
-        stream.cancelled.set()
-        finalizing = stream.finalizing
-        assert finalizing is not None
-        persisted = await asyncio.shield(finalizing)
-        talked_over = reason in ("barge_in", "interrupted")
-        if (
-            talked_over
-            and persisted is not None
-            and persisted.expects_audio
-            and persisted.audio_claim is not None
-        ):
-            persisted = await asyncio.shield(
-                run_in_thread(
-                    WorkloadClass.REALTIME, self._settle_as_words, stream, persisted
+        try:
+            end = stream.final_end
+            assert end is not None
+            tail_suppressed = False
+            if tail and reason is None and not self._tearing_down:
+                try:
+                    committed = await run_in_thread(
+                        WorkloadClass.REALTIME, self._append_stream, stream, tail
+                    )
+                except Exception as error:
+                    emit_event(
+                        "voice.reply_stream",
+                        severity=logging.ERROR,
+                        component="voice",
+                        operation="append",
+                        outcome="error",
+                        error_type=type(error).__name__,
+                        owned_failure=True,
+                        pc_id=self._pc_id,
+                    )
+                    await self._withdraw_uncommitted_stream(stream)
+                    if not self._tearing_down:
+                        await self.push_frame(
+                            _CancelSynthesisFrame(execution_id=stream.execution_id),
+                            direction,
+                        )
+                        end.skip_tts = True
+                        await self.push_frame(end, direction)
+                    return
+                if self._tearing_down:
+                    return
+                if not committed:
+                    await self._lose_stream(stream, direction)
+                    if not self._tearing_down:
+                        end.skip_tts = True
+                        await self.push_frame(end, direction)
+                    return
+                if stream.cut_reason is None and not stream.barge_in_pending:
+                    await self._set_tts_language(
+                        self._reply_language or DEFAULT_LANGUAGE, direction
+                    )
+                if (
+                    not self._tearing_down
+                    and stream.cut_reason is None
+                    and not stream.barge_in_pending
+                ):
+                    segment = LLMTextFrame(text=tail)
+                    segment.metadata[_STREAMED_SEGMENT] = True
+                    await self.push_frame(segment, direction)
+                elif not self._tearing_down:
+                    tail_suppressed = True
+            if self._tearing_down:
+                return
+            finalize_reason = reason
+            if tail_suppressed and finalize_reason is None:
+                finalize_reason = (
+                    "barge_in" if stream.barge_in_pending else (stream.cut_reason or "error")
                 )
+            if stream.finalizing is None:
+                if stream.reserving is not None:
+                    with suppress(Exception):
+                        await asyncio.shield(stream.reserving)
+                if self._tearing_down or stream.stream is None:
+                    return
+                stream.finalizing = asyncio.ensure_future(
+                    run_in_thread(
+                        WorkloadClass.REALTIME,
+                        self._finalize_stream,
+                        stream,
+                        final_text,
+                        finalize_reason,
+                    )
+                )
+            persisted = await asyncio.shield(stream.finalizing)
+            if self._tearing_down:
+                return
+            if stream.barge_in_pending:
+                stream.cut_reason = "barge_in"
+            effective_reason = stream.cut_reason or finalize_reason
+            talked_over = effective_reason in ("barge_in", "interrupted")
+            if (
+                talked_over
+                and persisted is not None
+                and persisted.expects_audio
+                and persisted.audio_claim is not None
+            ):
+                stream.settling = asyncio.ensure_future(
+                    run_in_thread(WorkloadClass.REALTIME, self._settle_as_words, stream, persisted)
+                )
+                persisted = await asyncio.shield(stream.settling)
+            if self._tearing_down:
+                return
+            stream.handed_on = True
+            handoff_reason = (
+                effective_reason if (talked_over or tail_suppressed) else finalize_reason
             )
-        if hand_on and not stream.handed_on:
-            end = stream.final_end or LLMFullResponseEndFrame()
             await self._hand_on_stream(
-                stream, persisted, reason if talked_over else None, end, direction
+                stream, persisted, handoff_reason, end, direction,
             )
-        if stream.generation is not None and self._reply_ended is not None:
-            self._reply_ended(stream.generation, persisted is not None)
+        finally:
+            if self._stream is stream and not self._tearing_down:
+                self._stream = None
+                self._begin_reply()
+            if self._closing_stream is stream and not self._tearing_down:
+                self._closing_stream = None
+            self._report_stream_end(stream, handed_on=stream.delivered)
 
     def _settle_as_words(
         self, stream: _ReplyStreamHandle, turn: PersistedVoiceTurn
@@ -13023,14 +13469,7 @@ class BotTextRelay(FrameProcessor):
             return replace(turn, expects_audio=False, audio_claim=None, synthesis_id=None)
 
     def _cut_reports_its_end(self, generation: int) -> bool:
-        """Whether `generation`'s end is reported by a cut that met its whole commit,
-        rather than by the end frame whose handling it cancelled or overtook."""
-        stream = self._committing
-        return (
-            stream is not None
-            and stream.generation == generation
-            and (stream.cut_reason is not None or not stream.handed_on)
-        )
+        return generation in self._stream_owned_generations
 
     async def _hand_on_stream(
         self,
@@ -13040,19 +13479,12 @@ class BotTextRelay(FrameProcessor):
         end: LLMFullResponseEndFrame,
         direction: FrameDirection,
     ) -> None:
-        """Bind the stream's voice to its committed turn and hand on that turn's one
-        transcript and the reply's end, which carries its words into the context."""
-        stream.handed_on = True
-        if self._stream is stream:
-            self._stream = None
-        if reason is not None:
-            end.skip_tts = True
+        """Bind the stored turn, send its transcript, then end its reply in the context."""
         if persisted is None:
             await self.push_frame(_CancelSynthesisFrame(execution_id=stream.execution_id), direction)
             end.skip_tts = True
             await self.push_frame(end, direction)
             self._tts_started_at = None
-            self._begin_reply()
             return
         if self._after_record is not None:
             await self._after_record(persisted, stream.requested_voice)
@@ -13069,10 +13501,13 @@ class BotTextRelay(FrameProcessor):
                 claim_token=persisted.audio_claim,
                 stream_id=stream.stream.stream_id if stream.stream is not None else "",
                 client_turn_id=persisted.client_turn_id,
-                interrupted_reason=reason,
+                interrupted_reason=reason or ("barge_in" if stream.barge_in_pending else None),
             ),
             direction,
         )
+        discarded = reason is not None or stream.barge_in_pending
+        if discarded:
+            end.skip_tts = True
         message: dict[str, object] = {
             "type": "transcript",
             "role": "assistant",
@@ -13081,8 +13516,8 @@ class BotTextRelay(FrameProcessor):
             "pc_id": self._pc_id,
             "id": persisted.id,
             "session_id": persisted.session_id,
-            "audio_pending": persisted.expects_audio,
-            "_audio_claim": persisted.audio_claim,
+            "audio_pending": persisted.expects_audio and not discarded,
+            "_audio_claim": None if discarded else persisted.audio_claim,
             "_synthesis_id": persisted.synthesis_id,
         }
         if persisted.reply_to_voice_turn_ids:
@@ -13091,9 +13526,9 @@ class BotTextRelay(FrameProcessor):
         _count_data_channel("transcript", "sent")
         _record_reply_words_sent(text)
         await self.push_frame(end, direction)
+        stream.delivered = True
         self._record_reply_metric(text, reply_language)
         self._tts_started_at = None
-        self._begin_reply()
 
     def _record_reply_metric(self, text: str, language: str) -> None:
         from therapy.observability.model import LanguageGroup, Modality, normalize_enum
@@ -13174,19 +13609,29 @@ class BotTextRelay(FrameProcessor):
             generation = _reply_generation(frame)
             if generation in self._ends_queued:
                 self._ends_queued.remove(generation)
-            if generation is not None and generation in self._ended_streams:
-                # Its released stream was cut and committed here: this end is its
-                # model's, after the cut, and nothing more of it goes on.
-                self._ended_streams.discard(generation)
-                self._dropping = False
-                self._reply_in_flight = False
-                self._begin_reply()
+            if generation is not None and self._cut_reports_its_end(generation):
+                stream = self._closing_stream
+                if stream is not None and stream.generation == generation and stream.closing is not None:
+                    await self._join_stream_close(stream.closing)
+                return
+            if self._tearing_down:
+                if (
+                    generation is not None
+                    and self._reply_ended is not None
+                    and not self._cut_reports_its_end(generation)
+                ):
+                    self._stream_owned_generations.add(generation)
+                    while len(self._stream_owned_generations) > 16:
+                        self._stream_owned_generations.discard(
+                            min(self._stream_owned_generations)
+                        )
+                    self._reply_ended(generation, False)
                 return
             self._handing_on = True
             handed_on = False
             try:
                 await self._relay_frame(frame, direction)
-                handed_on = True
+                handed_on = not self._tearing_down
             finally:
                 self._handing_on = False
                 held = generation is not None and self._held_for_the_floor == generation
@@ -13203,16 +13648,22 @@ class BotTextRelay(FrameProcessor):
         await self._relay_frame(frame, direction)
 
     async def _relay_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        if isinstance(frame, (CancelFrame, EndFrame)):
+            await self._withdraw_stream()
+        elif self._tearing_down:
+            return
+        reply_sequence = self._reply_sequence
         await super().process_frame(frame, direction)
-        if isinstance(frame, InterruptionFrame) and direction == FrameDirection.DOWNSTREAM:
+        interrupting = isinstance(frame, InterruptionFrame) and direction == FrameDirection.DOWNSTREAM
+        if interrupting:
+            # The voice stops now; the cut's store work, and its turn handed on, follow.
+            await self.push_frame(frame, direction)
             await self._cut_stream(
                 "barge_in" if isinstance(frame, _BargeInInterruptionFrame) else "interrupted",
                 direction,
             )
         elif isinstance(frame, ErrorFrame):
             await self._cut_stream("error", FrameDirection.DOWNSTREAM)
-        elif isinstance(frame, (CancelFrame, EndFrame)):
-            await self._withdraw_stream()
         if (
             isinstance(frame, InterruptionFrame)
             and direction == FrameDirection.DOWNSTREAM
@@ -13239,7 +13690,9 @@ class BotTextRelay(FrameProcessor):
         # Cleared whether or not the error was fatal. A reply that really is
         # still coming re-arms this on its next word, which costs it one poll of
         # patience; a reply that is not coming is otherwise waited on forever.
-        if isinstance(frame, (InterruptionFrame, CancelFrame, EndFrame, ErrorFrame)):
+        if self._reply_sequence == reply_sequence and isinstance(
+            frame, (InterruptionFrame, CancelFrame, EndFrame, ErrorFrame)
+        ):
             # Named question: when a reply dies partway through, which of these
             # four killed it? All four converge here and the difference matters
             # -- an interruption is the owner's doing, a cancel is ours, an end
@@ -13282,6 +13735,8 @@ class BotTextRelay(FrameProcessor):
             # A reply cut off partway through is not a reply to go on adding
             # to: whatever comes next belongs to the next one.
             self._begin_reply()
+        if interrupting:
+            return
         if direction != FrameDirection.DOWNSTREAM:
             await self.push_frame(frame, direction)
             return
@@ -13308,8 +13763,13 @@ class BotTextRelay(FrameProcessor):
             canonical_key = self._bind_canonical_key(frame)
             if self._canonical_is_interrupted(canonical_key):
                 return
+            closing = self._closing_stream
+            if closing is not None and closing.closing is not None:
+                await self._join_stream_close(closing.closing)
             if self._stream is not None:
                 await self._cut_stream("interrupted", direction)
+            if self._tearing_down:
+                return
             self._dropping = False
             self._reply_sequence += 1
             self._reply_in_flight = True
@@ -15488,25 +15948,35 @@ class _StreamPlayout:
 
     #: Each segment's word count, in the order voiced.
     segment_words: list[int] = field(default_factory=list[int])
+    #: The samples of each segment the output finished.
+    segment_lengths: list[int] = field(default_factory=list[int])
     played_segments: int = 0
     played_samples: int = 0
     segment_samples: int = 0
     sample_rate: int = 0
     played_at: float = 0.0
+    #: The stored turn it was committed as, once bound.
+    turn_id: int | None = None
 
     def heard(self, now: float) -> tuple[int, int]:
         """How long the owner has heard it, and how many of its words: the audio still
-        in the playout behind the output is not heard yet."""
+        in the playout behind the output is not heard yet, a finished segment's end
+        included."""
         if not self.sample_rate:
             return 0, 0
         behind_ms = max(0, _BARGE_IN_PLAYOUT_LAG_MS - int((now - self.played_at) * 1000))
         heard_ms = max(0, self.played_samples * 1000 // self.sample_rate - behind_ms)
-        into_ms = max(0, self.segment_samples * 1000 // self.sample_rate - behind_ms)
-        words = sum(self.segment_words[: self.played_segments])
-        into = into_ms // _BARGE_IN_MS_PER_WORD
-        if self.played_segments < len(self.segment_words):
-            into = min(into, self.segment_words[self.played_segments])
-        return heard_ms, words + into
+        left_ms, words = heard_ms, 0
+        for index, count in enumerate(self.segment_words):
+            if index < len(self.segment_lengths):
+                length_ms = self.segment_lengths[index] * 1000 // self.sample_rate
+                if left_ms >= length_ms:
+                    left_ms -= length_ms
+                    words += count
+                    continue
+            words += min(count, left_ms // _BARGE_IN_MS_PER_WORD)
+            break
+        return heard_ms, words
 
 
 #: Streamed replies whose playout is kept for a barge-in to read.
@@ -15559,6 +16029,7 @@ class AssistantVoiceArchiver(FrameProcessor):
         self._barged_in = barged_in
         #: The stored reply whose voice was last handed to the output, and its words.
         self._on_air: tuple[int, str] | None = None
+        self._on_air_execution: str | None = None
         #: Awaited once a spoken answer is archived, before it is shown and reported
         #: finished: where a test seam can hold an answer complete in the store.
         self._before_answer_reported = before_answer_reported
@@ -15729,6 +16200,7 @@ class AssistantVoiceArchiver(FrameProcessor):
             playing.played_at = time.monotonic()
         elif _is_spoken_text(frame):
             playing.played_segments += 1
+            playing.segment_lengths.append(playing.segment_samples)
             playing.segment_samples = 0
         elif isinstance(frame, (TTSStoppedFrame, InterruptionFrame, CancelFrame, EndFrame)):
             self._playing_stream = None
@@ -15749,19 +16221,11 @@ class AssistantVoiceArchiver(FrameProcessor):
         return None if playout is None else playout.heard(time.monotonic())
 
     def heard_of_streamed_turn(self, turn_id: int) -> tuple[int, int] | None:
-        """`heard_of_stream` for the streamed reply committed as `turn_id`."""
-        executions = (
-            *self._execution_queue,
-            *(context.execution for context in self._contexts.values()),
-            *(waiting.execution for waiting, _direction in self._awaiting_bind.values()),
-        )
-        for execution in executions:
-            if execution.turn_id == turn_id and execution.execution_id in self._stream_playouts:
-                return self.heard_of_stream(execution.execution_id)
-        for execution_id in self._pending_transcripts:
-            stored = self._stored_words(execution_id)
-            if stored is not None and stored[0] == turn_id:
-                return self.heard_of_stream(execution_id)
+        """`heard_of_stream` for the streamed reply committed as `turn_id`, archived or
+        not."""
+        for playout in reversed(self._stream_playouts.values()):
+            if playout.turn_id == turn_id:
+                return playout.heard(time.monotonic())
         return None
 
     async def _finish_playout(self, *, completed: bool) -> None:
@@ -15846,13 +16310,20 @@ class AssistantVoiceArchiver(FrameProcessor):
     def streaming_voice(self) -> bool:
         """A streamed reply is still being voiced here, or its voice waits for its turn to
         be bound: the owner speaking now talks over it."""
-        return bool(self._awaiting_bind) or any(
-            execution.stream_id is not None
-            for execution in (
-                *self._execution_queue,
-                *(context.execution for context in self._contexts.values()),
-            )
-        )
+        return bool(self.streaming_executions())
+
+    def streaming_executions(self) -> set[str]:
+        return {
+            *self._awaiting_bind,
+            *(
+                execution.execution_id
+                for execution in (
+                    *self._execution_queue,
+                    *(context.execution for context in self._contexts.values()),
+                )
+                if execution.stream_id is not None
+            ),
+        }
 
     async def _bind(self, frame: _BindSynthesisTurnFrame) -> None:
         """A streamed reply's execution is its committed turn now; cut short, none of
@@ -15864,6 +16335,8 @@ class AssistantVoiceArchiver(FrameProcessor):
         waiting = self._awaiting_bind.pop(frame.execution_id, None)
         if waiting is not None:
             executions.append(waiting[0].execution)
+        if (playout := self._stream_playouts.get(frame.execution_id)) is not None:
+            playout.turn_id = frame.turn_id
         for execution in executions:
             if execution.execution_id != frame.execution_id:
                 continue
@@ -15990,6 +16463,7 @@ class AssistantVoiceArchiver(FrameProcessor):
                 context_id = frame.context_id or execution.execution_id
                 self._contexts[context_id] = _SynthesisBuffer(execution, [], frame.id)
                 self._on_air = self._stored_words(execution.execution_id)
+                self._on_air_execution = execution.execution_id
                 self._voicing_stream = None
                 if execution.stream_id is not None:
                     self._voice_stream(frame.context_id, execution)
@@ -16032,6 +16506,13 @@ class AssistantVoiceArchiver(FrameProcessor):
                 if not isinstance(execution_id, str):
                     return
                 self._pending_transcripts[execution_id] = frame
+                # A streamed reply is on air before it is stored, and its words can
+                # pass a busy voice ahead of its bind.
+                if (stored := self._stored_words(execution_id)) is not None:
+                    if execution_id == self._on_air_execution:
+                        self._on_air = stored
+                    if (playout := self._stream_playouts.get(execution_id)) is not None:
+                        playout.turn_id = stored[0]
                 self._track_publication(frame, direction, execution_id)
                 if execution_id in self._cancelled_executions:
                     # Its cancel came first, so its execution is dropped upstream:
@@ -16119,6 +16600,7 @@ class AssistantVoiceArchiver(FrameProcessor):
         self._awaiting_bind.clear()
         await self._finish_playout(completed=False)
         self._on_air = None
+        self._on_air_execution = None
         self._cancelled_executions.forget_at(frame)
         owned_flush_timed_out = bool(self._flush_timeouts)
         if not isinstance(frame, InterruptionFrame):
@@ -20063,6 +20545,8 @@ async def run_bot(
         return False
 
     async def _prepare_shared_reply(generation: int, frame: _ReplyRequestFrame) -> bool:
+        if not await bot_text_relay.called_off_reservation_settled():
+            return False
         obligation = reply_ledger.obligation(generation)
         if obligation is None:
             return False
@@ -21094,6 +21578,8 @@ async def run_bot(
             wire_heard_ms, speaking_since=presence_relay.speaking_since, now=clock.now()
         )
         barged_in_replies.update(reply for reply, _words in subjects)
+        for reply, _words in subjects:
+            bot_text_relay.note_committed_barge_in(reply)
         barging_turns.add(turn_id)
 
         # A streamed reply goes quiet between its segments, which restarts both the
@@ -21112,11 +21598,31 @@ async def run_bot(
                 heard_of(reply, words, index) for index, (reply, words) in enumerate(subjects)
             ),
         )
-        if streaming and not subjects and (
-            execution_id := bot_text_relay.active_stream_execution_id
-        ) is not None:
-            played = assistant_voice_archiver.heard_of_stream(execution_id)
-            streamed_barge_ins.note(execution_id, turn_id, *(played or (heard_ms, None)))
+        if streaming and not subjects:
+            if (execution_id := bot_text_relay.active_stream_execution_id) is not None:
+                played = assistant_voice_archiver.heard_of_stream(execution_id)
+                streamed_barge_ins.note(execution_id, turn_id, *(played or (heard_ms, None)))
+                bot_text_relay.note_stream_barge_in()
+            elif (
+                (committed := bot_text_relay.committed_stream_voice) is not None
+                and committed.id not in barged_in_replies
+                and committed.text is not None
+                and committed.audio_claim is not None
+                and (execution_id := committed.synthesis_id) is not None
+                and execution_id in assistant_voice_archiver.streaming_executions()
+            ):
+                # The relay has the stored turn before the voice sees its transcript.
+                played_ms, played_words = assistant_voice_archiver.heard_of_stream(execution_id) or (0, 0)
+                barge_ins.note(turn_id, (
+                    _BargedInReply(committed.id, committed.text, played_ms, heard_words=played_words),
+                ))
+                barged_in_replies.add(committed.id)
+                subjects.append((committed.id, committed.text))
+                bot_text_relay.note_committed_barge_in(committed.id)
+                _release_off_the_loop(
+                    "therapy-barge-in-settlement", _settle_barged_in,
+                    ((committed.id, committed.audio_claim),),
+                )
         _reply_timing(
             "barge_in",
             capture_mode=capture_modes.get(turn_id),
@@ -24231,7 +24737,8 @@ async def run_bot(
         now: float,
         *,
         lapsed: bool = False,
-    ) -> None:
+        retire: bool = True,
+    ) -> bool:
         """End one reply voice's attempt here and in the store: its clock expired, or its
         hold lapsed (`lapsed`, B3). One that never started is counted as it ends, in the
         store's claim-fenced update (B2), and its pipeline retires (B4), unless its
@@ -24341,8 +24848,10 @@ async def run_bot(
                     session_id=recovery.session_id,
                 )
         _voiced(recovery.assistant_turn_id, recovery.claim_token)
-        if expired and retires:
+        should_retire = expired and retires
+        if should_retire and retire:
             await _retire_the_pipeline()
+        return should_retire
 
     async def _claim_on_scheduler[**P, T](
         operation: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs,
@@ -24389,14 +24898,23 @@ async def run_bot(
             # if it never started: a lapse never recycles it silently (B3).
             settling_claims_until.update(lapsed)
             try:
-                for recovery, reply_clock in active_reply_recoveries.copy().values():
+                lapsed_recoveries = [
+                    (recovery, reply_clock)
+                    for recovery, reply_clock in active_reply_recoveries.copy().values()
                     if (
                         recovery.claim_token in lapsed
                         and recovery.claim_token not in claim_holds.claims()
-                    ):
-                        await _expire_the_voice(
-                            recovery, reply_clock, time.monotonic(), lapsed=True
-                        )
+                    )
+                ]
+                retire_after_lapsed = False
+                for recovery, reply_clock in sorted(
+                    lapsed_recoveries, key=lambda item: not item[1].on_its_way
+                ):
+                    retire_after_lapsed |= await _expire_the_voice(
+                        recovery, reply_clock, time.monotonic(), lapsed=True, retire=False
+                    )
+                if retire_after_lapsed:
+                    await _retire_the_pipeline()
                 # Read under the lock, so a hold taken again meanwhile keeps its claim.
                 await _end_claims(lambda: frozenset(lapsed) - claim_holds.claims(), "hold")
             finally:
@@ -24462,8 +24980,15 @@ async def run_bot(
             )
             or (synthesizer_degraded and reply_clock.on_its_way)
         ]
-        for recovery, reply_clock in expired_recoveries:
-            await _expire_the_voice(recovery, reply_clock, now)
+        retire_after_expired = False
+        for recovery, reply_clock in sorted(
+            expired_recoveries, key=lambda item: not item[1].on_its_way
+        ):
+            retire_after_expired |= await _expire_the_voice(
+                recovery, reply_clock, now, retire=False
+            )
+        if retire_after_expired:
+            await _retire_the_pipeline()
         if _claims_nothing_more():
             return
         if (
@@ -24596,6 +25121,11 @@ async def run_bot(
                 _cancel_reply_obligation()
                 return
         if not claimed_recordings:
+            if (
+                user_floor.awaiting_handoff is not None
+                and not await bot_text_relay.called_off_reservation_settled()
+            ):
+                return
             # A recording behind one this pipeline's open request still holds joins
             # that request's reply (owner decision 2026-12-10).
             behind = {
@@ -25385,6 +25915,7 @@ async def run_bot(
                         held_for_the_floor = True
                 if (
                     a_new_turn
+                    and message.get("live") is not False
                     and not held_for_the_floor
                     and floor_hold.held is None
                     and (
@@ -25395,9 +25926,7 @@ async def run_bot(
                     )
                 ):
                     assert isinstance(turn_ref, str)
-                    barge_in = (
-                        _a_barge_in(turn_ref, None) if message.get("live") is not False else None
-                    )
+                    barge_in = _a_barge_in(turn_ref, None)
                     if barge_in is not None or turn_ref not in barging_turns:
                         await worker.queue_frames([barge_in or InterruptionFrame()])
                 _count_app_message("audio_turn", "accepted")
@@ -25877,8 +26406,10 @@ async def run_bot(
         if not text:
             _count_app_message("text", "rejected")
             return
-        # Typed words end any hold on the floor; their request takes a held reply over.
+        # Typed words end any hold on the floor; their request takes a held reply over,
+        # and an opening still being reserved is called off, never voiced after them.
         user_floor.let_go()
+        bot_text_relay.cancel_pending_reservation()
         # No audio to detect from: lingua's word-level majority picks the reply
         # language (es/en/pt); label_language names the turn honestly for the
         # shown/stored tag (German stays "de", not forced onto Portuguese).
