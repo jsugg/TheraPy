@@ -950,8 +950,8 @@ class EgressHoldbackGate:
         dispatch: ReplyDispatch,
         attempt: Literal[1, 2],
     ) -> tuple[bool, ReplyDispatch | None, GateRuntimeState]:
-        refreshed = await self._refresh_dispatch(attempt)
         runtime = await self._read_runtime()
+        refreshed = await self._refresh_dispatch(attempt)
         stable = (
             refreshed is not None
             and refreshed.context == dispatch.context

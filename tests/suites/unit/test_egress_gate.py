@@ -5384,3 +5384,85 @@ def test_declined_release_discards_its_speculative_attempt(declined_index: int) 
         assert segment.text == complete.text == opening
         assert complete.truncated
         assert complete.reason == "policy_changed"
+
+
+def test_post_confirm_safety_flip_during_runtime_check_rolls_back_reservation() -> None:
+    """If safety_action flips True while _policy_is_stable awaits check_runtime after
+    confirm_release, the gate must roll back the S1 reservation and never release S1 early."""
+    opening = "I hear you."
+    tail = "Take your time."
+    confirmed = False
+    safety_flipped = False
+    rollbacks: list[int] = []
+
+    async def qualify(_: ReplyDraft) -> bool:
+        return True
+
+    base_dispatch = ReplyDispatch(
+        _ctx(),
+        ReplyPolicyOverride(
+            policy_revision="rev-1",
+            egress_gate_mode="prefix_g2",
+            allow_speculative_tts=False,
+            requires_draft_qualification=True,
+        ),
+        (WorkerPolicy(qualify_reply=qualify, qualify_reply_prefix=qualify),),
+    )
+
+    def refresh(_attempt: int = 1) -> ReplyDispatch:
+        if safety_flipped:
+            return ReplyDispatch(
+                _ctx(),
+                ReplyPolicyOverride(
+                    policy_revision="rev-1",
+                    egress_gate_mode="prefix_g2",
+                    allow_speculative_tts=False,
+                    requires_draft_qualification=True,
+                    safety_action=True,
+                ),
+                base_dispatch.hooks,
+            )
+        return base_dispatch
+
+    async def check_runtime() -> GateRuntimeState:
+        nonlocal safety_flipped
+        if confirmed:
+            # Safety flips while check_runtime is awaited after confirm_release.
+            safety_flipped = True
+        return _runtime(policy_revision="rev-1")
+
+    async def confirm(_text: str, index: int) -> bool:
+        nonlocal confirmed
+        if index == 0:
+            confirmed = True
+        return True
+
+    async def rollback(index: int) -> None:
+        rollbacks.append(index)
+
+    async def stream_attempt(_: ReplyDispatch) -> AsyncIterator[str]:
+        yield f"{opening} {tail}"
+
+    async def run() -> list[EgressEvent]:
+        return await _collect(
+            EgressHoldbackGate(
+                dispatch=base_dispatch,
+                refresh=refresh,
+                check_runtime=check_runtime,
+                stream_attempt=stream_attempt,
+                deadline=asyncio.get_running_loop().time() + 2,
+                confirm_release=confirm,
+                rollback_release=rollback,
+            ).run()
+        )
+
+    events = asyncio.run(run())
+    assert rollbacks == [0]
+    segments = [event for event in events if isinstance(event, ReleaseSegment)]
+    assert len(segments) == 1
+    assert segments[0].text == f"{opening} {tail}"
+    assert segments[0].is_final is True
+    assert segments[0].safety_action is True
+    [complete] = [event for event in events if isinstance(event, ReleaseComplete)]
+    assert complete.safety_action is True
+    assert not complete.truncated

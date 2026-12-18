@@ -64,6 +64,7 @@ REJECTED_TAIL_LANGUAGES = {
     "pinned_french": "Je comprends que cette situation soit très difficile pour vous.",
     "pinned_spanish": "Entiendo que esta situación te resulta muy difícil de afrontar.",
     "unpinned_french": "Je comprends que cette situation soit très difficile pour vous.",
+    "unpinned_spanish": "Entiendo que esta situación te resulta muy difícil de afrontar.",
 }
 
 
@@ -663,3 +664,88 @@ def test_unreleased_voice_stays_private(
         monkeypatch, data_dir, mode="on", gate="prefix_g2",
         early=outcome == "barge_in", outcome=outcome,
     )
+
+
+def test_barge_in_during_unheard_gated_stream_finalization_withdraws_without_committing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When model EOF marks a gated stream closed and starts store finalization before any
+    audio has played, a barge-in during that pending commit must withdraw the unheard
+    opening instead of finalizing it into `turns`."""
+    from pipecat.frames.frames import Frame
+
+    from tests.suites.integration.test_streaming_reply_pipeline import (
+        DOWN,
+        _end,
+        _rig,
+        _start,
+    )
+
+    ended: list[tuple[int, bool]] = []
+    rig = _rig(tmp_path, reply_ended=lambda gen, ok: ended.append((gen, ok)))
+
+    def _no_audio(_execution_id: str) -> bool:
+        return False
+
+    rig.relay._stream_played_audio = _no_audio
+
+    pushed: list[Frame] = []
+
+    async def capture(frame: Frame, direction: FrameDirection = DOWN) -> None:
+        del direction
+        pushed.append(frame)
+
+    monkeypatch.setattr(rig.relay, "push_frame", capture)
+
+    finalize_entered = threading.Event()
+    allow_finalize = threading.Event()
+    real_finalize_stream = rig.relay._finalize_stream
+
+    def gated_finalize_stream(
+        stream: pipeline._ReplyStreamHandle,
+        final_text: str | None,
+        reason: str | None,
+    ) -> pipeline.PersistedVoiceTurn | None:
+        finalize_entered.set()
+        assert allow_finalize.wait(timeout=5.0)
+        return real_finalize_stream(stream, final_text, reason)
+
+    monkeypatch.setattr(rig.relay, "_finalize_stream", gated_finalize_stream)
+
+    async def drive() -> None:
+        start = _start()
+        start.metadata[pipeline._GATED_STREAM] = True
+        start.metadata[pipeline._GUARDED_REPLY_KEY] = "k1"
+        handle = await rig.relay.reserve_gated_stream(
+            generation=1, opening=S1, language="en", start=start, current=lambda: True,
+        )
+        assert handle is not None
+        start.metadata[pipeline._GATED_STREAM_HANDLE] = handle
+        start.metadata[pipeline._GATED_LANGUAGE] = "en"
+        await rig.relay.process_frame(start, DOWN)
+        seg = LLMTextFrame(text=S1)
+        seg.metadata[pipeline._GATED_SEGMENT] = True
+        seg.metadata[pipeline._GATED_PRECOMMITTED] = True
+        await rig.relay.process_frame(seg, DOWN)
+
+        end = _end()
+        end.metadata[pipeline._GUARDED_REPLY_KEY] = "k1"
+        end.metadata[pipeline._STREAM_FINAL_TEXT] = S1
+        end_task = asyncio.create_task(rig.relay.process_frame(end, DOWN))
+        try:
+            await asyncio.to_thread(finalize_entered.wait, 5.0)
+            assert handle.closed is True
+            assert handle.closing is not None
+            barge_task = asyncio.create_task(
+                rig.relay.process_frame(pipeline._BargeInInterruptionFrame(), DOWN)
+            )
+            await asyncio.sleep(0.05)
+        finally:
+            allow_finalize.set()
+        await asyncio.gather(end_task, barge_task)
+
+    asyncio.run(drive())
+    assert rig.store.active_reply_streams(rig.session_id) == []
+    assert _assistant_turns(rig.store, rig.session_id) == []
+    assert ended == [(1, False)]
+    assert any(isinstance(frame, pipeline._CancelSynthesisFrame) for frame in pushed)

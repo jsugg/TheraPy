@@ -13617,6 +13617,8 @@ class BotTextRelay(FrameProcessor):
         what it had committed."""
         if stream.finalized or stream.stream is None:
             return stream.committed
+        if stream.withdrawn:
+            return None
         stream.finalized = True
         publisher = self._reply_streams
         assert publisher is not None
@@ -13706,6 +13708,18 @@ class BotTextRelay(FrameProcessor):
             if reason == "barge_in":
                 stream.barge_in_pending = True
             stream.cancelled.set()
+            if (
+                stream.gated
+                and reason in ("barge_in", "interrupted")
+                and not stream.handed_on
+                and self._stream_played_audio is not None
+                and not self._stream_played_audio(stream.execution_id)
+            ):
+                stream.withdrawn = True
+                self._dropping = True
+                await self.push_frame(
+                    _CancelSynthesisFrame(execution_id=stream.execution_id), direction
+                )
             await self._join_stream_close(stream.closing)
             return
         if stream.closed:
@@ -13991,6 +14005,9 @@ class BotTextRelay(FrameProcessor):
                         await asyncio.shield(stream.reserving)
                 if self._tearing_down or stream.stream is None:
                     return
+                if stream.withdrawn:
+                    await self._withdraw_uncommitted_stream(stream)
+                    return
                 stream.finalizing = asyncio.ensure_future(
                     run_in_thread(
                         WorkloadClass.REALTIME,
@@ -14002,6 +14019,9 @@ class BotTextRelay(FrameProcessor):
                 )
             persisted = await asyncio.shield(stream.finalizing)
             if self._tearing_down:
+                return
+            if persisted is None and stream.withdrawn:
+                await self._withdraw_uncommitted_stream(stream)
                 return
             if stream.barge_in_pending:
                 stream.cut_reason = "barge_in"
@@ -24503,7 +24523,7 @@ async def run_bot(
                 actual, mismatch = _judge_reply_language(
                     text, expected=target_lang, pinned=reply_language.pinned,
                 )
-                if mismatch or (index and reply_language.pinned is not None and actual != target_lang):
+                if mismatch or (index and actual != target_lang):
                     return False
                 if index:
                     return stream_handle is not None and await bot_text_relay.commit_gated_segment(
