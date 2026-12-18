@@ -331,7 +331,10 @@ def _run_reply(
     async def llm(_: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
         body = cast(dict[str, Any], json.loads(request.content))
         if gate is None:
-            assert guard_exited.is_set()
+            # HandoffAwaitable signals the off-loop guard thread to release on
+            # suspension without blocking the loop; wait for that thread to exit
+            # the SQLite guard rather than racing its OS wakeup synchronously.
+            assert await asyncio.to_thread(guard_exited.wait, 2.0)
             assert stale_memory not in str(body["messages"])
         prompts.append(body["messages"])
         request_arrived.set()
