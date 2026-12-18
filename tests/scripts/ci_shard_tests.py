@@ -42,8 +42,12 @@ _ZERO_SHA = "0" * 40
 #: Path prefixes and exact repo-relative filenames that never require running test shards.
 _DOCS_ONLY_PREFIXES: tuple[str, ...] = ("docs/", ".local/")
 _DOCS_ONLY_EXACT: frozenset[str] = frozenset({"LICENSE"})
-#: Prefixes that always require full test execution even for markdown files.
+#: Prefixes and exact doc paths that are executable test inputs and must run tests.
 _FORCE_TEST_PREFIXES: tuple[str, ...] = (".github/",)
+_FORCE_TEST_EXACT: frozenset[str] = frozenset({
+    "docs/observability.md",
+    "docs/voice-stream-v2.md",
+})
 
 #: Files with estimated duration >= this threshold are auto-split into individual nodes
 #: when AST inspection proves they define no module/session/package/class-scoped fixtures.
@@ -136,12 +140,12 @@ def is_docs_only_path(path: str) -> bool:
         return False
     if ".." in rel.split("/"):
         return False
-    if rel.startswith(_FORCE_TEST_PREFIXES):
+    if rel.startswith(_FORCE_TEST_PREFIXES) or rel in _FORCE_TEST_EXACT:
         return False
     return (
         rel in _DOCS_ONLY_EXACT
         or rel.startswith(_DOCS_ONLY_PREFIXES)
-        or rel.endswith(".md")
+        or ("/" not in rel and rel.endswith(".md"))
     )
 
 
@@ -167,9 +171,9 @@ def detect_changed_files(
         if check.returncode != 0:
             return None, f"unreachable commit: {rev!r}"
     diff_args = (
-        ["git", "diff", "--name-only", "-z", f"{base_sha}...{head_sha}"]
+        ["git", "diff", "--name-only", "--no-renames", "-z", f"{base_sha}...{head_sha}"]
         if diff_mode == "three-dot"
-        else ["git", "diff", "--name-only", "-z", base_sha, head_sha]
+        else ["git", "diff", "--name-only", "--no-renames", "-z", base_sha, head_sha]
     )
     res = subprocess.run(diff_args, cwd=cwd, capture_output=True, check=False)
     if res.returncode != 0:

@@ -108,7 +108,7 @@ def test_path_filter_classifies_docs_vs_code_and_fails_closed(tmp_path: Path) ->
         "docs/architecture.md",
         "docs/diagrams/flow.svg",
         "README.md",
-        "tests/suites/topology/README.md",
+        "AGENTS.md",
         ".local/notes.txt",
         "LICENSE",
     ):
@@ -117,6 +117,10 @@ def test_path_filter_classifies_docs_vs_code_and_fails_closed(tmp_path: Path) ->
     for code_path in (
         ".github/workflows/ci.yml",
         ".github/PULL_REQUEST_TEMPLATE.md",
+        "docs/observability.md",
+        "docs/voice-stream-v2.md",
+        "deploy/vps/README.md",
+        "tests/suites/topology/README.md",
         "src/therapy/server/app.py",
         "tests/conftest.py",
         "pyproject.toml",
@@ -183,10 +187,27 @@ def test_path_filter_classifies_docs_vs_code_and_fails_closed(tmp_path: Path) ->
     run_wf, _, _ = ci_shard_tests.should_run_tests(c_code, c_wf, cwd=repo)
     assert run_wf is True
 
+    # Renaming a code/test file into docs/ must still trigger tests in both diff modes
+    # (git diff --no-renames reports the deleted source path too).
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_moved.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "test: add movable test")
+    c_before_mv = git("rev-parse", "HEAD")
+    git("mv", "tests/test_moved.py", "docs/moved.md")
+    git("commit", "-m", "docs: move test into docs")
+    c_after_mv = git("rev-parse", "HEAD")
+    for mode in ("three-dot", "two-dot"):
+        run_mv, _, changed_mv = ci_shard_tests.should_run_tests(
+            c_before_mv, c_after_mv, diff_mode=mode, cwd=repo,
+        )
+        assert run_mv is True, (mode, changed_mv)
+        assert "tests/test_moved.py" in changed_mv, (mode, changed_mv)
+
     # Empty commit fails closed to run_tests=True.
     git("commit", "--allow-empty", "-m", "chore: empty")
     c_empty = git("rev-parse", "HEAD")
-    run_empty, _, _ = ci_shard_tests.should_run_tests(c_wf, c_empty, cwd=repo)
+    run_empty, _, _ = ci_shard_tests.should_run_tests(c_after_mv, c_empty, cwd=repo)
     assert run_empty is True
 
     # Missing, zeroed, malformed, or unreachable base SHA fails closed to run_tests=True.

@@ -133,10 +133,37 @@ def test_persist_ignores_a_zip_pruned_while_scanning_archive_timestamps(
     assert current[1].content == b"new script"
 
 
-def test_conftest_sets_shared_shell_vendor_cache_env() -> None:
+def test_conftest_sets_shared_shell_vendor_cache_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     configured = os.environ.get("THERAPY_SHELL_VENDOR_CACHE_DIR", "")
     assert configured, "session fixture must configure THERAPY_SHELL_VENDOR_CACHE_DIR"
-    assert "test-shell-vendor" in configured
+
+    # Verify default generation when unset vs preserving an explicit caller override.
+    conftest = import_module("tests.conftest")
+    fixture_fn = conftest._shared_shell_vendor_blobs.__wrapped__
+
+    monkeypatch.delenv("THERAPY_SHELL_VENDOR_CACHE_DIR", raising=False)
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    gen_default = fixture_fn()
+    next(gen_default)
+    try:
+        generated = os.environ.get("THERAPY_SHELL_VENDOR_CACHE_DIR", "")
+        assert generated.endswith("test-shell-vendor"), generated
+    finally:
+        with pytest.raises(StopIteration):
+            next(gen_default)
+
+    custom_dir = str(tmp_path / "vad")
+    monkeypatch.setenv("THERAPY_SHELL_VENDOR_CACHE_DIR", custom_dir)
+    gen_override = fixture_fn()
+    next(gen_override)
+    try:
+        assert os.environ.get("THERAPY_SHELL_VENDOR_CACHE_DIR") == custom_dir
+    finally:
+        with pytest.raises(StopIteration):
+            next(gen_override)
+    assert os.environ.get("THERAPY_SHELL_VENDOR_CACHE_DIR") == custom_dir
 
 
 def test_vendor_blobs_default_to_archive_root_when_shared_cache_unset(
