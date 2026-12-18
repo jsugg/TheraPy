@@ -398,6 +398,29 @@ def _shared_embedding_weights() -> Iterator[None]:  # pyright: ignore[reportUnus
         os.environ.pop("THERAPY_EMBEDDINGS_CACHE_DIR", None)
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _shared_shell_vendor_blobs() -> Iterator[None]:  # pyright: ignore[reportUnusedFunction]
+    """Cache immutable /vendor/vad/ shell blobs once per worker, not once per test.
+
+    Every TestClient startup persists the shell manifest archive into its throwaway
+    data directory. Without a shared vendor cache, each test rewrites and fsyncs
+    the same ~16 MB of immutable WASM and ONNX assets into tmp_path. Blobs are
+    stored by SHA-256 digest and carry no user state; an explicit setting wins.
+    """
+    worker = os.environ.get("PYTEST_XDIST_WORKER")
+    if os.environ.get("THERAPY_SHELL_VENDOR_CACHE_DIR"):
+        yield
+        return
+    shared = Path.home() / ".cache" / "therapy" / "test-shell-vendor"
+    if worker:
+        shared = shared / worker
+    os.environ["THERAPY_SHELL_VENDOR_CACHE_DIR"] = str(shared)
+    try:
+        yield
+    finally:
+        os.environ.pop("THERAPY_SHELL_VENDOR_CACHE_DIR", None)
+
+
 # --- Tests stay on this host --------------------------------------------------
 
 # A developer's or agent's shell can export provider settings. A model client

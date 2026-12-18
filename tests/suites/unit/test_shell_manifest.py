@@ -131,3 +131,140 @@ def test_persist_ignores_a_zip_pruned_while_scanning_archive_timestamps(
     current = archive.lookup(f"/_shell/{current_version}/script.js")
     assert current is not None
     assert current[1].content == b"new script"
+
+
+def test_conftest_sets_shared_shell_vendor_cache_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    configured = os.environ.get("THERAPY_SHELL_VENDOR_CACHE_DIR", "")
+    assert configured, "session fixture must configure THERAPY_SHELL_VENDOR_CACHE_DIR"
+
+    # Verify default generation when unset vs preserving an explicit caller override.
+    conftest = import_module("tests.conftest")
+    fixture_fn = conftest._shared_shell_vendor_blobs.__wrapped__
+
+    monkeypatch.delenv("THERAPY_SHELL_VENDOR_CACHE_DIR", raising=False)
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    gen_default = fixture_fn()
+    next(gen_default)
+    try:
+        generated = os.environ.get("THERAPY_SHELL_VENDOR_CACHE_DIR", "")
+        assert generated.endswith("test-shell-vendor"), generated
+    finally:
+        with pytest.raises(StopIteration):
+            next(gen_default)
+
+    custom_dir = str(tmp_path / "vad")
+    monkeypatch.setenv("THERAPY_SHELL_VENDOR_CACHE_DIR", custom_dir)
+    gen_override = fixture_fn()
+    next(gen_override)
+    try:
+        assert os.environ.get("THERAPY_SHELL_VENDOR_CACHE_DIR") == custom_dir
+    finally:
+        with pytest.raises(StopIteration):
+            next(gen_override)
+    assert os.environ.get("THERAPY_SHELL_VENDOR_CACHE_DIR") == custom_dir
+
+
+def test_vendor_blobs_default_to_archive_root_when_shared_cache_unset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("THERAPY_SHELL_VENDOR_CACHE_DIR", raising=False)
+    module = import_module("therapy.server.shell_manifest")
+    manifest = module.build_shell_manifest(STATIC, accounts_enabled=False)
+    vendor_paths = sorted(p for p in manifest.assets if p.startswith("/vendor/vad/"))
+    assert vendor_paths
+
+    archive_root = tmp_path / "archive"
+    archive = module.ShellManifestArchive(archive_root, accounts_enabled=False)
+    archive.persist(manifest)
+
+    vendor_dir = archive_root / "vendor-blobs"
+    assert vendor_dir.is_dir()
+    for path in vendor_paths:
+        expected_bytes = (STATIC / path.lstrip("/")).read_bytes()
+        expected_digest = hashlib.sha256(expected_bytes).hexdigest()
+        assert (vendor_dir / expected_digest).is_file()
+        looked_up = archive.lookup(f"/_shell/{manifest.version}{path}")
+        assert looked_up is not None
+        assert looked_up[0] == manifest.version
+        assert looked_up[1].content == expected_bytes
+        assert looked_up[1].digest == expected_digest
+
+
+def test_shared_vendor_cache_avoids_duplicate_tmp_writes_and_serves_exact_vad_assets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import cast
+
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.server import app as app_mod
+
+    module = import_module("therapy.server.shell_manifest")
+    shared_cache = tmp_path / "shared-vendor-cache"
+    monkeypatch.setenv("THERAPY_SHELL_VENDOR_CACHE_DIR", str(shared_cache))
+
+    # Explicit vendor_root overrides the environment variable.
+    explicit_root = tmp_path / "explicit-vendor"
+    explicit_archive = module.ShellManifestArchive(
+        tmp_path / "explicit-archive",
+        accounts_enabled=False,
+        vendor_root=explicit_root,
+    )
+    sample_asset = module.ShellAsset(
+        b"sample-vad-bytes",
+        "application/octet-stream",
+        hashlib.sha256(b"sample-vad-bytes").hexdigest(),
+    )
+    explicit_archive.persist(module.ShellManifest("c" * 64, {"/vendor/vad/sample.bin": sample_asset}))
+    assert (explicit_root / sample_asset.digest).is_file()
+    assert not (tmp_path / "explicit-archive" / "vendor-blobs").exists()
+    assert not (shared_cache / sample_asset.digest).exists()
+    explicit_lookup = explicit_archive.lookup(f"/_shell/{'c' * 64}/vendor/vad/sample.bin")
+    assert explicit_lookup is not None
+    assert explicit_lookup[1].content == b"sample-vad-bytes"
+
+    # Two independent TestClient startups share vendor-blobs with zero writes in each tmp data_dir.
+    manifest = module.build_shell_manifest(STATIC, accounts_enabled=False)
+    vendor_paths = sorted(p for p in manifest.assets if p.startswith("/vendor/vad/"))
+    assert vendor_paths
+
+    for run_name in ("run-a", "run-b"):
+        run_dir = tmp_path / run_name
+        run_dir.mkdir()
+        monkeypatch.setenv("THERAPY_DATA_DIR", str(run_dir))
+        _reset_app_singletons()
+        with TestClient(app_mod.app) as raw_client:
+            browser = cast(HttpTestClient, raw_client)
+            index = browser.get("/")
+            assert index.status_code == 200
+            version = index.headers["X-Therapy-Shell-Manifest"]
+            for path in vendor_paths:
+                expected_bytes = (STATIC / path.lstrip("/")).read_bytes()
+                expected_digest = hashlib.sha256(expected_bytes).hexdigest()
+                resp = browser.get(f"/_shell/{version}{path}")
+                assert resp.status_code == 200
+                assert resp.content == expected_bytes
+                assert hashlib.sha256(resp.content).hexdigest() == expected_digest
+                assert resp.headers["ETag"] == f'"{expected_digest}"'
+        _reset_app_singletons()
+        assert not (run_dir / ".shell-manifests" / "vendor-blobs").exists()
+
+    # Every vendor blob exists once in the shared cache, and archived lookup serves exact bytes.
+    assert shared_cache.is_dir()
+    cached_digests = {p.name for p in shared_cache.iterdir() if p.is_file()}
+    for path in vendor_paths:
+        expected_bytes = (STATIC / path.lstrip("/")).read_bytes()
+        expected_digest = hashlib.sha256(expected_bytes).hexdigest()
+        assert expected_digest in cached_digests
+        archived = module.ShellManifestArchive(
+            tmp_path / "run-b" / ".shell-manifests", accounts_enabled=False
+        ).lookup(f"/_shell/{manifest.version}{path}")
+        assert archived is not None
+        assert archived[1].content == expected_bytes
+        assert archived[1].digest == expected_digest
