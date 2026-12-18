@@ -2768,11 +2768,8 @@ class DataSovereignty:
 
     def _delete_private_files_and_backups(self) -> None:
         """Remove non-database private artifacts and migration backups."""
-        from therapy.memory.store import PENDING_STREAM_WITHDRAWALS_DIR
-
         self._remove_private_files()
         shutil.rmtree(self.data_dir / ".owner-keys", ignore_errors=True)
-        shutil.rmtree(self.data_dir / PENDING_STREAM_WITHDRAWALS_DIR, ignore_errors=True)
         with self._connect() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute("DROP TABLE IF EXISTS owner_restore_generation")
@@ -2879,6 +2876,18 @@ class DataSovereignty:
             except sqlite3.OperationalError as exc:
                 raise DataPartialErase("the database could not be rewritten") from exc
 
+    def _remove_pending_stream_withdrawals(self) -> None:
+        """Remove pending stream-withdrawal markers; report any removal error as partial erase."""
+        from therapy.memory.store import PENDING_STREAM_WITHDRAWALS_DIR
+
+        pending = self.data_dir / PENDING_STREAM_WITHDRAWALS_DIR
+        try:
+            shutil.rmtree(pending)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise DataPartialErase("pending stream withdrawal markers could not be removed") from exc
+
     def delete_all(self) -> Literal["directory", "symlink"] | None:
         """Erase owner data and report what was removed at exports/."""
         from therapy.accounts.scope import auth_required
@@ -2902,6 +2911,7 @@ class DataSovereignty:
                 confined_data_path(exports)
                 shutil.rmtree(exports)
                 removed_exports = "directory"
+            self._remove_pending_stream_withdrawals()
 
         operation: LifecycleOperation | None = None
         if lifecycle_enabled():

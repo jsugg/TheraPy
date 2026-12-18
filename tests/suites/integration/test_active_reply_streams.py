@@ -3873,6 +3873,63 @@ def test_owner_erase_removes_pending_stream_withdrawal_markers(tmp_path: Path) -
     assert not marker_dir.exists()
 
 
+def test_owner_erase_reports_partial_erase_when_pending_withdrawal_marker_cannot_be_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If removing pending withdrawal markers fails (e.g. unwritable directory),
+    `DataSovereignty.delete_all` must raise `DataPartialErase` rather than silently succeeding."""
+    import errno
+    import shutil
+
+    from therapy.data import DataPartialErase
+
+    data = DataSovereignty(tmp_path)
+    store = data.store
+    sid = store.create_session()
+    owner = publisher_identity(tmp_path)
+    u1, tok1, _ = _seed_transcribed_voice_turn(store, sid, "c-owner-erase-fail", "Spoken U1")
+    stream = store.reserve_reply_stream(
+        sid,
+        u1,
+        committed_text="Opening before unwritable erase.",
+        language="en",
+        client_turn_ids=["c-owner-erase-fail"],
+        claim_token=tok1,
+        publisher_owner=owner,
+    )
+    assert stream is not None
+    store.note_pending_reply_stream_withdrawal(
+        stream.stream_id,
+        publisher_owner=stream.publisher_owner,
+        lease_epoch=stream.lease_epoch,
+        owner_generation=stream.owner_generation,
+    )
+    marker_dir = tmp_path / ".pending-stream-withdrawals"
+    assert marker_dir.is_dir()
+    if os.geteuid() != 0:
+        marker_dir.chmod(0o500)
+    else:
+        real_rmtree = shutil.rmtree
+
+        def _deny_marker_rmtree(
+            path: str | os.PathLike[str],
+            ignore_errors: bool = False,
+        ) -> None:
+            if Path(os.fspath(path)).resolve() == marker_dir.resolve():
+                if ignore_errors:
+                    return
+                raise PermissionError(errno.EACCES, "Permission denied", os.fspath(path))
+            real_rmtree(path, ignore_errors=ignore_errors)
+
+        monkeypatch.setattr(shutil, "rmtree", _deny_marker_rmtree)
+    try:
+        with pytest.raises(DataPartialErase):
+            data.delete_all()
+        assert marker_dir.exists()
+    finally:
+        marker_dir.chmod(0o700)
+
+
 def test_pending_withdrawal_marker_never_recreates_deleted_account_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
