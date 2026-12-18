@@ -835,31 +835,62 @@ def test_two_successive_barge_ins_each_leave_a_new_answer(
     last = "Let us stay with what you just told me."
     expected = [S1.strip(), second_opening, last]
     no_end = asyncio.Event()
+    pause_at_ms: list[int | None] = [1200]
+    paused = asyncio.Event()
+    resume_audio = asyncio.Event()
+    output_type = streaming._PacedOutput  # pyright: ignore[reportPrivateUsage]
+    real_write_audio = output_type.write_audio_frame
+
+    async def write_audio_frame(self: Any, frame: Frame) -> bool:
+        result = await real_write_audio(self, frame)
+        target_ms = pause_at_ms[0]
+        if target_ms is not None and _played() >= target_ms:
+            pause_at_ms[0] = None
+            paused.set()
+            await resume_audio.wait()
+        return result
+
+    monkeypatch.setattr(output_type, "write_audio_frame", write_audio_frame)
 
     async def script(scene: Any) -> None:
-        await _start_recording(scene, first, capture, live=True, close=True)
-        scene.gate.set()
-        await _until(lambda: _played() >= 1200, "some of the first reply played")
-        await _start_recording(scene, second, capture, live=True, close=False)
-        await _until(lambda: _reply_texts(first) == expected[:1], "the first reply cut")
-        before_second = _played()
-        await _close_recording(scene, second)
-        await _until(lambda: _played() >= before_second + 1200, "some of the second reply played")
-        await _start_recording(scene, third, capture, live=True, close=False)
-        await _until(lambda: _reply_texts(first) == expected[:2], "the second reply cut")
-        await _close_recording(scene, third)
-        await _until(lambda: _shown_texts() == expected, "the third answer shown")
-        # Each barge-in request carries the reply it cut off as heard; earlier turns
-        # stay whole in the conversation history, matching flag-off behaviour.
-        told_1 = streaming._told(scene.requests[1], "assistant")  # pyright: ignore[reportPrivateUsage]
-        assert len(told_1) == 1
-        assert told_1[0].endswith(" [cut off as user kept talking]")
-        assert expected[0].startswith(told_1[0].removesuffix(" [cut off as user kept talking]"))
-        told_2 = streaming._told(scene.requests[2], "assistant")  # pyright: ignore[reportPrivateUsage]
-        assert len(told_2) == 2
-        assert told_2[0] == expected[0]
-        assert told_2[1].endswith(" [cut off as user kept talking]")
-        assert expected[1].startswith(told_2[1].removesuffix(" [cut off as user kept talking]"))
+        try:
+            await _start_recording(scene, first, capture, live=True, close=True)
+            scene.gate.set()
+            await _until(paused.is_set, "1200 ms of the first reply played")
+            played_1 = _played()
+            await _start_recording(scene, second, capture, live=True, close=False)
+            resume_audio.set()
+            await _until(lambda: _reply_texts(first) == expected[:1], "the first reply cut")
+            before_second = _played()
+            paused.clear()
+            resume_audio.clear()
+            pause_at_ms[0] = before_second + 1200
+            await _close_recording(scene, second)
+            await _until(paused.is_set, "1200 ms of the second reply played")
+            played_2 = _played() - before_second
+            await _start_recording(scene, third, capture, live=True, close=False)
+            resume_audio.set()
+            await _until(lambda: _reply_texts(first) == expected[:2], "the second reply cut")
+            await _close_recording(scene, third)
+            await _until(lambda: _shown_texts() == expected, "the third answer shown")
+            # Each barge-in request carries the reply it cut off as heard; earlier turns
+            # stay whole in the conversation history, matching flag-off behaviour.
+            told_1 = streaming._told(scene.requests[1], "assistant")  # pyright: ignore[reportPrivateUsage]
+            assert len(told_1) == 1
+            assert told_1[0].endswith(" [cut off as user kept talking]")
+            heard_1 = told_1[0].removesuffix(" [cut off as user kept talking]")
+            expected_words_1 = max(1, (played_1 - _LAG_MS) // pipeline._BARGE_IN_MS_PER_WORD)  # pyright: ignore[reportPrivateUsage]
+            assert heard_1 == " ".join(expected[0].split()[:expected_words_1])
+            told_2 = streaming._told(scene.requests[2], "assistant")  # pyright: ignore[reportPrivateUsage]
+            assert len(told_2) == 2
+            assert told_2[0] == expected[0]
+            assert told_2[1].endswith(" [cut off as user kept talking]")
+            heard_2 = told_2[1].removesuffix(" [cut off as user kept talking]")
+            expected_words_2 = max(1, (played_2 - _LAG_MS) // pipeline._BARGE_IN_MS_PER_WORD)  # pyright: ignore[reportPrivateUsage]
+            assert heard_2 == " ".join(expected[1].split()[:expected_words_2])
+        finally:
+            pause_at_ms[0] = None
+            resume_audio.set()
 
     streaming._streaming_scene(  # pyright: ignore[reportPrivateUsage]
         monkeypatch, mode, script, words=[S1 + " Let", no_end],

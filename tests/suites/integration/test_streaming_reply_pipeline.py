@@ -3042,7 +3042,7 @@ def test_withdraw_locked_retries_after_transient_store_failure(tmp_path: Path) -
     def flaky_withdraw(stream: Any) -> bool:
         nonlocal calls
         calls += 1
-        if calls == 1:
+        if calls <= 2:
             raise sqlite3.OperationalError("database is locked")
         return real_withdraw(stream)
 
@@ -3065,9 +3065,180 @@ def test_withdraw_locked_retries_after_transient_store_failure(tmp_path: Path) -
     assert calls == 1
     assert store.active_reply_streams(session_id), "first failed withdraw left row in store"
 
-    asyncio.run(relay.called_off_reservation_settled())
+    settled_first = asyncio.run(relay.called_off_reservation_settled())
+    assert settled_first is False
     assert calls == 2
+    assert relay._called_off is handle  # pyright: ignore[reportPrivateUsage]
+    assert store.active_reply_streams(session_id), "second failed withdraw left row in store"
+
+    settled_second = asyncio.run(relay.called_off_reservation_settled())
+    assert settled_second is True
+    assert calls == 3
+    assert relay._called_off is None  # pyright: ignore[reportPrivateUsage]
     assert store.active_reply_streams(session_id) == []
+
+
+@pytest.mark.parametrize(
+    "mode", ["normal_handoff", "cut_handoff", "reply2_during_handoff", "cancel_teardown"]
+)
+def test_interruption_or_cancel_during_hand_on_preserves_reply1_and_reply2(
+    monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    """Holding `_BindSynthesisTurnFrame` inside `_hand_on_stream` while an interruption
+    arrives must finish Reply 1's transcript and `_reply_ended` without letting Reply 1's
+    cleanup wipe Reply 2; a `CancelFrame` mid-handoff must stop the handoff task before
+    teardown completes so no frames are emitted afterwards."""
+    pushed: list[Frame] = []
+    ended: list[tuple[int, bool]] = []
+    bind_entered = asyncio.Event()
+    release_bind = asyncio.Event()
+    teardown_done = False
+    after_teardown: list[Frame] = []
+
+    class _StubPublisher:
+        def reserve(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+        def append(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+        def renew(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+        def finalize(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+        def withdraw(self, *args: Any, **kwargs: Any) -> bool:
+            return True
+
+        def settle_as_words(
+            self, turn: pipeline.PersistedVoiceTurn, execution_id: str
+        ) -> pipeline.PersistedVoiceTurn:
+            del execution_id
+            return turn
+
+    relay = pipeline.BotTextRelay(
+        get_language=lambda: "en",
+        may_stream=lambda: True,
+        reply_streams=cast(Any, _StubPublisher()),
+        reply_ended=lambda generation, handed_on: ended.append((generation, handed_on)),
+    )
+
+    async def capture_push(
+        frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM
+    ) -> None:
+        del direction
+        if isinstance(frame, pipeline._BindSynthesisTurnFrame) and not bind_entered.is_set():  # pyright: ignore[reportPrivateUsage]
+            bind_entered.set()
+            await release_bind.wait()
+        if teardown_done:
+            after_teardown.append(frame)
+        pushed.append(frame)
+
+    monkeypatch.setattr(relay, "push_frame", capture_push)
+
+    async def scenario_run() -> None:
+        nonlocal teardown_done
+        finalizing: asyncio.Future[pipeline.PersistedVoiceTurn | None] = (
+            asyncio.get_running_loop().create_future()
+        )
+        persisted = pipeline.PersistedVoiceTurn(
+            id=71,
+            session_id="s-handoff",
+            expects_audio=False,
+            text=(S1 + S2).strip(),
+            language="en",
+            audio_claim=None,
+            synthesis_id="stream:pc:handoff-1",
+        )
+        finalizing.set_result(persisted)
+        end_frame = LLMFullResponseEndFrame()
+        end_frame.metadata[pipeline._REPLY_GENERATION] = 11  # pyright: ignore[reportPrivateUsage]
+        handle = pipeline._ReplyStreamHandle(  # pyright: ignore[reportPrivateUsage]
+            generation=11,
+            execution_id="stream:pc:handoff-1",
+            opening=S1,
+            requested_voice="en",
+            closed=True,
+            committed=persisted,
+            finalizing=finalizing,
+            final_end=end_frame,
+        )
+        relay._stream = handle  # pyright: ignore[reportPrivateUsage]
+        relay._committing = handle  # pyright: ignore[reportPrivateUsage]
+
+        if mode == "normal_handoff":
+            starter = asyncio.create_task(
+                relay._end_stream(end_frame, DOWN)  # pyright: ignore[reportPrivateUsage]
+            )
+            # Re-open closed=False briefly so _end_stream takes the normal hand-on path.
+            handle.closed = False
+            handle.finalizing = None
+            relay._parts = [S1, S2]  # pyright: ignore[reportPrivateUsage]
+            relay._spoken_chars = len(S1 + S2)  # pyright: ignore[reportPrivateUsage]
+            def _fake_finalize(*_a: Any, **_kw: Any) -> pipeline.PersistedVoiceTurn:
+                return persisted
+
+            monkeypatch.setattr(relay, "_finalize_stream", _fake_finalize)
+        else:
+            starter = asyncio.create_task(
+                relay._cut_while_committing(handle, "barge_in", DOWN, hand_on=True)  # pyright: ignore[reportPrivateUsage]
+            )
+
+        await asyncio.wait_for(bind_entered.wait(), timeout=5.0)
+        if mode == "cancel_teardown":
+            starter.cancel()
+            with suppress(asyncio.CancelledError):
+                await starter
+            await relay._withdraw_stream()  # pyright: ignore[reportPrivateUsage]
+            teardown_done = True
+            release_bind.set()
+            await asyncio.sleep(0.05)
+            return
+
+        # Simulate Pipecat cancelling the non-system task when the interruption arrives.
+        starter.cancel()
+        with suppress(asyncio.CancelledError):
+            await starter
+        if mode == "reply2_during_handoff":
+            # Reply 2 starts while Reply 1's hand-on task is still held on bind.
+            start2 = LLMFullResponseStartFrame()
+            start2.metadata[pipeline._REPLY_GENERATION] = 12  # pyright: ignore[reportPrivateUsage]
+            r2_task = asyncio.create_task(relay.process_frame(start2, DOWN))
+            await asyncio.sleep(0.02)
+            assert not r2_task.done(), "Reply 2 must wait for Reply 1's hand-on before starting"
+            release_bind.set()
+            await asyncio.wait_for(r2_task, timeout=5.0)
+            await relay.process_frame(LLMTextFrame(text="Reply two survives."), DOWN)
+            assert "".join(relay._parts) == "Reply two survives."  # pyright: ignore[reportPrivateUsage]
+            return
+        cut_task = asyncio.create_task(relay._cut_stream("barge_in", DOWN))  # pyright: ignore[reportPrivateUsage]
+        await asyncio.sleep(0.02)
+        # Release Reply 1's bind frame; cut_task must wait for hand-on to finish.
+        release_bind.set()
+        await asyncio.wait_for(cut_task, timeout=5.0)
+
+        # Now Reply 2 arrives: its words must survive untouched.
+        start2 = LLMFullResponseStartFrame()
+        start2.metadata[pipeline._REPLY_GENERATION] = 12  # pyright: ignore[reportPrivateUsage]
+        await relay.process_frame(start2, DOWN)
+        await relay.process_frame(LLMTextFrame(text="Reply two survives."), DOWN)
+        assert "".join(relay._parts) == "Reply two survives."  # pyright: ignore[reportPrivateUsage]
+
+    asyncio.run(scenario_run())
+    if mode == "cancel_teardown":
+        assert after_teardown == [], f"emitted frames after teardown: {after_teardown}"
+    else:
+        transcripts = [
+            frame.message
+            for frame in pushed
+            if isinstance(frame, OutputTransportMessageUrgentFrame)
+            and frame.message.get("type") == "transcript"
+        ]
+        assert len(transcripts) == 1
+        assert transcripts[0]["text"] == (S1 + S2).strip()
+        if mode != "reply2_during_handoff":
+            assert ended == [(11, True)]
 
 
 def test_error_frame_during_final_commit_honors_pending_barge_in(
