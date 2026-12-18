@@ -1,0 +1,537 @@
+"""Guarded replies through the production relay, TTS, archive, and store."""
+
+# pyright: reportPrivateUsage=false
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import threading
+import uuid
+import wave
+from collections.abc import AsyncIterator, Callable, Generator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, cast
+from unittest.mock import patch
+
+import httpx
+import pytest
+from pipecat.frames.frames import LLMContextFrame, LLMTextFrame
+from pipecat.processors.frame_processor import FrameDirection
+
+from tests.suites.integration import test_voice_turn_pipeline as scenario
+from tests.suites.integration.test_streaming_reply_pipeline import (
+    _assistant_turns,
+    _pcm_for,
+    _real_voice,
+)
+from therapy import extensions
+from therapy.dialogue import responder
+from therapy.extensions import (
+    AssistantTurnCommit,
+    LLMRoute,
+    ReplyDraft,
+    ReplyPolicyContext,
+    ReplyPolicyOverride,
+    ReplyQualification,
+    TTSRoute,
+    TTSUsageReport,
+    WorkerPolicy,
+)
+from therapy.integrations.pipecat import pipeline
+from therapy.memory.store import MemoryStore
+from therapy.speech.providers import ElevenLabsProvider
+from therapy.speech.usage_spool import TTSUsageSpool
+
+pytestmark = pytest.mark.integration
+S1 = "I hear you."
+S2 = "We can take this one small step at a time."
+REGEN = "Take a moment to notice how you feel."
+LONG_S1 = "I hear how heavy this week has been for you."
+FALLBACK = "Let's try again in a moment."
+PRE_S1_FALLBACKS = {"reject", "lexical", "timeout", "before_headers"}
+UNVOICED_CLOSES = {"cancel", "floor", "during_reserve", "pending_barge_in"}
+
+
+def _segmented_pcm(text: str) -> bytes:
+    return _pcm_for(text) + b"\0\0" * 240 + _pcm_for(f"{text} next")
+
+
+async def _until(test: Callable[[], object], *, timeout: float = 4) -> None:
+    async with asyncio.timeout(timeout):
+        while not test():
+            await asyncio.sleep(0.005)
+
+
+class _ReplyBody(httpx.AsyncByteStream):
+    def __init__(self, opening: str, tail: str, resume: asyncio.Event) -> None:
+        self.opening = opening
+        self.tail = tail
+        self.resume = resume
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for index, text in enumerate((self.opening, self.tail)):
+            if index:
+                await self.resume.wait()
+            yield (
+                "data: " + json.dumps({
+                    "id": "generation-test", "model": "vendor/model", "provider": "Backend",
+                    "choices": [{"delta": {"content": text}}],
+                }) + "\n\n"
+            ).encode()
+        yield b"data: [DONE]\n\n"
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def _run_reply(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, *,
+    mode: str, gate: str | None, early: bool, outcome: str = "complete",
+) -> None:
+    allow_tail = asyncio.Event()
+    request_arrived = asyncio.Event()
+    speech_requests: list[dict[str, Any]] = []
+    before_segment = asyncio.Event()
+    allow_segment = asyncio.Event()
+    pending_cut = asyncio.Event()
+    reserve_entered = threading.Event()
+    allow_reserve = threading.Event()
+    held_forever = asyncio.Event()
+    retry_verified = asyncio.Event()
+    release_retry = asyncio.Event()
+    retry_held = asyncio.Event()
+    route_policy_changed = False
+    guard_exited = threading.Event()
+    heard_credit: list[tuple[int, int | None]] = []
+    committed_prefixes: list[str] = []
+    prompts: list[list[dict[str, str]]] = []
+    bodies: list[_ReplyBody] = []
+    policy_contexts: list[ReplyPolicyContext] = []
+    commits: list[AssistantTurnCommit] = []
+    receipts: list[TTSUsageReport] = []
+    store = MemoryStore(data_dir)
+    client_turn = uuid.uuid4().hex
+    next_turn = f"{client_turn}-next"
+    opening = LONG_S1 if gate is None else S1
+    tail = S2 if outcome in {"regen", "truncate", "barge_in", "tail_timeout", "policy_changed"} else S2.removesuffix(".")
+    stale_session = store.create_session() if gate is None else None
+    stale_memory = pipeline.MEMORY_MARKER + " Synthetic recalled detail."
+    request_before_guard = pipeline._provider_request
+    real_memory_guard = MemoryStore.hold_memory_revision_guard
+
+    def add_memory_note(frame: LLMContextFrame, **kwargs: Any) -> LLMContextFrame:
+        request = request_before_guard(frame, **kwargs)
+        request.context.add_message({"role": "system", "content": stale_memory})
+        return request
+
+    @contextmanager
+    def revoke_memory_at_handoff(self: MemoryStore) -> Generator[tuple[str, int, int] | None, None, None]:
+        assert stale_session is not None
+        assert self.delete_session(stale_session)
+        with real_memory_guard(self) as revision:
+            yield revision
+        guard_exited.set()
+
+    if gate is None:
+        monkeypatch.setattr(pipeline, "_provider_request", add_memory_note)
+        monkeypatch.setattr(MemoryStore, "hold_memory_revision_guard", revoke_memory_at_handoff)
+
+    real_finalize = MemoryStore.finalize_reply_stream
+
+    def finalize(self: MemoryStore, stream_id: str, **kwargs: Any) -> object:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT committed_text FROM active_reply_streams WHERE stream_id = ?", (stream_id,),
+            ).fetchone()
+        if row is not None:
+            committed_prefixes.append(row["committed_text"])
+        return real_finalize(self, stream_id, **kwargs)
+
+    monkeypatch.setattr(MemoryStore, "finalize_reply_stream", finalize)
+    route = LLMRoute(
+        "openrouter", "vendor/model", model_revision="vendor/model",
+        api_key="test-key", base_url="https://gateway.invalid/v1",
+        provider_tag="backend", retention_policy="zero_retention",
+        route_stamp="chat:test",
+    )
+    speech_route = TTSRoute(
+        "elevenlabs", api_key="test-key", route_stamp="speech:test",
+        retention_policy="zero_retention", zero_retention_params={"enable_logging": False},
+    )
+    voice = _real_voice(monkeypatch, data_dir, "elevenlabs")
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(data_dir))
+    async def speech_response(request: httpx.Request) -> httpx.Response:
+        body = cast(dict[str, Any], json.loads(request.content))
+        speech_requests.append(body)
+        if outcome == "speech_error" and body["text"] == tail:
+            return httpx.Response(500)
+        if outcome == "before_headers" and body["text"] == opening:
+            await held_forever.wait()
+        return httpx.Response(
+            200, content=_segmented_pcm(body["text"]),
+            headers={"character-cost": "3", "request-id": str(len(speech_requests))},
+        )
+
+    speech = ElevenLabsProvider(
+        "test-key", zero_retention_params=speech_route.zero_retention_params,
+        transport=httpx.MockTransport(speech_response),
+    )
+    monkeypatch.setattr(voice.service, "_speech", speech)
+    monkeypatch.setattr(voice.service, "_speech_route", speech_route)
+    monkeypatch.setattr(voice.service, "_allow_local_fallback", True)
+
+    def policy(context: ReplyPolicyContext) -> ReplyPolicyOverride | None:
+        policy_contexts.append(context)
+        if gate is None:
+            return None
+        return ReplyPolicyOverride(
+            policy_revision="updated" if route_policy_changed else "stable", egress_gate_mode=cast(Any, gate),
+            allow_speculative_tts=context.attempt == 1 or outcome not in PRE_S1_FALLBACKS,
+            requires_draft_qualification=True, fallback_reply=FALLBACK,
+        )
+
+    async def qualify(draft: ReplyDraft) -> ReplyQualification:
+        if outcome == "barge_in":
+            await held_forever.wait()
+        if outcome == "retry_held" and draft.attempt == 2:
+            retry_verified.set()
+            await release_retry.wait()
+        approved = outcome not in {"regen", "truncate", "tail_timeout", "retry_held", *PRE_S1_FALLBACKS} or (
+            outcome in {"regen", "retry_held"} and draft.attempt == 2
+        )
+        return ReplyQualification(approved, safety_action=outcome == "safety")
+
+    async def qualify_prefix(_: ReplyDraft) -> bool:
+        if outcome in {"cancel", "floor", "timeout", "before_headers"}:
+            await held_forever.wait()
+        if outcome == "reject":
+            await _until(lambda: any(report.disposition == "speculative" for report in receipts))
+            return False
+        return True
+
+    def abort_prefix(_: ReplyPolicyContext, text: str) -> bool:
+        return outcome == "lexical" and (opening in text or REGEN in text)
+
+    if outcome in {"timeout", "before_headers"}:
+        monkeypatch.setattr(pipeline, "FOREGROUND_REPLY_FIRST_WORD_S", 0.7)
+    if outcome in {"floor", "during_reserve"}:
+        monkeypatch.setattr(pipeline, "USER_FLOOR_CONFIRMED_S", 0)
+    if outcome == "during_reserve":
+        real_reserve = MemoryStore.reserve_reply_stream
+
+        def reserve(self: MemoryStore, *args: Any, **kwargs: Any) -> object:
+            reserve_entered.set()
+            assert allow_reserve.wait(4)
+            return real_reserve(self, *args, **kwargs)
+
+        monkeypatch.setattr(MemoryStore, "reserve_reply_stream", reserve)
+    if outcome == "pending_barge_in":
+        real_segment = pipeline.BotTextRelay._voice_gated_segment
+        real_cut = pipeline.BotTextRelay._cut_stream
+
+        async def cut(self: pipeline.BotTextRelay, reason: str, direction: FrameDirection) -> None:
+            await real_cut(self, reason, direction)
+            if reason == "barge_in":
+                pending_cut.set()
+
+        async def segment(
+            self: pipeline.BotTextRelay, frame: LLMTextFrame, direction: FrameDirection,
+        ) -> None:
+            before_segment.set()
+            await allow_segment.wait()
+            await real_segment(self, frame, direction)
+
+        monkeypatch.setattr(pipeline.BotTextRelay, "_voice_gated_segment", segment)
+        monkeypatch.setattr(pipeline.BotTextRelay, "_cut_stream", cut)
+    if outcome == "tail_timeout":
+        monkeypatch.setattr(pipeline, "_TAIL_REGEN_TIMEOUT_S", 0.1)
+    if outcome == "stream_deadline":
+        monkeypatch.setattr(pipeline, "FOREGROUND_REPLY_NO_PROGRESS_S", 0.5)
+    if outcome == "retry_held":
+        real_hold = pipeline.FloorHoldPark.hold
+
+        def hold(
+            self: pipeline.FloorHoldPark, generation: int, staged: pipeline._StagedReply | None = None,
+        ) -> pipeline._HeldReply:
+            held = real_hold(self, generation, staged)
+            if staged is not None:
+                retry_held.set()
+            return held
+
+        monkeypatch.setattr(pipeline.FloorHoldPark, "hold", hold)
+    if outcome == "barge_in":
+        real_note = pipeline._StreamedBargeIns.note
+
+        def note(
+            self: pipeline._StreamedBargeIns, execution_id: str, turn_id: str,
+            heard_ms: int, heard_words: int | None = None,
+        ) -> None:
+            heard_credit.append((heard_ms, heard_words))
+            real_note(self, execution_id, turn_id, heard_ms, heard_words)
+
+        monkeypatch.setattr(pipeline._StreamedBargeIns, "note", note)
+
+    async def llm(_: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        body = cast(dict[str, Any], json.loads(request.content))
+        if gate is None:
+            assert guard_exited.is_set()
+            assert stale_memory not in str(body["messages"])
+        prompts.append(body["messages"])
+        request_arrived.set()
+        if not body.get("stream"):
+            await allow_tail.wait()
+            return httpx.Response(200, json={
+                "model": "vendor/model", "provider": "Backend",
+                "choices": [{"message": {"role": "assistant", "content": f"{opening} {tail}"}}],
+            })
+        first = opening + " "
+        rest = tail
+        if gate is None:
+            head, separator, rest = rest.partition(" ")
+            first += head + separator
+        stream = _ReplyBody(
+            first if len(prompts) == 1 else REGEN,
+            rest if len(prompts) == 1 else "",
+            held_forever if outcome == "tail_timeout" and len(prompts) == 2 else allow_tail,
+        )
+        bodies.append(stream)
+        return httpx.Response(200, stream=stream, headers={"content-type": "text/event-stream"})
+
+    make_responder = responder.make_text_responder
+
+    def real_responder(selected: LLMRoute | None = None) -> responder.TextResponder:
+        with patch.dict(os.environ, {"THERAPY_TEST_MODE": "0"}):
+            return make_responder(selected)
+
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    monkeypatch.setenv("THERAPY_REPLY_STREAMING", mode)
+    monkeypatch.setattr(responder, "make_text_responder", real_responder)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", llm)
+    monkeypatch.setattr(pipeline, "SmallWebRTCTransport", scenario._RecordingTransport)
+    monkeypatch.setattr(pipeline, "_DeterministicTestTTS", lambda: voice.service)
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        resolve_llm=lambda _account, _purpose: route, reply_policy=policy,
+        qualify_reply=qualify, qualify_reply_prefix=qualify_prefix, abort_draft_prefix=abort_prefix,
+        is_route_current=lambda _account, _slot, _stamp: True,
+        record_tts_usage=receipts.append, on_assistant_turn_committed=commits.append,
+    ),))
+    scenario._simulate_stt_on_release(monkeypatch, "Can we talk?", recognizer="faster-whisper")
+    played = b""
+
+    async def drive(handler: scenario._AppMessageHandler, incoming: object) -> None:
+        nonlocal played, route_policy_changed
+        transport = cast(scenario._RecordingTransport, incoming)
+        await scenario._deliver_audio_turn(handler, transport, client_turn, capture_mode="manual")
+
+        def no_stream() -> bool:
+            return all(not store.active_reply_streams(str(row["id"])) for row in store.sessions())
+
+        async def speak_over_reply() -> None:
+            await handler(transport, {
+                "type": "user_speaking", "active": True, "turn_id": next_turn,
+                "seq": 1, "reason": "onset", "client_heard_ms": 90,
+            }, "test-client")
+
+        await asyncio.wait_for(request_arrived.wait(), timeout=4)
+        if outcome in UNVOICED_CLOSES:
+            if outcome == "pending_barge_in":
+                await asyncio.wait_for(before_segment.wait(), timeout=4)
+                assert not no_stream()
+            else:
+                await _until(lambda: any(report.disposition == "speculative" for report in receipts))
+            assert transport.output_processor.tts_audio == []
+            if outcome != "cancel":
+                if outcome == "during_reserve":
+                    await _until(reserve_entered.is_set)
+                try:
+                    await speak_over_reply()
+                finally:
+                    allow_reserve.set()
+                try:
+                    await _until(lambda: bodies[0].closed)
+                    if outcome == "pending_barge_in":
+                        await asyncio.wait_for(pending_cut.wait(), timeout=4)
+                    await _until(no_stream)
+                finally:
+                    allow_segment.set()
+            return
+        if outcome == "retry_held":
+            await _until(lambda: speech_requests)
+            allow_tail.set()
+            await asyncio.wait_for(retry_verified.wait(), timeout=4)
+            await speak_over_reply()
+            release_retry.set()
+            await asyncio.wait_for(retry_held.wait(), timeout=4)
+            assert transport.output_processor.tts_audio == []
+            assert no_stream()
+            await handler(transport, {
+                "type": "user_speaking", "active": False, "turn_id": next_turn,
+                "seq": 2, "reason": "cancelled",
+            }, "test-client")
+            await _until(scenario._recorded_assistant_transcripts)
+            played = b"".join(frame.audio for frame in transport.output_processor.tts_audio)
+            return
+        if outcome in PRE_S1_FALLBACKS:
+            if outcome == "reject":
+                allow_tail.set()
+            if outcome == "lexical":
+                await _until(lambda: len(bodies) == 2 and all(body.closed for body in bodies))
+                assert not allow_tail.is_set()
+            await _until(scenario._recorded_assistant_transcripts)
+            assert no_stream()
+            assert [body["text"] for body in speech_requests if body["text"] != FALLBACK] == (
+                [opening] if outcome != "lexical" else []
+            )
+        else:
+            try:
+                if early:
+                    await _until(lambda: transport.output_processor.tts_audio)
+                    assert not allow_tail.is_set()
+                    assert not bodies[0].closed
+                    [session] = store.sessions()
+                    [active] = store.active_reply_streams(str(session["id"]))
+                    assert active.committed_text == opening
+                else:
+                    if mode != "off":
+                        await _until(lambda: speech_requests)
+                    assert transport.output_processor.tts_audio == []
+                    assert no_stream()
+            finally:
+                if outcome == "policy_changed":
+                    route_policy_changed = True
+                if outcome != "stream_deadline":
+                    allow_tail.set()
+            if outcome == "barge_in":
+                await _until(lambda: any(
+                    report.disposition == "speculative" and report.provider_request_id == "2"
+                    for report in receipts
+                ))
+                await asyncio.sleep(pipeline._BARGE_IN_PLAYOUT_LAG_MS / 1000 + 0.02)
+                await speak_over_reply()
+            await _until(scenario._recorded_assistant_transcripts)
+        played = b"".join(frame.audio for frame in transport.output_processor.tts_audio)
+
+    scenario._run_bot_with_delivery(monkeypatch, drive)
+    [session] = store.sessions()
+    sid = str(session["id"])
+    assert store.active_reply_streams(sid) == []
+    assert all(body.closed for body in bodies)
+    assert TTSUsageSpool(data_dir).read_pending() == []
+    if outcome in UNVOICED_CLOSES:
+        assert _assistant_turns(store, sid) == []
+        assert scenario._recorded_assistant_transcripts() == []
+        assert scenario._RecordingTransport.current is not None
+        assert scenario._RecordingTransport.current.output_processor.tts_audio == []
+    else:
+        [reply] = _assistant_turns(store, sid)
+        [transcript] = cast(list[dict[str, object]], scenario._recorded_assistant_transcripts())
+        archive = store.turn_audio_path(sid, reply["id"])
+        if outcome in {"barge_in", "speech_error", "stream_deadline"}:
+            assert archive is None
+            assert voice.synthesis.requests == []
+            assert played == _segmented_pcm(opening)
+            if outcome == "barge_in":
+                assert (reply["text"], reply["interrupted_reason"]) == (opening, "barge_in")
+                assert heard_credit == [(90, len(opening.split()))]
+            elif outcome == "stream_deadline":
+                assert (reply["text"], reply["interrupted_reason"]) == (opening, "deadline")
+    if outcome in UNVOICED_CLOSES | PRE_S1_FALLBACKS | {"barge_in"}:
+        speculative_id = "2" if outcome == "barge_in" else "1"
+        attempt = [
+            report for report in receipts
+            if report.provider_request_id == speculative_id and report.disposition.startswith("speculative")
+        ]
+        if outcome in {"lexical", "before_headers"}:
+            assert attempt == []
+        elif outcome != "pending_barge_in":
+            assert [report.disposition for report in attempt] == ["speculative", "speculative_discarded"]
+            assert attempt[0].attempt_id == attempt[1].attempt_id
+        if outcome in PRE_S1_FALLBACKS:
+            assert [row["text"] for row in _assistant_turns(store, sid)] == [FALLBACK]
+            assert played == _segmented_pcm(FALLBACK)
+        return
+    if outcome in {"speech_error", "stream_deadline"}:
+        return
+    [reply] = _assistant_turns(store, sid)
+    [transcript] = cast(list[dict[str, object]], scenario._recorded_assistant_transcripts())
+    archive = store.turn_audio_path(sid, reply["id"])
+    assert archive is not None
+    with wave.open(str(archive), "rb") as audio:
+        assert audio.readframes(audio.getnframes()) == played
+    assert reply["interrupted_reason"] is None
+    if outcome == "retry_held":
+        assert any(ctx.attempt == 2 for ctx in policy_contexts)
+        assert reply["text"] == transcript["text"] == REGEN
+        assert played == _segmented_pcm(REGEN)
+        assert committed_prefixes == []
+        assert [body["text"] for body in speech_requests] == [opening, REGEN, REGEN]
+        return
+    truncated = outcome in {"truncate", "tail_timeout", "policy_changed"}
+    expected_tail = REGEN if outcome == "regen" else tail
+    expected_text = opening if truncated else f"{opening} {expected_tail}"
+    assert reply["text"] == transcript["text"] == expected_text
+    if mode != "off":
+        assert played == _segmented_pcm(opening) + (
+            b"" if truncated else _segmented_pcm(expected_tail)
+        )
+        assert committed_prefixes == ([expected_text] if early else [])
+        if outcome in {"complete", "safety"}:
+            assert len(speech_requests) == 2
+        assert sum(body["text"] == opening for body in speech_requests) == 1
+        onward = [body for body in speech_requests if body["text"] == expected_tail]
+        if not truncated:
+            [last] = onward
+            assert last.get("previous_text") == opening
+            assert "next_text" not in last
+    if outcome == "regen":
+        assert any(ctx.attempt == 2 and ctx.continuation_prefix == opening for ctx in policy_contexts)
+        assert prompts[-1][-1]["role"] == "user"
+        assert prompts[-1][0]["role"] == "system"
+        assert opening in prompts[-1][0]["content"]
+    assert commits[-1].safety_action is (outcome == "safety")
+    assert transcript.get("safety_action", False) is (outcome == "safety")
+    if gate is not None and mode != "off":
+        first_attempt = next(report.attempt_id for report in receipts if report.disposition == "speculative")
+        assert {report.disposition for report in receipts if report.attempt_id == first_attempt} == {
+            "speculative", "speculative_delivered",
+        }
+
+
+@pytest.mark.parametrize(
+    ("mode", "gate", "early", "outcome"),
+    [
+        ("off", "prefix_g2", False, "complete"),
+        ("on", "whole", False, "complete"),
+        ("on", None, True, "complete"),
+        ("on", "prefix_g2", True, "complete"),
+        ("on", "prefix_g2", True, "speech_error"),
+        ("on", "prefix_g2", True, "regen"),
+        ("on", "prefix_g2", True, "truncate"),
+        ("on", "prefix_g2", True, "tail_timeout"),
+        ("on", "prefix_g2", True, "policy_changed"),
+        ("on", "prefix_g2", True, "stream_deadline"),
+        ("on", "whole", False, "retry_held"),
+        ("on", "prefix_g2", True, "safety"),
+    ],
+)
+def test_guarded_voice_reply(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+    mode: str, gate: str | None, early: bool, outcome: str,
+) -> None:
+    _run_reply(monkeypatch, data_dir, mode=mode, gate=gate, early=early, outcome=outcome)
+
+
+@pytest.mark.parametrize(
+    "outcome", sorted(UNVOICED_CLOSES | PRE_S1_FALLBACKS | {"barge_in"}),
+)
+def test_unreleased_voice_stays_private(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, outcome: str,
+) -> None:
+    _run_reply(
+        monkeypatch, data_dir, mode="on", gate="prefix_g2",
+        early=outcome == "barge_in", outcome=outcome,
+    )

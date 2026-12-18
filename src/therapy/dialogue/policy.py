@@ -646,6 +646,15 @@ def plain_text_reply_note(language: str = "en") -> str:
     return _PLAIN_TEXT_NOTES.get(language) or _PLAIN_TEXT_NOTES["en"]
 
 
+def continuation_prompt_note(continuation_prefix: str, language: str = "en") -> str:
+    lines = {
+        "en": "The user already heard the following words. Continue directly without repeating them.",
+        "es": "La persona ya oyó estas palabras. Continúa directamente sin repetirlas.",
+        "pt": "A pessoa já ouviu estas palavras. Continue diretamente sem repeti-las.",
+    }
+    return f"{lines.get(language, lines['en'])}\n\n{continuation_prefix}"
+
+
 def language_pin_note(language: str) -> str:
     """Reply-language pin instruction (pinned mode).
 

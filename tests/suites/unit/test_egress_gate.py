@@ -5325,3 +5325,62 @@ def test_round7_raising_aborter_after_resolved_speculative_pcm_emits_discard(
             "speculative_delivered",
             "speculative_discarded",
         ], dispositions
+
+
+@pytest.mark.parametrize("declined_index", [0, 1])
+def test_declined_release_discards_its_speculative_attempt(declined_index: int) -> None:
+    opening = "I hear you."
+    tail = "Take your time."
+    requests: dict[str, SpeculativeBinding] = {}
+    dispositions: list[tuple[SpeculativeBinding, str]] = []
+    confirmations: list[tuple[str, int]] = []
+    async def qualify(_: ReplyDraft) -> bool:
+        return True
+
+    dispatch = ReplyDispatch(
+        _ctx(),
+        ReplyPolicyOverride(
+            policy_revision="rev-1", egress_gate_mode="prefix_g2",
+            allow_speculative_tts=True, requires_draft_qualification=True,
+        ),
+        (WorkerPolicy(qualify_reply=qualify, qualify_reply_prefix=qualify),),
+    )
+
+    async def stream_attempt(_: ReplyDispatch) -> AsyncIterator[str]:
+        yield f"{opening} {tail}"
+
+    async def synthesize(request: SpeculativeTTSRequest) -> bytes:
+        requests[request.text] = request.binding
+        return request.text.encode()
+
+    async def confirm(text: str, index: int) -> bool:
+        confirmations.append((text, index))
+        return index != declined_index
+
+    async def run() -> list[EgressEvent]:
+        return await _collect(EgressHoldbackGate(
+            dispatch=dispatch, refresh=lambda: dispatch, check_runtime=_runtime,
+            stream_attempt=stream_attempt, synthesize_speculative=synthesize,
+            tts_is_zdr_or_local=True, deadline=asyncio.get_running_loop().time() + 2,
+            on_speculative_disposition=lambda binding, status: dispositions.append((binding, status)),
+            confirm_release=confirm,
+        ).run())
+
+    events = asyncio.run(run())
+    declined = requests[opening if declined_index == 0 else tail]
+    assert [status for binding, status in dispositions if binding == declined] == [
+        "speculative_discarded",
+    ]
+    assert DiscardSpeculative(binding=declined, reason="release_declined") in events
+    [complete] = [event for event in events if isinstance(event, ReleaseComplete)]
+    [segment] = [event for event in events if isinstance(event, ReleaseSegment)]
+    if declined_index == 0:
+        assert confirmations == [(opening, 0)]
+        assert segment.text == complete.text == f"{opening} {tail}"
+        assert segment.pcm is None
+        assert not complete.truncated
+    else:
+        assert confirmations == [(opening, 0), (tail, 1)]
+        assert segment.text == complete.text == opening
+        assert complete.truncated
+        assert complete.reason == "policy_changed"

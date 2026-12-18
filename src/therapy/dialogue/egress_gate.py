@@ -154,6 +154,7 @@ type SpeculativeDispositionCallback = Callable[
     [SpeculativeBinding, Literal["speculative_delivered", "speculative_discarded"]],
     Awaitable[None] | None,
 ]
+type ReleaseConfirmer = Callable[[str, int], Awaitable[bool] | bool]
 type RuntimeStateProvider = Callable[[], GateRuntimeState | Awaitable[GateRuntimeState]]
 type SpeculativeSynthesizer = Callable[[SpeculativeTTSRequest], Awaitable[bytes | None]]
 type AttemptStreamer = Callable[[ReplyDispatch], AsyncIterator[str]]
@@ -598,6 +599,7 @@ class EgressHoldbackGate:
         max_speculative_chars: int = MAX_SPECULATIVE_CHARS,
         on_speculative_disposition: SpeculativeDispositionCallback | None = None,
         disposition_callback_timeout_s: float | None = None,
+        confirm_release: ReleaseConfirmer | None = None,
     ) -> None:
         self._dispatch = dispatch
         self._stream_attempt = stream_attempt
@@ -609,6 +611,7 @@ class EgressHoldbackGate:
         self._generate_tail = generate_tail
         self._tail_regen_timeout_s = tail_regen_timeout_s
         self._max_speculative_chars = min(max_speculative_chars, MAX_SPECULATIVE_CHARS)
+        self._confirm_release = confirm_release
         self._on_disposition = on_speculative_disposition
         self._disposition_callback_timeout_s = disposition_callback_timeout_s
         self._active_slots: list[_SpeculativeSlot] = []
@@ -1780,6 +1783,109 @@ class EgressHoldbackGate:
             safety_action=safety_action | self._turn_safety_action,
         )
 
+    async def _invoke_confirm_release(self, text: str, index: int) -> bool:
+        if self._confirm_release is None:
+            return True
+        result = self._confirm_release(text, index)
+        return await result if inspect.isawaitable(result) else result
+
+    async def _drain_and_finalize_whole(
+        self,
+        dispatch: ReplyDispatch,
+        queue: asyncio.Queue[_PumpItem],
+        pump_task: asyncio.Task[None],
+        *,
+        s1_text: str,
+        tail_chunks: list[str],
+        stream_done: bool,
+        spec_slot: _SpeculativeSlot | None,
+        attempt_token: str,
+        safety_action: bool,
+    ) -> AsyncGenerator[EgressEvent]:
+        drain_acc = _ClauseAccumulator()
+        drain_lexical_abort = False
+        if tail_chunks:
+            existing_tail = "".join(tail_chunks)
+            drain_acc.feed(existing_tail)
+            if abort_draft_prefix(dispatch, _join_prefix_and_tail(s1_text, existing_tail)):
+                drain_lexical_abort = True
+                await _cancel_task(cast("asyncio.Task[object]", pump_task))
+                stream_done = True
+        while not stream_done:
+            item = await queue.get()
+            if isinstance(item, _StreamError):
+                raise item.error
+            if isinstance(item, _StreamEnd):
+                stream_done = True
+                break
+            tail_chunks.append(item.delta)
+            check_due = drain_acc.feed(item.delta)
+            if check_due and abort_draft_prefix(
+                dispatch, _join_prefix_and_tail(s1_text, "".join(tail_chunks))
+            ):
+                drain_lexical_abort = True
+                await _cancel_task(cast("asyncio.Task[object]", pump_task))
+                stream_done = True
+                break
+        full_held = _join_prefix_and_tail(s1_text, "".join(tail_chunks))
+        if drain_lexical_abort or (full_held and abort_draft_prefix(dispatch, full_held)):
+            discard = await self._discard_slot(spec_slot, "prefix_aborted")
+            if discard is not None:
+                yield discard
+            refreshed = await self._refresh_dispatch(2)
+            if refreshed is None:
+                yield FallbackReply(
+                    text=reply_fallback(dispatch.context.locale),
+                    reason="policy_unavailable",
+                    safety_action=safety_action,
+                )
+                return
+            async with contextlib.aclosing(
+                self._run_whole_attempts(
+                    refreshed,
+                    start_attempt=2,
+                    safety_action=safety_action | refreshed.override.safety_action,
+                )
+            ) as retry_iter:
+                async for event in retry_iter:
+                    yield event
+            return
+        if self._missing_whole_verifier(dispatch) or self._missing_lexical_aborter(dispatch):
+            discard = await self._discard_slot(spec_slot, "policy_unavailable")
+            if discard is not None:
+                yield discard
+            yield FallbackReply(
+                text=reply_fallback(dispatch.context.locale, dispatch),
+                reason="policy_unavailable",
+                safety_action=safety_action,
+            )
+            return
+        held_outcome = _FinalizeOutcome()
+        async with contextlib.aclosing(
+            self._finalize_whole_draft(
+                dispatch,
+                full_held,
+                s1_text=s1_text,
+                spec_slot=spec_slot,
+                attempt=1,
+                attempt_token=attempt_token,
+                safety_action=safety_action,
+                outcome=held_outcome,
+            )
+        ) as final_iter:
+            async for event in final_iter:
+                yield event
+        if not held_outcome.done and held_outcome.next_dispatch is not None:
+            async with contextlib.aclosing(
+                self._run_whole_attempts(
+                    held_outcome.next_dispatch,
+                    start_attempt=2,
+                    safety_action=held_outcome.safety_action,
+                )
+            ) as retry_iter:
+                async for event in retry_iter:
+                    yield event
+
     async def _run_prefix_g2(
         self,
         dispatch: ReplyDispatch,
@@ -1958,90 +2064,15 @@ class EgressHoldbackGate:
 
             # Decision B2: hold S1 and switch to whole-draft qualification on ANY safety verdict.
             if safety_action:
-                held_safety = True
-                drain_acc = _ClauseAccumulator()
-                drain_lexical_abort = False
-                if tail_chunks:
-                    existing_tail = "".join(tail_chunks)
-                    drain_acc.feed(existing_tail)
-                    if abort_draft_prefix(dispatch, _join_prefix_and_tail(s1_text, existing_tail)):
-                        drain_lexical_abort = True
-                        await _cancel_task(cast("asyncio.Task[object]", pump_task))
-                        stream_done = True
-                while not stream_done:
-                    item = await queue.get()
-                    if isinstance(item, _StreamError):
-                        raise item.error
-                    if isinstance(item, _StreamEnd):
-                        stream_done = True
-                        break
-                    tail_chunks.append(item.delta)
-                    check_due = drain_acc.feed(item.delta)
-                    if check_due and abort_draft_prefix(
-                        dispatch, _join_prefix_and_tail(s1_text, "".join(tail_chunks))
-                    ):
-                        drain_lexical_abort = True
-                        await _cancel_task(cast("asyncio.Task[object]", pump_task))
-                        stream_done = True
-                        break
-                full_held = _join_prefix_and_tail(s1_text, "".join(tail_chunks))
-                if drain_lexical_abort or (full_held and abort_draft_prefix(dispatch, full_held)):
-                    discard = await self._discard_slot(s1_slot, "prefix_aborted")
-                    if discard is not None:
-                        yield discard
-                    refreshed = await self._refresh_dispatch(2)
-                    if refreshed is None:
-                        yield FallbackReply(
-                            text=reply_fallback(dispatch.context.locale),
-                            reason="policy_unavailable",
-                            safety_action=held_safety,
-                        )
-                        return
-                    async with contextlib.aclosing(
-                        self._run_whole_attempts(
-                            refreshed,
-                            start_attempt=2,
-                            safety_action=held_safety | refreshed.override.safety_action,
-                        )
-                    ) as retry_iter:
-                        async for event in retry_iter:
-                            yield event
-                    return
-                if self._missing_whole_verifier(dispatch) or self._missing_lexical_aborter(dispatch):
-                    discard = await self._discard_slot(s1_slot, "policy_unavailable")
-                    if discard is not None:
-                        yield discard
-                    yield FallbackReply(
-                        text=reply_fallback(dispatch.context.locale, dispatch),
-                        reason="policy_unavailable",
-                        safety_action=held_safety,
-                    )
-                    return
-                held_outcome = _FinalizeOutcome()
                 async with contextlib.aclosing(
-                    self._finalize_whole_draft(
-                        dispatch,
-                        full_held,
-                        s1_text=s1_text,
-                        spec_slot=s1_slot,
-                        attempt=1,
-                        attempt_token=attempt_token,
-                        safety_action=held_safety,
-                        outcome=held_outcome,
+                    self._drain_and_finalize_whole(
+                        dispatch, queue, pump_task, s1_text=s1_text, tail_chunks=tail_chunks,
+                        stream_done=stream_done, spec_slot=s1_slot, attempt_token=attempt_token,
+                        safety_action=True,
                     )
-                ) as final_iter:
-                    async for event in final_iter:
+                ) as held:
+                    async for event in held:
                         yield event
-                if not held_outcome.done and held_outcome.next_dispatch is not None:
-                    async with contextlib.aclosing(
-                        self._run_whole_attempts(
-                            held_outcome.next_dispatch,
-                            start_attempt=2,
-                            safety_action=held_outcome.safety_action,
-                        )
-                    ) as retry_iter:
-                        async for event in retry_iter:
-                            yield event
                 return
 
             if not s1_result.approved:
@@ -2245,6 +2276,21 @@ class EgressHoldbackGate:
                     )
                 ) as retry_iter:
                     async for event in retry_iter:
+                        yield event
+                return
+
+            if not await self._invoke_confirm_release(s1_text, 0):
+                discard = await self._discard_slot(s1_slot, "release_declined")
+                if discard is not None:
+                    yield discard
+                async with contextlib.aclosing(
+                    self._drain_and_finalize_whole(
+                        dispatch, queue, pump_task, s1_text=s1_text, tail_chunks=tail_chunks,
+                        stream_done=stream_done, spec_slot=None, attempt_token=attempt_token,
+                        safety_action=safety_action,
+                    )
+                ) as held:
+                    async for event in held:
                         yield event
                 return
 
@@ -2481,6 +2527,15 @@ class EgressHoldbackGate:
                                 yield discard_s2
                             tail_lexical_abort = True
                         else:
+                            if not await self._invoke_confirm_release(s2_text, 1):
+                                discard_s2 = await self._discard_slot(s2_slot, "release_declined")
+                                if discard_s2 is not None:
+                                    yield discard_s2
+                                yield ReleaseComplete(
+                                    text=s1_text, attempt=1, truncated=True,
+                                    reason="policy_changed", safety_action=whole_safety,
+                                )
+                                return
                             tail_remainder = tail_text[len(s2_text) :].strip()
                             try:
                                 yield ReleaseSegment(
@@ -2526,6 +2581,13 @@ class EgressHoldbackGate:
                                         attempt=1,
                                         truncated=True,
                                         reason="prefix_aborted",
+                                        safety_action=whole_safety,
+                                    )
+                                    return
+                                if not await self._invoke_confirm_release(tail_remainder, 2):
+                                    yield ReleaseComplete(
+                                        text=_join_prefix_and_tail(s1_text, s2_text),
+                                        attempt=1, truncated=True, reason="policy_changed",
                                         safety_action=whole_safety,
                                     )
                                     return
@@ -2585,6 +2647,12 @@ class EgressHoldbackGate:
                     ):
                         tail_lexical_abort = True
                     else:
+                        if not await self._invoke_confirm_release(tail_text, 1):
+                            yield ReleaseComplete(
+                                text=s1_text, attempt=1, truncated=True,
+                                reason="policy_changed", safety_action=whole_safety,
+                            )
+                            return
                         yield ReleaseSegment(
                             text=tail_text,
                             segment_index=1,
@@ -2922,6 +2990,14 @@ class EgressHoldbackGate:
                 )
             ]
         for event in events:
+            if isinstance(event, ReleaseSegment) and not await self._invoke_confirm_release(
+                event.text, event.segment_index,
+            ):
+                yield ReleaseComplete(
+                    text=s1_text, attempt=1, truncated=True,
+                    reason="policy_changed", safety_action=event.safety_action,
+                )
+                return
             yield event
 
     async def _collect_tail(
