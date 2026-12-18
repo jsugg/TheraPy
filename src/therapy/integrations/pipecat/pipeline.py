@@ -12247,6 +12247,9 @@ class BotTextRelay(FrameProcessor):
         self._dropping = False
         #: The last opening called off while the store reserved it.
         self._called_off: _ReplyStreamHandle | None = None
+        #: Uncommitted stream reservations whose withdrawal failed under a store lock.
+        self._pending_withdrawals: list[_ReplyStreamHandle] = []
+        self._withdraw_retry_task: asyncio.Task[None] | None = None
         self._stream_owned_generations: set[int] = set()
         self._capture_mode: str | None = None
         self._reply_started_at: float | None = None
@@ -12397,27 +12400,55 @@ class BotTextRelay(FrameProcessor):
         self._called_off = stream
         return True
 
-    async def called_off_reservation_settled(
-        self, *, max_attempts: int = 8, retry_base_s: float = 0.02, retry_max_s: float = 0.25,
+    async def _withdraw_handle_with_retry(
+        self,
+        stream: _ReplyStreamHandle,
+        *,
+        max_attempts: int = 8,
+        retry_base_s: float = 0.02,
+        retry_max_s: float = 0.25,
+        ignore_teardown: bool = False,
     ) -> bool:
-        """Keep the next request pending while its called-off reservation is withdrawn."""
-        stream = self._called_off
-        if stream is None:
-            return True
         if stream.reserving is not None:
             with suppress(Exception):
                 await asyncio.shield(stream.reserving)
         for attempt in range(max_attempts):
-            if stream.stream is None or self._tearing_down:
+            if stream.stream is None or (self._tearing_down and not ignore_teardown):
                 break
             if attempt:
                 await asyncio.sleep(min(retry_max_s, retry_base_s * 2 ** (attempt - 1)))
-                if self._tearing_down:
+                if self._tearing_down and not ignore_teardown:
                     break
             await asyncio.shield(
                 run_in_thread(WorkloadClass.REALTIME, self._withdraw_from_store, stream)
             )
-        if stream.stream is not None:
+        return stream.stream is None
+
+    async def called_off_reservation_settled(
+        self, *, max_attempts: int = 8, retry_base_s: float = 0.02, retry_max_s: float = 0.25,
+    ) -> bool:
+        """Keep the next request pending while its called-off reservation is withdrawn."""
+        settled = True
+        for pending in list(self._pending_withdrawals):
+            if await self._withdraw_handle_with_retry(
+                pending,
+                max_attempts=max_attempts,
+                retry_base_s=retry_base_s,
+                retry_max_s=retry_max_s,
+            ):
+                if pending in self._pending_withdrawals:
+                    self._pending_withdrawals.remove(pending)
+            else:
+                settled = False
+        stream = self._called_off
+        if stream is None:
+            return settled
+        if not await self._withdraw_handle_with_retry(
+            stream,
+            max_attempts=max_attempts,
+            retry_base_s=retry_base_s,
+            retry_max_s=retry_max_s,
+        ):
             if not self._tearing_down:
                 emit_event(
                     "voice.reply_stream",
@@ -12430,7 +12461,7 @@ class BotTextRelay(FrameProcessor):
             return False
         if self._called_off is stream:
             self._called_off = None
-        return True
+        return settled
 
     def _advance_canonical_epoch(self, interruption: Frame | None = None) -> None:
         if (
@@ -12989,6 +13020,38 @@ class BotTextRelay(FrameProcessor):
                 self._closing_stream = None
             self._report_stream_end(stream, handed_on=False)
 
+    def _ensure_withdrawal_retry(self) -> None:
+        if self._tearing_down or not self._pending_withdrawals:
+            return
+        if self._withdraw_retry_task is not None and not self._withdraw_retry_task.done():
+            return
+        self._withdraw_retry_task = asyncio.create_task(self._retry_pending_withdrawals())
+
+    async def _retry_pending_withdrawals(self) -> None:
+        delay = 0.02
+        try:
+            while self._pending_withdrawals and not self._tearing_down:
+                await asyncio.sleep(delay)
+                if self._tearing_down:
+                    return
+                progressed = False
+                for stream in list(self._pending_withdrawals):
+                    if stream.stream is None:
+                        self._pending_withdrawals.remove(stream)
+                        progressed = True
+                        continue
+                    await asyncio.shield(
+                        run_in_thread(WorkloadClass.REALTIME, self._withdraw_from_store, stream)
+                    )
+                    if getattr(stream, "stream", None) is None:
+                        if stream in self._pending_withdrawals:
+                            self._pending_withdrawals.remove(stream)
+                        progressed = True
+                delay = 0.02 if progressed else min(0.25, delay * 2)
+        finally:
+            if self._withdraw_retry_task is asyncio.current_task():
+                self._withdraw_retry_task = None
+
     async def _withdraw_uncommitted_stream(self, stream: _ReplyStreamHandle) -> None:
         if stream.reserving is not None:
             with suppress(Exception):
@@ -12997,36 +13060,56 @@ class BotTextRelay(FrameProcessor):
             await asyncio.shield(
                 run_in_thread(WorkloadClass.REALTIME, self._withdraw_from_store, stream)
             )
+        if stream.stream is not None:
+            if stream not in self._pending_withdrawals:
+                self._pending_withdrawals.append(stream)
+            if not self._tearing_down:
+                self._ensure_withdrawal_retry()
+        elif stream in self._pending_withdrawals:
+            self._pending_withdrawals.remove(stream)
 
     async def _withdraw_stream(self) -> None:
         self._tearing_down = True
-        stream = self._closing_stream or self._stream
-        if stream is None:
-            return
-        self._own_stream_end(stream)
-        closing = stream.closing
-        if closing is not None:
-            if not closing.done():
-                closing.cancel()
+        retry_task = self._withdraw_retry_task
+        if retry_task is not None:
+            if not retry_task.done():
+                retry_task.cancel()
             with suppress(asyncio.CancelledError, Exception):
-                await closing
-        if stream.finalizing is None:
-            stream.closed = True
-            stream.withdrawn = True
-            stream.cancelled.set()
-            if stream.renewal is not None:
-                stream.renewal.cancel()
-            await self._withdraw_uncommitted_stream(stream)
-        else:
-            for writing in (stream.finalizing, stream.settling):
-                if writing is not None:
-                    with suppress(Exception):
-                        await asyncio.shield(writing)
-        if self._stream is stream:
-            self._stream = None
-        if self._closing_stream is stream:
-            self._closing_stream = None
-        self._report_stream_end(stream, handed_on=stream.delivered)
+                await retry_task
+        stream = self._closing_stream or self._stream
+        if stream is not None:
+            self._own_stream_end(stream)
+            closing = stream.closing
+            if closing is not None:
+                if not closing.done():
+                    closing.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await closing
+            if stream.finalizing is None:
+                stream.closed = True
+                stream.withdrawn = True
+                stream.cancelled.set()
+                if stream.renewal is not None:
+                    stream.renewal.cancel()
+                await self._withdraw_uncommitted_stream(stream)
+            else:
+                for writing in (stream.finalizing, stream.settling):
+                    if writing is not None:
+                        with suppress(Exception):
+                            await asyncio.shield(writing)
+            if self._stream is stream:
+                self._stream = None
+            if self._closing_stream is stream:
+                self._closing_stream = None
+            self._report_stream_end(stream, handed_on=stream.delivered)
+        if self._called_off is not None and self._called_off not in self._pending_withdrawals:
+            self._pending_withdrawals.append(self._called_off)
+        for pending in list(self._pending_withdrawals):
+            if await self._withdraw_handle_with_retry(pending, ignore_teardown=True):
+                if pending in self._pending_withdrawals:
+                    self._pending_withdrawals.remove(pending)
+                if self._called_off is pending:
+                    self._called_off = None
 
     async def _end_stream(self, frame: LLMFullResponseEndFrame, direction: FrameDirection) -> None:
         stream = self._stream
@@ -13102,6 +13185,7 @@ class BotTextRelay(FrameProcessor):
         try:
             end = stream.final_end
             assert end is not None
+            tail_suppressed = False
             if tail and reason is None and not self._tearing_down:
                 try:
                     committed = await run_in_thread(
@@ -13147,8 +13231,15 @@ class BotTextRelay(FrameProcessor):
                     segment = LLMTextFrame(text=tail)
                     segment.metadata[_STREAMED_SEGMENT] = True
                     await self.push_frame(segment, direction)
+                elif not self._tearing_down:
+                    tail_suppressed = True
             if self._tearing_down:
                 return
+            finalize_reason = reason
+            if tail_suppressed and finalize_reason is None:
+                finalize_reason = (
+                    "barge_in" if stream.barge_in_pending else (stream.cut_reason or "error")
+                )
             if stream.finalizing is None:
                 if stream.reserving is not None:
                     with suppress(Exception):
@@ -13156,14 +13247,20 @@ class BotTextRelay(FrameProcessor):
                 if self._tearing_down or stream.stream is None:
                     return
                 stream.finalizing = asyncio.ensure_future(
-                    run_in_thread(WorkloadClass.REALTIME, self._finalize_stream, stream, final_text, reason)
+                    run_in_thread(
+                        WorkloadClass.REALTIME,
+                        self._finalize_stream,
+                        stream,
+                        final_text,
+                        finalize_reason,
+                    )
                 )
             persisted = await asyncio.shield(stream.finalizing)
             if self._tearing_down:
                 return
             if stream.barge_in_pending:
                 stream.cut_reason = "barge_in"
-            effective_reason = stream.cut_reason or reason
+            effective_reason = stream.cut_reason or finalize_reason
             talked_over = effective_reason in ("barge_in", "interrupted")
             if (
                 talked_over
@@ -13178,8 +13275,11 @@ class BotTextRelay(FrameProcessor):
             if self._tearing_down:
                 return
             stream.handed_on = True
+            handoff_reason = (
+                effective_reason if (talked_over or tail_suppressed) else finalize_reason
+            )
             await self._hand_on_stream(
-                stream, persisted, effective_reason if talked_over else reason, end, direction,
+                stream, persisted, handoff_reason, end, direction,
             )
         finally:
             if self._stream is stream and not self._tearing_down:

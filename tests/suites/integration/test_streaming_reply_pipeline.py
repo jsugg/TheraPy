@@ -3599,3 +3599,93 @@ def test_late_model_end_after_teardown_reports_undelivered_once(
     ]
     assert transcripts == []
     assert ended == [(1, False)]
+
+
+def test_error_frame_during_tail_append_records_error_reason_and_discards_partial_audio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When an ErrorFrame arrives while the final tail append is in progress and suppresses
+    voicing S2, the stored turn must carry `interrupted_reason='error'` and no truncated
+    one-sentence WAV may be archived."""
+    ended: list[tuple[int, bool]] = []
+    rig = _rig(tmp_path, reply_ended=lambda gen, ok: ended.append((gen, ok)))
+    entered_append, release_append = threading.Event(), threading.Event()
+    real_append = pipeline.MemoryStoreReplyStreams.append
+
+    def gated_append(self: pipeline.MemoryStoreReplyStreams, stream: Any, text: str) -> Any:
+        entered_append.set()
+        assert release_append.wait(10.0)
+        return real_append(self, stream, text)
+
+    monkeypatch.setattr(pipeline.MemoryStoreReplyStreams, "append", gated_append)
+
+    async def drive(worker: PipelineWorker) -> None:
+        try:
+            await worker.queue_frames(
+                [_start(), LLMTextFrame(text=S1 + _S2_HEAD), LLMTextFrame(text=_S2_REST), _end()]
+            )
+            await _until(entered_append.is_set, "tail append entered")
+            await worker.queue_frame(ErrorFrame(error="provider disconnected"))
+            await asyncio.sleep(0.05)
+        finally:
+            release_append.set()
+        await _until(lambda: bool(ended), "stream end reported")
+        await asyncio.sleep(0.1)
+
+    asyncio.run(_run(_processors(rig), drive))
+    turns = _assistant_turns(rig.store, rig.session_id)
+    assert len(turns) == 1
+    assert turns[0]["interrupted_reason"] == "error"
+    assert rig.archived == []
+
+
+def test_tail_append_sqlite_lock_retries_withdrawal_so_reaper_never_publishes_opening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a real SQLite writer lock causes both the tail append and the first withdrawal
+    attempt to fail, the relay must retain the reservation for retry so unlocking + EndFrame
+    removes it and lease expiry never publishes the undelivered opening."""
+    from collections.abc import Generator
+    from contextlib import contextmanager
+
+    ended: list[tuple[int, bool]] = []
+    rig = _rig(tmp_path, reply_ended=lambda gen, ok: ended.append((gen, ok)))
+    pushed: list[Frame] = []
+
+    async def capture(frame: Frame, direction: FrameDirection = DOWN) -> None:
+        del direction
+        pushed.append(frame)
+
+    monkeypatch.setattr(rig.relay, "push_frame", capture)
+    db_path = rig.store.db_path
+    real_connect = rig.store._connect  # pyright: ignore[reportPrivateUsage]
+
+    @contextmanager
+    def short_timeout_connect() -> Generator[sqlite3.Connection]:
+        with real_connect() as conn:
+            conn.execute("PRAGMA busy_timeout = 50")
+            yield conn
+
+    monkeypatch.setattr(rig.store, "_connect", short_timeout_connect)
+
+    async def drive() -> None:
+        await rig.relay.process_frame(_start(), DOWN)
+        await rig.relay.process_frame(LLMTextFrame(text=S1 + _S2_HEAD), DOWN)
+        blocker = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+            await rig.relay.process_frame(_end(), DOWN)
+            assert ended == [(1, False)]
+        finally:
+            blocker.execute("ROLLBACK")
+            blocker.close()
+        await rig.relay.process_frame(EndFrame(), DOWN)
+
+    asyncio.run(drive())
+    assert ended == [(1, False)]
+    assert rig.store.active_reply_streams(rig.session_id) == []
+    promoted = rig.store.reap_dead_reply_streams(
+        now=time.time() + 60.0, queue_display=False,
+    )
+    assert promoted == []
+    assert _assistant_turns(rig.store, rig.session_id) == []
