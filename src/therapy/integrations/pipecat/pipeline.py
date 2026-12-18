@@ -12155,6 +12155,7 @@ class _ReplyStreamHandle:
     #: Its whole commit, in the store once the model's end arrived, and that end.
     finalizing: asyncio.Future[PersistedVoiceTurn | None] | None = None
     final_end: LLMFullResponseEndFrame | None = None
+    barge_in_pending: bool = False
     #: Its turn, transcript and end were handed on.
     handed_on: bool = False
 
@@ -12362,6 +12363,11 @@ class BotTextRelay(FrameProcessor):
         """The execution voicing the released reply, until it is handed on."""
         stream = self._stream
         return None if stream is None else stream.execution_id
+
+    def note_stream_barge_in(self) -> None:
+        stream = self._stream
+        if stream is not None:
+            stream.barge_in_pending = True
 
     def cancel_pending_reservation(self) -> bool:
         """The owner took the floor: an opening whose reservation is still in the store
@@ -13008,6 +13014,9 @@ class BotTextRelay(FrameProcessor):
         self._committing = stream
         persisted = await asyncio.shield(stream.finalizing)
         if stream.handed_on or stream.cut_reason is not None:
+            return
+        if stream.barge_in_pending:
+            await self._cut_while_committing(stream, "barge_in", direction, hand_on=True)
             return
         await self._hand_on_stream(stream, persisted, reason, frame, direction)
 
@@ -21185,6 +21194,7 @@ async def run_bot(
         ) is not None:
             played = assistant_voice_archiver.heard_of_stream(execution_id)
             streamed_barge_ins.note(execution_id, turn_id, *(played or (heard_ms, None)))
+            bot_text_relay.note_stream_barge_in()
         _reply_timing(
             "barge_in",
             capture_mode=capture_modes.get(turn_id),
