@@ -9,6 +9,7 @@ moment, by heard time, with streaming off.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import threading
 import uuid
@@ -24,8 +25,10 @@ pytest.importorskip("pipecat")
 
 from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
+    ErrorFrame,
     Frame,
     InterruptionFrame,
+    LLMFullResponseEndFrame,
     LLMTextFrame,
     TTSAudioRawFrame,
 )
@@ -38,6 +41,7 @@ from tests.suites.integration.test_voice_turn_pipeline import (
 )
 from therapy.integrations.pipecat import pipeline
 from therapy.memory.store import MemoryStore
+from therapy.voice import push
 
 pytestmark = pytest.mark.integration
 
@@ -88,6 +92,7 @@ def _spoken_samples(text: str) -> np.ndarray[Any, np.dtype[np.float32]]:
 def _run_cell(
     monkeypatch: pytest.MonkeyPatch, mode: str, capture: str, source: str, window: str,
     *, provider: str | None = None, data_dir: Path | None = None,
+    interference: str | None = None,
 ) -> _Outcome:
     streamed = mode != "off"
     production = None
@@ -100,9 +105,19 @@ def _run_cell(
     later = f"later-{turn}"
     second = asyncio.Event()
     next_reply = asyncio.Event()
+    relay: list[pipeline.BotTextRelay] = []
+    late_frames: asyncio.Queue[Frame] | None = asyncio.Queue() if interference == "late_tokens" else None
+    if interference is not None:
+        relay_init = pipeline.BotTextRelay.__init__
+
+        def remember_relay(self: pipeline.BotTextRelay, *args: Any, **kwargs: Any) -> None:
+            relay_init(self, *args, **kwargs)
+            relay.append(self)
+
+        monkeypatch.setattr(pipeline.BotTextRelay, "__init__", remember_relay)
     outcome = _Outcome()
     holds: dict[str, Any] = {}
-    stopped = asyncio.Event()
+    stopped_at_ms = 0
     interrupted = asyncio.Event()
     resume_audio = asyncio.Event()
     bound = asyncio.Event()
@@ -131,9 +146,10 @@ def _run_cell(
     async def observe_presence(
         self: pipeline.PresenceRelay, frame: Frame, direction: FrameDirection,
     ) -> None:
+        nonlocal stopped_at_ms
         await presence_process(self, frame, direction)
         if isinstance(frame, BotStoppedSpeakingFrame) and not self.bot_speaking:
-            stopped.set()
+            stopped_at_ms = _played()
 
     async def process_output_frame(self: Any, frame: Frame, direction: FrameDirection) -> None:
         await process_output(self, frame, direction)
@@ -143,6 +159,17 @@ def _run_cell(
     monkeypatch.setattr(output_type, "write_audio_frame", write_audio_frame)
     monkeypatch.setattr(pipeline.PresenceRelay, "process_frame", observe_presence)
     monkeypatch.setattr(output_type, "process_frame", process_output_frame)
+
+    departed = asyncio.Event()
+    if source == "page_hide":
+        departing = push.PushLedger.departing
+
+        def mark_departure(self: push.PushLedger, slot: str, *, quiet: bool) -> None:
+            departing(self, slot, quiet=quiet)
+            if not quiet:
+                departed.set()
+
+        monkeypatch.setattr(push.PushLedger, "departing", mark_departure)
 
     if streamed and window in ("bound_last_playing", "playout_finished"):
         bind = pipeline.AssistantVoiceArchiver._bind  # pyright: ignore[reportPrivateUsage]
@@ -300,8 +327,7 @@ def _run_cell(
             second.set()
         elif window not in ("s1_playing", "gap_short", "gap_long"):
             await _until(lambda: _played() >= s1, "S1 played")
-            await _until(stopped.is_set, "presence stopped between segments")
-            stopped.clear()
+            await _until(lambda: stopped_at_ms >= s1, "presence stopped between segments")
             scene.gate.set()
             if window != "s2_playing":
                 second.set()
@@ -313,7 +339,7 @@ def _run_cell(
                 await _until(bound.is_set, "the committed reply bound to its voice")
         await _until(lambda point=heard_point: _played() >= point, f"{heard_point} ms played")
         if window in ("gap_long", "playout_finished") and (streamed or window == "playout_finished"):
-            await _until(stopped.is_set, "the output stopped speaking")
+            await _until(lambda point=heard_point: stopped_at_ms >= point, "the output stopped speaking")
         elif streamed and window == "gap_short":
             await asyncio.sleep(0.6)
         elif streamed and window == "committed_tail":
@@ -335,6 +361,29 @@ def _run_cell(
             scene.handler, scene.transport, turn, capture_mode=capture,
         )
         await reach_window(scene)
+        if source == "reconnect":
+            try:
+                [worker] = scene.workers
+                await worker.cancel()
+            finally:
+                release_all(scene)
+                resume_audio.set()
+            return
+        if source == "page_hide":
+            deliver = pipeline.owner_left_deliver(scene.transport.webrtc_connection)
+            assert deliver is not None
+            hiding = asyncio.ensure_future(deliver())
+            try:
+                await _until(departed.is_set, "the departure is waiting for an answer")
+                assert not hiding.done()
+            finally:
+                release_all(scene)
+                resume_audio.set()
+            await asyncio.wait_for(hiding, timeout=25)
+            intake = MemoryStore().voice_intake(turn, include_pcm=False)
+            assert intake is not None
+            assert intake.state == "completed"
+            return
         speaking = asyncio.create_task(talk_over(scene))
         outcome.played_at_barge_ms = _played()
         outcome.voiced_at_barge = voiced(scene)
@@ -356,12 +405,23 @@ def _run_cell(
                     streamed or window not in _AT_THE_VOICE or source == "user_speaking"
                 ):
                     await _until(interrupted.is_set, "the interruption reached the output")
+                if interference == "error":
+                    await relay[0].queue_frame(ErrorFrame(error="provider disconnected"))
                 if streamed and window in _RELEASED:
                     await _until(lambda: bool(streaming._stored_assistant(turn)), "the cut committed")  # pyright: ignore[reportPrivateUsage]
         finally:
             release_all(scene)
             resume_audio.set()
         await speaking
+        if late_frames is not None:
+            # Deliver the provider's late frames at the relay's queue too, as if
+            # they had already passed the finalizer when the cut arrived.
+            late_text = await asyncio.wait_for(late_frames.get(), timeout=15)
+            late_end = await asyncio.wait_for(late_frames.get(), timeout=15)
+            assert isinstance(late_text, LLMTextFrame)
+            assert isinstance(late_end, LLMFullResponseEndFrame)
+            await relay[0].queue_frame(LLMTextFrame(text=late_text.text))
+            await relay[0].queue_frame(LLMFullResponseEndFrame())
         if source == "user_speaking":
             await asyncio.sleep(pipeline.USER_FLOOR_CONFIRMED_S)
         if source == "typed" or (not streamed and source == "audio_turn" and window in _AT_THE_VOICE):
@@ -390,7 +450,7 @@ def _run_cell(
             assert " ".join(" ".join(voiced(scene)).split()) == WHOLE
             assert _played() == whole_ms
 
-        first_replies = [row["text"] for row in streaming._stored_assistant(turn)]  # pyright: ignore[reportPrivateUsage]
+        first_replies = _reply_texts(turn)
         assert len(first_replies) == len(set(first_replies)), first_replies
         next_reply.set()
         await _until(
@@ -412,10 +472,30 @@ def _run_cell(
         monkeypatch, mode, script,
         words=[S1 + streaming._S2_HEAD, _S2_REST + _S3_HEAD, second, S3.removeprefix(_S3_HEAD)],  # pyright: ignore[reportPrivateUsage]
         later_words=[streaming._LATER_REPLY], later_gate=next_reply, paced=True,  # pyright: ignore[reportPrivateUsage]
+        after_cancel=late_frames,
         hold_opening=window == "before_release",
         voice=None if production is None else production.service,
     )
     store = MemoryStore()
+    if source == "reconnect":
+        original = store.voice_intake(turn, include_pcm=False)
+        assert original is not None
+        if streamed and window != "playout_finished":
+            assert streaming._stored_assistant(turn) == []  # pyright: ignore[reportPrivateUsage]
+        assert streaming._open_streams(store) == 0  # pyright: ignore[reportPrivateUsage]
+        monkeypatch.setattr(pipeline, "_REPLY_OBLIGATION_GRACE_S", 0.05)
+
+        async def resume(scene: Any) -> None:
+            scene.gate.set()
+            await _until(
+                lambda: (intake := store.voice_intake(turn, include_pcm=False)) is not None
+                and intake.state == "completed",
+                "the reply completed after reconnect",
+            )
+
+        streaming._streaming_scene(  # pyright: ignore[reportPrivateUsage]
+            monkeypatch, mode, resume, words=[WHOLE], resume_session_id=original.session_id,
+        )
     for row in streaming._stored_assistant(turn):  # pyright: ignore[reportPrivateUsage]
         [audio] = streaming._rows(store, "SELECT audio_path FROM turns WHERE id = ?", (row["id"],))  # pyright: ignore[reportPrivateUsage]
         outcome.stored.append((row["text"], row["interrupted_reason"], audio["audio_path"] is not None))
@@ -621,3 +701,221 @@ def test_the_owner_talking_over_a_reply_through_each_production_voice_gets_what_
     starts."""
     outcome = _run_cell(monkeypatch, mode, "manual", source, window, provider=provider, data_dir=data_dir)
     _check_voice_barge_in(mode, source, window, outcome)
+
+
+@pytest.mark.parametrize(("mode", "capture"), [("ptt", "manual"), ("on", "hands_free")])
+@pytest.mark.parametrize("interference", ["error", "late_tokens"])
+@pytest.mark.usefixtures("fixed_session_artifacts")
+def test_the_cut_and_the_next_answer_survive_provider_frames(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, mode: str, capture: str, interference: str,
+) -> None:
+    window = "final_commit" if interference == "error" else "s1_playing"
+    outcome = _run_cell(monkeypatch, mode, capture, "audio_turn", window, interference=interference)
+    _check_voice_barge_in(mode, "audio_turn", window, outcome)
+    assert [row[0] for row in outcome.stored] == [
+        WHOLE if interference == "error" else S1.strip(),
+        streaming._LATER_REPLY,  # pyright: ignore[reportPrivateUsage]
+    ]
+
+
+@pytest.mark.parametrize(("mode", "capture"), [("ptt", "manual"), ("on", "hands_free")])
+@pytest.mark.parametrize(("source", "window"), [
+    ("reconnect", "before_release"), ("reconnect", "gap_long"), ("reconnect", "playout_finished"),
+    ("page_hide", "before_release"), ("page_hide", "s1_playing"), ("page_hide", "committed_tail"),
+])
+@pytest.mark.usefixtures("fixed_session_artifacts")
+def test_leaving_during_a_reply_recovers_the_whole_answer_once(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, mode: str, capture: str, source: str, window: str,
+) -> None:
+    outcome = _run_cell(monkeypatch, mode, capture, source, window)
+    assert outcome.stored == [(WHOLE, None, True)]
+    assert outcome.intake == "completed"
+    if source == "page_hide":
+        assert outcome.shown == [WHOLE]
+    else:
+        assert outcome.shown.count(WHOLE) <= 1
+
+
+async def _start_recording(scene: Any, turn: str, capture: str, *, live: bool, close: bool) -> None:
+    await scene.handler(scene.transport, {
+        "type": "audio_turn", "phase": "begin", "seq": 0, "rate": 16_000,
+        "capture_mode": capture, "turn_id": turn, "live": live,
+    }, "test-client")
+    if close:
+        await _close_recording(scene, turn)
+
+
+async def _close_recording(scene: Any, turn: str) -> None:
+    pcm = base64.b64encode(b"\x10\x27\xf0\xd8" * 800).decode("ascii")
+    await scene.handler(scene.transport, {
+        "type": "audio_turn", "phase": "chunk", "seq": 1, "rate": 16_000, "turn_id": turn, "pcm": pcm,
+    }, "test-client")
+    await scene.handler(scene.transport, {
+        "type": "audio_turn", "phase": "end", "seq": 2, "rate": 16_000, "turn_id": turn,
+    }, "test-client")
+
+
+def _reply_texts(turn: str) -> list[str]:
+    return [str(row["text"]) for row in streaming._stored_assistant(turn)]  # pyright: ignore[reportPrivateUsage]
+
+
+def _shown_texts() -> list[str]:
+    return [
+        str(cast(Mapping[str, object], row).get("text"))
+        for row in scenario._recorded_assistant_transcripts()  # pyright: ignore[reportPrivateUsage]
+    ]
+
+
+@pytest.mark.parametrize(("mode", "capture"), [("ptt", "manual"), ("on", "hands_free")])
+@pytest.mark.usefixtures("fixed_session_artifacts")
+def test_two_successive_barge_ins_each_leave_a_new_answer(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, mode: str, capture: str,
+) -> None:
+    first, second, third = (uuid.uuid4().hex for _ in range(3))
+    second_opening = "There is more to the story than the part we heard."
+    last = "Let us stay with what you just told me."
+    expected = [S1.strip(), second_opening, last]
+    no_end = asyncio.Event()
+
+    async def script(scene: Any) -> None:
+        await _start_recording(scene, first, capture, live=True, close=True)
+        scene.gate.set()
+        await _until(lambda: _played() >= 1500, "some of the first reply played")
+        await _start_recording(scene, second, capture, live=True, close=False)
+        await _until(lambda: _reply_texts(first) == expected[:1], "the first reply cut")
+        await _close_recording(scene, second)
+        await _until(lambda: _played() >= 3000, "some of the second reply played")
+        await _start_recording(scene, third, capture, live=True, close=False)
+        await _until(lambda: _reply_texts(first) == expected[:2], "the second reply cut")
+        await _close_recording(scene, third)
+        await _until(lambda: _shown_texts() == expected, "the third answer shown")
+        for request, openings in zip(scene.requests[1:], (expected[:1], expected[:2]), strict=True):
+            told = streaming._told(request, "assistant")  # pyright: ignore[reportPrivateUsage]
+            assert len(told) == len(openings)
+            for line, opening in zip(told, openings, strict=True):
+                assert line.endswith(" [cut off as user kept talking]")
+                assert opening.startswith(line.removesuffix(" [cut off as user kept talking]"))
+
+    streaming._streaming_scene(  # pyright: ignore[reportPrivateUsage]
+        monkeypatch, mode, script, words=[S1 + " Let", no_end],
+        following=[[second_opening + " Then", no_end], [last]], paced=True,
+        user_words=("First question.", "Here is more.", "This is what I meant."),
+    )
+    assert _reply_texts(first) == expected
+    assert _shown_texts() == expected
+
+
+@pytest.mark.parametrize(("mode", "capture"), [("ptt", "manual"), ("on", "hands_free")])
+@pytest.mark.usefixtures("fixed_session_artifacts")
+def test_talking_over_the_fifth_segment_credits_the_earlier_four(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, mode: str, capture: str,
+) -> None:
+    first, later = uuid.uuid4().hex, uuid.uuid4().hex
+    sentences = (
+        S1.strip(), S2.strip(), "Each part calls for care.", "We can make time.",
+        "Some parts of today stay with you.", "Tell me more about those.",
+    )
+    whole = " ".join(sentences)
+    four = " ".join(sentences[:4])
+    gates = [asyncio.Event() for _ in range(4)]
+    words: list[str | asyncio.Event] = []
+    for i, (sentence, following) in enumerate(zip(sentences[:-1], sentences[1:], strict=True)):
+        leading = sentence if i == 0 else " " + sentence.split(" ", 1)[1]
+        words.append(leading + " " + following.split()[0])
+        if i < len(gates):
+            words.append(gates[i])
+    words.append(" " + sentences[-1].split(" ", 1)[1])
+
+    async def script(scene: Any) -> None:
+        await _start_recording(scene, first, capture, live=True, close=True)
+        scene.gate.set()
+        for i, gate in enumerate(gates, start=1):
+            await _until(lambda i=i: len(streaming._voice(scene).voiced) == i, f"sentence {i} at the voice")  # pyright: ignore[reportPrivateUsage]
+            gate.set()
+        await _until(lambda: _played() >= _spoken(four) + 1500, "part of the fifth segment played")
+        await _start_recording(scene, later, capture, live=True, close=True)
+        await _until(lambda: len(scene.requests) == 2, "the follow-up request")
+        [text] = streaming._told(scene.requests[1], "assistant")  # pyright: ignore[reportPrivateUsage]
+        assert text.endswith(" [interrupted by user]")
+        heard = text.removesuffix(" [interrupted by user]")
+        assert heard.startswith(four + " " + sentences[4].split()[0])
+        assert whole.startswith(heard)
+        assert len(heard.split()) <= len(four.split()) + 3
+        await _until(lambda: len(_shown_texts()) == 2, "the next answer shown")
+
+    streaming._streaming_scene(  # pyright: ignore[reportPrivateUsage]
+        monkeypatch, mode, script, words=words, later_words=[streaming._LATER_REPLY], paced=True,  # pyright: ignore[reportPrivateUsage]
+    )
+    assert _reply_texts(first) == [whole, streaming._LATER_REPLY]  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(("mode", "capture"), [("ptt", "manual"), ("on", "hands_free")])
+@pytest.mark.usefixtures("fixed_session_artifacts")
+def test_two_recordings_queued_while_a_reply_plays_are_both_answered(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, mode: str, capture: str,
+) -> None:
+    first, second, third = (uuid.uuid4().hex for _ in range(3))
+    later = "I heard both parts of what you said."
+    questions = ("Tell me about my week.", "I was worried yesterday.", "Today I feel better.")
+    store = MemoryStore()
+
+    def completed() -> bool:
+        return all(
+            (intake := store.voice_intake(turn, include_pcm=False)) is not None
+            and intake.state == "completed"
+            for turn in (first, second, third)
+        )
+
+    async def script(scene: Any) -> None:
+        await _start_recording(scene, first, capture, live=True, close=True)
+        await _until(lambda: _played() >= 1500, "the first reply playing")
+        await _start_recording(scene, second, capture, live=False, close=True)
+        await _start_recording(scene, third, capture, live=False, close=True)
+        scene.gate.set()
+        await _until(lambda: len(scene.requests) >= 2, "the recordings answered")
+        await _until(completed, "both queued recordings completed")
+        answered = [
+            line for request in scene.requests[1:] for line in streaming._told(request, "user")  # pyright: ignore[reportPrivateUsage]
+        ]
+        assert all(question in answered for question in questions[1:])
+
+    streaming._streaming_scene(  # pyright: ignore[reportPrivateUsage]
+        monkeypatch, mode, script, words=[S1 + streaming._S2_HEAD, _S2_REST],  # pyright: ignore[reportPrivateUsage]
+        later_words=[later], user_words=questions, paced=True,
+    )
+    assert _reply_texts(first)[0] == (S1 + S2).strip()
+    assert later in _shown_texts()
+
+
+@pytest.mark.parametrize(("mode", "capture"), [("ptt", "manual"), ("on", "hands_free")])
+@pytest.mark.usefixtures("fixed_session_artifacts")
+def test_elevenlabs_failure_after_the_opening_keeps_the_voice_and_heard_credit(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, mode: str, capture: str,
+) -> None:
+    monkeypatch.setattr(streaming, "_samples_for", _spoken_samples)
+    voice = streaming._real_voice(monkeypatch, data_dir, "elevenlabs", fail_text=S2.strip())  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(data_dir))
+    first, later = uuid.uuid4().hex, uuid.uuid4().hex
+    no_end = asyncio.Event()
+
+    async def script(scene: Any) -> None:
+        await _start_recording(scene, first, capture, live=True, close=True)
+        scene.gate.set()
+        await _until(lambda: S2.strip() in voice.requests(), "ElevenLabs tried the second segment")
+        await _until(lambda: _played() >= 1500, "some of the opening reached the owner")
+        await _start_recording(scene, later, capture, live=True, close=False)
+        await _until(lambda: bool(_reply_texts(first)), "the interrupted answer stored")
+        assert not voice.synthesis.requests
+        await _close_recording(scene, later)
+        await _until(lambda: len(scene.requests) >= 2, "the next request")
+        [text] = streaming._told(scene.requests[1], "assistant")  # pyright: ignore[reportPrivateUsage]
+        heard = text.split(" [", 1)[0]
+        assert S1.strip().startswith(heard)
+        assert 1 <= len(heard.split()) <= len(S1.split())
+        await _until(lambda: len(_shown_texts()) == 2, "the next answer shown")
+
+    streaming._streaming_scene(  # pyright: ignore[reportPrivateUsage]
+        monkeypatch, mode, script, words=[S1 + streaming._S2_HEAD, _S2_REST + _S3_HEAD, no_end],  # pyright: ignore[reportPrivateUsage]
+        later_words=[streaming._LATER_REPLY], paced=True, voice=voice.service,  # pyright: ignore[reportPrivateUsage]
+    )
+    assert _reply_texts(first) == [(S1 + S2).strip(), streaming._LATER_REPLY]  # pyright: ignore[reportPrivateUsage]

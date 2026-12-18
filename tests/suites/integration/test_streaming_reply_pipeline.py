@@ -966,10 +966,12 @@ def _streaming_scene(
     script: Callable[[_Scene], Awaitable[None]],
     *,
     words: list[str | asyncio.Event],
-    user_words: str = "Tell me about my week.",
+    user_words: str | tuple[str, ...] = "Tell me about my week.",
     hold_opening: bool = False,
     later_words: list[str] | None = None,
+    following: list[list[str | asyncio.Event]] | None = None,
     later_gate: asyncio.Event | None = None,
+    after_cancel: asyncio.Queue[Frame] | None = None,
     start_frame: bool = True,
     resume_session_id: str | None = None,
     paced: bool = False,
@@ -1007,11 +1009,14 @@ def _streaming_scene(
                 dict(message) for message in frame.context.get_messages()
                 if isinstance(message, dict)
             ])
-            if len(requests) > 1 and later_gate is not None:
+            index = len(requests) - 1
+            if index and later_gate is not None:
                 await later_gate.wait()
-            written: list[str | asyncio.Event] = (
-                words if len(requests) == 1 or later_words is None else [*later_words]
-            )
+            written = words
+            if index and following is not None:
+                written = following[index - 1]
+            elif index and later_words is not None:
+                written = [*later_words]
             if start_frame:
                 await self.push_frame(LLMFullResponseStartFrame())
             if opening is not None:
@@ -1019,14 +1024,24 @@ def _streaming_scene(
             assert isinstance(written[0], str)
             await self.push_frame(LLMTextFrame(text=written[0]))
             sent.append(time.monotonic())
-            await gate.wait()
-            for text in written[1:]:
-                if isinstance(text, asyncio.Event):
-                    await text.wait()
-                    continue
-                await self.push_frame(LLMTextFrame(text=text))
-            sent.append(time.monotonic())
-            await self.push_frame(LLMFullResponseEndFrame())
+            try:
+                await gate.wait()
+                for text in written[1:]:
+                    if isinstance(text, asyncio.Event):
+                        await text.wait()
+                        continue
+                    await self.push_frame(LLMTextFrame(text=text))
+                sent.append(time.monotonic())
+                await self.push_frame(LLMFullResponseEndFrame())
+            except asyncio.CancelledError:
+                if index == 0 and after_cancel is not None and after_cancel.empty():
+                    for frame in (
+                        LLMTextFrame(text=" This should never be part of the answer."),
+                        LLMFullResponseEndFrame(),
+                    ):
+                        await self.push_frame(frame, direction)
+                        after_cancel.put_nowait(frame)
+                raise
 
     monkeypatch.setattr(pipeline, "make_llm_service", Model)
     workers: list[PipelineWorker] = []
@@ -1448,7 +1463,10 @@ class _RealVoice:
         return _pcm_for(text.strip())
 
 
-def _real_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str) -> _RealVoice:
+def _real_voice(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str,
+    *, fail_text: str | None = None,
+) -> _RealVoice:
     """The voice `run_bot` builds: Kokoro delegated to its inference service, or ElevenLabs
     over HTTP (mocked at the transport), each behind its own text aggregation."""
     monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path / "voice-data"))
@@ -1469,7 +1487,7 @@ def _real_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str) 
         route = TTSRoute(
             "elevenlabs", api_key="sk-test-secret-0123456789", model="eleven_v4_turbo",
             credential_ref="tts-key", route_id="voice-route", route_stamp="voice:1:1:1",
-            allow_local_fallback=False,
+            allow_local_fallback=fail_text is not None,
         )
         service = pipeline._bind_connection_voice(  # pyright: ignore[reportPrivateUsage]
             settings, persona="luna", account_id="acct-test", route=route,
@@ -1482,6 +1500,8 @@ def _real_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str) 
         def answer(request: httpx.Request) -> httpx.Response:
             body = json.loads(request.content)
             voice.posted.append((time.monotonic(), body))
+            if body["text"].strip() == fail_text:
+                return httpx.Response(500)
             return httpx.Response(
                 200, content=_pcm_for(body["text"]),
                 headers={"character-cost": str(len(body["text"]))},
