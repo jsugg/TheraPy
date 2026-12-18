@@ -400,7 +400,8 @@ def _check_voice_barge_in(mode: str, source: str, window: str, outcome: _Outcome
     if window == "playout_finished":
         assert (said, notes) == ([WHOLE], [])
     else:
-        heard_ms = outcome.played_at_barge_ms - _LAG_MS
+        lag = 0 if streamed and window in ("gap_short", "gap_long", "committed_tail") else _LAG_MS
+        heard_ms = outcome.played_at_barge_ms - lag
         if heard_ms < pipeline._BARGE_IN_UNHEARD_MS:  # pyright: ignore[reportPrivateUsage]
             assert (said, notes) == ([], [pipeline._UNHEARD_CUT_OFF_NOTE])  # pyright: ignore[reportPrivateUsage]
         else:
@@ -414,9 +415,11 @@ def _check_voice_barge_in(mode: str, source: str, window: str, outcome: _Outcome
             # time and what was played; streamed, every segment heard whole.
             by_time = max(1, heard_ms // pipeline._BARGE_IN_MS_PER_WORD)  # pyright: ignore[reportPrivateUsage]
             played_words = outcome.played_at_barge_ms // streaming._SPOKEN_MS_PER_WORD  # pyright: ignore[reportPrivateUsage]
-            assert by_time - 1 <= len(words) <= played_words + 1, told
             if streamed:
-                assert len(words) >= _PLAYED_WHOLE.get(window, 1), told
+                heard_words = max(1, heard_ms // streaming._SPOKEN_MS_PER_WORD)  # pyright: ignore[reportPrivateUsage]
+                assert max(by_time - 1, _PLAYED_WHOLE.get(window, 1)) <= len(words) <= heard_words, told
+            else:
+                assert by_time - 1 <= len(words) <= played_words + 1, told
             assert notes == ([pipeline._BARELY_HEARD_CUT_OFF_NOTE] if barely else [])  # pyright: ignore[reportPrivateUsage]
     # EXCEPTIONS["stored words"], EXCEPTIONS["kept audio"].
     cut_early = streamed and window in _RELEASED
