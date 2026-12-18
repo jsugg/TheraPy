@@ -59,6 +59,356 @@ def test_explorer_nodes_distribute_across_all_four_shards() -> None:
         assert len(depth_one) == 2
         assert len(field_damage) == 2
 
+    # Across 8 shards, each 8-root group lands exactly once per shard.
+    shards8 = ci_shard_tests.build_shards(nodeids, 8)
+    assert len(shards8) == 8
+    assert {n for shard in shards8 for n in shard} == set(nodeids)
+    for shard in shards8:
+        depth_one = [
+            n for n in shard
+            if "::test_declared_root_exhausts_depth_one_with_all_invariants[" in n
+        ]
+        field_damage = [
+            n for n in shard
+            if "::test_field_damage_enumerates_every_populated_record_field[" in n
+        ]
+        assert len(depth_one) == 1
+        assert len(field_damage) == 1
+
+
+def test_heavy_node_split_files_are_fixture_safe_and_spread_across_eight_shards() -> None:
+    expected_heavy = {
+        "tests/suites/integration/test_streamed_reply_barge_in_matrix.py",
+        "tests/suites/integration/test_memory_wave1_contracts.py",
+        "tests/suites/integration/test_immediate_memory_wave0.py",
+        "tests/suites/integration/test_streaming_reply_pipeline.py",
+    }
+    assert expected_heavy <= ci_shard_tests.NODE_SPLIT_FILES
+    for rel_path in sorted(ci_shard_tests.NODE_SPLIT_FILES):
+        assert rel_path in ci_shard_tests.FILE_WEIGHTS_S, rel_path
+        assert ci_shard_tests.file_is_safe_to_node_split(Path(rel_path)), (
+            f"NODE_SPLIT_FILES entry has non-function-scoped fixtures or is unreadable: {rel_path}"
+        )
+
+    # Verify barge-in matrix nodes split evenly across 8 shards without importing native libs.
+    barge_in = [
+        f"tests/suites/integration/test_streamed_reply_barge_in_matrix.py::test_cell[{idx}]"
+        for idx in range(303)
+    ]
+    shards = ci_shard_tests.build_shards(barge_in, 8)
+    assert len(shards) == 8
+    assert {n for shard in shards for n in shard} == set(barge_in)
+    assert sum(len(shard) for shard in shards) == len(barge_in)
+    counts = [len(shard) for shard in shards]
+    assert max(counts) - min(counts) <= 2, counts
+
+
+def test_path_filter_classifies_docs_vs_code_and_fails_closed(tmp_path: Path) -> None:
+    for doc_path in (
+        "docs/architecture.md",
+        "docs/diagrams/flow.svg",
+        "README.md",
+        "tests/suites/topology/README.md",
+        ".local/notes.txt",
+        "LICENSE",
+    ):
+        assert ci_shard_tests.is_docs_only_path(doc_path), doc_path
+
+    for code_path in (
+        ".github/workflows/ci.yml",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        "src/therapy/server/app.py",
+        "tests/conftest.py",
+        "pyproject.toml",
+        "uv.lock",
+        "Makefile",
+        "scripts/check.py",
+        "typings/custom.pyi",
+        "",
+        "/etc/passwd",
+        "../README.md",
+    ):
+        assert not ci_shard_tests.is_docs_only_path(code_path), code_path
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args: str) -> str:
+        res = subprocess.run(
+            ["git", *args],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return res.stdout.strip()
+
+    git("init")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test User")
+    (repo / "src").mkdir()
+    (repo / "docs").mkdir()
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    (repo / "src" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "docs" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "chore: init")
+    c_base = git("rev-parse", "HEAD")
+
+    # Docs-only commit skips tests.
+    (repo / "docs" / "guide.md").write_text("# Guide v2\n", encoding="utf-8")
+    (repo / "README.md").write_text("# Readme\n", encoding="utf-8")
+    (repo / "LICENSE").write_text("MIT\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "docs: update guide")
+    c_docs = git("rev-parse", "HEAD")
+    run_docs, _, changed_docs = ci_shard_tests.should_run_tests(c_base, c_docs, cwd=repo)
+    assert run_docs is False
+    assert set(changed_docs) == {"docs/guide.md", "README.md", "LICENSE"}
+
+    # Code commit runs tests.
+    (repo / "src" / "mod.py").write_text("x = 2\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "fix: update mod")
+    c_code = git("rev-parse", "HEAD")
+    run_code, _, _ = ci_shard_tests.should_run_tests(c_docs, c_code, cwd=repo)
+    assert run_code is True
+
+    # Workflow change mixed with docs still runs tests.
+    (repo / "docs" / "guide.md").write_text("# Guide v3\n", encoding="utf-8")
+    (repo / ".github" / "workflows" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "ci: touch workflow")
+    c_wf = git("rev-parse", "HEAD")
+    run_wf, _, _ = ci_shard_tests.should_run_tests(c_code, c_wf, cwd=repo)
+    assert run_wf is True
+
+    # Empty commit fails closed to run_tests=True.
+    git("commit", "--allow-empty", "-m", "chore: empty")
+    c_empty = git("rev-parse", "HEAD")
+    run_empty, _, _ = ci_shard_tests.should_run_tests(c_wf, c_empty, cwd=repo)
+    assert run_empty is True
+
+    # Missing, zeroed, malformed, or unreachable base SHA fails closed to run_tests=True.
+    for bad_base in (None, "", "0" * 40, "f" * 40, "HEAD~1"):
+        run_bad, _, _ = ci_shard_tests.should_run_tests(bad_base, c_docs, cwd=repo)
+        assert run_bad is True, bad_base
+
+    # CLI writes GITHUB_OUTPUT cleanly for both docs-only and fail-closed paths.
+    gh_out_docs = tmp_path / "gh_docs.out"
+    assert ci_shard_tests.main([
+        "changes",
+        "--cwd", str(repo),
+        "--base", c_base,
+        "--head", c_docs,
+        "--diff-mode", "two-dot",
+        "--github-output", str(gh_out_docs),
+    ]) == 0
+    assert gh_out_docs.read_text(encoding="utf-8").strip() == "run_tests=false"
+
+    gh_out_fallback = tmp_path / "gh_fallback.out"
+    assert ci_shard_tests.main([
+        "changes",
+        "--cwd", str(repo),
+        "--base", "0" * 40,
+        "--head", c_docs,
+        "--github-output", str(gh_out_fallback),
+    ]) == 0
+    assert gh_out_fallback.read_text(encoding="utf-8").strip() == "run_tests=true"
+
+
+def test_dynamic_timings_and_auto_node_splitting(tmp_path: Path) -> None:
+    safe_file = tmp_path / "test_heavy_safe.py"
+    safe_file.write_text(
+        "import pytest\n"
+        "@pytest.fixture\n"
+        "def fn_only():\n"
+        "    return 1\n"
+        + "".join(f"def test_s{i}(fn_only):\n    assert fn_only == 1\n" for i in range(8)),
+        encoding="utf-8",
+    )
+    mod_file = tmp_path / "test_heavy_module_fixture.py"
+    mod_file.write_text(
+        "import pytest\n"
+        "@pytest.fixture(scope='module')\n"
+        "def shared_mod():\n"
+        "    return 1\n"
+        + "".join(f"def test_m{i}(shared_mod):\n    assert shared_mod == 1\n" for i in range(4)),
+        encoding="utf-8",
+    )
+    light_file = tmp_path / "test_light.py"
+    light_file.write_text(
+        "".join(f"def test_l{i}():\n    assert True\n" for i in range(4)),
+        encoding="utf-8",
+    )
+
+    assert ci_shard_tests.file_is_safe_to_node_split(safe_file, repo_root=tmp_path) is True
+    assert ci_shard_tests.file_is_safe_to_node_split(mod_file, repo_root=tmp_path) is False
+    assert ci_shard_tests.file_is_safe_to_node_split(tmp_path / "missing.py", repo_root=tmp_path) is False
+
+    nodeids = (
+        [f"test_heavy_safe.py::test_s{i}" for i in range(8)]
+        + [f"test_heavy_module_fixture.py::test_m{i}" for i in range(4)]
+        + [f"test_light.py::test_l{i}" for i in range(4)]
+    )
+    timings: dict[str, float] = {
+        **{f"test_heavy_safe.py::test_s{i}": 20.0 for i in range(8)},
+        **{f"test_heavy_module_fixture.py::test_m{i}": 15.0 for i in range(4)},
+        **{f"test_light.py::test_l{i}": 1.0 for i in range(4)},
+    }
+    shards, loads, auto_split = ci_shard_tests.build_shard_plan(
+        nodeids, 4, timings=timings, repo_root=tmp_path,
+    )
+    assert "test_heavy_safe.py" in auto_split
+    assert "test_heavy_module_fixture.py" not in auto_split
+    assert "test_light.py" not in auto_split
+
+    # Safe heavy file spread across multiple shards; module-fixture file stayed whole in one shard.
+    safe_shards = {
+        idx for idx, shard in enumerate(shards)
+        if any(n.startswith("test_heavy_safe.py::") for n in shard)
+    }
+    mod_shards = {
+        idx for idx, shard in enumerate(shards)
+        if any(n.startswith("test_heavy_module_fixture.py::") for n in shard)
+    }
+    light_shards = {
+        idx for idx, shard in enumerate(shards)
+        if any(n.startswith("test_light.py::") for n in shard)
+    }
+    assert len(safe_shards) >= 3
+    assert len(mod_shards) == 1
+    assert len(light_shards) == 1
+    assert max(loads) <= 64.0
+
+    # Missing or corrupt timings JSON falls back gracefully to empty dict.
+    assert ci_shard_tests.load_timings(tmp_path / "nonexistent.json") == {}
+    corrupt = tmp_path / "corrupt.json"
+    corrupt.write_text("{not valid json", encoding="utf-8")
+    assert ci_shard_tests.load_timings(corrupt) == {}
+
+
+def test_plan_all_manifest_files_and_write_timings_end_to_end(tmp_path: Path) -> None:
+    targets = [
+        "tests/suites/unit/test_language_choice.py",
+        "tests/suites/unit/test_backup_commit_marker.py",
+    ]
+    plan_dir = tmp_path / "ci-plan"
+    assert ci_shard_tests.main([
+        "plan-all",
+        "--shards", "2",
+        "--out-dir", str(plan_dir),
+        *targets,
+    ]) == 0
+    expected_plan = plan_dir / "expected-nodeids.json"
+    assert expected_plan.is_file()
+    expected_nodes = cast(list[str], json.loads(expected_plan.read_text(encoding="utf-8")))
+    assert len(expected_nodes) >= 6
+
+    artifacts = tmp_path / "artifacts"
+    base_env = {
+        **os.environ,
+        "PYTHONPATH": str(REPO_ROOT / "src"),
+        "COVERAGE_CORE": "sysmon",
+    }
+    for idx in (1, 2):
+        manifest_path = plan_dir / f"manifest-{idx}.json"
+        assert manifest_path.is_file()
+        manifest_data = cast(dict[str, object], json.loads(manifest_path.read_text(encoding="utf-8")))
+        files = cast(list[str], manifest_data["files"])
+        assert len(files) == 1
+        shard_dir = artifacts / f"ci-shard-{idx}"
+        shard_dir.mkdir(parents=True, exist_ok=True)
+        # Run pytest passing ONLY --manifest-files (no test directories on command line).
+        rc = subprocess.run(
+            [
+                sys.executable, "tests/scripts/ci_shard_tests.py", "run",
+                "--interval-s", "60",
+                "--manifest-files", str(manifest_path),
+                "--", sys.executable, "-m", "pytest",
+                "--cov=therapy", "--cov-report=",
+                f"--ci-shard-file={manifest_path}",
+                f"--ci-shard-report={shard_dir / f'shard-report-{idx}.json'}",
+                "-p", "no:cacheprovider", "-q",
+            ],
+            cwd=REPO_ROOT,
+            env={**base_env, "COVERAGE_FILE": str(shard_dir / f"coverage.shard-{idx}")},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert rc.returncode == 0, rc.stdout + rc.stderr
+
+    timings_path = tmp_path / "timings" / "node-timings.json"
+    assert ci_shard_tests.main([
+        "aggregate",
+        "--shards", "2",
+        "--artifacts-dir", str(artifacts),
+        "--expected-plan", str(expected_plan),
+        "--cov-min", "0.0",
+        "--require-coverage-core", "sysmon",
+        "--cov-xml", str(tmp_path / "plan-all.xml"),
+        "--write-timings", str(timings_path),
+        *targets,
+    ]) == 0
+    assert timings_path.is_file()
+    loaded_timings = ci_shard_tests.load_timings(timings_path)
+    assert set(loaded_timings) == set(expected_nodes)
+    assert all(val >= 0.0 for val in loaded_timings.values())
+
+    # Mutation proof 1: tampered expected-nodeids.json fails aggregate loudly.
+    tampered_plan = tmp_path / "tampered-expected.json"
+    tampered_plan.write_text(json.dumps(expected_nodes[:-1]), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="expected-nodeids"):
+        ci_shard_tests.main([
+            "aggregate",
+            "--shards", "2",
+            "--artifacts-dir", str(artifacts),
+            "--expected-plan", str(tampered_plan),
+            "--cov-min", "0.0",
+            "--require-coverage-core", "sysmon",
+            "--cov-xml", str(tmp_path / "tampered.xml"),
+            *targets,
+        ])
+
+    # Mutation proof 2: failed coverage floor does not write timings file.
+    unwritten_timings = tmp_path / "should-not-exist.json"
+    with pytest.raises(RuntimeError, match="coverage report failed"):
+        ci_shard_tests.main([
+            "aggregate",
+            "--shards", "2",
+            "--artifacts-dir", str(artifacts),
+            "--cov-min", "100.0",
+            "--require-coverage-core", "sysmon",
+            "--cov-xml", str(tmp_path / "fail.xml"),
+            "--write-timings", str(unwritten_timings),
+            *targets,
+        ])
+    assert not unwritten_timings.exists()
+
+    # Mutation proof 3: manifest missing a file from "files" fails pytest collection check.
+    bad_manifest = tmp_path / "bad-manifest.json"
+    m1 = cast(dict[str, object], json.loads((plan_dir / "manifest-1.json").read_text(encoding="utf-8")))
+    m1["files"] = [targets[1] if cast(list[str], m1["files"])[0] == targets[0] else targets[0]]
+    bad_manifest.write_text(json.dumps(m1), encoding="utf-8")
+    bad_rc = subprocess.run(
+        [
+            sys.executable, "tests/scripts/ci_shard_tests.py", "run",
+            "--interval-s", "60",
+            "--manifest-files", str(bad_manifest),
+            "--", sys.executable, "-m", "pytest",
+            f"--ci-shard-file={bad_manifest}",
+            "-p", "no:cacheprovider", "-q",
+        ],
+        cwd=REPO_ROOT,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_rc.returncode != 0
+    assert "not collected" in (bad_rc.stdout + bad_rc.stderr)
+
 
 def test_collector_ignores_warnings_containing_double_colon_and_records_teardown_skip(
     tmp_path: Path,
@@ -758,33 +1108,85 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
                 uses = str(step["uses"])
                 assert sha_pin.fullmatch(uses), f"unpinned action in {job_name}: {uses}"
 
-    # Static job must run this regression suite so CI guards its own sharding invariants.
-    static_steps = cast(list[dict[str, object]], jobs["static"]["steps"])
+    # Static job must run this regression suite, detect changes, and plan all 8 shards once.
+    static_job = jobs["static"]
+    static_outputs = cast(dict[str, object], static_job["outputs"])
+    assert static_outputs["run_tests"] == "${{ steps.changes.outputs.run_tests }}"
+    static_steps = cast(list[dict[str, object]], static_job["steps"])
+    static_checkout = next(
+        step for step in static_steps
+        if str(step.get("uses", "")).startswith("actions/checkout@")
+    )
+    assert cast(dict[str, object], static_checkout["with"]).get("fetch-depth") == 0
     assert any(
         "tests/suites/meta/test_ci_sharding.py" in str(step.get("run", ""))
         for step in static_steps
     )
+    changes_step = next(
+        step for step in static_steps
+        if step.get("id") == "changes"
+    )
+    assert "ci_shard_tests.py changes" in str(changes_step.get("run", ""))
+    plan_all_step = next(
+        step for step in static_steps
+        if "ci_shard_tests.py plan-all" in str(step.get("run", ""))
+    )
+    assert plan_all_step.get("if") == "steps.changes.outputs.run_tests == 'true'"
+    assert "--shards 8" in str(plan_all_step["run"])
+    assert "--timings" in str(plan_all_step["run"])
+    assert any(
+        str(step.get("uses", "")).startswith("actions/cache/restore@")
+        and step.get("if") == "steps.changes.outputs.run_tests == 'true'"
+        for step in static_steps
+    )
+    assert any(
+        str(step.get("uses", "")).startswith("actions/upload-artifact@")
+        and cast(dict[str, object], step.get("with", {})).get("name") == "ci-plan"
+        and step.get("if") == "steps.changes.outputs.run_tests == 'true'"
+        for step in static_steps
+    )
 
     test_job = jobs["test"]
+    assert test_job.get("needs") in (["static"], "static")
+    assert test_job.get("if") == "needs.static.outputs.run_tests == 'true'"
+    assert test_job.get("timeout-minutes") == 60
     strategy = cast(dict[str, object], test_job["strategy"])
     assert strategy["fail-fast"] is False
     matrix = cast(dict[str, object], strategy["matrix"])
-    assert matrix["shard"] == [1, 2, 3, 4]
+    assert matrix["shard"] == [1, 2, 3, 4, 5, 6, 7, 8]
+    test_steps = cast(list[dict[str, object]], test_job["steps"])
+    assert not any(
+        "/usr/share/dotnet" in str(step.get("run", ""))
+        for step in test_steps
+    ), "slow runner SDK deletion step must be removed now that vendor blobs are shared"
+    assert not any(
+        "ci_shard_tests.py plan" in str(step.get("run", ""))
+        for step in test_steps
+    ), "shards must download the single plan from static instead of re-collecting"
+    assert any(
+        str(step.get("uses", "")).startswith("actions/download-artifact@")
+        and cast(dict[str, object], step.get("with", {})).get("name") == "ci-plan"
+        for step in test_steps
+    )
 
     run_step = next(
-        step for step in cast(list[dict[str, object]], test_job["steps"])
+        step for step in test_steps
         if "sysmon" in str(step.get("name", ""))
     )
     env = cast(dict[str, object], run_step["env"])
     assert env["COVERAGE_CORE"] == "sysmon"
     run_script = str(run_step["run"])
     expected_basetemp = "${{ runner.temp }}/pytest-shard-${{ matrix.shard }}"
+    expected_manifest = ".local/ci-plan/manifest-${{ matrix.shard }}.json"
     assert "ci_shard_tests.py run" in run_script
     assert f'--basetemp "{expected_basetemp}"' in run_script
     assert f'--basetemp="{expected_basetemp}"' in run_script
+    assert f"--manifest-files {expected_manifest}" in run_script
+    assert f"--ci-shard-file={expected_manifest}" in run_script
+    assert "tests/suites/unit tests/suites/integration" not in run_script
 
     upload_step = next(
-        step for step in cast(list[dict[str, object]], test_job["steps"])
+        step for step in test_steps
         if str(step.get("uses", "")).startswith("actions/upload-artifact@")
     )
     assert upload_step.get("if") == "always()"
@@ -800,27 +1202,50 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
     first_env = cast(dict[str, object], first_step["env"])
     assert first_env["STATIC_RESULT"] == "${{ needs.static.result }}"
     assert first_env["TEST_RESULT"] == "${{ needs.test.result }}"
+    assert first_env["RUN_TESTS"] == "${{ needs.static.outputs.run_tests }}"
 
-    # Execute the actual gate shell script across all 16 upstream result pairs.
+    # Execute the actual gate shell script across all 48 (static, test, run_tests) combinations.
     gate_script = str(first_step["run"])
     statuses = ("success", "failure", "cancelled", "skipped")
     for static_res in statuses:
         for test_res in statuses:
-            proc = subprocess.run(
-                ["bash", "-euo", "pipefail", "-c", gate_script],
-                env={**os.environ, "STATIC_RESULT": static_res, "TEST_RESULT": test_res},
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if static_res == "success" and test_res == "success":
-                assert proc.returncode == 0, (static_res, test_res, proc.stdout, proc.stderr)
-            else:
-                assert proc.returncode != 0, (static_res, test_res, proc.stdout, proc.stderr)
+            for run_tests in ("true", "false", ""):
+                proc = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", gate_script],
+                    env={
+                        **os.environ,
+                        "STATIC_RESULT": static_res,
+                        "TEST_RESULT": test_res,
+                        "RUN_TESTS": run_tests,
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                allowed = (
+                    static_res == "success"
+                    and (
+                        (run_tests == "true" and test_res == "success")
+                        or (run_tests == "false" and test_res == "skipped")
+                    )
+                )
+                if allowed:
+                    assert proc.returncode == 0, (static_res, test_res, run_tests, proc.stdout, proc.stderr)
+                else:
+                    assert proc.returncode != 0, (static_res, test_res, run_tests, proc.stdout, proc.stderr)
 
-    # Both test and quality jobs collect the full unit+integration suite, so both must
-    # provision the native shared libraries (libGL/glib/xcb/atomic) before collection.
-    for job_key in ("test", "quality"):
+    for step in quality_steps[1:]:
+        assert step.get("if") == "needs.static.outputs.run_tests == 'true'", (
+            f"post-gate quality step must run only when run_tests=='true': {step.get('name')}"
+        )
+
+    # static (plan-all), test (shard execution), and quality (aggregate) all collect pytest
+    # files from unit/integration, so all three must install native shared libraries first.
+    for job_key, marker in (
+        ("static", "ci_shard_tests.py plan-all"),
+        ("test", "ci_shard_tests.py run"),
+        ("quality", "ci_shard_tests.py aggregate"),
+    ):
         job_steps = cast(list[dict[str, object]], jobs[job_key]["steps"])
         deps_idx = next(
             (
@@ -834,7 +1259,7 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
         )
         collect_idx = next(
             idx for idx, step in enumerate(job_steps)
-            if "ci_shard_tests.py " in str(step.get("run", ""))
+            if marker in str(step.get("run", ""))
         )
         assert deps_idx is not None, f"{job_key} job must install native collection libraries"
         assert deps_idx < collect_idx, f"{job_key} must install native libraries before collection"
@@ -844,8 +1269,15 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
         if "ci_shard_tests.py aggregate" in str(step.get("run", ""))
     )
     agg_script = str(aggregate_step["run"])
+    assert "--shards 8" in agg_script
+    assert "--expected-plan .local/ci-plan/expected-nodeids.json" in agg_script
     assert "--require-coverage-core sysmon" in agg_script
+    assert "--write-timings .local/ci-timings/node-timings.json" in agg_script
     assert "--cov-min" not in agg_script
+    assert any(
+        str(step.get("uses", "")).startswith("actions/cache/save@")
+        for step in quality_steps
+    )
 
     # Container meta lane (`make test-meta` and worktree helper) must see live files.
     compose_data = cast(
