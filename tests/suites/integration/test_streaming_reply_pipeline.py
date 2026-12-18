@@ -3457,3 +3457,145 @@ def test_cancelling_the_end_waiter_after_delivery_does_not_report_failure(
     asyncio.run(drive())
     assert len(sent) == 1
     assert ended == [(1, True)]
+
+
+@pytest.mark.parametrize("failure_kind", ["sqlite_error", "lost_lease_interrupted"])
+def test_tail_append_failure_closes_stream_clears_reservation_and_reports_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_kind: str,
+) -> None:
+    """A SQLite error during the final tail append, or an interruption during lost-lease
+    cleanup of that tail, must still close the stream, leave no open reservation, emit
+    a skip_tts end frame, and invoke `_reply_ended(1, False)` exactly once."""
+    ended: list[tuple[int, bool]] = []
+    rig = _rig(tmp_path, reply_ended=lambda gen, ok: ended.append((gen, ok)))
+    pushed: list[Frame] = []
+    cancel_pushed = asyncio.Event()
+    release_cancel = asyncio.Event()
+
+    async def capture(frame: Frame, direction: FrameDirection = DOWN) -> None:
+        del direction
+        if (
+            failure_kind == "lost_lease_interrupted"
+            and isinstance(frame, pipeline._CancelSynthesisFrame)  # pyright: ignore[reportPrivateUsage]
+            and not cancel_pushed.is_set()
+        ):
+            cancel_pushed.set()
+            await release_cancel.wait()
+        pushed.append(frame)
+
+    monkeypatch.setattr(rig.relay, "push_frame", capture)
+
+    def broken_append(
+        self: pipeline.MemoryStoreReplyStreams, stream: Any, text: str
+    ) -> Any:
+        del self, stream, text
+        if failure_kind == "sqlite_error":
+            raise sqlite3.OperationalError("database is locked")
+        return None
+
+    monkeypatch.setattr(pipeline.MemoryStoreReplyStreams, "append", broken_append)
+
+    async def drive() -> None:
+        await rig.relay.process_frame(_start(), DOWN)
+        await rig.relay.process_frame(LLMTextFrame(text=S1 + _S2_HEAD), DOWN)
+        if failure_kind == "sqlite_error":
+            await rig.relay.process_frame(_end(), DOWN)
+        else:
+            end_task = asyncio.create_task(rig.relay.process_frame(_end(), DOWN))
+            await _until(cancel_pushed.is_set, "lost-lease cancel pushed")
+            end_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await end_task
+            cut_task = asyncio.create_task(rig.relay._cut_stream("interrupted", DOWN))  # pyright: ignore[reportPrivateUsage]
+            await asyncio.sleep(0.02)
+            release_cancel.set()
+            await asyncio.wait_for(cut_task, timeout=5)
+
+    asyncio.run(drive())
+    assert ended == [(1, False)]
+    end_frames = [frame for frame in pushed if isinstance(frame, LLMFullResponseEndFrame)]
+    assert len(end_frames) == 1
+    assert end_frames[0].skip_tts is True
+    if failure_kind == "sqlite_error":
+        assert rig.store.active_reply_streams(rig.session_id) == []
+
+
+def test_cancelling_called_off_withdrawal_waiter_still_reports_generation_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When Reply 2's start cuts a called-off opening and an interruption cancels that
+    waiter while withdrawal runs in the store, withdrawal must still complete and
+    `_reply_ended(1, False)` must fire once."""
+    ended: list[tuple[int, bool]] = []
+    rig = _rig(tmp_path, reply_ended=lambda gen, ok: ended.append((gen, ok)))
+    entered_withdraw, release_withdraw = threading.Event(), threading.Event()
+    real_withdraw = pipeline.MemoryStoreReplyStreams.withdraw
+
+    def gated_withdraw(self: pipeline.MemoryStoreReplyStreams, stream: Any) -> bool:
+        entered_withdraw.set()
+        assert release_withdraw.wait(10.0)
+        return real_withdraw(self, stream)
+
+    monkeypatch.setattr(pipeline.MemoryStoreReplyStreams, "withdraw", gated_withdraw)
+
+    async def capture(frame: Frame, direction: FrameDirection = DOWN) -> None:
+        del frame, direction
+
+    monkeypatch.setattr(rig.relay, "push_frame", capture)
+
+    async def drive() -> None:
+        await rig.relay.process_frame(_start(), DOWN)
+        await rig.relay.process_frame(LLMTextFrame(text=S1 + _S2_HEAD), DOWN)
+        stream = rig.relay._stream  # pyright: ignore[reportPrivateUsage]
+        assert stream is not None
+        stream.cancelled.set()
+        start2 = _start(metadata={pipeline._REPLY_GENERATION: 2})  # pyright: ignore[reportPrivateUsage]
+        start2_task = asyncio.create_task(rig.relay.process_frame(start2, DOWN))
+        try:
+            await _until(entered_withdraw.is_set, "called-off withdrawal entered")
+            start2_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await start2_task
+            cut_task = asyncio.create_task(rig.relay._cut_stream("interrupted", DOWN))  # pyright: ignore[reportPrivateUsage]
+            await asyncio.sleep(0.02)
+            release_withdraw.set()
+            await asyncio.wait_for(cut_task, timeout=5)
+        finally:
+            release_withdraw.set()
+
+    asyncio.run(drive())
+    assert rig.store.active_reply_streams(rig.session_id) == []
+    assert ended == [(1, False)]
+
+
+def test_late_model_end_after_teardown_reports_undelivered_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A late `LLMFullResponseEndFrame` arriving after `EndFrame` teardown must emit no
+    transcript and report `_reply_ended(1, False)`, never `True`."""
+    ended: list[tuple[int, bool]] = []
+    rig = _rig(tmp_path, reply_ended=lambda gen, ok: ended.append((gen, ok)))
+    pushed: list[Frame] = []
+
+    async def capture(frame: Frame, direction: FrameDirection = DOWN) -> None:
+        del direction
+        pushed.append(frame)
+
+    monkeypatch.setattr(rig.relay, "push_frame", capture)
+
+    async def drive() -> None:
+        await rig.relay.process_frame(_start(), DOWN)
+        await rig.relay.process_frame(LLMTextFrame(text="Unfinished opening"), DOWN)
+        await rig.relay.process_frame(EndFrame(), DOWN)
+        await rig.relay.process_frame(_end(), DOWN)
+        await rig.relay.process_frame(_end(), DOWN)
+
+    asyncio.run(drive())
+    transcripts = [
+        frame
+        for frame in pushed
+        if isinstance(frame, OutputTransportMessageUrgentFrame)
+        and frame.message.get("type") == "transcript"
+    ]
+    assert transcripts == []
+    assert ended == [(1, False)]

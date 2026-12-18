@@ -1085,6 +1085,7 @@ def test_barge_in_arriving_during_final_settlement_delivers_both_replies(
     _check_voice_barge_in(mode, source, "synthesizing_written", outcome)
 
 
+@pytest.mark.parametrize("moment", ["pre_bind", "post_bind"])
 @pytest.mark.parametrize(
     ("mode", "capture", "source"),
     [
@@ -1095,11 +1096,17 @@ def test_barge_in_arriving_during_final_settlement_delivers_both_replies(
 )
 @pytest.mark.usefixtures("fixed_session_artifacts")
 def test_barge_in_during_bind_displays_both_answers_without_leaving_audio_pending(
-    monkeypatch: pytest.MonkeyPatch, data_dir: Path, mode: str, capture: str, source: str,
+    monkeypatch: pytest.MonkeyPatch,
+    data_dir: Path,
+    mode: str,
+    capture: str,
+    source: str,
+    moment: str,
 ) -> None:
     turn = f"first-{uuid.uuid4().hex}"
     later = f"later-{turn}"
     binding, release_bind, interrupted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    bound_at_archiver = asyncio.Event()
     speaking, release_voice = asyncio.Event(), asyncio.Event()
     relayed_transcripts: list[dict[str, Any]] = []
     archivers: list[pipeline.AssistantVoiceArchiver] = []
@@ -1112,26 +1119,41 @@ def test_barge_in_during_bind_displays_both_answers_without_leaving_audio_pendin
         self: pipeline.BotTextRelay, frame: Frame,
         direction: FrameDirection = FrameDirection.DOWNSTREAM,
     ) -> None:
-        if isinstance(frame, pipeline._BindSynthesisTurnFrame) and not binding.is_set():  # pyright: ignore[reportPrivateUsage]
+        if (
+            moment == "pre_bind"
+            and isinstance(frame, pipeline._BindSynthesisTurnFrame)  # pyright: ignore[reportPrivateUsage]
+            and not binding.is_set()
+        ):
             binding.set()
             await release_bind.wait()
         if (
             isinstance(frame, OutputTransportMessageUrgentFrame)
-            and frame.message.get("type") == "transcript" and frame.message.get("text") == (S1 + S2).strip()
+            and frame.message.get("type") == "transcript"
+            and frame.message.get("text") == (S1 + S2).strip()
         ):
             relayed_transcripts.append(dict(frame.message))
         await real_push(self, frame, direction)
+        if (
+            moment == "post_bind"
+            and isinstance(frame, pipeline._BindSynthesisTurnFrame)  # pyright: ignore[reportPrivateUsage]
+            and not binding.is_set()
+        ):
+            await bound_at_archiver.wait()
+            binding.set()
+            await release_bind.wait()
 
     async def process_archive(
         self: pipeline.AssistantVoiceArchiver, frame: Frame, direction: FrameDirection,
     ) -> None:
         await real_archive(self, frame, direction)
+        if isinstance(frame, pipeline._BindSynthesisTurnFrame):  # pyright: ignore[reportPrivateUsage]
+            bound_at_archiver.set()
         if isinstance(frame, InterruptionFrame):
             archivers.append(self)
             interrupted.set()
 
     async def process_voice(self: Any, frame: Frame, direction: FrameDirection) -> None:
-        if isinstance(frame, LLMTextFrame) and frame.text == S1:
+        if moment == "pre_bind" and isinstance(frame, LLMTextFrame) and frame.text == S1:
             speaking.set()
             await release_voice.wait()
         await real_voice(self, frame, direction)
@@ -1146,11 +1168,13 @@ def test_barge_in_during_bind_displays_both_answers_without_leaving_audio_pendin
         )
         scene.gate.set()
         try:
-            await _until(speaking.is_set, "the first words at the voice")
+            if moment == "pre_bind":
+                await _until(speaking.is_set, "the first words at the voice")
             await _until(binding.is_set, "the committed reply at the bind")
             await streaming._talk_over(scene, later, source)  # pyright: ignore[reportPrivateUsage]
             await _until(interrupted.is_set, "the interruption at the archiver")
         finally:
+            bound_at_archiver.set()
             release_bind.set()
             release_voice.set()
         await _until(lambda: bool(relayed_transcripts), "the first transcript at the relay")

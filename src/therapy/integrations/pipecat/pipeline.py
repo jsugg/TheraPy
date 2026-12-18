@@ -12790,7 +12790,7 @@ class BotTextRelay(FrameProcessor):
         stream.closed = True
         if stream.renewal is not None:
             stream.renewal.cancel()
-        if self._stream is stream:
+        if self._stream is stream and stream.closing is None:
             self._stream = None
         self._dropping = True
         emit_event(
@@ -12958,10 +12958,7 @@ class BotTextRelay(FrameProcessor):
             return
         self._dropping = True
         if stream.called_off:
-            stream.closed = True
-            self._stream = None
-            await self._withdraw_uncommitted_stream(stream)
-            self._report_stream_end(stream, handed_on=False)
+            await self._join_stream_close(self._start_called_off_close(stream))
             return
         stream.cut_reason = reason
         stream.cancelled.set()
@@ -12971,6 +12968,26 @@ class BotTextRelay(FrameProcessor):
         await self._join_stream_close(
             self._start_stream_close(stream, final_text=None, reason=reason, end=end, direction=direction)
         )
+
+    def _start_called_off_close(self, stream: _ReplyStreamHandle) -> asyncio.Task[None]:
+        stream.closed = True
+        self._closing_stream = stream
+        if stream.renewal is not None:
+            stream.renewal.cancel()
+        self._own_stream_end(stream)
+        stream.closing = asyncio.create_task(self._run_called_off_close(stream))
+        return stream.closing
+
+    async def _run_called_off_close(self, stream: _ReplyStreamHandle) -> None:
+        try:
+            await self._withdraw_uncommitted_stream(stream)
+        finally:
+            if self._stream is stream and not self._tearing_down:
+                self._stream = None
+                self._begin_reply()
+            if self._closing_stream is stream and not self._tearing_down:
+                self._closing_stream = None
+            self._report_stream_end(stream, handed_on=False)
 
     async def _withdraw_uncommitted_stream(self, stream: _ReplyStreamHandle) -> None:
         if stream.reserving is not None:
@@ -13020,30 +13037,11 @@ class BotTextRelay(FrameProcessor):
         if stream.closing is not None:
             await self._join_stream_close(stream.closing)
             return
-        reason = frame.metadata.get(_STREAM_INTERRUPTED_REASON)
-        reason = reason if isinstance(reason, str) else None
-        final_text: str | None = None
-        reply_sequence = self._reply_sequence
-        if not stream.closed and reason is None:
-            pending = "".join(self._parts)
-            tail = pending[self._spoken_chars :]
-            if tail and await self._commit_segment(stream, tail, direction):
-                if not stream.closed and not self._tearing_down:
-                    await self._set_tts_language(self._reply_language or DEFAULT_LANGUAGE, direction)
-                if not stream.closed and not self._tearing_down:
-                    segment = LLMTextFrame(text=tail)
-                    segment.metadata[_STREAMED_SEGMENT] = True
-                    await self.push_frame(segment, direction)
-            final_text = pending.strip()
-        if self._tearing_down:
-            return
-        if stream.closing is not None:
-            await self._join_stream_close(stream.closing)
-            return
         if stream.closed:
             if self._stream is stream:
                 self._stream = None
             frame.skip_tts = True
+            reply_sequence = self._reply_sequence
             try:
                 await self.push_frame(frame, direction)
             finally:
@@ -13051,10 +13049,23 @@ class BotTextRelay(FrameProcessor):
                 if self._reply_sequence == reply_sequence:
                     self._begin_reply()
             return
+        reason = frame.metadata.get(_STREAM_INTERRUPTED_REASON)
+        reason = reason if isinstance(reason, str) else None
+        tail = ""
+        final_text: str | None = None
+        if reason is None:
+            pending = "".join(self._parts)
+            tail = pending[self._spoken_chars :]
+            final_text = pending.strip()
         self._timing("llm_eof", outcome=reason or "complete")
         await self._join_stream_close(
             self._start_stream_close(
-                stream, final_text=final_text, reason=reason, end=frame, direction=direction,
+                stream,
+                final_text=final_text,
+                tail=tail,
+                reason=reason,
+                end=frame,
+                direction=direction,
             )
         )
 
@@ -13063,6 +13074,7 @@ class BotTextRelay(FrameProcessor):
         stream: _ReplyStreamHandle,
         *,
         final_text: str | None,
+        tail: str = "",
         reason: str | None,
         end: LLMFullResponseEndFrame,
         direction: FrameDirection,
@@ -13074,14 +13086,69 @@ class BotTextRelay(FrameProcessor):
         if stream.renewal is not None:
             stream.renewal.cancel()
         self._own_stream_end(stream)
-        stream.closing = asyncio.create_task(self._run_stream_close(stream, final_text, reason, direction))
+        stream.closing = asyncio.create_task(
+            self._run_stream_close(stream, final_text, tail, reason, direction)
+        )
         return stream.closing
 
     async def _run_stream_close(
-        self, stream: _ReplyStreamHandle, final_text: str | None, reason: str | None,
+        self,
+        stream: _ReplyStreamHandle,
+        final_text: str | None,
+        tail: str,
+        reason: str | None,
         direction: FrameDirection,
     ) -> None:
         try:
+            end = stream.final_end
+            assert end is not None
+            if tail and reason is None and not self._tearing_down:
+                try:
+                    committed = await run_in_thread(
+                        WorkloadClass.REALTIME, self._append_stream, stream, tail
+                    )
+                except Exception as error:
+                    emit_event(
+                        "voice.reply_stream",
+                        severity=logging.ERROR,
+                        component="voice",
+                        operation="append",
+                        outcome="error",
+                        error_type=type(error).__name__,
+                        owned_failure=True,
+                        pc_id=self._pc_id,
+                    )
+                    await self._withdraw_uncommitted_stream(stream)
+                    if not self._tearing_down:
+                        await self.push_frame(
+                            _CancelSynthesisFrame(execution_id=stream.execution_id),
+                            direction,
+                        )
+                        end.skip_tts = True
+                        await self.push_frame(end, direction)
+                    return
+                if self._tearing_down:
+                    return
+                if not committed:
+                    await self._lose_stream(stream, direction)
+                    if not self._tearing_down:
+                        end.skip_tts = True
+                        await self.push_frame(end, direction)
+                    return
+                if stream.cut_reason is None and not stream.barge_in_pending:
+                    await self._set_tts_language(
+                        self._reply_language or DEFAULT_LANGUAGE, direction
+                    )
+                if (
+                    not self._tearing_down
+                    and stream.cut_reason is None
+                    and not stream.barge_in_pending
+                ):
+                    segment = LLMTextFrame(text=tail)
+                    segment.metadata[_STREAMED_SEGMENT] = True
+                    await self.push_frame(segment, direction)
+            if self._tearing_down:
+                return
             if stream.finalizing is None:
                 if stream.reserving is not None:
                     with suppress(Exception):
@@ -13110,8 +13177,6 @@ class BotTextRelay(FrameProcessor):
                 persisted = await asyncio.shield(stream.settling)
             if self._tearing_down:
                 return
-            end = stream.final_end
-            assert end is not None
             stream.handed_on = True
             await self._hand_on_stream(
                 stream, persisted, effective_reason if talked_over else reason, end, direction,
@@ -13290,11 +13355,24 @@ class BotTextRelay(FrameProcessor):
                 if stream is not None and stream.generation == generation and stream.closing is not None:
                     await self._join_stream_close(stream.closing)
                 return
+            if self._tearing_down:
+                if (
+                    generation is not None
+                    and self._reply_ended is not None
+                    and not self._cut_reports_its_end(generation)
+                ):
+                    self._stream_owned_generations.add(generation)
+                    while len(self._stream_owned_generations) > 16:
+                        self._stream_owned_generations.discard(
+                            min(self._stream_owned_generations)
+                        )
+                    self._reply_ended(generation, False)
+                return
             self._handing_on = True
             handed_on = False
             try:
                 await self._relay_frame(frame, direction)
-                handed_on = True
+                handed_on = not self._tearing_down
             finally:
                 self._handing_on = False
                 held = generation is not None and self._held_for_the_floor == generation
