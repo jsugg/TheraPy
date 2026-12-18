@@ -797,32 +797,10 @@ def test_an_unrelated_parked_note_does_not_defer_a_scans_decision(
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("bound_at", [10.0, 33.0])
-@pytest.mark.parametrize("scan_lead", [0.0, 2.0, 4.0])
 @pytest.mark.parametrize("context", ["base", "publisher", "second-note", "cross-session", "scan-departure", "covering-report"])
-@pytest.mark.parametrize(
-    ("presentation", "departure", "binding", "scan_nobody", "ack", "prune"),
-    [
-        (presentation, departure, binding, scan_nobody, ack, prune)
-        for presentation in ("nobody", "legacy", "showing")
-        for departure in ("none", "early", "late")
-        for binding in ("nobody", "legacy", "showing")
-        for scan_nobody in (False, True)
-        for ack in (False, True)
-        for prune in (False, True)
-    ],
-)
 def test_parked_binding_is_independent_of_scan_order(
     monkeypatch: pytest.MonkeyPatch,
-    presentation: str,
-    departure: str,
-    binding: str,
-    scan_nobody: bool,
-    ack: bool,
-    prune: bool,
     context: str,
-    bound_at: float,
-    scan_lead: float,
 ) -> None:
     """Compare verdicts, not identical show delivery, for both landing orders.
 
@@ -832,124 +810,194 @@ def test_parked_binding_is_independent_of_scan_order(
     """
     from therapy.voice import push
 
-    monkeypatch.setattr(push, "_LANDINGS_KEPT", 1 if prune else 1024)
+    cases: list[tuple[float, float, str, str, str, bool, bool, bool]] = [
+        (bound_at, scan_lead, presentation, departure, binding, scan_nobody, ack, prune)
+        for bound_at in (10.0, 33.0)
+        for scan_lead in (0.0, 2.0, 4.0)
+        for presentation in ("nobody", "legacy", "showing")
+        for departure in ("none", "early", "late")
+        for binding in ("nobody", "legacy", "showing")
+        for scan_nobody in (False, True)
+        for ack in (False, True)
+        for prune in (False, True)
+    ]
+    assert len(cases) == 1296
     page = "scan-page" if context == "scan-departure" else "bind-page"
-    scan_kind = "nobody" if scan_nobody else ("showing" if binding == "nobody" else binding)
 
-    def expected(scan_first: bool) -> tuple[list[float], bool, bool]:
-        # Independent policy oracle, with no ledger flags or timer inspection.
-        scanned_at = bound_at - scan_lead
-        if scan_first and scan_nobody:
-            return [scanned_at], False, False
-        if scan_first and scan_kind == "showing" and scan_lead >= T_SHOW_S:
-            return [scanned_at + T_SHOW_S], False, False
-        debt = presentation == "nobody" or departure == "early"
-        show = not debt and binding == "showing"
-        acknowledged = ack and show
-        if debt or (binding == "nobody" and bound_at < 30.0):
-            return [bound_at], False, False
-        if context == "scan-departure" and binding != "nobody" and bound_at + 1.0 < 30.0 and not acknowledged:
-            return [bound_at + 1.0], show, acknowledged
-        if show and presentation != "legacy" and not acknowledged:
-            return [bound_at + 3.0], show, acknowledged
-        return [], show, acknowledged
+    async def run_all() -> int:
+        executed = 0
+        for (
+            bound_at,
+            scan_lead,
+            presentation,
+            departure,
+            binding,
+            scan_nobody,
+            ack,
+            prune,
+        ) in cases:
+            case = (
+                context,
+                bound_at,
+                scan_lead,
+                presentation,
+                departure,
+                binding,
+                scan_nobody,
+                ack,
+                prune,
+            )
+            scan_kind = "nobody" if scan_nobody else ("showing" if binding == "nobody" else binding)
 
-    async def scenario(scan_first: bool) -> tuple[list[float], bool, bool]:
-        timers = _Timers()
-        pushes: list[float] = []
-        bind_shown = False
+            def expected(
+                scan_first: bool,
+                *,
+                bound_at: float = bound_at,
+                scan_lead: float = scan_lead,
+                presentation: str = presentation,
+                departure: str = departure,
+                binding: str = binding,
+                scan_nobody: bool = scan_nobody,
+                ack: bool = ack,
+                scan_kind: str = scan_kind,
+            ) -> tuple[list[float], bool, bool]:
+                # Independent policy oracle, with no ledger flags or timer inspection.
+                scanned_at = bound_at - scan_lead
+                if scan_first and scan_nobody:
+                    return [scanned_at], False, False
+                if scan_first and scan_kind == "showing" and scan_lead >= T_SHOW_S:
+                    return [scanned_at + T_SHOW_S], False, False
+                debt = presentation == "nobody" or departure == "early"
+                show = not debt and binding == "showing"
+                acknowledged = ack and show
+                if debt or (binding == "nobody" and bound_at < 30.0):
+                    return [bound_at], False, False
+                if context == "scan-departure" and binding != "nobody" and bound_at + 1.0 < 30.0 and not acknowledged:
+                    return [bound_at + 1.0], show, acknowledged
+                if show and presentation != "legacy" and not acknowledged:
+                    return [bound_at + 3.0], show, acknowledged
+                return [], show, acknowledged
 
-        def notify(_session: str) -> int:
-            pushes.append(timers.now - 1000.0)
-            return 1
+            async def scenario(
+                scan_first: bool,
+                *,
+                bound_at: float = bound_at,
+                scan_lead: float = scan_lead,
+                presentation: str = presentation,
+                departure: str = departure,
+                binding: str = binding,
+                ack: bool = ack,
+                prune: bool = prune,
+                scan_kind: str = scan_kind,
+            ) -> tuple[list[float], bool, bool]:
+                timers = _Timers()
+                pushes: list[float] = []
+                bind_shown = False
 
-        ledger = PushLedger(notify, clock=timers, schedule=timers.schedule)
-        scan = replace(_scanned(7), slot=_SLOT) if context == "publisher" else _scanned(7)
-        scan_attendance = _attendance(scan_kind, page if context == "scan-departure" else "scan-page")
-        bind_attendance = _attendance(binding, page)
-        ledger.land(_landing(assistant=(), provisional=True), _attendance(presentation, "presentation-page"))
-        if context in {"second-note", "cross-session", "covering-report"}:
-            note = _landing("unrelated-note", assistant=(), provisional=True)
-            if context == "cross-session":
-                note = replace(note, session_id="other-session")
-            ledger.land(note, _shown_to("unrelated-page"))
-        leaving = _SLOT if presentation == "nobody" else "presentation-page"
+                def notify(_session: str) -> int:
+                    pushes.append(timers.now - 1000.0)
+                    return 1
 
-        async def at(second: float) -> None:
-            timers.advance(second - (timers.now - 1000.0))
-            await _sent(ledger, _SLOT, scan.slot, page, "scan-page", "presentation-page")
+                ledger = PushLedger(notify, clock=timers, schedule=timers.schedule)
+                scan = replace(_scanned(7), slot=_SLOT) if context == "publisher" else _scanned(7)
+                scan_attendance = _attendance(scan_kind, page if context == "scan-departure" else "scan-page")
+                bind_attendance = _attendance(binding, page)
+                ledger.land(_landing(assistant=(), provisional=True), _attendance(presentation, "presentation-page"))
+                if context in {"second-note", "cross-session", "covering-report"}:
+                    note = _landing("unrelated-note", assistant=(), provisional=True)
+                    if context == "cross-session":
+                        note = replace(note, session_id="other-session")
+                    ledger.land(note, _shown_to("unrelated-page"))
+                leaving = _SLOT if presentation == "nobody" else "presentation-page"
 
-        await at(1.0)
-        if departure == "early":
-            ledger.departing(leaving, quiet=True)
-        scanned_at = bound_at - scan_lead
-        ticks = {bound_at}
-        if bound_at > 31.0:
-            ticks.add(31.0)
-        if scan_first:
-            ticks.add(scanned_at)
-            if scan_kind == "showing" and scan_lead >= T_SHOW_S:
-                ticks.add(scanned_at + T_SHOW_S)
-        for tick in sorted(ticks):
-            await at(tick)
-            if tick == 31.0 and departure == "late":
+                async def at(second: float) -> None:
+                    timers.advance(second - (timers.now - 1000.0))
+                    await _sent(ledger, _SLOT, scan.slot, page, "scan-page", "presentation-page")
+
+                await at(1.0)
+                if departure == "early":
+                    ledger.departing(leaving, quiet=True)
+                scanned_at = bound_at - scan_lead
+                ticks = {bound_at}
+                if bound_at > 31.0:
+                    ticks.add(31.0)
+                if scan_first:
+                    ticks.add(scanned_at)
+                    if scan_kind == "showing" and scan_lead >= T_SHOW_S:
+                        ticks.add(scanned_at + T_SHOW_S)
+                for tick in sorted(ticks):
+                    await at(tick)
+                    if tick == 31.0 and departure == "late":
+                        ledger.departing(leaving, quiet=True)
+                    if scan_first and tick == scanned_at:
+                        assert ledger.land(scan, scan_attendance)
+                        await _sent(ledger, scan.slot, "scan-page")
+                        if context == "covering-report":
+                            assert not ledger.land(_landing("ordinary-report", assistant=(7,)), scan_attendance)
+                bind_allowed = ledger.land(_landing(), bind_attendance)
+                bind_shown = bind_allowed and binding == "showing"
+                if not scan_first:
+                    assert not ledger.land(scan, scan_attendance)
+                    if context == "covering-report":
+                        assert not ledger.land(_landing("ordinary-report", assistant=(7,)), scan_attendance)
+                await _sent(ledger, _SLOT, scan.slot)
+                await at(bound_at + 0.5)
+                ledger.shown(_landing().landing_id, by="intruder")
+                if ack and bind_shown:
+                    ledger.shown(_landing().landing_id, by=page)
+                records = {
+                    s.landing.landing_id: s
+                    for slot in (_SLOT, scan.slot)
+                    for s in ledger.landings(slot)
+                    if 7 in s.landing.assistant_turn_ids
+                }
+                assert len(records) <= 1
+                acknowledged = any(record.acked for record in records.values())
+                await at(bound_at + 1.0)
+                if context == "scan-departure":
+                    ledger.departing("scan-page", quiet=True)
+                    await _sent(ledger, _SLOT, scan.slot, "scan-page")
+                await at(bound_at + 3.0)
+                if bound_at < 31.0 and departure == "late":
+                    await at(31.0)
+                    ledger.departing(leaving, quiet=True)
+                    await _sent(ledger, _SLOT, scan.slot, leaving)
+                durable_at = scanned_at if scan_first else bound_at
+                await at(durable_at + 25.0)
+                assert all(second <= durable_at + 25.0 for second in pushes), "AC-8b notifier deadline"
+                await at(bound_at + 35.0)
+                if prune:
+                    for sequence in (2, 3):
+                        ledger.land(_landing(f"pressure-{sequence}", assistant=(), provisional=True), NOBODY, age_s=100.0)
+                    assert not any(7 in s.landing.assistant_turn_ids for slot in (_SLOT, scan.slot) for s in ledger.landings(slot))
+                before_replays = list(pushes)
+                for repeat in (_landing(), scan, _landing()):
+                    assert not ledger.land(repeat, _shown_to("intruder"))
                 ledger.departing(leaving, quiet=True)
-            if scan_first and tick == scanned_at:
-                assert ledger.land(scan, scan_attendance)
-                await _sent(ledger, scan.slot, "scan-page")
-                if context == "covering-report":
-                    assert not ledger.land(_landing("ordinary-report", assistant=(7,)), scan_attendance)
-        bind_allowed = ledger.land(_landing(), bind_attendance)
-        bind_shown = bind_allowed and binding == "showing"
-        if not scan_first:
-            assert not ledger.land(scan, scan_attendance)
-            if context == "covering-report":
-                assert not ledger.land(_landing("ordinary-report", assistant=(7,)), scan_attendance)
-        await _sent(ledger, _SLOT, scan.slot)
-        await at(bound_at + 0.5)
-        ledger.shown(_landing().landing_id, by="intruder")
-        if ack and bind_shown:
-            ledger.shown(_landing().landing_id, by=page)
-        records = {s.landing.landing_id: s for slot in (_SLOT, scan.slot)
-                   for s in ledger.landings(slot) if 7 in s.landing.assistant_turn_ids}
-        assert len(records) <= 1
-        acknowledged = any(record.acked for record in records.values())
-        await at(bound_at + 1.0)
-        if context == "scan-departure":
-            ledger.departing("scan-page", quiet=True)
-            await _sent(ledger, _SLOT, scan.slot, "scan-page")
-        await at(bound_at + 3.0)
-        if bound_at < 31.0 and departure == "late":
-            await at(31.0)
-            ledger.departing(leaving, quiet=True)
-            await _sent(ledger, _SLOT, scan.slot, leaving)
-        durable_at = scanned_at if scan_first else bound_at
-        await at(durable_at + 25.0)
-        assert all(second <= durable_at + 25.0 for second in pushes), "AC-8b notifier deadline"
-        await at(bound_at + 35.0)
-        if prune:
-            for sequence in (2, 3):
-                ledger.land(_landing(f"pressure-{sequence}", assistant=(), provisional=True), NOBODY, age_s=100.0)
-            assert not any(7 in s.landing.assistant_turn_ids for slot in (_SLOT, scan.slot) for s in ledger.landings(slot))
-        before_replays = list(pushes)
-        for repeat in (_landing(), scan, _landing()):
-            assert not ledger.land(repeat, _shown_to("intruder"))
-        ledger.departing(leaving, quiet=True)
-        await ledger.close(1.0)
-        await _sent(ledger, _SLOT, scan.slot)
-        assert pushes == before_replays, "a retained canonical decision reopened"
-        assert len(pushes) <= 1
-        assert all(second <= durable_at + 25.0 for second in pushes)
-        return pushes, bind_shown, acknowledged
+                await ledger.close(1.0)
+                await _sent(ledger, _SLOT, scan.slot)
+                assert pushes == before_replays, "a retained canonical decision reopened"
+                assert len(pushes) <= 1
+                assert all(second <= durable_at + 25.0 for second in pushes)
+                return pushes, bind_shown, acknowledged
 
-    first = asyncio.run(scenario(True))
-    second = asyncio.run(scenario(False))
-    assert first == expected(True)
-    assert second == expected(False)
-    if not scan_nobody and not (scan_kind == "showing" and scan_lead >= T_SHOW_S):
-        assert first == second, "attended scan changed the binding verdict"
-    elif scan_nobody:
-        assert first == ([bound_at - scan_lead], False, False), "nobody-at-scan residual must push"
+            with monkeypatch.context() as patch:
+                patch.setattr(push, "_LANDINGS_KEPT", 1 if prune else 1024)
+                try:
+                    first = await scenario(True)
+                    second = await scenario(False)
+                    assert first == expected(True)
+                    assert second == expected(False)
+                    if not scan_nobody and not (scan_kind == "showing" and scan_lead >= T_SHOW_S):
+                        assert first == second, "attended scan changed the binding verdict"
+                    elif scan_nobody:
+                        assert first == ([bound_at - scan_lead], False, False), "nobody-at-scan residual must push"
+                except AssertionError as exc:
+                    raise AssertionError(f"failed for tuple {case!r}: {exc}") from exc
+            executed += 1
+        return executed
+
+    assert asyncio.run(run_all()) == 1296
 
 
 def test_an_aged_unrelated_scan_reaches_the_notifier_by_its_held_deadline() -> None:

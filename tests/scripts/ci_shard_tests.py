@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Deterministic node-balanced CI test sharding, disk telemetry, and coverage aggregation."""
+"""Deterministic node-balanced CI test sharding, path filtering, disk telemetry, and coverage aggregation."""
 
 from __future__ import annotations
 
 import argparse
+import ast
 import heapq
 import json
+import math
 import os
 import re
 import shutil
@@ -15,7 +17,7 @@ import sys
 import tempfile
 import threading
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import cast
 
@@ -34,6 +36,33 @@ _EXPECTED_TRACER_BY_CORE: dict[str, str] = {
 }
 
 _COV_MIN_PATTERN = re.compile(r"^\s*COV_MIN\s*(?:\?=|:=|=)\s*([0-9]+(?:\.[0-9]+)?)\s*(?:#.*)?$")
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_ZERO_SHA = "0" * 40
+
+#: Path prefixes and exact repo-relative filenames that never require running test shards.
+_DOCS_ONLY_PREFIXES: tuple[str, ...] = ("docs/", ".local/")
+_DOCS_ONLY_EXACT: frozenset[str] = frozenset({"LICENSE"})
+#: Prefixes and exact doc paths that are executable test inputs and must run tests.
+_FORCE_TEST_PREFIXES: tuple[str, ...] = (".github/",)
+_FORCE_TEST_EXACT: frozenset[str] = frozenset({
+    "docs/observability.md",
+    "docs/voice-stream-v2.md",
+})
+
+#: Files with estimated duration >= this threshold are auto-split into individual nodes
+#: when AST inspection proves they define no module/session/package/class-scoped fixtures.
+AUTO_NODE_SPLIT_THRESHOLD_S: float = 30.0
+
+_XUNIT_NON_FUNCTION_HOOKS: frozenset[str] = frozenset({
+    "setup_module",
+    "teardown_module",
+    "setup_class",
+    "teardown_class",
+    "setUpModule",
+    "tearDownModule",
+    "setUpClass",
+    "tearDownClass",
+})
 
 
 def read_canonical_cov_min(makefile: Path = REPO_ROOT / "Makefile") -> float:
@@ -44,26 +73,35 @@ def read_canonical_cov_min(makefile: Path = REPO_ROOT / "Makefile") -> float:
             return float(match.group(1))
     raise RuntimeError(f"COV_MIN not found in {makefile}")
 
+
 #: Heavy files whose parameterized nodes are scheduled individually across shards.
-#: Verified free of module/session-scoped fixtures.
+#: Verified free of module/session/package/class-scoped fixtures.
 NODE_SPLIT_FILES: frozenset[str] = frozenset({
     "tests/suites/unit/test_data_operations_explorer.py",
+    "tests/suites/integration/test_streamed_reply_barge_in_matrix.py",
     "tests/suites/integration/test_voice_turn_pipeline.py",
+    "tests/suites/integration/test_memory_wave1_contracts.py",
     "tests/suites/unit/test_data_operations_explorer_review.py",
+    "tests/suites/integration/test_immediate_memory_wave0.py",
     "tests/suites/unit/test_data_operations_explorer_closing.py",
+    "tests/suites/integration/test_streaming_reply_pipeline.py",
 })
 
-#: Measured file-level durations (seconds) from serial public CI run 48929039084.
+#: Measured file-level durations (seconds) used as cold-cache fallback weights
+#: until cached per-node timings from previous CI runs are available.
 FILE_WEIGHTS_S: dict[str, float] = {
     "tests/suites/unit/test_data_operations_explorer.py": 3964.5,
+    "tests/suites/integration/test_streamed_reply_barge_in_matrix.py": 3354.0,
     "tests/suites/integration/test_voice_turn_pipeline.py": 659.8,
+    "tests/suites/integration/test_memory_wave1_contracts.py": 393.0,
     "tests/suites/unit/test_data_operations_explorer_review.py": 357.2,
+    "tests/suites/integration/test_immediate_memory_wave0.py": 280.0,
     "tests/suites/unit/test_data_operations_explorer_closing.py": 242.7,
+    "tests/suites/integration/test_streaming_reply_pipeline.py": 219.0,
     "tests/suites/integration/test_emotion_readings_follow_the_message.py": 124.0,
     "tests/suites/integration/test_worker_supervision.py": 94.4,
     "tests/suites/integration/test_inference_synthesis.py": 89.1,
     "tests/suites/integration/test_a_late_first_reply_leaves_no_message_unanswered.py": 68.7,
-    "tests/suites/unit/test_an_answer_that_lands_is_pushed_at_most_once.py": 61.1,
     "tests/suites/integration/test_a_reply_waits_while_the_owner_holds_the_floor.py": 57.0,
     "tests/suites/integration/test_out_of_process_stall_dump.py": 56.9,
     "tests/suites/integration/test_remote_ollama_unicode.py": 48.1,
@@ -75,10 +113,11 @@ FILE_WEIGHTS_S: dict[str, float] = {
     "tests/suites/integration/test_extension_reply_dispatch.py": 33.6,
     "tests/suites/integration/test_housekeeping_in_one_worker_gives_way_to_an_owner_waiting_in_another.py": 31.3,
     "tests/suites/unit/test_verify_lanes.py": 30.2,
+    "tests/suites/unit/test_an_answer_that_lands_is_pushed_at_most_once.py": 30.0,
 }
 
 #: Relative heavy node weights inside node-split files so multi-minute searches
-#: distribute evenly across runners before fine-grained JUnit timings refine them.
+#: distribute evenly across runners before dynamic node timings refine them.
 NODE_PREFIX_WEIGHTS_S: tuple[tuple[str, float], ...] = (
     ("tests/suites/unit/test_data_operations_explorer.py::test_declared_root_exhausts_depth_one_with_all_invariants[", 160.0),
     ("tests/suites/unit/test_data_operations_explorer.py::test_field_damage_enumerates_every_populated_record_field[", 140.0),
@@ -90,6 +129,191 @@ NODE_PREFIX_WEIGHTS_S: tuple[tuple[str, float], ...] = (
     ("tests/suites/unit/test_data_operations_explorer.py::test_real_process_cuts_around_local_ack_are_reopened_offline", 70.0),
     ("tests/suites/unit/test_data_operations_explorer.py::test_each_successful_method_trace_boundary_can_actually_be_interrupted", 70.0),
 )
+
+
+def is_docs_only_path(path: str) -> bool:
+    """Return True only when a repo-relative path belongs strictly to docs/metadata."""
+    rel = path.strip()
+    while rel.startswith("./"):
+        rel = rel[2:]
+    if not rel or rel.startswith("/") or "\\" in rel:
+        return False
+    if ".." in rel.split("/"):
+        return False
+    if rel.startswith(_FORCE_TEST_PREFIXES) or rel in _FORCE_TEST_EXACT:
+        return False
+    return (
+        rel in _DOCS_ONLY_EXACT
+        or rel.startswith(_DOCS_ONLY_PREFIXES)
+        or ("/" not in rel and rel.endswith(".md"))
+    )
+
+
+def detect_changed_files(
+    base_sha: str | None,
+    head_sha: str = "HEAD",
+    *,
+    diff_mode: str = "three-dot",
+    cwd: Path = REPO_ROOT,
+) -> tuple[list[str] | None, str]:
+    """Return changed repo-relative paths between base_sha and head_sha, or None on error."""
+    if diff_mode not in {"two-dot", "three-dot"}:
+        raise ValueError(f"unsupported diff_mode: {diff_mode!r}")
+    if not base_sha or base_sha == _ZERO_SHA or _HEX_SHA_RE.fullmatch(base_sha) is None:
+        return None, f"missing, zeroed, or malformed base SHA: {base_sha!r}"
+    for rev in (base_sha, head_sha):
+        check = subprocess.run(
+            ["git", "cat-file", "-e", f"{rev}^{{commit}}"],
+            cwd=cwd,
+            capture_output=True,
+            check=False,
+        )
+        if check.returncode != 0:
+            return None, f"unreachable commit: {rev!r}"
+    diff_args = (
+        ["git", "diff", "--name-only", "--no-renames", "-z", f"{base_sha}...{head_sha}"]
+        if diff_mode == "three-dot"
+        else ["git", "diff", "--name-only", "--no-renames", "-z", base_sha, head_sha]
+    )
+    res = subprocess.run(diff_args, cwd=cwd, capture_output=True, check=False)
+    if res.returncode != 0:
+        return None, f"git diff exited {res.returncode}"
+    files = [os.fsdecode(part) for part in res.stdout.split(b"\0") if part]
+    return files, "ok"
+
+
+def should_run_tests(
+    base_sha: str | None,
+    head_sha: str = "HEAD",
+    *,
+    diff_mode: str = "three-dot",
+    cwd: Path = REPO_ROOT,
+) -> tuple[bool, str, list[str]]:
+    """Decide whether CI must execute test shards; always fails closed to True."""
+    files, reason = detect_changed_files(
+        base_sha, head_sha, diff_mode=diff_mode, cwd=cwd,
+    )
+    if files is None:
+        return True, f"fail-closed: {reason}", []
+    if not files:
+        return True, "fail-closed: empty diff", []
+    non_doc = [path for path in files if not is_docs_only_path(path)]
+    if non_doc:
+        return (
+            True,
+            f"non-doc changes ({len(non_doc)}/{len(files)}, first: {non_doc[0]})",
+            files,
+        )
+    return False, f"docs-only changes ({len(files)} file(s))", files
+
+
+def file_is_safe_to_node_split(
+    file_path: Path,
+    *,
+    repo_root: Path = REPO_ROOT,
+    _visited: set[Path] | None = None,
+) -> bool:
+    """Return True iff AST inspection proves the file has no non-function-scoped fixtures."""
+    resolved = file_path if file_path.is_absolute() else (repo_root / file_path)
+    visited: set[Path] = _visited if _visited is not None else set()
+    if resolved in visited:
+        return True
+    visited.add(resolved)
+    if not resolved.is_file():
+        return False
+    try:
+        tree = ast.parse(resolved.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return False
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name in _XUNIT_NON_FUNCTION_HOOKS:
+                return False
+            for dec in node.decorator_list:
+                if not isinstance(dec, ast.Call):
+                    continue
+                func = dec.func
+                is_fixture = (
+                    (isinstance(func, ast.Name) and func.id == "fixture")
+                    or (isinstance(func, ast.Attribute) and func.attr == "fixture")
+                )
+                if not is_fixture:
+                    continue
+                if dec.args:
+                    first = dec.args[0]
+                    if not (isinstance(first, ast.Constant) and first.value == "function"):
+                        return False
+                for kw in dec.keywords:
+                    if kw.arg is None:
+                        return False
+                    if kw.arg == "scope" and not (
+                        isinstance(kw.value, ast.Constant) and kw.value.value == "function"
+                    ):
+                        return False
+        elif isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("tests.suites."):
+            imported_path = repo_root.joinpath(*node.module.split(".")).with_suffix(".py")
+            if imported_path.is_file() and not file_is_safe_to_node_split(
+                imported_path, repo_root=repo_root, _visited=visited,
+            ):
+                return False
+    return True
+
+
+def load_timings(path: Path | None) -> dict[str, float]:
+    """Load optional per-node duration JSON ({nodeid: seconds}), falling back to {}."""
+    if path is None or not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"ci-shard: ignoring unreadable timings file {path}: {exc}", file=sys.stderr)
+        return {}
+    if not isinstance(raw, dict):
+        print(f"ci-shard: ignoring malformed timings file {path} (expected JSON object)", file=sys.stderr)
+        return {}
+    timings: dict[str, float] = {}
+    for key, value in cast(dict[object, object], raw).items():
+        if (
+            isinstance(key, str)
+            and isinstance(value, (int, float))
+            and not isinstance(value, bool)
+        ):
+            seconds = float(value)
+            if math.isfinite(seconds) and seconds >= 0.0:
+                timings[key] = seconds
+    return timings
+
+
+def manifest_files(nodeids: Sequence[str]) -> list[str]:
+    """Return unique test file paths referenced by nodeids in first-appearance order."""
+    seen: set[str] = set()
+    files: list[str] = []
+    for nodeid in nodeids:
+        file_path = nodeid.split("::", 1)[0]
+        if file_path not in seen:
+            seen.add(file_path)
+            files.append(file_path)
+    return files
+
+
+def load_manifest_files(manifest_path: Path) -> list[str]:
+    """Read the test file list from a shard manifest JSON."""
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise RuntimeError(f"manifest must be a JSON object: {manifest_path}")
+    data = cast(dict[str, object], raw)
+    raw_files = data.get("files")
+    if isinstance(raw_files, list) and all(isinstance(item, str) for item in cast(list[object], raw_files)):
+        files = cast(list[str], raw_files)
+        if files:
+            return files
+    raw_nodeids = data.get("nodeids")
+    if isinstance(raw_nodeids, list) and all(isinstance(item, str) for item in cast(list[object], raw_nodeids)):
+        files = manifest_files(cast(list[str], raw_nodeids))
+        if files:
+            return files
+    raise RuntimeError(f"manifest lists zero test files: {manifest_path}")
 
 
 def collect_nodeids(paths: Sequence[str], *, python: str = sys.executable, cwd: Path = REPO_ROOT) -> list[str]:
@@ -119,7 +343,7 @@ def collect_nodeids(paths: Sequence[str], *, python: str = sys.executable, cwd: 
         return nodeids
 
 
-def _node_weight(nodeid: str, file_count: int) -> float:
+def _static_node_weight(nodeid: str, file_count: int) -> float:
     for prefix, weight in NODE_PREFIX_WEIGHTS_S:
         if nodeid.startswith(prefix):
             return weight
@@ -130,8 +354,15 @@ def _node_weight(nodeid: str, file_count: int) -> float:
     return 1.0
 
 
-def build_shards(nodeids: Sequence[str], shard_count: int) -> list[list[str]]:
-    """Deterministically partition nodeids into `shard_count` balanced, disjoint shards."""
+def build_shard_plan(
+    nodeids: Sequence[str],
+    shard_count: int,
+    *,
+    timings: Mapping[str, float] | None = None,
+    auto_split_threshold_s: float = AUTO_NODE_SPLIT_THRESHOLD_S,
+    repo_root: Path = REPO_ROOT,
+) -> tuple[list[list[str]], list[float], set[str]]:
+    """Partition nodeids into balanced disjoint shards, returning (shards, loads_s, split_files)."""
     if shard_count < 1:
         raise ValueError("shard_count must be >= 1")
     seen: set[str] = set()
@@ -146,25 +377,50 @@ def build_shards(nodeids: Sequence[str], shard_count: int) -> list[list[str]]:
     for nodeid in ordered_unique:
         by_file[nodeid.split("::", 1)[0]].append(nodeid)
 
+    observed = timings or {}
+    split_files: set[str] = set()
     units: list[tuple[float, str, list[str]]] = []
     for file_path, nodes in sorted(by_file.items()):
-        if file_path in NODE_SPLIT_FILES:
-            count = len(nodes)
-            for nodeid in nodes:
-                units.append((_node_weight(nodeid, count), nodeid, [nodeid]))
+        count = len(nodes)
+        timed_values = [max(0.01, float(observed[n])) for n in nodes if n in observed]
+        if timed_values:
+            mean_observed = sum(timed_values) / len(timed_values)
+            per_node = [
+                max(0.01, float(observed[n])) if n in observed else mean_observed
+                for n in nodes
+            ]
+            file_weight = sum(per_node)
+        elif file_path in NODE_SPLIT_FILES:
+            per_node = [_static_node_weight(n, count) for n in nodes]
+            file_weight = sum(per_node)
         else:
-            weight = FILE_WEIGHTS_S.get(file_path, min(25.0, max(0.5, len(nodes) * 0.05)))
-            units.append((weight, file_path, nodes))
+            file_weight = FILE_WEIGHTS_S.get(file_path, min(25.0, max(0.5, count * 0.05)))
+            per_node = [max(0.05, file_weight / count) for _ in nodes]
+
+        should_split = file_path in NODE_SPLIT_FILES or (
+            count > 1
+            and file_weight >= auto_split_threshold_s
+            and file_is_safe_to_node_split(Path(file_path), repo_root=repo_root)
+        )
+        if should_split:
+            split_files.add(file_path)
+            for nodeid, weight in zip(nodes, per_node, strict=True):
+                units.append((weight, nodeid, [nodeid]))
+        else:
+            units.append((file_weight, file_path, nodes))
 
     # Longest-Processing-Time-First (LPT) with deterministic lexicographic tie-breaking.
     units.sort(key=lambda item: (-item[0], item[1]))
     heap: list[tuple[float, int]] = [(0.0, idx) for idx in range(shard_count)]
     heapq.heapify(heap)
     shards: list[list[str]] = [[] for _ in range(shard_count)]
+    loads: list[float] = [0.0 for _ in range(shard_count)]
     for weight, _key, unit_nodes in units:
         load, idx = heapq.heappop(heap)
         shards[idx].extend(unit_nodes)
-        heapq.heappush(heap, (load + weight, idx))
+        new_load = load + weight
+        loads[idx] = new_load
+        heapq.heappush(heap, (new_load, idx))
 
     # Preserve original pytest collection order inside each shard.
     rank = {nodeid: pos for pos, nodeid in enumerate(ordered_unique)}
@@ -180,6 +436,25 @@ def build_shards(nodeids: Sequence[str], shard_count: int) -> list[list[str]]:
         union.update(shard)
     if union != seen:
         raise AssertionError("shard partition union does not equal collected nodeids")
+    return shards, loads, split_files
+
+
+def build_shards(
+    nodeids: Sequence[str],
+    shard_count: int,
+    *,
+    timings: Mapping[str, float] | None = None,
+    auto_split_threshold_s: float = AUTO_NODE_SPLIT_THRESHOLD_S,
+    repo_root: Path = REPO_ROOT,
+) -> list[list[str]]:
+    """Deterministically partition nodeids into `shard_count` balanced, disjoint shards."""
+    shards, _loads, _split_files = build_shard_plan(
+        nodeids,
+        shard_count,
+        timings=timings,
+        auto_split_threshold_s=auto_split_threshold_s,
+        repo_root=repo_root,
+    )
     return shards
 
 
@@ -213,6 +488,8 @@ def verify_and_aggregate(
     cov_min: float,
     cov_xml: Path,
     expected_coverage_core: str | None = None,
+    expected_plan_path: Path | None = None,
+    write_timings_path: Path | None = None,
     coverage_bin: str | None = None,
     cwd: Path = REPO_ROOT,
 ) -> dict[str, object]:
@@ -233,6 +510,24 @@ def verify_and_aggregate(
             coverage_by_shard[int(suffix)].append(path)
     coverage_paths: list[Path] = []
     errors: list[str] = []
+    if expected_plan_path is not None:
+        if not expected_plan_path.is_file():
+            errors.append(f"missing expected-nodeids plan file: {expected_plan_path}")
+        else:
+            raw_plan = json.loads(expected_plan_path.read_text(encoding="utf-8"))
+            if not isinstance(raw_plan, list) or not all(
+                isinstance(item, str) for item in cast(list[object], raw_plan)
+            ):
+                errors.append(f"malformed expected-nodeids plan file: {expected_plan_path}")
+            else:
+                planned_set = set(cast(list[str], raw_plan))
+                if planned_set != expected:
+                    missing_from_plan = len(expected - planned_set)
+                    extra_in_plan = len(planned_set - expected)
+                    errors.append(
+                        f"expected-nodeids plan drifted from fresh collection "
+                        f"(missing={missing_from_plan}, extra={extra_in_plan})"
+                    )
     for idx in range(1, shard_count + 1):
         matches = coverage_by_shard.get(idx, [])
         if len(matches) != 1:
@@ -246,6 +541,7 @@ def verify_and_aggregate(
     seen_shards: set[int] = set()
     executed_union: set[str] = set()
     all_timings: list[tuple[float, str, str]] = []
+    node_timings: dict[str, float] = {}
     outcome_counts: dict[str, int] = defaultdict(int)
     node_outcomes_merged: dict[str, str] = {}
     cores: dict[int, dict[str, object]] = {}
@@ -318,8 +614,9 @@ def verify_and_aggregate(
             node_outcomes_merged[nodeid] = outcome
             if outcome not in _ALLOWED_PASSING_OUTCOMES:
                 errors.append(f"shard {idx}: disallowed node outcome {nodeid} outcome={outcome!r}")
-            total_s = float(cast(float | int, info.get("total_s", 0.0)))
+            total_s = max(0.0, float(cast(float | int, info.get("total_s", 0.0))))
             all_timings.append((total_s, nodeid, outcome))
+            node_timings[nodeid] = round(total_s, 4)
 
     missing_shards = sorted(set(range(1, shard_count + 1)) - seen_shards)
     if missing_shards:
@@ -360,6 +657,13 @@ def verify_and_aggregate(
     if report_res.returncode != 0:
         raise RuntimeError(f"coverage report failed (floor {cov_min}%, exit {report_res.returncode})")
 
+    if write_timings_path is not None:
+        write_timings_path.parent.mkdir(parents=True, exist_ok=True)
+        write_timings_path.write_text(
+            json.dumps(dict(sorted(node_timings.items())), indent=2) + "\n",
+            encoding="utf-8",
+        )
+
     all_timings.sort(reverse=True)
     return {
         "shards": shard_count,
@@ -368,6 +672,7 @@ def verify_and_aggregate(
         "cov_min": cov_min,
         "outcomes": dict(sorted(outcome_counts.items())),
         "node_outcomes": node_outcomes_merged,
+        "node_timings": node_timings,
         "coverage_cores": cores,
         "slowest": [
             {"nodeid": nodeid, "total_s": round(total, 2), "outcome": outcome}
@@ -443,15 +748,61 @@ def run_with_disk_monitor(
         print_disk_report("after-tests", basetemp=basetemp)
 
 
+def _write_manifest(
+    out_path: Path,
+    *,
+    shard_index: int,
+    shard_count: int,
+    total_collected: int,
+    estimated_s: float,
+    nodeids: list[str],
+) -> list[str]:
+    files = manifest_files(nodeids)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(
+        json.dumps(
+            {
+                "shard_index": shard_index,
+                "shard_count": shard_count,
+                "total_collected": total_collected,
+                "estimated_s": round(estimated_s, 2),
+                "files": files,
+                "nodeids": nodeids,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return files
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="CI test sharding and coverage aggregation.")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_changes = sub.add_parser("changes", help="Classify changed paths to decide if tests must run.")
+    p_changes.add_argument("--base", default="")
+    p_changes.add_argument("--head", default="HEAD")
+    p_changes.add_argument("--diff-mode", choices=("two-dot", "three-dot"), default="three-dot")
+    p_changes.add_argument("--github-output", type=Path, default=None)
+    p_changes.add_argument("--cwd", type=Path, default=REPO_ROOT)
 
     p_plan = sub.add_parser("plan", help="Collect tests and write one shard's nodeid manifest.")
     p_plan.add_argument("--shards", type=int, required=True)
     p_plan.add_argument("--shard", type=int, required=True)
     p_plan.add_argument("--out", type=Path, required=True)
+    p_plan.add_argument("--timings", type=Path, default=None)
     p_plan.add_argument("paths", nargs="+")
+
+    p_plan_all = sub.add_parser(
+        "plan-all",
+        help="Collect tests once and write expected-nodeids.json plus all shard manifests.",
+    )
+    p_plan_all.add_argument("--shards", type=int, required=True)
+    p_plan_all.add_argument("--out-dir", type=Path, required=True)
+    p_plan_all.add_argument("--timings", type=Path, default=None)
+    p_plan_all.add_argument("paths", nargs="+")
 
     p_agg = sub.add_parser("aggregate", help="Verify all shard reports and combine coverage.")
     p_agg.add_argument("--shards", type=int, required=True)
@@ -468,6 +819,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         choices=tuple(sorted(_EXPECTED_TRACER_BY_CORE)),
         default=None,
     )
+    p_agg.add_argument("--expected-plan", type=Path, default=None)
+    p_agg.add_argument("--write-timings", type=Path, default=None)
     p_agg.add_argument("--cov-xml", type=Path, default=Path("coverage.xml"))
     p_agg.add_argument("paths", nargs="+")
 
@@ -478,9 +831,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_run = sub.add_parser("run", help="Run a test command with periodic disk/inode telemetry.")
     p_run.add_argument("--interval-s", type=float, default=120.0)
     p_run.add_argument("--basetemp", type=Path, default=None)
+    p_run.add_argument("--manifest-files", type=Path, default=None)
     p_run.add_argument("cmd", nargs=argparse.REMAINDER)
 
     args = parser.parse_args(argv)
+    if args.command == "changes":
+        run_tests, reason, _files = should_run_tests(
+            args.base, args.head, diff_mode=args.diff_mode, cwd=args.cwd,
+        )
+        flag = "true" if run_tests else "false"
+        print(f"ci-changes: run_tests={flag} ({reason})", flush=True)
+        if args.github_output is not None:
+            args.github_output.parent.mkdir(parents=True, exist_ok=True)
+            with args.github_output.open("a", encoding="utf-8") as handle:
+                handle.write(f"run_tests={flag}\n")
+        return 0
     if args.command == "disk-report":
         print_disk_report(args.label, basetemp=args.basetemp)
         return 0
@@ -490,6 +855,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             cmd = cmd[1:]
         if not cmd:
             parser.error("run requires a command after --")
+        if args.manifest_files is not None:
+            cmd.extend(load_manifest_files(args.manifest_files))
         return run_with_disk_monitor(cmd, interval_s=float(args.interval_s), basetemp=args.basetemp)
     if args.command == "plan":
         shard_num = int(args.shard)
@@ -497,26 +864,55 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not 1 <= shard_num <= shard_total:
             parser.error(f"--shard must be between 1 and {shard_total}")
         nodeids = collect_nodeids(args.paths)
-        shards = build_shards(nodeids, shard_total)
-        selected: list[str] = shards[shard_num - 1]
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(
-            json.dumps(
-                {
-                    "shard_index": shard_num,
-                    "shard_count": shard_total,
-                    "total_collected": len(nodeids),
-                    "nodeids": selected,
-                },
-                indent=2,
-            )
-            + "\n",
+        timings = load_timings(args.timings)
+        shards, loads, _split_files = build_shard_plan(nodeids, shard_total, timings=timings)
+        selected = shards[shard_num - 1]
+        files = _write_manifest(
+            args.out,
+            shard_index=shard_num,
+            shard_count=shard_total,
+            total_collected=len(nodeids),
+            estimated_s=loads[shard_num - 1],
+            nodeids=selected,
+        )
+        print(
+            f"ci-shard: shard {shard_num}/{shard_total} selected {len(selected)} of {len(nodeids)} "
+            f"nodes across {len(files)} file(s) (est {loads[shard_num - 1]:.1f}s)",
+            flush=True,
+        )
+        return 0
+    if args.command == "plan-all":
+        shard_total = int(args.shards)
+        if shard_total < 1:
+            parser.error("--shards must be >= 1")
+        nodeids = collect_nodeids(args.paths)
+        timings = load_timings(args.timings)
+        shards, loads, split_files = build_shard_plan(nodeids, shard_total, timings=timings)
+        out_dir: Path = args.out_dir
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "expected-nodeids.json").write_text(
+            json.dumps(nodeids, indent=2) + "\n",
             encoding="utf-8",
         )
         print(
-            f"ci-shard: shard {shard_num}/{shard_total} selected {len(selected)} of {len(nodeids)} nodes",
+            f"ci-shard: planned {len(nodeids)} nodes into {shard_total} shards "
+            f"(timings={len(timings)}, node_split_files={len(split_files)})",
             flush=True,
         )
+        for idx, shard_nodes in enumerate(shards, start=1):
+            files = _write_manifest(
+                out_dir / f"manifest-{idx}.json",
+                shard_index=idx,
+                shard_count=shard_total,
+                total_collected=len(nodeids),
+                estimated_s=loads[idx - 1],
+                nodeids=shard_nodes,
+            )
+            print(
+                f"  shard {idx}/{shard_total}: {len(shard_nodes)} nodes, "
+                f"{len(files)} files, est {loads[idx - 1]:.1f}s",
+                flush=True,
+            )
         return 0
     if args.command == "aggregate":
         cov_min = (
@@ -532,8 +928,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             cov_min=cov_min,
             cov_xml=args.cov_xml,
             expected_coverage_core=args.require_coverage_core,
+            expected_plan_path=args.expected_plan,
+            write_timings_path=args.write_timings,
         )
-        printable = {key: value for key, value in summary.items() if key != "node_outcomes"}
+        printable = {
+            key: value
+            for key, value in summary.items()
+            if key not in {"node_outcomes", "node_timings"}
+        }
         print("=== CI shard verification summary ===", flush=True)
         print(json.dumps(printable, indent=2), flush=True)
         return 0

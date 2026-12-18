@@ -72,12 +72,33 @@ def split_shell_alias(public_path: str) -> tuple[str, str] | None:
     return match[1], match[2]
 
 
+def _shell_vendor_root(root: Path, vendor_root: Path | None = None) -> Path:
+    """Resolve where immutable /vendor/vad/ blobs are stored.
+
+    Deployments keep them under `<root>/vendor-blobs`. Isolated test runs may
+    point `THERAPY_SHELL_VENDOR_CACHE_DIR` at one shared content-addressed
+    directory so throwaway data dirs do not rewrite the same ~16 MB assets.
+    """
+    if vendor_root is not None:
+        return vendor_root
+    shared = os.environ.get("THERAPY_SHELL_VENDOR_CACHE_DIR")
+    if shared:
+        return Path(shared)
+    return root / "vendor-blobs"
+
+
 class ShellManifestArchive:
     """Keep version-pinned assets readable across process deployments."""
 
-    def __init__(self, root: Path, *, accounts_enabled: bool) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        accounts_enabled: bool,
+        vendor_root: Path | None = None,
+    ) -> None:
         self._directory = root / ("accounts" if accounts_enabled else "legacy")
-        self._vendor_directory = root / "vendor-blobs"
+        self._vendor_directory = _shell_vendor_root(root, vendor_root)
 
     def persist(self, manifest: ShellManifest) -> None:
         self._directory.mkdir(parents=True, exist_ok=True)
