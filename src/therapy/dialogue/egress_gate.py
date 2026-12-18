@@ -600,6 +600,7 @@ class EgressHoldbackGate:
         on_speculative_disposition: SpeculativeDispositionCallback | None = None,
         disposition_callback_timeout_s: float | None = None,
         confirm_release: ReleaseConfirmer | None = None,
+        rollback_release: Callable[[int], Awaitable[None] | None] | None = None,
     ) -> None:
         self._dispatch = dispatch
         self._stream_attempt = stream_attempt
@@ -612,6 +613,7 @@ class EgressHoldbackGate:
         self._tail_regen_timeout_s = tail_regen_timeout_s
         self._max_speculative_chars = min(max_speculative_chars, MAX_SPECULATIVE_CHARS)
         self._confirm_release = confirm_release
+        self._rollback_release = rollback_release
         self._on_disposition = on_speculative_disposition
         self._disposition_callback_timeout_s = disposition_callback_timeout_s
         self._active_slots: list[_SpeculativeSlot] = []
@@ -651,6 +653,7 @@ class EgressHoldbackGate:
     async def _refresh_dispatch(self, attempt: Literal[1, 2]) -> ReplyDispatch | None:
         refreshed = await invoke_dispatch_refresh(self._refresh, attempt)
         if refreshed is not None:
+            self._turn_safety_action |= refreshed.override.safety_action
             self._latch_qualification_requirement(refreshed)
         return refreshed
 
@@ -1789,6 +1792,41 @@ class EgressHoldbackGate:
         result = self._confirm_release(text, index)
         return await result if inspect.isawaitable(result) else result
 
+    async def _invoke_rollback_release(self, index: int) -> None:
+        if self._rollback_release is not None:
+            result = self._rollback_release(index)
+            if inspect.isawaitable(result):
+                await result
+
+    async def _opening_release_decline(
+        self, dispatch: ReplyDispatch, refreshed: ReplyDispatch, text: str,
+        s1_policy_revision: str, binding: SpeculativeBinding | None,
+    ) -> str | None:
+        if abort_draft_prefix(refreshed, text):
+            return "prefix_aborted"
+        if not await self._invoke_confirm_release(text, 0):
+            return "release_declined"
+        if self._confirm_release is None:
+            return None
+        try:
+            stable, refreshed_post, runtime = await self._policy_is_stable(dispatch, 1)
+            aborted = refreshed_post is not None and abort_draft_prefix(refreshed_post, text)
+            if (
+                stable and refreshed_post is not None and not self._turn_safety_action
+                and runtime.policy_revision == s1_policy_revision
+                and not self._missing_lexical_aborter(refreshed_post) and not aborted
+                and (binding is None or (
+                    runtime.voice == binding.voice and runtime.language == binding.language
+                    and runtime.route_stamp == binding.route_stamp
+                ))
+            ):
+                return None
+        except BaseException:
+            await self._invoke_rollback_release(0)
+            raise
+        await self._invoke_rollback_release(0)
+        return "prefix_aborted" if aborted else "policy_changed"
+
     async def _drain_and_finalize_whole(
         self,
         dispatch: ReplyDispatch,
@@ -2240,7 +2278,9 @@ class EgressHoldbackGate:
                 return
 
             try:
-                aborted_s1 = abort_draft_prefix(refreshed, s1_text)
+                decline_reason = await self._opening_release_decline(
+                    dispatch, refreshed, s1_text, s1_policy_revision, s1_delivered_binding,
+                )
             except Exception:
                 discard_err = await self._discard_resolved_binding(
                     s1_delivered_binding, "gate_failed",
@@ -2248,7 +2288,8 @@ class EgressHoldbackGate:
                 if discard_err is not None:
                     yield discard_err
                 raise
-            if aborted_s1:
+            safety_action |= self._turn_safety_action
+            if decline_reason == "prefix_aborted" and not safety_action:
                 try:
                     await _cancel_task(cast("asyncio.Task[object]", pump_task))
                 finally:
@@ -2279,15 +2320,15 @@ class EgressHoldbackGate:
                         yield event
                 return
 
-            if not await self._invoke_confirm_release(s1_text, 0):
-                discard = await self._discard_slot(s1_slot, "release_declined")
+            if decline_reason is not None:
+                discard = await self._discard_slot(s1_slot, decline_reason)
                 if discard is not None:
                     yield discard
                 async with contextlib.aclosing(
                     self._drain_and_finalize_whole(
                         dispatch, queue, pump_task, s1_text=s1_text, tail_chunks=tail_chunks,
                         stream_done=stream_done, spec_slot=None, attempt_token=attempt_token,
-                        safety_action=safety_action,
+                        safety_action=safety_action | self._turn_safety_action,
                     )
                 ) as held:
                     async for event in held:
@@ -2319,7 +2360,7 @@ class EgressHoldbackGate:
                     text=s1_text,
                     attempt=1,
                     truncated=False,
-                    safety_action=s1_safety,
+                    safety_action=s1_safety | self._turn_safety_action,
                 )
                 return
 
@@ -2398,7 +2439,7 @@ class EgressHoldbackGate:
                     attempt=1,
                     truncated=True,
                     reason="policy_changed",
-                    safety_action=s1_safety,
+                    safety_action=s1_safety | self._turn_safety_action,
                 )
                 return
 
@@ -2425,7 +2466,7 @@ class EgressHoldbackGate:
                     attempt=1,
                     truncated=True,
                     reason="policy_changed",
-                    safety_action=s1_safety,
+                    safety_action=s1_safety | self._turn_safety_action,
                 )
                 return
 
@@ -2434,7 +2475,7 @@ class EgressHoldbackGate:
                     text=s1_text,
                     attempt=1,
                     truncated=False,
-                    safety_action=s1_safety,
+                    safety_action=s1_safety | self._turn_safety_action,
                 )
                 return
 
@@ -2450,7 +2491,7 @@ class EgressHoldbackGate:
                 else:
                     whole_result = ReplyQualification(True)
                 self._turn_safety_action |= whole_result.safety_action
-                whole_safety = s1_safety or self._turn_safety_action
+                whole_safety = s1_safety | self._turn_safety_action
                 stable_post, refreshed_post, runtime_post = await self._policy_is_stable(
                     dispatch, 1,
                 )
@@ -2469,7 +2510,7 @@ class EgressHoldbackGate:
                         attempt=1,
                         truncated=True,
                         reason="policy_changed",
-                        safety_action=whole_safety,
+                        safety_action=whole_safety | self._turn_safety_action,
                     )
                     return
                 if whole_result.replacement and whole_result.replacement.strip():
@@ -2512,7 +2553,7 @@ class EgressHoldbackGate:
                                 attempt=1,
                                 truncated=True,
                                 reason="policy_changed",
-                                safety_action=whole_safety or self._turn_safety_action,
+                                safety_action=whole_safety | self._turn_safety_action,
                             )
                             return
                         if (
@@ -2533,7 +2574,8 @@ class EgressHoldbackGate:
                                     yield discard_s2
                                 yield ReleaseComplete(
                                     text=s1_text, attempt=1, truncated=True,
-                                    reason="policy_changed", safety_action=whole_safety,
+                                    reason="policy_changed",
+                                    safety_action=whole_safety | self._turn_safety_action,
                                 )
                                 return
                             tail_remainder = tail_text[len(s2_text) :].strip()
@@ -2569,7 +2611,7 @@ class EgressHoldbackGate:
                                         attempt=1,
                                         truncated=True,
                                         reason="policy_changed",
-                                        safety_action=whole_safety,
+                                        safety_action=whole_safety | self._turn_safety_action,
                                     )
                                     return
                                 if abort_draft_prefix(refreshed_rem, full_draft) or (
@@ -2581,14 +2623,14 @@ class EgressHoldbackGate:
                                         attempt=1,
                                         truncated=True,
                                         reason="prefix_aborted",
-                                        safety_action=whole_safety,
+                                        safety_action=whole_safety | self._turn_safety_action,
                                     )
                                     return
                                 if not await self._invoke_confirm_release(tail_remainder, 2):
                                     yield ReleaseComplete(
                                         text=_join_prefix_and_tail(s1_text, s2_text),
                                         attempt=1, truncated=True, reason="policy_changed",
-                                        safety_action=whole_safety,
+                                        safety_action=whole_safety | self._turn_safety_action,
                                     )
                                     return
                                 yield ReleaseSegment(
@@ -2606,7 +2648,7 @@ class EgressHoldbackGate:
                                 text=full_draft,
                                 attempt=1,
                                 truncated=False,
-                                safety_action=whole_safety,
+                                safety_action=whole_safety | self._turn_safety_action,
                             )
                             return
                     else:
@@ -2639,7 +2681,7 @@ class EgressHoldbackGate:
                             attempt=1,
                             truncated=True,
                             reason="policy_changed",
-                            safety_action=whole_safety or self._turn_safety_action,
+                            safety_action=whole_safety | self._turn_safety_action,
                         )
                         return
                     if abort_draft_prefix(s2_dispatch, full_draft) or (
@@ -2650,7 +2692,8 @@ class EgressHoldbackGate:
                         if not await self._invoke_confirm_release(tail_text, 1):
                             yield ReleaseComplete(
                                 text=s1_text, attempt=1, truncated=True,
-                                reason="policy_changed", safety_action=whole_safety,
+                                reason="policy_changed",
+                                safety_action=whole_safety | self._turn_safety_action,
                             )
                             return
                         yield ReleaseSegment(
@@ -2668,7 +2711,7 @@ class EgressHoldbackGate:
                             text=full_draft,
                             attempt=1,
                             truncated=False,
-                            safety_action=whole_safety,
+                            safety_action=whole_safety | self._turn_safety_action,
                         )
                         return
 
@@ -2704,7 +2747,7 @@ class EgressHoldbackGate:
                     reason="provider_unavailable"
                     if isinstance(exc, (InferenceRouteUnavailable, ProviderQuotaOrAuthError))
                     else "tail_failed",
-                    safety_action=s1_safety or self._turn_safety_action,
+                    safety_action=s1_safety | self._turn_safety_action,
                 )
                 return
             raise
@@ -2757,7 +2800,19 @@ class EgressHoldbackGate:
                 )
             ]
 
-        s2_prime = await self._collect_tail(tail_dispatch, deadline=regen_deadline)
+        try:
+            s2_prime = await self._collect_tail(tail_dispatch, deadline=regen_deadline)
+        except TimeoutError:
+            raise
+        except Exception as exc:
+            if _is_fatal_store_conflict(exc):
+                raise
+            return [
+                ReleaseComplete(
+                    text=s1_text, attempt=1, truncated=True,
+                    reason="tail_regen_failed", safety_action=tail_safety | self._turn_safety_action,
+                )
+            ]
         s2_prime_clean = s2_prime.strip()
         if not s2_prime_clean:
             return [
@@ -2977,27 +3032,17 @@ class EgressHoldbackGate:
                     safety_action=s1_safety or self._turn_safety_action,
                 )
             ]
-        except Exception as exc:
-            if _is_fatal_store_conflict(exc):
-                raise
-            events = [
-                ReleaseComplete(
-                    text=s1_text,
-                    attempt=1,
-                    truncated=True,
-                    reason="tail_regen_failed",
-                    safety_action=s1_safety or self._turn_safety_action,
-                )
-            ]
         for event in events:
             if isinstance(event, ReleaseSegment) and not await self._invoke_confirm_release(
                 event.text, event.segment_index,
             ):
                 yield ReleaseComplete(
                     text=s1_text, attempt=1, truncated=True,
-                    reason="policy_changed", safety_action=event.safety_action,
+                    reason="policy_changed", safety_action=event.safety_action or self._turn_safety_action,
                 )
                 return
+            if isinstance(event, ReleaseComplete) and self._turn_safety_action:
+                event = replace(event, safety_action=True)
             yield event
 
     async def _collect_tail(

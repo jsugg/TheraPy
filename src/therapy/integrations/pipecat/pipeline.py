@@ -217,6 +217,8 @@ from therapy import extensions, llm_defaults
 from therapy.dialogue.dispatch import (
     QualifiedReply,
     ReplyDispatch,
+    abort_draft_prefix,
+    draft_prefix_aborters,
     qualified_reply_outcome,
     reply_fallback,
     resolve_reply_dispatch,
@@ -484,7 +486,7 @@ _GATE_TRUNCATION_INTERRUPTED_REASON: Final[dict[str, str | None]] = {
     "prefix_aborted": None,
     "tail_regen_unavailable": None,
     "tail_regen_timeout": None,
-    "tail_regen_failed": None,
+    "tail_regen_failed": "error",
     "tail_regen_unverified": None,
     "tail_regen_empty": None,
     "tail_regen_aborted": None,
@@ -5058,7 +5060,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         def accepted(
             _: str, characters: int, cost: float | None, request_id: str | None,
         ) -> None:
-            if account is not None:
+            if account is not None and _has_tts_usage_recorder():
                 on_accepted(TTSUsageReport(
                     account_id=account, attempt_id=attempt_id,
                     provider="elevenlabs" if external else "kokoro",
@@ -11178,83 +11180,90 @@ class _ForegroundReplyFinalizer(FrameProcessor):
         key: str | None = None
         safety_action = False
         end: _GuardedStreamEnd | None = None
+        whole_segments: tuple[tuple[str, _PreparedPCM | None], ...] = ()
         try:
-            async with aclosing(stream(deadline)) as events:
-                async for event in events:
-                    if isinstance(event, _GuardedStreamEnd):
-                        end = event
-                        break
-                    async with self._turn_lock:
-                        if self.dispatch_epoch != epoch or self._guarded_task is not asyncio.current_task():
-                            return
-                        if isinstance(event, _GuardedStreamStart):
-                            started = self._response_started = True
-                            key = event.key
-                            start = self.stamped_start(LLMFullResponseStartFrame())
-                            start.metadata[_GUARDED_REPLY_KEY] = key
-                            if event.gated:
-                                start.metadata[_GATED_STREAM] = True
-                                start.metadata[_GATED_STREAM_HANDLE] = event.stream_handle
-                                start.metadata[_GATED_LANGUAGE] = event.language
-                            await self.push_frame(start)
-                        else:
-                            if event.text.strip():
-                                self._has_text = True
-                                self._last_provider_text_at = time.monotonic()
-                                self._arm_deadline()
-                            safety_action |= event.safety_action
-                            segment = LLMTextFrame(text=event.text)
-                            if event.gated:
-                                segment.metadata.update({
-                                    _GATED_SEGMENT: True,
-                                    _GATED_PRECOMMITTED: event.precommitted,
-                                    _PRE_SYNTHESIZED_PCM: event.pcm,
-                                    _SEGMENT_PREVIOUS_TEXT: event.previous_text,
-                                    _SAFETY_ACTION: event.safety_action,
-                                })
-                            await self.push_frame(segment)
-        except Exception:
-            end = None
-        async with self._turn_lock:
-            if self.dispatch_epoch != epoch or self._guarded_task is not asyncio.current_task():
-                return
-            if end is None:
-                if started:
-                    end = _GuardedStreamEnd("", key, safety_action, interrupted_reason="error")
-                else:
-                    reply, key = fallback_reply()
-                    end = _GuardedStreamEnd(reply.text, key, reply.safety_action, hold_whole=True)
-            self._guarded_task = None
-            self._guarded_fallback = None
-            self._active = False
-            self._active_user_pseq = None
-            self._idle_event.set()
-            self._cancel_deadline()
-            if end.truncation_reason is not None:
-                emit_event(
-                    "voice.reply_gate_truncated", component="voice", operation="reply",
-                    outcome=end.truncation_reason,
-                )
-            if not started:
-                start = self.stamped_start(LLMFullResponseStartFrame())
-                start.metadata.update({
-                    _HOLD_WHOLE_REPLY: end.hold_whole, _GUARDED_REPLY_KEY: end.key,
-                    _SAFETY_ACTION: end.safety_action,
-                })
-                _reply_timing("qualifier_done", capture_mode=start.metadata.get(_REPLY_CAPTURE_MODE))
-                await self.push_frame(start)
-                await self.push_frame(LLMTextFrame(text=end.text))
-            terminal = self._retired(LLMFullResponseEndFrame())
-            terminal.metadata[_GUARDED_REPLY_KEY] = end.key
-            terminal.metadata[_SAFETY_ACTION] = end.safety_action or safety_action
-            if started and end.interrupted_reason is not None:
-                terminal.skip_tts = True
-                terminal.metadata[_STREAM_INTERRUPTED_REASON] = end.interrupted_reason
-            elif started:
-                terminal.metadata[_STREAM_FINAL_TEXT] = end.text
-            elif end.whole_segments:
-                terminal.metadata[_WHOLE_PRE_SYNTHESIZED_SEGMENTS] = end.whole_segments
-            await asyncio.shield(self.push_frame(terminal))
+            try:
+                async with aclosing(stream(deadline)) as events:
+                    async for event in events:
+                        if isinstance(event, _GuardedStreamEnd):
+                            end = event
+                            whole_segments = event.whole_segments
+                            break
+                        async with self._turn_lock:
+                            if self.dispatch_epoch != epoch or self._guarded_task is not asyncio.current_task():
+                                return
+                            if isinstance(event, _GuardedStreamStart):
+                                started = self._response_started = True
+                                key = event.key
+                                start = self.stamped_start(LLMFullResponseStartFrame())
+                                start.metadata[_GUARDED_REPLY_KEY] = key
+                                if event.gated:
+                                    start.metadata[_GATED_STREAM] = True
+                                    start.metadata[_GATED_STREAM_HANDLE] = event.stream_handle
+                                    start.metadata[_GATED_LANGUAGE] = event.language
+                                await self.push_frame(start)
+                            else:
+                                if event.text.strip():
+                                    self._has_text = True
+                                    self._last_provider_text_at = time.monotonic()
+                                    self._arm_deadline()
+                                safety_action |= event.safety_action
+                                segment = LLMTextFrame(text=event.text)
+                                if event.gated:
+                                    segment.metadata.update({
+                                        _GATED_SEGMENT: True,
+                                        _GATED_PRECOMMITTED: event.precommitted,
+                                        _PRE_SYNTHESIZED_PCM: event.pcm,
+                                        _SEGMENT_PREVIOUS_TEXT: event.previous_text,
+                                        _SAFETY_ACTION: event.safety_action,
+                                    })
+                                await self.push_frame(segment)
+            except Exception:
+                end = None
+            async with self._turn_lock:
+                if self.dispatch_epoch != epoch or self._guarded_task is not asyncio.current_task():
+                    return
+                if end is None:
+                    if started:
+                        end = _GuardedStreamEnd("", key, safety_action, interrupted_reason="error")
+                    else:
+                        reply, key = fallback_reply()
+                        end = _GuardedStreamEnd(reply.text, key, reply.safety_action, hold_whole=True)
+                self._guarded_task = None
+                self._guarded_fallback = None
+                self._active = False
+                self._active_user_pseq = None
+                self._idle_event.set()
+                self._cancel_deadline()
+                if end.truncation_reason is not None:
+                    emit_event(
+                        "voice.reply_gate_truncated", component="voice", operation="reply",
+                        outcome=end.truncation_reason,
+                    )
+                if not started:
+                    start = self.stamped_start(LLMFullResponseStartFrame())
+                    start.metadata.update({
+                        _HOLD_WHOLE_REPLY: end.hold_whole, _GUARDED_REPLY_KEY: end.key,
+                        _SAFETY_ACTION: end.safety_action,
+                    })
+                    _reply_timing("qualifier_done", capture_mode=start.metadata.get(_REPLY_CAPTURE_MODE))
+                    await self.push_frame(start)
+                    await self.push_frame(LLMTextFrame(text=end.text))
+                terminal = self._retired(LLMFullResponseEndFrame())
+                terminal.metadata[_GUARDED_REPLY_KEY] = end.key
+                terminal.metadata[_SAFETY_ACTION] = end.safety_action or safety_action
+                if started and end.interrupted_reason is not None:
+                    terminal.skip_tts = True
+                    terminal.metadata[_STREAM_INTERRUPTED_REASON] = end.interrupted_reason
+                elif started:
+                    terminal.metadata[_STREAM_FINAL_TEXT] = end.text
+                elif end.whole_segments:
+                    terminal.metadata[_WHOLE_PRE_SYNTHESIZED_SEGMENTS] = end.whole_segments
+                await asyncio.shield(self.push_frame(terminal))
+                if not started and end.whole_segments:
+                    whole_segments = ()
+        finally:
+            _discard_whole_pcm(whole_segments)
 
     async def _finish_guarded_reply(
         self, epoch: int, generate: Callable[[float], Awaitable[tuple[QualifiedReply, str | None]]],
@@ -11831,6 +11840,20 @@ class _PreparedPCM:
     language: str
     attempt_id: str | None = None
     previous_text: str | None = None
+    on_settle: Callable[[bool], None] | None = None
+
+
+def _discard_whole_pcm(segments: Iterable[tuple[str, _PreparedPCM | None]]) -> None:
+    for _, pcm in segments:
+        if pcm is not None and pcm.on_settle is not None:
+            pcm.on_settle(False)
+
+
+def _take_whole_segments(frame: LLMFullResponseEndFrame) -> tuple[tuple[str, _PreparedPCM | None], ...]:
+    return cast(
+        "tuple[tuple[str, _PreparedPCM | None], ...]",
+        frame.metadata.pop(_WHOLE_PRE_SYNTHESIZED_SEGMENTS, ()),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -12568,6 +12591,7 @@ class _ReplyStreamHandle:
 
     safety_action: bool = False
     reserved_ready: bool = False
+    gated: bool = False
 
     @property
     def called_off(self) -> bool:
@@ -12765,6 +12789,7 @@ class BotTextRelay(FrameProcessor):
         lease_renew_s: float = ACTIVE_REPLY_STREAM_LEASE_S / 4,
         floor_holds: Callable[[], bool] = lambda: False,
         on_stream_progress: Callable[[], None] = lambda: None,
+        stream_played_audio: Callable[[str], bool] | None = None,
     ) -> None:
         _initialize_frame_processor(self)
         self._may_stream_capture = may_stream_capture
@@ -12772,6 +12797,7 @@ class BotTextRelay(FrameProcessor):
         self._floor_holds = floor_holds
         #: A released reply progressed: a segment committed or its lease renewed.
         self._on_stream_progress = on_stream_progress
+        self._stream_played_audio = stream_played_audio
         self._reply_streams = reply_streams
         self._lease_renew_s = lease_renew_s
         #: Whether the reply in flight may stream, decided at its start.
@@ -12809,9 +12835,9 @@ class BotTextRelay(FrameProcessor):
         #: queued, being recorded or being handed on (False).
         self._reply_ended = reply_ended
         #: Ends of requested replies queued here, by generation, in arrival order.
-        self._ends_queued: list[int] = []
+        self._ends_queued: list[LLMFullResponseEndFrame] = []
         #: For each interruption queued here, the ends queued ahead of it.
-        self._ends_ahead_of: dict[int, tuple[int, ...]] = {}
+        self._ends_ahead_of: dict[int, tuple[LLMFullResponseEndFrame, ...]] = {}
         #: Awaited on this loop just before a reply is stored, under that reply's
         #: boundary: where a test seam can hold a written, uncommitted reply.
         self._before_record = before_record
@@ -12968,6 +12994,7 @@ class BotTextRelay(FrameProcessor):
         stream = _ReplyStreamHandle(
             generation=generation, execution_id=f"stream:{self._pc_id}:{uuid.uuid4().hex}",
             opening=opening, requested_voice=requested_voice if isinstance(requested_voice, str) else None,
+            gated=True,
         )
         self._pending_gated_stream = stream
         reserving = asyncio.ensure_future(
@@ -12990,6 +13017,15 @@ class BotTextRelay(FrameProcessor):
                 await self._withdraw_uncommitted_stream(stream)
             if reserving.done():
                 stream.reserving = None
+
+    async def withdraw_gated_reservation(self, stream: _ReplyStreamHandle) -> None:
+        if stream is self._pending_gated_stream:
+            self._pending_gated_stream = None
+            stream.closed = True
+            stream.cancelled.set()
+            if stream.renewal is not None:
+                stream.renewal.cancel()
+            await self._withdraw_uncommitted_stream(stream)
 
     async def commit_gated_segment(self, stream: _ReplyStreamHandle, text: str) -> bool:
         if stream.closed or stream.barge_in_pending or stream.called_off or stream.lost:
@@ -13107,17 +13143,25 @@ class BotTextRelay(FrameProcessor):
                 self._bind_canonical_key(frame)
                 if (
                     isinstance(frame, LLMFullResponseEndFrame)
-                    and (generation := _reply_generation(frame)) is not None
+                    and (
+                        _reply_generation(frame) is not None
+                        or _WHOLE_PRE_SYNTHESIZED_SEGMENTS in frame.metadata
+                    )
                 ):
-                    self._ends_queued.append(generation)
+                    self._ends_queued.append(frame)
         await super().queue_frame(frame, direction, callback)
 
     def _report_flushed_ends(self, interruption: InterruptionFrame) -> None:
         """The ends this interruption flushed, never started, are cut off."""
-        for generation in self._ends_ahead_of.pop(id(interruption), ()):
-            if generation in self._ends_queued:
-                self._ends_queued.remove(generation)
-                if self._reply_ended is not None and not self._cut_reports_its_end(generation):
+        for end in self._ends_ahead_of.pop(id(interruption), ()):
+            if end in self._ends_queued:
+                self._ends_queued.remove(end)
+                _discard_whole_pcm(_take_whole_segments(end))
+                generation = _reply_generation(end)
+                if (
+                    generation is not None and self._reply_ended is not None
+                    and not self._cut_reports_its_end(generation)
+                ):
                     self._reply_ended(generation, False)
 
     async def _record(self, text: str, end: LLMFullResponseEndFrame) -> RecordedReply:
@@ -13356,14 +13400,18 @@ class BotTextRelay(FrameProcessor):
                 or stream.barge_in_pending or not stream.released
             ):
                 return
-            self._pending_gated_stream = None
-            self._stream = stream
         segment = LLMTextFrame(text=opening)
         if stream is not None:
             segment.metadata[_STREAMED_SEGMENT] = True
         if prepared is not None:
             segment.metadata[_PRE_SYNTHESIZED_PCM] = prepared
         await self.push_frame(segment, direction)
+        if gated:
+            assert stream is not None
+            if stream is not self._pending_gated_stream or stream.closed or stream.barge_in_pending:
+                return
+            self._pending_gated_stream = None
+            self._stream = stream
         if stream is not None:
             self._on_stream_progress()
         # The hold is over: everything since the model's first word was this
@@ -13629,13 +13677,24 @@ class BotTextRelay(FrameProcessor):
                 raise
 
     async def _cut_stream(self, reason: str, direction: FrameDirection) -> None:
-        if (pending := self._pending_gated_stream) is not None:
+        pending = self._pending_gated_stream
+        active = self._stream
+        if pending is not None or (
+            active is not None and active.gated and not active.closed
+            and reason in ("barge_in", "interrupted")
+            and self._stream_played_audio is not None
+            and not self._stream_played_audio(active.execution_id)
+        ):
+            stream = pending or active
+            assert stream is not None
             self._pending_gated_stream = None
-            pending.cancelled.set()
+            stream.cancelled.set()
             self._dropping = True
-            await self._join_stream_close(self._start_called_off_close(pending))
+            closing = self._start_called_off_close(stream)
+            await self.push_frame(_CancelSynthesisFrame(execution_id=stream.execution_id), direction)
+            await self._join_stream_close(closing)
             return
-        stream = self._stream or self._closing_stream
+        stream = active or self._closing_stream
         if stream is None or self._tearing_down:
             return
         self._own_stream_end(stream)
@@ -13734,6 +13793,8 @@ class BotTextRelay(FrameProcessor):
 
     async def _withdraw_stream(self) -> None:
         self._tearing_down = True
+        for end in self._ends_queued:
+            _discard_whole_pcm(_take_whole_segments(end))
         retry_task = self._withdraw_retry_task
         if retry_task is not None:
             if not retry_task.done():
@@ -14133,46 +14194,52 @@ class BotTextRelay(FrameProcessor):
             isinstance(frame, LLMFullResponseEndFrame)
             and direction == FrameDirection.DOWNSTREAM
         ):
-            generation = _reply_generation(frame)
-            if generation in self._ends_queued:
-                self._ends_queued.remove(generation)
-            if generation is not None and self._cut_reports_its_end(generation):
-                stream = self._closing_stream
-                if stream is not None and stream.generation == generation and stream.closing is not None:
-                    await self._join_stream_close(stream.closing)
-                return
-            if self._tearing_down:
-                if (
-                    generation is not None
-                    and self._reply_ended is not None
-                    and not self._cut_reports_its_end(generation)
-                ):
-                    self._stream_owned_generations.add(generation)
-                    while len(self._stream_owned_generations) > 16:
-                        self._stream_owned_generations.discard(
-                            min(self._stream_owned_generations)
-                        )
-                    self._reply_ended(generation, False)
-                return
-            self._handing_on = True
-            handed_on = False
+            if frame in self._ends_queued:
+                self._ends_queued.remove(frame)
             try:
-                await self._relay_frame(frame, direction)
-                handed_on = not self._tearing_down
+                await self._process_reply_end(frame, direction)
             finally:
-                self._handing_on = False
-                held = generation is not None and self._held_for_the_floor == generation
-                self._held_for_the_floor = None
-                # Held for the floor, it is neither handed on nor cut off: still owed.
-                if (
-                    generation is not None
-                    and self._reply_ended is not None
-                    and not held
-                    and not self._cut_reports_its_end(generation)
-                ):
-                    self._reply_ended(generation, handed_on)
+                _discard_whole_pcm(_take_whole_segments(frame))
             return
         await self._relay_frame(frame, direction)
+
+    async def _process_reply_end(self, frame: LLMFullResponseEndFrame, direction: FrameDirection) -> None:
+        generation = _reply_generation(frame)
+        if generation is not None and self._cut_reports_its_end(generation):
+            stream = self._closing_stream
+            if stream is not None and stream.generation == generation and stream.closing is not None:
+                await self._join_stream_close(stream.closing)
+            return
+        if self._tearing_down:
+            if (
+                generation is not None
+                and self._reply_ended is not None
+                and not self._cut_reports_its_end(generation)
+            ):
+                self._stream_owned_generations.add(generation)
+                while len(self._stream_owned_generations) > 16:
+                    self._stream_owned_generations.discard(
+                        min(self._stream_owned_generations)
+                    )
+                self._reply_ended(generation, False)
+            return
+        self._handing_on = True
+        handed_on = False
+        try:
+            await self._relay_frame(frame, direction)
+            handed_on = not self._tearing_down
+        finally:
+            self._handing_on = False
+            held = generation is not None and self._held_for_the_floor == generation
+            self._held_for_the_floor = None
+            # Held for the floor, it is neither handed on nor cut off: still owed.
+            if (
+                generation is not None
+                and self._reply_ended is not None
+                and not held
+                and not self._cut_reports_its_end(generation)
+            ):
+                self._reply_ended(generation, handed_on)
 
     async def _relay_frame(self, frame: Frame, direction: FrameDirection) -> None:
         if isinstance(frame, (CancelFrame, EndFrame)):
@@ -14469,7 +14536,7 @@ class BotTextRelay(FrameProcessor):
         ):
             # The owner holds the floor: the finished words wait, unrecorded, never
             # awaited here, where an interruption would cut their claim loose.
-            frame.metadata.pop(_WHOLE_PRE_SYNTHESIZED_SEGMENTS, None)
+            _discard_whole_pcm(_take_whole_segments(frame))
             self._held_for_the_floor = generation
             self._buffering = False
             self._buffered_start = None
@@ -14544,6 +14611,9 @@ class BotTextRelay(FrameProcessor):
             )
         ):
             frame.metadata.pop(_PARTIAL_DEADLINE, None)
+        allow_prepared = frame.skip_tts is not True and (
+            buffered_start is None or buffered_start.skip_tts is not True
+        )
         frame.skip_tts = not expects_audio
         if buffered_start is not None:
             buffered_start.skip_tts = frame.skip_tts
@@ -14697,10 +14767,11 @@ class BotTextRelay(FrameProcessor):
             if output_text:
                 segments = cast(
                     "tuple[tuple[str, _PreparedPCM | None], ...]",
-                    frame.metadata.pop(_WHOLE_PRE_SYNTHESIZED_SEGMENTS, ()),
+                    frame.metadata.get(_WHOLE_PRE_SYNTHESIZED_SEGMENTS, ()),
                 )
                 use_prepared = (
-                    expects_audio and bool(segments) and output_text == text
+                    allow_prepared and expects_audio and not output_mismatch
+                    and bool(segments) and output_text == text
                     and " ".join(seg for seg, _ in segments) == text
                     and all(pcm is None or pcm.language == reply_language for _, pcm in segments)
                 )
@@ -14717,6 +14788,8 @@ class BotTextRelay(FrameProcessor):
                     if frame.metadata.get(_PARTIAL_DEADLINE) is True:
                         text_frame.append_to_context = False
                     await self.push_frame(text_frame, direction)
+                    if pcm is not None and pcm.on_settle is not None:
+                        pcm.on_settle(True)
             if self._canonical_is_interrupted(canonical_key):
                 if execution is not None:
                     await self.push_frame(
@@ -16799,6 +16872,10 @@ class AssistantVoiceArchiver(FrameProcessor):
             while len(kept) > _STREAM_PLAYOUTS_KEPT:
                 kept.popitem(last=False)
         self._voicing_stream = playout
+
+    def stream_played_audio(self, execution_id: str) -> bool:
+        playout = self._stream_playouts.get(execution_id)
+        return playout is not None and playout.played_samples > 0
 
     def heard_of_stream(self, execution_id: str) -> tuple[int, int] | None:
         """How long the owner has heard the streamed reply `execution_id` and how many
@@ -23483,6 +23560,7 @@ async def run_bot(
         interrupted=reply_ledger.interrupted_at_the_relay,
         synthesis_handed_on=_note_voice_handed_on,
         hold_for_the_floor=_hold_for_the_floor,
+        stream_played_audio=lambda execution_id: assistant_voice_archiver.stream_played_audio(execution_id),
     )
     assistant_aggregator = _CanonicalReplyAwareAssistantAggregator(
         context,
@@ -24359,6 +24437,9 @@ async def run_bot(
                     )
                     return
             whole_segments: list[tuple[str, _PreparedPCM | None]] = []
+            finished_stream = False
+            handed_off_whole = False
+            relay_pending: set[str] = set()
 
             def current_epoch() -> bool:
                 return (
@@ -24418,16 +24499,32 @@ async def run_bot(
                 nonlocal stream_handle, gated_language
                 if not current_epoch():
                     return False
+                target_lang = gated_language or expected_language
+                actual, mismatch = _judge_reply_language(
+                    text, expected=target_lang, pinned=reply_language.pinned,
+                )
+                if mismatch or (index and reply_language.pinned is not None and actual != target_lang):
+                    return False
                 if index:
                     return stream_handle is not None and await bot_text_relay.commit_gated_segment(
                         stream_handle, f" {text.strip()}",
                     )
-                actual, mismatch = _judge_reply_language(
-                    text, expected=expected_language, pinned=reply_language.pinned,
-                )
-                if mismatch or user_floor.holds:
+                if user_floor.holds:
                     return False
                 await bot_text_relay.wait_closing_stream()
+                runtime = await check_runtime()
+                refreshed = await refresh(1)
+                if (
+                    refreshed is None
+                    or refreshed.context != dispatch.context
+                    or refreshed.override != dispatch.override
+                    or refreshed.override.safety_action
+                    or draft_prefix_aborters(refreshed) != draft_prefix_aborters(dispatch)
+                    or abort_draft_prefix(refreshed, text)
+                    or user_floor.holds or not current_epoch()
+                    or not runtime.claim_valid or not runtime.route_valid
+                ):
+                    return False
                 start = foreground_reply_finalizer.stamped_start(LLMFullResponseStartFrame())
                 stream_handle = await bot_text_relay.reserve_gated_stream(
                     generation=generation, opening=text.strip(), language=actual, start=start,
@@ -24438,25 +24535,44 @@ async def run_bot(
                 gated_language = actual
                 return True
 
+            async def rollback_release(_: int) -> None:
+                nonlocal stream_handle, gated_language
+                if stream_handle is not None:
+                    pending, stream_handle = stream_handle, None
+                    gated_language = None
+                    await bot_text_relay.withdraw_gated_reservation(pending)
+
             def accepted(report: TTSUsageReport) -> None:
                 _report_tts_usage_in_background(report)
                 disposition = settled_dispositions.pop(report.attempt_id, None)
-                if disposition is not None or settled:
+                if disposition is not None or (settled and report.attempt_id not in relay_pending):
                     _report_tts_usage_in_background(replace(
                         report, disposition=disposition or "speculative_discarded",
                     ))
                 else:
                     accepted_reports[report.attempt_id] = report
 
-            def disposition(binding: SpeculativeBinding, status: TTSUsageDisposition) -> None:
-                attempt_id = binding.attempt_id
-                if status == "speculative_discarded":
-                    prepared_by_id.pop(attempt_id, None)
+            def settle_disposition(attempt_id: str, status: TTSUsageDisposition) -> None:
                 report = accepted_reports.pop(attempt_id, None)
                 if report is not None:
                     _report_tts_usage_in_background(replace(report, disposition=status))
                 else:
                     settled_dispositions[attempt_id] = status
+
+            def disposition(binding: SpeculativeBinding, status: TTSUsageDisposition) -> None:
+                attempt_id = binding.attempt_id
+                if status == "speculative_discarded":
+                    prepared_by_id.pop(attempt_id, None)
+                elif attempt_id in relay_pending:
+                    return
+                settle_disposition(attempt_id, status)
+
+            def settle_relay(attempt_id: str, delivered: bool) -> None:
+                if attempt_id in relay_pending:
+                    relay_pending.remove(attempt_id)
+                    settle_disposition(
+                        attempt_id, "speculative_delivered" if delivered else "speculative_discarded",
+                    )
 
             async def synthesize(request: SpeculativeTTSRequest) -> bytes | None:
                 actual, mismatch = _judge_reply_language(
@@ -24486,6 +24602,7 @@ async def run_bot(
                 synthesize_speculative=synthesize,
                 tts_is_zdr_or_local=voice.tts_is_zdr_or_local(expected_language) if voice else test_mode,
                 tail_regen_timeout_s=_TAIL_REGEN_TIMEOUT_S, confirm_release=confirm_release,
+                rollback_release=rollback_release,
                 on_speculative_disposition=disposition,
             )
             try:
@@ -24496,6 +24613,9 @@ async def run_bot(
                             if prepared is not None and prepared.audio != event.pcm:
                                 prepared = None
                             if stream_handle is None:
+                                if prepared is not None:
+                                    relay_pending.add(event.attempt_id)
+                                    prepared = replace(prepared, on_settle=partial(settle_relay, event.attempt_id))
                                 whole_segments.append((event.text, prepared))
                                 continue
                             if event.segment_index == 0:
@@ -24507,26 +24627,32 @@ async def run_bot(
                                 previous_text=event.previous_text, safety_action=event.safety_action,
                             )
                         elif isinstance(event, ReleaseComplete):
+                            finished_stream = stream_handle is not None
+                            handed_off_whole = not finished_stream and bool(relay_pending)
                             reason = event.reason if event.truncated else None
                             yield _GuardedStreamEnd(
                                 event.text, _voice_dispatch_key(current), event.safety_action,
                                 interrupted_reason=_GATE_TRUNCATION_INTERRUPTED_REASON.get(reason, "error")
                                 if reason is not None else None,
                                 truncation_reason=reason, hold_whole=stream_handle is None,
-                                whole_segments=tuple(whole_segments)
-                                if any(pcm is not None for _, pcm in whole_segments) else (),
+                                whole_segments=tuple(whole_segments) if handed_off_whole else (),
                             )
                         elif isinstance(event, FallbackReply):
+                            if stream_handle is not None and not finished_stream:
+                                await rollback_release(0)
                             yield _GuardedStreamEnd(
                                 event.text, _voice_dispatch_key(current), event.safety_action, hold_whole=True,
                             )
             finally:
+                if not finished_stream:
+                    await rollback_release(0)
                 settled = True
+                if not handed_off_whole:
+                    _discard_whole_pcm(whole_segments)
                 prepared_by_id.clear()
-                settled_dispositions.clear()
-                for report in accepted_reports.values():
-                    _report_tts_usage_in_background(replace(report, disposition="speculative_discarded"))
-                accepted_reports.clear()
+                for attempt_id in tuple(accepted_reports):
+                    if attempt_id not in relay_pending:
+                        settle_disposition(attempt_id, "speculative_discarded")
 
         return _GuardedVoiceReply(guarded, policy_fallback, stream_guarded if can_stream_reply else None)
 

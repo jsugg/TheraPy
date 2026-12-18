@@ -4512,5 +4512,5 @@ def test_interruption_mapping_covers_every_gate_truncation_reason() -> None:
     assert mapping.keys() == reasons
     assert {reason: value for reason, value in mapping.items() if value is not None} == {
         "deadline_exceeded": "deadline", "provider_unavailable": "error",
-        "tail_failed": "error", "gate_failed": "error",
+        "tail_failed": "error", "tail_regen_failed": "error", "gate_failed": "error",
     }
