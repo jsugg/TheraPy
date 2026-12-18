@@ -969,6 +969,7 @@ def _streaming_scene(
     user_words: str = "Tell me about my week.",
     hold_opening: bool = False,
     later_words: list[str] | None = None,
+    later_gate: asyncio.Event | None = None,
     start_frame: bool = True,
     resume_session_id: str | None = None,
     paced: bool = False,
@@ -1006,6 +1007,8 @@ def _streaming_scene(
                 dict(message) for message in frame.context.get_messages()
                 if isinstance(message, dict)
             ])
+            if len(requests) > 1 and later_gate is not None:
+                await later_gate.wait()
             written: list[str | asyncio.Event] = (
                 words if len(requests) == 1 or later_words is None else [*later_words]
             )
