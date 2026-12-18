@@ -12176,9 +12176,6 @@ class _ReplyStreamHandle:
         return not self.closed and not self.called_off
 
 
-_ORPHAN_WITHDRAWALS_MAX: Final = 64
-
-
 def _withdraw_active_sync(
     withdraw: Callable[[], bool], *, pc_id: str
 ) -> bool:
@@ -12241,8 +12238,6 @@ class _OrphanStreamWithdrawer:
         with self._wake:
             if any(item[0] == stream_id for item in self._pending):
                 return
-            while len(self._pending) >= _ORPHAN_WITHDRAWALS_MAX:
-                self._pending.popleft()
             self._pending.append((stream_id, withdraw, pc_id))
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(

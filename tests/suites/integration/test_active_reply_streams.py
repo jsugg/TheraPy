@@ -3644,3 +3644,152 @@ def test_defer_orphaned_promoted_display_serializes_with_dispatcher_slot_registr
             assert not step_done.wait(0.1), f"{label} ran while hosting_lock was held"
         step_thread.join(timeout=2.0)
         assert step_done.is_set(), f"{label} never finished after releasing hosting_lock"
+
+
+def test_takeover_rechecks_pending_withdrawal_inside_write_lock(tmp_path: Path) -> None:
+    """A takeover waiting behind `BEGIN IMMEDIATE` must recheck pending withdrawal intent
+    after acquiring the write lock so it deletes the reservation instead of promoting it."""
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    owner = publisher_identity(tmp_path)
+    u1, tok1, _ = _seed_transcribed_voice_turn(store, sid, "c-takeover-race", "Spoken U1")
+    stream = store.reserve_reply_stream(
+        sid,
+        u1,
+        committed_text="Undelivered opening.",
+        language="en",
+        client_turn_ids=["c-takeover-race"],
+        claim_token=tok1,
+        publisher_owner=owner,
+        lease_ttl_s=0.5,
+    )
+    assert stream is not None
+
+    blocker = sqlite3.connect(store.db_path, isolation_level=None)
+    started = threading.Event()
+    result_box: list[Any] = []
+    error_box: list[BaseException] = []
+
+    def _run_takeover() -> None:
+        started.set()
+        try:
+            result_box.append(
+                store.takeover_reply_stream(
+                    stream.stream_id,
+                    publisher_owner=stream.publisher_owner,
+                    lease_epoch=stream.lease_epoch,
+                    owner_generation=stream.owner_generation,
+                    interrupted_reason="lease_expired",
+                    queue_display=False,
+                    now=time.time() + 60.0,
+                )
+            )
+        except BaseException as exc:
+            error_box.append(exc)
+
+    blocker.execute("BEGIN IMMEDIATE")
+    worker = threading.Thread(target=_run_takeover, daemon=True)
+    try:
+        worker.start()
+        assert started.wait(timeout=2.0)
+        time.sleep(0.1)
+        assert worker.is_alive(), "takeover returned before write lock was released"
+        store.note_pending_reply_stream_withdrawal(
+            stream.stream_id,
+            publisher_owner=stream.publisher_owner,
+            lease_epoch=stream.lease_epoch,
+            owner_generation=stream.owner_generation,
+        )
+    finally:
+        blocker.execute("ROLLBACK")
+        blocker.close()
+    worker.join(timeout=5.0)
+    assert not worker.is_alive()
+    assert error_box == []
+    assert result_box == [None]
+    assert store.active_reply_streams(sid) == []
+    assert _count_rows(store, "turns", "session_id = ? AND role = 'assistant'", (sid,)) == 0
+
+
+def test_cross_process_reaper_honors_pending_withdrawal(tmp_path: Path) -> None:
+    """Withdrawal intent recorded in one worker process must be honored by a second
+    process reaping the expired lease."""
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    owner = publisher_identity(tmp_path)
+    u1, tok1, _ = _seed_transcribed_voice_turn(store, sid, "c-cross-proc", "Spoken U1")
+    stream = store.reserve_reply_stream(
+        sid,
+        u1,
+        committed_text="Cross-process withdrawn opening.",
+        language="en",
+        client_turn_ids=["c-cross-proc"],
+        claim_token=tok1,
+        publisher_owner=owner,
+        lease_ttl_s=0.5,
+    )
+    assert stream is not None
+
+    store.note_pending_reply_stream_withdrawal(
+        stream.stream_id,
+        publisher_owner=stream.publisher_owner,
+        lease_epoch=stream.lease_epoch,
+        owner_generation=stream.owner_generation,
+    )
+
+    reap_script = (
+        "import json, sys, time; "
+        "from pathlib import Path; "
+        "from therapy.memory.store import MemoryStore; "
+        "store = MemoryStore(Path(sys.argv[1])); "
+        "promoted = store.reap_dead_reply_streams(now=time.time() + 60.0, queue_display=False); "
+        "print(json.dumps(len(promoted)))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", reap_script, str(tmp_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.stdout.strip() == "0"
+    assert store.active_reply_streams(sid) == []
+    assert _count_rows(store, "turns", "session_id = ? AND role = 'assistant'", (sid,)) == 0
+
+
+def test_high_volume_pending_withdrawals_are_not_evicted_before_commit(tmp_path: Path) -> None:
+    """Recording more than 256 pending withdrawals must never evict an earlier live
+    withdrawal marker before its reservation is deleted."""
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    owner = publisher_identity(tmp_path)
+    u1, tok1, _ = _seed_transcribed_voice_turn(store, sid, "c-high-vol", "Spoken U1")
+    stream = store.reserve_reply_stream(
+        sid,
+        u1,
+        committed_text="First pending withdrawal.",
+        language="en",
+        client_turn_ids=["c-high-vol"],
+        claim_token=tok1,
+        publisher_owner=owner,
+        lease_ttl_s=0.5,
+    )
+    assert stream is not None
+
+    store.note_pending_reply_stream_withdrawal(
+        stream.stream_id,
+        publisher_owner=stream.publisher_owner,
+        lease_epoch=stream.lease_epoch,
+        owner_generation=stream.owner_generation,
+    )
+    for idx in range(260):
+        store.note_pending_reply_stream_withdrawal(
+            f"other-stream-{idx}",
+            publisher_owner=owner,
+            lease_epoch=1,
+            owner_generation=stream.owner_generation,
+        )
+
+    promoted = store.reap_dead_reply_streams(now=time.time() + 60.0, queue_display=False)
+    assert promoted == []
+    assert store.active_reply_streams(sid) == []
+    assert _count_rows(store, "turns", "session_id = ? AND role = 'assistant'", (sid,)) == 0

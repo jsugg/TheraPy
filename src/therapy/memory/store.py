@@ -782,17 +782,38 @@ _INTAKE_CLAIM_UNTIL: Final = _voice_claim_until("intake.")
 _EXPIRED_CLAIM: Final = f"intake.claim_token IS NOT NULL AND {_INTAKE_CLAIM_UNTIL} <= :now"
 
 
+_POST_COMMIT_UNLINKS: Final = threading.local()
+
+
+def _schedule_post_commit_unlink(marker: Path) -> None:
+    pending: list[Path] | None = getattr(_POST_COMMIT_UNLINKS, "paths", None)
+    if pending is not None:
+        pending.append(marker)
+
+
 @contextmanager
 def _voice_write(connection: sqlite3.Connection, *, enforce_process: bool = True) -> Generator[None]:
     """Hold SQLite before the process fence; consult claim clocks only inside."""
     from therapy.database import release_same_thread_handoff
 
     release_same_thread_handoff()
-    with ExitStack() as process, connection:
-        connection.execute("BEGIN IMMEDIATE")
-        if enforce_process:
-            process.enter_context(write_fence.durable())
-        yield
+    previous: list[Path] | None = getattr(_POST_COMMIT_UNLINKS, "paths", None)
+    post_commit: list[Path] = []
+    _POST_COMMIT_UNLINKS.paths = post_commit
+    committed = False
+    try:
+        with ExitStack() as process, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if enforce_process:
+                process.enter_context(write_fence.durable())
+            yield
+        committed = True
+    finally:
+        _POST_COMMIT_UNLINKS.paths = previous
+    if committed:
+        for marker in post_commit:
+            with suppress(OSError):
+                marker.unlink(missing_ok=True)
 
 
 
@@ -7701,7 +7722,7 @@ class MemoryStore:
         wall_now = time.time() if now is None else now
         if not any(
             _is_pending_stream_withdrawal(
-                _pending_withdrawal_key(
+                _pending_withdrawal_marker(
                     self.data_dir,
                     cast(str, row["stream_id"]),
                     cast(str, row["publisher_owner"]),
@@ -7715,20 +7736,15 @@ class MemoryStore:
         ):
             return []
         account_id = account_for_root(self.data_dir)
-        cleared: list[tuple[str, str, str, int, str]] = []
         with _voice_write(connection):
-            reaped = _reap_dead_reply_streams(
+            return _reap_dead_reply_streams(
                 connection,
                 self.data_dir,
                 session_id=session_id,
                 queue_display=queue_display,
                 account_id=account_id,
                 now=now,
-                cleared_withdrawals=cleared,
             )
-        for key in cleared:
-            _clear_pending_stream_withdrawal(key)
-        return reaped
 
     def _has_pending_assistant_commits(self, *, session_id: str | None = None) -> bool:
         with self._connect() as connection:
@@ -8419,10 +8435,11 @@ class MemoryStore:
         lease_epoch: int,
         owner_generation: str,
     ) -> None:
-        """Record that this publisher is withdrawing `stream_id` so the reaper deletes
-        the reservation instead of promoting it if the reaper acquires the write lock first."""
+        """Record that this publisher is withdrawing `stream_id` so any worker's reaper
+        or takeover deletes the reservation instead of promoting it if it acquires the
+        write lock first."""
         _note_pending_stream_withdrawal(
-            _pending_withdrawal_key(
+            _pending_withdrawal_marker(
                 self.data_dir, stream_id, publisher_owner, lease_epoch, owner_generation
             )
         )
@@ -8438,19 +8455,18 @@ class MemoryStore:
         """Drop a live stream under CAS with no turn committed from it: the turns it
         answered stay unanswered, their intakes still under their claims. Whether it was
         still this publisher's to drop."""
-        key = _pending_withdrawal_key(
+        marker = _pending_withdrawal_marker(
             self.data_dir, stream_id, publisher_owner, lease_epoch, owner_generation
         )
-        _note_pending_stream_withdrawal(key)
+        _note_pending_stream_withdrawal(marker)
         with self._connect() as connection, _voice_write(connection):
             deleted = connection.execute(
                 "DELETE FROM active_reply_streams WHERE stream_id = ? AND publisher_owner = ? "
                 "AND lease_epoch = ? AND owner_generation = ?",
                 (stream_id, publisher_owner, lease_epoch, owner_generation),
             )
-            result = deleted.rowcount == 1
-        _clear_pending_stream_withdrawal(key)
-        return result
+            _schedule_post_commit_unlink(marker)
+            return deleted.rowcount == 1
 
     def takeover_reply_stream(
         self,
@@ -8465,21 +8481,20 @@ class MemoryStore:
         now: float | None = None,
     ) -> PromotedStream | None:
         """Promote a confirmed dead or expired stream under `(owner, lease_epoch, generation)` CAS."""
-        withdrawal_key = _pending_withdrawal_key(
+        marker = _pending_withdrawal_marker(
             self.data_dir, stream_id, publisher_owner, lease_epoch, owner_generation
         )
-        if _is_pending_stream_withdrawal(withdrawal_key):
-            with self._connect() as connection, _voice_write(connection):
-                connection.execute(
-                    "DELETE FROM active_reply_streams WHERE stream_id = ? AND publisher_owner = ? "
-                    "AND lease_epoch = ? AND owner_generation = ?",
-                    (stream_id, publisher_owner, lease_epoch, owner_generation),
-                )
-            _clear_pending_stream_withdrawal(withdrawal_key)
-            return None
         account_id = account_for_root(self.data_dir)
         with self._promoted_commits(deliver=deliver_commits) as promoted:
             with self._connect() as connection, _voice_write(connection):
+                if _is_pending_stream_withdrawal(marker):
+                    connection.execute(
+                        "DELETE FROM active_reply_streams WHERE stream_id = ? AND publisher_owner = ? "
+                        "AND lease_epoch = ? AND owner_generation = ?",
+                        (stream_id, publisher_owner, lease_epoch, owner_generation),
+                    )
+                    _schedule_post_commit_unlink(marker)
+                    return None
                 result = _materialize_reply_stream(
                     connection,
                     self.data_dir,
@@ -10513,42 +10528,33 @@ def _materialize_reply_stream(
     )
 
 
-_PENDING_STREAM_WITHDRAWALS_LOCK: Final = threading.Lock()
-_PENDING_STREAM_WITHDRAWALS: Final[dict[tuple[str, str, str, int, str], None]] = {}
-_PENDING_STREAM_WITHDRAWALS_MAX: Final = 256
+_PENDING_STREAM_WITHDRAWALS_DIR: Final = ".pending-stream-withdrawals"
 
 
-def _pending_withdrawal_key(
+def _pending_withdrawal_marker(
     data_dir: Path,
     stream_id: str,
     publisher_owner: str,
     lease_epoch: int,
     owner_generation: str,
-) -> tuple[str, str, str, int, str]:
-    return (
-        os.path.abspath(os.fspath(data_dir)),
-        stream_id,
-        publisher_owner,
-        lease_epoch,
-        owner_generation,
-    )
+) -> Path:
+    digest = hashlib.blake2s(
+        f"{stream_id}\0{publisher_owner}\0{lease_epoch}\0{owner_generation}".encode(),
+        digest_size=16,
+    ).hexdigest()
+    return data_dir.resolve() / _PENDING_STREAM_WITHDRAWALS_DIR / digest
 
 
-def _note_pending_stream_withdrawal(key: tuple[str, str, str, int, str]) -> None:
-    with _PENDING_STREAM_WITHDRAWALS_LOCK:
-        _PENDING_STREAM_WITHDRAWALS[key] = None
-        while len(_PENDING_STREAM_WITHDRAWALS) > _PENDING_STREAM_WITHDRAWALS_MAX:
-            del _PENDING_STREAM_WITHDRAWALS[next(iter(_PENDING_STREAM_WITHDRAWALS))]
+def _note_pending_stream_withdrawal(marker: Path) -> None:
+    if not marker.parent.parent.exists():
+        return
+    marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor = os.open(marker, os.O_WRONLY | os.O_CREAT, 0o600)
+    os.close(descriptor)
 
 
-def _clear_pending_stream_withdrawal(key: tuple[str, str, str, int, str]) -> None:
-    with _PENDING_STREAM_WITHDRAWALS_LOCK:
-        _PENDING_STREAM_WITHDRAWALS.pop(key, None)
-
-
-def _is_pending_stream_withdrawal(key: tuple[str, str, str, int, str]) -> bool:
-    with _PENDING_STREAM_WITHDRAWALS_LOCK:
-        return key in _PENDING_STREAM_WITHDRAWALS
+def _is_pending_stream_withdrawal(marker: Path) -> bool:
+    return marker.exists()
 
 
 def _reap_dead_reply_streams(
@@ -10561,7 +10567,6 @@ def _reap_dead_reply_streams(
     account_id: str | None = None,
     now: float | None = None,
     promoted: list[PromotedStream] | None = None,
-    cleared_withdrawals: list[tuple[str, str, str, int, str]] | None = None,
 ) -> list[PromotedStream]:
     """Promote dead or expired `active_reply_streams` rows inside the write lock.
 
@@ -10599,17 +10604,16 @@ def _reap_dead_reply_streams(
         owner = cast(str, row["publisher_owner"])
         lease_epoch = cast(int, row["lease_epoch"])
         generation = cast(str, row["owner_generation"])
-        withdrawal_key = _pending_withdrawal_key(
+        withdrawal_marker = _pending_withdrawal_marker(
             data_dir, stream_id, owner, lease_epoch, generation
         )
-        if _is_pending_stream_withdrawal(withdrawal_key):
+        if _is_pending_stream_withdrawal(withdrawal_marker):
             connection.execute(
                 "DELETE FROM active_reply_streams WHERE stream_id = ? AND publisher_owner = ? "
                 "AND lease_epoch = ? AND owner_generation = ?",
                 (stream_id, owner, lease_epoch, generation),
             )
-            if cleared_withdrawals is not None:
-                cleared_withdrawals.append(withdrawal_key)
+            _schedule_post_commit_unlink(withdrawal_marker)
             continue
         expired = cast(float, row["lease_expires_at"]) <= wall_now
         alive = publisher_alive(data_dir, owner)

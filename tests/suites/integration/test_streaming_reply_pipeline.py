@@ -3949,3 +3949,38 @@ def test_orphan_withdrawal_does_not_retain_closed_event_loop(tmp_path: Path) -> 
         time.sleep(0.02)
     assert store.active_reply_streams(session_id) == []
     assert _assistant_turns(store, session_id) == []
+
+
+def test_orphan_withdrawer_does_not_drop_entries_above_64() -> None:
+    """Queueing more than 64 locked orphan withdrawals must preserve every entry
+    until it commits instead of evicting the oldest pending withdrawal."""
+    import threading
+
+    withdrawer = pipeline._OrphanStreamWithdrawer()  # pyright: ignore[reportPrivateUsage]
+    unlocked = threading.Event()
+    completed: set[str] = set()
+    completed_lock = threading.Lock()
+
+    def _make_withdraw(sid: str) -> Callable[[], bool]:
+        def _run() -> bool:
+            if not unlocked.is_set():
+                raise sqlite3.OperationalError("database is locked")
+            with completed_lock:
+                completed.add(sid)
+            return True
+
+        return _run
+
+    total = 70
+    for idx in range(total):
+        withdrawer.enqueue(f"stream-{idx}", _make_withdraw(f"stream-{idx}"), pc_id="pc-test")
+
+    unlocked.set()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        with completed_lock:
+            if len(completed) == total:
+                break
+        time.sleep(0.02)
+
+    assert completed == {f"stream-{idx}" for idx in range(total)}
