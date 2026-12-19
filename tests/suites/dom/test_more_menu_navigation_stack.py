@@ -595,3 +595,35 @@ def test_back_button_layout_containment_and_touch_targets_across_widths_and_loca
     assert issues == [], f"extension {locale}@{width}px: {issues}"
     page.locator("#ext-nav-dialog .ext-close").click()
     expect(page.locator(".sheet.show")).to_have_count(0)
+
+
+def test_location_hash_navigation_while_dialog_from_more_is_open_does_not_close_dialog(
+    app: AppHarness,
+) -> None:
+    """Setting location.hash while an extension dialog opened from More is open fires a
+    forward hashchange popstate (state=null). It must NOT be mistaken for browser Back."""
+    page = app.page
+    page.emulate_media(reduced_motion="reduce")
+    _register_extension_dialog(page, title="Extension panel")
+
+    _open_more(page)
+    page.locator(".sheet.show button.opt[data-id='extension:ext-nav-test']").click()
+    dialog = page.locator("#ext-nav-dialog")
+    expect(dialog).to_be_visible()
+    expect(dialog.locator("[data-more-back]")).to_be_visible()
+    page.wait_for_function("() => history.state?.__therapyMoreNav?.depth === 2")
+
+    # Simulate an in-page hash deep-link arrival (e.g. notification or alert hash route).
+    page.evaluate("() => { location.hash = '#deep-link/item-1'; }")
+    page.wait_for_function("() => location.hash === '#deep-link/item-1'")
+    # Allow any popstate microtasks/events to settle; dialog must stay open!
+    page.evaluate("() => new Promise(resolve => setTimeout(resolve, 150))")
+    expect(dialog).to_be_visible()
+    assert page.evaluate("() => location.hash") == "#deep-link/item-1"
+    expect(page.locator(".sheet.show")).to_have_count(0)
+
+    # Closing the dialog afterwards must NOT pop the newly navigated hash back off.
+    dialog.locator(".ext-close").click()
+    expect(dialog).to_be_hidden()
+    page.evaluate("() => new Promise(resolve => setTimeout(resolve, 150))")
+    assert page.evaluate("() => location.hash") == "#deep-link/item-1"

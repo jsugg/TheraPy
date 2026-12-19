@@ -1188,15 +1188,21 @@ def _take_wire_response(transport: _MemoryTransport, status: int) -> bytes:
     return body
 
 
+def _format_top_allocations(snapshot: tracemalloc.Snapshot, limit: int = 10) -> str:
+    return "\n".join(str(stat) for stat in snapshot.statistics("lineno")[:limit])
+
+
 @pytest.mark.parametrize("protocol", ["h11", "httptools"])
 @pytest.mark.parametrize("refused", [False, True], ids=["unread", "refused"])
 def test_an_unread_body_stays_in_its_http_request(
-    client: HttpTestClient,
+    data_dir: Path,
+    clean_app_singletons: None,
     monkeypatch: pytest.MonkeyPatch,
     spools: _Spools,
     protocol: str,
     refused: bool,
 ) -> None:
+    """Verify unread/refused bodies stay bounded without concurrent TestClient prewarm noise."""
     from uvicorn import Config
     from uvicorn.protocols.http.h11_impl import H11Protocol
     from uvicorn.protocols.http.httptools_impl import HttpToolsProtocol
@@ -1204,6 +1210,7 @@ def test_an_unread_body_stays_in_its_http_request(
 
     from therapy import __version__
     from therapy.server import app as app_mod
+    from therapy.server.limits import load as load_limits
 
     class _Reindexing:
         def document(self, document_id: int) -> dict[str, int]:
@@ -1212,6 +1219,8 @@ def test_an_unread_body_stays_in_its_http_request(
         def reindex(self, _document_id: int) -> int:
             return 1
 
+    del data_dir, clean_app_singletons
+    monkeypatch.setattr(app_mod, "_expensive_limits", load_limits(os.environ))
     monkeypatch.setattr(app_mod, "_research", _Reindexing)
     paths: list[str] = []
     reads = 0
@@ -1228,7 +1237,8 @@ def test_an_unread_body_stays_in_its_http_request(
 
         await app_mod.app(scope, counting, send)
 
-    async def run() -> bytes:
+    async def run(body_size: int, *, measure: bool) -> bytes:
+        paths.clear()
         config = Config(counted, http=protocol, ws="none", log_config=None)
         config.load()
         state = ServerState()
@@ -1237,7 +1247,6 @@ def test_an_unread_body_stays_in_its_http_request(
         transport = _MemoryTransport()
         connection.connection_made(transport)
         chunk = b"x" * _CHUNK
-        body_size = 16 * _MIB
         start = f"POST {path} HTTP/1.1\r\nHost: localhost\r\n".encode()
         framing = (
             f"Content-Length: {body_size}\r\n\r\n".encode()
@@ -1245,9 +1254,13 @@ def test_an_unread_body_stays_in_its_http_request(
             else b"Transfer-Encoding: chunked\r\n\r\n"
         )
         frame = chunk if refused else b"%x\r\n" % len(chunk) + chunk + b"\r\n"
+        peak = 0
+        top_allocations = ""
         try:
-            tracemalloc.start()
-            baseline, _ = tracemalloc.get_traced_memory()
+            baseline = 0
+            if measure:
+                tracemalloc.start()
+                baseline, _ = tracemalloc.get_traced_memory()
             try:
                 connection.data_received(start + framing + frame)
                 async with asyncio.timeout(4):
@@ -1269,10 +1282,18 @@ def test_an_unread_body_stays_in_its_http_request(
                     assert len(connection.cycle.body) == initially_buffered
                 assert paths == [path]
                 assert transport.output == b""
-                peak = tracemalloc.get_traced_memory()[1] - baseline
+                if measure:
+                    peak = tracemalloc.get_traced_memory()[1] - baseline
+                    top_allocations = (
+                        _format_top_allocations(tracemalloc.take_snapshot())
+                        if peak >= 2 * _MIB
+                        else ""
+                    )
             finally:
-                tracemalloc.stop()
-            assert peak < 2 * _MIB
+                if measure:
+                    tracemalloc.stop()
+            if measure:
+                assert peak < 2 * _MIB, f"peak={peak} bytes >= {2 * _MIB}\n{top_allocations}"
 
             end = b"" if refused else b"0\r\n\r\n"
             connection.data_received(end + b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -1288,7 +1309,13 @@ def test_an_unread_body_stays_in_its_http_request(
         finally:
             connection.connection_lost(None)
 
-    output = asyncio.run(run())
+    async def run_with_warmup() -> bytes:
+        # Warm up first-entry coverage.sysmon code_infos registration and linecache
+        # on the exact same protocol and route before measuring 16 MiB peak memory.
+        await run(8 * _CHUNK, measure=False)
+        return await run(16 * _MIB, measure=True)
+
+    output = asyncio.run(run_with_warmup())
 
     assert paths == [path, "/health"]
     assert reads == 0
@@ -1412,12 +1439,14 @@ def test_a_chunked_body_past_its_cap_413_closes_its_http1_transport(
 @pytest.mark.parametrize("protocol", ["h11", "httptools"])
 @pytest.mark.parametrize("refused", [False, True], ids=["unread", "refused"])
 def test_a_discarded_body_stays_in_its_http_request(
-    client: HttpTestClient,
+    data_dir: Path,
+    clean_app_singletons: None,
     monkeypatch: pytest.MonkeyPatch,
     spools: _Spools,
     protocol: str,
     refused: bool,
 ) -> None:
+    """Verify discarded bodies stay bounded without concurrent TestClient prewarm noise."""
     from uvicorn import Config
     from uvicorn.protocols.http.h11_impl import H11Protocol
     from uvicorn.protocols.http.httptools_impl import HttpToolsProtocol
@@ -1425,6 +1454,7 @@ def test_a_discarded_body_stays_in_its_http_request(
 
     from therapy import __version__
     from therapy.server import app as app_mod
+    from therapy.server.limits import load as load_limits
 
     class _Reindexing:
         def document(self, document_id: int) -> dict[str, int]:
@@ -1433,6 +1463,8 @@ def test_a_discarded_body_stays_in_its_http_request(
         def reindex(self, _document_id: int) -> int:
             return 1
 
+    del data_dir, clean_app_singletons
+    monkeypatch.setattr(app_mod, "_expensive_limits", load_limits(os.environ))
     monkeypatch.setattr(app_mod, "_research", _Reindexing)
     paths: list[str] = []
     reads = 0
@@ -1447,7 +1479,8 @@ def test_a_discarded_body_stays_in_its_http_request(
 
         await app_mod.app(scope, counting, send)
 
-    async def run() -> None:
+    async def run(body_size: int, *, measure: bool) -> None:
+        paths.clear()
         config = Config(counted, http=protocol, ws="none", log_config=None)
         config.load()
         state = ServerState()
@@ -1456,7 +1489,6 @@ def test_a_discarded_body_stays_in_its_http_request(
         transport = _MemoryTransport()
         connection.connection_made(transport)
         chunk = b"x" * _CHUNK
-        body_size = 16 * _MIB
         path = "/api/offer" if refused else "/api/research/41/reindex"
         start = f"POST {path} HTTP/1.1\r\nHost: localhost\r\n".encode()
         framing = (
@@ -1466,9 +1498,13 @@ def test_a_discarded_body_stays_in_its_http_request(
         )
         frame = chunk if refused else b"%x\r\n" % len(chunk) + chunk + b"\r\n"
         end = b"" if refused else b"0\r\n\r\n"
+        peak = 0
+        top_allocations = ""
         try:
-            tracemalloc.start()
-            baseline, _ = tracemalloc.get_traced_memory()
+            baseline = 0
+            if measure:
+                tracemalloc.start()
+                baseline, _ = tracemalloc.get_traced_memory()
             try:
                 connection.data_received(start + framing + frame)
                 async with asyncio.timeout(4):
@@ -1493,10 +1529,18 @@ def test_a_discarded_body_stays_in_its_http_request(
                     connection.data_received(end)
                 assert paths == [path]
                 assert transport.output == b""
-                peak = tracemalloc.get_traced_memory()[1] - baseline
+                if measure:
+                    peak = tracemalloc.get_traced_memory()[1] - baseline
+                    top_allocations = (
+                        _format_top_allocations(tracemalloc.take_snapshot())
+                        if peak >= 2 * _MIB
+                        else ""
+                    )
             finally:
-                tracemalloc.stop()
-            assert peak < 2 * _MIB
+                if measure:
+                    tracemalloc.stop()
+            if measure:
+                assert peak < 2 * _MIB, f"peak={peak} bytes >= {2 * _MIB}\n{top_allocations}"
 
             connection.data_received(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
             async with asyncio.timeout(4):
@@ -1510,7 +1554,13 @@ def test_a_discarded_body_stays_in_its_http_request(
         finally:
             connection.connection_lost(None)
 
-    asyncio.run(run())
+    async def run_with_warmup() -> None:
+        # Warm up first-entry coverage.sysmon code_infos registration and linecache
+        # on the exact same protocol and route before measuring 16 MiB peak memory.
+        await run(8 * _CHUNK, measure=False)
+        await run(16 * _MIB, measure=True)
+
+    asyncio.run(run_with_warmup())
 
     assert reads == 0
     assert spools.files == []
