@@ -2,6 +2,16 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-19 — Refresh reported an active message or call on an idle phone
+
+An update that took longer than three seconds to activate produced the call warning and left the old page open even after activation succeeded. A silent WebRTC track could also block refresh because the audio element fires play on connection. The screenshot alone cannot identify which condition occurred on the phone.
+
+`test_manual_update_activation.py` checks delayed activation, a missing acknowledgement, a replaced worker followed by a retry, a draft started during activation, and a connected silent track before and after a reply. Review both Refresh buttons with a waiting service worker and an actual media stream. Verify the loaded version after activation and confirm that a real draft, reply or hands-free call survives.
+
+## 2026-12-19 — Blank screen during the initial account check
+
+The account cover hid the installed launch artwork and its exit timer ran while authentication was pending. `test_launch_pending.py` holds the account response and checks the glow, reduced motion, hidden private controls and handoff to the app or lock screen. Review a slow launch with the account gate enabled and a fast launch with no minimum wait.
+
 ## 2026-12-19 — Installed app showed the standard Luna during the holiday window
 
 The Android screenshot showed the standard portrait and header chip. Both holiday images were live. We reproduced two ways a resumed app could stay stale. The season was evaluated only at render time, and a worker that finished installing after the foreground check could miss automatic refresh.

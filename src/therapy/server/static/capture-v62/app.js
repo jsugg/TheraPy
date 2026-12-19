@@ -12031,12 +12031,13 @@ function hasRefreshNetwork() {
 function isSafeToRefresh() {
   const root = document.documentElement.classList;
   const focused = document.activeElement;
+  const silentPeer = Boolean(peerConnectionId && botAudio.srcObject && !botAudioIsAudible());
   const { CAPTURING, CAPTURED, SENDING, RECEIVED, TRANSCRIBING, ANSWERING } = Turn.STATES;
   return !root.contains("therapy-covered")
     && (!window.TherapyAccountGate || window.TherapyAccountGate.settled === true)
     && !document.querySelector("[data-therapy-gate]")
     && pushToTalk === true && !voiceInputRequested
-    && !window.Companion?.isPlaying?.() && (botAudio.paused || botAudio.ended)
+    && !window.Companion?.isPlaying?.({ silentPeer }) && (botAudio.paused || botAudio.ended || silentPeer)
     && ![CAPTURING, CAPTURED, SENDING, RECEIVED, TRANSCRIBING, ANSWERING].includes(Turn.state)
     && !captureActive && !bufferedTurnMode && !captureArmRequested
     && !captureRequested && stoppingTurns.length === 0

@@ -41,8 +41,8 @@ WORKER = """
   Object.defineProperty(navigator, 'serviceWorker', {configurable: true, value: sw});
   let hidden = startsHidden;
   Object.defineProperties(document, {
-    hidden: {get: () => hidden},
-    visibilityState: {get: () => hidden ? 'hidden' : 'visible'},
+    hidden: {get: () => hidden || Reflect.get(Document.prototype, 'hidden', document)},
+    visibilityState: {get: () => document.hidden ? 'hidden' : 'visible'},
   });
   const probe = window.updateFixture = {
     checks: 0,
@@ -163,10 +163,17 @@ def update_app(app: AppHarness, request: pytest.FixtureRequest) -> UpdateApp:
         ),
     )
     page.route("**/api/version", update.preflight)
+    webkit = page.context.browser and page.context.browser.browser_type.name == "webkit"
+    if webkit:
+        page.evaluate("Companion.init()")
+        page.wait_for_load_state("networkidle")
     page.reload()
     wait_for_client(page)
     if not LEGACY:
         page.wait_for_function("() => updateFixture.inApp('captureRuntime?.hydrated')")
+    if webkit:
+        page.evaluate("Companion.init()")
+        page.wait_for_load_state("networkidle")
     # Track full document navigations/reloads, not same-document history.pushState entries.
     page.on("domcontentloaded", lambda _page: update.navigations.append(True))
     return update
