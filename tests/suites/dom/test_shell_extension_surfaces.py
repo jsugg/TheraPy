@@ -343,6 +343,9 @@ def test_open_voice_speed_picker_does_not_save_after_speed_becomes_unavailable(a
         "() => ConversationSettings.accept({ voice_speed: 1.0, reading_comfort: 'normal', tts_speed_supported: false })"
     )
     slower_option.click()
+    # Returning to More reflects the refreshed disabled row without issuing a PATCH.
+    expect(page.locator('.sheet.show button[data-id="voice-speed"]')).to_be_disabled()
+    page.keyboard.press("Escape")
     expect(page.locator(".sheet.show")).to_have_count(0)
     page.wait_for_timeout(150)
     assert patch_calls == [], f"Unexpected PATCH /api/preferences after speed became unavailable: {patch_calls}"

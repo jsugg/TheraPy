@@ -1331,10 +1331,28 @@ function setHistoryVisible(open) {
   }
 }
 
+let workspaceFromMore = false;
+
 function setWorkspaceVisible(open) {
   workspace.hidden = !open;
   document.documentElement.classList.toggle("memory-open", open);
-  if (open) window.Sessions?.close();
+  if (open) {
+    window.Sessions?.close();
+    const back = window.TherapyMore?.attachBack?.(workspace, {
+      header: workspace.querySelector(".workspace-header"),
+      onBack: () => setWorkspaceVisible(false),
+    });
+    workspaceFromMore = Boolean(back);
+  } else {
+    for (const stale of workspace.querySelectorAll(".workspace-header [data-more-back]")) {
+      stale.remove();
+    }
+    if ($("model-detail")?.open) $("model-detail").close();
+    if (workspaceFromMore) {
+      workspaceFromMore = false;
+      window.TherapyMore?.notifySectionClosed?.();
+    }
+  }
   chat.hidden = open;
   $("composer").hidden = open;
   if (open) loadWorkspace().catch((err) => setStatus(`error: ${err.message}`));
@@ -7960,6 +7978,7 @@ document.addEventListener("therapy:text-submit", (event) => {
 });
 $("history").addEventListener("click", () => setHistoryVisible(true));
 moreButton.addEventListener("click", () => { void openMoreSheet(); });
+window.TherapyMore?.setMenuOpener?.(openMoreSheet, moreButton);
 document.addEventListener("therapy:voice-timing", () => {
   if (isActiveChannel()) channel.send(JSON.stringify({ type: "voice_timing" }));
 });
@@ -7985,12 +8004,15 @@ async function api(path, options = {}) {
   return payload;
 }
 
-async function openMoreSheet() {
+async function openMoreSheet({ focusId = null, returning = false } = {}) {
   const sheet = globalThis.Sheet;
   if (!sheet?.open) {
     openCrisisResources({ inline: true });
     return;
   }
+  const nav = window.TherapyMore;
+  const run = nav ? nav.beginMenu({ returning, focusReturn: moreButton }) : 1;
+  if (nav && !run) return;
   const options = [
     {
       id: "memory",
@@ -8032,19 +8054,44 @@ async function openMoreSheet() {
     });
   }
   options.push(...window.ConversationSettings.extensionRows());
-  const choice = await sheet.open({
-    title: I18n.t("more"),
-    options,
-    cancelLabel: I18n.t("cancel"),
-  });
-  if (choice === "update") await window.AppUpdate?.applyManualRefresh();
-  if (choice === "memory") setWorkspaceVisible(true);
-  if (choice === "language") await openLanguageSheet();
-  if (choice === "interface") await openInterfaceLanguageSheet();
-  await window.ConversationSettings.choose(choice, api);
-  if (choice === "sound") await openRecordingSoundSheet();
-  if (choice === "crisis") openCrisisResources();
-  if (choice === "end") await endConversation();
+  const choice = await sheet.open(
+    {
+      title: I18n.t("more"),
+      options,
+      cancelLabel: I18n.t("cancel"),
+    },
+    { focusReturn: moreButton, focusId },
+  );
+  nav?.endMenuSheet?.();
+  if (choice === null) {
+    nav?.exit?.();
+    return;
+  }
+  if (choice === "update") {
+    nav?.exit?.({ unwindHistory: false });
+    await window.AppUpdate?.applyManualRefresh();
+    return;
+  }
+  if (choice === "end") {
+    nav?.exit?.();
+    await endConversation();
+    return;
+  }
+  const launch = (id, fn, opts) => (nav?.launchSection ? nav.launchSection(id, fn, opts) : fn());
+  if (choice === "memory") { await launch("memory", () => setWorkspaceVisible(true)); return; }
+  if (choice === "crisis") { await launch("crisis", () => openCrisisResources()); return; }
+  if (choice === "language") { await launch("language", openLanguageSheet, { isSubSheet: true }); return; }
+  if (choice === "interface") { await launch("interface", openInterfaceLanguageSheet, { isSubSheet: true }); return; }
+  if (choice === "sound") { await launch("sound", openRecordingSoundSheet, { isSubSheet: true }); return; }
+  if (window.ConversationSettings.isControl?.(choice)) {
+    await launch(choice, () => window.ConversationSettings.choose(choice, api), { isSubSheet: true });
+    return;
+  }
+  if (typeof choice === "string" && choice.startsWith("extension:")) {
+    await launch(choice, () => window.ConversationSettings.choose(choice, api));
+    return;
+  }
+  nav?.exit?.();
 }
 
 let crisisOpenAttempt = 0;
@@ -8065,6 +8112,11 @@ if (globalThis.Sheet?.keepDialogFocus) {
 
 function openCrisisResources({ inline = false } = {}) {
   const dialog = $("crisis-resources");
+  if (!dialog.open) {
+    window.TherapyMore?.attachBack?.(dialog, {
+      header: dialog.querySelector(".dialog-head") || dialog,
+    });
+  }
   const attempt = ++crisisOpenAttempt;
   const showFallback = () => {
     if (attempt !== crisisOpenAttempt) return;
@@ -8090,9 +8142,17 @@ function openCrisisResources({ inline = false } = {}) {
   }
 }
 
+async function openMoreSubSheet(config) {
+  if (window.TherapyMore?.openSectionSheet) {
+    return window.TherapyMore.openSectionSheet(config);
+  }
+  const choice = await Sheet.open(config);
+  return { choice, outcome: choice === null ? "cancel" : "selected" };
+}
+
 async function openRecordingSoundSheet() {
   const on = window.Cues?.sound === true;
-  const choice = await Sheet.open({
+  const { choice, outcome } = await openMoreSubSheet({
     title: I18n.t("recordingSound"),
     subtitle: I18n.t("recordingSoundDesc"),
     options: [
@@ -8101,8 +8161,9 @@ async function openRecordingSoundSheet() {
     ],
     cancelLabel: I18n.t("cancel"),
   });
-  if (choice === null || !window.Cues) return;
+  if (outcome !== "selected" || choice === null || !window.Cues) return outcome;
   window.Cues.sound = choice === "on";
+  return outcome;
 }
 
 async function openLanguageSheet() {
@@ -8112,7 +8173,7 @@ async function openLanguageSheet() {
     ["en", I18n.t("english")],
     ["pt", I18n.t("portuguese")],
   ];
-  const choice = await Sheet.open({
+  const { choice, outcome } = await openMoreSubSheet({
     title: I18n.t("replyLanguage"),
     subtitle: I18n.t("languageAnytime"),
     options: choices.map(([id, label]) => ({
@@ -8122,11 +8183,12 @@ async function openLanguageSheet() {
     })),
     cancelLabel: I18n.t("cancel"),
   });
-  if (choice === null) return;
+  if (outcome !== "selected" || choice === null) return outcome;
   const language = choice === "auto" ? "" : choice;
   langSelect.value = language;
   localStorage.setItem("replyLanguage", language);
   sendReplyLanguage();
+  return outcome;
 }
 
 // The interface language, a separate axis from the reply language above: someone
@@ -8135,7 +8197,7 @@ async function openLanguageSheet() {
 // was the only missing half.
 async function openInterfaceLanguageSheet() {
   const current = I18n.locale();
-  const choice = await Sheet.open({
+  const { choice, outcome } = await openMoreSubSheet({
     title: I18n.t("appLanguage"),
     subtitle: I18n.t("appLanguageDesc"),
     // Each language names itself, so someone who cannot read the current UI can
@@ -8147,8 +8209,9 @@ async function openInterfaceLanguageSheet() {
     ],
     cancelLabel: I18n.t("cancel"),
   });
-  if (choice === null) return;
+  if (outcome !== "selected" || choice === null) return outcome;
   I18n.setLocale(choice);
+  return outcome;
 }
 
 async function endConversation() {
