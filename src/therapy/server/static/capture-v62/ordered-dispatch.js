@@ -23,12 +23,18 @@ function samePayload(a, b) {
     && a.pcm.length === b.pcm.length && a.pcm.every((value, index) => value === b.pcm[index]);
 }
 
+function validCaptureMode(mode) {
+  return mode === "manual" || mode === "hands_free" ? mode : undefined;
+}
+
 function frame(row, phase, seq, pcm = null) {
   const message = {type: "audio_turn", phase, turn_id: row.id, rate: CAPTURE_RATE, seq};
   // The empty close of a turn whose audio went over HTTP: not a turn that came to nothing.
   if (phase === "end" && seq === 1 && row.posted) message.posted = true;
   if (phase === "begin") {
     if (row.session) message.session_id = row.session;
+    const captureMode = validCaptureMode(row.captureMode ?? row.intent?.captureMode);
+    if (captureMode) message.capture_mode = captureMode;
     Object.assign(message, row.onset);
   }
   // Whether the recording is still going on as its begin goes out: a finished one does not
@@ -43,9 +49,9 @@ function frame(row, phase, seq, pcm = null) {
   return message;
 }
 
-function record({id, owner, session, ordinal, onset, live = false}) {
-  return {id, owner, session: session ?? null, ordinal, onset, live, intent: null,
-    attempts: new Map(), attempted: false, replay: false, settled: false, finished: false};
+function record({id, owner, session, ordinal, onset, captureMode, live = false}) {
+  return {id, owner, session: session ?? null, ordinal, onset, captureMode: validCaptureMode(captureMode), live,
+    intent: null, attempts: new Map(), attempted: false, replay: false, settled: false, finished: false};
 }
 
 export class OrderedDispatch {
@@ -110,15 +116,17 @@ export class OrderedDispatch {
     return true;
   }
 
-  reserve({id, owner, session, onset, live = true}) {
+  reserve({id, owner, session, onset, captureMode, live = true}) {
     if (this.#settled.has(id) || this.#rows.has(id) || this.#rows.size >= MAX_UNRESOLVED) return false;
     const ordinal = this.#joined ? ++this.#ordinal : 0;
-    this.#rows.set(id, record({id, owner, session, ordinal, onset, live}));
+    this.#rows.set(id, record({id, owner, session, ordinal, onset, captureMode, live}));
     this.pump();
     return true;
   }
 
   captureOnset(id) { return this.#rows.get(id)?.onset; }
+
+  captureMode(id) { return this.#rows.get(id)?.captureMode; }
 
   reserveLegacy({id, owner, session}) {
     const current = this.#rows.get(id);
@@ -192,9 +200,10 @@ export class OrderedDispatch {
 
   ordinal(id) { return this.#rows.get(id)?.ordinal ?? 0; }
 
-  admit(id) {
+  admit(id, captureMode) {
     const row = this.#rows.get(id);
     if (!row || row.intent) return false;
+    row.captureMode ??= validCaptureMode(captureMode);
     row.live = true;
     this.pump();
     return true;
@@ -237,7 +246,9 @@ export class OrderedDispatch {
     if (!row || row.intent || row.owner !== intent.owner || row.session !== intent.session
       || !this.#canStartPcm(row)) return false;
     if (this.#slot && (this.#slot.row !== row || this.#slot.phase !== "metadata")) return false;
-    const pinned = {...intent, ordinal: row.ordinal, pcm: intent.pcm.slice()};
+    const captureMode = row.captureMode ?? validCaptureMode(intent.captureMode);
+    if (captureMode) row.captureMode = captureMode;
+    const pinned = {...intent, ...(captureMode ? {captureMode} : {}), ordinal: row.ordinal, pcm: intent.pcm.slice()};
     row.finished = true;
     if (!this.#slot && !this.#open(row)) return false;
     if (this.#post && this.#peer.posts) return this.#postPcm(this.#slot, pinned);
