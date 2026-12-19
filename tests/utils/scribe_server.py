@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from http import HTTPStatus
@@ -70,6 +70,12 @@ class ScribeServer:
     error: str = "rate_limited"
     #: The reply for a committed segment, from its audio.
     reply: Callable[[bytes], tuple[str, str]] = lambda _: ("hello there", "eng")
+    #: Optional query-aware reply returning (text, language) or (text, language, language_probability).
+    reply_with_query: (
+        Callable[[bytes, Mapping[str, str]], tuple[str, str] | tuple[str, str, float | None]] | None
+    ) = None
+    #: Optional language_probability included on committed_transcript_with_timestamps.
+    language_probability: float | None = None
     words: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
     #: Send a partial_transcript after every chunk, as the real service does while speech arrives.
     partials: bool = False
@@ -102,12 +108,20 @@ class ScribeServer:
             return
         flipped = self.flip_timestamp_order and len(heard.segments) % 2 == 1
         heard.segments.append(audio)
-        text, language = self.reply(audio)
+        if self.reply_with_query is not None:
+            answered = self.reply_with_query(audio, heard.query)
+            text, language = answered[0], answered[1]
+            probability = answered[2] if len(answered) == 3 else self.language_probability
+        else:
+            text, language = self.reply(audio)
+            probability = self.language_probability
         plain: dict[str, object] = {"message_type": "committed_transcript", "text": text}
         timed: dict[str, object] = {
             "message_type": "committed_transcript_with_timestamps",
             "text": text, "language_code": language, "words": self.words,
         }
+        if probability is not None:
+            timed["language_probability"] = probability
         timestamps = self.always_timestamps or "true" in (
             heard.query.get("include_language_detection"), heard.query.get("include_timestamps"),
         )

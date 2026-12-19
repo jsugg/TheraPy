@@ -46,8 +46,8 @@ class _Turn:
     probe: bytes | None = None
     probe_stamp: str | None = None
     #: Scribe's transcript of the turn (`live_scribe`): digest, samples and first loud sample of the
-    #: audio it heard, then its text, language and quality.
-    transcript: tuple[str, int, int, str, str | None, TranscriptQuality, str | None] | None = None
+    #: audio it heard, then its text, language, quality, optional probability and route stamp.
+    transcript: tuple[str, int, int, str, str | None, TranscriptQuality, float | None, str | None] | None = None
 
 
 class StreamedTurns:
@@ -119,22 +119,24 @@ class StreamedTurns:
 
     def remember_transcript(
         self, turn_id: TurnKey, *, sha256: str, samples: int, first_loud: int, text: str, language: str | None,
-        quality: TranscriptQuality = "unknown", route_stamp: str | None = None,
-        route_current: Callable[[str | None], bool] | None = None,
+        quality: TranscriptQuality = "unknown", language_probability: float | None = None,
+        route_stamp: str | None = None, route_current: Callable[[str | None], bool] | None = None,
     ) -> None:
         with self._lock:
             if route_current is not None and not route_current(route_stamp):
                 return
             turn = self._turns.pop(turn_id, None) or _Turn()
             self._turns[turn_id] = turn
-            turn.transcript = (sha256, samples, first_loud, text, language, quality, route_stamp)
+            turn.transcript = (
+                sha256, samples, first_loud, text, language, quality, language_probability, route_stamp,
+            )
             while len(self._turns) > _KEPT_TURNS:
                 self._turns.popitem(last=False)
 
     def recall_transcript(
         self, turn_id: TurnKey, payload: bytes, *, route_stamp: str | None = None,
         route_current: Callable[[str | None], bool] | None = None,
-    ) -> tuple[str, str | None, TranscriptQuality] | None:
+    ) -> tuple[str, str | None, TranscriptQuality, float | None] | None:
         """The kept transcript when `payload` is the audio it was made of, given up on use.
 
         The worker's audio may lead and trail with replay silence; any sound
@@ -145,7 +147,7 @@ class StreamedTurns:
             kept = None if turn is None else turn.transcript
         if turn is None or kept is None:
             return None
-        digest, samples, first_loud, text, language, quality, stored_stamp = kept
+        digest, samples, first_loud, text, language, quality, language_probability, stored_stamp = kept
         if stored_stamp != route_stamp:
             return None
         audio = np.frombuffer(payload[: len(payload) // 2 * 2], dtype=np.int16)
@@ -164,7 +166,7 @@ class StreamedTurns:
                 turn.transcript = None
                 return None
             turn.transcript = None
-            return text, language, quality
+            return text, language, quality, language_probability
 
     def _keep(
         self,

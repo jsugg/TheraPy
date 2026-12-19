@@ -239,6 +239,7 @@ from therapy.dialogue.language_choice import (
     dominant_language,
     label_language,
     reply_language_override_effect,
+    utterance_language,
 )
 from therapy.dialogue.llm_transport import llm_request_scope
 from therapy.dialogue.modality import TEXT, VOICE, ReplyModality
@@ -371,8 +372,10 @@ from therapy.perception.ser_switch import emotion_enabled
 from therapy.perception.stt import (
     DEFAULT_LANGUAGE,
     TranscriptQuality,
+    active_speech_seconds,
     clamp_language,
     classify_whisper_quality,
+    evaluate_language_flip,
     failed_thresholds,
     genuine_foreign_speech,
     is_supported,
@@ -381,6 +384,7 @@ from therapy.perception.stt import (
     kokoro_cpu_threads,
     latin_speech,
     local_stt_backend,
+    should_keep_anchored_redecode,
     whisper_cpu_threads,
     whisper_model,
 )
@@ -3340,10 +3344,16 @@ async def _heard_by_scribe(
             return None
         raise _TranscriptionUnavailable from None
     detected = heard.language or language
+    if language is not None:
+        language_probability = 1.0
+    elif heard.language_probability is not None:
+        language_probability = heard.language_probability
+    else:
+        language_probability = 1.0 if detected else 0.0
     return DecodedUtterance(
         text=heard.text,
         language=detected,
-        language_probability=1.0 if detected else 0.0,
+        language_probability=language_probability,
         segments=1 if heard.text else 0,
         implausible=0,
         rejected=False,
@@ -3368,13 +3378,17 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         clock: TurnClock | None = None,
         on_outage: Callable[[str, str | None, str, bool], bool] | None = None,
         *,
+        initial_language: str = DEFAULT_LANGUAGE,
+        language_established: bool = False,
         claim_is_current: Callable[[str, str], bool] | None = None,
         on_decode_started: Callable[[str | None, str | None], None] | None = None,
         on_transcription_unavailable: Callable[[str | None, str | None], Awaitable[Frame | None]] | None = None,
         on_reply_ingress: Callable[[VoiceReplyRecovery, _DecodeBlockers], None] | None = None,
     ) -> None:
         _initialize_whisper_service(self)
-        self.current_language: str = DEFAULT_LANGUAGE
+        self._current_language: str = initial_language
+        self._language_established: bool = language_established
+        self._pending_close_language_flip: str | None = None
         #: Takes a recording whose delegated decode the inference service failed
         #: as a whole (D6), to be decoded again from its durable intake once the
         #: service is back; False when it cannot, and the failure stands.
@@ -3409,6 +3423,16 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         #: because a decode can still be running when the next segment starts,
         #: which is the ordinary case for two utterances spoken close together.
         self._recordings_awaiting_a_decode: deque[_HeardRecording] = deque()
+
+    @property
+    def current_language(self) -> str:
+        return self._current_language
+
+    @current_language.setter
+    def current_language(self, value: str) -> None:
+        self._current_language = value
+        self._language_established = True
+        self._pending_close_language_flip = None
 
     def _load(self) -> None:
         if _uses_inference_service():
@@ -3705,11 +3729,12 @@ class MultilingualWhisperSTTService(WhisperSTTService):
             # again from its durable intake once the service is back.
             await self.stop_processing_metrics()
             return
-        text, detected, probability = (
+        text, raw_detected, probability = (
             decode.text,
             decode.language,
             decode.language_probability,
         )
+        detected = raw_detected
         quality = decode.quality
         recognizer = decode.recognizer
         if audio_seconds > 0:
@@ -3735,73 +3760,113 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         used_redecode_fallback = False
         if genuine_foreign_speech(detected, text):
             # The user really is speaking a language TheraPy doesn't (the
-            # decode survived the plausibility filter) — transcribe it
+            # decode survived the plausibility filter) - transcribe it
             # honestly under its own tag. The conversation language and
             # reply choice stay put (TurnRelay skips unsupported turns).
             language = str(detected).lower().split("-")[0]
         else:
             if detected and not is_supported(detected):
-                used_redecode_fallback = True
-                # Unsupported detection whose decode died in the filter —
-                # a hallucination signature (repeated Korean stock phrases
-                # in field testing), not a user switching languages.
-                # Re-decode anchored to the conversation to recover it.
                 logger.debug("stt_unsupported_detection_redecode")
-                record_metric(
-                    "therapy_stt_redecode_total",
-                    1,
-                    {"reason": "unsupported_detection"},
+                retry_sample_count = audio_float.size
+                redecode = await self._redecode_anchored(
+                    pcm_int16,
+                    retry_sample_count,
+                    no_speech,
+                    remote=remote,
+                    claim=decoding_claim,
+                    turn_id=decoding_for_turn,
+                    reason="unsupported_detection",
+                    listening_pass="recogniser:unsupported_redecode",
                 )
-                # Its own span: this is a second decode of the same audio, and
-                # folding it into the first one's would hide both the cost of
-                # the retry and what its segment policy decided.
-                with broad_span(
-                    "voice.stt_decode", component="voice", operation="stt"
-                ) as retry_span:
-                    # Named, so the backstop for this turn is the only one this
-                    # decode holds open.
-                    retry_sample_count = audio_float.size
-                    with _hearing_someone_out(
-                        decoding_for_turn,
-                        "recogniser:unsupported_redecode",
-                        samples=retry_sample_count,
-                    ) as heard_again:
-                        # The same stage again, not a new one: the retry and the
-                        # language reading that decided on it are all the turn
-                        # waiting on the recogniser.
-                        with self._turn_clock.stage("stt"):
-                            from therapy.inference.client import InferenceUnavailable
-
-                            try:
-                                redecode = await self._decode_audio(
-                                    pcm_int16, audio_float, no_speech, remote=remote,
-                                    claim=decoding_claim, language=self.current_language,
-                                )
-                            except _TranscriptionUnavailable:
-                                await self._transcription_unavailable(decoding_for_turn, decoding_claim)
-                                await self.stop_processing_metrics()
-                                return
-                            except InferenceUnavailable as failure:
-                                heard_again.missing = failure.decode_failure_evidence
-                                if not self._deferred_for_outage(failure, decoding_for_turn, decoding_claim):
-                                    raise
-                                redecode = None
-                        if redecode is None:
-                            heard_again.deferred = True
-                        else:
-                            heard_again.words = bool(redecode.text.strip())
-                    if redecode is not None:
-                        _record_segment_policy(redecode, retry_span)
                 if redecode is None:
-                    # As for the first decode: decoded again once the service is back.
                     await self.stop_processing_metrics()
                     return
+                used_redecode_fallback = True
                 text = redecode.text
                 quality = redecode.quality
                 recognizer = redecode.recognizer
                 detected = self.current_language
+            else:
+                raw_base = raw_detected.lower().split("-")[0] if raw_detected else None
+                if not text.strip():
+                    pass
+                elif raw_base is None:
+                    self._pending_close_language_flip = None
+                elif not is_supported(raw_base):
+                    pass
+                elif raw_base == self.current_language or not self._language_established:
+                    self._pending_close_language_flip = None
+                else:
+                    text_language, text_confidence = utterance_language(text)
+                    speech_seconds = active_speech_seconds(
+                        pcm_int16,
+                        sample_rate=16_000,
+                        peak_threshold=_SILENT_CLIP_PEAK_ABS,
+                    )
+                    decision = evaluate_language_flip(
+                        current_language=self.current_language,
+                        detected_language=raw_base,
+                        language_probability=probability,
+                        text=text,
+                        speech_seconds=speech_seconds,
+                        text_language=text_language,
+                        text_confidence=text_confidence,
+                        language_established=self._language_established,
+                        pending_flip=self._pending_close_language_flip,
+                        can_redecode_anchored=recognizer != "parakeet",
+                    )
+                    if decision.action == "redecode":
+                        logger.debug("stt_short_clip_language_flip_redecode")
+                        retry_sample_count = audio_float.size
+                        redecode = await self._redecode_anchored(
+                            pcm_int16,
+                            retry_sample_count,
+                            no_speech,
+                            remote=remote,
+                            claim=decoding_claim,
+                            turn_id=decoding_for_turn,
+                            reason="low_confidence",
+                            listening_pass="recogniser:language_redecode",
+                        )
+                        if redecode is None:
+                            await self.stop_processing_metrics()
+                            return
+                        redecode_lang, redecode_conf = (
+                            utterance_language(redecode.text)
+                            if redecode.text.strip()
+                            else (None, 0.0)
+                        )
+                        if should_keep_anchored_redecode(
+                            redecode.text,
+                            current_language=self.current_language,
+                            detected_language=raw_base,
+                            redecode_text_language=redecode_lang,
+                            redecode_text_confidence=redecode_conf,
+                            pass1_probability=probability,
+                        ):
+                            used_redecode_fallback = True
+                            text = redecode.text
+                            quality = redecode.quality
+                            recognizer = redecode.recognizer
+                            detected = self.current_language
+                            self._pending_close_language_flip = decision.next_pending_flip
+                        else:
+                            if probability > 0.5 and (
+                                redecode.text.strip() or decision.strong_pass1_text
+                            ):
+                                detected = raw_base
+                            else:
+                                detected = self.current_language
+                            self._pending_close_language_flip = None
+                    elif decision.action == "keep_current":
+                        detected = self.current_language
+                        self._pending_close_language_flip = decision.next_pending_flip
+                    else:
+                        self._pending_close_language_flip = decision.next_pending_flip
             language = clamp_language(detected, self.current_language)
-            self.current_language = language
+            self._current_language = language
+            if text.strip():
+                self._language_established = True
         await self.stop_processing_metrics()
         if not self._owns_decode(heard_turn, decoding_claim):
             # Its claim ended here while it decoded: what it heard is not its turn's to
@@ -3895,6 +3960,57 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                 quality=quality,
                 recognizer=recognizer,
             )
+
+    async def _redecode_anchored(
+        self,
+        pcm_int16: bytes,
+        sample_count: int,
+        no_speech: float,
+        *,
+        remote: bool,
+        claim: str | None,
+        turn_id: str | None,
+        reason: str,
+        listening_pass: str,
+    ) -> DecodedUtterance | None:
+        """Run one anchored re-decode in `self.current_language` under its own span."""
+        from therapy.inference.client import InferenceUnavailable
+        from therapy.observability.telemetry import record_metric
+
+        record_metric("therapy_stt_redecode_total", 1, {"reason": reason})
+        with broad_span(
+            "voice.stt_decode", component="voice", operation="stt"
+        ) as retry_span:
+            with _hearing_someone_out(
+                turn_id,
+                listening_pass,
+                samples=sample_count,
+            ) as heard_again:
+                with self._turn_clock.stage("stt"):
+                    try:
+                        redecode = await self._decode_audio(
+                            pcm_int16,
+                            None,
+                            no_speech,
+                            remote=remote,
+                            claim=claim,
+                            language=self.current_language,
+                        )
+                    except _TranscriptionUnavailable:
+                        await self._transcription_unavailable(turn_id, claim)
+                        return None
+                    except InferenceUnavailable as failure:
+                        heard_again.missing = failure.decode_failure_evidence
+                        if not self._deferred_for_outage(failure, turn_id, claim):
+                            raise
+                        redecode = None
+                if redecode is None:
+                    heard_again.deferred = True
+                else:
+                    heard_again.words = bool(redecode.text.strip())
+            if redecode is not None:
+                _record_segment_policy(redecode, retry_span)
+        return redecode
 
     async def _transcription_unavailable(self, turn_id: str | None, claim: str | None) -> None:
         if self._turn_buffer is not None and turn_id is not None:
@@ -23048,6 +23164,8 @@ async def run_bot(
                 turn_buffer=user_turn_buffer,
                 clock=turn_clock,
                 on_outage=_defer_decode_for_outage,
+                initial_language=initial_language,
+                language_established=bool(resumed_turns),
                 on_transcription_unavailable=_settle_transcription_unavailable,
                 claim_is_current=_claim_is_current,
                 on_decode_started=_a_decode_started,
@@ -23055,7 +23173,8 @@ async def run_bot(
             )
         )
     )
-    stt.current_language = initial_language
+    if not isinstance(stt, MultilingualWhisperSTTService):
+        stt.current_language = initial_language
     assembler_redecode = (
         stt.redecode_whole_turn
         if isinstance(stt, MultilingualWhisperSTTService)
