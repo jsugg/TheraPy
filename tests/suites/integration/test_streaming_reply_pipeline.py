@@ -4058,3 +4058,255 @@ def test_enospc_during_orphan_handoff_still_enqueues_and_withdraws_after_recover
     promoted = rig.store.reap_dead_reply_streams(now=time.time() + 60.0, queue_display=False)
     assert promoted == []
     assert _assistant_turns(rig.store, rig.session_id) == []
+
+
+def _real_capture_v62_begin_frame(
+    variant: str,
+    *,
+    turn_id: str,
+    session_id: str,
+) -> dict[str, object]:
+    """Produce a real audio_turn begin frame from capture-v62/capture-runtime.js + ordered-dispatch.js."""
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("requires the host Node runtime")
+    repo_root = Path(__file__).resolve().parents[3]
+    script = """
+import {CaptureRuntime} from "./src/therapy/server/static/capture-v62/capture-runtime.js";
+import {OrderedDispatch} from "./src/therapy/server/static/capture-v62/ordered-dispatch.js";
+
+const [variant, turnId, sessionId] = process.argv.slice(1);
+const pcm = Int16Array.from([300, -300, 600, -600]);
+const makePeer = (lease) => {
+  const sent = [];
+  return {
+    lease, owner: "owner-1", session: sessionId, sent,
+    channel: {readyState: "open", bufferedAmount: 0, send(text) { sent.push(JSON.parse(text)); }},
+  };
+};
+
+if (variant === "ptt_live" || variant === "hands_free_live" || variant === "ptt_replayed") {
+  const runtime = new CaptureRuntime({
+    store: {
+      ready: Promise.resolve(false),
+      storageState: "never-opened",
+      subscribe: () => () => {},
+      wasDiscarded: () => false,
+      hasResendableRecovery: () => false,
+      markRecoveryEnd: () => {},
+      markMemoryPublicationAttempted: () => {},
+      settleMemoryPublication: () => {},
+    },
+    legacy: Promise.resolve([]),
+    route: () => ({owner: "owner-1", session: sessionId, persona: "luna", accountId: null}),
+    onEffect: () => {},
+  });
+  class StubWorker extends EventTarget {
+    commands = [];
+    postMessage(msg) { this.commands.push(msg); }
+    terminate() {}
+    emit(effect) { this.dispatchEvent(new MessageEvent("message", {data: {type: "effect", effect}})); }
+  }
+  await runtime.ready;
+  const worker = new StubWorker();
+  const graph = runtime.graph({
+    worker,
+    admit: async () => true,
+    requestFrame: cb => cb(performance.now()),
+    createProcessor: () => null,
+    acquireClock: () => ({promise: new Promise(() => {}), release() {}}),
+  });
+  worker.emit({type: "ready", host: "stub"});
+  const peer1 = makePeer("lease-1");
+  runtime.setPeer(peer1);
+  const armMode = variant === "hands_free_live" ? "auto" : "manual";
+  const promoteMode = variant === "hands_free_live" ? "hands-free" : "hold";
+  const nowUs = (performance.timeOrigin + performance.now()) * 1000;
+  graph.input({type: "arm", id: turnId, mode: armMode, pressUs: nowUs, deliveredUs: nowUs});
+  graph.input({type: "promote", id: turnId, mode: promoteMode});
+  for (let i = 0; i < 10 && !peer1.sent.some(m => m.phase === "begin"); i++) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  let begin = peer1.sent.find(m => m.phase === "begin");
+  if (variant === "ptt_replayed") {
+    graph.input({type: "release", id: turnId, atUs: nowUs + 200_000});
+    const revision = worker.commands.at(-1)?.revision ?? 0;
+    worker.emit({
+      type: "publication", id: turnId, owner: "owner-1", session: sessionId,
+      persona: "luna", accountId: null, revision, rate: 16000, pcm,
+    });
+    for (let i = 0; i < 20 && !peer1.sent.some(m => m.phase === "end"); i++) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    const peer2 = makePeer("lease-2");
+    runtime.setPeer(peer2);
+    for (let i = 0; i < 10 && !peer2.sent.some(m => m.phase === "begin"); i++) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    begin = peer2.sent.find(m => m.phase === "begin");
+  }
+  runtime.close();
+  process.stdout.write(JSON.stringify(begin));
+} else if (variant === "legacy_omitted") {
+  const dispatch = new OrderedDispatch();
+  const peer = makePeer("lease-legacy");
+  dispatch.join({v62: [], legacy: []});
+  dispatch.setPeer(peer);
+  dispatch.reserve({id: turnId, owner: "owner-1", session: sessionId});
+  process.stdout.write(JSON.stringify(peer.sent.find(m => m.phase === "begin")));
+} else {
+  throw new Error(`unknown variant: ${variant}`);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", script, variant, turn_id, session_id],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return cast(dict[str, object], json.loads(result.stdout))
+
+
+@pytest.mark.usefixtures("fixed_session_artifacts")
+@pytest.mark.parametrize(
+    ("variant", "early"),
+    [
+        ("ptt_live", True),
+        ("ptt_replayed", True),
+        ("hands_free_live", False),
+        ("legacy_omitted", False),
+    ],
+)
+def test_capture_v62_wire_begin_drives_ptt_reply_streaming_in_running_pipeline(
+    monkeypatch: pytest.MonkeyPatch,
+    data_dir: Path,
+    variant: str,
+    early: bool,
+) -> None:
+    """Feed the exact audio_turn begin payload emitted by capture-v62 into the running
+    pipeline under THERAPY_REPLY_STREAMING=ptt: PTT live and replayed turns stream S1
+    early, while hands-free and omitted-mode turns stay whole."""
+    del data_dir
+    store = MemoryStore()
+    session_id = store.create_session()
+    turn = f"v62-{variant}-{uuid.uuid4().hex}"
+    begin = _real_capture_v62_begin_frame(variant, turn_id=turn, session_id=session_id)
+    pcm_b64 = base64.b64encode(b"\x10\x27\xf0\xd8" * 800).decode("ascii")
+    heard_early: list[bool] = []
+
+    async def script(scene: _Scene) -> None:
+        await scene.handler(scene.transport, begin, "test-client")
+        await scene.handler(
+            scene.transport,
+            {"type": "audio_turn", "phase": "chunk", "seq": 1, "rate": 16_000, "turn_id": turn, "pcm": pcm_b64},
+            "test-client",
+        )
+        await scene.handler(
+            scene.transport,
+            {"type": "audio_turn", "phase": "end", "seq": 2, "rate": 16_000, "turn_id": turn},
+            "test-client",
+        )
+        await scenario._until(  # pyright: ignore[reportPrivateUsage]
+            lambda: bool(scene.voice) and len(scene.requests) >= 1, "the reply started", 10.0,
+        )
+        if early:
+            try:
+                await scenario._until(  # pyright: ignore[reportPrivateUsage]
+                    lambda: _voice(scene).first_audio_at is not None, "S1 voiced early", 5.0,
+                )
+            except AssertionError:
+                pass
+        else:
+            await asyncio.sleep(1.0)
+        heard_early.append(_voice(scene).first_audio_at is not None)
+        scene.gate.set()
+        await scenario._until(  # pyright: ignore[reportPrivateUsage]
+            lambda: len(scenario._recorded_assistant_transcripts()) == 1, "the reply shown", 10.0,  # pyright: ignore[reportPrivateUsage]
+        )
+        await asyncio.sleep(0.3)
+
+    _streaming_scene(
+        monkeypatch,
+        "ptt",
+        script,
+        words=[S1 + _S2_HEAD, _S2_REST],
+        resume_session_id=session_id,
+    )
+    assert heard_early == [early], (variant, begin, heard_early)
+
+
+@pytest.mark.usefixtures("fixed_session_artifacts")
+@pytest.mark.parametrize(
+    ("variant", "second_mode", "early"),
+    [
+        ("ptt_live", "hands_free", True),
+        ("hands_free_live", "manual", False),
+    ],
+)
+def test_capture_v62_http_upload_race_still_records_capture_mode_from_begin(
+    monkeypatch: pytest.MonkeyPatch,
+    data_dir: Path,
+    variant: str,
+    second_mode: str,
+    early: bool,
+) -> None:
+    """When HTTP POST /voice-turns/{id} stores voice_intake just before capture-v62's DC
+    begin arrives, the server still remembers capture_mode from the valid begin frame
+    (and does not let a later duplicate begin overwrite it)."""
+    del data_dir
+    store = MemoryStore()
+    session_id = store.create_session()
+    turn = f"v62-race-{variant}-{uuid.uuid4().hex}"
+    begin = _real_capture_v62_begin_frame(variant, turn_id=turn, session_id=session_id)
+    pcm = b"\x10\x27\xf0\xd8" * 800
+    heard_early: list[bool] = []
+
+    async def script(scene: _Scene) -> None:
+        # HTTP POST wins the race to SQLite before DC begin reaches the pipeline.
+        store.accept_voice_intake(session_id, turn, pcm, 16_000)
+        await scene.handler(scene.transport, begin, "test-client")
+        # A duplicate begin with a different capture_mode must not overwrite the first.
+        await scene.handler(
+            scene.transport,
+            {**begin, "capture_mode": second_mode},
+            "test-client",
+        )
+        await scene.handler(
+            scene.transport,
+            {"type": "audio_turn", "phase": "end", "seq": 1, "rate": 16_000, "turn_id": turn, "posted": True},
+            "test-client",
+        )
+        pipeline.wake_voice_intake_owner(session_id)
+        await scenario._until(  # pyright: ignore[reportPrivateUsage]
+            lambda: bool(scene.voice) and len(scene.requests) >= 1, "the reply started", 10.0,
+        )
+        if early:
+            try:
+                await scenario._until(  # pyright: ignore[reportPrivateUsage]
+                    lambda: _voice(scene).first_audio_at is not None, "S1 voiced early", 5.0,
+                )
+            except AssertionError:
+                pass
+        else:
+            await asyncio.sleep(1.0)
+        heard_early.append(_voice(scene).first_audio_at is not None)
+        scene.gate.set()
+        await scenario._until(  # pyright: ignore[reportPrivateUsage]
+            lambda: len(scenario._recorded_assistant_transcripts()) == 1, "the reply shown", 10.0,  # pyright: ignore[reportPrivateUsage]
+        )
+        await asyncio.sleep(0.3)
+
+    _streaming_scene(
+        monkeypatch,
+        "ptt",
+        script,
+        words=[S1 + _S2_HEAD, _S2_REST],
+        resume_session_id=session_id,
+    )
+    assert heard_early == [early], (variant, begin, heard_early)
