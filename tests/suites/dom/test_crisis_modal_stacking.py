@@ -142,10 +142,13 @@ def test_zero_area_crisis_contact_leaves_tab_order(app: AppHarness, inline: bool
     assert geometry == [0, 0, 1]
     dialog = page.locator(DIALOG)
     assert dialog.evaluate("el => el === document.activeElement"), "Zero-area contact kept focus"
+    back = dialog.locator("[data-more-back]")
+    page.keyboard.press("Tab")
+    expect(back).to_be_focused()
     page.keyboard.press("Tab")
     expect(page.locator(CLOSE)).to_be_focused()
     page.keyboard.press("Tab")
-    expect(page.locator(CLOSE if inline else '[href="tel:192"]')).to_be_focused()
+    expect(back if inline else page.locator('[href="tel:192"]')).to_be_focused()
     page.keyboard.press("Shift+Tab")
     expect(page.locator(CLOSE)).to_be_focused()
 

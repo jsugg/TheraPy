@@ -142,7 +142,8 @@ def test_an_unchanged_language_draws_no_divider(app: AppHarness) -> None:
 
 
 def _open_more(app: AppHarness) -> None:
-    app.page.click("#more")
+    if not app.page.locator(".sheet.show button.opt[data-id='interface']").is_visible():
+        app.page.click("#more")
     app.page.wait_for_selector(".sheet.show", timeout=4000)
 
 

@@ -438,7 +438,10 @@ def test_seasonal_portraits_toggle_repaints_live_and_persists_across_reload(
     _assert_sheet_rows_contained(page)
 
     subsheet.locator('button.opt[data-id="off"]').click()
-    expect(page.locator(".sheet.show")).to_have_count(0)
+    more_after_off = page.locator('.sheet.show button.opt[data-id="seasonal-portraits"]')
+    expect(more_after_off).to_be_visible()
+    expect(more_after_off.locator(".ov")).to_have_text(copy["off"])
+    _close_sheet(page)
 
     assert page.evaluate("() => localStorage.getItem('seasonalPortraits')") == "off"
     _wait_image_loaded(page, "#avatar", "/avatars/luna/portrait.webp")
@@ -480,7 +483,10 @@ def test_seasonal_portraits_toggle_repaints_live_and_persists_across_reload(
     subsheet = page.locator(".sheet.show")
     expect(subsheet.locator('button.opt[data-id="off"]')).to_have_attribute("aria-checked", "true")
     subsheet.locator('button.opt[data-id="on"]').click()
-    expect(page.locator(".sheet.show")).to_have_count(0)
+    more_after_on = page.locator('.sheet.show button.opt[data-id="seasonal-portraits"]')
+    expect(more_after_on).to_be_visible()
+    expect(more_after_on.locator(".ov")).to_have_text(copy["on"])
+    _close_sheet(page)
 
     assert page.evaluate("() => localStorage.getItem('seasonalPortraits')") == "on"
     _wait_image_loaded(page, "#avatar", "/avatars/luna/portrait-holiday.webp")

@@ -715,6 +715,7 @@ function rehomeQueuedMessages(fromSessionId, toSessionId, replacementPeerId = nu
 function setOpenSession(sessionId) {
   const nextSessionId = sessionId || null;
   if (openSessionId !== nextSessionId) {
+    if (openSessionId !== null) clearTransientLiveSpeaking();
     for (const turnId of durableVoiceNotices.keys()) clearDurableVoiceNotice(turnId);
     if (openSessionId !== null) {
       waitingVoiceTurns.clear();
@@ -1079,21 +1080,166 @@ if (typeof ResizeObserver === "function") {
   }).observe(chat, { childList: true });
 }
 
+function findLiveSpeakingBubble(turn) {
+  if (!turn || turn.role !== "assistant") return null;
+  const sessionId = typeof turn.session_id === "string" && turn.session_id ? turn.session_id : null;
+  const turnId = Number.isSafeInteger(turn.id) ? String(turn.id) : null;
+  const streamId = typeof turn.stream_id === "string" && turn.stream_id ? turn.stream_id : null;
+  const pseq = Number.isSafeInteger(turn.presentation_seq) ? String(turn.presentation_seq) : null;
+  for (const el of chat.querySelectorAll('.msg.assistant[data-live-speaking="true"]')) {
+    if (sessionId && el.dataset.liveSessionId && el.dataset.liveSessionId !== sessionId) continue;
+    if (turnId && el.dataset.liveTurnId === turnId) return el;
+    if (streamId && el.dataset.streamId === streamId) return el;
+    if (pseq && el.dataset.presentationSeq === pseq) return el;
+  }
+  return null;
+}
+
+function clearTransientLiveSpeaking() {
+  const bubbles = [...chat.querySelectorAll('.msg.assistant[data-live-speaking="true"]')];
+  if (!bubbles.length) return;
+  for (const bubble of bubbles) {
+    window.Companion?.cancelLiveSpeaking?.(bubble);
+    bubble.remove();
+  }
+  rederiveLanguageDividers();
+}
+
+function positionByPresentationSeq(div, seq) {
+  if (!Number.isSafeInteger(seq)) return false;
+  let later = null;
+  for (let node = div.previousElementSibling; node; node = node.previousElementSibling) {
+    if (node.dataset.presentationSeq === undefined) continue;
+    if (Number(node.dataset.presentationSeq) <= seq) break;
+    later = node;
+  }
+  if (!later) return false;
+  later.before(div);
+  rederiveLanguageDividers();
+  return true;
+}
+
+function handleReplySpeaking(msg) {
+  if ((msg.pc_id && msg.pc_id !== peerConnectionId) || !acceptsTranscriptEvent(msg)) return;
+  const executionId = typeof msg.execution_id === "string" && msg.execution_id ? msg.execution_id : null;
+  if (!executionId) return;
+  const sessionId = typeof msg.session_id === "string" && msg.session_id ? msg.session_id : null;
+  const streamId = typeof msg.stream_id === "string" && msg.stream_id ? msg.stream_id : null;
+  const turnId = Number.isSafeInteger(msg.id) ? String(msg.id) : null;
+
+  if (msg.phase === "end") {
+    if (msg.discarded !== true) return;
+    let removed = false;
+    for (const el of [...chat.querySelectorAll('.msg.assistant[data-live-speaking="true"]')]) {
+      if (sessionId && el.dataset.liveSessionId && el.dataset.liveSessionId !== sessionId) continue;
+      if (
+        el.dataset.liveExecutionId === executionId
+        || (streamId && el.dataset.streamId === streamId)
+        || (turnId && el.dataset.liveTurnId === turnId)
+      ) {
+        window.Companion?.cancelLiveSpeaking?.(el);
+        el.remove();
+        removed = true;
+      }
+    }
+    if (removed) rederiveLanguageDividers();
+    return;
+  }
+  if (msg.phase !== "start") return;
+
+  if (turnId && sessionId) {
+    const existingCanonical = messageForTurn(sessionId, msg.id);
+    if (existingCanonical) {
+      markVoiceReplyShown(existingCanonical, msg.reply_to_voice_turn_ids);
+      return;
+    }
+  }
+  for (const el of chat.querySelectorAll('.msg.assistant[data-live-speaking="true"]')) {
+    if (
+      el.dataset.liveExecutionId === executionId
+      || (streamId && el.dataset.streamId === streamId)
+      || (turnId && el.dataset.liveTurnId === turnId)
+    ) {
+      markVoiceReplyShown(el, msg.reply_to_voice_turn_ids);
+      return;
+    }
+  }
+  clearTransientLiveSpeaking();
+
+  appendLanguageDivider(msg.language);
+  const div = document.createElement("div");
+  div.className = "msg assistant";
+  div.dataset.liveSpeaking = "true";
+  div.dataset.liveExecutionId = executionId;
+  if (sessionId) div.dataset.liveSessionId = sessionId;
+  if (turnId) div.dataset.liveTurnId = turnId;
+  if (streamId) div.dataset.streamId = streamId;
+  if (Number.isSafeInteger(msg.presentation_seq)) {
+    div.dataset.presentationSeq = String(msg.presentation_seq);
+  }
+  const label = languageLabel(msg.language);
+  if (label) div.dataset.language = label;
+  chat.appendChild(div);
+  positionByPresentationSeq(div, msg.presentation_seq);
+  window.Companion?.attachLiveSpeaking?.(div);
+  markVoiceReplyShown(div, msg.reply_to_voice_turn_ids);
+  if (chatFollowsEnd) scrollChatToEnd();
+}
+
+if (typeof Transport !== "undefined" && typeof Transport.subscribe === "function") {
+  Transport.subscribe((next) => {
+    if (next === "offline" || next === "failed") clearTransientLiveSpeaking();
+  });
+}
+
 function upgradePersistedMessage(role, text, turn) {
   const audioUrl = spokenTurnAudio(turn);
   if (role !== "assistant" && (role !== "user" || !audioUrl)) return false;
   if (!turn || turn.id == null || !turn.session_id) return false;
   const turnId = String(turn.id);
   const sessionId = String(turn.session_id);
-  const existing = messageForTurn(sessionId, turnId);
+  let existing = messageForTurn(sessionId, turnId);
+  if (!existing && role === "assistant") existing = findLiveSpeakingBubble(turn);
   if (!existing?.classList.contains(role)) return false;
   if (existing.dataset.mergedTurnIds) return true;
+  const upgradingLive = existing.dataset.liveSpeaking === "true";
+  if (upgradingLive) {
+    delete existing.dataset.liveSpeaking;
+    delete existing.dataset.liveExecutionId;
+    delete existing.dataset.liveTurnId;
+    delete existing.dataset.liveSessionId;
+    const label = languageLabel(turn.language);
+    if (label && existing.dataset.language !== label) {
+      existing.dataset.language = label;
+      rederiveLanguageDividers();
+    }
+    bindMessageTurn(existing, turn);
+    positionByPresentationSeq(existing, turn.presentation_seq);
+  }
   if (role === "assistant") {
     if (turn.safety_action === true) existing.dataset.safetyAction = "1";
     markVoiceReplyShown(existing, turn.reply_to_voice_turn_ids);
   }
 
-  if (!audioUrl) return true;
+  if (!audioUrl) {
+    const wave = existing.querySelector(":scope > .voice-wave");
+    if (upgradingLive || (wave && !existing.dataset.audioUrl)) {
+      if (turn.audio_pending === true && wave) {
+        existing.dataset.transcript = text;
+        window.VoiceWave?.update?.(wave, { transcript: text }, false, { preserveProgress: true });
+      } else {
+        window.Companion?.cancelLiveSpeaking?.(existing);
+        wave?.remove();
+        for (const node of [...existing.childNodes]) {
+          if (node.nodeType === Node.TEXT_NODE) node.remove();
+        }
+        existing.appendChild(document.createTextNode(text));
+        appendReplyRetry(existing, role, turn);
+      }
+      if (chatFollowsEnd) scrollChatToEnd();
+    }
+    return true;
+  }
   bindSpokenAudio(existing, audioUrl, turn, text);
   for (const node of [...existing.childNodes]) {
     if (node.nodeType === Node.TEXT_NODE) node.remove();
@@ -1150,9 +1296,10 @@ function addMessage(role, text, language, turn = null, persona = null, { scroll 
     drawDurableVoiceNotice(div.dataset.clientTurnId, div);
     // Words that arrive after the reply answering them with others.
     const reply = voiceReplyShown(div.dataset.clientTurnId);
-    if (!div.dataset.coveredByReply && reply?.dataset.turnId
+    const replyKey = reply?.dataset.turnId || reply?.dataset.liveTurnId;
+    if (!div.dataset.coveredByReply && replyKey
         && reply.dataset.replyToVoice.split(" ").length > 1) {
-      div.dataset.coveredByReply = reply.dataset.turnId;
+      div.dataset.coveredByReply = replyKey;
     }
   }
   if (role === "user") coalesceVoiceTurns(div);
@@ -1408,7 +1555,7 @@ function renderHistoryOnce(
       + ":not([data-voice-unheard]):not([data-voice-unsent])"
       + ":not([data-voice-storage-full]):not([data-voice-recovery-unavailable])"
       + ":not([data-voice-kept-publication]):not([data-voice-still-finishing])"
-      + ":not([data-voice-capture-failed])",
+      + ":not([data-voice-capture-failed]):not([data-live-speaking])",
     ).length + chat.querySelectorAll(".merged-voice-piece").length;
     // Live relay can put my screen ahead of storage. Only a server lead proves
     // I am missing words; equal or shorter history leaves what I can see alone.
@@ -1431,6 +1578,7 @@ function renderHistoryOnce(
       }
       for (const element of awaitingEchoes) element.remove();
       renderedLanguage = "";
+      clearTransientLiveSpeaking();
       chat.replaceChildren();
       for (const turn of turns) {
         addMessage(turn.role, turn.text, turn.language, turn, persona);
@@ -1695,11 +1843,29 @@ function setHistoryVisible(open) {
   }
 }
 
+let workspaceFromMore = false;
+
 function setWorkspaceVisible(open) {
   if (!open) flushSettingsAutosave();
   workspace.hidden = !open;
   document.documentElement.classList.toggle("memory-open", open);
-  if (open) window.Sessions?.close();
+  if (open) {
+    window.Sessions?.close();
+    const back = window.TherapyMore?.attachBack?.(workspace, {
+      header: workspace.querySelector(".workspace-header"),
+      onBack: () => setWorkspaceVisible(false),
+    });
+    workspaceFromMore = Boolean(back);
+  } else {
+    for (const stale of workspace.querySelectorAll(".workspace-header [data-more-back]")) {
+      stale.remove();
+    }
+    if ($("model-detail")?.open) $("model-detail").close();
+    if (workspaceFromMore) {
+      workspaceFromMore = false;
+      window.TherapyMore?.notifySectionClosed?.();
+    }
+  }
   chat.hidden = open;
   $("composer").hidden = open;
   if (open) loadWorkspace().catch((err) => setStatus(`error: ${err.message}`));
@@ -2482,6 +2648,7 @@ function disconnectConversation(
   releaseTurnHold(); // while the channel can still carry it
   if (conversationEnded) userSpeakingEnded(userSpeaking?.turnId, "lifecycle");
   liveReplyStartedAt = null;
+  clearTransientLiveSpeaking();
   restoreReplyAfterHandsFree();
   if (channel) {
     clearAudioTurnAckDeadlinesForChannel(channel);
@@ -6331,11 +6498,12 @@ function markVoiceReplyShown(bubble, turnIds) {
     clearDurableVoiceNotice(turnId);
     forgetAudioTurnFirstRender(turnId);
   }
-  if (answered.length < 2 || !bubble.dataset.turnId) return;
+  const replyKey = bubble.dataset.turnId || bubble.dataset.liveTurnId;
+  if (answered.length < 2 || !replyKey) return;
   const voices = answered.map((turnId) => chat.querySelector(
     `.msg.user[data-client-turn-id="${CSS.escape(turnId)}"]`,
   )).filter(Boolean);
-  for (const voice of voices) voice.dataset.coveredByReply ||= bubble.dataset.turnId;
+  for (const voice of voices) voice.dataset.coveredByReply ||= replyKey;
   for (const voice of voices) if (voice.isConnected) coalesceVoiceTurns(voice);
 }
 
@@ -7857,6 +8025,10 @@ async function connect(
         handleLivePlayout(msg, connection, dataChannel);
         return;
       }
+      if (msg.type === "reply_speaking") {
+        handleReplySpeaking(msg);
+        return;
+      }
       // A session frame keeps compatibility with servers predating explicit readiness.
       if (msg.type === "control_ready" || msg.type === "session") {
         serverControlReady = true;
@@ -8965,6 +9137,7 @@ document.addEventListener("therapy:text-submit", (event) => {
 });
 $("history").addEventListener("click", () => setHistoryVisible(true));
 moreButton.addEventListener("click", () => { void openMoreSheet(); });
+window.TherapyMore?.setMenuOpener?.(openMoreSheet, moreButton);
 document.addEventListener("therapy:voice-timing", () => {
   if (isActiveChannel()) channel.send(JSON.stringify({ type: "voice_timing" }));
 });
@@ -8990,12 +9163,15 @@ async function api(path, options = {}) {
   return payload;
 }
 
-async function openMoreSheet() {
+async function openMoreSheet({ focusId = null, returning = false } = {}) {
   const sheet = globalThis.Sheet;
   if (!sheet?.open) {
     openCrisisResources({ inline: true });
     return;
   }
+  const nav = window.TherapyMore;
+  const run = nav ? nav.beginMenu({ returning, focusReturn: moreButton }) : 1;
+  if (nav && !run) return;
   const push = knownPushState();
   const conversation = I18n.t("menuGroupConversation");
   const app = I18n.t("menuGroupApp");
@@ -9090,40 +9266,74 @@ async function openMoreSheet() {
   }
   if (window.TherapyAccountGate?.signedIn) options.push({ id: "sign-out", label: I18n.t("signOut"), group: account });
   options.push(...window.ConversationSettings.extensionRows());
-  const choice = await sheet.open({
-    title: I18n.t("more"),
-    options,
-    cancelLabel: I18n.t("cancel"),
-  });
-  if (choice === "notifications") {
-    openPushSettings();
-    // Off and offerable: the tap that chose the row asks for permission at once.
-    if (push === "off") $("push-subscribe")?.click();
+  const choice = await sheet.open(
+    {
+      title: I18n.t("more"),
+      options,
+      cancelLabel: I18n.t("cancel"),
+    },
+    { focusReturn: moreButton, focusId },
+  );
+  nav?.endMenuSheet?.();
+  if (choice === null) {
+    nav?.exit?.();
+    return;
   }
-  if (choice === "update") await window.AppUpdate?.applyManualRefresh();
-  if (choice === "memory") setWorkspaceVisible(true);
-  if (choice === "language") await openLanguageSheet();
-  if (choice === "style") await openConversationStyleSheet();
-  if (choice === "interface") await openInterfaceLanguageSheet();
-  await window.ConversationSettings.choose(choice, api);
-  if (choice === "sound") await openRecordingSoundSheet();
-  if (choice === "haptic") await openRecordingHapticSheet();
-  if (choice === "debug") await openDebugNoticesSheet();
-  if (choice === "seasonal-portraits") await openSeasonalPortraitsSheet();
-  if (choice === "crisis") openCrisisResources();
-  if (choice === "end") await endConversation();
-  if (choice === "owner-accounts") window.OwnerAccounts.open();
+  if (choice === "update") {
+    nav?.exit?.({ unwindHistory: false });
+    await window.AppUpdate?.applyManualRefresh();
+    return;
+  }
+  if (choice === "end") {
+    nav?.exit?.();
+    await endConversation();
+    return;
+  }
   if (choice === "sign-out") {
+    nav?.exit?.({ unwindHistory: false });
     try {
       await window.TherapyAccountGate.signOut();
       conversationStyle = null;
       confirmedConversationStyle = null;
       conversationStyleUserSet = confirmedConversationStyleUserSet = false;
     } catch (error) {
+      nav?.exit?.({ unwindHistory: true });
       console.error("[sign-out failed]", error);
       Toast.show({ message: I18n.t("requestFailed"), duration: 6000, noticeKey: "request-failed" });
     }
+    return;
   }
+  const launch = (id, fn, opts) => (nav?.launchSection ? nav.launchSection(id, fn, opts) : fn());
+  if (choice === "notifications") {
+    await launch("notifications", () => {
+      openPushSettings();
+      // Off and offerable: the tap that chose the row asks for permission at once.
+      if (push === "off") $("push-subscribe")?.click();
+    });
+    return;
+  }
+  if (choice === "memory") { await launch("memory", () => setWorkspaceVisible(true)); return; }
+  if (choice === "crisis") { await launch("crisis", () => openCrisisResources()); return; }
+  if (choice === "owner-accounts") { await launch("owner-accounts", () => window.OwnerAccounts.open()); return; }
+  if (choice === "language") { await launch("language", openLanguageSheet, { isSubSheet: true }); return; }
+  if (choice === "style") { await launch("style", openConversationStyleSheet, { isSubSheet: true }); return; }
+  if (choice === "interface") { await launch("interface", openInterfaceLanguageSheet, { isSubSheet: true }); return; }
+  if (choice === "sound") { await launch("sound", openRecordingSoundSheet, { isSubSheet: true }); return; }
+  if (choice === "haptic") { await launch("haptic", openRecordingHapticSheet, { isSubSheet: true }); return; }
+  if (choice === "debug") { await launch("debug", openDebugNoticesSheet, { isSubSheet: true }); return; }
+  if (choice === "seasonal-portraits") {
+    await launch("seasonal-portraits", openSeasonalPortraitsSheet, { isSubSheet: true });
+    return;
+  }
+  if (window.ConversationSettings.isControl?.(choice)) {
+    await launch(choice, () => window.ConversationSettings.choose(choice, api), { isSubSheet: true });
+    return;
+  }
+  if (typeof choice === "string" && choice.startsWith("extension:")) {
+    await launch(choice, () => window.ConversationSettings.choose(choice, api));
+    return;
+  }
+  nav?.exit?.();
 }
 
 let crisisOpenAttempt = 0;
@@ -9144,6 +9354,11 @@ if (globalThis.Sheet?.keepDialogFocus) {
 
 function openCrisisResources({ inline = false } = {}) {
   const dialog = $("crisis-resources");
+  if (!dialog.open) {
+    window.TherapyMore?.attachBack?.(dialog, {
+      header: dialog.querySelector(".dialog-head") || dialog,
+    });
+  }
   const attempt = ++crisisOpenAttempt;
   const showFallback = () => {
     if (attempt !== crisisOpenAttempt) return;
@@ -9169,9 +9384,17 @@ function openCrisisResources({ inline = false } = {}) {
   }
 }
 
+async function openMoreSubSheet(config) {
+  if (window.TherapyMore?.openSectionSheet) {
+    return window.TherapyMore.openSectionSheet(config);
+  }
+  const choice = await Sheet.open(config);
+  return { choice, outcome: choice === null ? "cancel" : "selected" };
+}
+
 async function openRecordingSoundSheet() {
   const on = window.Cues?.sound === true;
-  const choice = await Sheet.open({
+  const { choice, outcome } = await openMoreSubSheet({
     title: I18n.t("recordingSound"),
     subtitle: I18n.t("recordingSoundDesc"),
     options: [
@@ -9180,13 +9403,14 @@ async function openRecordingSoundSheet() {
     ],
     cancelLabel: I18n.t("cancel"),
   });
-  if (choice === null || !window.Cues) return;
+  if (outcome !== "selected" || choice === null || !window.Cues) return outcome;
   window.Cues.sound = choice === "on";
+  return outcome;
 }
 
 async function openRecordingHapticSheet() {
   const on = window.Cues?.haptic === true;
-  const choice = await Sheet.open({
+  const { choice, outcome } = await openMoreSubSheet({
     title: I18n.t("recordingHaptic"),
     subtitle: I18n.t("recordingHapticDesc"),
     options: [
@@ -9195,15 +9419,16 @@ async function openRecordingHapticSheet() {
     ],
     cancelLabel: I18n.t("cancel"),
   });
-  if (choice === null || !window.Cues) return;
+  if (outcome !== "selected" || choice === null || !window.Cues) return outcome;
   window.Cues.haptic = choice === "on";
   // A preview, so the owner feels at once whether this phone can buzz.
   if (choice === "on") window.Cues.buzzPreview();
+  return outcome;
 }
 
 async function openDebugNoticesSheet() {
   const on = voiceDebugOn();
-  const choice = await Sheet.open({
+  const { choice, outcome } = await openMoreSubSheet({
     title: I18n.t("debugNotices"),
     subtitle: I18n.t("debugNoticesDesc"),
     options: [
@@ -9212,13 +9437,14 @@ async function openDebugNoticesSheet() {
     ],
     cancelLabel: I18n.t("cancel"),
   });
-  if (choice !== null) setVoiceDebugNotices(choice === "on");
+  if (outcome === "selected" && choice !== null) setVoiceDebugNotices(choice === "on");
+  return outcome;
 }
 
 async function openSeasonalPortraitsSheet() {
-  if (!window.Companion?.setSeasonalPortraits) return;
+  if (!window.Companion?.setSeasonalPortraits) return "cancel";
   const on = window.Companion.seasonalPortraitsEnabled();
-  const choice = await Sheet.open({
+  const { choice, outcome } = await openMoreSubSheet({
     title: I18n.t("seasonalPortraits"),
     subtitle: I18n.t("seasonalPortraitsDesc"),
     options: [
@@ -9227,11 +9453,12 @@ async function openSeasonalPortraitsSheet() {
     ],
     cancelLabel: I18n.t("cancel"),
   });
-  if (choice !== null) window.Companion.setSeasonalPortraits(choice === "on");
+  if (outcome === "selected" && choice !== null) window.Companion.setSeasonalPortraits(choice === "on");
+  return outcome;
 }
 
 async function openConversationStyleSheet() {
-  const choice = await Sheet.open({
+  const { choice, outcome } = await openMoreSubSheet({
     title: I18n.t("conversationStyle"),
     subtitle: I18n.t("conversationStyleDesc"),
     options: Object.entries(CONVERSATION_STYLE_LABELS).map(([id, [label, description]]) => ({
@@ -9239,7 +9466,8 @@ async function openConversationStyleSheet() {
     })),
     cancelLabel: I18n.t("cancel"),
   });
-  if (choice !== null) await chooseConversationStyle(choice);
+  if (outcome === "selected" && choice !== null) await chooseConversationStyle(choice);
+  return outcome;
 }
 
 async function openLanguageSheet() {
@@ -9249,7 +9477,7 @@ async function openLanguageSheet() {
     ["en", I18n.t("english")],
     ["pt", I18n.t("portuguese")],
   ];
-  const choice = await Sheet.open({
+  const { choice, outcome } = await openMoreSubSheet({
     title: I18n.t("replyLanguage"),
     subtitle: I18n.t("languageAnytime"),
     options: choices.map(([id, label]) => ({
@@ -9259,11 +9487,12 @@ async function openLanguageSheet() {
     })),
     cancelLabel: I18n.t("cancel"),
   });
-  if (choice === null) return;
+  if (outcome !== "selected" || choice === null) return outcome;
   const language = choice === "auto" ? "" : choice;
   langSelect.value = language;
   localStorage.setItem("replyLanguage", language);
   sendReplyLanguage();
+  return outcome;
 }
 
 // The interface language, a separate axis from the reply language above: someone
@@ -9272,7 +9501,7 @@ async function openLanguageSheet() {
 // was the only missing half.
 async function openInterfaceLanguageSheet() {
   const current = I18n.locale();
-  const choice = await Sheet.open({
+  const { choice, outcome } = await openMoreSubSheet({
     title: I18n.t("appLanguage"),
     subtitle: I18n.t("appLanguageDesc"),
     // Each language names itself, so someone who cannot read the current UI can
@@ -9284,8 +9513,9 @@ async function openInterfaceLanguageSheet() {
     ],
     cancelLabel: I18n.t("cancel"),
   });
-  if (choice === null) return;
+  if (outcome !== "selected" || choice === null) return outcome;
   I18n.setLocale(choice);
+  return outcome;
 }
 
 async function endConversation() {
