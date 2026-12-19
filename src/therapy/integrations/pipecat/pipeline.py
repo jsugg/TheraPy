@@ -27078,7 +27078,13 @@ async def run_bot(
                 if isinstance(turn_ref, str):
                     _heard_of(turn_ref)
                     mode = message.get("capture_mode")
-                    if a_new_turn and mode in ("manual", "hands_free"):
+                    if (
+                        mode in ("manual", "hands_free")
+                        and claim_scope.allows(turn_ref)
+                        and (named_session_id is None or named_session_id == session_id)
+                        and held_turn.refused != "invalid_session"
+                        and (a_new_turn or turn_ref not in capture_modes)
+                    ):
                         _remember_capture_mode(turn_ref, mode)
                 if a_new_turn and message.get("live") is not False:
                     assert isinstance(turn_ref, str)

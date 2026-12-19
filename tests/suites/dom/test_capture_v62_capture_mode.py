@@ -1,0 +1,461 @@
+"""Verify capture-v62 carries capture_mode across live begin, reconnect, reload, and recovery.
+
+Under THERAPY_REPLY_STREAMING=ptt, the server streams replies only when the client's
+audio_turn begin frame names capture_mode: "manual" (and withholds streaming for
+"hands_free" or unknown turns).
+"""
+
+from __future__ import annotations
+
+from typing import Any, cast
+
+import pytest
+from playwright.sync_api import Page
+
+from tests.suites.dom.harness import CAPTURE_KIND_PARAMS, AppHarness
+from tests.suites.dom.ramp_microphone import go_live, open_ramp_microphone
+from tests.suites.dom.test_mobile_settings_and_crisis import dom_browser as dom_browser
+from therapy.integrations.pipecat import pipeline
+
+pytestmark = pytest.mark.dom
+
+
+def _extract_begin_frames(
+    static_page: Page,
+    *,
+    db_name: str,
+) -> dict[str, Any]:
+    """Run real CaptureRuntime, CaptureGraph, OrderedDispatch, RecoveryStore, and mountVoiceDock."""
+    return cast(
+        dict[str, Any],
+        static_page.evaluate(
+            """async (dbName) => {
+  const {CaptureRuntime} = await import('/capture-v62/capture-runtime.js');
+  const {OrderedDispatch} = await import('/capture-v62/ordered-dispatch.js');
+  const {RecoveryStore, openRecoveryDatabase} = await import('/capture-v62/recovery-store.js');
+  const {mountVoiceDock} = await import('/capture-v62/voice-dock.js');
+
+  document.body.innerHTML = `<section id="composer"><button id="mic"></button>
+    <button id="hands-free"></button><button id="text-toggle"></button>
+    <textarea id="text"></textarea><button id="send"></button></section>`;
+
+  const deleteDb = () => new Promise(resolve => {
+    const req = indexedDB.deleteDatabase(dbName);
+    req.onsuccess = req.onerror = req.onblocked = () => resolve();
+  });
+  await deleteDb();
+
+  class StubWorker extends EventTarget {
+    commands = [];
+    postMessage(msg) { this.commands.push(msg); }
+    terminate() {}
+    emit(effect) { this.dispatchEvent(new MessageEvent('message', {data: {type: 'effect', effect}})); }
+  }
+
+  const makePeer = (lease, session = 'sess-v62', owner = 'owner-v62') => {
+    const sent = [];
+    const channel = {
+      readyState: 'open',
+      bufferedAmount: 0,
+      send(text) { sent.push(JSON.parse(text)); },
+    };
+    return {lease, session, owner, channel, sent};
+  };
+
+  const makePointer = (type, pointerId, atMs) => {
+    const ev = new PointerEvent(type, {pointerId, pointerType: 'touch', isPrimary: true, button: 0});
+    Object.defineProperty(ev, 'timeStamp', {value: atMs});
+    return ev;
+  };
+
+  const flush = async (n = 4) => {
+    for (let i = 0; i < n; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  };
+
+  const waitFor = async (predicate, label) => {
+    const deadline = performance.now() + 5000;
+    while (!predicate()) {
+      if (performance.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  };
+
+  const pcm = Int16Array.from([300, -300, 600, -600, 900, -900, 300, -300]);
+  const results = {};
+
+  try {
+    // 1. PTT hold: live begin -> stage publication -> reconnect replay -> reload replay.
+    const store1 = new RecoveryStore({open: () => openRecoveryDatabase(dbName)});
+    const effects1 = [];
+    const runtime1 = new CaptureRuntime({
+      store: store1,
+      legacy: Promise.resolve([]),
+      route: () => ({owner: 'owner-v62', session: 'sess-v62', persona: 'luna', accountId: null}),
+      onEffect: effect => effects1.push(effect),
+    });
+    await runtime1.ready;
+    const worker1 = new StubWorker();
+    const graph1 = runtime1.graph({
+      worker: worker1,
+      admit: async () => true,
+      requestFrame: cb => cb(performance.now()),
+      createProcessor: () => null,
+      acquireClock: () => ({promise: new Promise(() => {}), release() {}}),
+    });
+    worker1.emit({type: 'ready', host: 'stub'});
+    const holds1 = [];
+    const dock1 = mountVoiceDock({
+      input: event => graph1.input(event),
+      holdTimer: fn => { holds1.push(fn); return holds1.length; },
+      clearHoldTimer: () => {},
+    });
+    const peer1 = makePeer('lease-1');
+    runtime1.setPeer(peer1);
+
+    const mic = document.getElementById('mic');
+    mic.dispatchEvent(makePointer('pointerdown', 1, 100));
+    holds1.shift()();
+    await waitFor(() => peer1.sent.some(m => m.phase === 'begin'), 'ptt hold live begin');
+    const pttHoldBegin = peer1.sent.find(m => m.phase === 'begin');
+    const pttHoldId = pttHoldBegin.turn_id;
+    results.pttHoldLive = pttHoldBegin;
+
+    // Release and stage a durable publication in IndexedDB, then reconnect before ack.
+    mic.dispatchEvent(makePointer('pointerup', 1, 400));
+    const pubRevision = worker1.commands.at(-1)?.revision ?? 0;
+    worker1.emit({
+      type: 'publication',
+      id: pttHoldId,
+      owner: 'owner-v62',
+      session: 'sess-v62',
+      persona: 'luna',
+      accountId: null,
+      revision: pubRevision,
+      rate: 16000,
+      pcm,
+    });
+    await waitFor(() => peer1.sent.some(m => m.turn_id === pttHoldId && m.phase === 'end'), 'ptt hold end');
+    await waitFor(
+      () => effects1.some(e => e.type === 'publication-attempt-recorded' && e.id === pttHoldId && e.saved),
+      'ptt hold attempt persisted',
+    );
+
+    // Same-page peer replacement (reconnect replay).
+    const peer2 = makePeer('lease-2');
+    runtime1.setPeer(peer2);
+    await waitFor(() => peer2.sent.some(m => m.turn_id === pttHoldId && m.phase === 'begin'), 'ptt reconnect begin');
+    results.pttHoldReconnect = peer2.sent.find(m => m.turn_id === pttHoldId && m.phase === 'begin');
+
+    // Simulate full page reload by closing runtime1/store1 and reopening against the same IndexedDB.
+    dock1.close();
+    runtime1.close();
+    store1.close();
+
+    const store2 = new RecoveryStore({open: () => openRecoveryDatabase(dbName)});
+    const runtime2 = new CaptureRuntime({
+      store: store2,
+      legacy: Promise.resolve([]),
+      route: () => ({owner: 'owner-v62', session: 'sess-v62', persona: 'luna', accountId: null}),
+      onEffect: () => {},
+    });
+    await runtime2.ready;
+    const peer3 = makePeer('lease-3');
+    runtime2.setPeer(peer3);
+    await waitFor(() => peer3.sent.some(m => m.turn_id === pttHoldId && m.phase === 'begin'), 'ptt reload begin');
+    results.pttHoldReload = peer3.sent.find(m => m.turn_id === pttHoldId && m.phase === 'begin');
+    // Settle the replayed turn so later turns are not blocked by it.
+    runtime2.ack({
+      type: 'audio_turn_ack', turn_id: pttHoldId, session_id: 'sess-v62',
+      status: 'accepted', acceptance: 'durable_audio',
+    }, peer3.lease);
+    await flush();
+
+    // 2. PTT tap: live begin.
+    const worker2 = new StubWorker();
+    const graph2 = runtime2.graph({
+      worker: worker2,
+      admit: async () => true,
+      requestFrame: cb => cb(performance.now()),
+      createProcessor: () => null,
+      acquireClock: () => ({promise: new Promise(() => {}), release() {}}),
+    });
+    worker2.emit({type: 'ready', host: 'stub'});
+    const holds2 = [];
+    const dock2 = mountVoiceDock({
+      input: event => graph2.input(event),
+      holdTimer: fn => { holds2.push(fn); return holds2.length; },
+      clearHoldTimer: () => {},
+    });
+    const beforeTap = peer3.sent.length;
+    mic.dispatchEvent(makePointer('pointerdown', 2, 500));
+    mic.dispatchEvent(makePointer('pointerup', 2, 560));
+    await waitFor(() => peer3.sent.slice(beforeTap).some(m => m.phase === 'begin'), 'ptt tap live begin');
+    const pttTapBegin = peer3.sent.slice(beforeTap).find(m => m.phase === 'begin');
+    results.pttTapLive = pttTapBegin;
+    // Cancel the tap gesture so both the dispatcher slot and the dock gesture clear cleanly.
+    const tapId = pttTapBegin.turn_id;
+    runtime2.closeOpening(tapId);
+    runtime2.ack({type: 'audio_turn_ack', turn_id: tapId, status: 'rejected', reason: 'empty'}, peer3.lease);
+    graph2.input({type: 'cancel', id: tapId, atUs: (performance.timeOrigin + 600) * 1000});
+    dock2.effect({type: 'discarded', id: tapId});
+    await flush();
+
+    // 3. Hands-free: live begin -> reconnect replay -> reload replay.
+    const hfEffects = [];
+    dock2.setHandsFree(true);
+    const beforeHf = peer3.sent.length;
+    dock2.effect({type: 'detector', edge: 'onset', nativeUs: 1_000_000, source: 1, sample: 160});
+    await waitFor(() => peer3.sent.slice(beforeHf).some(m => m.phase === 'begin'), 'hands-free live begin');
+    const hfBegin = peer3.sent.slice(beforeHf).find(m => m.phase === 'begin');
+    const hfId = hfBegin.turn_id;
+    results.handsFreeLive = hfBegin;
+
+    dock2.effect({type: 'detector', edge: 'endpoint', nativeUs: 1_400_000, source: 1, sample: 6400});
+    const hfPubRevision = worker2.commands.at(-1)?.revision ?? 0;
+    worker2.emit({
+      type: 'publication',
+      id: hfId,
+      owner: 'owner-v62',
+      session: 'sess-v62',
+      persona: 'luna',
+      accountId: null,
+      revision: hfPubRevision,
+      rate: 16000,
+      pcm,
+    });
+    await waitFor(() => peer3.sent.some(m => m.turn_id === hfId && m.phase === 'end'), 'hands-free end');
+    await flush(6);
+
+    const peer4 = makePeer('lease-4');
+    runtime2.setPeer(peer4);
+    await waitFor(() => peer4.sent.some(m => m.turn_id === hfId && m.phase === 'begin'), 'hands-free reconnect begin');
+    results.handsFreeReconnect = peer4.sent.find(m => m.turn_id === hfId && m.phase === 'begin');
+
+    dock2.close();
+    runtime2.close();
+    store2.close();
+
+    const store3 = new RecoveryStore({open: () => openRecoveryDatabase(dbName)});
+    const runtime3 = new CaptureRuntime({
+      store: store3,
+      legacy: Promise.resolve([]),
+      route: () => ({owner: 'owner-v62', session: 'sess-v62', persona: 'luna', accountId: null}),
+      onEffect: effect => hfEffects.push(effect),
+    });
+    await runtime3.ready;
+    const peer5 = makePeer('lease-5');
+    runtime3.setPeer(peer5);
+    await waitFor(() => peer5.sent.some(m => m.turn_id === hfId && m.phase === 'begin'), 'hands-free reload begin');
+    results.handsFreeReload = peer5.sent.find(m => m.turn_id === hfId && m.phase === 'begin');
+    runtime3.ack({
+      type: 'audio_turn_ack', turn_id: hfId, session_id: 'sess-v62',
+      status: 'accepted', acceptance: 'durable_audio',
+    }, peer5.lease);
+    await flush();
+
+    // 4. Draft recovery (PTT draft retained in RecoveryStore -> sendRecovery).
+    const worker3 = new StubWorker();
+    const graph3 = runtime3.graph({
+      worker: worker3,
+      admit: async () => true,
+      requestFrame: cb => cb(performance.now()),
+      createProcessor: () => null,
+      acquireClock: () => ({promise: new Promise(() => {}), release() {}}),
+    });
+    worker3.emit({type: 'ready', host: 'stub'});
+    graph3.input({
+      type: 'arm', id: 'ptt-draft-1', mode: 'manual',
+      pressUs: performance.timeOrigin * 1000, deliveredUs: performance.timeOrigin * 1000,
+    });
+    worker3.emit({
+      type: 'draft',
+      id: 'ptt-draft-1',
+      owner: 'owner-v62',
+      session: 'sess-v62',
+      persona: 'luna',
+      accountId: null,
+      disposition: 'unsent-partial',
+      granted: true,
+      rate: 16000,
+      pcm,
+    });
+    await store3.flush();
+    const selection = await store3.prepareRetry('ptt-draft-1', 'sess-v62');
+    const beforeRecovery = peer5.sent.length;
+    await runtime3.sendRecovery(selection);
+    await waitFor(
+      () => peer5.sent.slice(beforeRecovery).some(m => m.phase === 'begin'),
+      'ptt draft recovery begin',
+    );
+    results.pttDraftRecovery = peer5.sent.slice(beforeRecovery).find(m => m.phase === 'begin');
+
+    runtime3.close();
+    store3.close();
+
+    // 5. Pre-fix IDB publication without captureMode stays fail-closed (omits capture_mode).
+    const legacyDispatch = new OrderedDispatch();
+    const peerLegacy = makePeer('lease-legacy');
+    legacyDispatch.join({
+      v62: [{
+        id: 'legacy-no-mode', owner: 'owner-v62', session: 'sess-v62', ordinal: 1,
+        rate: 16000, pcm, digest: 'digest-legacy', createdAt: Date.now(), attempted: true,
+      }],
+      legacy: [],
+    });
+    legacyDispatch.setPeer(peerLegacy);
+    results.legacyWithoutMode = peerLegacy.sent.find(m => m.phase === 'begin');
+
+    return results;
+  } finally {
+    await deleteDb();
+  }
+}""",
+            db_name,
+        ),
+    )
+
+
+@pytest.mark.parametrize("dom_browser", ["chromium", "webkit"], indirect=True)
+def test_capture_v62_runtime_emits_capture_mode_across_live_reconnect_and_reload(
+    static_page: Page,
+) -> None:
+    """Real capture-v62 runtime + IndexedDB store emits capture_mode on every begin frame
+    and activates server PTT reply streaming for manual turns only."""
+    frames = _extract_begin_frames(static_page, db_name="therapy-capture-mode-test-db")
+
+    for key in ("pttHoldLive", "pttHoldReconnect", "pttHoldReload", "pttTapLive", "pttDraftRecovery"):
+        begin = frames[key]
+        assert begin["type"] == "audio_turn", (key, begin)
+        assert begin["phase"] == "begin", (key, begin)
+        assert begin.get("capture_mode") == "manual", (key, begin)
+        assert pipeline.reply_streams_for("ptt", begin.get("capture_mode")) is True, (key, begin)
+        assert pipeline.reply_streams_for("on", begin.get("capture_mode")) is True, (key, begin)
+
+    for key in ("handsFreeLive", "handsFreeReconnect", "handsFreeReload"):
+        begin = frames[key]
+        assert begin["type"] == "audio_turn", (key, begin)
+        assert begin["phase"] == "begin", (key, begin)
+        assert begin.get("capture_mode") == "hands_free", (key, begin)
+        assert pipeline.reply_streams_for("ptt", begin.get("capture_mode")) is False, (key, begin)
+        assert pipeline.reply_streams_for("on", begin.get("capture_mode")) is True, (key, begin)
+
+    legacy = frames["legacyWithoutMode"]
+    assert legacy["type"] == "audio_turn"
+    assert legacy["phase"] == "begin"
+    assert "capture_mode" not in legacy
+    assert pipeline.reply_streams_for("ptt", legacy.get("capture_mode")) is False
+    assert pipeline.reply_streams_for("on", legacy.get("capture_mode")) is False
+
+
+@pytest.mark.parametrize("dom_browser", ["chromium"], indirect=True)
+@pytest.mark.parametrize("kind", CAPTURE_KIND_PARAMS)
+def test_capture_v62_page_shell_sends_capture_mode_for_ptt_and_hands_free(
+    app: AppHarness,
+    kind: str,
+) -> None:
+    """Full capture-v62/app.js page shell with voice_turn_upload_v1 emits capture_mode
+    on real PTT hold, PTT tap, and hands-free turns on both mstp and worklet producers."""
+    open_ramp_microphone(app, kind)
+    go_live(app, kind)
+    app.receive({
+        "type": "session",
+        "session_id": "test-session",
+        "turns": [],
+        "resumed": False,
+        "voice_intakes": [],
+        "capabilities": ["voice_turn_upload_v1"],
+    })
+
+    # 1. Push-to-talk hold via real mic button pointerdown -> hold -> pointerup.
+    box = app.page.locator("#mic").bounding_box()
+    assert box is not None
+    cx, cy = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    app.page.mouse.move(cx, cy)
+    app.page.mouse.down()
+    app.page.wait_for_function(
+        "() => window.__rtc.channel().sent.some((raw) => JSON.parse(raw).phase === 'begin')",
+        timeout=8_000,
+    )
+    app.page.mouse.up()
+    ptt_hold_begin = cast(
+        dict[str, Any],
+        app.page.evaluate(
+            "() => window.__rtc.channel().sent.map((raw) => JSON.parse(raw)).find((m) => m.phase === 'begin')"
+        ),
+    )
+    assert ptt_hold_begin.get("capture_mode") == "manual", ptt_hold_begin
+    assert pipeline.reply_streams_for("ptt", ptt_hold_begin.get("capture_mode")) is True
+
+    # Cancel/settle first turn cleanly before starting PTT tap.
+    app.page.evaluate(
+        """(turnId) => {
+          captureRuntime.closeOpening(turnId);
+          captureRuntime.ack({type: 'audio_turn_ack', turn_id: turnId, status: 'rejected', reason: 'empty'},
+            window.__rtc.channel());
+        }""",
+        ptt_hold_begin["turn_id"],
+    )
+    app.page.wait_for_timeout(150)
+
+    # 2. Push-to-talk tap via real mic button click (pointerdown -> quick pointerup).
+    before_tap = cast(int, app.page.evaluate("() => window.__rtc.channel().sent.length"))
+    app.page.mouse.click(cx, cy)
+    app.page.wait_for_function(
+        """(offset) => window.__rtc.channel().sent.slice(offset)
+            .some((raw) => JSON.parse(raw).phase === 'begin')""",
+        arg=before_tap,
+        timeout=8_000,
+    )
+    ptt_tap_begin = cast(
+        dict[str, Any],
+        app.page.evaluate(
+            """(offset) => window.__rtc.channel().sent.slice(offset)
+                .map((raw) => JSON.parse(raw)).find((m) => m.phase === 'begin')""",
+            before_tap,
+        ),
+    )
+    assert ptt_tap_begin.get("capture_mode") == "manual", ptt_tap_begin
+    assert pipeline.reply_streams_for("ptt", ptt_tap_begin.get("capture_mode")) is True
+
+    # End the tap gesture cleanly before switching to hands-free.
+    app.page.mouse.click(cx, cy)
+    app.page.evaluate(
+        """(turnId) => {
+          captureRuntime.closeOpening(turnId);
+          captureRuntime.ack({type: 'audio_turn_ack', turn_id: turnId, status: 'rejected', reason: 'empty'},
+            window.__rtc.channel());
+        }""",
+        ptt_tap_begin["turn_id"],
+    )
+    app.page.wait_for_timeout(150)
+
+    # 3. Hands-free turn via real detector onset on the mounted dock.
+    before_hf = cast(int, app.page.evaluate("() => window.__rtc.channel().sent.length"))
+    app.page.evaluate(
+        """() => {
+          document.dispatchEvent(new CustomEvent('therapy:hands-free', {detail: {enabled: true}}));
+        }"""
+    )
+    app.page.wait_for_function("() => !pushToTalk && !!captureGraph?.source", timeout=8_000)
+    app.page.evaluate(
+        """() => {
+          window.VoiceDock.effect({type: 'detector', edge: 'onset', nativeUs: 1_000_000, source: 1, sample: 160});
+        }"""
+    )
+    app.page.wait_for_function(
+        """(offset) => window.__rtc.channel().sent.slice(offset)
+            .some((raw) => JSON.parse(raw).phase === 'begin')""",
+        arg=before_hf,
+        timeout=8_000,
+    )
+    hf_begin = cast(
+        dict[str, Any],
+        app.page.evaluate(
+            """(offset) => window.__rtc.channel().sent.slice(offset)
+                .map((raw) => JSON.parse(raw)).find((m) => m.phase === 'begin')""",
+            before_hf,
+        ),
+    )
+    assert hf_begin.get("capture_mode") == "hands_free", hf_begin
+    assert pipeline.reply_streams_for("ptt", hf_begin.get("capture_mode")) is False
+    assert pipeline.reply_streams_for("on", hf_begin.get("capture_mode")) is True
