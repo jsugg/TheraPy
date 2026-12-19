@@ -16,6 +16,7 @@ manifest back, which is the same window held open.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -90,7 +91,7 @@ def test_a_saved_companion_uses_nicos_pack_and_fits_in_the_picker(
     expect(page.locator("html")).to_have_attribute("data-persona", "nico")
     expect(page.locator("#avatar-name")).to_have_text("Nico")
     expect(page.locator("#avatar-chip")).to_have_attribute(
-        "src", "/avatars/nico/portrait-sm.webp"
+        "src", re.compile(r"^/avatars/nico/portrait-sm(?:-holiday)?\.webp$")
     )
     assert page.evaluate("() => localStorage.getItem('avatar')") == "nico"
     assert (

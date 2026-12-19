@@ -8190,6 +8190,11 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       label: I18n.t("recordingSound"),
       description: I18n.t("recordingSoundDesc"),
     },
+    ...(window.Companion?.isHolidayWindow?.() ? [{
+      id: "seasonal-portraits",
+      label: I18n.t("seasonalPortraits"),
+      value: I18n.t(window.Companion.seasonalPortraitsEnabled() ? "soundOn" : "soundOff"),
+    }] : []),
   ];
   if (window.AppUpdate?.isAvailable()) {
     options.unshift({
@@ -8237,6 +8242,10 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
   if (choice === "language") { await launch("language", openLanguageSheet, { isSubSheet: true }); return; }
   if (choice === "interface") { await launch("interface", openInterfaceLanguageSheet, { isSubSheet: true }); return; }
   if (choice === "sound") { await launch("sound", openRecordingSoundSheet, { isSubSheet: true }); return; }
+  if (choice === "seasonal-portraits") {
+    await launch("seasonal-portraits", openSeasonalPortraitsSheet, { isSubSheet: true });
+    return;
+  }
   if (window.ConversationSettings.isControl?.(choice)) {
     await launch(choice, () => window.ConversationSettings.choose(choice, api), { isSubSheet: true });
     return;
@@ -8317,6 +8326,22 @@ async function openRecordingSoundSheet() {
   });
   if (outcome !== "selected" || choice === null || !window.Cues) return outcome;
   window.Cues.sound = choice === "on";
+  return outcome;
+}
+
+async function openSeasonalPortraitsSheet() {
+  if (!window.Companion?.setSeasonalPortraits) return "cancel";
+  const on = window.Companion.seasonalPortraitsEnabled();
+  const { choice, outcome } = await openMoreSubSheet({
+    title: I18n.t("seasonalPortraits"),
+    subtitle: I18n.t("seasonalPortraitsDesc"),
+    options: [
+      { id: "on", label: I18n.t("soundOn"), selected: on },
+      { id: "off", label: I18n.t("soundOff"), selected: !on },
+    ],
+    cancelLabel: I18n.t("cancel"),
+  });
+  if (outcome === "selected" && choice !== null) window.Companion.setSeasonalPortraits(choice === "on");
   return outcome;
 }
 

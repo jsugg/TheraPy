@@ -48,6 +48,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
 
   // Resolve retired ids in saved preferences and conversation history.
   const AVATAR_ALIASES = Object.freeze({ rowan: "nico", alder: "nico" });
+  const SEASONAL_PORTRAITS_KEY = "seasonalPortraits";
   const root = document.documentElement;
   const callbacks = {
     onHoldStart: null,
@@ -64,7 +65,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     avatarId: DEFAULT_MANIFEST.id,
     selectSequence: 0,
     shownPersona: null,
-    avatarSm: avatarUrl(DEFAULT_MANIFEST.id, "portrait-sm.webp"),
+    avatarSm: portraitUrl(DEFAULT_MANIFEST.id, "small"),
     presence: "offline",
     serverDriven: false, // the pipeline has pushed authoritative presence
     serverPresence: null, // last state it pushed (re-applied after a local mute)
@@ -114,6 +115,9 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     pickedPersona,
     showConversationPersona,
     avatarSmUrl: () => state.avatarSm,
+    isHolidayWindow,
+    seasonalPortraitsEnabled,
+    setSeasonalPortraits,
     displayName: () => state.manifest.name,
     selectAvatar,
     decorateAssistant,
@@ -236,7 +240,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   function applyManifest(manifest) {
     state.manifest = normalizeManifest(manifest, DEFAULT_MANIFEST.id);
     state.avatarId = state.manifest.id;
-    state.avatarSm = avatarUrl(state.avatarId, "portrait-sm.webp");
+    state.avatarSm = portraitUrl(state.avatarId, "small");
     // The token layer keys its accent ramp off this attribute, so the persona
     // owns its colour in exactly one place (ui/tokens.css) instead of every
     // component re-deriving it.
@@ -272,29 +276,83 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     root.style.removeProperty("--accent-soft");
   }
 
+  function isHolidayWindow(now = new Date()) {
+    return now.getMonth() === 11 && now.getDate() >= 19 && now.getDate() <= 26;
+  }
+
+  function seasonalPortraitsEnabled() {
+    return storageGet(SEASONAL_PORTRAITS_KEY) !== "off";
+  }
+
+  function holidayPortraitsActive() {
+    return isHolidayWindow() && seasonalPortraitsEnabled();
+  }
+
+  function standardPortraitUrl(id, variant) {
+    return avatarUrl(id, variant === "small" ? "portrait-sm.webp" : "portrait.webp");
+  }
+
+  function portraitUrl(id, variant) {
+    if (!holidayPortraitsActive()) return standardPortraitUrl(id, variant);
+    return avatarUrl(
+      id,
+      variant === "small" ? "portrait-sm-holiday.webp" : "portrait-holiday.webp",
+    );
+  }
+
+  function setSeasonalPortraits(enabled) {
+    storageSet(SEASONAL_PORTRAITS_KEY, enabled ? "on" : "off");
+    state.avatarSm = portraitUrl(state.avatarId, "small");
+    updatePortrait();
+    refreshDecorations();
+  }
+
+  function setImageWithFallback(img, src, fallbackSrc) {
+    delete img.dataset.holidayFallback;
+    if (fallbackSrc && fallbackSrc !== src) {
+      img.onerror = () => {
+        if (img.dataset.holidayFallback) return;
+        img.dataset.holidayFallback = "true";
+        img.src = fallbackSrc;
+      };
+    } else {
+      img.onerror = null;
+    }
+    if (img.getAttribute("src") !== src) img.src = src;
+  }
+
   function updatePortrait() {
     const img = byId("avatar");
     if (!img) return;
-    const large = avatarUrl(state.avatarId, "portrait.webp");
+    const large = portraitUrl(state.avatarId, "large");
     const small = state.avatarSm;
+    const standardLarge = standardPortraitUrl(state.avatarId, "large");
+    const standardSmall = standardPortraitUrl(state.avatarId, "small");
     img.hidden = false;
     img.alt = (window.I18n?.t("companionPortrait") || "{persona} companion portrait")
       .replace("{persona}", state.manifest.name);
     img.sizes = "(max-width: 520px) 56vw, 220px";
-    img.srcset = `${small} 96w, ${large} 512w`;
+    delete img.dataset.standardFallback;
+    delete img.dataset.smallFallback;
     img.onerror = () => {
+      if (large !== standardLarge && !img.dataset.standardFallback) {
+        img.dataset.standardFallback = "true";
+        img.srcset = `${standardSmall} 96w, ${standardLarge} 512w`;
+        img.src = standardLarge;
+        return;
+      }
       if (!img.dataset.smallFallback) {
         img.dataset.smallFallback = "true";
         img.removeAttribute("srcset");
-        img.src = small;
+        img.src = standardSmall;
         return;
       }
       img.hidden = true;
     };
-    delete img.dataset.smallFallback;
+    img.srcset = `${small} 96w, ${large} 512w`;
     img.src = large;
     const chip = byId("avatar-chip");
-    if (chip) chip.src = small;
+    if (chip) setImageWithFallback(chip, small, standardSmall);
     updateFocusPortrait();
   }
 
@@ -581,11 +639,29 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   function updateFocusPortrait() {
     const img = byId("focus-avatar");
     if (!img) return;
-    const large = avatarUrl(state.avatarId, "portrait.webp");
+    const large = portraitUrl(state.avatarId, "large");
+    const small = state.avatarSm;
+    const standardLarge = standardPortraitUrl(state.avatarId, "large");
+    const standardSmall = standardPortraitUrl(state.avatarId, "small");
     img.alt = (window.I18n?.t("companionPortrait") || "{persona} companion portrait")
       .replace("{persona}", state.manifest.name);
     img.sizes = "(max-width: 520px) 68vw, 22rem";
-    img.srcset = `${state.avatarSm} 96w, ${large} 512w`;
+    delete img.dataset.standardFallback;
+    delete img.dataset.smallFallback;
+    img.onerror = () => {
+      if (large !== standardLarge && !img.dataset.standardFallback) {
+        img.dataset.standardFallback = "true";
+        img.srcset = `${standardSmall} 96w, ${standardLarge} 512w`;
+        img.src = standardLarge;
+        return;
+      }
+      if (!img.dataset.smallFallback) {
+        img.dataset.smallFallback = "true";
+        img.removeAttribute("srcset");
+        img.src = standardSmall;
+      }
+    };
+    img.srcset = `${small} 96w, ${large} 512w`;
     img.src = large;
   }
 
@@ -663,7 +739,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
         label: manifest.name,
         description: window.I18n?.t(manifest.id === "luna" ? "lunaStyle" : "nicoStyle")
           || manifest.tagline,
-        avatar: avatarUrl(manifest.id, "portrait-sm.webp"),
+        avatar: portraitUrl(manifest.id, "small"),
+        avatarFallback: standardPortraitUrl(manifest.id, "small"),
         selected: manifest.id === state.avatarId,
       })),
       cancelLabel: window.I18n?.t("cancel") || "Cancel",
@@ -704,7 +781,9 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     if (!subtitle) return;
     const names = [];
     for (const id of state.index.avatars) {
-      const manifest = await loadManifest(id) || normalizeManifest({ id }, id);
+      const manifest = state.avatarOptions.find((entry) => entry.id === id)
+        || await loadManifest(id)
+        || normalizeManifest({ id }, id);
       names.push(manifest.name);
     }
     if (!names.length) return;
@@ -869,7 +948,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     const id = safeAvatarId(msgEl?.dataset?.persona) || state.avatarId;
     const current = id === state.avatarId;
     return {
-      avatar: current ? state.avatarSm : avatarUrl(id, "portrait-sm.webp"),
+      avatar: current ? state.avatarSm : portraitUrl(id, "small"),
+      avatarFallback: standardPortraitUrl(id, "small"),
       name: current ? state.manifest.name : titleFromId(id),
     };
   }
@@ -888,7 +968,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     chip.setAttribute("aria-hidden", "true");
 
     const img = document.createElement("img");
-    img.src = skin.avatar;
+    setImageWithFallback(img, skin.avatar, skin.avatarFallback);
     img.alt = "";
     img.loading = "lazy";
     img.decoding = "async";
@@ -911,7 +991,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       const name = msgEl.querySelector(".assistant-name");
       if (!img && !name) return;
       const skin = personaSkin(msgEl);
-      if (img) img.src = skin.avatar;
+      if (img) setImageWithFallback(img, skin.avatar, skin.avatarFallback);
       if (name) name.textContent = skin.name;
     });
   }
