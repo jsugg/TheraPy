@@ -118,6 +118,19 @@ class ScribeTranscript:
     #: `en`, `es`, `pt` (or another ISO 639-1 code), None when undetected.
     language: str | None
     quality: TranscriptQuality = "unknown"
+    #: Real language detection probability reported by Scribe when present, else None.
+    language_probability: float | None = None
+
+
+def _language_probability(value: object) -> float | None:
+    if (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and 0.0 <= value <= 1.0
+    ):
+        return float(value)
+    return None
 
 
 def _transcript_quality(text: str, words: object) -> TranscriptQuality:
@@ -187,7 +200,17 @@ def _joined(segments: list[ScribeTranscript]) -> ScribeTranscript:
         quality = "high"
     else:
         quality = "unknown"
-    return ScribeTranscript(" ".join(segment.text for segment in spoken), language, quality)
+    prob_sum = 0.0
+    prob_weight = 0
+    for segment in spoken:
+        if segment.language == language and segment.language_probability is not None:
+            weight = len(segment.text)
+            prob_sum += segment.language_probability * weight
+            prob_weight += weight
+    language_probability = (prob_sum / prob_weight) if prob_weight else None
+    return ScribeTranscript(
+        " ".join(segment.text for segment in spoken), language, quality, language_probability,
+    )
 
 
 def normalize_language(code: object) -> str | None:
@@ -272,8 +295,8 @@ class ScribeSession:
         self._language = language
         self._segments: list[ScribeTranscript] = []
         #: A segment's two messages, which Scribe sends in either order.
-        self._plain: deque[tuple[str, object]] = deque()
-        self._timed: deque[tuple[str, str | None, object]] = deque()
+        self._plain: deque[tuple[str, object, float | None]] = deque()
+        self._timed: deque[tuple[str, str | None, object, float | None]] = deque()
         self._commits = 0
         self._answered = 0
         self._uncommitted = 0
@@ -295,12 +318,17 @@ class ScribeSession:
                     continue
                 kind = message.get("message_type")
                 if kind == "committed_transcript":
-                    self._take_plain(str(message.get("text") or ""), message.get("words"))
+                    self._take_plain(
+                        str(message.get("text") or ""),
+                        message.get("words"),
+                        _language_probability(message.get("language_probability")),
+                    )
                 elif kind == "committed_transcript_with_timestamps" and self._language is None:
                     self._take_timed(
                         str(message.get("text") or "").strip(),
                         normalize_language(message.get("language_code")),
                         message.get("words"),
+                        _language_probability(message.get("language_probability")),
                     )
         except Exception as exc:  # noqa: BLE001 - reported to the next send or result
             self._failure = _failure(exc)
@@ -319,36 +347,54 @@ class ScribeSession:
             self._answered += 1
         self._notify()
 
-    def _take_plain(self, text: str, words: object = None) -> None:
+    def _take_plain(
+        self, text: str, words: object = None, language_probability: float | None = None,
+    ) -> None:
         stripped = text.strip()
         if self._language is not None:
             self._complete(ScribeTranscript(
                 stripped, normalize_language(self._language), _transcript_quality(stripped, words),
             ))
         elif self._timed:
-            timed_text, language, timed_words = self._timed.popleft()
+            timed_text, language, timed_words, timed_probability = self._timed.popleft()
             final = stripped or timed_text
-            self._complete(ScribeTranscript(final, language, _transcript_quality(final, timed_words)))
+            probability = timed_probability if timed_probability is not None else language_probability
+            self._complete(ScribeTranscript(
+                final, language, _transcript_quality(final, timed_words), probability,
+            ))
         else:
-            self._plain.append((text, words))
+            self._plain.append((text, words, language_probability))
 
-    def _take_timed(self, timed_text: str, language: str | None, words: object) -> None:
+    def _take_timed(
+        self,
+        timed_text: str,
+        language: str | None,
+        words: object,
+        language_probability: float | None = None,
+    ) -> None:
         if self._plain:
-            plain_text, _ = self._plain.popleft()
+            plain_text, _, plain_probability = self._plain.popleft()
             final = plain_text.strip() or timed_text
-            self._complete(ScribeTranscript(final, language, _transcript_quality(final, words)))
+            probability = language_probability if language_probability is not None else plain_probability
+            self._complete(ScribeTranscript(
+                final, language, _transcript_quality(final, words), probability,
+            ))
         else:
-            self._timed.append((timed_text, language, words))
+            self._timed.append((timed_text, language, words, language_probability))
 
     def _flush(self) -> None:
         """A segment's message whose other half never came is a segment on its own."""
         while self._plain:
-            plain_text, words = self._plain.popleft()
+            plain_text, words, language_probability = self._plain.popleft()
             stripped = plain_text.strip()
-            self._complete(ScribeTranscript(stripped, None, _transcript_quality(stripped, words)))
+            self._complete(ScribeTranscript(
+                stripped, None, _transcript_quality(stripped, words), language_probability,
+            ))
         while self._timed:
-            timed_text, language, words = self._timed.popleft()
-            self._complete(ScribeTranscript(timed_text, language, _transcript_quality(timed_text, words)))
+            timed_text, language, words, language_probability = self._timed.popleft()
+            self._complete(ScribeTranscript(
+                timed_text, language, _transcript_quality(timed_text, words), language_probability,
+            ))
 
     def _nothing_to_commit(self) -> bool:
         """Scribe had nothing (more) to commit: once it has transcribed something, that answers a commit of ours.

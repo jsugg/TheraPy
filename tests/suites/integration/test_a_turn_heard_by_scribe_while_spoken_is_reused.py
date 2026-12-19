@@ -169,6 +169,6 @@ def test_the_worker_recalls_scribes_live_words_only_for_the_stored_audio(
         assert connection.commits == []
     else:
         assert connection.audio == stored
-        assert heard == (f"ouvi {hashlib.sha256(stored).hexdigest()[:8]}", "pt", "low")
+        assert heard == (f"ouvi {hashlib.sha256(stored).hexdigest()[:8]}", "pt", "low", None)
     assert elsewhere
     assert all(recalled is None for recalled in elsewhere)

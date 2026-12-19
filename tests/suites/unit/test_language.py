@@ -79,3 +79,178 @@ def test_genuine_foreign_speech_vs_hallucination() -> None:
     # Supported languages take the normal path.
     assert not genuine_foreign_speech("es", "Hola, ¿cómo estás?")
     assert not genuine_foreign_speech(None, "whatever")
+
+
+def test_active_speech_seconds_strips_leading_and_trailing_silence() -> None:
+    import math
+
+    import numpy as np
+
+    from therapy.perception.stt import active_speech_seconds
+
+    lead = np.zeros(8_000, dtype=np.int16).tobytes()
+    speech = np.full(int(4.59 * 16_000), 600, dtype=np.int16).tobytes()
+    tail = np.zeros(24_000, dtype=np.int16).tobytes()
+    assert math.isclose(active_speech_seconds(lead + speech + tail), 4.59, abs_tol=1e-3)
+    assert active_speech_seconds(np.zeros(16_000, dtype=np.int16).tobytes()) == 0.0
+    assert active_speech_seconds(b"") == 0.0
+
+
+@pytest.mark.parametrize(
+    ("phrase", "expected"),
+    [
+        ("Hablemos en español", True),
+        ("Podemos hablar en español", True),
+        ("Cambia a español", True),
+        ("Let's switch to English", True),
+        ("Let's talk in English", True),
+        ("Switch to Spanish", True),
+        ("Podemos falar em português", True),
+        ("Vamos falar em português", True),
+        ("Fala em português", True),
+        ("Español, por favor", True),
+        ("English, please", True),
+        ("Eh, mm, se carrega.", False),
+        ("Y cuando estoy cansado, eh, estoy cansado, tipo.", False),
+        ("Vos para otro lugar.", False),
+        ("Él habla español muy bien.", False),
+        ("I had a rough day at work", False),
+    ],
+)
+def test_explicit_language_switch_matches_switch_requests_only(phrase: str, expected: bool) -> None:
+    from therapy.perception.stt import explicit_language_switch
+
+    assert explicit_language_switch(phrase) is expected
+
+
+def test_evaluate_language_flip_covers_close_distant_low_prob_and_consecutive_rules() -> None:
+    from therapy.perception.stt import (
+        LanguageFlipDecision,
+        evaluate_language_flip,
+        should_keep_anchored_redecode,
+    )
+
+    # Short PT -> ES flip with strong Spanish text (field turn 393) triggers redecode and arms pending flip.
+    turn_393 = evaluate_language_flip(
+        current_language="pt",
+        detected_language="es",
+        language_probability=1.0,
+        text="Y cuando estoy cansado, eh, estoy cansado, tipo.",
+        speech_seconds=4.59,
+        text_language="es",
+        text_confidence=0.89,
+        language_established=True,
+        pending_flip=None,
+    )
+    assert turn_393 == LanguageFlipDecision("redecode", next_pending_flip="es", strong_pass1_text=True)
+
+    # Weak cognate follow-up (field turn 394) does NOT confirm the pending flip; still redecodes.
+    turn_394 = evaluate_language_flip(
+        current_language="pt",
+        detected_language="es",
+        language_probability=1.0,
+        text="Vos para otro lugar.",
+        speech_seconds=2.50,
+        text_language="es",
+        text_confidence=0.66,
+        language_established=True,
+        pending_flip="es",
+    )
+    assert turn_394 == LanguageFlipDecision("redecode", next_pending_flip=None, strong_pass1_text=False)
+
+    # Second consecutive strong Spanish turn confirms the intentional switch.
+    second_es = evaluate_language_flip(
+        current_language="pt",
+        detected_language="es",
+        language_probability=1.0,
+        text="Necesito hablar contigo.",
+        speech_seconds=3.0,
+        text_language="es",
+        text_confidence=0.89,
+        language_established=True,
+        pending_flip="es",
+    )
+    assert second_es == LanguageFlipDecision("accept", next_pending_flip=None, strong_pass1_text=True)
+
+    # Distant pair (PT -> EN) switches immediately on a short clear sentence.
+    short_en = evaluate_language_flip(
+        current_language="pt",
+        detected_language="en",
+        language_probability=1.0,
+        text="I had a rough day at work",
+        speech_seconds=2.5,
+        text_language="en",
+        text_confidence=0.96,
+        language_established=True,
+        pending_flip=None,
+    )
+    assert short_en.action == "accept"
+
+    # Shared filler alone keeps current language without re-decoding.
+    filler = evaluate_language_flip(
+        current_language="pt",
+        detected_language="en",
+        language_probability=1.0,
+        text="Ok.",
+        speech_seconds=0.8,
+        text_language="en",
+        text_confidence=0.84,
+        language_established=True,
+        pending_flip=None,
+    )
+    assert filler.action == "keep_current"
+
+    # Recogniser that ignores language hints (Parakeet) keeps current without wasting a re-decode.
+    parakeet = evaluate_language_flip(
+        current_language="pt",
+        detected_language="es",
+        language_probability=1.0,
+        text="Vos para otro lugar.",
+        speech_seconds=2.5,
+        text_language="es",
+        text_confidence=0.66,
+        language_established=True,
+        pending_flip=None,
+        can_redecode_anchored=False,
+    )
+    assert parakeet.action == "keep_current"
+
+    # Low probability (<= 0.5) on a longer flip still re-decodes anchored.
+    low_prob = evaluate_language_flip(
+        current_language="pt",
+        detected_language="es",
+        language_probability=0.45,
+        text="Hoy fue un día muy largo en el trabajo.",
+        speech_seconds=8.0,
+        text_language="es",
+        text_confidence=0.92,
+        language_established=True,
+        pending_flip=None,
+    )
+    assert low_prob.action == "redecode"
+
+    # should_keep_anchored_redecode drops empty redecodes and strong target-language redecodes.
+    assert should_keep_anchored_redecode(
+        "E quando tô cansado, tipo.",
+        current_language="pt",
+        detected_language="es",
+        redecode_text_language="pt",
+        redecode_text_confidence=0.83,
+        pass1_probability=1.0,
+    )
+    assert not should_keep_anchored_redecode(
+        "",
+        current_language="pt",
+        detected_language="es",
+        redecode_text_language=None,
+        redecode_text_confidence=0.0,
+        pass1_probability=1.0,
+    )
+    assert not should_keep_anchored_redecode(
+        "¿Cómo estás hoy?",
+        current_language="pt",
+        detected_language="es",
+        redecode_text_language="es",
+        redecode_text_confidence=0.96,
+        pass1_probability=1.0,
+    )

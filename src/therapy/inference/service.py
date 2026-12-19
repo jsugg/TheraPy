@@ -1967,7 +1967,9 @@ class InferenceService:
             return
         await self._end_recall(job, None)
 
-    def _transcript_cache(self, frame: Frame) -> tuple[str, str | None, TranscriptQuality] | None:
+    def _transcript_cache(
+        self, frame: Frame,
+    ) -> tuple[str, str | None, TranscriptQuality, float | None] | None:
         from therapy.inference_routing import stt_route_is_current, voice_account_id
 
         header = frame.header
@@ -1979,11 +1981,13 @@ class InferenceService:
             return stt_route_is_current(voice_account_id(account), candidate)
 
         if header["type"] == "remember_transcript":
+            raw_prob = header.get("language_probability")
             self._streamed_turns.remember_transcript(
                 turn_key, sha256=cast(str, header["sha256"]), samples=cast(int, header["samples"]),
                 first_loud=cast(int, header["first_loud"]), text=cast(str, header["text"]),
                 language=cast(str | None, header["language"]),
                 quality=cast(TranscriptQuality, header.get("quality", "unknown")),
+                language_probability=None if raw_prob is None else float(cast(int | float, raw_prob)),
                 route_stamp=stamp, route_current=current,
             )
             return None
@@ -2025,6 +2029,11 @@ class InferenceService:
                         "text": None if recalled is None else recalled[0],
                         "language": None if recalled is None else recalled[1],
                         "quality": "unknown" if recalled is None else recalled[2],
+                        **(
+                            {"language_probability": recalled[3]}
+                            if recalled is not None and recalled[3] is not None
+                            else {}
+                        ),
                     })
                 elif message_type == "forget_turn":
                     self._streamed_turns.forget((

@@ -43,8 +43,8 @@ from therapy.voice.stream_wire import PcmFrame, SpanMark, TurnAudioStream, TurnE
 
 RATE: Final = scribe.RATE
 
-type _LiveTranscript = tuple[str, int, int, str, str | None, TranscriptQuality]
-type Remember = Callable[[str, int, int, str, str | None, TranscriptQuality], Awaitable[None]]
+type _LiveTranscript = tuple[str, int, int, str, str | None, TranscriptQuality, float | None]
+type Remember = Callable[..., Awaitable[None]]
 
 
 def _first_loud(pcm: bytes) -> int:
@@ -140,6 +140,7 @@ class LiveScribe:
                         return (
                             digest.hexdigest(), samples, first_loud,
                             transcript.text, transcript.language, transcript.quality,
+                            transcript.language_probability,
                         )
             return None
         return None
@@ -165,11 +166,18 @@ async def _watch(stream: TurnAudioStream, default: scribe.ScribeSTT | None) -> N
     client = inference_client()
 
     async def remember(
-        sha256: str, samples: int, first_loud: int, text: str, language: str | None, quality: TranscriptQuality,
+        sha256: str,
+        samples: int,
+        first_loud: int,
+        text: str,
+        language: str | None,
+        quality: TranscriptQuality,
+        language_probability: float | None = None,
     ) -> None:
         await client.remember_transcript(
             stream.turn_id, sha256=sha256, samples=samples, first_loud=first_loud, text=text, language=language,
-            quality=quality, route_stamp=route.route_stamp if route else None,
+            quality=quality, language_probability=language_probability,
+            route_stamp=route.route_stamp if route else None,
         )
 
     with contextlib.suppress(InferenceUnavailable):

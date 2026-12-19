@@ -396,12 +396,22 @@ def _validate_route_stamp(header: Mapping[str, object]) -> None:
             raise _fail("route_stamp must be a bounded string")
 
 
+def _require_optional_language_probability(header: Mapping[str, object]) -> None:
+    if "language_probability" not in header:
+        return
+    probability = header["language_probability"]
+    if probability is not None and (
+        not _is_number(probability) or not 0.0 <= float(probability) <= 1.0
+    ):
+        raise _fail("language_probability must be null or between zero and one")
+
+
 def _validate_remember_transcript(header: Mapping[str, object], payload: bytes) -> None:
     """A live turn's Scribe transcript, under the digest of exactly the audio Scribe heard."""
     _require_exact_keys(
         header,
         {"type", "account_id", "turn_id", "sha256", "samples", "first_loud", "text", "language"},
-        frozenset({"session_id", "quality", "route_stamp"}),
+        frozenset({"session_id", "quality", "language_probability", "route_stamp"}),
     )
     _require_owner(header)
     _require_turn_id(header)
@@ -421,6 +431,7 @@ def _validate_remember_transcript(header: Mapping[str, object], payload: bytes) 
         raise _fail("text must be a bounded string")
     _require_transcript_language(header)
     _require_transcript_quality(header)
+    _require_optional_language_probability(header)
     _validate_route_stamp(header)
 
 
@@ -435,7 +446,7 @@ def _validate_recall_transcript(header: Mapping[str, object], payload: bytes) ->
 
 
 def _validate_recalled_transcript(header: Mapping[str, object], payload: bytes) -> None:
-    _require_exact_keys(header, {"type", "id", "text", "language"}, frozenset({"quality"}))
+    _require_exact_keys(header, {"type", "id", "text", "language"}, frozenset({"quality", "language_probability"}))
     _require_id(header)
     if payload:
         raise _fail("recalled_transcript does not carry a binary payload")
@@ -444,6 +455,7 @@ def _validate_recalled_transcript(header: Mapping[str, object], payload: bytes) 
         raise _fail("text must be null or a bounded string")
     _require_transcript_language(header)
     _require_transcript_quality(header)
+    _require_optional_language_probability(header)
 
 
 def _validate_hello(header: Mapping[str, object], payload: bytes) -> None:

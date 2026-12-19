@@ -8,10 +8,14 @@ typed turns lives in dialogue/language_choice.py (lingua, word-level).
 """
 
 import os
+import re
 import unicodedata
 from collections.abc import Sequence
+from dataclasses import dataclass
 from statistics import mean
 from typing import Literal, Protocol
+
+import numpy as np
 
 SUPPORTED_LANGUAGES = ("en", "es", "pt")
 DEFAULT_LANGUAGE = "en"
@@ -255,3 +259,222 @@ def keep_whole_decode(verdicts: Sequence[bool]) -> bool:
     down the same path it already took.
     """
     return any(verdicts)
+
+
+#: Active speech duration (seconds) at or below which a close-language flip
+#: (es <-> pt) from an established session language is re-decoded anchored to
+#: the session language before switching. Field 2026-12-19: Scribe mis-detected
+#: 2.50 s and 4.59 s Portuguese clips as Spanish.
+SHORT_LANGUAGE_FLIP_MAX_SECONDS = 6.0
+
+#: Minimum word count for a non-explicit close-language switch (matches
+#: ReplyLanguage.MIN_WORDS_TO_SWITCH).
+MIN_WORDS_FOR_CLOSE_LANGUAGE_SWITCH = 4
+
+#: Minimum text-detector confidence to count as strong lexical evidence for a
+#: supported language during short-clip flip verification.
+STRONG_TEXT_LANGUAGE_CONFIDENCE = 0.75
+
+#: Minimum words required before text confidence counts as strong lexical
+#: evidence (avoids flipping on 1-2 word fillers or cognates).
+STRONG_TEXT_MIN_WORDS = 3
+
+#: Supported language pairs close enough acoustically and lexically that short
+#: clips can flip spuriously between them.
+CLOSE_LANGUAGE_PAIRS: frozenset[frozenset[str]] = frozenset({
+    frozenset({"es", "pt"}),
+})
+
+#: Short acknowledgements and fillers shared across languages that must never
+#: flip an established session language on their own.
+_SHARED_FILLER_TOKENS: frozenset[str] = frozenset({
+    "ok", "okay", "mm", "mmm", "hmm", "hm", "uh", "um", "eh", "ah", "oh", "no", "a", "me",
+})
+
+_WORD_TOKEN_RE = re.compile(r"[^\W\d_]+")
+
+_SUPPORTED_LANGUAGE_NAME_ALT = "|".join((
+    "english", "ingles",
+    "spanish", "espanol", "espanhol", "castellano",
+    "portuguese", "portugues",
+))
+
+_EXPLICIT_SWITCH_RE = re.compile(
+    r"(?:"
+    r"\b(?:switch(?:\s+\w+){0,2}\s+to|change(?:\s+\w+){0,2}\s+to"
+    r"|speak|talk|chat|in"
+    r"|hablar|hablemos|hablame|cambia|cambiemos|cambiar|pasemos|en|al"
+    r"|falar|falemos|fala|muda|mudar|conversar|conversemos|em|para(?:\s+o)?|pro)"
+    r"(?:\s+(?:in|to|en|a|al|em|para|o))?"
+    r"\s+(?:" + _SUPPORTED_LANGUAGE_NAME_ALT + r")\b"
+    r"|\b(?:" + _SUPPORTED_LANGUAGE_NAME_ALT + r")\s*,?\s*(?:please|por favor)\b"
+    r")"
+)
+
+
+def active_speech_seconds(
+    pcm_int16: bytes, *, sample_rate: int = 16_000, peak_threshold: int = 150,
+) -> float:
+    """Duration of the active span from first to last sample at or above `peak_threshold`."""
+    if not pcm_int16 or sample_rate <= 0:
+        return 0.0
+    samples = np.frombuffer(pcm_int16[: len(pcm_int16) // 2 * 2], dtype=np.int16)
+    if not samples.size:
+        return 0.0
+    loud = np.flatnonzero(np.abs(samples.astype(np.int32)) >= peak_threshold)
+    if not loud.size:
+        return 0.0
+    return float(int(loud[-1]) - int(loud[0]) + 1) / float(sample_rate)
+
+
+def explicit_language_switch(text: str) -> bool:
+    """Whether `text` explicitly asks to speak or switch into a supported language."""
+    if not text.strip():
+        return False
+    folded = "".join(
+        ch for ch in unicodedata.normalize("NFKD", text.casefold())
+        if not unicodedata.combining(ch)
+    )
+    return bool(_EXPLICIT_SWITCH_RE.search(folded))
+
+
+def _strong_text_evidence(
+    text: str, target_language: str, text_language: str | None, text_confidence: float,
+) -> bool:
+    words = _WORD_TOKEN_RE.findall(text.casefold())
+    return (
+        len(words) >= STRONG_TEXT_MIN_WORDS
+        and text_language == target_language
+        and text_confidence >= STRONG_TEXT_LANGUAGE_CONFIDENCE
+    )
+
+
+@dataclass(frozen=True)
+class LanguageFlipDecision:
+    """Decision on whether to accept, re-decode, or keep current language on a flip."""
+
+    action: Literal["accept", "redecode", "keep_current"]
+    next_pending_flip: str | None = None
+    strong_pass1_text: bool = False
+
+
+def evaluate_language_flip(
+    *,
+    current_language: str,
+    detected_language: str | None,
+    language_probability: float,
+    text: str,
+    speech_seconds: float,
+    text_language: str | None,
+    text_confidence: float,
+    language_established: bool,
+    pending_flip: str | None,
+    can_redecode_anchored: bool = True,
+) -> LanguageFlipDecision:
+    """Decide how to handle a supported-language STT detection against session state.
+
+    Protects established conversations against short-clip false flips between
+    close languages (especially Portuguese <-> Spanish) and low-probability
+    detections while keeping intentional switches responsive:
+    - Cold-start (unestablished) sessions adopt the opening language directly.
+    - Explicit switch requests ("Hablemos en español", "Let's switch to English",
+      "Podemos falar em português") switch immediately.
+    - Distant pairs (en <-> es/pt) with confident non-filler text switch
+      immediately unless the text strongly matches the current language.
+    - Close pairs (es <-> pt) switch immediately on longer clips (> 6 s and
+      >= 4 words) or on a second consecutive short turn with strong lexical
+      evidence; otherwise they re-decode anchored to `current_language`.
+    """
+    current = clamp_language(current_language, DEFAULT_LANGUAGE)
+    detected = detected_language.lower().split("-")[0] if detected_language else None
+
+    if not text.strip():
+        return LanguageFlipDecision("accept", next_pending_flip=pending_flip)
+    if detected is None or not is_supported(detected):
+        return LanguageFlipDecision(
+            "accept",
+            next_pending_flip=None if detected is None else pending_flip,
+        )
+    if detected == current:
+        return LanguageFlipDecision("accept", next_pending_flip=None)
+    if not language_established:
+        return LanguageFlipDecision("accept", next_pending_flip=None)
+
+    words = _WORD_TOKEN_RE.findall(text.casefold())
+    word_count = len(words)
+    all_fillers = bool(words) and all(word in _SHARED_FILLER_TOKENS for word in words)
+    strong_target = _strong_text_evidence(text, detected, text_language, text_confidence)
+    strong_current = _strong_text_evidence(text, current, text_language, text_confidence)
+
+    if language_probability <= 0.5:
+        if can_redecode_anchored and not all_fillers:
+            return LanguageFlipDecision("redecode", next_pending_flip=None, strong_pass1_text=False)
+        return LanguageFlipDecision("keep_current", next_pending_flip=None, strong_pass1_text=False)
+
+    if all_fillers:
+        return LanguageFlipDecision("keep_current", next_pending_flip=pending_flip, strong_pass1_text=False)
+
+    if explicit_language_switch(text):
+        return LanguageFlipDecision("accept", next_pending_flip=None, strong_pass1_text=True)
+
+    is_close_pair = frozenset({current, detected}) in CLOSE_LANGUAGE_PAIRS
+    if is_close_pair:
+        short_close_flip = (
+            speech_seconds <= SHORT_LANGUAGE_FLIP_MAX_SECONDS
+            or word_count < MIN_WORDS_FOR_CLOSE_LANGUAGE_SWITCH
+        )
+        if not short_close_flip:
+            if strong_current:
+                return LanguageFlipDecision(
+                    "redecode" if can_redecode_anchored else "keep_current",
+                    next_pending_flip=None,
+                    strong_pass1_text=False,
+                )
+            return LanguageFlipDecision("accept", next_pending_flip=None, strong_pass1_text=strong_target)
+
+        if pending_flip == detected and strong_target:
+            return LanguageFlipDecision("accept", next_pending_flip=None, strong_pass1_text=True)
+
+        return LanguageFlipDecision(
+            "redecode" if can_redecode_anchored else "keep_current",
+            next_pending_flip=detected if strong_target else None,
+            strong_pass1_text=strong_target,
+        )
+
+    if strong_current:
+        return LanguageFlipDecision(
+            "redecode" if can_redecode_anchored else "keep_current",
+            next_pending_flip=None,
+            strong_pass1_text=False,
+        )
+    return LanguageFlipDecision("accept", next_pending_flip=None, strong_pass1_text=strong_target)
+
+
+def should_keep_anchored_redecode(
+    redecode_text: str,
+    *,
+    current_language: str,
+    detected_language: str | None,
+    redecode_text_language: str | None,
+    redecode_text_confidence: float,
+    pass1_probability: float,
+) -> bool:
+    """Whether to adopt the anchored re-decode over pass 1's transcript.
+
+    Returns False if the re-decode came back empty (never drop user words) or if
+    forcing `current_language` still produced strong lexical evidence of
+    `detected_language` when pass 1 was confident.
+    """
+    del current_language
+    if not redecode_text.strip():
+        return False
+    detected = detected_language.lower().split("-")[0] if detected_language else None
+    if (
+        pass1_probability > 0.5
+        and detected is not None
+        and _strong_text_evidence(
+            redecode_text, detected, redecode_text_language, redecode_text_confidence,
+        )
+    ):
+        return False
+    return True

@@ -519,18 +519,21 @@ class InferenceClient:
 
     async def remember_transcript(
         self, turn_id: str, *, sha256: str, samples: int, first_loud: int, text: str, language: str | None,
-        quality: TranscriptQuality = "unknown", route_stamp: str | None = None,
+        quality: TranscriptQuality = "unknown", language_probability: float | None = None,
+        route_stamp: str | None = None,
     ) -> None:
         """Keep a live turn's Scribe transcript for the caller's conversation (`live_scribe`)."""
         await self._send({
             "type": "remember_transcript", **owner_fields(), "turn_id": turn_id,
             "sha256": sha256, "samples": samples, "first_loud": first_loud, "text": text, "language": language,
-            "quality": quality, **({"route_stamp": route_stamp} if route_stamp is not None else {}),
+            "quality": quality,
+            **({"language_probability": language_probability} if language_probability is not None else {}),
+            **({"route_stamp": route_stamp} if route_stamp is not None else {}),
         })
 
     async def recall_transcript(
         self, audio_int16: bytes, *, turn_id: str, route_stamp: str | None = None,
-    ) -> tuple[str, str | None, TranscriptQuality] | None:
+    ) -> tuple[str, str | None, TranscriptQuality, float | None] | None:
         """The Scribe transcript kept for this turn if `audio_int16` is the audio it was made of."""
         request_id = uuid.uuid4().hex
         future: asyncio.Future[Frame] = asyncio.get_running_loop().create_future()
@@ -557,8 +560,12 @@ class InferenceClient:
         text = frame.header["text"]
         if text is None:
             return None
-        return cast(str, text), cast(str | None, frame.header["language"]), cast(
-            TranscriptQuality, frame.header.get("quality", "unknown"),
+        raw_prob = frame.header.get("language_probability")
+        return (
+            cast(str, text),
+            cast(str | None, frame.header["language"]),
+            cast(TranscriptQuality, frame.header.get("quality", "unknown")),
+            None if raw_prob is None else float(cast(int | float, raw_prob)),
         )
 
     async def _send_expedite(self, request_id: str, shown_ms_ago: float) -> None:
