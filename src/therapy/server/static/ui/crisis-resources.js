@@ -389,6 +389,9 @@
 
   function open({ inline = false } = {}) {
     if (!dialog || dialog.open) return;
+    if (!window.TherapyMore?.openedFromMore?.() && typeof dialog.querySelectorAll === "function") {
+      for (const stale of dialog.querySelectorAll("[data-more-back]")) stale.remove();
+    }
     restrictedOpen = inline || restricted();
     if (status) status.hidden = restrictedOpen;
     if (!restrictedOpen && acknowledged && snapshotLocation(acknowledged) === country) render(acknowledged);

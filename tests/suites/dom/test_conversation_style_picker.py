@@ -29,7 +29,8 @@ def _stored(app: AppHarness, style: str) -> None:
 
 
 def _open_more(app: AppHarness) -> None:
-    app.page.click("#more")
+    if not app.page.locator(".sheet.show button.opt[data-id='style']").is_visible():
+        app.page.click("#more")
     app.page.wait_for_selector(".sheet.show button.opt[data-id='style']", timeout=4000)
 
 
