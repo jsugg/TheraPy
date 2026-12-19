@@ -1933,9 +1933,10 @@ def _stored_user_turn_texts() -> list[str]:
 
 def _stored_assistant_turn_texts(session_id: str) -> list[str]:
     """The durable assistant-turn texts for one session, in store order."""
+    store = pipeline._memory_store_for(None)  # pyright: ignore[reportPrivateUsage]
     return [
         str(turn["text"])
-        for turn in MemoryStore().session_turns(session_id)
+        for turn in store.session_turns(session_id)
         if turn["role"] == "assistant"
     ]
 
@@ -27257,6 +27258,17 @@ def exercise_delayed_relay_and_newer_typed_response(
     ]
     assert [row["id"] for row in MemoryStore(data_dir).session_transcript(session)
             if row["role"] == "assistant"] == [row[0] for row in committed]
+
+
+def test_assistant_turn_poll_reads_only_committed_text_during_a_write(data_dir: Path) -> None:
+    store = pipeline._memory_store_for(data_dir)  # pyright: ignore[reportPrivateUsage]
+    session = store.create_session()
+    reply = store.add_turn(session, "assistant", "text", "en", "Earlier answer.")
+    with closing(sqlite3.connect(store.db_path)) as writer:
+        writer.execute("UPDATE turns SET text = ? WHERE id = ?", ("Later answer.", reply))
+        assert _stored_assistant_turn_texts(session) == ["Earlier answer."]
+        writer.commit()
+        assert _stored_assistant_turn_texts(session) == ["Later answer."]
 
 
 @pytest.mark.parametrize("case", ["legacy", "receipt", "expiry"])

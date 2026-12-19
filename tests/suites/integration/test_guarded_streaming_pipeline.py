@@ -104,7 +104,9 @@ class _ReplyBody(httpx.AsyncByteStream):
 def _run_reply(
     monkeypatch: pytest.MonkeyPatch, data_dir: Path, *,
     mode: str, gate: str | None, early: bool, outcome: str = "complete",
+    capture: str = "manual", expect_stream: bool | None = None,
 ) -> None:
+    streaming = mode != "off" if expect_stream is None else expect_stream
     allow_tail = asyncio.Event()
     request_arrived = asyncio.Event()
     speech_requests: list[dict[str, Any]] = []
@@ -337,6 +339,8 @@ def _run_reply(
             assert await asyncio.to_thread(guard_exited.wait, 2.0)
             assert stale_memory not in str(body["messages"])
         prompts.append(body["messages"])
+        if expect_stream is not None:
+            assert bool(body.get("stream")) is expect_stream
         request_arrived.set()
         if outcome == "tail_regen_error" and len(prompts) == 2:
             raise RuntimeError("continuation failed")
@@ -386,7 +390,7 @@ def _run_reply(
         transport = cast(scenario._RecordingTransport, incoming)
         if outcome.startswith("pinned_"):
             await handler(transport, {"type": "reply_language", "language": "en"}, "test-client")
-        await scenario._deliver_audio_turn(handler, transport, client_turn, capture_mode="manual")
+        await scenario._deliver_audio_turn(handler, transport, client_turn, capture_mode=capture)
 
         def no_stream() -> bool:
             return all(not store.active_reply_streams(str(row["id"])) for row in store.sessions())
@@ -478,7 +482,7 @@ def _run_reply(
                     [active] = store.active_reply_streams(str(session["id"]))
                     assert active.committed_text == opening
                 else:
-                    if mode != "off":
+                    if streaming:
                         await _until(lambda: speech_requests)
                     assert transport.output_processor.tts_audio == []
                     assert no_stream()
@@ -584,7 +588,7 @@ def _run_reply(
     expected_tail = REGEN if outcome == "regen" else tail
     expected_text = opening if truncated else f"{opening} {expected_tail}"
     assert reply["text"] == transcript["text"] == expected_text
-    if mode != "off":
+    if streaming:
         assert played == _segmented_pcm(opening) + (
             b"" if truncated else _segmented_pcm(expected_tail)
         )
@@ -619,7 +623,7 @@ def _run_reply(
         assert committed["safety_action"] == 1
     assert commits[-1].safety_action is (outcome in {"safety", *SAFETY_DRIFT})
     assert transcript.get("safety_action", False) is (outcome in {"safety", *SAFETY_DRIFT})
-    if gate is not None and mode != "off" and outcome != "no_usage_recorder":
+    if gate is not None and streaming and outcome != "no_usage_recorder":
         first_attempt = next(report.attempt_id for report in receipts if report.disposition == "speculative")
         assert {report.disposition for report in receipts if report.attempt_id == first_attempt} == {
             "speculative", "speculative_delivered",
@@ -655,6 +659,55 @@ def test_guarded_voice_reply(
     mode: str, gate: str | None, early: bool, outcome: str,
 ) -> None:
     _run_reply(monkeypatch, data_dir, mode=mode, gate=gate, early=early, outcome=outcome)
+
+
+@pytest.mark.parametrize(
+    ("account", "mode", "early"),
+    [
+        ("acct_owner", "ptt", True),
+        ("acct_member", "ptt", True),
+        ("acct_owner_test", "ptt", False),
+        ("default", "ptt", False),
+        ("acct_owner", "off", False),
+    ],
+)
+def test_guarded_hands_free_streams_only_for_selected_accounts(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, account: str, mode: str, early: bool,
+) -> None:
+    monkeypatch.setenv("THERAPY_HANDS_FREE_STREAMING_ACCOUNTS", "acct_owner, acct_member,default,")
+    def owner(_root: Path) -> str:
+        return account
+
+    monkeypatch.setattr("therapy.lifecycle.account_for_root", owner)
+    timings: list[str] = []
+    emit = pipeline.emit_event
+
+    def record(name: str, **fields: Any) -> None:
+        if name == "voice.reply_timing":
+            timings.append(fields["streaming_mode"])
+        emit(name, **fields)
+
+    monkeypatch.setattr(pipeline, "emit_event", record)
+    _run_reply(
+        monkeypatch, data_dir, mode=mode, capture="hands_free", gate="prefix_g2",
+        early=early, expect_stream=early,
+    )
+    assert set(timings) == {"on" if early else mode}
+
+
+@pytest.mark.parametrize("outcome", ["pending_barge_in", "barge_in"])
+def test_selected_hands_free_respects_speech_before_and_during_playout(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, outcome: str,
+) -> None:
+    monkeypatch.setenv("THERAPY_HANDS_FREE_STREAMING_ACCOUNTS", "acct_owner")
+    def owner(_root: Path) -> str:
+        return "acct_owner"
+
+    monkeypatch.setattr("therapy.lifecycle.account_for_root", owner)
+    _run_reply(
+        monkeypatch, data_dir, mode="ptt", capture="hands_free", gate="prefix_g2",
+        early=outcome == "barge_in", outcome=outcome, expect_stream=True,
+    )
 
 
 @pytest.mark.parametrize(

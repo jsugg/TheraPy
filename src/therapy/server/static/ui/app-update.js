@@ -77,7 +77,7 @@
     window.addEventListener("pageshow", (event) => {
       if (event.persisted && visible()) beginWake();
     });
-    document.addEventListener("therapy:uncovered", offerUpdate);
+    document.addEventListener("therapy:uncovered", refreshWaitingHome);
     document.addEventListener("therapy:covered", offerUpdate);
     document.addEventListener("close", offerUpdate, true);
     window.addEventListener("hashchange", offerUpdate);
@@ -153,8 +153,16 @@
     if (!worker || !hadController) return;
     const response = await queryWorker(worker, { type: "sw_version" });
     if (registration.waiting !== worker || typeof response?.version !== "string") return;
+    const newlyWaiting = waitingWorker !== worker;
     waitingWorker = worker;
+    if (newlyWaiting) refreshWaitingHome();
     acceptVersion(response.version);
+  }
+
+  // Installation can finish after the wake check, or while the account is locked.
+  function refreshWaitingHome() {
+    if (waitingWorker && visible() && !blocked() && config.isEmptyHome?.()) beginWake();
+    else offerUpdate();
   }
 
   function watchInstalling() {
@@ -212,7 +220,7 @@
       // Let the app resume calls, acknowledge visible answers and check presence first.
       await delay(0);
       if (wake !== foreground || !visible()) return;
-      void checkForWorkerUpdate();
+      if (!registration?.waiting) void checkForWorkerUpdate();
       await queryController();
       if (wake !== foreground || !visible() || !isAvailable()) return;
       if (covered() && window.TherapyAccountGate?.settled && !document.querySelector("[data-therapy-gate]")) {

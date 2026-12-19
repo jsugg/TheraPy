@@ -35,7 +35,7 @@ WORKER = """
     register() {
       // A first install can claim before the registration promise resolves.
       sw.controller = controller;
-      return Promise.resolve({update: async () => { probe.checks += 1; }});
+      return Promise.resolve(probe.registration);
     },
   });
   Object.defineProperty(navigator, 'serviceWorker', {configurable: true, value: sw});
@@ -46,6 +46,25 @@ WORKER = """
   });
   const probe = window.updateFixture = {
     checks: 0,
+    registration: Object.assign(new EventTarget(), {update: async () => { probe.checks += 1; }}),
+    install(next) {
+      const worker = Object.assign(new EventTarget(), {
+        state: 'installing',
+        postMessage(message, [port]) {
+          if (message.type === 'sw_version') port.postMessage({version: next});
+          if (message.type === 'SKIP_WAITING') {
+            worker.state = 'activated';
+            port.postMessage({accepted: true});
+          }
+        },
+      });
+      probe.registration.installing = worker;
+      probe.registration.dispatchEvent(new Event('updatefound'));
+      worker.state = 'installed';
+      probe.registration.installing = null;
+      probe.registration.waiting = worker;
+      worker.dispatchEvent(new Event('statechange'));
+    },
     setVersion(next, announce = true) {
       version = next;
       if (announce) sw.dispatchEvent(new MessageEvent('message', {
@@ -202,6 +221,41 @@ def test_a_short_wake_refreshes_the_untouched_home(update_app: UpdateApp) -> Non
             "(next) => { updateFixture.hide(); updateFixture.setVersion(next, false); updateFixture.show(1000); }",
             NEXT,
         )
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_home_applies_a_worker_that_finishes_installing_after_wake(
+    update_app: UpdateApp, locked: bool,
+) -> None:
+    page = update_app.page
+    if locked:
+        page.evaluate("document.documentElement.classList.add('therapy-covered')")
+    update_app.wake(version=CURRENT)
+    update_app.idle()
+    if locked:
+        page.evaluate("next => updateFixture.install(next)", NEXT)
+        page.wait_for_function("AppUpdate.isAvailable()")
+        update_app.idle()
+        assert update_app.calls == []
+    with page.expect_navigation(timeout=2500):
+        if locked:
+            page.evaluate("""() => {
+              document.documentElement.classList.remove('therapy-covered');
+              document.dispatchEvent(new Event('therapy:uncovered'));
+            }""")
+        else:
+            page.evaluate("next => updateFixture.install(next)", NEXT)
+    assert len(update_app.calls) == 1
+
+
+def test_delayed_install_does_not_interrupt_a_turn_started_after_wake(update_app: UpdateApp) -> None:
+    update_app.wake(version=CURRENT)
+    update_app.idle()
+    update_app.state("Turn.capture()")
+    update_app.page.evaluate("next => updateFixture.install(next)", NEXT)
+    expect(update_app.page.locator(UPDATE)).to_be_visible()
+    update_app.idle()
+    assert update_app.calls == []
 
 
 def test_worker_checks_wait_for_connect_and_are_rate_limited(update_app: UpdateApp) -> None:

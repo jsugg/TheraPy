@@ -516,16 +516,20 @@ _STREAM_FINAL_TEXT: Final = "therapy.stream_final_text"
 _STREAMED_SEGMENT: Final = "therapy.streamed_segment"
 
 REPLY_STREAMING_ENV: Final = "THERAPY_REPLY_STREAMING"
+HANDS_FREE_STREAMING_ACCOUNTS_ENV: Final = "THERAPY_HANDS_FREE_STREAMING_ACCOUNTS"
 type ReplyStreamingMode = Literal["off", "ptt", "on"]
 _REPLY_STREAMING_MODES: Final[frozenset[str]] = frozenset({"off", "ptt", "on"})
 #: Invalid values already reported, each once per process.
 _WARNED_STREAMING_MODES: set[str] = set()
 
 
-def reply_streaming_mode(env: Mapping[str, str] | None = None) -> ReplyStreamingMode:
-    """Which voice replies are voiced as they are written: none (`off`, the default),
-    push-to-talk turns (`ptt`), or every spoken turn (`on`). Anything else is `off`."""
-    raw = (os.environ if env is None else env).get(REPLY_STREAMING_ENV, "")
+def reply_streaming_mode(
+    env: Mapping[str, str] | None = None, *, account_id: str | None = None,
+) -> ReplyStreamingMode:
+    """In ptt mode, only explicitly listed account IDs also stream hands-free.
+    The global off switch and invalid settings always disable both paths."""
+    env = os.environ if env is None else env
+    raw = env.get(REPLY_STREAMING_ENV, "")
     value = raw.strip().lower()
     if not value:
         return "off"
@@ -540,6 +544,10 @@ def reply_streaming_mode(env: Mapping[str, str] | None = None) -> ReplyStreaming
                 outcome="invalid",
             )
         return "off"
+    if value == "ptt" and account_id and account_id != DEFAULT_ACCOUNT_ID:
+        selected = env.get(HANDS_FREE_STREAMING_ACCOUNTS_ENV, "").split(",")
+        if any(item.strip() == account_id for item in selected):
+            return "on"
     return cast(ReplyStreamingMode, value)
 
 
@@ -570,6 +578,7 @@ def _reply_timing(
 ) -> None:
     """One streamed-reply milestone, metadata only: `duration_ms` is the time since the
     owner's turn ended, when the turn clock knows it."""
+    start = _pipeline_start.get(None)
     emit_event(
         "voice.reply_timing",
         component="voice",
@@ -577,7 +586,7 @@ def _reply_timing(
         outcome=outcome,
         stage=stage,
         duration_ms=elapsed_ms,
-        streaming_mode=reply_streaming_mode(),
+        streaming_mode=start.streaming_mode if start is not None else reply_streaming_mode(),
         capture_mode=capture_mode,
         pc_id=pc_id or None,
         session_id=session_id,
@@ -1215,6 +1224,7 @@ class _PipelineStart:
     """
 
     session_id: str = ""
+    streaming_mode: ReplyStreamingMode = "off"
     token: object | None = None
     committed: bool = False
     #: The session's lease from this start's commit on; a row it creates later
@@ -20426,7 +20436,7 @@ async def run_bot(
         lambda: (_memory_store_for(data_dir), _user_model_for(data_dir))
     )
     policy_account_id = account_id
-    if extensions.worker_policies():
+    if extensions.worker_policies() or os.environ.get(HANDS_FREE_STREAMING_ACCOUNTS_ENV):
         policy_account_id = await run_in_thread(
             WorkloadClass.REALTIME, canonical_account_id, account_id, store.data_dir,
         )
@@ -20798,7 +20808,7 @@ async def run_bot(
     #: The turn the owner talked over each streamed reply with, and how much they
     #: heard, for that reply once its stream commits it (`_stream_committed`).
     streamed_barge_ins = _StreamedBargeIns()
-    streaming_mode = reply_streaming_mode()
+    streaming_mode = start.streaming_mode = reply_streaming_mode(account_id=policy_account_id)
     expired_reply_generations: set[tuple[int, str]] = set()
     #: Reply voices whose canonical record failed, by turn and claim: on their way
     #: nowhere, so no other voice's progress takes their hold again (C3 R4 §0a).

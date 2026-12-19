@@ -4175,12 +4175,14 @@ if (variant === "ptt_live" || variant === "hands_free_live" || variant === "ptt_
 
 @pytest.mark.usefixtures("fixed_session_artifacts")
 @pytest.mark.parametrize(
-    ("variant", "early"),
+    ("variant", "early", "selected"),
     [
-        ("ptt_live", True),
-        ("ptt_replayed", True),
-        ("hands_free_live", False),
-        ("legacy_omitted", False),
+        ("ptt_live", True, False),
+        ("ptt_replayed", True, False),
+        ("hands_free_live", False, False),
+        ("hands_free_live", True, True),
+        ("legacy_omitted", False, False),
+        ("legacy_omitted", False, True),
     ],
 )
 def test_capture_v62_wire_begin_drives_ptt_reply_streaming_in_running_pipeline(
@@ -4188,11 +4190,15 @@ def test_capture_v62_wire_begin_drives_ptt_reply_streaming_in_running_pipeline(
     data_dir: Path,
     variant: str,
     early: bool,
+    selected: bool,
 ) -> None:
-    """Feed the exact audio_turn begin payload emitted by capture-v62 into the running
-    pipeline under THERAPY_REPLY_STREAMING=ptt: PTT live and replayed turns stream S1
-    early, while hands-free and omitted-mode turns stay whole."""
+    """Exercise the capture-v62 wire payload, including an opted-in owner's legacy client."""
     del data_dir
+    monkeypatch.setenv("THERAPY_HANDS_FREE_STREAMING_ACCOUNTS", "acct_owner" if selected else "acct_other")
+    def owner(_root: Path) -> str:
+        return "acct_owner"
+
+    monkeypatch.setattr("therapy.lifecycle.account_for_root", owner)
     store = MemoryStore()
     session_id = store.create_session()
     turn = f"v62-{variant}-{uuid.uuid4().hex}"
