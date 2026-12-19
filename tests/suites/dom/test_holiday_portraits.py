@@ -326,6 +326,28 @@ def test_holiday_portrait_assets_exist_and_are_precached() -> None:
             )
 
 
+def test_resuming_an_installed_app_rechecks_the_season_without_a_reload(app: AppHarness) -> None:
+    _mock_local_date(app, month_zero_based=11, day=18)
+    page = _reopen_settled(app)
+    page.set_viewport_size({"width": 390, "height": 844})
+    _wait_image_loaded(page, "#avatar", "/avatars/luna/portrait.webp")
+    for day, suffix in ((19, "-holiday"), (27, "")):
+        page.evaluate("""day => {
+            const Previous = Date;
+            window.Date = class extends Previous {
+                constructor(...args) { super(...(args.length ? args : [2026, 11, day, 10])); }
+            };
+            if (day === 19) document.dispatchEvent(new Event("visibilitychange"));
+            else window.dispatchEvent(new PageTransitionEvent("pageshow", {persisted: true}));
+        }""", day)
+        large = f"/avatars/luna/portrait{suffix}.webp"
+        small = f"/avatars/luna/portrait-sm{suffix}.webp"
+        expect(page.locator("#avatar")).to_have_attribute("src", large, timeout=1500)
+        _wait_image_loaded(page, "#avatar", large)
+        _wait_image_loaded(page, "#avatar-chip", small)
+        _wait_image_loaded(page, "#focus-avatar", large)
+
+
 @pytest.mark.parametrize("day", [19, 26], ids=["dec-19", "dec-26"])
 def test_holiday_window_renders_loaded_holiday_portraits_for_luna_and_nico(
     app: AppHarness, day: int

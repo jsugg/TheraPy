@@ -176,6 +176,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     setupAudioPresence();
     setupSessionPlaybackListeners();
     setupFocusMode();
+    document.addEventListener("visibilitychange", refreshSeasonalPortraits);
+    window.addEventListener("pageshow", refreshSeasonalPortraits);
 
     state.initPromise = (async () => {
       const [index] = await Promise.all([loadAvatarIndex(), window.TherapyAccountGate?.accountReady]);
@@ -302,7 +304,13 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
 
   function setSeasonalPortraits(enabled) {
     storageSet(SEASONAL_PORTRAITS_KEY, enabled ? "on" : "off");
-    state.avatarSm = portraitUrl(state.avatarId, "small");
+    refreshSeasonalPortraits();
+  }
+
+  function refreshSeasonalPortraits() {
+    const small = portraitUrl(state.avatarId, "small");
+    if (small === state.avatarSm) return;
+    state.avatarSm = small;
     updatePortrait();
     refreshDecorations();
   }

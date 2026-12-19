@@ -2,6 +2,12 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-19 — Installed app showed the standard Luna during the holiday window
+
+The Android screenshot showed the standard portrait and header chip. Both holiday images were live. We reproduced two ways a resumed app could stay stale. The season was evaluated only at render time, and a worker that finished installing after the foreground check could miss automatic refresh.
+
+`test_holiday_portraits.py` checks the portrait, chip and focus view across both date boundaries without a reload. `test_pwa_hybrid_auto_refresh.py` checks a late installation on an idle home, behind the lock and during a new turn. Review installed-app changes by resuming a previous release on a phone and checking the rendered images after unlock. Confirm an active recording survives the update.
+
 ## 2026-12-19: short Portuguese voice clips falsely flipped to Spanish under ElevenLabs Scribe
 
 - **Seen:** in an all-Portuguese conversation (`current_language = "pt"`), three short 2.5 to 4.6 s Portuguese voice turns were transcribed as Spanish (`es`) by Scribe auto-detect (`"Eh, mm, se carrega."`, `"Y cuando estoy cansado, eh, estoy cansado, tipo."` at 4.59 s, and `"Vos para otro lugar."` at 2.50 s), producing garbled Spanish transcripts and a spurious `"switched to Spanish"` language divider mid-conversation.
