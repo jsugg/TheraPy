@@ -5791,15 +5791,29 @@ class MemoryStore:
             ).fetchone()
         return row is not None
 
-    def turn_audio_duration_ms(self, session_id: str, turn_id: int) -> int | None:
-        """Duration of the committed archive for a live or late publication."""
+    def turn_audio_metadata(
+        self, session_id: str, turn_id: int
+    ) -> tuple[int | None, str | None]:
+        """Duration and waveform peaks of the committed archive for a live or late publication."""
         had_connection = getattr(self._thread_local, "conn", None) is not None
         try:
-            archive = self._turn_audio_archive(session_id, turn_id)
+            with self._connect() as connection:
+                row = connection.execute(
+                    "SELECT audio_path, peaks FROM turns WHERE id = ? AND session_id = ?",
+                    (turn_id, session_id),
+                ).fetchone()
+            archive = self._turn_archive(row["audio_path"]) if row is not None else None
+            raw_peaks = row["peaks"] if row is not None and row["audio_path"] else None
+            peaks = raw_peaks if isinstance(raw_peaks, str) and raw_peaks else None
         finally:
             if not had_connection:
                 self._invalidate_connection()
-        return self._wav_duration_ms(archive)
+        return self._wav_duration_ms(archive), peaks
+
+    def turn_audio_duration_ms(self, session_id: str, turn_id: int) -> int | None:
+        """Duration of the committed archive for a live or late publication."""
+        duration, _peaks = self.turn_audio_metadata(session_id, turn_id)
+        return duration
 
     def _turn_audio_archive(self, session_id: str, turn_id: int) -> _WaveArchive | None:
         with self._connect() as connection:

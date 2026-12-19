@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from pathlib import Path
 from typing import cast
 
+import numpy as np
 import pytest
 from pipecat.frames.frames import Frame, OutputTransportMessageUrgentFrame
 from pipecat.processors.frame_processor import FrameDirection
@@ -11,7 +13,11 @@ from pipecat.processors.frame_processor import FrameDirection
 from therapy.integrations.pipecat.pipeline import (
     _OrderedAnswerDisplay,  # pyright: ignore[reportPrivateUsage]
 )
-from therapy.memory.store import MemoryStore, track_display_delivery
+from therapy.memory.store import (
+    MemoryStore,
+    _peaks_from_pcm,  # pyright: ignore[reportPrivateUsage]
+    track_display_delivery,
+)
 from therapy.voice.protocol import session_state_message
 
 
@@ -187,5 +193,181 @@ def test_snapshot_reply_receives_only_missing_audio(
         await resumed.send(voiced, replay=True)
         await resumed.send(voiced)
         assert resumed.sent[1:] == expected
+
+    asyncio.run(scenario())
+
+
+def _varying_pcm(sample_rate: int = 16_000) -> bytes:
+    """Speech-shaped mono int16 PCM: quiet lead-in, loud burst, pause, loud peak, quiet tail."""
+    segments = [
+        np.zeros(sample_rate // 2, dtype="<i2"),
+        (
+            np.sin(2 * np.pi * 440 * np.arange(sample_rate // 2) / sample_rate) * 24_000
+        ).astype("<i2"),
+        np.zeros(sample_rate // 4, dtype="<i2"),
+        (
+            np.sin(2 * np.pi * 660 * np.arange(sample_rate // 2) / sample_rate) * 30_000
+        ).astype("<i2"),
+        np.zeros(sample_rate // 2, dtype="<i2"),
+    ]
+    return b"".join(segment.tobytes() for segment in segments)
+
+
+def test_live_user_and_assistant_voice_transcripts_carry_stored_peaks(
+    tmp_path: Path,
+) -> None:
+    store = MemoryStore(tmp_path)
+    session = store.create_session()
+    user_pcm = _varying_pcm(16_000)
+    assistant_pcm = _varying_pcm(24_000)
+    expected_user_peaks = _peaks_from_pcm(user_pcm)
+    expected_assistant_peaks = _peaks_from_pcm(assistant_pcm)
+
+    user_turn_id = store.add_turn(
+        session, "user", "voice", "en", "Hello there", audio=user_pcm
+    )
+    with track_display_delivery():
+        first_reply = store.commit_answer(
+            session, user_turn_id, "voice", "en", "Inline reply."
+        )
+    assert first_reply.turn_id is not None
+    assert store.set_turn_audio(session, first_reply.turn_id, assistant_pcm, 24_000)
+
+    second_question = store.add_turn(session, "user", "text", "en", "Second question")
+    with track_display_delivery():
+        second_reply = store.commit_answer(
+            session, second_question, "voice", "en", "Two-step reply."
+        )
+    assert second_reply.turn_id is not None
+    assert store.set_turn_audio(session, second_reply.turn_id, assistant_pcm, 24_000)
+
+    async def scenario() -> None:
+        display = _Display(store)
+        await display.send(
+            {
+                "type": "transcript",
+                "role": "user",
+                "modality": "voice",
+                "session_id": session,
+                "id": user_turn_id,
+                "text": "Hello there",
+                "language": "en",
+                "has_audio": True,
+            }
+        )
+        await display.send(
+            {
+                "type": "transcript",
+                "role": "assistant",
+                "modality": "voice",
+                "session_id": session,
+                "id": first_reply.turn_id,
+                "text": "Inline reply.",
+                "language": "en",
+                "has_audio": True,
+            }
+        )
+        # Acknowledge the first assistant reply so the ordered display outbox admits the second.
+        first_msg = display.sent[-1]
+        assert store.acknowledge_answer_display(
+            session,
+            cast(int, first_msg["id"]),
+            cast(str, first_msg["display_token"]),
+            display.generation,
+        )
+        await display.send(
+            {
+                "type": "transcript",
+                "role": "user",
+                "modality": "text",
+                "session_id": session,
+                "id": second_question,
+                "text": "Second question",
+                "language": "en",
+            }
+        )
+        await display.send(
+            {
+                "type": "transcript",
+                "role": "assistant",
+                "modality": "voice",
+                "session_id": session,
+                "id": second_reply.turn_id,
+                "text": "Two-step reply.",
+                "language": "en",
+                "audio_pending": True,
+            }
+        )
+        await display.send(
+            {
+                "type": "transcript_audio",
+                "role": "assistant",
+                "modality": "voice",
+                "session_id": session,
+                "id": second_reply.turn_id,
+                "text": "Two-step reply.",
+                "language": "en",
+                "has_audio": True,
+            }
+        )
+
+        user_wire, inline_wire, text_wire, preview_wire, attachment_wire = display.sent
+        assert user_wire.get("peaks") == expected_user_peaks
+        assert user_wire.get("audio_duration_ms") == 2250
+        user_values = list(base64.b64decode(cast(str, user_wire["peaks"])))
+        assert len(user_values) == 40
+        assert max(user_values) > 200
+        assert min(user_values) == 0
+
+        assert inline_wire.get("peaks") == expected_assistant_peaks
+        assert inline_wire.get("audio_duration_ms") == 2250
+        assert "peaks" not in text_wire
+        assert "peaks" not in preview_wire
+        assert attachment_wire.get("peaks") == expected_assistant_peaks
+        assert attachment_wire.get("audio_duration_ms") == 2250
+
+    asyncio.run(scenario())
+
+
+def test_interrupted_head_replay_carries_stored_peaks(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+    session = store.create_session()
+    pcm = _varying_pcm(24_000)
+    expected_peaks = _peaks_from_pcm(pcm)
+
+    first_user = store.add_turn(session, "user", "text", "en", "First")
+    with track_display_delivery():
+        first_answer = store.commit_answer(session, first_user, "voice", "en", "First answer.")
+    assert first_answer.turn_id is not None
+    assert store.set_turn_audio(session, first_answer.turn_id, pcm, 24_000)
+
+    second_user = store.add_turn(session, "user", "text", "en", "Second")
+    with track_display_delivery():
+        second_answer = store.commit_answer(session, second_user, "text", "en", "Second answer.")
+    assert second_answer.turn_id is not None
+
+    # Simulate the first answer's publisher exiting before receiving display acknowledgement.
+    assert (
+        store.reserve_answer_display(
+            session, first_answer.turn_id, "a" * 32, store.transcript_generation()
+        )
+        == "reserved"
+    )
+    with store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+        conn.execute(
+            "UPDATE answer_display_outbox SET publisher_owner = ?, publisher_expires = 0 WHERE answer_id = ?",
+            ("exited-publisher", first_answer.turn_id),
+        )
+        conn.commit()
+
+    async def scenario() -> None:
+        display = _Display(store)
+        await display._relay_interrupted_head(  # pyright: ignore[reportPrivateUsage]
+            session, second_answer.turn_id
+        )
+        replayed = [m for m in display.sent if m.get("id") == first_answer.turn_id]
+        assert len(replayed) == 1
+        assert replayed[0].get("peaks") == expected_peaks
+        assert replayed[0].get("audio_duration_ms") == 2250
 
     asyncio.run(scenario())

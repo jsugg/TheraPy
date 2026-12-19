@@ -18105,7 +18105,7 @@ class _OrderedAnswerDisplay(FrameProcessor):
                 outgoing = cast("dict[str, object]", frame.message)
                 if outgoing.get("type") == "transcript":
                     await self._add_presentation_seq(outgoing)
-                await self._add_audio_duration(outgoing)
+                await self._add_audio_metadata(outgoing)
         await self.push_frame(frame, direction)
 
     async def _add_presentation_seq(self, message: dict[str, object]) -> None:
@@ -18122,21 +18122,23 @@ class _OrderedAnswerDisplay(FrameProcessor):
         if position is not None:
             message["presentation_seq"] = position
 
-    async def _add_audio_duration(self, message: dict[str, object]) -> None:
+    async def _add_audio_metadata(self, message: dict[str, object]) -> None:
         if message.get("has_audio") is not True:
             return
         session_id, turn_id = message.get("session_id"), message.get("id")
         if not isinstance(session_id, str) or type(turn_id) is not int:
             return
         try:
-            duration = await run_in_thread(
-                WorkloadClass.REALTIME, self._store.turn_audio_duration_ms, session_id, turn_id,
+            duration, peaks = await run_in_thread(
+                WorkloadClass.REALTIME, self._store.turn_audio_metadata, session_id, turn_id,
             )
         except sqlite3.Error:
-            logger.warning("Unable to read archived voice duration", exc_info=True)
+            logger.warning("Unable to read archived voice metadata", exc_info=True)
             return
         if duration is not None:
             message["audio_duration_ms"] = duration
+        if peaks is not None:
+            message["peaks"] = peaks
 
     def _remember_snapshot_answers(self, message: Mapping[str, object]) -> None:
         session_id, turns = message.get("session_id"), message.get("turns")
@@ -18192,7 +18194,7 @@ class _OrderedAnswerDisplay(FrameProcessor):
         frame = self.interrupted_frame(session_id, answer)
         message = cast("dict[str, object]", frame.message)
         await self._add_presentation_seq(message)
-        await self._add_audio_duration(message)
+        await self._add_audio_metadata(message)
         self._attach_receipt(frame, message, session_id, answer.turn_id, token)
         identity = (session_id, answer.turn_id)
         self._displayed.add(identity)
