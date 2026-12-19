@@ -315,6 +315,7 @@ function replaceAuthoritativeTranscript(sessionId, rows, generation, persona, in
   historyLoaded = true;
   clearTranscriptSkeleton();
   renderedLanguage = "";
+  if (typeof clearTransientLiveSpeaking === "function") clearTransientLiveSpeaking();
   chat.replaceChildren();
   for (const row of rows) addMessage(row.role, row.text, row.language, row, persona);
   if (unacknowledgedEchoes.length) {

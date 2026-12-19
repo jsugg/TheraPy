@@ -1768,6 +1768,7 @@ html[data-voice-cue] .halo::after { animation: voice-cue 0.8s ease-out 2; }
   -webkit-user-select: none;
 }
 .wave-bars[data-scrubbing="true"] { cursor: grabbing; }
+.msg[data-live-speaking="true"] .wave-bars { cursor: default; }
 .wave-bar {
   flex: 1;
   min-width: 1px;

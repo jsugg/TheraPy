@@ -117,6 +117,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     displayName: () => state.manifest.name,
     selectAvatar,
     decorateAssistant,
+    attachLiveSpeaking,
+    cancelLiveSpeaking,
     addPlayButton,
     playMessage,
     stopPlayback,
@@ -126,7 +128,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
         ? targetSessionId
         : null;
     },
-    isPlaying: () => liveSpeakingNow()
+    isPlaying: () => liveSpeakingNow() || Boolean(state.liveMsg?.isConnected)
       || Boolean(state.playbackAudio && !state.playbackAudio.paused && !state.playbackAudio.ended && !state.playbackAudio.error),
   };
 
@@ -813,10 +815,12 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
           durationMs: Number(msg.dataset.audioDurationMs),
           transcript: msg.dataset.transcript || "",
         });
+      } else if (live && msg.classList.contains("assistant") && msg.dataset.liveSpeaking === "true") {
+        attachLiveSpeaking(msg);
       }
-        if (msg.classList.contains("assistant")) {
+      if (msg.classList.contains("assistant")) {
         decorateAssistant(msg);
-        if (live) {
+        if (live && msg.dataset.liveSpeaking !== "true") {
           if (!state.speaking || state.speechStartedAt !== state.silencedStretch) releaseLiveReply();
           setPresence(liveAudioPlaying() ? "speaking" : baseConnectedPresence());
           noteLiveAssistant(msg);
@@ -924,7 +928,14 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
 
   function syncLiveSpeaking() {
     if (!liveSpeakingNow()) {
-      if (!state.speaking) return;
+      if (!state.speaking) {
+        if (state.presence === "offline" && state.liveMsg) {
+          state.speechBound = false;
+          state.liveDismissed = false;
+          endLiveSpeaking();
+        }
+        return;
+      }
       state.speaking = false;
       state.speechBound = false;
       state.liveDismissed = false;
@@ -933,12 +944,53 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     }
     if (state.speaking) return;
     state.speaking = true;
-    state.speechStartedAt = performance.now();
+    const existingLive = state.liveMsg?.isConnected ? state.liveMsg : null;
+    state.speechStartedAt = existingLive ? state.liveStartedAt : performance.now();
+    if (state.liveDismissed && state.silencedStretch !== null) {
+      state.silencedStretch = state.speechStartedAt;
+    }
     if (state.silencedStretch === null) cancelQueuedPlayback({ anySession: true });
     const candidate = state.liveCandidate;
     state.liveCandidate = null;
-    if (candidate && performance.now() - candidate.at <= LIVE_BIND_WINDOW_MS) {
+    if (existingLive) {
+      refreshLiveSpeaking(existingLive);
+    } else if (candidate && performance.now() - candidate.at <= LIVE_BIND_WINDOW_MS) {
       bindLiveSpeaking(candidate.msg);
+    }
+  }
+
+  function attachLiveSpeaking(msgEl) {
+    if (!(msgEl instanceof HTMLElement) || !msgEl.classList.contains("assistant")) return;
+    decorateAssistant(msgEl);
+    if (!msgEl.querySelector(".voice-wave, .message-playback") && window.VoiceWave) {
+      const wrap = VoiceWave.create({
+        peaks: null,
+        durationMs: NaN,
+        transcript: "",
+        onSeek: (targetButton, target) => seekAudio(targetButton.dataset.audioUrl, targetButton, target),
+        onScrubCancel: (targetButton) => onScrubCancelled(targetButton),
+      });
+      const button = wrap.querySelector("button.play-button");
+      button.addEventListener("click", () => onPlayClick(button));
+      msgEl.insertBefore(wrap, msgEl.querySelector(":scope > .voice-processing-notice"));
+    }
+    if (!state.speaking || state.speechStartedAt !== state.silencedStretch) releaseLiveReply();
+    if (state.liveMsg !== msgEl) {
+      endLiveSpeaking();
+      state.liveDismissed = false;
+      state.liveMsg = msgEl;
+      state.liveStartedAt = state.speaking && !state.speechBound ? state.speechStartedAt : performance.now();
+      state.speechBound = true;
+      if (state.silencedStretch === null) cancelQueuedPlayback({ anySession: true });
+    }
+    refreshLiveSpeaking(msgEl);
+  }
+
+  function cancelLiveSpeaking(msgEl) {
+    if (msgEl && state.liveCandidate?.msg === msgEl) state.liveCandidate = null;
+    if (!msgEl || state.liveMsg === msgEl) {
+      state.speechBound = false;
+      endLiveSpeaking();
     }
   }
 
@@ -991,9 +1043,9 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   // The owner stopped listening to Luna: the rest of this reply is not heard, even
   // across a gap in her speech. The next reply or turn is heard again.
   function silenceLiveReply() {
-    if (!state.speaking) return;
+    if (!state.speaking && !state.liveMsg) return;
     const silenced = state.silencedStretch !== null;
-    state.silencedStretch = state.speechStartedAt;
+    state.silencedStretch = state.speaking ? state.speechStartedAt : state.liveStartedAt;
     if (!silenced) safeCall(callbacks.onReplySilenced, true);
   }
 
@@ -1009,6 +1061,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       interruptLiveSpeaking();
       return Promise.resolve(false);
     }
+    if (!button.dataset.audioUrl) return Promise.resolve(false);
     return playAudio(button.dataset.audioUrl, button);
   }
 
@@ -1021,6 +1074,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     if (wrap) {
       const button = wrap.querySelector("button");
       if (!button) return;
+      const hadSource = Boolean(button.dataset.audioUrl);
       const sourceChanged = button.dataset.audioUrl !== url;
       if (sourceChanged && state.playbackSelection?.button === button) {
         if (state.pendingReboundEnd?.selection === state.playbackSelection) {
@@ -1036,7 +1090,9 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       }
       button.dataset.audioUrl = url;
       if (wrap.classList.contains("voice-wave")) {
-        window.VoiceWave.update(wrap, options, sourceChanged);
+        window.VoiceWave.update(wrap, options, sourceChanged, {
+          preserveProgress: !hadSource || button === liveButton(),
+        });
       }
       refreshLiveSpeaking(msgEl);
       return;
@@ -1548,7 +1604,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   // picks up there; dismissing live progress while nothing is spoken would hide the next reply's.
   function stopPlayback() {
     state.pendingReboundEnd = null;
-    if (state.speaking) interruptLiveSpeaking();
+    if (state.speaking || state.liveMsg) interruptLiveSpeaking();
     if (state.playbackSelection) {
       state.playbackSelection.intendedToPlay = false;
       delete state.playbackSelection.endedWhileScrubbing;
