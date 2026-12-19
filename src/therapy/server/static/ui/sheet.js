@@ -11,11 +11,14 @@
     "[tabindex]",
   ].join(",");
 
+  const BACK = "__sheet_back__";
   const elements = {
     layer: null,
     scrim: null,
     sheet: null,
     grab: null,
+    back: null,
+    backLabel: null,
     title: null,
     subtitle: null,
   };
@@ -26,7 +29,7 @@
   };
   const pending = [];
 
-  window.Sheet = Object.freeze({ open, text: requestText, close, isOpen, keepDialogFocus });
+  window.Sheet = Object.freeze({ open, text: requestText, close, back, isOpen, keepDialogFocus, BACK });
   document.addEventListener("close", (event) => {
     if (event.target instanceof HTMLDialogElement) queueMicrotask(showNext);
   }, true);
@@ -56,10 +59,10 @@
     return enqueue(config, options, choice => choice);
   }
 
-  function enqueue(config, { overCrisis = false } = {}, readResult) {
+  function enqueue(config, { overCrisis = false, focusReturn = null, focusId = null } = {}, readResult) {
     return new Promise((resolve) => {
       validateConfig(config);
-      const entry = { config, overCrisis, readResult, resolve };
+      const entry = { config, overCrisis, focusReturn, focusId, readResult, resolve };
       if (overCrisis) pending.unshift(entry);
       else pending.push(entry);
       showNext();
@@ -100,7 +103,8 @@
     if (crisis) showAboveCrisis();
     const field = elements.sheet.querySelector("[data-sheet-input]");
     if (field && entry.draft !== undefined) field.value = entry.draft;
-    (focusableElements()[entry.focusIndex] || field || firstOption())?.focus();
+    const focusedOption = entry.focusId ? optionById(entry.focusId) : null;
+    (focusableElements()[entry.focusIndex] || field || focusedOption || firstOption())?.focus();
   }
 
   // A long sheet is cut by its pinned Cancel. The sheet ends a little shorter
@@ -153,6 +157,16 @@
     settle(null);
   }
 
+  function back() {
+    const current = state.current;
+    if (!current) return;
+    if (Object.hasOwn(current.config, "backLabel")) {
+      settle(current.config.backId ?? BACK);
+      return;
+    }
+    settle(null);
+  }
+
   function isOpen() {
     return Boolean(state.current);
   }
@@ -169,6 +183,12 @@
     if (typeof config.cancelLabel !== "string") throw new TypeError("Invalid sheet cancel label");
     if (Object.hasOwn(config, "cancelId") && typeof config.cancelId !== "string") {
       throw new TypeError("Invalid sheet cancel identity");
+    }
+    if (Object.hasOwn(config, "backLabel") && typeof config.backLabel !== "string") {
+      throw new TypeError("Invalid sheet back label");
+    }
+    if (Object.hasOwn(config, "backId") && typeof config.backId !== "string") {
+      throw new TypeError("Invalid sheet back identity");
     }
     if (Object.hasOwn(config, "input")) {
       const input = config.input;
@@ -220,6 +240,22 @@
     grab.className = "grab";
     grab.setAttribute("aria-hidden", "true");
 
+    const backButton = document.createElement("button");
+    backButton.type = "button";
+    backButton.className = "more-back-btn sheet-back";
+    backButton.dataset.moreBack = "";
+    backButton.hidden = true;
+    const backIcon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    backIcon.setAttribute("class", "icon");
+    backIcon.setAttribute("aria-hidden", "true");
+    const backUse = document.createElementNS("http://www.w3.org/2000/svg", "use");
+    backUse.setAttribute("href", "#i-back");
+    backIcon.appendChild(backUse);
+    const backLabel = document.createElement("span");
+    backLabel.className = "more-back-label";
+    backButton.append(backIcon, backLabel);
+    backButton.addEventListener("click", back);
+
     const title = document.createElement("h3");
     title.id = "sheet-title";
 
@@ -227,12 +263,14 @@
     subtitle.className = "sub";
     subtitle.hidden = true;
 
-    sheet.append(grab, title, subtitle);
+    sheet.append(grab, backButton, title, subtitle);
     document.body.append(scrim, sheet);
 
     elements.scrim = scrim;
     elements.sheet = sheet;
     elements.grab = grab;
+    elements.back = backButton;
+    elements.backLabel = backLabel;
     elements.title = title;
     elements.subtitle = subtitle;
 
@@ -242,10 +280,19 @@
 
   function buildContent(config) {
     for (const child of [...elements.sheet.children]) {
-      if (child !== elements.grab && child !== elements.title && child !== elements.subtitle) {
+      if (
+        child !== elements.grab
+        && child !== elements.back
+        && child !== elements.title
+        && child !== elements.subtitle
+      ) {
         child.remove();
       }
     }
+
+    const hasBack = Object.hasOwn(config, "backLabel") && config.backLabel.length > 0;
+    elements.backLabel.textContent = hasBack ? config.backLabel : "";
+    elements.back.hidden = !hasBack;
 
     elements.title.textContent = config.title;
     const hasSubtitle = Object.hasOwn(config, "subtitle");
@@ -463,6 +510,13 @@
       if (target) target.focus();
       else focusDialog();
     });
+  }
+
+  function optionById(id) {
+    for (const button of elements.sheet.querySelectorAll("button.opt:not(.ghost)")) {
+      if (button.dataset.id === id && !button.matches(":disabled")) return button;
+    }
+    return null;
   }
 
   function firstOption() {

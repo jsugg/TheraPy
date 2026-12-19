@@ -67,11 +67,12 @@
     close.append(icon("#i-x"));
     close.addEventListener("click", () => dialog.close());
     const create = button(I18n.t("createInvite"), createInvite, "primary owner-create");
+    const head = element("header", { class: "owner-head" }, [
+      element("h2", { id: "owner-accounts-title", text: I18n.t("ownerAccounts") }),
+      close,
+    ]);
     dialog = element("dialog", { id: "owner-accounts", class: "owner-accounts", "aria-labelledby": "owner-accounts-title" }, [
-      element("header", { class: "owner-head" }, [
-        element("h2", { id: "owner-accounts-title", text: I18n.t("ownerAccounts") }),
-        close,
-      ]),
+      head,
       element("p", { class: "owner-sub", text: I18n.t("ownerAccountsIntro") }),
       create,
       element("div", { class: "owner-invite", hidden: "" }),
@@ -90,6 +91,7 @@
     });
     dialog.addEventListener("close", () => dialog?.remove());
     document.body.append(dialog);
+    window.TherapyMore?.attachBack?.(dialog, { header: head });
     dialog.showModal();
     create.focus();
     void run(create, refresh);

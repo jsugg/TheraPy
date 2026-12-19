@@ -85,7 +85,10 @@ def test_crisis_repairs_focus_after_css_visibility_change(app: AppHarness, inlin
 
     page.keyboard.press("Shift+Tab")
     close = dialog.locator(".dialog-close")
+    back = dialog.locator("[data-more-back]")
     expect(close if inline else dialog.locator("#crisis-country")).to_be_focused()
+    page.keyboard.press("Tab")
+    expect(back).to_be_focused()
     page.keyboard.press("Tab")
     expect(close).to_be_focused()
     page.keyboard.press("Escape")

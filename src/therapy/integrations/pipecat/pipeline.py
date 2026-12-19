@@ -8478,6 +8478,11 @@ class _SynthesisExecutionFrame(ControlFrame):
     #: The active reply stream whose released words this voices, still to be bound to
     #: its canonical turn (`_BindSynthesisTurnFrame`).
     stream_id: str | None = None
+    session_id: str | None = None
+    pc_id: str | None = None
+    language: str | None = None
+    reply_to_voice_turn_ids: tuple[str, ...] = ()
+    presentation_seq: int | None = None
 
 
 @dataclass
@@ -13539,6 +13544,11 @@ class BotTextRelay(FrameProcessor):
                 live_owner_id=self._pc_id,
                 client_turn_id=ids[0] if len(ids) == 1 else None,
                 stream_id=reserved.stream_id,
+                session_id=reserved.session_id,
+                pc_id=self._pc_id,
+                language=language,
+                reply_to_voice_turn_ids=ids,
+                presentation_seq=reserved.presentation_seq,
             )
             await self.push_frame(execution, direction)
             if self._synthesis_handed_on is not None:
@@ -14167,9 +14177,19 @@ class BotTextRelay(FrameProcessor):
                     with suppress(Exception):
                         await asyncio.shield(stream.reserving)
                 if self._tearing_down or stream.stream is None:
+                    if not self._tearing_down:
+                        await self.push_frame(
+                            _CancelSynthesisFrame(execution_id=stream.execution_id),
+                            direction,
+                        )
                     return
                 if stream.withdrawn:
                     await self._withdraw_uncommitted_stream(stream)
+                    if not self._tearing_down:
+                        await self.push_frame(
+                            _CancelSynthesisFrame(execution_id=stream.execution_id),
+                            direction,
+                        )
                     return
                 stream.finalizing = asyncio.ensure_future(
                     run_in_thread(
@@ -14185,6 +14205,11 @@ class BotTextRelay(FrameProcessor):
                 return
             if persisted is None and stream.withdrawn:
                 await self._withdraw_uncommitted_stream(stream)
+                if not self._tearing_down:
+                    await self.push_frame(
+                        _CancelSynthesisFrame(execution_id=stream.execution_id),
+                        direction,
+                    )
                 return
             if stream.barge_in_pending:
                 stream.cut_reason = "barge_in"
@@ -14291,6 +14316,8 @@ class BotTextRelay(FrameProcessor):
         }
         if stream.safety_action:
             message["safety_action"] = True
+        if stream.stream is not None and stream.stream.stream_id:
+            message["stream_id"] = stream.stream.stream_id
         if persisted.reply_to_voice_turn_ids:
             message["reply_to_voice_turn_ids"] = list(persisted.reply_to_voice_turn_ids)
         await self.push_frame(OutputTransportMessageUrgentFrame(message=message))
@@ -14887,11 +14914,22 @@ class BotTextRelay(FrameProcessor):
                 and persisted.expects_audio
                 and persisted.synthesis_id is not None
             ):
+                intake_deadline_turn = frame.metadata.get("therapy.intake_deadline_turn_id")
+                reply_ids = (
+                    (intake_deadline_turn,)
+                    if isinstance(intake_deadline_turn, str)
+                    else persisted.reply_to_voice_turn_ids
+                )
                 execution = _SynthesisExecutionFrame(
                     turn_id=persisted.id,
                     claim_token=persisted.audio_claim,
                     execution_id=persisted.synthesis_id,
                     client_turn_id=persisted.client_turn_id,
+                    session_id=persisted.session_id,
+                    pc_id=self._pc_id,
+                    language=reply_language,
+                    reply_to_voice_turn_ids=reply_ids,
+                    presentation_seq=persisted.presentation_seq,
                 )
             elif parked is not None and parked.expects_audio and output_text:
                 execution = _SynthesisExecutionFrame(
@@ -16757,6 +16795,7 @@ class _SynthesisBuffer:
     playout_truncated: bool = False
     keep_partial_audio: bool = False
     text_only: bool = False
+    live_speaking_sent: bool = False
 
 
 @dataclass(slots=True)
@@ -16923,6 +16962,7 @@ class AssistantVoiceArchiver(FrameProcessor):
         self._expected = False
         self._playout_generation: Callable[[], str] | None = None
         self._playout: _LiveAnswerPlayout | None = None
+        self._live_speaking_active: dict[str, dict[str, object]] = {}
         self._transport_tts_start: TTSStartedFrame | None = None
         self._transport_tts_overlap = False
         #: Each streamed reply's playout, by execution, and its voice's context.
@@ -16980,6 +17020,104 @@ class AssistantVoiceArchiver(FrameProcessor):
             await self._finish_playout(completed=False)
         else:
             live.source_samples += len(frame.audio) // 2
+
+    async def _note_live_speaking(
+        self, context: _SynthesisBuffer, frame: TTSAudioRawFrame
+    ) -> None:
+        """Announce the start of live assistant speech at first PCM before archive finishes."""
+        generation = self._playout_generation
+        execution = context.execution
+        execution_id = execution.execution_id
+        if (
+            generation is None
+            or not frame.audio
+            or context.playout_truncated
+            or context.live_speaking_sent
+            or execution_id in self._live_speaking_active
+            or execution_id in self._preview_sent
+        ):
+            return
+        transcript = self._pending_transcripts.get(execution_id)
+        transcript_msg = None if transcript is None else transcript.message
+        session_id = execution.session_id
+        if not isinstance(session_id, str) or not session_id:
+            candidate = None if transcript_msg is None else transcript_msg.get("session_id")
+            session_id = candidate if isinstance(candidate, str) and candidate else None
+        if session_id is None:
+            return
+        pc_id = execution.pc_id
+        if not isinstance(pc_id, str) or not pc_id:
+            candidate = None if transcript_msg is None else transcript_msg.get("pc_id")
+            pc_id = candidate if isinstance(candidate, str) and candidate else None
+        language = execution.language
+        if not isinstance(language, str) or not language:
+            candidate = None if transcript_msg is None else transcript_msg.get("language")
+            language = candidate if isinstance(candidate, str) and candidate else None
+        turn_id = execution.turn_id
+        if turn_id is None and transcript_msg is not None:
+            candidate = transcript_msg.get("id")
+            if type(candidate) is int:
+                turn_id = candidate
+        reply_ids = list(execution.reply_to_voice_turn_ids)
+        if not reply_ids and transcript_msg is not None:
+            raw_ids = transcript_msg.get("reply_to_voice_turn_ids")
+            if isinstance(raw_ids, list):
+                reply_ids = [
+                    item for item in cast("list[object]", raw_ids)
+                    if isinstance(item, str) and item
+                ]
+        identity: dict[str, object] = {
+            "type": "reply_speaking",
+            "session_id": session_id,
+            "owner_generation": generation(),
+            "execution_id": execution_id,
+        }
+        if pc_id is not None:
+            identity["pc_id"] = pc_id
+        if turn_id is not None:
+            identity["id"] = turn_id
+        if execution.stream_id is not None:
+            identity["stream_id"] = execution.stream_id
+        start_message: dict[str, object] = {
+            **identity,
+            "phase": "start",
+        }
+        if language is not None:
+            start_message["language"] = language
+        if reply_ids:
+            start_message["reply_to_voice_turn_ids"] = reply_ids
+        if execution.presentation_seq is not None:
+            start_message["presentation_seq"] = execution.presentation_seq
+        context.live_speaking_sent = True
+        self._live_speaking_active[execution_id] = identity
+        await self.push_frame(OutputTransportMessageUrgentFrame(message=start_message))
+
+    def _clear_live_speaking_for_transcript(
+        self, message: Mapping[str, object], execution_id: str | None = None
+    ) -> None:
+        if execution_id is not None:
+            self._live_speaking_active.pop(execution_id, None)
+        stream_id = message.get("stream_id")
+        turn_id = message.get("id")
+        for key, identity in list(self._live_speaking_active.items()):
+            if (
+                (isinstance(stream_id, str) and stream_id and identity.get("stream_id") == stream_id)
+                or (type(turn_id) is int and identity.get("id") == turn_id)
+            ):
+                self._live_speaking_active.pop(key, None)
+
+    async def _discard_live_speaking(
+        self, execution_id: str, direction: FrameDirection
+    ) -> None:
+        identity = self._live_speaking_active.pop(execution_id, None)
+        if identity is None:
+            return
+        await self.push_frame(
+            OutputTransportMessageUrgentFrame(
+                message={**identity, "phase": "end", "discarded": True}
+            ),
+            direction,
+        )
 
     async def _observe_transport_playout(self, _output: FrameProcessor, frame: Frame) -> None:
         """The output pushes its rechunked PCM onward only after a successful write."""
@@ -17183,6 +17321,8 @@ class AssistantVoiceArchiver(FrameProcessor):
             executions.append(waiting[0].execution)
         if (playout := self._stream_playouts.get(frame.execution_id)) is not None:
             playout.turn_id = frame.turn_id
+        if (live_identity := self._live_speaking_active.get(frame.execution_id)) is not None:
+            live_identity["id"] = frame.turn_id
         for execution in executions:
             if execution.execution_id != frame.execution_id:
                 continue
@@ -17272,6 +17412,7 @@ class AssistantVoiceArchiver(FrameProcessor):
                     await self._finish_playout(completed=False)
                 if context is not None and context.execution.claim_token is not None:
                     del self._contexts[frame.context_id]
+                    await self._discard_live_speaking(context.execution.execution_id, direction)
                 return
             if isinstance(frame, _CancelSynthesisFrame):
                 if (
@@ -17320,6 +17461,7 @@ class AssistantVoiceArchiver(FrameProcessor):
                 ):
                     return
                 await self._note_playout_samples(context, frame)
+                await self._note_live_speaking(context, frame)
                 if not self._discards_audio(context):
                     context.chunks.append(frame.audio)
                 context.sample_rate = frame.sample_rate
@@ -17430,6 +17572,8 @@ class AssistantVoiceArchiver(FrameProcessor):
             # No voice is coming, so the stored words are the finished answer,
             # as for a reply that never had a voice to wait for.
             self._note_answer_complete(cancelled)
+        elif execution_id not in self._flush_tasks:
+            await self._discard_live_speaking(execution_id, direction)
 
     async def reset_tts_path_state(
         self,
@@ -17461,6 +17605,8 @@ class AssistantVoiceArchiver(FrameProcessor):
                 for context in contexts:
                     await self._flush(context, direction)
             await self._dispose_before_cancel()
+            for execution_id in list(self._live_speaking_active):
+                await self._discard_live_speaking(execution_id, direction)
             return
         # An owner-left interruption preserves buffered audio; an in-call abort
         # releases the transcript without attaching partial audio.
@@ -17476,6 +17622,12 @@ class AssistantVoiceArchiver(FrameProcessor):
                 await self._release_transcript_ordered(
                     execution_id, direction, has_audio=False
                 )
+            for execution_id, identity in list(self._live_speaking_active.items()):
+                if execution_id in self._pending_transcripts or execution_id in self._flush_tasks:
+                    continue
+                if isinstance(frame, InterruptionFrame) and identity.get("stream_id") is not None:
+                    continue
+                await self._discard_live_speaking(execution_id, direction)
             self._contexts.clear()
             if barged_in and self._barged_in is not None:
                 self._barged_in(barged_in)
@@ -17590,6 +17742,7 @@ class AssistantVoiceArchiver(FrameProcessor):
                 message = _text_only(publication.transcript.message)
                 if has_audio:
                     message["has_audio"] = True
+                self._clear_live_speaking_for_transcript(message, execution_id)
                 await self.push_frame(
                     OutputTransportMessageUrgentFrame(message=message),
                     publication.direction,
@@ -17788,6 +17941,9 @@ class AssistantVoiceArchiver(FrameProcessor):
         answer_complete: bool,
     ) -> None:
         """Release a final text-only transcript through the response order gate."""
+        message = _object_mapping(_runtime_value(transcript.message))
+        if message is not None:
+            self._clear_live_speaking_for_transcript(message)
         predecessor = self._release_tail
         self._direct_release_sequence += 1
         publication_sequence = self._track_publication(transcript, direction, None)
@@ -17941,6 +18097,8 @@ class AssistantVoiceArchiver(FrameProcessor):
         released = await self._release_transcript(
             execution_id, direction, has_audio=has_audio
         )
+        if not released:
+            await self._discard_live_speaking(execution_id, direction)
         if outcome == "released_no_audio" and not released:
             outcome = "nothing"
         _report_reply_turnover(outcome, buffered_bytes, turn_id=client_turn_id)
@@ -18074,6 +18232,7 @@ class AssistantVoiceArchiver(FrameProcessor):
             return
         self._preview_sent.add(execution_id)
         message = _text_only(transcript.message)
+        self._clear_live_speaking_for_transcript(message, execution_id)
         # Words ahead of a voice still being made: the page awaits that voice by name.
         if any(
             context.execution.execution_id == execution_id
@@ -18109,6 +18268,7 @@ class AssistantVoiceArchiver(FrameProcessor):
             message = _text_only(transcript.message)
             if has_audio:
                 message["has_audio"] = True
+            self._clear_live_speaking_for_transcript(message, execution_id)
             await self.push_frame(
                 OutputTransportMessageUrgentFrame(message=message), direction
             )
@@ -18222,6 +18382,15 @@ class _OrderedAnswerDisplay(FrameProcessor):
                 if outgoing.get("type") == "transcript":
                     await self._add_presentation_seq(outgoing)
                 await self._add_audio_metadata(outgoing)
+            elif (
+                message is not None
+                and message.get("type") == "reply_speaking"
+                and message.get("phase") == "start"
+                and message.get("presentation_seq") is None
+            ):
+                outgoing = dict(message)
+                await self._add_presentation_seq(outgoing)
+                frame.message = outgoing
         await self.push_frame(frame, direction)
 
     async def _add_presentation_seq(self, message: dict[str, object]) -> None:

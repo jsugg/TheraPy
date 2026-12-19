@@ -588,13 +588,14 @@ def test_inline_crisis_dialog_wraps_tab_and_returns_focus_on_escape(app: AppHarn
     open_crisis_from_menu(page)
     expect_inline_crisis_guidance(page)
     dialog = page.locator("#crisis-resources")
+    back = dialog.locator("[data-more-back]")
     close = dialog.locator(".dialog-close")
     directory = dialog.get_by_role("link", name="Find a Helpline")
     expect(close).to_be_focused()
     directory.focus()
     page.keyboard.press("Tab")
-    forward = close.evaluate("(el) => el === document.activeElement")
-    close.focus()
+    forward = back.evaluate("(el) => el === document.activeElement")
+    back.focus()
     page.keyboard.press("Shift+Tab")
     backward = directory.evaluate("(el) => el === document.activeElement")
     page.keyboard.press("Escape")
@@ -714,6 +715,7 @@ def test_inline_crisis_dialog_without_controls_keeps_keyboard_focus(app: AppHarn
     dialog.locator(".dialog-close").evaluate("button => { button.disabled = true; }")
     dialog.locator("#crisis-fallback a").evaluate("link => link.removeAttribute('href')")
     open_crisis_from_menu(page)
+    dialog.locator("[data-more-back]").evaluate("button => { button.disabled = true; }")
     observed: list[bool] = []
     for key in ("Tab", "Shift+Tab"):
         page.keyboard.press(key)
@@ -769,6 +771,7 @@ def _open_inline_without_helper(app: AppHarness) -> Page:
 def test_disabling_the_last_crisis_control_repairs_focus_before_a_keypress(app: AppHarness) -> None:
     page = _open_inline_without_helper(app)
     dialog = page.locator("#crisis-resources")
+    dialog.locator("[data-more-back]").evaluate("button => { button.disabled = true; }")
     dialog.locator("#crisis-fallback a").evaluate("link => link.removeAttribute('href')")
     close = dialog.locator(".dialog-close")
     close.focus()
@@ -787,6 +790,7 @@ def test_reverse_tab_reaches_the_sole_crisis_control_added_to_the_dialog(app: Ap
     dialog = page.locator("#crisis-resources")
     directory = dialog.locator("#crisis-fallback a")
     directory.evaluate("link => link.removeAttribute('href')")
+    dialog.locator("[data-more-back]").evaluate("button => { button.disabled = true; }")
     dialog.locator(".dialog-close").evaluate("button => { button.disabled = true; }")
     page.keyboard.press("Tab")
     expect(dialog).to_be_focused()
@@ -801,9 +805,12 @@ def test_reverse_tab_reaches_the_sole_crisis_control_added_to_the_dialog(app: Ap
 def test_crisis_focus_order_tracks_controls_added_and_removed_between_keys(app: AppHarness) -> None:
     page = _open_inline_without_helper(app)
     dialog = page.locator("#crisis-resources")
+    back = dialog.locator("[data-more-back]")
     close = dialog.locator(".dialog-close")
     directory = dialog.locator("#crisis-fallback a").first
     expect(close).to_be_focused()
+    page.keyboard.press("Shift+Tab")
+    expect(back).to_be_focused()
     page.keyboard.press("Shift+Tab")
     expect(directory).to_be_focused()
 
@@ -823,6 +830,8 @@ def test_crisis_focus_order_tracks_controls_added_and_removed_between_keys(app: 
     expect(directory).to_be_focused()
     directory.evaluate("link => link.removeAttribute('href')")
     expect(dialog).to_be_focused()
+    page.keyboard.press("Tab")
+    expect(back).to_be_focused()
     page.keyboard.press("Tab")
     expect(close).to_be_focused()
     page.keyboard.press("Escape")
