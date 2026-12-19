@@ -9056,6 +9056,12 @@ async function openMoreSheet() {
       value: I18n.t(voiceDebugOn() ? "soundOn" : "soundOff"),
       group: app,
     },
+    ...(window.Companion?.isHolidayWindow?.() ? [{
+      id: "seasonal-portraits",
+      label: I18n.t("seasonalPortraits"),
+      value: I18n.t(window.Companion.seasonalPortraitsEnabled() ? "soundOn" : "soundOff"),
+      group: app,
+    }] : []),
   ];
   if (window.AppUpdate?.isAvailable()) {
     options.unshift({
@@ -9103,6 +9109,7 @@ async function openMoreSheet() {
   if (choice === "sound") await openRecordingSoundSheet();
   if (choice === "haptic") await openRecordingHapticSheet();
   if (choice === "debug") await openDebugNoticesSheet();
+  if (choice === "seasonal-portraits") await openSeasonalPortraitsSheet();
   if (choice === "crisis") openCrisisResources();
   if (choice === "end") await endConversation();
   if (choice === "owner-accounts") window.OwnerAccounts.open();
@@ -9206,6 +9213,21 @@ async function openDebugNoticesSheet() {
     cancelLabel: I18n.t("cancel"),
   });
   if (choice !== null) setVoiceDebugNotices(choice === "on");
+}
+
+async function openSeasonalPortraitsSheet() {
+  if (!window.Companion?.setSeasonalPortraits) return;
+  const on = window.Companion.seasonalPortraitsEnabled();
+  const choice = await Sheet.open({
+    title: I18n.t("seasonalPortraits"),
+    subtitle: I18n.t("seasonalPortraitsDesc"),
+    options: [
+      { id: "on", label: I18n.t("soundOn"), selected: on },
+      { id: "off", label: I18n.t("soundOff"), selected: !on },
+    ],
+    cancelLabel: I18n.t("cancel"),
+  });
+  if (choice !== null) window.Companion.setSeasonalPortraits(choice === "on");
 }
 
 async function openConversationStyleSheet() {

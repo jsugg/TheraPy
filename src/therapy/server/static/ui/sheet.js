@@ -187,7 +187,7 @@
       if (typeof option.id !== "string" || typeof option.label !== "string") {
         throw new TypeError("Invalid sheet option identity");
       }
-      for (const key of ["description", "tone", "avatar", "group", "badge"]) {
+      for (const key of ["description", "tone", "avatar", "avatarFallback", "group", "badge"]) {
         if (Object.hasOwn(option, key) && typeof option[key] !== "string") {
           throw new TypeError(`Invalid sheet option ${key}`);
         }
@@ -320,6 +320,13 @@
 
     if (Object.hasOwn(option, "avatar")) {
       const avatar = document.createElement("img");
+      if (Object.hasOwn(option, "avatarFallback") && option.avatarFallback && option.avatarFallback !== option.avatar) {
+        avatar.addEventListener("error", () => {
+          if (avatar.dataset.fallbackApplied) return;
+          avatar.dataset.fallbackApplied = "true";
+          avatar.src = option.avatarFallback;
+        });
+      }
       avatar.src = option.avatar;
       avatar.alt = "";
       avatar.loading = "lazy";
