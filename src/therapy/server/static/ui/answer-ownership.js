@@ -211,6 +211,7 @@ function transcriptEventInSnapshot(message) {
     && row.text === message.text && row.language === message.language
     && (message.safety_action !== true || row.safety_action === true)
     && (message.type !== "transcript_audio" || (row.has_audio && row.peaks === message.peaks))
+    && (!message.peaks || row.peaks === message.peaks)
     && (!Number.isSafeInteger(message.audio_duration_ms)
       || row.audio_duration_ms === message.audio_duration_ms));
 }
@@ -226,7 +227,15 @@ function persistTranscriptEvent(message) {
   // data across replay of words for the same durable answer.
   const { display_token: _receipt, ...row } = message;
   if (index < 0) rows.push(row);
-  else rows[index] = { ...rows[index], ...row, has_audio: row.has_audio || rows[index].has_audio };
+  else {
+    const preservedPeaks = !row.peaks && rows[index].peaks ? { peaks: rows[index].peaks } : {};
+    rows[index] = {
+      ...rows[index],
+      ...row,
+      ...preservedPeaks,
+      has_audio: row.has_audio || rows[index].has_audio,
+    };
+  }
   return persistTranscript({
     sessionId: message.session_id, generation: message.owner_generation, rows,
     publicationWatermark: current?.generation === message.owner_generation
@@ -250,7 +259,7 @@ function applyDurableAssistantEvent(message, channel) {
 
   const pending = !attachment && pendingAssistantAttachments.get(key);
   const merged = pending?.text === message.text
-    ? { ...message, has_audio: pending.has_audio, peaks: pending.peaks,
+    ? { ...message, has_audio: pending.has_audio, peaks: pending.peaks ?? message.peaks,
       audio_duration_ms: pending.audio_duration_ms ?? message.audio_duration_ms } : message;
   if (!persistTranscriptEvent(merged)) return;
   pendingAssistantAttachments.delete(key);

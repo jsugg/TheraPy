@@ -12,11 +12,15 @@ endpoints, the merged recording included; the page plays what the server returns
 
 from __future__ import annotations
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Final, cast
 
 import numpy as np
 import pytest
+from pipecat.frames.frames import Frame, OutputTransportMessageUrgentFrame
+from pipecat.processors.frame_processor import FrameDirection
 from playwright.sync_api import Page, expect
 
 from tests.suites.dom.harness import AppHarness
@@ -27,6 +31,9 @@ from tests.suites.dom.test_a_turn_costs_the_page_only_what_changed import (
     open_conversation,
 )
 from tests.utils.type_contracts import HttpTestClient
+from therapy.integrations.pipecat.pipeline import (
+    _OrderedAnswerDisplay,  # pyright: ignore[reportPrivateUsage]
+)
 from therapy.memory import MemoryStore
 
 pytestmark = pytest.mark.dom
@@ -81,27 +88,47 @@ def _merged_url(turn_ids: list[int]) -> str:
 
 
 def _live_messages(backend: Backend, client_ids: list[str]) -> list[dict[str, object]]:
-    """What the pipeline sends: each recognized recording's words, then the one reply."""
+    """What the pipeline sends: each recognized recording's words through
+    `_OrderedAnswerDisplay`, then the one reply."""
     detail = backend.client.get(f"/api/sessions/{SESSION}").json()
-    generation = detail["owner_generation"]
     rows = {turn["id"]: turn for turn in detail["turns"]}
-    messages: list[dict[str, object]] = []
-    for turn in sorted(rows.values(), key=lambda row: row["presentation_seq"]):
-        message: dict[str, object] = {
-            "type": "transcript", "role": turn["role"], "text": turn["text"],
-            "language": turn["language"], "modality": turn["modality"], "id": turn["id"],
-            "session_id": SESSION, "owner_generation": generation,
-            "presentation_seq": turn["presentation_seq"],
-        }
-        if turn["role"] == "user":
-            message.update(
-                turn_id=turn["client_turn_id"], has_audio=True,
-                audio_duration_ms=turn["audio_duration_ms"],
+
+    class _Wire(_OrderedAnswerDisplay):
+        def __init__(self, store: MemoryStore) -> None:
+            super().__init__(store, lambda: True, "test-pc")
+            self.sent: list[dict[str, object]] = []
+
+        async def push_frame(
+            self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM
+        ) -> None:
+            assert direction == FrameDirection.DOWNSTREAM
+            assert isinstance(frame, OutputTransportMessageUrgentFrame)
+            self.sent.append(cast("dict[str, object]", frame.message))
+
+    async def build() -> list[dict[str, object]]:
+        display = _Wire(backend.store)
+        for turn in sorted(rows.values(), key=lambda row: row["presentation_seq"]):
+            message: dict[str, object] = {
+                "type": "transcript",
+                "role": turn["role"],
+                "text": turn["text"],
+                "language": turn["language"],
+                "modality": turn["modality"],
+                "id": turn["id"],
+                "session_id": SESSION,
+            }
+            if turn["role"] == "user":
+                message.update(turn_id=turn["client_turn_id"], has_audio=True)
+            else:
+                message["reply_to_voice_turn_ids"] = client_ids
+            await display.process_frame(
+                OutputTransportMessageUrgentFrame(message=message),
+                FrameDirection.DOWNSTREAM,
             )
-        else:
-            message["reply_to_voice_turn_ids"] = client_ids
-        messages.append(message)
-    return messages
+        return display.sent
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, build()).result()
 
 
 def _open_stored(page: Page, backend: Backend) -> None:
@@ -222,7 +249,13 @@ def test_live_words_then_one_reply_leave_one_voice_message(
     app.receive(reply)
 
     expect(app.page.locator("#chat .msg.user")).to_have_count(1)
-    _one_merged_bubble(app.page, turn_ids)
+    voice = _one_merged_bubble(app.page, turn_ids)
+    bars = [float(height.rstrip("%")) for height in cast("list[str]", voice["bars"])]
+    assert len(bars) == 40
+    assert len(set(bars[:11])) == 1, bars
+    assert len(set(bars[12:26])) == 1, bars
+    assert len(set(bars[27:])) == 1, bars
+    assert bars[0] < bars[12] < bars[27], bars
     _plays_the_whole_recording(app.page, turn_ids)
 
     for message in (words[1], words[2], words[0]):

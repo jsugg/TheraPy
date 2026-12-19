@@ -46,7 +46,10 @@ from tests.utils.type_contracts import HttpTestClient
 from tests.utils.voice_claim_seed import expire_seeded_voice_claim
 from tests.utils.voice_pipeline_scenario import finalizing_runner
 from therapy.integrations.pipecat import pipeline
-from therapy.memory.store import MemoryStore
+from therapy.memory.store import (
+    MemoryStore,
+    _peaks_from_pcm,  # pyright: ignore[reportPrivateUsage]
+)
 from therapy.perception.ser_adapter import SWITCH
 from therapy.server import app as app_module
 
@@ -271,6 +274,9 @@ def test_the_archived_voice_message_is_the_captured_audio(
         "playback starts with silence the capture did not have, or lost the capture's own"
     )
     assert transcript.get("audio_duration_ms") == captured_ms, "the duration label is not the capture's"
+    assert transcript.get("peaks") == _peaks_from_pcm(CAPTURE), (
+        "the live user transcript omitted or altered the captured waveform peaks"
+    )
     assert store.turn_audio_duration_ms(intake.session_id, turn_id) == captured_ms
     assert archived == CAPTURE, "the archived voice message is not the captured audio"
     assert fallbacks == []

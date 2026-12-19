@@ -8012,6 +8012,8 @@ def test_committed_reply_missing_audio_is_published_once_from_canonical_text(
     assert archive is not None
     with wave.open(str(archive), "rb") as wav:
         assert published["audio_duration_ms"] == wav.getnframes() * 1000 // wav.getframerate()
+    assert stored["peaks"]
+    assert published.get("peaks") == stored["peaks"]
 
 
 def test_permanent_reply_audio_failure_is_reported_and_does_not_block_order(
