@@ -416,7 +416,7 @@ def test_transcript_ipc_rejects_a_stale_stamp_at_both_boundaries(
                 start = current
                 await remember("control", start)
                 assert await client.recall_transcript(pcm, turn_id="control", route_stamp=start) == (
-                    "Words heard.", "en", "unknown",
+                    "Words heard.", "en", "unknown", None,
                 )
 
                 await remember("before-reassignment", start)
