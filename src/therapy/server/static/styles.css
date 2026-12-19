@@ -244,9 +244,9 @@ body {
 .workspace {
   padding:
     0
-    max(1rem, env(safe-area-inset-right))
+    max(1rem, var(--safe-r))
     2rem
-    max(1rem, env(safe-area-inset-left));
+    max(1rem, var(--safe-l));
   overflow-x: hidden;
 }
 /* body is overflow:hidden and the shell is height-bounded for every state now,
@@ -259,15 +259,21 @@ body {
 .memory-open .companion-portrait,
 .memory-open .session-heading { display: none; }
 .memory-open .turn-banner:has(> #turn-status:empty) { min-height: 0; }
+/* Keep top padding off the scrolling workspace so sticky headers stick flush
+   against the scrollport's top edge instead of leaving an exposed band above
+   them where scrolled filter chips and memory cards show through. */
 .memory-open .workspace {
   flex: 1;
   overflow-y: auto;
-  padding-top: calc(0.75rem + env(safe-area-inset-top, 0px));
+  padding-top: 0;
 }
 .workspace-header, .card-heading, .boundary-row, .item-actions {
   display: flex; align-items: center; justify-content: space-between; gap: .75rem;
 }
-.workspace-header { justify-content: flex-start; }
+.workspace-header {
+  justify-content: flex-start;
+  padding-top: calc(0.75rem + var(--safe-t));
+}
 .workspace-header h2, .workspace-card h3, .workspace-card h4 { margin: 0; }
 .workspace-header h2 { font: 500 var(--t-title)/1.2 var(--font-display); }
 #model-list h3 { margin: 0.5rem 0 0; font: 500 var(--t-lead)/1.3 var(--font-display); }
@@ -425,11 +431,15 @@ button.confirm:hover { border-color: var(--positive); }
 /* A band, not a canvas. At 18rem tall the graph floated in a void and pushed
    the claims it filters below the fold; sticky keeps the control in reach
    while the list it drives scrolls under it. */
+#memory-panel-memories {
+  --constellation-pad-top: calc(0.25rem + var(--safe-t));
+}
 .constellation-card {
   position: sticky;
   top: 0;
   z-index: 2;
-  margin-block: 0.5rem 0.75rem;
+  margin-block: 0.25rem 0.75rem;
+  padding-top: var(--constellation-pad-top);
   padding-bottom: 0.35rem;
   background: var(--bg);
 }
@@ -1197,9 +1207,9 @@ html[data-voice-debug="true"] .voice-status-dots { display: none; }
    scroll, not as a crop at the gutter. */
 @media (max-width: 520px) {
   .workspace .filter-row .filter-chips {
-    margin-inline: calc(-1 * max(1rem, env(safe-area-inset-left))) calc(-1 * max(1rem, env(safe-area-inset-right)));
-    padding-inline: max(1rem, env(safe-area-inset-left)) max(1rem, env(safe-area-inset-right));
-    scroll-padding-inline: max(1rem, env(safe-area-inset-left));
+    margin-inline: calc(-1 * max(1rem, var(--safe-l))) calc(-1 * max(1rem, var(--safe-r)));
+    padding-inline: max(1rem, var(--safe-l)) max(1rem, var(--safe-r));
+    scroll-padding-inline: max(1rem, var(--safe-l));
   }
 }
 .active-filter { display: flex; gap: 0.4rem; margin-bottom: 0.4rem; }
@@ -2077,11 +2087,22 @@ html.sessions-open { overflow: hidden; }
 /* The claim list scrolls under the sticky constellation, so its headers park
    below that band, not at the pane's top edge where the graph already sits.
    The height is measured (fonts and translations change it), and the lower
-   z-index keeps a header behind the graph rather than punching through it. */
+   z-index keeps a header behind the graph rather than punching through it.
+   A 1px overlap seals sub-pixel rounding seams between the two sticky bands. */
 .claim-group {
-  top: var(--constellation-h, 0px);
+  top: max(0px, calc(var(--constellation-h, 0px) + var(--constellation-pad-top, 0px) - 1px));
   z-index: 1;
   background: var(--bg);
+}
+/* Match the full-bleed phone chip strip so scrolled filter chips and memory
+   cards never peek out through the workspace's horizontal gutters beside the
+   sticky explorer or date-group headers. */
+@media (max-width: 520px) {
+  .workspace .constellation-card,
+  .workspace .claim-group {
+    margin-inline: calc(-1 * max(1rem, var(--safe-l))) calc(-1 * max(1rem, var(--safe-r)));
+    padding-inline: max(1rem, var(--safe-l)) max(1rem, var(--safe-r));
+  }
 }
 .sessions-list .session-row {
   position: relative;

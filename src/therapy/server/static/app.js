@@ -9380,10 +9380,18 @@ $("model-graph").addEventListener("click", (event) => {
   const panel = $("memory-panel-memories");
   if (!card || !panel) return;
   const sync = () => {
-    const height = Math.round(card.getBoundingClientRect().height);
-    if (height) panel.style.setProperty("--constellation-h", `${height}px`);
+    const padTop = parseFloat(getComputedStyle(card).paddingTop) || 0;
+    const height = Math.round(card.getBoundingClientRect().height - padTop);
+    if (height > 0) panel.style.setProperty("--constellation-h", `${height}px`);
   };
-  if (typeof ResizeObserver === "function") new ResizeObserver(sync).observe(card);
+  if (typeof ResizeObserver === "function") {
+    const observer = new ResizeObserver(sync);
+    try {
+      observer.observe(card, { box: "border-box" });
+    } catch {
+      observer.observe(card);
+    }
+  }
   sync();
 })();
 
