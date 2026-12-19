@@ -23,6 +23,8 @@
   let desiredDepth = 0;
   let historyDepth = 0;
   let unwindingTo = null;
+  let navHash = "";
+  let navHistoryLength = 0;
   let sessionRun = 0;
   let menuOpener = null;
   let menuFocusReturn = null;
@@ -53,6 +55,8 @@
       try {
         history.pushState(makeNavState(next), "");
         historyDepth = next;
+        navHash = location.hash;
+        navHistoryLength = history.length;
       } catch {
         break;
       }
@@ -120,6 +124,25 @@
       }
       if (landedDepth === 0 && desiredDepth > 0) navRun += 1;
       syncHistory();
+      return;
+    }
+    // Setting location.hash while a More dialog is open pushes a new history entry
+    // and fires popstate with state === null. That is a forward in-page route, not
+    // browser Back: keep the dialog open and detach history unwinding so closing it
+    // does not pop the new hash entry.
+    if (
+      desiredDepth > 0
+      && landedDepth === 0
+      && location.hash !== navHash
+      && (history.length > navHistoryLength || event.state === null)
+    ) {
+      navRun += 1;
+      desiredDepth = 0;
+      historyDepth = 0;
+      navHash = location.hash;
+      navHistoryLength = history.length;
+      popHandlers[1] = null;
+      popHandlers[2] = null;
       return;
     }
     if (desiredDepth > 0 && landedDepth < desiredDepth) {
