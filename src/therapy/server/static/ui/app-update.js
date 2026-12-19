@@ -6,6 +6,7 @@
   const UPDATE_INTERVAL_MS = 5 * 60_000;
   const VERSION_REPLY_MS = 350;
   const SERVER_TIMEOUT_MS = 3000;
+  const ACTIVATION_TIMEOUT_MS = 15_000;
   const CONNECT_DEFER_MS = 5000;
   const LEGACY_SHELL = /^therapy-shell-v\d+$/;
   const MANIFEST_SHELL = /^therapy-shell-[a-f0-9]{64}$/;
@@ -183,22 +184,25 @@
     if (registration?.waiting) await queryWaiting();
   }
 
-  async function activateWaiting(worker) {
-    const response = await queryWorker(worker, { type: "SKIP_WAITING" }, SERVER_TIMEOUT_MS);
-    if (!response?.accepted) return response?.reason === "other_tabs" ? "other_tabs" : "failed";
-    if (worker.state === "activated") return "ok";
+  function activateWaiting(worker) {
+    // The worker can activate before its message reply arrives, or outlive the reply port.
     return new Promise((resolve) => {
-      const done = (activated) => {
+      const done = (outcome) => {
         clearTimeout(timeout);
-        worker.removeEventListener("statechange", check);
-        resolve(activated ? "ok" : "failed");
+        worker.removeEventListener?.("statechange", check);
+        resolve(outcome);
       };
       const check = () => {
-        if (worker.state === "activated" || worker.state === "redundant") done(worker.state === "activated");
+        if (worker.state === "activated") done("ok");
+        if (worker.state === "redundant") done("failed");
       };
-      const timeout = setTimeout(() => done(false), SERVER_TIMEOUT_MS);
-      worker.addEventListener("statechange", check);
-      check();
+      const timeout = setTimeout(() => done("failed"), ACTIVATION_TIMEOUT_MS);
+      worker.addEventListener?.("statechange", check);
+      void queryWorker(worker, { type: "SKIP_WAITING" }, SERVER_TIMEOUT_MS).then((response) => {
+        if (response?.reason === "other_tabs") return done("other_tabs");
+        if (response?.accepted === false) return done("failed");
+        check();
+      });
     });
   }
 
@@ -328,37 +332,54 @@
     const target = targetVersion;
     const manual = foreground === null;
     const failed = () => { if (manual) feedback("requestFailed", "request-failed-update"); };
-    const safe = () => visible() && !blocked() && (manual
+    const safe = () => manual
       ? config.isSafeToRefresh()
-      : wake === foreground && (foreground.longAbsence || config.isEmptyHome()) && config.isSafeToAutoRefresh());
-    const busy = () => { if (manual) feedback("updateBusyNotice", "app-update-busy"); };
+      : wake === foreground && (foreground.longAbsence || config.isEmptyHome()) && config.isSafeToAutoRefresh();
+    const updateFailed = () => { if (manual) feedback("updateRetryNotice", "app-update-retry"); };
+    const ready = () => {
+      if (!visible() || blocked()) return false;
+      if (targetVersion !== target) {
+        updateFailed();
+        return false;
+      }
+      if (safe()) return true;
+      if (manual) feedback("updateBusyNotice", "app-update-busy");
+      return false;
+    };
 
     if (blocked()) return;
+    if (manual) notice?.cancel();
     if (!config.hasNetwork()) return failed();
-    if (!safe()) return busy();
+    if (!ready()) return;
     if (!manual && !canAutoReload(target)) return;
 
     preflighting = true;
+    let progress;
+    const timer = manual && setTimeout(() => {
+      if (visible() && !blocked()) progress = window.Toast?.show({
+        message: window.I18n.t("updateInProgress"), noticeKey: "app-updating", duration: ACTIVATION_TIMEOUT_MS,
+      });
+    }, 500);
     try {
       if (!await serverHasNewShell() || !config.hasNetwork()) return failed();
-      if (blocked()) return;
-      if (targetVersion !== target || !safe()) return busy();
+      if (!ready()) return;
       if (waitingWorker && registration?.waiting === waitingWorker) {
         const outcome = await activateWaiting(waitingWorker);
         if (outcome === "other_tabs") {
           if (manual) feedback("updateOtherTabsNotice", "app-update-other-tabs");
           return;
         }
-        if (outcome !== "ok") return busy();
+        if (outcome !== "ok") return updateFailed();
         waitingWorker = undefined;
-        if (blocked()) return;
-        if (targetVersion !== target || !safe()) return busy();
+        if (!ready()) return;
       }
       if (!manual && !canAutoReload(target, true)) return;
       reloading = true;
       void config.flushTelemetry();
       location.reload();
     } finally {
+      clearTimeout(timer);
+      progress?.cancel();
       preflighting = false;
     }
   }

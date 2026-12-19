@@ -2948,9 +2948,7 @@ html.focus-active {
   }
 }
 
-/* Launch: only an installed app shows it, handing the OS splash (the icon on
-   --ink-000) over to the first paint. Pure CSS, so no failed script can leave
-   it up, and it never takes a pointer. */
+/* The installed launch keeps the OS mark still until the app or lock screen is ready. */
 .launch { display: none; }
 @media (display-mode: standalone), (display-mode: fullscreen), (display-mode: minimal-ui) {
   .launch {
@@ -2965,21 +2963,15 @@ html.focus-active {
     background:
       radial-gradient(circle 77px at calc(50% - 2px) calc(50% - 3px),
         #2C3E39, #22312D 28%, #172120 58%, #0F1513 84%, var(--ink-000));
-    animation: launch-out var(--dur) cubic-bezier(.45, 0, .25, 1) .34s forwards;
+    animation: launch-out min(.24s, var(--dur)) ease-out forwards;
   }
-  /* Then the night opens around it: the moonlight widens, the leaf warms and
-     the name breathes in. Mark and name are gone before the ink lifts, so
-     neither ghosts over the portrait. */
-  .launch::before { animation: launch-bloom var(--dur) var(--ease) both; }
-  .launch-mark { animation: launch-exhale calc(var(--dur) * .55) var(--ease) .16s forwards; }
-  .launch-name {
-    animation:
-      launch-arrive calc(var(--dur) * .45) var(--ease) both,
-      launch-fade calc(var(--dur) * .5) var(--ease) .2s forwards;
-  }
+  /* A script failure must still let the splash clear. */
+  .launch[data-launch-pending] { animation: launch-fallback .24s ease-out 12s forwards; }
+  .launch[data-launch-pending]::before { animation: launch-glow 4s ease-in-out 3; }
 }
 /* Grain dithers the dark gradient, which otherwise bands into rings. */
 .launch::before {
+  opacity: .55;
   content: "";
   position: absolute;
   z-index: -1;
@@ -3004,10 +2996,14 @@ html.focus-active {
   letter-spacing: .02em;
 }
 @keyframes launch-out { to { opacity: 0; visibility: hidden; } }
-@keyframes launch-bloom { from { opacity: 0; transform: scale(.7); } }
-@keyframes launch-exhale { to { opacity: 0; transform: translateY(-6px) scale(1.04); } }
-@keyframes launch-arrive { from { opacity: .25; letter-spacing: .12em; } }
-@keyframes launch-fade { to { opacity: 0; } }
+@keyframes launch-fallback { to { opacity: 0; visibility: hidden; } }
+@keyframes launch-glow {
+  0%, 100% { opacity: .55; }
+  50% { opacity: .98; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .launch[data-launch-pending]::before { animation: none; }
+}
 
 /* The owner's invites and accounts (ui/owner-accounts.js): a bottom sheet on a
    phone, centred with room to spare. */

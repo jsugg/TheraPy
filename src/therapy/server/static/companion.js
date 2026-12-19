@@ -132,7 +132,9 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
         ? targetSessionId
         : null;
     },
-    isPlaying: () => liveSpeakingNow() || Boolean(state.liveMsg?.isConnected)
+    // WebRTC fires play even for a silent standby peer. Explicit server presence still wins.
+    isPlaying: ({ silentPeer = false } = {}) => ((!silentPeer || state.serverDriven) && liveSpeakingNow())
+      || Boolean(state.liveMsg?.isConnected)
       || Boolean(state.playbackAudio && !state.playbackAudio.paused && !state.playbackAudio.ended && !state.playbackAudio.error),
   };
 
@@ -166,6 +168,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
 
   function init() {
     if (state.initPromise) return state.initPromise;
+    if (!window.TherapyAccountGate) document.querySelector(".launch")?.removeAttribute("data-launch-pending");
 
     setPresence("offline");
     setupSchemeListener();

@@ -1095,6 +1095,7 @@ def test_r5_wave0_read_resilience_snapshot_cutoff_boundary_and_merge(
     monkeypatch: pytest.MonkeyPatch, data_dir: Path
 ) -> None:
     """R5 P1/P2 regressions: atomic boundary check, single-snapshot causal read, cutoff primary expansion, and O(N log N) merge."""
+    import gc
     import time
 
     from therapy.dialogue.policy import rehydrated_turns
@@ -1199,6 +1200,8 @@ def test_r5_wave0_read_resilience_snapshot_cutoff_boundary_and_merge(
         for t in synth_turns
     ]
     ctx = DialogueContext(LLMContext(messages=[]))
+    # Collect the shard's accumulated heap before timing the two bulk merges.
+    gc.collect()
     t0 = time.perf_counter()
     merged = ctx.merge(synth_rows)
     merge_ms = (time.perf_counter() - t0) * 1000
