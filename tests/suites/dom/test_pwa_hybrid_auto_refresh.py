@@ -148,7 +148,8 @@ def update_app(app: AppHarness, request: pytest.FixtureRequest) -> UpdateApp:
     wait_for_client(page)
     if not LEGACY:
         page.wait_for_function("() => updateFixture.inApp('captureRuntime?.hydrated')")
-    page.on("framenavigated", lambda frame: update.navigations.append(True) if frame == page.main_frame else None)
+    # Track full document navigations/reloads, not same-document history.pushState entries.
+    page.on("domcontentloaded", lambda _page: update.navigations.append(True))
     return update
 
 

@@ -76,28 +76,37 @@
     row.append(play, seek, duration);
     root.appendChild(row);
 
-    if (transcript) {
-      const details = document.createElement("details");
-      details.className = "voice-transcript";
-      const summary = document.createElement("summary");
-      const relabel = () => {
-        summary.dataset.i18n = details.open ? "hideTranscript" : "showTranscript";
-        summary.textContent = window.I18n.t(summary.dataset.i18n);
-      };
-      relabel();
-      details.addEventListener("toggle", relabel);
-      const text = document.createElement("p");
-      text.textContent = transcript;
-      details.append(summary, text);
-      root.appendChild(details);
-    }
+    if (transcript) ensureTranscript(root, transcript);
     return root;
   }
 
-  function update(root, { peaks, durationMs }, sourceChanged) {
+  function ensureTranscript(root, transcript) {
+    if (!transcript) return;
+    const existing = root.querySelector(":scope > details.voice-transcript");
+    if (existing) {
+      const paragraph = existing.querySelector("p");
+      if (paragraph) paragraph.textContent = transcript;
+      return;
+    }
+    const details = document.createElement("details");
+    details.className = "voice-transcript";
+    const summary = document.createElement("summary");
+    const relabel = () => {
+      summary.dataset.i18n = details.open ? "hideTranscript" : "showTranscript";
+      summary.textContent = window.I18n.t(summary.dataset.i18n);
+    };
+    relabel();
+    details.addEventListener("toggle", relabel);
+    const text = document.createElement("p");
+    text.textContent = transcript;
+    details.append(summary, text);
+    root.appendChild(details);
+  }
+
+  function update(root, { peaks, durationMs, transcript } = {}, sourceChanged = false, { preserveProgress = false } = {}) {
     const label = root.querySelector(".voice-duration");
-    updateDuration(label, durationMs, sourceChanged);
-    if (sourceChanged) {
+    updateDuration(label, durationMs, sourceChanged && !preserveProgress);
+    if (sourceChanged && !preserveProgress) {
       const button = root.querySelector(".play-button");
       if (button) {
         clearPendingProgress(button);
@@ -105,12 +114,13 @@
         paintProgress(button, 0);
       }
     }
-    if (peaks != null || sourceChanged) {
+    if (peaks != null || (sourceChanged && !preserveProgress)) {
       const values = normalizePeaks(peaks);
       root.querySelectorAll(".wave-bar").forEach((bar, index) => {
         bar.style.height = `${Math.max(0.18, values[index] / 255) * 100}%`;
       });
     }
+    if (typeof transcript === "string" && transcript) ensureTranscript(root, transcript);
   }
 
   function updateDuration(label, durationMs, sourceChanged) {

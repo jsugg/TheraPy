@@ -240,10 +240,10 @@
     <div class="content-shell">
       <section id="model-workspace" class="workspace" data-i18n-aria="memory" hidden>
         <header class="workspace-header">
-          <button id="model-close" class="icon-button" type="button" data-i18n-aria="closeMemory">
-            <svg class="icon" aria-hidden="true"><use href="#i-back"/></svg>
-          </button>
           <h2 data-i18n="memory">Memory</h2>
+          <button id="model-close" class="icon-button" type="button" data-i18n-aria="closeMemory">
+            <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
+          </button>
         </header>
         <p id="model-subtitle" class="memory-stat" aria-live="polite"></p>
 
@@ -493,12 +493,14 @@
     <div id="model-detail-body"></div>
   </dialog>
   <dialog id="crisis-resources" aria-labelledby="crisis-heading">
-    <form method="dialog">
-      <button class="dialog-close icon-button" aria-label="Close" data-i18n-aria="close">
-        <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
-      </button>
-    </form>
-    <h2 id="crisis-heading" data-i18n="crisisResources">Crisis resources</h2>
+    <header class="dialog-head">
+      <h2 id="crisis-heading" data-i18n="crisisResources">Crisis resources</h2>
+      <form method="dialog">
+        <button class="dialog-close icon-button" aria-label="Close" data-i18n-aria="close" autofocus>
+          <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
+        </button>
+      </form>
+    </header>
     <ul id="crisis-contacts"></ul>
     <p id="crisis-deployment-text"></p>
     <div id="crisis-secondary-slot"></div>

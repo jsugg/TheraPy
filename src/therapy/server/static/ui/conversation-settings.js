@@ -16,6 +16,415 @@
   let speedSupported = true;
   let revision = 0;
 
+  // Navigation stack and browser history controller for the More menu.
+  // Depth 0 = chat, depth 1 = More sheet, depth 2 = sub-sheet, workspace, or dialog opened from More.
+  const NAV_KEY = "__therapyMoreNav";
+  let navRun = 0;
+  let desiredDepth = 0;
+  let historyDepth = 0;
+  let unwindingTo = null;
+  let sessionRun = 0;
+  let menuOpener = null;
+  let menuFocusReturn = null;
+  let menuSheetOpen = false;
+  let lastItemId = null;
+  let launching = false;
+  let sectionClaimed = false;
+  let activeSection = null;
+  let returning = false;
+  const popHandlers = { 1: null, 2: null };
+
+  function makeNavState(depth) {
+    const base = history.state && typeof history.state === "object" ? { ...history.state } : {};
+    base[NAV_KEY] = { run: navRun, depth };
+    return base;
+  }
+
+  function readLandedDepth(state) {
+    const tag = state && typeof state === "object" ? state[NAV_KEY] : null;
+    if (!tag || tag.run !== navRun) return 0;
+    return tag.depth === 1 || tag.depth === 2 ? tag.depth : 0;
+  }
+
+  function syncHistory() {
+    if (unwindingTo !== null) return;
+    while (historyDepth < desiredDepth) {
+      const next = historyDepth + 1;
+      try {
+        history.pushState(makeNavState(next), "");
+        historyDepth = next;
+      } catch {
+        break;
+      }
+    }
+    if (historyDepth > desiredDepth) {
+      const delta = desiredDepth - historyDepth;
+      unwindingTo = desiredDepth;
+      try {
+        history.go(delta);
+      } catch {
+        unwindingTo = null;
+        historyDepth = desiredDepth;
+      }
+    }
+  }
+
+  function setDesiredDepth(depth) {
+    if (depth > 0 && desiredDepth === 0 && historyDepth === 0 && unwindingTo === null) {
+      navRun += 1;
+    }
+    desiredDepth = depth;
+    syncHistory();
+  }
+
+  function handleUserBack(landedDepth) {
+    const previous = desiredDepth;
+    desiredDepth = landedDepth;
+    if (previous === 2 && landedDepth === 1) {
+      const handler = popHandlers[2];
+      if (handler) handler({ fromPopstate: true, exitAll: false });
+      else reopenMoreMenu();
+      return;
+    }
+    if (previous === 2 && landedDepth === 0) {
+      const handler = popHandlers[2];
+      sessionRun = 0;
+      launching = false;
+      popHandlers[1] = null;
+      popHandlers[2] = null;
+      if (handler) handler({ fromPopstate: true, exitAll: true });
+      restoreMenuFocus();
+      return;
+    }
+    if (previous === 1 && landedDepth === 0) {
+      const handler = popHandlers[1];
+      sessionRun = 0;
+      launching = false;
+      menuSheetOpen = false;
+      popHandlers[1] = null;
+      popHandlers[2] = null;
+      if (handler) handler({ fromPopstate: true });
+      restoreMenuFocus();
+    }
+  }
+
+  window.addEventListener("popstate", (event) => {
+    const landedDepth = readLandedDepth(event.state);
+    if (unwindingTo !== null) {
+      const expected = unwindingTo;
+      unwindingTo = null;
+      historyDepth = landedDepth;
+      if (landedDepth < expected) {
+        handleUserBack(landedDepth);
+        return;
+      }
+      if (landedDepth === 0 && desiredDepth > 0) navRun += 1;
+      syncHistory();
+      return;
+    }
+    if (desiredDepth > 0 && landedDepth < desiredDepth) {
+      historyDepth = landedDepth;
+      handleUserBack(landedDepth);
+      return;
+    }
+    historyDepth = landedDepth;
+  });
+
+  document.addEventListener("therapy:ui-language", () => {
+    const text = window.I18n?.t?.("back");
+    if (!text) return;
+    for (const label of document.querySelectorAll("[data-more-back] .more-back-label")) {
+      label.textContent = text;
+    }
+  });
+
+  function restoreMenuFocus() {
+    if (window.Sheet?.isOpen?.() || document.querySelector("dialog:modal")) return;
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== document.documentElement) return;
+    const target = menuFocusReturn;
+    if (
+      target instanceof HTMLElement
+      && document.contains(target)
+      && !target.closest("[hidden], [inert]")
+      && target.getClientRects().length > 0
+    ) {
+      target.focus();
+    }
+  }
+
+  function openedFromMore() {
+    return Boolean(sessionRun > 0 && (launching || activeSection !== null));
+  }
+
+  function setMenuOpener(opener, focusReturn = null) {
+    menuOpener = typeof opener === "function" ? opener : null;
+    if (focusReturn instanceof HTMLElement) menuFocusReturn = focusReturn;
+  }
+
+  function beginMenu({ returning: isReturning = false, focusReturn = null } = {}) {
+    if (menuSheetOpen) return 0;
+    if (focusReturn instanceof HTMLElement) menuFocusReturn = focusReturn;
+    if (activeSection) {
+      activeSection.settled = true;
+      activeSection.cleanup?.();
+      activeSection = null;
+    }
+    launching = false;
+    sectionClaimed = false;
+    popHandlers[2] = null;
+    if (!isReturning || sessionRun === 0) {
+      sessionRun += 1;
+    }
+    menuSheetOpen = true;
+    popHandlers[1] = () => {
+      window.Sheet?.close?.();
+    };
+    setDesiredDepth(1);
+    return sessionRun;
+  }
+
+  function endMenuSheet() {
+    menuSheetOpen = false;
+    popHandlers[1] = null;
+  }
+
+  function canReopen(run) {
+    return run > 0 && run === sessionRun && desiredDepth > 0;
+  }
+
+  function reopenMoreMenu(focusId = lastItemId) {
+    if (!menuOpener || sessionRun === 0) return;
+    setDesiredDepth(1);
+    void menuOpener({ focusId, returning: true });
+  }
+
+  function popToMoreDepth() {
+    if (activeSection) {
+      activeSection.settled = true;
+      activeSection.cleanup?.();
+      activeSection = null;
+    }
+    launching = false;
+    sectionClaimed = false;
+    popHandlers[2] = null;
+    if (sessionRun > 0 && desiredDepth > 1) {
+      setDesiredDepth(1);
+    }
+  }
+
+  function pushLevel(closeFn, { cleanup = null, autoReopenOnPop = true } = {}) {
+    if (typeof closeFn !== "function") throw new TypeError("Invalid More navigation close handler");
+    if (!openedFromMore()) return () => {};
+    if (activeSection) {
+      activeSection.settled = true;
+      activeSection.cleanup?.();
+    }
+    const section = {
+      run: sessionRun,
+      close: closeFn,
+      cleanup: typeof cleanup === "function" ? cleanup : null,
+      settled: false,
+    };
+    activeSection = section;
+    sectionClaimed = true;
+    launching = false;
+
+    popHandlers[2] = ({ exitAll = false } = {}) => {
+      if (section.settled) return;
+      section.settled = true;
+      if (activeSection === section) activeSection = null;
+      popHandlers[2] = null;
+      section.cleanup?.();
+      returning = !exitAll;
+      try {
+        section.close({ exitAll, fromPopstate: true });
+      } finally {
+        returning = false;
+      }
+      if (!exitAll && autoReopenOnPop && sessionRun === section.run) {
+        reopenMoreMenu();
+      }
+    };
+
+    setDesiredDepth(2);
+
+    return () => {
+      if (section.settled) return;
+      section.settled = true;
+      section.cleanup?.();
+      if (activeSection !== section || sessionRun !== section.run) return;
+      activeSection = null;
+      popHandlers[2] = null;
+      if (!returning) exit();
+    };
+  }
+
+  function returnToMore() {
+    if (sessionRun === 0) return;
+    const section = activeSection;
+    if (section && !section.settled) {
+      section.settled = true;
+      activeSection = null;
+      popHandlers[2] = null;
+      section.cleanup?.();
+      returning = true;
+      try {
+        section.close({ exitAll: false, fromPopstate: false });
+      } finally {
+        returning = false;
+      }
+    } else {
+      launching = false;
+      sectionClaimed = false;
+      popHandlers[2] = null;
+    }
+    reopenMoreMenu();
+  }
+
+  function exit({ unwindHistory = true } = {}) {
+    if (activeSection) {
+      activeSection.settled = true;
+      activeSection.cleanup?.();
+      activeSection = null;
+    }
+    sessionRun = 0;
+    launching = false;
+    sectionClaimed = false;
+    menuSheetOpen = false;
+    popHandlers[1] = null;
+    popHandlers[2] = null;
+    if (unwindHistory) {
+      setDesiredDepth(0);
+    } else {
+      desiredDepth = 0;
+    }
+    restoreMenuFocus();
+  }
+
+  function buildBackButton() {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "more-back-btn";
+    button.dataset.moreBack = "";
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", "icon");
+    svg.setAttribute("aria-hidden", "true");
+    const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+    use.setAttribute("href", "#i-back");
+    svg.appendChild(use);
+    const label = document.createElement("span");
+    label.className = "more-back-label";
+    label.textContent = window.I18n?.t?.("back") || "Back";
+    button.append(svg, label);
+    return button;
+  }
+
+  function attachBack(target, options = {}) {
+    if (!(target instanceof Element)) return null;
+    const dialog = target instanceof HTMLDialogElement
+      ? target
+      : (options.dialog instanceof HTMLDialogElement ? options.dialog : target.closest("dialog"));
+    const header = options.header instanceof Element
+      ? options.header
+      : (target.tagName === "HEADER" ? target : target.querySelector("header") || target);
+    for (const stale of header.querySelectorAll("[data-more-back]")) stale.remove();
+    if (!openedFromMore()) return null;
+
+    const button = buildBackButton();
+    if (options.before instanceof Node && options.before.parentNode === header) {
+      header.insertBefore(button, options.before);
+    } else if (options.after instanceof Node && options.after.parentNode === header) {
+      header.insertBefore(button, options.after.nextSibling);
+    } else {
+      header.prepend(button);
+    }
+
+    const closeSection = () => {
+      if (typeof options.onBack === "function") options.onBack();
+      else if (typeof options.close === "function") options.close();
+      else if (dialog instanceof HTMLDialogElement && dialog.open) dialog.close();
+    };
+
+    const exitLevel = pushLevel(closeSection, {
+      cleanup: () => button.remove(),
+    });
+    button.addEventListener("click", () => returnToMore());
+
+    if (dialog instanceof HTMLDialogElement) {
+      dialog.addEventListener("close", () => {
+        button.remove();
+        exitLevel();
+      }, { once: true });
+    }
+    return button;
+  }
+
+  async function openSectionSheet(config, options = {}) {
+    const fromMore = openedFromMore();
+    const sheetConfig = fromMore && !Object.hasOwn(config, "backLabel")
+      ? { ...config, backLabel: window.I18n?.t?.("back") || "Back", backId: window.Sheet?.BACK }
+      : config;
+    const sheetOptions = fromMore && !Object.hasOwn(options, "focusReturn") && menuFocusReturn
+      ? { ...options, focusReturn: menuFocusReturn }
+      : options;
+    let exitLevel = null;
+    if (fromMore) {
+      exitLevel = pushLevel(({ exitAll = false } = {}) => {
+        if (exitAll) window.Sheet?.close?.();
+        else window.Sheet?.back?.();
+      }, { autoReopenOnPop: false });
+    }
+    const choice = await window.Sheet.open(sheetConfig, sheetOptions);
+    if (!fromMore) return { choice, outcome: choice === null ? "cancel" : "selected" };
+    if (choice === null) {
+      exitLevel?.();
+      return { choice: null, outcome: "cancel" };
+    }
+    popToMoreDepth();
+    const isBack = choice === (sheetConfig.backId ?? window.Sheet?.BACK);
+    return { choice: isBack ? null : choice, outcome: isBack ? "back" : "selected" };
+  }
+
+  async function launchSection(itemId, action, { isSubSheet = false } = {}) {
+    const run = sessionRun;
+    lastItemId = itemId;
+    launching = true;
+    sectionClaimed = false;
+    try {
+      const result = await action();
+      if (isSubSheet) {
+        if (result !== "cancel" && canReopen(run)) {
+          reopenMoreMenu(itemId);
+        }
+        return result;
+      }
+      await Promise.resolve();
+      if (run === sessionRun && !sectionClaimed) {
+        launching = false;
+        exit();
+      }
+      return result;
+    } catch (error) {
+      if (run === sessionRun && !sectionClaimed) {
+        launching = false;
+        exit();
+      }
+      throw error;
+    }
+  }
+
+  function notifySectionClosed() {
+    if (returning) return;
+    if (activeSection && !activeSection.settled) {
+      activeSection.settled = true;
+      activeSection.cleanup?.();
+      activeSection = null;
+      popHandlers[2] = null;
+      exit();
+    }
+  }
+
   function accept(data, version = revision) {
     if (version !== revision || !data) return;
     for (const [field, labels] of Object.entries(LABELS)) {
@@ -73,17 +482,21 @@
     }));
   }
 
+  function isControl(id) {
+    return controls.some((entry) => entry.id === id);
+  }
+
   async function choose(id, api) {
     if (typeof id === "string" && id.startsWith("extension:")) {
       await extensions.get(id.slice("extension:".length))?.onSelect();
-      return;
+      return "extension";
     }
     const control = controls.find((entry) => entry.id === id);
-    if (!control) return;
+    if (!control) return "cancel";
     const { field, label, description } = control;
-    if (field === "voice_speed" && !speedSupported) return;
+    if (field === "voice_speed" && !speedSupported) return "back";
     const current = String(selected(field));
-    const choice = await Sheet.open({
+    const { choice, outcome } = await openSectionSheet({
       title: I18n.t(label),
       ...(description ? { subtitle: I18n.t(description) } : {}),
       options: Object.entries(LABELS[field]).map(([value, key]) => ({
@@ -92,8 +505,9 @@
       })),
       cancelLabel: I18n.t("cancel"),
     });
-    if (choice === null || choice === current) return;
-    if (field === "voice_speed" && !speedSupported) return;
+    if (outcome !== "selected" || choice === null) return outcome;
+    if (choice === current) return "selected";
+    if (field === "voice_speed" && !speedSupported) return "selected";
     const version = ++revision;
     try {
       const value = field === "voice_speed" ? Number(choice) : choice;
@@ -106,8 +520,25 @@
     } catch {
       Toast.show({ message: I18n.t("requestFailed"), duration: 6000, noticeKey: "request-failed" });
     }
+    return "selected";
   }
 
-  window.TherapyMore = Object.freeze({ registerItem: registerMoreItem });
-  window.ConversationSettings = Object.freeze({ accept, load, rows, extensionRows, choose, revision: () => revision });
+  window.TherapyMore = Object.freeze({
+    registerItem: registerMoreItem,
+    openedFromMore,
+    isFromMore: openedFromMore,
+    pushLevel,
+    returnToMore,
+    attachBack,
+    openSectionSheet,
+    exit,
+    setMenuOpener,
+    beginMenu,
+    endMenuSheet,
+    launchSection,
+    notifySectionClosed,
+  });
+  window.ConversationSettings = Object.freeze({
+    accept, load, rows, extensionRows, choose, isControl, revision: () => revision,
+  });
 })();
