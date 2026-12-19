@@ -4,6 +4,12 @@ import {pcmDigest} from "./capture-pcm.js";
 
 export const SMART_TURN_TIMEOUT_MS = 950;
 
+function captureModeOf(mode) {
+  if (mode === "auto" || mode === "hands-free" || mode === "hands_free") return "hands_free";
+  if (mode === "manual" || mode === "hold" || mode === "tap") return "manual";
+  return undefined;
+}
+
 // A hands-free pause's Smart Turn answer. Anything but a timely "extend" ends the turn.
 export async function turnDecision(checkTurn, pcm, timeoutMs = SMART_TURN_TIMEOUT_MS, request = new AbortController()) {
   if (request.signal.aborted) return "commit";
@@ -142,13 +148,17 @@ export class CaptureRuntime {
         const granted = await options.admit(intent);
         // A transport opening carries metadata only. PCM still requires the
         // worker's sealed cut, including the input-delivery barrier.
-        if (granted === true && graph.canOpenMetadata) this.#dispatch.admit(intent.id);
+        if (granted === true && graph.canOpenMetadata) {
+          this.#dispatch.admit(intent.id, captureModeOf(intent.mode));
+        }
         return granted;
       },
       onInput: event => {
         if (event.type === "arm" || event.type === "late-input") {
+          const captureMode = captureModeOf(event.mode);
           const reserved = this.#dispatch.reserve({
-            ...this.#route(), id: event.id, onset: this.#captureOnset(graph.onsetEpochUs(event)), live: false,
+            ...this.#route(), id: event.id, onset: this.#captureOnset(graph.onsetEpochUs(event)),
+            ...(captureMode ? {captureMode} : {}), live: false,
           });
           const result = options.onInput?.(event);
           if (!reserved || result?.type === "cancel") graph.input({type: "cancel", id: event.id, atUs: event.deliveredUs});
@@ -163,7 +173,9 @@ export class CaptureRuntime {
       checkpoint: async effect => {
         const {id} = effect;
         const onset = this.#dispatch.captureOnset(id);
-        const stamp = {...effect, safe: effect.retryProved ? effect.safe : null, ...(onset ? {onset} : {})};
+        const captureMode = this.#dispatch.captureMode(id);
+        const stamp = {...effect, safe: effect.retryProved ? effect.safe : null,
+          ...(onset ? {onset} : {}), ...(captureMode ? {captureMode} : {})};
         const write = this.#store.checkpoint(stamp);
         const pending = this.#checkpointWrites.get(id) ?? new Set();
         pending.add(write);
@@ -348,7 +360,10 @@ export class CaptureRuntime {
       case "draft":
       case "overlap": {
         const onset = this.#dispatch.captureOnset(effect.id);
-        const kept = this.#store.retain(onset ? {...effect, onset} : effect);
+        const captureMode = this.#dispatch.captureMode(effect.id);
+        const kept = this.#store.retain({
+          ...effect, ...(onset ? {onset} : {}), ...(captureMode ? {captureMode} : {}),
+        });
         if (effect.type === "overlap") {
           if (kept) this.#cardGraphs.set(effect.id, graph);
           else graph.releaseCard(effect.id);
@@ -420,8 +435,9 @@ export class CaptureRuntime {
     if (!ordinal || !effect.session || !graph.canPublish(effect)) return;
     const {id, owner, session, revision, rate, pcm, persona, accountId} = effect;
     const onset = this.#dispatch.captureOnset(id);
+    const captureMode = this.#dispatch.captureMode(id);
     const candidate = {id, owner, session, ordinal, revision, rate, pcm, persona, accountId, createdAt: Date.now(),
-      ...(onset ? {onset} : {})};
+      ...(onset ? {onset} : {}), ...(captureMode ? {captureMode} : {})};
     const intent = this.#store.storageState === "never-opened"
       ? {...candidate, digest: await pcmDigest(pcm), memoryOnly: true}
       : await this.#store.stagePublication(candidate);
