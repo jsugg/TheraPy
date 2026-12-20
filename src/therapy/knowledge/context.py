@@ -24,6 +24,7 @@ from therapy.knowledge.embeddings import (
     cosine_similarity,
 )
 from therapy.knowledge.insight import DeliveredInsight, InsightRecord, InsightService
+from therapy.knowledge.relevance import RecallCue
 from therapy.knowledge.research import ResearchKB
 from therapy.knowledge.user_model import (
     GRAPH_PRECEDENCE,
@@ -36,6 +37,7 @@ from therapy.knowledge.user_model import (
     limit_observations,
     meaningful_topic_overlap,
     render_context,
+    render_walk_block,
 )
 from therapy.memory.store import MemoryStore, RowDict
 from therapy.server.data_marker import confined_sqlite_path
@@ -362,7 +364,16 @@ class ContextAssembler:
                     is not None
                     else (0, 0, 0, 0, "")
                 )
-            if not topic.strip():
+            cue = RecallCue.from_turn(topic)
+            resolution = None
+            if topic.strip():
+                with _context_stage("insight"):
+                    resolution = self.insights.resolve_conversational(
+                        session_id,
+                        topic,
+                        require_stored_assistant=require_stored_session,
+                    )
+            if not cue.terms and not cue.previous_session and resolution is None:
                 never_store_open = self.model.never_store_topics()
                 with _context_stage("graph"):
                     graph = self.model.assemble_context(
@@ -503,25 +514,25 @@ class ContextAssembler:
                 }
             never_initiate = self.model.never_initiate_topics()
             never_store = self.model.never_store_topics()
-            with _context_stage("insight"):
-                resolution = self.insights.resolve_conversational(
-                    session_id,
-                    topic,
-                    require_stored_assistant=require_stored_session,
-                )
             with _context_stage("embed"):
                 query = self.embedder.embed_query(topic)
             with _context_stage("graph"):
                 graph = self._graph_context(
-                    topic,
+                    cue,
                     query,
                     never_initiate=never_initiate,
                     never_store=never_store,
                 )
             with _context_stage("episode"):
                 episodes = self._episodes(
-                    topic,
+                    cue,
                     query,
+                    graph_matched=bool(graph["walk_nodes"] or graph["walk_edges"]),
+                    represented={
+                        node.get("latest_source_session_id")
+                        for node in graph["walk_nodes"]
+                        if node["status"] == "observation"
+                    },
                     never_initiate=never_initiate,
                     never_store=never_store,
                 )
@@ -871,12 +882,13 @@ class ContextAssembler:
 
     def _graph_context(
         self,
-        topic: str,
+        cue: RecallCue,
         query: np.ndarray,
         *,
         never_initiate: Sequence[str] | None = None,
         never_store: Sequence[str] | None = None,
     ) -> GraphContext:
+        topic = cue.topic
         private_patterns = (
             list(self.model.never_initiate_topics())
             if never_initiate is None
@@ -959,14 +971,15 @@ class ContextAssembler:
             node
             for _, raw_score, node in scored
             if node["id"] in allowed_ids
+            and node["id"] not in all_standing_ids
             and raw_score >= self.budget.node_threshold
+            and cue.matches(node["statement"])
         )
-        semantic_pool = [node for node in relevant if node["id"] not in all_standing_ids]
         # Strictly enforce max_nodes across standing + semantic while reserving
         # room for topic-relevant semantic hits so standing memory never starves them.
         semantic_reserve = (
-            min(len(semantic_pool), max(1, self.budget.max_nodes // 2))
-            if semantic_pool
+            min(len(relevant), max(1, self.budget.max_nodes // 2))
+            if relevant
             else 0
         )
         standing_budget = max(0, self.budget.max_nodes - semantic_reserve)
@@ -991,12 +1004,9 @@ class ContextAssembler:
             node["id"] for node in (*identity, *preferences, *goals, *threads)
         }
         remaining_for_semantic = max(0, self.budget.max_nodes - len(standing_ids))
-        selected_semantic = [
-            node for node in relevant if node["id"] not in standing_ids
-        ][:remaining_for_semantic]
-        selected_ids: set[int] = set(standing_ids) | {
-            node["id"] for node in selected_semantic
-        }
+        selected_semantic = relevant[:remaining_for_semantic]
+        semantic_ids = {node["id"] for node in selected_semantic}
+        selected_ids = standing_ids | semantic_ids
 
         def edge_allowed(edge: GraphEdge) -> bool:
             stmt = edge["statement"]
@@ -1013,6 +1023,11 @@ class ContextAssembler:
                 for edge in self.model.edges(status="confirmed", include_evidence=False)
                 if (edge["src"] in selected_ids or edge["dst"] in selected_ids)
                 and edge_allowed(edge)
+                and (
+                    edge["src"] in semantic_ids
+                    or edge["dst"] in semantic_ids
+                    or cue.matches(edge["statement"])
+                )
             ]
             confirmed_by_id = {
                 node["id"]: node for node in candidates if node["status"] == "confirmed"
@@ -1042,12 +1057,15 @@ class ContextAssembler:
 
     def _episodes(
         self,
-        topic: str,
+        cue: RecallCue,
         query: np.ndarray,
         *,
+        graph_matched: bool,
+        represented: set[str | None],
         never_initiate: Sequence[str] | None = None,
         never_store: Sequence[str] | None = None,
     ) -> list[EpisodicContext]:
+        topic = cue.topic
         all_rows = self.store.episodic_summaries()
         boundary_patterns = (
             list(self.model.never_store_topics())
@@ -1086,19 +1104,45 @@ class ContextAssembler:
                 started = started.replace(tzinfo=UTC)
             recency = max(0.0, 1.0 - ((now - started).days / 365.0)) * 0.05
             scored.append((similarity + recency, row))
-        scored.sort(
-            key=lambda item: (-item[0], str(item[1]["started_at"])), reverse=False
-        )
-        episodes: list[EpisodicContext] = [
-            EpisodicContext(
-                session_id=str(row["id"]),
-                started_at=str(row["started_at"]),
-                summary=str(row["summary"]),
-                relevance=round(score, 4),
+        if cue.previous_session:
+            # The store returns most recent sessions first.
+            scored = scored[:1]
+        else:
+            scored.sort(key=lambda item: (-item[0], str(item[1]["started_at"])))
+
+        if (
+            self.budget.max_episodes
+            and not graph_matched
+            and cue.personal_invitation
+            and not any(cue.matches(str(row["summary"])) for _, row in scored)
+        ):
+            translated = cue.translated_subject(
+                [
+                    str(row["summary"]) for score, row in scored
+                    if score >= self.budget.episode_threshold
+                ],
+                self.embedder,
             )
-            for score, row in scored
-            if score >= self.budget.episode_threshold
-        ][: self.budget.max_episodes]
+            if translated is not None:
+                cue = translated
+        episodes: list[EpisodicContext] = []
+        for score, row in scored:
+            if len(episodes) >= self.budget.max_episodes or (episodes and len(cue.terms) == 1):
+                break
+            if str(row["id"]) in represented:
+                continue
+            if not cue.previous_session and score < self.budget.episode_threshold:
+                continue
+            excerpt = cue.episode_excerpt(str(row["summary"]))
+            if excerpt:
+                episodes.append(
+                    EpisodicContext(
+                        session_id=str(row["id"]),
+                        started_at=str(row["started_at"]),
+                        summary=excerpt,
+                        relevance=round(score, 4),
+                    )
+                )
         self._record_filtered("episode", "selection", len(rows) - len(episodes))
         return episodes
 
@@ -1124,7 +1168,9 @@ class ContextAssembler:
     ) -> str | None:
         graph_note = render_context(graph)
         episode_block = (
-            "# Relevant episodic narrative (context, not established truth)\n"
+            "# Historical episodic narrative (context, not established truth)\n"
+            "Read relative dates against the session date. Do not assume plans are "
+            "still pending. The user's latest correction takes precedence.\n"
             + "\n".join(
                 f"- [{episode['started_at'][:10]}] {episode['summary']}"
                 for episode in episodes
@@ -1206,23 +1252,7 @@ class ContextAssembler:
         if never_initiate_guard:
             protected_blocks.append(("graph", never_initiate_guard))
 
-        all_nodes_by_id: dict[int, GraphNode] = {}
-        for key in ("identity", "preferences", "goals", "threads", "walk_nodes"):
-            for node in graph[key]:
-                all_nodes_by_id[node["id"]] = node
-        walk_lines = [
-            f"- ({node['status']}) {node['statement']}" for node in graph["walk_nodes"]
-        ]
-        for edge in graph["walk_edges"]:
-            src = all_nodes_by_id.get(edge["src"])
-            dst = all_nodes_by_id.get(edge["dst"])
-            if src is not None and dst is not None:
-                walk_lines.append(
-                    f"- {src['statement']} - {edge['statement']} -> {dst['statement']}"
-                )
-        walk_block = (
-            "Relevant now:\n" + "\n".join(walk_lines) if walk_lines else ""
-        )
+        walk_block = render_walk_block(graph)
         standing_only_graph: GraphContext = {
             "identity": graph["identity"],
             "preferences": graph["preferences"],

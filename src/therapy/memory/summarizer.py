@@ -46,13 +46,13 @@ from therapy.observability.model import (
 )
 from therapy.voice import attention
 
-SUMMARY_PROMPT = """Distill the session transcript into a compact English summary.
-Write plain prose for a future conversation to rely on, using at most about
-eight sentences. Capture the topics discussed, the user's emotional state,
-distinctive personal facts the user shared (keep names and specifics verbatim),
-and any commitments or open threads. Phrase claims as remembered context, e.g.
-"The user said..." Do not add advice, diagnoses, or facts not present in the
-transcript."""
+SUMMARY_PROMPT = """Summarize only what the user said in at most about eight
+sentences of English prose. Preserve names, specific facts, stated feelings,
+preferences and explicit requests. Omit topics you would have to infer from
+short replies. Describe plans as plans at the time of the statement. Anchor
+relative dates to the dated user turn when available. Respect later corrections
+and preserve completed events as past. A timing correction alone is not a
+request to avoid a topic. Do not add advice, diagnoses or speculation."""
 
 #: What the summary above is allowed to cost, in tokens.
 #:
@@ -165,6 +165,16 @@ def render_transcript(turns: Sequence[Mapping[str, object]]) -> str:
             lines.append(f"{role} ({language}, {modality}): {text}")
         else:
             lines.append(f"{role} ({language}): {text}")
+    return "\n".join(lines)
+
+
+def render_memory_sources(turns: Sequence[Mapping[str, object]]) -> str:
+    """Calendar dates belong to user turns, even when processing runs days later."""
+    lines: list[str] = []
+    for turn in user_turns(turns):
+        timestamp = turn.get("ts")
+        date = f"[{timestamp[:10]}] " if isinstance(timestamp, str) and timestamp else ""
+        lines.append(date + render_transcript([turn]))
     return "\n".join(lines)
 
 
@@ -673,12 +683,13 @@ class LLMSummarizer:
         self._base_url = base_url
 
     async def summarize(self, turns: Sequence[Mapping[str, object]]) -> str:
-        """Return a compact session summary; empty string for no turns."""
-        if not turns:
+        """Return a compact session summary, or nothing for an unheard intake."""
+        sources = render_memory_sources(turns)
+        if not sources:
             return ""
         return await complete(
             SUMMARY_PROMPT,
-            render_transcript(turns),
+            sources,
             provider=self._provider,
             model=self._model,
             base_url=self._base_url,

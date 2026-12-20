@@ -2,6 +2,12 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-20 — Old events and stock reactions kept returning
+
+Greetings and unrelated questions retrieved prior events through both graph observations and summaries. A retry presented an old plan without its source date. A failed live lookup could reuse the last turn's note. Distinct answers also kept opening with the same reaction.
+
+`test_context_relevance.py` and `test_memory_chronology.py` check the rendered note, dated user evidence, corrections and explicit recall in English, Portuguese and Spanish. `test_memory_recall_stays_off_the_event_loop.py` changes subjects during an outage and checks the next successful lookup. `test_reply_variety.py` checks the hosted request, speech and saved history. Review a fresh chat, a reconnect and a language correction, then explicitly revisit the event. Listen through several short exchanges on both streaming and fallback routes. Check the actual words, the active speech provider and whether each turn plays once.
+
 ## 2026-12-20 — Conversations showed a resumed chat as ended
 
 The drawer fetched the closed conversation before the worker reopened it. The title, Active label and End button stayed stale until the next open. The card also captured taps on End. `test_sessions.py` checks both response orders, a first exchange, a pending rename and the actual finalize and disconnect requests. Review a return from another app with the drawer open, keep a search scrolled during reconnect, then tap End on this conversation and on one live elsewhere. Only the matching peer should disconnect.

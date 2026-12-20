@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import aclosing
 from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
@@ -48,7 +48,11 @@ from therapy.dialogue.policy_completion import (
     stream_messages_with_metadata,
     stream_openai_sse_response,
 )
-from therapy.dialogue.styles import DEFAULT_CONVERSATION_STYLE, ConversationStyle
+from therapy.dialogue.styles import (
+    DEFAULT_CONVERSATION_STYLE,
+    ConversationStyle,
+    recent_reply_note,
+)
 from therapy.extensions import (
     InferenceRouteUnavailable,
     LLMRoute,
@@ -95,6 +99,7 @@ def system_text(
     *,
     language: str | None = None,
     style: ConversationStyle = DEFAULT_CONVERSATION_STYLE,
+    history: Sequence[Message] = (),
 ) -> str:
     """The persona plus this turn's assembled memory, as one system instruction.
 
@@ -111,6 +116,8 @@ def system_text(
         style_user_set=dispatch.context.style_user_set if dispatch else False,
         override=dispatch.override if dispatch else None,
     )
+    if language is not None and (guidance := recent_reply_note(history, language)):
+        prompt += "\n\n" + guidance[1]
     if note:
         prompt = f"{prompt}\n\n{note}"
     if language is not None:
@@ -192,7 +199,10 @@ class _AnthropicResponder:
         style: ConversationStyle = DEFAULT_CONVERSATION_STYLE,
     ) -> str:
         return await self.complete_messages([
-            {"role": "system", "content": system_text(context, persona, language=language, style=style)},
+            {
+                "role": "system",
+                "content": system_text(context, persona, language=language, style=style, history=history),
+            },
             *_conversation(history, text),
         ])
 
@@ -374,7 +384,7 @@ class _OpenAICompatibleResponder:
         return await self.complete_messages([
             {
                 "role": "system",
-                "content": system_text(context, persona, language=language, style=style),
+                "content": system_text(context, persona, language=language, style=style, history=history),
             },
             *_conversation(history, text),
         ])

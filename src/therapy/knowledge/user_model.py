@@ -241,6 +241,19 @@ class ClaimEvidence(TypedDict):
     evidence_key: str
 
 
+def _occurrence_counts(evidence: Sequence[ClaimEvidence | sqlite3.Row]) -> tuple[int, int]:
+    """Retain every quote, counting each source turn as one occasion."""
+    total: set[str | tuple[str | None, int]] = set()
+    active: set[str | tuple[str | None, int]] = set()
+    for item in evidence:
+        turn_id = item["source_turn_id"]
+        key = item["id"] if turn_id is None else (item["source_session_id"], turn_id)
+        total.add(key)
+        if item["source_state"] == "active":
+            active.add(key)
+    return len(total), len(active)
+
+
 class GraphNode(TypedDict):
     """Owner-visible node plus derived evidence counters."""
 
@@ -262,6 +275,8 @@ class GraphNode(TypedDict):
     superseded_by: int | None
     quotes: list[GraphQuote]
     sessions: list[str]
+    latest_source_at: NotRequired[str | None]
+    latest_source_session_id: NotRequired[str | None]
 
 
 class GraphEdge(TypedDict):
@@ -3010,9 +3025,10 @@ class UserModel:
         quote_text = quote["text"].strip() if quote is not None else None
         language = quote["language"].strip() if quote is not None else None
         turn_id = quote.get("turn_id") if quote is not None else None
-        observed_at = (
-            quote.get("observed_at", _utc_now()) if quote is not None else _utc_now()
-        )
+        # Missing dates on imported turns must not acquire the import date.
+        observed_at = quote.get("observed_at") if quote is not None else None
+        if observed_at is None:
+            observed_at = "" if turn_id is not None else _utc_now()
         if quote_text:
             duplicate = connection.execute(
                 """
@@ -3056,18 +3072,19 @@ class UserModel:
         self, connection: sqlite3.Connection, claim_kind: ClaimKind, claim_id: int
     ) -> None:
         table = "nodes" if claim_kind == "node" else "edges"
-        row = connection.execute(
+        evidence = connection.execute(
             """
-            SELECT count(*) AS total,
-                   count(DISTINCT coalesce(source_session_id, source_marker)) AS sessions,
-                   sum(CASE WHEN source_state = 'active' THEN 1 ELSE 0 END) AS auditable,
-                   count(DISTINCT CASE WHEN source_state = 'active'
-                                      THEN source_session_id END) AS auditable_sessions
+            SELECT id, source_session_id, source_turn_id, source_marker, source_state
             FROM claim_evidence
             WHERE claim_kind = ? AND claim_id = ?
             """,
             (claim_kind, claim_id),
-        ).fetchone()
+        ).fetchall()
+        total, auditable = _occurrence_counts(evidence)
+        sessions = {row["source_session_id"] or row["source_marker"] for row in evidence}
+        active_sessions = {
+            row["source_session_id"] for row in evidence if row["source_state"] == "active"
+        }
         connection.execute(
             f"""
             UPDATE {table}
@@ -3076,10 +3093,10 @@ class UserModel:
             WHERE id = ?
             """,
             (
-                int(row["total"] or 0),
-                int(row["sessions"] or 0),
-                int(row["auditable"] or 0),
-                int(row["auditable_sessions"] or 0),
+                total,
+                len(sessions - {None}),
+                auditable,
+                len(active_sessions - {None}),
                 claim_id,
             ),
         )
@@ -3931,6 +3948,8 @@ class UserModel:
             if evidence_items is None
             else evidence_items
         )
+        if evidence:
+            node["n_occurrences"], node["n_auditable_occurrences"] = _occurrence_counts(evidence)
         node["quotes"] = [
             cast(
                 GraphQuote,
@@ -3976,6 +3995,8 @@ class UserModel:
             if evidence_items is None
             else evidence_items
         )
+        if evidence:
+            edge["n_occurrences"], edge["n_auditable_occurrences"] = _occurrence_counts(evidence)
         edge["quotes"] = [
             cast(
                 GraphQuote,
@@ -4057,6 +4078,18 @@ class UserModel:
         """Return graph nodes with canonical registry/status filters."""
         self.revalidate_stale()
         query = "SELECT * FROM nodes"
+        if not include_evidence:
+            query = """
+                SELECT nodes.*, latest.observed_at AS latest_source_at,
+                       latest.source_session_id AS latest_source_session_id
+                FROM nodes LEFT JOIN claim_evidence AS latest ON latest.id = (
+                    SELECT id FROM claim_evidence
+                    WHERE claim_kind = 'node' AND claim_id = nodes.id
+                      AND source_state = 'active' AND source_turn_id IS NOT NULL
+                      AND quote_text IS NOT NULL
+                    ORDER BY observed_at DESC, id DESC LIMIT 1
+                )
+            """
         clauses: list[str] = []
         params: list[object] = []
         if type_ is not None:
@@ -4070,7 +4103,7 @@ class UserModel:
             params.append(mapped_status)
         if clauses:
             query += " WHERE " + " AND ".join(clauses)
-        query += " ORDER BY id"
+        query += " ORDER BY nodes.id"
         with self._connect() as connection:
             rows = connection.execute(query, tuple(params)).fetchall()
             if include_evidence:
@@ -4655,6 +4688,11 @@ class UserModel:
                     )
                     if current_ids != sorted(str(item) for item in expected_evidence_ids):
                         return False
+                # Older archives counted quote spans. Recheck the floor under the write lease.
+                self._refresh_counts(connection, claim_kind, claim_id)
+                row = connection.execute(
+                    f"SELECT * FROM {table} WHERE id = ?", (claim_id,)
+                ).fetchone()
                 claim = dict(row)
                 if not self.is_eligible(claim):
                     return False
@@ -4670,7 +4708,7 @@ class UserModel:
                     ).fetchone()
                     if event is not None:
                         details = json.loads(str(event["details_json"]))
-                        if int(details.get("evidence_count", -1)) == int(
+                        if int(details.get("evidence_count", -1)) >= int(
                             row["n_auditable_occurrences"]
                         ):
                             return False
@@ -4735,14 +4773,12 @@ class UserModel:
         if event is None:
             return True
         details = json.loads(str(event["details_json"]))
-        if int(details.get("evidence_count", -1)) != int(
-            claim["n_auditable_occurrences"]
-        ):
-            return True
         if "evidence_ids" in details:
             recorded_ids = [str(item) for item in details["evidence_ids"]]
             return recorded_ids != current_ids
-        return False
+        return int(details.get("evidence_count", -1)) != int(
+            claim["n_auditable_occurrences"]
+        )
 
     def mark_distillation_graduated(
         self,
@@ -5551,6 +5587,36 @@ class UserModel:
         self.reload_tombstone_key()
 
 
+def render_walk_block(assembled: GraphContext) -> str:
+    """Keep the source date and interpretation with the claims under clipping."""
+    by_id = {
+        node["id"]: node
+        for section in ("identity", "preferences", "goals", "threads")
+        for node in assembled[section]
+    }
+    lines: list[str] = []
+    for node in assembled["walk_nodes"]:
+        if node["id"] in by_id:
+            continue
+        by_id[node["id"]] = node
+        observed = node.get("latest_source_at")
+        stamp = f"[{observed[:10]}] " if observed else ""
+        lines.append(f"- {stamp}({node['status']}) {node['statement']}")
+    for edge in assembled["walk_edges"]:
+        src = by_id.get(edge["src"])
+        dst = by_id.get(edge["dst"])
+        if src is not None and dst is not None:
+            lines.append(
+                f"- {src['statement']} - {edge['statement']} -> {dst['statement']}"
+            )
+    if not lines:
+        return ""
+    return (
+        "Past as of dates shown. No pending plans implied. Honor corrections.\n"
+        + "\n".join(lines)
+    )
+
+
 def render_context(assembled: GraphContext) -> str | None:
     """Render role-separated graph context without making episodic claims truth."""
     sections = (
@@ -5564,7 +5630,6 @@ def render_context(assembled: GraphContext) -> str | None:
     ):
         return None
     parts = ["# Confirmed and evidence-gated knowledge about the user"]
-    seen: set[int] = set()
     for heading, nodes in sections:
         if not nodes:
             continue
@@ -5573,26 +5638,9 @@ def render_context(assembled: GraphContext) -> str | None:
             + ":\n"
             + "\n".join(f"- ({node['status']}) {node['statement']}" for node in nodes)
         )
-        seen.update(node["id"] for node in nodes)
-    by_id: dict[int, GraphNode] = {}
-    for _, nodes in sections:
-        for node in nodes:
-            by_id[node["id"]] = node
-    for node in assembled["walk_nodes"]:
-        by_id[node["id"]] = node
-    walk_nodes = [node for node in assembled["walk_nodes"] if node["id"] not in seen]
-    edge_lines: list[str] = []
-    for edge in assembled["walk_edges"]:
-        src = by_id.get(edge["src"])
-        dst = by_id.get(edge["dst"])
-        if src is not None and dst is not None:
-            edge_lines.append(
-                f"- {src['statement']} - {edge['statement']} -> {dst['statement']}"
-            )
-    if walk_nodes or edge_lines:
-        lines = [f"- ({node['status']}) {node['statement']}" for node in walk_nodes]
-        lines.extend(edge_lines)
-        parts.append("Relevant now:\n" + "\n".join(lines))
+    walk_block = render_walk_block(assembled)
+    if walk_block:
+        parts.append(walk_block)
     if assembled["never_initiate"]:
         parts.append(
             "Never initiate protected topics unless the current user text explicitly "
@@ -5623,4 +5671,5 @@ __all__ = [
     "boundary_matches",
     "fold_boundary_text",
     "render_context",
+    "render_walk_block",
 ]

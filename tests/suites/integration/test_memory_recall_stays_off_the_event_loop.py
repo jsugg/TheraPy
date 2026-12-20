@@ -387,25 +387,20 @@ class _ScriptedRecall:
 
 
 @pytest.mark.parametrize("failure", ["timeout", "unavailable"])
-def test_a_turn_whose_recall_is_slow_is_answered_in_bound_with_the_previous_note(
+def test_failed_turn_recall_answers_in_bound_without_carrying_over_a_previous_topic(
     monkeypatch: pytest.MonkeyPatch,
     data_dir: Path,
     broad_log: io.StringIO,
     failure: str,
 ) -> None:
-    """(1) The per-turn refresh is bounded too, and failing keeps what the turn had.
-
-    The first typed turn recalls its note; the second's recall cannot answer in
-    time. Its reply is asked within the bound, with the first turn's note, and
-    the log says why. Mutation: no bound on the turn's refresh -> the reply
-    waits out the held recall and carries the late note -> RED.
-    """
     del data_dir
-    first_note = f"{MEMORY_MARKER}\nThey said hello."
+    first_note = f"{MEMORY_MARKER}\nThe garden needs weeding."
+    fresh_note = f"{MEMORY_MARKER}\nTheir piano lesson is on Tuesday."
     recall = _ScriptedRecall(
         {
-            "Hello there.": first_note,
-            "And now?": (
+            "Remember my garden?": first_note,
+            "When is my piano lesson?": fresh_note,
+            "What is seven times eight?": (
                 InferenceUnavailable("socket") if failure == "unavailable" else "hold"
             ),
         }
@@ -417,23 +412,26 @@ def test_a_turn_whose_recall_is_slow_is_answered_in_bound_with_the_previous_note
     asked = _first_reply_messages(monkeypatch)
     waited: list[float] = []
 
-    async def two_turns(handler: _AppMessageHandler, transport: object) -> None:
+    async def three_turns(handler: _AppMessageHandler, transport: object) -> None:
         loop = asyncio.get_running_loop()
 
         async def replies(count: int) -> None:
             while len(asked) < count:
                 await asyncio.sleep(0.01)
 
-        await handler(transport, {"type": "user_text", "text": "Hello there."}, "c")
+        await handler(transport, {"type": "user_text", "text": "Remember my garden?"}, "c")
         await asyncio.wait_for(replies(1), 5.0)
         sent = loop.time()
-        await handler(transport, {"type": "user_text", "text": "And now?"}, "c")
+        await handler(transport, {"type": "user_text", "text": "What is seven times eight?"}, "c")
         await asyncio.wait_for(replies(2), 5.0)
         waited.append(loop.time() - sent)
+        recall.release.set()
+        await handler(transport, {"type": "user_text", "text": "When is my piano lesson?"}, "c")
+        await asyncio.wait_for(replies(3), 5.0)
 
     with finalizing_runner(5.0) as scenario_runner:
         try:
-            _run_bot_with_delivery(monkeypatch, two_turns, runner=scenario_runner)
+            _run_bot_with_delivery(monkeypatch, three_turns, runner=scenario_runner)
         finally:
             recall.release.set()
 
@@ -457,5 +455,7 @@ def test_a_turn_whose_recall_is_slow_is_answered_in_bound_with_the_previous_note
     )
     assert waited, "the second turn was never answered"
     assert waited[0] < 0.3 + 1.0, "the reply waited past the recall bound"
-    assert second_notes == [first_note], "the turn did not keep its previous note"
-    assert [outcome for outcome, _ in turn_recalls] == ["success", failure]
+    assert _memory_notes(asked[0]) == [first_note]
+    assert second_notes == []
+    assert _memory_notes(asked[2]) == [fresh_note]
+    assert [outcome for outcome, _ in turn_recalls] == ["success", failure, "success"]
