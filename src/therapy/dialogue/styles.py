@@ -104,22 +104,28 @@ def style_switch_note(style: ConversationStyle, language: str | None) -> str:
 _REPLY_GUIDANCE: Final = {
     "en": (
         "For this reply, respond to the newest detail or correction. Skip stock reactions and "
-        "avoid reusing your last opener or question. Save farewells for when the user leaves. Honor requests "
-        "to repeat. Safety and reply language come first.",
+        "avoid reusing your last opener or question. If the user only asks to switch languages, "
+        "reply with one brief acknowledgment only. Do not translate the previous "
+        "question unless asked. Save farewells for when the user leaves. "
+        "Honor requests to repeat. Safety and reply language come first.",
         "You repeated an opening or ending. Break the pattern by going straight to the point.",
         "You just asked two questions in a row. Let a direct answer stand if you can.",
     ),
     "es": (
         "En esta respuesta, atiende al detalle o la corrección más reciente. Evita las frases "
-        "hechas y repetir el último inicio o pregunta. Despídete solo si la persona se va. "
+        "hechas y repetir el último inicio o pregunta. Si solo pide cambiar de idioma, "
+        "responde únicamente con una confirmación breve. No traduzcas la pregunta "
+        "anterior salvo que te lo pida. Despídete solo si la persona se va. "
         "Repite si te lo pide. La seguridad y el idioma de respuesta tienen prioridad.",
         "Repetiste el inicio o el cierre. Rompe ese patrón y ve al grano.",
         "Ya hiciste dos preguntas seguidas. Si puedes, basta con responder directamente.",
     ),
     "pt": (
         "Nesta resposta, considere o detalhe ou a correção mais recente. Evite frases prontas "
-        "e repetir a última abertura ou pergunta. Só se despeça se a pessoa for embora. Repita se ela "
-        "pedir. A segurança e o idioma da resposta têm prioridade.",
+        "e repetir a última abertura ou pergunta. Se a pessoa só pedir para mudar de idioma, "
+        "responda apenas com uma confirmação breve. Não traduza a pergunta anterior "
+        "sem um pedido explícito. Só se despeça se ela for embora. Repita se ela pedir. "
+        "A segurança e o idioma da resposta têm prioridade.",
         "Você repetiu o início ou o fim. Quebre esse padrão e vá direto ao ponto.",
         "Você já fez duas perguntas seguidas. Se puder, basta responder diretamente.",
     ),

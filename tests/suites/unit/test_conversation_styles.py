@@ -28,6 +28,23 @@ PRECEDENCE = "# Boundaries and # Language always take precedence over style."
 TRUSTED_PERSON = "telling someone they trust can"
 
 
+@pytest.mark.parametrize(
+    ("language", "guidance"),
+    [
+        ("en", "only asks to switch languages"),
+        ("pt", "só pedir para mudar de idioma"),
+        ("es", "solo pide cambiar de idioma"),
+    ],
+)
+def test_language_switch_after_a_question_does_not_invite_a_second_asking(
+    language: str, guidance: str,
+) -> None:
+    history = [{"role": "assistant", "content": "Já sabe o que vai jantar?"}]
+    cue = recent_reply_note(history, language)
+    assert cue is not None
+    assert guidance in cue[1]
+
+
 def test_variety_prompt_uses_only_recent_reply_structure_and_no_transcript_words() -> None:
     history: list[object] = [
         {"role": "system", "content": "No copies of this."},
