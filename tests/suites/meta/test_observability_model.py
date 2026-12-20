@@ -72,7 +72,7 @@ def test_route_manifest_is_well_formed() -> None:
     # A tripwire, not a specification: adding a route is fine, adding one
     # *without* classifying it is not (test_route_policy pins that). Bump it
     # deliberately so a route can never appear by accident.
-    assert len(routes) == 76
+    assert len(routes) == 78
     assert next(route for route in routes if route.name == "delete_account").mutation_audit
     names = [route.name for route in routes]
     assert len(set(names)) == len(names), "duplicate route names"
