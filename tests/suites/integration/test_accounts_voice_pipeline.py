@@ -30,7 +30,8 @@ from therapy.voice.fence import DEFAULT_ACCOUNT_ID, session_owner
 pytestmark = pytest.mark.integration
 
 OWNER_MARK = "Owner-only secret Zanzibar"
-MEMBER_SAYS = "Hola, soy la invitada."
+OWNER_PREFERENCE = "Give me one question at a time."
+RECALL_REQUEST = "What do you remember about Zanzibar?"
 
 
 def _seed_owner(root: Path) -> None:
@@ -40,6 +41,7 @@ def _seed_owner(root: Path) -> None:
     store.add_turn(session, "assistant", "text", "en", f"{OWNER_MARK} reply")
     model = UserModel(root)
     assert model.add_user_statement("pattern", f"{OWNER_MARK} pattern.") is not None
+    assert model.add_user_statement("preference", OWNER_PREFERENCE) is not None
 
 
 def _rows(root: Path) -> list[tuple[str, str, str]]:
@@ -94,41 +96,45 @@ def _call_as(
     return contexts, owners, readings_for
 
 
+@pytest.mark.parametrize("said", ["Hola, soy la invitada.", RECALL_REQUEST])
 def test_an_invited_accounts_spoken_turn_is_stored_in_its_own_root_alone(
-    monkeypatch: pytest.MonkeyPatch, data_dir: Path, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, tmp_path: Path, said: str
 ) -> None:
     _seed_owner(data_dir)
     owner_before = root_state(data_dir)
     member_root = tmp_path / "accounts" / "member"
 
     contexts, owners, readings_for = _call_as(
-        monkeypatch, account_id="member", data_dir=member_root, said=MEMBER_SAYS
+        monkeypatch, account_id="member", data_dir=member_root, said=said
     )
 
     member_rows = _rows(member_root)
-    assert ("user", MEMBER_SAYS) in [(role, text) for _s, role, text in member_rows]
+    assert ("user", said) in [(role, text) for _s, role, text in member_rows]
     assert any(role == "assistant" for _s, role, _t in member_rows)
     assert not any(OWNER_MARK in text for _s, _r, text in member_rows)
     assert root_state(data_dir) == owner_before
     assert contexts, "the model was never asked"
     assert not any(OWNER_MARK in context for context in contexts)
+    assert not any(OWNER_PREFERENCE in context for context in contexts)
     assert set(owners) == {"member"}
     assert readings_for == [member_root]
 
 
+@pytest.mark.parametrize(("said", "recall_pattern"), [("I am back.", False), (RECALL_REQUEST, True)])
 def test_the_owners_spoken_turn_still_recalls_his_own_memory(
-    monkeypatch: pytest.MonkeyPatch, data_dir: Path, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, tmp_path: Path, said: str, recall_pattern: bool
 ) -> None:
     _seed_owner(data_dir)
     member_root = tmp_path / "accounts" / "member"
     member_root.mkdir(parents=True)
 
     contexts, owners, readings_for = _call_as(
-        monkeypatch, account_id=DEFAULT_ACCOUNT_ID, data_dir=None, said="I am back."
+        monkeypatch, account_id=DEFAULT_ACCOUNT_ID, data_dir=None, said=said
     )
 
-    assert any(OWNER_MARK in context for context in contexts)
-    assert ("user", "I am back.") in [(role, text) for _s, role, text in _rows(data_dir)]
+    assert any(OWNER_PREFERENCE in context for context in contexts)
+    assert any(OWNER_MARK in context for context in contexts) is recall_pattern
+    assert ("user", said) in [(role, text) for _s, role, text in _rows(data_dir)]
     assert _rows(member_root) == []
     assert set(owners) == {DEFAULT_ACCOUNT_ID}
     assert readings_for == [None]
