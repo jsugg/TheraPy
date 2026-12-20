@@ -1,4 +1,7 @@
+from io import BytesIO
+
 import pytest
+from PIL import Image, ImageStat
 from playwright.sync_api import Page, Route, expect
 
 from tests.suites.dom.conftest import STATIC
@@ -8,19 +11,38 @@ from tests.suites.dom.test_holiday_portraits import dom_browser as dom_browser
 pytestmark = pytest.mark.dom
 
 
+def _halo(page: Page, ms: int) -> float:
+    page.locator(".launch").evaluate("""(el, ms) => {
+      for (const a of el.getAnimations({subtree: true})) {
+        a.pause();
+        a.currentTime = ms;
+      }
+    }""", ms)
+    box = page.locator(".launch-mark").bounding_box()
+    assert box is not None
+    strip = page.screenshot(clip={"x": box["x"] + 20, "y": box["y"] - 24, "width": 80, "height": 20})
+    return ImageStat.Stat(Image.open(BytesIO(strip)).convert("L")).mean[0]
+
+
+def _installed_page(page: Page, *, pause: bool = False) -> None:
+    css = (STATIC / "styles.css").read_text().replace(
+        "@media (display-mode: standalone), (display-mode: fullscreen), (display-mode: minimal-ui)", "@media all",
+    )
+    if pause:
+        css += ".launch, .launch::before { animation-play-state: paused !important; }"
+    html = (STATIC / "index.html").read_text().split('<script src="/ui/toast.js">')[0]
+    html += '<script src="/ui/account-gate.js"></script></body></html>'
+    page.route(ORIGIN, lambda route: route.fulfill(content_type="text/html", body=html))
+    page.route("**/styles.css", lambda route: route.fulfill(content_type="text/css", body=css))
+
+
 @pytest.mark.parametrize(("width", "reduced"), [(320, False), (390, True), (414, False)])
 def test_launch_during_account_check(static_page: Page, width: int, reduced: bool) -> None:
     page = static_page
     page.set_viewport_size({"width": width, "height": 800})
     page.emulate_media(reduced_motion="reduce" if reduced else "no-preference")
     held: list[Route] = []
-    css = (STATIC / "styles.css").read_text().replace(
-        "@media (display-mode: standalone), (display-mode: fullscreen), (display-mode: minimal-ui)", "@media all",
-    )
-    html = (STATIC / "index.html").read_text().split('<script src="/ui/toast.js">')[0]
-    html += '<script src="/ui/account-gate.js"></script></body></html>'
-    page.route(ORIGIN, lambda route: route.fulfill(content_type="text/html", body=html))
-    page.route("**/styles.css", lambda route: route.fulfill(content_type="text/css", body=css))
+    _installed_page(page)
     page.route("**/api/auth/me", lambda route: held.append(route))
     page.goto(ORIGIN)
     expect(page.locator("html")).to_have_class("therapy-covered")
@@ -41,12 +63,41 @@ def test_launch_during_account_check(static_page: Page, width: int, reduced: boo
         assert 0.15 < levels[1] - levels[0] < 0.6
         assert abs(levels[0] - levels[2]) < 0.01
     assert mark.evaluate("el => getComputedStyle(el).transform") == "none"
+    start = _halo(page, 0)
+    rise = _halo(page, 450) - start
+    if reduced:
+        assert abs(rise) < 1
+    else:
+        assert 8 < rise < 50
+    glow = page.evaluate_handle("""() => document.getAnimations().find(a => a.animationName === 'launch-glow')""")
     assert len(held) == 1
     locked = width == 414
     held[0].fulfill(json={"mode": "required", "signed_in": True, "pin_set": True, "locked": locked})
+    if not locked and not reduced:
+        page.wait_for_function("TherapyAccountGate.settled")
+        assert page.evaluate("glow => document.getAnimations().includes(glow)", glow)
     expect(page.locator(".launch")).to_be_hidden(timeout=1000)
     if locked:
         expect(page.locator("#therapy-lock")).to_be_visible()
         expect(page.locator("#mic")).to_be_hidden()
     else:
         expect(page.locator("#mic")).to_be_visible()
+
+
+def test_fast_unlock_still_shows_the_first_glow(static_page: Page) -> None:
+    page = static_page
+    page.set_viewport_size({"width": 390, "height": 844})
+    _installed_page(page, pause=True)
+    page.route("**/api/auth/me", lambda route: route.fulfill(
+        json={"mode": "required", "signed_in": True, "pin_set": True, "locked": False},
+    ))
+    page.goto(ORIGIN)
+    page.wait_for_function("TherapyAccountGate.settled")
+    expect(page.locator("#mic")).to_be_visible()
+    first = _halo(page, 0)
+    rise = _halo(page, 300) - first
+    assert 8 < rise < 50
+    expect(page.locator(".launch-mark")).to_be_visible()
+    assert page.locator(".launch").evaluate("el => Number(getComputedStyle(el).opacity)") > 0.8
+    _halo(page, 800)
+    expect(page.locator(".launch")).to_be_hidden()

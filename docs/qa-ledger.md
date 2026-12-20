@@ -6,6 +6,12 @@ Defects that reached the owner, the test added for each one, and the review chec
 
 The drawer fetched the closed conversation before the worker reopened it. The title, Active label and End button stayed stale until the next open. The card also captured taps on End. `test_sessions.py` checks both response orders, a first exchange, a pending rename and the actual finalize and disconnect requests. Review a return from another app with the drawer open, keep a search scrolled during reconnect, then tap End on this conversation and on one live elsewhere. Only the matching peer should disconnect.
 
+## 2026-12-20 — Android appeared to jump from a still icon straight to chat
+
+Android draws the icon-only frame before the web page paints. The installed worker fetched both render-blocking stylesheets again despite having verified copies. On the web splash, luminance above the mark changed by only about 1/255 in 450 ms. A fast account check ended the glow and cleared the splash within 240 ms.
+
+`test_launch_pending.py` now samples rendered pixels during slow and immediate sign-in and checks that the glow continues across the handoff. `ui-offline-shell.test.cjs` checks that release-pinned styles use the installed cache and reject a different release. Review an installed Android cold launch from the home screen through chat, with fast and slow connections and reduced motion. Distinguish the system icon from the frame with the TheraPy name.
+
 ## 2026-12-19 — Refresh reported an active message or call on an idle phone
 
 An update that took longer than three seconds to activate produced the call warning and left the old page open even after activation succeeded. A silent WebRTC track could also block refresh because the audio element fires play on connection. The screenshot alone cannot identify which condition occurred on the phone.

@@ -168,7 +168,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
 
   function init() {
     if (state.initPromise) return state.initPromise;
-    if (!window.TherapyAccountGate) document.querySelector(".launch")?.removeAttribute("data-launch-pending");
+    if (!window.TherapyAccountGate) document.querySelector(".launch")?.removeAttribute("data-launch");
 
     setPresence("offline");
     setupSchemeListener();

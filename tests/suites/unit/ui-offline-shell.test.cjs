@@ -327,3 +327,24 @@ test("the voice outbox stays pending from an upload through retry backoff", asyn
     outbox.close();
   }
 });
+
+test("an installed launch paints from its verified styles before the network responds", async () => {
+  const version = "d".repeat(64);
+  const calls = [];
+  const probe = worker({ version, fetch: async (request) => {
+    calls.push(request.url);
+    return asset("network", version);
+  } });
+  for (const path of ["/ui/tokens.css", "/styles.css"]) {
+    probe.active.set(path, asset("installed", version));
+    const response = await probe.request("/_shell/" + version + path, "no-cors");
+    assert.equal(await response.text(), "installed");
+  }
+  assert.deepEqual(calls, []);
+  probe.active.set("/styles.css", asset("wrong", "previous"));
+  const url = "/_shell/" + version + "/styles.css";
+  assert.equal(await (await probe.request(url, "no-cors")).text(), "network");
+  assert.equal(await (await probe.request("/styles.css", "no-cors")).text(), "network");
+  assert.equal(probe.request("/_shell/" + "e".repeat(64) + "/styles.css", "no-cors"), undefined);
+  assert.equal(calls.length, 2);
+});
