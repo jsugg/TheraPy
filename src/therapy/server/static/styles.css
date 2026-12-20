@@ -2963,11 +2963,12 @@ html.focus-active {
     background:
       radial-gradient(circle 77px at calc(50% - 2px) calc(50% - 3px),
         #2C3E39, #22312D 28%, #172120 58%, #0F1513 84%, var(--ink-000));
-    animation: launch-out min(.24s, var(--dur)) ease-out forwards;
+    animation: launch-out .72s ease-in-out forwards;
   }
+  .launch::before { animation: launch-light .72s ease-out both; }
   /* A script failure must still let the splash clear. */
-  .launch[data-launch-pending] { animation: launch-fallback .24s ease-out 12s forwards; }
-  .launch[data-launch-pending]::before { animation: launch-glow 4s ease-in-out 3; }
+  .launch[data-launch="pending"] { animation: launch-fallback .24s ease-out 12s forwards; }
+  .launch[data-launch]::before { animation: launch-glow 4s ease-in-out 3; }
 }
 /* Grain dithers the dark gradient, which otherwise bands into rings. */
 .launch::before {
@@ -2982,7 +2983,8 @@ html.focus-active {
   translate: -50% -50%;
   background:
     url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 .12 0 0 0 -.02'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E"),
-    radial-gradient(circle 84px at 58% 41%, rgb(150 96 56 / .2), transparent),
+    radial-gradient(circle 78px at 58% 41%, rgb(222 154 89 / .24), transparent),
+    radial-gradient(circle 162px, rgb(113 185 162 / .48), transparent),
     radial-gradient(closest-side, rgb(44 62 57 / .5), rgb(23 33 32 / .3) 45%, transparent);
   mask-image: radial-gradient(closest-side, #000 55%, transparent);
 }
@@ -2995,14 +2997,22 @@ html.focus-active {
   font: 400 1.875rem/1 var(--font-display);
   letter-spacing: .02em;
 }
-@keyframes launch-out { to { opacity: 0; visibility: hidden; } }
+@keyframes launch-out {
+  0%, 30% { opacity: 1; }
+  100% { opacity: 0; visibility: hidden; }
+}
 @keyframes launch-fallback { to { opacity: 0; visibility: hidden; } }
+@keyframes launch-light {
+  from { opacity: .55; transform: scale(.72); }
+  to { opacity: .98; transform: scale(1.18); }
+}
 @keyframes launch-glow {
-  0%, 100% { opacity: .55; }
-  50% { opacity: .98; }
+  0%, 100% { opacity: .55; transform: scale(.72); }
+  16% { opacity: .92; transform: scale(1.06); }
+  50% { opacity: .98; transform: scale(1.18); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .launch[data-launch-pending]::before { animation: none; }
+  .launch::before, .launch[data-launch]::before { animation: none; }
 }
 
 /* The owner's invites and accounts (ui/owner-accounts.js): a bottom sheet on a

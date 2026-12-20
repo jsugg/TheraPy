@@ -280,6 +280,11 @@ self.addEventListener("fetch", (e) => {
   if (ASSET_DIGESTS && !Object.hasOwn(ASSET_DIGESTS, assetPath) && e.request.mode !== "navigate") return;
 
   e.respondWith((async () => {
+    // Both stylesheets block the first frame. Installation already verified this release's bytes.
+    if (alias && (assetPath === "/styles.css" || assetPath === "/ui/tokens.css")) {
+      const installed = await caches.open(CACHE).then((cache) => cache.match(assetPath)).catch(() => null);
+      if (matchesManifest(installed)) return installed;
+    }
     let response;
     try {
       response = await fetch(e.request, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });

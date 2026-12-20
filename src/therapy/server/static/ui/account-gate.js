@@ -41,7 +41,7 @@
   const COVERED = "therapy-covered";
   const coverStyle = document.createElement("style");
   coverStyle.textContent =
-    "html." + COVERED + " body > :not(.launch[data-launch-pending]):not([data-therapy-gate]):not([data-therapy-onboarding]):not(#crisis-resources[open]){visibility:hidden!important}" +
+    "html." + COVERED + " body > :not(.launch[data-launch=pending]):not([data-therapy-gate]):not([data-therapy-onboarding]):not(#crisis-resources[open]){visibility:hidden!important}" +
     "[data-therapy-gate]{position:fixed;inset:0;z-index:2147483647;box-sizing:border-box;display:flex;" +
     "flex-direction:column;gap:1rem;width:100%;height:100%;max-width:none;max-height:none;margin:0;border:0;" +
     "padding:calc(1.5rem + env(safe-area-inset-top,0px)) max(1.5rem,env(safe-area-inset-right,0px))" +
@@ -857,7 +857,7 @@
       response = null;
     }
     await domReady();
-    document.querySelector(".launch")?.removeAttribute("data-launch-pending");
+    document.querySelector(".launch")?.setAttribute("data-launch", "ready");
     if (accountTransition || epoch !== lockEpoch) return;
     if (response && response.status === 401) return signIn();
     // A server without the account routes runs with accounts off: today's app.
