@@ -132,6 +132,7 @@ from tests.utils.voice_pipeline_scenario import ScenarioRunner, finalizing_runne
 from therapy import write_fence
 from therapy.dialogue import text_turn
 from therapy.dialogue.responder import Message
+from therapy.dialogue.styles import recent_reply_note
 from therapy.dialogue.text_turn import TextTurnResult, TextTurnService
 from therapy.inference.supervisor import InferenceSupervisor
 from therapy.integrations.pipecat import pipeline, runtime
@@ -24180,6 +24181,12 @@ def test_provider_history_across_typed_and_claimed_voice_ingress(
     exercise_context_identity_ingress(monkeypatch, case)
 
 
+def _reply_cue(*answers: str) -> tuple[str, str]:
+    cue = recent_reply_note([{"role": "assistant", "content": answer} for answer in answers], "en")
+    assert cue is not None
+    return ("system", cue[1])
+
+
 def exercise_recognized_recovery_projection(monkeypatch: pytest.MonkeyPatch, timing: str) -> None:
     """Observe the real recognized scheduler and the next typed reply through drain."""
     from therapy.voice.fence import session_owner
@@ -24393,7 +24400,7 @@ def exercise_recognized_recovery_projection(monkeypatch: pytest.MonkeyPatch, tim
         assert request.messages == (
             *request.messages[:1], ("system", pipeline.resume_note()),
             ("user", typed), ("assistant", historical_reply),
-            ("system", memory_note), ("user", words),
+            _reply_cue(historical_reply), ("system", memory_note), ("user", words),
         )
         intake = _intake(turn)
         assert intake is not None
@@ -24435,7 +24442,7 @@ def exercise_recognized_recovery_projection(monkeypatch: pytest.MonkeyPatch, tim
     header = recovered.messages[:1] if older else (recovered.messages[0], ("system", pipeline.resume_note()))
     assert recovered.messages == (
         *header, *tail, ("user", typed), ("assistant", historical_reply),
-        ("system", memory_note), ("user", words),
+        _reply_cue(historical_reply), ("system", memory_note), ("user", words),
     ), (
         "recovery reconciled history outside its rebuilt tail"
         if capped else "recognized recovery target was not last at the provider"
@@ -24445,6 +24452,7 @@ def exercise_recognized_recovery_projection(monkeypatch: pytest.MonkeyPatch, tim
     assert later.messages == (
         *header, *chronological,
         ("assistant", _you_said(words)),
+        _reply_cue(historical_reply, _you_said(words)),
         ("system", pipeline.language_switch_note("en")),
         ("system", pipeline.plain_text_reply_note("en")),
         ("user", typed),
@@ -24647,7 +24655,7 @@ def exercise_recognized_recovery_recording_ownership(monkeypatch: pytest.MonkeyP
     old_reply, new_reply = _you_said(old_words), _you_said(new_words)
     assert recovered.messages == (
         *header,
-        *((("user", new_words), ("assistant", new_reply)) if not recovery_first else ()),
+        *((("user", new_words), ("assistant", new_reply), _reply_cue(new_reply)) if not recovery_first else ()),
         ("user", old_words),
     )
     # The fresh recording can emit its system notes while recovery commits.
@@ -24657,7 +24665,8 @@ def exercise_recognized_recovery_recording_ownership(monkeypatch: pytest.MonkeyP
     assert recorded.messages[-1] == ("user", new_words)
     between = recorded.messages[3:-1]
     expected_middle = (
-        ((("assistant", old_reply), *notes), (*notes, ("assistant", old_reply)))
+        ((("assistant", old_reply), _reply_cue(old_reply), *notes),
+         (*notes, ("assistant", old_reply), _reply_cue(old_reply)))
         if recovery_first else (notes,)
     )
     assert between in expected_middle
@@ -25048,11 +25057,12 @@ def exercise_unnamed_speech_identity(monkeypatch: pytest.MonkeyPatch, case: str)
     else:
         assert admitted[0] is None
         leading = (
-            (*persona, ("system", pipeline.resume_note()), *prior, *speech_notes)
+            (*persona, ("system", pipeline.resume_note()), *prior, _reply_cue(earlier_answer), *speech_notes)
             if case == "current" else (*persona, *speech_notes)
         )
         discovered = prior if case == "healthy" else prior[1:] if case == "external-unnamed" else ()
-        assert first.messages == (*leading, *discovered, ("user", words)), (
+        guidance = (_reply_cue(earlier_answer),) if discovered else ()
+        assert first.messages == (*leading, *discovered, *guidance, ("user", words)), (
             "older dialogue followed the just-committed unnamed utterance"
         )
         if case in {"healthy", "current", "external-unnamed"}:
@@ -25082,11 +25092,13 @@ def exercise_unnamed_speech_identity(monkeypatch: pytest.MonkeyPatch, case: str)
         assert errors == [generation for generation in admitted[1:] for _ in range(attempts)]
         recovered_history = (
             *persona, *speech_notes, ("user", words), ("assistant", _you_said(words)), *prior,
-            ("user", recovered),
         )
-        assert recognized.messages == recovered_history
+        assert recognized.messages == (
+            *recovered_history, _reply_cue(_you_said(words), earlier_answer), ("user", recovered),
+        )
         assert following.messages == (
-            *recovered_history, ("assistant", _you_said(recovered)), *typed_notes, ("user", typed),
+            *recovered_history, ("user", recovered), ("assistant", _you_said(recovered)),
+            _reply_cue(_you_said(words), earlier_answer, _you_said(recovered)), *typed_notes, ("user", typed),
         ), "recovery duplicated the local unnamed row in the next typed prompt"
         expected_answers.extend((_you_said(recovered), _you_said(typed)))
     elif not typed_first:
@@ -25403,7 +25415,8 @@ def exercise_reconnect_courtesy_speech_ownership(monkeypatch: pytest.MonkeyPatch
             assert len(dispatched) == 2
             assert dispatched[1].boundary == ()
             assert dispatched[1].messages == (
-                *header, ("user", old_words), *notes, ("assistant", old_reply), ("user", fresh_words),
+                *header, ("user", old_words), *notes, ("assistant", old_reply),
+                _reply_cue(old_reply), ("user", fresh_words),
             )
             ids.append(None)
     assert outgoing == ids
