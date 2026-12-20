@@ -1031,6 +1031,10 @@ function renderSessionFrame(msg) {
     msg.persona,
     msg.voice_intakes || [],
   );
+  // The list may have read the previous end time before the worker reopened this session.
+  if (msg.session_id && msg.session_id === openSessionId && window.Sessions?.isOpen()) {
+    void window.Sessions.refresh({ background: true });
+  }
   return true;
 }
 

@@ -8418,7 +8418,7 @@ async function endConversation() {
     resetTranscript();
     Toast.show({ message: I18n.t("conversationEnded"), duration: 4000 });
     await refreshConnectLabel();
-    await window.Sessions?.refresh();
+    await window.Sessions?.refresh({ endedId: finalizedSessionId ?? endedScreenSessionId });
   } catch (error) {
     console.error("[end conversation failed]", error);
     const message = I18n.t("requestFailed");

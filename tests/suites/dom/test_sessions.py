@@ -349,3 +349,184 @@ def test_undo_while_another_delete_sheet_is_open_keeps_focus_on_the_sheet(
     app.page.keyboard.press("Escape")
     expect(sheet).to_be_hidden()
     expect(app.page.get_by_role("complementary", name="Conversations")).to_be_visible()
+
+
+def _new_exchange(app: AppHarness) -> None:
+    app.api["/api/voice/disconnect"] = {"disconnected": True}
+    app.answer_once("/api/offer", {**app.api["/api/offer"], "session_id": None})
+    _open_list(app, [_session("old")])
+    app.page.locator("#session-new").click()
+    app.await_connection_attempt()
+    app.drive("connected")
+    app.open_channel()
+    app.receive({"type": "session", "session_id": "new", "turns": []})
+    app.type_message("Opening words")
+    assert any(m.get("type") == "user_text" for m in app.sent())
+    for role, text in [("user", "Opening words"), ("assistant", "Welcome back")]:
+        app.receive({"type": "transcript", "session_id": "new", "role": role, "text": text})
+    expect(app.page.locator("#chat")).to_contain_text("Welcome back")
+
+
+def _expect_active(app: AppHarness) -> None:
+    card = app.page.locator(".session-row[data-session-id='new'] .session-card")
+    expect(card.locator(".session-active")).to_have_text("Active", timeout=1500)
+    end = card.get_by_role("button", name="End conversation")
+    expect(end).to_have_text("End")
+    expect(app.page.locator(".session-row[data-session-id='old'] .session-end")).to_have_count(0)
+    assert card.evaluate(
+        """card => {
+            const bounds = card.getBoundingClientRect();
+            return [...card.querySelectorAll('.session-active, .session-end')].every(el => {
+                const box = el.getBoundingClientRect();
+                return box.width && box.height && box.left >= bounds.left && box.right <= bounds.right
+                    && box.top >= bounds.top && box.bottom <= bounds.bottom;
+            });
+        }"""
+    )
+
+
+@pytest.mark.parametrize("width", [320, 360, 390, 414])
+def test_the_first_list_after_an_exchange_keeps_the_live_row_actionable(
+    app: AppHarness, width: int,
+) -> None:
+    app.page.set_viewport_size({"width": width, "height": 844})
+    _new_exchange(app)
+    row = _session("new", title="Opening words", preview="Welcome back", turn_count=2, ended_at=None)
+    app.break_endpoint("/api/sessions/new/finalize", 409)
+    _open_list(app, [row, _session("old")])
+    _expect_active(app)
+    # Finalization is asynchronous. The next list can still have a null end time.
+    with (
+        app.page.expect_request("**/api/voice/disconnect?*", timeout=2500) as request,
+        app.page.expect_request("**/api/sessions/new/finalize", timeout=2000),
+    ):
+        app.page.locator(".session-end").click()
+    assert "pc_id=test-pc" in request.value.url
+    expect(app.page.locator("#chat")).not_to_contain_text("Welcome back")
+    expect(app.page.locator(".session-end")).to_have_count(0)
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_reconnecting_updates_the_already_open_list(app: AppHarness, late: bool) -> None:
+    _new_exchange(app)
+    app.hang("/api/offer")
+    with app.page.expect_request("**/api/offer?*") as request:
+        app.page.evaluate(
+            """async () => {
+                for (const hidden of [true, false]) {
+                    Object.defineProperty(document, "hidden", {configurable: true, value: hidden});
+                    Object.defineProperty(document, "visibilityState", {
+                        configurable: true, value: hidden ? "hidden" : "visible",
+                    });
+                    document.dispatchEvent(new Event("visibilitychange"));
+                    await hiddenPageDisconnect;
+                }
+            }"""
+        )
+    assert "session=new" in request.value.url
+    page = app.page
+    others = [_session(f"old-{n}") for n in range(12)]
+    row = _session("new", title="Opening words", turn_count=10)
+    if late:
+        app.hang("/api/sessions")
+        with page.expect_request("**/api/sessions"):
+            page.locator("#history").click()
+        app.hung.discard("/api/sessions")
+    else:
+        _open_list(app, [row, *others])
+        expect(page.locator(".session-title").first).to_have_text("Opening words")
+        page.locator("#session-search").fill("talked")
+        page.wait_for_function("() => !document.querySelector('#session-count').classList.contains('stale')")
+        page.locator("#session-list").evaluate("list => list.scrollTop = 175")
+    expect(page.locator(".session-end")).to_have_count(0)
+    app.api["/api/sessions"] = {
+        "sessions": [{**row, "title": "Generated title", "ended_at": None}, *others],
+    }
+    turns = [
+        {
+            "id": n, "session_id": "new", "role": "user" if n % 2 else "assistant",
+            "modality": "voice", "text": f"Voice message {n}", "language": "en",
+            "has_audio": True, "audio_duration_ms": 2500,
+        }
+        for n in range(1, 11)
+    ]
+    resumed = {"session_id": "new", "resumed": True, "turns": turns}
+    app.answer_held("/api/offer", {**app.api["/api/offer"], **resumed})
+    app.await_connection_attempt()
+    app.drive("connected")
+    app.open_channel()
+    app.receive({"type": "session", **resumed})
+    expect(page.locator("#chat .play-button")).to_have_count(10)
+    _expect_active(app)
+    if late:
+        with page.expect_response("**/api/sessions") as response:
+            app.answer_held("/api/sessions", {"sessions": [row, *others]})
+        response.value.finished()
+        page.evaluate("() => new Promise(resolve => requestAnimationFrame(resolve))")
+    else:
+        expect(page.locator("#session-search")).to_have_value("talked")
+        assert page.locator("#session-list").evaluate("list => list.scrollTop") == 175
+    expect(page.locator(".session-title").first).to_have_text("Generated title", timeout=1500)
+    _expect_active(app)
+    app.screenshot("sessions-resumed", ".session-row[data-session-id='new']")
+
+
+def test_end_on_a_different_device_cannot_hang_up_this_peer(app: AppHarness) -> None:
+    _new_exchange(app)
+    app.break_endpoint("/api/sessions/away/finalize", 409)
+    _open_list(app, [_session("new", ended_at=None), _session("away", ended_at=None)])
+    app.page.locator(".session-row[data-session-id='away'] .session-end").click()
+    warning = app.page.evaluate("() => window.I18n.t('endFailed')")
+    expect(app.page.locator(".toast")).to_contain_text(warning, timeout=1500)
+    expect(app.page.locator("#chat")).to_contain_text("Welcome back")
+
+
+def test_resume_in_the_desktop_rail_keeps_a_rename_in_progress(app: AppHarness) -> None:
+    app.api["/api/sessions"] = {"sessions": [_session("new"), _session("old")]}
+    app.api["/api/offer"] = {**app.api["/api/offer"], "session_id": "new"}
+    app.page.set_viewport_size({"width": 1280, "height": 800})
+    app.attempt_conversation()
+    app.drive("connected")
+    app.open_channel()
+    app.page.locator(".session-card").last.press("F2")
+    field = app.page.locator(".session-rename-input")
+    field.fill("Still typing")
+    app.api["/api/sessions"] = {"sessions": [_session("new", ended_at=None), _session("old")]}
+    with app.page.expect_response("**/api/sessions"):
+        app.receive({"type": "session", "session_id": "new", "resumed": True, "turns": []})
+    app.page.wait_for_function("() => !document.querySelector('#session-list').hasAttribute('aria-busy')")
+    expect(field).to_be_focused(timeout=1500)
+    expect(field).to_have_value("Still typing")
+    app.api["/api/sessions/old"] = {"title": "Still typing"}
+    field.press("Enter")
+    expect(app.page.locator(".session-title").last).to_have_text("Still typing")
+    _expect_active(app)
+
+
+def test_a_pending_list_cannot_undo_an_idle_end(app: AppHarness) -> None:
+    _new_exchange(app)
+    rows = [_session("new", ended_at=None), _session("away", ended_at=None)]
+    _open_list(app, rows)
+    app.hang("/api/sessions")
+    with app.page.expect_request("**/api/sessions"):
+        app.receive({"type": "session", "session_id": "new", "resumed": True, "turns": []})
+    app.api["/api/sessions/away/finalize"] = {"status": "finalizing"}
+    end = app.page.locator(".session-row[data-session-id='away'] .session-end")
+    end.click()
+    expect(end).to_have_count(0)
+    with app.page.expect_response("**/api/sessions") as response:
+        app.answer_held("/api/sessions", {"sessions": rows})
+    response.value.finished()
+    app.page.evaluate("() => new Promise(resolve => requestAnimationFrame(resolve))")
+    expect(end).to_have_count(0, timeout=1000)
+    _expect_active(app)
+
+
+def test_a_failed_resume_does_not_mark_an_ended_conversation_active(app: AppHarness) -> None:
+    app.api["/api/offer"] = {**app.api["/api/offer"], "session_id": "new", "resumed": True}
+    app.attempt_conversation()
+    app.hang("/api/offer")
+    app.drive("failed")
+    _open_list(app, [_session("new")])
+    expect(app.page.locator(".session-title")).to_have_text("Conversation new")
+    expect(app.page.locator(".session-active, .session-end")).to_have_count(0)

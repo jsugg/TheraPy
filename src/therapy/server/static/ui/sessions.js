@@ -11,6 +11,7 @@
     initialized: false,
     open: false,
     sessions: [],
+    refreshSequence: 0,
     archived: readArchived(),
     focusReturn: null,
     contentQuery: "",
@@ -94,23 +95,38 @@
     if (state.focusReturn instanceof HTMLElement) state.focusReturn.focus();
   }
 
-  async function refresh() {
+  function markEnded(id) {
+    const row = state.sessions.find((session) => session.id === id);
+    if (row) row.ended_at ??= new Date().toISOString();
+  }
+
+  async function refresh({ background = false, endedId = null } = {}) {
     if (!state.initialized) return;
+    const sequence = ++state.refreshSequence;
     elements.list.setAttribute("aria-busy", "true");
     try {
       const response = await fetch("/api/sessions");
       if (!response.ok) throw new Error(`Request failed (${response.status})`);
       const payload = await response.json();
+      if (sequence !== state.refreshSequence) return;
       state.sessions = Array.isArray(payload.sessions) ? payload.sessions : [];
+      // The disconnect can return before the finalizer writes the end time.
+      if (endedId) markEnded(endedId);
       const ids = new Set(state.sessions.map((session) => String(session.id)));
       state.archived = new Set([...state.archived].filter((id) => ids.has(id)));
       writeArchived();
+      // Finishing an inline edit renders the list with these rows.
+      if (background && elements.list.querySelector(".session-rename-input")) return;
+      const scrollTop = elements.list.scrollTop;
       render();
+      if (background) elements.list.scrollTop = scrollTop;
     } catch (error) {
+      if (sequence !== state.refreshSequence) return;
       console.error("[session list refresh failed]", error);
+      if (background && state.sessions.length) return;
       elements.list.replaceChildren(empty(String(error.message || error)));
     } finally {
-      elements.list.removeAttribute("aria-busy");
+      if (sequence === state.refreshSequence) elements.list.removeAttribute("aria-busy");
     }
   }
 
@@ -450,7 +466,7 @@
       }
     });
     card.addEventListener("pointerdown", (event) => {
-      if (pointerId !== null) return;
+      if (pointerId !== null || event.target.closest(".session-end")) return;
       pointerId = event.pointerId;
       startX = event.clientX;
       deltaX = 0;
@@ -497,6 +513,7 @@
     const finish = async (commit) => {
       if (settled) return;
       settled = true;
+      session = state.sessions.find((row) => row.id === session.id) ?? session;
       const value = input.value.trim();
       if (commit && value && value !== session.title) {
         const previous = session.title;
@@ -659,12 +676,14 @@
       const response = await fetch(`/api/sessions/${encodeURIComponent(session.id)}/finalize`, {
         method: "POST",
       });
-      if (response.status === 409) {
+      if (response.status === 409 && peerConnectionId && openSessionId === session.id) {
         dispatch("therapy:session-end-live", { sessionId: String(session.id) });
         return;
       }
       if (!response.ok) throw new Error(`Request failed (${response.status})`);
-      session.ended_at = new Date().toISOString();
+      state.refreshSequence++;
+      elements.list.removeAttribute("aria-busy");
+      markEnded(session.id);
       render();
       Toast.show({ message: I18n.t("conversationEnded"), duration: 4000 });
     } catch (error) {
