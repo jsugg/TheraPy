@@ -218,6 +218,7 @@ from therapy.server.schemas import (
     GraphEdgePatch,
     GraphNodePatch,
     InsightSnoozeRequest,
+    ObservationReview,
     ProactivityChannelPatch,
     PushSubscriptionRequest,
     RenameSessionRequest,
@@ -4161,11 +4162,28 @@ def edit_node(node_id: int, body: GraphNodePatch) -> dict[str, object]:
         node_id,
         statement=body.statement,
         never_initiate=body.never_initiate,
+        expected_last_seen=body.expected_last_seen,
     )
     if not ok:
+        if body.expected_last_seen is not None:
+            raise HTTPException(status_code=409, detail="Claim changed or unavailable")
         raise HTTPException(status_code=404, detail="Node not found")
     insights.dismiss_claim("node", node_id)
     return {"node": _model().get_node(node_id)}
+
+
+@app.post("/api/graph/{collection}/{claim_id}/review")
+def review_observation(
+    collection: Literal["nodes", "edges"], claim_id: int, body: ObservationReview
+) -> dict[str, bool]:
+    if not _model().review_observation(
+        "node" if collection == "nodes" else "edge",
+        claim_id,
+        "confirmed" if body.decision == "save" else "rejected",
+        body.statement,
+    ):
+        raise HTTPException(status_code=409, detail="Observation changed or unavailable")
+    return {"ok": True}
 
 
 @app.post("/api/graph/nodes/{node_id}/confirm")
@@ -4215,7 +4233,11 @@ def edit_edge(edge_id: int, body: GraphEdgePatch) -> dict[str, object]:
     """Apply an authoritative owner edit to an edge statement."""
     insights = _insights()
     insights.sync_proposals()
-    if not _model().edit_edge(edge_id, statement=body.statement):
+    if not _model().edit_edge(
+        edge_id, statement=body.statement, expected_last_seen=body.expected_last_seen
+    ):
+        if body.expected_last_seen is not None:
+            raise HTTPException(status_code=409, detail="Claim changed or unavailable")
         raise HTTPException(status_code=404, detail="Edge not found")
     insights.dismiss_claim("edge", edge_id)
     return {"edge": _model().get_edge(edge_id)}

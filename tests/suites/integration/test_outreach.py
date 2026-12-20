@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import secrets
+import sqlite3
 import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -29,6 +30,8 @@ from therapy.dialogue.outreach import (
     WebPushSender,
     answer_payload,
 )
+from therapy.knowledge.insight import InsightService
+from therapy.knowledge.research import ReadingSuggestion, ResearchKB
 from therapy.knowledge.user_model import UserModel
 
 
@@ -322,6 +325,181 @@ def test_greeting_and_digest_surface_pending_insight_locally(tmp_path: Path) -> 
     assert statement in digest_content
     assert len(service.in_app_messages(consume=True)) == 2
     assert service.in_app_messages() == []
+
+
+@pytest.mark.parametrize("channel", ["greeting", "digest", "push"])
+@pytest.mark.parametrize(
+    "withdrawal",
+    [
+        "snooze",
+        "private",
+        "edited",
+        "rejected",
+        "expired",
+        "stale",
+        "boundary",
+        "muted",
+    ],
+)
+def test_withdrawn_reflections_cannot_trigger_outreach(
+    tmp_path: Path, channel: Literal["greeting", "digest", "push"], withdrawal: str
+) -> None:
+    sent: list[str] = []
+    service = ProactivityService(
+        tmp_path,
+        push_sender=lambda sub, payload, *, urgency="normal": sent.append(payload),
+    )
+    _settings(service, channel, quiet_start="00:00", quiet_end="00:00")
+    service.subscribe("https://push.example/owner", "key", "auth")
+    model = service.model
+    claim = _proposal(model, "Café breaks help.")
+    insights = InsightService(model)
+    assert insights.sync_proposals() == 1
+    now = datetime.now(UTC)
+    job = service.enqueue(channel, now, idempotency_key="withdrawn")
+
+    if withdrawal == "snooze":
+        assert insights.snooze(insights.list()[0]["id"])
+    elif withdrawal == "private":
+        assert model.edit_node(claim, never_initiate=True)
+    elif withdrawal == "edited":
+        assert model.edit_node(claim, statement="Walks help.")
+    elif withdrawal == "rejected":
+        assert model.reject_node(claim)
+    elif withdrawal == "expired":
+        with sqlite3.connect(service.db_path) as db:
+            db.execute("UPDATE nodes SET revalidation_due_at = ?", (now.isoformat(),))
+    elif withdrawal == "stale":
+        with sqlite3.connect(service.db_path) as db:
+            db.execute(
+                "UPDATE pending_insights SET statement_snapshot = 'Older wording.'"
+            )
+    elif withdrawal == "boundary":
+        model.add_boundary("never_initiate", "cafe-breaks")
+    else:
+        service.suppress_topic("Café breaks")
+
+    outcome = service.deliver(job, now=now)
+    assert service.in_app_messages() == []
+    assert service.digests() == []
+    assert sent == []
+    assert outcome["state"] == "suppressed"
+    if withdrawal == "snooze":
+        later = now + timedelta(days=8)
+        retry = service.enqueue(channel, later, idempotency_key="after-snooze")
+        assert service.deliver(retry, now=later)["state"] == "delivered"
+        if channel == "push":
+            assert len(sent) == 1
+        elif channel == "digest":
+            assert "Café breaks help." in str(service.digests()[0]["content"])
+        else:
+            assert "Café breaks help." in str(service.in_app_messages()[0]["message"])
+
+
+@pytest.mark.parametrize("withdrawal", ["snooze", "channel"])
+def test_digest_rechecks_reflection_after_reading_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, withdrawal: str
+) -> None:
+    service = ProactivityService(tmp_path, push_sender=_discard_push)
+    _settings(service, "digest", quiet_start="00:00", quiet_end="00:00")
+    _proposal(service.model)
+    insights = InsightService(service.model)
+    assert insights.sync_proposals() == 1
+
+    def withdraw(_research: ResearchKB, _model: UserModel) -> list[ReadingSuggestion]:
+        if withdrawal == "snooze":
+            assert insights.snooze(insights.list()[0]["id"])
+        else:
+            _settings(service, "digest", enabled=False)
+        return []
+
+    monkeypatch.setattr(ResearchKB, "suggest_readings", withdraw)
+    job = service.enqueue("digest", datetime.now(UTC), idempotency_key="race")
+    result = service.deliver(job)
+    if withdrawal == "snooze":
+        assert insights.list()[0]["state"] == "snoozed"
+    else:
+        assert not service.channel_settings("digest")["enabled"]
+    assert service.digests() == []
+    assert service.in_app_messages() == []
+    assert result["state"] == "suppressed"
+
+
+def test_private_edge_endpoint_blocks_outreach(tmp_path: Path) -> None:
+    service = ProactivityService(tmp_path, push_sender=_discard_push)
+    _settings(service, "greeting", quiet_start="00:00", quiet_end="00:00")
+    model = service.model
+    src = model.add_user_statement("goal", "Rest after work.")
+    dst = model.add_user_statement("strategy", "Walk outside.")
+    assert src is not None
+    assert dst is not None
+    edge = None
+    for index in range(3):
+        edge = model.upsert_edge(
+            src, dst, "supports", statement="Walking helps.", session_id=str(index)
+        )
+    assert edge is not None
+    assert model.propose_edge(edge)
+    allowed = service.enqueue("greeting", datetime.now(UTC), idempotency_key="allowed")
+    assert service.deliver(allowed)["state"] == "delivered"
+    assert "Walking helps." in str(service.in_app_messages(consume=True)[0]["message"])
+    assert model.edit_node(dst, never_initiate=True)
+    job = service.enqueue("greeting", datetime.now(UTC), idempotency_key="edge")
+    result = service.deliver(job)
+    assert service.in_app_messages() == []
+    assert result["state"] == "suppressed"
+
+
+@pytest.mark.parametrize("channel", ["push", "digest"])
+@pytest.mark.parametrize("withdrawal", ["private", "unsubscribe"])
+def test_push_rechecks_permission_before_each_device(
+    tmp_path: Path, channel: Literal["push", "digest"], withdrawal: str
+) -> None:
+    model = UserModel(tmp_path)
+    claim = _proposal(model)
+    sent: list[str] = []
+
+    def send(sub: dict[str, object], payload: str, *, urgency: str = "normal") -> None:
+        sent.append(payload)
+        if withdrawal == "private":
+            assert model.edit_node(claim, never_initiate=True)
+        else:
+            for device in devices:
+                service.unsubscribe(device)
+
+    service = ProactivityService(tmp_path, model=model, push_sender=send)
+    devices = [
+        service.subscribe(f"https://push.example/{name}", "key", "auth")
+        for name in ("phone", "tablet")
+    ]
+    _settings(service, "push", quiet_start="00:00", quiet_end="00:00")
+    _settings(service, "digest", quiet_start="00:00", quiet_end="00:00")
+    job = service.enqueue(channel, datetime.now(UTC), idempotency_key="devices")
+    result = service.deliver(job)
+    assert len(sent) == 1
+    assert result["state"] == "delivered"
+    assert result["result"] is not None
+    assert result["result"]["push_subscriptions"] == 1
+
+
+def test_push_topic_alone_cannot_announce_a_snoozed_reflection(tmp_path: Path) -> None:
+    sent: list[str] = []
+    service = ProactivityService(
+        tmp_path,
+        push_sender=lambda sub, payload, *, urgency="normal": sent.append(payload),
+    )
+    _proposal(service.model)
+    insights = InsightService(service.model)
+    assert insights.sync_proposals() == 1
+    assert insights.snooze(insights.list()[0]["id"])
+    _settings(service, "push", quiet_start="00:00", quiet_end="00:00")
+    service.subscribe("https://push.example/owner", "key", "auth")
+    job = service.enqueue(
+        "push", datetime.now(UTC), idempotency_key="topic", topic="meetings"
+    )
+    outcome = service.deliver(job)
+    assert sent == []
+    assert outcome["state"] == "suppressed"
 
 
 def test_external_delivery_retries_are_bounded_and_idempotent(tmp_path: Path) -> None:

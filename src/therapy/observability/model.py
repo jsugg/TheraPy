@@ -292,6 +292,7 @@ HTTP_ROUTE_MANIFEST: list[RoutePolicy] = [
     RoutePolicy("GET", "/api/graph/nodes/{node_id}", "node_detail"),
     RoutePolicy("GET", "/api/graph/edges/{edge_id}", "edge_detail"),
     RoutePolicy("PATCH", "/api/graph/nodes/{node_id}", "edit_node"),
+    RoutePolicy("POST", "/api/graph/{collection}/{claim_id}/review", "review_observation"),
     RoutePolicy("POST", "/api/graph/nodes/{node_id}/confirm", "confirm_node"),
     RoutePolicy("POST", "/api/graph/nodes/{node_id}/reject", "reject_node"),
     RoutePolicy(

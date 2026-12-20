@@ -492,3 +492,46 @@ def test_boundary_preview_api_stale_count_409_and_needs_revalidation_confirm_api
     reconfirmed = client.post(f"/api/graph/nodes/{thread_id}/confirm")
     assert reconfirmed.status_code == 200, reconfirmed.text
     assert reconfirmed.json()["node"]["status"] == "confirmed"
+
+
+@pytest.mark.parametrize(
+    ("decision", "status"), [("save", "confirmed"), ("decline", "rejected")]
+)
+def test_review_only_the_observation_shown(
+    data_dir: Path, client: HttpTestClient, decision: str, status: str
+) -> None:
+    model = UserModel(data_dir)
+    statement = "Runs on Tuesdays."
+    node = model.upsert_node("pattern", statement)
+    path = f"/api/graph/nodes/{node}/review"
+    body = {"decision": decision, "statement": statement}
+    assert client.post(path, json={**body, "statement": "Old"}).status_code == 409
+    assert client.post(path, json=body).status_code == 200
+    assert client.get(f"/api/graph/nodes/{node}").json()["node"]["status"] == status
+    assert client.post(path, json=body).status_code == 409
+
+
+@pytest.mark.parametrize("collection", ["nodes", "edges"])
+def test_deferred_edit_cannot_replace_a_newer_decision(
+    data_dir: Path, client: HttpTestClient, collection: str
+) -> None:
+    model = UserModel(data_dir)
+    statement = "My morning routine."
+    if collection == "nodes":
+        claim = model.upsert_node("pattern", statement)
+    else:
+        src = model.add_user_statement("pattern", "Wake early.")
+        dst = model.add_user_statement("pattern", "Take a walk.")
+        assert src is not None
+        assert dst is not None
+        claim = model.upsert_edge(src, dst, "triggers", statement=statement)
+    path = f"/api/graph/{collection}/{claim}"
+    key = collection[:-1]
+    version = client.get(path).json()[key]["last_seen"]
+    decision = {"statement": statement, "decision": "decline"}
+    assert client.post(f"{path}/review", json=decision).status_code == 200
+    edit = {"statement": "Edited earlier.", "expected_last_seen": version}
+    assert client.patch(path, json=edit).status_code == 409
+    current = client.get(path).json()[key]
+    assert current["statement"] == statement
+    assert current["status"] == "rejected"

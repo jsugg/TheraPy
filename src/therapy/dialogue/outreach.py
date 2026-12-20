@@ -11,7 +11,7 @@ import os
 import re
 import sqlite3
 import time as time_module
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
@@ -24,7 +24,7 @@ from therapy.database import open_database_path, owner_key_directory, sqlite_tim
 from therapy.dialogue.proactive import CHANNELS, CHECK_IN, GREETING, PUSH
 from therapy.knowledge.research import ReadingSuggestion, ResearchKB
 from therapy.knowledge.schema import migrate_database
-from therapy.knowledge.user_model import UserModel
+from therapy.knowledge.user_model import UserModel, boundary_matches
 from therapy.observability.logging import emit_event
 from therapy.observability.telemetry import SpanLike
 from therapy.server.data_marker import confined_data_path, confined_sqlite_path
@@ -179,7 +179,10 @@ def _timezone(value: str) -> ZoneInfo:
 
 def _matches(topic: str, boundaries: list[str]) -> bool:
     folded = topic.casefold()
-    return any(boundary.casefold() in folded for boundary in boundaries)
+    return any(
+        boundary.casefold() in folded or boundary_matches(boundary, topic)
+        for boundary in boundaries
+    )
 
 
 def _bounded_channel(channel: object) -> str:
@@ -906,23 +909,83 @@ class ProactivityService:
             _record_job("opened", opened["channel"])
         return opened
 
-    def _pending_statements(self, boundaries: list[str]) -> list[str]:
-        from therapy.knowledge.insight import InsightService
+    @staticmethod
+    def _live_content(
+        connection: sqlite3.Connection,
+        job: OutreachJob,
+        now: datetime,
+        readings: list[ReadingSuggestion],
+    ) -> tuple[dict[str, str], list[ReadingSuggestion]]:
+        """Read permissions and content from the same snapshot as the local write or push admission."""
+        settings = connection.execute(
+            "SELECT * FROM proactivity_settings WHERE channel = ?", (job["channel"],)
+        ).fetchone()
+        if (
+            not settings["enabled"]
+            or _quiet(ProactivityService._settings(settings), now)[0]
+        ):
+            return {}, []
+        blocked = [
+            str(row[0])
+            for row in connection.execute(
+                "SELECT value FROM boundaries UNION SELECT topic FROM outreach_topic_suppressions"
+            )
+        ]
+        if job["topic"] and _matches(job["topic"], blocked):
+            return {}, []
 
-        InsightService(self.model).sync_proposals()
-        with self._connect() as connection:
-            rows = connection.execute(
-                """
-                SELECT statement_snapshot FROM pending_insights
-                WHERE state IN ('queued','delivered','snoozed')
-                ORDER BY proposed_at LIMIT 10
-                """
-            ).fetchall()
-        return [
-            str(row["statement_snapshot"])
-            for row in rows
-            if not _matches(str(row["statement_snapshot"]), boundaries)
-        ][:5]
+        rows = connection.execute(
+            """
+            SELECT p.id, p.statement_snapshot, src.statement AS src, dst.statement AS dst
+            FROM pending_insights p
+            LEFT JOIN nodes n ON p.claim_kind = 'node' AND n.id = p.claim_id
+            LEFT JOIN edges e ON p.claim_kind = 'edge' AND e.id = p.claim_id
+            LEFT JOIN nodes src ON src.id = e.src
+            LEFT JOIN nodes dst ON dst.id = e.dst
+            WHERE (p.state IN ('queued', 'delivered') OR
+                   (p.state = 'snoozed' AND p.snoozed_until <= :now))
+              AND (
+                (n.status = 'proposed' AND n.never_initiate = 0
+                 AND n.statement = p.statement_snapshot
+                 AND (n.revalidation_due_at IS NULL OR n.revalidation_due_at > :now))
+                OR
+                (e.status = 'proposed' AND e.statement = p.statement_snapshot
+                 AND (e.revalidation_due_at IS NULL OR e.revalidation_due_at > :now)
+                 AND src.status IN ('observation','proposed','confirmed')
+                 AND dst.status IN ('observation','proposed','confirmed')
+                 AND src.never_initiate = 0 AND dst.never_initiate = 0
+                 AND (src.revalidation_due_at IS NULL OR src.revalidation_due_at > :now)
+                 AND (dst.revalidation_due_at IS NULL OR dst.revalidation_due_at > :now))
+              )
+            ORDER BY p.proposed_at, p.id
+            """,
+            {"now": _iso(now)},
+        )
+        statements: dict[str, str] = {}
+        for row in rows:
+            if any(_matches(text, blocked) for text in row[1:] if text):
+                continue
+            statements[row["id"]] = row["statement_snapshot"]
+            if len(statements) == 5:
+                break
+        current = (
+            [
+                reading
+                for reading in ResearchKB.current_readings(connection, readings)
+                if not any(
+                    _matches(text, blocked)
+                    for text in (
+                        reading["pattern_statement"],
+                        reading["text"],
+                        reading["citation"],
+                        reading["source_ref"],
+                    )
+                )
+            ]
+            if readings
+            else []
+        )
+        return statements, current
 
     def _subscriptions(self) -> list[tuple[str, dict[str, object]]]:
         with self._connect() as connection:
@@ -1002,20 +1065,48 @@ class ProactivityService:
         """
         return self._deliver_to_devices(answer_payload(session_id), urgency="high")
 
-    def _send_push(self, job: OutreachJob) -> int:
-        # Judged on what was delivered rather than on what was subscribed a
-        # moment earlier. The precondition it replaces was read separately from
-        # the send, so losing the last device in between recorded the job as
-        # delivered having reached nobody; this cannot, and it also covers the
-        # case the precondition never did — every listed device turning out dead.
-        sent = self._deliver_to_devices(digest_payload(job["id"]))
-        if not sent:
-            raise RuntimeError(
-                "push enabled but no browser subscription could be reached"
-            )
-        return sent
+    def _send_push(
+        self,
+        job: OutreachJob,
+        now: datetime,
+        *,
+        digest: dict[str, str] | None = None,
+        readings: list[ReadingSuggestion] | None = None,
+    ) -> int:
+        def admitted(subscription_id: str | None) -> bool:
+            with self._connect() as connection, connection:
+                connection.execute("BEGIN")
+                if (
+                    subscription_id is not None
+                    and not connection.execute(
+                        "SELECT 1 FROM push_subscriptions WHERE id = ? AND active = 1",
+                        (subscription_id,),
+                    ).fetchone()
+                ):
+                    return False
+                settings = self._settings(
+                    connection.execute(
+                        "SELECT * FROM proactivity_settings WHERE channel = 'push'"
+                    ).fetchone()
+                )
+                if not settings["enabled"] or _quiet(settings, now)[0]:
+                    return False
+                statements, current = self._live_content(
+                    connection, job, now, readings or []
+                )
+                if digest is not None:
+                    return bool(current or statements.items() & digest.items())
+                return bool(statements)
 
-    def _deliver_to_devices(self, payload: str, *, urgency: str = "normal") -> int:
+        return self._deliver_to_devices(digest_payload(job["id"]), admitted=admitted)
+
+    def _deliver_to_devices(
+        self,
+        payload: str,
+        *,
+        urgency: str = "normal",
+        admitted: Callable[[str | None], bool] | None = None,
+    ) -> int:
         """Put one payload on every active subscription, pruning dead endpoints.
 
         Every device is tried even after one refuses. Failing where the first
@@ -1030,7 +1121,13 @@ class ProactivityService:
         subscriptions = self._subscriptions()
         sent = 0
         refusal: Exception | None = None
+        if not subscriptions and admitted is not None and admitted(None):
+            raise RuntimeError(
+                "push enabled but no browser subscription could be reached"
+            )
         for subscription_id, subscription in subscriptions:
+            if admitted is not None and not admitted(subscription_id):
+                continue
             try:
                 self.push_sender(subscription, payload, urgency=urgency)
                 sent += 1
@@ -1047,91 +1144,80 @@ class ProactivityService:
             raise refusal
         return sent
 
-    def _local_message(self, job: OutreachJob, message: str) -> None:
-        with self._connect() as connection:
-            with connection:
-                connection.execute(
-                    """
-                    INSERT OR IGNORE INTO in_app_messages (
-                        id, job_id, channel, message, state, created_at
-                    ) VALUES (?, ?, ?, ?, 'queued', ?)
-                    """,
-                    (uuid4().hex, job["id"], job["channel"], message, _iso(_utc_now())),
-                )
+    @staticmethod
+    def _local_message(
+        connection: sqlite3.Connection, job: OutreachJob, message: str
+    ) -> None:
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO in_app_messages (
+                id, job_id, channel, message, state, created_at
+            ) VALUES (?, ?, ?, ?, 'queued', ?)
+            """,
+            (uuid4().hex, job["id"], job["channel"], message, _iso(_utc_now())),
+        )
 
+    @staticmethod
     def _digest(
-        self,
+        connection: sqlite3.Connection,
         job: OutreachJob,
         statements: list[str],
         now: datetime,
         readings: list[ReadingSuggestion],
-    ) -> bool:
+    ) -> None:
         period_end = now.date()
         period = str(job["payload"].get("period", ""))
         days = 1 if period.count("-") == 2 else 7
         period_start = period_end - timedelta(days=days)
-        with self._connect() as connection:
-            with connection:
-                connection.execute("BEGIN IMMEDIATE")
-                readings = ResearchKB.current_readings(connection, readings)
-                if not statements and not readings:
-                    return False
-                lines = ["Reflection digest"] + [
-                    f"• {statement}" for statement in statements
-                ]
-                if readings:
-                    lines += ["", "Suggested reading"]
-                    lines += [
-                        f"• {reading['citation']}, {reading['source_ref']}"
-                        for reading in readings
-                    ]
-                content = "\n".join(lines)
-                connection.execute(
-                    """
-                    INSERT OR IGNORE INTO digests (
-                        id, job_id, period_start, period_end, content, state, created_at
-                    ) VALUES (?, ?, ?, ?, ?, 'unread', ?)
-                    """,
-                    (
-                        uuid4().hex,
-                        job["id"],
-                        period_start.isoformat(),
-                        period_end.isoformat(),
-                        content,
-                        _iso(now),
-                    ),
-                )
-        self._local_message(
-            job, "A written reflection digest is ready when you want it."
+        lines = ["Reflection digest"] + [f"• {statement}" for statement in statements]
+        if readings:
+            lines += ["", "Suggested reading"]
+            lines += [
+                f"• {reading['citation']}, {reading['source_ref']}"
+                for reading in readings
+            ]
+        content = "\n".join(lines)
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO digests (
+                id, job_id, period_start, period_end, content, state, created_at
+            ) VALUES (?, ?, ?, ?, ?, 'unread', ?)
+            """,
+            (
+                uuid4().hex,
+                job["id"],
+                period_start.isoformat(),
+                period_end.isoformat(),
+                content,
+                _iso(now),
+            ),
         )
-        return True
 
-    def _deliver_content(
-        self, job: OutreachJob, boundaries: list[str], now: datetime
-    ) -> dict[str, object]:
-        statements = self._pending_statements(boundaries)
-        if job["channel"] == PUSH:
-            if not statements and not job["topic"]:
-                return {"suppressed": "nothing_due"}
-            return {"push_subscriptions": self._send_push(job)}
-        if job["channel"] == GREETING:
-            if not statements:
-                return {"suppressed": "nothing_due"}
-            self._local_message(
-                job,
-                f"One observation is waiting for your take: {statements[0]}",
-            )
-            return {"in_app": 1}
+    def _deliver_content(self, job: OutreachJob, now: datetime) -> dict[str, object]:
+        from therapy.knowledge.insight import InsightService
+
         if job["channel"] == CHECK_IN:
             message = (
                 f"A gentle check-in about {job['topic']} is here whenever useful."
                 if job["topic"]
                 else "A gentle check-in is here whenever it would be useful."
             )
-            self._local_message(job, message)
+            with self._connect() as connection, connection:
+                self._local_message(connection, job, message)
             return {"in_app": 1}
+
+        InsightService(self.model).sync_proposals()
+        if job["channel"] == PUSH:
+            sent = self._send_push(job, now)
+            return (
+                {"push_subscriptions": sent} if sent else {"suppressed": "nothing_due"}
+            )
+
         readings: list[ReadingSuggestion] = []
-        if str(job["payload"].get("period", "")).count("-") != 2:
+        if (
+            job["channel"] != GREETING
+            and str(job["payload"].get("period", "")).count("-") != 2
+        ):
             try:
                 readings = ResearchKB(self.data_dir).suggest_readings(self.model)
             except Exception as exc:
@@ -1143,15 +1229,28 @@ class ProactivityService:
                     outcome="error",
                     error_type=type(exc).__name__,
                 )
-        if not statements and not readings:
-            return {"suppressed": "nothing_due"}
-        if not self._digest(job, statements, now, readings):
-            return {"suppressed": "nothing_due"}
-        push_settings = self.channel_settings(PUSH)
+        with self._connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            statements, readings = self._live_content(connection, job, now, readings)
+            if not statements and not readings:
+                return {"suppressed": "nothing_due"}
+            if job["channel"] == GREETING:
+                self._local_message(
+                    connection,
+                    job,
+                    f"One observation is waiting for your take: {next(iter(statements.values()))}",
+                )
+                return {"in_app": 1}
+
+            self._digest(connection, job, list(statements.values()), now, readings)
+            self._local_message(
+                connection,
+                job,
+                "A written reflection digest is ready when you want it.",
+            )
         push_sent = 0
-        push_quiet, _ = _quiet(push_settings, now)
-        if push_settings["enabled"] and not push_quiet and self._subscriptions():
-            push_sent = self._send_push(job)
+        if self.channel_settings(PUSH)["enabled"] and self._subscriptions():
+            push_sent = self._send_push(job, now, digest=statements, readings=readings)
         return {"digest": 1, "push_subscriptions": push_sent}
 
     def deliver(self, job_id: str, *, now: datetime | None = None) -> OutreachJob:
@@ -1205,7 +1304,7 @@ class ProactivityService:
                 return self._postpone(job_id, allowed_at, current)
         try:
             with _proactivity_span("delivery"):
-                result = self._deliver_content(job, boundaries, current)
+                result = self._deliver_content(job, current)
             if "suppressed" in result:
                 return self._finish(
                     job_id, "suppressed", {"reason": result["suppressed"]}, current

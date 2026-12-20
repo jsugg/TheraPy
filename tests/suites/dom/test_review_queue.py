@@ -165,8 +165,8 @@ def test_expanding_the_queue_shows_each_proposal_with_confirm_and_reject(
     app.screenshot("review-queue-expanded", _QUEUE_WRAP)
 
 
-def test_the_queue_holds_only_what_is_proposed(app: AppHarness) -> None:
-    """A confirmed claim is not a decision: only proposals reach the queue.
+def test_the_queue_excludes_confirmed_and_revalidation_claims(app: AppHarness) -> None:
+    """Confirmed and revalidation claims stay outside the queue.
 
     The tab shows every claim; the queue is the subset still awaiting the owner.
     Mixing a confirmed and a revalidation claim in with one proposal, the count
@@ -267,3 +267,161 @@ def test_rejecting_asks_the_server_to_reject(app: AppHarness) -> None:
         # Only the grace period elapsing commits a deferred decision, so the
         # test advances the clock rather than borrowing another toast's arrival.
         app.fast_forward(6)
+
+
+def test_undo_observation_edit_sends_no_patch(app: AppHarness) -> None:
+    page = app.page
+    _stub(app, nodes=[_claim("7", status="observation", source="conversation")])
+    app.api["/api/graph/nodes/7"] = {"ok": True}
+    _open_memories(app)
+    writes: list[str] = []
+    page.on("request", lambda r: writes.append(r.url) if r.method == "PATCH" else None)
+    item = page.locator("#model-nodes .model-item").first
+    item.locator(".claim-more").click()
+    page.locator('.sheet.show .opt[data-id="edit"]').click()
+    item.locator("textarea").fill("Edited statement")
+    item.locator(".claim-inline-editor").get_by_role(
+        "button", name="Save", exact=True
+    ).click()
+    expect(page.locator(".toast .undo")).to_be_visible()
+    assert not writes
+    expect(item.locator(".claim-statement")).to_have_text("Edited statement")
+    page.locator(".toast .undo").click()
+    expect(item.locator(".claim-statement")).to_have_text("Feels lighter after 7.")
+    page.wait_for_timeout(5300)
+    assert not writes
+
+
+@pytest.mark.parametrize(
+    ("locale", "width", "labels", "origin", "action"),
+    [
+        (
+            "en",
+            320,
+            ["Save", "Decline", "Forget"],
+            "Inferred from conversation",
+            "save",
+        ),
+        (
+            "pt",
+            360,
+            ["Salvar", "Recusar", "Esquecer"],
+            "Inferido da conversa",
+            "decline",
+        ),
+        (
+            "es",
+            414,
+            ["Guardar", "Rechazar", "Olvidar"],
+            "Inferido de la conversación",
+            "forget",
+        ),
+        (
+            "en",
+            1280,
+            ["Save", "Decline", "Forget"],
+            "Inferred from conversation",
+            "save",
+        ),
+    ],
+)
+def test_observation_review(
+    app: AppHarness,
+    locale: str,
+    width: int,
+    labels: list[str],
+    origin: str,
+    action: str,
+) -> None:
+    page = app.page
+    page.set_viewport_size({"width": width, "height": 800})
+    page.evaluate("locale => I18n.setLocale(locale)", locale)
+    _stub(app, nodes=[_claim("7", status="observation", source="conversation")])
+    _open_memories(app)
+    item = page.locator("#model-nodes .model-item").first
+    expect(item).to_contain_text(origin)
+    expect(page.locator(_QUEUE_BUTTON)).to_be_hidden()
+    actions = item.locator(".claim-decide button")
+    expect(actions).to_have_text(labels)
+    assert actions.evaluate_all("""buttons => buttons.every(b => {
+        const r = b.getBoundingClientRect(), p = b.closest('article').getBoundingClientRect();
+        return r.left >= p.left && r.right <= p.right && r.bottom <= p.bottom &&
+          r.left >= 0 && r.right <= innerWidth;
+    })""")
+    path = "/api/graph/nodes/7" + ("" if action == "forget" else "/review")
+    app.api[path] = {"ok": True}
+    with page.expect_request("**" + path) as sent:
+        actions.nth(["save", "decline", "forget"].index(action)).click()
+        if action == "forget":
+            page.locator('.sheet.show .opt[data-id="confirm"]').click()
+    if action == "forget":
+        assert sent.value.method == "DELETE"
+    else:
+        assert sent.value.method == "POST"
+        assert sent.value.post_data_json == {
+            "decision": action,
+            "statement": "Feels lighter after 7.",
+        }
+
+
+def test_edit_commits_the_preview_once_after_undo_expires(app: AppHarness) -> None:
+    page = app.page
+    node = _claim("7", status="observation", source="conversation")
+    _stub(app, nodes=[node])
+    path = "/api/graph/nodes/7"
+    app.api[path] = {"ok": True}
+    _open_memories(app)
+    item = page.locator("#model-nodes .model-item").first
+    item.locator(".claim-more").click()
+    page.locator('.sheet.show .opt[data-id="edit"]').click()
+    expect(item).to_contain_text("Saving confirms this statement as yours.")
+    item.locator("textarea").fill("Edited statement")
+    with page.expect_request("**" + path) as sent:
+        item.locator(".claim-inline-editor").get_by_role(
+            "button", name="Save", exact=True
+        ).click()
+        expect(page.locator(".toast .undo")).to_be_visible()
+        expect(item.locator(".claim-statement")).to_have_text("Edited statement")
+    assert sent.value.method == "PATCH"
+    assert sent.value.post_data_json == {
+        "statement": "Edited statement",
+        "expected_last_seen": node["last_seen"],
+    }
+
+
+@pytest.mark.parametrize("event", ["therapy:account-changed", "pagehide"])
+def test_pending_and_queued_claim_changes_cancel_on_exit(
+    app: AppHarness, event: str
+) -> None:
+    page = app.page
+    _stub(
+        app,
+        nodes=[_claim("7", status="observation"), _claim("8", status="observation")],
+    )
+    _open_memories(app)
+    edits: list[str] = []
+    page.on(
+        "request",
+        lambda r: (
+            edits.append(r.url)
+            if "/api/graph/" in r.url and r.method != "GET"
+            else None
+        ),
+    )
+    first = page.locator('#model-nodes [data-claim-id="7"]')
+    first.locator(".claim-more").click()
+    page.locator('.sheet.show .opt[data-id="edit"]').click()
+    first.locator("textarea").fill("An unsaved edit")
+    first.locator(".claim-inline-editor").get_by_role(
+        "button", name="Save", exact=True
+    ).click()
+    expect(page.locator(".toast .undo")).to_be_visible()
+    page.locator('#model-nodes [data-claim-id="8"] .claim-decide .confirm').click()
+    page.evaluate(
+        """event => (event === 'pagehide' ? window : document).dispatchEvent(new Event(event))""",
+        event,
+    )
+    expect(first.locator(".claim-statement")).to_have_text("Feels lighter after 7.")
+    assert not page.evaluate("() => Toast.hasPendingAction()")
+    page.wait_for_timeout(5300)
+    assert edits == []

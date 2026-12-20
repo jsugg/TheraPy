@@ -9698,19 +9698,42 @@ async function mutateClaim(kind, id, action, body = null) {
     options.headers = { "Content-Type": "application/json" };
     options.body = JSON.stringify(body);
   }
-  const suffix = ["confirm", "reject"].includes(action) ? `/${action}` : "";
+  const suffix = ["confirm", "reject", "review"].includes(action) ? `/${action}` : "";
   await api(`/api/graph/${plural}/${id}${suffix}`, options);
   await loadWorkspace();
 }
 
-function deferClaimMutation(kind, id, action) {
-  Toast.show({
-    message: I18n.t("changePending"),
+function deferClaimMutation(kind, id, action, body = null, restore = null) {
+  function detach() {
+    window.removeEventListener("pagehide", cancel);
+    document.removeEventListener("therapy:account-changed", cancel);
+  }
+  function undo() {
+    detach();
+    restore?.();
+  }
+  function cancel() {
+    pending.cancel();
+    undo();
+  }
+  const pending = Toast.show({
+    message: I18n.t(action === "delete" ? "memoryForgotten" : "changePending"),
     undoLabel: I18n.t("undo"),
     duration: 5000,
-    onExpire: () => mutateClaim(kind, id, action),
-    onError: Toast.reportFailure,
+    onUndo: undo,
+    onExpire: () => {
+      detach();
+      return mutateClaim(kind, id, action, body);
+    },
+    onError: (error) => {
+      restore?.();
+      if (action !== "delete") return Toast.reportFailure(error);
+      console.error("[memory forget failed]", error);
+      Toast.show({ message: I18n.t("forgetFailed"), duration: 6000, noticeKey: "request-failed:forget" });
+    },
   });
+  window.addEventListener("pagehide", cancel);
+  document.addEventListener("therapy:account-changed", cancel);
 }
 
 // The memory surface used to print the store's own tokens — a claim's status,
@@ -9757,6 +9780,13 @@ function seenInWords(value) {
   return value ? I18n.t(window.DateGroups.group(value)) : "—";
 }
 
+function claimSource(claim) {
+  if (claim.source === "conversation") return I18n.t("inferredConversation");
+  if (claim.source === "ser") return I18n.t("inferredVoice");
+  if (claim.source === "user-stated") return I18n.t("statedByYou");
+  return humanizeToken(claim.source);
+}
+
 function renderClaim(claim, kind, nodeNames) {
   const item = document.createElement("article");
   item.className = "model-item";
@@ -9773,7 +9803,7 @@ function renderClaim(claim, kind, nodeNames) {
   const relationship = kind === "edge"
     ? ` · ${nodeNames.get(claim.src) || claim.src} → ${nodeNames.get(claim.dst) || claim.dst}`
     : "";
-  item.append(textElement("p", `${humanizeToken(claim.type)} · ${statusLabel(claim.status)} · ${humanizeToken(claim.source)}${relationship}`, "meta"));
+  item.append(textElement("p", `${humanizeToken(claim.type)} · ${statusLabel(claim.status)} · ${claimSource(claim)}${relationship}`, "meta"));
   const detail = document.createElement("div");
   detail.className = "claim-detail";
   detail.hidden = true;
@@ -9815,17 +9845,20 @@ function renderClaim(claim, kind, nodeNames) {
         editor.remove();
         return;
       }
-      await mutateClaim(kind, claim.id, "edit", { statement: value });
-      Toast.show({
-        message: I18n.t("memoryUpdated"),
-        undoLabel: I18n.t("undo"),
-        duration: 5000,
-        onUndo: () => mutateClaim(kind, claim.id, "edit", { statement: claim.statement }),
-        onError: Toast.reportFailure,
+      detail.replaceChildren();
+      detail.hidden = true;
+      item.setAttribute("aria-expanded", "false");
+      statement.textContent = value;
+      item.inert = true;
+      deferClaimMutation(kind, claim.id, "edit", {
+        statement: value, expected_last_seen: claim.last_seen,
+      }, () => {
+        statement.textContent = claim.statement;
+        item.inert = false;
       });
     }, "confirm");
     controls.append(save, cancel);
-    editor.append(input, controls);
+    editor.append(textElement("p", I18n.t("saveEditHint"), "meta"), input, controls);
     detail.hidden = false;
     item.setAttribute("aria-expanded", "true");
     detail.replaceChildren(editor);
@@ -9836,15 +9869,7 @@ function renderClaim(claim, kind, nodeNames) {
       I18n.t("deleteClaimQuestion"), I18n.t("deleteClaimDesc"), I18n.t("delete"),
     );
     if (!confirmed) return;
-    Toast.show({
-      message: I18n.t("memoryForgotten"), undoLabel: I18n.t("undo"), duration: 5000,
-      onExpire: () => mutateClaim(kind, claim.id, "delete"),
-      // "Memory forgotten" was already said; a failure has to say it is still kept.
-      onError: (error) => {
-        console.error("[memory forget failed]", error);
-        Toast.show({ message: I18n.t("forgetFailed"), duration: 6000, noticeKey: "request-failed:forget" });
-      },
-    });
+    deferClaimMutation(kind, claim.id, "delete");
   };
   head.append(iconActionButton("i-more", I18n.t("more"), "claim-more", async () => {
     const choice = await Sheet.open({
@@ -9863,7 +9888,19 @@ function renderClaim(claim, kind, nodeNames) {
   // Confirm is filled in --positive rather than --accent: this page's one
   // accent-filled element is the active memory tab, and the queue's --warn
   // border already says "act here" without spending the budget again.
-  if (claim.status === "proposed" || claim.status === "needs_revalidation") {
+  if (claim.status === "observation") {
+    const actions = document.createElement("div");
+    actions.className = "item-actions claim-decide";
+    const review = (decision) => deferClaimMutation(kind, claim.id, "review", {
+      decision, statement: claim.statement,
+    });
+    actions.append(
+      actionButton(I18n.t("save"), () => review("save"), "confirm"),
+      actionButton(I18n.t("decline"), () => review("decline")),
+      actionButton(I18n.t("forget"), deleteClaim),
+    );
+    item.append(actions);
+  } else if (claim.status === "proposed" || claim.status === "needs_revalidation") {
     const actions = document.createElement("div");
     actions.className = "item-actions claim-decide";
     actions.append(
@@ -9898,7 +9935,7 @@ function renderInlineClaimDetail(root, payload, kind) {
   for (const [label, value] of [
     [I18n.t("type"), humanizeToken(claim.type)],
     [I18n.t("status"), statusLabel(claim.status)],
-    [I18n.t("source"), humanizeToken(claim.source)],
+    [I18n.t("source"), claimSource(claim)],
     [I18n.t("occurrences"), claim.n_auditable_occurrences],
     [I18n.t("firstSeen"), seenInWords(claim.first_seen)],
     [I18n.t("lastSeen"), seenInWords(claim.last_seen)],

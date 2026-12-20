@@ -26,12 +26,14 @@ from therapy.knowledge.embeddings import (
 from therapy.knowledge.insight import DeliveredInsight, InsightRecord, InsightService
 from therapy.knowledge.research import ResearchKB
 from therapy.knowledge.user_model import (
+    GRAPH_PRECEDENCE,
     ClaimKind,
     GraphContext,
     GraphEdge,
     GraphNode,
     UserModel,
     boundary_matches,
+    limit_observations,
     meaningful_topic_overlap,
     render_context,
 )
@@ -935,15 +937,11 @@ class ContextAssembler:
         }
         self._record_filtered("graph", "boundary", len(candidates) - len(allowed_ids))
         candidates = [node for node in candidates if node["id"] in allowed_ids]
-        # Exclude raw unconfirmed observations from standing slots so speculative
-        # single-session extractions are never pinned as standing user knowledge.
-        standing_statuses = {"proposed", "confirmed"}
-
         def standing_for(node_type: str) -> list[GraphNode]:
             matching = [
                 node
                 for node in candidates
-                if node["type"] == node_type and node["status"] in standing_statuses
+                if node["type"] == node_type and node["status"] == "confirmed"
             ]
             matching.sort(key=self._standing_rank, reverse=True)
             return matching[:4]
@@ -957,13 +955,13 @@ class ContextAssembler:
         all_standing_ids = {
             node["id"] for bucket in raw_buckets.values() for node in bucket
         }
-        semantic_pool = [
+        relevant = limit_observations(
             node
             for _, raw_score, node in scored
             if node["id"] in allowed_ids
-            and node["id"] not in all_standing_ids
             and raw_score >= self.budget.node_threshold
-        ]
+        )
+        semantic_pool = [node for node in relevant if node["id"] not in all_standing_ids]
         # Strictly enforce max_nodes across standing + semantic while reserving
         # room for topic-relevant semantic hits so standing memory never starves them.
         semantic_reserve = (
@@ -993,14 +991,9 @@ class ContextAssembler:
             node["id"] for node in (*identity, *preferences, *goals, *threads)
         }
         remaining_for_semantic = max(0, self.budget.max_nodes - len(standing_ids))
-        semantic = [
-            node
-            for _, raw_score, node in scored
-            if node["id"] in allowed_ids
-            and node["id"] not in standing_ids
-            and raw_score >= self.budget.node_threshold
+        selected_semantic = [
+            node for node in relevant if node["id"] not in standing_ids
         ][:remaining_for_semantic]
-        selected_semantic: list[GraphNode] = list(semantic)
         selected_ids: set[int] = set(standing_ids) | {
             node["id"] for node in selected_semantic
         }
@@ -1239,13 +1232,14 @@ class ContextAssembler:
             "walk_nodes": [],
             "walk_edges": [],
         }
-        standing_block = render_context(standing_only_graph) or ""
+        standing_block = (render_context(standing_only_graph) or "").removesuffix(
+            "\n\n" + GRAPH_PRECEDENCE
+        )
 
         optional_blocks: list[tuple[str, str]] = []
-        if walk_block:
-            optional_blocks.append(("graph", walk_block))
-        if standing_block:
-            optional_blocks.append(("graph", standing_block))
+        if walk_block or standing_block:
+            protected_blocks.append(("graph", GRAPH_PRECEDENCE))
+            optional_blocks.extend(("graph", block) for block in (walk_block, standing_block) if block)
         if episode_block:
             optional_blocks.append(("episode", episode_block))
         if research_block:

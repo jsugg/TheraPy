@@ -33,9 +33,15 @@ class SetPinRequest(APIRequest):
     pinned: StrictBool
 
 
+class ObservationReview(APIRequest):
+    decision: Literal["save", "decline"]
+    statement: str = Field(min_length=1)
+
+
 class GraphNodePatch(APIRequest):
     """Editable node fields."""
 
+    expected_last_seen: str | None = Field(default=None, min_length=1)
     statement: str | None = Field(default=None, min_length=1, max_length=2_000)
     never_initiate: StrictBool | None = None
 
@@ -50,6 +56,7 @@ class GraphNodePatch(APIRequest):
 class GraphEdgePatch(APIRequest):
     """Editable edge claim fields."""
 
+    expected_last_seen: str | None = Field(default=None, min_length=1)
     statement: str = Field(min_length=1, max_length=2_000)
 
 

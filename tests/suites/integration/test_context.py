@@ -100,6 +100,10 @@ def test_context_budget_clipping_records_bounded_source_only(
 
     assert result["note"] is not None
     assert result["note"].endswith("[Context clipped to token budget]")
+    assert "Precedence: current explicit user statement" in result["note"]
+    assert "Never diagnose from patterns." in result["note"]
+    assert "Sleep planning" in result["note"]
+    assert len(result["note"]) <= 400
     truncations = [
         attrs
         for name, value, attrs in calls
@@ -619,6 +623,25 @@ def test_standing_ids_do_not_trigger_unrelated_adjacent_insights(
     assert unrelated_turn["insight"] is None, (
         "standing goal id triggered an unrelated reflection on a sleep turn"
     )
+    for turn in (unrelated_turn, assembler.assemble("", "opening")):
+        assert not turn["graph"]["goals"]
+        assert "Finish the portfolio" not in (turn["note"] or "")
+
+
+def test_tentative_context_is_bounded_and_does_not_crowd_out_saved_memory(
+    tmp_path: Path,
+) -> None:
+    assembler, model, _store = _assembler(tmp_path)
+    saved = model.add_user_statement("strategy", "Sleep planning works for me.")
+    for index in range(10):
+        model.upsert_node("pattern", f"Sleep observation {index}.", session_id="s1")
+    for graph in (
+        assembler.assemble("sleep", "current")["graph"],
+        model.assemble_context("sleep"),
+    ):
+        nodes = graph["walk_nodes"]
+        assert sum(node["status"] == "observation" for node in nodes) == 2
+        assert saved in {node["id"] for node in nodes}
 
 
 def test_long_turn_over_2000_chars_and_research_errors_do_not_break_context_assembly(
