@@ -116,11 +116,11 @@ def system_text(
         style_user_set=dispatch.context.style_user_set if dispatch else False,
         override=dispatch.override if dispatch else None,
     )
+    if language is not None and (guidance := recent_reply_note(history, language)):
+        prompt += "\n\n" + guidance[1]
     if note:
         prompt = f"{prompt}\n\n{note}"
     if language is not None:
-        if guidance := recent_reply_note(history, language):
-            prompt += "\n\n" + guidance[1]
         prompt = (
             f"{prompt}\n\n{reply_language_reminder(language)}\n"
             f"{plain_text_reply_note(language)}"

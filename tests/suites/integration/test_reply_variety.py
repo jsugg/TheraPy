@@ -97,8 +97,9 @@ def test_resumed_voice_steers_before_speech_once_without_replaying(
 
 
 @pytest.mark.parametrize("anthropic", [True, False])
+@pytest.mark.parametrize("memory", [None, "The user enjoys pottery."])
 def test_http_turn_keeps_verbatim_history_and_steers_in_the_reply_language(
-    monkeypatch: pytest.MonkeyPatch, anthropic: bool,
+    monkeypatch: pytest.MonkeyPatch, anthropic: bool, memory: str | None,
 ) -> None:
     client = (
         responder._AnthropicResponder("test") if anthropic
@@ -118,11 +119,13 @@ def test_http_turn_keeps_verbatim_history_and_steers_in_the_reply_language(
     ]
     expected = [dict(message) for message in history]
     text = "Responda em português."
-    asyncio.run(client.respond(text, cast(TurnContext, {"note": None}), history=history, language="pt"))
+    asyncio.run(client.respond(text, cast(TurnContext, {"note": memory}), history=history, language="pt"))
     [request] = seen
     assert request[1:] == [*expected, {"role": "user", "content": text}]
     assert history == expected
     prompt = request[0]["content"]
     assert prompt.count("repetiu o início") == 1
     assert prompt.index("repetiu o início") < prompt.index(reply_language_reminder("pt"))
+    if memory:
+        assert prompt.index("repetiu o início") < prompt.index(memory) < prompt.index(reply_language_reminder("pt"))
     assert PRIOR[0][1] not in prompt
