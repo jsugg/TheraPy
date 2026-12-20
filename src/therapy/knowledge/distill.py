@@ -42,6 +42,7 @@ EXTRACTOR_VERSION = "phase4-distill-v2"
 MAX_CANDIDATES = 100
 MAX_QUOTES_PER_CANDIDATE = 10
 MAX_EXTRACTION_ATTEMPTS = 3
+MAX_SPLIT_DEPTH = 2
 
 type RawCandidate = dict[str, object]
 type Extractor = Callable[[str, list[str]], Awaitable[list[RawCandidate]]]
@@ -168,6 +169,10 @@ class CandidateValidationError(ValueError):
         self.reason: DropReason = reason
 
 
+class _MalformedJSON(CandidateValidationError):
+    """A malformed response may recover with less input."""
+
+
 class ValidatedNode(TypedDict):
     """Normalized node candidate safe for transactional application."""
 
@@ -255,16 +260,16 @@ def parse_candidates(raw: str) -> list[dict[str, object]]:
     if text.startswith("```"):
         lines = text.splitlines()
         if len(lines) < 3 or lines[-1].strip() != "```":
-            raise CandidateValidationError("unterminated JSON fence")
+            raise _MalformedJSON("unterminated JSON fence")
         text = "\n".join(lines[1:-1]).strip()
     if text.startswith("{"):
         text = _bare_objects(text)
     if not text.startswith("[") or not text.endswith("]"):
-        raise CandidateValidationError("extractor must return only one JSON array")
+        raise _MalformedJSON("extractor must return only one JSON array")
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError as error:
-        raise CandidateValidationError(
+        raise _MalformedJSON(
             f"invalid candidate JSON: {error.msg}"
         ) from error
     if not isinstance(parsed, list):
@@ -821,6 +826,59 @@ def promote(
     return nodes, edges
 
 
+async def _extract_sources(
+    extractor: Extractor,
+    turns: Sequence[Mapping[str, object]],
+    pending: list[dict[str, object]],
+    session_id: str,
+    *,
+    depth: int = 0,
+) -> tuple[list[ValidatedCandidate], list[int], ValueError | None]:
+    try:
+        verified = await _extract_with_retry(
+            extractor,
+            render_transcript(turns),
+            [str(row["text"]) for row in pending],
+            turns,
+            session_id,
+        )
+    except (CandidateValidationError, json.JSONDecodeError) as error:
+        if (
+            not isinstance(error, (_MalformedJSON, json.JSONDecodeError))
+            or depth >= MAX_SPLIT_DEPTH
+            or len(pending) < 2
+            or any(row.get("source_turn_id") is None for row in pending)
+        ):
+            return [], [], error
+        middle = len(pending) // 2
+        candidates: list[ValidatedCandidate] = []
+        consumed: list[int] = []
+        failure: ValueError | None = None
+        for batch in (pending[:middle], pending[middle:]):
+            sources = {row["source_turn_id"] for row in batch}
+            subset = [turn for turn in turns if turn.get("id") in sources]
+            kept, ids, failed = await _extract_sources(
+                extractor, subset, batch, session_id, depth=depth + 1
+            )
+            if len(candidates) + len(kept) > MAX_CANDIDATES:
+                return (
+                    candidates,
+                    consumed,
+                    CandidateValidationError(
+                        f"candidate count exceeds {MAX_CANDIDATES}"
+                    ),
+                )
+            candidates.extend(kept)
+            consumed.extend(ids)
+            failure = failure or failed
+        return candidates, consumed, failure
+    return (
+        verified,
+        [_required_int(row["id"], "observation_id") for row in pending],
+        None,
+    )
+
+
 async def distill_session(
     model: UserModel,
     turns: Sequence[Mapping[str, object]],
@@ -831,7 +889,7 @@ async def distill_session(
     extractor_version: str = EXTRACTOR_VERSION,
     lease_g: int | None = None,
 ) -> DistillResult:
-    """Distill one session idempotently; failed validation consumes nothing.
+    """Distill one session idempotently, leaving failed source batches pending.
 
     `lease_g` is the finalizer's: the result is applied, and its claims graduated,
     only while the session still carries it (C2 LD20).
@@ -843,8 +901,19 @@ async def distill_session(
             raise ValueError("session_id is required")
         run_id = model.start_distillation_run(session_id, extractor_version)
         existing = model.distillation_run(run_id)
-        if existing is not None and existing["state"] == "succeeded":
-            result = cast(dict[str, list[int]], existing.get("result", {}))
+        pending = model.pending_observations(session_id, include_pending_sources=True)
+        completed = existing if existing and existing["state"] == "succeeded" else None
+        eligible = {
+            turn["id"]
+            for turn in turns
+            if turn.get("role") == "user" and turn.get("id") is not None
+        }
+        if completed is not None:
+            pending = [row for row in pending if row.get("source_turn_id") in eligible]
+            sources = {row["source_turn_id"] for row in pending}
+            turns = [turn for turn in turns if turn.get("id") in sources]
+        if completed is not None and not pending:
+            result = cast(dict[str, list[int]], completed.get("result", {}))
             promoted_nodes = [
                 _required_int(item, "node_id") for item in result.get("node_ids", [])
             ]
@@ -880,19 +949,19 @@ async def distill_session(
             _record_run("success", idempotent=True)
             _record_duration("success", started)
             return idempotent_result
-        pending = model.pending_observations(session_id)
-        observation_texts = [str(row["text"]) for row in pending]
-        transcript = render_transcript(turns)
+        if any(
+            row.get("source_turn_id") is not None
+            and row["source_turn_id"] not in eligible
+            for row in pending
+        ):
+            raise ValueError("pending source outside eligible session turns")
         with background_reply_source(model.data_dir, session_id):
-            verified = await _extract_with_retry(
-                extractor or extract_candidates,
-                transcript,
-                observation_texts,
-                turns,
-                session_id,
+            verified, inbox_ids, failure = await _extract_sources(
+                extractor or extract_candidates, turns, pending, session_id
             )
+        if failure is not None and not inbox_ids:
+            raise failure
         _record_candidates("candidate", len(verified))
-        inbox_ids = [_required_int(row["id"], "observation_id") for row in pending]
         apply_drops: Counter[DropKey] = Counter()
 
         def drop_edge(reason: Literal["endpoint_unresolved", "self_loop"]) -> None:
@@ -906,6 +975,7 @@ async def distill_session(
                 inbox_ids=inbox_ids,
                 lease_g=lease_g,
                 on_dropped_edge=drop_edge,
+                expected_run_id=run_id,
             )
         finally:
             _record_drops(apply_drops, len(verified))
@@ -922,6 +992,8 @@ async def distill_session(
                 extractor_version=extractor_version,
                 lease=lease,
             )
+        if failure is not None:
+            raise failure
     except Exception as error:
         _record_run("error", idempotent=False)
         _record_duration("error", started)

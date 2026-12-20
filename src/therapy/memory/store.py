@@ -4697,6 +4697,9 @@ class MemoryStore:
                             int(row["attempt_count"]),
                         )
                     )
+            pending_sessions = {
+                str(row["session_id"]) for row in pending_distillation_sources(connection)
+            }
             eligible: list[str] = []
             for row in sessions:
                 sid = str(row["id"])
@@ -4754,6 +4757,12 @@ class MemoryStore:
                         for ver, st, attempts in runs
                     )
                     distill_state = s_states.get("distill")
+                    if (
+                        sid in pending_sessions
+                        and current_succeeded
+                        and (distill_state is None or distill_state[0] == "succeeded")
+                    ):
+                        needs_retry = True
                     if distill_state is not None:
                         d_status, d_attempts, d_version = distill_state
                         if d_status == "pending_graduation":
@@ -4771,7 +4780,7 @@ class MemoryStore:
                                 else d_attempts
                             )
                             if (
-                                not current_succeeded
+                                (not current_succeeded or sid in pending_sessions)
                                 and not current_exhausted
                                 and effective_attempts < max_attempts
                             ):
@@ -9376,6 +9385,27 @@ def observation_write(
                 _apply_observation_repair(connection, plan, key)
             yield
             return
+
+
+def pending_distillation_sources(
+    connection: sqlite3.Connection, session_id: str | None = None,
+) -> list[sqlite3.Row]:
+    """Only unambiguous, still recorded links can extend a completed run."""
+    if not _table_present(connection, "observation_sources"):
+        return []
+    query = """
+        SELECT inbox.session_id, source.observation_id, source.turn_id
+        FROM observation_inbox AS inbox
+        JOIN observation_sources AS source ON source.observation_id = inbox.id
+        JOIN turns AS turn ON turn.id = source.turn_id AND turn.session_id = inbox.session_id
+        WHERE inbox.processed_at IS NULL AND turn.role = 'user'
+          AND turn.observation_state = 'recorded'
+          AND source.observation_id NOT IN (SELECT observation_id FROM ambiguous_observations)
+          AND source.turn_id NOT IN (SELECT turn_id FROM ambiguous_observation_turns)
+    """
+    if session_id is not None:
+        return connection.execute(query + " AND inbox.session_id = ?", (session_id,)).fetchall()
+    return connection.execute(query).fetchall()
 
 
 def ensure_observation_sources(connection: sqlite3.Connection) -> bool:

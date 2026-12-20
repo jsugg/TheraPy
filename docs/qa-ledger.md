@@ -2,6 +2,14 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-20 — Memory consent, coverage and deletion
+
+Snoozed suggestions reached stored greetings and digests. Undo sent a second edit and left an inference confirmed. `test_outreach.py` checks persisted content and per-device admission after permission changes. `test_review_queue.py` and `test_graph_api.py` exercise the pending edit, cancellation, expiry and stale decisions. Review the claim source and evidence after Undo, switch accounts with a queued action and inspect both local destinations after snoozing.
+
+A successful run skipped later turns under the same session ID. Malformed responses could leave an entire batch pending. `test_distill.py` checks which source IDs and evidence survive resume, split batches, retries and lease loss. Review both the live finalizer and the ended-session retry path with mixed text and voice turns.
+
+Session deletion could leave node vectors behind. `test_user_model.py` and `test_data_cli.py` check retained claims, multiple model revisions, reopening and archive restoration. Inspect the database and the next export after deleting the final source. `test_context.py` also checks the actual prompt when the token budget is tight. Verify that it retains the precedence instruction and that an unconfirmed goal cannot become a standing fact.
+
 ## 2026-12-19 — Refresh reported an active message or call on an idle phone
 
 An update that took longer than three seconds to activate produced the call warning and left the old page open even after activation succeeded. A silent WebRTC track could also block refresh because the audio element fires play on connection. The screenshot alone cannot identify which condition occurred on the phone.

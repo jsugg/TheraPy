@@ -56,6 +56,10 @@ SOURCES: tuple[str, ...] = ("conversation", "user-stated", "ser")
 GRADUATION_MIN_OCCURRENCES = 3
 GRADUATION_MIN_SESSIONS = 2
 MIN_BOUNDARY_ALNUM_CHARS = 2
+GRAPH_PRECEDENCE = (
+    "Precedence: current explicit user statement > owner edit/direct statement > "
+    "confirmed graph > proposed claim > observation. Never diagnose from patterns."
+)
 
 
 _BOUNDARY_APOSTROPHES = str.maketrans({"\u2018": "'", "\u2019": "'", "\u02bc": "'"})
@@ -803,6 +807,29 @@ def _components(
     return [group_turns for _, group_turns in groups]
 
 
+_ORPHAN_NODE_VECTORS = (
+    "FROM semantic_embeddings WHERE entity_kind = 'node' "
+    "AND NOT EXISTS (SELECT 1 FROM nodes WHERE nodes.id = semantic_embeddings.entity_id)"
+)
+
+
+def limit_observations(nodes: Iterable[GraphNode]) -> list[GraphNode]:
+    """Keep at most two unreviewed observations in a turn, preserving relevance order."""
+    remaining = 2
+    selected: list[GraphNode] = []
+    for node in nodes:
+        if node["status"] == "observation":
+            if not remaining:
+                continue
+            remaining -= 1
+        selected.append(node)
+    return selected
+
+
+def prune_orphan_node_vectors(connection: sqlite3.Connection) -> None:
+    connection.execute("DELETE " + _ORPHAN_NODE_VECTORS)
+
+
 class UserModel:
     """SQLite property graph with evidence, lifecycle, and privacy invariants."""
 
@@ -816,6 +843,10 @@ class UserModel:
         self._tombstone_key: bytes | None = None
         self._thread_local = threading.local()
         self.migrate_v1_facts()
+        with self._connect() as connection:
+            if connection.execute("SELECT 1 " + _ORPHAN_NODE_VECTORS + " LIMIT 1").fetchone():
+                with connection:
+                    prune_orphan_node_vectors(connection)
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
@@ -2810,6 +2841,7 @@ class UserModel:
         session_id: str | None = None,
         *,
         include_processed: bool = False,
+        include_pending_sources: bool = False,
     ) -> list[dict[str, object]]:
         """Return unconsumed observations, scoped to session when provided."""
         clauses: list[str] = []
@@ -2828,17 +2860,30 @@ class UserModel:
         query += " ORDER BY id"
         from therapy.memory.store import observation_seal_current, observation_write
 
+        def read(connection: sqlite3.Connection) -> list[dict[str, object]]:
+            rows = [dict(row) for row in connection.execute(query, tuple(params))]
+            if include_pending_sources:
+                from therapy.memory.store import pending_distillation_sources
+
+                sources = {
+                    link["observation_id"]: link["turn_id"]
+                    for link in pending_distillation_sources(connection, session_id)
+                }
+                for row in rows:
+                    row["source_turn_id"] = sources.get(row["id"])
+            return rows
+
         with self._connect() as connection:
             connection.execute("BEGIN")
             try:
                 if not self._has_observation_state(connection) or observation_seal_current(
                     connection, self.data_dir,
                 ):
-                    return [dict(row) for row in connection.execute(query, tuple(params))]
+                    return read(connection)
             finally:
                 connection.rollback()
             with observation_write(connection, self.data_dir):
-                return [dict(row) for row in connection.execute(query, tuple(params))]
+                return read(connection)
 
     def mark_observations_processed(
         self, ids: Sequence[int], *, run_id: str | None = None
@@ -3505,6 +3550,7 @@ class UserModel:
         candidates: Sequence[Mapping[str, object]],
         inbox_ids: Sequence[int],
         lease_g: int | None = None,
+        expected_run_id: str | None = None,
         on_dropped_edge: Callable[[DroppedEdgeReason], None] | None = None,
     ) -> tuple[str, list[int], list[int]]:
         """Apply one distillation transaction with a bounded mutation outcome.
@@ -3524,6 +3570,7 @@ class UserModel:
                 candidates=candidates,
                 inbox_ids=inbox_ids,
                 lease_g=lease_g,
+                expected_run_id=expected_run_id,
                 on_dropped_edge=on_dropped_edge,
             )
         except (KeyError, PermissionError, ValueError, SessionLeaseRevokedError):
@@ -3543,6 +3590,7 @@ class UserModel:
         candidates: Sequence[Mapping[str, object]],
         inbox_ids: Sequence[int],
         lease_g: int | None,
+        expected_run_id: str | None,
         on_dropped_edge: Callable[[DroppedEdgeReason], None] | None,
     ) -> tuple[str, list[int], list[int]]:
         """Atomically apply validated candidates, evidence, and inbox consumption."""
@@ -3550,19 +3598,7 @@ class UserModel:
             raise ValueError("session_id is required for distillation")
         if not extractor_version or len(extractor_version) > 200:
             raise ValueError("extractor_version must contain 1..200 characters")
-        run_id = self._begin_distillation_run(session_id, extractor_version)
-        with self._connect() as connection:
-            existing = connection.execute(
-                "SELECT state, result_json FROM distillation_runs WHERE id = ?",
-                (run_id,),
-            ).fetchone()
-            if existing is not None and existing["state"] == "succeeded":
-                result = json.loads(str(existing["result_json"] or "{}"))
-                return (
-                    run_id,
-                    [int(item) for item in result.get("node_ids", [])],
-                    [int(item) for item in result.get("edge_ids", [])],
-                )
+        run_id = expected_run_id or self._begin_distillation_run(session_id, extractor_version)
         try:
             with self._connect() as connection:
                 with connection:
@@ -3572,10 +3608,29 @@ class UserModel:
                         None if lease_g is None else SessionLease(session_id, lease_g),
                     )
                     locked_run = connection.execute(
-                        "SELECT state, result_json FROM distillation_runs WHERE id = ?",
-                        (run_id,),
+                        "SELECT state, result_json FROM distillation_runs "
+                        "WHERE id = ? AND session_id = ? AND extractor_version = ?",
+                        (run_id, session_id, extractor_version),
                     ).fetchone()
-                    if locked_run is not None and locked_run["state"] == "succeeded":
+                    if locked_run is None:
+                        raise ValueError("distillation run no longer exists")
+                    succeeded = locked_run["state"] == "succeeded"
+                    placeholders = ",".join("?" for _ in inbox_ids)
+                    if inbox_ids:
+                        rows = connection.execute(
+                            f"SELECT processed_at, distillation_run_id FROM observation_inbox "
+                            f"WHERE id IN ({placeholders}) AND session_id = ?",
+                            (*inbox_ids, session_id),
+                        ).fetchall()
+                        if len(rows) != len(set(inbox_ids)):
+                            raise ValueError("inbox rows must belong to the session")
+                        if all(row["processed_at"] is None for row in rows):
+                            succeeded = False
+                        elif not succeeded or not all(
+                            row["distillation_run_id"] == run_id for row in rows
+                        ):
+                            raise ValueError("distillation inbox changed during extraction")
+                    if succeeded:
                         locked_result = json.loads(
                             str(locked_run["result_json"] or "{}")
                         )
@@ -3584,6 +3639,7 @@ class UserModel:
                             [int(item) for item in locked_result.get("node_ids", [])],
                             [int(item) for item in locked_result.get("edge_ids", [])],
                         )
+                    batch_key = f"{run_id}:{min(inbox_ids)}" if inbox_ids else run_id
                     node_ids: list[int] = []
                     edge_ids: list[int] = []
                     references: dict[str, int] = {}
@@ -3622,7 +3678,7 @@ class UserModel:
                             session_id=session_id,
                             never_initiate=bool(candidate.get("never_initiate", False)),
                             extractor_version=extractor_version,
-                            evidence_key=f"{run_id}:node:{index}",
+                            evidence_key=f"{batch_key}:node:{index}",
                             direct=False,
                         )
                         if node_id is None:
@@ -3710,7 +3766,7 @@ class UserModel:
                             quotes=quotes,
                             session_id=session_id,
                             extractor_version=extractor_version,
-                            evidence_key=f"{run_id}:edge:{index}",
+                            evidence_key=f"{batch_key}:edge:{index}",
                             direct=False,
                         )
                         if edge_id is not None:
@@ -3718,19 +3774,6 @@ class UserModel:
                     if endpoint_errors and len(endpoint_errors) == len(candidates):
                         raise endpoint_errors[0]
                     if inbox_ids:
-                        placeholders = ",".join("?" for _ in inbox_ids)
-                        matching = connection.execute(
-                            f"""
-                            SELECT count(*) AS count FROM observation_inbox
-                            WHERE id IN ({placeholders}) AND session_id = ?
-                              AND processed_at IS NULL
-                            """,
-                            (*inbox_ids, session_id),
-                        ).fetchone()
-                        if int(matching["count"]) != len(set(inbox_ids)):
-                            raise ValueError(
-                                "inbox rows must be unprocessed and belong to the session"
-                            )
                         connection.execute(
                             f"""
                             UPDATE observation_inbox SET processed_at = ?,
@@ -3765,19 +3808,7 @@ class UserModel:
             # Not a failed run: the run is the new lease holder's to finish.
             raise
         except Exception as error:
-            with self._connect() as connection:
-                with connection:
-                    connection.execute(
-                        """
-                        UPDATE distillation_runs SET state = 'failed',
-                            finished_at = ?, error = ? WHERE id = ?
-                        """,
-                        (
-                            _utc_now(),
-                            f"{type(error).__name__}: {error}"[:1_000],
-                            run_id,
-                        ),
-                    )
+            self.fail_distillation_run(run_id, error)
             raise
 
     def _begin_distillation_run(self, session_id: str, extractor_version: str) -> str:
@@ -4106,6 +4137,7 @@ class UserModel:
         *,
         statement: str | None = None,
         never_initiate: bool | None = None,
+        expected_last_seen: str | None = None,
     ) -> bool:
         """Apply an owner edit and record its bounded mutation outcome."""
         try:
@@ -4113,6 +4145,7 @@ class UserModel:
                 node_id,
                 statement=statement,
                 never_initiate=never_initiate,
+                expected_last_seen=expected_last_seen,
             )
         except (PermissionError, ValueError, sqlite3.IntegrityError):
             _record_graph_mutation("edit", "rejected")
@@ -4129,6 +4162,7 @@ class UserModel:
         *,
         statement: str | None = None,
         never_initiate: bool | None = None,
+        expected_last_seen: str | None = None,
     ) -> bool:
         """Apply authoritative owner edit, tombstoning prior identity."""
         with self._connect() as connection:
@@ -4137,7 +4171,9 @@ class UserModel:
                 row = connection.execute(
                     "SELECT * FROM nodes WHERE id = ?", (node_id,)
                 ).fetchone()
-                if row is None:
+                if row is None or (
+                    expected_last_seen is not None and row["last_seen"] != expected_last_seen
+                ):
                     return False
                 new_statement = str(row["statement"])
                 if statement is not None:
@@ -4230,10 +4266,14 @@ class UserModel:
                 bump_owner_memory_revision(connection)
         return True
 
-    def edit_edge(self, edge_id: int, *, statement: str) -> bool:
+    def edit_edge(
+        self, edge_id: int, *, statement: str, expected_last_seen: str | None = None
+    ) -> bool:
         """Apply an owner edge edit and record its bounded mutation outcome."""
         try:
-            changed = self._edit_edge(edge_id, statement=statement)
+            changed = self._edit_edge(
+                edge_id, statement=statement, expected_last_seen=expected_last_seen
+            )
         except (PermissionError, ValueError, sqlite3.IntegrityError):
             _record_graph_mutation("edit", "rejected")
             raise
@@ -4243,7 +4283,9 @@ class UserModel:
         _record_graph_mutation("edit", "success" if changed else "rejected")
         return changed
 
-    def _edit_edge(self, edge_id: int, *, statement: str) -> bool:
+    def _edit_edge(
+        self, edge_id: int, *, statement: str, expected_last_seen: str | None = None
+    ) -> bool:
         """Apply authoritative owner edit to an edge claim."""
         with self._connect() as connection:
             with connection:
@@ -4259,7 +4301,9 @@ class UserModel:
                 row = connection.execute(
                     "SELECT * FROM edges WHERE id = ?", (edge_id,)
                 ).fetchone()
-                if row is None:
+                if row is None or (
+                    expected_last_seen is not None and row["last_seen"] != expected_last_seen
+                ):
                     return False
                 self._tombstone(
                     connection,
@@ -4815,6 +4859,7 @@ class UserModel:
         session_id: str | None,
         delivery_id: str | None,
         require_proposed: bool = False,
+        observation_statement: str | None = None,
     ) -> bool:
         """Resolve one claim + validation evidence inside a caller-owned transaction."""
         table = "nodes" if claim_kind == "node" else "edges"
@@ -4830,6 +4875,10 @@ class UserModel:
                 else {"proposed"}
             )
         )
+        if observation_statement is not None:
+            if require_proposed or row is None or row["statement"] != observation_statement:
+                return False
+            allowed_from = {"observation"}
         if row is None or str(row["status"]) not in allowed_from:
             return False
         if claim_kind == "edge" and target == "confirmed":
@@ -4841,7 +4890,7 @@ class UserModel:
             ).fetchone()
             disallowed = (
                 {"rejected", "superseded", "needs_revalidation"}
-                if require_proposed or str(row["status"]) == "proposed"
+                if str(row["status"]) != "needs_revalidation"
                 else {"rejected", "superseded"}
             )
             if (
@@ -4916,6 +4965,7 @@ class UserModel:
         *,
         session_id: str | None,
         delivery_id: str | None,
+        observation_statement: str | None = None,
     ) -> bool:
         with self._connect() as connection:
             with connection:
@@ -4927,7 +4977,25 @@ class UserModel:
                     target,
                     session_id=session_id,
                     delivery_id=delivery_id,
+                    observation_statement=observation_statement,
                 )
+
+    def review_observation(
+        self,
+        claim_kind: ClaimKind,
+        claim_id: int,
+        target: Literal["confirmed", "rejected"],
+        statement: str,
+    ) -> bool:
+        """Only resolve the observation the owner actually reviewed."""
+        return self._resolve(
+            claim_kind,
+            claim_id,
+            target,
+            session_id=None,
+            delivery_id=None,
+            observation_statement=statement,
+        )
 
     def confirm_node(
         self,
@@ -5176,6 +5244,8 @@ class UserModel:
                     "WHERE entity_kind = 'episode' AND entity_id = ?",
                     (session_id,),
                 )
+                if removed_claims:
+                    prune_orphan_node_vectors(connection)
                 connection.execute(
                     "DELETE FROM claim_evidence WHERE claim_kind = 'node' "
                     "AND NOT EXISTS (SELECT 1 FROM nodes WHERE nodes.id = claim_id)"
@@ -5263,7 +5333,7 @@ class UserModel:
             score = overlap * _STATUS_WEIGHT.get(node["status"], 0.0)
             scored.append((score, node))
         scored.sort(key=lambda item: (-item[0], item[1]["id"]))
-        selected = [node for _, node in scored[:k]]
+        selected = limit_observations(node for _, node in scored)[:k]
         selected_ids = {node["id"] for node in selected}
         candidate_edges = [
             edge
@@ -5307,7 +5377,6 @@ class UserModel:
         max_edges: int | None = None,
     ) -> GraphContext:
         """Build bounded per-turn graph context with standing goals/threads."""
-        allowed = {"confirmed", "proposed"}
         never_initiate = self.never_initiate_topics()
         never_store = self.never_store_topics()
         raised = [
@@ -5334,7 +5403,7 @@ class UserModel:
         all_standing = [
             node
             for node in self.nodes(include_evidence=False)
-            if node["status"] in allowed and visible(node)
+            if node["status"] == "confirmed" and visible(node)
         ]
         buckets: dict[str, list[GraphNode]] = {
             "identity_fact": [n for n in all_standing if n["type"] == "identity_fact"][:4],
@@ -5529,10 +5598,7 @@ def render_context(assembled: GraphContext) -> str | None:
             "Never initiate protected topics unless the current user text explicitly "
             "raises one. Application filtering has already omitted their private values."
         )
-    parts.append(
-        "Precedence: current explicit user statement > owner edit/direct statement > "
-        "confirmed graph > proposed claim > observation. Never diagnose from patterns."
-    )
+    parts.append(GRAPH_PRECEDENCE)
     return "\n\n".join(parts)
 
 

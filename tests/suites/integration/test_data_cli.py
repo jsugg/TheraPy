@@ -133,6 +133,26 @@ def _seed(data_dir: Path) -> tuple[str, int]:
     return session_id, node_id
 
 
+def test_orphan_node_vectors_are_removed_on_open_and_legacy_restore(tmp_path: Path) -> None:
+    source = DataSovereignty(tmp_path / "source")
+    node = source.model.add_user_statement("identity_fact", "I grow basil.")
+    assert node is not None
+    with sqlite3.connect(source.db_path) as connection:
+        connection.executemany(
+            "INSERT INTO semantic_embeddings VALUES ('node', ?, 'test', 'v1', 1, 'hash', x'00000000', 'now')",
+            [(str(node),), (str(node + 1),)],
+        )
+    legacy = source.export_snapshot()
+    reopened = DataSovereignty(tmp_path / "source")
+    target = DataSovereignty(tmp_path / "target")
+    target.restore_snapshot(legacy)
+    for service in (reopened, target):
+        with sqlite3.connect(service.db_path) as connection:
+            assert connection.execute("SELECT entity_id FROM semantic_embeddings").fetchall() == [(str(node),)]
+        tables = cast(dict[str, list[dict[str, object]]], service.export_snapshot()["tables"])
+        assert [row["entity_id"] for row in tables["semantic_embeddings"]] == [str(node)]
+
+
 def test_cli_export_contains_all_tables_audio_corpus_and_private_mode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

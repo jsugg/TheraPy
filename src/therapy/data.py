@@ -53,7 +53,11 @@ from therapy.knowledge.schema import (
     read_verified_tombstone_key,
     tombstone_digest,
 )
-from therapy.knowledge.user_model import UserModel, boundary_matches
+from therapy.knowledge.user_model import (
+    UserModel,
+    boundary_matches,
+    prune_orphan_node_vectors,
+)
 from therapy.lifecycle import (
     account_for_root,
     begin_operation,
@@ -2268,6 +2272,7 @@ class DataSovereignty:
                     for table in reversed(TABLES):
                         connection.execute(f"DELETE FROM {table}")
                 self._insert_snapshot_rows(connection, retained_tables)
+                prune_orphan_node_vectors(connection)
                 # The replaced generation's originals: erasing or deleting the restored copy must
                 # leave none of them behind.
                 superseded_artifact_paths -= {str(row[0]) for row in connection.execute(artifacts_query)}

@@ -6,7 +6,9 @@ import asyncio
 import json
 import random
 import string
+from collections import Counter
 from collections.abc import Coroutine, Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Literal, cast
 
@@ -1468,3 +1470,231 @@ def test_inferred_evidence_floor_dedup_judge_parser_and_revision_binding(
     assert refreshed is not None
     assert refreshed["n_auditable_occurrences"] == 4
     assert model.judgment_needed("node", raced) is True
+
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_resumed_distillation_uses_only_new_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ended: bool
+) -> None:
+    from therapy.memory import MemoryStore, finalizer
+
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+    sid = store.create_session()
+    calls: list[list[str]] = []
+
+    async def extract(
+        transcript: str, observations: list[str]
+    ) -> list[distill.RawCandidate]:
+        calls.append(observations)
+        assert transcript.count("Skipping lunch") == 1
+        return [
+            {
+                "kind": "node",
+                "type": "pattern",
+                "statement": "Skips lunch.",
+                "quotes": ["Skipping lunch"],
+            }
+        ]
+
+    monkeypatch.setattr(distill, "extract_candidates", extract)
+    ids: list[int] = []
+    for modality in ("text", "voice"):
+        ids.append(
+            store.add_turn(
+                sid, "user", modality, "en", "Skipping lunch", pending_observation=True
+            )
+        )
+        model.drain_pending_turn_observations()
+        if len(ids) == 2 and ended:
+            store.end_session(sid, "Lunch")
+            store.ensure_recap(sid, "Lunch")
+            assert sid in store.sessions_needing_artifact_retry()
+            _run(
+                finalizer.finish_what_the_last_run_left(
+                    store, user_model=model, test_mode=False
+                )
+            )
+        else:
+            _run(
+                distill.distill_session(
+                    model, store.session_turns(sid), sid, judger=_accept
+                )
+            )
+        assert not model.pending_observations(sid)
+    _run(distill.distill_session(model, store.session_turns(sid), sid, judger=_accept))
+    assert calls == [["Skipping lunch"], ["Skipping lunch"]]
+    (node,) = model.nodes()
+    assert Counter(
+        e["source_turn_id"] for e in model.evidence("node", node["id"])
+    ) == Counter(ids)
+    assert sid not in store.sessions_needing_artifact_retry()
+
+
+@pytest.mark.parametrize("malformed_leaf", [True, False])
+def test_malformed_extraction_isolates_bad_source(
+    tmp_path: Path, malformed_leaf: bool
+) -> None:
+    from therapy.memory import MemoryStore
+
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+    sid = store.create_session()
+    for text in ("Skipping lunch", "Bad input"):
+        store.add_turn(sid, "user", "text", "en", text, pending_observation=True)
+    model.drain_pending_turn_observations()
+    calls: list[list[str]] = []
+    broken = True
+
+    async def extract(
+        transcript: str, observations: list[str]
+    ) -> list[distill.RawCandidate]:
+        calls.append(observations)
+        if "Bad input" in transcript:
+            if broken and not malformed_leaf and observations == ["Bad input"]:
+                return [{"kind": "node", "type": "bogus"}]
+            return distill.parse_candidates("[oops]") if broken else []
+        return [
+            {
+                "kind": "node",
+                "type": "pattern",
+                "statement": "Skips lunch.",
+                "quotes": ["Skipping lunch"],
+            }
+        ]
+
+    def run() -> distill.DistillResult:
+        return _run(
+            distill.distill_session(
+                model, store.session_turns(sid), sid, extractor=extract, judger=_accept
+            )
+        )
+
+    with pytest.raises(distill.CandidateValidationError):
+        run()
+    assert [row["text"] for row in model.pending_observations(sid)] == ["Bad input"]
+    assert len(calls) <= 3 * distill.MAX_EXTRACTION_ATTEMPTS
+    broken = False
+    run()
+    run()
+    assert calls[-1] == ["Bad input"]
+    assert not model.pending_observations(sid)
+    (node,) = model.nodes()
+    assert len(model.evidence("node", node["id"])) == 1
+
+
+def test_resumed_empty_results_skip_unlinked_rows_and_fence_lease(
+    tmp_path: Path,
+) -> None:
+    from therapy.knowledge.user_model import SessionLeaseRevokedError
+    from therapy.memory import MemoryStore
+
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+    sid = store.create_session()
+    calls: list[list[str]] = []
+
+    async def extract(
+        _transcript: str, observations: list[str]
+    ) -> list[distill.RawCandidate]:
+        calls.append(observations)
+        if len(calls) == 2:
+            assert store.commit_session_lease(sid, 1)
+        return []
+
+    def run() -> None:
+        _run(
+            distill.distill_session(
+                model,
+                store.session_turns(sid),
+                sid,
+                extractor=extract,
+                judger=_accept,
+                lease_g=store.session_lease(sid),
+            )
+        )
+
+    store.add_turn(sid, "user", "text", "en", "Prior", pending_observation=True)
+    model.drain_pending_turn_observations()
+    run()
+    store.add_turn(sid, "user", "text", "en", "Next", pending_observation=True)
+    model.drain_pending_turn_observations()
+    orphan = model.add_observation("Unlinked", session_id=sid)
+    with pytest.raises(SessionLeaseRevokedError):
+        run()
+    assert len(model.pending_observations(sid)) == 2
+    run()
+    run()
+    assert calls == [["Prior"], ["Next"], ["Next"]]
+    assert [row["id"] for row in model.pending_observations(sid)] == [orphan]
+    store.end_session(sid, "Lunch")
+    assert sid not in store.sessions_needing_artifact_retry()
+
+
+def test_exhausted_resumed_distillation_replays_only_pending_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from therapy.memory import MemoryStore, finalizer
+
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+    sid = store.create_session()
+    calls: list[list[str]] = []
+    broken = False
+
+    async def extract(
+        transcript: str, observations: list[str]
+    ) -> list[distill.RawCandidate]:
+        calls.append(observations)
+        if broken:
+            return distill.parse_candidates("truncated")
+        if "Lunch" in transcript:
+            assert "Earlier" not in transcript
+            return [
+                {
+                    "kind": "node",
+                    "type": "pattern",
+                    "statement": "Skips lunch.",
+                    "quotes": ["Lunch"],
+                }
+            ]
+        return []
+
+    monkeypatch.setattr(distill, "extract_candidates", extract)
+    store.add_turn(sid, "user", "text", "en", "Earlier", pending_observation=True)
+    model.drain_pending_turn_observations()
+    _run(distill.distill_session(model, store.session_turns(sid), sid, judger=_accept))
+    tid = store.add_turn(sid, "user", "voice", "en", "Lunch", pending_observation=True)
+    model.drain_pending_turn_observations()
+    store.end_session(sid, "Lunch")
+    store.ensure_recap(sid, "Lunch")
+    broken = True
+    for attempt in range(3):
+        assert sid in store.sessions_needing_artifact_retry()
+        _run(
+            finalizer.finish_what_the_last_run_left(
+                store, user_model=model, test_mode=False
+            )
+        )
+        assert store.artifact_states(sid)["distill"]["attempts"] == attempt + 1
+    assert sid not in store.sessions_needing_artifact_retry()
+    assert calls == [["Earlier"]] + [["Lunch"]] * (3 * distill.MAX_EXTRACTION_ATTEMPTS)
+
+    lease = store.session_lease(sid)
+    pending = model.pending_observations(sid, include_pending_sources=True)
+    assert [row["source_turn_id"] for row in pending] == [tid]
+    broken = False
+    replay = _run(
+        finalizer.generate_session_artifacts(
+            [t for t in store.session_turns(sid) if t["id"] == tid],
+            model,
+            sid,
+            distill=partial(distill.distill_session, lease_g=lease),
+            skip_artifacts=frozenset({"summary", "recap", "title"}),
+        )
+    )
+    assert replay.distill_outcome == "succeeded"
+    assert not model.pending_observations(sid)
+    (node,) = model.nodes()
+    (evidence,) = model.evidence("node", node["id"])
+    assert evidence["source_turn_id"] == tid

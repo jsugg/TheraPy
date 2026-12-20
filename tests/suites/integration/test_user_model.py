@@ -333,6 +333,11 @@ def test_session_deletion_sanitizes_quotes_or_removes_derived_claims(
     )
     assert kept is not None
     assert removed is not None
+    with sqlite3.connect(tmp_path / "therapy-v2.db") as connection:
+        connection.executemany(
+            "INSERT INTO semantic_embeddings VALUES ('node', ?, 'test', ?, 1, 'hash', x'00000000', 'now')",
+            [(str(node), revision) for node in (kept, removed) for revision in ("v1", "v2")],
+        )
 
     result = model.delete_session_evidence("keep")
     evidence = model.evidence("node", kept)
@@ -345,6 +350,10 @@ def test_session_deletion_sanitizes_quotes_or_removes_derived_claims(
     removed_result = model.delete_session_evidence("remove", remove_derived=True)
     assert removed_result["claims_removed"] == 1
     assert model.get_node(removed) is None
+    with sqlite3.connect(tmp_path / "therapy-v2.db") as connection:
+        assert connection.execute(
+            "SELECT entity_id, model_revision FROM semantic_embeddings ORDER BY model_revision"
+        ).fetchall() == [(str(kept), "v1"), (str(kept), "v2")]
 
 
 def test_context_allows_never_initiate_only_when_user_raises_topic(

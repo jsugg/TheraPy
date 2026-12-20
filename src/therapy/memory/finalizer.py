@@ -673,7 +673,14 @@ async def _finalize_under_one_lease(
         ):
             skip_set.add("title")
         if existing_states.get("distill", {}).get("status") == "succeeded":
-            skip_set.add("distill")
+            pending = await run_in_thread(
+                WorkloadClass.BACKGROUND,
+                user_model.pending_observations,
+                session_id,
+                include_pending_sources=True,
+            )
+            if not any(row.get("source_turn_id") is not None for row in pending):
+                skip_set.add("distill")
         # Never spend extra attempts on sibling artifacts that have already exhausted retries.
         for art, info in existing_states.items():
             raw_attempts = info.get("attempts")
