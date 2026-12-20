@@ -12,12 +12,11 @@ is therefore committed in windows of at most 25 s, each ending at its quietest
 transcribed, `commit_throttled` or `insufficient_audio_activity` only says a
 window had nothing (left) to commit.
 
-Any failure (an HTTP refusal at the handshake, a server error message, a closed
-socket, a timeout) rests Scribe for `COOLDOWN_S`, and the caller decodes with
-the local recogniser instead. Too little audio activity in one clip falls back
-the same way but does not rest Scribe. Selecting `elevenlabs` with no usable
-API key refuses to start. The key is sent in the `xi-api-key` header and
-nowhere else; failures carry only a status or a reason name.
+An extension can pause a refused credential and admit another for the same
+route. Other failures rest Scribe for `COOLDOWN_S` before local fallback.
+Too little audio activity in one clip falls back without resting Scribe.
+Selecting `elevenlabs` with no usable API key refuses to start. The key is sent
+only in the `xi-api-key` header. Failures carry a status or a reason name.
 """
 
 from __future__ import annotations
@@ -40,7 +39,7 @@ from contextlib import (
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
-from typing import Final, Protocol, cast
+from typing import Final, Literal, Protocol, cast
 from urllib.parse import urlencode
 
 import numpy as np
@@ -110,6 +109,10 @@ class ScribeError(Exception):
         super().__init__(f"scribe failed: {reason}")
         self.reason = reason
         self.status = status
+
+    @property
+    def credential_denied(self) -> bool:
+        return self.status in (401, 402, 403, 429)
 
 
 @dataclass(frozen=True)
@@ -439,6 +442,9 @@ class ScribeSession:
         """`pcm` in 100 ms chunks, the last committing when `commit`."""
         chunks = [pcm[at : at + CHUNK_BYTES] for at in range(0, len(pcm), CHUNK_BYTES)]
         for index, chunk in enumerate(chunks):
+            if index:
+                # A writable socket can send an entire window without yielding to the denial/commit reader.
+                await asyncio.sleep(0)
             await self.send(chunk, commit=commit and index == len(chunks) - 1)
 
     async def hear(self, pcm: bytes) -> None:
@@ -491,6 +497,8 @@ class ScribeSession:
         await self.settled()
         if len(self._segments) > self._commits:
             await self._quiet()
+        if self._failure is not None and self._failure.credential_denied:
+            raise self._failure
         if not self._segments:
             self._raise_failure()
             raise ScribeError("ws_closed")
@@ -609,7 +617,7 @@ class ScribeSTT:
             failure = _failure(exc)
         if failure is not None:
             if failure.reason not in _NOT_RESTING and not (
-                failure.status in (401, 402, 403, 429)
+                failure.credential_denied
                 and self._credential_ref is not None
                 and extension_manages_cooldowns()
             ):
@@ -762,3 +770,25 @@ def report_route_failure(route: STTRoute | None, failure: ScribeError) -> None:
         "stt", route.credential_ref if route else default_credential_ref("stt"),
         route.credential_generation if route else "", failure.status,
     )
+
+
+def retry_route(
+    account: str | None, slot: Literal["live_stt", "batch_stt"], route: STTRoute | None,
+    failure: ScribeError | InferenceRouteUnavailable, tried: set[str],
+) -> STTRoute | None:
+    """Record a denial before consulting the pool. Never retry a revoked route."""
+    if isinstance(failure, ScribeError):
+        report_route_failure(route, failure)
+        if not failure.credential_denied:
+            return None
+    elif failure.reason != "credential_unavailable":
+        return None
+    if account is None or route is None or not route.credential_pool or not route.credential_ref:
+        return None
+    from therapy.inference_routing import alternate_stt_route
+
+    tried.add(route.credential_ref)
+    alternate = alternate_stt_route(account, route, slot)
+    if alternate is None or not alternate.credential_ref or alternate.credential_ref in tried:
+        return None
+    return alternate

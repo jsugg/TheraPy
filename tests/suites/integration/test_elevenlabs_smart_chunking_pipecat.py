@@ -24,6 +24,7 @@ import struct
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -626,6 +627,151 @@ def test_long_chunk_paced_wait_pauses_reply_clock_in_execution_supervisor(
 
 
 # --- 6. Fallback invariants: chunk 0 vs chunk >= 1 vs mid-wait revocation ----
+
+
+@pytest.mark.parametrize("denial", [401, 402, 403, 429])
+def test_pooled_voice_retries_only_the_refused_paragraph_and_refreshes_on_the_next_reply(
+    monkeypatch: pytest.MonkeyPatch, denial: int,
+) -> None:
+    reply, first, second, third = _three_paragraph_reply()
+    last = "Obrigada por compartilhar."
+    pcm = {t: _tone_pcm(0.04, amplitude=i * 500) for i, t in enumerate((first, second, third, last), 1)}
+    reports: list[TTSUsageReport] = []
+    paused: set[str] = set()
+    attempts: list[tuple[str, str]] = []
+
+    def answer(request: httpx.Request, idx: int) -> httpx.Response:
+        if idx == 1:
+            return httpx.Response(denial)
+        return _pcm_response(pcm[json.loads(request.content)["text"]], headers={"request-id": str(idx)})
+
+    recorder = _TimedRecorder(answer)
+    voice, synthesis = _elevenlabs_service(monkeypatch, recorder, reports=reports)
+    primary, reserve = _pooled_routes(monkeypatch, voice, recorder)
+
+    def pause(slot: str, ref: str, generation: str, status: int, _retry: float | None) -> None:
+        if (slot, ref, generation, status) == ("tts", "tts-key", "", denial):
+            paused.add(ref)
+
+    def admit(_account: str, identity: extensions.SpeechProviderIdentity) -> bool:
+        if attempt_id := pipeline.current_tts_attempt_id():
+            attempts.append((identity.credential_ref or "", attempt_id))
+        return identity.credential_ref not in paused
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        resolve_tts=lambda _: reserve if paused else primary,
+        report_provider_status=pause,
+        is_credential_available=lambda _slot, ref, _gen: ref not in paused,
+        admit_speech_provider=admit,
+        is_route_current=lambda _account, _slot, stamp: stamp in {primary.route_stamp, reserve.route_stamp},
+        record_tts_usage=reports.append,
+    ),))
+
+    async def run() -> list[Frame | None]:
+        try:
+            frames = [f async for f in voice.run_tts(reply, "ctx-pool")]
+            frames.extend([f async for f in voice.run_tts(last, "ctx-next")])
+            paused.clear()
+            frames.extend([f async for f in voice.run_tts(first, "ctx-restored")])
+            return frames
+        finally:
+            await voice.cleanup()
+            await pipeline.drain_tts_usage_reports(timeout_s=5.0)
+
+    frames = asyncio.run(run())
+    assert [b["text"] for b in recorder.bodies()] == [first, second, second, third, last, first]
+    assert recorder.bodies()[1] == recorder.bodies()[2]
+    assert len({str(req.url) for req in recorder.requests}) == 1
+    assert [r.headers["xi-api-key"] for r in recorder.requests] == [
+        _KEY, _KEY, "reserve", "reserve", "reserve", _KEY,
+    ]
+    assert synthesis.requests == []
+    assert not any(isinstance(f, (ErrorFrame, pipeline._SynthesisTruncatedFrame)) for f in frames)
+    audio = b"".join(f.audio for f in frames if isinstance(f, TTSAudioRawFrame))
+    assert audio == pcm[first] + pcm[second] + pcm[third] + pcm[last] + pcm[first]
+    assert len({attempt for _, attempt in attempts}) == len(attempts) == 6
+    assert sorted((r.credential_ref, r.attempt_id) for r in reports) == sorted(attempts[:1] + attempts[2:])
+    assert {r.provider_request_id for r in reports} == {"0", "2", "3", "4", "5"}
+    assert {r.route_stamp for r in reports if r.credential_ref == "reserve"} == {reserve.route_stamp}
+
+
+def _pooled_routes(
+    monkeypatch: pytest.MonkeyPatch, voice: pipeline._SharedVoiceKokoroTTSService, recorder: _TimedRecorder,
+) -> tuple[TTSRoute, TTSRoute]:
+    assert voice._speech_route is not None
+    primary = replace(voice._speech_route, credential_pool=True, retention_policy="standard")
+    reserve = replace(
+        primary, api_key="reserve", credential_ref="reserve", credential_generation="gen-2",
+        route_stamp="voice:1:gen-2:1",
+    )
+    voice._speech_route = primary
+    factory = pipeline.provider_for_route
+
+    def bind(route: TTSRoute | None) -> ElevenLabsProvider:
+        provider = factory(route)
+        assert isinstance(provider, ElevenLabsProvider)
+        provider._transport = recorder.transport
+        return provider
+
+    monkeypatch.setattr(pipeline, "provider_for_route", bind)
+    return primary, reserve
+
+
+@pytest.mark.parametrize("mode", ["accepted", "partial", "revoked", "interrupted", "both-refused"])
+def test_pooled_voice_never_replays_accepted_audio_or_bypasses_admission(
+    monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    reports: list[TTSUsageReport] = []
+    pcm = _tone_pcm(0.05)
+    context = "ctx-pool-abort"
+
+    def unavailable_after_acceptance() -> None:
+        raise extensions.InferenceRouteUnavailable("credential_unavailable")
+
+    def answer(_request: httpx.Request, _idx: int) -> httpx.Response:
+        if mode == "interrupted":
+            voice._speech_aborts[context].set()
+        if mode == "accepted":
+            return _pcm_response(pcm, on_first_chunk=unavailable_after_acceptance)
+        if mode == "partial":
+            return _pcm_response(pcm, packet_bytes=len(pcm) // 2)
+        return httpx.Response(402)
+
+    recorder = _TimedRecorder(answer)
+    voice, synthesis = _elevenlabs_service(monkeypatch, recorder, reports=reports, allow_local_fallback=False)
+    primary, reserve = _pooled_routes(monkeypatch, voice, recorder)
+    checks = 0
+
+    def available(_slot: str, ref: str, _gen: str) -> bool:
+        nonlocal checks
+        if not recorder.requests or mode != "partial" or ref == "reserve":
+            return True
+        checks += 1
+        return checks == 1
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        resolve_tts=lambda _: reserve if recorder.requests else primary,
+        is_credential_available=available,
+        is_route_current=lambda _a, _s, _stamp: mode != "revoked" or not recorder.requests,
+        record_tts_usage=reports.append,
+        report_provider_status=lambda _s, _r, _g, _code, _retry: None,
+    ),))
+
+    async def run() -> list[Frame | None]:
+        try:
+            return [f async for f in voice.run_tts("Olá, bom dia.", context)]
+        finally:
+            await voice.cleanup()
+            await pipeline.drain_tts_usage_reports(timeout_s=5.0)
+
+    frames = asyncio.run(run())
+    assert len(recorder.requests) == (2 if mode == "both-refused" else 1)
+    assert synthesis.requests == []
+    assert not any(isinstance(f, ErrorFrame) for f in frames)
+    assert len(reports) == int(mode in {"accepted", "partial"})
+    audio = b"".join(f.audio for f in frames if isinstance(f, TTSAudioRawFrame))
+    assert audio == (pcm[:len(pcm) // 2] if mode == "partial" else b"")
+    assert any(isinstance(f, pipeline._SynthesisTruncatedFrame) for f in frames) == (mode != "interrupted")
 
 
 def test_chunk_zero_failure_falls_back_to_kokoro_for_entire_reply(
