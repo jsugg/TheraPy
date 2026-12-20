@@ -22,6 +22,8 @@ from uuid import uuid4
 import regex
 
 from therapy.database import open_database_path, owner_generation
+from therapy.knowledge.relevance import TOKEN_TO_CONCEPT as _TOKEN_TO_CONCEPT
+from therapy.knowledge.relevance import RecallCue
 from therapy.knowledge.user_model import (
     GRADUATION_MIN_SESSIONS,
     ClaimKind,
@@ -30,7 +32,6 @@ from therapy.knowledge.user_model import (
     fold_boundary_text,
     meaningful_tokens,
     meaningful_topic_overlap,
-    tokens,
 )
 from therapy.memory.summarizer import (
     complete,
@@ -323,68 +324,6 @@ _INITIAL_PERIOD_RE: regex.Pattern[str] = regex.compile(r"(?<![\p{L}\p{M}\p{N}])(
 def _split_sentences(text: str) -> list[str]:
     """Split at sentence punctuation, keeping titles and initials such as `Dr. Peña` or `J. P. Peña` whole."""
     return _SENTENCE_SPLIT_RE.split(_INITIAL_PERIOD_RE.sub(r"\1", _NAME_TITLE_PERIOD_RE.sub(r"\1", text)))
-
-
-# Canonical multilingual concept families (EN / ES / PT) for paraphrase & cross-lingual grounding.
-_CONCEPT_FAMILIES: tuple[tuple[str, frozenset[str]], ...] = (
-    ("skip_miss", frozenset({
-        "skip", "skips", "skipping", "skipped", "miss", "misses", "missing", "missed",
-        "salta", "saltas", "saltar", "saltarte", "salto", "omite", "omites", "omitir",
-        "pula", "pulas", "pular", "pulo", "deixa", "deixar",
-    })),
-    ("avoid", frozenset({
-        "avoid", "avoids", "avoiding", "avoided",
-        "evita", "evitas", "evitar", "evito", "evitando",
-    })),
-    ("lunch_meal", frozenset({
-        "lunch", "midday", "meal", "meals", "noon",
-        "almuerzo", "comida", "mediodia",
-        "almoco", "refeicao", "meiodia",
-    })),
-    ("breakfast", frozenset({"breakfast", "desayuno", "cafe", "manha"})),
-    ("dinner", frozenset({"dinner", "supper", "cena", "jantar"})),
-    ("train", frozenset({"train", "trains", "subway", "metro", "tren", "trenes", "trem", "trens"})),
-    ("crowded", frozenset({
-        "crowded", "packed", "busy", "full",
-        "lleno", "llenos", "llena", "llenas", "abarrotado", "abarrotados",
-        "lotado", "lotados", "lotada", "lotadas", "cheio", "cheios",
-    })),
-    ("sleep", frozenset({
-        "sleep", "sleeping", "slept", "insomnia", "rest", "bedtime", "awake",
-        "dormir", "duermo", "duermes", "sueno", "insomnio", "descanso",
-        "sono", "acordado", "insonia",
-    })),
-    ("work", frozenset({
-        "work", "working", "job", "office", "boss", "meeting", "meetings",
-        "trabajo", "trabajar", "oficina", "jefe", "reunion", "reuniones",
-        "trabalho", "trabalhar", "escritorio", "chefe", "reuniao", "reunioes",
-    })),
-    ("family", frozenset({
-        "family", "mother", "father", "mom", "dad", "parents", "brother", "sister",
-        "familia", "madre", "padre", "mama", "papa", "padres", "hermano", "hermana",
-        "mae", "pai", "pais", "irmao", "irma",
-    })),
-    ("stress_anxiety", frozenset({
-        "stress", "stressed", "anxiety", "anxious", "worried", "worry", "overwhelmed", "tense",
-        "estres", "estresado", "ansiedad", "ansioso", "preocupado", "abrumado",
-        "estresse", "estressado", "ansiedade", "sobrecarregado",
-    })),
-    ("walk_exercise", frozenset({
-        "walk", "walks", "walking", "exercise", "run", "running", "gym",
-        "caminar", "camina", "caminata", "ejercicio", "correr",
-        "caminhar", "caminhada", "exercicio", "academia",
-    })),
-    ("music", frozenset({
-        "music", "musical", "piano", "violin", "guitar", "recital", "concert",
-        "musica", "concierto", "concerto", "violao",
-    })),
-)
-
-_TOKEN_TO_CONCEPT: dict[str, str] = {
-    word: family
-    for family, words in _CONCEPT_FAMILIES
-    for word in words
-}
 
 
 def _contains_phrase(normalized_text: str, phrase: str) -> bool:
@@ -1969,7 +1908,7 @@ class InsightService:
             ).fetchone()
         if outstanding is not None:
             return None
-        topic_tokens = tokens(topic)
+        cue = RecallCue.from_turn(topic)
         never_initiate = self.model.never_initiate_topics()
         never_store = self.model.never_store_topics()
         raised_private = [
@@ -2021,7 +1960,7 @@ class InsightService:
             )
 
         def _is_adjacent(item: InsightRecord) -> bool:
-            if topic_tokens & tokens(item["statement_snapshot"]):
+            if cue.matches(item["statement_snapshot"]):
                 return True
             if adjacent_claim_ids is None:
                 return False
@@ -2730,7 +2669,7 @@ def pending_insights(model: UserModel) -> list[InsightRecord]:
 
 def should_raise_now(insight: InsightRecord, topic: str) -> bool:
     """Return lexical adjacency result; semantic retrieval augments this in context."""
-    return bool(tokens(insight["statement_snapshot"]) & tokens(topic))
+    return RecallCue.from_turn(topic).matches(insight["statement_snapshot"])
 
 
 def next_insight_for_topic(

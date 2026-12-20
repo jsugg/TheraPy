@@ -262,7 +262,11 @@ from therapy.dialogue.responder import (
     complete_policy_reply,
     stream_policy_reply,
 )
-from therapy.dialogue.styles import ConversationStyle, style_switch_note
+from therapy.dialogue.styles import (
+    ConversationStyle,
+    recent_reply_note,
+    style_switch_note,
+)
 from therapy.extensions import (
     AssistantTurnCommit,
     InferenceRouteUnavailable,
@@ -1817,13 +1821,6 @@ class _OpeningMemoryNote:
             session_id=self._session_id,
         )
         return note
-
-    def recalled(self) -> str | None:
-        """The note, if it has already been recalled; never waits for it."""
-        task = self._task
-        if task.done() and not task.cancelled() and task.exception() is None:
-            return task.result()
-        return None
 
     def supersede(self) -> None:
         """A turn refreshed memory itself: this note is no longer anyone's."""
@@ -20586,11 +20583,8 @@ async def run_bot(
         context_assembler = ContextAssembler(user_model, store)
     assembler_ref = ref(context_assembler)
 
-    latest_memory_note: str | None = None
     latest_memory_revision: tuple[object, ...] | None = None
-    latest_memory_has_private = False
     opening_memory_revision: tuple[object, ...] | None = None
-    opening_memory_has_private = False
     memory_refreshed = False
     pending_turn_insights: dict[
         int, tuple[str, DeliveredInsight | None, InsightRecord | None]
@@ -20611,47 +20605,14 @@ async def run_bot(
     async def _read_memory_privacy_revision() -> tuple[object, ...]:
         return await run_in_thread(WorkloadClass.REALTIME, _memory_privacy_revision)
 
-    def _turn_context_has_private(turn_context: TurnContext) -> bool:
-        from therapy.knowledge.user_model import boundary_matches
-
-        raw_graph = cast(Mapping[str, object] | None, turn_context.get("graph"))
-        if raw_graph is not None:
-            for key in ("identity", "preferences", "goals", "threads", "walk_nodes"):
-                nodes = raw_graph.get(key)
-                if isinstance(nodes, Sequence) and not isinstance(nodes, (str, bytes)):
-                    for node in cast(Sequence[object], nodes):
-                        if isinstance(node, Mapping) and cast(Mapping[str, object], node).get("never_initiate"):
-                            return True
-        ins = turn_context.get("insight")
-        if ins is not None:
-            if ins["claim_kind"] == "node":
-                node = user_model.get_node(ins["claim_id"])
-                if node is not None and node.get("never_initiate"):
-                    return True
-            else:
-                edge = user_model.get_edge(ins["claim_id"])
-                if edge is not None:
-                    src = user_model.get_node(edge["src"])
-                    dst = user_model.get_node(edge["dst"])
-                    if (src is not None and src.get("never_initiate")) or (
-                        dst is not None and dst.get("never_initiate")
-                    ):
-                        return True
-        private_topics = user_model.never_initiate_topics()
-        note_text = turn_context.get("note") or ""
-        if private_topics and note_text:
-            return any(boundary_matches(p, note_text) for p in private_topics)
-        return False
-
     def _assemble_opening_memory(topic: str, sid: str) -> TurnContext:
-        nonlocal opening_memory_revision, opening_memory_has_private
+        nonlocal opening_memory_revision
         rev_before = _memory_privacy_revision()
         recall_generation = str(rev_before[0])
         with deferred_insight_delivery(expected_generation=recall_generation):
             turn_context = context_assembler.assemble(topic, sid)
         rev_after = _memory_privacy_revision()
         opening_memory_revision = rev_after if rev_after == rev_before else None
-        opening_memory_has_private = _turn_context_has_private(turn_context)
         pending_opening_insight[:] = [
             (
                 recall_generation,
@@ -20667,7 +20628,7 @@ async def run_bot(
         require_stored_session: bool = False,
         answered_turn_id: int | None = None,
     ) -> str | None:
-        nonlocal latest_memory_note, latest_memory_revision, latest_memory_has_private, memory_refreshed
+        nonlocal latest_memory_revision, memory_refreshed
         assembler = assembler_ref()
         if assembler is None:
             return None
@@ -20675,10 +20636,10 @@ async def run_bot(
         pending_opening_insight.clear()
         rev_before = await _read_memory_privacy_revision()
         recall_generation = str(rev_before[0])
-        recalled_has_private = False
+        recalled: TurnContext | None = None
 
         async def recall() -> str | None:
-            nonlocal recalled_has_private
+            nonlocal recalled
             with deferred_insight_delivery(expected_generation=recall_generation):
                 if require_stored_session:
                     turn_context = await run_in_thread(
@@ -20692,18 +20653,7 @@ async def run_bot(
                     turn_context = await run_in_thread(
                         WorkloadClass.REALTIME, assembler.assemble, text, session_id
                     )
-            recalled_has_private = await run_in_thread(
-                WorkloadClass.REALTIME, _turn_context_has_private, turn_context
-            )
-            entry = (
-                recall_generation,
-                turn_context.get("insight"),
-                turn_context.get("resolution"),
-            )
-            if answered_turn_id is not None:
-                pending_turn_insights[answered_turn_id] = entry
-            else:
-                pending_voice_insight[:] = [entry]
+            recalled = turn_context
             return turn_context["note"]
 
         answered, note = await _recall_note_within(
@@ -20714,28 +20664,23 @@ async def run_bot(
             priority="live_recall" if session_is_live() else "departing",
             session_id=session_id,
         )
-        current_rev = await _read_memory_privacy_revision()
-        if answered:
-            if current_rev == rev_before:
-                latest_memory_note = note
-                latest_memory_revision = current_rev
-                latest_memory_has_private = recalled_has_private
-                memory_refreshed = True
-                return note
-            latest_memory_note = None
+        memory_refreshed = True
+        # A previous turn's note may be unrelated, even when its privacy revision matches.
+        turn_context = cast(TurnContext | None, recalled)
+        if not answered or turn_context is None or await _read_memory_privacy_revision() != rev_before:
             latest_memory_revision = None
-            latest_memory_has_private = False
-            memory_refreshed = True
+            if answered_turn_id is None:
+                pending_voice_insight.clear()
+            else:
+                pending_turn_insights.pop(answered_turn_id, None)
             return None
-        # Late or unavailable: reuse cached note ONLY if neither restore nor purge
-        # occurred AND the cached note did not contain a private never_initiate topic.
-        if memory_refreshed:
-            if latest_memory_has_private or latest_memory_revision != current_rev:
-                return None
-            return latest_memory_note
-        if opening_memory_has_private or opening_memory_revision != current_rev:
-            return None
-        return opening_memory.recalled()
+        latest_memory_revision = rev_before
+        entry = (recall_generation, turn_context.get("insight"), turn_context.get("resolution"))
+        if answered_turn_id is not None:
+            pending_turn_insights[answered_turn_id] = entry
+        else:
+            pending_voice_insight[:] = [entry]
+        return note
 
     def _persisted(artifact: str, outcome: str, size: int | None = None) -> None:
         """Bounded persistence-boundary evidence: artifact class,
@@ -24646,6 +24591,17 @@ async def run_bot(
         return hashlib.blake2s(repr(key).encode(), digest_size=16).hexdigest()
 
     async def _guarded_provider(frame: LLMContextFrame) -> _GuardedVoiceReply | None:
+        expected_language = clamp_language(
+            foreground_reply_finalizer.voice_reply_language or reply_language.language,
+            DEFAULT_LANGUAGE,
+        )
+        # Keep the cue in the detached request, ahead of the current language anchor
+        # and any coalesced utterance. Both native and policy routes use this view.
+        if frame.context is not context:
+            request_messages = frame.context.get_messages()
+            if guidance := recent_reply_note(request_messages, expected_language):
+                position, note = guidance
+                request_messages.insert(position, {"role": "system", "content": note})
         if not extensions.worker_policies() and not route_unavailable:
             return None
         try:
@@ -24663,10 +24619,6 @@ async def run_bot(
             reply_streams_for(streaming_mode, _reply_capture_mode_of(frame))
             and modality.speak and session_is_live() and not recovering
             and frame.metadata.get(_FLOOR_LET_GO) is not True
-        )
-        expected_language = clamp_language(
-            foreground_reply_finalizer.voice_reply_language or reply_language.language,
-            DEFAULT_LANGUAGE,
         )
 
         def messages(

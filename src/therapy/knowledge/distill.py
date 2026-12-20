@@ -34,7 +34,7 @@ from therapy.knowledge.user_model import (
     SessionLeaseRevokedError,
     UserModel,
 )
-from therapy.memory.summarizer import complete, render_transcript
+from therapy.memory.summarizer import complete, render_memory_sources
 from therapy.observability import clock
 from therapy.observability.model import InteractionOperation
 
@@ -199,6 +199,10 @@ type ValidatedCandidate = ValidatedNode | ValidatedEdge
 
 
 EXTRACTION_PROMPT = """Extract only durable, transcript-supported self-knowledge.
+Exclude one-off plans, appointments, passing states and completed events.
+Respect later corrections. A timing correction alone is neither an enduring
+preference nor a topic boundary. Preserve explicit standing instructions.
+If nothing durable remains, return [].
 Return ONLY a JSON array. Node schema:
 {{"kind":"node","type":TYPE,"statement":"canonical English claim",
  "quotes":[{{"text":"exact user substring"}}],"aliases":[],
@@ -671,11 +675,19 @@ async def judge_candidate(
     """Default longitudinal judgment step after mechanical eligibility."""
     raw_quotes = claim.get("quotes")
     quote_texts: list[str] = []
+    seen_turns: set[tuple[str, int]] = set()
     if isinstance(raw_quotes, list):
         for item in cast(list[object], raw_quotes):
             if isinstance(item, dict):
-                text = cast(dict[object, object], item).get("text")
+                quote = cast(dict[object, object], item)
+                text = quote.get("text")
                 if isinstance(text, str) and text.strip():
+                    turn_id = quote.get("turn_id")
+                    if isinstance(turn_id, int):
+                        source = (str(quote.get("session_id")), turn_id)
+                        if source in seen_turns:
+                            continue
+                        seen_turns.add(source)
                     quote_texts.append(text.strip()[:300])
             elif isinstance(item, str) and item.strip():
                 quote_texts.append(item.strip()[:300])
@@ -837,7 +849,7 @@ async def _extract_sources(
     try:
         verified = await _extract_with_retry(
             extractor,
-            render_transcript(turns),
+            render_memory_sources(turns),
             [str(row["text"]) for row in pending],
             turns,
             session_id,

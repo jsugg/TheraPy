@@ -7,7 +7,9 @@ age or diagnosis.
 
 from __future__ import annotations
 
-from typing import Final, Literal
+import re
+from collections.abc import Sequence
+from typing import Final, Literal, cast
 
 ConversationStyle = Literal["standard", "short_clear", "to_the_point"]
 
@@ -99,11 +101,67 @@ def style_switch_note(style: ConversationStyle, language: str | None) -> str:
     return notes.get(language or "en") or notes["en"]
 
 
+_REPLY_GUIDANCE: Final = {
+    "en": (
+        "For this reply, respond to the newest detail or correction. Skip stock reactions and "
+        "avoid reusing your last opener or question. Save farewells for when the user leaves. Honor requests "
+        "to repeat. Safety and reply language come first.",
+        "You repeated an opening or ending. Break the pattern by going straight to the point.",
+        "You just asked two questions in a row. Let a direct answer stand if you can.",
+    ),
+    "es": (
+        "En esta respuesta, atiende al detalle o la corrección más reciente. Evita las frases "
+        "hechas y repetir el último inicio o pregunta. Despídete solo si la persona se va. "
+        "Repite si te lo pide. La seguridad y el idioma de respuesta tienen prioridad.",
+        "Repetiste el inicio o el cierre. Rompe ese patrón y ve al grano.",
+        "Ya hiciste dos preguntas seguidas. Si puedes, basta con responder directamente.",
+    ),
+    "pt": (
+        "Nesta resposta, considere o detalhe ou a correção mais recente. Evite frases prontas "
+        "e repetir a última abertura ou pergunta. Só se despeça se a pessoa for embora. Repita se ela "
+        "pedir. A segurança e o idioma da resposta têm prioridade.",
+        "Você repetiu o início ou o fim. Quebre esse padrão e vá direto ao ponto.",
+        "Você já fez duas perguntas seguidas. Se puder, basta responder diretamente.",
+    ),
+}
+
+
+def recent_reply_note(history: Sequence[object], language: str) -> tuple[int, str] | None:
+    """Return the position after the latest reply and a cue made only of trusted text."""
+    replies: list[str] = []
+    position = 0
+    for index in range(len(history) - 1, -1, -1):
+        item = history[index]
+        if not isinstance(item, dict):
+            continue
+        message = cast(dict[str, object], item)
+        text = message.get("content")
+        if message.get("role") == "assistant" and isinstance(text, str) and text.strip():
+            if not replies:
+                position = index + 1
+            replies.append(text.strip())
+            if len(replies) == 3:
+                break
+    if not replies:
+        return None
+    base, repeated, questions = _REPLY_GUIDANCE.get(language, _REPLY_GUIDANCE["en"])
+    parts = [base]
+    words = [re.findall(r"\w+", reply.casefold()) for reply in replies]
+    if len(words[0]) >= 2 and any(
+        words[0][:2] == prior[:2] or words[0][-2:] == prior[-2:] for prior in words[1:]
+    ):
+        parts.append(repeated)
+    if len(replies) >= 2 and all(reply.endswith("?") for reply in replies[:2]):
+        parts.append(questions)
+    return position, " ".join(parts)
+
+
 __all__ = [
     "CONVERSATION_STYLES",
     "DEFAULT_CONVERSATION_STYLE",
     "ConversationStyle",
     "conversation_style_section",
+    "recent_reply_note",
     "resolve_conversation_style",
     "style_switch_note",
 ]

@@ -270,11 +270,16 @@ def test_llm_summarizer_and_factory_delegate_with_configuration(
     assert isinstance(
         summarizer_module.make_summarizer(), summarizer_module.LLMSummarizer
     )
+    assert asyncio.run(summarizer.summarize(turns)) == ""
+    assert calls == []
+    turns.append(
+        {"role": "user", "modality": "text", "language": "en", "text": "A walk."}
+    )
     assert asyncio.run(summarizer.summarize(turns)) == "session summary"
     assert calls == [
         (
             summarizer_module.SUMMARY_PROMPT,
-            "assistant (en): What helped?",
+            "user (en, text): A walk.",
             {
                 "provider": "ollama",
                 "model": "local-test",
