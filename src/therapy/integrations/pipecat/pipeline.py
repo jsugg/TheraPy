@@ -3271,9 +3271,9 @@ async def _heard_by_scribe(
 
     With `turn_id`, the transcript Scribe made while the turn was spoken is used
     if the inference service kept one for exactly this audio (`live_scribe`).
-    A Scribe failure is reported and the local recogniser decodes instead.
+    On a credential refusal, try another admitted key before local recognition.
     """
-    from therapy.extensions import InferenceRouteUnavailable
+    from therapy.extensions import InferenceRouteUnavailable, STTRoute
     from therapy.inference_routing import (
         local_speech_permitted,
         resolve_stt,
@@ -3302,52 +3302,62 @@ async def _heard_by_scribe(
             if not error.allow_local_fallback or not await _local_stt_permitted():
                 raise _TranscriptionUnavailable from None
             return None
-    fallback = route is None or route.allow_local_fallback
-    try:
-        stt = scribe.for_route(route)
-        if stt is None:
-            if not await _local_stt_permitted():
-                raise _TranscriptionUnavailable
-            return None
-        heard: scribe.ScribeTranscript | None = None
-        await asyncio.to_thread(scribe.admit_route, owner, "batch_stt", route, stt)
+
+    async def _attempt(selected: STTRoute | None, stt: scribe.ScribeSTT) -> scribe.ScribeTranscript:
+        await asyncio.to_thread(scribe.admit_route, owner, "batch_stt", selected, stt)
         if turn_id is not None and language is None:
             from therapy.inference.client import InferenceUnavailable, inference_client
 
             with suppress(InferenceUnavailable):
                 recalled = await inference_client().recall_transcript(
-                    pcm_int16, turn_id=turn_id, **({"route_stamp": route.route_stamp} if route else {}),
+                    pcm_int16, turn_id=turn_id, **({"route_stamp": selected.route_stamp} if selected else {}),
                 )
                 if recalled is not None:
-                    heard = scribe.ScribeTranscript(*recalled)
-        if heard is None:
-            if not stt.available:
-                raise InferenceRouteUnavailable("credential_unavailable")
-            await asyncio.to_thread(scribe.admit_route, owner, "batch_stt", route, stt)
+                    return scribe.ScribeTranscript(*recalled)
+        if not stt.available:
+            raise InferenceRouteUnavailable("credential_unavailable")
+        await asyncio.to_thread(scribe.admit_route, owner, "batch_stt", selected, stt)
 
-            async def _authorize_batch_send(_commit: bool) -> None:
-                await asyncio.to_thread(scribe.check_route_current, owner, "batch_stt", route, stt)
+        async def _authorize_batch_send(_commit: bool) -> None:
+            await asyncio.to_thread(scribe.check_route_current, owner, "batch_stt", selected, stt)
 
-            heard = await stt.transcribe(pcm_int16, language, authorize_send=_authorize_batch_send)
-            await asyncio.to_thread(scribe.check_route_current, owner, "batch_stt", route, stt)
-    except scribe.ScribeError as failure:
-        await asyncio.to_thread(scribe.report_route_failure, route, failure)
-        allow_local = fallback and await _local_stt_permitted()
-        emit_event(
-            "stt.provider_fallback",
-            severity=logging.WARNING,
-            component="voice",
-            operation="elevenlabs",
-            outcome="fallback" if allow_local else "unavailable",
-            error_type=failure.reason,
-            http_status=failure.status,
-            turn_id=turn_id,
-        )
-        if allow_local:
-            return None
-        raise _TranscriptionUnavailable from None
+        return await stt.transcribe(pcm_int16, language, authorize_send=_authorize_batch_send)
+
+    tried: set[str] = set()
+    while True:
+        try:
+            stt = scribe.for_route(route)
+            if stt is None:
+                if not await _local_stt_permitted():
+                    raise _TranscriptionUnavailable
+                return None
+            heard = await _attempt(route, stt)
+        except (scribe.ScribeError, InferenceRouteUnavailable) as failure:
+            alternate = await asyncio.to_thread(scribe.retry_route, owner, "batch_stt", route, failure, tried)
+            if alternate is not None:
+                route = alternate
+                continue
+            allow_local = (route is None or route.allow_local_fallback) and await _local_stt_permitted()
+            if isinstance(failure, scribe.ScribeError):
+                emit_event(
+                    "stt.provider_fallback",
+                    severity=logging.WARNING,
+                    component="voice",
+                    operation="elevenlabs",
+                    outcome="fallback" if allow_local else "unavailable",
+                    error_type=failure.reason,
+                    http_status=failure.status,
+                    turn_id=turn_id,
+                )
+            if allow_local:
+                return None
+            raise _TranscriptionUnavailable from None
+        break
+    # A parallel cooldown after a complete transcript must not replay the recording.
+    try:
+        await asyncio.to_thread(scribe.check_route_current, owner, "batch_stt", route, stt)
     except InferenceRouteUnavailable:
-        if fallback and await _local_stt_permitted():
+        if (route is None or route.allow_local_fallback) and await _local_stt_permitted():
             return None
         raise _TranscriptionUnavailable from None
     detected = heard.language or language
@@ -6130,6 +6140,101 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
             if paused:
                 self._report_phase(context_id, "running")
 
+    async def _elevenlabs_chunk(
+        self, speech: ElevenLabsProvider, route: TTSRoute | None, *,
+        text: str, language: str, speed: float, previous_text: str | None,
+        next_text: str | None, context_id: str, abort: asyncio.Event,
+    ) -> AsyncGenerator[bytes, None]:
+        from therapy.inference_routing import (
+            alternate_tts_route,
+            require_credential,
+            require_route_current,
+            require_speech_admission,
+        )
+
+        account = self._speech_account
+        accepted = False
+
+        async def send(provider: ElevenLabsProvider, selected: TTSRoute | None) -> AsyncGenerator[bytes, None]:
+            nonlocal accepted
+            if not provider.available:
+                raise SpeechProviderError(provider.name, "provider_resting")
+            voice = provider.voice_for(language, self._persona)
+            identity = provider.identity(selected, voice)
+            stamp = selected.route_stamp if selected else ""
+            attempt = uuid.uuid4().hex
+
+            def _check_tts() -> None:
+                require_credential("tts", identity.credential_ref, identity.credential_generation)
+                if account is not None:
+                    require_speech_admission(account, identity)
+                    require_route_current(account, "tts", stamp)
+
+            async def before_request() -> None:
+                if self._speech_context_is_aborted(context_id, abort):
+                    raise _SpeechAborted
+                await asyncio.to_thread(_check_tts)
+                if self._speech_context_is_aborted(context_id, abort):
+                    raise _SpeechAborted
+
+            def record(
+                attempt_id: str, characters: int, cost_units: float | None, request_id: str | None,
+            ) -> None:
+                nonlocal accepted
+                # A successful response may already be billable before the first PCM byte.
+                accepted = True
+                if account is not None and _has_tts_usage_recorder():
+                    _report_tts_usage_in_background(TTSUsageReport(
+                        account_id=account, attempt_id=attempt_id, provider="elevenlabs", model=provider.model,
+                        credential_ref=identity.credential_ref or "", route_id=selected.route_id if selected else "",
+                        route_stamp=stamp, characters=characters, provider_cost_units=cost_units,
+                        provider_request_id=request_id,
+                    ))
+
+            async with aclosing(provider.synthesize_stream(
+                text, voice=voice, language=language, speed=speed,
+                previous_text=previous_text, next_text=next_text,
+                before_request=_BoundTTSBeforeRequest(attempt, before_request),
+                on_usage=_BoundTTSUsage(attempt, record), require_explicit_callbacks=True,
+            )) as chunks:
+                async for pcm in chunks:
+                    accepted = True
+                    if account is not None:
+                        await asyncio.to_thread(_check_tts)
+                    yield pcm
+
+        async def alternate(current: TTSRoute | None) -> TTSRoute | None:
+            if account is None or current is None or not current.credential_pool:
+                return None
+            return await asyncio.to_thread(alternate_tts_route, account, current)
+
+        selected = await alternate(route) or route
+        for retry in (False, True):
+            if self._speech_context_is_aborted(context_id, abort):
+                return
+            provider = speech if selected is route else provider_for_route(selected)
+            if not isinstance(provider, ElevenLabsProvider):
+                raise InferenceRouteUnavailable("not_admitted")
+            try:
+                async with aclosing(send(provider, selected)) as stream:
+                    async for pcm in stream:
+                        yield pcm
+                return
+            except (SpeechProviderError, InferenceRouteUnavailable) as failure:
+                refused = (
+                    failure.status in (401, 402, 403, 429) if isinstance(failure, SpeechProviderError)
+                    else failure.reason == "credential_unavailable"
+                )
+                if accepted or retry or not refused or self._speech_context_is_aborted(context_id, abort):
+                    raise
+                replacement = await alternate(selected)
+                if replacement is None:
+                    raise
+                selected = replacement
+            finally:
+                if provider is not speech:
+                    await provider.aclose()
+
     @_traced_tts
     async def run_tts(
         self, text: str, context_id: str
@@ -6204,7 +6309,8 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                 return await asyncio.to_thread(local_speech_permitted, self._speech_account, "tts")
 
             spoke = external_spoke
-            if speech is not None and not local_spoke and (speech.available or spoke):
+            pooled = route is not None and route.credential_pool and isinstance(speech, ElevenLabsProvider)
+            if speech is not None and not local_spoke and (speech.available or spoke or pooled):
                 had_audio_context = self.audio_context_available(context_id)
                 keepalive_task: asyncio.Task[None] | None = (
                     asyncio.create_task(
@@ -6218,72 +6324,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                     try:
                         if self._speech_context_is_aborted(context_id, abort):
                             return
-                        if not speech.available:
-                            raise SpeechProviderError(speech.name, "provider_resting")
-                        voice = speech.voice_for(language, self._persona)
-                        _authorize_tts: Callable[[], Coroutine[object, object, None]] | None = None
-                        record_attempt_usage: Callable[[str, int, float | None, str | None], None] | None = None
-                        if self._speech_account is not None and isinstance(speech, ElevenLabsProvider):
-                            from therapy.inference_routing import (
-                                require_credential,
-                                require_route_current,
-                                require_speech_admission,
-                            )
-
-                            tts_account = self._speech_account
-                            tts_identity = speech.identity(route, voice)
-                            tts_stamp = route.route_stamp if route is not None else ""
-
-                            def _check_tts() -> None:
-                                require_credential("tts", tts_identity.credential_ref, tts_identity.credential_generation)
-                                require_speech_admission(tts_account, tts_identity)
-                                require_route_current(tts_account, "tts", tts_stamp)
-
-                            async def _authorize_tts_async() -> None:
-                                await asyncio.to_thread(_check_tts)
-
-                            _authorize_tts = _authorize_tts_async
-                            if _has_tts_usage_recorder():
-                                tts_model = speech.model
-                                tts_route_id = route.route_id if route is not None else ""
-
-                                def _record_usage_off_the_audio_path(
-                                    attempt_id: str,
-                                    characters: int,
-                                    cost_units: float | None,
-                                    request_id: str | None,
-                                ) -> None:
-                                    _report_tts_usage_in_background(TTSUsageReport(
-                                        account_id=tts_account, attempt_id=attempt_id,
-                                        provider="elevenlabs", model=tts_model,
-                                        credential_ref=tts_identity.credential_ref or "",
-                                        route_id=tts_route_id, route_stamp=tts_stamp, characters=characters,
-                                        provider_cost_units=cost_units, provider_request_id=request_id,
-                                    ))
-
-                                record_attempt_usage = _record_usage_off_the_audio_path
-
                         if isinstance(speech, ElevenLabsProvider):
-                            from therapy.inference_routing import require_credential
-
-                            hook_identity = speech.identity(route, voice)
-                            raw_authorize = _authorize_tts
-
-                            async def _guarded_before_request() -> None:
-                                if self._speech_context_is_aborted(context_id, abort):
-                                    raise _SpeechAborted
-                                if raw_authorize is not None:
-                                    await raw_authorize()
-                                else:
-                                    await asyncio.to_thread(
-                                        require_credential,
-                                        "tts",
-                                        hook_identity.credential_ref,
-                                        hook_identity.credential_generation,
-                                    )
-                                if self._speech_context_is_aborted(context_id, abort):
-                                    raise _SpeechAborted
-
                             el_chunks = chunk_elevenlabs_text(text)
                             if not el_chunks:
                                 return
@@ -6314,68 +6355,16 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                                                 self._speech_cutoffs.add(context_id)
                                                 yield _SynthesisTruncatedFrame(context_id=context_id)
                                             return
-                                        if not speech.available:
-                                            raise SpeechProviderError(
-                                                speech.name, "provider_resting"
-                                            )
                                     next_chunk = (
                                         el_chunks[chunk_idx + 1]
                                         if chunk_idx + 1 < len(el_chunks)
                                         else None
                                     )
-                                    attempt_id = uuid.uuid4().hex
-                                    chunk_before_request = _BoundTTSBeforeRequest(
-                                        attempt_id, _guarded_before_request
+                                    stream = self._elevenlabs_chunk(
+                                        speech, route, text=chunk_text, language=language, speed=speed,
+                                        previous_text=prev_chunk, next_text=next_chunk,
+                                        context_id=context_id, abort=abort,
                                     )
-                                    chunk_on_usage = _BoundTTSUsage(
-                                        attempt_id, record_attempt_usage
-                                    )
-                                    if prev_chunk is not None or next_chunk is not None:
-                                        stream = (
-                                            speech.synthesize_stream(
-                                                chunk_text,
-                                                voice=voice,
-                                                language=language,
-                                                speed=speed,
-                                                previous_text=prev_chunk,
-                                                next_text=next_chunk,
-                                                before_request=chunk_before_request,
-                                                on_usage=chunk_on_usage,
-                                                require_explicit_callbacks=True,
-                                            )
-                                            if speed != 1.0
-                                            else speech.synthesize_stream(
-                                                chunk_text,
-                                                voice=voice,
-                                                language=language,
-                                                previous_text=prev_chunk,
-                                                next_text=next_chunk,
-                                                before_request=chunk_before_request,
-                                                on_usage=chunk_on_usage,
-                                                require_explicit_callbacks=True,
-                                            )
-                                        )
-                                    else:
-                                        stream = (
-                                            speech.synthesize_stream(
-                                                chunk_text,
-                                                voice=voice,
-                                                language=language,
-                                                speed=speed,
-                                                before_request=chunk_before_request,
-                                                on_usage=chunk_on_usage,
-                                                require_explicit_callbacks=True,
-                                            )
-                                            if speed != 1.0
-                                            else speech.synthesize_stream(
-                                                chunk_text,
-                                                voice=voice,
-                                                language=language,
-                                                before_request=chunk_before_request,
-                                                on_usage=chunk_on_usage,
-                                                require_explicit_callbacks=True,
-                                            )
-                                        )
                                     chunk_spoke = False
                                     async with aclosing(stream) as pcm_chunks:
                                         while True:
@@ -6384,14 +6373,6 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                                                 return
                                             if item is _StreamStop.END:
                                                 break
-                                            if self._speech_context_is_aborted(context_id, abort):
-                                                return
-                                            if _authorize_tts is not None:
-                                                if (
-                                                    await _await_or_abort(_authorize_tts(), abort)
-                                                    is _StreamStop.ABORTED
-                                                ):
-                                                    return
                                             if self._speech_context_is_aborted(context_id, abort):
                                                 return
                                             if had_audio_context and not self.audio_context_available(context_id):
@@ -6430,6 +6411,10 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                             except _SpeechAborted:
                                 return
                         else:
+                            if not speech.available:
+                                raise SpeechProviderError(speech.name, "provider_resting")
+                            voice = speech.voice_for(language, self._persona)
+
                             async def _guarded_other_before_request() -> None:
                                 if self._speech_context_is_aborted(context_id, abort):
                                     raise _SpeechAborted

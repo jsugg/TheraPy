@@ -208,6 +208,7 @@ class TTSRoute:
     route_revision: str = ""
     route_stamp: str = ""
     voice_settings: Mapping[str, Mapping[str, float]] | None = field(default=None, kw_only=True)
+    credential_pool: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,6 +241,7 @@ class STTRoute:
     route_id: str = ""
     route_revision: str = ""
     route_stamp: str = ""
+    credential_pool: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)

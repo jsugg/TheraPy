@@ -30,6 +30,7 @@ import pytest
 from pipecat.transcriptions.language import Language
 
 from tests.utils.scribe_server import Heard, ScribeServer, scribe_server
+from therapy.extensions import STTRoute
 from therapy.inference import protocol
 from therapy.inference.streamed_turns import StreamedTurns
 from therapy.inference.types import DecodedUtterance
@@ -1059,6 +1060,274 @@ def test_recall_rejects_an_earlier_assignment_of_the_same_route() -> None:
     assert kept.recall_transcript(
         TURN_KEY, pcm, route_stamp=original, route_current=lambda _stamp: False,
     ) is None
+
+
+def _speech_pool(
+    monkeypatch: pytest.MonkeyPatch, primary: ScribeServer, reserve: ScribeServer, *,
+    allow_local: bool = False, revoke: bool = False,
+) -> list[tuple[str, str, int]]:
+    from therapy import extensions
+    from therapy.extensions import WorkerPolicy
+
+    routes = [
+        STTRoute(
+            "elevenlabs", api_key=f"synthetic-{ref}", model="scribe_v3_live",
+            credential_ref=ref, credential_generation=f"{ref}-gen", credential_pool=True,
+            route_id="speech", route_stamp=f"speech:1:{ref}-gen:1",
+            retention_policy="standard", zero_retention_params={"enable_logging": False},
+            allow_local_fallback=allow_local,
+        )
+        for ref in ("primary", "reserve")
+    ]
+    reports: list[tuple[str, str, int]] = []
+
+    def report(slot: str, ref: str, generation: str, status: int, _retry_after: float | None) -> None:
+        assert slot == "stt"
+        reports.append((ref, generation, status))
+
+    def client(route: STTRoute, _default: object = None) -> scribe.ScribeSTT:
+        server = primary if route.credential_ref == "primary" else reserve
+        return _stt(server).with_route(route)
+
+    monkeypatch.setattr(scribe, "for_route", client)
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        resolve_stt=lambda _account: routes[len(reports) % 2],
+        is_credential_available=lambda _s, ref, generation: not any(
+            (r, g) == (ref, generation) for r, g, _ in reports
+        ),
+        is_route_current=lambda _a, _s, stamp: (
+            not (reports and revoke) and any(r.route_stamp == stamp for r in routes)
+        ),
+        report_provider_status=report,
+    ),))
+    return reports
+
+
+@pytest.mark.parametrize("status", [401, 402, 403, 429])
+def test_batch_scribe_switches_credentials_on_refusal_without_changing_audio_or_language(
+    monkeypatch: pytest.MonkeyPatch, status: int,
+) -> None:
+    async def scenario() -> None:
+        async with (
+            scribe_server(mode="refuse", status=status) as primary,
+            scribe_server(reply=_by_segment) as reserve,
+        ):
+            reports = _speech_pool(monkeypatch, primary, reserve)
+            result = await pipeline._heard_by_scribe(SPEECH, "es", 0.6, turn_id=None)
+            assert result is not None
+            assert (result.text, result.language) == (_label(SPEECH), "es")
+            assert reports == [("primary", "primary-gen", status)]
+            [refused] = primary.connections
+            [accepted] = reserve.connections
+            assert refused.audio == b""
+            assert accepted.audio == SPEECH
+            assert refused.api_key == "synthetic-primary"
+            assert accepted.api_key == "synthetic-reserve"
+            assert accepted.query == refused.query
+            assert accepted.query["model_id"] == "scribe_v3_live"
+            assert accepted.query["enable_logging"] == "false"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("allow_local", [True, False])
+def test_exhausted_scribe_pool_obeys_local_fallback_policy(
+    monkeypatch: pytest.MonkeyPatch, allow_local: bool,
+) -> None:
+    async def scenario() -> None:
+        async with (
+            scribe_server(mode="error", error="quota_exceeded") as primary,
+            scribe_server(mode="refuse", status=429) as reserve,
+        ):
+            reports = _speech_pool(monkeypatch, primary, reserve, allow_local=allow_local)
+            request = pipeline._heard_by_scribe(SPEECH, None, 0.6, turn_id=None)
+            if allow_local:
+                assert await request is None
+            else:
+                with pytest.raises(pipeline._TranscriptionUnavailable):
+                    await request
+            assert reports == [("primary", "primary-gen", 402), ("reserve", "reserve-gen", 429)]
+            assert len(primary.connections) == len(reserve.connections) == 1
+
+    asyncio.run(scenario())
+
+
+def test_a_writable_socket_cannot_starve_the_scribe_denial_reader() -> None:
+    class RefusingSocket:
+        sent = 0
+
+        async def send(self, _message: str) -> None:
+            self.sent += 1
+
+        async def recv(self) -> str:
+            assert self.sent
+            return '{"message_type":"quota_exceeded"}'
+
+        async def close(self) -> None: ...
+
+    async def scenario() -> None:
+        socket = RefusingSocket()
+        session = scribe.ScribeSession(socket, 2.0, language=None)
+        try:
+            with pytest.raises(scribe.ScribeError, match="quota_exceeded"):
+                await session.stream(SPEECH, commit=True)
+            assert socket.sent == 1
+        finally:
+            await session.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_quota_denial_after_one_segment_cannot_return_a_partial_transcript(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        async with scribe_server() as primary, scribe_server(reply=_by_segment) as reserve:
+            reports = _speech_pool(monkeypatch, primary, reserve)
+
+            async def partial(ws: Any, _heard: Heard, _audio: bytes) -> None:
+                await ws.send('{"message_type":"committed_transcript","text":"first segment"}')
+                await ws.send('{"message_type":"quota_exceeded"}')
+
+            monkeypatch.setattr(primary, "_commit", partial)
+            result = await pipeline._heard_by_scribe(SPEECH, None, 0.6, turn_id=None)
+            assert result is not None
+            assert result.text == _label(SPEECH)
+            assert reports == [("primary", "primary-gen", 402)]
+            [accepted] = reserve.connections
+            assert accepted.audio == SPEECH
+
+    asyncio.run(scenario())
+
+
+def test_a_parallel_cooldown_after_transcription_does_not_resubmit_accepted_audio(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        async with scribe_server() as primary, scribe_server() as reserve:
+            reports = _speech_pool(monkeypatch, primary, reserve)
+
+            def reply(pcm: bytes) -> tuple[str, str]:
+                reports.append(("primary", "primary-gen", 429))
+                return _by_segment(pcm)
+
+            primary.reply = reply
+            with pytest.raises(pipeline._TranscriptionUnavailable):
+                await pipeline._heard_by_scribe(SPEECH, None, 0.6, turn_id=None)
+            [accepted] = primary.connections
+            assert accepted.audio == SPEECH
+            assert reserve.connections == []
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["refuse", "error"])
+def test_live_scribe_switches_before_release_and_worker_reuses_the_reserve_transcript(
+    monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    from therapy.inference import client as client_module
+
+    class Client:
+        turns = StreamedTurns()
+        stamps: list[str] = []
+
+        async def remember_transcript(self, turn_id: str, **fields: Any) -> None:
+            assert turn_id == TURN
+            self.stamps.append(fields["route_stamp"])
+            self.turns.remember_transcript(TURN_KEY, **fields)
+
+        async def recall_transcript(self, pcm: bytes, *, turn_id: str, route_stamp: str) -> Any:
+            assert turn_id == TURN
+            return self.turns.recall_transcript(TURN_KEY, pcm, route_stamp=route_stamp)
+
+    client = Client()
+    monkeypatch.setattr(client_module, "inference_client", lambda: client)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+    pcm = SILENCE[:6400] + SPEECH
+
+    async def scenario() -> None:
+        async with (
+            scribe_server(mode=mode, status=403, error="quota_exceeded") as primary,
+            scribe_server(reply=_by_segment) as reserve,
+        ):
+            reports = _speech_pool(monkeypatch, primary, reserve)
+            stream = _Stream(pcm, pace_s=0.005)
+
+            before_release: list[int] = []
+
+            async def before_end() -> None:
+                before_release.extend(len(c.audio) for c in reserve.connections)
+
+            stream.before_end = before_end
+            await live_scribe._watch(stream, None)
+            assert reports == [("primary", "primary-gen", 403 if mode == "refuse" else 402)]
+            assert len(before_release) == 1
+            assert before_release[0] > len(pcm) // 2
+            assert client.stamps == ["speech:1:reserve-gen:1"]
+            result = await pipeline._heard_by_scribe(pcm, None, 0.6, turn_id=TURN)
+            assert result is not None
+            assert result.text == _label(pcm)
+            [accepted] = reserve.connections
+            assert accepted.api_key == "synthetic-reserve"
+            assert accepted.audio == pcm
+            assert accepted.commits == [len(accepted.chunks)]
+
+    asyncio.run(scenario())
+
+
+def test_late_scribe_refusal_defers_to_the_complete_recording(monkeypatch: pytest.MonkeyPatch) -> None:
+    pcm = _long(8)
+
+    async def scenario() -> None:
+        async with scribe_server() as primary, scribe_server(reply=_by_segment) as reserve:
+            reports = _speech_pool(monkeypatch, primary, reserve)
+
+            class LateDenial(_Stream):
+                async def events(self) -> AsyncIterator[StreamEvent]:
+                    async for event in super().events():
+                        if isinstance(event, PcmFrame) and event.first_sample >= 6 * RATE:
+                            primary.mode = "error"
+                        yield event
+
+            route = live_scribe.resolve_stt("owner")
+            stt = scribe.for_route(route)
+            assert stt is not None
+            replay = _Service()
+            await live_scribe.LiveScribe(stt, replay.remember, account_id="owner", route=route).run(
+                LateDenial(pcm, pace_s=0.005)
+            )
+            assert reports == [("primary", "primary-gen", 429)]
+            assert replay.remembered == []
+            assert reserve.connections == []
+            result = await pipeline._heard_by_scribe(pcm, None, 0.6, turn_id=None)
+            assert result is not None
+            assert result.text == _label(pcm)
+            [accepted] = reserve.connections
+            assert accepted.audio == pcm
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("revoke", [True, False])
+def test_live_scribe_never_preserves_cancelled_audio_or_switches_after_revocation(
+    monkeypatch: pytest.MonkeyPatch, revoke: bool,
+) -> None:
+    async def scenario() -> None:
+        async with scribe_server(mode="refuse", status=402) as primary, scribe_server() as reserve:
+            reports = _speech_pool(monkeypatch, primary, reserve, revoke=revoke)
+            route = live_scribe.resolve_stt("owner")
+            stt = scribe.for_route(route)
+            assert stt is not None
+            replay = _Service()
+            await live_scribe.LiveScribe(stt, replay.remember, account_id="owner", route=route).run(
+                _Stream(SPEECH, cancel_at=20)
+            )
+            assert reports == [("primary", "primary-gen", 402)]
+            assert replay.remembered == []
+            assert len(reserve.connections) == (0 if revoke else 1)
+            assert all(connection.commits == [] for connection in reserve.connections)
+
+    asyncio.run(scenario())
 
 
 def test_live_quota_failure_blocks_the_batch_request_for_that_credential(

@@ -10,8 +10,9 @@ that audio (`StreamedTurns.recall_transcript`); otherwise it decodes as usual.
 
 Nothing reaches Scribe until a frame is loud enough to hold speech, so a silent
 turn never opens a connection. A turn cancelled mid-way, refused, or trimmed
-to other audio than Scribe heard keeps nothing. A Scribe failure is reported as
-`stt.provider_fallback` and the worker decodes the turn without it.
+to other audio than Scribe heard keeps nothing. A refused pooled credential
+can be replaced during startup. Later failures leave the complete recording
+for the worker to decode.
 
 Enabled by the server STT setting or an extension resolver. The inference
 service keeps the transcript for the worker.
@@ -24,7 +25,7 @@ import contextlib
 import hashlib
 import logging
 import os
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Final, Protocol
 
 import numpy as np
@@ -39,9 +40,17 @@ from therapy.observability.logging import emit_event
 from therapy.perception.stt import TranscriptQuality
 from therapy.speech import scribe
 from therapy.voice.fence import DEFAULT_ACCOUNT_ID, own_session
-from therapy.voice.stream_wire import PcmFrame, SpanMark, TurnAudioStream, TurnEnded
+from therapy.voice.stream_wire import (
+    PcmFrame,
+    SpanMark,
+    StreamEvent,
+    TurnAudioStream,
+    TurnEnded,
+)
 
 RATE: Final = scribe.RATE
+# Replay only startup audio, before any Scribe commit. Longer turns use the stored recording.
+_RETRY_SAMPLES: Final = int(scribe.CONNECT_TIMEOUT_S * RATE)
 
 type _LiveTranscript = tuple[str, int, int, str, str | None, TranscriptQuality, float | None]
 type Remember = Callable[..., Awaitable[None]]
@@ -64,6 +73,10 @@ class LiveScribe:
         self._account_id = account_id
         self._route = route
 
+    @property
+    def route_stamp(self) -> str | None:
+        return self._route.route_stamp if self._route else None
+
     async def _check_route(self) -> None:
         if self._account_id is not None:
             await asyncio.to_thread(scribe.check_route_current, self._account_id, "live_stt", self._route, self._stt)
@@ -76,7 +89,6 @@ class LiveScribe:
         except InferenceRouteUnavailable:
             return
         except scribe.ScribeError as failure:
-            await asyncio.to_thread(scribe.report_route_failure, self._route, failure)
             emit_event(
                 "stt.provider_fallback",
                 severity=logging.WARNING,
@@ -97,7 +109,6 @@ class LiveScribe:
     async def _hear(self, stream: TurnAudioStream) -> _LiveTranscript | None:
         held: list[bytes] = []
         events = stream.events()
-        now = asyncio.get_running_loop().time
         async for item in events:
             if isinstance(item, SpanMark) and item.kind == "cancelled" or isinstance(item, TurnEnded):
                 return None
@@ -106,43 +117,70 @@ class LiveScribe:
             held.append(item.pcm)
             if scribe.silent(item.pcm):
                 continue
-            if not self._stt.available:
-                return None
             first_loud = sum(len(pcm) for pcm in held[:-1]) // 2 + _first_loud(item.pcm)
-            digest = hashlib.sha256()
-            samples = 0
-            if self._account_id is not None:
-                await asyncio.to_thread(scribe.admit_route, self._account_id, "live_stt", self._route, self._stt)
-            checked_at = now()
-
-            async def authorize_send(commit: bool) -> None:
-                nonlocal checked_at
-                if commit or now() - checked_at >= 0.25:
-                    checked_at = now()
-                    await self._check_route()
-
-            async with self._stt.session(authorize_send=authorize_send) as session:
-                for pcm in held:
-                    await session.hear(pcm)
-                    digest.update(pcm)
-                    samples += len(pcm) // 2
-                async for event in events:
-                    if isinstance(event, PcmFrame):
-                        await session.hear(event.pcm)
-                        digest.update(event.pcm)
-                        samples += len(event.pcm) // 2
-                    elif isinstance(event, SpanMark) and event.kind == "cancelled":
+            tried: set[str] = set()
+            while True:
+                try:
+                    return await self._listen(events, held, first_loud)
+                except (scribe.ScribeError, InferenceRouteUnavailable) as failure:
+                    alternate = await asyncio.to_thread(
+                        scribe.retry_route, self._account_id if held else None, "live_stt",
+                        self._route, failure, tried,
+                    )
+                    if alternate is None:
+                        raise
+                    replacement = scribe.for_route(alternate, self._stt)
+                    if replacement is None:
                         return None
-                    elif isinstance(event, TurnEnded):
-                        if event.status != "accepted" or event.sha256 != digest.hexdigest():
-                            return None
-                        transcript = await session.finish()
-                        return (
-                            digest.hexdigest(), samples, first_loud,
-                            transcript.text, transcript.language, transcript.quality,
-                            transcript.language_probability,
-                        )
-            return None
+                    self._route, self._stt = alternate, replacement
+        return None
+
+    async def _listen(
+        self, events: AsyncIterator[StreamEvent], held: list[bytes], first_loud: int,
+    ) -> _LiveTranscript | None:
+        if not self._stt.available:
+            raise InferenceRouteUnavailable("credential_unavailable")
+        digest = hashlib.sha256()
+        samples = 0
+        if self._account_id is not None:
+            await asyncio.to_thread(scribe.admit_route, self._account_id, "live_stt", self._route, self._stt)
+        now = asyncio.get_running_loop().time
+        checked_at = now()
+
+        async def authorize_send(commit: bool) -> None:
+            nonlocal checked_at
+            if commit or now() - checked_at >= 0.25:
+                checked_at = now()
+                await self._check_route()
+
+        async with self._stt.session(authorize_send=authorize_send) as session:
+            for pcm in held:
+                await session.hear(pcm)
+                digest.update(pcm)
+                samples += len(pcm) // 2
+            async for event in events:
+                if isinstance(event, PcmFrame):
+                    samples += len(event.pcm) // 2
+                    if held:
+                        if self._route is not None and self._route.credential_pool and samples <= _RETRY_SAMPLES:
+                            held.append(event.pcm)
+                        else:
+                            held.clear()
+                    await session.hear(event.pcm)
+                    digest.update(event.pcm)
+                elif isinstance(event, SpanMark) and event.kind == "cancelled":
+                    held.clear()
+                    return None
+                elif isinstance(event, TurnEnded):
+                    held.clear()
+                    if event.status != "accepted" or event.sha256 != digest.hexdigest():
+                        return None
+                    transcript = await session.finish()
+                    return (
+                        digest.hexdigest(), samples, first_loud,
+                        transcript.text, transcript.language, transcript.quality,
+                        transcript.language_probability,
+                    )
         return None
 
 
@@ -177,11 +215,12 @@ async def _watch(stream: TurnAudioStream, default: scribe.ScribeSTT | None) -> N
         await client.remember_transcript(
             stream.turn_id, sha256=sha256, samples=samples, first_loud=first_loud, text=text, language=language,
             quality=quality, language_probability=language_probability,
-            route_stamp=route.route_stamp if route else None,
+            route_stamp=live.route_stamp,
         )
 
+    live = LiveScribe(stt, remember, account_id=owner, route=route)
     with contextlib.suppress(InferenceUnavailable):
-        await LiveScribe(stt, remember, account_id=owner, route=route).run(stream)
+        await live.run(stream)
 
 
 class IngestHub(Protocol):

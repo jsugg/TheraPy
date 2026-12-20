@@ -10,6 +10,7 @@ import socket
 import stat
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -139,6 +140,42 @@ def resolve_stt(account_id: str) -> STTRoute | None:
         lambda hook=hook: hook(account_id)
         for policy in extensions.worker_policies() if (hook := policy.resolve_stt) is not None
     )
+
+
+def _alternate_speech_route[R: (TTSRoute, STTRoute)](
+    account_id: str, slot: SpeechSlot, route: R, resolve: Callable[[str], R | None],
+) -> R | None:
+    if not route.credential_pool or route.provider != "elevenlabs" or not route.credential_ref:
+        return None
+    try:
+        require_route_current(account_id, slot, route.route_stamp)
+        other = resolve(account_id)
+        if (
+            other is None or not other.api_key or not other.credential_ref
+            or other.credential_ref == route.credential_ref or not other.credential_generation
+            or other.api_key == route.api_key
+        ):
+            return None
+        if replace(
+            route, api_key=other.api_key, credential_ref=other.credential_ref,
+            credential_generation=other.credential_generation, route_stamp=other.route_stamp,
+        ) != other:
+            return None
+        require_route_current(account_id, slot, other.route_stamp)
+        require_credential("tts" if slot == "tts" else "stt", other.credential_ref, other.credential_generation)
+        return other
+    except InferenceRouteUnavailable:
+        return None
+
+
+def alternate_tts_route(account_id: str, route: TTSRoute) -> TTSRoute | None:
+    return _alternate_speech_route(account_id, "tts", route, resolve_tts)
+
+
+def alternate_stt_route(
+    account_id: str, route: STTRoute, slot: Literal["live_stt", "batch_stt"] = "live_stt",
+) -> STTRoute | None:
+    return _alternate_speech_route(account_id, slot, route, resolve_stt)
 
 
 def canonical_host(host: str) -> str:
