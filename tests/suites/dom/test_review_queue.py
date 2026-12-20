@@ -280,7 +280,9 @@ def test_undo_observation_edit_sends_no_patch(app: AppHarness) -> None:
     item.locator(".claim-more").click()
     page.locator('.sheet.show .opt[data-id="edit"]').click()
     item.locator("textarea").fill("Edited statement")
-    item.locator(".claim-inline-editor .confirm").click()
+    item.locator(".claim-inline-editor").get_by_role(
+        "button", name="Save", exact=True
+    ).click()
     expect(page.locator(".toast .undo")).to_be_visible()
     assert not writes
     expect(item.locator(".claim-statement")).to_have_text("Edited statement")
@@ -375,7 +377,9 @@ def test_edit_commits_the_preview_once_after_undo_expires(app: AppHarness) -> No
     expect(item).to_contain_text("Saving confirms this statement as yours.")
     item.locator("textarea").fill("Edited statement")
     with page.expect_request("**" + path) as sent:
-        item.locator(".claim-inline-editor .confirm").click()
+        item.locator(".claim-inline-editor").get_by_role(
+            "button", name="Save", exact=True
+        ).click()
         expect(page.locator(".toast .undo")).to_be_visible()
         expect(item.locator(".claim-statement")).to_have_text("Edited statement")
     assert sent.value.method == "PATCH"
@@ -408,7 +412,9 @@ def test_pending_and_queued_claim_changes_cancel_on_exit(
     first.locator(".claim-more").click()
     page.locator('.sheet.show .opt[data-id="edit"]').click()
     first.locator("textarea").fill("An unsaved edit")
-    first.locator(".claim-inline-editor .confirm").click()
+    first.locator(".claim-inline-editor").get_by_role(
+        "button", name="Save", exact=True
+    ).click()
     expect(page.locator(".toast .undo")).to_be_visible()
     page.locator('#model-nodes [data-claim-id="8"] .claim-decide .confirm').click()
     page.evaluate(
