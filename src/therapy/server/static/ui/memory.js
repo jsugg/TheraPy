@@ -35,6 +35,7 @@
       translationCount_one: "Translate {count} item?", translationCount_other: "Translate {count} items?",
       translateNotice: "English translations are saved to your account. Only new or changed text from these memories and connections goes to your AI provider and may use credits. Originals stay unchanged.",
       translatingMemories: "Translating…", translatedMemories: "AI translation · Check the original before saving.",
+      protectedMemories: "Protected items stay in their original language.",
       translationFailed: "Couldn’t translate. The originals are still here.",
     },
     pt: {
@@ -56,6 +57,7 @@
       translationCount_one: "Traduzir {count} item?", translationCount_other: "Traduzir {count} itens?",
       translateNotice: "As traduções para o português ficam salvas na sua conta. Seu provedor de IA só recebe textos novos ou alterados destas memórias e relações, o que pode consumir créditos. Os originais não mudam.",
       translatingMemories: "Traduzindo…", translatedMemories: "Tradução por IA · Confira o original antes de salvar.",
+      protectedMemories: "Os itens protegidos ficam no idioma original.",
       translationFailed: "Não foi possível traduzir. Os originais continuam aqui.",
     },
     es: {
@@ -77,6 +79,7 @@
       translationCount_one: "¿Traducir {count} elemento?", translationCount_other: "¿Traducir {count} elementos?",
       translateNotice: "Las traducciones al español se guardan en tu cuenta. Tu proveedor de IA solo recibe textos nuevos o modificados de estos recuerdos y relaciones, lo que puede consumir créditos. Los originales no cambian.",
       translatingMemories: "Traduciendo…", translatedMemories: "Traducción por IA · Comprueba el original antes de guardar.",
+      protectedMemories: "Los elementos protegidos se muestran en el idioma original.",
       translationFailed: "No se pudo traducir. Aún puedes ver los originales.",
     },
   });
@@ -185,6 +188,10 @@
     toggle.disabled = false;
     toggle.textContent = I18n.t(show ? "memoryOriginals" : "translateMemories");
     status.textContent = message ? I18n.t(message) : "";
+    if (show && view.translations.size < view.claims.size) {
+      const notice = I18n.t("protectedMemories");
+      status.textContent = view.translations.size ? status.textContent + " " + notice : notice;
+    }
     const names = new Map(view.payload.nodes.map(node => [node.id, statement(node)]));
     for (const item of document.querySelectorAll("#memory-panel-memories [data-claim-id]")) {
       if (item.inert) continue;
@@ -199,7 +206,7 @@
       const claim = view.claims.get(line.dataset.memoryKey);
       if (claim) {
         line.textContent = statement(claim);
-        line.nextElementSibling.hidden = !show;
+        line.nextElementSibling.hidden = !show || !view.translations.has(claim);
       }
     }
     view.draw(view.payload);
@@ -308,10 +315,14 @@
         if (typeof result.revision !== "string" || !result.revision.trim()
             || (revision !== undefined && result.revision !== revision)) throw new Error();
         revision ??= result.revision;
-        if (result.translations?.length !== batch.length) throw new Error();
-        batch.forEach(({ kind, id }, index) => {
+        if (!Array.isArray(result.translations) || result.translations.length !== batch.length) throw new Error();
+        batch.forEach(({ kind, id, statement }, index) => {
           const row = result.translations[index];
           if (row.id !== id || row.kind !== kind || !row.statement?.trim()) throw new Error();
+          if ("original" in row) {
+            if (row.original !== true || row.statement !== statement) throw new Error();
+            return;
+          }
           translations.set(active.claims.get(kind + ":" + id), row.statement);
         });
       }
