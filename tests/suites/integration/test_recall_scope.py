@@ -391,3 +391,77 @@ def test_help_questions_select_the_activity_and_its_confirmed_relationship(
     assert "estudios" not in note
     assert "finanças" not in note
     assert "appointment" not in note
+
+
+@pytest.mark.parametrize(
+    ("language", "closed", "reopened"),
+    [
+        ("en", "That recital already happened.", "My recital is back on."),
+        ("pt", "O recital já aconteceu.", "O recital foi remarcado."),
+        ("es", "Cancelé el recital.", "El recital se reprogramó."),
+    ],
+)
+def test_dated_plan_correction_survives_reopen_without_mutating_the_plan(
+    app: ContextAssembler,
+    language: str,
+    closed: str,
+    reopened: str,
+) -> None:
+    past = app.store.create_session()
+    plan = "Attend the recital tomorrow."
+    unrelated = "Go to the dentist tomorrow."
+    claim = app.model.add_user_statement("goal", plan)
+    assert claim is not None
+    app.model.add_user_statement("goal", unrelated)
+    app.store.end_session(past, "The recital is tomorrow. A recital photo album.")
+    current = app.store.create_session()
+    before = prompt(app, "Tell me about my recital.", current)
+    assert plan in before
+    assert "recital is tomorrow" in before
+    app.store.add_turn(current, "user", "voice", language, closed)
+    app.store.add_turn(current, "assistant", "voice", language, reopened)
+    for sid in (current, app.store.create_session()):
+        reloaded = ContextAssembler(app.model, app.store, embedder=CrowdedEmbedder())
+        note = prompt(reloaded, "Tell me about my recital.", sid)
+        assert plan not in note
+        assert "recital is tomorrow" not in note
+        assert "photo album" in note
+        assert unrelated in note
+        assert closed not in note
+        assert plan not in prompt(reloaded, "Hello", sid)
+    stored = app.model.get_node(claim)
+    assert stored is not None
+    assert stored["statement"] == plan
+    app.store.add_turn(current, "user", "text", language, reopened)
+    assert plan in prompt(app, "Tell me about my recital.", current)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        'She said "My recital already happened."',
+        "My sister's recital already happened.",
+        "If my recital already happened, what should I do?",
+        "It already happened.",
+        "I cancelled the dentist.",
+        "Did the recital already happen?",
+    ],
+)
+def test_unlinked_updates_do_not_invalidate_a_dated_plan(
+    app: ContextAssembler, message: str
+) -> None:
+    sid = app.store.create_session()
+    plan = "Attend the recital tomorrow."
+    app.model.add_user_statement("goal", plan)
+    app.store.add_turn(sid, "user", "text", "en", message)
+    assert plan in prompt(app, "Tell me about my recital.", sid)
+
+
+def test_newer_owner_confirmation_wins_over_a_past_cancellation(
+    app: ContextAssembler,
+) -> None:
+    sid = app.store.create_session()
+    app.store.add_turn(sid, "user", "text", "en", "I cancelled my recital.")
+    plan = "Attend the recital tomorrow."
+    app.model.add_user_statement("goal", plan)
+    assert plan in prompt(app, "Tell me about my recital.", sid)

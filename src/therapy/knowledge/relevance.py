@@ -5,10 +5,11 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from therapy.knowledge.embeddings import EmbeddingBackend, cosine_similarity
 from therapy.knowledge.user_model import (
+    boundary_matches,
     fold_boundary_text,
     meaningful_tokens,
     meaningful_topic_overlap,
@@ -186,6 +187,28 @@ _HELP_QUESTION = re.compile(
     r"^(?:what helps me (?:with|during|in)|(?:o )?que me (?:ajuda|ayuda) "
     r"(?:com|con|no|na|nos|nas|en|durante))\s+"
 )
+_PLAN = re.compile(
+    r"\b(?:tomorrow|amanha|manana|next (?:week|month)|proxim[ao] (?:semana|mes)|"
+    r"plans? to|planning to|scheduled|marked for|planej[oa]|planea|marcad[oa]|programad[oa])\b"
+)
+_SUBJECT = r"(?:(?:the|my|that|o|a|meu|minha|el|la|mi|ese|esa) )?(?P<subject>\w+(?: \w+){0,3})"
+_CLOSED = re.compile(
+    _SUBJECT + r" (?:already (?:happened|passed|finished)|is over|was cancell?ed|"
+    r"ja (?:aconteceu|passou|terminou)|ya (?:paso|ocurrio|termino)|foi cancelad[oa]|se cancelo)"
+)
+_CANCELLED = re.compile(r"(?:i (?:cancelled|canceled|completed|finished)|(?:eu )?cancelei|(?:yo )?cancele) " + _SUBJECT)
+_REOPENED = re.compile(
+    _SUBJECT + r" (?:is back on|is still happening|was rescheduled|foi remarcad[oa]|se reprogramo)"
+)
+
+
+def _plan_update(text: str) -> tuple[str, bool] | None:
+    folded = fold_boundary_text(text).rstrip(".! ")
+    reopened = _REOPENED.fullmatch(folded)
+    match = reopened or _CLOSED.fullmatch(folded) or _CANCELLED.fullmatch(folded)
+    if not match or not meaningful_tokens(match["subject"]):
+        return None
+    return match["subject"], reopened is not None
 
 
 def _subjects(terms: set[str]) -> set[str]:
@@ -217,8 +240,42 @@ class RecallCue:
     overview_rounds: int = 0
     calendar: str = ""
     indirect: bool = False
+    closed_plans: tuple[tuple[str, datetime], ...] = ()
+
+    def with_plan_updates(
+        self, turns: Iterable[tuple[str, str]], boundaries: Sequence[str],
+    ) -> RecallCue:
+        latest: dict[str, tuple[datetime, bool]] = {}
+        for stamp, text in turns:
+            update = _plan_update(text)
+            if update is None or any(boundary_matches(pattern, text) for pattern in boundaries):
+                continue
+            subject, reopened = update
+            try:
+                observed = datetime.fromisoformat(stamp)
+            except ValueError:
+                continue
+            if observed.tzinfo and (subject not in latest or latest[subject][0] < observed):
+                latest[subject] = observed, reopened
+        return replace(self, closed_plans=tuple(
+            (subject, seen) for subject, (seen, reopened) in latest.items() if not reopened
+        ))
+
+    def stale_plan(self, statement: str, source_date: str) -> bool:
+        if not self.closed_plans or not _PLAN.search(fold_boundary_text(statement)):
+            return False
+        try:
+            observed = datetime.fromisoformat(source_date)
+        except ValueError:
+            return False
+        return observed.tzinfo is not None and any(
+            observed < stamp and boundary_matches(subject, statement)
+            for subject, stamp in self.closed_plans
+        )
 
     def contradicts(self, statement: str) -> bool:
+        if update := _plan_update(self.topic):
+            return not update[1] and boundary_matches(update[0], statement)
         folded = fold_boundary_text(self.topic)
         if not _CORRECTION.search(folded):
             return False
@@ -261,7 +318,7 @@ class RecallCue:
         spoken = folded.strip(" ¿¡?!.,")
         if _INDIRECT.search(spoken) or _ACCESS.search(spoken):
             return cls(topic, set(), set(), False, indirect=True)
-        if _CORRECTION.search(folded):
+        if _CORRECTION.search(folded) or ((update := _plan_update(spoken)) and not update[1]):
             return cls(topic, set(), set(), False)
         before_last = _BEFORE_LAST.search(spoken)
         if period := before_last or _CALENDAR.search(spoken) or _LAST_SESSION.search(spoken):
@@ -387,12 +444,13 @@ class RecallCue:
             and not self.already_offered(quote)
         )
 
-    def episode_excerpt(self, summary: str) -> str:
+    def episode_excerpt(self, summary: str, recorded_at: str = "") -> str:
         return " ".join(
             sentence
             for sentence in re.split(r"(?<=[.!?])\s+", summary)
             if ((self.previous_session and not self.terms) or self.matches(sentence))
             and not _ASSISTANT_QUESTION.search(fold_boundary_text(sentence))
+            and not self.stale_plan(sentence, recorded_at)
             and not self.already_offered(sentence)
         )
 
