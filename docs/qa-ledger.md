@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-21 — Consecutive recordings and abandoned reconnects
+
+In `capture_native_source_marker.mjs`, stall the reader across a release and a second press. Compare both published recordings sample for sample with the input. In `test_a_re_press_while_a_turn_is_stopping_keeps_both_whole.py`, check the transmitted audio and the retained draft across cancellation and hang-up. Abandon a reconnect on both capture paths. Watch the original track, its clones and the worker through the pending stop. Repeat with a held button and with hands-free listening enabled to verify that deliberate input survives.
+
 ## 2026-12-21 — English memories in a translated workspace
 
 The translation prompt counted every statement, including those already in the app language. In a mixed graph, compare the prompt count and provider payload with the current node and edge wording after edits and locale changes. Check both manual and automatic translation, including an all-English graph in English. Same-language statements and uncertain names must stay out of the request. Verify original text and evidence after switching back in `test_memory_translations.py` and `test_memory_translation.py`.

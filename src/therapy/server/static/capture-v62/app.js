@@ -4552,6 +4552,7 @@ function runDeferredCaptureTeardown() {
   if (
     micTrack === null
     && connectionAttempt === null
+    && !localCaptureDemanded()
     && !bufferedTurnMode
     && !captureActive
     && captureStreamMode !== "turn-stopping"
@@ -9130,6 +9131,15 @@ function startConversation(opts = {}, conversationIntent = null) {
     })
     .finally(() => {
       if (connectionAttempt === attempt) connectionAttempt = null;
+      // The microphone request runs independently of the peer. Only its last, idle owner may release it.
+      if (attempt.id !== connectionAttemptSequence || pc || !pushToTalk || localCaptureDemanded()
+        || pendingVoiceAdmission || pendingLedgerPress || captureActive || (!micTrack && !voiceMicrophoneRequest)) return;
+      cancelVoiceMicrophoneRequest();
+      micTrack?.stop();
+      micTrack = null;
+      stopMicLevel();
+      if (stoppingTurns.length || nativeRows.size) captureTeardownDeferred = true;
+      else teardownAudioCapture({ closeGraph: true });
     });
   if (voiceMicrophoneEnabled) void requestVoiceMicrophone();
   return attempt.promise;
