@@ -48,6 +48,7 @@ from therapy.dialogue.policy_completion import (
     stream_messages_with_metadata,
     stream_openai_sse_response,
 )
+from therapy.dialogue.reply_framing import AnswerFraming, answer_body
 from therapy.dialogue.styles import (
     DEFAULT_CONVERSATION_STYLE,
     ConversationStyle,
@@ -170,16 +171,14 @@ class _DeterministicResponder:
         yield await self.complete_messages(messages)
 
 
-_ANSWER_MARKERS = tuple(
-    marker + end for marker in ("antml:answer", "<antml:answer>") for end in ("\n", "\r\n")
-)
-
-
-def _answer_body(text: str) -> str:
-    for marker in _ANSWER_MARKERS:
-        if text.startswith(marker):
-            return text[len(marker):]
-    return text
+async def _answer_stream(deltas: AsyncGenerator[str]) -> AsyncGenerator[str]:
+    framing = AnswerFraming()
+    async with aclosing(deltas):
+        async for delta in deltas:
+            if visible := framing.feed(delta):
+                yield visible
+    if tail := framing.finish():
+        yield tail
 
 
 class _AnthropicResponder:
@@ -219,22 +218,12 @@ class _AnthropicResponder:
         ])
 
     async def complete_messages(self, messages: list[Message]) -> str:
-        return _answer_body(await self._complete(messages))
+        return answer_body(await self._complete(messages))
 
     async def stream_messages(self, messages: list[Message]) -> AsyncGenerator[str]:
-        prefix: str | None = ""
-        async with aclosing(self._stream(messages)) as deltas:
+        async with aclosing(_answer_stream(self._stream(messages))) as deltas:
             async for delta in deltas:
-                if prefix is not None:
-                    prefix += delta
-                    if any(marker.startswith(prefix) and marker != prefix for marker in _ANSWER_MARKERS):
-                        continue
-                    delta = _answer_body(prefix)
-                    prefix = None
-                if delta:
-                    yield delta
-        if prefix:
-            yield prefix
+                yield delta
 
     async def _complete(self, messages: list[Message]) -> str:
         system = "\n\n".join(message["content"] for message in messages if message["role"] == "system")
@@ -420,6 +409,9 @@ class _OpenAICompatibleResponder:
         ])
 
     async def complete_messages(self, messages: list[Message]) -> str:
+        return answer_body(await self._complete(messages))
+
+    async def _complete(self, messages: list[Message]) -> str:
         route = self._route
         endpoint = self._base_url.rstrip("/") + "/chat/completions"
         payload: dict[str, object] = {"model": self._model, "messages": messages}
@@ -447,6 +439,11 @@ class _OpenAICompatibleResponder:
         return str(response.json()["choices"][0]["message"]["content"]).strip()
 
     async def stream_messages(self, messages: list[Message]) -> AsyncGenerator[str]:
+        async with aclosing(_answer_stream(self._stream(messages))) as deltas:
+            async for delta in deltas:
+                yield delta
+
+    async def _stream(self, messages: list[Message]) -> AsyncGenerator[str]:
         route = self._route
         endpoint = self._base_url.rstrip("/") + "/chat/completions"
         payload: dict[str, object] = {"model": self._model, "messages": messages}

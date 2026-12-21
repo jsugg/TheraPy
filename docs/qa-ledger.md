@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-21 — Provider markup and private drafts in voice replies
+
+Only one HTTP responder removed an answer marker. Native voice deltas could reach speech, saved audio and the transcript before filtering. In `test_reply_framing.py` split each marker at every character, including the end of a private block and an unfinished draft. In `test_voice_reply_framing.py` check the speech request, played PCM, archived WAV, displayed transcript, stored words and first-word deadline. Repeat with streaming on and off. In `test_assistant_reply_history.py` reopen a contaminated turn and search for it. The original recording must be unavailable and ordinary mentions must survive.
+
 ## 2026-12-21 — English memories in a translated workspace
 
 The interface could localize labels while each new visit restored English statements. `test_memory_translations.py` and `test_review_queue.py` exercise both shells, recurring consent, quote language, errors, account changes and delayed actions. Check the actual card, graph, relationship, counts and evidence in all three languages at phone widths and on desktop. Reopen through each tab. Verify no requests without consent and no translated wording written to the graph. Change the statement and its timestamp independently before saving or forgetting it in `test_graph_api.py`.

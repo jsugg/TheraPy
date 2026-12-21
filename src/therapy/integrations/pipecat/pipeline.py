@@ -257,6 +257,7 @@ from therapy.dialogue.policy import (
     resume_note,
 )
 from therapy.dialogue.publication import reserve_display
+from therapy.dialogue.reply_framing import AnswerFraming
 from therapy.dialogue.reply_warmth import ollama_endpoint
 from therapy.dialogue.responder import (
     Message,
@@ -10985,14 +10986,29 @@ class _ForegroundReplyFinalizer(FrameProcessor):
         self._last_provider_text_at: float | None = None
         origin: ContextVar[str | None] = ContextVar("foreground_provider_origin", default=None)
 
+        framing: ContextVar[AnswerFraming | None] = ContextVar("provider_reply_framing", default=None)
+
         async def receive_request(_provider: FrameProcessor, frame: Frame) -> None:
             if isinstance(frame, LLMContextFrame):
+                framing.set(AnswerFraming())
                 token = frame.metadata.get(_PROVIDER_REQUEST_TOKEN)
                 origin.set(token if isinstance(token, str) else None)
 
         async def send_output(_provider: FrameProcessor, frame: Frame) -> None:
             if not isinstance(frame, (LLMFullResponseStartFrame, LLMTextFrame, LLMFullResponseEndFrame)):
                 return
+            # Native provider frames bypass the HTTP responder. Clean them before
+            # the capture observer, speech and transcript consume the same delta.
+            answer = framing.get()
+            if answer is None or isinstance(frame, LLMFullResponseStartFrame):
+                answer = AnswerFraming()
+                framing.set(answer)
+            if isinstance(frame, LLMTextFrame):
+                frame.text = answer.feed(frame.text, relay_blanks=True)
+            elif isinstance(frame, LLMFullResponseEndFrame):
+                if tail := answer.finish():
+                    await _provider.push_frame(LLMTextFrame(tail))
+                framing.set(None)
             token = origin.get()
             if token is not None:
                 frame.metadata.setdefault(_PROVIDER_REQUEST_TOKEN, token)
