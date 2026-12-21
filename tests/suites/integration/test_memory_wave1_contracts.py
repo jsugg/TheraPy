@@ -8,7 +8,7 @@ import sqlite3
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 from unittest.mock import patch
 
 import pytest
@@ -1224,13 +1224,14 @@ def test_r4_legacy_receipt_research_purge_reingest_keys_ledger_and_wal(
     assert data7.model.propose_edge(e7)
     svc7 = InsightService(data7.model)
     svc7.sync_proposals()
-    orig_confirm = data7.model.confirm_edge
+    eligible = svc7._claim_valid_for_insight_tx  # pyright: ignore[reportPrivateUsage]
 
-    def reject_then_confirm(edge_id: int, *, session_id: str | None = None, delivery_id: str | None = None) -> bool:
-        assert data7.model.reject_node(a7)
-        return orig_confirm(edge_id, session_id=session_id, delivery_id=delivery_id)
+    def reject_after_read(connection: sqlite3.Connection, kind: Literal["node", "edge"], claim_id: int) -> bool:
+        assert eligible(connection, kind, claim_id)
+        connection.execute("UPDATE nodes SET status = 'rejected' WHERE id = ?", (a7,))
+        return True
 
-    monkeypatch.setattr(data7.model, "confirm_edge", reject_then_confirm)
+    monkeypatch.setattr(svc7, "_claim_valid_for_insight_tx", reject_after_read)
     assert svc7.resolve_claim("edge", e7, "confirmed") is False
     edge7_row = data7.model.get_edge(e7)
     assert edge7_row is not None

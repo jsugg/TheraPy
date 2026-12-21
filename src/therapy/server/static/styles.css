@@ -267,6 +267,9 @@ body {
   overflow-y: auto;
   padding-top: 0;
 }
+@media (max-width: 28rem) and (forced-colors: none) {
+  .memory-open .workspace { scrollbar-width: none; }
+}
 .workspace-header, .card-heading, .boundary-row, .item-actions {
   display: flex; align-items: center; justify-content: space-between; gap: .75rem;
 }
@@ -1168,7 +1171,10 @@ html[data-voice-debug="true"] .voice-status-dots { display: none; }
 }
 
 .memory-translation { margin-bottom: .5rem; font-size: var(--t-meta); color: var(--text-mid); }
-.memory-translation button { max-width: 100%; color: var(--text-hi); }
+.memory-translation button { max-width: 100%; color: var(--text-hi); white-space: normal; }
+.claim-translation, .claim-evidence { display: block; margin: .25rem 0 .5rem; color: var(--text-mid); font-size: var(--t-meta); }
+.claim-evidence, .claim-detail, #pending-insights strong { overflow-wrap: anywhere; }
+.stored-counts .stored-count { max-width: 100%; white-space: normal; }
 .memory-translation span:not(:empty) { display: block; margin-top: .5rem; }
 .claim-statement, .claim-relationship { overflow-wrap: anywhere; }
 

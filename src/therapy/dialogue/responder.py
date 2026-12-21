@@ -170,6 +170,18 @@ class _DeterministicResponder:
         yield await self.complete_messages(messages)
 
 
+_ANSWER_MARKERS = tuple(
+    marker + end for marker in ("antml:answer", "<antml:answer>") for end in ("\n", "\r\n")
+)
+
+
+def _answer_body(text: str) -> str:
+    for marker in _ANSWER_MARKERS:
+        if text.startswith(marker):
+            return text[len(marker):]
+    return text
+
+
 class _AnthropicResponder:
     """Claude over the Anthropic Messages API, request/response.
 
@@ -207,6 +219,24 @@ class _AnthropicResponder:
         ])
 
     async def complete_messages(self, messages: list[Message]) -> str:
+        return _answer_body(await self._complete(messages))
+
+    async def stream_messages(self, messages: list[Message]) -> AsyncGenerator[str]:
+        prefix: str | None = ""
+        async with aclosing(self._stream(messages)) as deltas:
+            async for delta in deltas:
+                if prefix is not None:
+                    prefix += delta
+                    if any(marker.startswith(prefix) and marker != prefix for marker in _ANSWER_MARKERS):
+                        continue
+                    delta = _answer_body(prefix)
+                    prefix = None
+                if delta:
+                    yield delta
+        if prefix:
+            yield prefix
+
+    async def _complete(self, messages: list[Message]) -> str:
         system = "\n\n".join(message["content"] for message in messages if message["role"] == "system")
         conversation = [message for message in messages if message["role"] in ("user", "assistant")]
         route = self._route
@@ -277,7 +307,7 @@ class _AnthropicResponder:
             block.text for block in message.content if block.type == "text"
         ).strip()
 
-    async def stream_messages(self, messages: list[Message]) -> AsyncGenerator[str]:
+    async def _stream(self, messages: list[Message]) -> AsyncGenerator[str]:
         system = "\n\n".join(message["content"] for message in messages if message["role"] == "system")
         conversation = [message for message in messages if message["role"] in ("user", "assistant")]
         route = self._route

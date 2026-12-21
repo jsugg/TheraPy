@@ -11,9 +11,10 @@ import hashlib
 import sqlite3
 from collections.abc import Generator, Iterable, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Literal, TypedDict
+from zoneinfo import ZoneInfo
 
 import numpy as np
 
@@ -98,6 +99,40 @@ class TurnContext(TypedDict):
     insight: DeliveredInsight | None
     resolution: InsightRecord | None
     research: str
+
+
+@dataclass(slots=True, repr=False)
+class RecallTrace:
+    """Opt-in, in-process evaluation of selection. Never exported to telemetry."""
+
+    outcome: str = "empty"
+    nodes: tuple[int, ...] = ()
+    edges: tuple[int, ...] = ()
+    episodes: tuple[str, ...] = ()
+    rendered_nodes: tuple[int, ...] = ()
+    rendered_episodes: tuple[str, ...] = ()
+    clipped: bool = False
+    excluded: dict[str, int] = field(default_factory=dict[str, int])
+
+    def selected(self, graph: GraphContext, episodes: list[EpisodicContext], note: str | None) -> None:
+        nodes = [
+            node for key in ("identity", "preferences", "goals", "threads", "walk_nodes")
+            for node in graph[key]
+        ]
+        self.nodes = tuple(node["id"] for node in nodes)
+        self.edges = tuple(edge["id"] for edge in graph["walk_edges"])
+        self.episodes = tuple(ep["session_id"] for ep in episodes)
+        rendered = (note or "").splitlines()
+        self.clipped = "[Context clipped to token budget]" in rendered
+        self.rendered_nodes = tuple(
+            n["id"] for n in nodes
+            if any(line.endswith(f"({n['status']}) {n['statement']}") for line in rendered)
+        )
+        self.rendered_episodes = tuple(
+            ep["session_id"] for ep in episodes
+            if f"- [{ep['started_at'][:10]}] {ep['summary']}" in rendered
+        )
+        self.outcome = "selected" if self.nodes or self.edges or self.episodes else "empty"
 
 
 @dataclass(frozen=True, slots=True)
@@ -286,16 +321,18 @@ class ContextAssembler:
         record_metric("therapy_context_selected_items", count, {"source": source})
 
     @staticmethod
-    def _record_filtered(source: str, reason: str, count: int) -> None:
+    def _record_filtered(source: str, reason: str, count: int, trace: RecallTrace | None = None) -> None:
         """Record aggregate context exclusions without selected content."""
         if count < 1:
             return
+        if trace is not None:
+            trace.excluded[f"{source}.{reason}"] = count
         from therapy.observability.telemetry import record_metric
 
         record_metric(
             "therapy_context_filtered_items_total",
             count,
-            {"source": source, "reason": reason},
+            {"source": source, "reason": "selection" if reason == "scope" else reason},
         )
 
     def assemble(
@@ -304,6 +341,7 @@ class ContextAssembler:
         session_id: str,
         *,
         require_stored_session: bool = False,
+        trace: RecallTrace | None = None,
     ) -> TurnContext:
         """Refresh semantic/episodic memory and adjacent insight for one turn."""
         import time as time_module
@@ -312,6 +350,12 @@ class ContextAssembler:
 
         if not session_id:
             raise ValueError("session_id is required")
+        if trace is not None:
+            trace.nodes = trace.edges = trace.episodes = ()
+            trace.rendered_nodes = trace.rendered_episodes = ()
+            trace.clipped = False
+            trace.excluded.clear()
+            trace.outcome = "empty"
         assemble_started = time_module.monotonic()
         outcome = "success"
         try:
@@ -324,6 +368,14 @@ class ContextAssembler:
             with self._connect() as connection:
                 start_gen = owner_generation(connection)
                 start_rev = owner_memory_revision(connection)
+                # Read at most one recent tail by rowid, even in an assistant-only
+                # history. An update can suppress older evidence, never add a claim.
+                recent_turns = connection.execute(
+                    """SELECT ts, text FROM (
+                           SELECT role, session_id, ts, text FROM turns ORDER BY id DESC LIMIT 64
+                       ) WHERE role='user' AND length(text) <= 160
+                         AND session_id NOT IN (SELECT id FROM session_deletions)"""
+                ).fetchall()
                 pre_research_rev = owner_research_revision(connection)
                 purge_row = connection.execute(
                     "SELECT COALESCE(MAX(id), 0) FROM privacy_purge_events"
@@ -391,6 +443,7 @@ class ContextAssembler:
                     )
                 latest_never_store_open = self.model.never_store_topics()
                 latest_never_initiate_open = self.model.never_initiate_topics()
+                cue = cue.with_recent_updates(recent_turns, [*latest_never_store_open, *latest_never_initiate_open])
                 with self._connect() as connection:
                     end_gen_open = owner_generation(connection)
                     end_rev_open = owner_memory_revision(connection)
@@ -427,7 +480,7 @@ class ContextAssembler:
                                 "SELECT id, statement, status FROM edges"
                             )
                         }
-                if open_gen_changed:
+                if open_gen_changed or cue.indirect:
                     empty_open_graph: GraphContext = {
                         "identity": [],
                         "preferences": [],
@@ -494,7 +547,16 @@ class ContextAssembler:
                         )
                     graph["walk_edges"] = refreshed_edges
                     graph["never_initiate"] = list(latest_never_initiate_open)
+                for key in ("identity", "goals", "preferences", "threads", "walk_nodes"):
+                    graph[key] = [
+                        node for node in graph[key] if not cue.contradicts(node["statement"])
+                        and not cue.stale_statement(node["statement"], node["last_seen"])
+                    ]
                 note = self._render(graph, [], None)
+                if trace is not None:
+                    trace.selected(graph, [], note)
+                    if open_gen_changed:
+                        trace.outcome = "revoked"
                 graph_count = sum(
                     len(graph[key])
                     for key in (
@@ -522,6 +584,9 @@ class ContextAssembler:
                 }
             never_initiate = self.model.never_initiate_topics()
             never_store = self.model.never_store_topics()
+            cue = cue.with_recent_updates(recent_turns, [*never_store, *never_initiate])
+            paused, excluded_sessions = self._withdrawn_sources()
+            allowed_sessions = self._session_scope(cue, session_id) if cue.previous_session else None
             with _context_stage("embed"):
                 query = self.embedder.embed_query(cue.topic)
             with _context_stage("graph"):
@@ -530,12 +595,16 @@ class ContextAssembler:
                     query,
                     never_initiate=never_initiate,
                     never_store=never_store,
+                    allowed_sessions=allowed_sessions,
+                    paused=paused,
+                    trace=trace,
                 )
             with _context_stage("episode"):
                 episodes = self._episodes(
                     cue,
                     query,
                     session_id=session_id,
+                    excluded_sessions=excluded_sessions,
                     graph_matched=bool(graph["walk_nodes"] or graph["walk_edges"]),
                     represented={
                         node.get("latest_source_session_id")
@@ -544,6 +613,8 @@ class ContextAssembler:
                     },
                     never_initiate=never_initiate,
                     never_store=never_store,
+                    allowed_sessions=allowed_sessions,
+                    trace=trace,
                 )
             adjacent_claim_ids: set[tuple[ClaimKind, int]] = set()
             for node in graph["walk_nodes"]:
@@ -553,7 +624,8 @@ class ContextAssembler:
             with _context_stage("insight"):
                 insight = (
                     None
-                    if resolution is not None or cue.personal_overview or cue.before_last or cue.offered is not None
+                    if resolution is not None or cue.personal_overview or cue.previous_session or cue.offered is not None
+                    or any(boundary_matches(subject, topic) for _, subject, _ in cue.corrections)
                     else self.insights.next_for_topic(
                         topic,
                         session_id,
@@ -590,6 +662,8 @@ class ContextAssembler:
                     or end_rev != start_rev
                 )
                 if generation_changed:
+                    if trace is not None:
+                        trace.outcome = "revoked"
                     empty_graph: GraphContext = {
                         "identity": [],
                         "preferences": [],
@@ -691,6 +765,10 @@ class ContextAssembler:
                         is not None
                     )
             if purge_occurred:
+                paused, excluded_sessions = self._withdrawn_sources()
+                if insight and (insight["claim_kind"], insight["claim_id"]) in paused:
+                    insight = None
+
                 def _not_blocked(text: str) -> bool:
                     return not any(
                         boundary_matches(pattern, text)
@@ -716,6 +794,8 @@ class ContextAssembler:
                         if live is None:
                             continue
                         cur_stmt, cur_status, cur_private = live
+                        if cur_status == "proposed" and ("node", n["id"]) in paused:
+                            continue
                         if cue.personal_overview and (cur_private or cur_status != n["status"]):
                             continue
                         if cur_status in ("rejected", "superseded", "needs_revalidation"):
@@ -760,6 +840,7 @@ class ContextAssembler:
                     ep
                     for ep in episodes
                     if ep["session_id"] in surviving_episodes
+                    and ep["session_id"] not in excluded_sessions
                     and _not_blocked(ep["summary"])
                 ]
                 if insight is not None:
@@ -814,7 +895,12 @@ class ContextAssembler:
             }
             note = self._render(
                 graph, episodes, insight, research, resolution, followup=cue.offered is not None,
+                period=cue.period_instruction,
             )
+            if trace is not None:
+                trace.selected(graph, episodes, note)
+                if purge_occurred and trace.outcome == "empty":
+                    trace.outcome = "revoked"
             self._record_items("graph", len(graph_item_ids))
             self._record_items("edge", len(graph["walk_edges"]))
             self._record_items("episode", len(episodes))
@@ -830,7 +916,15 @@ class ContextAssembler:
                 "resolution": resolution,
                 "research": research,
             }
-        except Exception:
+        except Exception as exc:
+            if trace is not None:
+                from therapy.inference.client import InferenceUnavailable
+
+                trace.outcome = "error"
+                if isinstance(exc, InferenceUnavailable):
+                    trace.outcome = "timeout" if exc.kind == "deadline" else "unavailable"
+                elif isinstance(exc, TimeoutError):
+                    trace.outcome = "timeout"
             outcome = "error"
             raise
         finally:
@@ -898,16 +992,19 @@ class ContextAssembler:
 
     def _source_matches(
         self, cue: RecallCue, candidates: Iterable[GraphNode], boundaries: Sequence[str],
+        allowed_sessions: dict[str, str] | None = None,
     ) -> set[int]:
         """Use the owner's words to match a translated claim, never as prompt text."""
-        if not cue.invites_source_recall:
+        if not cue.invites_source_recall and not (allowed_sessions and cue.terms):
             return set()
         ids = [
             node["id"] for node in candidates
             if node["status"] in {"confirmed", "observation"} and not node["never_initiate"]
             and not node["user_edited"] and node.get("latest_source_session_id")
             and node["type"] not in {"boundary", "thought_record"}
-            and (node["type"] == "pattern" if cue.personal_overview else not cue.matches(node["statement"]))
+            and (allowed_sessions is not None or (
+                node["type"] == "pattern" if cue.personal_overview else not cue.matches(node["statement"])
+            ))
         ]
         matches: set[int] = set()
         if not ids:
@@ -916,18 +1013,68 @@ class ContextAssembler:
             for start in range(0, len(ids), 500):
                 chunk = ids[start:start + 500]
                 placeholders = ",".join("?" for _ in chunk)
-                for node_id, quote in connection.execute(
-                    f"""SELECT e.claim_id, e.quote_text FROM claim_evidence e
+                for node_id, quote, source in connection.execute(
+                    f"""SELECT e.claim_id, e.quote_text, e.source_session_id FROM claim_evidence e
                         JOIN turns t ON t.id=e.source_turn_id AND t.session_id=e.source_session_id
                         WHERE e.claim_kind='node' AND e.claim_id IN ({placeholders})
                         AND e.source_state='active' AND t.role='user' AND e.quote_text!=''
                         AND instr(t.text,e.quote_text)>0""", chunk,
                 ):
+                    if allowed_sessions is not None and source not in allowed_sessions:
+                        continue
                     if any(boundary_matches(pattern, quote) for pattern in boundaries):
                         continue
                     if cue.personal_overview or cue.matches_source(quote):
                         matches.add(node_id)
         return matches
+
+    def _session_scope(self, cue: RecallCue, session_id: str) -> dict[str, str]:
+        # Anchor first. Missing and blocked summaries still occupy their place.
+        with self._connect() as db:
+            rows = db.execute("SELECT id, started_at FROM sessions ORDER BY started_at DESC, rowid DESC").fetchall()
+            position = next((i for i, row in enumerate(rows) if row[0] == session_id), None)
+            if position is None and (cue.before_last or cue.offered is not None):
+                return {}
+            prior = rows[position + 1:] if position is not None else rows
+            if cue.calendar:
+                zone = ZoneInfo(db.execute(
+                    "SELECT timezone FROM proactivity_settings WHERE channel = 'check_in'"
+                ).fetchone()[0])
+                start, end = cue.date_range(datetime.now(zone).date())
+                dated: dict[str, str] = {}
+                for sid, stamp in prior:
+                    instant = datetime.fromisoformat(stamp)
+                    if instant.tzinfo is None:
+                        instant = instant.replace(tzinfo=UTC)
+                    local = instant.astimezone(zone)
+                    if start <= local.date() < end:
+                        dated[sid] = local.isoformat()
+                return dated
+        return dict(prior[1:] if cue.before_last else prior[:1])
+
+    def _withdrawn_sources(self) -> tuple[set[tuple[str, int]], set[str]]:
+        # Summaries have no sentence-level provenance. A disputed source cannot
+        # override a later edit, rejection or pause via a paraphrased summary.
+        with self._connect() as db:
+            rows = db.execute(
+                """WITH blocked(kind, id) AS (
+                       SELECT claim_kind, claim_id FROM pending_insights AS p
+                       WHERE (state='dismissed' OR (state='snoozed' AND snoozed_until > ?))
+                       AND proposal_event_id = (SELECT max(proposal_event_id) FROM pending_insights
+                           WHERE claim_kind=p.claim_kind AND claim_id=p.claim_id)
+                       UNION SELECT 'node', id FROM nodes WHERE user_edited=1
+                           OR status IN ('rejected','superseded','needs_revalidation')
+                       UNION SELECT 'edge', id FROM edges WHERE user_edited=1
+                           OR status IN ('rejected','superseded','needs_revalidation')
+                   )
+                   SELECT DISTINCT b.kind, b.id, e.source_session_id FROM blocked b
+                   LEFT JOIN claim_evidence e ON e.claim_kind=b.kind AND e.claim_id=b.id""",
+                (_utc_now(),),
+            ).fetchall()
+        return (
+            {(kind, claim) for kind, claim, _ in rows},
+            {sid for _, _, sid in rows if sid is not None},
+        )
 
     def _graph_context(
         self,
@@ -936,6 +1083,9 @@ class ContextAssembler:
         *,
         never_initiate: Sequence[str] | None = None,
         never_store: Sequence[str] | None = None,
+        allowed_sessions: dict[str, str] | None = None,
+        paused: set[tuple[str, int]],
+        trace: RecallTrace | None = None,
     ) -> tuple[GraphContext, set[int]]:
         topic = cue.topic
         private_patterns = (
@@ -962,8 +1112,17 @@ class ContextAssembler:
             node
             for node in all_nodes
             if node["status"] not in {"rejected", "superseded", "needs_revalidation"}
+            and not (node["status"] == "proposed" and ("node", node["id"]) in paused)
+            and not cue.stale_statement(
+                node["statement"], node["last_seen"] if node["status"] == "confirmed"
+                else node.get("latest_source_at") or "",
+            )
         ]
-        self._record_filtered("graph", "status", len(all_nodes) - len(candidates))
+        self._record_filtered("graph", "status", len(all_nodes) - len(candidates), trace)
+        if allowed_sessions is not None:
+            dated = [node for node in candidates if node.get("latest_source_session_id") in allowed_sessions]
+            self._record_filtered("graph", "scope", len(candidates) - len(dated), trace)
+            candidates = dated
         vectors = self._vectors(
             "node", [(str(node["id"]), node["statement"]) for node in candidates]
         )
@@ -996,17 +1155,17 @@ class ContextAssembler:
                 never_store=blocked_patterns,
             )
         }
-        self._record_filtered("graph", "boundary", len(candidates) - len(allowed_ids))
-        if cue.before_last:
-            allowed_ids.clear()
+        self._record_filtered("graph", "boundary", len(candidates) - len(allowed_ids), trace)
         source_matches = self._source_matches(
             cue, (node for node in candidates if node["id"] in allowed_ids),
-            [*private_patterns, *blocked_patterns],
+            [*private_patterns, *blocked_patterns], allowed_sessions,
         )
+        if allowed_sessions is not None:
+            allowed_ids.intersection_update(source_matches)
         if cue.offered is not None:
             allowed_ids.intersection_update(
                 node["id"] for node in candidates
-                if not cue.previous_session and node["status"] in {"confirmed", "observation"}
+                if node["status"] in {"confirmed", "observation"}
                 and not node["never_initiate"]
                 and not any(boundary_matches(p, node["statement"]) for p in private_patterns)
                 and (cue.personal_overview or node["id"] in source_matches or cue.matches(node["statement"]))
@@ -1014,6 +1173,8 @@ class ContextAssembler:
             )
         candidates = [node for node in candidates if node["id"] in allowed_ids]
         def standing_for(node_type: str) -> list[GraphNode]:
+            if allowed_sessions is not None:
+                return []
             matching = [
                 node
                 for node in candidates
@@ -1051,10 +1212,15 @@ class ContextAssembler:
             and invited(node, raw_score)
         ]
         prior_ids: set[int] = set()
-        if cue.overview_rounds:
+        rounds = cue.overview_rounds
+        if cue.terms and cue.offered and not source_matches and not any(
+            cue.already_offered(node["statement"]) for node in ranked
+        ):
+            rounds = len(cue.offered)
+        if rounds:
             observations = [node for node in ranked if node["status"] == "observation"]
             page_size = min(self.budget.max_nodes, len(limit_observations(observations)))
-            end = page_size * cue.overview_rounds
+            end = page_size * rounds
             prior_ids = {node["id"] for node in observations[:end]}
             # Once fresh candidates run out, a recognizable partial reply can
             # leave an unspoken alternative. Never recycle an entire opaque reply.
@@ -1102,6 +1268,8 @@ class ContextAssembler:
 
         def edge_allowed(edge: GraphEdge) -> bool:
             stmt = edge["statement"]
+            if cue.stale_statement(stmt, edge["last_seen"]):
+                return False
             if any(boundary_matches(pattern, stmt) for pattern in blocked_patterns):
                 return False
             if any(boundary_matches(pattern, stmt) for pattern in unraised):
@@ -1109,7 +1277,7 @@ class ContextAssembler:
             return edge["src"] in allowed_ids and edge["dst"] in allowed_ids
 
         selected_edges: list[GraphEdge] = []
-        if self.budget.max_edges > 0 and cue.offered is None:
+        if self.budget.max_edges > 0 and cue.offered is None and allowed_sessions is None:
             edges = [
                 edge
                 for edge in self.model.edges(status="confirmed", include_evidence=False)
@@ -1136,7 +1304,7 @@ class ContextAssembler:
                     selected_edges.append(edge)
                 if len(selected_edges) >= self.budget.max_edges:
                     break
-        self._record_filtered("graph", "selection", len(allowed_ids - selected_ids))
+        self._record_filtered("graph", "selection", len(allowed_ids - selected_ids), trace)
         return {
             "identity": identity,
             "preferences": preferences,
@@ -1153,22 +1321,28 @@ class ContextAssembler:
         query: np.ndarray,
         *,
         session_id: str,
+        excluded_sessions: set[str],
         graph_matched: bool,
         represented: set[str | None],
         never_initiate: Sequence[str] | None = None,
         never_store: Sequence[str] | None = None,
+        allowed_sessions: dict[str, str] | None = None,
+        trace: RecallTrace | None = None,
     ) -> list[EpisodicContext]:
         if cue.personal_overview or (cue.offered is not None and not cue.terms and not cue.previous_session):
             return []
         topic = cue.topic
         all_rows = self.store.episodic_summaries()
-        if cue.before_last or (cue.offered is not None and cue.previous_session):
-            ordered = [str(session["id"]) for session in self.store.sessions()]
-            if session_id not in ordered:
-                return []
-            prior = ordered[ordered.index(session_id) + 1:]
-            allowed = set(prior[1:] if cue.before_last else prior[:1])
-            all_rows = [row for row in all_rows if row["id"] in allowed]
+        if allowed_sessions is not None:
+            scoped = [row for row in all_rows if row["id"] in allowed_sessions]
+            self._record_filtered("episode", "scope", len(all_rows) - len(scoped), trace)
+            all_rows = scoped
+        if not all_rows:
+            return []
+        excluded = excluded_sessions | {session_id}
+        current = [row for row in all_rows if row["id"] not in excluded]
+        self._record_filtered("episode", "status", len(all_rows) - len(current), trace)
+        all_rows = current
         boundary_patterns = (
             list(self.model.never_store_topics())
             if never_store is None
@@ -1182,7 +1356,7 @@ class ContextAssembler:
         boundary_patterns.extend(
             value
             for value in private_topics
-            if cue.before_last or cue.offered is not None or not boundary_matches(value, topic)
+            if cue.previous_session or cue.offered is not None or not boundary_matches(value, topic)
         )
         rows = [
             row
@@ -1192,7 +1366,7 @@ class ContextAssembler:
                 for pattern in boundary_patterns
             )
         ]
-        self._record_filtered("episode", "boundary", len(all_rows) - len(rows))
+        self._record_filtered("episode", "boundary", len(all_rows) - len(rows), trace)
         vectors = self._vectors(
             "episode", [(str(row["id"]), str(row["summary"])) for row in rows]
         )
@@ -1206,10 +1380,7 @@ class ContextAssembler:
                 started = started.replace(tzinfo=UTC)
             recency = max(0.0, 1.0 - ((now - started).days / 365.0)) * 0.05
             scored.append((similarity + recency, row))
-        if cue.previous_session and not cue.before_last:
-            # The store returns most recent sessions first.
-            scored = scored[:1]
-        elif not cue.before_last:
+        if not cue.previous_session:
             scored.sort(key=lambda item: (-item[0], str(item[1]["started_at"])))
 
         if (
@@ -1226,7 +1397,7 @@ class ContextAssembler:
                 self.embedder,
             )
             if translated is not None:
-                cue = replace(translated, offered=cue.offered)
+                cue = replace(translated, offered=cue.offered, corrections=cue.corrections)
         limit = min(1, self.budget.max_episodes) if len(cue.terms) == 1 else self.budget.max_episodes
         prior_slots = len(cue.offered or ()) * limit
         original = replace(cue, offered=())
@@ -1241,9 +1412,10 @@ class ContextAssembler:
             if not cue.previous_session and score < self.budget.episode_threshold:
                 continue
             summary = str(row["summary"])
-            excerpt = cue.episode_excerpt(summary)
+            recorded_at = str(row["ended_at"])
+            excerpt = cue.episode_excerpt(summary, recorded_at)
             target = episodes
-            if seen < prior_slots and (full := original.episode_excerpt(summary)):
+            if seen < prior_slots and (full := original.episode_excerpt(summary, recorded_at)):
                 seen += 1
                 if excerpt == full:
                     continue
@@ -1252,7 +1424,10 @@ class ContextAssembler:
                 target.append(
                     EpisodicContext(
                         session_id=str(row["id"]),
-                        started_at=str(row["started_at"]),
+                        started_at=(
+                            allowed_sessions[str(row["id"])] if allowed_sessions is not None
+                            else str(row["started_at"])
+                        ),
                         summary=excerpt,
                         relevance=round(score, 4),
                     )
@@ -1261,7 +1436,7 @@ class ContextAssembler:
         # request could only have received whole excerpts.
         offset = max(0, prior_slots - max(seen, limit))
         episodes.extend(partial[offset:offset + limit - len(episodes)])
-        self._record_filtered("episode", "selection", len(rows) - len(episodes))
+        self._record_filtered("episode", "selection", len(rows) - len(episodes), trace)
         return episodes
 
     @staticmethod
@@ -1285,6 +1460,7 @@ class ContextAssembler:
         resolution: InsightRecord | None = None,
         *,
         followup: bool = False,
+        period: str = "",
     ) -> str | None:
         graph_note = render_context(graph)
         episode_block = (
@@ -1325,9 +1501,14 @@ class ContextAssembler:
             "Stay within the requested scope. Distinguish what the user explicitly stated from "
             "inferences and preserve qualifiers. Do not repeat details already shared, even "
             "rephrased or translated. If no additional detail fits, say so for this request only "
-            "and ask for a clue."
+            "and ask for a clue. Do not recap an earlier topic to fill the gap."
             if followup else ""
         )
+        if period:
+            followup_block = period + " " + (followup_block or (
+                "If nothing fits, say so for that period and ask for a clue. "
+                "Do not substitute a different conversation."
+            ))
         if not any(
             (graph_note, episode_block, research_block, insight_block, resolution_block, followup_block)
         ):

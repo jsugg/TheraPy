@@ -5,9 +5,11 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
+from datetime import date, datetime, timedelta
 
 from therapy.knowledge.embeddings import EmbeddingBackend, cosine_similarity
 from therapy.knowledge.user_model import (
+    boundary_matches,
     fold_boundary_text,
     meaningful_tokens,
     meaningful_topic_overlap,
@@ -143,6 +145,38 @@ _BEFORE_LAST = re.compile(
     r"antes (?:da|de) (?:nossa )?(?:ultima|anterior) (?:conversa|sessao)|"
     r"antes de (?:(?:nuestra|la) )?(?:ultima|anterior) (?:conversacion|sesion))$"
 )
+_INDIRECT = re.compile(
+    r"\b(?:translate|traduz|traduza|traduzir|traducir|traduzca|traduce|don't answer|do not answer|"
+    r"nao responda|no respondas|(?:she|he|they|someone) (?:asked|said)|"
+    r"(?:ela|ele|ella|el) (?:disse|perguntou|dijo|pregunto))\b"
+)
+_REPORTED_QUESTION = re.compile(
+    r"""(?:["'“‘«]\s*¿?|\b(?:asked|said|wrote|perguntou|disse|escreveu|pregunto|dijo|escribio)\b"""
+    r"[^.!?]{0,80})"
+    r"(?:what (?:do you remember|did (?:we|i))|do you remember|(?:o )?que (?:voce )?lembra|"
+    r"voce lembra|(?:que )?recuerdas|te acuerdas|what else|que mais|que mas)\b"
+)
+_ACCESS = re.compile(
+    r"\b(?:how does (?:your )?memory work|como funciona (?:sua |a |tu |la )?memoria)\b|"
+    r"\b(?:can you (?:access|see|read|search)|do you have access|tem acesso|consegue (?:ver|acessar|ler)|"
+    r"tienes acceso|puedes (?:acceder|leer|ver))\b"
+    r".*\b(?:memory|memories|history|conversations?|chats?|sessions?|memorias?|"
+    r"lembrancas|conversas?|recordacoes|recuerdos?|conversacion(?:es)?|historial|historico)\b"
+)
+_ASSISTANT_QUESTION = re.compile(
+    r"\b(?:assistant|assistente|asistente|luna|nico|therapist|terapeuta) "
+    r"(?:asked|wondered|inquired|perguntou|quis saber|pregunto|quiso saber)\b"
+)
+_CALENDAR = re.compile(
+    r"\b(?:(?P<yesterday>yesterday|ontem|ayer)|(?P<week>last week|(?:na )?semana passada|"
+    r"(?:la )?semana pasada)|(?P<month>last month|(?:no )?mes passado|(?:el )?mes pasado)|"
+    r"(?P<day>\d{4} \d{2} \d{2}))$"
+)
+_LAST_SESSION = re.compile(
+    r"\b(?:(?:(?:in|during|from) )?(?:(?:our|the) )?(?:last|previous) (?:conversation|session)|"
+    r"last time|(?:(?:na|da) )?(?:nossa )?ultima (?:conversa|sessao)|"
+    r"(?:(?:en|de) )?(?:(?:la|nuestra) )?ultima (?:vez|conversacion|sesion))$"
+)
 
 # Use only the narrow concept families for retrieval. For example, a sibling
 # and a parent are both family, but one is not an invitation to raise the other.
@@ -154,6 +188,65 @@ _PERSONAL_TOPIC = re.compile(
     r"\b(?:talk about my|discuss my|hablar (?:sobre|de) mi|"
     r"falar (?:sobre (?:[ao] )?|d[ao] )(?:meu|minha))\b"
 )
+_HELP_QUESTION = re.compile(
+    r"^(?:what helps me (?:with|during|in)|(?:o )?que me (?:ajuda|ayuda) "
+    r"(?:com|con|no|na|nos|nas|en|durante))\s+"
+)
+_PLAN = re.compile(
+    r"\b(?:tomorrow|amanha|manana|next (?:week|month)|proxim[ao] (?:semana|mes)|"
+    r"plans? to|planning to|scheduled|marked for|planej[oa]|planea|marcad[oa]|programad[oa])\b"
+)
+_SUBJECT = r"(?:(?:the|my|that|o|a|meu|minha|el|la|mi|ese|esa) )?(?P<subject>\w+(?: \w+){0,3})"
+_CLOSED = re.compile(
+    _SUBJECT + r" (?:already (?:happened|passed|finished)|is over|was cancell?ed|"
+    r"ja (?:aconteceu|passou|terminou)|ya (?:paso|ocurrio|termino)|foi cancelad[oa]|se cancelo)"
+)
+_CANCELLED = re.compile(
+    r"(?:i (?:already )?(?:cancell?ed|completed|finished)|(?:eu )?(?:ja )?cancelei|"
+    r"(?:yo )?(?:ya )?cancele) " + _SUBJECT
+)
+_REOPENED = re.compile(
+    _SUBJECT + r" (?:is back on|is still happening|was rescheduled|foi remarcad[oa]|se reprogramo)"
+)
+
+
+_POSITIVE = re.compile(
+    r"^(?:i (?:like|love|enjoy)|(?:the )?user (?:likes|loves|enjoys)|likes|loves|enjoys|"
+    r"(?:eu )?gosto de|(?:o usuario |a usuaria )?gosta de|me gusta|le gusta)\b"
+)
+_DISLIKED = re.compile(
+    r"(?:i (?:no longer|don't|do not) (?:like|love|enjoy)|(?:eu )?nao gosto mais de|"
+    r"(?:yo )?ya no me gusta) " + _SUBJECT
+)
+_NO_LONGER = re.compile(
+    r"(?:i used to (?:like|enjoy|love)|antes (?:eu )?gostava de|antes me gustaba) "
+    + _SUBJECT + r",? (?:but not any ?more|mas nao (?:gosto )?mais|pero ya no)"
+)
+_LIKED_AGAIN = re.compile(
+    r"(?:i (?:like|love|enjoy)|(?:eu )?voltei a gostar de|me vuelve a gustar) " + _SUBJECT
+)
+
+
+def _owner_update(text: str) -> tuple[str, str, bool] | None:
+    folded = fold_boundary_text(text).rstrip(".! ")
+    if _INDIRECT.search(folded) or _REPORTED_QUESTION.search(folded):
+        return None
+    clauses = re.split(r"[.!]\s+", folded, maxsplit=1)
+    folded = re.sub(r" (?:yesterday|ontem|ayer)$", "", clauses[0])
+    reopened = _REOPENED.fullmatch(folded)
+    match = reopened or _CLOSED.fullmatch(folded) or _CANCELLED.fullmatch(folded)
+    kind = "plan"
+    if not match:
+        kind = "preference"
+        reopened = _LIKED_AGAIN.fullmatch(folded.removesuffix(" again"))
+        match = reopened or _NO_LONGER.fullmatch(folded) or _DISLIKED.fullmatch(
+            re.sub(r" any ?more$", "", folded)
+        )
+    if reopened and len(clauses) > 1:
+        return None
+    if not match or not meaningful_tokens(match["subject"]):
+        return None
+    return kind, match["subject"], reopened is not None
 
 
 def _subjects(terms: set[str]) -> set[str]:
@@ -183,21 +276,105 @@ class RecallCue:
     offered: tuple[set[str], ...] | None = None
     before_last: bool = False
     overview_rounds: int = 0
+    calendar: str = ""
+    indirect: bool = False
+    corrections: tuple[tuple[str, str, datetime], ...] = ()
+
+    def with_recent_updates(
+        self, turns: Iterable[tuple[str, str]], boundaries: Sequence[str],
+    ) -> RecallCue:
+        latest: dict[tuple[str, str], tuple[datetime, bool]] = {}
+        for stamp, text in turns:
+            update = _owner_update(text)
+            if update is None or any(boundary_matches(pattern, text) for pattern in boundaries):
+                continue
+            kind, subject, reopened = update
+            try:
+                observed = datetime.fromisoformat(stamp)
+            except ValueError:
+                continue
+            key = (kind, subject)
+            if observed.tzinfo and (key not in latest or latest[key][0] < observed):
+                latest[key] = observed, reopened
+        return replace(self, corrections=tuple(
+            (kind, subject, seen) for (kind, subject), (seen, reopened) in latest.items() if not reopened
+        ))
+
+    def stale_statement(self, statement: str, source_date: str) -> bool:
+        if not self.corrections:
+            return False
+        try:
+            observed = datetime.fromisoformat(source_date)
+        except ValueError:
+            return False
+        folded = fold_boundary_text(statement)
+        return observed.tzinfo is not None and any(
+            observed < stamp and boundary_matches(subject, statement)
+            and (_PLAN if kind == "plan" else _POSITIVE).search(folded)
+            for kind, subject, stamp in self.corrections
+        )
+
+    def contradicts(self, statement: str) -> bool:
+        if update := _owner_update(self.topic):
+            return not update[2] and boundary_matches(update[1], statement)
+        folded = fold_boundary_text(self.topic)
+        if not _CORRECTION.search(folded):
+            return False
+        return bool(_details(_CORRECTION.sub("", folded)) & _details(statement))
+
+    @property
+    def period_instruction(self) -> str:
+        if not self.previous_session:
+            return ""
+        if self.calendar:
+            return "Use only sources from sessions in the requested local calendar period."
+        when = (
+            "before the immediately preceding conversation, excluding that conversation itself"
+            if self.before_last else "in the immediately preceding conversation"
+        )
+        return (
+            f"Verified session order: all supplied historical evidence was recorded {when}. "
+            "Even on the same date, this order is known. State it confidently if relevant. "
+            "It establishes the source order only, not the event date."
+        )
+
+    def date_range(self, today: date) -> tuple[date, date]:
+        if self.calendar == "week":
+            monday = today - timedelta(days=today.weekday())
+            return monday - timedelta(days=7), monday
+        if self.calendar == "month":
+            first = today.replace(day=1)
+            return (first - timedelta(days=1)).replace(day=1), first
+        if self.calendar == "yesterday":
+            return today - timedelta(days=1), today
+        try:
+            day = date.fromisoformat(self.calendar)
+            return day, day + timedelta(days=1)
+        except (ValueError, OverflowError):
+            return today, today
 
     @classmethod
     def from_turn(cls, topic: str) -> RecallCue:
         folded = fold_boundary_text(topic)
-        if _CORRECTION.search(folded):
-            return cls(topic, set(), set(), False)
         spoken = folded.strip(" ¿¡?!.,")
-        if period := _BEFORE_LAST.search(spoken):
+        if _INDIRECT.search(spoken) or _REPORTED_QUESTION.search(spoken) or _ACCESS.search(spoken):
+            return cls(topic, set(), set(), False, indirect=True)
+        if _CORRECTION.search(folded) or ((update := _owner_update(spoken)) and not update[2]):
+            return cls(topic, set(), set(), False)
+        before_last = _BEFORE_LAST.search(spoken)
+        if period := before_last or _CALENDAR.search(spoken) or _LAST_SESSION.search(spoken):
             request = spoken[:period.start()].rstrip(" ¿¡?!.,")
             if opening := _OPENING.match(request):
                 request = request[opening.end():]
-            if not (_RECALL_REQUEST.match(request) or _MORE.match(request)):
+            if _RECALL_REQUEST.match(request) or _MORE.match(request):
+                calendar = period.lastgroup or ""
+                if calendar == "day":
+                    calendar = period.group().replace(" ", "-")
+                subject = cls.from_turn(request)
+                return replace(subject, topic=topic, previous_session=True, calendar=calendar,
+                               before_last=bool(before_last), personal_overview=False)
+            if before_last:
                 return cls(topic, set(), set(), False)
-            subject = cls.from_turn(request)
-            return replace(subject, topic=topic, previous_session=True, before_last=True, personal_overview=False)
         if more := _MORE.search(spoken):
             prefix = spoken[:more.start()]
             suffix = _EVIDENCE_LIMIT.sub("", spoken[more.end():])
@@ -217,7 +394,7 @@ class RecallCue:
             if prefix and not _OPENING.fullmatch(prefix):
                 return cls(topic, set(), set(), False)
             return cls(overview.group(), set(), set(), False, personal_overview=True)
-        terms = meaningful_tokens(folded) - _NON_TOPICAL
+        terms = meaningful_tokens(_HELP_QUESTION.sub("", spoken)) - _NON_TOPICAL
         if terms in ({"luna"}, {"nico"}) and re.search(r"\b(?:oi|ola|hola|hello|hi|hey|bom|boa|buenos|buenas|good)\b", folded):
             return cls(topic, set(), set(), False)
         previous_session = not terms and bool(_PRIOR_CONVERSATION.search(folded))
@@ -251,6 +428,7 @@ class RecallCue:
                 if (scope.terms or scope.personal_overview or scope.previous_session) and (
                     scope.terms != prior.terms or scope.personal_overview != prior.personal_overview
                     or scope.before_last != prior.before_last or scope.previous_session != prior.previous_session
+                    or scope.calendar != prior.calendar
                 ):
                     break
                 scope = prior
@@ -307,13 +485,13 @@ class RecallCue:
             and not self.already_offered(quote)
         )
 
-    def episode_excerpt(self, summary: str) -> str:
-        if self.previous_session and self.offered is None and not self.terms:
-            return summary
+    def episode_excerpt(self, summary: str, recorded_at: str = "") -> str:
         return " ".join(
             sentence
             for sentence in re.split(r"(?<=[.!?])\s+", summary)
             if ((self.previous_session and not self.terms) or self.matches(sentence))
+            and not _ASSISTANT_QUESTION.search(fold_boundary_text(sentence))
+            and not self.stale_statement(sentence, recorded_at)
             and not self.already_offered(sentence)
         )
 

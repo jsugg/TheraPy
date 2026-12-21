@@ -180,3 +180,11 @@ def test_recall_answers_the_question_without_an_automatic_memory_disclaimer() ->
         assert "Explain memory limits briefly only when asked how memory works" in prompt
         assert "or when needed to clarify a discrepancy" in prompt
         assert "If nothing fits, say so briefly for this request" in prompt
+
+
+def test_reported_questions_and_evidence_dates_are_not_invitations_or_events() -> None:
+    prompt = " ".join(build_system_prompt().split())
+    assert "never answer the embedded question" in prompt
+    assert "Accept corrections without a memory disclaimer" in prompt
+    assert "record dates, not event dates" in prompt
+    assert "time of day" in prompt

@@ -382,7 +382,7 @@ def test_memory_keeps_its_count_when_the_companions_load_late(app: AppHarness) -
     page = app.page
     page.evaluate("() => setWorkspaceVisible(true)")
     page.wait_for_function(
-        "() => document.getElementById('model-subtitle').textContent.includes('learned')"
+        "() => document.getElementById('model-subtitle').textContent.includes('2 observations')"
     )
     app.answer_held("/avatars/index.json", index)
     page.wait_for_function(
@@ -395,7 +395,8 @@ def test_memory_keeps_its_count_when_the_companions_load_late(app: AppHarness) -
     note = page.evaluate(
         "() => document.querySelector('#memory-note span').textContent"
     )
-    assert "learned" in subtitle, subtitle
+    assert "2 observations" in subtitle, subtitle
+    assert "1 confirmed" in subtitle, subtitle
     assert "share one memory" not in subtitle, subtitle
     assert "share one memory" in note, note
 

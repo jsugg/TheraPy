@@ -217,6 +217,7 @@ from therapy.server.schemas import (
     DeleteAllRequest,
     GraphEdgePatch,
     GraphNodePatch,
+    GraphVersion,
     InsightSnoozeRequest,
     MemoryTranslation,
     ObservationReview,
@@ -4081,7 +4082,14 @@ def delete_session(
 # --------------------------------------------------------------------- #
 
 
-@app.get("/api/graph")
+def _memory_account(request: Request) -> None:
+    expected = request.headers.get("X-Therapy-Account")
+    account = current_account.get()
+    if expected is not None and expected != (account.account_id if account else "local"):
+        raise HTTPException(status_code=403, detail="Memory belongs to a different account")
+
+
+@app.get("/api/graph", dependencies=[Depends(_memory_account)])
 def graph(
     node_type: str | None = None,
     edge_type: str | None = None,
@@ -4111,7 +4119,7 @@ def graph(
     }
 
 
-@app.post("/api/graph/translations")
+@app.post("/api/graph/translations", dependencies=[Depends(_memory_account)])
 async def translate_memory(body: MemoryTranslation) -> JSONResponse:
     from therapy.knowledge.translation import StaleMemory, translate_statements
 
@@ -4134,7 +4142,7 @@ async def translate_memory(body: MemoryTranslation) -> JSONResponse:
     )
 
 
-@app.get("/api/graph/pending")
+@app.get("/api/graph/pending", dependencies=[Depends(_memory_account)])
 def pending_insights(
     state: Literal[
         "queued", "delivered", "snoozed", "confirmed", "rejected", "dismissed"
@@ -4149,7 +4157,7 @@ def pending_insights(
     return {"pending_insights": pending}
 
 
-@app.get("/api/graph/nodes/{node_id}")
+@app.get("/api/graph/nodes/{node_id}", dependencies=[Depends(_memory_account)])
 def node_detail(node_id: int) -> dict[str, object]:
     """Return a node with normalized evidence and lifecycle audit."""
     model = _model()
@@ -4163,7 +4171,7 @@ def node_detail(node_id: int) -> dict[str, object]:
     }
 
 
-@app.get("/api/graph/edges/{edge_id}")
+@app.get("/api/graph/edges/{edge_id}", dependencies=[Depends(_memory_account)])
 def edge_detail(edge_id: int) -> dict[str, object]:
     """Return an edge with normalized evidence and lifecycle audit."""
     model = _model()
@@ -4177,7 +4185,7 @@ def edge_detail(edge_id: int) -> dict[str, object]:
     }
 
 
-@app.patch("/api/graph/nodes/{node_id}")
+@app.patch("/api/graph/nodes/{node_id}", dependencies=[Depends(_memory_account)])
 def edit_node(node_id: int, body: GraphNodePatch) -> dict[str, object]:
     """Edit a node's statement or its `never_initiate` flag (user sovereignty)."""
     insights = _insights()
@@ -4187,16 +4195,17 @@ def edit_node(node_id: int, body: GraphNodePatch) -> dict[str, object]:
         statement=body.statement,
         never_initiate=body.never_initiate,
         expected_last_seen=body.expected_last_seen,
+        expected_statement=body.expected_statement,
     )
     if not ok:
-        if body.expected_last_seen is not None:
+        if any(body.version):
             raise HTTPException(status_code=409, detail="Claim changed or unavailable")
         raise HTTPException(status_code=404, detail="Node not found")
     insights.dismiss_claim("node", node_id)
     return {"node": _model().get_node(node_id)}
 
 
-@app.post("/api/graph/{collection}/{claim_id}/review")
+@app.post("/api/graph/{collection}/{claim_id}/review", dependencies=[Depends(_memory_account)])
 def review_observation(
     collection: Literal["nodes", "edges"], claim_id: int, body: ObservationReview
 ) -> dict[str, bool]:
@@ -4205,13 +4214,14 @@ def review_observation(
         claim_id,
         "confirmed" if body.decision == "save" else "rejected",
         body.statement,
+        expected_last_seen=body.expected_last_seen,
     ):
         raise HTTPException(status_code=409, detail="Observation changed or unavailable")
     return {"ok": True}
 
 
-@app.post("/api/graph/nodes/{node_id}/confirm")
-def confirm_node(node_id: int) -> dict[str, object]:
+@app.post("/api/graph/nodes/{node_id}/confirm", dependencies=[Depends(_memory_account)])
+def confirm_node(node_id: int, body: GraphVersion | None = None) -> dict[str, object]:
     """Explicitly validate a proposed or revalidation-due node."""
     model = _model()
     node = model.get_node(node_id)
@@ -4222,13 +4232,15 @@ def confirm_node(node_id: int) -> dict[str, object]:
             status_code=409,
             detail="Only proposed or revalidation-due nodes can be confirmed",
         )
-    if not _insights().resolve_claim("node", node_id, "confirmed"):
+    if not _insights().resolve_claim(
+        "node", node_id, "confirmed", expected=body.version if body else None,
+    ):
         raise HTTPException(status_code=409, detail="Node state changed")
     return {"node": model.get_node(node_id)}
 
 
-@app.post("/api/graph/nodes/{node_id}/reject")
-def reject_node(node_id: int) -> dict[str, object]:
+@app.post("/api/graph/nodes/{node_id}/reject", dependencies=[Depends(_memory_account)])
+def reject_node(node_id: int, body: GraphVersion | None = None) -> dict[str, object]:
     """Durably reject one proposed node at its evidence snapshot."""
     model = _model()
     node = model.get_node(node_id)
@@ -4238,37 +4250,42 @@ def reject_node(node_id: int) -> dict[str, object]:
         raise HTTPException(
             status_code=409, detail="Only proposed nodes can be rejected"
         )
-    if not _insights().resolve_claim("node", node_id, "rejected"):
+    if not _insights().resolve_claim(
+        "node", node_id, "rejected", expected=body.version if body else None,
+    ):
         raise HTTPException(status_code=409, detail="Node state changed")
     return {"node": model.get_node(node_id)}
 
 
-@app.delete("/api/graph/nodes/{node_id}")
-def delete_node(node_id: int) -> dict[str, object]:
+@app.delete("/api/graph/nodes/{node_id}", dependencies=[Depends(_memory_account)])
+def delete_node(node_id: int, body: GraphVersion | None = None) -> dict[str, object]:
     """Delete a node (tombstoned so distillation cannot re-learn it)."""
     with _audit("delete_node", "knowledge"):
-        if not _model().delete_node(node_id):
+        if not _model().delete_node(node_id, expected=body.version if body else None):
+            if body:
+                raise HTTPException(status_code=409, detail="Claim changed or unavailable")
             raise HTTPException(status_code=404, detail="Node not found")
         return {"deleted": node_id}
 
 
-@app.patch("/api/graph/edges/{edge_id}")
+@app.patch("/api/graph/edges/{edge_id}", dependencies=[Depends(_memory_account)])
 def edit_edge(edge_id: int, body: GraphEdgePatch) -> dict[str, object]:
     """Apply an authoritative owner edit to an edge statement."""
     insights = _insights()
     insights.sync_proposals()
     if not _model().edit_edge(
-        edge_id, statement=body.statement, expected_last_seen=body.expected_last_seen
+        edge_id, statement=body.statement, expected_last_seen=body.expected_last_seen,
+        expected_statement=body.expected_statement,
     ):
-        if body.expected_last_seen is not None:
+        if any(body.version):
             raise HTTPException(status_code=409, detail="Claim changed or unavailable")
         raise HTTPException(status_code=404, detail="Edge not found")
     insights.dismiss_claim("edge", edge_id)
     return {"edge": _model().get_edge(edge_id)}
 
 
-@app.post("/api/graph/edges/{edge_id}/confirm")
-def confirm_edge(edge_id: int) -> dict[str, object]:
+@app.post("/api/graph/edges/{edge_id}/confirm", dependencies=[Depends(_memory_account)])
+def confirm_edge(edge_id: int, body: GraphVersion | None = None) -> dict[str, object]:
     """Explicitly validate one proposed or revalidation-due edge."""
     model = _model()
     edge = model.get_edge(edge_id)
@@ -4279,13 +4296,15 @@ def confirm_edge(edge_id: int) -> dict[str, object]:
             status_code=409,
             detail="Only proposed or revalidation-due edges can be confirmed",
         )
-    if not _insights().resolve_claim("edge", edge_id, "confirmed"):
+    if not _insights().resolve_claim(
+        "edge", edge_id, "confirmed", expected=body.version if body else None,
+    ):
         raise HTTPException(status_code=409, detail="Edge state changed")
     return {"edge": model.get_edge(edge_id)}
 
 
-@app.post("/api/graph/edges/{edge_id}/reject")
-def reject_edge(edge_id: int) -> dict[str, object]:
+@app.post("/api/graph/edges/{edge_id}/reject", dependencies=[Depends(_memory_account)])
+def reject_edge(edge_id: int, body: GraphVersion | None = None) -> dict[str, object]:
     """Durably reject one proposed edge at its evidence snapshot."""
     model = _model()
     edge = model.get_edge(edge_id)
@@ -4295,26 +4314,29 @@ def reject_edge(edge_id: int) -> dict[str, object]:
         raise HTTPException(
             status_code=409, detail="Only proposed edges can be rejected"
         )
-    if not _insights().resolve_claim("edge", edge_id, "rejected"):
+    if not _insights().resolve_claim(
+        "edge", edge_id, "rejected", expected=body.version if body else None,
+    ):
         raise HTTPException(status_code=409, detail="Edge state changed")
     return {"edge": model.get_edge(edge_id)}
 
 
-@app.delete("/api/graph/edges/{edge_id}")
-def delete_edge(edge_id: int) -> dict[str, object]:
+@app.delete("/api/graph/edges/{edge_id}", dependencies=[Depends(_memory_account)])
+def delete_edge(edge_id: int, body: GraphVersion | None = None) -> dict[str, object]:
     """Delete an edge (tombstoned against re-learning)."""
     with _audit("delete_edge", "knowledge"):
-        _model().delete_edge(edge_id)
+        if not _model().delete_edge(edge_id, expected=body.version if body else None) and body:
+            raise HTTPException(status_code=409, detail="Claim changed or unavailable")
         return {"deleted": edge_id}
 
 
-@app.get("/api/graph/boundaries")
+@app.get("/api/graph/boundaries", dependencies=[Depends(_memory_account)])
 def boundaries() -> dict[str, object]:
     """Return the editable `never_store` / `never_initiate` boundaries."""
     return {"boundaries": _model().boundaries()}
 
 
-@app.post("/api/graph/boundaries/preview")
+@app.post("/api/graph/boundaries/preview", dependencies=[Depends(_memory_account)])
 def preview_boundary(body: BoundaryRequest) -> dict[str, object]:
     """Dry-run preview of derived memories matching a privacy boundary."""
     from therapy.knowledge.user_model import BoundaryEvaluationUnavailableError
@@ -4328,7 +4350,7 @@ def preview_boundary(body: BoundaryRequest) -> dict[str, object]:
     return {"preview": preview}
 
 
-@app.post("/api/graph/boundaries")
+@app.post("/api/graph/boundaries", dependencies=[Depends(_memory_account)])
 def add_boundary(body: BoundaryRequest) -> dict[str, object]:
     """Add a `never_store` pattern or `never_initiate` topic."""
     from therapy.knowledge.user_model import (
@@ -4373,7 +4395,7 @@ def add_boundary(body: BoundaryRequest) -> dict[str, object]:
     }
 
 
-@app.delete("/api/graph/boundaries")
+@app.delete("/api/graph/boundaries", dependencies=[Depends(_memory_account)])
 def remove_boundary(body: BoundaryRequest) -> dict[str, object]:
     """Remove a boundary by kind + value."""
     with _audit("remove_boundary", "knowledge"):
@@ -4381,10 +4403,12 @@ def remove_boundary(body: BoundaryRequest) -> dict[str, object]:
         return {"boundaries": _model().boundaries()}
 
 
-@app.post("/api/insights/{insight_id}/confirm")
-def confirm_insight(insight_id: str) -> dict[str, object]:
+@app.post("/api/insights/{insight_id}/confirm", dependencies=[Depends(_memory_account)])
+def confirm_insight(insight_id: str, body: GraphVersion | None = None) -> dict[str, object]:
     """Confirm the exact durable queue record selected by the owner."""
-    insight = _insights().resolve(insight_id, "confirmed")
+    insight = _insights().resolve(
+        insight_id, "confirmed", expected=body.version if body else None,
+    )
     if insight is None:
         raise HTTPException(
             status_code=409, detail="Insight is missing or not resolvable"
@@ -4392,10 +4416,12 @@ def confirm_insight(insight_id: str) -> dict[str, object]:
     return {"insight": insight}
 
 
-@app.post("/api/insights/{insight_id}/reject")
-def reject_insight(insight_id: str) -> dict[str, object]:
+@app.post("/api/insights/{insight_id}/reject", dependencies=[Depends(_memory_account)])
+def reject_insight(insight_id: str, body: GraphVersion | None = None) -> dict[str, object]:
     """Reject the exact durable queue record selected by the owner."""
-    insight = _insights().resolve(insight_id, "rejected")
+    insight = _insights().resolve(
+        insight_id, "rejected", expected=body.version if body else None,
+    )
     if insight is None:
         raise HTTPException(
             status_code=409, detail="Insight is missing or not resolvable"
@@ -4403,7 +4429,7 @@ def reject_insight(insight_id: str) -> dict[str, object]:
     return {"insight": insight}
 
 
-@app.post("/api/insights/{insight_id}/snooze")
+@app.post("/api/insights/{insight_id}/snooze", dependencies=[Depends(_memory_account)])
 def snooze_insight(insight_id: str, body: InsightSnoozeRequest) -> dict[str, object]:
     """Snooze an unresolved insight for an owner-selected duration."""
     if not _insights().snooze(insight_id, days=body.days):
@@ -4413,7 +4439,7 @@ def snooze_insight(insight_id: str, body: InsightSnoozeRequest) -> dict[str, obj
     return {"insight_id": insight_id, "state": "snoozed", "days": body.days}
 
 
-@app.post("/api/insights/{insight_id}/dismiss")
+@app.post("/api/insights/{insight_id}/dismiss", dependencies=[Depends(_memory_account)])
 def dismiss_insight(insight_id: str) -> dict[str, object]:
     """Dismiss a delivery without mutating the graph claim."""
     if not _insights().dismiss(insight_id):
@@ -4421,7 +4447,7 @@ def dismiss_insight(insight_id: str) -> dict[str, object]:
     return {"insight_id": insight_id, "state": "dismissed"}
 
 
-@app.get("/api/insights/{insight_id}/history")
+@app.get("/api/insights/{insight_id}/history", dependencies=[Depends(_memory_account)])
 def insight_history(insight_id: str) -> dict[str, object]:
     """Return delivery and owner-resolution audit events."""
     return {"history": _insights().history(insight_id)}

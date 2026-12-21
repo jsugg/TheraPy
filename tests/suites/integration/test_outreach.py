@@ -24,6 +24,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from tests.utils.type_contracts import MetricCall
 from therapy.dialogue.outreach import (
+    OutreachJob,
     ProactivityScheduler,
     ProactivityService,
     VapidKeys,
@@ -1076,3 +1077,43 @@ def test_one_dead_device_does_not_silence_the_others(tmp_path: Path) -> None:
     # And the dead one is gone, so the next answer does not pay for it again.
     assert service.notify_answer_ready("session-43") == 1
     assert reached == ["https://push.example/phone"] * 2
+
+
+@pytest.mark.parametrize("channel", ["greeting", "push", "digest", "check_in"])
+def test_withdrawing_topic_after_claim_blocks_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    channel: Literal["greeting", "push", "digest", "check_in"],
+) -> None:
+    sent: list[str] = []
+    service = ProactivityService(
+        tmp_path, push_sender=lambda subscription, payload, *, urgency="normal": sent.append(payload),
+    )
+    _proposal(service.model, "Planning on Sundays helps.")
+    service.subscribe("https://push.example/owner", "p256dh", "auth")
+    _settings(service, channel, topic="Planning")
+    now = datetime(2026, 7, 15, 12, tzinfo=UTC)
+    job_id = service.enqueue(channel, now, idempotency_key="permission", topic="Planning")
+    deliver = service._deliver_content  # pyright: ignore[reportPrivateUsage]
+
+    def after_claim(job: OutreachJob, at: datetime) -> dict[str, object]:
+        _settings(service, channel, topic="Music")
+        return deliver(job, at)
+
+    monkeypatch.setattr(service, "_deliver_content", after_claim)
+    assert service.deliver(job_id, now=now)["state"] == "suppressed"
+    assert not sent
+    assert not service.in_app_messages()
+    assert not service.digests()
+
+
+def test_only_selected_topic_enters_digest(tmp_path: Path) -> None:
+    service = ProactivityService(tmp_path, push_sender=_discard_push)
+    _proposal(service.model, "Planning on Sundays helps.")
+    _proposal(service.model, "Playing piano helps.")
+    _settings(service, "digest", topic="Planning")
+    now = datetime(2026, 7, 15, 12, tzinfo=UTC)
+    job = service.enqueue("digest", now, idempotency_key="topics", topic="Planning")
+    assert service.deliver(job, now=now)["state"] == "delivered"
+    content = str(service.digests()[0]["content"])
+    assert "Planning" in content
+    assert "piano" not in content

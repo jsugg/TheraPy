@@ -535,3 +535,74 @@ def test_deferred_edit_cannot_replace_a_newer_decision(
     current = client.get(path).json()[key]
     assert current["statement"] == statement
     assert current["status"] == "rejected"
+
+
+@pytest.mark.parametrize("collection", ["nodes", "edges"])
+@pytest.mark.parametrize("action", ["confirm", "reject", "edit", "delete"])
+@pytest.mark.parametrize("changed", ["statement", "last_seen"])
+def test_old_card_cannot_change_new_claim(
+    data_dir: Path, client: HttpTestClient, collection: str, action: str, changed: str,
+) -> None:
+    model = UserModel(data_dir)
+    claim_id = _proposed_node(model) if collection == "nodes" else _proposed_edge(model)
+    url = f"/api/graph/{collection}/{claim_id}"
+    key = collection[:-1]
+    original = client.get(url).json()[key]
+    body = {"expected_statement": original["statement"], "expected_last_seen": original["last_seen"]}
+    method = {"edit": "PATCH", "delete": "DELETE"}.get(action, "POST")
+    route = f"{url}/{action}" if method == "POST" else url
+    if action == "edit":
+        body["statement"] = "Toco violino aos domingos."
+    stale = {**body, f"expected_{changed}": "older"}
+    assert client.request(method, route, json=stale).status_code == 409
+    assert client.get(url).json()[key] == original
+    assert client.request(method, route, json=body).status_code == 200
+    result = client.get(url)
+    if action == "delete":
+        assert result.status_code == 404
+    elif action == "edit":
+        assert result.json()[key]["statement"] == body["statement"]
+    else:
+        assert result.json()[key]["status"] == action + "ed"
+
+
+def test_review_rejects_reused_text_after_new_evidence(
+    data_dir: Path, client: HttpTestClient,
+) -> None:
+    model = UserModel(data_dir)
+    statement = "I study violin."
+    node = model.upsert_node("pattern", statement, session_id="s1")
+    url = f"/api/graph/nodes/{node}"
+    seen = client.get(url).json()["node"]["last_seen"]
+    body = {"decision": "save", "statement": statement, "expected_last_seen": seen}
+    assert model.upsert_node("pattern", statement, session_id="s2") == node
+    assert client.post(url + "/review", json=body).status_code == 409
+    current = client.get(url).json()["node"]
+    assert current["status"] == "observation"
+    body["expected_last_seen"] = current["last_seen"]
+    assert client.post(url + "/review", json=body).status_code == 200
+
+
+def test_switched_account_cannot_read_translate_or_review(
+    data_dir: Path, client: HttpTestClient,
+) -> None:
+    model = UserModel(data_dir)
+    node = _proposed_node(model)
+    headers = {"X-Therapy-Account": "other"}
+    assert client.get("/api/graph", headers=headers).status_code == 403
+    body = {"language": "pt", "items": [{"kind": "node", "id": node, "statement": "stale"}]}
+    assert client.post("/api/graph/translations", json=body, headers=headers).status_code == 403
+    assert client.post(f"/api/graph/nodes/{node}/confirm", headers=headers).status_code == 403
+    pending = client.get("/api/graph").json()["pending_insights"][0]
+    assert client.post(f"/api/insights/{pending['id']}/reject", headers=headers).status_code == 403
+    assert client.get(f"/api/graph/nodes/{node}").json()["node"]["status"] == "proposed"
+
+
+def test_pending_review_uses_the_displayed_snapshot(data_dir: Path, client: HttpTestClient) -> None:
+    model = UserModel(data_dir)
+    node = _proposed_node(model)
+    item = client.get("/api/graph").json()["pending_insights"][0]
+    url = f"/api/insights/{item['id']}/confirm"
+    assert client.post(url, json={"expected_statement": "Different."}).status_code == 409
+    assert client.get(f"/api/graph/nodes/{node}").json()["node"]["status"] == "proposed"
+    assert client.post(url, json={"expected_statement": item["statement_snapshot"]}).status_code == 200

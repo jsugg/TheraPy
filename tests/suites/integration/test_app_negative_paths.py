@@ -79,7 +79,7 @@ def _proposed_edge(model: UserModel, suffix: str) -> int:
 class _StaleInsights:
     """Resolve no claim, emulating a concurrent state transition."""
 
-    def resolve_claim(self, claim_kind: str, claim_id: int, resolution: str) -> bool:
+    def resolve_claim(self, claim_kind: str, claim_id: int, resolution: str, **kwargs: object) -> bool:
         del claim_kind, claim_id, resolution
         return False
 

@@ -243,3 +243,73 @@ def test_questions_and_reported_requests_do_not_set_privacy(
         restriction = _claim(quote, statement)
         restriction.update(type="boundary", never_initiate=True)
         assert not distill.select_candidates([restriction], [_turn(text, language)], "s").kept
+
+
+@pytest.mark.parametrize(("language", "text", "quote"), [
+    ("en", "I used to like painting, but I no longer do.", "like painting"),
+    ("pt", "Antes eu gostava de pintar, mas não gosto mais.", "gostava de pintar"),
+    ("es", "Antes me gustaba pintar, pero ya no.", "me gustaba pintar"),
+    ("en", "I might enjoy painting.", "enjoy painting"),
+    ("pt", "Talvez eu goste de pintar.", "goste de pintar"),
+    ("es", "Quizás me guste pintar.", "me guste pintar"),
+])
+def test_past_or_possible_preference_cannot_become_current(
+    language: str, text: str, quote: str,
+) -> None:
+    result = distill.select_candidates([_claim(quote)], [_turn(text, language)], "s")
+    assert not result.kept
+    assert result.first_error is None
+
+
+def test_unrelated_alias_cannot_join_a_real_observation() -> None:
+    claim = _claim("I like painting")
+    claim["aliases"] = ["My sister likes chess", "painting"]
+    selected = distill.select_candidates([claim], [_turn("I like painting. My sister likes chess.", "en")], "s")
+    node, = selected.kept
+    assert node["kind"] == "node"
+    assert {item["text"] for item in node["aliases"]} == {"painting", "I like painting"}
+
+
+@pytest.mark.parametrize(("language", "source", "quote", "false_claim", "supported"), [
+    ("es", "No pinto los domingos.", "pinto los domingos", "Paints on Sundays.", "Does not paint on Sundays."),
+    ("es-ES", "No estoy pintando.", "estoy pintando", "Is painting.", "Is not painting."),
+    ("es", "No estudio violín.", "estudio violín", "Studies violin.", "Doesn't study violin."),
+    ("es", "No tengo aficiones.", "tengo aficiones", "Has hobbies.", "Has no hobbies."),
+    ("en", "My sister wants to learn to paint.", "wants to learn to paint",
+     "Wants to learn to paint.", "My sister wants to learn to paint."),
+    ("es", "Mi hermana quiere aprender a pintar.", "quiere aprender a pintar",
+     "Wants to learn to paint.", "My sister wants to learn to paint."),
+    ("es", "Mi hermana quiere aprender a pintar.", "quiere aprender a pintar",
+     "My brother wants to learn to paint.", "My sister wants to learn to paint."),
+    ("pt", "Minha irmã quer aprender a pintar.", "quer aprender a pintar",
+     "Wants to learn to paint.", "My sister wants to learn to paint."),
+])
+def test_omitted_subject_or_negation_cannot_reverse_the_source(
+    tmp_path: Path, language: str, source: str, quote: str, false_claim: str, supported: str,
+) -> None:
+    model = UserModel(tmp_path)
+    turns = [_turn(source, language)]
+    selected = distill.select_candidates([_claim(quote, false_claim), _claim(source, supported)], turns, "s")
+    assert selected.first_error is None
+    assert [item["statement"] for item in selected.kept] == [supported]
+
+    async def extract(_text: str, _notes: list[str]) -> list[distill.RawCandidate]:
+        return [_claim(quote, false_claim), _claim(source, supported)]
+
+    result = asyncio.run(distill.distill_session(model, turns, "s", extractor=extract))
+    node, = result.promoted_nodes
+    assert [item["statement"] for item in model.nodes()] == [supported]
+    assert model.evidence("node", node)[0]["quote_text"] == source
+
+
+@pytest.mark.parametrize(("language", "source", "quote", "statement"), [
+    ("pt-BR", "Pinto no parque aos domingos.", "Pinto no parque", "Paints in the park."),
+    ("en", "I want to learn to paint with my sister.", "I want to learn to paint", "Wants to learn to paint."),
+    ("pt", "Minha irmã mora em Recife.", "Minha irmã mora em Recife", "My sister lives in Recife."),
+    ("es", "Mi hermana quiere cantar, pero yo quiero pintar.", "yo quiero pintar", "Wants to paint."),
+])
+def test_attribution_does_not_block_owner_goals_or_family_facts(
+    language: str, source: str, quote: str, statement: str,
+) -> None:
+    result = distill.select_candidates([_claim(quote, statement)], [_turn(source, language)], "s")
+    assert [item["statement"] for item in result.kept] == [statement]

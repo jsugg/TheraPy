@@ -8,11 +8,26 @@
   const controls = document.createElement("div");
   const toggle = document.createElement("button");
   const status = document.createElement("span");
+  const stop = document.createElement("button");
 
-  window.MemorySurface = Object.freeze({ init, select, setClaims, statement, clearTranslations, bindPushSettings });
+  window.MemorySurface = Object.freeze({
+    init, select, setClaims, statement, clearTranslations, bindPushSettings,
+    decorate, appendQuote, counts, approve, accountHeaders, defer, current,
+  });
 
   I18n.extend({
     en: {
+      observationCount_one: "{count} observation", observationCount_other: "{count} observations",
+      connectionCount_one: "{count} connection", connectionCount_other: "{count} connections",
+      confirmedCount_one: "{count} confirmed", confirmedCount_other: "{count} confirmed",
+      memoryFiltered: "Filtered", missingEndpoint: "Outside this list",
+      memoryQuote: "Source excerpt", quote_en: "English", quote_es: "Spanish", quote_pt: "Portuguese",
+      quote_unknown: "Language unknown", translatedLabel: "AI translation",
+      originalToSave: "Check the original statement", originalNotice: "Confirm only if you agree with this wording.",
+      translateOnce: "Just this time", translateVisits: "Translate each time I open Memories",
+      visitsNotice: "This account and language on this device. Each visit sends the list and may use credits.",
+      stopVisits: "Turn off automatic translation", preferenceFailed: "Couldn’t update the translation preference.",
+      memoryChanged: "This memory changed. Reopen Memories to review the latest version.",
       pushSettings: "Settings", pushSetupFailed: "Couldn’t turn on notifications. Please try again.",
       pushPermissionGranted: "Your browser allows notifications. Turn them on here to finish setup.",
       pushServerUnavailable: "Push notifications are unavailable on this server. You’ll see check-ins when you open the app.",
@@ -23,6 +38,17 @@
       translationFailed: "Couldn’t translate. The originals are still here.",
     },
     pt: {
+      observationCount_one: "{count} observação", observationCount_other: "{count} observações",
+      connectionCount_one: "{count} conexão", connectionCount_other: "{count} conexões",
+      confirmedCount_one: "{count} confirmação", confirmedCount_other: "{count} confirmações",
+      memoryFiltered: "Filtro aplicado", missingEndpoint: "Fora desta lista",
+      memoryQuote: "Trecho da fonte", quote_en: "inglês", quote_es: "espanhol", quote_pt: "português",
+      quote_unknown: "Idioma desconhecido", translatedLabel: "Tradução por IA",
+      originalToSave: "Confira o texto original", originalNotice: "Confirme apenas se concordar com este texto.",
+      translateOnce: "Só desta vez", translateVisits: "Traduzir sempre que eu abrir Memórias",
+      visitsNotice: "Para esta conta e idioma neste dispositivo. Cada visita envia a lista e pode consumir créditos.",
+      stopVisits: "Desativar tradução automática", preferenceFailed: "Não foi possível mudar a preferência de tradução.",
+      memoryChanged: "Esta memória mudou. Reabra Memórias para ver a versão atual.",
       pushSettings: "Ajustes", pushSetupFailed: "Não foi possível ativar as notificações. Tente de novo.",
       pushPermissionGranted: "O navegador permite notificações. Ative-as aqui para concluir a configuração.",
       pushServerUnavailable: "As notificações estão indisponíveis neste servidor. Você verá os check-ins ao abrir o app.",
@@ -33,6 +59,17 @@
       translationFailed: "Não foi possível traduzir. Os originais continuam aqui.",
     },
     es: {
+      observationCount_one: "{count} observación", observationCount_other: "{count} observaciones",
+      connectionCount_one: "{count} conexión", connectionCount_other: "{count} conexiones",
+      confirmedCount_one: "{count} confirmación", confirmedCount_other: "{count} confirmaciones",
+      memoryFiltered: "Filtro aplicado", missingEndpoint: "Fuera de esta lista",
+      memoryQuote: "Fragmento de la fuente", quote_en: "inglés", quote_es: "español", quote_pt: "portugués",
+      quote_unknown: "Idioma desconocido", translatedLabel: "Traducción por IA",
+      originalToSave: "Comprueba el texto original", originalNotice: "Confirma solo si estás de acuerdo con este texto.",
+      translateOnce: "Solo esta vez", translateVisits: "Traducir cada vez que abra Recuerdos",
+      visitsNotice: "Para esta cuenta e idioma en este dispositivo. Cada visita envía la lista y puede consumir créditos.",
+      stopVisits: "Desactivar traducción automática", preferenceFailed: "No se pudo cambiar la preferencia de traducción.",
+      memoryChanged: "Este recuerdo cambió. Vuelve a abrir Recuerdos para ver la versión actual.",
       pushSettings: "Ajustes", pushSetupFailed: "No se pudieron activar las notificaciones. Inténtalo de nuevo.",
       pushPermissionGranted: "Tu navegador permite las notificaciones. Actívalas aquí para terminar la configuración.",
       pushServerUnavailable: "Las notificaciones no están disponibles en este servidor. Verás los mensajes de seguimiento al abrir la app.",
@@ -44,12 +81,107 @@
     },
   });
 
+  function accountHeaders() {
+    const id = window.TherapyAccountGate?.accountId;
+    return id ? { "X-Therapy-Account": id } : {};
+  }
+
+  function counts(payload, filtered) {
+    const confirmed = [...payload.nodes, ...payload.edges].filter(item => item.status === "confirmed");
+    const label = (key, count) => count ? I18n.plural(key, count) : I18n.t(key + "_other", { count });
+    return [filtered && I18n.t("memoryFiltered"), label("observationCount", payload.nodes.length),
+      label("connectionCount", payload.edges.length), label("confirmedCount", confirmed.length)]
+      .filter(Boolean).join(" · ");
+  }
+
+  function appendQuote(root, entry) {
+    const language = String(entry.language || "").toLowerCase().split(/[-_]/)[0];
+    const known = ["en", "es", "pt"].includes(language);
+    const label = document.createElement("span");
+    label.dataset.i18n = known ? "quote_" + language : "quote_unknown";
+    label.textContent = I18n.t(label.dataset.i18n);
+    root.append(" · ", label);
+    if (entry.observed_at && Number.isFinite(Date.parse(entry.observed_at))) {
+      const date = document.createElement("time");
+      date.dateTime = entry.observed_at;
+      date.textContent = new Date(date.dateTime).toLocaleDateString(I18n.locale());
+      root.append(" · ", date);
+    }
+    const quote = document.createElement("span");
+    quote.lang = known ? language : "und";
+    quote.textContent = "“" + (entry.quote_text ?? entry.text) + "”";
+    root.append(" — ", quote);
+  }
+
+  function decorate(item, claim) {
+    item.querySelector(".claim-translation, .claim-evidence")?.remove();
+    const translated = view?.show && view.translations.has(claim);
+    const excerpt = view?.failed && claim.quotes?.find(q => q.text && (!q.source_state || q.source_state === "active"));
+    if (!translated && !excerpt) return;
+    const label = document.createElement(translated ? "small" : "blockquote");
+    label.className = translated ? "claim-translation" : "claim-evidence";
+    label.textContent = I18n.t(translated ? "translatedLabel" : "memoryQuote");
+    if (!translated) appendQuote(label, excerpt);
+    item.querySelector(".meta").after(label);
+  }
+
+  function current(kind, claim) {
+    return view?.claims.get(kind + ":" + claim.id) === claim;
+  }
+
+  async function approve(claim) {
+    const active = view;
+    if (!active) return false;
+    if (!active.failed && !active.show) return true;
+    const translated = active.show && active.translations.get(claim);
+    const subtitle = translated
+      ? [claim.statement, "", I18n.t("translatedLabel"), translated].join("\n")
+      : claim.statement;
+    const choice = await Sheet.open({
+      title: I18n.t("originalToSave"), subtitle,
+      options: [{ id: "confirm", label: I18n.t("confirm"), description: I18n.t("originalNotice") }],
+      cancelLabel: I18n.t("cancel"),
+    });
+    return active === view && choice === "confirm";
+  }
+
+  function defer(options) {
+    function listen(method) {
+      window[method]("pagehide", cancel);
+      document[method]("therapy:account-changed", cancel);
+      document[method]("therapy:ui-language", cancel);
+    }
+    function undo() {
+      listen("removeEventListener");
+      options.onUndo?.();
+    }
+    function cancel() {
+      pending.cancel();
+      undo();
+    }
+    const pending = Toast.show({
+      ...options, onUndo: undo,
+      onExpire: () => {
+        listen("removeEventListener");
+        return options.onExpire();
+      },
+      onError: error => {
+        if (error.status !== 409) return options.onError(error);
+        options.onUndo?.();
+        clearTranslations();
+        Toast.show({ message: I18n.t("memoryChanged"), duration: 6000 });
+      },
+    });
+    listen("addEventListener");
+  }
+
   function statement(claim) {
     return (view?.show && view.translations?.get(claim)) || claim.statement;
   }
 
   function display(show, message = "") {
     view.show = show;
+    view.failed = message === "translationFailed";
     toggle.disabled = false;
     toggle.textContent = I18n.t(show ? "memoryOriginals" : "translateMemories");
     status.textContent = message ? I18n.t(message) : "";
@@ -59,19 +191,37 @@
       const claim = view.claims.get(item.dataset.claimKind + ":" + item.dataset.claimId);
       if (!claim) continue;
       item.querySelector(".claim-statement").textContent = statement(claim);
+      decorate(item, claim);
       const link = item.querySelector(".claim-relationship");
       if (link) link.textContent = view.relationship(claim, names);
+    }
+    for (const line of document.querySelectorAll("#pending-insights [data-memory-key]")) {
+      const claim = view.claims.get(line.dataset.memoryKey);
+      if (claim) {
+        line.textContent = statement(claim);
+        line.nextElementSibling.hidden = !show;
+      }
     }
     view.draw(view.payload);
   }
 
   function clearTranslations() {
-    if (view?.show) display(false);
+    if (view?.show || view?.failed) display(false);
     view = null;
     controls.hidden = true;
   }
 
-  function setClaims(payload, api, draw, relationship) {
+  function visitKey() {
+    const gate = window.TherapyAccountGate;
+    if (!gate?.settled || !gate.accountId) return null;
+    return "memory.translateVisits:" + gate.accountId + ":" + I18n.locale();
+  }
+
+  function enabled(key) {
+    try { return key && localStorage.getItem(key) === "1"; } catch { return false; }
+  }
+
+  function setClaims(payload, api, draw, relationship, opening = false) {
     const claims = new Map();
     for (const node of payload.nodes) claims.set("node:" + node.id, node);
     for (const edge of payload.edges) claims.set("edge:" + edge.id, edge);
@@ -79,10 +229,23 @@
     toggle.textContent = I18n.t("translateMemories");
     toggle.disabled = false;
     status.textContent = "";
-    controls.hidden = !claims.size;
+    const key = visitKey();
+    stop.textContent = I18n.t("stopVisits");
+    stop.hidden = !enabled(key);
+    controls.hidden = !claims.size && stop.hidden;
+    toggle.hidden = !claims.size;
+    view.opening = opening;
+    translateVisit();
   }
 
-  async function translate() {
+  function translateVisit() {
+    if (!view?.opening || document.getElementById("model-workspace").hidden
+        || document.getElementById("memory-panel-memories").hidden) return;
+    view.opening = false;
+    if (view.claims.size && enabled(visitKey())) void translate(true);
+  }
+
+  async function translate(automatic = false) {
     const active = view;
     if (!active) return;
     if (active.translations) {
@@ -90,12 +253,28 @@
       return;
     }
     const language = I18n.locale();
-    const choice = await Sheet.open({
-      title: I18n.plural("translationCount", active.claims.size), subtitle: I18n.t("translateNotice"),
-      options: [{ id: "translate", label: I18n.t("translateMemories") }],
-      cancelLabel: I18n.t("cancel"),
-    });
-    if (choice !== "translate" || active !== view || toggle.disabled) return;
+    const key = visitKey();
+    if (!automatic) {
+      const offerVisits = key && !enabled(key);
+      const options = [{ id: "translate", label: I18n.t(offerVisits ? "translateOnce" : "translateMemories") }];
+      if (offerVisits) options.push({
+        id: "visits", label: I18n.t("translateVisits"), description: I18n.t("visitsNotice"),
+      });
+      const choice = await Sheet.open({
+        title: I18n.plural("translationCount", active.claims.size), subtitle: I18n.t("translateNotice"),
+        options, cancelLabel: I18n.t("cancel"),
+      });
+      if (active !== view || toggle.disabled || key !== visitKey()) return;
+      if (choice === "visits" && key) {
+        try {
+          localStorage.setItem(key, "1");
+          stop.hidden = false;
+        } catch {
+          status.textContent = I18n.t("preferenceFailed");
+          return;
+        }
+      } else if (choice !== "translate") return;
+    }
     toggle.disabled = true;
     toggle.textContent = I18n.t("translatingMemories");
     const translations = new Map();
@@ -113,11 +292,19 @@
           batch.push(items[start++]);
         }
         if (!batch.length) throw new Error();
+        if (automatic && (key !== visitKey() || !enabled(key))) {
+          display(false);
+          return;
+        }
         const result = await active.api("/api/graph/translations", {
-          method: "POST", headers: { "Content-Type": "application/json" },
+          method: "POST", headers: { "Content-Type": "application/json", ...accountHeaders() },
           body: JSON.stringify({ language, items: batch, revision }),
         });
         if (active !== view) return;
+        if (automatic && (key !== visitKey() || !enabled(key))) {
+          display(false);
+          return;
+        }
         if (typeof result.revision !== "string" || !result.revision.trim()
             || (revision !== undefined && result.revision !== revision)) throw new Error();
         revision ??= result.revision;
@@ -136,12 +323,19 @@
   }
 
   document.addEventListener("therapy:ui-language", () => {
+    for (const date of document.querySelectorAll(".claim-detail time")) {
+      date.textContent = new Date(date.dateTime).toLocaleDateString(I18n.locale());
+    }
     if (!view) return;
     const { payload, api, draw, relationship } = view;
     clearTranslations();
     setClaims(payload, api, draw, relationship);
+    display(false);
   });
-  document.addEventListener("therapy:account-changed", clearTranslations);
+  document.addEventListener("therapy:account-changed", () => {
+    if (view && !document.getElementById("model-workspace").hidden) window.Sheet?.close();
+    clearTranslations();
+  });
   window.addEventListener("pagehide", clearTranslations);
 
   function bindPushSettings(api) {
@@ -312,10 +506,23 @@
     controls.hidden = true;
     toggle.type = "button";
     toggle.id = "memory-translate";
-    toggle.addEventListener("click", translate);
+    toggle.addEventListener("click", () => translate());
+    stop.type = "button";
+    stop.id = "memory-stop-translation";
+    stop.addEventListener("click", () => {
+      const key = visitKey();
+      if (!key) return;
+      try {
+        localStorage.removeItem(key);
+        stop.hidden = true;
+        toggle.focus();
+      } catch {
+        status.textContent = I18n.t("preferenceFailed");
+      }
+    });
     status.id = "memory-translation-status";
     status.setAttribute("role", "status");
-    controls.append(toggle, status);
+    controls.append(toggle, stop, status);
     document.getElementById("review-queue-wrap")?.before(controls);
     select("memories", { focus: false });
   }
@@ -329,6 +536,7 @@
       tab.tabIndex = active ? 0 : -1;
     }
     for (const panel of panels) panel.hidden = panel.dataset.memoryPanel !== value;
+    if (value === "memories") translateVisit();
     if (options.focus !== false) selected.focus();
     return true;
   }
