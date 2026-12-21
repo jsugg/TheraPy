@@ -3,7 +3,10 @@
 import re
 
 _ANSWER = ("antml:answer\n", "antml:answer\r\n", "antml:answer>", "<antml:answer>")
-_THINKING = ("antml:thinking_mode>", "<antml:thinking_mode>", "<thinking_mode>")
+_THINKING = (
+    "antml:thinking_mode\n", "antml:thinking_mode\r\n", "antml:thinking_mode>",
+    "<antml:thinking_mode>", "<thinking_mode>",
+)
 _END_THINKING = re.compile(r"</(?:antml:)?thinking_mode>")
 _END_ANSWER = ("</antml:answer>", "</answer>")
 
@@ -66,7 +69,7 @@ class AnswerFraming:
     def finish(self) -> str:
         text, self._pending = self._pending, ""
         self._line_start = self._framed = False
-        if self._private or self._done or text.strip() == "antml:answer":
+        if self._private or self._done or text.strip() in ("antml:answer", "antml:thinking_mode"):
             return ""
         return text.lstrip() if self._after_tag else text
 
