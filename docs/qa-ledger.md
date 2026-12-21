@@ -2,6 +2,28 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-21 — A spoken request for personal memories returned old greetings
+
+A greeting before the question prevented a whole-turn match. The assistant’s name then retrieved summaries of earlier greetings. `test_context_relevance.py` checks the rendered note with spoken introductions in Portuguese, Spanish and English, including missing punctuation, quoted speech and limits on the request. Review a fresh voice and text chat with a named greeting followed by a personal question. Compare it with the question alone, then a greeting alone. Check the selected evidence and listen for the assistant repeating its own earlier questions as personal history.
+
+## 2026-12-21 — Active and End appeared late on resume
+
+A list read started before the worker reopened the conversation. The previous fix relied on another read, which could stall or return the old end time. `test_sessions.py` checks Active and End as soon as the live peer confirms the session, while refresh is stalled and after an outdated response. Review both orders of opening the drawer and reconnecting at phone widths. Tap End, then repeat with a failed resume, another device and a desktop rename in progress.
+
+## 2026-12-21 — A long voice reply played twice
+
+The reply was saved while its audio was still arriving. The frame linking the audio to that reply waited behind the speech. Recovery counted 20 seconds of silence and queued a second reading. `test_streaming_reply_pipeline.py` keeps audio flowing past the deadline and checks the played bytes, archive and transcript. Review a reply over 35 seconds on mobile and desktop, then interrupt another and simulate a genuinely silent provider. Only the stalled attempt should retry.
+
+## 2026-12-21 — Luna guessed what was saved across chats
+
+The recorded requests contained different memories on different turns. A question about access selected no personal details, and a direct request for a personal overview could select just the last summary. `test_context_relevance.py` checks explicit invitations in all three languages, private exclusions, snoozed and dismissed proposals and unrelated follow-ups. `test_policy.py` checks the instruction about limited visibility. Review the model request and spoken response for a direct personal question, a question about access, a greeting using the assistant’s name, a named topic and a subject change. Check that tentative observations stay tentative and missing details do not imply lost history.
+
+## 2026-12-21 — Portuguese voice notes switched to Spanish and Luna’s sighs returned
+
+A long Scribe transcript started in Spanish and ended in Portuguese. The majority vote changed the reply language. The earlier test covered short clips. `test_scribe_stt.py` now checks a 30-second note through live recall and full transcription, the audio submitted for a second pass, the corrected words and the reply language. Review a long Portuguese note followed by an intentional switch to Spanish. Check the transcript, language divider and spoken answer.
+
+Streaming bypassed the whole-reply speech test. Luna sent an eight-character opening to ElevenLabs alone, followed by three more requests for a single short reply. `test_streaming_reply_pipeline.py` checks provider requests, played and saved audio and early playback. `test_egress_gate.py` checks both release modes before speculative speech. Listen to short and long replies on Android and desktop, with push-to-talk and hands-free, streaming on and off, and local fallback. Check for breaths at joins, repeated words and clipped endings in live playback and replay.
+
 ## 2026-12-20 — Old events and stock reactions kept returning
 
 Greetings and unrelated questions retrieved prior events through both graph observations and summaries. A retry presented an old plan without its source date. A failed live lookup could reuse the last turn's note. Distinct answers also kept opening with the same reaction.

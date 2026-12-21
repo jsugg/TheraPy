@@ -5466,3 +5466,43 @@ def test_post_confirm_safety_flip_during_runtime_check_rolls_back_reservation() 
     [complete] = [event for event in events if isinstance(event, ReleaseComplete)]
     assert complete.safety_action is True
     assert not complete.truncated
+
+
+@pytest.mark.parametrize("mode", ["whole", "prefix_g2"])
+def test_natural_voice_groups_never_speculate_on_an_isolated_interjection(
+    mode: Literal["whole", "prefix_g2"],
+) -> None:
+    from therapy.integrations.pipecat.pipeline import ElevenLabsStreamBoundary
+
+    parts = ["Oh.", " That sounds like a very long day.", " Where would you like to begin?"]
+
+    async def qualify(_draft: ReplyDraft) -> bool:
+        return True
+
+    dispatch = ReplyDispatch(
+        _ctx(), ReplyPolicyOverride(policy_revision="rev-1", egress_gate_mode=mode, allow_speculative_tts=True),
+        (WorkerPolicy(qualify_reply=qualify, qualify_reply_prefix=qualify),),
+    )
+    spoken: list[str] = []
+
+    async def synthesize(request: SpeculativeTTSRequest) -> bytes:
+        spoken.append(request.text)
+        return b"audio"
+
+    async def stream(_dispatch: ReplyDispatch) -> AsyncIterator[str]:
+        for part in parts:
+            yield part
+            await asyncio.sleep(0)
+
+    async def run() -> list[EgressEvent]:
+        gate = EgressHoldbackGate(
+            dispatch=dispatch, stream_attempt=stream, refresh=lambda: dispatch, check_runtime=lambda: _runtime(),
+            synthesize_speculative=synthesize, tts_is_zdr_or_local=True,
+            speech_boundary=ElevenLabsStreamBoundary, deadline=asyncio.get_running_loop().time() + 5,
+        )
+        return await _collect(gate.run())
+
+    events = asyncio.run(run())
+    released = [e.text for e in events if isinstance(e, ReleaseSegment)]
+    assert released == ["".join(parts)]
+    assert all(t == "".join(parts) for t in spoken)

@@ -11,6 +11,7 @@
     initialized: false,
     open: false,
     sessions: [],
+    live: null,
     refreshSequence: 0,
     archived: readArchived(),
     focusReturn: null,
@@ -22,7 +23,7 @@
     docked: false,
   };
 
-  window.Sessions = Object.freeze({ init, open, close, refresh, isOpen: () => state.open });
+  window.Sessions = Object.freeze({ init, open, close, refresh, sessionReady, isOpen: () => state.open });
 
   function init() {
     if (state.initialized) return;
@@ -96,8 +97,23 @@
   }
 
   function markEnded(id) {
+    if (state.live?.id === id) state.live = null;
     const row = state.sessions.find((session) => session.id === id);
     if (row) row.ended_at ??= new Date().toISOString();
+  }
+
+  function sessionReady(id) {
+    // Only the worker's accepted session frame proves that this peer reopened the row.
+    state.live = { id, peer: peerConnectionId };
+    if (state.sessions.some(row => row.id === id && row.ended_at !== null)) renderBackground();
+    if (state.open) void refresh({ background: true });
+  }
+
+  function renderBackground() {
+    if (elements.list.querySelector(".session-rename-input")) return;
+    const scrollTop = elements.list.scrollTop;
+    render();
+    elements.list.scrollTop = scrollTop;
   }
 
   async function refresh({ background = false, endedId = null } = {}) {
@@ -115,11 +131,8 @@
       const ids = new Set(state.sessions.map((session) => String(session.id)));
       state.archived = new Set([...state.archived].filter((id) => ids.has(id)));
       writeArchived();
-      // Finishing an inline edit renders the list with these rows.
-      if (background && elements.list.querySelector(".session-rename-input")) return;
-      const scrollTop = elements.list.scrollTop;
-      render();
-      if (background) elements.list.scrollTop = scrollTop;
+      if (background) renderBackground();
+      else render();
     } catch (error) {
       if (sequence !== state.refreshSequence) return;
       console.error("[session list refresh failed]", error);
@@ -393,7 +406,9 @@
       ? I18n.plural("voiceMessages", intakeCount)
       : I18n.plural("messages", turnCount);
     meta.append(`${relativeTime(session.started_at)} · ${count}`);
-    if (session.ended_at === null) {
+    const liveHere = state.live?.id === session.id && openSessionId === session.id
+      && state.live.peer === peerConnectionId && isActiveChannel();
+    if (session.ended_at === null || liveHere) {
       const badge = document.createElement("span");
       badge.className = "session-active";
       badge.textContent = I18n.t("active");

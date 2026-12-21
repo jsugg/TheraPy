@@ -1543,15 +1543,26 @@ def test_consecutive_field_portuguese_tails_both_recover_portuguese_without_flip
     assert [conn.query.get("language_code") for conn in server.connections] == [None, "pt", None, "pt"]
 
 
-def test_live_scribe_recalled_short_pt_flip_redecodes_anchored_and_authorizes_route(
-    monkeypatch: pytest.MonkeyPatch, whisper: _Whisper,
+_MIXED_ES = "Hoy me levanté muy temprano. Tenía una llamada con los compañeros de la oficina y estuvimos hablando."
+_RECOVERED_PT = "Hoje acordei muito cedo. Tinha uma ligação com os colegas do escritório e ficamos conversando."
+_TAIL_PT = "Depois eu fiquei tentando esclarecer umas coisas que não faziam sentido."
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["short", "mixed-windows"])
+def test_live_scribe_recalled_pt_flip_redecodes_anchored_and_authorizes_route(
+    monkeypatch: pytest.MonkeyPatch, whisper: _Whisper, mixed: bool,
 ) -> None:
     """A LiveScribe auto-detect flip recalled by the worker re-decodes with route admission intact."""
     from therapy import extensions
     from therapy.extensions import STTRoute, WorkerPolicy
     from therapy.inference import client as client_module
 
-    clip = _clip_seconds(PT_SPEECH, 4.59)
+    clip = _clip_seconds(PT_SPEECH * 12, 30 if mixed else 4.59)
+    mistaken = "Y cuando estoy cansado, eh, estoy cansado, tipo."
+    recovered = "E quando tô cansado, tipo."
+    tail = ""
+    if mixed:
+        mistaken, recovered, tail = _MIXED_ES, _RECOVERED_PT, f" {_TAIL_PT}"
     worker_audio = _REPLAY_LEAD + clip + _REPLAY_TAIL
     route = STTRoute(
         "elevenlabs", api_key=KEY, credential_ref="routed-stt",
@@ -1567,7 +1578,7 @@ def test_live_scribe_recalled_short_pt_flip_redecodes_anchored_and_authorizes_ro
         sha256=hashlib.sha256(clip).hexdigest(),
         samples=len(clip) // 2,
         first_loud=_first_loud(clip),
-        text="Y cuando estoy cansado, eh, estoy cansado, tipo.",
+        text=mistaken + tail,
         language="es",
         route_stamp=route.route_stamp,
     )
@@ -1594,9 +1605,9 @@ def test_live_scribe_recalled_short_pt_flip_redecodes_anchored_and_authorizes_ro
         ),
     ),))
 
-    def respond(_audio: bytes, query: Mapping[str, str]) -> tuple[str, str]:
+    def respond(audio: bytes, query: Mapping[str, str]) -> tuple[str, str]:
         assert query.get("language_code") == "pt"
-        return "E quando tô cansado, tipo.", "por"
+        return (tail.strip() if mixed and len(audio) < 15 * RATE * 2 else recovered), "por"
 
     async def scenario() -> tuple[list[tuple[str, object]], ScribeServer]:
         async with scribe_server(reply_with_query=respond) as server:
@@ -1610,7 +1621,7 @@ def test_live_scribe_recalled_short_pt_flip_redecodes_anchored_and_authorizes_ro
 
     frames, server = asyncio.run(scenario())
 
-    assert frames == [("E quando tô cansado, tipo.", Language.PT)]
+    assert frames == [(recovered + tail, Language.PT)]
     assert recall.asked == 1
     assert len(server.connections) == 1
     assert server.connections[0].query.get("language_code") == "pt"
@@ -1914,3 +1925,33 @@ def test_short_pt_scribe_misdetection_produces_pt_transcript_frame_and_no_langua
     ]
     assert reply_language.language == "pt"
     assert whisper.heard == []
+
+
+def test_mixed_long_scribe_flip_rechecks_the_recording_before_switching(
+    monkeypatch: pytest.MonkeyPatch, whisper: _Whisper,
+) -> None:
+    from therapy.dialogue.language_choice import ReplyLanguage, utterance_language
+
+    clip = _clip_seconds(PT_SPEECH * 12, 30)
+    assert len(clip) == 30 * RATE * 2
+    mistaken, recovered, tail = _MIXED_ES, _RECOVERED_PT, _TAIL_PT
+    assert utterance_language(f"{mistaken} {tail}")[0] == "es"
+
+    def respond(audio: bytes, query: Mapping[str, str]) -> tuple[str, str]:
+        if len(audio) < 15 * RATE * 2:
+            return tail, "por"
+        return (recovered, "por") if query.get("language_code") == "pt" else (mistaken, "spa")
+
+    async def scenario() -> None:
+        async with scribe_server(reply_with_query=respond) as server:
+            _use(monkeypatch, _stt(server))
+            stt = _established_stt("pt")
+            frames = await _decode_turn(stt, clip)
+            assert frames == [(f"{recovered} {tail}", Language.PT)]
+            assert stt.current_language == "pt"
+            assert ReplyLanguage(initial="pt", established=True).note_phrase(frames[0][0]) == "pt"
+            assert [c.query.get("language_code") for c in server.connections] == [None, "pt"]
+            assert [c.audio for c in server.connections] == [clip, clip]
+            assert whisper.heard == []
+
+    asyncio.run(scenario())

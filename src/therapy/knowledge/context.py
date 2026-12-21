@@ -373,7 +373,7 @@ class ContextAssembler:
                         topic,
                         require_stored_assistant=require_stored_session,
                     )
-            if not cue.terms and not cue.previous_session and resolution is None:
+            if not cue.terms and not cue.previous_session and not cue.personal_overview and resolution is None:
                 never_store_open = self.model.never_store_topics()
                 with _context_stage("graph"):
                     graph = self.model.assemble_context(
@@ -515,7 +515,7 @@ class ContextAssembler:
             never_initiate = self.model.never_initiate_topics()
             never_store = self.model.never_store_topics()
             with _context_stage("embed"):
-                query = self.embedder.embed_query(topic)
+                query = self.embedder.embed_query(cue.topic)
             with _context_stage("graph"):
                 graph = self._graph_context(
                     cue,
@@ -544,7 +544,7 @@ class ContextAssembler:
             with _context_stage("insight"):
                 insight = (
                     None
-                    if resolution is not None
+                    if resolution is not None or cue.personal_overview
                     else self.insights.next_for_topic(
                         topic,
                         session_id,
@@ -704,6 +704,8 @@ class ContextAssembler:
                         if live is None:
                             continue
                         cur_stmt, cur_status, cur_private = live
+                        if cue.personal_overview and (cur_private or cur_status != n["status"]):
+                            continue
                         if cur_status in ("rejected", "superseded", "needs_revalidation"):
                             continue
                         if not _not_blocked(cur_stmt) or not _topic_allows_boundaries(cur_stmt):
@@ -967,13 +969,22 @@ class ContextAssembler:
         all_standing_ids = {
             node["id"] for bucket in raw_buckets.values() for node in bucket
         }
+
+        def invited(node: GraphNode, score: float) -> bool:
+            if cue.personal_overview:
+                if node["never_initiate"] or node["status"] not in {"confirmed", "observation"}:
+                    return False
+                return node["type"] in {
+                    "identity_fact", "preference", "strength", "value", "goal",
+                }
+            return score >= self.budget.node_threshold and cue.matches(node["statement"])
+
         relevant = limit_observations(
             node
             for _, raw_score, node in scored
             if node["id"] in allowed_ids
             and node["id"] not in all_standing_ids
-            and raw_score >= self.budget.node_threshold
-            and cue.matches(node["statement"])
+            and invited(node, raw_score)
         )
         # Strictly enforce max_nodes across standing + semantic while reserving
         # room for topic-relevant semantic hits so standing memory never starves them.
@@ -1065,6 +1076,8 @@ class ContextAssembler:
         never_initiate: Sequence[str] | None = None,
         never_store: Sequence[str] | None = None,
     ) -> list[EpisodicContext]:
+        if cue.personal_overview:
+            return []
         topic = cue.topic
         all_rows = self.store.episodic_summaries()
         boundary_patterns = (

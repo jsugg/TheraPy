@@ -135,7 +135,7 @@ def _run_reply(
     store = MemoryStore(data_dir)
     client_turn = uuid.uuid4().hex
     next_turn = f"{client_turn}-next"
-    opening = LONG_S1 if gate is None else S1
+    opening = S1 if outcome == "short" else LONG_S1
     complete_tail = {
         "regen", "truncate", "barge_in", "tail_timeout", "tail_regen_error",
         "policy_changed", "safety_mid_tail",
@@ -143,6 +143,10 @@ def _run_reply(
     tail = REJECTED_TAIL_LANGUAGES.get(outcome, S2 if outcome in complete_tail else S2.removesuffix("."))
     if outcome == "pinned_neutral":
         tail = "OK."
+    if outcome == "barge_in":
+        tail += " Where would you like to start?"
+    retry_opening = "Take a moment to notice how you feel right now."
+    retry_text = retry_opening + " We have time." if outcome == "retry_held" else REGEN
     if outcome in SAFETY_DRIFT | REJECTED_TAIL_LANGUAGES.keys() | {"tail_regen_error"}:
         real_run_gate = EgressHoldbackGate.run
 
@@ -350,13 +354,11 @@ def _run_reply(
                 "model": "vendor/model", "provider": "Backend",
                 "choices": [{"message": {"role": "assistant", "content": f"{opening} {tail}"}}],
             })
-        first = opening + " "
-        rest = tail
-        if gate is None:
-            head, separator, rest = rest.partition(" ")
-            first += head + separator
+        # A word of lookahead confirms the boundary before we stall the stream.
+        head, separator, rest = tail.partition(" ")
+        first = opening + " " + head + separator
         stream = _ReplyBody(
-            first if len(prompts) == 1 else REGEN,
+            first if len(prompts) == 1 else retry_text,
             rest if len(prompts) == 1 else "",
             held_forever if outcome == "tail_timeout" and len(prompts) == 2 else allow_tail,
         )
@@ -482,7 +484,9 @@ def _run_reply(
                     [active] = store.active_reply_streams(str(session["id"]))
                     assert active.committed_text == opening
                 else:
-                    if streaming:
+                    if outcome == "short":
+                        assert not speech_requests
+                    elif streaming:
                         await _until(lambda: speech_requests)
                     assert transport.output_processor.tts_audio == []
                     assert no_stream()
@@ -574,10 +578,10 @@ def _run_reply(
     assert reply["interrupted_reason"] is None
     if outcome == "retry_held":
         assert any(ctx.attempt == 2 for ctx in policy_contexts)
-        assert reply["text"] == transcript["text"] == REGEN
-        assert played == _segmented_pcm(REGEN)
+        assert reply["text"] == transcript["text"] == retry_text
+        assert played == _segmented_pcm(retry_text)
         assert committed_prefixes == []
-        assert [body["text"] for body in speech_requests] == [opening, REGEN, REGEN]
+        assert [body["text"] for body in speech_requests] == [opening, retry_opening, retry_text]
         assert [report.disposition for report in receipts if report.provider_request_id == "2"] == [
             "speculative", "speculative_discarded",
         ]
@@ -588,7 +592,10 @@ def _run_reply(
     expected_tail = REGEN if outcome == "regen" else tail
     expected_text = opening if truncated else f"{opening} {expected_tail}"
     assert reply["text"] == transcript["text"] == expected_text
-    if streaming:
+    if outcome == "short":
+        assert [body["text"] for body in speech_requests] == [expected_text]
+        assert played == _segmented_pcm(expected_text)
+    elif streaming:
         assert played == _segmented_pcm(opening) + (
             b"" if truncated else _segmented_pcm(expected_tail)
         )
@@ -637,6 +644,7 @@ def _run_reply(
         ("on", "whole", False, "complete"),
         ("on", None, True, "complete"),
         ("on", "prefix_g2", True, "complete"),
+        ("on", "prefix_g2", False, "short"),
         ("on", "prefix_g2", True, "speech_error"),
         ("on", "prefix_g2", True, "regen"),
         ("on", "prefix_g2", True, "truncate"),
