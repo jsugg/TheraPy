@@ -227,7 +227,20 @@ function unavailable() {
   });
 }
 
+async function installedHome() {
+  const digest = ASSET_DIGESTS?.["/"];
+  if (!digest) return null;
+  try {
+    const cached = await (await caches.open(CACHE)).match("/");
+    if (cached?.status === 200 && matchesManifest(cached) && await responseDigest(cached) === digest) return cached;
+  } catch {
+    // The browser may have evicted the installed shell.
+  }
+  return null;
+}
+
 async function cachedShell(request, assetPath) {
+  if (assetPath === "/" && ASSET_DIGESTS) return await installedHome() || unavailable();
   const cache = await caches.open(CACHE);
   const cached = await cache.match(request);
   if (matchesManifest(cached)) return cached;
@@ -280,6 +293,12 @@ self.addEventListener("fetch", (e) => {
   if (ASSET_DIGESTS && !Object.hasOwn(ASSET_DIGESTS, assetPath) && e.request.mode !== "navigate") return;
 
   e.respondWith((async () => {
+    // Only the manifest launch opens the public shell offline-first. The account gate still checks /api/auth/me.
+    const installedLaunch = e.request.mode === "navigate" && url.pathname === "/" && url.search === "?launch=installed";
+    if (installedLaunch) {
+      const home = await installedHome();
+      if (home) return home;
+    }
     // Both stylesheets block the first frame. Installation already verified this release's bytes.
     if (alias && (assetPath === "/styles.css" || assetPath === "/ui/tokens.css")) {
       const installed = await caches.open(CACHE).then((cache) => cache.match(assetPath)).catch(() => null);
@@ -308,12 +327,11 @@ self.addEventListener("fetch", (e) => {
       shellFallbackActive = false;
       await postTelemetry({ name: "cache_recovery", outcome: "recovered" }).catch(() => {});
     }
-    try {
-      const cache = await caches.open(CACHE);
-      await cache.put(e.request, response.clone());
-    } catch {
-      // A full cache must not prevent delivery of bytes already verified.
-    }
+    const copy = response.clone();
+    const store = caches.open(CACHE).then(cache => cache.put(installedLaunch ? "/" : e.request, copy)).catch(() => {});
+    // A navigation can start painting before Cache.put finishes reading the body.
+    if (e.request.mode === "navigate") e.waitUntil(store);
+    else await store;
     return response;
   })());
 });

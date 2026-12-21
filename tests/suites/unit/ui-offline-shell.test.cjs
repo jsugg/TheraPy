@@ -83,6 +83,7 @@ function worker(options = {}) {
     handlers.get("fetch")({
       request: { url: "https://example.test" + pathname, method: "GET", mode, headers },
       respondWith: (result) => { response = result; },
+      waitUntil: options.waitUntil ?? (() => {}),
     });
     return response;
   }
@@ -347,4 +348,77 @@ test("an installed launch paints from its verified styles before the network res
   assert.equal(await (await probe.request("/styles.css", "no-cors")).text(), "network");
   assert.equal(probe.request("/_shell/" + "e".repeat(64) + "/styles.css", "no-cors"), undefined);
   assert.equal(calls.length, 2);
+});
+
+const appManifest = JSON.parse(fs.readFileSync(path.join(staticDir, "manifest.webmanifest"), "utf8"));
+const launch = "/?launch=installed";
+const homeDigest = createHash("sha256").update(html).digest("hex");
+const pinned = source.replace("const ASSET_DIGESTS = null;",
+  'const ASSET_DIGESTS = {"/": "' + homeDigest + '"};');
+
+test("the installed start URL preserves the existing app identity", () => {
+  assert.equal(appManifest.id, "/");
+  assert.equal(appManifest.start_url, launch);
+});
+
+test("the installed launch can paint its verified public shell before the first network response", async () => {
+  const fetches = [];
+  const probe = worker({ source: pinned, fetch: async request => {
+    fetches.push(request.url);
+    return asset("late network");
+  } });
+  probe.active.set("/", asset(html));
+  assert.equal(createHash("sha256").update(await (await probe.request(launch)).text()).digest("hex"), homeDigest);
+  assert.deepEqual(fetches, []);
+  assert.equal(probe.request("/api/auth/me", "cors"), undefined);
+  assert.equal(probe.request("/api/sessions", "cors"), undefined);
+  for (const url of ["/", "/?invite=123", launch + "&return_to=/signin.html", "/signin.html"]) {
+    assert.equal(await (await probe.request(url)).text(), "late network");
+  }
+});
+
+test("a missing, changed or unverified launch document cannot mask a refusal", async () => {
+  for (const cached of [null, asset(html, "wrong"), asset(html, null), asset("other"), asset(html, manifest, 403)]) {
+    const probe = worker({ source: pinned, fetch: async () => asset("denied", manifest, 403) });
+    if (cached) probe.active.set("/", cached);
+    assert.equal((await probe.request(launch)).status, 403);
+  }
+});
+
+test("the next installed launch can paint after recovery from an evicted home document", async () => {
+  const pending = [];
+  let requests = 0;
+  const probe = worker({ source: pinned, waitUntil: work => pending.push(work), fetch: async () => {
+    requests++;
+    return asset(html);
+  } });
+  assert.equal((await probe.request(launch)).status, 200);
+  await Promise.all(pending);
+  assert.equal((await probe.request(launch)).status, 200);
+  assert.equal(requests, 1);
+});
+
+test("a corrupt home document stays unavailable when offline", async () => {
+  const probe = worker({ source: pinned, fetch: async () => { throw new Error("offline"); } });
+  probe.active.set("/", asset("other"));
+  assert.equal((await probe.request(launch)).status, 503);
+});
+
+test("a slow navigation body must stream before the cache write finishes on an older installation", async () => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const pending = [];
+  const probe = worker({ source: pinned, waitUntil: work => pending.push(work), fetch: async () => asset(html) });
+  const open = probe.active.set.bind(probe.active);
+  probe.active.set = async (...args) => { await held; return open(...args); };
+  try {
+    const response = await Promise.race([probe.request("/"), new Promise(resolve => setImmediate(resolve))]);
+    assert.equal(response?.status, 200);
+    assert.equal(pending.length, 1);
+    assert.equal(probe.active.has("/"), false);
+  } finally {
+    release();
+  }
+  await Promise.all(pending);
+  assert.equal(createHash("sha256").update(await probe.active.get("/").text()).digest("hex"), homeDigest);
 });
