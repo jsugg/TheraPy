@@ -176,14 +176,15 @@ class FakeServer:
         return 404, {"detail": "Not Found"}
 
 
-def _open(page: Page, server: FakeServer, body: str = _GATE) -> None:
+def _open(page: Page, server: FakeServer, body: str = _GATE, *, installed: bool = False) -> None:
+    url = f"{ORIGIN}?launch=installed" if installed else ORIGIN
     page.add_init_script(_VISIBILITY)
     page.route("**/api/auth/**", server.handle)
     page.route(
-        f"{ORIGIN}",
+        url,
         lambda route: route.fulfill(status=200, content_type="text/html", body=body),
     )
-    page.goto(ORIGIN)
+    page.goto(url)
     page.wait_for_function("() => window.TherapyAccountGate?.settled === true")
 
 
@@ -377,14 +378,13 @@ def test_without_a_lock_the_page_reports_nothing(static_page: Page) -> None:
     assert server.presence == []
 
 
-def test_the_lock_button_locks_this_tab_and_the_others(static_page: Page) -> None:
+def test_an_installed_launch_locks_this_tab_and_the_others(static_page: Page) -> None:
     server = FakeServer(pin_set=True)
-    _open(static_page, server)
     other = static_page.context.new_page()
     _open(other, server)
     expect(other.locator("#talk")).to_be_visible()
 
-    static_page.click("#therapy-lock-now")
+    _open(static_page, server, installed=True)
 
     expect(static_page.locator("#therapy-lock")).to_be_visible()
     expect(static_page.locator("#talk")).to_be_hidden()
@@ -407,7 +407,7 @@ def test_covering_and_uncovering_tell_the_app(static_page: Page) -> None:
     expect(static_page.locator("#talk")).to_be_visible()
     assert static_page.evaluate("() => window.__cover") == ["covered", "uncovered"]
 
-    static_page.click("#therapy-lock-now")
+    _open(static_page.context.new_page(), server, installed=True)
     expect(static_page.locator("#therapy-lock")).to_be_visible()
     assert static_page.evaluate("() => window.__cover") == [
         "covered",

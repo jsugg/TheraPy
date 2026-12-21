@@ -219,3 +219,76 @@ def test_installed_launch_requires_unlock_even_with_a_recent_session(static_page
             return
         expect(page.locator("#therapy-lock-passkey")).to_be_visible()
     expect(page.locator("#mic")).to_be_hidden()
+
+
+@pytest.mark.parametrize("outcome", ["locked", "offline", "unprotected", "signed-out"])
+def test_installed_private_reads_wait_for_account_and_lock(static_page: Page, outcome: str) -> None:
+    page = static_page
+    _installed_page(page)
+    page.add_init_script("""
+      const media = window.matchMedia.bind(window);
+      window.matchMedia = query => query.includes('display-mode: standalone') ? {matches: true} : media(query);
+      localStorage.setItem('therapy.lock.offer.later', String(Date.now()));
+    """)
+    auth: list[Route] = []
+    reads: list[str] = []
+
+    def private(route: Route) -> None:
+        path = route.request.url.removeprefix(ORIGIN)
+        reads.append(path)
+        route.fulfill(json={"path": path})
+
+    page.route("**/api/auth/me", lambda route: auth.append(route))
+    page.route("**/api/auth/lock", lambda route: route.abort() if outcome == "offline"
+               else route.fulfill(json={"locked": True}))
+    for path in ("sessions", "preferences", "resumable"):
+        page.route(f"**/api/{path}", private)
+    page.route("**/api/crisis-resources", lambda route: route.fulfill(json={}))
+    page.goto(ORIGIN)
+    page.evaluate("""async () => {
+      window.reads = Promise.all([new Request('/api/sessions'), '/api/preferences', '/api/resumable']
+        .map(async path => {
+          const response = await fetch(path);
+          return response.ok ? (await response.json()).path : response.status;
+        })).then(data => window.results = data);
+      await fetch('/api/crisis-resources');
+    }""")
+    assert not reads
+    if outcome == "signed-out":
+        auth[0].fulfill(status=401, json={"detail": "signed_out"})
+        page.wait_for_url("**/signin.html**", timeout=3000)
+        assert not reads
+        return
+    account = {"mode": "required", "account_id": "qa", "signed_in": True, "locked": False,
+               "pin_set": outcome != "unprotected"}
+    expected = ["api/sessions", "api/preferences", "api/resumable"]
+    if outcome == "unprotected":
+        auth[0].fulfill(json=account)
+        page.wait_for_function("window.results", timeout=2000)
+        assert page.evaluate("window.results") == expected
+        return
+    with page.expect_request("**/api/auth/lock"):
+        auth[0].fulfill(json=account)
+    assert not reads
+    if outcome == "offline":
+        expect(page.locator("#therapy-unreachable")).to_be_visible()
+        page.wait_for_function("window.results", timeout=2000)
+        assert page.evaluate("window.results") == [503, 503, 503]
+        assert not reads
+        return
+    expect(page.locator("#therapy-lock")).to_be_visible()
+    assert page.evaluate("window.results") is None
+    page.evaluate("""() => {
+      const controller = new AbortController();
+      fetch('/api/sessions', { signal: controller.signal }).catch(e => window.canceled = e.name);
+      controller.abort();
+    }""")
+    page.wait_for_function("window.canceled === 'AbortError'", timeout=1000)
+    assert not reads
+    page.route("**/api/auth/unlock/pin", lambda route: route.fulfill(json={"unlocked": True}))
+    page.locator("#therapy-lock-pin input").fill("1234")
+    page.locator("#therapy-lock-pin input").press("Enter")
+    expect(page.locator("#mic")).to_be_visible()
+    page.wait_for_function("window.results", timeout=2000)
+    assert page.evaluate("window.results") == expected
+    assert sorted(reads) == sorted(expected)

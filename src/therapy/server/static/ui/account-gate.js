@@ -287,6 +287,7 @@
   }
 
   function signIn() {
+    resolveStartup?.(false);
     accountTransition = "leaving";
     lockEpoch += 1;
     setAccount(undefined);
@@ -308,6 +309,26 @@
   const hasLock = (account = state) => Boolean(account && (account.pin_set || account.passkeys > 0));
   const installedLaunch = location.search === "?launch=installed" || navigator.standalone ||
     matchMedia("(display-mode: standalone), (display-mode: minimal-ui), (display-mode: fullscreen)").matches;
+  let resolveStartup;
+  let startup = installedLaunch && new Promise(resolve => { resolveStartup = resolve; });
+
+  function allowPrivateRequests() {
+    resolveStartup?.(true);
+    startup = null;
+  }
+
+  function waitForStartup(signal) {
+    if (!signal) return startup;
+    signal.throwIfAborted();
+    return new Promise((resolve, reject) => {
+      const abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      startup.then(allowed => {
+        signal.removeEventListener("abort", abort);
+        resolve(allowed);
+      });
+    });
+  }
 
   function encode(buffer) {
     let text = "";
@@ -383,8 +404,11 @@
     if (required) {
       sheet.addEventListener("cancel", (event) => event.preventDefault());
       sheet.showModal();
-      focusFirst(sheet);
-      if (keepCrisis) openLockedCrisis(crisis);
+      if (keepCrisis) {
+        // showModal() remembers this as the focus target when Crisis closes.
+        crisisButton?.focus();
+        openLockedCrisis(crisis);
+      } else focusFirst(sheet);
     } else {
       // Everything behind is inert, so focus has to come in here, and Escape
       // closes it like any other dismissible dialog.
@@ -473,6 +497,7 @@
   }
 
   function showUnreachable() {
+    resolveStartup?.(false);
     stopHeartbeat();
     cover();
     if (document.getElementById("therapy-unreachable")) return;
@@ -645,13 +670,19 @@
   }, true);
 
   const pageFetch = window.fetch.bind(window);
+  const publicStartup = new Set(["/api/version", "/api/crisis-resources", "/api/push/public-key", "/api/telemetry/client"]);
   window.fetch = async function (input, init) {
+    const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+    const app = url.origin === location.origin && url.pathname.startsWith("/api/") && !url.pathname.startsWith("/api/auth/");
+    // Startup reads can race the lock POST while the last window's grace period is still valid.
+    if (startup && app && !publicStartup.has(url.pathname)) {
+      const signal = init?.signal ?? (input instanceof Request ? input.signal : null);
+      if (!await waitForStartup(signal)) return new Response(null, { status: 503 });
+    }
     const response = await pageFetch(input, init);
     if (response.status === 401 || response.status === 423) {
-      const url = new URL(input instanceof Request ? input.url : String(input), location.href);
       // The gate's own /api/auth calls handle their 401 and 423 themselves.
-      const app = url.pathname.startsWith("/api/") && !url.pathname.startsWith("/api/auth/");
-      if (url.origin === location.origin && app) {
+      if (app) {
         if (response.status === 401) signIn();
         // The server locked on its own clock before a heartbeat told this tab.
         else if (state && !state.locked) {
@@ -769,6 +800,8 @@
     if (state.locked) return showLock();
     const epoch = lockEpoch;
     try {
+      // Care onboarding also needs private API access.
+      allowPrivateRequests();
       if (!await runOnboarding() || lockEpoch !== epoch || state.locked) return;
       if (document.visibilityState !== "visible") return;
       const wasCovered = document.documentElement.classList.contains(COVERED);
@@ -876,6 +909,7 @@
     // A server without the account routes runs with accounts off: today's app.
     if (response && (response.status === 404 || (body && body.mode === "legacy"))) {
       if (!confirmAccount(null)) return;
+      allowPrivateRequests();
       closeSheet();
       return uncover();
     }
