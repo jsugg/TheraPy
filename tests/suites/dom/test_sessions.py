@@ -345,6 +345,7 @@ def test_undo_while_another_delete_sheet_is_open_keeps_focus_on_the_sheet(
     app.page.locator(".toast .undo").click()
     expect(app.page.locator("[data-session-id='s1']")).to_have_count(1)
     expect(sheet).to_be_visible()
+    expect(sheet.locator("button[data-id='keep_knowledge']")).to_be_focused()
 
     app.page.keyboard.press("Escape")
     expect(sheet).to_be_hidden()

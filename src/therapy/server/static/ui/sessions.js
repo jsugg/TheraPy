@@ -685,7 +685,7 @@
         if (activeSheet) {
           (
             activeSheet.querySelector(
-              "button:not([disabled]), input:not([disabled]), [tabindex]",
+              ":is(button, input, [tabindex]):not(:disabled, [hidden], [tabindex='-1'])",
             ) || activeSheet
           ).focus();
         } else if (!document.querySelector("dialog:modal") && state.open && !docked()) {
