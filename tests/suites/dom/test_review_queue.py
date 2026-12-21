@@ -207,7 +207,7 @@ def test_confirming_asks_the_server_after_a_grace_period(app: AppHarness) -> Non
     item = app.page.locator(f"{_QUEUE_LIST} .model-item").first
     with app.page.expect_request(
         lambda r: r.url.endswith("/api/graph/nodes/n1/confirm") and r.method == "POST",
-    ):
+    ) as sent:
         _confirm(item).click()
         toast = app.page.locator(_TOAST)
         expect(toast).to_contain_text(_t(app, "window.I18n.t('changePending')"))
@@ -215,6 +215,10 @@ def test_confirming_asks_the_server_after_a_grace_period(app: AppHarness) -> Non
         app.screenshot("review-queue-pending", _TOAST)
         # The block exits into the toast's own five-second timer, which fires the
         # deferred confirm; expect_request holds until that POST goes out.
+    assert sent.value.post_data_json == {
+        "expected_statement": _claim("n1")["statement"],
+        "expected_last_seen": _claim("n1")["last_seen"],
+    }
 
 
 def test_undoing_a_confirmation_tells_the_server_nothing(app: AppHarness) -> None:
@@ -262,11 +266,15 @@ def test_rejecting_asks_the_server_to_reject(app: AppHarness) -> None:
     item = app.page.locator(f"{_QUEUE_LIST} .model-item").first
     with app.page.expect_request(
         lambda r: r.url.endswith("/api/graph/nodes/n1/reject") and r.method == "POST",
-    ):
+    ) as sent:
         _reject(item).click()
         # Only the grace period elapsing commits a deferred decision, so the
         # test advances the clock rather than borrowing another toast's arrival.
         app.fast_forward(6)
+    assert sent.value.post_data_json == {
+        "expected_statement": _claim("n1")["statement"],
+        "expected_last_seen": _claim("n1")["last_seen"],
+    }
 
 
 def test_undo_observation_edit_sends_no_patch(app: AppHarness) -> None:
@@ -356,11 +364,16 @@ def test_observation_review(
             page.locator('.sheet.show .opt[data-id="confirm"]').click()
     if action == "forget":
         assert sent.value.method == "DELETE"
+        assert sent.value.post_data_json == {
+            "expected_statement": "Feels lighter after 7.",
+            "expected_last_seen": _claim("7")["last_seen"],
+        }
     else:
         assert sent.value.method == "POST"
         assert sent.value.post_data_json == {
             "decision": action,
             "statement": "Feels lighter after 7.",
+            "expected_last_seen": _claim("7")["last_seen"],
         }
 
 
@@ -386,10 +399,11 @@ def test_edit_commits_the_preview_once_after_undo_expires(app: AppHarness) -> No
     assert sent.value.post_data_json == {
         "statement": "Edited statement",
         "expected_last_seen": node["last_seen"],
+        "expected_statement": node["statement"],
     }
 
 
-@pytest.mark.parametrize("event", ["therapy:account-changed", "pagehide"])
+@pytest.mark.parametrize("event", ["therapy:account-changed", "pagehide", "therapy:ui-language"])
 def test_pending_and_queued_claim_changes_cancel_on_exit(
     app: AppHarness, event: str
 ) -> None:
@@ -421,7 +435,10 @@ def test_pending_and_queued_claim_changes_cancel_on_exit(
         """event => (event === 'pagehide' ? window : document).dispatchEvent(new Event(event))""",
         event,
     )
-    expect(first.locator(".claim-statement")).to_have_text("Feels lighter after 7.")
+    if event == "therapy:account-changed":
+        expect(page.locator("#model-nodes .claim-statement")).to_have_count(0)
+    else:
+        expect(first.locator(".claim-statement")).to_have_text("Feels lighter after 7.")
     assert not page.evaluate("() => Toast.hasPendingAction()")
     page.wait_for_timeout(5300)
     assert edits == []

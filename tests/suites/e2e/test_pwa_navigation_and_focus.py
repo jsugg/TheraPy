@@ -149,7 +149,7 @@ def test_redesign_foundation_sheet_toast_and_pt_layout(
     expect(page.locator("#memory-tabs")).to_contain_text("Seus dados")
     # The header carries scale and the one number that asks for action; the
     # shared-brain explanation is a first-visit note, not permanent chrome.
-    expect(page.locator("#model-subtitle")).to_contain_text("aprendida")
+    expect(page.locator("#model-subtitle")).to_contain_text(re.compile(r"\d+ observaç(?:ão|ões)"))
     expect(page.locator("#memory-note")).to_contain_text("compartilham uma memória")
     # One row of tabs: "Reaching out" used to wrap and leave the strip ragged.
     tabs_box = page.locator("#memory-tabs").bounding_box()

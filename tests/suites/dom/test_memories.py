@@ -595,7 +595,8 @@ def test_language_switch_relabels_the_memory_graph_filters_and_evidence(
     assert page.locator(_STATUS_CHIPS).all_text_contents()[:3] == labels
     assert page.locator(_IDENTITY_STAR).get_attribute("aria-label") == ("identidade, 1" if locale == "pt" else "identidad, 1")
     expect(item.locator(".meta")).to_contain_text("Identidade" if locale == "pt" else "Identidad")
-    expect(item.locator(".claim-detail ul")).to_have_text(f"{origin} — “Me gusta correr.”")
+    unknown = "Idioma desconhecido" if locale == "pt" else "Idioma desconocido"
+    expect(item.locator(".claim-detail ul")).to_have_text(f"{origin} · {unknown} — “Me gusta correr.”")
     expect(item.locator(".claim-detail ol")).to_contain_text(event)
     expect(page.locator("#model-edges .meta")).to_contain_text(relation)
     expect(page.locator("#model-edges .meta")).to_contain_text("→")

@@ -115,9 +115,13 @@ def test_translation_does_not_overwrite_a_claim_or_its_evidence(app: AppHarness)
     item.locator(".claim-inline-editor").get_by_role("button", name="Salvar", exact=True).click()
     expect(item.locator("textarea")).to_have_count(0)
     expect(page.locator(".toast .undo")).not_to_be_visible()
+    item.locator(".claim-decide button").first.click()
+    expect(page.locator(".sheet.show")).to_contain_text(_ORIGINAL, timeout=1700)
     with page.expect_request("**" + path + "/review") as sent:
-        item.locator(".claim-decide button").first.click()
-    assert sent.value.post_data_json == {"decision": "save", "statement": _ORIGINAL}
+        page.locator('.sheet.show .opt[data-id="confirm"]').click()
+    assert sent.value.post_data_json == {
+        "decision": "save", "statement": _ORIGINAL, "expected_last_seen": _claim(7)["last_seen"],
+    }
 
 
 @pytest.mark.parametrize("change", ["account", "language", "refresh"])
@@ -154,6 +158,10 @@ def test_translation_failure_preserves_the_original_and_offers_retry(app: AppHar
 def test_queue_and_relationship_use_the_same_translations_as_the_list(app: AppHarness) -> None:
     _stub(app, nodes=[_claim(7, statement="Painting"), _claim(8, statement="Rest")],
           edges=[_claim(7, type="supports", src=7, dst=8, statement="Painting helps me rest")])
+    app.api["/api/graph"]["pending_insights"] = [
+        {"id": "i1", "state": "queued", "claim_kind": "node", "claim_id": 7, "statement_snapshot": "Painting"},
+        {"id": "i2", "state": "queued", "claim_kind": "node", "claim_id": 8, "statement_snapshot": "Old snapshot"},
+    ]
     app.page.evaluate("() => setWorkspaceVisible(true)")
     app.api[_TRANSLATE] = {"revision": "opaque-v1", "translations": [
         {"kind": "node", "id": 7, "statement": "Pintura"},
@@ -163,8 +171,10 @@ def test_queue_and_relationship_use_the_same_translations_as_the_list(app: AppHa
     _request(app)
     expect(app.page.locator("#model-edges .claim-statement")).to_have_text("Pintar me ajuda a descansar.")
     expect(app.page.locator("#model-edges .claim-relationship")).to_contain_text("Pintura → Descanso")
+    expect(app.page.locator("#pending-insights strong")).to_have_text(["Pintura", "Old snapshot"])
     app.page.locator("#review-queue").click()
     expect(app.page.locator("#review-queue-list")).to_contain_text("Pintura")
+    expect(app.page.locator("#review-queue-list .claim-translation")).to_have_count(3)
     app.page.locator(_BUTTON).click()
     expect(app.page.locator("#review-queue-list")).to_contain_text("Painting")
 
@@ -236,3 +246,184 @@ def test_invalid_translation_revision_discards_every_batch(
     assert len(sent) == (2 if first.get("revision") == "opaque-v1" else 1)
     page.locator(_BUTTON).click()
     expect(page.locator('.sheet.show .opt[data-id="translate"]')).to_be_visible()
+
+
+@pytest.mark.parametrize(("language", "quote", "width"), [
+    ("en", "I used to restore clocks.", 320),
+    ("pt-BR", "Eu restaurava relógios.", 390),
+    ("es", "Antes restauraba relojes.", 414),
+])
+def test_memory_quote_language_date_and_recovery(
+    app: AppHarness, language: str, quote: str, width: int,
+) -> None:
+    page = app.page
+    page.set_viewport_size({"width": width, "height": 840})
+    source = {"language": language, "observed_at": "2026-01-20T12:00:00Z"}
+    node = _claim(7, statement=_ORIGINAL, quotes=[{**source, "text": quote}])
+    _stub(app, nodes=[node])
+    app.api["/api/graph/nodes/7"] = {
+        "node": node, "lifecycle": [],
+        "evidence": [
+            {**source, "source_type": "conversation", "quote_text": quote, "source_state": "active"},
+            {**source, "source_type": "conversation", "quote_text": "withdrawn", "source_state": "deleted"},
+        ],
+    }
+    app.break_endpoint(_TRANSLATE, status=503)
+    page.evaluate("() => setWorkspaceVisible(true)")
+    item = page.locator("#model-nodes article")
+    _request(app)
+    page.locator("#memory-translation-status").wait_for(state="visible")
+    expect(item.locator(".claim-evidence")).to_contain_text(quote, timeout=1500)
+    expect(item.locator(".claim-statement")).to_have_text(_ORIGINAL)
+    app.screenshot(f"memory-original-quote-{language}", "#model-nodes article")
+    item.press("Enter")
+    for locale, names in [("en", ["English", "Portuguese", "Spanish"]),
+                          ("pt", ["inglês", "português", "espanhol"]),
+                          ("es", ["inglés", "portugués", "español"])]:
+        page.evaluate("lang => I18n.setLocale(lang)", locale)
+        detail = item.locator(".claim-detail ul")
+        expect(detail).to_contain_text(names[["en", "pt-BR", "es"].index(language)])
+        expect(detail).to_contain_text("2026")
+        expect(detail).not_to_contain_text("withdrawn")
+        expect(detail.locator("[lang]")).to_have_text(f"“{quote}”")
+        assert detail.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+
+
+def test_memory_counts_and_source_survive_filter_and_locale(app: AppHarness) -> None:
+    page = app.page
+    _stub(app, nodes=[_claim(7, statement="Music", status="confirmed"),
+                      _claim(8, statement="Rest", status="observation")],
+          edges=[_claim(9, type="supports", src=7, dst=8, statement="Music helps me rest.")])
+    page.evaluate("() => setWorkspaceVisible(true)")
+    summary = page.locator("#model-subtitle")
+    expect(summary).to_contain_text("2 observations", timeout=1600)
+    expect(summary).to_contain_text("1 connection")
+    expect(summary).to_contain_text("1 confirmed")
+    page.evaluate("() => I18n.setLocale('pt')")
+    expect(summary).to_contain_text("2 observações")
+    expect(page.locator("#stored-counts")).to_contain_text("1 conexão")
+    expect(page.locator("#model-nodes .meta").first).to_contain_text("Inferido da conversa")
+    _stub(app, nodes=[_claim(8, statement="Rest", status="observation")])
+    page.locator('#graph-status-chips [data-value="observation"]').click()
+    expect(summary).to_contain_text("Filtro")
+    expect(summary).to_contain_text("1 observação")
+    expect(summary).to_contain_text("0 conexões · 0 confirmações", timeout=1400)
+    expect(page.locator("#stored-counts")).to_contain_text("Filtro")
+    for width in (320, 360, 390, 414, 1280):
+        page.set_viewport_size({"width": width, "height": 850})
+        assert summary.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+
+
+def test_memory_visit_translation_requires_recurring_consent(app: AppHarness) -> None:
+    page = app.page
+    page.evaluate("() => {window.TherapyAccountGate = {settled:true,accountId:'owner-7'};}")
+    _show(app)
+    sent: list[Request] = []
+    page.on("request", lambda req: sent.append(req) if req.url.endswith(_TRANSLATE) else None)
+    app.api[_TRANSLATE] = _result("Eu restauro relógios.")
+    page.locator(_BUTTON).press("Enter")
+    repeat = page.locator('.sheet.show .opt[data-id="visits"]')
+    expect(repeat).to_contain_text("créditos", timeout=1700)
+    assert not sent
+    expect(page.locator('.sheet.show .opt[data-id="translate"]')).to_have_text("Só desta vez", timeout=1400)
+    app.screenshot("memory-visit-consent")
+    repeat.press("Enter")
+    statement = page.locator("#model-nodes .claim-statement")
+    expect(statement).to_have_text("Eu restauro relógios.")
+    assert sent[0].headers["x-therapy-account"] == "owner-7"
+    expect(page.locator("#model-nodes .claim-translation")).to_contain_text("Tradução")
+    expect(page.locator(".sheet")).to_be_hidden()
+    app.screenshot("memory-visit-translation", "#model-nodes article")
+    page.evaluate("() => loadWorkspace()")
+    expect(statement).to_have_text(_ORIGINAL)
+    assert len(sent) == 1
+    page.evaluate("() => {setWorkspaceVisible(false); setWorkspaceVisible(true);}")
+    expect(statement).to_have_text("Eu restauro relógios.")
+    assert len(sent) == 2
+    for owner, lang in [("owner-7", "es"), ("owner-8", "pt")]:
+        page.evaluate("""([accountId, lang]) => {
+          setWorkspaceVisible(false);
+          window.TherapyAccountGate.accountId = accountId;
+          document.dispatchEvent(new Event('therapy:account-changed'));
+          I18n.setLocale(lang);
+          setWorkspaceVisible(true);
+        }""", [owner, lang])
+        expect(statement).to_have_text(_ORIGINAL)
+        expect(page.locator("#memory-stop-translation")).to_be_hidden()
+        assert len(sent) == 2
+    page.evaluate("""() => {
+      window.TherapyAccountGate.accountId = "owner-7";
+      document.dispatchEvent(new Event('therapy:account-changed'));
+      return loadWorkspace();
+    }""")
+    page.locator("#memory-stop-translation").click()
+    page.evaluate("() => {setWorkspaceVisible(false); setWorkspaceVisible(true);}")
+    expect(statement).to_have_text(_ORIGINAL)
+    assert len(sent) == 2
+
+
+def test_child_tab_waits_for_memories_and_translates_once_per_visit(app: AppHarness) -> None:
+    page = app.page
+    page.evaluate("() => {window.TherapyAccountGate = {settled:true,accountId:'owner-7'};}")
+    _show(app)
+    app.api[_TRANSLATE] = _result("Eu restauro relógios.")
+    sent: list[Request] = []
+    page.on("request", lambda req: sent.append(req) if req.url.endswith(_TRANSLATE) else None)
+    page.locator(_BUTTON).click()
+    page.locator('.sheet.show .opt[data-id="visits"]').click()
+    statement = page.locator("#model-nodes .claim-statement")
+    expect(statement).to_have_text("Eu restauro relógios.")
+    for index, tab in enumerate(["data", "outreach"], 1):
+        page.locator("#memory-tab-" + tab).click()
+        page.locator("#model-close").click()
+        with page.expect_response(lambda r: r.url.split("?")[0].endswith("/api/graph")):
+            page.evaluate("() => setWorkspaceVisible(true)")
+        expect(page.locator("#memory-panel-" + tab)).to_be_visible()
+        expect(statement).to_have_text(_ORIGINAL)
+        assert len(sent) == index
+        page.locator("#memory-tab-memories").click()
+        expect(statement).to_have_text("Eu restauro relógios.", timeout=2200)
+        page.locator("#memory-tab-data").click()
+        page.locator("#memory-tab-memories").click()
+        expect(statement).to_have_text("Eu restauro relógios.")
+        assert len(sent) == index + 1
+
+
+@pytest.mark.fake_clock
+@pytest.mark.parametrize("change", ["language", "account", "none"])
+def test_review_translated_reflection_checks_original_before_save(app: AppHarness, change: str) -> None:
+    page = app.page
+    page.evaluate("() => {window.TherapyAccountGate = {settled:true,accountId:'owner-7'}; I18n.setLocale('pt')}")
+    _stub(app, nodes=[_claim(7, statement=_ORIGINAL)])
+    app.api["/api/graph"]["pending_insights"] = [
+        {"id": "i1", "state": "queued", "claim_kind": "node", "claim_id": 7, "statement_snapshot": _ORIGINAL},
+    ]
+    app.api[_TRANSLATE] = _result("Eu restauro relógios.")
+    path = "/api/insights/i1/confirm"
+    app.api[path] = {"ok": True}
+    sent: list[Request] = []
+    page.on("request", lambda req: sent.append(req) if req.url.endswith(path) else None)
+    page.evaluate("() => setWorkspaceVisible(true)")
+    _request(app)
+    item = page.locator("#pending-insights article")
+    expect(item.locator("strong")).to_have_text("Eu restauro relógios.")
+    expect(item.locator(".claim-translation")).to_be_visible()
+    item.locator(".item-actions button").first.click()
+    expect(page.locator(".sheet.show")).to_contain_text(_ORIGINAL)
+    page.locator('.sheet.show .opt[data-id="confirm"]').click()
+    expect(page.locator(".toast .undo")).to_be_visible()
+    if change == "none":
+        with page.expect_request("**" + path):
+            app.fast_forward(6)
+        assert sent[0].post_data_json == {"expected_statement": _ORIGINAL, "expected_last_seen": _claim(7)["last_seen"]}
+        assert sent[0].headers["x-therapy-account"] == "owner-7"
+        return
+    if change == "language":
+        page.evaluate("() => I18n.setLocale('es')")
+        expect(item.locator("strong")).to_have_text(_ORIGINAL)
+    else:
+        page.evaluate("() => document.dispatchEvent(new Event('therapy:account-changed'))")
+        expect(item).to_have_count(0)
+    app.fast_forward(6)
+    assert not page.evaluate("() => Toast.hasPendingAction()")
+    assert not sent

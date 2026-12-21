@@ -1482,7 +1482,7 @@ function setHistoryVisible(open) {
 
 let workspaceFromMore = false;
 
-function setWorkspaceVisible(open) {
+function setWorkspaceVisible(open, visit = true) {
   workspace.hidden = !open;
   if (!open) MemorySurface.clearTranslations();
   document.documentElement.classList.toggle("memory-open", open);
@@ -1505,7 +1505,7 @@ function setWorkspaceVisible(open) {
   }
   chat.hidden = open;
   $("composer").hidden = open;
-  if (open) loadWorkspace().catch((err) => setStatus(`error: ${err.message}`));
+  if (open) loadWorkspace(visit).catch((err) => setStatus(`error: ${err.message}`));
 }
 
 let pauseSilencesReply = false;
@@ -8554,39 +8554,24 @@ async function confirmSheet(title, description, label) {
   return choice === "confirm";
 }
 
-async function mutateClaim(kind, id, action, body = null) {
+function deferClaimMutation(kind, claim, action, body = {}, restore = null) {
+  if (!MemorySurface.current(kind, claim)) return;
   const plural = kind === "node" ? "nodes" : "edges";
-  const options = { method: action === "edit" ? "PATCH" : action === "delete" ? "DELETE" : "POST" };
-  if (body) {
-    options.headers = { "Content-Type": "application/json" };
-    options.body = JSON.stringify(body);
-  }
   const suffix = ["confirm", "reject", "review"].includes(action) ? `/${action}` : "";
-  await api(`/api/graph/${plural}/${id}${suffix}`, options);
-  await loadWorkspace();
-}
-
-function deferClaimMutation(kind, id, action, body = null, restore = null) {
-  function detach() {
-    window.removeEventListener("pagehide", cancel);
-    document.removeEventListener("therapy:account-changed", cancel);
-  }
-  function undo() {
-    detach();
-    restore?.();
-  }
-  function cancel() {
-    pending.cancel();
-    undo();
-  }
-  const pending = Toast.show({
+  const version = { expected_last_seen: claim.last_seen };
+  if (action !== "review") version.expected_statement = claim.statement;
+  const headers = { "Content-Type": "application/json", ...MemorySurface.accountHeaders() };
+  MemorySurface.defer({
     message: I18n.t(action === "delete" ? "memoryForgotten" : "changePending"),
     undoLabel: I18n.t("undo"),
     duration: 5000,
-    onUndo: undo,
-    onExpire: () => {
-      detach();
-      return mutateClaim(kind, id, action, body);
+    onUndo: restore,
+    onExpire: async () => {
+      await api(`/api/graph/${plural}/${claim.id}${suffix}`, {
+        method: action === "edit" ? "PATCH" : action === "delete" ? "DELETE" : "POST",
+        headers, body: JSON.stringify({ ...body, ...version }),
+      });
+      await loadWorkspace();
     },
     onError: (error) => {
       restore?.();
@@ -8595,8 +8580,6 @@ function deferClaimMutation(kind, id, action, body = null, restore = null) {
       Toast.show({ message: I18n.t("forgetFailed"), duration: 6000, noticeKey: "request-failed:forget" });
     },
   });
-  window.addEventListener("pagehide", cancel);
-  document.addEventListener("therapy:account-changed", cancel);
 }
 
 function memoryText(tag, key, className = "") {
@@ -8636,7 +8619,8 @@ function claimSourceKey(source) {
 }
 
 function claimRelationship(claim, nodeNames) {
-  return ` · ${nodeNames.get(claim.src) || claim.src} → ${nodeNames.get(claim.dst) || claim.dst}`;
+  const endpoint = id => nodeNames.get(id) || I18n.t("missingEndpoint");
+  return ` · ${endpoint(claim.src)} → ${endpoint(claim.dst)}`;
 }
 
 function renderClaim(claim, kind, nodeNames) {
@@ -8676,11 +8660,12 @@ function renderClaim(claim, kind, nodeNames) {
     detail.setAttribute("aria-busy", "true");
     try {
       const plural = kind === "node" ? "nodes" : "edges";
-      const payload = await api(`/api/graph/${plural}/${claim.id}`);
+      const payload = await api(`/api/graph/${plural}/${claim.id}`, { headers: MemorySurface.accountHeaders() });
+      if (!MemorySurface.current(kind, claim) || detail.querySelector("textarea")) return;
       renderInlineClaimDetail(detail, payload, kind);
     } catch (error) {
       console.error("[claim detail load failed]", error);
-      detail.replaceChildren(textElement("p", I18n.t("requestFailed")));
+      if (!detail.querySelector("textarea")) detail.replaceChildren(memoryText("p", "requestFailed"));
     } finally {
       detail.removeAttribute("aria-busy");
     }
@@ -8710,9 +8695,7 @@ function renderClaim(claim, kind, nodeNames) {
       item.setAttribute("aria-expanded", "false");
       statement.textContent = value;
       item.inert = true;
-      deferClaimMutation(kind, claim.id, "edit", {
-        statement: value, expected_last_seen: claim.last_seen,
-      }, () => {
+      deferClaimMutation(kind, claim, "edit", { statement: value }, () => {
         statement.textContent = MemorySurface.statement(claim);
         item.inert = false;
       });
@@ -8729,7 +8712,7 @@ function renderClaim(claim, kind, nodeNames) {
       I18n.t("deleteClaimQuestion"), I18n.t("deleteClaimDesc"), I18n.t("delete"),
     );
     if (!confirmed) return;
-    deferClaimMutation(kind, claim.id, "delete");
+    deferClaimMutation(kind, claim, "delete");
   };
   const more = iconActionButton("i-more", I18n.t("more"), "claim-more", async () => {
     const choice = await Sheet.open({
@@ -8753,9 +8736,10 @@ function renderClaim(claim, kind, nodeNames) {
   if (claim.status === "observation") {
     const actions = document.createElement("div");
     actions.className = "item-actions claim-decide";
-    const review = (decision) => deferClaimMutation(kind, claim.id, "review", {
-      decision, statement: claim.statement,
-    });
+    const review = async decision => {
+      if (decision === "save" && !await MemorySurface.approve(claim)) return;
+      deferClaimMutation(kind, claim, "review", { decision, statement: claim.statement });
+    };
     actions.append(
       memoryAction("save", () => review("save"), "confirm"),
       memoryAction("decline", () => review("decline")),
@@ -8766,16 +8750,19 @@ function renderClaim(claim, kind, nodeNames) {
     const actions = document.createElement("div");
     actions.className = "item-actions claim-decide";
     actions.append(
-      memoryAction("confirm", () => deferClaimMutation(kind, claim.id, "confirm"), "confirm"),
+      memoryAction("confirm", async () => {
+        if (await MemorySurface.approve(claim)) deferClaimMutation(kind, claim, "confirm");
+      }, "confirm"),
     );
     if (claim.status === "proposed") {
       actions.append(
-        memoryAction("reject", () => deferClaimMutation(kind, claim.id, "reject")),
+        memoryAction("reject", () => deferClaimMutation(kind, claim, "reject")),
       );
     }
     item.append(actions);
   }
   item.append(detail);
+  MemorySurface.decorate(item, claim);
   item.tabIndex = 0;
   item.setAttribute("aria-expanded", "false");
   item.addEventListener("click", (event) => {
@@ -8808,14 +8795,14 @@ function renderInlineClaimDetail(root, payload, kind) {
   }
   const evidence = document.createElement("ul");
   for (const entry of payload.evidence || []) {
-    if (entry.source_state === "deleted") {
+    if (entry.source_state && entry.source_state !== "active") {
       evidence.append(memoryText("li", "deletedEvidence"));
       continue;
     }
     const item = document.createElement("li");
     const source = entry.source_type === "conversation" ? "conversation" : claimSourceKey(entry.source_type);
     item.append(memoryText("span", source));
-    if (entry.quote_text) item.append(` — “${entry.quote_text}”`);
+    if (entry.quote_text) MemorySurface.appendQuote(item, entry);
     evidence.append(item);
   }
   if (!evidence.children.length) evidence.append(memoryText("li", "noEvidence"));
@@ -8895,20 +8882,34 @@ function renderInsights(insights) {
   const pending = insights.filter((item) => ["queued", "delivered", "snoozed"].includes(item.state));
   for (const insight of pending) {
     const item = document.createElement("article"); item.className = "model-item";
-    item.append(textElement("strong", insight.statement_snapshot));
+    const candidates = insight.claim_kind === "node" ? graphPayload.nodes : graphPayload.edges;
+    const claim = candidates.find(c => c.id === insight.claim_id && c.statement === insight.statement_snapshot);
+    const line = textElement("strong", claim ? MemorySurface.statement(claim) : insight.statement_snapshot);
+    item.append(line);
+    if (claim) {
+      line.dataset.memoryKey = insight.claim_kind + ":" + claim.id;
+      const label = memoryText("small", "translatedLabel", "claim-translation");
+      label.hidden = true;
+      item.append(label);
+    }
     const meta = textElement("p", "", "meta");
     meta.append(memoryText("span", REFLECTION_KIND_LABELS[insight.claim_kind] || "memoryOther"), " · ",
       memoryText("span", REFLECTION_STATE_LABELS[insight.state] || "memoryOther"));
     item.append(meta);
     const actions = document.createElement("div"); actions.className = "item-actions";
     for (const action of ["confirm", "reject", "snooze", "dismiss"]) {
-      actions.append(memoryAction(action, () => {
-        const body = action === "snooze" ? JSON.stringify({ days: 7 }) : null;
-        Toast.show({
+      actions.append(memoryAction(action, async () => {
+        if (action === "confirm" && claim && !await MemorySurface.approve(claim)) return;
+        if (!item.isConnected) return;
+        const version = { expected_statement: insight.statement_snapshot, expected_last_seen: claim?.last_seen };
+        const body = action === "snooze" ? { days: 7 } : action === "dismiss" ? undefined : version;
+        const headers = MemorySurface.accountHeaders();
+        if (body) headers["Content-Type"] = "application/json";
+        MemorySurface.defer({
           message: I18n.t("changePending"), undoLabel: I18n.t("undo"), duration: 5000,
           onExpire: async () => {
             await api(`/api/insights/${insight.id}/${action}`, {
-              method: "POST", headers: body ? { "Content-Type": "application/json" } : {}, body,
+              method: "POST", headers, body: JSON.stringify(body),
             });
             await loadWorkspace();
           },
@@ -9351,7 +9352,7 @@ function renderMemoryStat(payload, rebuildQueue = true) {
   const claims = (payload.nodes || []).length + (payload.edges || []).length;
   const toReview = [...(payload.nodes || []), ...(payload.edges || [])]
     .filter((claim) => claim.status === "proposed").length;
-  const parts = [I18n.plural("thingsLearned", claims)];
+  const parts = [MemorySurface.counts(payload, $("graph-type").value || $("graph-status").value)];
   if (toReview) parts.push(I18n.plural("toReview", toReview));
   setText("model-subtitle", parts.join(" · "));
 
@@ -9438,9 +9439,10 @@ function renderStoredCounts(payload, conversationCount) {
   const root = $("stored-counts");
   if (!root) return;
   root.replaceChildren();
-  const learned = (payload.nodes || []).length + (payload.edges || []).length;
+  root.dataset.conversationCount = String(conversationCount);
   root.appendChild(storedCount(
-    I18n.plural("thingsLearned", learned), () => window.MemorySurface?.select("memories"),
+    MemorySurface.counts(payload, $("graph-type").value || $("graph-status").value),
+    () => window.MemorySurface?.select("memories"),
   ));
   root.appendChild(storedCount(
     I18n.plural("conversationsStored", conversationCount), openConversationList,
@@ -9478,7 +9480,17 @@ function openConversationList() {
 let workspaceLoadsInFlight = 0;
 let latestWorkspaceLoad = 0;
 
-async function loadWorkspace() {
+document.addEventListener("therapy:account-changed", () => {
+  ++latestWorkspaceLoad;
+  graphPayload = { nodes: [], edges: [], boundaries: [], pending_insights: [] };
+  for (const id of ["model-nodes", "model-edges", "pending-insights", "stored-counts", "model-graph",
+                    "model-subtitle", "boundary-list"]) $(id).replaceChildren();
+  delete $("stored-counts").dataset.conversationCount;
+  collapseReviewQueue();
+  $("review-queue-wrap").hidden = true;
+});
+
+async function loadWorkspace(opening = false) {
   const params = new URLSearchParams();
   const type = $("graph-type").value;
   if (NODE_TYPES.includes(type)) params.set("node_type", type);
@@ -9497,10 +9509,10 @@ async function loadWorkspace() {
   workspaceLoadsInFlight += 1;
   for (const list of rebuilding) list.setAttribute("aria-busy", "true");
   try {
-    const payload = await api(`/api/graph?${params}`);
+    const payload = await api(`/api/graph?${params}`, { headers: MemorySurface.accountHeaders() });
     if (load !== latestWorkspaceLoad) return;
     graphPayload = payload;
-    MemorySurface.setClaims(payload, api, drawGraph, claimRelationship);
+    MemorySurface.setClaims(payload, api, drawGraph, claimRelationship, opening === true);
     renderMemoryStat(graphPayload);
     renderGraphList(graphPayload); drawGraph(graphPayload);
     renderInsights(graphPayload.pending_insights || []);
@@ -9617,6 +9629,8 @@ document.addEventListener("therapy:ui-language", () => {
   if (!$("model-subtitle").textContent) return;
   drawGraph(graphPayload);
   renderMemoryStat(graphPayload, false);
+  const count = $("stored-counts").dataset.conversationCount;
+  if (count !== undefined) renderStoredCounts(graphPayload, Number(count));
 });
 $("graph-filters").addEventListener("submit", (event) => {
   event.preventDefault(); loadWorkspace().catch((err) => setStatus(`error: ${err.message}`));
@@ -10646,7 +10660,7 @@ window.addEventListener("hashchange", openConversationNamedInTheHash);
 // An initial session route supersedes the startup resume probe.
 void refreshConnectLabel({ autoResume: true });
 openConversationNamedInTheHash();
-if (location.hash === "#model") setWorkspaceVisible(true);
+if (location.hash === "#model") setWorkspaceVisible(true, false);
 
 // AC-1: resolve the static TURN config at boot, not inside the budgeted connect
 // segment, so co-loaded warm pipelines can't inflate create -> negotiate.
