@@ -56,7 +56,9 @@ from therapy.database import (
     sqlite_contention,
     sqlite_timeout,
 )
+from therapy.dialogue.dispatch import unavailable_reply
 from therapy.dialogue.persona import persona_for
+from therapy.dialogue.reply_framing import answer_body
 from therapy.dialogue.styles import (
     CONVERSATION_STYLES,
     ConversationStyle,
@@ -659,7 +661,7 @@ PRAGMA user_version = {_SCHEMA_VERSION};
 #: the strongest match first, so the first row seen for a session is its best.
 _SEARCH_TURNS = """
     SELECT turns.session_id AS session_id,
-           turns.role AS role,
+           turns.role AS role, turns.text AS text,
            snippet(turn_search, 0, ?, ?, ?, ?) AS marked
     FROM turn_search
     JOIN turns ON turns.id = turn_search.rowid
@@ -1361,6 +1363,14 @@ def _matches_never_store_tx(connection: sqlite3.Connection, text: str) -> bool:
     return any(boundary_matches(str(row["value"]), text) for row in rows)
 
 
+def _visible_answer(text: str, language: str) -> str:
+    return (answer_body(text) or unavailable_reply(language)) if text else text
+
+
+def _has_reply_framing(row: sqlite3.Row) -> bool:
+    return row["role"] == "assistant" and answer_body(row["text"]) != row["text"]
+
+
 def _row_dict(row: sqlite3.Row) -> RowDict:
     """Convert a SQLite row into a JSON-serializable dictionary."""
     raw = cast(dict[object, object], dict(row))
@@ -1369,6 +1379,13 @@ def _row_dict(row: sqlite3.Row) -> RowDict:
         for key, value in raw.items()
     ):
         raise TypeError("SQLite row contains a non-JSON scalar")
+    if raw.get("role") == "assistant" and isinstance(text := raw.get("text"), str):
+        visible = _visible_answer(text, str(raw.get("language")))
+        if visible != text:
+            raw["text"] = visible
+            # A legacy WAV may contain the private prefix even after cleaning the text.
+            if "audio_path" in raw:
+                raw["audio_path"] = raw["peaks"] = None
     return cast(RowDict, raw)
 
 
@@ -3114,7 +3131,7 @@ class MemoryStore:
                     claim_token=claim_token,
                     synthesis_attempts=budget.started,
                     language=cast(str, row["language"]),
-                    text=cast(str, row["text"]),
+                    text=_visible_answer(row["text"], row["language"]),
                 )
                 if departure is not None and not departure.reserve_voice(recovery.generation, lease_until=now + lease_seconds):
                     return []
@@ -5808,9 +5825,11 @@ class MemoryStore:
         try:
             with self._connect() as connection:
                 row = connection.execute(
-                    "SELECT audio_path, peaks FROM turns WHERE id = ? AND session_id = ?",
+                    "SELECT role, text, audio_path, peaks FROM turns WHERE id = ? AND session_id = ?",
                     (turn_id, session_id),
                 ).fetchone()
+            if row is not None and _has_reply_framing(row):
+                return None, None
             archive = self._turn_archive(row["audio_path"]) if row is not None else None
             raw_peaks = row["peaks"] if row is not None and row["audio_path"] else None
             peaks = raw_peaks if isinstance(raw_peaks, str) and raw_peaks else None
@@ -5827,10 +5846,12 @@ class MemoryStore:
     def _turn_audio_archive(self, session_id: str, turn_id: int) -> _WaveArchive | None:
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT audio_path FROM turns WHERE id = ? AND session_id = ?",
+                "SELECT role, text, audio_path FROM turns WHERE id = ? AND session_id = ?",
                 (turn_id, session_id),
             ).fetchone()
-        return self._turn_archive(row["audio_path"]) if row is not None else None
+        if row is None or _has_reply_framing(row):
+            return None
+        return self._turn_archive(row["audio_path"])
 
     def _turn_archive(
         self, relative_path: object, directories: dict[str, str | None] | None = None,
@@ -5933,15 +5954,16 @@ class MemoryStore:
                     "SELECT session_id, COUNT(*) FROM turns GROUP BY session_id"
                 ).fetchall()
             )
-            lasts = dict(
-                connection.execute(
+            lasts = {
+                row["session_id"]: _row_dict(row)["text"]
+                for row in connection.execute(
                     """
-                    SELECT session_id, text FROM turns
+                    SELECT session_id, role, language, text FROM turns
                     WHERE id IN
                         (SELECT MAX(id) FROM turns GROUP BY session_id)
                     """
-                ).fetchall()
-            )
+                )
+            }
         return {
             session_id: (count, str(lasts.get(session_id, "")))
             for session_id, count in counts.items()
@@ -6075,6 +6097,9 @@ class MemoryStore:
 
         best: dict[str, Snippet] = {}
         for row in lines:
+            # The index may have clipped the framing away from a private snippet.
+            if _has_reply_framing(row):
+                continue
             session_id = str(row["session_id"])
             if session_id not in best:  # rows arrive best-first
                 best[session_id] = snippet_from_marked(
@@ -7017,7 +7042,7 @@ class MemoryStore:
                            COALESCE(earlier.covered_by_reply, earlier.reconnect_failure_turn, answer.id) AS reply_id
                     FROM earlier LEFT JOIN turns AS answer ON answer.answers_turn_id = earlier.id
                 )
-                SELECT turn.id, turn.role, turn.text, turn.presentation_seq,
+                SELECT turn.id, turn.role, turn.text, turn.language, turn.presentation_seq,
                        turn.answers_turn_id, turn.covered_by_reply
                 FROM turns AS turn
                 WHERE turn.session_id = ? AND (
@@ -7345,7 +7370,13 @@ class MemoryStore:
                         break
                 if dest_idx < cur_idx:
                     raw.insert(dest_idx, raw.pop(cur_idx))
-        return [{"role": item["role"], "text": item["text"]} for item in raw], has_pending_voice
+        history: list[RowDict] = []
+        for item in raw:
+            text = str(item["text"])
+            if item["role"] == "assistant":
+                text = _visible_answer(text, str(item.get("language")))
+            history.append({"role": str(item["role"]), "text": text})
+        return history, has_pending_voice
 
     def active_later_reconnect_turn_ids(
         self, session_id: str, after_pseq: int
@@ -9650,14 +9681,15 @@ def _stored_answer(
     ).fetchone()
     if row is None:
         raise RuntimeError("SQLite did not resolve the stored answer")
+    visible = _visible_answer(row["text"], row["language"])
     return VoiceReplyWriteResult(
         turn_id=answer_id,
         inserted=inserted,
         modality=cast(str, row["modality"]),
         language=cast(str, row["language"]),
-        text=cast(str, row["text"]),
+        text=visible,
         verdict=verdict,
-        has_audio=row["audio_path"] is not None,
+        has_audio=row["audio_path"] is not None and visible == row["text"],
     )
 
 
