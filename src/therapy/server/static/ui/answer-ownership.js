@@ -1095,6 +1095,7 @@ async function fetchTranscriptTail(path, {arrival = false, full = false, session
   };
   try {
     if (full) return await read();
+    if (arrival && account) await cache?.prepareLanding?.(lifetime.signal);
     let headers;
     try { headers = await cache?.headers(); } catch { /* Storage unavailable. */ }
     const response = await read(headers || { "X-Therapy-Tail": "1" });

@@ -1,12 +1,13 @@
 """Launch, page backwards, and move on while a private read is still pending."""
 from __future__ import annotations
 
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
-from playwright.sync_api import Request, expect
+from playwright.sync_api import Request, Route, expect
 
-from tests.suites.dom.harness import AppHarness
+from tests.suites.dom.harness import ORIGIN, AppHarness
 
 pytestmark = pytest.mark.dom
 
@@ -214,3 +215,67 @@ def test_deleting_a_session_during_the_read_prevents_drawing_or_recaching_it(app
     assert app.page.locator("#chat .msg").count() == 0
     assert app.page.evaluate("saved") == []
     assert request.value.headers["x-therapy-account"] == "first"
+
+
+@pytest.mark.parametrize(("installed", "stalled"), [(True, False), (True, True), (False, False)])
+def test_reopen_after_pin_reuses_the_confirmed_tail_unless_the_key_stalls(
+    app: AppHarness, repo_root: Path, installed: bool, stalled: bool,
+) -> None:
+    page = app.page
+    shell = (repo_root / "src/therapy/server/static/index.html").read_text().replace(
+        "</head>", '<script src="/ui/account-gate.js"></script></head>',
+    )
+    page.route(ORIGIN, lambda route: route.fulfill(content_type="text/html", body=shell))
+    if installed:
+        page.add_init_script("""
+          const media = window.matchMedia.bind(window);
+          window.matchMedia = q => q.includes('display-mode: standalone') ? {matches: true} : media(q);
+        """)
+    page.emulate_media(reduced_motion="reduce")
+    owner = {"account_id": "one", "owner_generation": "owner-v1"}
+    page.route("**/api/auth/me", lambda route: route.fulfill(json={
+        **owner, "mode": "required", "signed_in": True, "pin_set": True, "locked": True,
+    }))
+    page.route("**/api/auth/unlock/pin", lambda route: route.fulfill(json={"unlocked": True}))
+    reads: list[str] = []
+    held: list[Route] = []
+
+    def key(route: Route) -> None:
+        reads.append("key")
+        if stalled and reopened:
+            held.append(route)
+        else:
+            route.fulfill(json={**owner, "key": "A" * 43})
+
+    def landing(route: Route) -> None:
+        tail = route.request.headers["x-therapy-tail"]
+        reads.append(tail)
+        detail = _page(41)
+        if tail == "a" * 64:
+            del detail["turns"]
+        route.fulfill(json={**_landing(), "landing": detail})
+
+    page.route("**/api/auth/transcript-cache", key)
+    page.route("**/api/resumable", landing)
+    for reopened in (False, True):
+        reads.clear()
+        app.reopen()
+        expect(page.locator("#therapy-lock-pin input")).to_be_visible()
+        assert reads == []
+        page.locator("#therapy-lock-pin input").fill("2468")
+        page.locator("#therapy-lock-pin button").click()
+        expect(page.locator("#chat .msg")).to_have_count(40, timeout=3000)
+        assert page.locator("#chat .msg").last.text_content() == "arrival line 80"
+        if not reopened:
+            page.wait_for_function("""() => new Promise(resolve => {
+              const open = indexedDB.open("therapy-transcript-cache");
+              open.onsuccess = () => {
+                const db = open.result;
+                const req = db.transaction("view").objectStore("view").get("encrypted");
+                req.onsuccess = () => { db.close(); resolve(!!req.result); };
+              };
+            })""", timeout=4000)
+    assert sorted(reads) == sorted(["key", "1" if stalled else "a" * 64])
+    if stalled:
+        assert len(held) == 1
+        held[0].abort()

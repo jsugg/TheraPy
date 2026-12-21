@@ -514,6 +514,12 @@ async function refreshConnectLabel({ autoResume = false } = {}) {
       if (sessionId && !window.Sessions?.isEnding(sessionId)) {
         await readConversation(sessionId, { landing });
       }
+      if (!sessionId) {
+        // On a blank home give an immediate reconnect first claim, then deliver off-screen.
+        setTimeout(() => {
+          if (!openSessionId && !connectionAttempt && !pc) releaseVoiceReconnectWait();
+        }, CHANNEL_OPEN_GRACE_MS);
+      }
       if (Array.isArray(state.previous) && switchSequence === conversationSwitchSequence
           && (!sessionId || openSessionId === sessionId)) {
         void cacheAfterUnlock(landing, cache => cache.warm(state.previous, sessionId));
@@ -1743,6 +1749,12 @@ function landInKeptConversation(session, permit = null) {
 
 // On reload the dispatcher restores its queue before the page knows which channel will replay it.
 let awaitingVoiceReconnect = true;
+
+function releaseVoiceReconnectWait() {
+  if (!awaitingVoiceReconnect) return;
+  awaitingVoiceReconnect = false;
+  voiceOutbox.pump();
+}
 
 function needsVoiceUpload(entry) {
   if (!entry.ledger || !entry.sessionId) return false;
@@ -12281,10 +12293,7 @@ function initializeCaptureRuntime() {
     publications: keptPublications,
     accountId: voiceAccountId,
   });
-  setTimeout(() => {
-    awaitingVoiceReconnect = false;
-    voiceOutbox.pump();
-  }, AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS);
+  setTimeout(releaseVoiceReconnectWait, AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS);
   document.addEventListener("therapy:account-changed", () => {
     if (voiceAccountId() === undefined) voiceOutbox.pause();
     else voiceOutbox.retryNow();

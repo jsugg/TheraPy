@@ -79,6 +79,7 @@
 
   async function unlock(view) {
     const slot = transact((store, fence) => ({ fence, row: store.get("encrypted") }));
+    view.restored = slot.then(({row}) => row.result ? view.ready : null).catch(() => {});
     const [saved, response, space] = await Promise.all([slot,
       fetch("/api/auth/transcript-cache", { cache: "no-store" }),
       navigator.storage?.estimate?.().catch(() => null)]);
@@ -171,6 +172,12 @@
 
   window.TranscriptCache = {
     remember, warm, purge,
+    async prepareLanding(signal) {
+      if (document.documentElement.classList.contains("therapy-covered")) await waitForPageUncovered(signal);
+      const view = start();
+      // An empty slot needs no key to read from the server. Bound the wait for a saved one.
+      if (view) await Promise.race([view.restored, new Promise(resolve => setTimeout(resolve, 250))]);
+    },
     opened(id) {
       if (id && recent) recent = [id, ...recent.filter(old => old !== id)].slice(0, 3);
     },
