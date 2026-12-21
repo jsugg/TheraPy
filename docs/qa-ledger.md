@@ -6,6 +6,8 @@ Defects that reached the owner, the test added for each one, and the review chec
 
 The interface could localize labels while each new visit restored English statements. `test_memory_translations.py` and `test_review_queue.py` exercise both shells, recurring consent, quote language, errors, account changes and delayed actions. Check the actual card, graph, relationship, counts and evidence in all three languages at phone widths and on desktop. Reopen through each tab. Verify no requests without consent and no translated wording written to the graph. Change the statement and its timestamp independently before saving or forgetting it in `test_graph_api.py`.
 
+`test_memory_translation_cache.py` checks provider calls across visits, concurrent devices, changed wording and account switches. Toggle between translations and originals, reopen with automatic translation on, then opt out. Compare provider usage with the original graph and quotes. Cancel during reservation, add a storage restriction during a mixed batch, restore an archive and forget the claim. Each should leave no stale translation.
+
 ## 2026-12-21 — A remembered assertion lost its scope
 
 `test_distill_evidence.py`, `test_memory_chronology.py` and `test_memory_translation.py` cover attributed speech, fiction, unsupported aliases and changes to qualifiers. Compare original statements, owner quotes, translations and rendered context. Use past, negative and uncertain statements and a real preference in the same session. A rejected claim must not return as an alias or summary.

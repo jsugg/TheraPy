@@ -52,33 +52,43 @@ def _result(text: str) -> dict[str, object]:
     return {"revision": "opaque-v1", "translations": [{"kind": "node", "id": 7, "statement": text}]}
 
 
-@pytest.mark.parametrize(("locale", "width", "action", "warning", "translated"), [
-    ("pt", 320, "Traduzir memórias", "créditos", "Eu restauro relógios."),
-    ("es", 414, "Traducir recuerdos", "créditos", "Restauro relojes."),
-    ("en", 1280, "Translate memories", "credits", "I repair clocks."),
+@pytest.mark.parametrize(("locale", "width", "action", "originals", "cache", "warning", "translated"), [
+    ("pt", 320, "Traduzir memórias", "Ver originais", "salvas na sua conta", "créditos", "Eu restauro relógios."),
+    ("es", 414, "Traducir recuerdos", "Ver originales", "guardan en tu cuenta", "créditos", "Restauro relojes."),
+    ("en", 1280, "Translate memories", "Show originals", "saved to your account", "credits", "I repair clocks."),
 ])
 def test_translation_is_explicit_and_reversible(
-    app: AppHarness, locale: str, width: int, action: str, warning: str, translated: str,
+    app: AppHarness, locale: str, width: int, action: str, originals: str, cache: str, warning: str, translated: str,
 ) -> None:
     page = app.page
+    page.evaluate("() => {window.TherapyAccountGate = {settled:true,accountId:'owner-7'};}")
     sent: list[Request] = []
     page.on("request", lambda req: sent.append(req) if req.url.endswith(_TRANSLATE) else None)
     _show(app, locale, width)
     app.api[_TRANSLATE] = _result(translated)
     button = page.locator(_BUTTON)
     expect(button).to_have_text(action, timeout=1800)
-    assert button.evaluate("""b => {
+    fits = """async b => {
+      await Promise.allSettled(b.getAnimations().map(a => a.finished));
       const r = b.getBoundingClientRect(), p = b.parentElement.getBoundingClientRect();
-      return r.width && r.left >= p.left && r.right <= p.right && r.right <= innerWidth
+      return r.width && r.left >= 0 && r.left >= p.left && r.right <= p.right && r.right <= innerWidth
+        && r.top >= p.top && r.bottom <= p.bottom
         && b.scrollWidth <= b.clientWidth;
-    }""")
+    }"""
+    assert button.evaluate(fits)
     button.click()
-    expect(page.locator(".sheet.show")).to_contain_text(warning)
+    notice = page.locator(".sheet.show .sub")
+    expect(notice).to_contain_text(warning)
+    expect(notice).to_contain_text(cache, timeout=1500)
+    assert notice.evaluate(fits)
     expect(page.locator(".sheet.show")).to_contain_text("1")
     assert not sent
     page.locator('.sheet.show .opt[data-id="translate"]').click()
     statement = page.locator("#model-nodes .claim-statement")
     expect(statement).to_have_text(translated)
+    expect(button).to_have_text(originals)
+    expect(page.locator("#memory-stop-translation")).to_be_hidden()
+    assert button.evaluate(fits)
     assert sent[0].method == "POST"
     assert sent[0].post_data_json == {
         "language": locale, "items": [{"kind": "node", "id": 7, "statement": _ORIGINAL}],
@@ -86,8 +96,15 @@ def test_translation_is_explicit_and_reversible(
     expect(page.locator("#memory-translation-status")).not_to_be_empty()
     button.click()
     expect(statement).to_have_text(_ORIGINAL)
+    expect(button).to_have_text(action)
     button.click()
     expect(statement).to_have_text(translated)
+    expect(button).to_have_text(originals)
+    page.evaluate("() => {setWorkspaceVisible(false); setWorkspaceVisible(true);}")
+    expect(button).to_be_visible()
+    expect(page.locator("#memory-stop-translation")).to_be_hidden()
+    expect(statement).to_have_text(_ORIGINAL)
+    expect(button).to_have_text(action)
     assert len(sent) == 1
 
 
@@ -155,6 +172,72 @@ def test_translation_failure_preserves_the_original_and_offers_retry(app: AppHar
     expect(app.page.locator("#memory-translation-status")).to_contain_text("No se pudo")
     expect(app.page.locator("#model-nodes .claim-statement")).to_have_text(_ORIGINAL)
     expect(app.page.locator(_BUTTON)).to_be_enabled()
+
+
+@pytest.mark.parametrize(("locale", "notice", "originals", "translated"), [
+    ("pt", "Os itens protegidos ficam no idioma original.", "Ver originais", "Descanso"),
+    ("es", "Los elementos protegidos se muestran en el idioma original.", "Ver originales", "Descanso"),
+    ("en", "Protected items stay in their original language.", "Show originals", None),
+])
+def test_protected_originals_have_no_translation_label(
+    app: AppHarness, locale: str, notice: str, originals: str, translated: str | None,
+) -> None:
+    page = app.page
+    page.evaluate("lang => I18n.setLocale(lang)", locale)
+    _stub(app, nodes=[_claim(7, statement=_ORIGINAL), _claim(8, statement="Rest")])
+    app.api["/api/graph"]["pending_insights"] = [
+        {"id": "i1", "state": "queued", "claim_kind": "node", "claim_id": 7, "statement_snapshot": _ORIGINAL},
+    ]
+    app.api[_TRANSLATE] = {"revision": "opaque-v1", "translations": [
+        {"kind": "node", "id": 7, "statement": _ORIGINAL, "original": True},
+        {"kind": "node", "id": 8, "statement": translated} if translated else
+        {"kind": "node", "id": 8, "statement": "Rest", "original": True},
+    ]}
+    sent: list[Request] = []
+    page.on("request", lambda req: sent.append(req) if req.url.endswith(_TRANSLATE) else None)
+    page.evaluate("() => setWorkspaceVisible(true)")
+    button = page.locator(_BUTTON)
+    status = page.locator("#memory-translation-status")
+    action = button.inner_text()
+    _request(app)
+    expect(button).to_have_text(originals)
+    expect(page.locator("#model-nodes .claim-statement")).to_have_text([_ORIGINAL, translated or "Rest"])
+    expect(page.locator("#model-nodes .claim-translation")).to_have_count(int(bool(translated)), timeout=1300)
+    expect(page.locator("#pending-insights .claim-translation")).to_be_hidden()
+    expect(status).to_contain_text(notice)
+    if not translated:
+        expect(status).to_have_text(notice)
+    page.locator("#review-queue").click()
+    expect(page.locator("#review-queue-list .claim-translation")).to_have_count(int(bool(translated)))
+    for width in (320, 360, 390, 414, 1280):
+        page.set_viewport_size({"width": width, "height": 820})
+        assert status.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+    button.click()
+    expect(status).to_be_empty()
+    expect(button).to_have_text(action)
+    expect(page.locator("#model-nodes .claim-statement")).to_have_text([_ORIGINAL, "Rest"])
+    button.click()
+    expect(status).to_contain_text(notice)
+    expect(button).to_have_text(originals)
+    expect(page.locator("#model-nodes .claim-statement")).to_have_text([_ORIGINAL, translated or "Rest"])
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("invalid", [
+    {"original": False}, {"original": "true"}, {"statement": _ORIGINAL + " "}, {"kind": "edge"}, {"id": 8},
+])
+def test_invalid_protected_original_rejects_whole_batch(app: AppHarness, invalid: dict[str, object]) -> None:
+    page = app.page
+    _stub(app, nodes=[_claim(8, statement="Rest"), _claim(7, statement=_ORIGINAL)])
+    app.api[_TRANSLATE] = {"revision": "opaque-v1", "translations": [
+        {"kind": "node", "id": 8, "statement": "Descanso"},
+        {"kind": "node", "id": 7, "statement": _ORIGINAL, "original": True, **invalid},
+    ]}
+    page.evaluate("() => setWorkspaceVisible(true)")
+    _request(app)
+    expect(page.locator("#memory-translation-status")).to_contain_text("Couldn’t translate", timeout=1800)
+    expect(page.locator("#model-nodes .claim-statement")).to_have_text(["Rest", _ORIGINAL])
+    expect(page.locator("#model-nodes .claim-translation")).to_have_count(0)
 
 
 def test_queue_and_relationship_use_the_same_translations_as_the_list(app: AppHarness) -> None:
@@ -326,6 +409,7 @@ def test_memory_visit_translation_requires_recurring_consent(app: AppHarness) ->
     page.locator(_BUTTON).press("Enter")
     repeat = page.locator('.sheet.show .opt[data-id="visits"]')
     expect(repeat).to_contain_text("créditos", timeout=1700)
+    expect(repeat).to_contain_text("novas traduções", timeout=1700)
     assert not sent
     expect(page.locator('.sheet.show .opt[data-id="translate"]')).to_have_text("Só desta vez", timeout=1400)
     app.screenshot("memory-visit-consent")

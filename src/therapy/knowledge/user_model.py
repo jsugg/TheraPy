@@ -1656,6 +1656,15 @@ class UserModel:
             _matching_sessions_kept,
             _samples,
         ) = self._scan_boundary_matches(connection, value, include_research=False)
+        if connection.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='memory_translations'"
+        ).fetchone():
+            matches = [
+                (row[0],) for row in connection.execute(
+                    "SELECT rowid, translated FROM memory_translations WHERE translated IS NOT NULL"
+                ) if boundary_matches(value, row[1])
+            ]
+            connection.executemany("UPDATE memory_translations SET translated = '' WHERE rowid = ?", matches)
         for node_id in node_ids:
             row = connection.execute(
                 "SELECT type, statement FROM nodes WHERE id = ?", (node_id,)
@@ -2111,6 +2120,10 @@ class UserModel:
             ).rowcount > 0
             if removed and kind == "never_store":
                 self._seal_matching_user_turns(connection, value)
+                if connection.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='memory_translations'"
+                ).fetchone():
+                    connection.execute("DELETE FROM memory_translations WHERE translated = ''")
             if removed and kind == "never_store" and key is not None:
                 digests = {
                     literal_purge_digest(key, value),
@@ -4117,22 +4130,33 @@ class UserModel:
             ).fetchone()
         return self._shape_edge(row) if row is not None else None
 
-    def check_statements(
-        self, items: Sequence[tuple[ClaimKind, int, str]],
-    ) -> tuple[str, int, int] | None:
-        """Validate an owner-visible batch in one snapshot, without reading evidence."""
+    @contextmanager
+    def translation_snapshot(
+        self, items: Sequence[tuple[ClaimKind, int, str]], *, write: bool = False,
+    ) -> Generator[tuple[sqlite3.Connection, tuple[str, int, int] | None]]:
+        """Fence display reads and publication against the exact live claims."""
         with self._connect() as connection, connection:
-            connection.execute("BEGIN")
-            revision = owner_memory_revision(connection)
+            connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             for kind, claim_id, statement in items:
                 query = (
                     "SELECT statement FROM nodes WHERE id = ?" if kind == "node"
                     else "SELECT statement FROM edges WHERE id = ?"
                 )
                 row = connection.execute(query, (claim_id,)).fetchone()
-                if row is None or row[0] != statement:
-                    return None
+                if row is None or row[0] != statement or self._is_never_store_tx(connection, statement):
+                    yield connection, None
+                    return
+            yield connection, owner_memory_revision(connection)
+
+    def check_statements(
+        self, items: Sequence[tuple[ClaimKind, int, str]],
+    ) -> tuple[str, int, int] | None:
+        with self.translation_snapshot(items) as (_, revision):
             return revision
+
+    def release_translation(self, lease: str) -> None:
+        with self._connect() as connection, connection:
+            connection.execute("DELETE FROM memory_translations WHERE lease = ?", (lease,))
 
     def nodes(
         self,

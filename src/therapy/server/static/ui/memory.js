@@ -25,7 +25,7 @@
       quote_unknown: "Language unknown", translatedLabel: "AI translation",
       originalToSave: "Check the original statement", originalNotice: "Confirm only if you agree with this wording.",
       translateOnce: "Just this time", translateVisits: "Translate each time I open Memories",
-      visitsNotice: "This account and language on this device. Each visit sends the list and may use credits.",
+      visitsNotice: "For this account and language on this device. Only new translations may use credits.",
       stopVisits: "Turn off automatic translation", preferenceFailed: "Couldn’t update the translation preference.",
       memoryChanged: "This memory changed. Reopen Memories to review the latest version.",
       pushSettings: "Settings", pushSetupFailed: "Couldn’t turn on notifications. Please try again.",
@@ -33,8 +33,9 @@
       pushServerUnavailable: "Push notifications are unavailable on this server. You’ll see check-ins when you open the app.",
       translateMemories: "Translate memories", memoryOriginals: "Show originals",
       translationCount_one: "Translate {count} item?", translationCount_other: "Translate {count} items?",
-      translateNotice: "Your account’s AI provider will translate the memories and relationships in this list into English. This may use credits. The originals stay unchanged.",
+      translateNotice: "English translations are saved to your account. Only new or changed text from these memories and connections goes to your AI provider and may use credits. Originals stay unchanged.",
       translatingMemories: "Translating…", translatedMemories: "AI translation · Check the original before saving.",
+      protectedMemories: "Protected items stay in their original language.",
       translationFailed: "Couldn’t translate. The originals are still here.",
     },
     pt: {
@@ -46,7 +47,7 @@
       quote_unknown: "Idioma desconhecido", translatedLabel: "Tradução por IA",
       originalToSave: "Confira o texto original", originalNotice: "Confirme apenas se concordar com este texto.",
       translateOnce: "Só desta vez", translateVisits: "Traduzir sempre que eu abrir Memórias",
-      visitsNotice: "Para esta conta e idioma neste dispositivo. Cada visita envia a lista e pode consumir créditos.",
+      visitsNotice: "Para esta conta e idioma neste dispositivo. Só novas traduções podem consumir créditos.",
       stopVisits: "Desativar tradução automática", preferenceFailed: "Não foi possível mudar a preferência de tradução.",
       memoryChanged: "Esta memória mudou. Reabra Memórias para ver a versão atual.",
       pushSettings: "Ajustes", pushSetupFailed: "Não foi possível ativar as notificações. Tente de novo.",
@@ -54,8 +55,9 @@
       pushServerUnavailable: "As notificações estão indisponíveis neste servidor. Você verá os check-ins ao abrir o app.",
       translateMemories: "Traduzir memórias", memoryOriginals: "Ver originais",
       translationCount_one: "Traduzir {count} item?", translationCount_other: "Traduzir {count} itens?",
-      translateNotice: "O provedor de IA da sua conta vai traduzir as memórias e relações desta lista para o português. Isso pode consumir créditos. Os originais serão preservados.",
+      translateNotice: "As traduções para o português ficam salvas na sua conta. Seu provedor de IA só recebe textos novos ou alterados destas memórias e relações, o que pode consumir créditos. Os originais não mudam.",
       translatingMemories: "Traduzindo…", translatedMemories: "Tradução por IA · Confira o original antes de salvar.",
+      protectedMemories: "Os itens protegidos ficam no idioma original.",
       translationFailed: "Não foi possível traduzir. Os originais continuam aqui.",
     },
     es: {
@@ -67,7 +69,7 @@
       quote_unknown: "Idioma desconocido", translatedLabel: "Traducción por IA",
       originalToSave: "Comprueba el texto original", originalNotice: "Confirma solo si estás de acuerdo con este texto.",
       translateOnce: "Solo esta vez", translateVisits: "Traducir cada vez que abra Recuerdos",
-      visitsNotice: "Para esta cuenta e idioma en este dispositivo. Cada visita envía la lista y puede consumir créditos.",
+      visitsNotice: "Para esta cuenta e idioma en este dispositivo. Solo las traducciones nuevas pueden consumir créditos.",
       stopVisits: "Desactivar traducción automática", preferenceFailed: "No se pudo cambiar la preferencia de traducción.",
       memoryChanged: "Este recuerdo cambió. Vuelve a abrir Recuerdos para ver la versión actual.",
       pushSettings: "Ajustes", pushSetupFailed: "No se pudieron activar las notificaciones. Inténtalo de nuevo.",
@@ -75,8 +77,9 @@
       pushServerUnavailable: "Las notificaciones no están disponibles en este servidor. Verás los mensajes de seguimiento al abrir la app.",
       translateMemories: "Traducir recuerdos", memoryOriginals: "Ver originales",
       translationCount_one: "¿Traducir {count} elemento?", translationCount_other: "¿Traducir {count} elementos?",
-      translateNotice: "El proveedor de IA de tu cuenta traducirá al español los recuerdos y las relaciones de esta lista. Puede consumir créditos. Se conservarán los originales.",
+      translateNotice: "Las traducciones al español se guardan en tu cuenta. Tu proveedor de IA solo recibe textos nuevos o modificados de estos recuerdos y relaciones, lo que puede consumir créditos. Los originales no cambian.",
       translatingMemories: "Traduciendo…", translatedMemories: "Traducción por IA · Comprueba el original antes de guardar.",
+      protectedMemories: "Los elementos protegidos se muestran en el idioma original.",
       translationFailed: "No se pudo traducir. Aún puedes ver los originales.",
     },
   });
@@ -185,6 +188,10 @@
     toggle.disabled = false;
     toggle.textContent = I18n.t(show ? "memoryOriginals" : "translateMemories");
     status.textContent = message ? I18n.t(message) : "";
+    if (show && view.translations.size < view.claims.size) {
+      const notice = I18n.t("protectedMemories");
+      status.textContent = view.translations.size ? status.textContent + " " + notice : notice;
+    }
     const names = new Map(view.payload.nodes.map(node => [node.id, statement(node)]));
     for (const item of document.querySelectorAll("#memory-panel-memories [data-claim-id]")) {
       if (item.inert) continue;
@@ -199,7 +206,7 @@
       const claim = view.claims.get(line.dataset.memoryKey);
       if (claim) {
         line.textContent = statement(claim);
-        line.nextElementSibling.hidden = !show;
+        line.nextElementSibling.hidden = !show || !view.translations.has(claim);
       }
     }
     view.draw(view.payload);
@@ -308,10 +315,14 @@
         if (typeof result.revision !== "string" || !result.revision.trim()
             || (revision !== undefined && result.revision !== revision)) throw new Error();
         revision ??= result.revision;
-        if (result.translations?.length !== batch.length) throw new Error();
-        batch.forEach(({ kind, id }, index) => {
+        if (!Array.isArray(result.translations) || result.translations.length !== batch.length) throw new Error();
+        batch.forEach(({ kind, id, statement }, index) => {
           const row = result.translations[index];
           if (row.id !== id || row.kind !== kind || !row.statement?.trim()) throw new Error();
+          if ("original" in row) {
+            if (row.original !== true || row.statement !== statement) throw new Error();
+            return;
+          }
           translations.set(active.claims.get(kind + ":" + id), row.statement);
         });
       }
