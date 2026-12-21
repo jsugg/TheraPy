@@ -119,6 +119,17 @@ _MORE = re.compile(
     r"(?:e )?(?:(?:o|do) )?que mais(?: (?:voce )?(?:se )?lembra|$)|"
     r"(?:y )?(?:de )?que mas(?: recuerdas| te acuerdas|$))\b"
 )
+_EVIDENCE_LIMIT = re.compile(
+    r"[?!.;,]\s*(?:(?:stick to|limit yourself to|(?:use )?only) what i (?:actually )?"
+    r"(?:said|told you|shared)|(?:apenas|so|somente) o que (?:eu )?(?:te )?(?:disse|contei)|"
+    r"(?:solo|solamente) lo que (?:te )?(?:dije|conte))$"
+)
+_NO_RECALL = re.compile(
+    r"(?:(?:sorry[, ]+)?i (?:don't|do not|can't|cannot) (?:remember|recall|have (?:any|a specific))|"
+    r"(?:eu )?nao (?:me )?(?:lembro|recordo)|no (?:recuerdo|me acuerdo))\b"
+    r"[^,;:.!?]*(?:[.?!]\s*(?:please (?:tell|remind)|(?:can|could) you (?:tell|remind)|"
+    r"(?:pode|puedes) me|puedes contarme)\b[^.?!]*)?[.?!]*"
+)
 _RECALL_REQUEST = re.compile(
     r"(?:what (?:do you remember|did (?:we|i) (?:discuss|say|talk|tell))|do you remember|"
     r"(?:o )?que (?:voce (?:se )?lembra|lembra|eu te contei|falamos)|"
@@ -186,7 +197,9 @@ class RecallCue:
             return replace(subject, topic=topic, previous_session=True, before_last=True, personal_overview=False)
         if more := _MORE.search(spoken):
             prefix = spoken[:more.start()]
-            suffix = spoken[more.end():]
+            suffix = _EVIDENCE_LIMIT.sub("", spoken[more.end():])
+            if suffix in {" about it", " about that", " disso", " sobre isso", " de eso", " sobre eso"}:
+                suffix = ""
             if (prefix and not _OPENING.fullmatch(prefix)) or (
                 suffix and not suffix.startswith((" about ", " de ", " sobre ", " da ", " do "))
             ):
@@ -215,7 +228,11 @@ class RecallCue:
         overview_rounds = 0
         for index, (role, text) in enumerate(newest_first):
             if role == "assistant":
-                pending = (pending or set[str]()) | _details(text)
+                if pending is None:
+                    pending = set()
+                folded = fold_boundary_text(text)
+                if not _NO_RECALL.fullmatch(folded) or re.search(r"\b(?:but|however|mas|pero)\b", folded):
+                    pending.update(_details(text))
                 continue
             if index == 0 and text == self.topic:
                 continue  # Text turns are already stored. Voice turns may not be.
@@ -234,7 +251,8 @@ class RecallCue:
                 ):
                     break
                 scope = prior
-            answers.append(pending)
+            if pending:
+                answers.append(pending)
             pending = None
             if scope.personal_overview:
                 overview_rounds = len(answers)

@@ -322,3 +322,63 @@ def test_fresh_episode_takes_priority_without_losing_a_partial_match(tmp_path: P
     assert [row["summary"] for row in assembler.assemble(more, sid)["episodes"]] == ["Ceramics workshop."]
     _exchange(store, sid, more, "Un taller de alfarería.")
     assert not assembler.assemble(more, sid)["episodes"]
+
+
+def test_denial_and_evidence_instruction_preserve_the_original_claim_scope(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+    fact = "For this fictional test, I enjoy painting blue circles."
+    model.upsert_node("preference", fact, session_id="past")
+    model.upsert_node("preference", "I stick to a routine.", session_id="past")
+    model.upsert_node("goal", "Painting a private scene.", session_id="past", never_initiate=True)
+    sid = store.create_session()
+    first = "What do you remember about my painting from earlier conversations? Answer in one sentence."
+    assembler = ContextAssembler(model, store, embedder=FastEmbedBackend(tmp_path))
+    assert fact in (assembler.assemble(first, sid)["note"] or "")
+    _exchange(store, sid, first, "I don't have a specific painting you've mentioned in earlier conversations. "
+              "Please tell me more about it so I can better assist you.")
+    followup = "What else do you remember about it? Stick to what I actually told you."
+    store.add_turn(sid, "user", "text", "en", followup)
+    result = assembler.assemble(followup, sid, require_stored_session=True)
+    messages = replace_longitudinal_context([{"role": "user", "content": followup}], result["note"])
+    assert messages[-1] == {"role": "user", "content": followup}
+    note = result["note"] or ""
+    assert fact in note
+    assert "routine" not in note
+    assert "private scene" not in note
+    assert "explicitly stated" in note
+    model.add_boundary("never_initiate", "painting")
+    assert fact not in (assembler.assemble(followup, sid)["note"] or "")
+
+
+@pytest.mark.parametrize(("question", "denial", "more"), [
+    ("What do you remember about ceramics?", "I can't recall any details.", "What else do you remember about it?"),
+    ("O que você lembra de cerâmica?", "Não me lembro disso.", "O que mais você lembra sobre isso?"),
+    ("¿Qué recuerdas de cerámica?", "No recuerdo ningún detalle.", "¿Qué más recuerdas de eso?"),
+])
+def test_denial_does_not_consume_the_episode(
+    tmp_path: Path, question: str, denial: str, more: str,
+) -> None:
+    store = MemoryStore(tmp_path)
+    store.end_session(store.create_session(), "Ceramics workshop. Astronomy class.")
+    sid = store.create_session()
+    assembler = ContextAssembler(UserModel(tmp_path), store, embedder=CrowdedEmbedder())
+    _exchange(store, sid, question, denial)
+    assert [e["summary"] for e in assembler.assemble(more, sid)["episodes"]] == ["Ceramics workshop."]
+    _exchange(store, sid, more, "I don't remember the date, but you attended a pottery class.")
+    assert not assembler.assemble(more, sid)["episodes"]
+
+
+def test_denial_does_not_expand_permission_or_revive_an_old_subject(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+    store.end_session(store.create_session(), "Ceramics workshop. Fencing tournament.")
+    sid = store.create_session()
+    assembler = ContextAssembler(UserModel(tmp_path), store, embedder=CrowdedEmbedder())
+    _exchange(store, sid, "What do you remember about ceramics?", "I don't remember.")
+    for question in ("What else do you remember about it? Don't mention ceramics.",
+                     "She asked, what else do you remember about it? Only what I said."):
+        assert not assembler.assemble(question, sid)["episodes"]
+    changed = assembler.assemble("What else do you remember about fencing? Only what I said.", sid)
+    assert [e["summary"] for e in changed["episodes"]] == ["Fencing tournament."]
+    _exchange(store, sid, "What can I cook?", "Make a salad.")
+    assert not assembler.assemble("What else do you remember about it? Only what I said.", sid)["episodes"]

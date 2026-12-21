@@ -1280,9 +1280,10 @@ class ContextAssembler:
             else ""
         )
         followup_block = (
-            "Offer only new details within the requested scope. Do not repeat what you already "
-            "shared, even rephrased or translated. If no additional detail fits, say so for "
-            "this request only and ask for a clue."
+            "Stay within the requested scope. Distinguish what the user explicitly stated from "
+            "inferences and preserve qualifiers. Do not repeat details already shared, even "
+            "rephrased or translated. If no additional detail fits, say so for this request only "
+            "and ask for a clue."
             if followup else ""
         )
         if not any(
