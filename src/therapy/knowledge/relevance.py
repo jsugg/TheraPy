@@ -146,10 +146,15 @@ _BEFORE_LAST = re.compile(
     r"antes de (?:(?:nuestra|la) )?(?:ultima|anterior) (?:conversacion|sesion))$"
 )
 _INDIRECT = re.compile(
-    r"(?:^|[.!?,:]\s*)(?:translate|traduza|traduzca|traduce|don't answer|do not answer|"
+    r"\b(?:translate|traduz|traduza|traduzir|traducir|traduzca|traduce|don't answer|do not answer|"
     r"nao responda|no respondas|(?:she|he|they|someone) (?:asked|said)|"
-    r"(?:ela|ele|ella|el) (?:disse|perguntou|dijo|pregunto))\b|"
-    r'["“«]\s*¿?(?:what do you remember|do you remember|(?:o )?que voce lembra|que recuerdas)\b'
+    r"(?:ela|ele|ella|el) (?:disse|perguntou|dijo|pregunto))\b"
+)
+_REPORTED_QUESTION = re.compile(
+    r"""(?:["'“‘«]\s*¿?|\b(?:asked|said|wrote|perguntou|disse|escreveu|pregunto|dijo|escribio)\b"""
+    r"[^.!?]{0,80})"
+    r"(?:what (?:do you remember|did (?:we|i))|do you remember|(?:o )?que (?:voce )?lembra|"
+    r"voce lembra|(?:que )?recuerdas|te acuerdas|what else|que mais|que mas)\b"
 )
 _ACCESS = re.compile(
     r"\b(?:how does (?:your )?memory work|como funciona (?:sua |a |tu |la )?memoria)\b|"
@@ -196,19 +201,52 @@ _CLOSED = re.compile(
     _SUBJECT + r" (?:already (?:happened|passed|finished)|is over|was cancell?ed|"
     r"ja (?:aconteceu|passou|terminou)|ya (?:paso|ocurrio|termino)|foi cancelad[oa]|se cancelo)"
 )
-_CANCELLED = re.compile(r"(?:i (?:cancelled|canceled|completed|finished)|(?:eu )?cancelei|(?:yo )?cancele) " + _SUBJECT)
+_CANCELLED = re.compile(
+    r"(?:i (?:already )?(?:cancell?ed|completed|finished)|(?:eu )?(?:ja )?cancelei|"
+    r"(?:yo )?(?:ya )?cancele) " + _SUBJECT
+)
 _REOPENED = re.compile(
     _SUBJECT + r" (?:is back on|is still happening|was rescheduled|foi remarcad[oa]|se reprogramo)"
 )
 
 
-def _plan_update(text: str) -> tuple[str, bool] | None:
+_POSITIVE = re.compile(
+    r"^(?:i (?:like|love|enjoy)|(?:the )?user (?:likes|loves|enjoys)|likes|loves|enjoys|"
+    r"(?:eu )?gosto de|(?:o usuario |a usuaria )?gosta de|me gusta|le gusta)\b"
+)
+_DISLIKED = re.compile(
+    r"(?:i (?:no longer|don't|do not) (?:like|love|enjoy)|(?:eu )?nao gosto mais de|"
+    r"(?:yo )?ya no me gusta) " + _SUBJECT
+)
+_NO_LONGER = re.compile(
+    r"(?:i used to (?:like|enjoy|love)|antes (?:eu )?gostava de|antes me gustaba) "
+    + _SUBJECT + r",? (?:but not any ?more|mas nao (?:gosto )?mais|pero ya no)"
+)
+_LIKED_AGAIN = re.compile(
+    r"(?:i (?:like|love|enjoy)|(?:eu )?voltei a gostar de|me vuelve a gustar) " + _SUBJECT
+)
+
+
+def _owner_update(text: str) -> tuple[str, str, bool] | None:
     folded = fold_boundary_text(text).rstrip(".! ")
+    if _INDIRECT.search(folded) or _REPORTED_QUESTION.search(folded):
+        return None
+    clauses = re.split(r"[.!]\s+", folded, maxsplit=1)
+    folded = re.sub(r" (?:yesterday|ontem|ayer)$", "", clauses[0])
     reopened = _REOPENED.fullmatch(folded)
     match = reopened or _CLOSED.fullmatch(folded) or _CANCELLED.fullmatch(folded)
+    kind = "plan"
+    if not match:
+        kind = "preference"
+        reopened = _LIKED_AGAIN.fullmatch(folded.removesuffix(" again"))
+        match = reopened or _NO_LONGER.fullmatch(folded) or _DISLIKED.fullmatch(
+            re.sub(r" any ?more$", "", folded)
+        )
+    if reopened and len(clauses) > 1:
+        return None
     if not match or not meaningful_tokens(match["subject"]):
         return None
-    return match["subject"], reopened is not None
+    return kind, match["subject"], reopened is not None
 
 
 def _subjects(terms: set[str]) -> set[str]:
@@ -240,42 +278,45 @@ class RecallCue:
     overview_rounds: int = 0
     calendar: str = ""
     indirect: bool = False
-    closed_plans: tuple[tuple[str, datetime], ...] = ()
+    corrections: tuple[tuple[str, str, datetime], ...] = ()
 
-    def with_plan_updates(
+    def with_recent_updates(
         self, turns: Iterable[tuple[str, str]], boundaries: Sequence[str],
     ) -> RecallCue:
-        latest: dict[str, tuple[datetime, bool]] = {}
+        latest: dict[tuple[str, str], tuple[datetime, bool]] = {}
         for stamp, text in turns:
-            update = _plan_update(text)
+            update = _owner_update(text)
             if update is None or any(boundary_matches(pattern, text) for pattern in boundaries):
                 continue
-            subject, reopened = update
+            kind, subject, reopened = update
             try:
                 observed = datetime.fromisoformat(stamp)
             except ValueError:
                 continue
-            if observed.tzinfo and (subject not in latest or latest[subject][0] < observed):
-                latest[subject] = observed, reopened
-        return replace(self, closed_plans=tuple(
-            (subject, seen) for subject, (seen, reopened) in latest.items() if not reopened
+            key = (kind, subject)
+            if observed.tzinfo and (key not in latest or latest[key][0] < observed):
+                latest[key] = observed, reopened
+        return replace(self, corrections=tuple(
+            (kind, subject, seen) for (kind, subject), (seen, reopened) in latest.items() if not reopened
         ))
 
-    def stale_plan(self, statement: str, source_date: str) -> bool:
-        if not self.closed_plans or not _PLAN.search(fold_boundary_text(statement)):
+    def stale_statement(self, statement: str, source_date: str) -> bool:
+        if not self.corrections:
             return False
         try:
             observed = datetime.fromisoformat(source_date)
         except ValueError:
             return False
+        folded = fold_boundary_text(statement)
         return observed.tzinfo is not None and any(
             observed < stamp and boundary_matches(subject, statement)
-            for subject, stamp in self.closed_plans
+            and (_PLAN if kind == "plan" else _POSITIVE).search(folded)
+            for kind, subject, stamp in self.corrections
         )
 
     def contradicts(self, statement: str) -> bool:
-        if update := _plan_update(self.topic):
-            return not update[1] and boundary_matches(update[0], statement)
+        if update := _owner_update(self.topic):
+            return not update[2] and boundary_matches(update[1], statement)
         folded = fold_boundary_text(self.topic)
         if not _CORRECTION.search(folded):
             return False
@@ -316,9 +357,9 @@ class RecallCue:
     def from_turn(cls, topic: str) -> RecallCue:
         folded = fold_boundary_text(topic)
         spoken = folded.strip(" ¿¡?!.,")
-        if _INDIRECT.search(spoken) or _ACCESS.search(spoken):
+        if _INDIRECT.search(spoken) or _REPORTED_QUESTION.search(spoken) or _ACCESS.search(spoken):
             return cls(topic, set(), set(), False, indirect=True)
-        if _CORRECTION.search(folded) or ((update := _plan_update(spoken)) and not update[1]):
+        if _CORRECTION.search(folded) or ((update := _owner_update(spoken)) and not update[2]):
             return cls(topic, set(), set(), False)
         before_last = _BEFORE_LAST.search(spoken)
         if period := before_last or _CALENDAR.search(spoken) or _LAST_SESSION.search(spoken):
@@ -450,7 +491,7 @@ class RecallCue:
             for sentence in re.split(r"(?<=[.!?])\s+", summary)
             if ((self.previous_session and not self.terms) or self.matches(sentence))
             and not _ASSISTANT_QUESTION.search(fold_boundary_text(sentence))
-            and not self.stale_plan(sentence, recorded_at)
+            and not self.stale_statement(sentence, recorded_at)
             and not self.already_offered(sentence)
         )
 

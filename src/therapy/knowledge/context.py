@@ -370,7 +370,7 @@ class ContextAssembler:
                 start_rev = owner_memory_revision(connection)
                 # Read at most one recent tail by rowid, even in an assistant-only
                 # history. An update can suppress older evidence, never add a claim.
-                plan_turns = connection.execute(
+                recent_turns = connection.execute(
                     """SELECT ts, text FROM (
                            SELECT role, session_id, ts, text FROM turns ORDER BY id DESC LIMIT 64
                        ) WHERE role='user' AND length(text) <= 160
@@ -443,7 +443,7 @@ class ContextAssembler:
                     )
                 latest_never_store_open = self.model.never_store_topics()
                 latest_never_initiate_open = self.model.never_initiate_topics()
-                cue = cue.with_plan_updates(plan_turns, [*latest_never_store_open, *latest_never_initiate_open])
+                cue = cue.with_recent_updates(recent_turns, [*latest_never_store_open, *latest_never_initiate_open])
                 with self._connect() as connection:
                     end_gen_open = owner_generation(connection)
                     end_rev_open = owner_memory_revision(connection)
@@ -550,7 +550,7 @@ class ContextAssembler:
                 for key in ("identity", "goals", "preferences", "threads", "walk_nodes"):
                     graph[key] = [
                         node for node in graph[key] if not cue.contradicts(node["statement"])
-                        and not cue.stale_plan(node["statement"], node["last_seen"])
+                        and not cue.stale_statement(node["statement"], node["last_seen"])
                     ]
                 note = self._render(graph, [], None)
                 if trace is not None:
@@ -584,7 +584,7 @@ class ContextAssembler:
                 }
             never_initiate = self.model.never_initiate_topics()
             never_store = self.model.never_store_topics()
-            cue = cue.with_plan_updates(plan_turns, [*never_store, *never_initiate])
+            cue = cue.with_recent_updates(recent_turns, [*never_store, *never_initiate])
             paused, excluded_sessions = self._withdrawn_sources()
             allowed_sessions = self._session_scope(cue, session_id) if cue.previous_session else None
             with _context_stage("embed"):
@@ -625,7 +625,7 @@ class ContextAssembler:
                 insight = (
                     None
                     if resolution is not None or cue.personal_overview or cue.previous_session or cue.offered is not None
-                    or any(boundary_matches(subject, topic) for subject, _ in cue.closed_plans)
+                    or any(boundary_matches(subject, topic) for _, subject, _ in cue.corrections)
                     else self.insights.next_for_topic(
                         topic,
                         session_id,
@@ -1113,7 +1113,7 @@ class ContextAssembler:
             for node in all_nodes
             if node["status"] not in {"rejected", "superseded", "needs_revalidation"}
             and not (node["status"] == "proposed" and ("node", node["id"]) in paused)
-            and not cue.stale_plan(
+            and not cue.stale_statement(
                 node["statement"], node["last_seen"] if node["status"] == "confirmed"
                 else node.get("latest_source_at") or "",
             )
@@ -1268,7 +1268,7 @@ class ContextAssembler:
 
         def edge_allowed(edge: GraphEdge) -> bool:
             stmt = edge["statement"]
-            if cue.stale_plan(stmt, edge["last_seen"]):
+            if cue.stale_statement(stmt, edge["last_seen"]):
                 return False
             if any(boundary_matches(pattern, stmt) for pattern in blocked_patterns):
                 return False
@@ -1397,7 +1397,7 @@ class ContextAssembler:
                 self.embedder,
             )
             if translated is not None:
-                cue = replace(translated, offered=cue.offered, closed_plans=cue.closed_plans)
+                cue = replace(translated, offered=cue.offered, corrections=cue.corrections)
         limit = min(1, self.budget.max_episodes) if len(cue.terms) == 1 else self.budget.max_episodes
         prior_slots = len(cue.offered or ()) * limit
         original = replace(cue, offered=())

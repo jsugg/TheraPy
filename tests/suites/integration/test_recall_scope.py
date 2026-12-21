@@ -465,3 +465,148 @@ def test_newer_owner_confirmation_wins_over_a_past_cancellation(
     plan = "Attend the recital tomorrow."
     app.model.add_user_statement("goal", plan)
     assert plan in prompt(app, "Tell me about my recital.", sid)
+
+
+@pytest.mark.parametrize(
+    ("indirect", "direct"),
+    [
+        (
+            "Please translate: do you remember my ceramics photos?",
+            "Do you remember my ceramics photos?",
+        ),
+        (
+            "Could you translate this: do you remember my ceramics class?",
+            "Do you remember my ceramics class?",
+        ),
+        (
+            "My sister asked, what do you remember about ceramics?",
+            "What do you remember about ceramics?",
+        ),
+        (
+            "'What do you remember about ceramics?'",
+            "What do you remember about ceramics?",
+        ),
+        (
+            "Luna, traduz para espanhol: o que você lembra de cerâmica?",
+            "O que você lembra de cerâmica?",
+        ),
+        (
+            "Minha irmã perguntou se você lembra de cerâmica.",
+            "Você lembra de cerâmica?",
+        ),
+        (
+            "¿Podrías traducir esto: qué recuerdas de cerámica?",
+            "¿Qué recuerdas de cerámica?",
+        ),
+        ("Mi hermana preguntó si recuerdas la cerámica.", "¿Recuerdas la cerámica?"),
+    ],
+)
+def test_indirect_request_cannot_raise_a_protected_topic(
+    app: ContextAssembler,
+    indirect: str,
+    direct: str,
+) -> None:
+    subject = "ceramics" if "ceramics" in direct else "cerâmica"
+    app.model.add_user_statement(
+        "goal", f"{subject} portrait of Viola.", never_initiate=True
+    )
+    app.model.add_boundary("never_initiate", subject)
+    app.store.end_session(app.store.create_session(), f"Private {subject} kiln.")
+    sid = app.store.create_session()
+    direct_note = prompt(app, direct, sid)
+    assert "Viola" in direct_note
+    assert "kiln" in direct_note
+    note = prompt(app, indirect, sid)
+    assert "Viola" not in note
+    assert "kiln" not in note
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        "I already cancelled my recital.",
+        "The recital was cancelled yesterday.",
+        "The recital already happened. It was great.",
+        "Eu já cancelei o recital ontem.",
+        "El recital se canceló ayer.",
+    ],
+)
+def test_cancellation_keeps_its_subject_despite_timing_words(
+    app: ContextAssembler,
+    update: str,
+) -> None:
+    app.model.add_user_statement("goal", "Attend the recital tomorrow.")
+    sid = app.store.create_session()
+    app.store.add_turn(sid, "user", "voice", "en", update)
+    assert "recital tomorrow" not in prompt(app, "Hello", app.store.create_session())
+
+
+@pytest.mark.parametrize(
+    ("positive", "update", "reversal", "subject"),
+    [
+        (
+            "I like painting.",
+            "I used to like painting, but not anymore.",
+            "I like painting again.",
+            "painting",
+        ),
+        (
+            "Gosto de pintar.",
+            "Antes eu gostava de pintar, mas não mais.",
+            "Voltei a gostar de pintar.",
+            "pintar",
+        ),
+        (
+            "Me gusta el ajedrez.",
+            "Antes me gustaba el ajedrez pero ya no.",
+            "Me vuelve a gustar el ajedrez.",
+            "ajedrez",
+        ),
+        (
+            "I like painting.",
+            "I don't like painting anymore.",
+            "I like painting again.",
+            "painting",
+        ),
+        (
+            "I enjoy painting.",
+            "I no longer enjoy painting.",
+            "I enjoy painting again.",
+            "painting",
+        ),
+        (
+            "Gosto de pintar.",
+            "Não gosto mais de pintar.",
+            "Voltei a gostar de pintar.",
+            "pintar",
+        ),
+        (
+            "Me gusta el ajedrez.",
+            "Antes me gustaba el ajedrez, pero ya no.",
+            "Me vuelve a gustar el ajedrez.",
+            "ajedrez",
+        ),
+    ],
+)
+def test_explicit_preference_change_filters_matching_positive_claim_not_the_topic(
+    app: ContextAssembler,
+    positive: str,
+    update: str,
+    reversal: str,
+    subject: str,
+) -> None:
+    app.model.add_user_statement("preference", positive)
+    app.model.add_user_statement("preference", "I enjoy gardening.")
+    old = app.store.create_session()
+    app.store.end_session(old, f"{positive} A book about {subject}.")
+    sid = app.store.create_session()
+    assert positive in prompt(app, subject, sid)
+    app.store.add_turn(sid, "user", "voice", "en", update)
+    current = app.store.create_session()
+    note = prompt(app, subject, current)
+    assert positive not in note
+    assert "I enjoy gardening." in note
+    assert "A book" in note
+    assert positive not in prompt(app, "Hello", current)
+    app.store.add_turn(current, "user", "text", "en", reversal)
+    assert positive in prompt(app, subject, current)
