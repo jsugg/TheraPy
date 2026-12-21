@@ -4135,7 +4135,8 @@ async def translate_memory(body: MemoryTranslation) -> JSONResponse:
         raise HTTPException(status_code=503, detail="Translation unavailable") from None
     return JSONResponse(
         {"revision": revision, "translations": [
-            {"kind": item.kind, "id": item.id, "statement": text}
+            {"kind": item.kind, "id": item.id, "statement": text or item.statement,
+             **({} if text else {"original": True})}
             for item, text in zip(body.items, translated, strict=True)
         ]},
         headers={"Cache-Control": "no-store"},
