@@ -2,6 +2,20 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-21 — English memories in a translated workspace
+
+The interface could localize labels while each new visit restored English statements. `test_memory_translations.py` and `test_review_queue.py` exercise both shells, recurring consent, quote language, errors, account changes and delayed actions. Check the actual card, graph, relationship, counts and evidence in all three languages at phone widths and on desktop. Reopen through each tab. Verify no requests without consent and no translated wording written to the graph. Change the statement and its timestamp independently before saving or forgetting it in `test_graph_api.py`.
+
+## 2026-12-21 — A remembered assertion lost its scope
+
+`test_distill_evidence.py`, `test_memory_chronology.py` and `test_memory_translation.py` cover attributed speech, fiction, unsupported aliases and changes to qualifiers. Compare original statements, owner quotes, translations and rendered context. Use past, negative and uncertain statements and a real preference in the same session. A rejected claim must not return as an alias or summary.
+
+`test_recall_scope.py` checks session ordering, missing summaries, date scopes, corrections, muted proposals, evidence selection and clipping. Review the provider request and the delivered answer independently. Include same-day sessions, quoted questions and a request for another detail. Check the stored and spoken reply for provider markup. Compare retrieval policies with `evaluate_selection.py` and score synthetic replies blind before changing limits.
+
+## 2026-12-21 — A pending action outlived its permission
+
+`test_outreach.py` changes the chosen topic after a job is claimed. Check the local message, digest and push admission on each device. `test_memory_recovery.py` verifies that a reviewed historical turn cannot leak into the normal retry queue. Interrupt processing, withdraw authorization and verify that undo preserves later owner decisions and unrelated vectors. Never treat a matching transcript as consent.
+
 ## 2026-12-21 — The installed app stayed on Android’s static icon until chat opened
 
 The worker waited for the network and then cached the entire document before returning it. `ui-offline-shell.test.cjs` checks that `/?launch=installed` can paint the verified public shell from the active release, recover after eviction and keep the account check live. On an installed Android app, stall the response headers, then stall the body on the older `/` launch. Look for the TheraPy wordmark and moving halo before chat opens. Repeat with reduced motion and a signed-out account.
