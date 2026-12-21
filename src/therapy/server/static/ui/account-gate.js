@@ -309,6 +309,41 @@
   const hasLock = (account = state) => Boolean(account && (account.pin_set || account.passkeys > 0));
   const installedLaunch = location.search === "?launch=installed" || navigator.standalone ||
     matchMedia("(display-mode: standalone), (display-mode: minimal-ui), (display-mode: fullscreen)").matches;
+
+  // The first CSS animation can run behind the system splash. Count visible frames
+  // in parallel with authentication, before a modal can cover the entire window.
+  function firstPulse() {
+    const launch = document.querySelector(".launch[data-launch=pending]");
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+    if (!launch || !launch.getClientRects().length || reduced.matches) return;
+    return new Promise(resolve => {
+      launch.classList.add("launch-pulse");
+      let elapsed = 0;
+      let last;
+      function reset() {
+        elapsed = 0;
+        last = undefined;
+      }
+      function frame(now) {
+        if (reduced.matches || launch.dataset.launch !== "pending" || elapsed >= 1200) {
+          document.removeEventListener("visibilitychange", reset);
+          launch.classList.remove("launch-pulse");
+          launch.style.removeProperty("--first-pulse");
+          resolve();
+          return;
+        }
+        if (document.visibilityState === "visible") {
+          if (last !== undefined) elapsed += Math.min(now - last, 80);
+          last = now;
+          const phase = Math.min(elapsed / 1200, 1);
+          launch.style.setProperty("--first-pulse", String(Math.sin(Math.PI * phase) ** 2));
+        }
+        requestAnimationFrame(frame);
+      }
+      document.addEventListener("visibilitychange", reset);
+      requestAnimationFrame(frame);
+    });
+  }
   let resolveStartup;
   let startup = installedLaunch && new Promise(resolve => { resolveStartup = resolve; });
 
@@ -815,6 +850,7 @@
 
   const domReady = () => document.readyState !== "loading" ? Promise.resolve() :
     new Promise((resolve) => document.addEventListener("DOMContentLoaded", resolve, { once: true }));
+  const launchPulse = installedLaunch && domReady().then(firstPulse);
 
   async function report(visible, returning) {
     if (!hasLock()) return;
@@ -928,6 +964,11 @@
       tabs?.postMessage("locked");
     }
     if (typeof body.account_id === "string" && body.account_id && !confirmAccount(body.account_id)) return;
+    if (launchPulse) {
+      if (!body.locked) allowPrivateRequests();
+      await launchPulse;
+      if (accountTransition || epoch !== lockEpoch) return;
+    }
     gate.signedIn = true;
     gate.owner = body.owner === true;
     if (gate.owner) {

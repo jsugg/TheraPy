@@ -292,3 +292,77 @@ def test_installed_private_reads_wait_for_account_and_lock(static_page: Page, ou
     page.wait_for_function("window.results", timeout=2000)
     assert page.evaluate("window.results") == expected
     assert sorted(reads) == sorted(expected)
+
+
+def _cold_start(page: Page, width: int) -> None:
+    page.set_viewport_size({"width": width, "height": 800})
+    _installed_page(page)
+    page.add_init_script("""
+      const media = window.matchMedia.bind(window);
+      window.matchMedia = q => q.includes("display-mode: standalone") ? {matches: true} : media(q);
+    """)
+    page.route("**/api/auth/me", lambda route: route.fulfill(json={
+        "mode": "required", "account_id": "qa", "signed_in": True,
+        "pin_set": True, "locked": width in (320, 390),
+    }))
+    page.route("**/api/auth/lock", lambda route: route.fulfill(json={"locked": True}))
+    page.goto(ORIGIN, wait_until="domcontentloaded")
+
+
+@pytest.mark.parametrize("width", [320, 360, 390, 414])
+def test_installed_cold_launch_pulses_before_immediate_pin(static_page: Page, width: int) -> None:
+    page = static_page
+    page.add_init_script("""
+      window.framesBeforePIN = [];
+      function sample(t) {
+        const launch = document.querySelector('.launch');
+        if (document.querySelector('#therapy-lock[open]')) return;
+        if (launch && launch.getClientRects().length && getComputedStyle(launch).visibility === 'visible') {
+          const mic = document.querySelector('#mic');
+          framesBeforePIN.push([t, Number(getComputedStyle(launch, '::before').opacity),
+            mic && getComputedStyle(mic).visibility === 'visible' && mic.getClientRects().length > 0]);
+        }
+        requestAnimationFrame(sample);
+      }
+      requestAnimationFrame(sample);
+    """)
+    _cold_start(page, width)
+    expect(page.locator("#therapy-lock")).to_be_visible(timeout=5000)
+    expect(page.locator("#mic")).to_be_hidden()
+    frames = page.evaluate("framesBeforePIN")
+    assert frames
+    assert frames[-1][0] - frames[0][0] >= 900, frames
+    assert not any(frame[2] for frame in frames)
+    levels = [frame[1] for frame in frames]
+    peak = levels.index(max(levels))
+    assert levels[peak] - max(min(levels[:peak + 1]), min(levels[peak:])) > 0.4, levels
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+def test_installed_pre_pin_halo_pixels(static_page: Page, hidden: bool) -> None:
+    page = static_page
+    # Drive frames separately so a slow screenshot cannot miss the peak.
+    page.clock.install(time=1_700_000_000)
+    page.clock.pause_at(1_700_000_010)
+    if hidden:
+        page.add_init_script("""
+          Object.defineProperty(document, 'visibilityState', {value: 'hidden', configurable: true});
+        """)
+    _cold_start(page, 360)
+    if hidden:
+        page.clock.run_for(2000)
+        page.evaluate("""() => {
+          delete document.visibilityState;
+          document.dispatchEvent(new Event("visibilitychange"));
+        }""")
+    levels: list[float] = []
+    for advance in (64, 560, 544):
+        page.clock.run_for(advance)
+        expect(page.locator(".launch-name")).to_be_visible(timeout=1000)
+        expect(page.locator("#mic")).to_be_hidden()
+        expect(page.locator("#therapy-lock")).to_be_hidden()
+        strip = page.screenshot(clip={"x": 140, "y": 316, "width": 80, "height": 20})
+        levels.append(ImageStat.Stat(Image.open(BytesIO(strip)).convert("L")).mean[0])
+    assert levels[1] - max(levels[0], levels[-1]) > 12, levels
+    page.clock.run_for(200)
+    expect(page.locator("#therapy-lock")).to_be_visible()

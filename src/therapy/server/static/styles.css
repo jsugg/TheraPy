@@ -2979,9 +2979,18 @@ html.focus-active {
   .launch::before { animation: launch-light .72s ease-out both; }
   /* A script failure must still let the splash clear. */
   .launch[data-launch="pending"] { animation: launch-fallback .24s ease-out 12s forwards; }
+  /* Block taps through the splash before the account script installs its cover. */
+  .launch[data-launch="pending"] ~ .app-shell { animation: launch-cover 12s step-end; }
   .launch[data-launch]::before { animation: launch-glow 4s ease-in-out 3; }
   .therapy-covered .launch[data-launch="pending"] { animation: none; }
   .therapy-covered .launch[data-launch="pending"]::before { animation-iteration-count: infinite; }
+  @media (prefers-reduced-motion: no-preference) {
+    .therapy-covered .launch.launch-pulse::before {
+      animation: none;
+      opacity: calc(.38 + .62 * var(--first-pulse, 0));
+      transform: scale(calc(.65 + .65 * var(--first-pulse, 0)));
+    }
+  }
   /* The initial pulse may have run behind the system splash. */
   .launch[data-launch="ready"]::before {
     animation: launch-glow 4s ease-in-out 3, launch-bloom .45s ease-in-out forwards;
@@ -3019,6 +3028,7 @@ html.focus-active {
   100% { opacity: 0; visibility: hidden; }
 }
 @keyframes launch-fallback { to { opacity: 0; visibility: hidden; } }
+@keyframes launch-cover { from { visibility: hidden; } to { visibility: visible; } }
 @keyframes launch-bloom { to { filter: brightness(1.35); } }
 @keyframes launch-light {
   from { opacity: .55; transform: scale(.72); }
