@@ -172,16 +172,15 @@ def test_speaking_again_holds_the_reply_and_its_notices_while_the_upload_is_stuc
     second = str(_promoted(app)[1]["id"])
     app.page.wait_for_timeout(3000)
     during = _reply_audio(app)
-    app.page.wait_for_timeout((SECOND_S - 3 + 0.5) * 1000)
     app.page.wait_for_function(
         """(id) => window.__sentAt.some(({raw}) => {
           const m = JSON.parse(raw);
           return m.type === "user_speaking" && m.turn_id === id && m.active === false;
         })""",
         arg=second,
-        timeout=WAIT_MS,
+        timeout=(SECOND_S - 3) * 1000 + WAIT_MS,
     )
-    released_at = cast(float, app.page.evaluate("() => performance.now()"))
+    second_released = speaking_end_at(app, second)
     after = _reply_audio(app)
     shown_while_speaking = cast("list[float]", app.page.evaluate("() => window.__noticeShown"))
     app.page.wait_for_function(
@@ -200,14 +199,13 @@ def test_speaking_again_holds_the_reply_and_its_notices_while_the_upload_is_stuc
     app.page.wait_for_timeout(300)
     chat_text = cast(str, app.page.evaluate("() => document.getElementById('chat').innerText"))
     ttfa = cast("list[dict[str, object]]", app.page.evaluate("() => window.__ttfa"))
-    second_released = speaking_end_at(app, second)
     speaking = [m for m in _speaking(app) if m["turn_id"] == second]
     onset_at = cast(float, _promoted(app)[1]["at"])
     for route in stuck:
         route.abort()
     evidence = json.dumps(
         {"speaking": speaking, "during": during, "after": after, "ttfa": ttfa,
-         "shown_while_speaking": shown_while_speaking, "overflow": overflow},
+         "shown_while_speaking": shown_while_speaking, "shown_at": shown_at, "overflow": overflow},
         default=str,
     )
     print(f"HANDS_FREE_CONTINUATION {width} {evidence}", flush=True)
@@ -225,7 +223,7 @@ def test_speaking_again_holds_the_reply_and_its_notices_while_the_upload_is_stuc
     assert during == {"muted": True, "volume": 1, "micPressed": "true"}, evidence
     assert after["muted"] is False, evidence
     assert shown_while_speaking == [], evidence
-    assert NOTICE_S * 1000 - 300 <= shown_at - released_at <= (NOTICE_S + 1.5) * 1000, evidence
+    assert NOTICE_S * 1000 - 300 <= shown_at - second_released <= (NOTICE_S + 1.5) * 1000, evidence
     assert "couldn't answer it" not in chat_text, chat_text
     # The first message's reply wait is not settled as failed by the owner going on.
     assert not [

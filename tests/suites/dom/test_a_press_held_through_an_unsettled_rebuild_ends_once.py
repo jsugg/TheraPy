@@ -103,7 +103,7 @@ _ENDED_AS_A_CANCEL = {
     "dock": ["discarded"],
     "captureFailed": 0,
     "noSound": 0,
-    "unsent": 0,
+    "kept": 0,
 }
 
 # The voice events carry no dock gesture: what the dock is told is not theirs to judge.
@@ -257,7 +257,7 @@ def test_a_tap_cancelled_while_the_rebuild_is_pending_shows_nothing_when_it_fail
     app.page.evaluate('() => window.__settleCaptureRebuild(new Error("injected rebuild failure"))')
     outcome = _held_press_outcome(app)
     assert outcome["captureFailed"] == 0, outcome
-    assert outcome["unsent"] == 0, outcome
+    assert outcome["kept"] == 0, outcome
 
 
 def test_an_open_tap_is_handed_to_the_rebuilt_graph(app: AppHarness, producer: str) -> None:
