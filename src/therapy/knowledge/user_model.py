@@ -3107,6 +3107,32 @@ class UserModel:
             return None
         return (_parse_timestamp(seen_at) + timedelta(days=days)).isoformat()
 
+    def _claim_dates(
+        self, row: sqlite3.Row | None, node_type: str | None, now: str,
+        quotes: list[GraphQuote], *, appended: bool,
+    ) -> tuple[str, str, str | None]:
+        first = str(row["first_seen"]) if row is not None else now
+        last = now
+        if appended:
+            # verify_quotes attaches source timestamps, independently of the extractor.
+            dates = [_parse_timestamp(q.get("observed_at", "")).astimezone(UTC) for q in quotes]
+            latest = max(dates)
+            first = min(dates).isoformat()
+            last = latest.isoformat()
+            if row is not None:
+                if row["user_edited"] or row["source"] == "user-stated":
+                    first = str(row["first_seen"])
+                else:
+                    first = min(first, str(row["first_seen"]), key=_parse_timestamp)
+                if latest <= _parse_timestamp(str(row["last_seen"])):
+                    return first, str(row["last_seen"]), row["revalidation_due_at"]
+        due = (
+            self._revalidation_due(node_type, last)
+            if node_type is not None
+            else (_parse_timestamp(last) + timedelta(days=56)).isoformat()
+        )
+        return first, last, due
+
     def upsert_node(
         self,
         type_: str,
@@ -3228,6 +3254,7 @@ class UserModel:
         extractor_version: str,
         evidence_key: str | None,
         direct: bool,
+        appended: bool = False,
     ) -> int | None:
         if self._is_never_store_tx(connection, statement, quotes):
             _record_suppression("node")
@@ -3240,6 +3267,9 @@ class UserModel:
             "SELECT * FROM nodes WHERE type = ? AND statement_key = ?",
             (node_type, normalize_statement(statement)),
         ).fetchone()
+        first, last, due = self._claim_dates(
+            row, node_type, now, quotes, appended=appended,
+        )
         if row is None:
             status = "confirmed" if direct else "observation"
             cursor = connection.execute(
@@ -3257,9 +3287,9 @@ class UserModel:
                     status,
                     source,
                     int(never_initiate),
-                    now,
-                    now,
-                    self._revalidation_due(node_type, now),
+                    first,
+                    last,
+                    due,
                 ),
             )
             if cursor.lastrowid is None:
@@ -3282,16 +3312,17 @@ class UserModel:
             next_never_initiate = int(never_initiate or bool(row["never_initiate"]))
             connection.execute(
                 """
-                UPDATE nodes SET last_seen = ?, never_initiate = ?,
+                UPDATE nodes SET first_seen = ?, last_seen = ?, never_initiate = ?,
                     status = ?, source = ?, revalidation_due_at = ?
                 WHERE id = ?
                 """,
                 (
-                    now,
+                    first,
+                    last,
                     next_never_initiate,
                     status,
                     source_value,
-                    self._revalidation_due(node_type, now),
+                    due,
                     node_id,
                 ),
             )
@@ -3463,6 +3494,7 @@ class UserModel:
         extractor_version: str,
         evidence_key: str | None,
         direct: bool,
+        appended: bool = False,
     ) -> int | None:
         if self._is_never_store_tx(connection, statement, quotes):
             _record_suppression("edge")
@@ -3481,6 +3513,9 @@ class UserModel:
             """,
             (src, dst, edge_type, normalize_statement(statement)),
         ).fetchone()
+        first, last, due = self._claim_dates(
+            row, None, now, quotes, appended=appended,
+        )
         if row is None:
             status = "confirmed" if direct else "observation"
             cursor = connection.execute(
@@ -3499,9 +3534,9 @@ class UserModel:
                     normalize_statement(statement),
                     status,
                     source,
-                    now,
-                    now,
-                    (datetime.now(UTC) + timedelta(days=56)).isoformat(),
+                    first,
+                    last,
+                    due,
                 ),
             )
             if cursor.lastrowid is None:
@@ -3522,14 +3557,15 @@ class UserModel:
             source_value = "user-stated" if direct else str(row["source"])
             connection.execute(
                 """
-                UPDATE edges SET last_seen = ?, status = ?, source = ?,
+                UPDATE edges SET first_seen = ?, last_seen = ?, status = ?, source = ?,
                     revalidation_due_at = ? WHERE id = ?
                 """,
                 (
-                    now,
+                    first,
+                    last,
                     status,
                     source_value,
-                    (datetime.now(UTC) + timedelta(days=56)).isoformat(),
+                    due,
                     edge_id,
                 ),
             )
@@ -3697,6 +3733,7 @@ class UserModel:
                             extractor_version=extractor_version,
                             evidence_key=f"{batch_key}:node:{index}",
                             direct=False,
+                            appended=locked_run["state"] == "succeeded",
                         )
                         if node_id is None:
                             continue
@@ -3785,6 +3822,7 @@ class UserModel:
                             extractor_version=extractor_version,
                             evidence_key=f"{batch_key}:edge:{index}",
                             direct=False,
+                            appended=locked_run["state"] == "succeeded",
                         )
                         if edge_id is not None:
                             edge_ids.append(edge_id)

@@ -269,3 +269,102 @@ def test_timing_correction_keeps_later_recall_dated_even_when_clipped(
             context.assemble("Do you remember my recital?", "next")["note"] or ""
         ).lower()
     )
+
+
+@pytest.mark.parametrize("state", ["new", "edited", "proposed"])
+def test_appended_evidence_uses_each_claims_source_interval_and_preserves_newer_edits(
+    tmp_path: Path, state: str,
+) -> None:
+    import sqlite3
+    from datetime import UTC, datetime, timedelta
+
+    from therapy.memory import MemoryStore
+
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+    sid = store.create_session()
+    earlier = datetime.now(UTC) - timedelta(days=70)
+    later = earlier + timedelta(days=4)
+    reading = "Reads before bed."
+    rest = "Sleeps well."
+    link = "Reading helps sleep."
+    calls: list[list[str]] = []
+
+    async def extract(_transcript: str, observations: list[str]) -> list[distill.RawCandidate]:
+        calls.append(observations)
+        if observations == ["Hello"]:
+            return []
+        return [
+            {"kind": "node", "type": "pattern", "statement": reading,
+             "quotes": ["another book", "reading before bed"]},
+            {"kind": "node", "type": "preference", "statement": rest,
+             "quotes": ["slept well"]},
+            {"kind": "edge", "type": "supports", "src": reading, "dst": rest,
+             "statement": link, "quotes": ["reading before bed"]},
+        ]
+
+    def run() -> distill.DistillResult:
+        return asyncio.run(distill.distill_session(
+            model, store.session_turns(sid), sid, extractor=extract, lease_g=store.session_lease(sid),
+        ))
+
+    store.add_turn(sid, "user", "voice", "en", "Hello", pending_observation=True)
+    model.drain_pending_turn_observations()
+    first = run()
+    saved = None
+    relation = None
+    if state != "new":
+        dst = model.add_user_statement("preference", rest)
+        assert dst is not None
+        if state == "edited":
+            src = model.upsert_node("pattern", "Old wording.")
+            assert src is not None
+            assert model.edit_node(src, statement=reading, never_initiate=True)
+            edge_id = model.upsert_edge(src, dst, "supports", statement="Earlier wording.")
+            assert edge_id is not None
+            assert model.edit_edge(edge_id, statement=link)
+        else:
+            src = edge_id = None
+            for session_id in ("one", "two", "three"):
+                src = model.upsert_node("pattern", reading, session_id=session_id)
+                assert src is not None
+                edge_id = model.upsert_edge(src, dst, "supports", statement=link, session_id=session_id)
+            assert src is not None
+            assert edge_id is not None
+            assert model.propose(src)
+            assert model.propose_edge(edge_id)
+        saved = model.get_node(src)
+        relation = model.get_edge(edge_id)
+    texts = ["I like reading before bed and slept well.", "I started another book."]
+    for text, when in zip(texts, (earlier, later), strict=True):
+        tid = store.add_turn(sid, "user", "voice", "en", text, pending_observation=True)
+        with sqlite3.connect(tmp_path / "therapy-v2.db") as db:
+            db.execute("UPDATE turns SET ts = ? WHERE id = ?", (when.isoformat(), tid))
+    model.drain_pending_turn_observations()
+    store.end_session(sid, "Reading")
+    assert run().run_id == run().run_id == first.run_id
+    assert calls == [["Hello"], texts]
+    by_statement = {n["statement"]: n for n in model.nodes()}
+    node = by_statement[reading]
+    [edge] = model.edges()
+    assert {q.get("observed_at") for q in node["quotes"]} == {earlier.isoformat(), later.isoformat()}
+    assert [q.get("observed_at") for q in edge["quotes"]] == [earlier.isoformat()]
+    if state != "new":
+        assert saved is not None
+        assert relation is not None
+        assert node["never_initiate"] == saved["never_initiate"]
+        for key in ("last_seen", "revalidation_due_at", "status", "source", "user_edited"):
+            assert node[key] == saved[key]
+            assert edge[key] == relation[key]
+        if state == "edited":
+            assert node["first_seen"] == saved["first_seen"]
+            assert edge["first_seen"] == relation["first_seen"]
+        else:
+            assert node["first_seen"] == edge["first_seen"] == earlier.isoformat()
+    else:
+        assert node["first_seen"] == edge["first_seen"] == edge["last_seen"] == earlier.isoformat()
+        assert node["last_seen"] == later.isoformat()
+        assert by_statement[rest]["last_seen"] == earlier.isoformat()
+        assert node["revalidation_due_at"] == (later + timedelta(days=56)).isoformat()
+        assert edge["revalidation_due_at"] == (earlier + timedelta(days=56)).isoformat()
+        assert node["status"] == edge["status"] == "needs_revalidation"
