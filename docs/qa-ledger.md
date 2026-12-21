@@ -10,6 +10,10 @@ The interface could localize labels while each new visit restored English statem
 
 `test_memory_translation_cache.py` checks provider calls across visits, concurrent devices, changed wording and account switches. Toggle between translations and originals, reopen with automatic translation on, then opt out. Compare provider usage with the original graph and quotes. Cancel during reservation, add a storage restriction during a mixed batch, restore an archive and forget the claim. Each should leave no stale translation.
 
+## 2026-12-21 — Restoring an open conversation
+
+In `test_a_delta_read_sees_what_changed_under_it.py`, restore while a history request is in flight. Reuse an ID with changed text and remove a reply. Release the old response last and compare the rendered transcript with a fresh load. In `test_a_turn_costs_the_page_only_what_changed.py`, check out-of-order voice arrivals for both visible order and repeated scans of the whole conversation.
+
 ## 2026-12-21 — Ended conversation marked Active again
 
 The first refresh hid Active, but reopening the drawer read a null end time while the server finished saving. In `test_sessions.py`, tap End on both live and idle rows, reopen twice before the write, and check the badge, End button and next send. Verify that another active row stays usable and an explicit resume wins even if history stalls. Check the stored end time separately on staging.

@@ -275,6 +275,14 @@ def test_a_new_owner_generation_gets_a_full_read_and_the_same_page(
     text_exchange(store, SESSION, "before", "before reply")
     before = store.session_transcript(SESSION)[-1]
     land(app, [], [cast(int, before["id"])])
+    text_exchange(store, SESSION, "waiting", "obsolete reply")
+    waiting = store.session_transcript(SESSION)[-1]
+    app.page.evaluate("forgetConversationReads()")
+    backend.hold_next = 1
+    _land_without_waiting(app, [cast(int, waiting["id"])])
+    assert backend.held
+    assert not backend.reads[-1].delta
+    app.page.evaluate(READ_AND_APPLY_INTAKES, SESSION)
     with closing(sqlite3.connect(Path(store.data_dir) / "therapy-v2.db")) as connection, connection:
         connection.execute(
             "CREATE TABLE IF NOT EXISTS owner_restore_generation "
@@ -285,11 +293,18 @@ def test_a_new_owner_generation_gets_a_full_read_and_the_same_page(
             "ON CONFLICT(id) DO UPDATE SET token = excluded.token",
             ("0123456789abcdef0123456789abcdef",),
         )
+        connection.execute("UPDATE turns SET text='replacement reply' WHERE id=?", (before["id"],))
+        connection.execute("DELETE FROM turns WHERE id=?", (waiting["id"],))
     text_exchange(store, SESSION, "after", "after reply")
     after = store.session_transcript(SESSION)[-1]
     land(app, [], [cast(int, after["id"])])
 
     assert backend.reads[-1].delta is False, backend.reads[-1]
+    assert backend.reads[-1].query.get("after")
+    expect(app.page.locator("#chat")).to_contain_text("replacement reply")
+    with app.page.expect_console_message(lambda msg: "[landing] boot:incarnation:9:held " in msg.text):
+        release_held(backend)
+    expect(app.page.locator("#chat")).not_to_contain_text("obsolete reply")
     _draw_everything(app, store)
     matches_reload(app, backend)
 

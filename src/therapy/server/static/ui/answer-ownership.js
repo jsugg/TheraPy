@@ -103,6 +103,8 @@ function forgetConversationReads() {
 }
 
 async function readConversationChanges(sessionId, { turns = [], intakes = [], ...init } = {}) {
+  const generation = activeTranscriptGeneration;
+  const view = conversationViewGeneration;
   const reads = conversationReads?.sessionId === sessionId ? conversationReads : null;
   const query = new URLSearchParams();
   const unsettled = [];
@@ -126,6 +128,16 @@ async function readConversationChanges(sessionId, { turns = [], intakes = [], ..
   }
   const path = `/api/sessions/${encodeURIComponent(sessionId)}`;
   const detail = await api(reads?.cursor ? `${path}?${query}` : path, init);
+  if (openSessionId === sessionId && activeTranscriptGeneration && detail.owner_generation
+      && detail.owner_generation !== activeTranscriptGeneration) {
+    // A restore can reuse turn IDs. Only a full read from the current view may replace its rows.
+    if (detail.delta || view !== conversationViewGeneration || generation !== activeTranscriptGeneration) {
+      throw new DOMException("Transcript read superseded", "AbortError");
+    }
+    repliesAwaitingVoice.clear();
+    replaceAuthoritativeTranscript(sessionId, detail.turns, detail.owner_generation,
+      detail.session?.persona, detail.voice_intakes || [], detail.publication_watermark);
+  }
   noteConversationRead(sessionId, detail);
   if (openSessionId === sessionId) {
     if (unsettled.length) settleDrawnRows(detail.turns, new Set(unsettled));
@@ -573,8 +585,6 @@ function reconcileCanonicalVoiceTurns(turns) {
             for (let node = before?.nextSibling; node; node = node.nextSibling) appended.push(node);
             sentAt.replaceWith(...appended);
           }
-        } else if (typeof placeSettledTranscript === "function") {
-          placeSettledTranscript(message, null, turn.presentation_seq);
         }
         sentAt?.remove();
       } else if (turn.role === "user") {

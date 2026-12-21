@@ -411,3 +411,23 @@ def test_merging_a_turn_does_not_walk_the_conversation(app: AppHarness) -> None:
 
     print(f"MERGE_ONTO 100={small:.4f}ms 3200={large:.4f}ms")
     assert large <= max(3 * small, small + 0.3), (small, large)
+
+
+def test_new_voice_rows_keep_their_order_without_rescanning_the_chat(app: AppHarness) -> None:
+    result = app.page.evaluate("""() => {
+      setOpenSession('voice-session');
+      const row = id => ({id, session_id: openSessionId, presentation_seq: id, role: 'user',
+        client_turn_id: 'recording-' + id, text: 'words ' + id, language: 'en', modality: 'voice'});
+      for (let id = 1; id <= 100; id++) addMessage('user', 'words ' + id, 'en', row(id));
+      const nodes = chat.childNodes;
+      let scans = 0;
+      Object.defineProperty(chat, 'childNodes', {configurable: true, get() { scans++; return nodes; }});
+      try {
+        reconcileCanonicalVoiceTurns([row(102), row(101), row(103)]);
+      } finally {
+        delete chat.childNodes;
+      }
+      return {scans, ids: [...chat.querySelectorAll('.msg')].map(node => Number(node.dataset.turnId))};
+    }""")
+    assert result["ids"] == list(range(1, 104))
+    assert result["scans"] == 0
