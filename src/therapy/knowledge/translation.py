@@ -62,7 +62,7 @@ async def translate_statements(
         value = cast(dict[str, object], result)[key]
         if not isinstance(value, str) or not value.strip() or len(value) > 6_000:
             raise ValueError("Invalid translation")
-        if translation_conflict(numbered[key], value):
+        if translation_conflict(numbered[key], value, language):
             raise ValueError("Translation changed a protected detail")
         answers.append(value.strip())
     return view, answers

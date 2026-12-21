@@ -117,6 +117,8 @@ def test_translation_does_not_overwrite_a_claim_or_its_evidence(app: AppHarness)
     expect(page.locator(".toast .undo")).not_to_be_visible()
     item.locator(".claim-decide button").first.click()
     expect(page.locator(".sheet.show")).to_contain_text(_ORIGINAL, timeout=1700)
+    expect(page.locator(".sheet.show .sub")).to_have_text(f"{_ORIGINAL}\n\nTradução por IA\n{text}")
+    app.screenshot("memory-bilingual-save", ".sheet.show")
     with page.expect_request("**" + path + "/review") as sent:
         page.locator('.sheet.show .opt[data-id="confirm"]').click()
     assert sent.value.post_data_json == {
@@ -410,6 +412,7 @@ def test_review_translated_reflection_checks_original_before_save(app: AppHarnes
     expect(item.locator(".claim-translation")).to_be_visible()
     item.locator(".item-actions button").first.click()
     expect(page.locator(".sheet.show")).to_contain_text(_ORIGINAL)
+    expect(page.locator(".sheet.show .sub")).to_contain_text("Eu restauro relógios.")
     page.locator('.sheet.show .opt[data-id="confirm"]').click()
     expect(page.locator(".toast .undo")).to_be_visible()
     if change == "none":

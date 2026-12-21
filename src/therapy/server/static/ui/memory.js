@@ -133,8 +133,12 @@
     const active = view;
     if (!active) return false;
     if (!active.failed && !active.show) return true;
+    const translated = active.show && active.translations.get(claim);
+    const subtitle = translated
+      ? [claim.statement, "", I18n.t("translatedLabel"), translated].join("\n")
+      : claim.statement;
     const choice = await Sheet.open({
-      title: I18n.t("originalToSave"), subtitle: claim.statement,
+      title: I18n.t("originalToSave"), subtitle,
       options: [{ id: "confirm", label: I18n.t("confirm"), description: I18n.t("originalNotice") }],
       cancelLabel: I18n.t("cancel"),
     });

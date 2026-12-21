@@ -40,11 +40,26 @@ def lost_qualifier(source: str, rendered: str) -> bool:
     return any(pattern.search(source) and not pattern.search(rendered) for pattern in (_PAST, _POSSIBLE))
 
 
-def translation_conflict(source: str, rendered: str) -> bool:
+def standalone_no(text: str, language: str) -> bool:
+    """Portuguese 'no' contracts 'em o'. Stored owner edits may lack a language tag."""
+    code = language.casefold().split("-")[0]
+    if code == "pt":
+        return False
+    if code not in {"es", "en"}:
+        text = re.sub(
+            r"\bno\s+(?:domingo|s[áa]bado|fim|in[ií]cio|dia|ano|m[eê]s|trabalho|"
+            r"escrit[oó]rio|parque|Brasil|Porto|Rio|futuro|passado|momento)\b", "", text, flags=re.I,
+        )
+    return bool(re.search(r"\bno\b", text, re.I))
+
+
+def translation_conflict(source: str, rendered: str, language: str = "") -> bool:
     """Reject readily detectable changes without sending evidence to another model."""
     if lost_qualifier(source, rendered):
         return True
-    if bool(_NEGATION.search(source)) != bool(_NEGATION.search(rendered)):
+    original_negative = bool(_NEGATION.search(source)) or standalone_no(source, "")
+    rendered_negative = bool(_NEGATION.search(rendered)) or standalone_no(rendered, language)
+    if original_negative != rendered_negative:
         return True
     if sorted(re.findall(r"\d+", source)) != sorted(re.findall(r"\d+", rendered)):
         return True

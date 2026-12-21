@@ -12,6 +12,8 @@ The interface could localize labels while each new visit restored English statem
 
 `test_recall_scope.py` checks session ordering, missing summaries, date scopes, corrections, muted proposals, evidence selection and clipping. Review the provider request and the delivered answer independently. Include same-day sessions, quoted questions and a request for another detail. Check the stored and spoken reply for provider markup. Compare retrieval policies with `evaluate_selection.py` and score synthetic replies blind before changing limits.
 
+The second pass caught Spanish “No pinto” becoming a positive statement and a relative’s goal becoming the owner’s. Include an omitted negative in the quote, Portuguese “no” as a preposition, and a genuine family goal. In both shells read the translated and stored wording together in the final confirmation dialog. Inspect the actual prompt for a protected topic inside a request for translation or reported speech, then ask directly. Reopen after retiring a preference and check that unrelated history survives.
+
 ## 2026-12-21 — A pending action outlived its permission
 
 `test_outreach.py` changes the chosen topic after a job is claimed. Check the local message, digest and push admission on each device. `test_memory_recovery.py` verifies that a reviewed historical turn cannot leak into the normal retry queue. Interrupt processing, withdraw authorization and verify that undo preserves later owner decisions and unrelated vectors. Never treat a matching transcript as consent.

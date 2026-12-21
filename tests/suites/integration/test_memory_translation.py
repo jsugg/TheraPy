@@ -162,6 +162,11 @@ def test_edit_to_previous_batch_invalidates_the_whole_view(
 
 
 @pytest.mark.parametrize(("original", "unsafe", "safe", "language"), [
+    ("No pinto los domingos.", "I paint on Sundays.", "I don't paint on Sundays.", "en"),
+    ("I paint on Sundays.", "No pinto los domingos.", "Pinto los domingos.", "es"),
+    ("I have no children.", "Tenho filhos.", "Não tenho filhos.", "pt"),
+    ("Pinto no domingo.", "I don't paint on Sunday.", "I paint on Sunday.", "en"),
+    ("I live in Brazil.", "Não moro no Brasil.", "Moro no Brasil.", "pt"),
     ("I no longer enjoy painting.", "Eu gosto de pintar.", "Já não gosto de pintar.", "pt"),
     ("Ya no quiero correr.", "I want to run.", "I no longer want to run.", "en"),
     ("Não gosto de correr.", "Me gusta correr.", "No me gusta correr.", "es"),
