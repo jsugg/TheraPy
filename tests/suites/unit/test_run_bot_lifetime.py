@@ -32,6 +32,13 @@ def test_finished_bot_releases_its_session_objects(
     closing_sessions: list[str] = []
     assembler_init = pipeline.ContextAssembler.__init__
     display_init = pipeline._OrderedAnswerDisplay.__init__  # pyright: ignore[reportPrivateUsage]
+    opening_init = pipeline._OpeningMemoryNote.__init__  # pyright: ignore[reportPrivateUsage]
+    queued_recalls: list[object] = []
+
+    def opening(self: object, assemble: object, topic: str, session_id: str) -> None:
+        # Cancellation of the future does not dequeue the executor's callable.
+        queued_recalls.append(assemble)
+        cast(Callable[..., None], opening_init)(self, assemble, topic, session_id)
 
     def assembler(self: pipeline.ContextAssembler, *args: object, **kwargs: object) -> None:
         cast(Callable[..., None], assembler_init)(self, *args, **kwargs)
@@ -101,6 +108,7 @@ def test_finished_bot_releases_its_session_objects(
     monkeypatch.setattr(pipeline, "_DurableCommit", ObservedCommit)
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setattr(pipeline.ContextAssembler, "__init__", assembler)
+    monkeypatch.setattr(pipeline._OpeningMemoryNote, "__init__", opening)  # pyright: ignore[reportPrivateUsage]
     monkeypatch.setattr(pipeline._OrderedAnswerDisplay, "__init__", display)  # pyright: ignore[reportPrivateUsage]
     monkeypatch.setattr(pipeline, "SmallWebRTCTransport", Transport)
     monkeypatch.setattr(pipeline, "WorkerRunner", Runner)
@@ -121,6 +129,7 @@ def test_finished_bot_releases_its_session_objects(
         asyncio.get_running_loop().call_soon(checkpoint.set_result, None)
         await checkpoint
         gc.collect(generation)
+        assert len(queued_recalls) == 1
         assert set(references) == ({"assembler", "display"} if exit_mode == "build-failed" else {"assembler", "display", "commit"})
         assert {name for name, reference in references.items() if reference() is not None} == set()
         assert all(not pipeline.live.is_active(session_id) for session_id in closing_sessions)

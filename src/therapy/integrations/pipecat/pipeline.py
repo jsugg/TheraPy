@@ -20642,10 +20642,13 @@ async def run_bot(
 
     def _assemble_opening_memory(topic: str, sid: str) -> TurnContext:
         nonlocal opening_memory_revision
+        assembler = assembler_ref()
+        if assembler is None:
+            raise asyncio.CancelledError
         rev_before = _memory_privacy_revision()
         recall_generation = str(rev_before[0])
         with deferred_insight_delivery(expected_generation=recall_generation):
-            turn_context = context_assembler.assemble(topic, sid)
+            turn_context = assembler.assemble(topic, sid)
         rev_after = _memory_privacy_revision()
         opening_memory_revision = rev_after if rev_after == rev_before else None
         pending_opening_insight[:] = [
