@@ -57,6 +57,31 @@ def _barge(app: AppHarness, active: bool) -> None:
     )
 
 
+def test_a_silent_peer_does_not_turn_the_first_utterance_into_a_barge_in(
+    app: AppHarness,
+) -> None:
+    _live(app)
+    p = app.page
+    p.evaluate("() => window.__rtc.deliverReplyTrack()")
+    p.wait_for_function("() => !botAudio.paused && !botAudioIsAudible()")
+    p.locator("#hands-free").click()
+    p.wait_for_function("() => !pushToTalk && !botAudio.muted")
+    p.locator("#speaker").click()
+    p.locator("#speaker").click()
+    p.wait_for_function("() => !botAudio.muted")
+    _barge(app, True)
+    p.wait_for_timeout(200)
+    assert p.evaluate("() => botAudio.volume") == 1
+    assert not _policies(app)[-1]["replyPlaying"]
+
+    app.receive({"type": "presence", "state": "speaking"})
+    p.wait_for_function("() => replyPlaying")
+    _barge(app, True)
+    _volume(app, 0.25)
+    app.receive({"type": "presence", "state": "listening"})
+    _volume(app, 1)
+
+
 def test_the_worker_hears_when_a_reply_plays_and_a_candidate_ducks_it(
     app: AppHarness,
 ) -> None:

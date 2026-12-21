@@ -117,6 +117,7 @@ def stub_check_ins(
     }
     app.api["/api/research"] = {"documents": []}
     app.api["/api/sessions"] = {"sessions": []}
+    app.api["/api/push/public-key"] = {"public_key": "B" + "A" * 86}
     app.api["/api/proactivity"] = {
         "channels": channels if channels is not None else [_channel()],
     }

@@ -168,3 +168,15 @@ def test_memory_access_answer_distinguishes_this_turn_from_saved_history() -> No
         assert "selected context can change each turn" in prompt
         assert "cannot inspect the full memory store" in prompt
         assert "Do not infer that memory is empty or broken" in prompt
+
+
+def test_recall_answers_the_question_without_an_automatic_memory_disclaimer() -> None:
+    for persona in ("luna", "nico"):
+        prompt = " ".join(build_system_prompt(persona).split())
+        assert "If asked about memory, explain" not in prompt
+        assert "lead with the supported details" in prompt
+        assert "Treat unconfirmed observations as tentative" in prompt
+        assert "does not tell you whether the user said it" in prompt
+        assert "Explain memory limits briefly only when asked how memory works" in prompt
+        assert "or when needed to clarify a discrepancy" in prompt
+        assert "If nothing fits, say so briefly for this request" in prompt

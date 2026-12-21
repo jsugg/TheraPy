@@ -2,6 +2,34 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-21 — Allowing notifications left a dead button
+
+The app requested permission before checking whether the server supported push. A gateway refusal left the button unchanged. `test_push_registration.py` exercises both shells with a refused public key, a granted permission without a subscription, failed registration, retry and reopen. Review the actual staging gateway response, the message in each language and the separate check-in schedule.
+
+## 2026-12-21 — A silent connection made hands-free miss quiet speech
+
+After mute and unmute, a silent incoming track raised the microphone threshold used for interruptions. `test_handsfree_reply_ducking.py` checks the volume and capture policy on silence and actual speaking presence. Review a quiet first utterance, interrupt a playing reply, then compare the live recording with one deliberate replay.
+
+## 2026-12-21 — Opening history before the first connection showed an empty list
+
+The previous check started with a session ID already assigned. `test_sessions.py` now opens the drawer in the same frame as Send on a fresh connection. Review the title and connecting status before assignment, then one active row with End after acceptance, even when the history request stalls. Check a refused message and a change of account too.
+
+## 2026-12-21 — A remembered fact disappeared in Portuguese
+
+The owner said “violino” but the stored observation said “violin”. The topic filter discarded it even with a strong embedding score. `test_recall_source_language.py` checks what reaches the model after reopening, including unrelated claims, privacy boundaries, edits and time limits. Review a specific question, an overview and a follow-up in the original language. Verify the answer against the supplied facts without sending source quotes to the model.
+
+## 2026-12-21 — Replies kept opening with the same reassurance
+
+Two instructions required validation before answering even a direct request. `test_reply_framing.py` checks the assembled guidance for repeated openings, brevity and supportive replies. Review several consecutive turns in Portuguese and Spanish, including a request for one line, a correction and a new expression of distress.
+
+## 2026-12-21 — A follow-up repeated the same memories
+
+Asking for another detail could repeat the same two observations. Asking about events before the last conversation could retrieve that conversation itself. `test_recall_followup.py` inspects the model input in English, Portuguese and Spanish. Review first and later requests, paraphrases, partially mentioned summaries, topic changes and exhausted results. Compare the supplied evidence with the spoken answer separately. Ranking can estimate what was offered, but cannot establish what was said.
+
+## 2026-12-21 — Queued extraction sent a revoked source in rehearsal
+
+A privacy change during the background wait prevented a write but the request still reached a mocked transport. `test_distill_dispatch.py` counts outbound requests and inspects their content after source, owner, lease, consent and privacy changes. Review the first send and retry separately on direct, routed and protected paths. An unchanged session should process the new turn once.
+
 ## 2026-12-21 — The first turn disappeared from an open conversation list
 
 The first message could appear before the server listed its conversation. The open drawer kept that earlier response even after the assistant replied. `test_sessions.py` checks the current row by ID at 320–414 px, delayed text and voice, a stalled read and a refused send. Review both shells immediately after sending, after the reply and after returning from another app. Check that only the live peer can supply the new row and the stored title replaces it without a duplicate.

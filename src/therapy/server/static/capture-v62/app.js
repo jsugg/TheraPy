@@ -1973,8 +1973,9 @@ let replyDuckRamp = null;
 let bargeInConfirmed = false;
 
 function syncReplyPlaying() {
+  const silentPeer = Boolean(botAudio.srcObject && !botAudioIsAudible());
   const playing = Boolean(speakerOverride && !botAudio.muted
-    && (Turn.state === Turn.STATES.ANSWERING || window.Companion?.isPlaying?.()));
+    && (Turn.state === Turn.STATES.ANSWERING || window.Companion?.isPlaying?.({ silentPeer })));
   if (playing === replyPlaying) return;
   replyPlaying = playing;
   bargeInConfirmed = false;
@@ -10379,66 +10380,7 @@ function renderUpcoming(jobs) {
   root.appendChild(actions);
 }
 
-// Push as a consequence rather than a bare switch — and the button and its
-// consequence line are one state, not two. Both are painted from the same live
-// subscription check, so they can never disagree: the owner-seen bug was the
-// button reading "enabled" over a caption still saying "off", because the click
-// updated only the button and the load-time check only the caption. Off until a
-// live subscription proves otherwise, so the default paint is honest before the
-// async check resolves and a browser without push stays off. The `data-i18n` key
-// moves with the text so a later language switch re-applies the *current* state
-// rather than the markup's default.
-// Whether this browser can be offered push at all, and if not, why. The reasons
-// are kept apart because each has a different remedy: a browser without the
-// Push API (iOS and iPadOS before 16.4, desktop browsers that lack it) gives the
-// owner nothing to change, an iPhone or iPad browser tab gets push once TheraPy
-// is added to the Home Screen, and a refused permission has a setting behind it.
-// One shared "unavailable" sends each group to the wrong remedy.
-function pushAvailability() {
-  if (!("serviceWorker" in navigator) || !("PushManager" in window) || typeof Notification === "undefined") {
-    return isAppleMobile() && !isHomeScreenApp() ? "home-screen" : "unsupported";
-  }
-  if (Notification.permission === "denied") return "blocked";
-  return "available";
-}
-
-// iPadOS Safari reports a Mac user agent; only its touch points give it away.
-function isAppleMobile() {
-  return /iPhone|iPad|iPod/i.test(navigator.userAgent)
-    || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-}
-
-// Chrome on iOS keeps Share in its address bar, not behind Safari's ⋯. Its
-// desktop-mode UA on iPad is a Mac one that still carries CriOS.
-function isAppleMobileChrome() {
-  return isAppleMobile() && /CriOS/i.test(navigator.userAgent);
-}
-
-// Apple offers Web Push only to a web app opened from the Home Screen.
-function isHomeScreenApp() {
-  return navigator.standalone === true || Boolean(window.matchMedia?.("(display-mode: standalone)").matches);
-}
-
-// on, off, blocked or unsupported: one answer for the menu row and the panel.
-let lastPushState = null;
-async function pushState() {
-  const availability = pushAvailability();
-  if (availability !== "available") return (lastPushState = availability);
-  try {
-    const registration = await navigator.serviceWorker.getRegistration();
-    const subscription = registration ? await registration.pushManager.getSubscription() : null;
-    return (lastPushState = subscription ? "on" : "off");
-  } catch {
-    return (lastPushState = "off");
-  }
-}
-void pushState();
-
-// The menu opens at once, so it reads the last answer rather than waiting for one.
-function knownPushState() {
-  const availability = pushAvailability();
-  return availability === "available" ? lastPushState === "on" ? "on" : "off" : availability;
-}
+const { renderPushState, knownPushState, PUSH_STATE_KEYS } = MemorySurface.bindPushSettings(api);
 
 // Push lives at the top of check-ins; the menu row goes straight to it.
 function openPushSettings() {
@@ -10447,60 +10389,6 @@ function openPushSettings() {
   const panel = $("push-panel");
   panel?.scrollIntoView({ block: "start" });
   $("push-subscribe")?.focus({ preventScroll: true });
-}
-
-const PUSH_STATE_KEYS = {
-  on: "pushStateOn", off: "pushStateOff", blocked: "pushStateBlocked", unsupported: "pushStateUnavailable",
-  "home-screen": "pushStateHomeScreen",
-};
-
-const PUSH_UNAVAILABLE_KEYS = {
-  blocked: ["pushBlocked", "pushBlockedConsequence"],
-  unsupported: ["pushUnavailable", "pushUnsupportedConsequence"],
-  "home-screen": ["pushAddToHomeScreen", "pushHomeScreenConsequence"],
-};
-
-async function renderPushState() {
-  const button = $("push-subscribe");
-  const caption = $("push-consequence");
-  const panel = $("push-panel");
-  const pill = $("push-state");
-  const mark = (state) => {
-    if (panel) panel.dataset.state = state;
-    $("push-unsubscribe").hidden = state !== "on";
-    $("push-recheck").hidden = state !== "blocked";
-    if (pill) {
-      pill.dataset.i18n = PUSH_STATE_KEYS[state];
-      pill.textContent = I18n.t(PUSH_STATE_KEYS[state]);
-    }
-  };
-  const paint = (buttonKey, captionKey, offerable) => {
-    if (button) {
-      button.dataset.i18n = buttonKey;
-      button.textContent = I18n.t(buttonKey);
-      // Disabled rather than removed: a control that vanishes reads as a bug in
-      // the page, and the sentence beside it is the part that does the work.
-      button.disabled = !offerable;
-    }
-    if (caption) {
-      caption.dataset.i18n = captionKey;
-      caption.textContent = I18n.t(captionKey);
-    }
-  };
-  const availability = pushAvailability();
-  if (availability !== "available") {
-    const [buttonKey, captionKey] = PUSH_UNAVAILABLE_KEYS[availability];
-    const chrome = availability === "home-screen" && isAppleMobileChrome();
-    paint(buttonKey, chrome ? "pushHomeScreenChromeConsequence" : captionKey, false);
-    mark(availability);
-    return;
-  }
-  paint("enablePush", "pushOffConsequence", true);
-  mark("off");
-  if (await pushState() === "on") {
-    paint("pushEnabled", "pushOnConsequence", true);
-    mark("on");
-  }
 }
 
 // Cadence is one control with three states, not an on/off switch beside a
@@ -10703,11 +10591,11 @@ async function loadProactivity() {
     api("/api/proactivity/in-app?consume=true"),
     api("/api/proactivity/digests"),
     api("/api/proactivity/jobs"),
+    renderPushState(),
   ]);
   renderProactivity(settings.channels || []);
   renderUpcoming(ledger.jobs || []);
   renderPastCheckIns(ledger.jobs || []);
-  void renderPushState();
   const messages = $("in-app-outreach"); messages.replaceChildren();
   for (const message of outreach.messages || []) {
     messages.appendChild(textElement("p", message.message, "outreach-message"));
@@ -10721,12 +10609,6 @@ async function loadProactivity() {
   }
 }
 
-function urlBase64ToUint8Array(value) {
-  const padding = "=".repeat((4 - value.length % 4) % 4);
-  const raw = atob((value + padding).replace(/-/g, "+").replace(/_/g, "/"));
-  return Uint8Array.from([...raw].map((character) => character.charCodeAt(0)));
-}
-
 for (const input of [$("research-file"), $("data-restore-file")]) {
   input.addEventListener("change", () => {
     input.closest("label").dataset.file = input.files?.[0]?.name || "";
@@ -10734,68 +10616,6 @@ for (const input of [$("research-file"), $("data-restore-file")]) {
 }
 $("research-file").addEventListener("change", (event) => {
   $("research-upload").querySelector("button[type='submit']").disabled = !event.target.files?.length;
-});
-
-$("push-subscribe").addEventListener("click", async () => {
-  // Re-read at the press rather than trusted from the last paint: a permission
-  // can be revoked from browser UI while this page stays open, and throwing here
-  // is not a way to tell anyone — an async handler's throw becomes an unhandled
-  // rejection nobody sees, leaving an inviting button that silently does nothing.
-  // Repainting says what happened, in words, where the owner is already looking.
-  if (pushAvailability() !== "available") {
-    await renderPushState();
-    return;
-  }
-  const permission = await Notification.requestPermission();
-  if (permission !== "granted") {
-    // Refused, or dismissed: both leave the offer standing today. Repainting
-    // resolves it either way — to "blocked" when they said no, back to the plain
-    // off state when they closed the prompt without answering.
-    await renderPushState();
-    return;
-  }
-  const registration = await navigator.serviceWorker.ready;
-  const { public_key: publicKey } = await api("/api/push/public-key");
-  const subscription = await registration.pushManager.subscribe({
-    userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(publicKey),
-  });
-  const serialized = subscription.toJSON();
-  await api("/api/push/subscriptions", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      endpoint: serialized.endpoint, p256dh: serialized.keys.p256dh,
-      auth: serialized.keys.auth,
-    }),
-  });
-  await renderPushState();
-});
-
-// Allowed in the browser's settings while this page stayed open.
-$("push-recheck").addEventListener("click", () => { void renderPushState(); });
-
-// The server files a subscription under the SHA-256 of its endpoint, so turning
-// push off needs no id kept from when it was turned on.
-$("push-unsubscribe").addEventListener("click", async () => {
-  const button = $("push-unsubscribe");
-  button.disabled = true;
-  try {
-    const registration = await navigator.serviceWorker.getRegistration();
-    const subscription = registration ? await registration.pushManager.getSubscription() : null;
-    if (subscription) {
-      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(subscription.endpoint));
-      const id = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-      await api(`/api/push/subscriptions/${id}`, { method: "DELETE" }).catch((error) => {
-        if (error.status !== 404) throw error;
-      });
-      await subscription.unsubscribe();
-    }
-  } catch (error) {
-    console.error("[push turn off failed]", error);
-    Toast.show({ message: I18n.t("requestFailed"), duration: 6000, noticeKey: "request-failed" });
-  } finally {
-    button.disabled = false;
-    await renderPushState();
-  }
 });
 
 // How much it knows, and the one number that asks for action. A returning

@@ -14,7 +14,12 @@ import pytest
 from playwright.sync_api import Route
 
 from tests.suites.dom.harness import AppHarness
-from tests.suites.dom.ramp_microphone import go_live, open_ramp_microphone, wire_turns
+from tests.suites.dom.ramp_microphone import (
+    go_live,
+    open_ramp_microphone,
+    wait_for_phase,
+    wire_turns,
+)
 from therapy.server.browser_headers import SECURITY_HEADERS
 
 pytestmark = [pytest.mark.dom, pytest.mark.neural_vad]
@@ -153,3 +158,35 @@ def test_hands_free_loads_the_vad_and_opens_only_on_speech(app: AppHarness) -> N
         if "content security policy" in str(m["text"]).lower()
         or "wasm" in str(m["text"]).lower()
     ]
+
+
+@pytest.mark.realtime_audio
+def test_quiet_first_utterance_survives_a_silent_reply_track(app: AppHarness) -> None:
+    app.page.context.route("**/*", with_app_headers([]))
+    open_ramp_microphone(app)
+    go_live(app)
+    p = app.page
+    p.evaluate(_PLAYER)
+    p.evaluate("() => window.__rtc.deliverReplyTrack()")
+    p.wait_for_function("() => !botAudio.paused && !botAudioIsAudible()")
+    p.click("#hands-free")
+    p.wait_for_function(
+        "() => __effects.some(e => e.name === 'capture.vad' && e.state === 'ready')",
+        timeout=30_000,
+    )
+    p.click("#speaker")
+    p.click("#speaker")
+    p.wait_for_function("() => !botAudio.muted")
+
+    speech = [round(v / 8) for v in _speech()]
+    p.evaluate("pcm => __playPcm(pcm)", speech)
+    p.wait_for_function("() => Turn.state === 'capturing'", timeout=8000)
+    assert p.evaluate("() => __effects.filter(e => e.edge === 'onset').length") == 1
+    p.wait_for_function("() => Turn.state !== 'capturing'", timeout=8000)
+    wait_for_phase(app, "end", timeout=20_000)
+    (pcm,) = wire_turns(app).values()
+    first = next(i for i, v in enumerate(speech) if abs(v) > 0.01 * 32768)
+    last = max(i for i, v in enumerate(speech) if abs(v) > 0.01 * 32768)
+    said = speech[first : last + 1]
+    at = next(i for i, v in enumerate(pcm) if abs(v) > 0.01 * 32768)
+    assert pcm[at : at + len(said)] == said

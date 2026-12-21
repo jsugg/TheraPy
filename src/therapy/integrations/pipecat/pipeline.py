@@ -1169,15 +1169,15 @@ class _DurableCommit:
     that finds nothing to do.
     """
 
-    store: MemoryStore
+    #: Claimed once by the worker or cleared by cancellation. The executor
+    #: can retain the bound callback after it has published the result.
+    store: MemoryStore | None
     session_id: str
     lease_g: int
     loop: asyncio.AbstractEventLoop
     ended: asyncio.Event = field(default_factory=asyncio.Event)
     #: Held because the loop keeps only a weak reference to it.
     task: asyncio.Task[bool] | None = None
-    began: bool = False
-    abandoned: bool = False
     #: A newer commit overtook this one (R1). Kept here and not in the result,
     #: which is lost to a task cancelled while the thread runs.
     lost: bool = False
@@ -1186,14 +1186,15 @@ class _DurableCommit:
     def run(self) -> bool:
         """The transaction, on its executor thread."""
         with self.lock:
-            if self.abandoned:
+            store = self.store
+            if store is None:
                 return False
-            self.began = True
+            self.store = None
         try:
-            took = self.store.commit_session_lease(self.session_id, self.lease_g)
+            took = store.commit_session_lease(self.session_id, self.lease_g)
             # False also means not stored yet, no loss: that row takes this lease.
             self.lost = (
-                not took and self.store.session_lease(self.session_id) >= self.lease_g
+                not took and store.session_lease(self.session_id) >= self.lease_g
             )
             return took
         finally:
@@ -1204,9 +1205,9 @@ class _DurableCommit:
     def abandon_unless_begun(self, _task: asyncio.Task[bool]) -> None:
         """The awaiting task ended: a thread that has not begun never will."""
         with self.lock:
-            if self.began:
+            if self.store is None:
                 return
-            self.abandoned = True
+            self.store = None
         self.ended.set()
 
 
@@ -1843,10 +1844,15 @@ class _OpeningMemoryNote:
         return note
 
     async def close(self) -> None:
-        """Stop waiting on a recall the closing pipeline will never use."""
-        self._task.cancel()
-        with suppress(asyncio.CancelledError):
-            await self._task
+        """Let an in-flight recall release its session within the recall deadline."""
+        try:
+            if not self._task.done():
+                # Cancelling the future cannot stop an already running executor thread.
+                await asyncio.wait({self._task}, timeout=_OPENING_RECALL_DEADLINE_S)
+        finally:
+            self._task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._task
 
 
 def _count_data_channel(type_class: str, outcome: str) -> None:
@@ -20641,10 +20647,13 @@ async def run_bot(
 
     def _assemble_opening_memory(topic: str, sid: str) -> TurnContext:
         nonlocal opening_memory_revision
+        assembler = assembler_ref()
+        if assembler is None:
+            raise asyncio.CancelledError
         rev_before = _memory_privacy_revision()
         recall_generation = str(rev_before[0])
         with deferred_insight_delivery(expected_generation=recall_generation):
-            turn_context = context_assembler.assemble(topic, sid)
+            turn_context = assembler.assemble(topic, sid)
         rev_after = _memory_privacy_revision()
         opening_memory_revision = rev_after if rev_after == rev_before else None
         pending_opening_insight[:] = [

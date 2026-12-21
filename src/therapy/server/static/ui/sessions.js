@@ -12,6 +12,7 @@
     open: false,
     sessions: [],
     live: null,
+    connecting: null,
     refreshSequence: 0,
     archived: readArchived(),
     focusReturn: null,
@@ -46,6 +47,19 @@
       dispatch("therapy:session-new", {});
     });
     document.addEventListener("keydown", onKeydown);
+    document.addEventListener("therapy:text-submit", () => {
+      if (!openSessionId && state.connecting?.owner !== conversationOwnershipToken) {
+        state.connecting = { owner: conversationOwnershipToken, started: new Date().toISOString() };
+      }
+      if (state.open) queueMicrotask(syncOpening);
+    });
+    document.addEventListener("therapy:account-changed", () => {
+      state.connecting = state.live = null;
+      syncOpening();
+    });
+    window.Transport?.subscribe((next, previous) => {
+      if (next !== previous && state.open) syncOpening();
+    });
     window.matchMedia?.(DOCK_QUERY).addEventListener("change", reconcileDock);
     reconcileDock();
   }
@@ -73,7 +87,7 @@
     // nothing to raise, the shortcut is worth keeping.
     if (finePointer()) elements.search.focus();
     else elements.panel.focus();
-    if (openingRow()) renderBackground();
+    syncOpening();
     await refresh();
   }
 
@@ -104,10 +118,14 @@
   }
 
   function sessionReady(id, fresh) {
-    // Only the worker's accepted session frame proves that this peer reopened the row.
-    const opening = fresh && !state.sessions.some(row => row.id === id);
+    // A late greeting can confirm the peer without claiming a previous account's cold send.
+    const cold = pendingTypedEchoes.find(item => item.channel === channel && item.sessionId === null);
+    const opening = fresh && !state.sessions.some(row => row.id === id)
+      && (!cold || cold.ownershipToken === state.connecting?.owner || (liveHere(id) && state.live.opening));
     state.live = { id, peer: peerConnectionId, channel, opening, started: new Date().toISOString() };
+    state.connecting = null;
     if (state.sessions.some(row => row.id === id && row.ended_at !== null)) renderBackground();
+    else syncOpening();
     if (state.open) void refresh({ background: true });
   }
 
@@ -116,12 +134,29 @@
       && state.live.peer === peerConnectionId && isActiveChannel(state.live.channel);
   }
 
-  // A new session has a peer-assigned ID before the first turn creates its stored row.
+  function syncOpening() {
+    if (openingRow() || elements.list.querySelectorAll("[data-opening]").length) renderBackground();
+  }
+
+  // A cold send moves from the outbox to the channel before its session has an ID.
   function openingRow() {
+    const connecting = state.connecting;
+    if (connecting && !openSessionId && (!resumableSessionId || freshConversationWanted)
+        && connecting.owner === conversationOwnershipToken
+        && [Transport.STATES.CONNECTING, Transport.STATES.CONNECTED].includes(Transport.state)) {
+      const entry = isActiveChannel()
+        ? pendingTypedEchoes.find(item => item.channel === channel && item.sessionId === null
+            && item.ownershipToken === connecting.owner && item.element.isConnected)
+        : queuedMessages.find(item => item.sessionId === null && item.ownershipToken === connecting.owner
+            && item.bubble?.isConnected);
+      if (entry) return {
+        id: null, started_at: connecting.started, title: entry.text.slice(0, 80), opening: true,
+      };
+    }
     const live = state.live;
     if (!live?.opening || !liveHere(live.id)) return null;
     const text = live.first || pendingTypedEchoes.find(pending =>
-      pending.channel === live.channel && pending.sessionId === live.id
+      pending.channel === live.channel && (pending.sessionId === null || pending.sessionId === live.id)
       && pending.ownershipToken === conversationOwnershipToken)?.text;
     return text ? {
       id: live.id, started_at: live.started, title: text.slice(0, 80), turn_count: 1, opening: true,
@@ -129,6 +164,7 @@
   }
 
   function openingTurn(id, text) {
+    if (!text && state.connecting) syncOpening();
     if (!state.live?.opening || state.live.first || !liveHere(id)) return;
     // A refused send goes back to the outbox and no longer represents a stored turn.
     if (text) state.live.first = text.slice(0, 80);
@@ -403,7 +439,8 @@
   function sessionRow(session, isArchived = false) {
     const row = document.createElement("article");
     row.className = "session-row";
-    row.dataset.sessionId = String(session.id);
+    if (session.id !== null) row.dataset.sessionId = String(session.id);
+    if (session.opening) row.dataset.opening = "true";
     const actions = document.createElement("div");
     actions.className = "session-swipe-actions";
     // Pin sits closest to the card: it is the one non-destructive action here,
@@ -440,7 +477,7 @@
     const count = turnCount === 0 && intakeCount > 0
       ? I18n.plural("voiceMessages", intakeCount)
       : I18n.plural("messages", turnCount);
-    meta.append(`${relativeTime(session.started_at)} · ${count}`);
+    meta.append(`${relativeTime(session.started_at)} · ${session.id === null ? I18n.t("presenceConnecting") : count}`);
     if (session.ended_at === null || liveHere(session.id)) {
       const badge = document.createElement("span");
       badge.className = "session-active";

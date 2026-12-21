@@ -28,8 +28,8 @@ _PROFILES: dict[Register, RegisterProfile] = {
         "steady",
         "low",
         "neutral",
-        "Current register: neutral. Use a warm tone and steady pace. Validate first; "
-        "keep challenge low and check readiness before pushing. State estimates are "
+        "Current register: neutral. Use a warm tone and steady pace. "
+        "Keep challenge low and check readiness before pushing. State estimates are "
         "uncertain; do not claim to know the user's feelings.",
     ),
     "supportive": RegisterProfile(
@@ -46,8 +46,8 @@ _PROFILES: dict[Register, RegisterProfile] = {
         "brisk",
         "moderate",
         "engaged",
-        "Current register: direct. Use a direct tone and brisk pace. Validate first, "
-        "then offer one concrete question or moderate challenge tied to the user's "
+        "Current register: direct. Use a direct tone and brisk pace. When useful, "
+        "offer one concrete question or moderate challenge tied to the user's "
         "own goals. Never confront a dysregulated user. State estimates are uncertain; "
         "do not claim to know the user's feelings.",
     ),

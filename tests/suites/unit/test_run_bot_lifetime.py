@@ -17,6 +17,36 @@ from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 
 from therapy.integrations.pipecat import pipeline
 from therapy.integrations.pipecat.headless import HeadlessEndpoint, HeadlessTransport
+from therapy.knowledge.context import TurnContext
+
+
+def test_close_joins_an_opening_recall_already_in_its_thread() -> None:
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def assemble(topic: str, session_id: str) -> TurnContext:
+            loop.call_soon_threadsafe(entered.set)
+            if release.wait(5):
+                finished.set()
+            raise RuntimeError("recall unavailable")
+
+        opening = pipeline._OpeningMemoryNote(assemble, "", "session")  # pyright: ignore[reportPrivateUsage]
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            closing = asyncio.create_task(opening.close())
+            done, _ = await asyncio.wait({closing}, timeout=0.1)
+            assert not done
+            release.set()
+            await asyncio.wait_for(closing, 5)
+            assert finished.is_set()
+        finally:
+            release.set()
+            await opening.close()
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize(
@@ -32,6 +62,13 @@ def test_finished_bot_releases_its_session_objects(
     closing_sessions: list[str] = []
     assembler_init = pipeline.ContextAssembler.__init__
     display_init = pipeline._OrderedAnswerDisplay.__init__  # pyright: ignore[reportPrivateUsage]
+    opening_init = pipeline._OpeningMemoryNote.__init__  # pyright: ignore[reportPrivateUsage]
+    queued_recalls: list[object] = []
+
+    def opening(self: object, assemble: object, topic: str, session_id: str) -> None:
+        # Cancellation of the future does not dequeue the executor's callable.
+        queued_recalls.append(assemble)
+        cast(Callable[..., None], opening_init)(self, assemble, topic, session_id)
 
     def assembler(self: pipeline.ContextAssembler, *args: object, **kwargs: object) -> None:
         cast(Callable[..., None], assembler_init)(self, *args, **kwargs)
@@ -101,6 +138,7 @@ def test_finished_bot_releases_its_session_objects(
     monkeypatch.setattr(pipeline, "_DurableCommit", ObservedCommit)
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setattr(pipeline.ContextAssembler, "__init__", assembler)
+    monkeypatch.setattr(pipeline._OpeningMemoryNote, "__init__", opening)  # pyright: ignore[reportPrivateUsage]
     monkeypatch.setattr(pipeline._OrderedAnswerDisplay, "__init__", display)  # pyright: ignore[reportPrivateUsage]
     monkeypatch.setattr(pipeline, "SmallWebRTCTransport", Transport)
     monkeypatch.setattr(pipeline, "WorkerRunner", Runner)
@@ -121,6 +159,7 @@ def test_finished_bot_releases_its_session_objects(
         asyncio.get_running_loop().call_soon(checkpoint.set_result, None)
         await checkpoint
         gc.collect(generation)
+        assert len(queued_recalls) == 1
         assert set(references) == ({"assembler", "display"} if exit_mode == "build-failed" else {"assembler", "display", "commit"})
         assert {name for name, reference in references.items() if reference() is not None} == set()
         assert all(not pipeline.live.is_active(session_id) for session_id in closing_sessions)
@@ -188,6 +227,30 @@ def test_teardown_joins_a_commit_whose_transaction_has_landed(
             durable = start.durable_commit
             if durable is not None and durable.task is not None:
                 await durable.task
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("abandoned", [False, True])
+def test_executor_callback_releases_store_after_commit_or_abandonment(data_dir: Path, abandoned: bool) -> None:
+    async def scenario() -> None:
+        store = pipeline.MemoryStore(data_dir)
+        commit = pipeline._DurableCommit(  # pyright: ignore[reportPrivateUsage]
+            store, store.create_session(), 1, asyncio.get_running_loop()
+        )
+        # An executor can still hold the callback after its future has settled.
+        callback = commit.run
+        reference = weakref.ref(store)
+        del store
+        if abandoned:
+            task = asyncio.create_task(asyncio.sleep(0, result=False))
+            await task
+            commit.abandon_unless_begun(task)
+        else:
+            assert await asyncio.to_thread(callback)
+        assert reference() is None
+        if abandoned:
+            assert not await asyncio.to_thread(callback)
 
     asyncio.run(scenario())
 

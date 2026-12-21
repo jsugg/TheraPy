@@ -1,0 +1,159 @@
+"""Permission, device subscription and server registration are separate steps."""
+
+from typing import cast
+
+import pytest
+from playwright.sync_api import expect
+
+from tests.suites.dom.harness import AppHarness
+from tests.suites.dom.test_check_ins import open_check_ins, stub_check_ins
+
+pytestmark = pytest.mark.dom
+PUBLIC_KEY = "/api/push/public-key"
+SUBSCRIPTIONS = "/api/push/subscriptions"
+
+
+@pytest.fixture(params=["v61", "v62"])
+def device(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> AppHarness:
+    if request.param == "v61":
+        monkeypatch.setenv("THERAPY_DOM_CAPTURE_V61", "1")
+    else:
+        monkeypatch.delenv("THERAPY_DOM_CAPTURE_V61", raising=False)
+    app = cast(AppHarness, request.getfixturevalue("app"))
+    stub_check_ins(app)
+    channels = cast(list[dict[str, object]], app.api["/api/proactivity"]["channels"])
+    channels[0]["channel"] = "push"
+    app.api[SUBSCRIPTIONS] = {"subscription_id": "registered"}
+    return app
+
+
+def _browser(app: AppHarness, permission: str = "default") -> None:
+    app.page.evaluate(
+        r"""permission => {
+            const state = window.pushTest = {
+                permission, answer: "granted", prompts: 0, attempts: 0, subscribed: false,
+                userGesture: false, failures: [], writes: [],
+            };
+            window.addEventListener("unhandledrejection", e => state.failures.push(String(e.reason)));
+            Object.defineProperty(Notification, "permission", {
+                configurable: true, get: () => state.permission,
+            });
+            Notification.requestPermission = async () => {
+                state.prompts++;
+                state.userGesture = navigator.userActivation.isActive;
+                return state.permission = state.answer;
+            };
+            const sub = {
+                toJSON: () => ({endpoint: "https://example.test/push", keys: {p256dh:"x",auth:"y"}}),
+                unsubscribe: async () => { state.subscribed = false; return true; },
+            };
+            const registration = { pushManager: {
+                getSubscription: async () => state.subscribed ? sub : null,
+                subscribe: async options => {
+                    state.attempts++;
+                    if (state.reject || !options.userVisibleOnly || options.applicationServerKey.length !== 65)
+                        throw new Error("subscription refused");
+                    state.subscribed = true;
+                    return sub;
+                },
+            }};
+            navigator.serviceWorker.getRegistration = async () => registration;
+            Object.defineProperty(navigator.serviceWorker, "ready", { value: Promise.resolve(registration) });
+            const send = window.fetch;
+            window.fetch = (url, opts) => {
+                if (opts?.method && opts.method !== "GET" && /api\/(push|proactivity)/.test(url))
+                    state.writes.push(url);
+                return send(url, opts);
+            };
+        }""",
+        permission,
+    )
+
+
+def test_server_refusal_never_prompts_even_after_allow_and_reopen(device: AppHarness) -> None:
+    device.break_endpoint(PUBLIC_KEY, status=403)
+    for permission in ("default", "granted"):
+        if permission == "granted":
+            device.reopen()
+        _browser(device, permission)
+        open_check_ins(device)
+        page = device.page
+        page.locator("#push-subscribe").evaluate("button => button.dispatchEvent(new MouseEvent('click'))")
+        expected = "Unavailable" if permission == "default" else "No disponibles"
+        expect(page.locator("#push-state")).to_have_text(expected, timeout=1800)
+        expect(page.locator("#push-subscribe")).to_be_disabled()
+        expect(page.locator("#push-recheck")).to_be_visible()
+        assert page.evaluate("() => [pushTest.prompts, pushTest.attempts, pushTest.failures, pushTest.writes]") == [
+            0, 0, [], [],
+        ]
+        for locale, phrase in [
+            ("en", "unavailable on this server"),
+            ("pt", "indisponíveis neste servidor"),
+            ("es", "no están disponibles en este servidor"),
+        ]:
+            page.evaluate("(locale) => I18n.setLocale(locale)", locale)
+            expect(page.locator("#push-consequence")).to_contain_text(phrase)
+            for width in (320, 360, 414, 1280):
+                page.set_viewport_size({"width": width, "height": 840})
+                assert page.locator("#push-panel").evaluate(
+                    """panel => [...panel.querySelectorAll('span,p,button')].every(el => {
+                      const box = el.getBoundingClientRect(), parent = el.parentNode.getBoundingClientRect();
+                      return !box.width || (box.left >= parent.left - 1 && box.right <= parent.right + 1
+                          && el.scrollWidth <= el.clientWidth + 1);
+                    })"""
+                )
+
+
+def test_recheck_preserves_consent_and_subscribes_from_a_fresh_tap(device: AppHarness) -> None:
+    _browser(device)
+    device.break_endpoint(PUBLIC_KEY)
+    open_check_ins(device)
+    page = device.page
+    expect(page.locator("#push-recheck")).to_be_visible(timeout=1800)
+    device.repair_endpoint(PUBLIC_KEY)
+    page.locator("#push-recheck").click()
+    button = page.locator("#push-subscribe")
+    expect(button).to_be_enabled()
+    assert page.evaluate("() => pushTest.prompts") == 0
+    button.click()
+    expect(page.locator("#push-state")).to_have_text("On")
+    assert page.evaluate("() => [pushTest.userGesture, pushTest.prompts, pushTest.attempts, pushTest.writes]") == [
+        True, 1, 1, [SUBSCRIPTIONS],
+    ]
+    expect(page.locator("#proactivity-channels [data-cadence='off'].filter-chip")).to_have_attribute(
+        "aria-pressed", "true",
+    )
+
+
+@pytest.mark.parametrize("fail_at", ["browser", "server"])
+def test_granted_without_registration_can_retry(device: AppHarness, fail_at: str) -> None:
+    _browser(device, "granted")
+    page = device.page
+    if fail_at == "server":
+        device.break_endpoint(SUBSCRIPTIONS)
+    else:
+        page.evaluate("() => pushTest.reject = true")
+    open_check_ins(device)
+    button = page.locator("#push-subscribe")
+    expect(page.locator("#push-consequence")).to_contain_text("finish setup", timeout=1200)
+    button.click()
+    expect(page.locator("#push-consequence")).to_contain_text("try again", timeout=1800)
+    assert page.evaluate("() => [pushTest.prompts, pushTest.subscribed, pushTest.failures]") == [0, False, []]
+    page.evaluate("() => renderPushState()")
+    expect(page.locator("#push-state")).to_have_text("Off")
+    device.repair_endpoint(SUBSCRIPTIONS)
+    page.evaluate("() => pushTest.reject = false")
+    button.click()
+    expect(page.locator("#push-state")).to_have_text("On")
+    assert page.evaluate("() => [pushTest.prompts, pushTest.attempts, pushTest.failures]") == [0, 2, []]
+
+
+def test_denied_prompt_cannot_be_repeated_by_rechecking(device: AppHarness) -> None:
+    _browser(device)
+    page = device.page
+    page.evaluate("() => pushTest.answer = 'denied'")
+    open_check_ins(device)
+    page.locator("#push-subscribe").click()
+    expect(page.locator("#push-state")).to_have_text("Blocked")
+    page.locator("#push-recheck").click(timeout=1800)
+    assert page.evaluate("() => [pushTest.prompts, pushTest.attempts, pushTest.writes]") == [1, 0, []]

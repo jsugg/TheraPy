@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, replace
 
 from therapy.knowledge.embeddings import EmbeddingBackend, cosine_similarity
 from therapy.knowledge.user_model import (
@@ -114,10 +114,42 @@ _PRIOR_CONVERSATION = re.compile(
     r"lembra|me lembre|te contei|que (?:hablamos|falamos|conversamos)|"
     r"ultima (?:conversa|conversacion|sessao|sesion))\b"
 )
+_MORE = re.compile(
+    r"\b(?:(?:and )?what else(?: do you remember|$)|"
+    r"(?:e )?(?:(?:o|do) )?que mais(?: (?:voce )?(?:se )?lembra|$)|"
+    r"(?:y )?(?:de )?que mas(?: recuerdas| te acuerdas|$))\b"
+)
+_EVIDENCE_LIMIT = re.compile(
+    r"[?!.;,]\s*(?:(?:stick to|limit yourself to|(?:use )?only) what i (?:actually )?"
+    r"(?:said|told you|shared)|(?:apenas|so|somente) o que (?:eu )?(?:te )?(?:disse|contei)|"
+    r"(?:solo|solamente) lo que (?:te )?(?:dije|conte))$"
+)
+_NO_RECALL = re.compile(
+    r"(?:(?:sorry[, ]+)?i (?:don't|do not|can't|cannot) (?:remember|recall|have (?:any|a specific))|"
+    r"(?:eu )?nao (?:me )?(?:lembro|recordo)|no (?:recuerdo|me acuerdo))\b"
+    r"[^,;:.!?]*(?:[.?!]\s*(?:please (?:tell|remind)|(?:can|could) you (?:tell|remind)|"
+    r"(?:pode|puedes) me|puedes contarme)\b[^.?!]*)?[.?!]*"
+)
+_RECALL_REQUEST = re.compile(
+    r"(?:what (?:do you remember|did (?:we|i) (?:discuss|say|talk|tell))|do you remember|"
+    r"(?:o )?que (?:voce (?:se )?lembra|lembra|eu te contei|falamos)|"
+    r"que (?:recuerdas|hablamos)|te acuerdas)\b"
+)
+_COMPOUND_QUOTE = re.compile(
+    r"[.!?;:,\n…](?=.*\w)|\s(?:and|but|while|e|mas|enquanto|y|pero|mientras)\s", re.I | re.S,
+)
+_BEFORE_LAST = re.compile(
+    r"\b(?:before (?:(?:our|the) )?(?:previous|last) (?:conversation|session)|"
+    r"antes (?:da|de) (?:nossa )?(?:ultima|anterior) (?:conversa|sessao)|"
+    r"antes de (?:(?:nuestra|la) )?(?:ultima|anterior) (?:conversacion|sesion))$"
+)
 
 # Use only the narrow concept families for retrieval. For example, a sibling
 # and a parent are both family, but one is not an invitation to raise the other.
 _SPECIFIC = {"lunch_meal", "dinner", "sleep"}
+# Broader families such as music or family merge distinct instruments or relatives.
+_DETAILS = {word: concept for word, concept in TOKEN_TO_CONCEPT.items()
+            if concept in _SPECIFIC | {"skip_miss", "avoid", "train"}}
 _PERSONAL_TOPIC = re.compile(
     r"\b(?:talk about my|discuss my|hablar (?:sobre|de) mi|"
     r"falar (?:sobre (?:[ao] )?|d[ao] )(?:meu|minha))\b"
@@ -134,6 +166,13 @@ def _subjects(terms: set[str]) -> set[str]:
     return subjects
 
 
+def _details(text: str) -> set[str]:
+    return {
+        _DETAILS.get(term, term)
+        for term in meaningful_tokens(text) - _NON_TOPICAL - {"user", "usuario", "assistant"}
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class RecallCue:
     topic: str
@@ -141,6 +180,9 @@ class RecallCue:
     subjects: set[str]
     previous_session: bool
     personal_overview: bool = False
+    offered: tuple[set[str], ...] | None = None
+    before_last: bool = False
+    overview_rounds: int = 0
 
     @classmethod
     def from_turn(cls, topic: str) -> RecallCue:
@@ -148,6 +190,27 @@ class RecallCue:
         if _CORRECTION.search(folded):
             return cls(topic, set(), set(), False)
         spoken = folded.strip(" ¿¡?!.,")
+        if period := _BEFORE_LAST.search(spoken):
+            request = spoken[:period.start()].rstrip(" ¿¡?!.,")
+            if opening := _OPENING.match(request):
+                request = request[opening.end():]
+            if not (_RECALL_REQUEST.match(request) or _MORE.match(request)):
+                return cls(topic, set(), set(), False)
+            subject = cls.from_turn(request)
+            return replace(subject, topic=topic, previous_session=True, before_last=True, personal_overview=False)
+        if more := _MORE.search(spoken):
+            prefix = spoken[:more.start()]
+            suffix = _EVIDENCE_LIMIT.sub("", spoken[more.end():])
+            if suffix in {" about it", " about that", " disso", " sobre isso", " de eso", " sobre eso"}:
+                suffix = ""
+            if (prefix and not _OPENING.fullmatch(prefix)) or (
+                suffix and not suffix.startswith((" about ", " de ", " sobre ", " da ", " do "))
+            ):
+                return cls(topic, set(), set(), False)
+            if suffix in {" about me", " de mim", " sobre mim", " de mi", " sobre mi"}:
+                return cls(topic, set(), set(), False, personal_overview=True, offered=())
+            terms = meaningful_tokens(suffix) - _NON_TOPICAL
+            return cls(topic, terms, _subjects(terms), False, offered=())
         if overview := _PERSONAL_OVERVIEW.search(spoken):
             # A quoted, negated or otherwise qualified question is not an invitation.
             prefix = spoken[:overview.start()]
@@ -159,6 +222,57 @@ class RecallCue:
             return cls(topic, set(), set(), False)
         previous_session = not terms and bool(_PRIOR_CONVERSATION.search(folded))
         return cls(topic, terms, _subjects(terms), previous_session)
+
+    def continue_exchange(self, newest_first: Iterable[tuple[str, str]]) -> RecallCue:
+        """Only a contiguous series of user recall requests can carry a subject."""
+        answers: list[set[str]] = []
+        pending: set[str] | None = None
+        scope = self
+        overview_rounds = 0
+        for index, (role, text) in enumerate(newest_first):
+            if role == "assistant":
+                if pending is None:
+                    pending = set()
+                folded = fold_boundary_text(text)
+                if not _NO_RECALL.fullmatch(folded) or re.search(r"\b(?:but|however|mas|pero)\b", folded):
+                    pending.update(_details(text))
+                continue
+            if index == 0 and text == self.topic:
+                continue  # Text turns are already stored. Voice turns may not be.
+            if pending is None:
+                break
+            prior = RecallCue.from_turn(text)
+            spoken = fold_boundary_text(text).strip(" ¿¡?!.,")
+            if opening := _OPENING.match(spoken):
+                spoken = spoken[opening.end():]
+            if prior.offered is None and not prior.personal_overview and not _RECALL_REQUEST.match(spoken):
+                break
+            if prior.terms or prior.personal_overview or prior.previous_session:
+                if (scope.terms or scope.personal_overview or scope.previous_session) and (
+                    scope.terms != prior.terms or scope.personal_overview != prior.personal_overview
+                    or scope.before_last != prior.before_last or scope.previous_session != prior.previous_session
+                ):
+                    break
+                scope = prior
+            if pending:
+                answers.append(pending)
+            pending = None
+            if scope.personal_overview:
+                overview_rounds = len(answers)
+            if prior.offered is None:
+                break
+        if not (scope.terms or scope.personal_overview or scope.previous_session):
+            if not _PRIOR_CONVERSATION.search(fold_boundary_text(self.topic)):
+                return replace(self, offered=None)
+        return replace(scope, offered=tuple(answers), overview_rounds=overview_rounds)
+
+    def already_offered(self, text: str) -> bool:
+        if not self.offered:
+            return False
+        # The subject itself is not a repeat: a kiln and a wheel can both be ceramics.
+        terms = _details(text)
+        details = terms - {_DETAILS.get(term, term) for term in self.terms} or terms
+        return any(details and (details <= reply or len(details & reply) >= 2) for reply in self.offered)
 
     def matches(self, text: str) -> bool:
         if not self.terms:
@@ -173,13 +287,34 @@ class RecallCue:
             )
         return bool(self.subjects and self.subjects & _subjects(candidate))
 
+    @property
+    def invites_source_recall(self) -> bool:
+        if self.previous_session or self.before_last:
+            return False
+        if self.personal_overview:
+            return True
+        spoken = fold_boundary_text(self.topic).strip(" ¿¡?!.,")
+        if opening := _OPENING.match(spoken):
+            spoken = spoken[opening.end():]
+        return bool(self.terms and (_RECALL_REQUEST.match(spoken) or _MORE.match(spoken)))
+
+    def matches_source(self, quote: str) -> bool:
+        # Multiple claims can cite the same turn. A sibling clause is not an anchor.
+        return (
+            not _COMPOUND_QUOTE.search(quote)
+            and bool(self.terms & meaningful_tokens(quote))
+            and meaningful_topic_overlap(self.topic, quote)
+            and not self.already_offered(quote)
+        )
+
     def episode_excerpt(self, summary: str) -> str:
-        if self.previous_session:
+        if self.previous_session and self.offered is None and not self.terms:
             return summary
         return " ".join(
             sentence
             for sentence in re.split(r"(?<=[.!?])\s+", summary)
-            if self.matches(sentence)
+            if ((self.previous_session and not self.terms) or self.matches(sentence))
+            and not self.already_offered(sentence)
         )
 
     @property
