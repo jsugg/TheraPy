@@ -2,6 +2,14 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-21 — A silent connection made hands-free miss quiet speech
+
+After mute and unmute, a silent incoming track raised the microphone threshold used for interruptions. `test_handsfree_reply_ducking.py` checks the volume and capture policy on silence and actual speaking presence. Review a quiet first utterance, interrupt a playing reply, then compare the live recording with one deliberate replay.
+
+## 2026-12-21 — Opening history before the first connection showed an empty list
+
+The previous check started with a session ID already assigned. `test_sessions.py` now opens the drawer in the same frame as Send on a fresh connection. Review the title and connecting status before assignment, then one active row with End after acceptance, even when the history request stalls. Check a refused message and a change of account too.
+
 ## 2026-12-21 — A remembered fact disappeared in Portuguese
 
 The owner said “violino” but the stored observation said “violin”. The topic filter discarded it even with a strong embedding score. `test_recall_source_language.py` checks what reaches the model after reopening, including unrelated claims, privacy boundaries, edits and time limits. Review a specific question, an overview and a follow-up in the original language. Verify the answer against the supplied facts without sending source quotes to the model.

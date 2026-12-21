@@ -573,6 +573,115 @@ def test_a_live_frame_received_before_opening_the_drawer_survives_a_stale_list(a
 
 
 @pytest.mark.parametrize("width", [320, 360, 390, 414])
+def test_cold_send_appears_before_the_peer_assigns_a_session(app: AppHarness, width: int) -> None:
+    app.page.set_viewport_size({"width": width, "height": 780})
+    app.api["/api/offer"] = {**app.api["/api/offer"], "session_id": None}
+    app.api["/api/sessions"] = {"sessions": []}
+    app.page.locator("#text-toggle").click()
+    app.page.locator("#text").fill("Opening words")
+    first = app.page.evaluate("""() => {
+        document.querySelector('#send').click();
+        document.querySelector('#history').click();
+        return document.querySelector('#session-list').textContent;
+    }""")
+    assert "Opening words" in first
+    assert "Connecting…" in first
+    app.await_connection_attempt()
+    row = app.page.locator(".session-row").filter(has_text="Opening words")
+    expect(row).to_be_visible()
+    assert row.get_attribute("data-session-id") is None
+    assert row.locator(".session-meta").evaluate("meta => meta.scrollWidth <= meta.clientWidth")
+    expect(row.locator(".session-active, button")).to_have_count(0)
+    app.drive("connected")
+    app.open_channel()
+    expect(row).to_contain_text("Connecting…")
+    app.hang("/api/sessions")
+    with app.page.expect_request("**/api/sessions"):
+        app.receive({"type": "session", "session_id": "new", "turns": []})
+    _expect_active(app)
+    expect(row).to_have_count(1)
+    app.answer_held("/api/sessions", {"sessions": [
+        _session("new", title="Stored title", ended_at=None, turn_count=1),
+    ]})
+    expect(app.page.locator(".session-title")).to_have_text("Stored title")
+    _expect_active(app)
+
+
+@pytest.mark.parametrize("cause", ["failed", "closed", "refused", "account"])
+def test_cold_send_cannot_leave_a_phantom_or_replace_another_live_row(
+    app: AppHarness, cause: str,
+) -> None:
+    app.api["/api/offer"] = {**app.api["/api/offer"], "session_id": None}
+    app.type_message("Opening words")
+    app.await_connection_attempt()
+    app.hang("/api/offer")
+    _open_list(app, [_session("away", ended_at=None)])
+    away = app.page.locator(".session-row[data-session-id='away']")
+    expect(away.locator(".session-active")).to_have_count(1)
+    row = app.page.locator(".session-row").filter(has_text="Opening words")
+    expect(row).to_contain_text("Connecting…")
+    if cause == "failed":
+        app.drive("failed")
+    else:
+        app.drive("connected")
+        app.open_channel()
+        if cause == "closed":
+            app.close_channel()
+        elif cause == "refused":
+            app.receive({"type": "user_text_refused", "text": "Opening words"})
+        else:
+            app.page.evaluate("() => document.dispatchEvent(new Event('therapy:account-changed'))")
+            expect(row).to_have_count(0)
+            app.receive({"type": "session", "session_id": "new", "turns": []})
+    expect(row).to_have_count(0)
+    expect(away.locator(".session-end")).to_have_count(1)
+    app.page.keyboard.press("Escape")
+    _open_list(app, [_session("away", ended_at=None)])
+    expect(app.page.locator(".session-title")).to_have_text("Conversation away")
+
+
+def test_resume_refreshes_the_stored_card_while_a_cold_send_awaits_its_echo(app: AppHarness) -> None:
+    app.api["/api/offer"] = {**app.api["/api/offer"], "session_id": None}
+    app.type_message("Opening words")
+    app.await_connection_attempt()
+    app.drive("connected")
+    app.open_channel()
+    _open_list(app, [_session("old")])
+    app.hang("/api/sessions")
+    with app.page.expect_request("**/api/sessions"):
+        app.receive({"type": "session", "session_id": "new", "turns": []})
+    _expect_active(app)
+    app.hung.discard("/api/sessions")
+    app.api["/api/sessions"] = {"sessions": [_session("new", title="Stored title")]}
+    app.receive({"type": "session", "session_id": "new", "turns": [], "resumed": True})
+    title = app.page.locator(".session-row[data-session-id='new'] .session-title")
+    expect(title).to_have_text("Stored title", timeout=1500)
+    app.answer_held("/api/sessions", {"sessions": [_session("old")]})
+    _expect_active(app)
+
+
+@pytest.mark.parametrize(("locale", "active"), [("pt", "Ativa"), ("es", "Activa")])
+def test_docked_history_shows_a_cold_send_without_reopening(
+    app: AppHarness, locale: str, active: str,
+) -> None:
+    app.api["/api/offer"] = {**app.api["/api/offer"], "session_id": None}
+    app.api["/api/sessions"] = {"sessions": []}
+    app.page.set_viewport_size({"width": 1280, "height": 800})
+    app.page.evaluate("(locale) => window.I18n.setLocale(locale)", locale)
+    app.type_message("Opening words")
+    row = app.page.locator(".session-row").filter(has_text="Opening words")
+    expect(row).to_contain_text("Conectando…")
+    app.await_connection_attempt()
+    app.drive("connected")
+    app.open_channel()
+    app.receive({"type": "session", "session_id": "new", "turns": []})
+    expect(row.locator(".session-active")).to_have_text(active)
+    expect(row.locator(".session-end")).to_be_visible()
+    app.receive({"type": "user_text_refused", "text": "Opening words"})
+    expect(row).to_have_count(0)
+
+
+@pytest.mark.parametrize("width", [320, 360, 390, 414])
 def test_drawer_shows_the_first_sent_turn_before_the_store_lists_it(
     app: AppHarness, width: int,
 ) -> None:
