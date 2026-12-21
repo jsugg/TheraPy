@@ -192,6 +192,30 @@ def test_teardown_joins_a_commit_whose_transaction_has_landed(
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("abandoned", [False, True])
+def test_executor_callback_releases_store_after_commit_or_abandonment(data_dir: Path, abandoned: bool) -> None:
+    async def scenario() -> None:
+        store = pipeline.MemoryStore(data_dir)
+        commit = pipeline._DurableCommit(  # pyright: ignore[reportPrivateUsage]
+            store, store.create_session(), 1, asyncio.get_running_loop()
+        )
+        # An executor can still hold the callback after its future has settled.
+        callback = commit.run
+        reference = weakref.ref(store)
+        del store
+        if abandoned:
+            task = asyncio.create_task(asyncio.sleep(0, result=False))
+            await task
+            commit.abandon_unless_begun(task)
+        else:
+            assert await asyncio.to_thread(callback)
+        assert reference() is None
+        if abandoned:
+            assert not await asyncio.to_thread(callback)
+
+    asyncio.run(scenario())
+
+
 def test_commit_teardown_breaks_the_inherited_start_context_cycle(data_dir: Path) -> None:
     async def commit() -> tuple[weakref.ReferenceType[pipeline.MemoryStore], weakref.ReferenceType[asyncio.Task[bool]]]:
         store = pipeline.MemoryStore(data_dir)

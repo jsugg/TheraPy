@@ -1169,15 +1169,15 @@ class _DurableCommit:
     that finds nothing to do.
     """
 
-    store: MemoryStore
+    #: Claimed once by the worker or cleared by cancellation. The executor
+    #: can retain the bound callback after it has published the result.
+    store: MemoryStore | None
     session_id: str
     lease_g: int
     loop: asyncio.AbstractEventLoop
     ended: asyncio.Event = field(default_factory=asyncio.Event)
     #: Held because the loop keeps only a weak reference to it.
     task: asyncio.Task[bool] | None = None
-    began: bool = False
-    abandoned: bool = False
     #: A newer commit overtook this one (R1). Kept here and not in the result,
     #: which is lost to a task cancelled while the thread runs.
     lost: bool = False
@@ -1186,14 +1186,15 @@ class _DurableCommit:
     def run(self) -> bool:
         """The transaction, on its executor thread."""
         with self.lock:
-            if self.abandoned:
+            store = self.store
+            if store is None:
                 return False
-            self.began = True
+            self.store = None
         try:
-            took = self.store.commit_session_lease(self.session_id, self.lease_g)
+            took = store.commit_session_lease(self.session_id, self.lease_g)
             # False also means not stored yet, no loss: that row takes this lease.
             self.lost = (
-                not took and self.store.session_lease(self.session_id) >= self.lease_g
+                not took and store.session_lease(self.session_id) >= self.lease_g
             )
             return took
         finally:
@@ -1204,9 +1205,9 @@ class _DurableCommit:
     def abandon_unless_begun(self, _task: asyncio.Task[bool]) -> None:
         """The awaiting task ended: a thread that has not begun never will."""
         with self.lock:
-            if self.began:
+            if self.store is None:
                 return
-            self.abandoned = True
+            self.store = None
         self.ended.set()
 
 
