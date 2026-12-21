@@ -17,10 +17,17 @@ import random
 import re
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Literal, TypedDict, cast
 
-from therapy.dialogue.dispatch import background_reply_source
+from therapy.dialogue.dispatch import (
+    ProviderNotAdmitted,
+    active_admitted_provider,
+    admit_provider,
+    background_reply_source,
+    resolve_background_dispatch,
+)
 from therapy.knowledge.schema import (
     EDGE_TYPES,
     NODE_TYPES,
@@ -33,6 +40,8 @@ from therapy.knowledge.user_model import (
     SessionLease,
     SessionLeaseRevokedError,
     UserModel,
+    boundary_matches,
+    owner_memory_revision,
 )
 from therapy.memory.summarizer import complete, render_memory_sources
 from therapy.observability import clock
@@ -721,6 +730,65 @@ def _parse_judge_verdict(raw: str) -> bool:
     return _STANDALONE_YES_RE.match(cleaned) is not None
 
 
+_before_extraction: ContextVar[Callable[[], None] | None] = ContextVar(
+    "before_extraction", default=None,
+)
+
+
+class _RevokedExtractionLease(SessionLeaseRevokedError, ProviderNotAdmitted):
+    """Keep the finalizer's lease outcome through provider error handling."""
+
+
+def _extraction_guard(
+    model: UserModel, session_id: str, lease_g: int | None,
+    turns: Sequence[Mapping[str, object]], pending: Sequence[Mapping[str, object]],
+) -> Callable[[], None]:
+    from therapy.memory.store import pending_distillation_sources
+
+    policy = resolve_background_dispatch(None, session_id)
+    with model._connect() as db:  # pyright: ignore[reportPrivateUsage]
+        revision = owner_memory_revision(db)
+    expected_turns = [
+        (row.get("id"), row.get("ts"), row.get("language"), row["text"])
+        for row in turns if row.get("role") == "user"
+    ]
+    expected_inbox = [
+        (row["id"], row.get("source_turn_id"), row["text"]) for row in pending
+    ]
+
+    def validate() -> None:
+        if resolve_background_dispatch(None, session_id) != policy:
+            raise ProviderNotAdmitted("Background capture policy changed")
+        identity = active_admitted_provider.get()
+        if identity is not None and policy is not None:
+            admit_provider(policy, identity, metadata_only_supported=True)
+        with model._connect() as db, db:  # pyright: ignore[reportPrivateUsage]
+            db.execute("BEGIN")
+            if lease_g is not None and not db.execute(
+                "SELECT 1 FROM sessions WHERE id=? AND lease_g=?", (session_id, lease_g)
+            ).fetchone():
+                raise _RevokedExtractionLease("lease revoked")
+            if owner_memory_revision(db) != revision:
+                raise ProviderNotAdmitted("Owner memory changed during extraction")
+            patterns = [row[0] for row in db.execute("SELECT value FROM boundaries WHERE kind='never_store'")]
+            live_turns = {tuple(row) for row in db.execute(
+                "SELECT id, ts, language, text FROM turns WHERE session_id=? AND role='user'", (session_id,)
+            )}
+            links = {row["observation_id"]: row["turn_id"] for row in pending_distillation_sources(db, session_id)}
+            live_inbox = {(row[0], links.get(row[0]), row[1]) for row in db.execute(
+                "SELECT id, text FROM observation_inbox WHERE session_id=? AND processed_at IS NULL", (session_id,)
+            )}
+            if (
+                not live_turns.issuperset(expected_turns)
+                or not live_inbox.issuperset(expected_inbox)
+                or any(boundary_matches(pattern, str(row[-1]))
+                       for pattern in patterns for row in (*expected_turns, *expected_inbox))
+            ):
+                raise ProviderNotAdmitted("Distillation source revoked")
+
+    return validate
+
+
 async def extract_candidates(
     transcript: str, observations: list[str]
 ) -> list[RawCandidate]:
@@ -741,7 +809,8 @@ async def extract_candidates(
             f"- {item}" for item in unique_observations
         )
     raw = await complete(
-        system, body, max_tokens=1_500, operation=InteractionOperation.DISTILL
+        system, body, max_tokens=1_500, operation=InteractionOperation.DISTILL,
+        before_dispatch=_before_extraction.get(),
     )
     return parse_candidates(raw)
 
@@ -1045,9 +1114,17 @@ async def distill_session(
         ):
             raise ValueError("pending source outside eligible session turns")
         with background_reply_source(model.data_dir, session_id):
-            verified, inbox_ids, failure = await _extract_sources(
-                extractor or extract_candidates, turns, pending, session_id
+            guard = (
+                await asyncio.to_thread(_extraction_guard, model, session_id, lease_g, turns, pending)
+                if extractor is None or extractor is extract_candidates else None
             )
+            token = _before_extraction.set(guard)
+            try:
+                verified, inbox_ids, failure = await _extract_sources(
+                    extractor or extract_candidates, turns, pending, session_id
+                )
+            finally:
+                _before_extraction.reset(token)
         if failure is not None and not inbox_ids:
             raise failure
         _record_candidates("candidate", len(verified))
