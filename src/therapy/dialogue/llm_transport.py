@@ -7,7 +7,13 @@ import contextlib
 import math
 import weakref
 from collections import OrderedDict
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Generator
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Generator,
+)
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -40,6 +46,7 @@ class RequestScope:
     account_id: str
     purpose: InferencePurpose
     deadline: float | None
+    before_send: Callable[[], None] | None = None
 
 
 _request_scope: ContextVar[RequestScope | None] = ContextVar("llm_request_scope", default=None)
@@ -52,8 +59,9 @@ def current_request_scope() -> RequestScope | None:
 @contextmanager
 def llm_request_scope(
     account_id: str, purpose: InferencePurpose, deadline: float | None = None,
+    *, before_send: Callable[[], None] | None = None,
 ) -> Generator[None]:
-    token = _request_scope.set(RequestScope(account_id, purpose, deadline))
+    token = _request_scope.set(RequestScope(account_id, purpose, deadline, before_send))
     try:
         yield
     finally:
@@ -475,6 +483,8 @@ async def post_completion(
                 scope.purpose,
                 route.route_stamp if route is not None else "",
             )
+            if scope.before_send is not None:
+                await asyncio.to_thread(scope.before_send)
 
     async with _http_client(route, endpoint) as http:
         for attempt in range(2):

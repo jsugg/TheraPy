@@ -46,6 +46,7 @@ class TranslationItem(APIRequest):
 
 class MemoryTranslation(APIRequest):
     language: Literal["en", "es", "pt"]
+    revision: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
     items: list[TranslationItem] = Field(min_length=1, max_length=10)
 
     @model_validator(mode="after")

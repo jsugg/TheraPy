@@ -49,7 +49,7 @@ def _request(app: AppHarness) -> None:
 
 
 def _result(text: str) -> dict[str, object]:
-    return {"translations": [{"kind": "node", "id": 7, "statement": text}]}
+    return {"revision": "opaque-v1", "translations": [{"kind": "node", "id": 7, "statement": text}]}
 
 
 @pytest.mark.parametrize(("locale", "width", "action", "warning", "translated"), [
@@ -155,7 +155,7 @@ def test_queue_and_relationship_use_the_same_translations_as_the_list(app: AppHa
     _stub(app, nodes=[_claim(7, statement="Painting"), _claim(8, statement="Rest")],
           edges=[_claim(7, type="supports", src=7, dst=8, statement="Painting helps me rest")])
     app.page.evaluate("() => setWorkspaceVisible(true)")
-    app.api[_TRANSLATE] = {"translations": [
+    app.api[_TRANSLATE] = {"revision": "opaque-v1", "translations": [
         {"kind": "node", "id": 7, "statement": "Pintura"},
         {"kind": "node", "id": 8, "statement": "Descanso"},
         {"kind": "edge", "id": 7, "statement": "Pintar me ajuda a descansar."},
@@ -183,17 +183,56 @@ def test_translate_only_current_filter_in_bounded_batches(
     expect(app.page.locator("#model-nodes .model-item")).to_have_count(11)
     sent: list[Request] = []
     app.page.on("request", lambda req: sent.append(req) if req.url.endswith(_TRANSLATE) else None)
-    app.answer_once(_TRANSLATE, {"translations": [
+    app.answer_once(_TRANSLATE, {"revision": "opaque-v1", "translations": [
         {"kind": "node", "id": i, "statement": f"Tradução {i}"} for i in range(1, split + 1)
     ]})
-    app.api[_TRANSLATE] = {"translations": [
+    app.api[_TRANSLATE] = {"revision": "opaque-v1", "translations": [
         {"kind": "node", "id": i, "statement": "z" * 200} for i in range(split + 1, 12)
     ]}
     _request(app)
     expect(app.page.locator("#model-nodes .claim-statement").last).to_have_text("z" * 200)
-    assert [len(json.loads(r.post_data or "{}")["items"]) for r in sent] == [split, 11 - split]
+    bodies = [json.loads(r.post_data or "{}") for r in sent]
+    assert [len(body["items"]) for body in bodies] == [split, 11 - split]
+    assert "revision" not in bodies[0]
+    assert bodies[1]["revision"] == "opaque-v1"
     assert all("Evidence" not in (r.post_data or "") and "Hidden" not in (r.post_data or "") for r in sent)
     assert app.page.locator("#model-nodes .claim-statement").last.evaluate("""el => {
       const r = el.getBoundingClientRect(), p = el.parentElement.getBoundingClientRect();
       return r.left >= p.left && r.right <= p.right && el.scrollWidth <= el.clientWidth;
     }""")
+
+
+@pytest.mark.parametrize(("first", "second"), [
+    ({}, {"revision": "opaque-v1"}),
+    ({"revision": "  "}, {"revision": "  "}),
+    ({"revision": 12}, {"revision": 12}),
+    ({"revision": "opaque-v1"}, {}),
+    ({"revision": "opaque-v1"}, {"revision": "opaque-v2"}),
+    ({"revision": "opaque-v1"}, None),
+])
+def test_invalid_translation_revision_discards_every_batch(
+    app: AppHarness, first: dict[str, object], second: dict[str, object] | None,
+) -> None:
+    page = app.page
+    originals = [f"Original {i}" for i in range(1, 12)]
+    _stub(app, nodes=[_claim(i, statement=text) for i, text in enumerate(originals, 1)])
+    page.evaluate("() => setWorkspaceVisible(true)")
+    sent: list[Request] = []
+    page.on("request", lambda req: sent.append(req) if req.url.endswith(_TRANSLATE) else None)
+    app.hang(_TRANSLATE)
+    with page.expect_request("**" + _TRANSLATE):
+        _request(app)
+    if second is None:
+        app.break_endpoint(_TRANSLATE, status=409)
+    else:
+        app.api[_TRANSLATE] = {**second, "translations": [
+            {"kind": "node", "id": 11, "statement": "Translated 11"},
+        ]}
+    app.answer_held(_TRANSLATE, {**first, "translations": [
+        {"kind": "node", "id": i, "statement": f"Translated {i}"} for i in range(1, 11)
+    ]})
+    expect(page.locator("#memory-translation-status")).to_contain_text("Couldn’t translate", timeout=1800)
+    expect(page.locator("#model-nodes .claim-statement")).to_have_text(originals)
+    assert len(sent) == (2 if first.get("revision") == "opaque-v1" else 1)
+    page.locator(_BUTTON).click()
+    expect(page.locator('.sheet.show .opt[data-id="translate"]')).to_be_visible()

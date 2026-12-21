@@ -94,6 +94,7 @@
       kind: key.split(":")[0], id: Number(claim.id), statement: claim.statement,
     }));
     try {
+      let revision;
       for (let start = 0; start < items.length;) {
         let size = 0;
         const batch = [];
@@ -105,9 +106,12 @@
         if (!batch.length) throw new Error();
         const result = await active.api("/api/graph/translations", {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ language, items: batch }),
+          body: JSON.stringify({ language, items: batch, revision }),
         });
         if (active !== view) return;
+        if (typeof result.revision !== "string" || !result.revision.trim()
+            || (revision !== undefined && result.revision !== revision)) throw new Error();
+        revision ??= result.revision;
         if (result.translations?.length !== batch.length) throw new Error();
         batch.forEach(({ kind, id }, index) => {
           const row = result.translations[index];

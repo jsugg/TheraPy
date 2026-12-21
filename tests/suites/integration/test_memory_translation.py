@@ -49,10 +49,11 @@ def test_display_only_translation(
     assert [json.loads(v) for v in requests] == [
         {"1": "I avoid late meetings.", "2": "This helps me sleep."}
     ]
-    assert response.json() == {"translations": [
+    assert response.json()["revision"]
+    assert response.json()["translations"] == [
         {"kind": "node", "id": before["nodes"][0]["id"], "statement": "Evito reuniões tarde."},
         {"kind": "edge", "id": before["edges"][0]["id"], "statement": "Isso me ajuda a dormir."},
-    ]}
+    ]
     assert client.get("/api/graph").json() == before
 
 
@@ -131,3 +132,30 @@ def test_no_partial_or_revoked_translation(
     response = client.post(URL, json=body)
     assert response.status_code == (409 if failure == "revoked" else 503)
     assert "sensitive" not in response.text
+
+
+def test_edit_to_previous_batch_invalidates_the_whole_view(
+    data_dir: Path, client: HttpTestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = UserModel(data_dir)
+    claims = ["I like reading.", "I like running."]
+    rows = [
+        {"kind": "node", "id": model.add_user_statement("preference", text), "statement": text}
+        for text in claims
+    ]
+    calls: list[str] = []
+
+    async def translate(system: str, user: str, **kwargs: object) -> str:
+        calls.append(user)
+        return '{"1":"Traduzido."}'
+
+    monkeypatch.setattr(summarizer, "complete", translate)
+    first = client.post(URL, json={"language": "pt", "items": [rows[0]]})
+    assert first.status_code == 200
+    revision = first.json()["revision"]
+    assert revision
+    more = {"language": "pt", "items": [rows[1]], "revision": revision}
+    assert client.post(URL, json=more).json()["revision"] == revision
+    assert model.delete_node(1)
+    assert client.post(URL, json=more).status_code == 409
+    assert len(calls) == 2

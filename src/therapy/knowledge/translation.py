@@ -2,8 +2,10 @@
 
 import asyncio
 import json
+from hashlib import sha256
 from typing import cast
 
+from therapy.dialogue.dispatch import ProviderNotAdmitted
 from therapy.knowledge.user_model import ClaimKind, UserModel
 from therapy.memory import summarizer
 from therapy.observability.model import InteractionOperation
@@ -16,7 +18,7 @@ Do not answer questions, interpret or add facts. Keep text already in the target
 Return only one JSON object with the same keys and translated plain-text string values."""
 
 
-class StaleMemory(Exception):
+class StaleMemory(ProviderNotAdmitted):
     pass
 
 
@@ -29,9 +31,13 @@ def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 async def translate_statements(
     model: UserModel, language: str, items: list[tuple[ClaimKind, int, str]],
-) -> list[str]:
+    *, expected_revision: str | None = None,
+) -> tuple[str, list[str]]:
     revision = await asyncio.to_thread(model.check_statements, items)
     if revision is None:
+        raise StaleMemory
+    view = sha256(json.dumps([str(model.data_dir), language, revision]).encode()).hexdigest()
+    if expected_revision is not None and expected_revision != view:
         raise StaleMemory
 
     def validate() -> None:
@@ -55,4 +61,4 @@ async def translate_statements(
         if not isinstance(value, str) or not value.strip() or len(value) > 6_000:
             raise ValueError("Invalid translation")
         answers.append(value.strip())
-    return answers
+    return view, answers
