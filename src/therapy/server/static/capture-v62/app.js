@@ -1973,8 +1973,9 @@ let replyDuckRamp = null;
 let bargeInConfirmed = false;
 
 function syncReplyPlaying() {
+  const silentPeer = Boolean(botAudio.srcObject && !botAudioIsAudible());
   const playing = Boolean(speakerOverride && !botAudio.muted
-    && (Turn.state === Turn.STATES.ANSWERING || window.Companion?.isPlaying?.()));
+    && (Turn.state === Turn.STATES.ANSWERING || window.Companion?.isPlaying?.({ silentPeer })));
   if (playing === replyPlaying) return;
   replyPlaying = playing;
   bargeInConfirmed = false;
