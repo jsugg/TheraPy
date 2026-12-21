@@ -12,6 +12,7 @@
     open: false,
     sessions: [],
     live: null,
+    ending: new Set(),
     connecting: null,
     refreshSequence: 0,
     archived: readArchived(),
@@ -24,7 +25,12 @@
     docked: false,
   };
 
-  window.Sessions = Object.freeze({ init, open, close, refresh, sessionReady, openingTurn, isOpen: () => state.open });
+  window.Sessions = Object.freeze({
+    init, open, close, refresh, sessionReady, openingTurn, markEnded,
+    isOpen: () => state.open,
+    isEnding: id => state.ending.has(id),
+    hasPendingEnd: () => state.ending.size > 0,
+  });
 
   function init() {
     if (state.initialized) return;
@@ -55,6 +61,7 @@
     });
     document.addEventListener("therapy:account-changed", () => {
       state.connecting = state.live = null;
+      state.ending.clear();
       syncOpening();
     });
     window.Transport?.subscribe((next, previous) => {
@@ -64,10 +71,9 @@
     reconcileDock();
   }
 
-  async function open() {
+  async function open({ focusSearch = false } = {}) {
     init();
-    // A standing rail has nothing to open; the shortcut just reaches its search.
-    if (docked()) { elements.search?.focus(); return; }
+    if (docked() || (state.open && focusSearch)) { elements.search?.focus(); return; }
     if (!state.initialized || state.open) return;
     state.focusReturn = document.activeElement;
     state.open = true;
@@ -79,13 +85,9 @@
       elements.panel.classList.add("show");
     });
     elements.panel.setAttribute("aria-hidden", "false");
-    // Autofocusing the field raised the on-screen keyboard over roughly half
-    // the viewport before one conversation was visible — and the claim it
-    // implies, that search beats the list itself, has nothing behind it. The
-    // panel takes focus instead, so the trap holds and Tab walks the panel's
-    // own controls rather than the page behind it. Where a keyboard costs
-    // nothing to raise, the shortcut is worth keeping.
-    if (finePointer()) elements.search.focus();
+    // Touch opens leave the list clear of the soft keyboard. Ctrl/Cmd+K
+    // explicitly requests search, including on tablets with a keyboard.
+    if (focusSearch || finePointer()) elements.search.focus();
     else elements.panel.focus();
     syncOpening();
     await refresh();
@@ -112,19 +114,23 @@
   }
 
   function markEnded(id) {
+    if (!id) return;
+    // Acknowledgement precedes the finalizer's write, sometimes by several list reads.
+    state.ending.add(id);
     if (state.live?.id === id) state.live = null;
-    const row = state.sessions.find((session) => session.id === id);
-    if (row) row.ended_at ??= new Date().toISOString();
+    if (resumableSessionId === id) resumableSessionId = null;
+    if (state.open) renderBackground();
   }
 
   function sessionReady(id, fresh) {
+    const resumed = state.ending.delete(id);
     // A late greeting can confirm the peer without claiming a previous account's cold send.
     const cold = pendingTypedEchoes.find(item => item.channel === channel && item.sessionId === null);
     const opening = fresh && !state.sessions.some(row => row.id === id)
       && (!cold || cold.ownershipToken === state.connecting?.owner || (liveHere(id) && state.live.opening));
     state.live = { id, peer: peerConnectionId, channel, opening, started: new Date().toISOString() };
     state.connecting = null;
-    if (state.sessions.some(row => row.id === id && row.ended_at !== null)) renderBackground();
+    if (resumed || state.sessions.some(row => row.id === id && row.ended_at !== null)) renderBackground();
     else syncOpening();
     if (state.open) void refresh({ background: true });
   }
@@ -181,7 +187,7 @@
     elements.list.scrollTop = scrollTop;
   }
 
-  async function refresh({ background = false, endedId = null } = {}) {
+  async function refresh({ background = false } = {}) {
     if (!state.initialized) return;
     const sequence = ++state.refreshSequence;
     elements.list.setAttribute("aria-busy", "true");
@@ -191,8 +197,9 @@
       const payload = await response.json();
       if (sequence !== state.refreshSequence) return;
       state.sessions = Array.isArray(payload.sessions) ? payload.sessions : [];
-      // The disconnect can return before the finalizer writes the end time.
-      if (endedId) markEnded(endedId);
+      for (const row of state.sessions) {
+        if (row.ended_at != null) state.ending.delete(row.id);
+      }
       const ids = new Set(state.sessions.map((session) => String(session.id)));
       if (state.live?.opening && ids.has(state.live.id)) {
         state.live.opening = false;
@@ -478,7 +485,7 @@
       ? I18n.plural("voiceMessages", intakeCount)
       : I18n.plural("messages", turnCount);
     meta.append(`${relativeTime(session.started_at)} · ${session.id === null ? I18n.t("presenceConnecting") : count}`);
-    if (session.ended_at === null || liveHere(session.id)) {
+    if ((session.ended_at === null && !state.ending.has(session.id)) || liveHere(session.id)) {
       const badge = document.createElement("span");
       badge.className = "session-active";
       badge.textContent = I18n.t("active");
@@ -758,6 +765,7 @@
   }
 
   function removeLocal(session) {
+    state.ending.delete(session.id);
     state.sessions = state.sessions.filter((item) => item !== session);
     state.archived.delete(String(session.id));
     writeArchived();
@@ -781,7 +789,6 @@
       state.refreshSequence++;
       elements.list.removeAttribute("aria-busy");
       markEnded(session.id);
-      render();
       Toast.show({ message: I18n.t("conversationEnded"), duration: 4000 });
     } catch (error) {
       console.error("[session finalize failed]", error);
@@ -844,7 +851,7 @@
     const nativeModal = document.querySelector("dialog:modal");
     if (nativeModal) return;
     if (openShortcut) {
-      void open();
+      void open({ focusSearch: true });
       return;
     }
     // A rail is not a modal: it neither traps Tab nor closes on Escape.

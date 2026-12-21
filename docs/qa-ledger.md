@@ -8,9 +8,13 @@ The interface could localize labels while each new visit restored English statem
 
 `test_memory_translation_cache.py` checks provider calls across visits, concurrent devices, changed wording and account switches. Toggle between translations and originals, reopen with automatic translation on, then opt out. Compare provider usage with the original graph and quotes. Cancel during reservation, add a storage restriction during a mixed batch, restore an archive and forget the claim. Each should leave no stale translation.
 
+## 2026-12-21 — Ended conversation marked Active again
+
+The first refresh hid Active, but reopening the drawer read a null end time while the server finished saving. In `test_sessions.py`, tap End on both live and idle rows, reopen twice before the write, and check the badge, End button and next send. Verify that another active row stays usable and an explicit resume wins even if history stalls. Check the stored end time separately on staging.
+
 ## 2026-12-21 — Cold launch, app lock and unavailable notifications
 
-Earlier launch checks registered the worker by hand. Start with an empty profile, stall the stylesheets and measure the halo before releasing them (`test_launch_first_paint.py`). Reopen the installed app within the unlock grace period. Verify a PIN or passkey challenge, a failed lock request and a slow return with private controls covered (`test_launch_pending.py`). Record the transition from the system icon on Android.
+Earlier launch checks registered the worker by hand. Start with an empty profile, stall the stylesheets and measure the halo before releasing them (`test_launch_first_paint.py`). Reopen the installed app within the unlock grace period. Verify a PIN or passkey challenge, a failed lock request and a slow return with private controls covered (`test_launch_pending.py`). Record the transition from the system icon on Android. Verify private requests wait for unlock and both preferences and history load afterward (`test_installed_private_reads_wait_for_account_and_lock`). Check keyboard focus when a second window locks an open support dialog.
 
 At 512 kbit/s the shell installation timed out while Check-ins still offered to enable push. Exercise the full install, a missing worker, a failed asset and late activation before enabling notifications (`ui-offline-shell.test.cjs`, `test_manual_update_activation.py`, `test_push_registration.py`). Verify one delivery and removal on a disposable device. Tap a notification during a delayed resume and confirm the intended conversation opens without ending the previous one in both shells (`test_a_notification_tap_reads_its_conversation.py`).
 

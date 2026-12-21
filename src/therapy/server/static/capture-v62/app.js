@@ -494,8 +494,9 @@ async function refreshConnectLabel({ autoResume = false } = {}) {
   try {
     const state = await (await fetch("/api/resumable")).json();
     if (switchSequence !== conversationSwitchSequence) return;
-    resumableSessionId = typeof state.session_id === "string" ? state.session_id : null;
-    $("connect").textContent = state.session_id
+    resumableSessionId = typeof state.session_id === "string" && !window.Sessions?.isEnding(state.session_id)
+      ? state.session_id : null;
+    $("connect").textContent = resumableSessionId
       ? I18n.t("resumeConversationLabel")
       : I18n.t("startConversationLabel");
     // Coming back returns to the conversation still open, not a blank home — but
@@ -9085,6 +9086,9 @@ function startConversation(opts = {}, conversationIntent = null) {
     else if (resumableSessionId) {
       connectOptions = { ...opts, sessionId: resumableSessionId };
       abandonRehomedQueuedMessages();
+    } else if (window.Sessions?.hasPendingEnd()) {
+      // The server can still auto-resume a conversation until its finalizer commits.
+      connectOptions = { ...opts, newSession: true };
     }
   }
   if (connectOptions.newSession) freshConversationWanted = true;
@@ -9549,7 +9553,7 @@ async function endConversation() {
       });
     }
     resumableSessionId = null;
-    // Ended is ended: nothing is open, and nothing is owed a blank one either.
+    window.Sessions?.markEnded(finalizedSessionId ?? endedScreenSessionId);
     freshConversationWanted = false;
     // Whatever was waiting was addressed to the conversation just ended, and
     // delivering it into the next one would put it in front of the wrong reader.
@@ -9557,7 +9561,7 @@ async function endConversation() {
     resetTranscript();
     Toast.show({ message: I18n.t("conversationEnded"), duration: 4000 });
     await refreshConnectLabel();
-    await window.Sessions?.refresh({ endedId: finalizedSessionId ?? endedScreenSessionId });
+    await window.Sessions?.refresh();
   } catch (error) {
     console.error("[end conversation failed]", error);
     const message = I18n.t("requestFailed");
