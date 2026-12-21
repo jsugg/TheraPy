@@ -351,7 +351,7 @@ def test_undo_while_another_delete_sheet_is_open_keeps_focus_on_the_sheet(
     expect(app.page.get_by_role("complementary", name="Conversations")).to_be_visible()
 
 
-def _new_exchange(app: AppHarness) -> None:
+def _new_conversation(app: AppHarness) -> None:
     app.api["/api/voice/disconnect"] = {"disconnected": True}
     app.answer_once("/api/offer", {**app.api["/api/offer"], "session_id": None})
     _open_list(app, [_session("old")])
@@ -360,6 +360,10 @@ def _new_exchange(app: AppHarness) -> None:
     app.drive("connected")
     app.open_channel()
     app.receive({"type": "session", "session_id": "new", "turns": []})
+
+
+def _new_exchange(app: AppHarness) -> None:
+    _new_conversation(app)
     app.type_message("Opening words")
     assert any(m.get("type") == "user_text" for m in app.sent())
     for role, text in [("user", "Opening words"), ("assistant", "Welcome back")]:
@@ -565,3 +569,81 @@ def test_a_live_frame_received_before_opening_the_drawer_survives_a_stale_list(a
     with app.page.expect_request("**/api/voice/disconnect?*"):
         app.page.locator(".session-end").click()
     expect(app.page.locator(".session-active, .session-end")).to_have_count(0)
+
+
+@pytest.mark.parametrize("width", [320, 360, 390, 414])
+def test_drawer_shows_the_first_sent_turn_before_the_store_lists_it(
+    app: AppHarness, width: int,
+) -> None:
+    app.page.set_viewport_size({"width": width, "height": 780})
+    _new_conversation(app)
+    app.type_message("Opening words")
+    sent = next(m for m in app.sent() if m.get("type") == "user_text")
+    _open_list(app, [_session("old")])
+    _expect_active(app)
+    current = app.page.locator(".session-row[data-session-id='new']")
+    expect(current).to_contain_text("Opening words")
+    app.api["/api/sessions"] = {"sessions": [
+        _session("new", title="Stored title", ended_at=None, turn_count=1), _session("old"),
+    ]}
+    app.receive({
+        "type": "transcript", "role": "user", "modality": "text", "row_id": 1,
+        "text": "Opening words", "client_turn_id": sent["client_turn_id"],
+    })
+    expect(current.locator(".session-title")).to_have_text("Stored title")
+    expect(current).to_have_count(1)
+    _expect_active(app)
+
+
+def test_delayed_first_voice_turn_refreshes_only_its_own_open_drawer(app: AppHarness) -> None:
+    _new_conversation(app)
+    _open_list(app, [_session("old")])
+    expect(app.page.locator(".session-active")).to_have_count(0)
+    frame: dict[str, object] = {
+        "type": "transcript", "role": "user", "modality": "voice",
+        "text": "First spoken message", "turn_id": "voice-one", "session_id": "new",
+    }
+    app.receive({**frame, "session_id": "old"})
+    app.receive({**frame, "pc_id": "previous-peer"})
+    expect(app.page.locator(".session-active")).to_have_count(0)
+    app.api["/api/sessions"] = {"sessions": [
+        _session("new", title="Stored voice", ended_at=None, turn_count=1), _session("old"),
+    ]}
+    app.receive(frame)
+    _expect_active(app)
+    expect(app.page.locator(".session-row[data-session-id='new'] .session-title")).to_have_text(
+        "Stored voice"
+    )
+
+
+def test_first_echo_overtakes_a_stalled_list_and_keeps_the_stored_card(app: AppHarness) -> None:
+    _new_conversation(app)
+    app.type_message("Opening words")
+    app.hang("/api/sessions")
+    with app.page.expect_request("**/api/sessions"):
+        app.page.locator("#history").click()
+    _expect_active(app)
+    app.hung.discard("/api/sessions")
+    app.api["/api/sessions"] = {"sessions": [
+        _session("new", title="Stored title", ended_at=None, turn_count=1), _session("old"),
+    ]}
+    with app.page.expect_response("**/api/sessions"):
+        app.receive({"type": "transcript", "session_id": "new", "role": "user", "text": "Opening words"})
+    with app.page.expect_response("**/api/sessions") as response:
+        app.answer_held("/api/sessions", {"sessions": [_session("old")]})
+    response.value.finished()
+    app.page.evaluate("() => new Promise(resolve => requestAnimationFrame(resolve))")
+    _expect_active(app)
+    stored = app.page.locator(".session-row[data-session-id='new']")
+    expect(stored.locator(".session-title")).to_have_text("Stored title")
+    expect(stored.locator(".pin")).to_have_count(1)
+
+
+def test_refusal_removes_the_unstored_row_while_the_drawer_is_open(app: AppHarness) -> None:
+    _new_conversation(app)
+    app.type_message("Opening words")
+    _open_list(app, [_session("old")])
+    _expect_active(app)
+    app.receive({"type": "user_text_refused", "text": "Opening words"})
+    expect(app.page.locator(".session-row[data-session-id='new']")).to_have_count(0)
+    expect(app.page.locator(".session-active")).to_have_count(0)

@@ -989,12 +989,15 @@ function holdRefusedTypedText(text, sourceChannel) {
 
 function handleDurableAssistantMessage(msg, dataChannel) {
   if (msg.type === "user_text_refused" && typeof msg.text === "string") {
-    holdRefusedTypedText(msg.text, dataChannel);
+    if (holdRefusedTypedText(msg.text, dataChannel)) window.Sessions?.openingTurn(openSessionId);
     return true;
   }
   if (msg.type === "retry_reply_status" && msg.session_id === openSessionId
       && Number.isSafeInteger(msg.failed_turn_id)) {
     chat.querySelector(`[data-retry-reply="${msg.failed_turn_id}"]`)?.remove();
+  }
+  if (msg.type === "transcript" && msg.role === "user" && msg.text) {
+    window.Sessions?.openingTurn(msg.session_id || openSessionId, msg.text);
   }
   if (msg.type === "transcript" || msg.type === "transcript_audio") noteReplyVoice(msg);
   // The durable audio for a reply whose words already arrived.
@@ -1032,7 +1035,7 @@ function renderSessionFrame(msg) {
     msg.voice_intakes || [],
   );
   if (msg.session_id && msg.session_id === openSessionId) {
-    window.Sessions?.sessionReady(msg.session_id);
+    window.Sessions?.sessionReady(msg.session_id, !msg.resumed && !msg.turns?.length);
   }
   return true;
 }

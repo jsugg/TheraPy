@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-21 — The first turn disappeared from an open conversation list
+
+The first message could appear before the server listed its conversation. The open drawer kept that earlier response even after the assistant replied. `test_sessions.py` checks the current row by ID at 320–414 px, delayed text and voice, a stalled read and a refused send. Review both shells immediately after sending, after the reply and after returning from another app. Check that only the live peer can supply the new row and the stored title replaces it without a duplicate.
+
 ## 2026-12-21 — Fiction became a remembered preference
 
 The extractor accepted a substring of a fictional example as evidence of a real preference. `test_distill_evidence.py` checks who spoke, negation, ambiguous quotes, privacy requests and relationships in English, Portuguese and Spanish. Review the stored turn and date, the next prompt, and inbox consumption. A valid response with no supported facts must finish once. A malformed response must still retry.
