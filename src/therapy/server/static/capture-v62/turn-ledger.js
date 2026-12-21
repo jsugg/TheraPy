@@ -375,13 +375,27 @@ function renderRawCut(source, sample) {
   return block ? block.first + Math.max(0, sample - block.relayFirst) : source.count;
 }
 
+// A stalled relay may have neither read nor rendered the packets captured before a second press.
+// Only whole packets whose latest possible end precedes that press can advance its floor.
+function nativePressFloor(row) {
+  const {source, pressUs, pressSample} = row;
+  if (!source.raw || pressSample !== null || !Number.isFinite(pressUs)) return 0;
+  const bounds = rawClockBounds(source.raw);
+  if (!bounds) return 0;
+  const before = pressUs - bounds.upperUs - PROCESSOR_END_LATENCY_US;
+  const packet = source.raw.spans.findLast(span => span.clockEpoch === source.raw.clockEpoch
+    && Number.isFinite(span.clockEndUs)
+    && span.timestampUs + (span.end - span.first) * SECOND_US / source.rate <= before);
+  return packet?.readAtUs > pressUs ? packet.end : 0;
+}
+
 function nativeLaterPressCut(row) {
   const {source} = row;
   const start = row.pressSample ?? renderPressCut(source, row.pressFrames);
   const boundary = start === null ? null
     : nativeRawBoundary(row, start, row.assignedFrame ?? row.pressFrames?.frameLow, true);
   const readFirst = nativeReadEnd(source, row.rawPressOrdinal);
-  return renderRawCut(source, Math.max(readFirst, boundary ?? 0));
+  return renderRawCut(source, Math.max(readFirst, boundary ?? 0, nativePressFloor(row)));
 }
 
 function nativeCopyRange(row, range) {
@@ -1632,7 +1646,7 @@ export class TurnLedger {
     }
     const mapped = nativeStartupOpening(row) ? source.frames[0]?.first ?? source.count : renderPressCut(source, row.pressFrames);
     if (mapped === null) return null;
-    const {floor} = nativeExclusion(row);
+    const floor = Math.max(nativeExclusion(row).floor, nativePressFloor(row));
     let first = Math.max(nativeRetainedFloor(source), row.assignedFrame === undefined ? mapped : frameCut(source,row.assignedFrame),
       floor ? renderRawCut(source, floor) : 0);
     const enableOpening = renderEnableOpening(row);
