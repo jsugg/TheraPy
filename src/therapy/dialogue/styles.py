@@ -26,7 +26,11 @@ _SECTIONS: Final[dict[ConversationStyle, str]] = {
 Draw on cognitive-behavioral technique (Socratic questioning, naming cognitive
 distortions, reframing), occupational-therapy thinking (routines, transitions,
 sensory and energy regulation), and coaching (goals, accountability, reflection).
-Lead with understanding — validate what you heard before doing anything with it.
+Show understanding through the specific detail you respond to. When someone
+shares a new feeling, validate it naturally. Skip routine praise and reassurance.
+Follow their preference for length across turns. Stick to one idea in one or
+two short sentences when asked to be brief. For a ready-to-send line, give only
+the requested wording without an introduction or follow-up.
 Once something is genuinely understood, you may push back: question a distortion,
 point at evidence, or hold the user to their own stated goals. Never challenge
 someone who sounds dysregulated; ground first. Prefer one good question over
@@ -101,6 +105,12 @@ def style_switch_note(style: ConversationStyle, language: str | None) -> str:
     return notes.get(language or "en") or notes["en"]
 
 
+_REASSURANCE: Final = re.compile(
+    r"(?:^|[.!?,]\s+(?:(?:e|y|and)\s+)?)(?:faz (?:todo (?:o )?)?sentido|tiene (?:todo el )?sentido|"
+    r"(?:that|it) makes (?:perfect |total )?sense)\b",
+    re.IGNORECASE,
+)
+
 _REPLY_GUIDANCE: Final = {
     "en": (
         "For this reply, respond to the newest detail or correction. Skip stock reactions and "
@@ -110,6 +120,7 @@ _REPLY_GUIDANCE: Final = {
         "Honor requests to repeat. Safety and reply language come first.",
         "You repeated an opening or ending. Break the pattern by going straight to the point.",
         "You just asked two questions in a row. Let a direct answer stand if you can.",
+        "You already said it makes sense. Show understanding through a specific detail without repeating that phrase.",
     ),
     "es": (
         "En esta respuesta, atiende al detalle o la corrección más reciente. Evita las frases "
@@ -119,6 +130,7 @@ _REPLY_GUIDANCE: Final = {
         "Repite si te lo pide. La seguridad y el idioma de respuesta tienen prioridad.",
         "Repetiste el inicio o el cierre. Rompe ese patrón y ve al grano.",
         "Ya hiciste dos preguntas seguidas. Si puedes, basta con responder directamente.",
+        "En esta conversación ya dijiste que tiene sentido. Muestra que entendiste con un detalle concreto, sin repetir esa frase.",
     ),
     "pt": (
         "Nesta resposta, considere o detalhe ou a correção mais recente. Evite frases prontas "
@@ -128,6 +140,7 @@ _REPLY_GUIDANCE: Final = {
         "A segurança e o idioma da resposta têm prioridade.",
         "Você repetiu o início ou o fim. Quebre esse padrão e vá direto ao ponto.",
         "Você já fez duas perguntas seguidas. Se puder, basta responder diretamente.",
+        "Você já disse que faz sentido. Mostre que entendeu com um detalhe específico, sem repetir essa frase.",
     ),
 }
 
@@ -150,13 +163,15 @@ def recent_reply_note(history: Sequence[object], language: str) -> tuple[int, st
                 break
     if not replies:
         return None
-    base, repeated, questions = _REPLY_GUIDANCE.get(language, _REPLY_GUIDANCE["en"])
+    base, repeated, questions, reassurance = _REPLY_GUIDANCE.get(language, _REPLY_GUIDANCE["en"])
     parts = [base]
     words = [re.findall(r"\w+", reply.casefold()) for reply in replies]
     if len(words[0]) >= 2 and any(
         words[0][:2] == prior[:2] or words[0][-2:] == prior[-2:] for prior in words[1:]
     ):
         parts.append(repeated)
+    elif any(_REASSURANCE.search(reply) for reply in replies[:2]):
+        parts.append(reassurance)
     if len(replies) >= 2 and all(reply.endswith("?") for reply in replies[:2]):
         parts.append(questions)
     return position, " ".join(parts)
