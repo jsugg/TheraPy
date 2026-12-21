@@ -15,6 +15,7 @@ from typing import Protocol
 import httpx
 
 from therapy import extensions, llm_defaults
+from therapy.dialogue.dispatch import ProviderNotAdmitted
 from therapy.extensions import (
     InferenceRouteUnavailable,
     LLMRoute,
@@ -230,6 +231,7 @@ async def complete(
             session_id=session_id,
             turn_id=turn_id,
             account_id=account_id,
+            before_dispatch=before_dispatch,
         )
 
 
@@ -245,6 +247,7 @@ async def _dispatch(
     session_id: str | None,
     turn_id: int | None,
     account_id: str | None = None,
+    before_dispatch: Callable[[], None] | None = None,
 ) -> str:
     """Resolve the provider, open the journal attempt, and make the call."""
     from therapy.dialogue.dispatch import (
@@ -305,7 +308,6 @@ async def _dispatch(
             ollama_options["max_tokens"] = max_tokens
 
     from therapy.dialogue.dispatch import (
-        ProviderNotAdmitted,
         active_reply_dispatch,
         reply_dispatch_scope,
     )
@@ -321,7 +323,9 @@ async def _dispatch(
     if protected is not None:
         if os.environ.get("THERAPY_TEST_MODE") == "1":
             raise InferenceRouteUnavailable("not_admitted")
-        with reply_dispatch_scope(protected), llm_request_scope(protected.context.account_id, "background"):
+        with reply_dispatch_scope(protected), llm_request_scope(
+            protected.context.account_id, "background", before_send=before_dispatch,
+        ):
             return await _complete_routed(
                 system, user, provider=provider, base_url=base_url, max_tokens=max_tokens,
                 route=route, options=ollama_options,
@@ -361,7 +365,7 @@ async def _dispatch(
     try:
         if route is not None:
             assert account_id is not None
-            with llm_request_scope(account_id, "background"):
+            with llm_request_scope(account_id, "background", before_send=before_dispatch):
                 return await _complete_routed(
                     system, user, provider=provider, base_url=base_url, max_tokens=max_tokens,
                     route=route, options=ollama_options, handle=handle,
@@ -369,15 +373,16 @@ async def _dispatch(
         if provider == "anthropic":
             return await _complete_anthropic(
                 system, user, resolved_model, max_tokens, handle, base_url=base_url, account_id=account_id,
+                before_dispatch=before_dispatch,
             )
         assert base_url is not None  # both non-anthropic branches set it above
         return await _complete_openai_style(
             system, user, resolved_model, base_url, provider, handle, ollama_options, account_id=account_id,
+            before_dispatch=before_dispatch,
         )
-    except asyncio.CancelledError:
-        # The finalizer gives housekeeping up part-way when the owner starts
-        # waiting. CancelledError skips both providers' `except Exception`
-        # closers, and an attempt with no terminal reads as a call in flight forever.
+    except (asyncio.CancelledError, ProviderNotAdmitted):
+        # Both cancellation and withdrawal of permission can interrupt an
+        # open journal attempt before the provider gets the request.
         if handle is not None:
             await handle.abandon("cancelled")
         raise
@@ -427,6 +432,8 @@ async def _complete_routed(
                 **({"max_tokens": max_tokens} if route is not None else {}),
                 **options,
             }, headers=headers, route=route)
+    except ProviderNotAdmitted:
+        raise
     except Exception as exc:
         if handle is not None:
             status = exc.status if isinstance(exc, (ProviderQuotaOrAuthError, ProviderRequestFailed)) else None
@@ -448,6 +455,7 @@ async def _complete_anthropic(
     *,
     base_url: str | None,
     account_id: str | None = None,
+    before_dispatch: Callable[[], None] | None = None,
 ) -> str:
     from anthropic import DEFAULT_TIMEOUT, APIError, APITimeoutError, AsyncAnthropic
 
@@ -485,6 +493,8 @@ async def _complete_anthropic(
                 await asyncio.to_thread(require_credential, "llm", ref, "")
                 if account_id is not None:
                     await asyncio.to_thread(require_route_current, account_id, "background", "")
+                if before_dispatch is not None:
+                    await asyncio.to_thread(before_dispatch)
                 try:
                     raw = await sdk.messages.with_raw_response.create(
                         model=model, max_tokens=max_tokens, system=system,
@@ -511,6 +521,8 @@ async def _complete_anthropic(
                 raise AssertionError("Completion attempt did not settle")
         request_id = raw.headers.get("request-id")
         message = raw.parse()
+    except ProviderNotAdmitted:
+        raise
     except (APIError, httpx.HTTPError, ProviderQuotaOrAuthError, InferenceRouteUnavailable) as exc:
         raw_status = getattr(exc, "status_code", None)
         status = exc.status if isinstance(exc, ProviderQuotaOrAuthError) else raw_status
@@ -574,6 +586,7 @@ async def _complete_openai_style(
     ollama_options: dict[str, JsonValue],
     *,
     account_id: str | None = None,
+    before_dispatch: Callable[[], None] | None = None,
 ) -> str:
     headers = None
     from therapy.dialogue.llm_transport import denial_from_response
@@ -613,6 +626,8 @@ async def _complete_openai_style(
                 await asyncio.to_thread(require_credential, "llm", ref, "")
                 if account_id is not None:
                     await asyncio.to_thread(require_route_current, account_id, "background", "")
+                if before_dispatch is not None:
+                    await asyncio.to_thread(before_dispatch)
 
             await before_send()
             if provider == "ollama":
