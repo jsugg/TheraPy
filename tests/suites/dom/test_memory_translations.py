@@ -52,33 +52,43 @@ def _result(text: str) -> dict[str, object]:
     return {"revision": "opaque-v1", "translations": [{"kind": "node", "id": 7, "statement": text}]}
 
 
-@pytest.mark.parametrize(("locale", "width", "action", "warning", "translated"), [
-    ("pt", 320, "Traduzir memórias", "créditos", "Eu restauro relógios."),
-    ("es", 414, "Traducir recuerdos", "créditos", "Restauro relojes."),
-    ("en", 1280, "Translate memories", "credits", "I repair clocks."),
+@pytest.mark.parametrize(("locale", "width", "action", "originals", "cache", "warning", "translated"), [
+    ("pt", 320, "Traduzir memórias", "Ver originais", "salvas na sua conta", "créditos", "Eu restauro relógios."),
+    ("es", 414, "Traducir recuerdos", "Ver originales", "guardan en tu cuenta", "créditos", "Restauro relojes."),
+    ("en", 1280, "Translate memories", "Show originals", "saved to your account", "credits", "I repair clocks."),
 ])
 def test_translation_is_explicit_and_reversible(
-    app: AppHarness, locale: str, width: int, action: str, warning: str, translated: str,
+    app: AppHarness, locale: str, width: int, action: str, originals: str, cache: str, warning: str, translated: str,
 ) -> None:
     page = app.page
+    page.evaluate("() => {window.TherapyAccountGate = {settled:true,accountId:'owner-7'};}")
     sent: list[Request] = []
     page.on("request", lambda req: sent.append(req) if req.url.endswith(_TRANSLATE) else None)
     _show(app, locale, width)
     app.api[_TRANSLATE] = _result(translated)
     button = page.locator(_BUTTON)
     expect(button).to_have_text(action, timeout=1800)
-    assert button.evaluate("""b => {
+    fits = """async b => {
+      await Promise.allSettled(b.getAnimations().map(a => a.finished));
       const r = b.getBoundingClientRect(), p = b.parentElement.getBoundingClientRect();
-      return r.width && r.left >= p.left && r.right <= p.right && r.right <= innerWidth
+      return r.width && r.left >= 0 && r.left >= p.left && r.right <= p.right && r.right <= innerWidth
+        && r.top >= p.top && r.bottom <= p.bottom
         && b.scrollWidth <= b.clientWidth;
-    }""")
+    }"""
+    assert button.evaluate(fits)
     button.click()
-    expect(page.locator(".sheet.show")).to_contain_text(warning)
+    notice = page.locator(".sheet.show .sub")
+    expect(notice).to_contain_text(warning)
+    expect(notice).to_contain_text(cache, timeout=1500)
+    assert notice.evaluate(fits)
     expect(page.locator(".sheet.show")).to_contain_text("1")
     assert not sent
     page.locator('.sheet.show .opt[data-id="translate"]').click()
     statement = page.locator("#model-nodes .claim-statement")
     expect(statement).to_have_text(translated)
+    expect(button).to_have_text(originals)
+    expect(page.locator("#memory-stop-translation")).to_be_hidden()
+    assert button.evaluate(fits)
     assert sent[0].method == "POST"
     assert sent[0].post_data_json == {
         "language": locale, "items": [{"kind": "node", "id": 7, "statement": _ORIGINAL}],
@@ -86,8 +96,15 @@ def test_translation_is_explicit_and_reversible(
     expect(page.locator("#memory-translation-status")).not_to_be_empty()
     button.click()
     expect(statement).to_have_text(_ORIGINAL)
+    expect(button).to_have_text(action)
     button.click()
     expect(statement).to_have_text(translated)
+    expect(button).to_have_text(originals)
+    page.evaluate("() => {setWorkspaceVisible(false); setWorkspaceVisible(true);}")
+    expect(button).to_be_visible()
+    expect(page.locator("#memory-stop-translation")).to_be_hidden()
+    expect(statement).to_have_text(_ORIGINAL)
+    expect(button).to_have_text(action)
     assert len(sent) == 1
 
 
@@ -326,6 +343,7 @@ def test_memory_visit_translation_requires_recurring_consent(app: AppHarness) ->
     page.locator(_BUTTON).press("Enter")
     repeat = page.locator('.sheet.show .opt[data-id="visits"]')
     expect(repeat).to_contain_text("créditos", timeout=1700)
+    expect(repeat).to_contain_text("novas traduções", timeout=1700)
     assert not sent
     expect(page.locator('.sheet.show .opt[data-id="translate"]')).to_have_text("Só desta vez", timeout=1400)
     app.screenshot("memory-visit-consent")
