@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
+from datetime import date, timedelta
 
 from therapy.knowledge.embeddings import EmbeddingBackend, cosine_similarity
 from therapy.knowledge.user_model import (
@@ -143,6 +144,33 @@ _BEFORE_LAST = re.compile(
     r"antes (?:da|de) (?:nossa )?(?:ultima|anterior) (?:conversa|sessao)|"
     r"antes de (?:(?:nuestra|la) )?(?:ultima|anterior) (?:conversacion|sesion))$"
 )
+_INDIRECT = re.compile(
+    r"(?:^|[.!?,:]\s*)(?:translate|traduza|traduzca|traduce|don't answer|do not answer|"
+    r"nao responda|no respondas|(?:she|he|they|someone) (?:asked|said)|"
+    r"(?:ela|ele|ella|el) (?:disse|perguntou|dijo|pregunto))\b|"
+    r'["“«]\s*¿?(?:what do you remember|do you remember|(?:o )?que voce lembra|que recuerdas)\b'
+)
+_ACCESS = re.compile(
+    r"\b(?:how does (?:your )?memory work|como funciona (?:sua |a |tu |la )?memoria)\b|"
+    r"\b(?:can you (?:access|see|read|search)|do you have access|tem acesso|consegue (?:ver|acessar|ler)|"
+    r"tienes acceso|puedes (?:acceder|leer|ver))\b"
+    r".*\b(?:memory|memories|history|conversations?|chats?|sessions?|memorias?|"
+    r"lembrancas|conversas?|recordacoes|recuerdos?|conversacion(?:es)?|historial|historico)\b"
+)
+_ASSISTANT_QUESTION = re.compile(
+    r"\b(?:assistant|assistente|asistente|luna|nico|therapist|terapeuta) "
+    r"(?:asked|wondered|inquired|perguntou|quis saber|pregunto|quiso saber)\b"
+)
+_CALENDAR = re.compile(
+    r"\b(?:(?P<yesterday>yesterday|ontem|ayer)|(?P<week>last week|(?:na )?semana passada|"
+    r"(?:la )?semana pasada)|(?P<month>last month|(?:no )?mes passado|(?:el )?mes pasado)|"
+    r"(?P<day>\d{4} \d{2} \d{2}))$"
+)
+_LAST_SESSION = re.compile(
+    r"\b(?:(?:(?:in|during|from) )?(?:(?:our|the) )?(?:last|previous) (?:conversation|session)|"
+    r"last time|(?:(?:na|da) )?(?:nossa )?ultima (?:conversa|sessao)|"
+    r"(?:(?:en|de) )?(?:(?:la|nuestra) )?ultima (?:vez|conversacion|sesion))$"
+)
 
 # Use only the narrow concept families for retrieval. For example, a sibling
 # and a parent are both family, but one is not an invitation to raise the other.
@@ -153,6 +181,10 @@ _DETAILS = {word: concept for word, concept in TOKEN_TO_CONCEPT.items()
 _PERSONAL_TOPIC = re.compile(
     r"\b(?:talk about my|discuss my|hablar (?:sobre|de) mi|"
     r"falar (?:sobre (?:[ao] )?|d[ao] )(?:meu|minha))\b"
+)
+_HELP_QUESTION = re.compile(
+    r"^(?:what helps me (?:with|during|in)|(?:o )?que me (?:ajuda|ayuda) "
+    r"(?:com|con|no|na|nos|nas|en|durante))\s+"
 )
 
 
@@ -183,21 +215,68 @@ class RecallCue:
     offered: tuple[set[str], ...] | None = None
     before_last: bool = False
     overview_rounds: int = 0
+    calendar: str = ""
+    indirect: bool = False
+
+    def contradicts(self, statement: str) -> bool:
+        folded = fold_boundary_text(self.topic)
+        if not _CORRECTION.search(folded):
+            return False
+        return bool(_details(_CORRECTION.sub("", folded)) & _details(statement))
+
+    @property
+    def period_instruction(self) -> str:
+        if not self.previous_session:
+            return ""
+        if self.calendar:
+            return "Use only sources from sessions in the requested local calendar period."
+        when = (
+            "before the immediately preceding conversation, excluding that conversation itself"
+            if self.before_last else "in the immediately preceding conversation"
+        )
+        return (
+            f"Verified session order: all supplied historical evidence was recorded {when}. "
+            "Even on the same date, this order is known. State it confidently if relevant. "
+            "It establishes the source order only, not the event date."
+        )
+
+    def date_range(self, today: date) -> tuple[date, date]:
+        if self.calendar == "week":
+            monday = today - timedelta(days=today.weekday())
+            return monday - timedelta(days=7), monday
+        if self.calendar == "month":
+            first = today.replace(day=1)
+            return (first - timedelta(days=1)).replace(day=1), first
+        if self.calendar == "yesterday":
+            return today - timedelta(days=1), today
+        try:
+            day = date.fromisoformat(self.calendar)
+            return day, day + timedelta(days=1)
+        except (ValueError, OverflowError):
+            return today, today
 
     @classmethod
     def from_turn(cls, topic: str) -> RecallCue:
         folded = fold_boundary_text(topic)
+        spoken = folded.strip(" ¿¡?!.,")
+        if _INDIRECT.search(spoken) or _ACCESS.search(spoken):
+            return cls(topic, set(), set(), False, indirect=True)
         if _CORRECTION.search(folded):
             return cls(topic, set(), set(), False)
-        spoken = folded.strip(" ¿¡?!.,")
-        if period := _BEFORE_LAST.search(spoken):
+        before_last = _BEFORE_LAST.search(spoken)
+        if period := before_last or _CALENDAR.search(spoken) or _LAST_SESSION.search(spoken):
             request = spoken[:period.start()].rstrip(" ¿¡?!.,")
             if opening := _OPENING.match(request):
                 request = request[opening.end():]
-            if not (_RECALL_REQUEST.match(request) or _MORE.match(request)):
+            if _RECALL_REQUEST.match(request) or _MORE.match(request):
+                calendar = period.lastgroup or ""
+                if calendar == "day":
+                    calendar = period.group().replace(" ", "-")
+                subject = cls.from_turn(request)
+                return replace(subject, topic=topic, previous_session=True, calendar=calendar,
+                               before_last=bool(before_last), personal_overview=False)
+            if before_last:
                 return cls(topic, set(), set(), False)
-            subject = cls.from_turn(request)
-            return replace(subject, topic=topic, previous_session=True, before_last=True, personal_overview=False)
         if more := _MORE.search(spoken):
             prefix = spoken[:more.start()]
             suffix = _EVIDENCE_LIMIT.sub("", spoken[more.end():])
@@ -217,7 +296,7 @@ class RecallCue:
             if prefix and not _OPENING.fullmatch(prefix):
                 return cls(topic, set(), set(), False)
             return cls(overview.group(), set(), set(), False, personal_overview=True)
-        terms = meaningful_tokens(folded) - _NON_TOPICAL
+        terms = meaningful_tokens(_HELP_QUESTION.sub("", spoken)) - _NON_TOPICAL
         if terms in ({"luna"}, {"nico"}) and re.search(r"\b(?:oi|ola|hola|hello|hi|hey|bom|boa|buenos|buenas|good)\b", folded):
             return cls(topic, set(), set(), False)
         previous_session = not terms and bool(_PRIOR_CONVERSATION.search(folded))
@@ -251,6 +330,7 @@ class RecallCue:
                 if (scope.terms or scope.personal_overview or scope.previous_session) and (
                     scope.terms != prior.terms or scope.personal_overview != prior.personal_overview
                     or scope.before_last != prior.before_last or scope.previous_session != prior.previous_session
+                    or scope.calendar != prior.calendar
                 ):
                     break
                 scope = prior
@@ -308,12 +388,11 @@ class RecallCue:
         )
 
     def episode_excerpt(self, summary: str) -> str:
-        if self.previous_session and self.offered is None and not self.terms:
-            return summary
         return " ".join(
             sentence
             for sentence in re.split(r"(?<=[.!?])\s+", summary)
             if ((self.previous_session and not self.terms) or self.matches(sentence))
+            and not _ASSISTANT_QUESTION.search(fold_boundary_text(sentence))
             and not self.already_offered(sentence)
         )
 

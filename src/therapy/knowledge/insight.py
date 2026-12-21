@@ -21,7 +21,11 @@ from uuid import uuid4
 
 import regex
 
-from therapy.database import open_database_path, owner_generation
+from therapy.database import (
+    bump_owner_memory_revision,
+    open_database_path,
+    owner_generation,
+)
 from therapy.knowledge.relevance import TOKEN_TO_CONCEPT as _TOKEN_TO_CONCEPT
 from therapy.knowledge.relevance import RecallCue
 from therapy.knowledge.user_model import (
@@ -2446,6 +2450,8 @@ class InsightService:
                     )
                     if cursor.rowcount != 1:
                         raise _GenerationMismatch
+                    if target == "snoozed":
+                        bump_owner_memory_revision(connection)
                     self._history(connection, insight["id"], target, session_id)
                     updated = connection.execute(
                         "SELECT * FROM pending_insights WHERE id = ?", (insight["id"],)
@@ -2472,6 +2478,7 @@ class InsightService:
                     (until, _utc_now(), insight_id),
                 )
                 if cursor.rowcount:
+                    bump_owner_memory_revision(connection)
                     self._history(connection, insight_id, "snoozed", None)
         changed = cursor.rowcount > 0
         if changed:
@@ -2588,6 +2595,7 @@ class InsightService:
                     (now, now, insight_id),
                 )
                 if cursor.rowcount:
+                    bump_owner_memory_revision(connection)
                     self._history(connection, insight_id, "dismissed", None)
         changed = cursor.rowcount > 0
         if changed:
