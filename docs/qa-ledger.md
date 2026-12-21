@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-21 — Allowing notifications left a dead button
+
+The app requested permission before checking whether the server supported push. A gateway refusal left the button unchanged. `test_push_registration.py` exercises both shells with a refused public key, a granted permission without a subscription, failed registration, retry and reopen. Review the actual staging gateway response, the message in each language and the separate check-in schedule.
+
 ## 2026-12-21 — A silent connection made hands-free miss quiet speech
 
 After mute and unmute, a silent incoming track raised the microphone threshold used for interruptions. `test_handsfree_reply_ducking.py` checks the volume and capture policy on silence and actual speaking presence. Review a quiet first utterance, interrupt a playing reply, then compare the live recording with one deliberate replay.

@@ -9,10 +9,13 @@
   const toggle = document.createElement("button");
   const status = document.createElement("span");
 
-  window.MemorySurface = Object.freeze({ init, select, setClaims, statement, clearTranslations });
+  window.MemorySurface = Object.freeze({ init, select, setClaims, statement, clearTranslations, bindPushSettings });
 
   I18n.extend({
     en: {
+      pushSettings: "Settings", pushSetupFailed: "Couldn’t turn on notifications. Please try again.",
+      pushPermissionGranted: "Your browser allows notifications. Turn them on here to finish setup.",
+      pushServerUnavailable: "Push notifications are unavailable on this server. You’ll see check-ins when you open the app.",
       translateMemories: "Translate memories", memoryOriginals: "Show originals",
       translationCount_one: "Translate {count} item?", translationCount_other: "Translate {count} items?",
       translateNotice: "Your account’s AI provider will translate the memories and relationships in this list into English. This may use credits. The originals stay unchanged.",
@@ -20,6 +23,9 @@
       translationFailed: "Couldn’t translate. The originals are still here.",
     },
     pt: {
+      pushSettings: "Ajustes", pushSetupFailed: "Não foi possível ativar as notificações. Tente de novo.",
+      pushPermissionGranted: "O navegador permite notificações. Ative-as aqui para concluir a configuração.",
+      pushServerUnavailable: "As notificações estão indisponíveis neste servidor. Você verá os check-ins ao abrir o app.",
       translateMemories: "Traduzir memórias", memoryOriginals: "Ver originais",
       translationCount_one: "Traduzir {count} item?", translationCount_other: "Traduzir {count} itens?",
       translateNotice: "O provedor de IA da sua conta vai traduzir as memórias e relações desta lista para o português. Isso pode consumir créditos. Os originais serão preservados.",
@@ -27,6 +33,9 @@
       translationFailed: "Não foi possível traduzir. Os originais continuam aqui.",
     },
     es: {
+      pushSettings: "Ajustes", pushSetupFailed: "No se pudieron activar las notificaciones. Inténtalo de nuevo.",
+      pushPermissionGranted: "Tu navegador permite las notificaciones. Actívalas aquí para terminar la configuración.",
+      pushServerUnavailable: "Las notificaciones no están disponibles en este servidor. Verás los mensajes de seguimiento al abrir la app.",
       translateMemories: "Traducir recuerdos", memoryOriginals: "Ver originales",
       translationCount_one: "¿Traducir {count} elemento?", translationCount_other: "¿Traducir {count} elementos?",
       translateNotice: "El proveedor de IA de tu cuenta traducirá al español los recuerdos y las relaciones de esta lista. Puede consumir créditos. Se conservarán los originales.",
@@ -134,6 +143,162 @@
   });
   document.addEventListener("therapy:account-changed", clearTranslations);
   window.addEventListener("pagehide", clearTranslations);
+
+  function bindPushSettings(api) {
+    const panel = document.getElementById("push-panel");
+    const button = document.getElementById("push-subscribe");
+    const recheck = document.getElementById("push-recheck");
+    const remove = document.getElementById("push-unsubscribe");
+    const caption = document.getElementById("push-consequence");
+    caption.setAttribute("aria-live", "polite");
+    const PUSH_STATE_KEYS = {
+      on: "pushStateOn", off: "pushStateOff", blocked: "pushStateBlocked",
+      unsupported: "pushStateUnavailable", server: "pushStateUnavailable",
+      "home-screen": "pushStateHomeScreen", unknown: "pushSettings",
+    };
+    const unavailable = {
+      blocked: ["pushBlocked", "pushBlockedConsequence"],
+      unsupported: ["pushUnavailable", "pushUnsupportedConsequence"],
+      "home-screen": ["pushAddToHomeScreen", "pushHomeScreenConsequence"],
+      server: ["pushStateUnavailable", "pushServerUnavailable"],
+    };
+    let state = "unknown";
+    let prepared = null;
+    let revision = 0;
+    let saving = false;
+    button.disabled = true;
+
+    function browserProblem() {
+      if (!("serviceWorker" in navigator) || !("PushManager" in window) || typeof Notification === "undefined") {
+        const apple = /iPhone|iPad|iPod/i.test(navigator.userAgent)
+          || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+        const installed = navigator.standalone || window.matchMedia?.("(display-mode: standalone)").matches;
+        return apple && !installed ? "home-screen" : "unsupported";
+      }
+      return Notification.permission === "denied" ? "blocked" : null;
+    }
+
+    function label(element, key) {
+      element.dataset.i18n = key;
+      element.textContent = I18n.t(key);
+    }
+
+    function paint(next, message) {
+      state = next;
+      panel.dataset.state = state;
+      label(document.getElementById("push-state"), PUSH_STATE_KEYS[state]);
+      const [action, info] = unavailable[state] || (state === "on"
+        ? ["pushEnabled", "pushOnConsequence"] : ["enablePush", "pushOffConsequence"]);
+      const chrome = state === "home-screen" && /CriOS/i.test(navigator.userAgent);
+      const granted = state === "off" && Notification.permission === "granted";
+      label(caption, message || (chrome ? "pushHomeScreenChromeConsequence" : granted ? "pushPermissionGranted" : info));
+      label(button, action);
+      button.disabled = state !== "off";
+      button.hidden = state === "server";
+      remove.hidden = state !== "on";
+      recheck.hidden = state !== "blocked" && state !== "server";
+      recheck.disabled = false;
+    }
+
+    async function renderPushState() {
+      if (saving) return;
+      const current = ++revision;
+      prepared = null;
+      const problem = browserProblem();
+      if (problem) return paint(problem);
+      button.disabled = recheck.disabled = true;
+      try {
+        // Preflight before the tap. Mobile browsers require the permission prompt
+        // to run in the tap itself, before any network await.
+        const [key, registration] = await Promise.all([
+          api("/api/push/public-key", { cache: "no-store", signal: AbortSignal.timeout(6000) }),
+          navigator.serviceWorker.getRegistration?.(),
+        ]);
+        const applicationServerKey = urlBase64ToUint8Array(key.public_key);
+        if (applicationServerKey.length !== 65 || applicationServerKey[0] !== 4) throw new Error();
+        const subscription = await registration?.pushManager.getSubscription();
+        if (revision !== current) return;
+        prepared = { registration, applicationServerKey };
+        paint(browserProblem() || (subscription ? "on" : "off"));
+      } catch {
+        if (revision === current) paint(browserProblem() || "server");
+      }
+    }
+
+    button.addEventListener("click", async () => {
+      if (saving || !prepared || state !== "off") return;
+      if (browserProblem()) return renderPushState();
+      const { registration, applicationServerKey } = prepared;
+      const current = revision;
+      saving = button.disabled = true;
+      let subscription;
+      try {
+        if (!registration?.pushManager) return paint("server", "pushSetupFailed");
+        const permission = Notification.permission === "granted"
+          ? "granted" : await Notification.requestPermission();
+        if (current !== revision) return;
+        if (permission !== "granted") return paint(permission === "denied" ? "blocked" : "off");
+        subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey });
+        if (current !== revision) return;
+        const { endpoint, keys } = subscription.toJSON();
+        const result = await api("/api/push/subscriptions", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ endpoint, p256dh: keys.p256dh, auth: keys.auth }),
+          signal: AbortSignal.timeout(10000),
+        });
+        if (!result.subscription_id) throw new Error();
+        if (current === revision) paint("on");
+      } catch {
+        if (current !== revision) return;
+        // A browser-only subscription would otherwise look registered after reopen.
+        if (subscription) await subscription.unsubscribe().catch(() => {});
+        const problem = browserProblem();
+        if (current === revision) paint(problem || "off", problem ? null : "pushSetupFailed");
+      } finally {
+        saving = false;
+      }
+    });
+
+    recheck.addEventListener("click", renderPushState);
+    document.addEventListener("therapy:account-changed", () => {
+      ++revision;
+      prepared = null;
+      state = "unknown";
+      button.disabled = true;
+    });
+
+    function urlBase64ToUint8Array(value) {
+      const padding = "=".repeat((4 - value.length % 4) % 4);
+      const raw = atob((value + padding).replace(/-/g, "+").replace(/_/g, "/"));
+      return Uint8Array.from([...raw].map((character) => character.charCodeAt(0)));
+    }
+
+    // The server files a subscription under the SHA-256 of its endpoint, so turning
+    // push off needs no id kept from when it was turned on.
+    remove.addEventListener("click", async () => {
+      remove.disabled = true;
+      try {
+        const registration = await navigator.serviceWorker.getRegistration();
+        const subscription = registration ? await registration.pushManager.getSubscription() : null;
+        if (subscription) {
+          const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(subscription.endpoint));
+          const id = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+          await api(`/api/push/subscriptions/${id}`, { method: "DELETE" }).catch((error) => {
+            if (error.status !== 404) throw error;
+          });
+          await subscription.unsubscribe();
+        }
+      } catch (error) {
+        console.error("[push turn off failed]", error);
+        Toast.show({ message: I18n.t("requestFailed"), duration: 6000, noticeKey: "request-failed" });
+      } finally {
+        remove.disabled = false;
+        await renderPushState();
+      }
+    });
+
+    return { renderPushState, knownPushState: () => browserProblem() || state, PUSH_STATE_KEYS };
+  }
 
   function init() {
     if (tabs.length) return;
