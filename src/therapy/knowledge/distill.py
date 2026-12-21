@@ -48,6 +48,8 @@ from therapy.knowledge.wording import (
     SCENARIO,
     SCENARIO_INTRO,
     lost_qualifier,
+    standalone_no,
+    translation_conflict,
 )
 from therapy.memory.summarizer import complete, render_memory_sources
 from therapy.observability import clock
@@ -492,6 +494,11 @@ _NON_ASSERTION = re.compile(
     r"(?:(?:meu|minha) \w+|ele|ela) (?:gosta|adora|prefere)|le gusta)\b",
     re.I,
 )
+_OTHER_GOAL = re.compile(
+    r"\b(?:(?:my|our|their|user['’]s|mi|mis|minhas?|meus?)\s+\w+|he|she|they|ele|ela|[ée]l|ella)\s+"
+    r"(?:(?:does(?:n['’]t| not)|no|n[aã]o)\s+)?(?:wants?|hopes?|plans?|would like|"
+    r"quieren?|quisiera|quer|querem|gostaria|deseja|desea)\b", re.I,
+)
 _CONDITION = re.compile(r"\b(?:if|si(?=\s)|se eu|se tivesse|se fosse|se gostasse)\b", re.I)
 _TOPIC_LIMIT = re.compile(
     r"\b(?:only (?:mention|discuss|bring up)|(?:s[oó]|apenas|s[oó]lo) (?:mencion[ae]|fal[ae]|habla))\b", re.I,
@@ -504,12 +511,15 @@ _PRIVACY_REQUEST = re.compile(
     r"[.!?]?", re.I,
 )
 _NEGATIVE = re.compile(
-    r"n['’]t\b|\b(?:not|never|no longer|no siblings|only child|dislikes?|hates?|avoids?|"
+    r"n['’]t\b|\b(?:not|never|no longer|no siblings|(?:has|have|wants?|needs?) no|"
+    r"only child|dislikes?|hates?|avoids?|"
     r"n[aã]o|nunca|jam[aá]s|no me|no soy|no quiero|no tengo|no disfruto|odeio|odio)\b", re.I,
 )
 
 
-def _supports_statement(text: str, quote: str, candidate: Mapping[str, object]) -> bool:
+def _supports_statement(
+    text: str, quote: str, candidate: Mapping[str, object], language: str,
+) -> bool:
     # The model can omit a speaker or a negation from a verbatim substring.
     clauses = CLAUSE_BREAK.split(text)
     if not any(quote in part for part in clauses):
@@ -523,6 +533,10 @@ def _supports_statement(text: str, quote: str, candidate: Mapping[str, object]) 
             continue
         if _NON_ASSERTION.search(clause) or lost_qualifier(clause, statement):
             continue
+        if _OTHER_GOAL.search(clause) and (
+            not _OTHER_GOAL.search(statement) or translation_conflict(clause, statement, "en")
+        ):
+            continue
         if _PRIVACY_REQUEST.fullmatch(clause.strip()):
             if candidate.get("never_initiate") is True:
                 return True
@@ -532,7 +546,7 @@ def _supports_statement(text: str, quote: str, candidate: Mapping[str, object]) 
         limit = _TOPIC_LIMIT.search(clause)
         if _CONDITION.search(clause) and not limit:
             continue
-        if bool(_NEGATIVE.search(clause) or limit) == negative:
+        if bool(_NEGATIVE.search(clause) or limit or standalone_no(clause, language)) == negative:
             return True
     return False
 
@@ -554,7 +568,7 @@ def _verify_candidate(
             if quote_text not in text:
                 continue
             found = True
-            if _supports_statement(text, quote_text, candidate):
+            if _supports_statement(text, quote_text, candidate, str(turn.get("language", ""))):
                 matches.append((turn_index, turn))
         if not found:
             raise CandidateValidationError(
