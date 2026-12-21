@@ -131,7 +131,31 @@ async function responseDigest(response) {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-async function precache(cache, url, optional) {
+async function verifiedFile(cache, path, version) {
+  const digest = ASSET_DIGESTS?.[path];
+  if (!digest) return null;
+  try {
+    const file = await cache.match(path);
+    if (file?.status === 200 && file.headers.get(MANIFEST_HEADER) === version &&
+        await responseDigest(file) === digest) return file;
+  } catch {
+    // An evicted or unreadable entry is a cache miss.
+  }
+  return null;
+}
+
+async function precache(cache, url, optional, previous) {
+  if (ASSET_DIGESTS && optional && !Object.hasOwn(ASSET_DIGESTS, url)) return;
+  for (const [version, source] of previous) {
+    const file = await verifiedFile(source, url, version);
+    if (!file) continue;
+    const headers = new Headers(file.headers);
+    headers.set(MANIFEST_HEADER, MANIFEST_VERSION);
+    headers.delete("Content-Encoding");
+    headers.delete("Content-Length");
+    await cache.put(url, new Response(file.body, { headers }));
+    return;
+  }
   const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(PRECACHE_TIMEOUT_MS) });
   if (optional && response.status === 404) return;
   if (!response.ok || !matchesManifest(response)) {
@@ -174,21 +198,38 @@ async function retireOlderCaches(clients) {
 
 self.addEventListener("install", (event) => {
   waitUntilWithTelemetry(event, (async () => {
+    const cacheNames = await caches.keys();
     const cache = await caches.open(CACHE);
+    const previous = [];
+    if (ASSET_DIGESTS) {
+      for (const key of cacheNames.reverse()) {
+        if (/^therapy-shell-[a-f0-9]{64}$/.test(key)) {
+          previous.push([key.slice("therapy-shell-".length), await caches.open(key)]);
+        }
+      }
+    }
     const urls = [...SHELL, ...OPTIONAL_SHELL];
     let next = 0;
     async function download() {
       while (next < urls.length) {
         const index = next++;
         try {
-          await precache(cache, urls[index], index >= SHELL.length);
+          await precache(cache, urls[index], index >= SHELL.length, previous);
         } catch (error) {
           next = urls.length;
           throw error;
         }
       }
     }
-    await Promise.all(Array.from({ length: PRECACHE_CONCURRENCY }, download));
+    const downloads = Array.from({ length: PRECACHE_CONCURRENCY }, download);
+    try {
+      await Promise.all(downloads);
+    } catch (error) {
+      // Let in-flight writes finish before removing an incomplete release.
+      await Promise.allSettled(downloads);
+      if (!cacheNames.includes(CACHE)) await caches.delete(CACHE);
+      throw error;
+    }
     const existing = await oldCaches();
     // Legacy clients cannot request a waiting worker's activation.
     if (existing.length > 0 && existing.every((key) => /^therapy-shell-v\d+$/.test(key))) {
@@ -240,20 +281,12 @@ function unavailable() {
   });
 }
 
-async function installedHome() {
-  const digest = ASSET_DIGESTS?.["/"];
-  if (!digest) return null;
-  try {
-    const cached = await (await caches.open(CACHE)).match("/");
-    if (cached?.status === 200 && matchesManifest(cached) && await responseDigest(cached) === digest) return cached;
-  } catch {
-    // The browser may have evicted the installed shell.
-  }
-  return null;
+async function installedFile(path) {
+  return caches.open(CACHE).then(cache => verifiedFile(cache, path, MANIFEST_VERSION)).catch(() => null);
 }
 
 async function cachedShell(request, assetPath) {
-  if (assetPath === "/" && ASSET_DIGESTS) return await installedHome() || unavailable();
+  if (ASSET_DIGESTS) return await installedFile(assetPath) || unavailable();
   const cache = await caches.open(CACHE);
   const cached = await cache.match(request);
   if (matchesManifest(cached)) return cached;
@@ -308,12 +341,13 @@ self.addEventListener("fetch", (e) => {
   e.respondWith((async () => {
     // Only the manifest launch opens the public shell offline-first. The account gate still checks /api/auth/me.
     const installedLaunch = e.request.mode === "navigate" && url.pathname === "/" && url.search === "?launch=installed";
-    if (installedLaunch) {
-      const home = await installedHome();
-      if (home) return home;
+    const publicFile = e.request.mode !== "navigate" && !url.search && !e.request.headers?.has("Range") &&
+      assetPath !== "/" && !assetPath.endsWith(".html") && ASSET_DIGESTS?.[assetPath];
+    if (installedLaunch || publicFile) {
+      const file = await installedFile(assetPath);
+      if (file) return file;
     }
-    // Both stylesheets block the first frame. Installation already verified this release's bytes.
-    if (alias && (assetPath === "/styles.css" || assetPath === "/ui/tokens.css")) {
+    if (!ASSET_DIGESTS && alias && (assetPath === "/styles.css" || assetPath === "/ui/tokens.css")) {
       const installed = await caches.open(CACHE).then((cache) => cache.match(assetPath)).catch(() => null);
       if (matchesManifest(installed)) return installed;
     }
@@ -340,8 +374,13 @@ self.addEventListener("fetch", (e) => {
       shellFallbackActive = false;
       await postTelemetry({ name: "cache_recovery", outcome: "recovered" }).catch(() => {});
     }
+    if ((url.search && !installedLaunch) || response.status !== 200 ||
+        (ASSET_DIGESTS && !Object.hasOwn(ASSET_DIGESTS, assetPath))) return response;
     const copy = response.clone();
-    const store = caches.open(CACHE).then(cache => cache.put(installedLaunch ? "/" : e.request, copy)).catch(() => {});
+    const store = caches.open(CACHE).then(async cache => {
+      if (ASSET_DIGESTS && await responseDigest(copy) !== ASSET_DIGESTS[assetPath]) return;
+      await cache.put(assetPath, copy);
+    }).catch(() => {});
     // A navigation can start painting before Cache.put finishes reading the body.
     if (e.request.mode === "navigate") e.waitUntil(store);
     else await store;

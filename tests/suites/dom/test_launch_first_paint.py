@@ -38,3 +38,21 @@ def test_uncached_installed_launch_glows_before_styles_arrive(static_page: Page)
     assert 8 < _halo(page, 450) - first < 50
     for route in held:
         route.fulfill(content_type="text/css", body=(STATIC / "styles.css").read_text())
+
+
+def test_first_launch_chunk_can_paint_before_the_rest_of_the_document(static_page: Page) -> None:
+    page = static_page
+    page.set_viewport_size({"width": 360, "height": 800})
+    # Stop the response before any chat controls, icon definitions or external styles.
+    html = (STATIC / "index.html").read_text().split("<symbol ", 1)[0].replace(
+        "@media (display-mode: standalone), (display-mode: fullscreen), (display-mode: minimal-ui)", "@media all",
+    )
+    page.route(ORIGIN, lambda route: route.fulfill(content_type="text/html", body=html))
+    page.goto(ORIGIN)
+    expect(page.locator(".launch-name")).to_be_visible(timeout=1000)
+    image = page.locator(".launch img")
+    expect(image).to_be_visible()
+    assert image.evaluate("el => el.complete && el.naturalWidth * el.naturalHeight > 32 * 32")
+    assert image.evaluate("el => el.currentSrc.startsWith('data:image/')")
+    first = _halo(page, 0)
+    assert 8 < _halo(page, 450) - first < 50

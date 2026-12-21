@@ -40,7 +40,7 @@ function worker(options = {}) {
     return url.pathname + url.search;
   };
   vm.runInNewContext((options.source ?? source).replace(`const CACHE = "${cacheName}"`, `const CACHE = "${current}"`), {
-    URL, URLSearchParams, AbortSignal: options.AbortSignal ?? AbortSignal, Response, crypto: webcrypto,
+    URL, URLSearchParams, Headers, AbortSignal: options.AbortSignal ?? AbortSignal, Response, crypto: webcrypto,
     setTimeout: (callback) => timers.push(callback),
     fetch: options.fetch ?? (async () => asset("shell", version)),
     caches: {
@@ -464,4 +464,87 @@ test("a slow navigation body must stream before the cache write finishes on an o
   }
   await Promise.all(pending);
   assert.equal(createHash("sha256").update(await probe.active.get("/").text()).digest("hex"), homeDigest);
+});
+
+test("release-pinned startup scripts and fonts need no network after install", async () => {
+  const version = "a".repeat(64);
+  const paths = ["/ui/account-gate.js", "/ui/fonts/newsreader-latin.woff2",
+    "/capture-v62/bootstrap.js", "/static/extension/ui.js", "/app.js", ...uiScripts];
+  const digests = Object.fromEntries(paths.map(path => [path, createHash("sha256").update(path).digest("hex")]));
+  const requests = [];
+  const probe = worker({
+    version, source: source.replace("const ASSET_DIGESTS = null;", "const ASSET_DIGESTS = " + JSON.stringify(digests) + ";"),
+    fetch: async request => { requests.push(request.url); return asset("network", version); },
+  });
+  const alias = "/_shell/" + version;
+  for (const path of paths) {
+    probe.active.set(path, asset(path, version));
+    assert.equal(await (await probe.request(alias + path, "no-cors")).text(), path);
+  }
+  assert.deepEqual(requests, []);
+  const gate = "/ui/account-gate.js";
+  for (const invalid of [asset("other", "previous"), asset("denied", version, 403), asset("changed", version), null]) {
+    probe.active.set(gate, invalid);
+    assert.equal(await (await probe.request(alias + gate, "no-cors")).text(), "network");
+  }
+  assert.equal(await (await probe.request("/?invite=123")).text(), "network");
+  assert.equal(requests.length, 5);
+  assert.equal(probe.request("/api/auth/me", "cors"), undefined);
+});
+
+test("an update downloads only missing, changed or damaged files and preserves the running release", async () => {
+  const version = "a".repeat(64);
+  const old = "b".repeat(64);
+  const paths = ["/", "/app.js", "/styles.css", "/icon.svg", "/avatars/luna/portrait.webp", "/ui/account-gate.js"];
+  const digests = Object.fromEntries(paths.map(path => [path, createHash("sha256").update(path).digest("hex")]));
+  const previous = new Map(paths.map(path => [path, asset(path, old)]));
+  previous.delete("/icon.svg");
+  previous.set("/", asset("old document", old));
+  previous.set("/app.js", asset("damaged", old));
+  const calls = [];
+  const probe = worker({
+    version, windows: [1], stores: new Map([["therapy-shell-" + old, previous]]),
+    source: source.replace(/const SHELL = \[[\s\S]*?\];/, "const SHELL = " + JSON.stringify(paths.slice(0, -1)) + ";")
+      .replace(/const OPTIONAL_SHELL = .*;/, 'const OPTIONAL_SHELL = ["/ui/account-gate.js", "/ui/removed.js"];')
+      .replace("const ASSET_DIGESTS = null;", "const ASSET_DIGESTS = " + JSON.stringify(digests) + ";"),
+    fetch: async path => { calls.push(path); return asset(path, version, path === "/ui/removed.js" ? 404 : 200); },
+  });
+  await probe.event("install");
+  assert.deepEqual(calls.sort(), ["/", "/app.js", "/icon.svg"]);
+  for (const path of paths) {
+    assert.equal(probe.active.get(path).headers.get(HEADER), version);
+    assert.equal(await probe.active.get(path).clone().text(), path);
+  }
+  assert.equal(previous.get("/styles.css").headers.get(HEADER), old);
+  assert.equal(await previous.get("/app.js").text(), "damaged");
+  assert.equal(probe.active.has("/ui/removed.js"), false);
+  assert.equal(probe.skips, 0);
+});
+
+test("a failed update drops its partial cache without touching the installed release", async () => {
+  const version = "c".repeat(64);
+  const old = "therapy-shell-" + "d".repeat(64);
+  const stores = new Map([[old, new Map([["/", asset("installed", old.slice("therapy-shell-".length))]])]]);
+  const probe = worker({
+    version, stores, windows: [1],
+    fetch: async url => {
+      if (url === "/styles.css") return asset("full", version, 503);
+      await new Promise(setImmediate);
+      return asset("fresh", version);
+    },
+  });
+  stores.delete("therapy-shell-" + version);
+  await assert.rejects(probe.event("install"), /manifest/i);
+  assert.deepEqual([...stores.keys()], [old]);
+  assert.equal(await stores.get(old).get("/").text(), "installed");
+});
+
+test("navigation and query variants cannot grow the public cache or corrupt a verified entry", async () => {
+  const probe = worker({ source: pinned, fetch: async () => asset("variant") });
+  probe.active.set("/", asset(html));
+  for (const url of ["/?invite=a", "/?invite=b", "/?return_to=somewhere", "/other"]) {
+    assert.equal(await (await probe.request(url)).text(), "variant");
+  }
+  assert.deepEqual([...probe.active.keys()], ["/"]);
+  assert.equal(await probe.active.get("/").text(), html);
 });
