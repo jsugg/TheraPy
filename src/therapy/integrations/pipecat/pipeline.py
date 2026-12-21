@@ -1844,10 +1844,15 @@ class _OpeningMemoryNote:
         return note
 
     async def close(self) -> None:
-        """Stop waiting on a recall the closing pipeline will never use."""
-        self._task.cancel()
-        with suppress(asyncio.CancelledError):
-            await self._task
+        """Let an in-flight recall release its session within the recall deadline."""
+        try:
+            if not self._task.done():
+                # Cancelling the future cannot stop an already running executor thread.
+                await asyncio.wait({self._task}, timeout=_OPENING_RECALL_DEADLINE_S)
+        finally:
+            self._task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._task
 
 
 def _count_data_channel(type_class: str, outcome: str) -> None:

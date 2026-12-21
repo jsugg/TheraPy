@@ -17,6 +17,36 @@ from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 
 from therapy.integrations.pipecat import pipeline
 from therapy.integrations.pipecat.headless import HeadlessEndpoint, HeadlessTransport
+from therapy.knowledge.context import TurnContext
+
+
+def test_close_joins_an_opening_recall_already_in_its_thread() -> None:
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def assemble(topic: str, session_id: str) -> TurnContext:
+            loop.call_soon_threadsafe(entered.set)
+            if release.wait(5):
+                finished.set()
+            raise RuntimeError("recall unavailable")
+
+        opening = pipeline._OpeningMemoryNote(assemble, "", "session")  # pyright: ignore[reportPrivateUsage]
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            closing = asyncio.create_task(opening.close())
+            done, _ = await asyncio.wait({closing}, timeout=0.1)
+            assert not done
+            release.set()
+            await asyncio.wait_for(closing, 5)
+            assert finished.is_set()
+        finally:
+            release.set()
+            await opening.close()
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize(
