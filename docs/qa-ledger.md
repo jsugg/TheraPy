@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-21 — A follow-up repeated the same memories
+
+Asking for another detail could repeat the same two observations. Asking about events before the last conversation could retrieve that conversation itself. `test_recall_followup.py` inspects the model input in English, Portuguese and Spanish. Review first and later requests, paraphrases, partially mentioned summaries, topic changes and exhausted results. Compare the supplied evidence with the spoken answer separately. Ranking can estimate what was offered, but cannot establish what was said.
+
 ## 2026-12-21 — Queued extraction sent a revoked source in rehearsal
 
 A privacy change during the background wait prevented a write but the request still reached a mocked transport. `test_distill_dispatch.py` counts outbound requests and inspects their content after source, owner, lease, consent and privacy changes. Review the first send and retry separately on direct, routed and protected paths. An unchanged session should process the new turn once.

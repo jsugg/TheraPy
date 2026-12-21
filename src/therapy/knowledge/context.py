@@ -11,7 +11,7 @@ import hashlib
 import sqlite3
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Literal, TypedDict
 
@@ -365,6 +365,11 @@ class ContextAssembler:
                     else (0, 0, 0, 0, "")
                 )
             cue = RecallCue.from_turn(topic)
+            if cue.offered is not None:
+                cue = cue.continue_exchange(
+                    (str(row["role"]), str(row["text"]))
+                    for row in reversed(self.store.session_turns(session_id))
+                )
             resolution = None
             if topic.strip():
                 with _context_stage("insight"):
@@ -373,7 +378,10 @@ class ContextAssembler:
                         topic,
                         require_stored_assistant=require_stored_session,
                     )
-            if not cue.terms and not cue.previous_session and not cue.personal_overview and resolution is None:
+            if (
+                not (cue.terms or cue.previous_session or cue.personal_overview)
+                and cue.offered is None and resolution is None
+            ):
                 never_store_open = self.model.never_store_topics()
                 with _context_stage("graph"):
                     graph = self.model.assemble_context(
@@ -527,6 +535,7 @@ class ContextAssembler:
                 episodes = self._episodes(
                     cue,
                     query,
+                    session_id=session_id,
                     graph_matched=bool(graph["walk_nodes"] or graph["walk_edges"]),
                     represented={
                         node.get("latest_source_session_id")
@@ -544,7 +553,7 @@ class ContextAssembler:
             with _context_stage("insight"):
                 insight = (
                     None
-                    if resolution is not None or cue.personal_overview
+                    if resolution is not None or cue.personal_overview or cue.before_last or cue.offered is not None
                     else self.insights.next_for_topic(
                         topic,
                         session_id,
@@ -800,7 +809,9 @@ class ContextAssembler:
                 for key in ("identity", "preferences", "goals", "threads", "walk_nodes")
                 for node in graph[key]
             }
-            note = self._render(graph, episodes, insight, research, resolution)
+            note = self._render(
+                graph, episodes, insight, research, resolution, followup=cue.offered is not None,
+            )
             self._record_items("graph", len(graph_item_ids))
             self._record_items("edge", len(graph["walk_edges"]))
             self._record_items("episode", len(episodes))
@@ -950,6 +961,17 @@ class ContextAssembler:
             )
         }
         self._record_filtered("graph", "boundary", len(candidates) - len(allowed_ids))
+        if cue.before_last:
+            allowed_ids.clear()
+        elif cue.offered is not None:
+            allowed_ids.intersection_update(
+                node["id"] for node in candidates
+                if not cue.previous_session and node["status"] in {"confirmed", "observation"}
+                and not node["never_initiate"]
+                and not any(boundary_matches(p, node["statement"]) for p in private_patterns)
+                and (cue.personal_overview or cue.matches(node["statement"]))
+                and (node["status"] == "observation" or not cue.already_offered(node["statement"]))
+            )
         candidates = [node for node in candidates if node["id"] in allowed_ids]
         def standing_for(node_type: str) -> list[GraphNode]:
             matching = [
@@ -979,12 +1001,29 @@ class ContextAssembler:
                 }
             return score >= self.budget.node_threshold and cue.matches(node["statement"])
 
-        relevant = limit_observations(
+        ranked = [
             node
             for _, raw_score, node in scored
             if node["id"] in allowed_ids
             and node["id"] not in all_standing_ids
             and invited(node, raw_score)
+        ]
+        prior_ids: set[int] = set()
+        if cue.overview_rounds:
+            observations = [node for node in ranked if node["status"] == "observation"]
+            page_size = min(self.budget.max_nodes, len(limit_observations(observations)))
+            end = page_size * cue.overview_rounds
+            prior_ids = {node["id"] for node in observations[:end]}
+            # Once fresh candidates run out, a recognizable partial reply can
+            # leave an unspoken alternative. Never recycle an entire opaque reply.
+            if end - page_size < len(observations) <= end:
+                for start in range(0, len(observations), page_size):
+                    page = observations[start:start + page_size]
+                    if any(cue.already_offered(node["statement"]) for node in page):
+                        prior_ids.difference_update(node["id"] for node in page)
+        relevant = limit_observations(
+            node for node in ranked
+            if node["id"] not in prior_ids and not cue.already_offered(node["statement"])
         )
         # Strictly enforce max_nodes across standing + semantic while reserving
         # room for topic-relevant semantic hits so standing memory never starves them.
@@ -1028,7 +1067,7 @@ class ContextAssembler:
             return edge["src"] in allowed_ids and edge["dst"] in allowed_ids
 
         selected_edges: list[GraphEdge] = []
-        if self.budget.max_edges > 0:
+        if self.budget.max_edges > 0 and cue.offered is None:
             edges = [
                 edge
                 for edge in self.model.edges(status="confirmed", include_evidence=False)
@@ -1071,15 +1110,23 @@ class ContextAssembler:
         cue: RecallCue,
         query: np.ndarray,
         *,
+        session_id: str,
         graph_matched: bool,
         represented: set[str | None],
         never_initiate: Sequence[str] | None = None,
         never_store: Sequence[str] | None = None,
     ) -> list[EpisodicContext]:
-        if cue.personal_overview:
+        if cue.personal_overview or (cue.offered is not None and not cue.terms and not cue.previous_session):
             return []
         topic = cue.topic
         all_rows = self.store.episodic_summaries()
+        if cue.before_last or (cue.offered is not None and cue.previous_session):
+            ordered = [str(session["id"]) for session in self.store.sessions()]
+            if session_id not in ordered:
+                return []
+            prior = ordered[ordered.index(session_id) + 1:]
+            allowed = set(prior[1:] if cue.before_last else prior[:1])
+            all_rows = [row for row in all_rows if row["id"] in allowed]
         boundary_patterns = (
             list(self.model.never_store_topics())
             if never_store is None
@@ -1093,7 +1140,7 @@ class ContextAssembler:
         boundary_patterns.extend(
             value
             for value in private_topics
-            if not boundary_matches(value, topic)
+            if cue.before_last or cue.offered is not None or not boundary_matches(value, topic)
         )
         rows = [
             row
@@ -1117,10 +1164,10 @@ class ContextAssembler:
                 started = started.replace(tzinfo=UTC)
             recency = max(0.0, 1.0 - ((now - started).days / 365.0)) * 0.05
             scored.append((similarity + recency, row))
-        if cue.previous_session:
+        if cue.previous_session and not cue.before_last:
             # The store returns most recent sessions first.
             scored = scored[:1]
-        else:
+        elif not cue.before_last:
             scored.sort(key=lambda item: (-item[0], str(item[1]["started_at"])))
 
         if (
@@ -1137,18 +1184,30 @@ class ContextAssembler:
                 self.embedder,
             )
             if translated is not None:
-                cue = translated
+                cue = replace(translated, offered=cue.offered)
+        limit = min(1, self.budget.max_episodes) if len(cue.terms) == 1 else self.budget.max_episodes
+        prior_slots = len(cue.offered or ()) * limit
+        original = replace(cue, offered=())
+        seen = 0
         episodes: list[EpisodicContext] = []
+        partial: list[EpisodicContext] = []
         for score, row in scored:
-            if len(episodes) >= self.budget.max_episodes or (episodes and len(cue.terms) == 1):
+            if len(episodes) >= limit:
                 break
             if str(row["id"]) in represented:
                 continue
             if not cue.previous_session and score < self.budget.episode_threshold:
                 continue
-            excerpt = cue.episode_excerpt(str(row["summary"]))
+            summary = str(row["summary"])
+            excerpt = cue.episode_excerpt(summary)
+            target = episodes
+            if seen < prior_slots and (full := original.episode_excerpt(summary)):
+                seen += 1
+                if excerpt == full:
+                    continue
+                target = partial
             if excerpt:
-                episodes.append(
+                target.append(
                     EpisodicContext(
                         session_id=str(row["id"]),
                         started_at=str(row["started_at"]),
@@ -1156,6 +1215,10 @@ class ContextAssembler:
                         relevance=round(score, 4),
                     )
                 )
+        # Earlier follow-ups used spare slots for partial matches. The first
+        # request could only have received whole excerpts.
+        offset = max(0, prior_slots - max(seen, limit))
+        episodes.extend(partial[offset:offset + limit - len(episodes)])
         self._record_filtered("episode", "selection", len(rows) - len(episodes))
         return episodes
 
@@ -1178,6 +1241,8 @@ class ContextAssembler:
         insight: DeliveredInsight | None,
         research: str = "",
         resolution: InsightRecord | None = None,
+        *,
+        followup: bool = False,
     ) -> str | None:
         graph_note = render_context(graph)
         episode_block = (
@@ -1214,8 +1279,14 @@ class ContextAssembler:
             if resolution is not None
             else ""
         )
+        followup_block = (
+            "Offer only new details within the requested scope. Do not repeat what you already "
+            "shared, even rephrased or translated. If no additional detail fits, say so for "
+            "this request only and ask for a clue."
+            if followup else ""
+        )
         if not any(
-            (graph_note, episode_block, research_block, insight_block, resolution_block)
+            (graph_note, episode_block, research_block, insight_block, resolution_block, followup_block)
         ):
             return None
 
@@ -1230,6 +1301,8 @@ class ContextAssembler:
             ordered_sections.append(("insight", insight_block))
         if resolution_block:
             ordered_sections.append(("insight", resolution_block))
+        if followup_block:
+            ordered_sections.append(("graph", followup_block))
 
         note = "\n\n".join([MEMORY_MARKER, *(body for _, body in ordered_sections)])
         max_chars = self.budget.max_tokens * 4
@@ -1264,6 +1337,8 @@ class ContextAssembler:
         )
         if never_initiate_guard:
             protected_blocks.append(("graph", never_initiate_guard))
+        if followup_block:
+            protected_blocks.append(("graph", followup_block))
 
         walk_block = render_walk_block(graph)
         standing_only_graph: GraphContext = {
