@@ -14474,7 +14474,7 @@ def _you_said(words: str) -> str:
 
 
 def _answers_by_name(
-    monkeypatch: pytest.MonkeyPatch, *, all_unanswered: bool = False,
+    monkeypatch: pytest.MonkeyPatch, *, all_unanswered: bool = False, reply_delay_s: float = 0.0,
 ) -> list[_Dispatch]:
     """The test-mode model answering each request with the words it answers (the
     context's last user words, `_you_said`), and every context it is handed."""
@@ -14495,6 +14495,8 @@ def _answers_by_name(
                 ),
             )
             dispatched.append(dispatch)
+            if reply_delay_s:
+                await asyncio.sleep(reply_delay_s)
             said = dispatch.said("user")
             if all_unanswered:
                 answered = set(dispatch.said("assistant"))
@@ -16132,8 +16134,9 @@ def test_a_reply_whose_commit_fails_leaves_its_turn_owed_and_answered_next_pass(
     assert _stored_text_of(session_id, intake_u.assistant_turn_id) == _you_said(words)
 
 
+@pytest.mark.parametrize("recovery_delay_s", [0.0, 0.6], ids=["immediate", "past-intake-limit"])
 def test_a_deadline_note_whose_binding_fails_leaves_its_turn_owed_and_answered(
-    monkeypatch: pytest.MonkeyPatch, data_dir: Path, broad_log: io.StringIO
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, broad_log: io.StringIO, recovery_delay_s: float
 ) -> None:
     """Sol #1 / Fable P2-1 (review-8fed85f), at the boundary: binding a turn to its
     stored deadline note is a write like any other, and a failed one releases the
@@ -16142,20 +16145,20 @@ def test_a_deadline_note_whose_binding_fails_leaves_its_turn_owed_and_answered(
     binding fails once (an injected `sqlite3.OperationalError` through the real store).
     U is owed again and B's scheduler answers it.
 
-    Observation window: from the failed binding until U's intake reads `completed`,
-    bounded `within_s` (deadline 0.5 s), far inside the lease set here (300 s); then
+    Only intake gets the 0.5 s deadline. Recovery must work even when the first word
+    takes longer. From the failed binding until U's intake reads `completed`, wait
+    at most `within_s`, far inside the lease set here (300 s); then
     the store is read once. Reddening value: U never completed, as at `8fed85f`, which
     settles the note's obligation before the write, so U's claim is held for ever.
     Mutation: settle before the write again -> RED."""
     del data_dir
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
-    monkeypatch.setattr(pipeline, "_FOREGROUND_REPLY_DEADLINE_S", 0.5)
     _lease_of(monkeypatch, 300.0)
     words = "I said this slowly, and the store was busy."
     stt_can_finish = asyncio.Event()
     _simulate_stt_on_release(monkeypatch, words, blocked_until=stt_can_finish)
-    _answers_by_name(monkeypatch)
+    dispatched = _answers_by_name(monkeypatch, reply_delay_s=recovery_delay_s)
     session_id = MemoryStore().create_session()
     turn_u = str(uuid.uuid4())
     note = _reply_deadline_note()
@@ -16175,12 +16178,14 @@ def test_a_deadline_note_whose_binding_fails_leaves_its_turn_owed_and_answered(
 
     async def deliver(handler: _AppMessageHandler, transport: object) -> None:
         try:
-            await _deliver_audio_turn(handler, transport, turn_u)
-            await _until(
-                lambda: bool(_recorded_assistant_transcripts()),
-                "U's deadline note relayed",
-                within_s,
-            )
+            with monkeypatch.context() as intake:
+                intake.setattr(pipeline, "_FOREGROUND_REPLY_DEADLINE_S", 0.5)
+                await _deliver_audio_turn(handler, transport, turn_u)
+                await _until(
+                    lambda: bool(_recorded_assistant_transcripts()),
+                    "U's deadline note relayed",
+                    within_s,
+                )
         finally:
             stt_can_finish.set()
         await _until(lambda: bool(failed), "binding U to its note failed", within_s)
@@ -16204,6 +16209,8 @@ def test_a_deadline_note_whose_binding_fails_leaves_its_turn_owed_and_answered(
     intake_u = _intake(turn_u)
     stored = _stored_assistant_turn_texts(session_id)
     print(f"[failed binding] stored={stored} u={intake_u}")
+    assert len(dispatched) == 1, _event_trail(broad_log)
+    assert [event["outcome"] for event in _logged(broad_log, "voice.reply_deadline")] == ["intake"]
     assert intake_u is not None
     assert _stored_text_of(session_id, intake_u.assistant_turn_id) == _you_said(words)
     assert stored == [note, _you_said(words)], f"stored replies: {stored}"
