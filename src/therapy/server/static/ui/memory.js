@@ -125,7 +125,8 @@
   function decorate(item, claim) {
     item.querySelector(".claim-translation, .claim-evidence")?.remove();
     const translated = view?.show && view.translations.has(claim);
-    const excerpt = view?.failed && claim.quotes?.find(q => q.text && (!q.source_state || q.source_state === "active"));
+    const excerpt = view?.failed && view.eligible.has(claim)
+      && claim.quotes?.find(q => q.text && (!q.source_state || q.source_state === "active"));
     if (!translated && !excerpt) return;
     const label = document.createElement(translated ? "small" : "blockquote");
     label.className = translated ? "claim-translation" : "claim-evidence";
@@ -194,7 +195,7 @@
     toggle.disabled = false;
     toggle.textContent = I18n.t(show ? "memoryOriginals" : "translateMemories");
     status.textContent = message ? I18n.t(message) : "";
-    if (show && view.translations.size < view.claims.size) {
+    if (show && view.translations.size < view.eligible.size) {
       const notice = I18n.t("protectedMemories");
       status.textContent = view.translations.size ? status.textContent + " " + notice : notice;
     }
@@ -238,15 +239,18 @@
     const claims = new Map();
     for (const node of payload.nodes) claims.set("node:" + node.id, node);
     for (const edge of payload.edges) claims.set("edge:" + edge.id, edge);
-    view = { payload, api, draw, relationship, claims, show: false };
+    const language = I18n.locale();
+    const eligible = new Set([...claims.values()].filter(claim =>
+      ["en", "es", "pt"].includes(claim.statement_language) && claim.statement_language !== language));
+    view = { payload, api, draw, relationship, claims, eligible, show: false };
     toggle.textContent = I18n.t("translateMemories");
     toggle.disabled = false;
     status.textContent = "";
     const key = visitKey();
     stop.textContent = I18n.t("stopVisits");
     stop.hidden = !enabled(key);
-    controls.hidden = !claims.size && stop.hidden;
-    toggle.hidden = !claims.size;
+    controls.hidden = !eligible.size && stop.hidden;
+    toggle.hidden = !eligible.size;
     view.opening = opening;
     translateVisit();
   }
@@ -255,12 +259,12 @@
     if (!view?.opening || document.getElementById("model-workspace").hidden
         || document.getElementById("memory-panel-memories").hidden) return;
     view.opening = false;
-    if (view.claims.size && enabled(visitKey())) void translate(true);
+    if (view.eligible.size && enabled(visitKey())) void translate(true);
   }
 
   async function translate(automatic = false) {
     const active = view;
-    if (!active) return;
+    if (!active?.eligible.size) return;
     if (active.translations) {
       display(!active.show, active.show ? "" : "translatedMemories");
       return;
@@ -274,7 +278,7 @@
         id: "visits", label: I18n.t("translateVisits"), description: I18n.t("visitsNotice"),
       });
       const choice = await Sheet.open({
-        title: I18n.plural("translationCount", active.claims.size), subtitle: I18n.t("translateNotice"),
+        title: I18n.plural("translationCount", active.eligible.size), subtitle: I18n.t("translateNotice"),
         options, cancelLabel: I18n.t("cancel"),
       });
       if (active !== view || toggle.disabled || key !== visitKey()) return;
@@ -291,7 +295,7 @@
     toggle.disabled = true;
     toggle.textContent = I18n.t("translatingMemories");
     const translations = new Map();
-    const items = [...active.claims].map(([key, claim]) => ({
+    const items = [...active.claims].filter(([, claim]) => active.eligible.has(claim)).map(([key, claim]) => ({
       kind: key.split(":")[0], id: Number(claim.id), statement: claim.statement,
     }));
     try {
@@ -552,7 +556,8 @@
       try {
         localStorage.removeItem(key);
         stop.hidden = true;
-        toggle.focus();
+        controls.hidden = toggle.hidden;
+        if (!toggle.hidden) toggle.focus();
       } catch {
         status.textContent = I18n.t("preferenceFailed");
       }

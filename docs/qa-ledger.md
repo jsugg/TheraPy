@@ -4,6 +4,8 @@ Defects that reached the owner, the test added for each one, and the review chec
 
 ## 2026-12-21 — English memories in a translated workspace
 
+The translation prompt counted every statement, including those already in the app language. In a mixed graph, compare the prompt count and provider payload with the current node and edge wording after edits and locale changes. Check both manual and automatic translation, including an all-English graph in English. Same-language statements and uncertain names must stay out of the request. Verify original text and evidence after switching back in `test_memory_translations.py` and `test_memory_translation.py`.
+
 The interface could localize labels while each new visit restored English statements. `test_memory_translations.py` and `test_review_queue.py` exercise both shells, recurring consent, quote language, errors, account changes and delayed actions. Check the actual card, graph, relationship, counts and evidence in all three languages at phone widths and on desktop. Reopen through each tab. Verify no requests without consent and no translated wording written to the graph. Change the statement and its timestamp independently before saving or forgetting it in `test_graph_api.py`.
 
 `test_memory_translation_cache.py` checks provider calls across visits, concurrent devices, changed wording and account switches. Toggle between translations and originals, reopen with automatic translation on, then opt out. Compare provider usage with the original graph and quotes. Cancel during reservation, add a storage restriction during a mixed batch, restore an archive and forget the claim. Each should leave no stale translation.

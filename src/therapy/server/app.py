@@ -4097,6 +4097,8 @@ def graph(
     source: str | None = None,
 ) -> dict[str, object]:
     """Return filterable graph data and the durable review queue."""
+    from therapy.knowledge.translation import statement_language
+
     model = _model()
     try:
         nodes = model.nodes(type_=node_type, status=status)
@@ -4112,8 +4114,8 @@ def graph(
     insights.sync_proposals()
     _read_rows("graph", len(nodes) + len(edges))
     return {
-        "nodes": nodes,
-        "edges": edges,
+        "nodes": [{**node, "statement_language": statement_language(node["statement"])} for node in nodes],
+        "edges": [{**edge, "statement_language": statement_language(edge["statement"])} for edge in edges],
         "boundaries": model.boundaries(),
         "pending_insights": insights.list(),
     }

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import sqlite3
 import time
 from hashlib import sha256
@@ -9,8 +10,9 @@ from typing import cast
 from uuid import uuid4
 
 from therapy.dialogue.dispatch import ProviderNotAdmitted
+from therapy.dialogue.language_choice import utterance_language
 from therapy.knowledge.user_model import ClaimKind, UserModel
-from therapy.knowledge.wording import translation_conflict
+from therapy.knowledge.wording import standalone_no, translation_conflict
 from therapy.memory import summarizer
 from therapy.observability.model import InteractionOperation
 
@@ -35,6 +37,30 @@ def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 
 _Item = tuple[ClaimKind, int, str]
+
+
+def statement_language(text: str) -> str:
+    """Identify the current wording, independently of the evidence or UI language."""
+    # Short first-person claims can fool the three-language detector ("I prefer tea.").
+    if re.match(r"^\s*(?:i|my|(?:the )?user)\b", text, re.I):
+        return "en"
+    if re.match(r"^\s*(?:eu|meu|minha|gosto de|me sinto)\b", text, re.I):
+        return "pt"
+    if re.match(r"^\s*(?:yo|mis?|(?:no )?me gustan?)\b", text, re.I):
+        return "es"
+    # Names alone are ambiguous and can outweigh short claims ("Lives in São Paulo.").
+    if text.istitle():
+        return "und"
+    wording = re.sub(r"(?<=\s)[A-ZÀ-Þ][^\W\d_]*\b", "", text.strip())
+    code, confidence = utterance_language(wording)
+    threshold = 0.60 if len(text.split()) >= 3 else 0.70
+    if code and confidence >= threshold:
+        return code
+    if re.search(r"\b(?:los|las)\b", text, re.I):
+        return "es"
+    if re.search(r"\bno\b", text, re.I) and not standalone_no(text, ""):
+        return "pt"
+    return "und"
 
 
 def _ensure_cache(db: sqlite3.Connection) -> None:
@@ -63,13 +89,15 @@ def _reserve(
     model: UserModel, items: list[_Item], language: str, revision: tuple[str, int, int], lease: str,
 ) -> dict[int, str] | None:
     """Reserve every miss together or wait without holding any reservations."""
+    hits = {i: "" for i, (_, _, text) in enumerate(items) if statement_language(text) in (language, "und")}
     with model.translation_snapshot(items, write=True) as (db, current):
         if current != revision:
             raise StaleMemory
         _ensure_cache(db)
         now = time.time()
-        hits: dict[int, str] = {}
         for i, (kind, claim_id, _) in enumerate(items):
+            if i in hits:
+                continue
             row = db.execute(
                 f"SELECT translated, expires FROM memory_translations WHERE {kind}_id=? AND language=?",
                 (claim_id, language),
