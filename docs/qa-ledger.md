@@ -2,6 +2,14 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-21 — A remembered fact disappeared in Portuguese
+
+The owner said “violino” but the stored observation said “violin”. The topic filter discarded it even with a strong embedding score. `test_recall_source_language.py` checks what reaches the model after reopening, including unrelated claims, privacy boundaries, edits and time limits. Review a specific question, an overview and a follow-up in the original language. Verify the answer against the supplied facts without sending source quotes to the model.
+
+## 2026-12-21 — Replies kept opening with the same reassurance
+
+Two instructions required validation before answering even a direct request. `test_reply_framing.py` checks the assembled guidance for repeated openings, brevity and supportive replies. Review several consecutive turns in Portuguese and Spanish, including a request for one line, a correction and a new expression of distress.
+
 ## 2026-12-21 — A follow-up repeated the same memories
 
 Asking for another detail could repeat the same two observations. Asking about events before the last conversation could retrieve that conversation itself. `test_recall_followup.py` inspects the model input in English, Portuguese and Spanish. Review first and later requests, paraphrases, partially mentioned summaries, topic changes and exhausted results. Compare the supplied evidence with the spoken answer separately. Ranking can estimate what was offered, but cannot establish what was said.

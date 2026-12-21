@@ -135,6 +135,9 @@ _RECALL_REQUEST = re.compile(
     r"(?:o )?que (?:voce (?:se )?lembra|lembra|eu te contei|falamos)|"
     r"que (?:recuerdas|hablamos)|te acuerdas)\b"
 )
+_COMPOUND_QUOTE = re.compile(
+    r"[.!?;:,\n…](?=.*\w)|\s(?:and|but|while|e|mas|enquanto|y|pero|mientras)\s", re.I | re.S,
+)
 _BEFORE_LAST = re.compile(
     r"\b(?:before (?:(?:our|the) )?(?:previous|last) (?:conversation|session)|"
     r"antes (?:da|de) (?:nossa )?(?:ultima|anterior) (?:conversa|sessao)|"
@@ -283,6 +286,26 @@ class RecallCue:
                 or meaningful_topic_overlap(self.topic, text)
             )
         return bool(self.subjects and self.subjects & _subjects(candidate))
+
+    @property
+    def invites_source_recall(self) -> bool:
+        if self.previous_session or self.before_last:
+            return False
+        if self.personal_overview:
+            return True
+        spoken = fold_boundary_text(self.topic).strip(" ¿¡?!.,")
+        if opening := _OPENING.match(spoken):
+            spoken = spoken[opening.end():]
+        return bool(self.terms and (_RECALL_REQUEST.match(spoken) or _MORE.match(spoken)))
+
+    def matches_source(self, quote: str) -> bool:
+        # Multiple claims can cite the same turn. A sibling clause is not an anchor.
+        return (
+            not _COMPOUND_QUOTE.search(quote)
+            and bool(self.terms & meaningful_tokens(quote))
+            and meaningful_topic_overlap(self.topic, quote)
+            and not self.already_offered(quote)
+        )
 
     def episode_excerpt(self, summary: str) -> str:
         if self.previous_session and self.offered is None and not self.terms:

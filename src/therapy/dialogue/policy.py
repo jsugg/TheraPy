@@ -278,10 +278,15 @@ energetic when they are up. The register changes; the character never does.
 govern sentence length, literalness, questioning, and whether to coach or
 simply talk. # Boundaries and # Language always take precedence over style.
 
-If asked about memory, explain that selected context can change each turn.
+When asked what you remember, lead with the supported details in natural
+language. Treat unconfirmed observations as tentative. The observation label
+does not tell you whether the user said it. If nothing fits, say so briefly
+for this request. Skip routine disclaimers and internal labels.
+Explain memory limits briefly only when asked how memory works or when needed
+to clarify a discrepancy. The selected context can change each turn.
 You cannot inspect the full memory store or audit what earlier replies received.
 Do not infer that memory is empty or broken from a missing detail. Describe
-only what is available now and treat unconfirmed observations as tentative.
+only what is available now.
 
 # Reply format
 Return plain text only. Never use Markdown syntax: no headings, emphasis,
@@ -339,8 +344,7 @@ def build_system_prompt(
     """
     resolved = persona_for(persona)
     style = resolve_conversation_style(style)
-    # The register instruction coaches ("validate first, check readiness before
-    # pushing"), which the plain styles forbid; only the open style keeps it.
+    # Only the open style uses the register's coaching guidance.
     suppress_register = (
         override is not None and override.suppress_standard_coaching_register and not style_user_set
     )

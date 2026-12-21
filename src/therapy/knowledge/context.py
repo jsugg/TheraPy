@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -525,7 +525,7 @@ class ContextAssembler:
             with _context_stage("embed"):
                 query = self.embedder.embed_query(cue.topic)
             with _context_stage("graph"):
-                graph = self._graph_context(
+                graph, source_matches = self._graph_context(
                     cue,
                     query,
                     never_initiate=never_initiate,
@@ -709,6 +709,9 @@ class ContextAssembler:
                 for key in ("identity", "preferences", "goals", "threads", "walk_nodes"):
                     refreshed: list[GraphNode] = []
                     for n in graph[key]:
+                        # A changed owner revision invalidates the earlier quote-to-claim match.
+                        if n["id"] in source_matches:
+                            continue
                         live = current_nodes.get(n["id"])
                         if live is None:
                             continue
@@ -893,6 +896,39 @@ class ContextAssembler:
             int(node["id"]),
         )
 
+    def _source_matches(
+        self, cue: RecallCue, candidates: Iterable[GraphNode], boundaries: Sequence[str],
+    ) -> set[int]:
+        """Use the owner's words to match a translated claim, never as prompt text."""
+        if not cue.invites_source_recall:
+            return set()
+        ids = [
+            node["id"] for node in candidates
+            if node["status"] in {"confirmed", "observation"} and not node["never_initiate"]
+            and not node["user_edited"] and node.get("latest_source_session_id")
+            and node["type"] not in {"boundary", "thought_record"}
+            and (node["type"] == "pattern" if cue.personal_overview else not cue.matches(node["statement"]))
+        ]
+        matches: set[int] = set()
+        if not ids:
+            return matches
+        with self._connect() as connection:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                for node_id, quote in connection.execute(
+                    f"""SELECT e.claim_id, e.quote_text FROM claim_evidence e
+                        JOIN turns t ON t.id=e.source_turn_id AND t.session_id=e.source_session_id
+                        WHERE e.claim_kind='node' AND e.claim_id IN ({placeholders})
+                        AND e.source_state='active' AND t.role='user' AND e.quote_text!=''
+                        AND instr(t.text,e.quote_text)>0""", chunk,
+                ):
+                    if any(boundary_matches(pattern, quote) for pattern in boundaries):
+                        continue
+                    if cue.personal_overview or cue.matches_source(quote):
+                        matches.add(node_id)
+        return matches
+
     def _graph_context(
         self,
         cue: RecallCue,
@@ -900,7 +936,7 @@ class ContextAssembler:
         *,
         never_initiate: Sequence[str] | None = None,
         never_store: Sequence[str] | None = None,
-    ) -> GraphContext:
+    ) -> tuple[GraphContext, set[int]]:
         topic = cue.topic
         private_patterns = (
             list(self.model.never_initiate_topics())
@@ -963,13 +999,17 @@ class ContextAssembler:
         self._record_filtered("graph", "boundary", len(candidates) - len(allowed_ids))
         if cue.before_last:
             allowed_ids.clear()
-        elif cue.offered is not None:
+        source_matches = self._source_matches(
+            cue, (node for node in candidates if node["id"] in allowed_ids),
+            [*private_patterns, *blocked_patterns],
+        )
+        if cue.offered is not None:
             allowed_ids.intersection_update(
                 node["id"] for node in candidates
                 if not cue.previous_session and node["status"] in {"confirmed", "observation"}
                 and not node["never_initiate"]
                 and not any(boundary_matches(p, node["statement"]) for p in private_patterns)
-                and (cue.personal_overview or cue.matches(node["statement"]))
+                and (cue.personal_overview or node["id"] in source_matches or cue.matches(node["statement"]))
                 and (node["status"] == "observation" or not cue.already_offered(node["statement"]))
             )
         candidates = [node for node in candidates if node["id"] in allowed_ids]
@@ -996,10 +1036,12 @@ class ContextAssembler:
             if cue.personal_overview:
                 if node["never_initiate"] or node["status"] not in {"confirmed", "observation"}:
                     return False
-                return node["type"] in {
+                return node["id"] in source_matches or node["type"] in {
                     "identity_fact", "preference", "strength", "value", "goal",
                 }
-            return score >= self.budget.node_threshold and cue.matches(node["statement"])
+            return score >= self.budget.node_threshold and (
+                node["id"] in source_matches or cue.matches(node["statement"])
+            )
 
         ranked = [
             node
@@ -1103,7 +1145,7 @@ class ContextAssembler:
             "never_initiate": private_patterns,
             "walk_nodes": selected_semantic,
             "walk_edges": selected_edges,
-        }
+        }, source_matches
 
     def _episodes(
         self,
