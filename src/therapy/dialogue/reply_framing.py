@@ -23,7 +23,11 @@ class AnswerFraming:
         self._framed = False
         self._done = False
 
-    def feed(self, delta: str) -> str:
+    def feed(self, delta: str, *, relay_blanks: bool = False) -> str:
+        # A native blank frame is observable before the first word. It cannot
+        # resolve a partial marker or mark the reply as started.
+        if relay_blanks and not self._started and not self._framed and not self._pending and delta.isspace():
+            return delta
         text, self._pending = self._pending + delta, ""
         visible: list[str] = []
         while text and not self._done:

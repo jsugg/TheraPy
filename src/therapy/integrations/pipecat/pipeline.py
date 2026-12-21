@@ -11004,7 +11004,7 @@ class _ForegroundReplyFinalizer(FrameProcessor):
                 answer = AnswerFraming()
                 framing.set(answer)
             if isinstance(frame, LLMTextFrame):
-                frame.text = answer.feed(frame.text)
+                frame.text = answer.feed(frame.text, relay_blanks=True)
             elif isinstance(frame, LLMFullResponseEndFrame):
                 if tail := answer.finish():
                     await _provider.push_frame(LLMTextFrame(tail))

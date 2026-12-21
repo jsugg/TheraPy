@@ -51,6 +51,8 @@ _PRIVATE = "Private draft with enough words for speech to start. Another complet
     ("off", "manual", [f"antml:thinking_mode>\n{_PRIVATE}\n</thinking_mode>\n\n"],
      "Vamos conversar sobre isso."),
     ("on", "hands_free", ["antml:thinking_mode>", _PRIVATE], ""),
+    ("on", "hands_free", ["\n ", "antml:thinking_mode", "\n", _PRIVATE, "</thinking_mode>\n",
+                          "antml:answer", "\n"], "Hola. ¿Cómo estás?"),
     ("on", "hands_free", [], "an"),
     ("on", "hands_free", [], "I appreciate the time you took."),
 ])
