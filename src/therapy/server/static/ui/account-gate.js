@@ -105,6 +105,8 @@
 
   const TEXT = {
     en: {
+      signOutTitle: "Sign out?",
+      discardAndSignOut: "Discard recordings and sign out",
       discardRecordings: "Signing out will discard unsent recordings on this device. Sign out anyway?",
       locked: "TheraPy is locked",
       passkey: "Unlock with fingerprint or face",
@@ -135,6 +137,8 @@
       retry: "Try again",
     },
     es: {
+      signOutTitle: "¿Cerrar sesión?",
+      discardAndSignOut: "Borrar grabaciones y cerrar sesión",
       discardRecordings: "Si cierras sesión, se borrarán las grabaciones sin enviar de este dispositivo. ¿Cerrar sesión de todos modos?",
       locked: "TheraPy está bloqueada",
       passkey: "Desbloquear con huella o cara",
@@ -165,6 +169,8 @@
       retry: "Reintentar",
     },
     pt: {
+      signOutTitle: "Sair?",
+      discardAndSignOut: "Apagar gravações e sair",
       discardRecordings: "Ao sair, as gravações não enviadas neste dispositivo serão apagadas. Sair mesmo assim?",
       locked: "O TheraPy está bloqueado",
       passkey: "Desbloquear com digital ou rosto",
@@ -395,7 +401,25 @@
     if (message) message.textContent = text;
   }
 
+  let pendingDiscard = null;
+
+  function askToDiscard() {
+    return new Promise(resolve => {
+      openSheet("therapy-signout", t("signOutTitle"), [
+        element("p", {text: t("discardRecordings")}),
+        button("therapy-signout-cancel", t("cancel"), closeSheet, "is-primary"),
+        button("therapy-signout-discard", t("discardAndSignOut"), () => {
+          resolve(true);
+          closeSheet();
+        }, "is-quiet"),
+      ]);
+      pendingDiscard = resolve;
+    });
+  }
+
   function closeSheet() {
+    pendingDiscard?.(false);
+    pendingDiscard = null;
     const back = focusReturn;
     focusReturn = null;
     sheet?.close?.();
@@ -861,6 +885,7 @@
     if (!hasLock()) return;
     if (!visible) {
       stopHeartbeat();
+      if (pendingDiscard) closeSheet();
       cover();
       api("POST", "/api/auth/presence", { visible: false, tab: TAB }, { keepalive: true }).catch(() => {});
       return;
@@ -991,8 +1016,10 @@
   gate.signOut = async () => {
     if (accountTransition) return;
     const accountId = gate.accountId;
-    if (await window.voiceHasUnsentRecordings?.() && !confirm(t("discardRecordings"))) return false;
-    if (accountTransition || gate.accountId !== accountId) return false;
+    const pending = await window.voiceHasUnsentRecordings?.();
+    if (accountTransition || gate.accountId !== accountId || state?.locked || document.hidden) return false;
+    if (pending && !await askToDiscard()) return false;
+    if (accountTransition || gate.accountId !== accountId || state?.locked) return false;
     lockEpoch += 1;
     accountTransition = "signing-out";
     setAccount(undefined);
