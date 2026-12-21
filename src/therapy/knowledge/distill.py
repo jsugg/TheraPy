@@ -2,8 +2,8 @@
 
 LLM output is untrusted: each candidate's complete schema is validated before
 writes, and a candidate that fails is dropped (counted by reason) rather than
-repaired; an edge goes with a dropped or unresolvable endpoint, and a batch with
-nothing valid fails as a whole. Source authority is assigned here, and every
+repaired; an edge goes with a dropped or unresolvable endpoint. A valid batch
+can contain no personal assertions. Source authority is assigned here, and every
 stored quote is matched to an actual user turn. Candidate/evidence writes and
 inbox consumption commit as one transaction.
 """
@@ -173,6 +173,10 @@ class _MalformedJSON(CandidateValidationError):
     """A malformed response may recover with less input."""
 
 
+class _UnsupportedEvidence(CandidateValidationError):
+    """A real quote that cannot establish this personal claim."""
+
+
 class ValidatedNode(TypedDict):
     """Normalized node candidate safe for transactional application."""
 
@@ -200,6 +204,12 @@ type ValidatedCandidate = ValidatedNode | ValidatedEdge
 
 EXTRACTION_PROMPT = """Extract only durable, transcript-supported self-knowledge.
 Exclude one-off plans, appointments, passing states and completed events.
+Use the user's own assertions, never fictional scenarios, role-play, questions,
+conditionals or someone else's words. Preserve negation and distinguish wishes
+from current facts. Quote enough of the original clause to identify the speaker,
+polarity and a unique source turn. Omit ambiguous claims and relationships.
+For explicit requests to keep a topic private, including polite questions,
+set never_initiate to true. An ordinary question grants no permission.
 Respect later corrections. A timing correction alone is neither an enduring
 preference nor a topic boundary. Preserve explicit standing instructions.
 If nothing durable remains, return [].
@@ -460,6 +470,70 @@ def _user_turns(turns: Sequence[Mapping[str, object]]) -> list[Mapping[str, obje
     return user_turns
 
 
+_CLAUSE_BREAK = re.compile(
+    r"(?<=[.!?;])\s+|\n+|\s+(?=(?:but|mas|pero|and i|e eu|y yo|y me)\b)", re.I,
+)
+_SCENARIO = re.compile(
+    r"\b(?:fictional|fictitious|fict[ií]ci[oa]|hypothetical|hipot[eé]tic[oa]|"
+    r"role[ -]?play(?:ing)?(?! games?\b)|juego de rol|faz de conta|faça de conta|"
+    r"pretend|fingir|finja|finge|imagine|imagina|imaginemos|suppose|suponha|supongamos)\b", re.I,
+)
+_SCENARIO_INTRO = re.compile(
+    r"(?:let['’]s role[ -]?play|let['’]s pretend|imagine this|vamos fingir|"
+    r"imagine isso|imagina esto|hagamos un juego de rol)[.!:]?", re.I,
+)
+_NON_ASSERTION = re.compile(
+    r"\b(?:(?<!\bi )said|says|told me|(?<!\beu )(?<!\bcomo )disse|diz|falou|dijo|dice|me cont[oó])\b|"
+    r"(?:^|\s)[\"“«‘'](?:i\b|eu\b|yo\b|me gusta|gosto de|please|could you|voc[eê]|¿?podr[ií]as)|"
+    r"\b(?:(?:my \w+|he|she|they) (?:likes?|loves?|enjoys?|prefers?)|"
+    r"(?:(?:meu|minha) \w+|ele|ela) (?:gosta|adora|prefere)|le gusta)\b",
+    re.I,
+)
+_CONDITION = re.compile(r"\b(?:if|si(?=\s)|se eu|se tivesse|se fosse|se gostasse)\b", re.I)
+_TOPIC_LIMIT = re.compile(
+    r"\b(?:only (?:mention|discuss|bring up)|(?:s[oó]|apenas|s[oó]lo) (?:mencion[ae]|fal[ae]|habla))\b", re.I,
+)
+_PRIVACY_REQUEST = re.compile(
+    r"(?:(?:(?:could|can|would) you )?(?:please )?(?:keep .+ private|"
+    r"(?:never|not|do not|don['’]t) (?:bring up|mention|discuss) .+)|"
+    r"(?:(?:voc[eê] )?(?:pode|poderia) )?(?:por favor,? )?(?:n[aã]o|nunca) (?:mencion[ae]r?|falar de) .+|"
+    r"¿?(?:(?:puedes|podr[ií]as) )?(?:por favor,? )?(?:no|nunca) (?:menciones|mencionar|hablar de) .+)"
+    r"[.!?]?", re.I,
+)
+_NEGATIVE = re.compile(
+    r"n['’]t\b|\b(?:not|never|no longer|no siblings|only child|dislikes?|hates?|avoids?|"
+    r"n[aã]o|nunca|jam[aá]s|no me|no soy|no quiero|no tengo|no disfruto|odeio|odio)\b", re.I,
+)
+
+
+def _supports_statement(text: str, quote: str, candidate: Mapping[str, object]) -> bool:
+    # The model can omit a speaker or a negation from a verbatim substring.
+    clauses = _CLAUSE_BREAK.split(text)
+    if not any(quote in part for part in clauses):
+        clauses = [text]
+    statement = str(candidate["statement"])
+    negative = bool(_NEGATIVE.search(statement) or _TOPIC_LIMIT.search(statement))
+    for index, clause in enumerate(clauses):
+        if quote not in clause:
+            continue
+        if _SCENARIO.search(clause) or (index and _SCENARIO_INTRO.fullmatch(clauses[index - 1].strip())):
+            continue
+        if _NON_ASSERTION.search(clause):
+            continue
+        if _PRIVACY_REQUEST.fullmatch(clause.strip()):
+            if candidate.get("never_initiate") is True:
+                return True
+            continue
+        if clause.rstrip().endswith("?"):
+            continue
+        limit = _TOPIC_LIMIT.search(clause)
+        if _CONDITION.search(clause) and not limit:
+            continue
+        if bool(_NEGATIVE.search(clause) or limit) == negative:
+            return True
+    return False
+
+
 def _verify_candidate(
     candidate: Mapping[str, object],
     user_turns: Sequence[Mapping[str, object]],
@@ -470,18 +544,23 @@ def _verify_candidate(
     quotes: list[GraphQuote] = []
     seen_quotes: set[tuple[int, str]] = set()
     for quote_text in cast(list[str], candidate.get("raw_quotes", [])):
-        matched_index = -1
-        match: Mapping[str, object] | None = None
+        found = False
+        matches: list[tuple[int, Mapping[str, object]]] = []
         for turn_index, turn in enumerate(user_turns):
-            if quote_text in str(turn["text"]):
-                matched_index = turn_index
-                match = turn
-                break
-        if match is None:
+            text = str(turn["text"])
+            if quote_text not in text:
+                continue
+            found = True
+            if _supports_statement(text, quote_text, candidate):
+                matches.append((turn_index, turn))
+        if not found:
             raise CandidateValidationError(
                 f"quote is not verbatim in a user turn: {quote_text[:120]!r}",
                 "quote_not_verbatim",
             )
+        if len(matches) != 1:
+            raise _UnsupportedEvidence("quote needs one unambiguous personal assertion")
+        matched_index, match = matches[0]
         dedupe_key = (matched_index, quote_text.strip().casefold())
         if dedupe_key in seen_quotes:
             continue
@@ -604,7 +683,8 @@ def select_candidates(
             elif raw_kind == "edge":
                 kind = "edge"
             dropped[(kind, error.reason)] += 1
-            first_error = first_error or error
+            if not isinstance(error, _UnsupportedEvidence):
+                first_error = first_error or error
             if kind == "node":
                 dropped_references |= _reference_keys(candidate)
     for candidate in valid:
@@ -621,9 +701,6 @@ def select_candidates(
             & dropped_references
         ):
             dropped[("edge", "endpoint_dropped")] += 1
-            first_error = first_error or CandidateValidationError(
-                "edge endpoint was dropped", "endpoint_dropped"
-            )
             continue
         kept.append(candidate)
     return CandidateSelection(kept=kept, dropped=dropped, first_error=first_error)
