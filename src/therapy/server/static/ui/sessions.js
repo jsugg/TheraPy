@@ -23,7 +23,7 @@
     docked: false,
   };
 
-  window.Sessions = Object.freeze({ init, open, close, refresh, sessionReady, isOpen: () => state.open });
+  window.Sessions = Object.freeze({ init, open, close, refresh, sessionReady, openingTurn, isOpen: () => state.open });
 
   function init() {
     if (state.initialized) return;
@@ -73,6 +73,7 @@
     // nothing to raise, the shortcut is worth keeping.
     if (finePointer()) elements.search.focus();
     else elements.panel.focus();
+    if (openingRow()) renderBackground();
     await refresh();
   }
 
@@ -102,11 +103,39 @@
     if (row) row.ended_at ??= new Date().toISOString();
   }
 
-  function sessionReady(id) {
+  function sessionReady(id, fresh) {
     // Only the worker's accepted session frame proves that this peer reopened the row.
-    state.live = { id, peer: peerConnectionId };
+    const opening = fresh && !state.sessions.some(row => row.id === id);
+    state.live = { id, peer: peerConnectionId, channel, opening, started: new Date().toISOString() };
     if (state.sessions.some(row => row.id === id && row.ended_at !== null)) renderBackground();
     if (state.open) void refresh({ background: true });
+  }
+
+  function liveHere(id) {
+    return state.live?.id === id && openSessionId === id
+      && state.live.peer === peerConnectionId && isActiveChannel(state.live.channel);
+  }
+
+  // A new session has a peer-assigned ID before the first turn creates its stored row.
+  function openingRow() {
+    const live = state.live;
+    if (!live?.opening || !liveHere(live.id)) return null;
+    const text = live.first || pendingTypedEchoes.find(pending =>
+      pending.channel === live.channel && pending.sessionId === live.id
+      && pending.ownershipToken === conversationOwnershipToken)?.text;
+    return text ? {
+      id: live.id, started_at: live.started, title: text.slice(0, 80), turn_count: 1, opening: true,
+    } : null;
+  }
+
+  function openingTurn(id, text) {
+    if (!state.live?.opening || state.live.first || !liveHere(id)) return;
+    // A refused send goes back to the outbox and no longer represents a stored turn.
+    if (text) state.live.first = text.slice(0, 80);
+    if (state.open) {
+      renderBackground();
+      if (text) void refresh({ background: true });
+    }
   }
 
   function renderBackground() {
@@ -129,6 +158,10 @@
       // The disconnect can return before the finalizer writes the end time.
       if (endedId) markEnded(endedId);
       const ids = new Set(state.sessions.map((session) => String(session.id)));
+      if (state.live?.opening && ids.has(state.live.id)) {
+        state.live.opening = false;
+        state.live.first = null;
+      }
       state.archived = new Set([...state.archived].filter((id) => ids.has(id)));
       writeArchived();
       if (background) renderBackground();
@@ -254,7 +287,9 @@
     const raw = elements.search.value.trim();
     const query = fold(raw);
     const ranked = raw && raw === state.contentQuery ? state.contentRank : new Map();
-    const matches = state.sessions.filter((session) => {
+    const opening = openingRow();
+    const sessions = opening ? [opening, ...state.sessions] : state.sessions;
+    const matches = sessions.filter((session) => {
       if (!query) return true;
       if (ranked.has(String(session.id))) return true;
       return [session.title, session.preview]
@@ -406,9 +441,7 @@
       ? I18n.plural("voiceMessages", intakeCount)
       : I18n.plural("messages", turnCount);
     meta.append(`${relativeTime(session.started_at)} · ${count}`);
-    const liveHere = state.live?.id === session.id && openSessionId === session.id
-      && state.live.peer === peerConnectionId && isActiveChannel();
-    if (session.ended_at === null || liveHere) {
+    if (session.ended_at === null || liveHere(session.id)) {
       const badge = document.createElement("span");
       badge.className = "session-active";
       badge.textContent = I18n.t("active");
@@ -423,8 +456,16 @@
     }
     card.append(title, preview, meta);
     // The card first, so Tab meets the conversation before what it can do to it.
-    row.append(card, actions);
-    wireCard(card, title, session);
+    row.append(card);
+    if (session.opening) {
+      card.addEventListener("click", close);
+      card.addEventListener("keydown", event => {
+        if (event.target === card && (event.key === "Enter" || event.key === " ")) close();
+      });
+    } else {
+      row.append(actions);
+      wireCard(card, title, session);
+    }
     if (isArchived) row.classList.add("archived");
     return row;
   }
@@ -644,7 +685,7 @@
         if (activeSheet) {
           (
             activeSheet.querySelector(
-              "button:not([disabled]), input:not([disabled]), [tabindex]",
+              ":is(button, input, [tabindex]):not(:disabled, [hidden], [tabindex='-1'])",
             ) || activeSheet
           ).focus();
         } else if (!document.querySelector("dialog:modal") && state.open && !docked()) {
@@ -687,6 +728,10 @@
   }
 
   async function finalizeSession(session) {
+    if (session.opening) {
+      if (liveHere(session.id)) dispatch("therapy:session-end-live", { sessionId: session.id });
+      return;
+    }
     try {
       const response = await fetch(`/api/sessions/${encodeURIComponent(session.id)}/finalize`, {
         method: "POST",
