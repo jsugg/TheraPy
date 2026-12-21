@@ -218,6 +218,7 @@ from therapy.server.schemas import (
     GraphEdgePatch,
     GraphNodePatch,
     InsightSnoozeRequest,
+    MemoryTranslation,
     ObservationReview,
     ProactivityChannelPatch,
     PushSubscriptionRequest,
@@ -4108,6 +4109,29 @@ def graph(
         "boundaries": model.boundaries(),
         "pending_insights": insights.list(),
     }
+
+
+@app.post("/api/graph/translations")
+async def translate_memory(body: MemoryTranslation) -> JSONResponse:
+    from therapy.knowledge.translation import StaleMemory, translate_statements
+
+    try:
+        revision, translated = await translate_statements(
+            await asyncio.to_thread(_model), body.language,
+            [(item.kind, item.id, item.statement) for item in body.items],
+            expected_revision=body.revision,
+        )
+    except StaleMemory:
+        raise HTTPException(status_code=409, detail="Memory changed or unavailable") from None
+    except Exception:
+        raise HTTPException(status_code=503, detail="Translation unavailable") from None
+    return JSONResponse(
+        {"revision": revision, "translations": [
+            {"kind": item.kind, "id": item.id, "statement": text}
+            for item, text in zip(body.items, translated, strict=True)
+        ]},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/api/graph/pending")

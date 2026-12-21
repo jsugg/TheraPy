@@ -46,7 +46,22 @@
   // A type is a snake_case token in the store; a star wears it in words. The
   // list beside the graph capitalises; the compact star labels stay lower.
   function humanize(type) {
-    return String(type).replaceAll("_", " ");
+    const key = `memoryType_${type}`;
+    const label = window.I18n?.t(key);
+    return label && label !== key ? label.toLowerCase() : String(type).replaceAll("_", " ");
+  }
+
+  function clusterPosition(index, count) {
+    if (count < 10) {
+      const angle = -Math.PI / 2 + (2 * Math.PI * index) / count;
+      return [CENTER_X + Math.cos(angle) * 230, CENTER_Y + Math.sin(angle) * 105];
+    }
+    // On a crowded orbit, labels along the sides run through the next star.
+    // Keep the centre mark in the gap between the two middle columns.
+    const row = index < 3 ? 0 : index < 7 ? 1 : 2;
+    const start = [0, 3, 7][row];
+    const columns = [3, 4, count - 7][row];
+    return [(index - start + 0.5) * 720 / columns, 35 + row * 98];
   }
 
   function renderTypes(svg) {
@@ -61,11 +76,9 @@
     const orbit = element("g", { class: "constellation-orbit" });
     const entries = [...clusters.entries()];
     entries.forEach(([type, nodes], index) => {
-      const angle = -Math.PI / 2 + (2 * Math.PI * index) / Math.max(entries.length, 1);
-      const x = CENTER_X + Math.cos(angle) * 230;
-      const y = CENTER_Y + Math.sin(angle) * 105;
+      const [x, y] = clusterPosition(index, entries.length);
+      orbit.prepend(line(CENTER_X, CENTER_Y, x, y));
       orbit.append(
-        line(CENTER_X, CENTER_Y, x, y),
         typeCluster(type, nodes, x, y, () => {
           // First tap filters (app.js owns that); tapping the star that is
           // already active is the request to open it.
@@ -165,15 +178,16 @@
   }
 
   function claimStar(node, x, y) {
+    const label = String(window.MemorySurface?.statement(node) || node.statement || "");
     const group = element("g", {
       class: `graph-node status-${node.status || "observation"}`,
       tabindex: "0",
       role: "button",
-      "aria-label": String(node.statement || ""),
+      "aria-label": label,
     });
     const circle = element("circle", { cx: x, cy: y, r: 12 });
     const title = element("title");
-    title.textContent = String(node.statement || "");
+    title.textContent = label;
     circle.appendChild(title);
     group.append(hitArea(x, y, 26), circle);
     activateWithKeyboard(group, () => selectClaim(node));

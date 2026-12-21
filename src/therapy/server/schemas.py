@@ -38,6 +38,26 @@ class ObservationReview(APIRequest):
     statement: str = Field(min_length=1)
 
 
+class TranslationItem(APIRequest):
+    kind: Literal["node", "edge"]
+    id: int = Field(strict=True, gt=0, le=2**63 - 1)
+    statement: str = Field(min_length=1, max_length=4_000)
+
+
+class MemoryTranslation(APIRequest):
+    language: Literal["en", "es", "pt"]
+    revision: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+    items: list[TranslationItem] = Field(min_length=1, max_length=10)
+
+    @model_validator(mode="after")
+    def check_batch(self) -> "MemoryTranslation":
+        if len({(item.kind, item.id) for item in self.items}) != len(self.items):
+            raise ValueError("Duplicate item")
+        if sum(len(item.statement) for item in self.items) > 6_000:
+            raise ValueError("Translation batch too large")
+        return self
+
+
 class GraphNodePatch(APIRequest):
     """Editable node fields."""
 

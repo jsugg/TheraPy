@@ -2,6 +2,12 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-21 — Memory mixed app languages
+
+The graph and cards displayed internal English category names. The status buttons kept their startup language after the owner changed it. In a full graph, longer labels covered nearby counts. `test_memories.py` checks the selected category, status chips, evidence, original quotes, edit draft and graph geometry across language changes. Review both app shells in Portuguese, Spanish and English at 320–414 px and desktop. Change languages with a filter selected, a detail open and an edit in progress. Verify that the counts stay legible, the quoted words stay intact, and the editor keeps the draft.
+
+The extractor writes English statements even for Portuguese or Spanish speech. `test_memory_translations.py` checks the translated card, original and edit behavior. `test_memory_translation.py` and `test_accounts_api.py` check the provider input, account separation, stale claims, deletion while queued and permission changes during translation. Review real wording with a fluent reader, including negation, uncertainty, speaker and tense. Switch language during a request, then verify the stored statement and supporting quotes after reopening.
+
 ## 2026-12-21 — A spoken request for personal memories returned old greetings
 
 A greeting before the question prevented a whole-turn match. The assistant’s name then retrieved summaries of earlier greetings. `test_context_relevance.py` checks the rendered note with spoken introductions in Portuguese, Spanish and English, including missing punctuation, quoted speech and limits on the request. Review a fresh voice and text chat with a named greeting followed by a personal question. Compare it with the question alone, then a greeting alone. Check the selected evidence and listen for the assistant repeating its own earlier questions as personal history.

@@ -564,3 +564,105 @@ def test_the_memories_list_says_when_it_is_being_rebuilt(app: AppHarness) -> Non
     app.page.wait_for_function(
         "() => !document.getElementById('model-nodes').hasAttribute('aria-busy')",
     )
+
+
+@pytest.mark.parametrize(
+    ("locale", "labels", "origin", "relation", "event"),
+    [
+        ("pt", ["Qualquer status", "Observado", "Proposto"], "Conversa", "Envolve", "Editado por você"),
+        ("es", ["Cualquier estado", "Observado", "Propuesto"], "Conversación", "Involucra", "Editado por ti"),
+    ],
+)
+def test_language_switch_relabels_the_memory_graph_filters_and_evidence(
+    app: AppHarness, locale: str, labels: list[str], origin: str, relation: str, event: str,
+) -> None:
+    page = app.page
+    node = _node(status="observation", source="conversation")
+    _stub_memories(
+        app, nodes=[node, _node(id="n2", type="goal")],
+        edges=[_node(id="e1", type="involves", src="n1", dst="n2")],
+    )
+    app.api["/api/graph/nodes/n1"] = {
+        "node": node,
+        "evidence": [{"source_type": "conversation", "quote_text": "Me gusta correr."}],
+        "lifecycle": [{"event_type": "owner_edit", "to_status": "confirmed", "created_at": "2026-07-20T10:00"}],
+    }
+    _open_memories(app)
+    item = page.locator('#model-nodes [data-claim-id="n1"]')
+    item.locator(".claim-statement").click()
+    page.wait_for_selector("#model-nodes .claim-detail dl")
+    page.evaluate("lang => I18n.setLocale(lang)", locale)
+    assert page.locator(_STATUS_CHIPS).all_text_contents()[:3] == labels
+    assert page.locator(_IDENTITY_STAR).get_attribute("aria-label") == ("identidade, 1" if locale == "pt" else "identidad, 1")
+    expect(item.locator(".meta")).to_contain_text("Identidade" if locale == "pt" else "Identidad")
+    expect(item.locator(".claim-detail ul")).to_have_text(f"{origin} — “Me gusta correr.”")
+    expect(item.locator(".claim-detail ol")).to_contain_text(event)
+    expect(page.locator("#model-edges .meta")).to_contain_text(relation)
+    expect(page.locator("#model-edges .meta")).to_contain_text("→")
+    for width in (320, 360, 390, 414, 1280):
+        page.set_viewport_size({"width": width, "height": 850})
+        assert page.locator("#model-graph .graph-label").evaluate_all("""labels => labels.every(t => {
+            const b = t.getBBox();
+            return b.x >= 0 && b.x + b.width <= 720 && b.y >= 0 && b.y + b.height <= 300;
+        })"""), width
+        assert item.locator(".meta, .claim-detail, .claim-decide button").evaluate_all(
+            """items => items.every(el => {
+              const r = el.getBoundingClientRect(), p = el.closest('article').getBoundingClientRect();
+              return r.left >= p.left && r.right <= p.right && el.scrollWidth <= el.clientWidth + 1;
+            })"""
+        ), width
+
+
+def test_memory_language_switch_keeps_selected_filters_and_unsaved_text(app: AppHarness) -> None:
+    page = app.page
+    _stub_memories(app, nodes=[_node(status="observation", source="conversation")])
+    _open_memories(app)
+    page.locator(_IDENTITY_STAR).click()
+    page.wait_for_selector(f"{_IDENTITY_STAR}.active")
+    chip = page.locator('#graph-status-chips [data-value="observation"]')
+    chip.click()
+    page.wait_for_function("() => document.getElementById('model-nodes').getAttribute('aria-busy') !== 'true'")
+    item = page.locator("#model-nodes article")
+    item.locator(".claim-more").click()
+    page.locator('.sheet.show .opt[data-id="edit"]').click()
+    item.locator("textarea").fill("Mi propia corrección")
+    page.evaluate("() => I18n.setLocale('pt')")
+    assert page.locator("#graph-type-active button").text_content() == "Identidade"
+    expect(chip).to_have_attribute("aria-pressed", "true")
+    expect(chip).to_have_text("Observado")
+    expect(page.locator("#graph-type")).to_have_value("identity_fact")
+    expect(item.locator("textarea")).to_have_value("Mi propia corrección")
+    expect(item.locator(".claim-inline-editor button")).to_have_text(["Salvar", "Cancelar"])
+    page.evaluate("() => I18n.setLocale('en')")
+    expect(item.locator("textarea")).to_have_value("Mi propia corrección")
+    expect(chip).to_have_text("Noticed")
+
+
+def test_all_localized_memory_categories_fit_without_covering_counts(app: AppHarness) -> None:
+    from therapy.knowledge.schema import NODE_TYPES
+
+    page = app.page
+    _stub_memories(app, nodes=[_node(id=str(i), type=t) for i, t in enumerate(NODE_TYPES)])
+    _open_memories(app)
+    page.wait_for_selector(_IDENTITY_STAR)
+    page.evaluate("document.fonts.ready")
+    for language in ("en", "pt", "es"):
+        page.evaluate("(language) => I18n.setLocale(language)", language)
+        for width in (320, 360, 390, 414, 1280):
+            page.set_viewport_size({"width": width, "height": 850})
+            labels = page.locator("#model-graph .graph-label")
+            assert labels.count() == len(NODE_TYPES)
+            collisions = labels.evaluate_all("""labels => {
+                const counts = [...document.querySelectorAll('#model-graph .graph-cluster text:not(.graph-label)')];
+                return labels.flatMap((label, i) => {
+                    const a = label.getBBox();
+                    if (a.x < 0 || a.x + a.width > 720 || a.y < 0 || a.y + a.height > 300)
+                        return [label.textContent];
+                    return labels.slice(i + 1).concat(counts).filter(other => {
+                        const b = other.getBBox();
+                        return a.x < b.x + b.width && a.x + a.width > b.x &&
+                               a.y < b.y + b.height && a.y + a.height > b.y;
+                    }).map(other => [label.textContent, other.textContent]);
+                });
+            }""")
+            assert not collisions, (language, width, collisions)

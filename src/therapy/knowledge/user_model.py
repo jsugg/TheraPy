@@ -4068,6 +4068,23 @@ class UserModel:
             ).fetchone()
         return self._shape_edge(row) if row is not None else None
 
+    def check_statements(
+        self, items: Sequence[tuple[ClaimKind, int, str]],
+    ) -> tuple[str, int, int] | None:
+        """Validate an owner-visible batch in one snapshot, without reading evidence."""
+        with self._connect() as connection, connection:
+            connection.execute("BEGIN")
+            revision = owner_memory_revision(connection)
+            for kind, claim_id, statement in items:
+                query = (
+                    "SELECT statement FROM nodes WHERE id = ?" if kind == "node"
+                    else "SELECT statement FROM edges WHERE id = ?"
+                )
+                row = connection.execute(query, (claim_id,)).fetchone()
+                if row is None or row[0] != statement:
+                    return None
+            return revision
+
     def nodes(
         self,
         *,
