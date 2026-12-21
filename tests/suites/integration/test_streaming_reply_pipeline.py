@@ -1539,7 +1539,7 @@ def test_the_production_voice_speaks_the_first_sentence_while_the_model_writes(
     buffer until S2 or the end; S2 sent without S1 as context; a segment dropped,
     repeated, swapped or padded."""
     voice = _real_voice(monkeypatch, tmp_path, provider)
-    rig = _rig(tmp_path)
+    rig = _rig(tmp_path, relay_options={"speech_boundary": voice.service.speech_boundary})
     marks: dict[str, float] = {}
     before_s2: list[str] = []
     processors = _processors(rig, voice=voice.service)
@@ -1794,8 +1794,9 @@ _ABBREVIATED_SENTENCE = (
 )
 
 
+@pytest.mark.parametrize("group_short", [False, True])
 def test_a_long_reply_is_read_for_sentence_ends_about_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, group_short: bool,
 ) -> None:
     """A 2,200-character reply full of periods that end no sentence, the last half of
     it one lowercase run that is never cut, written four characters at a time: the
@@ -1815,7 +1816,8 @@ def test_a_long_reply_is_read_for_sentence_ends_about_once(
     sentences = [_ABBREVIATED_SENTENCE] * 9 + [run_on]
     reply = " ".join(sentences)
     assert len(reply) >= 2_200
-    rig = _rig(tmp_path)
+    boundary = pipeline.ElevenLabsStreamBoundary if group_short else None
+    rig = _rig(tmp_path, relay_options={"speech_boundary": boundary})
 
     async def drive(worker: PipelineWorker) -> None:
         await worker.queue_frame(_start())
@@ -4316,3 +4318,136 @@ def test_capture_v62_http_upload_race_still_records_capture_mode_from_begin(
         resume_session_id=session_id,
     )
     assert heard_early == [early], (variant, begin, heard_early)
+
+
+def test_natural_voice_groups_keep_a_short_streamed_reply_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    voice = _real_voice(monkeypatch, tmp_path, "elevenlabs")
+    rig = _rig(tmp_path, relay_options={"speech_boundary": voice.service.speech_boundary})
+    parts = [
+        "I see.", " You were still trying to make sense of a long day when the call came,",
+        " and the conversation carried on well past the time you usually stop working.",
+        " That took a lot of energy.", " What part of that conversation is still on your mind now?",
+    ]
+    whole = "".join(parts)
+    assert 200 < len(whole) < 300
+
+    async def drive(worker: PipelineWorker) -> None:
+        await worker.queue_frames([_start(), *(LLMTextFrame(text=t) for t in parts), _end()])
+        await _until(lambda: bool(rig.archived) and bool(rig.heard.messages("transcript")), "reply archived")
+
+    asyncio.run(_run(_processors(rig, voice=voice.service), drive))
+    assert voice.requests() == [whole]
+    assert rig.heard.audio() == voice.pcm(whole)
+    assert rig.archived[0][2] == rig.heard.audio()
+    assert [t["text"] for t in _assistant_turns(rig.store, rig.session_id)] == [whole]
+
+
+@pytest.mark.usefixtures("fixed_session_artifacts")
+@pytest.mark.parametrize("capture", ["manual", "hands_free"])
+def test_running_luna_joins_a_short_opener_to_the_reply(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, capture: str,
+) -> None:
+    voice = _real_voice(monkeypatch, data_dir, "elevenlabs")
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(data_dir))
+    turn = f"stream-{uuid.uuid4().hex}"
+    opening = "I see. You had already put a lot of thought into this."
+    tail = " What happened when you tried it?"
+
+    async def script(scene: _Scene) -> None:
+        await scenario._deliver_audio_turn(  # pyright: ignore[reportPrivateUsage]
+            scene.handler, scene.transport, turn, capture_mode=capture,
+        )
+        scene.gate.set()
+        await _until(
+            lambda: bool(scenario._recorded_assistant_transcripts()),  # pyright: ignore[reportPrivateUsage]
+            "the reply shown", 10.0,
+        )
+
+    _streaming_scene(monkeypatch, "on", script, words=[opening, tail], voice=voice.service)
+    assert voice.requests() == [opening + tail]
+    assert [t["text"] for t in _stored_assistant(turn)] == [opening + tail]
+
+
+def test_natural_voice_groups_stream_long_replies_after_a_short_opener(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    voice = _real_voice(monkeypatch, tmp_path, "elevenlabs")
+    rig = _rig(tmp_path, relay_options={"speech_boundary": voice.service.speech_boundary})
+    opening = (
+        "Oh. You were still trying to make sense of a long day when the call came,"
+        " and the conversation carried on well past the time you usually stop working."
+    )
+    tail = (
+        " You said you had already decided to speak with your manager about changing"
+        " your work schedule so that you could spend more time with your family and friends"
+        " in the evenings."
+    )
+    assert len(opening + tail) > 300
+
+    async def drive(worker: PipelineWorker) -> None:
+        await worker.queue_frames([_start(), LLMTextFrame(text=opening), LLMTextFrame(text=tail)])
+        await _until(lambda: bool(rig.heard.audio()), "the first group before EOF")
+        await worker.queue_frames([_end()])
+        await _until(lambda: bool(rig.archived), "reply archived")
+
+    asyncio.run(_run(_processors(rig, voice=voice.service), drive))
+    assert voice.requests() == [opening, tail.strip()]
+    assert voice.posted[1][1]["previous_text"] == opening
+    assert rig.heard.audio() == voice.pcm(opening) + voice.pcm(tail)
+    assert rig.archived[0][2] == rig.heard.audio()
+    assert [t["text"] for t in _assistant_turns(rig.store, rig.session_id)] == [opening + tail]
+
+
+@pytest.mark.usefixtures("fixed_session_artifacts")
+def test_streamed_audio_still_arriving_after_commit_is_never_replayed(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+) -> None:
+    """Model EOF commits while the voice is still reading the first sentence."""
+    import wave
+    turn = f"stream-{uuid.uuid4().hex}"
+    monkeypatch.setattr(pipeline, "_VOICE_REPLY_ARTIFACT_DEADLINE_S", 0.6)
+    monkeypatch.setattr(pipeline, "_VOICE_REPLY_RETRY_BASE_S", 0.01)
+    deadlines = scenario._deadline_events(monkeypatch)  # pyright: ignore[reportPrivateUsage]
+    push = _StreamingTestTTS.push_frame
+
+    async def speak(self: _StreamingTestTTS, frame: Frame, direction: FrameDirection = DOWN) -> None:
+        if isinstance(frame, TTSAudioRawFrame):
+            for _ in range(25):
+                await push(self, TTSAudioRawFrame(
+                    audio=frame.audio, sample_rate=_RATE, num_channels=1, context_id=frame.context_id,
+                ), direction)
+                await asyncio.sleep(0.04)
+        else:
+            await push(self, frame, direction)
+
+    monkeypatch.setattr(_StreamingTestTTS, "push_frame", speak)
+
+    async def script(scene: _Scene) -> None:
+        await scenario._deliver_audio_turn(  # pyright: ignore[reportPrivateUsage]
+            scene.handler, scene.transport, turn, capture_mode="hands_free",
+        )
+        await _until(lambda: bool(scene.voice) and _voice(scene).first_audio_at is not None, "first audio")
+        scene.gate.set()
+        await _until(lambda: bool(_stored_assistant(turn)), "the model finished before the voice")
+        turn_id = _stored_assistant(turn)[0]["id"]
+        store = MemoryStore()
+        await _until(
+            lambda: bool(deadlines) or bool(_rows(
+                store, "SELECT id FROM turns WHERE id = ? AND audio_path IS NOT NULL", (turn_id,),
+            )), "archive or expiry",
+        )
+
+    _streaming_scene(monkeypatch, "on", script, words=[S1 + _S2_HEAD, _S2_REST])
+    assert not deadlines
+    assert len(scenario._recorded_assistant_transcripts()) == 1  # pyright: ignore[reportPrivateUsage]
+    transport = scenario._RecordingTransport.current  # pyright: ignore[reportPrivateUsage]
+    assert transport is not None
+    played = b"".join(f.audio for f in transport.output_processor.tts_audio)
+    assert played == _pcm_for(S1) * 25 + _pcm_for(S2) * 25
+    [reply] = _stored_assistant(turn)
+    [row] = _rows(MemoryStore(), "SELECT audio_path FROM turns WHERE id = ?", (reply["id"],))
+    with wave.open(str(data_dir / row["audio_path"]), "rb") as saved:
+        assert saved.getframerate() == _RATE
+        assert saved.readframes(saved.getnframes()) == played

@@ -232,6 +232,7 @@ from therapy.dialogue.egress_gate import (
     ReleaseSegment,
     SpeculativeBinding,
     SpeculativeTTSRequest,
+    SpeechBoundaryFactory,
 )
 from therapy.dialogue.language_choice import (
     ReplyLanguage,
@@ -393,7 +394,12 @@ from therapy.perception.stt import (
     whisper_model,
 )
 from therapy.speech import espeak_copies
-from therapy.speech.chunking import chunk_elevenlabs_text
+from therapy.speech.chunking import (
+    MIN_PARAGRAPH_CHARS,
+    MIN_TAIL_CHARS,
+    SINGLE_CHUNK_MAX_CHARS,
+    chunk_elevenlabs_text,
+)
 from therapy.speech.providers import (
     ElevenLabsProvider,
     KokoroProvider,
@@ -3831,9 +3837,10 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                         language_established=self._language_established,
                         pending_flip=self._pending_close_language_flip,
                         can_redecode_anchored=recognizer != "parakeet",
+                        detect_text=utterance_language if recognizer == "elevenlabs-scribe" else None,
                     )
                     if decision.action == "redecode":
-                        logger.debug("stt_short_clip_language_flip_redecode")
+                        logger.debug("stt_language_flip_redecode")
                         retry_sample_count = audio_float.size
                         redecode = await self._redecode_anchored(
                             pcm_int16,
@@ -5107,6 +5114,10 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         #: Per context, the last chunk ElevenLabs voiced: the next streamed segment's
         #: `previous_text`.
         self._context_previous_text: dict[str, str] = {}
+
+    @property
+    def speech_boundary(self) -> SpeechBoundaryFactory | None:
+        return ElevenLabsStreamBoundary if isinstance(self._speech, ElevenLabsProvider) else None
 
     def tts_is_zdr_or_local(self, language: str = DEFAULT_LANGUAGE) -> bool:
         return tts_route_is_zdr_or_local(
@@ -10784,8 +10795,8 @@ _SHORT_SENTENCES: Final = frozenset(
 _UNSETTLED_WORDS: Final = 3
 
 
-def _sentence_end(text: str, at: int = 0) -> tuple[int, int]:
-    """Where the last sentence of `text` past `at` that a later word already follows
+def _sentence_end(text: str, at: int = 0, *, first: bool = False) -> tuple[int, int]:
+    """Where the last (or first requested) sentence of `text` past `at` that a later word already follows
     ends (0 if none does), and where a later reading of the same text grown longer can
     start from. An ending is confirmed as Pipecat's own aggregator confirms it, by the
     next word (`match_endofsentence`), so "6.5" and "Dr. Smith" are never cut; a period
@@ -10802,6 +10813,8 @@ def _sentence_end(text: str, at: int = 0) -> tuple[int, int]:
         if not after.strip():
             return end, at
         if after[:1].isspace() and not _period_runs_on(text[at:cut], after):
+            if first:
+                return cut, cut
             end = cut
         at = cut
 
@@ -10821,18 +10834,52 @@ def _last_words_start(text: str, at: int) -> int:
     return start
 
 
+_MIN_STREAM_SENTENCE_CHARS = 40
+
+
+class ElevenLabsStreamBoundary:
+    """Read only new words. Hold a short opener for the rest of its thought."""
+
+    def __init__(self) -> None:
+        self._from = 0
+        self._grouping = False
+        self._cut = 0
+
+    def __call__(self, text: str) -> int:
+        while not self._cut:
+            end, self._from = _sentence_end(text, self._from, first=True)
+            if not end:
+                return 0
+            length = len(text[:end].strip())
+            if length < _MIN_STREAM_SENTENCE_CHARS:
+                self._grouping = True
+            if not self._grouping or length >= MIN_PARAGRAPH_CHARS:
+                self._cut = end
+        if self._grouping and (
+            len(text.strip()) <= SINGLE_CHUNK_MAX_CHARS or len(text[self._cut:].strip()) < MIN_TAIL_CHARS
+        ):
+            return 0
+        cut = self._cut
+        self._from = self._cut = 0
+        self._grouping = False
+        return cut
+
+
 class _SentenceEnds:
     """The confirmed sentence ends of one reply as it arrives a piece at a time. Each
     reading starts where the last one stopped being sure, so a reply is read about once
     however many pieces it comes in."""
 
-    __slots__ = ("_end", "_from")
+    __slots__ = ("_boundary", "_end", "_from")
 
-    def __init__(self) -> None:
+    def __init__(self, speech_boundary: SpeechBoundaryFactory | None = None) -> None:
+        self._boundary = speech_boundary() if speech_boundary else None
         self._end = self._from = 0
 
     def last(self, text: str, spoken: int) -> int:
         """The last confirmed end in `text` past `spoken`, `spoken` if there is none."""
+        if self._boundary is not None:
+            return spoken + self._boundary(text[spoken:])
         if self._from < spoken or self._from > len(text):
             self._end = self._from = spoken
         end, self._from = _sentence_end(text, self._from)
@@ -12935,6 +12982,7 @@ class BotTextRelay(FrameProcessor):
         on_reply_language: Callable[[str], None] = lambda _language: None,
         hold_for_the_floor: Callable[[int, _StagedReply], bool] | None = None,
         may_stream_capture: Callable[[str | None], bool] = lambda _capture: True,
+        speech_boundary: SpeechBoundaryFactory | None = None,
         reply_streams: ReplyStreamPublisher | None = None,
         lease_renew_s: float = ACTIVE_REPLY_STREAM_LEASE_S / 4,
         floor_holds: Callable[[], bool] = lambda: False,
@@ -12943,6 +12991,7 @@ class BotTextRelay(FrameProcessor):
     ) -> None:
         _initialize_frame_processor(self)
         self._may_stream_capture = may_stream_capture
+        self._speech_boundary = speech_boundary
         #: Whether the owner holds the floor: an opening is not released over them.
         self._floor_holds = floor_holds
         #: A released reply progressed: a segment committed or its lease renewed.
@@ -13008,7 +13057,7 @@ class BotTextRelay(FrameProcessor):
         #: the companion apologising for something never said in it.
         self._pc_id = pc_id
         self._parts: list[str] = []
-        self._sentence_ends = _SentenceEnds()
+        self._sentence_ends = _SentenceEnds(self._speech_boundary)
         self._persona = persona
         self._get_language = get_language
         self._tts_language: str | None = initial_tts_language
@@ -13375,7 +13424,7 @@ class BotTextRelay(FrameProcessor):
     def _begin_reply(self) -> None:
         """Forget the last reply completely before taking in the next one."""
         self._parts = []
-        self._sentence_ends = _SentenceEnds()
+        self._sentence_ends = _SentenceEnds(self._speech_boundary)
         self._buffering = True
         self._speaking = False
         self._withheld = False
@@ -14644,7 +14693,7 @@ class BotTextRelay(FrameProcessor):
                 if canonical_key is not None:
                     self._canonical_reply_epochs.pop(canonical_key, None)
                 self._parts = []
-                self._sentence_ends = _SentenceEnds()
+                self._sentence_ends = _SentenceEnds(self._speech_boundary)
                 self._buffering = False
                 self._buffered_start = None
                 self._reply_recovery = None
@@ -14688,7 +14737,7 @@ class BotTextRelay(FrameProcessor):
             await self._end_unreserved(text, frame, direction)
             return
         self._parts = []
-        self._sentence_ends = _SentenceEnds()
+        self._sentence_ends = _SentenceEnds(self._speech_boundary)
         expected_language = self._get_language()
         if expected_language not in LANGUAGE_ENUM:
             expected_language = "en"
@@ -23838,7 +23887,9 @@ async def run_bot(
                 _release_unkeyed_voice_turns(held_unkeyed, wake_reconnect=True)
             raise
 
+    speech_boundary = tts.speech_boundary if isinstance(tts, _SharedVoiceKokoroTTSService) else None
     bot_text_relay = BotTextRelay(
+        speech_boundary=speech_boundary,
         get_language=lambda: reply_language.language,
         initial_tts_language=initial_language,
         on_reply_language=reply_language.note_reply,
@@ -24326,7 +24377,17 @@ async def run_bot(
         if not synthesis_generation_is_current(execution):
             return None
         turn_id = execution.turn_id
+        if turn_id is None and execution.stream_id is not None:
+            # Promotion starts the clock while the bind frame can still be queued
+            # behind audio. Credit that audio only to the promoted execution.
+            turn_id = next(
+                (key for key, value in assistant_synthesis_ids.copy().items()
+                 if value == execution.execution_id),
+                None,
+            )
         if turn_id is None or execution.claim_token is None:
+            return None
+        if (turn_id, execution.claim_token) in expired_reply_generations:
             return None
         active = active_reply_recoveries.get(turn_id)
         if active is None or active[0].claim_token != execution.claim_token:
@@ -24916,6 +24977,7 @@ async def run_bot(
                 return prepared.audio
 
             gate = EgressHoldbackGate(
+                speech_boundary=speech_boundary,
                 dispatch=dispatch, stream_attempt=stream_attempt, refresh=refresh,
                 check_runtime=check_runtime, deadline=deadline,
                 synthesize_speculative=synthesize,

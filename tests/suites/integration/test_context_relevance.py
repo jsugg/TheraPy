@@ -291,3 +291,81 @@ def test_greeting_does_not_depend_on_semantic_backend(
         assert "Give me one question" in (
             assembler.assemble(topic, "live")["note"] or ""
         )
+
+
+@pytest.mark.parametrize("question", [
+    "What do you remember about me?",
+    "O que você lembra de mim?",
+    "O que você aprendeu sobre mim ao longo do tempo?",
+    "¿Qué recuerdas de mí?",
+])
+def test_personal_memory_overview_can_recall_unconfirmed_details_only_when_invited(
+    tmp_path: Path, question: str,
+) -> None:
+    assembler = _assembler(tmp_path)
+    for kind, statement in (
+        ("identity_fact", "I am a gardener."),
+        ("strength", "I am patient with seedlings."),
+        ("value", "I value time outdoors."),
+    ):
+        assembler.model.upsert_node(kind, statement, session_id="prior")
+    assembler.model.upsert_node("identity_fact", "Confidential detail.", session_id="prior", never_initiate=True)
+    assembler.model.upsert_node("value", "I value the private codeword.", session_id="prior")
+
+    result = assembler.assemble(question, "live")
+    note = result["note"] or ""
+    assert note.count("(observation)") == 2
+    assert "Give me one question" in note
+    assert "Confidential" not in note
+    assert "private codeword" not in note
+    assert "ceramic" not in note.lower()
+    assert not result["episodes"]
+    for other in (
+        "How does your memory work?", "What do you remember about me and my ceramics class?",
+        "O que você lembra de mim? Não quero falar disso.", "Hola",
+    ):
+        followup = assembler.assemble(other, "live")
+        assert not any(
+            n["type"] in {"identity_fact", "strength", "value"} for n in followup["graph"]["walk_nodes"]
+        )
+
+
+def test_personal_memory_overview_excludes_snoozed_and_dismissed_proposals(tmp_path: Path) -> None:
+    assembler = _assembler(tmp_path)
+    node_id = None
+    for sid in ("one", "one", "two"):
+        node_id = assembler.model.upsert_node("goal", "Resume fencing lessons.", session_id=sid)
+    assert node_id is not None
+    assert assembler.model.propose(node_id)
+    assembler.insights.sync_proposals()
+    [proposal] = assembler.insights.list(state="queued")
+    assert assembler.insights.snooze(proposal["id"], days=2)
+    for state in ("snoozed", "dismissed"):
+        if state == "dismissed":
+            assert assembler.insights.dismiss(proposal["id"])
+        note = assembler.assemble("What do you remember about me?", "live")["note"] or ""
+        assert "fencing" not in note
+        assert "Give me one question" in note
+
+
+def test_personal_memory_overview_keeps_a_value_after_save(tmp_path: Path) -> None:
+    assembler = _assembler(tmp_path)
+    statement = "I value time outdoors."
+    node_id = assembler.model.upsert_node("value", statement, session_id="older")
+    assert node_id is not None
+    question = "What do you remember about me?"
+    before = assembler.assemble(question, "live")["note"] or ""
+    assert f"(observation) {statement}" in before
+    assert assembler.model.review_observation("node", node_id, "confirmed", statement)
+    after = assembler.assemble(question, "live")["note"] or ""
+    assert f"(confirmed) {statement}" in after
+
+
+def test_greeting_the_assistant_by_name_is_not_a_request_for_history(tmp_path: Path) -> None:
+    assembler = _assembler(tmp_path)
+    sid = assembler.store.create_session()
+    assembler.store.end_session(sid, "Luna and Nico discussed a difficult meeting.")
+    for greeting in ("Oi, Luna, tudo bem?", "Hello Nico!", "Hola, Luna, ¿qué tal?"):
+        result = assembler.assemble(greeting, "live")
+        assert not result["episodes"], greeting
+        assert "meeting" not in (result["note"] or "")

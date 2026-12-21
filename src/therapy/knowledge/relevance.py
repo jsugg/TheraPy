@@ -98,6 +98,11 @@ _CORRECTION = re.compile(
     r"(?:nao|no) (?:(?:quero|quiero) (?:falar|hablar)|fale|hables|mencione|menciones)|"
     r"(?:pare|para|deja) de (?:falar|hablar|perguntar|preguntar|mencionar))\b"
 )
+_PERSONAL_OVERVIEW = re.compile(
+    r"(?:what (?:do you (?:remember|know)|have you (?:learned|learnt)) about me(?: over time)?|"
+    r"(?:o )?que (?:voce )?(?:lembra|sabe|aprendeu) (?:de|sobre) mim(?: ao longo do tempo)?|"
+    r"que (?:recuerdas|sabes|has aprendido) (?:de|sobre) mi(?: con el tiempo)?)"
+)
 _PRIOR_CONVERSATION = re.compile(
     r"\b(?:do you remember|remind me|what did (?:we|i) (?:say|discuss|talk|tell)|"
     r"(?:our|the) last (?:conversation|session)|recuerdas|te acuerdas|recuerdame|"
@@ -130,13 +135,18 @@ class RecallCue:
     terms: set[str]
     subjects: set[str]
     previous_session: bool
+    personal_overview: bool = False
 
     @classmethod
     def from_turn(cls, topic: str) -> RecallCue:
         folded = fold_boundary_text(topic)
         if _CORRECTION.search(folded):
             return cls(topic, set(), set(), False)
+        if _PERSONAL_OVERVIEW.fullmatch(folded.strip(" ¿?!.,")):
+            return cls(topic, set(), set(), False, personal_overview=True)
         terms = meaningful_tokens(folded) - _NON_TOPICAL
+        if terms in ({"luna"}, {"nico"}) and re.search(r"\b(?:oi|ola|hola|hello|hi|hey|bom|boa|buenos|buenas|good)\b", folded):
+            return cls(topic, set(), set(), False)
         previous_session = not terms and bool(_PRIOR_CONVERSATION.search(folded))
         return cls(topic, terms, _subjects(terms), previous_session)
 

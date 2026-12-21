@@ -160,3 +160,11 @@ def test_continuity_note_renders_summaries_and_facts() -> None:
     assert "2026-07-09" in note
     assert "Talked about work." in note
     assert "Has a dog named Bruno." in note
+
+
+def test_memory_access_answer_distinguishes_this_turn_from_saved_history() -> None:
+    for persona in ("luna", "nico"):
+        prompt = build_system_prompt(persona)
+        assert "selected context can change each turn" in prompt
+        assert "cannot inspect the full memory store" in prompt
+        assert "Do not infer that memory is empty or broken" in prompt

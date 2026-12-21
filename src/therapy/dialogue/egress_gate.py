@@ -157,6 +157,7 @@ type SpeculativeDispositionCallback = Callable[
 type ReleaseConfirmer = Callable[[str, int], Awaitable[bool] | bool]
 type RuntimeStateProvider = Callable[[], GateRuntimeState | Awaitable[GateRuntimeState]]
 type SpeculativeSynthesizer = Callable[[SpeculativeTTSRequest], Awaitable[bytes | None]]
+type SpeechBoundaryFactory = Callable[[], Callable[[str], int]]
 type AttemptStreamer = Callable[[ReplyDispatch], AsyncIterator[str]]
 type TailGenerator = Callable[[ReplyDispatch], Awaitable[str] | AsyncIterator[str]]
 
@@ -164,7 +165,8 @@ type TailGenerator = Callable[[ReplyDispatch], Awaitable[str] | AsyncIterator[st
 class _ClauseAccumulator:
     """Incremental boundary detector for synchronous prefix checks and S1 splits."""
 
-    def __init__(self) -> None:
+    def __init__(self, speech_boundary: SpeechBoundaryFactory | None = None) -> None:
+        self._boundary = speech_boundary() if speech_boundary else None
         self._buffer = ""
         self._checked_len = 0
 
@@ -189,6 +191,13 @@ class _ClauseAccumulator:
     def pop_first_sentence(self) -> tuple[str, str] | None:
         """Return ``(sentence, remainder)`` once a complete sentence boundary appears."""
         text = self._buffer
+        if self._boundary is not None:
+            cut = self._boundary(text)
+            if not cut:
+                return None
+            self._buffer = text[cut:]
+            self._checked_len = 0
+            return text[:cut].strip(), self._buffer
         n = len(text)
         for idx, ch in enumerate(text):
             if ch not in _SENTENCE_END_CHARS:
@@ -597,6 +606,7 @@ class EgressHoldbackGate:
         generate_tail: TailGenerator | None = None,
         tail_regen_timeout_s: float | None = None,
         max_speculative_chars: int = MAX_SPECULATIVE_CHARS,
+        speech_boundary: SpeechBoundaryFactory | None = None,
         on_speculative_disposition: SpeculativeDispositionCallback | None = None,
         disposition_callback_timeout_s: float | None = None,
         confirm_release: ReleaseConfirmer | None = None,
@@ -608,6 +618,7 @@ class EgressHoldbackGate:
         self._check_runtime = check_runtime
         self._deadline = deadline
         self._synthesize_speculative = synthesize_speculative
+        self._speech_boundary = speech_boundary
         self._tts_is_zdr_or_local = tts_is_zdr_or_local
         self._generate_tail = generate_tail
         self._tail_regen_timeout_s = tail_regen_timeout_s
@@ -1632,7 +1643,7 @@ class EgressHoldbackGate:
 
             attempt_token = uuid.uuid4().hex
             chunks: list[str] = []
-            accumulator = _ClauseAccumulator()
+            accumulator = _ClauseAccumulator(self._speech_boundary)
             s1_text: str | None = None
             spec_slot: _SpeculativeSlot | None = None
             aborted_by_prefix = False
@@ -1972,7 +1983,7 @@ class EgressHoldbackGate:
             # Stage 1: collect until S1 boundary, lexical check, then parallel
             # prefix qualification + bounded speculative TTS(S1).
             # ---------------------------------------------------------------
-            accumulator = _ClauseAccumulator()
+            accumulator = _ClauseAccumulator(self._speech_boundary)
             seen_chunks: list[str] = []
             tail_chunks: list[str] = []
             stream_done = False
@@ -2369,7 +2380,7 @@ class EgressHoldbackGate:
             # (max 1 unpublished chunk in RAM), run whole-draft qualification,
             # and on tail rejection run one bounded non-prefill tail regen.
             # ---------------------------------------------------------------
-            tail_acc = _ClauseAccumulator()
+            tail_acc = _ClauseAccumulator(self._speech_boundary)
             s2_text: str | None = None
             tail_lexical_abort = False
             tail_stream_error: BaseException | None = None

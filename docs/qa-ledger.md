@@ -2,6 +2,20 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-21 — A long voice reply played twice
+
+The reply was saved while its audio was still arriving. The frame linking the audio to that reply waited behind the speech. Recovery counted 20 seconds of silence and queued a second reading. `test_streaming_reply_pipeline.py` keeps audio flowing past the deadline and checks the played bytes, archive and transcript. Review a reply over 35 seconds on mobile and desktop, then interrupt another and simulate a genuinely silent provider. Only the stalled attempt should retry.
+
+## 2026-12-21 — Luna guessed what was saved across chats
+
+The recorded requests contained different memories on different turns. A question about access selected no personal details, and a direct request for a personal overview could select just the last summary. `test_context_relevance.py` checks explicit invitations in all three languages, private exclusions, snoozed and dismissed proposals and unrelated follow-ups. `test_policy.py` checks the instruction about limited visibility. Review the model request and spoken response for a direct personal question, a question about access, a greeting using the assistant’s name, a named topic and a subject change. Check that tentative observations stay tentative and missing details do not imply lost history.
+
+## 2026-12-21 — Portuguese voice notes switched to Spanish and Luna’s sighs returned
+
+A long Scribe transcript started in Spanish and ended in Portuguese. The majority vote changed the reply language. The earlier test covered short clips. `test_scribe_stt.py` now checks a 30-second note through live recall and full transcription, the audio submitted for a second pass, the corrected words and the reply language. Review a long Portuguese note followed by an intentional switch to Spanish. Check the transcript, language divider and spoken answer.
+
+Streaming bypassed the whole-reply speech test. Luna sent an eight-character opening to ElevenLabs alone, followed by three more requests for a single short reply. `test_streaming_reply_pipeline.py` checks provider requests, played and saved audio and early playback. `test_egress_gate.py` checks both release modes before speculative speech. Listen to short and long replies on Android and desktop, with push-to-talk and hands-free, streaming on and off, and local fallback. Check for breaths at joins, repeated words and clipped endings in live playback and replay.
+
 ## 2026-12-20 — Old events and stock reactions kept returning
 
 Greetings and unrelated questions retrieved prior events through both graph observations and summaries. A retry presented an old plan without its source date. A failed live lookup could reuse the last turn's note. Distinct answers also kept opening with the same reaction.

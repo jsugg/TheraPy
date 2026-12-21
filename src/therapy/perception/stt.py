@@ -10,7 +10,7 @@ typed turns lives in dialogue/language_choice.py (lingua, word-level).
 import os
 import re
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from statistics import mean
 from typing import Literal, Protocol
@@ -275,6 +275,9 @@ MIN_WORDS_FOR_CLOSE_LANGUAGE_SWITCH = 4
 #: supported language during short-clip flip verification.
 STRONG_TEXT_LANGUAGE_CONFIDENCE = 0.75
 
+_SCRIBE_TAIL_WORDS = 8
+_SCRIBE_TAIL_CONFIDENCE = 0.90
+
 #: Minimum words required before text confidence counts as strong lexical
 #: evidence (avoids flipping on 1-2 word fillers or cognates).
 STRONG_TEXT_MIN_WORDS = 3
@@ -370,6 +373,7 @@ def evaluate_language_flip(
     language_established: bool,
     pending_flip: str | None,
     can_redecode_anchored: bool = True,
+    detect_text: Callable[[str], tuple[str | None, float]] | None = None,
 ) -> LanguageFlipDecision:
     """Decide how to handle a supported-language STT detection against session state.
 
@@ -382,8 +386,9 @@ def evaluate_language_flip(
     - Distant pairs (en <-> es/pt) with confident non-filler text switch
       immediately unless the text strongly matches the current language.
     - Close pairs (es <-> pt) switch immediately on longer clips (> 6 s and
-      >= 4 words) or on a second consecutive short turn with strong lexical
-      evidence; otherwise they re-decode anchored to `current_language`.
+      >= 4 words) without conflicting evidence, or on a second consecutive
+      short turn with strong lexical evidence. Otherwise they re-decode
+      anchored to `current_language`.
     """
     current = clamp_language(current_language, DEFAULT_LANGUAGE)
     detected = detected_language.lower().split("-")[0] if detected_language else None
@@ -424,6 +429,14 @@ def evaluate_language_flip(
             or word_count < MIN_WORDS_FOR_CLOSE_LANGUAGE_SWITCH
         )
         if not short_close_flip:
+            # Scribe can translate the first window yet transcribe the end in the
+            # original language. A whole-text vote then hides the disagreement.
+            if (
+                detect_text is not None and not strong_current
+                and word_count >= MIN_WORDS_FOR_CLOSE_LANGUAGE_SWITCH + _SCRIBE_TAIL_WORDS
+            ):
+                tail_language, confidence = detect_text(" ".join(words[-_SCRIBE_TAIL_WORDS:]))
+                strong_current = tail_language == current and confidence >= _SCRIBE_TAIL_CONFIDENCE
             if strong_current:
                 return LanguageFlipDecision(
                     "redecode" if can_redecode_anchored else "keep_current",
