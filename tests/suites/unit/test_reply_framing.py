@@ -97,3 +97,39 @@ def test_spanish_clause_after_a_correction_keeps_safety_and_repeat_requests() ->
     assert "ya dijiste que tiene sentido" in note[1]
     assert "Repite si te lo pide" in note[1]
     assert "seguridad y el idioma de respuesta tienen prioridad" in note[1]
+
+
+@pytest.mark.parametrize("prefix", ["antml:answer\n", "antml:answer\r\n", "<antml:answer>\n", ""])
+def test_provider_answer_marker_is_never_read_as_part_of_a_memory(
+    monkeypatch: pytest.MonkeyPatch, prefix: str,
+) -> None:
+    import asyncio
+    from collections.abc import AsyncGenerator
+    from types import SimpleNamespace
+
+    from therapy.dialogue import responder
+
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+    monkeypatch.setenv("THERAPY_LLM", "anthropic")
+    monkeypatch.setattr(responder, "active_metadata_capture", SimpleNamespace(get=lambda: True))
+    identity = SimpleNamespace(endpoint="https://example.invalid")
+    monkeypatch.setattr(responder, "active_admitted_provider", SimpleNamespace(get=lambda: identity))
+    expected = "Lembro do violino. Escrevi antml:answer como exemplo."
+    raw = prefix + expected
+
+    async def complete(*args: object, **kwargs: object) -> str:
+        return raw
+
+    async def stream(*args: object, **kwargs: object) -> AsyncGenerator[str]:
+        for character in raw:
+            yield character
+
+    monkeypatch.setattr(responder, "messages_with_metadata", complete)
+    monkeypatch.setattr(responder, "stream_messages_with_metadata", stream)
+    instance = responder.make_text_responder()
+
+    async def run() -> None:
+        assert await instance.complete_messages([]) == expected
+        assert "".join([chunk async for chunk in instance.stream_messages([])]) == expected
+
+    asyncio.run(run())

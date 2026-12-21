@@ -29,6 +29,7 @@ from therapy.inference_routing import (
     require_route_current,
     resolve_llm,
 )
+from therapy.knowledge.wording import episode_source
 from therapy.llm_compat import post_ollama_completion
 from therapy.observability import clock
 from therapy.observability.capture import AttemptHandle, capture_service
@@ -53,7 +54,9 @@ preferences and explicit requests. Omit topics you would have to infer from
 short replies. Describe plans as plans at the time of the statement. Anchor
 relative dates to the dated user turn when available. Respect later corrections
 and preserve completed events as past. A timing correction alone is not a
-request to avoid a topic. Do not add advice, diagnoses or speculation."""
+request to avoid a topic. Keep uncertainty, negation and speaker attribution.
+Omit pretend scenarios, conditionals and quoted examples. Another person's
+preference is never the user's. Do not add advice, diagnoses or speculation."""
 
 #: What the summary above is allowed to cost, in tokens.
 #:
@@ -702,7 +705,11 @@ class LLMSummarizer:
 
     async def summarize(self, turns: Sequence[Mapping[str, object]]) -> str:
         """Return a compact session summary, or nothing for an unheard intake."""
-        sources = render_memory_sources(turns)
+        sources = render_memory_sources([
+            {**turn, "text": text}
+            for turn in user_turns(turns)
+            if (text := episode_source(str(turn.get("text") or "")))
+        ])
         if not sources:
             return ""
         return await complete(

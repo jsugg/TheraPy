@@ -243,3 +243,28 @@ def test_questions_and_reported_requests_do_not_set_privacy(
         restriction = _claim(quote, statement)
         restriction.update(type="boundary", never_initiate=True)
         assert not distill.select_candidates([restriction], [_turn(text, language)], "s").kept
+
+
+@pytest.mark.parametrize(("language", "text", "quote"), [
+    ("en", "I used to like painting, but I no longer do.", "like painting"),
+    ("pt", "Antes eu gostava de pintar, mas não gosto mais.", "gostava de pintar"),
+    ("es", "Antes me gustaba pintar, pero ya no.", "me gustaba pintar"),
+    ("en", "I might enjoy painting.", "enjoy painting"),
+    ("pt", "Talvez eu goste de pintar.", "goste de pintar"),
+    ("es", "Quizás me guste pintar.", "me guste pintar"),
+])
+def test_past_or_possible_preference_cannot_become_current(
+    language: str, text: str, quote: str,
+) -> None:
+    result = distill.select_candidates([_claim(quote)], [_turn(text, language)], "s")
+    assert not result.kept
+    assert result.first_error is None
+
+
+def test_unrelated_alias_cannot_join_a_real_observation() -> None:
+    claim = _claim("I like painting")
+    claim["aliases"] = ["My sister likes chess", "painting"]
+    selected = distill.select_candidates([claim], [_turn("I like painting. My sister likes chess.", "en")], "s")
+    node, = selected.kept
+    assert node["kind"] == "node"
+    assert {item["text"] for item in node["aliases"]} == {"painting", "I like painting"}

@@ -43,6 +43,12 @@ from therapy.knowledge.user_model import (
     boundary_matches,
     owner_memory_revision,
 )
+from therapy.knowledge.wording import (
+    CLAUSE_BREAK,
+    SCENARIO,
+    SCENARIO_INTRO,
+    lost_qualifier,
+)
 from therapy.memory.summarizer import complete, render_memory_sources
 from therapy.observability import clock
 from therapy.observability.model import InteractionOperation
@@ -479,18 +485,6 @@ def _user_turns(turns: Sequence[Mapping[str, object]]) -> list[Mapping[str, obje
     return user_turns
 
 
-_CLAUSE_BREAK = re.compile(
-    r"(?<=[.!?;])\s+|\n+|\s+(?=(?:but|mas|pero|and i|e eu|y yo|y me)\b)", re.I,
-)
-_SCENARIO = re.compile(
-    r"\b(?:fictional|fictitious|fict[ií]ci[oa]|hypothetical|hipot[eé]tic[oa]|"
-    r"role[ -]?play(?:ing)?(?! games?\b)|juego de rol|faz de conta|faça de conta|"
-    r"pretend|fingir|finja|finge|imagine|imagina|imaginemos|suppose|suponha|supongamos)\b", re.I,
-)
-_SCENARIO_INTRO = re.compile(
-    r"(?:let['’]s role[ -]?play|let['’]s pretend|imagine this|vamos fingir|"
-    r"imagine isso|imagina esto|hagamos un juego de rol)[.!:]?", re.I,
-)
 _NON_ASSERTION = re.compile(
     r"\b(?:(?<!\bi )said|says|told me|(?<!\beu )(?<!\bcomo )disse|diz|falou|dijo|dice|me cont[oó])\b|"
     r"(?:^|\s)[\"“«‘'](?:i\b|eu\b|yo\b|me gusta|gosto de|please|could you|voc[eê]|¿?podr[ií]as)|"
@@ -517,7 +511,7 @@ _NEGATIVE = re.compile(
 
 def _supports_statement(text: str, quote: str, candidate: Mapping[str, object]) -> bool:
     # The model can omit a speaker or a negation from a verbatim substring.
-    clauses = _CLAUSE_BREAK.split(text)
+    clauses = CLAUSE_BREAK.split(text)
     if not any(quote in part for part in clauses):
         clauses = [text]
     statement = str(candidate["statement"])
@@ -525,9 +519,9 @@ def _supports_statement(text: str, quote: str, candidate: Mapping[str, object]) 
     for index, clause in enumerate(clauses):
         if quote not in clause:
             continue
-        if _SCENARIO.search(clause) or (index and _SCENARIO_INTRO.fullmatch(clauses[index - 1].strip())):
+        if SCENARIO.search(clause) or (index and SCENARIO_INTRO.fullmatch(clauses[index - 1].strip())):
             continue
-        if _NON_ASSERTION.search(clause):
+        if _NON_ASSERTION.search(clause) or lost_qualifier(clause, statement):
             continue
         if _PRIVACY_REQUEST.fullmatch(clause.strip()):
             if candidate.get("never_initiate") is True:
@@ -591,7 +585,10 @@ def _verify_candidate(
             "quote_not_verbatim",
         )
     if candidate["kind"] == "node":
-        aliases = cast(list[dict[str, str]], candidate.get("aliases", []))
+        aliases = [
+            item for item in cast(list[dict[str, str]], candidate.get("aliases", []))
+            if any(boundary_matches(item["text"], quote["text"]) for quote in quotes)
+        ]
         aliases.extend(
             {"text": quote["text"], "language": quote["language"]} for quote in quotes
         )

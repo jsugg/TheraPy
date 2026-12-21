@@ -159,3 +159,32 @@ def test_edit_to_previous_batch_invalidates_the_whole_view(
     assert model.delete_node(1)
     assert client.post(URL, json=more).status_code == 409
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize(("original", "unsafe", "safe", "language"), [
+    ("I no longer enjoy painting.", "Eu gosto de pintar.", "Já não gosto de pintar.", "pt"),
+    ("Ya no quiero correr.", "I want to run.", "I no longer want to run.", "en"),
+    ("Não gosto de correr.", "Me gusta correr.", "No me gusta correr.", "es"),
+    ("I might visit Ana.", "Vou visitar Ana.", "Talvez eu visite Ana.", "pt"),
+    ("I used to play violin.", "Toco el violín.", "Antes tocaba el violín.", "es"),
+    ("Eu visitei Ana em 2022.", "I visited Ana in 2026.", "I visited Ana in 2022.", "en"),
+    ("My sister is called Ana.", "Mi hermana se llama Eva.", "Mi hermana se llama Ana.", "es"),
+    ("Mi hermano se llama José.", "My sister is named José.", "My brother is named José.", "en"),
+])
+def test_mistranslation_must_not_be_offered_for_review(
+    data_dir: Path, client: HttpTestClient, monkeypatch: pytest.MonkeyPatch,
+    original: str, unsafe: str, safe: str, language: str,
+) -> None:
+    node = UserModel(data_dir).add_user_statement("preference", original)
+    body = {"language": language, "items": [{"kind": "node", "id": node, "statement": original}]}
+    answers = iter([unsafe, safe])
+
+    async def complete(*args: object, **kwargs: object) -> str:
+        return json.dumps({"1": next(answers)})
+
+    monkeypatch.setattr(summarizer, "complete", complete)
+    response = client.post(URL, json=body)
+    assert response.status_code == 503
+    assert unsafe not in response.text
+    assert client.post(URL, json=body).json()["translations"][0]["statement"] == safe
+    assert client.get(f"/api/graph/nodes/{node}").json()["node"]["statement"] == original
