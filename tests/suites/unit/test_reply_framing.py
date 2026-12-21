@@ -99,9 +99,29 @@ def test_spanish_clause_after_a_correction_keeps_safety_and_repeat_requests() ->
     assert "seguridad y el idioma de respuesta tienen prioridad" in note[1]
 
 
-@pytest.mark.parametrize("prefix", ["antml:answer\n", "antml:answer\r\n", "<antml:answer>\n", ""])
-def test_provider_answer_marker_is_never_read_as_part_of_a_memory(
-    monkeypatch: pytest.MonkeyPatch, prefix: str,
+@pytest.mark.parametrize("provider", ["anthropic", "openrouter"])
+@pytest.mark.parametrize(("prefix", "suffix", "expected"), [
+    ("antml:answer\n", "", "Hola. Estoy bien."),
+    ("antml:answer\r\n", "", "Hola. Estoy bien."),
+    ("<antml:answer>\n", "", "Hola. Estoy bien."),
+    ("\n  antml:answer>\n", "</answer>", "Hola. Estoy bien."),
+    ("antml:thinking_mode>\nPrivate note. Another sentence.\n</thinking_mode>\n\n", "", "Hola. Estoy bien."),
+    ("<antml:thinking_mode>Private note.</antml:thinking_mode>\nantml:answer\n", "", "Olá."),
+    ("<thinking_mode>Private note.</thinking_mode>\n<antml:answer>", "</antml:answer>", "I'm here."),
+    ("antml:thinking_mode>\nPrivate note.\nantml:answer\nStill private.", "", ""),
+    ("antml:thinking_mode>\nPrivate note.\n</thinking_mode>", "", ""),
+    ("antml:answer", "", ""),
+    ("antml:answer\n", "</answer><other>Private continuation.", "Hello."),
+    ("antml:answer\n<antml:thinking_mode>Private draft.</thinking_mode>\n", "", "Hello."),
+    ("", "", "You wrote <antml:thinking_mode> in your example."),
+    ("", "", "First line.\n  Second line.\n  Third line."),
+    ("", "", " You asked me to keep  spaces."),
+    ("", "", "Lembro do violino. Escrevi antml:answer como exemplo."),
+    ("", "", "antml:answer is the name of that marker."),
+    ("", "", "an"),
+])
+def test_provider_framing_is_removed_before_a_reply_is_delivered(
+    monkeypatch: pytest.MonkeyPatch, provider: str, prefix: str, suffix: str, expected: str,
 ) -> None:
     import asyncio
     from collections.abc import AsyncGenerator
@@ -110,26 +130,50 @@ def test_provider_answer_marker_is_never_read_as_part_of_a_memory(
     from therapy.dialogue import responder
 
     monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
-    monkeypatch.setenv("THERAPY_LLM", "anthropic")
+    monkeypatch.setenv("THERAPY_LLM", provider)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture")
     monkeypatch.setattr(responder, "active_metadata_capture", SimpleNamespace(get=lambda: True))
     identity = SimpleNamespace(endpoint="https://example.invalid")
     monkeypatch.setattr(responder, "active_admitted_provider", SimpleNamespace(get=lambda: identity))
-    expected = "Lembro do violino. Escrevi antml:answer como exemplo."
-    raw = prefix + expected
+    raw = prefix + expected + suffix
+    chunks: list[str] = []
 
     async def complete(*args: object, **kwargs: object) -> str:
         return raw
 
     async def stream(*args: object, **kwargs: object) -> AsyncGenerator[str]:
-        for character in raw:
-            yield character
+        for chunk in chunks:
+            yield chunk
 
     monkeypatch.setattr(responder, "messages_with_metadata", complete)
     monkeypatch.setattr(responder, "stream_messages_with_metadata", stream)
+    monkeypatch.setattr(responder, "complete_with_metadata", complete)
+    monkeypatch.setattr(responder, "stream_complete_with_metadata", stream)
     instance = responder.make_text_responder()
 
     async def run() -> None:
         assert await instance.complete_messages([]) == expected
+        for split in range(len(raw) + 1):
+            chunks[:] = [raw[:split], raw[split:]]
+            assert "".join([chunk async for chunk in instance.stream_messages([])]) == expected
+        chunks[:] = list(raw)
         assert "".join([chunk async for chunk in instance.stream_messages([])]) == expected
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("prefix", ["", "antml:answer\n"])
+def test_private_block_between_paragraphs_never_emits_even_one_delta(prefix: str) -> None:
+    from therapy.dialogue.reply_framing import AnswerFraming, answer_body
+
+    opening = "I'm listening.\n\n"
+    end = "Want to say more?"
+    hidden = " antml:thinking_mode>\nPrivate thought. More words.\n</thinking_mode>\n\n"
+    raw = prefix + opening + hidden + end
+    assert answer_body(raw) == opening + end
+    framing = AnswerFraming()
+    assert framing.feed(prefix + opening) == opening
+    for char in hidden:
+        assert framing.feed(char) == ""
+    assert framing.feed(end) == end
+    assert framing.finish() == ""
