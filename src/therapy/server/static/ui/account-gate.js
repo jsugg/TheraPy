@@ -95,7 +95,12 @@
     document.dispatchEvent(new Event(covered ? "therapy:covered" : "therapy:uncovered"));
   };
   const cover = () => setCovered(true);
-  const uncover = () => setCovered(false);
+  // The Care onboarding check can still be running after sign-in succeeds.
+  const finishLaunch = () => document.querySelector(".launch[data-launch=pending]")?.setAttribute("data-launch", "ready");
+  const uncover = () => {
+    finishLaunch();
+    setCovered(false);
+  };
   cover();
 
   const TEXT = {
@@ -341,6 +346,7 @@
   }
 
   function openSheet(id, title, children, required = false) {
+    if (required) finishLaunch();
     const crisis = document.getElementById("crisis-resources");
     const keepCrisis = required && crisis?.matches(":modal");
     const crisisButton = children.find((node) => node?.id === "therapy-lock-crisis");
@@ -857,7 +863,6 @@
       response = null;
     }
     await domReady();
-    document.querySelector(".launch")?.setAttribute("data-launch", "ready");
     if (accountTransition || epoch !== lockEpoch) return;
     if (response && response.status === 401) return signIn();
     // A server without the account routes runs with accounts off: today's app.

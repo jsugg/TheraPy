@@ -2980,6 +2980,12 @@ html.focus-active {
   /* A script failure must still let the splash clear. */
   .launch[data-launch="pending"] { animation: launch-fallback .24s ease-out 12s forwards; }
   .launch[data-launch]::before { animation: launch-glow 4s ease-in-out 3; }
+  .therapy-covered .launch[data-launch="pending"] { animation: none; }
+  .therapy-covered .launch[data-launch="pending"]::before { animation-iteration-count: infinite; }
+  /* The initial pulse may have run behind the system splash. */
+  .launch[data-launch="ready"]::before {
+    animation: launch-glow 4s ease-in-out 3, launch-bloom .45s ease-in-out forwards;
+  }
 }
 /* Grain dithers the dark gradient, which otherwise bands into rings. */
 .launch::before {
@@ -3009,10 +3015,11 @@ html.focus-active {
   letter-spacing: .02em;
 }
 @keyframes launch-out {
-  0%, 30% { opacity: 1; }
+  0%, 55% { opacity: 1; }
   100% { opacity: 0; visibility: hidden; }
 }
 @keyframes launch-fallback { to { opacity: 0; visibility: hidden; } }
+@keyframes launch-bloom { to { filter: brightness(1.35); } }
 @keyframes launch-light {
   from { opacity: .55; transform: scale(.72); }
   to { opacity: .98; transform: scale(1.18); }
