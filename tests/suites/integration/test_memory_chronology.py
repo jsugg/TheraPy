@@ -394,3 +394,32 @@ def test_episode_input_excludes_fiction_before_inference(
     assert len(sent) == 1
     assert asserted in sent[0]
     assert source.split(". ")[1] not in sent[0]
+
+
+def test_summary_preserves_chat_content_without_reviving_withheld_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: list[str] = []
+
+    async def complete(system: str, transcript: str, **kwargs: object) -> str:
+        sent.append(transcript)
+        return "Plays tennis."
+
+    monkeypatch.setattr(summarizer, "complete", complete)
+    turns: list[dict[str, object]] = [
+        {"role": "assistant", "content": "Do you play chess?"},
+        {"role": "user", "content": "Imagine this. I play chess."},
+        {"role": "user", "content": [{"text": "I play chess."}]},
+        {"role": "user", "text": "", "content": "Withheld."},
+        {"role": "user", "text": None, "content": "Withheld."},
+    ]
+    service = summarizer.LLMSummarizer()
+    assert asyncio.run(service.summarize(turns)) == ""
+    assert not sent
+    turns.extend([
+        {"role": "user", "content": "Juego al tenis.", "language": "es",
+         "modality": "text", "ts": "2026-12-18T13:10:00Z"},
+        {"role": "user", "text": "On Fridays.", "content": "On Tuesdays."},
+    ])
+    assert asyncio.run(service.summarize(turns)) == "Plays tennis."
+    assert sent == ["[2026-12-18] user (es, text): Juego al tenis.\nuser (unknown, unknown): On Fridays."]

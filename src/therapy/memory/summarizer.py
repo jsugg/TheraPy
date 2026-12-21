@@ -705,11 +705,13 @@ class LLMSummarizer:
 
     async def summarize(self, turns: Sequence[Mapping[str, object]]) -> str:
         """Return a compact session summary, or nothing for an unheard intake."""
-        sources = render_memory_sources([
-            {**turn, "text": text}
-            for turn in user_turns(turns)
-            if (text := episode_source(str(turn.get("text") or "")))
-        ])
+        eligible: list[Mapping[str, object]] = []
+        for turn in user_turns(turns):
+            # Explicitly empty transcript text must not fall back to chat content.
+            raw = turn.get("text", turn.get("content"))
+            if isinstance(raw, str) and (text := episode_source(raw).strip()):
+                eligible.append({**turn, "text": text})
+        sources = render_memory_sources(eligible)
         if not sources:
             return ""
         return await complete(
