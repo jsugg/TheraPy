@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-21 — Provider markup and private drafts in voice replies
+
+Only one HTTP responder removed an answer marker. Native voice deltas could reach speech, saved audio and the transcript before filtering. In `test_reply_framing.py` split each marker at every character, including the end of a private block and an unfinished draft. In `test_voice_reply_framing.py` check the speech request, played PCM, archived WAV, displayed transcript, stored words and first-word deadline. Repeat with streaming on and off. In `test_assistant_reply_history.py` reopen a contaminated turn and search for it. The original recording must be unavailable and ordinary mentions must survive.
+
 ## 2026-12-21 — Consecutive recordings and abandoned reconnects
 
 In `capture_native_source_marker.mjs`, stall the reader across a release and a second press. Compare both published recordings sample for sample with the input. In `test_a_re_press_while_a_turn_is_stopping_keeps_both_whole.py`, check the transmitted audio and the retained draft across cancellation and hang-up. Abandon a reconnect on both capture paths. Watch the original track, its clones and the worker through the pending stop. Repeat with a held button and with hands-free listening enabled to verify that deliberate input survives.
