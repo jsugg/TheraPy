@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-21 — A spoken request for personal memories returned old greetings
+
+A greeting before the question prevented a whole-turn match. The assistant’s name then retrieved summaries of earlier greetings. `test_context_relevance.py` checks the rendered note with spoken introductions in Portuguese, Spanish and English, including missing punctuation, quoted speech and limits on the request. Review a fresh voice and text chat with a named greeting followed by a personal question. Compare it with the question alone, then a greeting alone. Check the selected evidence and listen for the assistant repeating its own earlier questions as personal history.
+
 ## 2026-12-21 — Active and End appeared late on resume
 
 A list read started before the worker reopened the conversation. The previous fix relied on another read, which could stall or return the old end time. `test_sessions.py` checks Active and End as soon as the live peer confirms the session, while refresh is stalled and after an outdated response. Review both orders of opening the drawer and reconnecting at phone widths. Tap End, then repeat with a failed resume, another device and a desktop rename in progress.

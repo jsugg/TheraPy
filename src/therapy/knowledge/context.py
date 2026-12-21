@@ -515,7 +515,7 @@ class ContextAssembler:
             never_initiate = self.model.never_initiate_topics()
             never_store = self.model.never_store_topics()
             with _context_stage("embed"):
-                query = self.embedder.embed_query(topic)
+                query = self.embedder.embed_query(cue.topic)
             with _context_stage("graph"):
                 graph = self._graph_context(
                     cue,

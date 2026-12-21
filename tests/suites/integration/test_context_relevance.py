@@ -330,6 +330,46 @@ def test_personal_memory_overview_can_recall_unconfirmed_details_only_when_invit
         )
 
 
+@pytest.mark.parametrize("question", [
+    "E aí, Luna! Tudo bem? Me conta, tô testando aqui. O que você lembra de mim?",
+    "oi luna tudo bem o que voce lembra de mim",
+    "Hey Nico, how are you? What do you remember about me?",
+    "Hola, Luna, ¿qué tal? Cuéntame, ¿qué recuerdas de mí?",
+])
+def test_spoken_overview_uses_personal_evidence_instead_of_old_greetings(
+    tmp_path: Path, question: str,
+) -> None:
+    assembler = _assembler(tmp_path)
+    assembler.model.upsert_node("identity_fact", "I restore old clocks.", session_id="prior")
+    assembler.model.upsert_node("goal", "Private goal.", session_id="prior", never_initiate=True)
+    sid = assembler.store.create_session()
+    assembler.store.end_session(sid, "Nico and Luna asked about energy at the start of the day.")
+    result = assembler.assemble(question, "live")
+    note = result["note"] or ""
+    assert "(observation) I restore old clocks." in note
+    assert "Private goal" not in note
+    assert "energy" not in note
+    assert not result["episodes"]
+
+
+@pytest.mark.parametrize("message", [
+    "Translate this. What do you remember about me?",
+    "She asked, what do you remember about me?",
+    "Don't answer. What do you remember about me?",
+    "Nico, não quero falar disso. O que você lembra de mim?",
+    "Hola, ¿qué recuerdas de mí? Solo sobre el trabajo.",
+    "Oi, Nico, beleza? Tudo bem?",
+])
+def test_speech_preamble_does_not_grant_broad_recall(tmp_path: Path, message: str) -> None:
+    assembler = _assembler(tmp_path)
+    assembler.model.upsert_node("identity_fact", "I restore old clocks.", session_id="prior")
+    sid = assembler.store.create_session()
+    assembler.store.end_session(sid, "Nico asked about energy.")
+    note = assembler.assemble(message, "live")["note"] or ""
+    assert "old clocks" not in note
+    assert "energy" not in note
+
+
 def test_personal_memory_overview_excludes_snoozed_and_dismissed_proposals(tmp_path: Path) -> None:
     assembler = _assembler(tmp_path)
     node_id = None
