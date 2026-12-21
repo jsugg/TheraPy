@@ -1167,6 +1167,11 @@ html[data-voice-debug="true"] .voice-status-dots { display: none; }
   text-align: center;
 }
 
+.memory-translation { margin-bottom: .5rem; font-size: var(--t-meta); color: var(--text-mid); }
+.memory-translation button { max-width: 100%; color: var(--text-hi); }
+.memory-translation span:not(:empty) { display: block; margin-top: .5rem; }
+.claim-statement, .claim-relationship { overflow-wrap: anywhere; }
+
 .review-queue-wrap { margin-bottom: 0.6rem; }
 
 .review-queue {

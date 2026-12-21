@@ -627,3 +627,37 @@ def test_delete_settles_finalizer_after_ended_at_commits_while_refusing_in_fligh
     allow_post_end.set()
     assert deleted.status_code == 200, deleted.text
     assert not member_store.has_session(closed_session)
+
+
+def test_translation_uses_only_the_requesting_accounts_claims(
+    data_dir: Path, accounts: Accounts, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.accounts.scope import current_account
+    from therapy.memory import summarizer
+
+    owner_id = UserModel(data_dir).add_user_statement("goal", OWNER_MARK)
+    member_id = UserModel(accounts.member_root).add_user_statement("goal", "Walk daily.")
+    assert owner_id == member_id
+    assert member_id is not None
+    sent: list[str] = []
+
+    async def translate(system: str, user: str, **kwargs: object) -> str:
+        account = current_account.get()
+        assert account is not None
+        assert account.data_dir == accounts.member_root
+        sent.append(user)
+        return '{"1": "Caminhar diariamente."}'
+
+    monkeypatch.setattr(summarizer, "complete", translate)
+    url = "/api/graph/translations"
+    item = {"kind": "node", "id": owner_id, "statement": OWNER_MARK}
+    body = {"language": "pt", "items": [item]}
+    assert accounts.anonymous.post(url, json=body).status_code == 401
+    assert accounts.member.post(url, json=body).status_code == 409
+    assert not sent
+    item["statement"] = "Walk daily."
+    response = accounts.member.post(url, json=body)
+    assert response.status_code == 200
+    assert "Caminhar diariamente." in response.text
+    assert len(sent) == 1
+    assert OWNER_MARK not in sent[0]

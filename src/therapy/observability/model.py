@@ -288,6 +288,7 @@ HTTP_ROUTE_MANIFEST: list[RoutePolicy] = [
         "DELETE", "/api/sessions/{session_id}", "delete_session", mutation_audit=True
     ),
     RoutePolicy("GET", "/api/graph", "graph"),
+    RoutePolicy("POST", "/api/graph/translations", "translate_memory"),
     RoutePolicy("GET", "/api/graph/pending", "pending_insights"),
     RoutePolicy("GET", "/api/graph/nodes/{node_id}", "node_detail"),
     RoutePolicy("GET", "/api/graph/edges/{edge_id}", "edge_detail"),
@@ -442,6 +443,14 @@ _REALTIME_EVIDENCE = (
 )
 
 LLM_BOUNDARY_MANIFEST: tuple[LLMBoundary, ...] = (
+    LLMBoundary(
+        name="memory_translation",
+        operation=InteractionOperation.TOOL,
+        module="therapy.knowledge.translation",
+        provider_path=ProviderPath.COMPLETION_CLIENT,
+        expected_evidence=_NON_REALTIME_EVIDENCE,
+        fail_policy=FailPolicy.FAIL_OPEN_WITH_GAP,
+    ),
     LLMBoundary(
         name="session_summary",
         operation=InteractionOperation.SUMMARY,

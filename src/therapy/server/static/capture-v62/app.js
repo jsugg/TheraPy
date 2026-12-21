@@ -1848,6 +1848,7 @@ let workspaceFromMore = false;
 function setWorkspaceVisible(open) {
   if (!open) flushSettingsAutosave();
   workspace.hidden = !open;
+  if (!open) MemorySurface.clearTranslations();
   document.documentElement.classList.toggle("memory-open", open);
   if (open) {
     window.Sessions?.close();
@@ -9736,14 +9737,20 @@ function deferClaimMutation(kind, id, action, body = null, restore = null) {
   document.addEventListener("therapy:account-changed", cancel);
 }
 
-// The memory surface used to print the store's own tokens — a claim's status,
-// a reflection's kind and delivery state — straight onto the page. Everything a
-// person reads here now goes through one of these first: the finite, meaningful
-// enums are translated, and anything unbounded (a distiller type, a source) is
-// de-underscored into a plain phrase rather than shown as the column it lands in.
-function humanizeToken(value) {
-  const text = String(value ?? "").replace(/[_-]+/g, " ").trim();
-  return text ? text[0].toUpperCase() + text.slice(1) : "";
+function memoryText(tag, key, className = "") {
+  const element = textElement(tag, I18n.t(key), className);
+  element.dataset.i18n = key;
+  return element;
+}
+
+function memoryAction(key, action, className = "") {
+  const button = actionButton(I18n.t(key), action, className);
+  button.dataset.i18n = key;
+  return button;
+}
+
+function memoryTypeKey(type) {
+  return NODE_TYPES.includes(type) || EDGE_TYPES.includes(type) ? `memoryType_${type}` : "memoryOther";
 }
 
 const CLAIM_STATUS_LABELS = {
@@ -9751,40 +9758,23 @@ const CLAIM_STATUS_LABELS = {
   confirmed: "statusConfirmed", rejected: "statusRejected",
   superseded: "statusSuperseded", needs_revalidation: "statusNeedsRevalidation",
 };
-function statusLabel(status) {
-  const key = CLAIM_STATUS_LABELS[status];
-  return key ? I18n.t(key) : humanizeToken(status);
-}
-
 const REFLECTION_KIND_LABELS = {
   node: "reflectionKindClaim", edge: "reflectionKindConnection",
 };
-function reflectionKindLabel(kind) {
-  const key = REFLECTION_KIND_LABELS[kind];
-  return key ? I18n.t(key) : humanizeToken(kind);
-}
-
 const REFLECTION_STATE_LABELS = {
   queued: "reflectionStateWaiting", delivered: "reflectionStateShown",
   snoozed: "reflectionStateSnoozed", confirmed: "reflectionStateConfirmed",
   rejected: "reflectionStateRejected", dismissed: "reflectionStateDismissed",
 };
-function reflectionStateLabel(state) {
-  const key = REFLECTION_STATE_LABELS[state];
-  return key ? I18n.t(key) : humanizeToken(state);
+function claimSourceKey(source) {
+  if (source === "conversation") return "inferredConversation";
+  if (source === "ser") return "inferredVoice";
+  if (source === "user-stated") return "statedByYou";
+  return source === "inferred" || source === "distilled" ? "memoryInferred" : "memoryOther";
 }
 
-// The audit trail keeps exact stamps; a person reads the same recency word the
-// claim list groups by — "This week" — not the ISO the store holds.
-function seenInWords(value) {
-  return value ? I18n.t(window.DateGroups.group(value)) : "—";
-}
-
-function claimSource(claim) {
-  if (claim.source === "conversation") return I18n.t("inferredConversation");
-  if (claim.source === "ser") return I18n.t("inferredVoice");
-  if (claim.source === "user-stated") return I18n.t("statedByYou");
-  return humanizeToken(claim.source);
+function claimRelationship(claim, nodeNames) {
+  return ` · ${nodeNames.get(claim.src) || claim.src} → ${nodeNames.get(claim.dst) || claim.dst}`;
 }
 
 function renderClaim(claim, kind, nodeNames) {
@@ -9792,7 +9782,7 @@ function renderClaim(claim, kind, nodeNames) {
   item.className = "model-item";
   item.dataset.claimKind = kind;
   item.dataset.claimId = String(claim.id);
-  const statement = textElement("strong", claim.statement);
+  const statement = textElement("strong", MemorySurface.statement(claim));
   statement.className = "claim-statement";
   // Statement and overflow share one row. Stacked full-width, the three
   // buttons made a single proposed claim about 380px tall.
@@ -9800,10 +9790,16 @@ function renderClaim(claim, kind, nodeNames) {
   head.className = "claim-head";
   head.append(statement);
   item.append(head);
-  const relationship = kind === "edge"
-    ? ` · ${nodeNames.get(claim.src) || claim.src} → ${nodeNames.get(claim.dst) || claim.dst}`
-    : "";
-  item.append(textElement("p", `${humanizeToken(claim.type)} · ${statusLabel(claim.status)} · ${claimSource(claim)}${relationship}`, "meta"));
+  const meta = textElement("p", "", "meta");
+  meta.append(
+    memoryText("span", memoryTypeKey(claim.type), "claim-type"), " · ",
+    memoryText("span", CLAIM_STATUS_LABELS[claim.status] || "memoryOther"), " · ",
+    memoryText("span", claimSourceKey(claim.source)),
+  );
+  if (kind === "edge") {
+    meta.append(textElement("span", claimRelationship(claim, nodeNames), "claim-relationship"));
+  }
+  item.append(meta);
   const detail = document.createElement("div");
   detail.className = "claim-detail";
   detail.hidden = true;
@@ -9834,14 +9830,16 @@ function renderClaim(claim, kind, nodeNames) {
     const input = document.createElement("textarea");
     input.maxLength = 2000;
     input.rows = 3;
-    input.value = claim.statement;
+    const initial = statement.textContent;
+    input.value = initial;
+    input.dataset.i18nAria = "correctStatement";
     input.setAttribute("aria-label", I18n.t("correctStatement"));
     const controls = document.createElement("div");
     controls.className = "item-actions";
-    const cancel = actionButton(I18n.t("cancel"), () => editor.remove());
-    const save = actionButton(I18n.t("save"), async () => {
+    const cancel = memoryAction("cancel", () => editor.remove());
+    const save = memoryAction("save", async () => {
       const value = input.value.trim();
-      if (!value || value === claim.statement) {
+      if (!value || value === initial.trim() || value === claim.statement) {
         editor.remove();
         return;
       }
@@ -9853,12 +9851,12 @@ function renderClaim(claim, kind, nodeNames) {
       deferClaimMutation(kind, claim.id, "edit", {
         statement: value, expected_last_seen: claim.last_seen,
       }, () => {
-        statement.textContent = claim.statement;
+        statement.textContent = MemorySurface.statement(claim);
         item.inert = false;
       });
     }, "confirm");
     controls.append(save, cancel);
-    editor.append(textElement("p", I18n.t("saveEditHint"), "meta"), input, controls);
+    editor.append(memoryText("p", "saveEditHint", "meta"), input, controls);
     detail.hidden = false;
     item.setAttribute("aria-expanded", "true");
     detail.replaceChildren(editor);
@@ -9871,9 +9869,9 @@ function renderClaim(claim, kind, nodeNames) {
     if (!confirmed) return;
     deferClaimMutation(kind, claim.id, "delete");
   };
-  head.append(iconActionButton("i-more", I18n.t("more"), "claim-more", async () => {
+  const more = iconActionButton("i-more", I18n.t("more"), "claim-more", async () => {
     const choice = await Sheet.open({
-      title: claim.statement,
+      title: statement.textContent,
       options: [
         { id: "audit", label: I18n.t("audit") },
         { id: "edit", label: I18n.t("edit") },
@@ -9884,7 +9882,9 @@ function renderClaim(claim, kind, nodeNames) {
     if (choice === "audit") await expandClaim();
     if (choice === "edit") await editClaim();
     if (choice === "delete") await deleteClaim();
-  }));
+  });
+  more.dataset.i18nAria = "more";
+  head.append(more);
   // Confirm is filled in --positive rather than --accent: this page's one
   // accent-filled element is the active memory tab, and the queue's --warn
   // border already says "act here" without spending the budget again.
@@ -9895,20 +9895,20 @@ function renderClaim(claim, kind, nodeNames) {
       decision, statement: claim.statement,
     });
     actions.append(
-      actionButton(I18n.t("save"), () => review("save"), "confirm"),
-      actionButton(I18n.t("decline"), () => review("decline")),
-      actionButton(I18n.t("forget"), deleteClaim),
+      memoryAction("save", () => review("save"), "confirm"),
+      memoryAction("decline", () => review("decline")),
+      memoryAction("forget", deleteClaim),
     );
     item.append(actions);
   } else if (claim.status === "proposed" || claim.status === "needs_revalidation") {
     const actions = document.createElement("div");
     actions.className = "item-actions claim-decide";
     actions.append(
-      actionButton(I18n.t("confirm"), () => deferClaimMutation(kind, claim.id, "confirm"), "confirm"),
+      memoryAction("confirm", () => deferClaimMutation(kind, claim.id, "confirm"), "confirm"),
     );
     if (claim.status === "proposed") {
       actions.append(
-        actionButton(I18n.t("reject"), () => deferClaimMutation(kind, claim.id, "reject")),
+        memoryAction("reject", () => deferClaimMutation(kind, claim.id, "reject")),
       );
     }
     item.append(actions);
@@ -9932,32 +9932,49 @@ function renderInlineClaimDetail(root, payload, kind) {
   root.replaceChildren();
   const claim = payload[kind];
   const facts = document.createElement("dl");
+  const date = (tag, value) => value
+    ? memoryText(tag, window.DateGroups.group(value)) : textElement(tag, "—");
   for (const [label, value] of [
-    [I18n.t("type"), humanizeToken(claim.type)],
-    [I18n.t("status"), statusLabel(claim.status)],
-    [I18n.t("source"), claimSource(claim)],
-    [I18n.t("occurrences"), claim.n_auditable_occurrences],
-    [I18n.t("firstSeen"), seenInWords(claim.first_seen)],
-    [I18n.t("lastSeen"), seenInWords(claim.last_seen)],
+    ["type", memoryText("dd", memoryTypeKey(claim.type))],
+    ["status", memoryText("dd", CLAIM_STATUS_LABELS[claim.status] || "memoryOther")],
+    ["source", memoryText("dd", claimSourceKey(claim.source))],
+    ["occurrences", textElement("dd", String(claim.n_auditable_occurrences ?? "—"))],
+    ["firstSeen", date("dd", claim.first_seen)],
+    ["lastSeen", date("dd", claim.last_seen)],
   ]) {
-    facts.append(textElement("dt", label), textElement("dd", String(value ?? "—")));
+    facts.append(memoryText("dt", label), value);
   }
   const evidence = document.createElement("ul");
   for (const entry of payload.evidence || []) {
-    evidence.appendChild(textElement("li", entry.source_state === "deleted"
-      ? I18n.t("deletedEvidence")
-      : `${humanizeToken(entry.source_type)}${entry.quote_text ? ` — “${entry.quote_text}”` : ""}`));
+    if (entry.source_state === "deleted") {
+      evidence.append(memoryText("li", "deletedEvidence"));
+      continue;
+    }
+    const item = document.createElement("li");
+    const source = entry.source_type === "conversation" ? "conversation" : claimSourceKey(entry.source_type);
+    item.append(memoryText("span", source));
+    if (entry.quote_text) item.append(` — “${entry.quote_text}”`);
+    evidence.append(item);
   }
-  if (!evidence.children.length) evidence.appendChild(textElement("li", I18n.t("noEvidence")));
+  if (!evidence.children.length) evidence.append(memoryText("li", "noEvidence"));
   const lifecycle = document.createElement("ol");
   for (const event of payload.lifecycle || []) {
-    lifecycle.appendChild(textElement("li", `${seenInWords(event.created_at)}: ${humanizeToken(event.event_type)} → ${statusLabel(event.to_status)}`));
+    const action = {
+      observed: "statusObservation", direct_user_statement: "statedByYou",
+    }[event.event_type] || `memoryEvent_${event.event_type}`;
+    const item = document.createElement("li");
+    item.append(
+      date("span", event.created_at), ": ",
+      memoryText("span", I18n.t(action) === action ? "memoryOther" : action), " → ",
+      memoryText("span", CLAIM_STATUS_LABELS[event.to_status] || "memoryOther"),
+    );
+    lifecycle.append(item);
   }
   root.append(
     facts,
-    textElement("h4", I18n.t("evidenceAndProvenance")),
+    memoryText("h4", "evidenceAndProvenance"),
     evidence,
-    textElement("h4", I18n.t("lifecycle")),
+    memoryText("h4", "lifecycle"),
     lifecycle,
   );
 }
@@ -9967,11 +9984,11 @@ function renderGraphList(payload) {
   const edges = $("model-edges");
   nodes.replaceChildren();
   edges.replaceChildren();
-  const names = new Map(payload.nodes.map((node) => [node.id, node.statement]));
+  const names = new Map(payload.nodes.map((node) => [node.id, MemorySurface.statement(node)]));
   appendGroupedClaims(nodes, payload.nodes, "node", names);
   appendGroupedClaims(edges, payload.edges, "edge", names);
-  if (!payload.nodes.length) nodes.appendChild(textElement("p", I18n.t("noMatchingClaims")));
-  if (!payload.edges.length) edges.appendChild(textElement("p", I18n.t("noMatchingRelationships")));
+  if (!payload.nodes.length) nodes.appendChild(memoryText("p", "noMatchingClaims"));
+  if (!payload.edges.length) edges.appendChild(memoryText("p", "noMatchingRelationships"));
 }
 
 // Newest first under sticky date headers — the same idiom as the sessions
@@ -9982,7 +9999,7 @@ function appendGroupedClaims(root, claims, kind, names) {
     const group = window.DateGroups.group(claim.last_seen || claim.first_seen);
     if (group !== previous) {
       previous = group;
-      root.appendChild(textElement("h4", I18n.t(group), "claim-group"));
+      root.appendChild(memoryText("h4", group, "claim-group"));
     }
     root.appendChild(renderClaim(claim, kind, names));
   }
@@ -10017,10 +10034,13 @@ function renderInsights(insights) {
   for (const insight of pending) {
     const item = document.createElement("article"); item.className = "model-item";
     item.append(textElement("strong", insight.statement_snapshot));
-    item.append(textElement("p", `${reflectionKindLabel(insight.claim_kind)} · ${reflectionStateLabel(insight.state)}`, "meta"));
+    const meta = textElement("p", "", "meta");
+    meta.append(memoryText("span", REFLECTION_KIND_LABELS[insight.claim_kind] || "memoryOther"), " · ",
+      memoryText("span", REFLECTION_STATE_LABELS[insight.state] || "memoryOther"));
+    item.append(meta);
     const actions = document.createElement("div"); actions.className = "item-actions";
     for (const action of ["confirm", "reject", "snooze", "dismiss"]) {
-      actions.append(actionButton(I18n.t(action), () => {
+      actions.append(memoryAction(action, () => {
         const body = action === "snooze" ? JSON.stringify({ days: 7 }) : null;
         Toast.show({
           message: I18n.t("changePending"), undoLabel: I18n.t("undo"), duration: 5000,
@@ -10036,7 +10056,7 @@ function renderInsights(insights) {
     }
     item.appendChild(actions); root.appendChild(item);
   }
-  if (!pending.length) root.appendChild(textElement("p", I18n.t("noReflections")));
+  if (!pending.length) root.appendChild(memoryText("p", "noReflections"));
 }
 
 // The stored kind is unchanged; only how it reads. Someone setting a limit about
@@ -10780,7 +10800,7 @@ $("push-unsubscribe").addEventListener("click", async () => {
 
 // How much it knows, and the one number that asks for action. A returning
 // user needs scale and urgency, not a repeated explanation of the feature.
-function renderMemoryStat(payload) {
+function renderMemoryStat(payload, rebuildQueue = true) {
   const claims = (payload.nodes || []).length + (payload.edges || []).length;
   const toReview = [...(payload.nodes || []), ...(payload.edges || [])]
     .filter((claim) => claim.status === "proposed").length;
@@ -10807,7 +10827,7 @@ function renderMemoryStat(payload) {
   queue.setAttribute("aria-label", I18n.plural("reviewQueue", toReview));
   // Confirming reloads the workspace; re-render in place so the panel does not
   // snap shut underneath the person still working through it.
-  if (queue.getAttribute("aria-expanded") === "true") renderReviewQueue(payload);
+  if (rebuildQueue && queue.getAttribute("aria-expanded") === "true") renderReviewQueue(payload);
 }
 
 function proposedClaims(payload) {
@@ -10821,7 +10841,7 @@ function proposedClaims(payload) {
 // proposed claim, so the queue is the same row, not a second implementation.
 function renderReviewQueue(payload) {
   const list = $("review-queue-list");
-  const names = new Map((payload.nodes || []).map((node) => [node.id, node.statement]));
+  const names = new Map((payload.nodes || []).map((node) => [node.id, MemorySurface.statement(node)]));
   list.replaceChildren();
   for (const [claim, kind] of proposedClaims(payload)) {
     list.appendChild(renderClaim(claim, kind, names));
@@ -10853,7 +10873,7 @@ function setTypeFilter(type) {
     const chip = document.createElement("button");
     chip.type = "button";
     chip.className = "filter-chip active-type";
-    chip.append(humanizeToken($("graph-type").value));
+    chip.append(memoryText("span", memoryTypeKey($("graph-type").value)));
     const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     icon.classList.add("icon");
     icon.setAttribute("aria-hidden", "true");
@@ -10861,6 +10881,7 @@ function setTypeFilter(type) {
     use.setAttribute("href", "#i-x");
     icon.appendChild(use);
     chip.appendChild(icon);
+    chip.dataset.i18nAria = "clearTypeFilter";
     chip.setAttribute("aria-label", I18n.t("clearTypeFilter"));
     chip.addEventListener("click", () => {
       setTypeFilter("");
@@ -10932,12 +10953,14 @@ async function loadWorkspace() {
   // ready" rather than three.
   const rebuilding = [$("model-nodes"), $("model-edges")];
   const load = ++latestWorkspaceLoad;
+  MemorySurface.clearTranslations();
   workspaceLoadsInFlight += 1;
   for (const list of rebuilding) list.setAttribute("aria-busy", "true");
   try {
     const payload = await api(`/api/graph?${params}`);
     if (load !== latestWorkspaceLoad) return;
     graphPayload = payload;
+    MemorySurface.setClaims(payload, api, drawGraph, claimRelationship);
     renderMemoryStat(graphPayload);
     renderGraphList(graphPayload); drawGraph(graphPayload);
     renderInsights(graphPayload.pending_insights || []);
@@ -11019,19 +11042,22 @@ $("model-graph").addEventListener("click", (event) => {
 })();
 
 for (const type of [...NODE_TYPES, ...EDGE_TYPES]) {
-  $("graph-type").appendChild(new Option(humanizeToken(type), type));
+  const option = memoryText("option", memoryTypeKey(type));
+  option.value = type;
+  $("graph-type").appendChild(option);
 }
 // The status select is sr-only — the visible control is the chip row below — so
 // its options only need a valid value to hold; the label reads in words too.
 for (const status of CLAIM_STATUSES) {
-  $("graph-status").appendChild(new Option(statusLabel(status), status));
+  const option = memoryText("option", CLAIM_STATUS_LABELS[status]);
+  option.value = status;
+  $("graph-status").appendChild(option);
 }
-function buildFilterChips(rootId, values, selectId, allLabel, labelFn = (value) => value) {
+function buildFilterChips(rootId, values, selectId, allKey, keys) {
   const root = $(rootId);
   for (const value of ["", ...values]) {
-    const chip = document.createElement("button");
-    chip.type = "button"; chip.className = "filter-chip";
-    chip.textContent = value ? labelFn(value) : allLabel;
+    const chip = memoryText("button", value ? keys[value] : allKey, "filter-chip");
+    chip.type = "button";
     chip.dataset.value = value;
     chip.setAttribute("aria-pressed", String(value === ""));
     chip.addEventListener("click", () => {
@@ -11046,7 +11072,12 @@ function buildFilterChips(rootId, values, selectId, allLabel, labelFn = (value) 
   }
 }
 // Only status keeps a chip row; type moved onto the constellation.
-buildFilterChips("graph-status-chips", CLAIM_STATUSES, "graph-status", I18n.t("anyStatus"), statusLabel);
+buildFilterChips("graph-status-chips", CLAIM_STATUSES, "graph-status", "anyStatus", CLAIM_STATUS_LABELS);
+document.addEventListener("therapy:ui-language", () => {
+  if (!$("model-subtitle").textContent) return;
+  drawGraph(graphPayload);
+  renderMemoryStat(graphPayload, false);
+});
 $("graph-filters").addEventListener("submit", (event) => {
   event.preventDefault(); loadWorkspace().catch((err) => setStatus(`error: ${err.message}`));
 });

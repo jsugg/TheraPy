@@ -9,7 +9,7 @@ end, off the realtime path.
 
 import asyncio
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Protocol
 
 import httpx
@@ -190,6 +190,7 @@ async def complete(
     session_id: str | None = None,
     turn_id: int | None = None,
     account_id: str | None = None,
+    before_dispatch: Callable[[], None] | None = None,
 ) -> str:
     """One non-streaming completion against the configured provider.
 
@@ -216,6 +217,8 @@ async def complete(
     # happen out here, before the journal, so that a job held back is not an
     # open attempt whose recorded duration is mostly it waiting its turn.
     async with attention.my_turn_at_the_machine(operation.value):
+        if before_dispatch is not None:
+            await asyncio.to_thread(before_dispatch)
         return await _dispatch(
             system,
             user,
