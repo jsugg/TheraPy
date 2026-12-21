@@ -530,3 +530,38 @@ def test_a_failed_resume_does_not_mark_an_ended_conversation_active(app: AppHarn
     _open_list(app, [_session("new")])
     expect(app.page.locator(".session-title")).to_have_text("Conversation new")
     expect(app.page.locator(".session-active, .session-end")).to_have_count(0)
+
+
+@pytest.mark.parametrize("width", [320, 360, 390, 414])
+def test_a_live_session_wins_over_an_ended_snapshot_even_if_refresh_stalls(
+    app: AppHarness, width: int,
+) -> None:
+    app.page.set_viewport_size({"width": width, "height": 844})
+    rows = [_session("new", turn_count=14), _session("old")]
+    app.api["/api/offer"] = {**app.api["/api/offer"], "session_id": "new", "resumed": True}
+    app.attempt_conversation()
+    _open_list(app, rows)
+    expect(app.page.locator(".session-end")).to_have_count(0)
+    app.drive("connected")
+    app.open_channel()
+    app.hang("/api/sessions")
+    with app.page.expect_request("**/api/sessions"):
+        app.receive({"type": "session", "session_id": "new", "resumed": True, "turns": []})
+    _expect_active(app)
+    app.answer_held("/api/sessions", {"sessions": rows})
+    app.page.wait_for_function("() => !document.querySelector('#session-list').hasAttribute('aria-busy')")
+    _expect_active(app)
+    app.page.keyboard.press("Escape")
+    app.hung.discard("/api/sessions")
+    _open_list(app, rows)
+    _expect_active(app)
+
+
+def test_a_live_frame_received_before_opening_the_drawer_survives_a_stale_list(app: AppHarness) -> None:
+    _new_exchange(app)
+    app.break_endpoint("/api/sessions/new/finalize", 409)
+    _open_list(app, [_session("new", turn_count=14), _session("old")])
+    _expect_active(app)
+    with app.page.expect_request("**/api/voice/disconnect?*"):
+        app.page.locator(".session-end").click()
+    expect(app.page.locator(".session-active, .session-end")).to_have_count(0)

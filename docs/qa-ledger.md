@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-21 — Active and End appeared late on resume
+
+A list read started before the worker reopened the conversation. The previous fix relied on another read, which could stall or return the old end time. `test_sessions.py` checks Active and End as soon as the live peer confirms the session, while refresh is stalled and after an outdated response. Review both orders of opening the drawer and reconnecting at phone widths. Tap End, then repeat with a failed resume, another device and a desktop rename in progress.
+
 ## 2026-12-21 — A long voice reply played twice
 
 The reply was saved while its audio was still arriving. The frame linking the audio to that reply waited behind the speech. Recovery counted 20 seconds of silence and queued a second reading. `test_streaming_reply_pipeline.py` keeps audio flowing past the deadline and checks the played bytes, archive and transcript. Review a reply over 35 seconds on mobile and desktop, then interrupt another and simulate a genuinely silent provider. Only the stalled attempt should retry.
