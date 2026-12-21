@@ -9,8 +9,33 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-  <link rel="stylesheet" href="/ui/tokens.css">
-  <link rel="stylesheet" href="/styles.css">
+  <link rel="preload" href="/ui/tokens.css" as="style">
+  <link rel="preload" href="/styles.css" as="style">
+  <style>
+    /* Paint the installed mark even on a first visit with no cached styles. */
+    .launch, .app-shell { display: none; }
+    @media (display-mode: standalone), (display-mode: fullscreen), (display-mode: minimal-ui) {
+      .launch {
+        position: fixed; inset: 0; z-index: 2000; display: grid; place-items: center;
+        overflow: hidden; background: #0b0f0e; pointer-events: none;
+      }
+      .launch::before {
+        content: ""; position: absolute; width: 340px; height: 340px;
+        background: radial-gradient(circle, #71b9a2aa, transparent 70%);
+        animation: first-light 1.6s ease-in-out infinite alternate;
+      }
+      .launch-mark { grid-area: 1 / 1; width: 120px; height: 120px; position: relative; }
+      .launch-name {
+        grid-area: 1 / 1; margin: 0; transform: translateY(5.75rem);
+        font: 1.875rem/1 Georgia, serif; color: #ede9df; letter-spacing: .02em;
+      }
+    }
+    @keyframes first-light {
+      0% { opacity: .35; transform: scale(.72); }
+      45%, 100% { opacity: .9; transform: scale(1.15); }
+    }
+    @media (prefers-reduced-motion: reduce) { .launch::before { animation: none; } }
+  </style>
   <link rel="preload" href="/ui/fonts/inter-latin.woff2" as="font"
         type="font/woff2" crossorigin>
   <link rel="preload" href="/ui/fonts/newsreader-latin.woff2" as="font"
@@ -179,6 +204,8 @@
     <p class="launch-name">TheraPy</p>
   </div>
 
+  <link rel="stylesheet" href="/ui/tokens.css">
+  <link rel="stylesheet" href="/styles.css">
   <div class="app-shell">
     <header class="app-header" data-i18n-aria="companionHeader">
       <button id="history" class="icon-button" type="button"

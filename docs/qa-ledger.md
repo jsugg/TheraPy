@@ -8,6 +8,12 @@ The interface could localize labels while each new visit restored English statem
 
 `test_memory_translation_cache.py` checks provider calls across visits, concurrent devices, changed wording and account switches. Toggle between translations and originals, reopen with automatic translation on, then opt out. Compare provider usage with the original graph and quotes. Cancel during reservation, add a storage restriction during a mixed batch, restore an archive and forget the claim. Each should leave no stale translation.
 
+## 2026-12-21 — Cold launch, app lock and unavailable notifications
+
+Earlier launch checks registered the worker by hand. Start with an empty profile, stall the stylesheets and measure the halo before releasing them (`test_launch_first_paint.py`). Reopen the installed app within the unlock grace period. Verify a PIN or passkey challenge, a failed lock request and a slow return with private controls covered (`test_launch_pending.py`). Record the transition from the system icon on Android.
+
+At 512 kbit/s the shell installation timed out while Check-ins still offered to enable push. Exercise the full install, a missing worker, a failed asset and late activation before enabling notifications (`ui-offline-shell.test.cjs`, `test_manual_update_activation.py`, `test_push_registration.py`). Verify one delivery and removal on a disposable device. Tap a notification during a delayed resume and confirm the intended conversation opens without ending the previous one in both shells (`test_a_notification_tap_reads_its_conversation.py`).
+
 ## 2026-12-21 — A remembered assertion lost its scope
 
 `test_distill_evidence.py`, `test_memory_chronology.py` and `test_memory_translation.py` cover attributed speech, fiction, unsupported aliases and changes to qualifiers. Compare original statements, owner quotes, translations and rendered context. Use past, negative and uncertain statements and a real preference in the same session. A rejected claim must not return as an alias or summary.

@@ -305,7 +305,9 @@
     }, extra || {}));
   }
 
-  const hasLock = () => Boolean(state && (state.pin_set || state.passkeys > 0));
+  const hasLock = (account = state) => Boolean(account && (account.pin_set || account.passkeys > 0));
+  const installedLaunch = location.search === "?launch=installed" || navigator.standalone ||
+    matchMedia("(display-mode: standalone), (display-mode: minimal-ui), (display-mode: fullscreen)").matches;
 
   function encode(buffer) {
     let text = "";
@@ -789,9 +791,13 @@
       api("POST", "/api/auth/presence", { visible: false, tab: TAB }, { keepalive: true }).catch(() => {});
       return;
     }
-    if (returning && document.documentElement.classList.contains(COVERED) && !sheet?.matches(":modal")) {
-      showChecking();
-    }
+    // A resumed app reuses its document, including the finished splash.
+    const glow = returning && setTimeout(() => {
+      if (document.visibilityState === "visible" && document.documentElement.classList.contains(COVERED)
+          && !sheet?.matches(":modal") && !onboardingActive) {
+        document.querySelector(".launch[data-launch=ready]")?.setAttribute("data-launch", "pending");
+      }
+    }, 250);
     const active = usedSince;
     usedSince = false;
     if (active) lastUseReport = Date.now();
@@ -807,6 +813,8 @@
       }
     } catch (_) {
       /* offline: the server locks on its own clock */
+    } finally {
+      if (glow) clearTimeout(glow);
     }
     if (returning) showUnreachable();
   }
@@ -872,6 +880,19 @@
       return uncover();
     }
     if (!body || body.mode !== "required" || !body.signed_in) return showUnreachable();
+    // A new installed window must not inherit the previous window's grace period.
+    if (installedLaunch && hasLock(body) && !body.locked) {
+      try {
+        const locked = await api("POST", "/api/auth/lock");
+        if (locked.status === 401) return signIn();
+        if (!locked.ok || (await locked.json()).locked !== true) return showUnreachable();
+      } catch {
+        return showUnreachable();
+      }
+      if (accountTransition || epoch !== lockEpoch) return;
+      body.locked = true;
+      tabs?.postMessage("locked");
+    }
     if (typeof body.account_id === "string" && body.account_id && !confirmAccount(body.account_id)) return;
     gate.signedIn = true;
     gate.owner = body.owner === true;

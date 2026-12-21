@@ -47,6 +47,9 @@ const SHELL = [
 // Served only when accounts are enabled; precached when present (200) and skipped on 404.
 const OPTIONAL_SHELL = ["/ui/account-gate.js", "/signin.html", "/ui/signin.js", "/ui/owner-accounts.js"];
 const FETCH_TIMEOUT_MS = 8000;
+// Four downloads sharing a 512 kbit/s connection can take 33s for the largest script.
+const PRECACHE_CONCURRENCY = 4;
+const PRECACHE_TIMEOUT_MS = 60000;
 // The hands-free VAD runtime and model (/vendor/vad/, about 16 MB) load on first use and are
 // cached as they pass; on a slow phone link they need far longer than the shell does.
 const VENDOR_FETCH_TIMEOUT_MS = 120000;
@@ -129,7 +132,7 @@ async function responseDigest(response) {
 }
 
 async function precache(cache, url, optional) {
-  const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+  const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(PRECACHE_TIMEOUT_MS) });
   if (optional && response.status === 404) return;
   if (!response.ok || !matchesManifest(response)) {
     throw new Error("Shell manifest mismatch for " + url);
@@ -172,10 +175,20 @@ async function retireOlderCaches(clients) {
 self.addEventListener("install", (event) => {
   waitUntilWithTelemetry(event, (async () => {
     const cache = await caches.open(CACHE);
-    await Promise.all([
-      ...SHELL.map((url) => precache(cache, url, false)),
-      ...OPTIONAL_SHELL.map((url) => precache(cache, url, true)),
-    ]);
+    const urls = [...SHELL, ...OPTIONAL_SHELL];
+    let next = 0;
+    async function download() {
+      while (next < urls.length) {
+        const index = next++;
+        try {
+          await precache(cache, urls[index], index >= SHELL.length);
+        } catch (error) {
+          next = urls.length;
+          throw error;
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: PRECACHE_CONCURRENCY }, download));
     const existing = await oldCaches();
     // Legacy clients cannot request a waiting worker's activation.
     if (existing.length > 0 && existing.every((key) => /^therapy-shell-v\d+$/.test(key))) {
@@ -446,7 +459,9 @@ self.addEventListener("notificationclick", (event) => {
           && await openHashInWindow(client, "open_hash", target.hash)) {
         return client.focus();
       }
-      if (current.pathname === target.pathname && current.search === target.search
+      const installedHome = current.pathname === "/" && current.search === "?launch=installed";
+      if (current.pathname === target.pathname
+          && (current.search === target.search || (installedHome && !target.search))
           && current.origin === target.origin && target.hash.startsWith("#session/")
           && await openHashInWindow(client, "open_answer", target.hash)) {
         return client.focus();

@@ -268,6 +268,13 @@ navigator.serviceWorker?.addEventListener("message", (event) => {
     else location.hash = hash;
     event.ports?.[0]?.postMessage(true);
   }
+  if (event.data?.type === "open_answer") {
+    const hash = event.data.hash;
+    if (typeof hash !== "string" || !hash.startsWith("#session/")) return;
+    if (location.hash === hash) openConversationNamedInTheHash();
+    else location.hash = hash;
+    event.ports?.[0]?.postMessage(true);
+  }
 });
 
 const NODE_TYPES = [
@@ -483,8 +490,10 @@ async function mostRecentOpenConversation() {
 // Resuming must not look like starting fresh — label the button by what
 // connecting will actually do (the server decides via the resume window).
 async function refreshConnectLabel({ autoResume = false } = {}) {
+  const switchSequence = conversationSwitchSequence;
   try {
     const state = await (await fetch("/api/resumable")).json();
+    if (switchSequence !== conversationSwitchSequence) return;
     resumableSessionId = typeof state.session_id === "string" ? state.session_id : null;
     $("connect").textContent = state.session_id
       ? I18n.t("resumeConversationLabel")
@@ -505,10 +514,10 @@ async function refreshConnectLabel({ autoResume = false } = {}) {
       // wish for a blank conversation must outrank a guess made before it. Only
       // `freshConversationWanted` can carry that wish here: asking for a blank
       // one clears `openSessionId`, so it reads null whether or not anything was
-      // asked for. A connection already in flight owns the transcript too,
-      // whatever it is joining. Reading is otherwise unconditional, because
-      // coming back to where you were is the whole point of the branch.
-      if (sessionId && !freshConversationWanted && !connectionAttempt) {
+      // asked for. A conversation picked during the probe or a connection
+      // already in flight also takes precedence.
+      if (sessionId && switchSequence === conversationSwitchSequence
+          && openSessionId === null && !freshConversationWanted && !connectionAttempt) {
         await readConversation(sessionId);
       }
     }

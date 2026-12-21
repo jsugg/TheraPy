@@ -40,7 +40,7 @@ function worker(options = {}) {
     return url.pathname + url.search;
   };
   vm.runInNewContext((options.source ?? source).replace(`const CACHE = "${cacheName}"`, `const CACHE = "${current}"`), {
-    URL, URLSearchParams, AbortSignal, Response, crypto: webcrypto,
+    URL, URLSearchParams, AbortSignal: options.AbortSignal ?? AbortSignal, Response, crypto: webcrypto,
     setTimeout: (callback) => timers.push(callback),
     fetch: options.fetch ?? (async () => asset("shell", version)),
     caches: {
@@ -118,6 +118,49 @@ test("a cold service-worker install caches every UI script the page loads", asyn
   await probe.event("install");
   assert.ok(uiScripts.length > 0, "the page must declare UI scripts");
   assert.deepEqual(uiScripts.filter((url) => !probe.active.has(url)), []);
+});
+
+test("a phone can install the whole shell over a 384 kbit/s link without expiring queued assets", async () => {
+  let now = 0, pending = 0, peak = 0;
+  const probe = worker({
+    windows: [1],
+    AbortSignal: { timeout: ms => {
+      assert.ok(ms > 0 && ms <= 60000, "a stalled install fetch must still time out");
+      return { deadline: now + ms };
+    } },
+    fetch: async (url, { signal }) => {
+      peak = Math.max(peak, ++pending);
+      // Share one FIFO link. Make elapsed time depend on the shipped files, not CPU speed.
+      await new Promise(setImmediate);
+      const bytes = fs.readFileSync(path.join(staticDir, url === "/" ? "index.html" : url));
+      now += Math.ceil(bytes.length / 48);
+      pending--;
+      assert.ok(signal.deadline >= now, `${url} expired at ${signal.deadline}ms before delivery at ${now}ms`);
+      return asset(bytes);
+    },
+  });
+  await probe.event("install");
+  assert.ok(now > 60000, "the fixture must outlast a single install-wide deadline");
+  assert.ok(peak > 1 && peak <= 4, `peak simultaneous downloads: ${peak}`);
+  assert.ok(probe.active.has("/ui/account-gate.js"));
+  assert.deepEqual(uiScripts.filter(url => !probe.active.has(url)), []);
+  assert.ok(probe.messages.some(([, data]) => data.event?.outcome === "installed"));
+});
+
+test("a refused precache stops scheduling downloads and never activates a partial shell", async () => {
+  const calls = [];
+  const probe = worker({ windows: [1], fetch: async url => {
+    calls.push(url);
+    if (url === "/") return asset("denied", manifest, 403);
+    await new Promise(setImmediate);
+    return asset();
+  } });
+  await assert.rejects(probe.event("install"), /manifest/i);
+  await new Promise(setImmediate);
+  assert.ok(calls.length <= 4, `started ${calls.length} downloads on a refused install`);
+  assert.equal(probe.active.has("/"), false);
+  assert.equal(probe.skips, 0);
+  assert.deepEqual(probe.messages.map(([, data]) => data.event.outcome), ["failed"]);
 });
 
 test("service worker passes /api audio range requests straight through without intercepting", () => {

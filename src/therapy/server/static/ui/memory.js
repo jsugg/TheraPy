@@ -30,6 +30,8 @@
       memoryChanged: "This memory changed. Reopen Memories to review the latest version.",
       pushSettings: "Settings", pushSetupFailed: "Couldn’t turn on notifications. Please try again.",
       pushPermissionGranted: "Your browser allows notifications. Turn them on here to finish setup.",
+      pushPreparing: "Preparing", pushPreparingDetail: "Getting this device ready for notifications…",
+      pushDeviceUnavailable: "This device isn’t ready for notifications. Check again to retry setup.",
       pushServerUnavailable: "Push notifications are unavailable on this server. You’ll see check-ins when you open the app.",
       translateMemories: "Translate memories", memoryOriginals: "Show originals",
       translationCount_one: "Translate {count} item?", translationCount_other: "Translate {count} items?",
@@ -52,6 +54,8 @@
       memoryChanged: "Esta memória mudou. Reabra Memórias para ver a versão atual.",
       pushSettings: "Ajustes", pushSetupFailed: "Não foi possível ativar as notificações. Tente de novo.",
       pushPermissionGranted: "O navegador permite notificações. Ative-as aqui para concluir a configuração.",
+      pushPreparing: "Preparando", pushPreparingDetail: "Preparando este dispositivo para receber notificações…",
+      pushDeviceUnavailable: "Este dispositivo ainda não está pronto para receber notificações. Toque em Verificar de novo.",
       pushServerUnavailable: "As notificações estão indisponíveis neste servidor. Você verá os check-ins ao abrir o app.",
       translateMemories: "Traduzir memórias", memoryOriginals: "Ver originais",
       translationCount_one: "Traduzir {count} item?", translationCount_other: "Traduzir {count} itens?",
@@ -74,6 +78,8 @@
       memoryChanged: "Este recuerdo cambió. Vuelve a abrir Recuerdos para ver la versión actual.",
       pushSettings: "Ajustes", pushSetupFailed: "No se pudieron activar las notificaciones. Inténtalo de nuevo.",
       pushPermissionGranted: "Tu navegador permite las notificaciones. Actívalas aquí para terminar la configuración.",
+      pushPreparing: "Preparando", pushPreparingDetail: "Preparando este dispositivo para recibir notificaciones…",
+      pushDeviceUnavailable: "Este dispositivo aún no está listo para recibir notificaciones. Pulsa Comprobar de nuevo.",
       pushServerUnavailable: "Las notificaciones no están disponibles en este servidor. Verás los mensajes de seguimiento al abrir la app.",
       translateMemories: "Traducir recuerdos", memoryOriginals: "Ver originales",
       translationCount_one: "¿Traducir {count} elemento?", translationCount_other: "¿Traducir {count} elementos?",
@@ -359,6 +365,7 @@
     const PUSH_STATE_KEYS = {
       on: "pushStateOn", off: "pushStateOff", blocked: "pushStateBlocked",
       unsupported: "pushStateUnavailable", server: "pushStateUnavailable",
+      device: "pushStateUnavailable", preparing: "pushPreparing",
       "home-screen": "pushStateHomeScreen", unknown: "pushSettings",
     };
     const unavailable = {
@@ -366,6 +373,8 @@
       unsupported: ["pushUnavailable", "pushUnsupportedConsequence"],
       "home-screen": ["pushAddToHomeScreen", "pushHomeScreenConsequence"],
       server: ["pushStateUnavailable", "pushServerUnavailable"],
+      device: ["pushStateUnavailable", "pushDeviceUnavailable"],
+      preparing: ["pushPreparing", "pushPreparingDetail"],
     };
     let state = "unknown";
     let prepared = null;
@@ -399,9 +408,9 @@
       label(caption, message || (chrome ? "pushHomeScreenChromeConsequence" : granted ? "pushPermissionGranted" : info));
       label(button, action);
       button.disabled = state !== "off";
-      button.hidden = state === "server";
+      button.hidden = state === "server" || state === "device" || state === "preparing";
       remove.hidden = state !== "on";
-      recheck.hidden = state !== "blocked" && state !== "server";
+      recheck.hidden = state !== "blocked" && state !== "server" && state !== "device";
       recheck.disabled = false;
     }
 
@@ -421,10 +430,25 @@
         ]);
         const applicationServerKey = urlBase64ToUint8Array(key.public_key);
         if (applicationServerKey.length !== 65 || applicationServerKey[0] !== 4) throw new Error();
-        const subscription = await registration?.pushManager.getSubscription();
         if (revision !== current) return;
-        prepared = { registration, applicationServerKey };
-        paint(browserProblem() || (subscription ? "on" : "off"));
+        async function prepare(worker) {
+          try {
+            if (!worker) worker = await window.AppUpdate.ensureRegistration();
+            const subscription = await worker.pushManager.getSubscription();
+            if (revision !== current) return;
+            prepared = { registration: worker, applicationServerKey };
+            paint(browserProblem() || (subscription ? "on" : "off"));
+          } catch {
+            if (revision === current) paint(browserProblem() || "device");
+          }
+        }
+        if (registration?.pushManager && registration.active?.state === "activated") {
+          await prepare(registration);
+        } else {
+          // Don't hold up the check-in schedule while the app shell installs.
+          paint("preparing");
+          void prepare();
+        }
       } catch {
         if (revision === current) paint(browserProblem() || "server");
       }
@@ -438,7 +462,6 @@
       saving = button.disabled = true;
       let subscription;
       try {
-        if (!registration?.pushManager) return paint("server", "pushSetupFailed");
         const permission = Notification.permission === "granted"
           ? "granted" : await Notification.requestPermission();
         if (current !== revision) return;
@@ -465,6 +488,9 @@
     });
 
     recheck.addEventListener("click", renderPushState);
+    navigator.serviceWorker?.addEventListener("controllerchange", () => {
+      if (state === "device") void renderPushState();
+    });
     document.addEventListener("therapy:account-changed", () => {
       ++revision;
       prepared = null;

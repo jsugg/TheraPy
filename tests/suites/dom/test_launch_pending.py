@@ -149,3 +149,73 @@ def test_launch_stays_visible_until_the_app_can_be_revealed(static_page: Page, w
     assert 8 < _halo(page, 350, elapsed=elapsed) - first < 50
     _halo(page, 800, elapsed=elapsed)
     expect(page.locator(".launch")).to_be_hidden(timeout=1000)
+
+
+def test_installed_return_glows_during_a_slow_presence_check(static_page: Page) -> None:
+    page = static_page
+    _installed_page(page)
+    unlocked = {"mode": "required", "account_id": "qa", "signed_in": True, "pin_set": True, "locked": False}
+    held: list[Route] = []
+
+    def presence(route: Route) -> None:
+        body = route.request.post_data_json
+        assert isinstance(body, dict)
+        if body["visible"]:
+            held.append(route)
+        else:
+            route.fulfill(json=unlocked)
+
+    page.route("**/api/auth/me", lambda route: route.fulfill(json=unlocked))
+    page.route("**/api/auth/presence", presence)
+    page.goto(ORIGIN)
+    page.wait_for_function("TherapyAccountGate.settled")
+    expect(page.locator(".launch")).to_be_hidden()
+    page.evaluate("""() => {
+      Object.defineProperty(document, 'visibilityState', {value: 'hidden', configurable: true});
+      document.dispatchEvent(new Event('visibilitychange'));
+      delete document.visibilityState;
+      document.dispatchEvent(new Event('visibilitychange'));
+    }""")
+    expect(page.locator("#mic")).to_be_hidden()
+    expect(page.locator(".launch-name")).to_be_visible(timeout=1800)
+    assert held
+    first = _halo(page, 0)
+    assert 8 < _halo(page, 450) - first < 50
+    held[0].fulfill(json=unlocked)
+    expect(page.locator("#mic")).to_be_visible()
+    expect(page.locator(".launch")).to_be_hidden()
+
+
+@pytest.mark.parametrize("method", ["pin", "passkey", "offline"])
+def test_installed_launch_requires_unlock_even_with_a_recent_session(static_page: Page, method: str) -> None:
+    page = static_page
+    _installed_page(page)
+    page.add_init_script("""
+      const actual = window.matchMedia.bind(window);
+      window.PublicKeyCredential ||= class {};
+      window.matchMedia = query => query.includes('display-mode: standalone') ? {matches: true} : actual(query);
+    """)
+    unlocked = {"mode": "required", "account_id": "qa", "signed_in": True, "recently_unlocked": True,
+                "pin_set": method != "passkey", "passkeys": int(method == "passkey"), "locked": False}
+    page.route("**/api/auth/me", lambda route: route.fulfill(json=unlocked))
+    held: list[Route] = []
+    page.route("**/api/auth/lock", lambda route: held.append(route))
+    with page.expect_request("**/api/auth/lock", timeout=3000):
+        page.goto(ORIGIN)
+    expect(page.locator("#mic")).to_be_hidden()
+    assert len(held) == 1
+    assert held[0].request.method == "POST"
+    if method == "offline":
+        held[0].abort()
+        expect(page.locator("#therapy-unreachable")).to_be_visible()
+    else:
+        held[0].fulfill(json={"locked": True})
+        expect(page.locator("#therapy-lock")).to_be_visible()
+        if method == "pin":
+            page.route("**/api/auth/unlock/pin", lambda route: route.fulfill(json={"unlocked": True}))
+            page.locator("#therapy-lock-pin input").fill("1234")
+            page.locator("#therapy-lock-pin input").press("Enter")
+            expect(page.locator("#mic")).to_be_visible()
+            return
+        expect(page.locator("#therapy-lock-passkey")).to_be_visible()
+    expect(page.locator("#mic")).to_be_hidden()
