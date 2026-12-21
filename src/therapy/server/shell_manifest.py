@@ -125,11 +125,18 @@ class ShellManifestArchive:
                     scratch.unlink(missing_ok=True)
         releases: list[tuple[int, Path]] = []
         for path in self._directory.glob("*.zip"):
+            if path == destination:
+                continue
             try:
                 releases.append((path.stat().st_mtime_ns, path))
             except FileNotFoundError:
                 continue
-        for _, obsolete in sorted(releases, reverse=True)[10:]:
+        # Several publications can share a filesystem tick. Hash order isn't release order.
+        releases.sort(reverse=True)
+        if releases and destination.stat().st_mtime_ns <= releases[0][0]:
+            newest = releases[0][0] + 1
+            os.utime(destination, ns=(newest, newest))
+        for _, obsolete in releases[9:]:
             obsolete.unlink(missing_ok=True)
 
     def _persist_vendor(self, asset: ShellAsset) -> None:
