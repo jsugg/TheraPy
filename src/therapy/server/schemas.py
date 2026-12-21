@@ -33,7 +33,17 @@ class SetPinRequest(APIRequest):
     pinned: StrictBool
 
 
+class GraphVersion(APIRequest):
+    expected_statement: str | None = Field(default=None, min_length=1)
+    expected_last_seen: str | None = Field(default=None, min_length=1)
+
+    @property
+    def version(self) -> tuple[str | None, str | None]:
+        return self.expected_statement, self.expected_last_seen
+
+
 class ObservationReview(APIRequest):
+    expected_last_seen: str | None = Field(default=None, min_length=1)
     decision: Literal["save", "decline"]
     statement: str = Field(min_length=1)
 
@@ -58,10 +68,9 @@ class MemoryTranslation(APIRequest):
         return self
 
 
-class GraphNodePatch(APIRequest):
+class GraphNodePatch(GraphVersion):
     """Editable node fields."""
 
-    expected_last_seen: str | None = Field(default=None, min_length=1)
     statement: str | None = Field(default=None, min_length=1, max_length=2_000)
     never_initiate: StrictBool | None = None
 
@@ -73,10 +82,9 @@ class GraphNodePatch(APIRequest):
         return self
 
 
-class GraphEdgePatch(APIRequest):
+class GraphEdgePatch(GraphVersion):
     """Editable edge claim fields."""
 
-    expected_last_seen: str | None = Field(default=None, min_length=1)
     statement: str = Field(min_length=1, max_length=2_000)
 
 

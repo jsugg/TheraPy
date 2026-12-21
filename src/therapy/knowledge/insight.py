@@ -27,6 +27,7 @@ from therapy.knowledge.relevance import RecallCue
 from therapy.knowledge.user_model import (
     GRADUATION_MIN_SESSIONS,
     ClaimKind,
+    ClaimVersion,
     UserModel,
     boundary_matches,
     fold_boundary_text,
@@ -2424,6 +2425,7 @@ class InsightService:
                             session_id=session_id,
                             delivery_id=insight["delivery_token"],
                             require_proposed=True,
+                            expected=(insight["statement_snapshot"], None),
                         )
                         if not resolved:
                             return None
@@ -2483,9 +2485,11 @@ class InsightService:
         target: Literal["confirmed", "rejected"],
         *,
         session_id: str | None = None,
+        expected: ClaimVersion | None = None,
     ) -> InsightRecord | None:
         """Resolve one owner-selected queue record and its exact graph claim."""
-        with self._connect() as connection:
+        with self._connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 "SELECT * FROM pending_insights WHERE id = ?", (insight_id,)
             ).fetchone()
@@ -2496,51 +2500,28 @@ class InsightService:
                 connection, insight["claim_kind"], insight["claim_id"]
             ):
                 return None
-        delivery_id = insight["delivery_token"]
-        if insight["claim_kind"] == "node":
-            changed = (
-                self.model.confirm_node(
-                    insight["claim_id"],
-                    session_id=session_id,
-                    delivery_id=delivery_id,
-                )
-                if target == "confirmed"
-                else self.model.reject_node(
-                    insight["claim_id"],
-                    session_id=session_id,
-                    delivery_id=delivery_id,
-                )
+            snapshot = insight["statement_snapshot"]
+            if expected is not None and expected[0] not in (None, snapshot):
+                return None
+            if not self.model.resolve_claim_tx(
+                connection, insight["claim_kind"], insight["claim_id"], target,
+                session_id=session_id, delivery_id=insight["delivery_token"],
+                require_proposed=True,
+                expected=(snapshot, expected[1] if expected is not None else None),
+            ):
+                return None
+            now = _utc_now()
+            connection.execute(
+                """
+                UPDATE pending_insights SET state = ?, resolved_at = ?,
+                    snoozed_until = NULL, updated_at = ? WHERE id = ?
+                """,
+                (target, now, now, insight_id),
             )
-        else:
-            changed = (
-                self.model.confirm_edge(
-                    insight["claim_id"],
-                    session_id=session_id,
-                    delivery_id=delivery_id,
-                )
-                if target == "confirmed"
-                else self.model.reject_edge(
-                    insight["claim_id"],
-                    session_id=session_id,
-                    delivery_id=delivery_id,
-                )
-            )
-        if not changed:
-            return None
-        now = _utc_now()
-        with self._connect() as connection:
-            with connection:
-                connection.execute(
-                    """
-                    UPDATE pending_insights SET state = ?, resolved_at = ?,
-                        snoozed_until = NULL, updated_at = ? WHERE id = ?
-                    """,
-                    (target, now, now, insight_id),
-                )
-                self._history(connection, insight_id, target, session_id)
-                updated = connection.execute(
-                    "SELECT * FROM pending_insights WHERE id = ?", (insight_id,)
-                ).fetchone()
+            self._history(connection, insight_id, target, session_id)
+            updated = connection.execute(
+                "SELECT * FROM pending_insights WHERE id = ?", (insight_id,)
+            ).fetchone()
         _record_transition(target)
         self._record_queue_depth()
         return self._shape(updated)
@@ -2550,6 +2531,8 @@ class InsightService:
         claim_kind: ClaimKind,
         claim_id: int,
         target: Literal["confirmed", "rejected"],
+        *,
+        expected: ClaimVersion | None = None,
     ) -> bool:
         """Resolve the active queue record for a claim, or the bare proposal."""
         self.sync_proposals()
@@ -2569,20 +2552,10 @@ class InsightService:
             else self.model.get_edge(claim_id)
         )
         if active is not None and claim is not None and claim["status"] == "proposed":
-            return self.resolve(active["id"], target) is not None
-        if claim_kind == "node":
-            callback = (
-                self.model.confirm_node
-                if target == "confirmed"
-                else self.model.reject_node
-            )
-        else:
-            callback = (
-                self.model.confirm_edge
-                if target == "confirmed"
-                else self.model.reject_edge
-            )
-        changed = callback(claim_id)
+            return self.resolve(active["id"], target, expected=expected) is not None
+        changed = self.model.resolve_claim(
+            claim_kind, claim_id, target, session_id=None, delivery_id=None, expected=expected,
+        )
         if changed:
             if active is not None:
                 self.dismiss(active["id"])

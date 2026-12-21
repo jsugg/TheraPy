@@ -624,7 +624,7 @@ class ProactivityService:
         _parse_clock(schedule_time)
         if not 0 <= schedule_day <= 6:
             raise ValueError("schedule_day must be between 0 and 6")
-        normalized_topic = topic.strip() if topic else None
+        normalized_topic = (topic or "").strip() or None
         if normalized_topic and len(normalized_topic) > 500:
             raise ValueError("topic exceeds 500 characters")
         now = _iso(_utc_now())
@@ -909,31 +909,39 @@ class ProactivityService:
             _record_job("opened", opened["channel"])
         return opened
 
-    @staticmethod
-    def _live_content(
-        connection: sqlite3.Connection,
-        job: OutreachJob,
-        now: datetime,
-        readings: list[ReadingSuggestion],
-    ) -> tuple[dict[str, str], list[ReadingSuggestion]]:
-        """Read permissions and content from the same snapshot as the local write or push admission."""
+    def _authorized_topic(
+        self, connection: sqlite3.Connection, job: OutreachJob, now: datetime,
+    ) -> list[str] | None:
         settings = connection.execute(
             "SELECT * FROM proactivity_settings WHERE channel = ?", (job["channel"],)
         ).fetchone()
         if (
-            not settings["enabled"]
-            or _quiet(ProactivityService._settings(settings), now)[0]
+            not self._delivery_enabled
+            or not settings["enabled"]
+            or settings["topic"] != job["topic"]
+            or _quiet(self._settings(settings), now)[0]
         ):
-            return {}, []
+            return None
         blocked = [
             str(row[0])
             for row in connection.execute(
                 "SELECT value FROM boundaries UNION SELECT topic FROM outreach_topic_suppressions"
             )
         ]
-        if job["topic"] and _matches(job["topic"], blocked):
-            return {}, []
+        return None if job["topic"] and _matches(job["topic"], blocked) else blocked
 
+    def _live_content(
+        self,
+        connection: sqlite3.Connection,
+        job: OutreachJob,
+        now: datetime,
+        readings: list[ReadingSuggestion],
+    ) -> tuple[dict[str, str], list[ReadingSuggestion]]:
+        """Read permissions and content from the same snapshot as the local write or push admission."""
+        blocked = self._authorized_topic(connection, job, now)
+        if blocked is None:
+            return {}, []
+        topic = job["topic"]
         rows = connection.execute(
             """
             SELECT p.id, p.statement_snapshot, src.statement AS src, dst.statement AS dst
@@ -965,8 +973,10 @@ class ProactivityService:
         for row in rows:
             if any(_matches(text, blocked) for text in row[1:] if text):
                 continue
+            if topic and not boundary_matches(topic, row["statement_snapshot"]):
+                continue
             statements[row["id"]] = row["statement_snapshot"]
-            if len(statements) == 5:
+            if topic or len(statements) == 5:
                 break
         current = (
             [
@@ -982,7 +992,7 @@ class ProactivityService:
                     )
                 )
             ]
-            if readings
+            if readings and not topic
             else []
         )
         return statements, current
@@ -1089,7 +1099,11 @@ class ProactivityService:
                         "SELECT * FROM proactivity_settings WHERE channel = 'push'"
                     ).fetchone()
                 )
-                if not settings["enabled"] or _quiet(settings, now)[0]:
+                if (
+                    not settings["enabled"]
+                    or (settings["topic"] and settings["topic"] != job["topic"])
+                    or _quiet(settings, now)[0]
+                ):
                     return False
                 statements, current = self._live_content(
                     connection, job, now, readings or []
@@ -1203,6 +1217,9 @@ class ProactivityService:
                 else "A gentle check-in is here whenever it would be useful."
             )
             with self._connect() as connection, connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if self._authorized_topic(connection, job, now) is None:
+                    return {"suppressed": "nothing_due"}
                 self._local_message(connection, job, message)
             return {"in_app": 1}
 
@@ -1216,6 +1233,7 @@ class ProactivityService:
         readings: list[ReadingSuggestion] = []
         if (
             job["channel"] != GREETING
+            and not job["topic"]
             and str(job["payload"].get("period", "")).count("-") != 2
         ):
             try:

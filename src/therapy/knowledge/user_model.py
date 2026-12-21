@@ -148,6 +148,17 @@ _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _MAX_STATEMENT_CHARS = 4_000
 
 type ClaimKind = Literal["node", "edge"]
+type ClaimVersion = tuple[str | None, str | None]
+
+
+def _matches_card(row: sqlite3.Row, expected: ClaimVersion | None) -> bool:
+    if expected is None:
+        return True
+    statement, last_seen = expected
+    return (statement is None or row["statement"] == statement) and (
+        last_seen is None or row["last_seen"] == last_seen
+    )
+
 type GraphMutationOperation = Literal[
     "add_node",
     "add_edge",
@@ -4226,6 +4237,7 @@ class UserModel:
         statement: str | None = None,
         never_initiate: bool | None = None,
         expected_last_seen: str | None = None,
+        expected_statement: str | None = None,
     ) -> bool:
         """Apply an owner edit and record its bounded mutation outcome."""
         try:
@@ -4234,6 +4246,7 @@ class UserModel:
                 statement=statement,
                 never_initiate=never_initiate,
                 expected_last_seen=expected_last_seen,
+                expected_statement=expected_statement,
             )
         except (PermissionError, ValueError, sqlite3.IntegrityError):
             _record_graph_mutation("edit", "rejected")
@@ -4251,6 +4264,7 @@ class UserModel:
         statement: str | None = None,
         never_initiate: bool | None = None,
         expected_last_seen: str | None = None,
+        expected_statement: str | None = None,
     ) -> bool:
         """Apply authoritative owner edit, tombstoning prior identity."""
         with self._connect() as connection:
@@ -4259,9 +4273,7 @@ class UserModel:
                 row = connection.execute(
                     "SELECT * FROM nodes WHERE id = ?", (node_id,)
                 ).fetchone()
-                if row is None or (
-                    expected_last_seen is not None and row["last_seen"] != expected_last_seen
-                ):
+                if row is None or not _matches_card(row, (expected_statement, expected_last_seen)):
                     return False
                 new_statement = str(row["statement"])
                 if statement is not None:
@@ -4355,12 +4367,14 @@ class UserModel:
         return True
 
     def edit_edge(
-        self, edge_id: int, *, statement: str, expected_last_seen: str | None = None
+        self, edge_id: int, *, statement: str, expected_last_seen: str | None = None,
+        expected_statement: str | None = None,
     ) -> bool:
         """Apply an owner edge edit and record its bounded mutation outcome."""
         try:
             changed = self._edit_edge(
-                edge_id, statement=statement, expected_last_seen=expected_last_seen
+                edge_id, statement=statement, expected_last_seen=expected_last_seen,
+                expected_statement=expected_statement,
             )
         except (PermissionError, ValueError, sqlite3.IntegrityError):
             _record_graph_mutation("edit", "rejected")
@@ -4372,7 +4386,8 @@ class UserModel:
         return changed
 
     def _edit_edge(
-        self, edge_id: int, *, statement: str, expected_last_seen: str | None = None
+        self, edge_id: int, *, statement: str, expected_last_seen: str | None = None,
+        expected_statement: str | None = None,
     ) -> bool:
         """Apply authoritative owner edit to an edge claim."""
         with self._connect() as connection:
@@ -4389,9 +4404,7 @@ class UserModel:
                 row = connection.execute(
                     "SELECT * FROM edges WHERE id = ?", (edge_id,)
                 ).fetchone()
-                if row is None or (
-                    expected_last_seen is not None and row["last_seen"] != expected_last_seen
-                ):
+                if row is None or not _matches_card(row, (expected_statement, expected_last_seen)):
                     return False
                 self._tombstone(
                     connection,
@@ -4437,17 +4450,17 @@ class UserModel:
                 bump_owner_memory_revision(connection)
         return True
 
-    def delete_edge(self, edge_id: int) -> bool:
+    def delete_edge(self, edge_id: int, *, expected: ClaimVersion | None = None) -> bool:
         """Delete an edge and record its bounded mutation outcome."""
         try:
-            changed = self._delete_edge(edge_id)
+            changed = self._delete_edge(edge_id, expected=expected)
         except Exception as error:
             _record_graph_mutation("delete", _graph_error_outcome(error))
             raise
         _record_graph_mutation("delete", "success" if changed else "rejected")
         return changed
 
-    def _delete_edge(self, edge_id: int) -> bool:
+    def _delete_edge(self, edge_id: int, *, expected: ClaimVersion | None = None) -> bool:
         """Delete edge and write endpoint-stable keyed tombstone."""
         with self._connect() as connection:
             with connection:
@@ -4459,7 +4472,7 @@ class UserModel:
                 row = connection.execute(
                     "SELECT * FROM edges WHERE id = ?", (edge_id,)
                 ).fetchone()
-                if row is None:
+                if row is None or not _matches_card(row, expected):
                     return False
                 self._tombstone(
                     connection,
@@ -4502,17 +4515,17 @@ class UserModel:
                 bump_owner_memory_revision(connection)
         return True
 
-    def delete_node(self, node_id: int) -> bool:
+    def delete_node(self, node_id: int, *, expected: ClaimVersion | None = None) -> bool:
         """Delete a node and record its bounded mutation outcome."""
         try:
-            changed = self._delete_node(node_id)
+            changed = self._delete_node(node_id, expected=expected)
         except Exception as error:
             _record_graph_mutation("delete", _graph_error_outcome(error))
             raise
         _record_graph_mutation("delete", "success" if changed else "rejected")
         return changed
 
-    def _delete_node(self, node_id: int) -> bool:
+    def _delete_node(self, node_id: int, *, expected: ClaimVersion | None = None) -> bool:
         """Delete node/incident edges and write privacy-safe tombstones."""
         with self._connect() as connection:
             with connection:
@@ -4520,7 +4533,7 @@ class UserModel:
                 row = connection.execute(
                     "SELECT * FROM nodes WHERE id = ?", (node_id,)
                 ).fetchone()
-                if row is None:
+                if row is None or not _matches_card(row, expected):
                     return False
                 incident = connection.execute(
                     "SELECT * FROM edges WHERE src = ? OR dst = ?", (node_id, node_id)
@@ -4951,6 +4964,7 @@ class UserModel:
         delivery_id: str | None,
         require_proposed: bool = False,
         observation_statement: str | None = None,
+        expected: ClaimVersion | None = None,
     ) -> bool:
         """Resolve one claim + validation evidence inside a caller-owned transaction."""
         table = "nodes" if claim_kind == "node" else "edges"
@@ -4970,7 +4984,7 @@ class UserModel:
             if require_proposed or row is None or row["statement"] != observation_statement:
                 return False
             allowed_from = {"observation"}
-        if row is None or str(row["status"]) not in allowed_from:
+        if row is None or not _matches_card(row, expected) or str(row["status"]) not in allowed_from:
             return False
         if claim_kind == "edge" and target == "confirmed":
             src = connection.execute(
@@ -5048,7 +5062,7 @@ class UserModel:
         bump_owner_memory_revision(connection)
         return True
 
-    def _resolve(
+    def resolve_claim(
         self,
         claim_kind: ClaimKind,
         claim_id: int,
@@ -5057,6 +5071,7 @@ class UserModel:
         session_id: str | None,
         delivery_id: str | None,
         observation_statement: str | None = None,
+        expected: ClaimVersion | None = None,
     ) -> bool:
         with self._connect() as connection:
             with connection:
@@ -5069,6 +5084,7 @@ class UserModel:
                     session_id=session_id,
                     delivery_id=delivery_id,
                     observation_statement=observation_statement,
+                    expected=expected,
                 )
 
     def review_observation(
@@ -5077,15 +5093,18 @@ class UserModel:
         claim_id: int,
         target: Literal["confirmed", "rejected"],
         statement: str,
+        *,
+        expected_last_seen: str | None = None,
     ) -> bool:
         """Only resolve the observation the owner actually reviewed."""
-        return self._resolve(
+        return self.resolve_claim(
             claim_kind,
             claim_id,
             target,
             session_id=None,
             delivery_id=None,
             observation_statement=statement,
+            expected=(statement, expected_last_seen),
         )
 
     def confirm_node(
@@ -5096,7 +5115,7 @@ class UserModel:
         delivery_id: str | None = None,
     ) -> bool:
         """Confirm only the proposed node explicitly raised to owner."""
-        return self._resolve(
+        return self.resolve_claim(
             "node", node_id, "confirmed", session_id=session_id, delivery_id=delivery_id
         )
 
@@ -5108,7 +5127,7 @@ class UserModel:
         delivery_id: str | None = None,
     ) -> bool:
         """Durably reject proposed node at current evidence snapshot."""
-        return self._resolve(
+        return self.resolve_claim(
             "node", node_id, "rejected", session_id=session_id, delivery_id=delivery_id
         )
 
@@ -5120,7 +5139,7 @@ class UserModel:
         delivery_id: str | None = None,
     ) -> bool:
         """Confirm only the proposed edge explicitly raised to owner."""
-        return self._resolve(
+        return self.resolve_claim(
             "edge", edge_id, "confirmed", session_id=session_id, delivery_id=delivery_id
         )
 
@@ -5132,7 +5151,7 @@ class UserModel:
         delivery_id: str | None = None,
     ) -> bool:
         """Durably reject proposed edge at current evidence snapshot."""
-        return self._resolve(
+        return self.resolve_claim(
             "edge", edge_id, "rejected", session_id=session_id, delivery_id=delivery_id
         )
 
