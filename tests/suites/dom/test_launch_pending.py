@@ -11,13 +11,13 @@ from tests.suites.dom.test_holiday_portraits import dom_browser as dom_browser
 pytestmark = pytest.mark.dom
 
 
-def _halo(page: Page, ms: int) -> float:
-    page.locator(".launch").evaluate("""(el, ms) => {
+def _halo(page: Page, ms: int, *, elapsed: int = 0) -> float:
+    page.locator(".launch").evaluate("""(el, [ms, elapsed]) => {
       for (const a of el.getAnimations({subtree: true})) {
         a.pause();
-        a.currentTime = ms;
+        a.currentTime = ms + (a.animationName === 'launch-glow' ? elapsed : 0);
       }
-    }""", ms)
+    }""", [ms, elapsed])
     box = page.locator(".launch-mark").bounding_box()
     assert box is not None
     strip = page.screenshot(clip={"x": box["x"] + 20, "y": box["y"] - 24, "width": 80, "height": 20})
@@ -99,5 +99,53 @@ def test_fast_unlock_still_shows_the_first_glow(static_page: Page) -> None:
     assert 8 < rise < 50
     expect(page.locator(".launch-mark")).to_be_visible()
     assert page.locator(".launch").evaluate("el => Number(getComputedStyle(el).opacity)") > 0.8
+    assert _halo(page, 450) - first > 15
+    assert page.locator(".launch").evaluate("el => Number(getComputedStyle(el).opacity)") > 0.9
     _halo(page, 800)
     expect(page.locator(".launch")).to_be_hidden()
+
+
+@pytest.mark.parametrize("wait_for", ["onboarding", "foreground"])
+def test_launch_stays_visible_until_the_app_can_be_revealed(static_page: Page, wait_for: str) -> None:
+    page = static_page
+    page.set_viewport_size({"width": 360, "height": 800})
+    _installed_page(page)
+    unlocked = {"mode": "required", "account_id": "qa", "signed_in": True, "pin_set": True, "locked": False}
+    page.route("**/api/auth/me", lambda route: route.fulfill(json=unlocked))
+    page.route("**/api/auth/presence", lambda route: route.fulfill(json=unlocked))
+    if wait_for == "onboarding":
+        page.add_init_script("""
+          document.addEventListener("therapy:account-changed", () => {
+            TherapyAccountGate.registerOnboardingStep(() => new Promise(resolve => {
+              window.releaseLaunch = resolve;
+            }));
+          }, {once: true});
+        """)
+    else:
+        page.add_init_script("""
+          Object.defineProperty(document, "visibilityState", {value: "hidden", configurable: true});
+          window.releaseLaunch = () => {
+            delete document.visibilityState;
+            document.dispatchEvent(new Event("visibilitychange"));
+          };
+        """)
+    page.goto(ORIGIN)
+    page.wait_for_function("window.releaseLaunch && TherapyAccountGate.signedIn")
+    # Advance past both the normal exit and the script-failure timeout.
+    page.locator(".launch").evaluate("""el => {
+      for (const a of el.getAnimations({subtree: true})) a.currentTime = 13000;
+    }""")
+    expect(page.locator("#mic")).to_be_hidden()
+    if wait_for == "onboarding":
+        expect(page.locator(".launch-name")).to_be_visible(timeout=500)
+        first = _halo(page, 12000)
+        assert 8 < _halo(page, 12450) - first < 50
+    page.evaluate("window.releaseLaunch()")
+    expect(page.locator("#mic")).to_be_visible()
+    expect(page.locator(".launch-name")).to_be_visible(timeout=500)
+    # A late foreground can land on the quiet stretch of the existing glow.
+    elapsed = 12900 if wait_for == "foreground" else 900
+    first = _halo(page, 0, elapsed=elapsed)
+    assert 8 < _halo(page, 350, elapsed=elapsed) - first < 50
+    _halo(page, 800, elapsed=elapsed)
+    expect(page.locator(".launch")).to_be_hidden(timeout=1000)

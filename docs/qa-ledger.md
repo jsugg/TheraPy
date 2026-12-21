@@ -22,6 +22,8 @@ The second pass caught Spanish “No pinto” becoming a positive statement and 
 
 ## 2026-12-21 — The installed app stayed on Android’s static icon until chat opened
 
+On staging the splash could also disappear after sign-in while Care was still checking the account. `test_launch_pending.py` delays onboarding after successful authentication and starts a tab in the background. In review, compare rendered frames from a normal relaunch and one with a slow ward check. The halo should change while chat stays covered. Check the first visible frames after returning to the foreground, the lock screen, reduced motion and the final handoff to chat.
+
 The worker waited for the network and then cached the entire document before returning it. `ui-offline-shell.test.cjs` checks that `/?launch=installed` can paint the verified public shell from the active release, recover after eviction and keep the account check live. On an installed Android app, stall the response headers, then stall the body on the older `/` launch. Look for the TheraPy wordmark and moving halo before chat opens. Repeat with reduced motion and a signed-out account.
 
 ## 2026-12-21 — Allowing notifications left a dead button
