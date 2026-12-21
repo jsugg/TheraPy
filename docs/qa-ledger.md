@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-21 — The installed app stayed on Android’s static icon until chat opened
+
+The worker waited for the network and then cached the entire document before returning it. `ui-offline-shell.test.cjs` checks that `/?launch=installed` can paint the verified public shell from the active release, recover after eviction and keep the account check live. On an installed Android app, stall the response headers, then stall the body on the older `/` launch. Look for the TheraPy wordmark and moving halo before chat opens. Repeat with reduced motion and a signed-out account.
+
 ## 2026-12-21 — Allowing notifications left a dead button
 
 The app requested permission before checking whether the server supported push. A gateway refusal left the button unchanged. `test_push_registration.py` exercises both shells with a refused public key, a granted permission without a subscription, failed registration, retry and reopen. Review the actual staging gateway response, the message in each language and the separate check-in schedule.
