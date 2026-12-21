@@ -105,6 +105,7 @@
 
   const TEXT = {
     en: {
+      discardRecordings: "Signing out will discard unsent recordings on this device. Sign out anyway?",
       locked: "TheraPy is locked",
       passkey: "Unlock with fingerprint or face",
       pin: "PIN",
@@ -134,6 +135,7 @@
       retry: "Try again",
     },
     es: {
+      discardRecordings: "Si cierras sesión, se borrarán las grabaciones sin enviar de este dispositivo. ¿Cerrar sesión de todos modos?",
       locked: "TheraPy está bloqueada",
       passkey: "Desbloquear con huella o cara",
       pin: "PIN",
@@ -163,6 +165,7 @@
       retry: "Reintentar",
     },
     pt: {
+      discardRecordings: "Ao sair, as gravações não enviadas neste dispositivo serão apagadas. Sair mesmo assim?",
       locked: "O TheraPy está bloqueado",
       passkey: "Desbloquear com digital ou rosto",
       pin: "PIN",
@@ -287,6 +290,7 @@
   }
 
   function signIn() {
+    if (!gate.accountId) void window.TranscriptCache?.purge();
     resolveStartup?.(false);
     accountTransition = "leaving";
     lockEpoch += 1;
@@ -826,6 +830,7 @@
 
   async function apply(body) {
     if (accountTransition) return;
+    if (typeof body.owner_generation === "string") gate.ownerGeneration = body.owner_generation;
     if (typeof body.account_id === "string" && body.account_id && !confirmAccount(body.account_id)) return;
     state = body;
     const deleteAccount = document.getElementById("account-delete");
@@ -963,6 +968,7 @@
       body.locked = true;
       tabs?.postMessage("locked");
     }
+    if (typeof body.owner_generation === "string") gate.ownerGeneration = body.owner_generation;
     if (typeof body.account_id === "string" && body.account_id && !confirmAccount(body.account_id)) return;
     if (launchPulse) {
       if (!body.locked) allowPrivateRequests();
@@ -985,6 +991,8 @@
   gate.signOut = async () => {
     if (accountTransition) return;
     const accountId = gate.accountId;
+    if (await window.voiceHasUnsentRecordings?.() && !confirm(t("discardRecordings"))) return false;
+    if (accountTransition || gate.accountId !== accountId) return false;
     lockEpoch += 1;
     accountTransition = "signing-out";
     setAccount(undefined);
@@ -1007,7 +1015,12 @@
     stopHeartbeat();
     state = null;
     try { localStorage.removeItem(OFFER_LATER_KEY); } catch (_) { /* no storage */ }
+    document.dispatchEvent(new CustomEvent("therapy:signed-out", { detail: { accountId } }));
     tabs?.postMessage("signed-out");
+    await Promise.allSettled([
+      window.clearSignedOutRecordings?.(accountId),
+      window.TranscriptCache?.purge(),
+    ]);
     location.replace("/signin.html");
   };
 

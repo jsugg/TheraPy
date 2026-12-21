@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-21 — Returning to a conversation on a full or shared phone
+
+The old receiver saved an entire plaintext transcript before drawing a reply. A refused write hid the reply. In `test_reply_playback_during_talk.py` refuse storage before the first receipt and deliver text and audio in both orders. Verify a single visible reply, silence on reconnect and one deliberate playback. In `test_transcript_cache.py` reload, lock, switch accounts and interrupt prefetch during deletion. Inspect the stored bytes and require a fresh server match for the current conversation and the two previous ones. In `test_landing_tail.py` check the visible scroll anchor and cancel a read while changing accounts. In `test_voice_storage_retention.py` fill the queue and verify older unsent recordings survive. Check the shared-device toggle in both browser engines and measure the text itself inside the Back label.
+
 ## 2026-12-21 — Provider markup and private drafts in voice replies
 
 Only one HTTP responder removed an answer marker. Native voice deltas could reach speech, saved audio and the transcript before filtering. In `test_reply_framing.py` split each marker at every character, including the end of a private block and an unfinished draft. In `test_voice_reply_framing.py` check the speech request, played PCM, archived WAV, displayed transcript, stored words and first-word deadline. Repeat with streaming on and off. In `test_assistant_reply_history.py` reopen a contaminated turn and search for it. The original recording must be unavailable and ordinary mentions must survive.

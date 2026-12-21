@@ -548,3 +548,94 @@ test("navigation and query variants cannot grow the public cache or corrupt a ve
   assert.deepEqual([...probe.active.keys()], ["/"]);
   assert.equal(await probe.active.get("/").text(), html);
 });
+
+test("old windows retain their own release but not every intermediate release", async () => {
+  const old = "therapy-shell-" + "a".repeat(64);
+  const middle = "therapy-shell-" + "b".repeat(64);
+  const current = "therapy-shell-" + manifest;
+  const stores = new Map([[old, new Map()], [middle, new Map()], ["not-therapy", new Map()]]);
+  const probe = worker({ stores, windows: [1, 2] });
+  const hello = (id, pageVersion) => probe.event("message", {data: {type: "sw_version", pageVersion}, source: {id}});
+  await probe.event("activate");
+  await hello(1, current);
+  assert.ok(stores.has(middle), "unknown window still protected");
+  await hello(2, "");
+  assert.ok(stores.has(old), "a missing shell version cannot authorize eviction");
+  await hello(2, old);
+  assert.deepEqual([...stores.keys()], [old, "not-therapy", current]);
+  probe.windows.pop();
+  await hello(1, current);
+  assert.deepEqual([...stores.keys()], ["not-therapy", current]);
+});
+
+test("a replacement waiting worker identifies its own cache before the controller prunes", async () => {
+  const active = "therapy-shell-" + manifest;
+  const superseded = "therapy-shell-" + "a".repeat(64);
+  const version = "b".repeat(64);
+  const current = "therapy-shell-" + version;
+  const stores = new Map([[active, new Map()], [superseded, new Map()], [current, new Map()]]);
+  const waiting = {};
+  const registration = { waiting };
+  const probe = worker({ windows: [1], stores, registration });
+  await probe.event("message", { data: { type: "sw_version", pageVersion: active }, source: { id: 1 } });
+  const deliver = (source, data) => probe.event("message", { data, source });
+  let notice;
+  const next = worker({ version, stores, registration: { waiting, active: {postMessage(data) {notice = data;}}} });
+  await next.event("message", { data: { type: "sw_version" }, source: {id: 1} });
+  assert.equal(notice?.version, current);
+  await deliver({id: 1}, notice);
+  assert.ok(stores.has(superseded), "a window does not identify the waiting release");
+  registration.installing = {};
+  await deliver(waiting, notice);
+  assert.ok(stores.has(superseded), "a successor may be reusing this release");
+  registration.installing = null;
+  await deliver(waiting, notice);
+  assert.deepEqual([...stores.keys()], [active, current]);
+});
+
+const vadCache = "therapy-vendor-vad-v1";
+const model = "/vendor/vad/model.onnx";
+const vadSource = source.replace("const ASSET_DIGESTS = null;", "const ASSET_DIGESTS = " +
+  JSON.stringify({[model]: createHash("sha256").update("voice").digest("hex")}) + ";");
+
+test("retire obsolete voice models and reclaim the optional download only when idle", async () => {
+  const retired = "therapy-vendor-vad-v0";
+  const stores = new Map([[retired, new Map()], [vadCache, new Map()], ["therapy-shell-" + manifest, new Map()]]);
+  const probe = worker({windows: [1, 2], stores, source: vadSource});
+  const trim = () => probe.event("message", {data: {type: "trim_public_cache"}, source: {id: 1}});
+  await probe.event("activate");
+  for (const id of [1, 2]) {
+    await probe.event("message", {data: {type: "sw_version", pageVersion: "therapy-shell-" + manifest}, source: {id}});
+  }
+  assert.equal(stores.has(retired), false);
+  await trim();
+  assert.ok(stores.has(vadCache), "other window may be recording");
+  probe.windows.pop();
+  await trim();
+  assert.deepEqual([...stores.keys()], ["therapy-shell-" + manifest]);
+});
+
+test("a corrupt or unlisted VAD file never enters the voice runtime cache", async () => {
+  const cache = new Map([[model, asset("corrupt")]]);
+  const probe = worker({stores: new Map([[vadCache, cache]]), source: vadSource, fetch: async () => asset("voice")});
+  assert.equal(await (await probe.request(model + "?version=1", "cors")).text(), "voice");
+  assert.equal(await cache.get(model).clone().text(), "voice");
+  assert.equal(probe.request("/vendor/vad/unused.onnx", "cors"), undefined);
+  assert.deepEqual([...cache.keys()], [model]);
+  const bad = worker({source: vadSource, fetch: async () => asset("damaged")});
+  assert.equal((await bad.request(model, "cors")).status, 503);
+  assert.equal(bad.stores.get(vadCache).size, 0);
+});
+
+test("VAD remains usable when cache storage is full and pressure during download is harmless", async () => {
+  const cache = new Map();
+  const stores = new Map([[vadCache, cache]]);
+  cache.set = () => { throw new Error("QuotaExceededError"); };
+  const probe = worker({stores, windows: [1], source: vadSource, fetch: async () => {
+    await probe.event("message", {data: {type: "trim_public_cache"}, source: {id: 1}});
+    return asset("voice");
+  }});
+  assert.equal(await (await probe.request(model, "cors")).text(), "voice");
+  assert.ok(stores.has(vadCache));
+  assert.equal(cache.size, 0);
+});

@@ -10,6 +10,7 @@ const PUSH_TYPES = {};
 // Immutable hands-free VAD runtime and model (/vendor/vad/) keep their own cache
 // bucket so shell updates do not force phones to re-download ~16 MB.
 const VENDOR_CACHE = "therapy-vendor-vad-v1";
+let vendorRequests = 0;
 const SHELL = [
   "/", "/ui/tokens.css", "/styles.css", "/ui/i18n.js", "/ui/dates.js",
   "/ui/sheet.js", "/ui/toast.js", "/ui/app-update.js", "/ui/conversation-settings.js", "/ui/presentation-receipts.js",
@@ -17,7 +18,8 @@ const SHELL = [
   "/ui/transport.js", "/ui/reconnect.js", "/ui/turn.js", "/ui/cues.js",
   "/ui/constellation.js",
   "/ui/voice-dock.js", "/ui/voice-wave.js",
-  "/ui/answer-ownership.js", "/ui/crisis-contacts-bundle.js", "/ui/crisis-resources.js",
+  "/ui/answer-ownership.js", "/ui/transcript-cache.js", "/ui/voice-storage.js",
+  "/ui/crisis-contacts-bundle.js", "/ui/crisis-resources.js",
   "/app.js", "/companion.js", "/mic-capture-worklet.js", "/mic-capture-worker.js",
   "/mic-capture-boundaries.js", "/mic-capture-pcm.js", "/mic-capture-clock.js", "/manifest.webmanifest",
   // Keep the original protocol and imports available to tabs opened before the update.
@@ -168,14 +170,16 @@ async function precache(cache, url, optional, previous) {
 }
 
 const windows = () => self.clients.matchAll({ type: "window", includeUncontrolled: true });
-const oldCaches = async () => (await caches.keys()).filter((key) => key.startsWith("therapy-shell-") && key !== CACHE);
+const oldShell = key => key.startsWith("therapy-shell-") && key !== CACHE;
+const retirementCandidates = async () => (await caches.keys()).filter(key =>
+  oldShell(key) || (key.startsWith("therapy-vendor-vad-") && key !== VENDOR_CACHE));
 
 function recoverRetiringCaches() {
   if (cachesRetiredOnce) return cachesRetiredOnce;
   const registration = self.registration;
   const active = registration.active;
   if (registration.installing || registration.waiting) return;
-  return cachesRetiredOnce = oldCaches().then((keys) => {
+  return cachesRetiredOnce = retirementCandidates().then((keys) => {
     // A successor may have started filling its own cache during the scan.
     if (registration.installing || registration.waiting || registration.active !== active) {
       cachesRetiredOnce = undefined;
@@ -186,14 +190,21 @@ function recoverRetiringCaches() {
   });
 }
 
-async function retireOlderCaches(clients) {
+async function retireOlderCaches(clients, waiting = null, waitingVersion = null) {
+  const { registration } = self;
+  const keys = waiting ? await retirementCandidates() : retiringCaches;
+  if (registration.installing || (registration.waiting ?? null) !== waiting) return;
   const ids = new Set(clients.map((client) => client.id));
   for (const id of pageVersions.keys()) {
     if (!ids.has(id)) pageVersions.delete(id);
   }
-  if (clients.some((client) => pageVersions.get(client.id) !== CACHE)) return;
-  await Promise.all(retiringCaches.map((key) => caches.delete(key)));
-  retiringCaches = [];
+  if (clients.some(client => !pageVersions.has(client.id))) return;
+  const used = new Set(pageVersions.values());
+  const allCurrent = [...used].every(version => version === CACHE);
+  const unused = keys.filter(key => key !== waitingVersion && !used.has(key) &&
+    (oldShell(key) || allCurrent));
+  await Promise.all(unused.map(key => caches.delete(key)));
+  retiringCaches = retiringCaches.filter(key => !unused.includes(key));
 }
 
 self.addEventListener("install", (event) => {
@@ -230,7 +241,7 @@ self.addEventListener("install", (event) => {
       if (!cacheNames.includes(CACHE)) await caches.delete(CACHE);
       throw error;
     }
-    const existing = await oldCaches();
+    const existing = (await caches.keys()).filter(oldShell);
     // Legacy clients cannot request a waiting worker's activation.
     if (existing.length > 0 && existing.every((key) => /^therapy-shell-v\d+$/.test(key))) {
       await self.skipWaiting();
@@ -253,17 +264,23 @@ self.addEventListener("message", (event) => {
   const port = event.ports?.[0];
   if (event.data?.type === "sw_version") {
     port?.postMessage({ version: CACHE });
-    if (event.source?.id && typeof event.data.pageVersion === "string") {
+    if (event.source?.id && /^therapy-shell-(?:v\d+|[0-9a-f]{64})$/.test(event.data.pageVersion)) {
       pageVersions.set(event.source.id, event.data.pageVersion);
-      // Only the controller receives the page version in its query.
-      if (event.data.pageVersion === CACHE) {
-        event.waitUntil?.((async () => {
-          if (await recoverRetiringCaches() && retiringCaches.length > 0) {
-            await retireOlderCaches(await windows());
-          }
-        })());
-      }
+      event.waitUntil?.((async () => {
+        if (await recoverRetiringCaches() && retiringCaches.length > 0) {
+          await retireOlderCaches(await windows());
+        }
+      })());
+    } else if (self.registration.waiting) {
+      // A long-lived window may outlast several waiting releases.
+      self.registration.active?.postMessage?.({type: "sw_waiting", version: CACHE});
     }
+  } else if (event.data?.type === "sw_waiting" && event.source && event.source === self.registration.waiting) {
+    event.waitUntil(windows().then(clients => retireOlderCaches(clients, event.source, event.data.version)));
+  } else if (event.data?.type === "trim_public_cache" && event.source?.id) {
+    event.waitUntil(windows().then(clients => {
+      if (!vendorRequests && clients.every(client => client.id === event.source.id)) return caches.delete(VENDOR_CACHE);
+    }));
   } else if (event.data?.type === "SKIP_WAITING") {
     event.waitUntil((async () => {
       const clients = await windows();
@@ -306,32 +323,36 @@ self.addEventListener("fetch", (e) => {
   if (alias && alias[1] !== MANIFEST_VERSION) return;
   const assetPath = alias ? alias[2] : url.pathname;
   if (assetPath.startsWith("/vendor/vad/")) {
+    const digest = ASSET_DIGESTS?.[assetPath];
+    if (ASSET_DIGESTS && !digest) return;
     e.respondWith((async () => {
-      const cache = await caches.open(VENDOR_CACHE);
-      const cached = await cache.match(assetPath);
-      if (matchesManifest(cached)) return cached;
-      const digest = ASSET_DIGESTS?.[assetPath];
+      vendorRequests++;
       try {
+        const cache = await caches.open(VENDOR_CACHE).catch(() => null);
+        const cached = await cache?.match(assetPath).catch(() => null);
         // A runtime unchanged by the new shell can be reused after checking its bytes.
-        if (cached && digest && await responseDigest(cached) === digest) {
+        if (cached?.status === 200 && (digest ? await responseDigest(cached) === digest : matchesManifest(cached))) {
+          if (matchesManifest(cached)) return cached;
           const headers = new Headers(cached.headers);
           headers.set(MANIFEST_HEADER, MANIFEST_VERSION);
           headers.delete("Content-Encoding");
           headers.delete("Content-Length");
           const verified = new Response(cached.body, { headers });
-          await cache.put(assetPath, verified.clone());
+          await cache.put(assetPath, verified.clone()).catch(() => {});
           return verified;
         }
         const res = await fetch(e.request, { signal: AbortSignal.timeout(VENDOR_FETCH_TIMEOUT_MS) });
         if (!res.ok) return res;
-        if (!matchesManifest(res)) {
+        if (!matchesManifest(res) || (digest && await responseDigest(res) !== digest)) {
           void self.registration.update().catch(() => {});
           return unavailable();
         }
-        await cache.put(assetPath, res.clone());
+        await cache?.put(assetPath, res.clone()).catch(() => {});
         return res;
       } catch {
         return unavailable();
+      } finally {
+        vendorRequests--;
       }
     })());
     return;

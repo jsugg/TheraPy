@@ -205,7 +205,8 @@
   function watchInstalling() {
     const installing = registration?.installing;
     installing?.addEventListener?.("statechange", () => {
-      if (installing.state === "installed") void queryWaiting();
+      // The controller may have restarted since the window reported its shell.
+      if (installing.state === "installed") void queryController();
     });
   }
 

@@ -15,9 +15,10 @@ pytestmark = pytest.mark.dom
 
 
 def test_capacity_lost_during_admission_does_not_seed_the_next_message(
-    app: AppHarness,
+    app: AppHarness, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The next message must never contain sound from the hold refused because storage filled."""
+    monkeypatch.setenv("THERAPY_DOM_CAPTURE_V61", "1")
     _open(app)
     app.page.evaluate(
         """tag => {

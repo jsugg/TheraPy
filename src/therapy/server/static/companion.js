@@ -126,6 +126,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     addPlayButton,
     playMessage,
     stopPlayback,
+    releasePlayback,
     setConversationSwitching(switching, { targetSessionId = null } = {}) {
       state.conversationSwitching = Boolean(switching);
       state.switchTargetSessionId = state.conversationSwitching && typeof targetSessionId === "string"
@@ -1168,16 +1169,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       const hadSource = Boolean(button.dataset.audioUrl);
       const sourceChanged = button.dataset.audioUrl !== url;
       if (sourceChanged && state.playbackSelection?.button === button) {
-        if (state.pendingReboundEnd?.selection === state.playbackSelection) {
-          state.pendingReboundEnd = null;
-        }
-        state.playbackSelection.intendedToPlay = false;
-        delete state.playbackSelection.endedWhileScrubbing;
-        state.playbackSelection.pendingSeek = null;
-        state.clearPendingSeekListeners?.();
-        state.playbackSelection = null;
-        sharedPlaybackAudio().pause();
-        setPlayButton(button, false);
+        cancelQueuedPlayback({ anySession: true, force: true });
       }
       button.dataset.audioUrl = url;
       if (wrap.classList.contains("voice-wave")) {
@@ -1227,6 +1219,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
         || selection.button.isConnected) return;
     const previousButton = selection.button;
     selection.button = button;
+    if (state.activePlayButton === previousButton) state.activePlayButton = button;
     const msgEl = button.closest(".msg");
     selection.container = button.closest("#chat, #session-turns") || msgEl?.parentElement || null;
     selection.sessionId = msgEl?.dataset?.sessionId || selection.sessionId || null;
@@ -1668,26 +1661,25 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     }
   }
 
+  function releasePlayback() {
+    cancelQueuedPlayback({ anySession: true, force: true });
+    stopPlayback();
+  }
+
   function setupSessionPlaybackListeners() {
     document.addEventListener("therapy:session-open", (event) => {
       const nextId = event.detail?.sessionId;
       cancelQueuedPlayback({ sessionId: typeof nextId === "string" ? nextId : null });
     });
-    document.addEventListener("therapy:session-new", () => {
-      cancelQueuedPlayback({ anySession: true });
-      stopPlayback();
-      state.playbackSelection = null;
-    });
+    for (const event of ["therapy:session-new", "therapy:covered", "therapy:account-changed", "therapy:data-reset"]) {
+      document.addEventListener(event, releasePlayback);
+    }
+    window.addEventListener("pagehide", releasePlayback);
     document.addEventListener("therapy:session-deleted", (event) => {
       const deletedId = event.detail?.sessionId;
       const current = state.playbackSelection?.sessionId;
-      if (!deletedId || !current || current === String(deletedId)) {
-        cancelQueuedPlayback({ anySession: true });
-      }
-      if (!deletedId || (current && current === String(deletedId))) {
-        stopPlayback();
-        state.playbackSelection = null;
-      }
+      if (!deletedId || current === String(deletedId)) releasePlayback();
+      else if (!current) cancelQueuedPlayback({ anySession: true, force: true });
     });
   }
 

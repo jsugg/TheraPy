@@ -635,3 +635,29 @@ def test_lock_screen_places_crisis_button_at_bottom_and_focuses_unlock(
 
     crisis.click()
     expect(static_page.locator("#crisis-resources")).to_be_visible()
+
+
+def test_sign_out_warns_before_erasing_unsent_audio_and_keeps_device_preferences(static_page: Page) -> None:
+    page = static_page
+    server = FakeServer(pin_set=True)
+    _open(page, server, _GATE + '<script src="/ui/transcript-cache.js"></script>')
+    page.route("**/api/auth/sign-out", lambda route: route.fulfill(status=200, json={}))
+    page.evaluate("""() => {
+      TherapyAccountGate.accountId = "one";
+      document.dispatchEvent(new Event("therapy:account-changed"));
+      localStorage.setItem("acct:one:replyLanguage", "pt");
+      localStorage.setItem("uiLanguage", "pt");
+      window.voiceHasUnsentRecordings = async () => true;
+      window.clearSignedOutRecordings = async id => sessionStorage.setItem("cleared", id);
+      window.confirm = text => { window.warning = text; return false; };
+      return TherapyAccountGate.signOut();
+    }""")
+    assert page.evaluate("() => window.warning?.includes('recording')") is True
+    assert page.evaluate("TherapyAccountGate.signedIn") is True
+    assert page.evaluate("sessionStorage.getItem('cleared')") is None
+    assert page.evaluate("localStorage.getItem('acct:one:replyLanguage')") == "pt"
+    page.evaluate("() => { window.confirm = () => true; void TherapyAccountGate.signOut(); }")
+    page.wait_for_url("**/signin.html")
+    assert page.evaluate("sessionStorage.getItem('cleared')") == "one"
+    assert page.evaluate("localStorage.getItem('acct:one:replyLanguage')") is None
+    assert page.evaluate("localStorage.getItem('uiLanguage')") == "pt"

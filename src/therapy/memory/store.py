@@ -4854,6 +4854,29 @@ class MemoryStore:
             ).fetchall()
         return [str(row[0]) for row in rows]
 
+    def landing_sessions(self) -> tuple[str | None, list[str]]:
+        """Newest open conversation and the two most recent others with content."""
+        with self._connect() as connection:
+            active = connection.execute(
+                """
+                SELECT id FROM sessions
+                WHERE ended_at IS NULL AND resume_eligible = 1
+                  AND id NOT IN (SELECT id FROM session_deletions)
+                ORDER BY started_at DESC, rowid DESC LIMIT 1
+                """
+            ).fetchone()
+            current = str(active["id"]) if active is not None else None
+            previous = connection.execute(
+                """
+                SELECT id FROM sessions
+                WHERE resume_eligible = 1 AND id IS NOT ?
+                  AND id NOT IN (SELECT id FROM session_deletions)
+                ORDER BY started_at DESC, rowid DESC LIMIT 2
+                """,
+                (current,),
+            ).fetchall()
+        return current, [str(row["id"]) for row in previous]
+
     def resume_candidate(
         self, window_secs: float, now: datetime | None = None
     ) -> str | None:
@@ -7479,7 +7502,7 @@ class MemoryStore:
 
     def session_transcript(
         self, session_id: str, *, limit: int | None = None, include_audio_duration: bool = True,
-        after: int | None = None, naming: Collection[int] = (),
+        after: int | None = None, naming: Collection[int] = (), before: int | None = None,
     ) -> list[RowDict]:
         """Return a session's turns in the order they entered the conversation.
 
@@ -7502,6 +7525,14 @@ class MemoryStore:
                     + "ORDER BY turns.presentation_seq ASC, turns.id ASC",
                     (session_id, session_id, after, json.dumps(list(naming))),
                 ).fetchall()
+            elif before is not None and limit is not None:
+                rows = connection.execute(
+                    _SESSION_PRESENTATION_WITH_RETRY
+                    + "AND turns.presentation_seq < ? "
+                    + "ORDER BY turns.presentation_seq DESC, turns.id DESC LIMIT ?",
+                    (session_id, session_id, before, limit),
+                ).fetchall()
+                rows.reverse()
             elif limit is None:
                 rows = connection.execute(
                     _SESSION_TURNS_BY_PRESENTATION, (session_id, session_id),

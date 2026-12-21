@@ -2479,6 +2479,7 @@ html.sheet-open { overflow: hidden; }
   flex: none;
 }
 .more-back-btn .more-back-label {
+  line-height: 1.4;
   min-width: 0;
 }
 @media (hover: hover) {

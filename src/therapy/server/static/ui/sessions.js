@@ -60,6 +60,7 @@
       if (state.open) queueMicrotask(syncOpening);
     });
     document.addEventListener("therapy:account-changed", () => {
+      state.archived = readArchived();
       state.connecting = state.live = null;
       state.ending.clear();
       syncOpening();
@@ -117,6 +118,7 @@
     if (!id) return;
     // Acknowledgement precedes the finalizer's write, sometimes by several list reads.
     state.ending.add(id);
+    void window.TranscriptCache?.ended?.(id);
     if (state.live?.id === id) state.live = null;
     if (resumableSessionId === id) resumableSessionId = null;
     if (state.open) renderBackground();
@@ -124,6 +126,7 @@
 
   function sessionReady(id, fresh) {
     const resumed = state.ending.delete(id);
+    window.TranscriptCache?.opened?.(id);
     // A late greeting can confirm the peer without claiming a previous account's cold send.
     const cold = pendingTypedEchoes.find(item => item.channel === channel && item.sessionId === null);
     const opening = fresh && !state.sessions.some(row => row.id === id)
@@ -832,7 +835,7 @@
 
   function readArchived() {
     try {
-      const value = JSON.parse(localStorage.getItem(ARCHIVE_KEY) || "[]");
+      const value = JSON.parse(window.AccountPrefs?.get(ARCHIVE_KEY) || "[]");
       return new Set(Array.isArray(value) ? value.map(String) : []);
     } catch (error) {
       console.warn("[session archive state unreadable; resetting]", error);
@@ -841,7 +844,7 @@
   }
 
   function writeArchived() {
-    try { localStorage.setItem(ARCHIVE_KEY, JSON.stringify([...state.archived])); }
+    try { window.AccountPrefs.set(ARCHIVE_KEY, JSON.stringify([...state.archived])); }
     catch (error) { console.warn("[session archive state not persisted]", error); }
   }
 

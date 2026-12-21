@@ -192,7 +192,9 @@ def _stored(app: AppHarness) -> list[dict[str, object]]:
             const drafts = captureRecoveryStore.items().filter(item => item.durable);
             return [...legacy, ...published.map(row => ({...row, turn_id:row.id,
                 store:row.manualOnly && !audioTurnOutbox.get(row.id)?.manualReplay ? 'partials' : 'turns',
-                messages:completeAudioTurnMessages(row.id, row.pcm, row.session)})),
+                messages:completeAudioTurnMessages(row.id, row.pcm, row.session).map(message =>
+                    message.phase === 'begin' ? {...message, ...row.onset,
+                        ...(row.captureMode ? {capture_mode:row.captureMode} : {})} : message)})),
                 ...drafts.map(({record}) => ({...record, turn_id:record.id, store:'partials'}))];
         }""",
     )

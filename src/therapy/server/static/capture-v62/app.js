@@ -350,7 +350,11 @@ setInterval(() => {
 // Reply language: "" = auto, or a pinned es/en/pt. Persists across
 // visits and is re-sent on every connect — the server holds the live state.
 const langSelect = $("lang");
-langSelect.value = localStorage.getItem("replyLanguage") || "";
+function loadReplyLanguage() {
+  langSelect.value = window.AccountPrefs.get("replyLanguage") || "";
+}
+loadReplyLanguage();
+document.addEventListener("therapy:account-changed", loadReplyLanguage);
 
 function sendReplyLanguage() {
   if (!isActiveChannel()) return;
@@ -361,7 +365,7 @@ function sendReplyLanguage() {
 }
 
 langSelect.addEventListener("change", () => {
-  localStorage.setItem("replyLanguage", langSelect.value);
+  window.AccountPrefs.set("replyLanguage", langSelect.value);
   sendReplyLanguage();
 });
 
@@ -492,38 +496,31 @@ async function mostRecentOpenConversation() {
 async function refreshConnectLabel({ autoResume = false } = {}) {
   const switchSequence = conversationSwitchSequence;
   try {
-    const state = await (await fetch("/api/resumable")).json();
+    const state = autoResume ? await fetchTranscriptTail("/api/resumable", {arrival: true})
+      : await api("/api/resumable");
     if (switchSequence !== conversationSwitchSequence) return;
     resumableSessionId = typeof state.session_id === "string" && !window.Sessions?.isEnding(state.session_id)
       ? state.session_id : null;
     $("connect").textContent = resumableSessionId
       ? I18n.t("resumeConversationLabel")
       : I18n.t("startConversationLabel");
-    // Coming back returns to the conversation still open, not a blank home — but
-    // never to a finalized one (§5.6 / gate 6). A resumable session — unfinalized
-    // and in-window — is what the button promises and what the server hands back
-    // here. When there is none, arrival falls back to the newest conversation
-    // still open (unfinalized, with words), which may have aged out of the resume
-    // window but is still where the owner was. Reading it is not reopening — no
-    // peer, no microphone, no presence change. If nothing is open, the empty home
-    // stands: a finalized session is never auto-opened, only tapped from the list.
     if (autoResume && openSessionId === null) {
-      const sessionId = resumableSessionId ?? await mostRecentOpenConversation();
-      // Asked again after those awaits, and not with the same question. Arrival
-      // is two round trips long and the owner spends them looking at the app, so
-      // tapping New inside the window is ordinary rather than exotic — and the
-      // wish for a blank conversation must outrank a guess made before it. Only
-      // `freshConversationWanted` can carry that wish here: asking for a blank
-      // one clears `openSessionId`, so it reads null whether or not anything was
-      // asked for. A conversation picked during the probe or a connection
-      // already in flight also takes precedence.
-      if (sessionId && switchSequence === conversationSwitchSequence
-          && openSessionId === null && !freshConversationWanted && !connectionAttempt) {
-        await readConversation(sessionId);
+      // An older server only knows the resume label. It still needs the list fallback.
+      const landing = state.landing;
+      const sessionId = landing === undefined ? resumableSessionId ?? await mostRecentOpenConversation()
+        : landing?.session?.ended_at === null ? landing.session.id : null;
+      if (switchSequence !== conversationSwitchSequence || openSessionId !== null
+          || freshConversationWanted || connectionAttempt) return;
+      if (sessionId && !window.Sessions?.isEnding(sessionId)) {
+        await readConversation(sessionId, { landing });
+      }
+      if (Array.isArray(state.previous) && switchSequence === conversationSwitchSequence
+          && (!sessionId || openSessionId === sessionId)) {
+        void cacheAfterUnlock(landing, cache => cache.warm(state.previous, sessionId));
       }
     }
   } catch (error) {
-    if (error?.reported) return;
+    if (error?.reported || error?.name === "AbortError") return;
     console.error("[resumable session probe failed]", error);
     telemetry.enqueue({ name: "signaling_state", outcome: "error" });
     if (navigator.onLine) {
@@ -725,6 +722,7 @@ function rehomeQueuedMessages(fromSessionId, toSessionId, replacementPeerId = nu
 function setOpenSession(sessionId) {
   const nextSessionId = sessionId || null;
   if (openSessionId !== nextSessionId) {
+    if (openSessionId !== null) window.Companion?.releasePlayback?.();
     if (openSessionId !== null) clearTransientLiveSpeaking();
     for (const turnId of durableVoiceNotices.keys()) clearDurableVoiceNotice(turnId);
     if (openSessionId !== null) {
@@ -1075,6 +1073,7 @@ chat.addEventListener("scroll", () => {
     chatFollowsEnd = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 2;
   } else if (chat.scrollTop > chatScrollTop && chatAtEnd()) chatFollowsEnd = true;
   chatScrollTop = chat.scrollTop;
+  if (!chatFollowsEnd && chat.scrollTop <= 64) void loadOlderTranscript();
 }, { passive: true });
 
 if (typeof ResizeObserver === "function") {
@@ -1742,21 +1741,27 @@ function landInKeptConversation(session, permit = null) {
   connectUnlessChannelIsOpening();
 }
 
-// Recordings published for a conversation not on screen. The outbox delivers them over
-// HTTP; one the server will not take (its conversation deleted) is let go.
+// On reload the dispatcher restores its queue before the page knows which channel will replay it.
+let awaitingVoiceReconnect = true;
+
+function needsVoiceUpload(entry) {
+  if (!entry.ledger || !entry.sessionId) return false;
+  if (openSessionId && entry.sessionId !== openSessionId) return true;
+  if (isActiveChannel() || awaitingVoiceReconnect) return false;
+  return !openSessionId || entry.undelivered;
+}
+
 async function keptPublications() {
-  const kept = new Map();
-  for (const entry of audioTurnOutbox.values()) {
-    if (entry.ledger && entry.sessionId && (entry.sessionId !== openSessionId || entry.undelivered)) {
-      kept.set(entry.turnId, entry.sessionId);
-    }
-  }
-  for (const {record} of unsentAudioTurnDrafts.values()) {
-    if (record.nativePublication && record.session_id) kept.set(record.turn_id, record.session_id);
-  }
-  if (!kept.size || !captureRecoveryStore) return [];
+  if (!captureRecoveryStore || !([...audioTurnOutbox.values()].some(needsVoiceUpload)
+    || [...unsentAudioTurnDrafts.values()].some(({record}) => record.nativePublication))) return [];
   const rows = await captureRecoveryStore.publications() ?? [];
-  return rows.filter((row) => kept.get(row.id) === row.session && row.pcm?.length).map((row) => ({
+  return rows.filter(row => {
+    if (!row.pcm?.length || !row.session) return false;
+    const entry = audioTurnOutbox.get(row.id);
+    const draft = unsentAudioTurnDrafts.get(row.id)?.record;
+    return (entry?.sessionId === row.session && needsVoiceUpload(entry))
+      || (draft?.nativePublication && draft.session_id === row.session);
+  }).map((row) => ({
     ...row, settle: (outcome) => settleKeptPublication(row, outcome),
   }));
 }
@@ -1785,7 +1790,7 @@ function renderKeptPublications() {
 
 // Opening a conversation is reading it. No peer, no microphone, no presence
 // change — connecting is what saying something does, and only then.
-async function readConversation(sessionId, {keptPermit = null} = {}) {
+async function readConversation(sessionId, {keptPermit = null, landing = null} = {}) {
   if (typeof sessionId !== "string" || !sessionId) return;
   const sequence = ++conversationReadSequence;
   const sameSession = sessionId === openSessionId;
@@ -1799,7 +1804,7 @@ async function readConversation(sessionId, {keptPermit = null} = {}) {
   }
   showTranscriptSkeleton();
   try {
-    const detail = await api(`/api/sessions/${encodeURIComponent(sessionId)}`);
+    const detail = landing ?? await readSessionTail(sessionId, place);
     // Superseded by a later read, or by a connection that now owns the
     // transcript: either way this answer is about a conversation that is no
     // longer the one on screen.
@@ -1818,6 +1823,7 @@ async function readConversation(sessionId, {keptPermit = null} = {}) {
     setSessionTitle(detail.session?.title || "");
     const persona = detail.session?.persona || null;
     rememberReadTranscript(sessionId, detail);
+    startHistoryPaging(sessionId, detail);
     for (const turn of detail.turns || []) {
       addMessage(turn.role, turn.text, turn.language, turn, persona);
     }
@@ -1827,7 +1833,11 @@ async function readConversation(sessionId, {keptPermit = null} = {}) {
     landInKeptConversation(sessionId, keptPermit);
     returnToReadingPlace(place);
   } catch (error) {
-    if (sequence !== conversationReadSequence || error?.name === "AbortError") return;
+    if (sequence !== conversationReadSequence) return;
+    if (error?.name === "AbortError") {
+      removeTranscriptSkeleton();
+      return;
+    }
     // Never stored, but this page kept recordings for it: it opens empty, as the
     // server will open it, and its recordings stay its own.
     if (isDeletedConversationError(error)) noteKeptConversation(sessionId, {title: "", deleted: true});
@@ -3320,7 +3330,7 @@ function openScopedAudioTurnStorage(onLateOpen, options = {}) {
   const ready = window.TherapyAccountGate?.accountReady;
   if (!ready) return openAudioTurnStorage(onLateOpen, options);
   return ready.then(accountId => openAudioTurnStorage(onLateOpen, accountId
-    ? {...options, name: `${options.name ?? AUDIO_TURN_OUTBOX_DB}:${accountId}`} : options));
+    ? {...options, name: VoiceStorage.name(options.name ?? AUDIO_TURN_OUTBOX_DB, accountId)} : options));
 }
 
 let audioTurnStorageDatabase = openScopedAudioTurnStorage(adoptLateAudioTurnStorage);
@@ -3701,17 +3711,30 @@ function unresolvedAudioTurnCount() {
   ]).size;
 }
 
+function audioTurnStorageLow() {
+  return VoiceStorage.full(VoiceStorage.bytes(audioTurnOutbox, unsentAudioTurnDrafts) + (captureRecoveryStore?.audioBytes ?? 0));
+}
+
+function audioTurnStorageFull(reserved = 0) {
+  return unresolvedAudioTurnCount() + reserved >= AUDIO_TURN_UNRESOLVED_MAX_TURNS || audioTurnStorageLow();
+}
+
 function clearAudioTurnStorageFullNotice() {
-  if (unresolvedAudioTurnCount() >= AUDIO_TURN_UNRESOLVED_MAX_TURNS) return;
+  if (audioTurnStorageFull()) return;
   audioTurnStorageFullBubble?.remove();
   audioTurnStorageFullBubble = null;
 }
 
 function showAudioTurnStorageFullNotice() {
+  const low = audioTurnStorageLow();
+  if (low) {
+    if (!audioTurnStorageFullBubble?.isConnected) VoiceStorage.trim();
+    void VoiceStorage.refresh().then(clearAudioTurnStorageFullNotice);
+  }
   if (audioTurnStorageFullBubble?.isConnected) return;
   audioTurnStorageFullBubble = addMessage(
     "user",
-    I18n.t("voiceStorageFull"),
+    I18n.t(low ? "voiceStorageLow" : "voiceStorageFull"),
     null,
   );
   audioTurnStorageFullBubble.dataset.voiceStorageFull = "true";
@@ -3839,8 +3862,7 @@ function ensureAudioTurnAdmissionNotice() {
   audioTurnRecoveryUnavailableBubble?.remove();
   audioTurnRecoveryUnavailableBubble = null;
   if (
-    unresolvedAudioTurnCount() + Number(audioTurnAdmissionReserved)
-    >= AUDIO_TURN_UNRESOLVED_MAX_TURNS
+    audioTurnStorageFull(Number(audioTurnAdmissionReserved))
   ) {
     showAudioTurnStorageFullNotice();
     return;
@@ -4380,6 +4402,17 @@ async function rehydrateAudioTurnOutbox() {
 
 let audioTurnOutboxHydrationState = "pending";
 let audioTurnOutboxHydration = hydrateAudioTurnOutbox();
+
+VoiceStorage.attach({
+  listening: () => !pushToTalk,
+  pending: () => captureActive || heldTurnActive || unresolvedAudioTurnCount() > 0,
+  async close() {
+    voiceOutbox?.close();
+    captureRecoveryStore?.close();
+    (await audioTurnStorageDatabase)?.close();
+    (await protectedAudioDraftDatabase)?.close();
+  },
+});
 
 function hydrateAudioTurnOutbox() {
   audioTurnOutboxHydrationState = "pending";
@@ -5103,7 +5136,7 @@ function holdDockInput(event) {
   if (event.type === "arm") {
     // Refused now, as the admission refuses it, not held and refused at replay. This dock
     // exists only while a graph is rebuilt, so capture being unavailable is not a refusal here.
-    const full = unresolvedAudioTurnCount() >= AUDIO_TURN_UNRESOLVED_MAX_TURNS;
+    const full = audioTurnStorageFull();
     // A press already held keeps its place until it is replayed; another is refused, not put over it.
     if (full || hangUpInProgress() || pendingLedgerPress) {
       if (full) showAudioTurnStorageFullNotice();
@@ -5686,7 +5719,7 @@ async function startAudioTurnCapture(mode, policyLease = micInputPolicyLease) {
   ) return;
   if (
     !audioTurnAdmissionReserved
-    || unresolvedAudioTurnCount() >= AUDIO_TURN_UNRESOLVED_MAX_TURNS
+    || audioTurnStorageFull()
   ) {
     audioTurnAdmissionReserved = false;
     captureRequested = false;
@@ -9317,7 +9350,7 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
   if (choice === "sign-out") {
     nav?.exit?.({ unwindHistory: false });
     try {
-      await window.TherapyAccountGate.signOut();
+      if (await window.TherapyAccountGate.signOut() === false) return;
       conversationStyle = null;
       confirmedConversationStyle = null;
       conversationStyleUserSet = confirmedConversationStyleUserSet = false;
@@ -9515,7 +9548,7 @@ async function openLanguageSheet() {
   if (outcome !== "selected" || choice === null) return outcome;
   const language = choice === "auto" ? "" : choice;
   langSelect.value = language;
-  localStorage.setItem("replyLanguage", language);
+  window.AccountPrefs.set("replyLanguage", language);
   sendReplyLanguage();
   return outcome;
 }
@@ -9668,8 +9701,11 @@ async function afterVoiceStops(path, options) {
   }
   await hangUpTheLivePeer();
   for (let attempt = 0; attempt < 40; attempt += 1) {
-    try { return await api(path, options); }
-    catch (error) {
+    try {
+      const result = await api(path, options);
+      await VoiceStorage.reset();
+      return result;
+    } catch (error) {
       if (error.status !== 409 || error.code === "drain_in_progress" || attempt === 39) throw error;
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
@@ -10887,12 +10923,12 @@ $("model-graph").addEventListener("click", (event) => {
 (() => {
   const note = $("memory-note");
   const seen = (() => {
-    try { return localStorage.getItem("memoryNoteSeen") === "1"; } catch { return false; }
+    try { return window.AccountPrefs.get("memoryNoteSeen") === "1"; } catch { return false; }
   })();
   note.hidden = seen;
   $("memory-note-dismiss").addEventListener("click", () => {
     note.hidden = true;
-    try { localStorage.setItem("memoryNoteSeen", "1"); } catch { /* no-op */ }
+    try { window.AccountPrefs.set("memoryNoteSeen", "1"); } catch { /* no-op */ }
   });
 })();
 
@@ -11143,7 +11179,7 @@ $("data-restore").addEventListener("click", async () => {
   }
   $("data-restore-file").value = ""; $("data-restore-file").closest("label").dataset.file = "";
   syncRestoreButton();
-  await loadWorkspace();
+  location.reload();
 });
 function confirmDeletion(buttonId, title, subtitle, path, phrase, onDeleted) {
   $(buttonId)?.addEventListener("click", async () => {
@@ -11170,7 +11206,7 @@ function confirmDeletion(buttonId, title, subtitle, path, phrase, onDeleted) {
   });
 }
 confirmDeletion("data-delete", "deleteAllQuestion", "deleteAllDesc",
-  "/api/data", "DELETE EVERYTHING", loadWorkspace);
+  "/api/data", "DELETE EVERYTHING", () => location.reload());
 confirmDeletion("account-delete", "deleteAccountQuestion", "deleteAccountDesc",
   "/api/auth/account", "DELETE MY ACCOUNT", () => location.replace("/signin.html"));
 
@@ -11565,8 +11601,7 @@ function beginVoiceAdmission(event, mode, hydrated) {
     return false;
   }
   if (
-    unresolvedAudioTurnCount() + Number(audioTurnAdmissionReserved)
-    >= AUDIO_TURN_UNRESOLVED_MAX_TURNS
+    audioTurnStorageFull(Number(audioTurnAdmissionReserved))
   ) {
     event.preventDefault();
     voiceInputRequested = false;
@@ -11691,7 +11726,7 @@ document.addEventListener("therapy:voice-start", (event) => {
   }
   // A graph is being rebuilt: the press waits for it. A press that would be refused anyway is.
   if (!captureGraph && typeof captureRuntime !== "undefined" && !captureUnavailable && !hangUpInProgress()
-    && unresolvedAudioTurnCount() < AUDIO_TURN_UNRESOLVED_MAX_TURNS) {
+    && !audioTurnStorageFull()) {
     event.detail.admission = finishAdmission(holdLedgerPress(event));
     return;
   }
@@ -12103,6 +12138,7 @@ function captureRoute() {
 
 function voiceAccountId() {
   const gate = window.TherapyAccountGate;
+  if (!VoiceStorage.current()) return undefined;
   return gate ? gate.accountId : null;
 }
 
@@ -12125,7 +12161,7 @@ async function postKeptRecording(intent) {
     const response = await uploadVoiceTurn(intent);
     if (!response) return "retry";
     if (response.ok) return "accepted";
-    return [409, 410, 413, 422].includes(response.status) ? "gone" : "retry";
+    return [409, 410, 412, 413, 422].includes(response.status) ? "gone" : "retry";
   } catch {
     return "retry";
   }
@@ -12150,7 +12186,10 @@ function uploadVoiceTurn({id, session, pcm, persona, accountId = null, signal, o
   const suffix = search ? `?${search}` : "";
   const request = fetch(`/api/sessions/${encodeURIComponent(session)}/voice-turns/${encodeURIComponent(id)}${suffix}`, {
     method: "POST", body: pcm, signal,
-    headers: {"Content-Type": "application/octet-stream", "X-Therapy-Account": accountId ?? "local"},
+    headers: {
+      "Content-Type": "application/octet-stream", "X-Therapy-Account": accountId ?? "local",
+      ...(accountId ? {"X-Therapy-Owner-Generation": window.TherapyAccountGate.ownerGeneration ?? "original"} : {}),
+    },
   });
   const uploadEntry = {
     sessionId: session || null,
@@ -12242,6 +12281,10 @@ function initializeCaptureRuntime() {
     publications: keptPublications,
     accountId: voiceAccountId,
   });
+  setTimeout(() => {
+    awaitingVoiceReconnect = false;
+    voiceOutbox.pump();
+  }, AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS);
   document.addEventListener("therapy:account-changed", () => {
     if (voiceAccountId() === undefined) voiceOutbox.pause();
     else voiceOutbox.retryNow();
@@ -12291,7 +12334,7 @@ function retireNativeCapture({failed = false, drain = false, atUs, hide} = {}) {
 function applyNativeInput(graph, event) {
   const {type, id} = event;
   if (type === "arm" || type === "late-input") {
-    if (unresolvedAudioTurnCount() >= AUDIO_TURN_UNRESOLVED_MAX_TURNS) {
+    if (audioTurnStorageFull()) {
       if (event.mode === "auto" && !pushToTalk && micTrack) {
         refusedHandsFreeTrack = micTrack;
         micInputPolicyLease += 1;
@@ -12374,7 +12417,7 @@ async function admitNativeGesture(graph, {id, mode}) {
     }
     if (row.ended || !nativeRows.has(id) || hangUpInProgress()) return false;
   }
-  if (unresolvedAudioTurnCount() > AUDIO_TURN_UNRESOLVED_MAX_TURNS) {
+  if (audioTurnStorageFull(-1)) {
     showAudioTurnStorageFullNotice();
     return false;
   }

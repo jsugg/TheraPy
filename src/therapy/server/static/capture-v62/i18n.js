@@ -104,6 +104,8 @@
         + "this conversation.",
       voiceMessageDeliveryUnconfirmed:
         "Voice message — delivery unconfirmed. Kept until you resend or discard it.",
+      voiceStorageLow:
+        "Voice recording is paused. Free up space on your device or wait for earlier messages to send.",
       voiceStorageFull:
         "Voice recording is paused until your earlier voice messages are sent.",
       voiceRecoveryUnavailable:
@@ -524,6 +526,8 @@
       voiceMessageDeliveryUnconfirmed:
         "Mensaje de voz — entrega sin confirmar. Se guardará hasta que lo "
         + "reenvíes o lo descartes.",
+      voiceStorageLow:
+        "La grabación está en pausa. Libera espacio en tu dispositivo o espera a que se envíen los mensajes anteriores.",
       voiceStorageFull:
         "La grabación de voz está pausada hasta que se envíen tus mensajes de "
         + "voz anteriores.",
@@ -914,6 +918,8 @@
       voiceMessageDeliveryUnconfirmed:
         "Mensagem de voz — entrega não confirmada. Ela ficará guardada até "
         + "você reenviá-la ou descartá-la.",
+      voiceStorageLow:
+        "A gravação está pausada. Libere espaço no dispositivo ou aguarde o envio das mensagens anteriores.",
       voiceStorageFull:
         "A gravação de voz está pausada até que suas mensagens de voz "
         + "anteriores sejam enviadas.",

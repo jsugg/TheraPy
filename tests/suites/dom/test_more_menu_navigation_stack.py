@@ -76,6 +76,12 @@ _CHECK_HEADER_LAYOUT = """(selector) => {
   const label = back.querySelector('.more-back-label');
   if (label) {
     const labelBox = label.getBoundingClientRect();
+    const words = document.createRange();
+    words.selectNodeContents(label);
+    const ink = words.getBoundingClientRect();
+    if (ink.top < labelBox.top - 0.5 || ink.bottom > labelBox.bottom + 0.5) {
+      issues.push(`${selector} back text leaves label`);
+    }
     if (
       labelBox.left < backBox.left - 0.5 ||
       labelBox.right > backBox.right + 0.5 ||

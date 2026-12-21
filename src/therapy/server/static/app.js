@@ -313,7 +313,11 @@ setInterval(() => {
 // Reply language: "" = auto, or a pinned es/en/pt. Persists across
 // visits and is re-sent on every connect — the server holds the live state.
 const langSelect = $("lang");
-langSelect.value = localStorage.getItem("replyLanguage") || "";
+function loadReplyLanguage() {
+  langSelect.value = window.AccountPrefs.get("replyLanguage") || "";
+}
+loadReplyLanguage();
+document.addEventListener("therapy:account-changed", loadReplyLanguage);
 
 function sendReplyLanguage() {
   if (!isActiveChannel()) return;
@@ -324,7 +328,7 @@ function sendReplyLanguage() {
 }
 
 langSelect.addEventListener("change", () => {
-  localStorage.setItem("replyLanguage", langSelect.value);
+  window.AccountPrefs.set("replyLanguage", langSelect.value);
   sendReplyLanguage();
 });
 
@@ -385,38 +389,31 @@ async function mostRecentOpenConversation() {
 async function refreshConnectLabel({ autoResume = false } = {}) {
   const switchSequence = conversationSwitchSequence;
   try {
-    const state = await (await fetch("/api/resumable")).json();
+    const state = autoResume ? await fetchTranscriptTail("/api/resumable", {arrival: true})
+      : await api("/api/resumable");
     if (switchSequence !== conversationSwitchSequence) return;
     resumableSessionId = typeof state.session_id === "string" && !window.Sessions?.isEnding(state.session_id)
       ? state.session_id : null;
     $("connect").textContent = resumableSessionId
       ? I18n.t("resumeConversationLabel")
       : I18n.t("startConversationLabel");
-    // Coming back returns to the conversation still open, not a blank home — but
-    // never to a finalized one (§5.6 / gate 6). A resumable session — unfinalized
-    // and in-window — is what the button promises and what the server hands back
-    // here. When there is none, arrival falls back to the newest conversation
-    // still open (unfinalized, with words), which may have aged out of the resume
-    // window but is still where the owner was. Reading it is not reopening — no
-    // peer, no microphone, no presence change. If nothing is open, the empty home
-    // stands: a finalized session is never auto-opened, only tapped from the list.
     if (autoResume && openSessionId === null) {
-      const sessionId = resumableSessionId ?? await mostRecentOpenConversation();
-      // Asked again after those awaits, and not with the same question. Arrival
-      // is two round trips long and the owner spends them looking at the app, so
-      // tapping New inside the window is ordinary rather than exotic — and the
-      // wish for a blank conversation must outrank a guess made before it. Only
-      // `freshConversationWanted` can carry that wish here: asking for a blank
-      // one clears `openSessionId`, so it reads null whether or not anything was
-      // asked for. A conversation picked during the probe or a connection
-      // already in flight also takes precedence.
-      if (sessionId && switchSequence === conversationSwitchSequence
-          && openSessionId === null && !freshConversationWanted && !connectionAttempt) {
-        await readConversation(sessionId);
+      // An older server only knows the resume label. It still needs the list fallback.
+      const landing = state.landing;
+      const sessionId = landing === undefined ? resumableSessionId ?? await mostRecentOpenConversation()
+        : landing?.session?.ended_at === null ? landing.session.id : null;
+      if (switchSequence !== conversationSwitchSequence || openSessionId !== null
+          || freshConversationWanted || connectionAttempt) return;
+      if (sessionId && !window.Sessions?.isEnding(sessionId)) {
+        await readConversation(sessionId, { landing });
+      }
+      if (Array.isArray(state.previous) && switchSequence === conversationSwitchSequence
+          && (!sessionId || openSessionId === sessionId)) {
+        void cacheAfterUnlock(landing, cache => cache.warm(state.previous, sessionId));
       }
     }
   } catch (error) {
-    if (error?.reported) return;
+    if (error?.reported || error?.name === "AbortError") return;
     console.error("[resumable session probe failed]", error);
     telemetry.enqueue({ name: "signaling_state", outcome: "error" });
     if (navigator.onLine) {
@@ -618,6 +615,7 @@ function rehomeQueuedMessages(fromSessionId, toSessionId, replacementPeerId = nu
 function setOpenSession(sessionId) {
   const nextSessionId = sessionId || null;
   if (openSessionId !== nextSessionId) {
+    if (openSessionId !== null) window.Companion?.releasePlayback?.();
     if (openSessionId !== null) clearTransientLiveSpeaking();
     for (const turnId of durableVoiceNotices.keys()) clearDurableVoiceNotice(turnId);
     if (openSessionId !== null) {
@@ -824,6 +822,7 @@ chat.addEventListener("scroll", () => {
     chatFollowsEnd = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 2;
   } else if (chat.scrollTop > chatScrollTop && chatAtEnd()) chatFollowsEnd = true;
   chatScrollTop = chat.scrollTop;
+  if (!chatFollowsEnd && chat.scrollTop <= 64) void loadOlderTranscript();
 }, { passive: true });
 
 if (typeof ResizeObserver === "function") {
@@ -1433,14 +1432,14 @@ function renderHistoryOnce(
 
 // Opening a conversation is reading it. No peer, no microphone, no presence
 // change — connecting is what saying something does, and only then.
-async function readConversation(sessionId) {
+async function readConversation(sessionId, {landing = null} = {}) {
   if (typeof sessionId !== "string" || !sessionId) return;
   const sequence = ++conversationReadSequence;
   const place = sessionId === openSessionId ? readingPlace() : null;
   resetTranscript();
   showTranscriptSkeleton();
   try {
-    const detail = await api(`/api/sessions/${encodeURIComponent(sessionId)}`);
+    const detail = landing ?? await readSessionTail(sessionId, place);
     // Superseded by a later read, or by a connection that now owns the
     // transcript: either way this answer is about a conversation that is no
     // longer the one on screen.
@@ -1459,6 +1458,7 @@ async function readConversation(sessionId) {
     setSessionTitle(detail.session?.title || "");
     const persona = detail.session?.persona || null;
     rememberReadTranscript(sessionId, detail);
+    startHistoryPaging(sessionId, detail);
     for (const turn of detail.turns || []) {
       addMessage(turn.role, turn.text, turn.language, turn, persona);
     }
@@ -1466,7 +1466,11 @@ async function readConversation(sessionId) {
     reconcileDurableVoiceIntakeHistory(detail.voice_intakes || []);
     returnToReadingPlace(place);
   } catch (error) {
-    if (sequence !== conversationReadSequence || error?.name === "AbortError") return;
+    if (sequence !== conversationReadSequence) return;
+    if (error?.name === "AbortError") {
+      removeTranscriptSkeleton();
+      return;
+    }
     console.error("[conversation read failed]", error);
     showTranscriptRetry(() => { void readConversation(sessionId); });
   }
@@ -2641,9 +2645,16 @@ function openAudioTurnStorage(onLateOpen = null, {
   });
 }
 
-let audioTurnStorageDatabase = openAudioTurnStorage(adoptLateAudioTurnStorage);
+function openScopedAudioTurnStorage(onLateOpen, options = {}) {
+  const ready = window.TherapyAccountGate?.accountReady;
+  if (!ready) return openAudioTurnStorage(onLateOpen, options);
+  return ready.then(accountId => openAudioTurnStorage(onLateOpen, accountId
+    ? {...options, name: VoiceStorage.name(options.name ?? AUDIO_TURN_OUTBOX_DB, accountId)} : options));
+}
+
+let audioTurnStorageDatabase = openScopedAudioTurnStorage(adoptLateAudioTurnStorage);
 // A separate database lets already-open legacy tabs keep writing without pruning these drafts.
-let protectedAudioDraftDatabase = openAudioTurnStorage((database) => {
+let protectedAudioDraftDatabase = openScopedAudioTurnStorage((database) => {
   protectedAudioDraftDatabase = Promise.resolve(database);
   audioTurnOutboxHydration = hydrateAudioTurnOutbox();
 }, { name: PROTECTED_AUDIO_DRAFT_DB, version: 1, stores: [PROTECTED_AUDIO_DRAFT_STORE] });
@@ -3015,17 +3026,30 @@ function unresolvedAudioTurnCount() {
   ]).size;
 }
 
+function audioTurnStorageLow() {
+  return VoiceStorage.full(VoiceStorage.bytes(audioTurnOutbox, unsentAudioTurnDrafts));
+}
+
+function audioTurnStorageFull(reserved = 0) {
+  return unresolvedAudioTurnCount() + reserved >= AUDIO_TURN_UNRESOLVED_MAX_TURNS || audioTurnStorageLow();
+}
+
 function clearAudioTurnStorageFullNotice() {
-  if (unresolvedAudioTurnCount() >= AUDIO_TURN_UNRESOLVED_MAX_TURNS) return;
+  if (audioTurnStorageFull()) return;
   audioTurnStorageFullBubble?.remove();
   audioTurnStorageFullBubble = null;
 }
 
 function showAudioTurnStorageFullNotice() {
+  const low = audioTurnStorageLow();
+  if (low) {
+    if (!audioTurnStorageFullBubble?.isConnected) VoiceStorage.trim();
+    void VoiceStorage.refresh().then(clearAudioTurnStorageFullNotice);
+  }
   if (audioTurnStorageFullBubble?.isConnected) return;
   audioTurnStorageFullBubble = addMessage(
     "user",
-    I18n.t("voiceStorageFull"),
+    I18n.t(low ? "voiceStorageLow" : "voiceStorageFull"),
     null,
   );
   audioTurnStorageFullBubble.dataset.voiceStorageFull = "true";
@@ -3065,8 +3089,7 @@ function ensureAudioTurnAdmissionNotice() {
   audioTurnRecoveryUnavailableBubble?.remove();
   audioTurnRecoveryUnavailableBubble = null;
   if (
-    unresolvedAudioTurnCount() + Number(audioTurnAdmissionReserved)
-    >= AUDIO_TURN_UNRESOLVED_MAX_TURNS
+    audioTurnStorageFull(Number(audioTurnAdmissionReserved))
   ) {
     showAudioTurnStorageFullNotice();
     return;
@@ -3585,6 +3608,15 @@ async function rehydrateAudioTurnOutbox() {
 
 let audioTurnOutboxHydrationState = "pending";
 let audioTurnOutboxHydration = hydrateAudioTurnOutbox();
+
+VoiceStorage.attach({
+  listening: () => !pushToTalk,
+  pending: () => captureActive || heldTurnActive || unresolvedAudioTurnCount() > 0,
+  async close() {
+    (await audioTurnStorageDatabase)?.close();
+    (await protectedAudioDraftDatabase)?.close();
+  },
+});
 
 function hydrateAudioTurnOutbox() {
   audioTurnOutboxHydrationState = "pending";
@@ -4989,7 +5021,7 @@ async function startAudioTurnCapture(mode, policyLease = micInputPolicyLease) {
   ) return;
   if (
     !audioTurnAdmissionReserved
-    || unresolvedAudioTurnCount() >= AUDIO_TURN_UNRESOLVED_MAX_TURNS
+    || audioTurnStorageFull()
   ) {
     audioTurnAdmissionReserved = false;
     captureRequested = false;
@@ -8370,7 +8402,7 @@ async function openLanguageSheet() {
   if (outcome !== "selected" || choice === null) return outcome;
   const language = choice === "auto" ? "" : choice;
   langSelect.value = language;
-  localStorage.setItem("replyLanguage", language);
+  window.AccountPrefs.set("replyLanguage", language);
   sendReplyLanguage();
   return outcome;
 }
@@ -8510,8 +8542,11 @@ async function afterVoiceStops(path, options) {
   }
   await hangUpTheLivePeer();
   for (let attempt = 0; attempt < 40; attempt += 1) {
-    try { return await api(path, options); }
-    catch (error) {
+    try {
+      const result = await api(path, options);
+      await VoiceStorage.reset();
+      return result;
+    } catch (error) {
       if (error.status !== 409 || error.code === "drain_in_progress" || attempt === 39) throw error;
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
@@ -9588,12 +9623,12 @@ $("model-graph").addEventListener("click", (event) => {
 (() => {
   const note = $("memory-note");
   const seen = (() => {
-    try { return localStorage.getItem("memoryNoteSeen") === "1"; } catch { return false; }
+    try { return window.AccountPrefs.get("memoryNoteSeen") === "1"; } catch { return false; }
   })();
   note.hidden = seen;
   $("memory-note-dismiss").addEventListener("click", () => {
     note.hidden = true;
-    try { localStorage.setItem("memoryNoteSeen", "1"); } catch { /* no-op */ }
+    try { window.AccountPrefs.set("memoryNoteSeen", "1"); } catch { /* no-op */ }
   });
 })();
 
@@ -9842,7 +9877,7 @@ $("data-restore").addEventListener("click", async () => {
   }
   $("data-restore-file").value = "";
   syncRestoreButton();
-  await loadWorkspace();
+  location.reload();
 });
 function confirmDeletion(buttonId, title, subtitle, path, phrase, onDeleted) {
   $(buttonId)?.addEventListener("click", async () => {
@@ -9869,7 +9904,7 @@ function confirmDeletion(buttonId, title, subtitle, path, phrase, onDeleted) {
   });
 }
 confirmDeletion("data-delete", "deleteAllQuestion", "deleteAllDesc",
-  "/api/data", "DELETE EVERYTHING", loadWorkspace);
+  "/api/data", "DELETE EVERYTHING", () => location.reload());
 confirmDeletion("account-delete", "deleteAccountQuestion", "deleteAccountDesc",
   "/api/auth/account", "DELETE MY ACCOUNT", () => location.replace("/signin.html"));
 
@@ -10226,8 +10261,7 @@ function beginVoiceAdmission(event, mode, hydrated, pressAt, after, reportTimeou
     return false;
   }
   if (
-    unresolvedAudioTurnCount() + Number(audioTurnAdmissionReserved)
-    >= AUDIO_TURN_UNRESOLVED_MAX_TURNS
+    audioTurnStorageFull(Number(audioTurnAdmissionReserved))
   ) {
     event.preventDefault();
     voiceInputRequested = false;
