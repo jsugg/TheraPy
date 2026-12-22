@@ -116,6 +116,9 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     setPresence,
     setServerPresence,
     setMicLevel,
+    onComputer() {
+      return window.matchMedia?.("(pointer: fine)").matches === true;
+    },
     setMicrophoneNotice(key, previous = state.microphoneNotice) {
       if (state.microphoneNotice !== previous) return;
       if (key === "no-audio" && (state.turn !== "failed" || state.turnReason !== "not_recorded")) return;
@@ -570,8 +573,10 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     "not-ready": ["microphoneNotReady", "microphoneNotRecorded"],
     "no-audio": ["microphoneStopped", "microphoneNotRecorded"],
     microphone_unavailable: ["microphoneUnavailable", "microphoneUnavailableHelp"],
+    microphone_missing: ["microphoneMissing", "microphoneMissingHelp"],
     microphone_denied: ["microphoneBlocked", "microphoneBlockedHelp"],
   });
+  const MICROPHONE_DENIED_ON_A_COMPUTER = ["microphoneBlocked", "microphoneBlockedHelpComputer"];
   const MICROPHONE_STOPPED = ["microphoneStopped", "microphoneStoppedHelp"];
 
   function renderMicrophoneState() {
@@ -610,7 +615,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     state.microphoneShownAt = performance.now();
     if (problem) notice.dataset.cause = problem;
     else delete notice.dataset.cause;
-    const lines = problem ? MICROPHONE_PROBLEMS[problem] || MICROPHONE_STOPPED : [];
+    const lines = !problem ? [] : problem === "microphone_denied" && api.onComputer()
+      ? MICROPHONE_DENIED_ON_A_COMPUTER : MICROPHONE_PROBLEMS[problem] || MICROPHONE_STOPPED;
     text.replaceChildren(...lines.map((key, index) => {
       const line = document.createElement(index ? "span" : "strong");
       line.dataset.i18n = key;
@@ -737,6 +743,11 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     if (!overlay || isFocusOpen()) return;
     updateFocusPortrait();
     mirrorFocusPresence(state.presence);
+    const hint = byId("focus-hint");
+    if (hint) {
+      hint.dataset.i18n = byId("hands-free")?.getAttribute("aria-pressed") === "true" ? "focusHint" : "focusHintPress";
+      hint.textContent = bannerCopy(hint.dataset.i18n);
+    }
     overlay.hidden = false;
     overlay.setAttribute("aria-hidden", "false");
     root.classList.add("focus-active");
