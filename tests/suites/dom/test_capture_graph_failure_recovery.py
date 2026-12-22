@@ -30,6 +30,7 @@ from tests.suites.dom.scheduled_render_ramp import (
     expected_wire_pcm,
     simulate_default_audio_rate,
 )
+from tests.suites.dom.voice_capture_observer import wait_until_heard
 from tests.suites.dom.worklet_capture import open_worklet_ramp
 from tests.utils.ramp_clips import locate_with_whole_buffer_inserts
 
@@ -185,6 +186,7 @@ def test_an_idle_capture_graph_failure_is_rebuilt_before_the_next_press(
 
     sent_before = len(_audio_turns(app))
     _press(app)
+    wait_until_heard(app)
     app.page.wait_for_timeout(350)
     _lift(app)
 
@@ -231,6 +233,7 @@ def test_a_graph_failure_during_a_silent_hold_is_visible_and_not_sent_empty(
     )
     sent_before = len(failed_turns)
     _press(app)
+    wait_until_heard(app)
     app.page.wait_for_timeout(350)
     _lift(app)
 

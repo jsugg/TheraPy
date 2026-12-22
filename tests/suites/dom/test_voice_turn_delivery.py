@@ -27,6 +27,7 @@ from tests.suites.dom.test_capture_graph_failure_recovery import (
     _retained_drafts,  # pyright: ignore[reportPrivateUsage]
     _spy_on_retained_drafts,  # pyright: ignore[reportPrivateUsage]
 )
+from tests.suites.dom.voice_capture_observer import wait_until_heard
 
 pytestmark = pytest.mark.dom
 
@@ -81,6 +82,7 @@ def _hold_a_turn_into_the_void(app: AppHarness) -> None:
     """Hold, speak, lift — against a channel that never opened."""
     _press(app)
     _wait_queued_phase(app, "begin")
+    wait_until_heard(app)
     app.page.wait_for_timeout(300)  # the message the owner is entrusting to us
     _lift(app)
     _wait_queued_phase(app, "end")

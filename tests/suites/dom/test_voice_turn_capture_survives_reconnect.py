@@ -50,6 +50,7 @@ from tests.suites.dom.scheduled_render_ramp import (
     observe_scheduled_render,
     simulate_default_audio_rate,
 )
+from tests.suites.dom.voice_capture_observer import wait_until_heard
 from tests.utils.capture_attribution import attribute_capture_loss
 from tests.utils.ramp_clips import locate_with_whole_buffer_inserts
 
@@ -141,6 +142,7 @@ def test_a_turn_interrupted_mid_speech_survives_a_reconnect(
     app.drive("connected")
 
     _begin_hold(app)
+    wait_until_heard(app)
     app.page.wait_for_timeout(400)  # words spoken before the drop are captured
     _reconnect_while_held(app)  # the connection dies mid-utterance, then returns
     app.page.wait_for_timeout(200)  # and the owner keeps speaking into the new one
@@ -185,6 +187,7 @@ def test_a_cancelled_turn_interrupted_mid_speech_is_not_resent(
     app.drive("connected")
 
     _begin_hold(app)
+    wait_until_heard(app)
     app.page.wait_for_timeout(400)
     _reconnect_while_held(app)
     app.page.wait_for_timeout(200)

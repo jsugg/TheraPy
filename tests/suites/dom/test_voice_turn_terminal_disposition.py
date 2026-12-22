@@ -41,6 +41,7 @@ from tests.suites.dom.scheduled_render_ramp import (
 from tests.suites.dom.voice_capture_observer import (
     observe_native_capture,
     wait_for_capture_progress,
+    wait_until_heard,
 )
 from tests.suites.dom.voice_storage_observer import (
     stored_voice_turns,
@@ -1702,6 +1703,7 @@ def test_hiding_waits_for_every_completed_outstanding_turn(
     use_capture_kind(app, "worklet")
     first_turn = _capture_turn(app, session_id="session-durable")
     _begin_turn(app)
+    wait_until_heard(app)
     app.page.wait_for_timeout(400)
     _end_turn(app)
     _hiding_waits_for_each_ordered_turn(app, first_turn)

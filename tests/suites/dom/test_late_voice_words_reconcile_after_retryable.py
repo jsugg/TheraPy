@@ -6,6 +6,7 @@ import pytest
 
 from tests.suites.dom.capture_clock_diagnostics import capture_clock_observation
 from tests.suites.dom.harness import AppHarness
+from tests.suites.dom.voice_capture_observer import wait_until_heard
 
 _SESSION = "test-session"
 _WORDS = "My words became durable after the empty resume."
@@ -20,6 +21,7 @@ def _empty_resume_after_the_deadline(app: AppHarness) -> str:
         'therapy:voice-start', {detail: {mode: 'tap'}}))""")
     app.page.wait_for_function("""() => (window.__rtc.channel()?.sent || [])
         .map(JSON.parse).some((m) => m.type === 'audio_turn' && m.phase === 'begin')""")
+    wait_until_heard(app)
     app.page.wait_for_timeout(400)
     app.page.evaluate("""() => document.dispatchEvent(new CustomEvent(
         'therapy:voice-end', {detail: {cancelled: false}}))""")
