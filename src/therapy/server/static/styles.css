@@ -986,6 +986,7 @@ html:not([data-voice-debug="true"]) .voice-status-text {
   border: 0;
 }
 html:not([data-voice-debug="true"]) #chat .msg[data-voice-diagnostic] { display: none; }
+#chat .msg[data-voice-continues] { display: none; }
 .voice-status-dots {
   display: inline-flex;
   align-items: center;

@@ -137,7 +137,7 @@ export class VoiceOutbox {
     if (!current()) return "later";
     if (outcome === "retry") return "retry";
     this.#store.discard(id);
-    this.#settled({id: intent.turnId, session: intent.session, outcome});
+    this.#settled({id: intent.turnId, session: intent.session, outcome, captureMode: intent.captureMode});
     return "done";
   }
 
@@ -146,7 +146,8 @@ export class VoiceOutbox {
     if (!current()) return "later";
     if (outcome === "retry") return "retry";
     await publication.settle(outcome);
-    this.#settled({id: publication.id, session: publication.session, outcome});
+    this.#settled({id: publication.id, session: publication.session, outcome,
+      captureMode: publication.captureMode});
     return "done";
   }
 
