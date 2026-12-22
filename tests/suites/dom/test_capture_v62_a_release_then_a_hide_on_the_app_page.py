@@ -22,8 +22,8 @@ from tests.suites.dom.harness import (
     AppHarness,
 )
 from tests.suites.dom.ramp_microphone import (
+    CUT_SAMPLES,
     FRAME_SAMPLES,
-    MARGIN_SAMPLES,
     RAMP_IN_THE_CAPTURE_CONTEXT,
     RAMP_MICROPHONE,
     RATE,
@@ -638,7 +638,7 @@ def test_a_release_then_a_hide_soon_after_sends_the_turn_whole(
     located = locate_with_whole_buffer_inserts(pcm, [-index for index in range(ramp[0], ramp[-1] + 1)])
     assert located["mismatch"] is None, (located, evidence)
     assert ramp[-1] >= released_at, ("the delivered turn does not reach its release", evidence)
-    ceiling = released_at + MARGIN_SAMPLES + FRAME_SAMPLES
+    ceiling = released_at + CUT_SAMPLES
     if kind == "mstp":
         assert ramp[-1] <= ceiling, ("the delivered turn runs past its release by more than the margin", evidence)
 

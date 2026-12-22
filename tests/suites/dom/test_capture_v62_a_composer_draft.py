@@ -29,7 +29,7 @@ from tests.suites.dom.ledger_diag import (
     poll_render,
 )
 from tests.suites.dom.ramp_microphone import (
-    FRAME_SAMPLES,
+    CUT_SAMPLES,
     RAMP_MICROPHONE,
     RATE,
     decode_speech_band,
@@ -60,8 +60,6 @@ _HELD = "() => nativeRows.get(nativeGesture ?? externalNativeId)?.promoted === t
 
 #: The 100 ms render tail at 16 kHz: how far past the click a draft may run (lead's ruling).
 _TAIL_SAMPLES = 1_600
-#: The cut falls at the end of the frame that holds the end of the tail.
-_CUT_SAMPLES = _TAIL_SAMPLES + FRAME_SAMPLES
 #: One worklet batch (16 quanta of 128): what an immediate cut may not have received yet.
 _RENDER_BATCH = 2_048
 #: Three 10 ms track frames: what a processor source that stalls may have framed but not delivered.
@@ -366,7 +364,7 @@ def test_a_composer_draft_holds_what_was_said_through_the_click(
         assert frame_end["proved"], frame_end
         assert frame_end["actual"] == frame_end["expected"], frame_end
     else:
-        assert cast("int", evidence["after_click"]) <= _CUT_SAMPLES, (
+        assert cast("int", evidence["after_click"]) <= CUT_SAMPLES, (
             "the draft ran past the frame 100 ms after the click",
             evidence,
         )
@@ -654,7 +652,7 @@ def test_a_composer_draft_during_a_hands_free_turn_is_cut_there(
         assert frame_end["proved"], frame_end
         assert frame_end["actual"] == frame_end["expected"], frame_end
     else:
-        assert cast("int", evidence["after_click"]) <= _CUT_SAMPLES, evidence
+        assert cast("int", evidence["after_click"]) <= CUT_SAMPLES, evidence
     assert evidence["after_unbroken"], evidence
     assert draft["disposition"] == "unsent-partial", evidence
     reasons = {_CUT_REASON[_kind(app)]}
@@ -708,10 +706,10 @@ def test_a_composer_draft_whose_audio_stops_arriving_still_ends(
         "int",
         app.page.evaluate(
             f"""async () => {{
+                const at = window.__rampMic.indexNow();
                 await {_STALL[kind]};
                 // A frame already on its way would prove the cut at once.
                 await new Promise((resolve) => setTimeout(resolve, 100));
-                const at = window.__rampMic.indexNow();
                 document.getElementById("text-toggle").click();
                 return at;
             }}"""
@@ -855,7 +853,7 @@ def test_a_press_soon_after_a_composer_draft(composer_pcm_app: AppHarness, gap_m
         assert frame_end["proved"], frame_end
         assert frame_end["actual"] == frame_end["expected"], frame_end
     else:
-        assert draft_ramp[-1] <= opened_at + _CUT_SAMPLES, evidence
+        assert draft_ramp[-1] <= opened_at + CUT_SAMPLES, evidence
     assert (
         locate_with_whole_buffer_inserts(
             draft_pcm, [-index for index in range(1, opened_at + 1)]

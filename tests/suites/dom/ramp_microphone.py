@@ -26,6 +26,9 @@ WAIT_MS: Final = 8_000
 RATE: Final = 16_000
 #: The worker's capture-time margin and frame, in samples at 16 kHz.
 MARGIN_SAMPLES: Final = 1_600
+#: How far past its release a turn may run: the margin, plus the frames the release may lie in
+#: (128), their block (128) and the rounding of the end up to a block (64).
+CUT_SAMPLES: Final = MARGIN_SAMPLES + 320
 FRAME_SAMPLES: Final = 160
 
 #: Speech-band mode flips the ramp's sign every this many indices: a 500 Hz carrier at 16 kHz.
@@ -534,6 +537,17 @@ def ramp_span(samples: list[int]) -> tuple[int, int, bool]:
     indexes = [-sample for sample in samples[positions[0] : positions[-1] + 1]]
     unbroken = indexes == list(range(indexes[0], indexes[0] + len(indexes)))
     return (indexes[0], indexes[-1], unbroken)
+
+
+def whole_from(samples: list[int], index: int) -> bool:
+    """Whether every ramp sample from `index` to the last one is there, with nothing inside.
+
+    Between two turns the page switches the microphone off, so what a turn holds from before
+    its own press may be followed by silence.
+    """
+    if -index not in samples:
+        return False
+    return ramp_span(samples[samples.index(-index):])[2]
 
 
 def route_stallable_worker(app: AppHarness) -> None:

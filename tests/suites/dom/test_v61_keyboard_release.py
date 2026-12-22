@@ -14,6 +14,13 @@ from tests.suites.dom.v61_recorder_witness import LATER, _open, _wait_for_tag
 pytestmark = [pytest.mark.dom, pytest.mark.usefixtures("v61_shell")]
 
 
+def _wait_until_recorded(app: AppHarness) -> None:
+    """The recorder hands over the words in batches, the last one after they end."""
+    app.page.wait_for_function(
+        "() => capturedChunks.some((chunk) => chunk.some((sample) => sample <= -9_800))", timeout=3_000
+    )
+
+
 @pytest.mark.parametrize("kind", CAPTURE_KINDS)
 def test_tab_during_enter_hold_keeps_the_spoken_part(app: AppHarness, kind: str) -> None:
     p = setup(app, kind)
@@ -23,6 +30,7 @@ def test_tab_during_enter_hold_keeps_the_spoken_part(app: AppHarness, kind: str)
     p.keyboard.down("Enter")
     wait_for_phase(app, "begin")
     play(app, 1600, 8300)
+    _wait_until_recorded(app)
     p.keyboard.press("Tab")
     dest = p.evaluate("document.activeElement.id")
     p.keyboard.up("Enter")
@@ -62,8 +70,7 @@ def test_tab_during_enter_preserves_a_latched_tap(
     p.mouse.up()
     wait_for_phase(app, "begin")
     play(app, 1600, 8300)
-    # The recorder hands over the words in batches of 128 ms.
-    p.wait_for_function("() => capturedChunks.some((chunk) => chunk.some((sample) => sample <= -9_800))")
+    _wait_until_recorded(app)
 
     mic = p.locator("#mic")
     mic.focus()

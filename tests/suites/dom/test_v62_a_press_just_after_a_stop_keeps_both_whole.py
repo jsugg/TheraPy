@@ -29,6 +29,7 @@ from tests.suites.dom.ramp_microphone import (
     go_live,
     open_ramp_microphone,
     ramp_span,
+    whole_from,
     wire_turn_order,
     wire_turns,
 )
@@ -135,9 +136,11 @@ def test_a_press_just_after_a_cancel_sends_its_turn_whole(
         f"the cancelled turn's frames: {cancelled_wire} {evidence}"
     )
     assert (pressed, "end") in _wire_phases(app), evidence
-    assert unbroken, evidence
-    # The ramp is 1-based. The first sample after a press at N is N + 1.
-    assert first <= marks["press2"] + 1, f"the turn lost words after its press: {evidence}"
+    # The ramp is 1-based. The first sample after a press at N is N + 1. The cancel switched the
+    # microphone off, so the press hears it from the next frame on.
+    heard_from = marks["press2"] + 1 + FRAME_SAMPLES
+    assert first <= heard_from, f"the turn lost words after its press: {evidence}"
+    assert whole_from(turns[pressed], heard_from), f"the turn has a hole: {evidence}"
     clock = cast("list[dict[str, float]]", settled["clock"])
     width_samples = math.ceil(clock[-1]["widthUs"] * RATE / 1_000_000)
     first_frame_it_may_own = (

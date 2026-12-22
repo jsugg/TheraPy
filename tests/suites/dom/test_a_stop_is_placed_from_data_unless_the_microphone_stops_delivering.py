@@ -183,8 +183,10 @@ _HOLDS: Final = """async ({ speech, gapMs }) => {
     await wait(200);
     if (say.kind === "tone") await window.__playTone(say.seconds);
     else await window.__playRamp(say.samples, say.base);
+    // The microphone hands over its last frame first.
+    await wait(30);
     if (window.__stopsDelivering) window.__deliver(false);
-    await wait(100);
+    await wait(70);
     dispatch("therapy:voice-end", { cancelled: false });
   }
   return { contextRate: window.__contextRate };

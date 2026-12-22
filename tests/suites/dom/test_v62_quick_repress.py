@@ -25,8 +25,8 @@ from tests.suites.dom.harness import (
     AppHarness,
 )
 from tests.suites.dom.ramp_microphone import (
+    CUT_SAMPLES,
     FRAME_SAMPLES,
-    MARGIN_SAMPLES,
     RAMP_MICROPHONE,
     WAIT_MS,
     go_live,
@@ -34,6 +34,7 @@ from tests.suites.dom.ramp_microphone import (
     open_ramp_microphone,
     ramp_span,
     wait_for_phase,
+    whole_from,
     wire_turn_order,
     wire_turns,
 )
@@ -221,7 +222,7 @@ def _assert_turn_whole(
     *,
     opens_microphone: bool = False,
 ) -> tuple[int, int]:
-    first, last, unbroken = ramp_span(pcm)
+    first, last, _ = ramp_span(pcm)
     assert first > 0, f"{label} had no ramp audio: {evidence}"
     assert last > 0, f"{label} had no ramp audio: {evidence}"
     if kind == "worklet":
@@ -233,14 +234,14 @@ def _assert_turn_whole(
         assert first <= press_idx + _WORKLET_BATCH_SAMPLES, f"{label} missed press on worklet: {evidence}"
         assert last >= release_idx - _WORKLET_BATCH_SAMPLES, f"{label} lost tail on worklet: {evidence}"
     else:
-        assert unbroken is True, f"{label} has a hole: {evidence}"
         # The ramp is 1-based. The first sample after a press at N is N + 1. A press that opens
         # the microphone hears it from the next frame on.
         opening = FRAME_SAMPLES if opens_microphone else 0
         assert first <= press_idx + 1 + opening, f"{label} lost audio after press: {evidence}"
+        assert whole_from(pcm, max(first, press_idx + 1 + opening)), f"{label} has a hole: {evidence}"
         assert sealed_report is not None, f"{label} missing sealed report: {evidence}"
         assert last >= release_idx, f"{label} lost audio before release: {evidence}"
-        assert last <= release_idx + MARGIN_SAMPLES + FRAME_SAMPLES, (
+        assert last <= release_idx + CUT_SAMPLES, (
             f"{label} ran past release by more than margin: {evidence}"
         )
     return first, last
@@ -328,6 +329,7 @@ def _cancel_then_repress(app: AppHarness, producer: str, gap_ms: int) -> None:
         sealed[0] if sealed else None,
         "turn 2",
         evidence,
+        opens_microphone=True,
     )
 
 
