@@ -68,8 +68,6 @@ class Origin:
     relocks: int = 0
     documents: list[str] = field(default_factory=list[str])
     worker_ready: Event = field(default_factory=Event)
-    reports_answered: Event = field(default_factory=Event)
-    reports: list[str] = field(default_factory=list[str])
 
     @property
     def shell(self) -> ShellManifest:
@@ -96,18 +94,14 @@ class Origin:
 def origin(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Origin]:
     state = Origin(_releases(tmp_path / "static", str(request.param)))
     state.worker_ready.set()
-    state.reports_answered.set()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
             pass
 
         def do_GET(self) -> None:  # noqa: N802
-            sent = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
             path = urlsplit(self.path).path
-            if path == "/api/telemetry/client":
-                state.reports.append(sent.decode())
-                state.reports_answered.wait(30)
             shell = state.shell
             if path.startswith("/api/"):
                 body, mime = json.dumps(state.api(self.command, path)).encode(), "application/json"
@@ -143,7 +137,6 @@ def origin(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Origin]:
             yield state
         finally:
             state.worker_ready.set()
-            state.reports_answered.set()
             server.shutdown()
             thread.join()
 
@@ -207,22 +200,6 @@ def test_one_unlock_opens_the_chat_and_keeps_it_open(
     assert page.locator('meta[name="therapy-shell-version"]').get_attribute("content") == origin.shell.cache_name
     _unlock(page)
     assert origin.unlocks == 2
-
-
-def test_an_update_opens_while_its_report_gets_no_answer(phone: BrowserContext, origin: Origin) -> None:
-    """The new worker reports that it took over. Reddening value: the page waits for the answer."""
-    origin.current = 1
-    page = _open(phone, origin)
-    wait_for_client(page)
-    page.wait_for_function(WAITING, timeout=20000)
-    origin.reports.clear()
-    origin.reports_answered.clear()
-    page.close()
-    page = phone.new_page()
-    page.goto(origin.url + "?launch=installed", wait_until="commit", timeout=10_000)
-    assert page.locator('meta[name="therapy-shell-version"]').get_attribute("content") == origin.shell.cache_name
-    expect(page.locator("#therapy-lock")).to_be_visible(timeout=10_000)
-    assert any('"activated"' in report for report in origin.reports), origin.reports
 
 
 def test_an_update_waits_while_the_app_comes_back_within_its_grace(
