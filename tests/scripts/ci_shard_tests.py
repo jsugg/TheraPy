@@ -800,6 +800,7 @@ def rerun_voided_tests(command: Sequence[str], report_path: Path) -> int:
     voided = cast(dict[str, dict[str, Any]], report["voided"])
     lines = [f"### {len(voided)} of {report['sound_tests']} sound tests void: the runner lost their microphone"]
     lines += [f"- `{nodeid}`: `{json.dumps(void['evidence'])}`" for nodeid, void in voided.items()]
+    second_path = report_path.with_name("voided-report.json")
     if len(voided) > max(1, report["sound_tests"] * _VOID_LIMIT):
         code = VOID_EXIT_STATUS
         lines.append("Too many. This runner is unfit for them.")
@@ -809,7 +810,6 @@ def rerun_voided_tests(command: Sequence[str], report_path: Path) -> int:
             json.dumps({**{key: report[key] for key in ("shard_index", "shard_count")}, "nodeids": list(voided)}),
             encoding="utf-8",
         )
-        second_path = report_path.with_name("voided-report.json")
         replaced = {
             "--ci-shard-file": manifest,
             "--ci-shard-report": second_path,
