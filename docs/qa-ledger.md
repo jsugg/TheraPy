@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-22: The second of two replies repeated the first
+
+Two recordings waited out a lost connection and were answered one after the other. A reply joins the model's context only as it is spoken, so the second request did not contain the first reply. In `test_the_next_message_knows_the_reply_before_it.py` hold the first voice back and read the whole second and third request. In review, for every reply, ask what the request made before it is heard will contain.
+
 ## 2026-12-22: A long hands-free message never appeared
 
 It was said while the message before it still waited for its reply. The page took it for one more part of that message: it stayed hidden, then its words went into the earlier bubble, above a reply that had not heard them. The one-bubble tests only had parts that one reply answered. In `test_a_hands_free_utterance_is_one_bubble.py` let the first reply answer only the first message, before and after the second one's words, live and across a reconnect, and check that each message has its own bubble, words and length. In review, for every element the page hides, name what shows it again.
