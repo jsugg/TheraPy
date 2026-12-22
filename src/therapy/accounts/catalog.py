@@ -195,6 +195,10 @@ class EmailTaken(Exception):
     """An account already signs in with this email address."""
 
 
+class PinMissing(Exception):
+    """Without a PIN, a device that drops its fingerprint or face can only sign in again."""
+
+
 class ResetUnusable(Exception):
     """The password-reset link is unknown, used, expired or superseded."""
 
@@ -1368,6 +1372,24 @@ class Catalog:
                 (account_id,),
             ).fetchall()
         return [bytes(row[0]) for row in rows]
+
+    def remove_passkey(self, session_id: str, credential_id: bytes) -> bool:
+        """Forget one device's credential from an unlocked sign-in; ``False`` if there is none."""
+        now = self._now()
+        with self._write() as connection:
+            account_id = self._unlocked_for_change(connection, session_id, now)
+            removed = connection.execute(
+                "DELETE FROM unlock_credentials WHERE id = ? AND account_id = ?",
+                (credential_id, account_id),
+            )
+            if removed.rowcount == 0:
+                return False
+            pin = connection.execute(
+                "SELECT 1 FROM unlock_pins WHERE account_id = ?", (account_id,)
+            ).fetchone()
+            if pin is None:
+                raise PinMissing
+        return True
 
     def unlock_with_passkey(
         self, session_id: str, credential_id: bytes, sign_count: int

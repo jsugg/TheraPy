@@ -61,6 +61,7 @@ RECENT_UNLOCK_ROUTES: Final[tuple[tuple[str, str], ...]] = (
     ("PUT", "/api/auth/pin"),
     ("POST", "/api/auth/passkeys/options"),
     ("POST", "/api/auth/passkeys"),
+    ("DELETE", "/api/auth/passkeys/{credential_id}"),
 )
 
 CROSS_SITE_ALLOWED: Final = frozenset({"/api/auth/google/callback"})
