@@ -1173,8 +1173,10 @@ def test_utterances_sent_together_are_presented_before_the_reply_that_raced_them
         "assistant",
     ]
     assert [turn["presentation_seq"] for turn in transcript] == [1, 2, 3, 4]
+    # The transcript also says which message each reply answers.
+    assert [turn["answers_turn_id"] for turn in transcript] == [None, None, 1, 3]
     assert [
-        {key: value for key, value in turn.items() if key != "presentation_seq"}
+        {key: value for key, value in turn.items() if key not in ("presentation_seq", "answers_turn_id")}
         for turn in transcript
     ] == sorted(causal, key=lambda turn: SENT_ORDER.index(str(turn["text"])))
 

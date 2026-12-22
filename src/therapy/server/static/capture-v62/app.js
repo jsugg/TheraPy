@@ -5184,16 +5184,17 @@ function handleCaptureGraphFailure(graph, reason) {
 }
 
 // After the app was away, iOS can leave a microphone that says it is live and delivers nothing.
-// Offered to the next graph it would fail that one too, so a new one is opened.
+// Offered to the next graph it would fail that one too, so a new one is opened. That is quiet:
+// a message lost to the silence stays told until the next press.
 function dropSilentMicrophone() {
   if (!micTrack) return;
-  cancelVoiceMicrophoneRequest();
+  abandonVoiceMicrophoneRequest();
   micTrack.stop();
   micTrack = null;
   stopMicLevel();
   if (micSenderRoute) void queueMicSenderTrack(micSenderRoute, null).catch(() => {});
   queueMicrotask(() => {
-    if (voiceMicrophoneEnabled && !micTrack && !hangUpInProgress()) void requestVoiceMicrophone();
+    if (voiceMicrophoneEnabled && !micTrack && !hangUpInProgress()) void requestVoiceMicrophone(null, {quiet: true});
   });
 }
 
@@ -7340,23 +7341,6 @@ function notifyOwnerLeftServer(ownerPeer, pendingTurnIds = [], sequence = connec
     method: "POST",
     keepalive: true,
   }).catch(() => {});
-  // Client-seen record of the owner-left attempt, to the test-hop probe server
-  // (:9099, adb-reversed, lives only in the e2e harness). Lets the next T2 run
-  // say from the CLIENT whether the signal was emitted.
-  try {
-    void fetch("http://localhost:9099/", {
-      method: "POST",
-      keepalive: true,
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        name: "owner_left_client",
-        phase: "owner-left",
-        pc: ownerPeer,
-      }),
-    }).catch(() => {});
-  } catch (_) {
-    /* best-effort probe */
-  }
 }
 
 function disconnectConversationForHiddenPage(event) {
@@ -9060,9 +9044,13 @@ let voiceMicrophoneRequest = null;
 let voiceMicrophoneEnabled = false;
 let voiceCaptureWasLive = false;
 
-function cancelVoiceMicrophoneRequest() {
+function abandonVoiceMicrophoneRequest() {
   voiceMicrophoneRequest?.controller.abort();
   voiceMicrophoneRequest = null;
+}
+
+function cancelVoiceMicrophoneRequest() {
+  abandonVoiceMicrophoneRequest();
   window.Companion?.setMicrophoneNotice?.(null);
 }
 
@@ -9082,7 +9070,7 @@ function startVoiceInput() {
   return prepareVoiceInput() ? requestVoiceMicrophone() : Promise.resolve(false);
 }
 
-function requestVoiceMicrophone(admission = null) {
+function requestVoiceMicrophone(admission = null, {quiet = false} = {}) {
   if (voiceMicrophoneRequest) {
     if (voiceMicrophoneRequest.admission !== admission) voiceMicrophoneRequest.admission = null;
     return voiceMicrophoneRequest.ready;
@@ -9092,7 +9080,7 @@ function requestVoiceMicrophone(admission = null) {
   const {signal} = controller;
   const request = {controller, ready: null, admission};
   voiceMicrophoneRequest = request;
-  window.Companion?.setMicrophoneNotice?.("starting");
+  if (!quiet) window.Companion?.setMicrophoneNotice?.("starting");
   request.ready = (async () => {
     try {
       if (document.visibilityState !== "visible") await waitForPageVisible(signal);

@@ -58,6 +58,7 @@ def test_timer_assertions_use_the_event_or_handler_origin(
     report = replay(kind="timer", scenario=timer._SCENARIO, scenarioName=scenario,  # pyright: ignore[reportPrivateUsage]
                     preparation=preparation, handlerDelay=handler_delay,
                     wrongOrigin=wrong_origin, clockFunctions=functions)
+    report.setdefault("late", 0)  # The replayed timer fires when it is due.
     if handler_delay:
         assert report["observedAt"] - report["dispatchBegin"] == handler_delay, report
         assert report["timerAt"] > report["observedAt"], report

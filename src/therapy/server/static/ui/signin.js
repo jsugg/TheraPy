@@ -1,6 +1,7 @@
 /* The sign-in page. An invitation or a password-reset link arrives in the URL
  * fragment, which is never sent to the server; it is read once, then removed
- * from the address bar. */
+ * from the address bar. An invitation stays in this tab's history entry until it
+ * is used, so a reload or Back does not lose it. */
 (function () {
   "use strict";
 
@@ -172,7 +173,7 @@
   const submit = document.getElementById("submit");
   const fragment = new URLSearchParams(location.hash.slice(1));
   const query = new URLSearchParams(location.search);
-  const invite = fragment.get("invite");
+  const invite = fragment.get("invite") || (!location.hash && history.state?.invite) || null;
   const resetLink = fragment.get("reset");
   const error = fragment.get("error");
   const safePath = (value) =>
@@ -187,7 +188,11 @@
   forgot.textContent = t("forgot");
   backButton.textContent = t("back");
 
-  if (location.hash) history.replaceState(null, "", location.pathname + location.search);
+  const keepInvitation = (value) =>
+    history.replaceState(value ? { invite: value } : null, "", location.pathname + location.search);
+  if (location.hash) keepInvitation(invite);
+  // A link pasted into this tab changes only the fragment, which loads nothing.
+  window.addEventListener("hashchange", () => { if (location.hash) location.reload(); });
 
   // The app reads this on arrival: it does not lock itself again right after a sign-in in this window.
   function noteSignIn(signedIn) {
@@ -441,6 +446,8 @@
     }
     if (response && response.ok) {
       noteSignIn(true);
+      keepInvitation(null);
+      window.addEventListener("pageshow", () => location.reload());
       location.assign(safePath(answer.redirect) ? answer.redirect : returnTo);
       return;
     }
@@ -455,6 +462,7 @@
       else fail(detail === "invalid_email" ? detail : "request_failed");
     } else if (detail.startsWith("invitation_") && detail in TEXT.en) {
       fail(detail);
+      keepInvitation(null);
       for (const field of google.form.querySelectorAll('input[name="invite"]')) field.remove();
       status.textContent = "";
       delete status.dataset.state;
@@ -490,7 +498,7 @@
         linkUnusable("reset_" + state);
       }
     });
-  } else if (error) {
+  } else if (error && !invite) {
     show(error in TEXT.en ? error : "sign_in_failed");
     offer(null);
     useCredentials(null);
@@ -505,11 +513,12 @@
       .catch(() => ({ state: "pending" }))
       .then(({ state }) => {
         if (state === "pending") {
-          show("invited");
+          show(error in TEXT.en ? error : "invited");
           offer(invite);
           useCredentials(invite);
         } else {
           show("invitation_" + state);
+          keepInvitation(null);
           offer(null);
           useCredentials(null);
         }
