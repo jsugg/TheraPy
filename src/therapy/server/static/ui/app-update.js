@@ -392,7 +392,7 @@
     if (manual) notice?.cancel();
     if (!config.hasNetwork()) return failed();
     if (!ready()) return;
-    if (!manual && (window.TherapyAccountGate?.reloadLocks?.() || !canAutoReload(target))) return;
+    if (!manual && (window.TherapyAccountGate?.holdsUpdate?.() || !canAutoReload(target))) return;
 
     preflighting = true;
     let progress;
@@ -417,7 +417,8 @@
       if (!manual && !canAutoReload(target, true)) return;
       reloading = true;
       void config.flushTelemetry();
-      location.reload();
+      if (window.TherapyAccountGate?.reload) window.TherapyAccountGate.reload();
+      else location.reload();
     } finally {
       clearTimeout(timer);
       progress?.cancel();

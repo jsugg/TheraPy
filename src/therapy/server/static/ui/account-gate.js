@@ -225,6 +225,7 @@
   let usedSince = false;
   let lastUseReport = 0;
   let lockEpoch = 0;
+  let lockedElsewhere = false;
   let accountTransition = null;
   const onboardingSteps = new Set();
   const beforeSignOut = new Set();
@@ -319,8 +320,17 @@
   const hasLock = (account = state) => Boolean(account && (account.pin_set || account.passkeys > 0));
   const installedLaunch = location.search === "?launch=installed" || navigator.standalone ||
     matchMedia("(display-mode: standalone), (display-mode: minimal-ui), (display-mode: fullscreen)").matches;
-  // Every installed document locks as it opens, so reloading one costs another unlock.
-  gate.reloadLocks = () => installedLaunch && hasLock();
+  // Once unlocked, an installed app stays in the chat. An update waits for Refresh or the next opening.
+  gate.holdsUpdate = () => installedLaunch && hasLock();
+  // The app's own reload is not a new window, so there the server's grace period decides. Its mark
+  // is spent on arrival and lives in this window's history, which a new window does not have.
+  const { ownReload, ...historyEntry } = history.state ?? {};
+  if (ownReload) history.replaceState(Object.keys(historyEntry).length ? historyEntry : null, "");
+  const sameWindow = ownReload && performance.getEntriesByType("navigation")[0]?.type === "reload";
+  gate.reload = () => {
+    history.replaceState({ ...history.state, ownReload: true }, "");
+    location.reload();
+  };
 
   // The first CSS animation can run behind the system splash. Count visible frames
   // in parallel with authentication, before a modal can cover the entire window.
@@ -953,7 +963,11 @@
   if (tabs) {
     tabs.addEventListener("message", (event) => {
       if (event.data === "signed-out") return signIn();
-      if (event.data !== "locked" || !state) return;
+      if (event.data !== "locked") return;
+      if (!state) {
+        lockedElsewhere = true;
+        return;
+      }
       lockEpoch += 1;
       state = Object.assign({}, state, { locked: true });
       showLock();
@@ -983,7 +997,7 @@
     }
     if (!body || body.mode !== "required" || !body.signed_in) return showUnreachable();
     // A new installed window must not inherit the previous window's grace period.
-    if (installedLaunch && hasLock(body) && !body.locked) {
+    if (installedLaunch && !sameWindow && hasLock(body) && !body.locked) {
       try {
         const locked = await api("POST", "/api/auth/lock");
         if (locked.status === 401) return signIn();
@@ -1002,6 +1016,7 @@
       await launchPulse;
       if (accountTransition || epoch !== lockEpoch) return;
     }
+    if (lockedElsewhere) body.locked = true;
     gate.signedIn = true;
     gate.owner = body.owner === true;
     if (gate.owner) {
