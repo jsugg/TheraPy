@@ -63,6 +63,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     onMicMode: null,
   };
 
+  let birthdayWeek = []; // [start, end) in ms, from the server
   const state = {
     initPromise: null,
     index: { default: DEFAULT_MANIFEST.id, avatars: [DEFAULT_MANIFEST.id] },
@@ -131,6 +132,10 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     isHolidayWindow,
     seasonalPortraitsEnabled,
     setSeasonalPortraits,
+    setBirthdayWeek(week) {
+      birthdayWeek = week;
+      refreshSeasonalPortraits();
+    },
     displayName: () => state.manifest.name,
     selectAvatar,
     decorateAssistant,
@@ -308,16 +313,23 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     return isHolidayWindow() && seasonalPortraitsEnabled();
   }
 
-  function standardPortraitUrl(id, variant) {
-    return avatarUrl(id, variant === "small" ? "portrait-sm.webp" : "portrait.webp");
+  function birthdayPortraitsActive() {
+    const [start, end] = birthdayWeek;
+    return Date.now() >= start && Date.now() < end;
   }
 
-  function portraitUrl(id, variant) {
-    if (!holidayPortraitsActive()) return standardPortraitUrl(id, variant);
-    return avatarUrl(
-      id,
-      variant === "small" ? "portrait-sm-holiday.webp" : "portrait-holiday.webp",
-    );
+  // The one place that decides which picture is worn: a birthday wins over the holidays.
+  function occasion() {
+    if (birthdayPortraitsActive()) return "-birthday";
+    return holidayPortraitsActive() ? "-holiday" : "";
+  }
+
+  function standardPortraitUrl(id, variant) {
+    return portraitUrl(id, variant, "");
+  }
+
+  function portraitUrl(id, variant, worn = occasion()) {
+    return avatarUrl(id, `${variant === "small" ? "portrait-sm" : "portrait"}${worn}.webp`);
   }
 
   function setSeasonalPortraits(enabled) {

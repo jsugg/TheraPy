@@ -18,7 +18,7 @@ const SHELL = [
   "/ui/transport.js", "/ui/reconnect.js", "/ui/turn.js", "/ui/cues.js",
   "/ui/constellation.js",
   "/ui/voice-dock.js", "/ui/voice-wave.js",
-  "/ui/answer-ownership.js", "/ui/transcript-cache.js", "/ui/voice-storage.js",
+  "/ui/profile.js", "/ui/answer-ownership.js", "/ui/transcript-cache.js", "/ui/voice-storage.js",
   "/ui/crisis-contacts-bundle.js", "/ui/crisis-resources.js",
   "/app.js", "/companion.js", "/mic-capture-worklet.js", "/mic-capture-worker.js",
   "/mic-capture-boundaries.js", "/mic-capture-pcm.js", "/mic-capture-clock.js", "/manifest.webmanifest",
@@ -46,8 +46,13 @@ const SHELL = [
   "/avatars/nico/manifest.json", "/avatars/nico/portrait.webp", "/avatars/nico/portrait-sm.webp",
   "/avatars/nico/portrait-holiday.webp", "/avatars/nico/portrait-sm-holiday.webp",
 ];
-// Served only when accounts are enabled; precached when present (200) and skipped on 404.
-const OPTIONAL_SHELL = ["/ui/account-gate.js", "/signin.html", "/ui/signin.js", "/ui/owner-accounts.js"];
+// Served only when accounts are enabled or when a companion has them; precached when
+// present (200) and skipped on 404.
+const OPTIONAL_SHELL = [
+  "/ui/account-gate.js", "/signin.html", "/ui/signin.js", "/ui/owner-accounts.js",
+  "/avatars/luna/portrait-birthday.webp", "/avatars/luna/portrait-sm-birthday.webp",
+  "/avatars/nico/portrait-birthday.webp", "/avatars/nico/portrait-sm-birthday.webp",
+];
 const FETCH_TIMEOUT_MS = 8000;
 // Four downloads sharing a 512 kbit/s connection can take 33s for the largest script.
 const PRECACHE_CONCURRENCY = 4;

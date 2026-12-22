@@ -9472,6 +9472,8 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       value: I18n.t(window.Companion.seasonalPortraitsEnabled() ? "soundOn" : "soundOff"),
       group: app,
     }] : []),
+    window.TherapyProfile.row("birthday-celebration", app),
+    window.TherapyProfile.row("profile", account),
   ];
   if (window.AppUpdate?.isAvailable()) {
     options.unshift({
@@ -9557,6 +9559,10 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
   if (choice === "debug") { await launch("debug", openDebugNoticesSheet, { isSubSheet: true }); return; }
   if (choice === "seasonal-portraits") {
     await launch("seasonal-portraits", openSeasonalPortraitsSheet, { isSubSheet: true });
+    return;
+  }
+  if (window.TherapyProfile.isControl(choice)) {
+    await launch(choice, () => window.TherapyProfile.choose(choice), { isSubSheet: choice !== "profile" });
     return;
   }
   if (window.ConversationSettings.isControl?.(choice)) {

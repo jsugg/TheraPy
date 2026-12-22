@@ -8233,6 +8233,8 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       label: I18n.t("seasonalPortraits"),
       value: I18n.t(window.Companion.seasonalPortraitsEnabled() ? "soundOn" : "soundOff"),
     }] : []),
+    window.TherapyProfile.row("birthday-celebration"),
+    window.TherapyProfile.row("profile"),
   ];
   if (window.AppUpdate?.isAvailable()) {
     options.unshift({
@@ -8282,6 +8284,10 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
   if (choice === "sound") { await launch("sound", openRecordingSoundSheet, { isSubSheet: true }); return; }
   if (choice === "seasonal-portraits") {
     await launch("seasonal-portraits", openSeasonalPortraitsSheet, { isSubSheet: true });
+    return;
+  }
+  if (window.TherapyProfile.isControl(choice)) {
+    await launch(choice, () => window.TherapyProfile.choose(choice), { isSubSheet: choice !== "profile" });
     return;
   }
   if (window.ConversationSettings.isControl?.(choice)) {

@@ -12,6 +12,7 @@ from pydantic import (
     model_validator,
 )
 
+from therapy.dialogue.profile import clean_name, parse_birthday
 from therapy.dialogue.styles import ConversationStyle
 
 
@@ -239,6 +240,24 @@ class TimezoneReport(APIRequest):
         pattern=r"^[A-Za-z][A-Za-z0-9+_\-]*(?:/[A-Za-z0-9+_\-]+)*$",
     )
     action: Literal["detect", "accept", "decline"] = "detect"
+
+
+class ProfilePatch(APIRequest):
+    """The answers being saved; an absent one keeps what it had."""
+
+    name: str | None = None
+    birthday: str | None = None
+    celebrate: StrictBool | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _clean_name(cls, value: str | None) -> str | None:
+        return None if value is None else clean_name(value)
+
+    @field_validator("birthday")
+    @classmethod
+    def _possible_birthday(cls, value: str | None) -> str | None:
+        return None if value is None else parse_birthday(value).isoformat()
 
 
 class ClientTelemetryEvent(APIRequest):

@@ -30,6 +30,7 @@ from contextlib import (
 )
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import UTC, date, datetime
 from functools import lru_cache, partial, wraps
 from hashlib import sha256
 from pathlib import Path
@@ -146,6 +147,7 @@ from therapy.dialogue.policy import (
     request_crisis_country,
     select_crisis_resources,
 )
+from therapy.dialogue.profile import birthday_week
 from therapy.dialogue.styles import CONVERSATION_STYLES
 from therapy.extensions import (
     ExtensionAsset,
@@ -224,6 +226,7 @@ from therapy.server.schemas import (
     MemoryTranslation,
     ObservationReview,
     ProactivityChannelPatch,
+    ProfilePatch,
     PushSubscriptionRequest,
     RenameSessionRequest,
     ResearchBlockCorrection,
@@ -6429,6 +6432,31 @@ def set_conversation_style(body: ConversationStylePut) -> dict[str, object]:
     account = current_account.get()
     owner = account.account_id if account else DEFAULT_ACCOUNT_ID
     return {**_preferences(store), **_supported(store, owner)}
+
+
+@app.get("/api/profile")
+def get_profile() -> dict[str, object]:
+    """What the person likes to be called, their birthday, and their next birthday week."""
+    store = _store()
+    profile, zone = store.get_profile(), store.person_zone()
+    return {
+        "name": profile.name,
+        "birthday": profile.birthday.isoformat() if profile.birthday else None,
+        "celebrate": profile.celebrate,
+        "timezone": zone.key,
+        "birthday_week": birthday_week(profile.birthday, zone, datetime.now(UTC))
+        if profile.birthday and profile.celebrate else None,
+    }
+
+
+@app.patch("/api/profile")
+def set_profile(body: ProfilePatch) -> dict[str, object]:
+    _store().set_profile(
+        name=body.name,
+        birthday=date.fromisoformat(body.birthday) if body.birthday else None,
+        celebrate=body.celebrate,
+    )
+    return get_profile()
 
 
 @app.get("/api/crisis-resources")
