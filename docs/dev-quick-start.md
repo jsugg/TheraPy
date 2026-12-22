@@ -272,6 +272,11 @@ Things that are easy to get wrong:
 - **Do not hand a bare node id to `pytest` directly.** The marker is applied by folder, so an
   unmarked selection is silently deselected and pytest exits **0 having run nothing**. Go
   through the Make target.
+- **CI runs the `dom` half on every pull request**, in two lanes: `realtime_audio` tests one at
+  a time, the rest in parallel. A test that measures sound or milliseconds and fails only under
+  load belongs in `_REALTIME_AUDIO_FILES` (`tests/suites/dom/conftest.py`). A test that fails
+  for a reason nobody can fix now goes in `tests/suites/dom/known_failures.py` with that reason,
+  and fails the lane as soon as it passes.
 - **Tests stay on this host.** `tests/conftest.py` removes every `ANTHROPIC_*`, `OPENAI_*`
   and `OPENROUTER_*` variable, points the Anthropic client at a closed local port, and fails
   any test that connects to an address this machine does not own. A cold test cache still
