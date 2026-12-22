@@ -39,7 +39,7 @@ A press made before the microphone was open again waited for it and was discarde
 
 ## 2026-12-22 — The browser offered saved passwords for the PIN
 
-The PIN was typed into a password field. Chrome on Android covered the lock screen with "Use saved password?" and asked to save the PIN after every unlock; `autocomplete="off"` does not stop it. `test_the_pin_is_not_offered_to_password_managers.py` allows no password field on the lock screen and checks that the digits stay hidden. In review, unlock on an Android phone that has saved passwords.
+The PIN was typed into a password field. Chrome on Android covered the lock screen with "Use saved password?" and asked to save the PIN after every unlock; `autocomplete="off"` does not stop it. `test_the_pin_is_not_offered_to_password_managers.py` allows no password field on the lock screen and checks that the digits stay hidden. In review, unlock on an Android phone that has saved passwords. The first fix also took the password field from iPhones, where Face ID fills in a saved PIN through it, so the PIN had to be typed again; `test_an_iphone_can_still_fill_in_a_saved_pin_with_face_id` keeps it there.
 
 ## 2026-12-22 — The microphone stayed dead after leaving the app on an iPhone
 
