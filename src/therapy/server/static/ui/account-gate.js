@@ -227,7 +227,7 @@
       later: "Agora não",
       device_title: "Usar sua digital ou seu rosto neste dispositivo?",
       device_body:
-        "O TheraPy vai pedir ao abrir o app ou ao voltar a ele depois de alguns minutos. Seu PIN continua funcionando.",
+        "O TheraPy vai pedir isso ao abrir o app ou ao voltar a ele depois de alguns minutos. Seu PIN continua funcionando.",
       here_title: "Escolha como desbloquear neste dispositivo",
       here_body:
         "O TheraPy bloqueia ao abrir o app ou ao voltar a ele depois de alguns minutos. Sem uma escolha aqui, você entra de novo a cada vez.",
