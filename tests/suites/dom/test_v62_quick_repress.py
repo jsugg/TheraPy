@@ -14,7 +14,6 @@ These tests drive the shipped v62 page with real pointer events on `#mic` and a
 from __future__ import annotations
 
 import json
-import math
 from typing import Final, cast
 
 import pytest
@@ -26,8 +25,8 @@ from tests.suites.dom.harness import (
     AppHarness,
 )
 from tests.suites.dom.ramp_microphone import (
+    CUT_SAMPLES,
     FRAME_SAMPLES,
-    MARGIN_SAMPLES,
     RAMP_MICROPHONE,
     WAIT_MS,
     go_live,
@@ -35,6 +34,7 @@ from tests.suites.dom.ramp_microphone import (
     open_ramp_microphone,
     ramp_span,
     wait_for_phase,
+    whole_from,
     wire_turn_order,
     wire_turns,
 )
@@ -53,6 +53,7 @@ pytestmark = pytest.mark.dom
 
 _GAP_MS: Final = 50
 _WORKLET_BATCH_SAMPLES: Final = 2_048
+_RENDER_QUANTUM: Final = 128
 _CLOCK_WIDTH_LIMIT_US: Final = 100_000
 _CLOCK_MIN_FRAME_US: Final = 10_000
 _KEPT_TURNS: Final = "() => window.__kept.filter((effect) => ['draft', 'overlap'].includes(effect.type)).length"
@@ -149,7 +150,8 @@ _QUICK_REPRESS_SCRIPT: Final = """async ({ firstAction, gapMs }) => {
 _ON_THE_FEED: Final = """(marks) => {
   const input = window.__gapFreeInput;
   const lowerUs = Math.max(...window.__captureLedger.workers.flatMap(({commands}) => commands
-    .filter(({cmd}) => cmd === "evidence").map(({lowerUs}) => lowerUs)));
+    .filter(({cmd, lowerUs}) => cmd === "native-relay-clock" && lowerUs !== null).map(({lowerUs}) => lowerUs)));
+  if (!Number.isFinite(lowerUs)) throw new Error("the relay asked for no page clock");
   const out = {...marks, feed: {frames: input.frames, phase: input.phase, breaks: input.breaks, lowerUs}};
   for (const [key, atUs] of Object.entries(marks.at)) {
     out[key] = input.phase + Math.floor((atUs - lowerUs - input.anchor) * input.rate / 1e6);
@@ -218,8 +220,11 @@ def _assert_turn_whole(
     sealed_report: dict[str, object] | None,
     label: str,
     evidence: str,
+    *,
+    opens_microphone: bool = False,
+    previous_last: int | None = None,
 ) -> tuple[int, int]:
-    first, last, unbroken = ramp_span(pcm)
+    first, last, _ = ramp_span(pcm)
     assert first > 0, f"{label} had no ramp audio: {evidence}"
     assert last > 0, f"{label} had no ramp audio: {evidence}"
     if kind == "worklet":
@@ -231,17 +236,17 @@ def _assert_turn_whole(
         assert first <= press_idx + _WORKLET_BATCH_SAMPLES, f"{label} missed press on worklet: {evidence}"
         assert last >= release_idx - _WORKLET_BATCH_SAMPLES, f"{label} lost tail on worklet: {evidence}"
     else:
-        assert unbroken is True, f"{label} has a hole: {evidence}"
-        assert first <= press_idx, f"{label} lost audio after press: {evidence}"
-        assert isinstance(sealed_report, dict), f"{label} missing sealed report: {evidence}"
-        width = cast("int", sealed_report["width"])
-        rate = cast("int", sealed_report["rate"])
-        first_dur = cast("int", sealed_report["sourceFirstDurationUs"])
-        bound_us = _CLOCK_WIDTH_LIMIT_US - max(_CLOCK_MIN_FRAME_US, first_dur)
-        assert 0 <= width <= bound_us, f"{label} width {width} > {bound_us}: {evidence}"
-        floor = release_idx - math.ceil(width * rate / 1_000_000)
-        assert last >= floor, f"{label} lost audio before release: {evidence}"
-        assert last <= release_idx + MARGIN_SAMPLES + FRAME_SAMPLES, (
+        # The ramp is 1-based. The first sample after a press at N is N + 1. A press that opens
+        # the microphone hears it from the next frame on.
+        opening = FRAME_SAMPLES if opens_microphone else 0
+        if previous_last is not None and first == previous_last + 1:
+            # The turns meet: the block that holds the press went to the one before.
+            opening = _RENDER_QUANTUM
+        assert first <= press_idx + 1 + opening, f"{label} lost audio after press: {evidence}"
+        assert whole_from(pcm, max(first, press_idx + 1 + opening)), f"{label} has a hole: {evidence}"
+        assert sealed_report is not None, f"{label} missing sealed report: {evidence}"
+        assert last >= release_idx, f"{label} lost audio before release: {evidence}"
+        assert last <= release_idx + CUT_SAMPLES, (
             f"{label} ran past release by more than margin: {evidence}"
         )
     return first, last
@@ -253,21 +258,13 @@ def test_quick_repress_50ms_after_cancel_sends_second_turn_whole(app: AppHarness
     _cancel_then_repress(app, producer, _GAP_MS)
 
 
-_DISABLED_TRACK_ZEROS: Final = pytest.mark.xfail(
-    strict=False,
-    reason="worklet: between the cancel and the re-press the ledger signals capture-live false and "
-    "the page disables the track; the turn's opening can start before the re-enable and carry "
-    "those zeros, which the ruled worklet bound does not admit (report section 18)",
-)
-
-
 @pytest.mark.parametrize(
     ("producer", "gap_ms"),
     [
         pytest.param("mstp", 0, marks=MSTP_WITH_WORKLET_TWIN),
         pytest.param("mstp", 10, marks=MSTP_WITH_WORKLET_TWIN),
         ("worklet", 0),
-        pytest.param("worklet", 10, marks=_DISABLED_TRACK_ZEROS),
+        ("worklet", 10),
     ],
 )
 def test_a_repress_within_the_clock_width_of_a_cancel_sends_its_turn_whole(
@@ -337,6 +334,7 @@ def _cancel_then_repress(app: AppHarness, producer: str, gap_ms: int) -> None:
         sealed[0] if sealed else None,
         "turn 2",
         evidence,
+        opens_microphone=True,
     )
 
 
@@ -422,6 +420,7 @@ def test_quick_repress_50ms_after_release_sends_both_turns_whole(app: AppHarness
         sealed[0] if len(sealed) > 0 else None,
         "turn 1",
         evidence,
+        opens_microphone=True,
     )
     first2, _ = _assert_turn_whole(
         kind,
@@ -431,6 +430,7 @@ def test_quick_repress_50ms_after_release_sends_both_turns_whole(app: AppHarness
         sealed[1] if len(sealed) > 1 else None,
         "turn 2",
         evidence,
+        previous_last=last1,
     )
     assert last1 < first2, f"turn 2 overlaps turn 1 on wire: {evidence}"
 

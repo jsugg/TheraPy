@@ -178,11 +178,16 @@ def test_a_toast_is_one_flat_line_that_leaves_the_mic_free(
     assert not found["overlap"], "the toast covers the mic"
 
 
+def _open_voice_timing(page: Page) -> None:
+    page.click("#more")
+    page.locator('.sheet.show .opt[data-id="voice"]').click()
+    page.locator('.sheet.show .opt[data-id="patient"]').wait_for(state="visible")
+
+
 def test_a_choice_sheet_marks_and_focuses_the_current_choice(app: AppHarness) -> None:
     page = app.page
     page.set_viewport_size({"width": 360, "height": 800})
-    page.evaluate("() => { openVoiceTimingSheet(); }")
-    page.locator(".sheet.show").wait_for(state="visible")
+    _open_voice_timing(page)
     found = page.evaluate(
         """() => {
           const checked = document.querySelector('.sheet .opt[aria-checked="true"]');
@@ -204,8 +209,7 @@ def test_a_choice_sheet_marks_and_focuses_the_current_choice(app: AppHarness) ->
 def test_a_desktop_sheet_is_a_card_over_the_conversation(app: AppHarness) -> None:
     page = app.page
     page.set_viewport_size({"width": 1280, "height": 800})
-    page.evaluate("() => { openVoiceTimingSheet(); }")
-    page.locator(".sheet.show").wait_for(state="visible")
+    _open_voice_timing(page)
     page.wait_for_timeout(600)
     found = page.evaluate(
         """() => {
@@ -481,8 +485,7 @@ def test_banners_and_search_use_defined_tokens(
 
 def test_sheet_descriptions_meet_aa_on_their_option(app: AppHarness) -> None:
     page = app.page
-    page.evaluate("() => { openVoiceTimingSheet(); }")
-    page.locator(".sheet.show").wait_for(state="visible")
+    _open_voice_timing(page)
     ratios = page.evaluate(
         _CONTRAST.replace("el.closest('.msg')", "el.closest('.opt')"), ".sheet .opt .od"
     )
@@ -808,8 +811,7 @@ def test_sign_in_sets_body_type_and_a_divided_or(static_page: Page) -> None:
 
 def test_the_current_choice_is_marked_without_focus(app: AppHarness) -> None:
     page = app.page
-    page.evaluate("() => { openVoiceTimingSheet(); }")
-    page.locator(".sheet.show").wait_for(state="visible")
+    _open_voice_timing(page)
     fills = page.evaluate(
         """() => { document.activeElement.blur();
           return [...document.querySelectorAll('.sheet .opt:not(.ghost)')].map((o) =>
@@ -1710,9 +1712,8 @@ def test_the_memory_count_asks_for_what_the_button_asks_for(app: AppHarness) -> 
 def test_voice_timing_names_the_mic_not_the_halo(app: AppHarness, locale: str) -> None:
     page = app.page
     page.evaluate(f"window.I18n.setLocale('{locale}')")
-    page.evaluate("() => { openVoiceTimingSheet(); }")
+    _open_voice_timing(page)
     sheet = page.locator(".sheet.show")
-    sheet.wait_for(state="visible")
     assert "halo" not in sheet.inner_text().lower()
 
 

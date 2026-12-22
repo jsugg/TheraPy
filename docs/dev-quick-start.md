@@ -272,6 +272,14 @@ Things that are easy to get wrong:
 - **Do not hand a bare node id to `pytest` directly.** The marker is applied by folder, so an
   unmarked selection is silently deselected and pytest exits **0 having run nothing**. Go
   through the Make target.
+- **CI runs the `dom` half on every pull request**, one test at a time in nine shards. Here most
+  of it runs in parallel. A test that measures sound or milliseconds and fails only under load
+  belongs in `_REALTIME_AUDIO_FILES` (`tests/suites/dom/conftest.py`), which runs alone. A test
+  that fails for a reason nobody can fix now goes in `tests/suites/dom/known_failures.py` with
+  that reason, and fails CI as soon as it passes.
+- **A sound test can be void.** When the machine starves the ramp microphone, and an independent
+  consumer of it heard the gap, the failure reads `VOID_STIMULUS` and the run exits 98. Run that
+  test again. CI does so once. A gap only the page has is a failure.
 - **Tests stay on this host.** `tests/conftest.py` removes every `ANTHROPIC_*`, `OPENAI_*`
   and `OPENROUTER_*` variable, points the Anthropic client at a closed local port, and fails
   any test that connects to an address this machine does not own. A cold test cache still
@@ -289,7 +297,7 @@ Things that are easy to get wrong:
 | `make gates` | definition-of-done + security baseline |
 | `make preflight` | quiet-host pre-flight only: Ollama up, no competing GUI, no gate already running |
 | `make gate` | **the canonical 3x gate** — `preflight`, then 3x `make e2e` and 3x `make test` back to back. A flaky lane cannot pass it by being re-run, which is the whole point; expect it to take a long time |
-| `make check` | **lint + typecheck + gates + coverage** — the pre-push gate (see [§11](#11-contributor-checklist-runnable)) |
+| `make check` | **lint + typecheck + gates + coverage** in the container (see [§11](#11-contributor-checklist-runnable)). The pre-push hook runs only lint and types, and CI runs the tests |
 | `make hooks` | install the repo git hooks (`.githooks`) into your clone |
 
 **Emulator + standalone verifiers**
@@ -552,7 +560,7 @@ new one.
 
 Each item maps to a real command — don't eyeball it:
 
-- [ ] **`make check`** passes — lint + Pyright + suite w/ coverage floor (the pre-push gate)
+- [ ] **`make check`** passes — lint + Pyright + suite w/ coverage floor, or a green CI run
 - [ ] **`make e2e`** passes (if you touched voice/UI/transport)
 - [ ] Voice loop verified — `docker compose exec therapy uv run --no-dev python tests/scripts/verify_voice_text_loop.py`
 - [ ] Memory continuity verified — `docker compose exec therapy uv run --no-dev python tests/scripts/verify_memory_continuity.py`

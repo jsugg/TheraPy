@@ -51,6 +51,9 @@ The PIN was typed into a password field. Chrome on Android covered the lock scre
 ## 2026-12-22 — The microphone stayed dead after leaving the app on an iPhone
 
 iOS stops the audio engine while the app is away and starts it again only when a touch ends. Coming back opened the microphone again while the engine was still stopped. The engine then started with a new clock, the microphone stayed on the old one, its sound was ignored, and every press failed until the app was closed. In `test_a_microphone_that_delivers_nothing_is_opened_again.py` stop the engine while the app is covered, touch the screen, talk, and find every sample of the next press; do the same with an engine that never starts. Review anything opened on returning to the app against an audio engine that starts later than it.
+## 2026-12-22 — The browser tests ran in no CI job
+
+183 of 3,754 browser tests had been failing on main without anybody seeing it, and the pre-push hook that ran them took hours, so everybody bypassed it. Most had fallen behind the client. Five described real defects: a hold released before the microphone came back kept recording, a hold kept through its return was lost, a turn stayed on "sending", a reload restarted the deadline of a waiting message, and the desktop menu scrolled. CI now runs every browser test and requires them. In review, run a changed screen's browser tests and read `known_failures.py`: a new entry needs a reason that is not "flaky".
 
 ## 2026-12-22 — Recording after the button was let go
 

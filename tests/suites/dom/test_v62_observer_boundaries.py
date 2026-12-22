@@ -79,7 +79,7 @@ def test_pagehide_cannot_pass_after_its_deadline(static_page: Page, synchronous:
           Object.defineProperty(performance, 'now', {value: () => window.__fakeNow});
           window.__voiceLifecycleSnapshot = () => ({
             workers: [{terminateCalls: synchronous || window.__fakeNow > 0 ? 1 : 0}],
-            peers: [], channels: [], contexts: [], v62: null,
+            peers: [], channels: [], contexts: [], generators: [], v62: null,
           });
           if (synchronous) window.addEventListener('pagehide', () => {window.__fakeNow = 2001});
           else window.setTimeout = callback => { window.__fakeNow = 2001; callback(); };
