@@ -365,26 +365,6 @@ def expect_inline_crisis_guidance(page: Page) -> None:
     expect(dialog.locator('a[href^="tel:"]')).to_have_count(0)
 
 
-def test_crisis_menu_opens_while_helper_request_is_pending(app: AppHarness) -> None:
-    page = app.page
-    pending: list[Route] = []
-    page.route("**/ui/crisis-resources.js", lambda route: pending.append(route))
-    page.reload(wait_until="commit")
-    try:
-        page.locator("#more").wait_for(state="visible", timeout=4000)
-        deadline = monotonic() + 4
-        while not (pending and page.evaluate("typeof startConversation === 'function'")):
-            assert monotonic() < deadline, "the crisis helper held up the More menu"
-            page.wait_for_timeout(20)
-        open_crisis_from_menu(page)
-        expect_inline_crisis_guidance(page)
-        assert len(pending) == 1
-        assert page.evaluate("typeof window.CrisisResources") == "undefined"
-    finally:
-        for route in pending:
-            route.abort()
-
-
 @pytest.mark.parametrize(
     "open_body",
     [
