@@ -17,6 +17,18 @@ def test_native_source_marker() -> None:
 
 
 @pytest.mark.dom
+def test_native_frame_marker() -> None:
+    runner = Path(__file__).with_name("capture_native_frame_marker.mjs")
+    result = subprocess.run(
+        ["nice", "-n", "10", "node", "--test", str(runner)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.dom
 def test_native_ended_replacement() -> None:
     runner = Path(__file__).with_name("capture_native_ended_replacement.mjs")
     result = subprocess.run(
