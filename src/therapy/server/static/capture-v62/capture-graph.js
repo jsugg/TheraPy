@@ -179,6 +179,9 @@ export class CaptureGraph {
           this.#render.node?.port.postMessage({clockEpoch: epoch});
           this.#render.needsEpoch = false;
           if (this.#source?.track?.readyState === "live" && !this.#parked) {
+            // A microphone opened while the engine was stopped is on the old clock: its sound would be ignored.
+            if (!this.#source.ended) this.#endSource(false);
+            for (const id of this.#sources.keys()) this.#stopClone(id, true);
             try {
               this.attach(new MediaStream([this.#source.track]));
             } catch {

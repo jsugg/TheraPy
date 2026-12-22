@@ -4710,7 +4710,7 @@ const CAPTURE_STOP_WATCHDOG_MS = 13_000;
 const RENDER_TAIL_MS = 100;
 
 const coldLedgerMicrophone = {
-  shouldWait: () => !voiceCaptureWasLive && !hangUpInProgress(),
+  shouldWait: () => (!voiceCaptureWasLive || captureEngineStopped()) && !hangUpInProgress(),
   reserveTimeout: () => Turn.reserveCaptureFailure?.(),
   start() {
     window.Companion?.setMicrophoneNotice?.("starting");
@@ -4733,6 +4733,7 @@ const coldLedgerMicrophone = {
     } else if (outcome === "not-recorded") {
       if (held) Turn.captureFailed();
       window.Companion?.setMicrophoneNotice?.("not-ready");
+      replaceStoppedCaptureEngine();
     } else {
       window.Companion?.setMicrophoneNotice?.(null, "starting");
     }
@@ -5021,6 +5022,7 @@ function handleCaptureGraphFailure(graph, reason) {
     if (graph.kind === "mstp") pinWorkletCapture();
     if (active) {
       if (reason === "mstp_attach_error") holdColdPressForRebuild(graph);
+      if (reason === "startup_timeout") dropSilentMicrophone();
       retireNativeCapture({failed: true});
       captureActiveGraphRecoveryPending = true;
       captureUnavailable = true;
@@ -5064,6 +5066,31 @@ function handleCaptureGraphFailure(graph, reason) {
   if (standby) captureStandbyGraph = null;
   syncCaptureGraphGlobals();
   prepareStandbyWhenQuiet();
+}
+
+// After the app was away, iOS can leave a microphone that says it is live and delivers nothing.
+// Offered to the next graph it would fail that one too, so a new one is opened.
+function dropSilentMicrophone() {
+  if (!micTrack) return;
+  cancelVoiceMicrophoneRequest();
+  micTrack.stop();
+  micTrack = null;
+  stopMicLevel();
+  if (micSenderRoute) void queueMicSenderTrack(micSenderRoute, null).catch(() => {});
+  queueMicrotask(() => {
+    if (voiceMicrophoneEnabled && !micTrack && !hangUpInProgress()) void requestVoiceMicrophone();
+  });
+}
+
+// For the button that offers to try again: everything is opened anew inside the tap.
+function restartMicrophone() {
+  cancelVoiceMicrophoneRequest();
+  micTrack?.stop();
+  micTrack = null;
+  stopMicLevel();
+  teardownAudioCapture({closeGraph: true, closeStandby: true});
+  void prepareStandbyCaptureGraph();
+  return startVoiceInput();
 }
 
 function prepareStandbyCaptureGraph() {
@@ -5367,6 +5394,33 @@ async function restoreCaptureGraphWhenQuiet() {
   captureUnavailable = false;
   resumeAudioCaptureGraph();
   resumeRequestedAudioCapture();
+}
+
+// A press made while the engine is stopped waits for its first sound: when the engine starts
+// again its clock starts anew, and a press placed on the old one would be sent empty.
+function captureEngineStopped() {
+  const context = captureGraph?.ledger?.renderContext;
+  return !!context && context.state !== "running";
+}
+
+// The finished touch asked the engine to start. One still stopped after this long does not come
+// back, so the next press gets a new engine and a new microphone.
+const CAPTURE_ENGINE_START_MS = 1_500;
+
+function replaceStoppedCaptureEngine() {
+  const graph = captureGraph;
+  if (!captureEngineStopped()) return;
+  setTimeout(() => {
+    if (graph === captureGraph && captureEngineStopped()) handleCaptureGraphFailure(graph, "startup_timeout");
+  }, CAPTURE_ENGINE_START_MS);
+}
+
+// iOS stops the audio engine while the app is away and starts it again only when a touch ends.
+for (const type of ["pointerup", "touchend", "keyup"]) {
+  document.addEventListener(type, () => {
+    captureGraph?.resume?.();
+    captureStandbyGraph?.resume?.();
+  }, {capture: true, passive: true});
 }
 
 function resumeAudioCaptureGraph() {

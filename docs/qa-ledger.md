@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-22 — The microphone stayed dead after leaving the app on an iPhone
+
+iOS stops the audio engine while the app is away and starts it again only when a touch ends. Coming back opened the microphone again while the engine was still stopped. The engine then started with a new clock, the microphone stayed on the old one, its sound was ignored, and every press failed until the app was closed. In `test_a_microphone_that_delivers_nothing_is_opened_again.py` stop the engine while the app is covered, touch the screen, talk, and find every sample of the next press; do the same with an engine that never starts. Review anything opened on returning to the app against an audio engine that starts later than it.
+
 ## 2026-12-22 — Recording after the button was let go
 
 Unlocking the app reopens the microphone. A press and release that finished before it was back had no place on the clock, so on Safari and Firefox the next 8 to 11 seconds were recorded and sent as that message. On Chrome a button still held lost its message. In `test_a_hold_released_before_the_microphone_returns_records_nothing.py` delay the microphone after an unlock and compare the sent samples with what was said before and after the release, on both capture paths. Review every press against a microphone that arrives later than the release.
