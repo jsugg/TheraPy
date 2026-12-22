@@ -25,7 +25,7 @@ from tests.utils.capture_boundary_probe import (
     CAPTURE_BOUNDARY_PROBE as CAPTURE_BOUNDARY_PROBE,
 )
 from tests.utils.ramp_clips import (
-    SOURCE_BUFFER_SAMPLES,
+    STARTUP_WINDOW_SAMPLES,
     locate_with_whole_buffer_inserts,
     ramp_wav,
     startup_oracle,
@@ -45,7 +45,6 @@ pytestmark = pytest.mark.dom
 _ARTIFACT_ROOT = Path(__file__).parents[3] / ".e2e-tmp"
 _WAIT_MS = 15_000
 _GAP_SAMPLES = 1_600
-_RENDER_QUANTUM = 128
 # Never-zero index ramps: a lost prefix sample cannot hide inside a zero lead.
 _RAMP_A_SAMPLES = 16_000
 _RAMP_B_SAMPLES = 8_064
@@ -390,10 +389,10 @@ def _speech_onset_oracle(
     """A speech arm on the track processor (lead RCA: upstream onset).
 
     Push-to-talk opens the microphone at the press, so the capture may begin into
-    the stimulus: by up to one source buffer, one render quantum of the relay and,
-    from cold, the press-to-attach latency. It passes when the run holds
-    `expected[k:]` exactly, with nothing dropped or inserted, `expected[:k]` is all
-    silence, and `k` is within that bound.
+    the stimulus: within the start-up window the ramp arms allow and, from cold,
+    the press-to-attach latency. It passes when the run holds `expected[k:]`
+    exactly, with nothing dropped or inserted, `expected[:k]` is all silence, and
+    `k` is within that bound.
     """
     exact = _dict(
         json.loads(artifact.read_text(encoding="utf-8"))["exact_audio"], "exact audio"
@@ -412,7 +411,7 @@ def _speech_onset_oracle(
     source_created_ms = _event_ms(boundary, "source-created", sourceId=source_id)
     pointerdown_ms = _event_ms(boundary, "mic-pointerdown-dispatched")
     attach_ms = max(0.0, source_created_ms - pointerdown_ms)
-    bound = SOURCE_BUFFER_SAMPLES + _RENDER_QUANTUM + math.ceil(attach_ms * 16)
+    bound = STARTUP_WINDOW_SAMPLES + math.ceil(attach_ms * 16)
     checks = {
         "producer_is_mstp": capture_kind == "mstp",
         "exact_after_k": k is not None,

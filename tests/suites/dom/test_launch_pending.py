@@ -72,11 +72,27 @@ def test_launch_during_account_check(static_page: Page, width: int, reduced: boo
     glow = page.evaluate_handle("""() => document.getAnimations().find(a => a.animationName === 'launch-glow')""")
     assert len(held) == 1
     locked = width == 414
+    # Timed on the page's own frames: a runner may take a while to look.
+    page.evaluate("""() => {
+      const launch = document.querySelector(".launch");
+      window.launchLeftMs = new Promise((resolve) => {
+        new MutationObserver((_, observer) => {
+          observer.disconnect();
+          const readyAt = performance.now();
+          const look = (now) => getComputedStyle(launch).visibility === "hidden"
+            ? resolve(now - readyAt) : requestAnimationFrame(look);
+          requestAnimationFrame(look);
+        }).observe(launch, {attributeFilter: ["data-launch"]});
+      });
+    }""")
     held[0].fulfill(json={"mode": "required", "signed_in": True, "pin_set": True, "locked": locked})
     if not locked and not reduced:
         page.wait_for_function("TherapyAccountGate.settled")
         assert page.evaluate("glow => document.getAnimations().includes(glow)", glow)
-    expect(page.locator(".launch")).to_be_hidden(timeout=1000)
+    left_ms = page.evaluate("() => window.launchLeftMs")
+    print(f"LAUNCH_LEFT {left_ms:.0f} ms")
+    assert left_ms <= 1000
+    expect(page.locator(".launch")).to_be_hidden()
     if locked:
         expect(page.locator("#therapy-lock")).to_be_visible()
         expect(page.locator("#mic")).to_be_hidden()
