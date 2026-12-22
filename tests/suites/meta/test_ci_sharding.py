@@ -1285,62 +1285,44 @@ def test_a_model_takes_its_name_only_whole(tmp_path: Path) -> None:
     assert {path.name: path.read_bytes() for path in model.parent.iterdir()} == {"model.onnx": b"weights"}
 
 
-def test_ci_runs_every_browser_test_of_both_lanes() -> None:
+def test_ci_runs_every_browser_test_one_at_a_time() -> None:
     workflow = _ci_workflow()
-    env = cast(dict[str, object], workflow["env"])
     makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
     parallel = re.search(r'tests/suites/dom -m "(dom and [^"$]+)" -n 4 --dist loadfile', makefile)
     realtime = re.search(r"^REALTIME_AUDIO_MARKERS := (.+)$", makefile, re.M)
     assert parallel is not None
     assert realtime is not None
-    assert env["DOM_PARALLEL_MARKERS"] == parallel.group(1)
-    assert env["DOM_REALTIME_MARKERS"] == realtime.group(1)
+    markers = cast(dict[str, object], workflow["env"])["DOM_MARKERS"]
+    assert markers == parallel.group(1).replace(" and not realtime_audio", "")
+    assert markers == realtime.group(1).replace(" and realtime_audio", "")
 
-    jobs = cast(dict[str, dict[str, object]], workflow["jobs"])
-    dom_job = jobs["dom"]
+    dom_job = cast(dict[str, dict[str, object]], workflow["jobs"])["dom"]
     assert dom_job["needs"] == ["static"]
     assert dom_job["if"] == "needs.static.outputs.run_tests == 'true'"
     strategy = cast(dict[str, object], dom_job["strategy"])
     assert strategy["fail-fast"] is False
-    matrix = cast(dict[str, list[object]], strategy["matrix"])
-    assert matrix["lane"] == ["parallel"]
-    shards = {
-        "parallel": cast(list[int], matrix["shard"]),
-        "realtime": [
-            cast(int, entry["shard"]) for entry in cast(list[dict[str, object]], matrix["include"])
-            if entry["lane"] == "realtime"
-        ],
-    }
-    assert len(matrix["include"]) == len(shards["realtime"])
+    matrix = cast(dict[str, list[int]], strategy["matrix"])
+    shards = matrix["shard"]
+    assert matrix == {"shard": list(range(1, len(shards) + 1))}
 
     for job, command in (("static", "plan-all"), ("quality", "aggregate")):
         script = next(
             str(step["run"]) for step in _ci_steps(job)
             if f"ci_shard_tests.py {command}" in str(step.get("run")) and "suites/dom" in str(step["run"])
         )
-        commands = [part for part in script.split("uv run --locked ") if part]
-        assert len(commands) == 2
-        for lane, part in zip(("parallel", "realtime"), commands, strict=True):
-            assert f"--shards {len(shards[lane])} " in part
-            assert shards[lane] == list(range(1, len(shards[lane]) + 1))
-            assert f'-- tests/suites/dom -m "${{DOM_{lane.upper()}_MARKERS}}"' in part
-            assert f".local/ci-plan/{lane}" in part
+        assert f"--shards {len(shards)} " in script
+        assert '-- tests/suites/dom -m "${DOM_MARKERS}"' in script
+        assert ".local/ci-plan/dom" in script
 
     # The tests skip an engine that is not installed, so all three have to be.
     scripts = [str(step.get("run", "")) for step in _ci_steps("dom")]
     assert any("playwright install --with-deps chromium firefox webkit" in script for script in scripts)
     run_step = next(step for step in _ci_steps("dom") if "ci_shard_tests.py run" in str(step.get("run")))
-    run_env = cast(dict[str, object], run_step["env"])
-    assert run_env["MARKERS"] == (
-        "${{ matrix.lane == 'realtime' && env.DOM_REALTIME_MARKERS || env.DOM_PARALLEL_MARKERS }}"
-    )
-    assert run_env["WORKERS"] == "${{ matrix.lane == 'realtime' && '0' || '2' }}"
-    assert run_env["MANIFEST"] == ".local/ci-plan/${{ matrix.lane }}/manifest-${{ matrix.shard }}.json"
+    assert run_step["env"] == {"MANIFEST": ".local/ci-plan/dom/manifest-${{ matrix.shard }}.json"}
     run_script = str(run_step["run"])
-    for argument in (
-        '-m "${MARKERS}"', '-n "${WORKERS}"', '--manifest-files "${MANIFEST}"', '--ci-shard-file="${MANIFEST}"',
-    ):
+    for argument in ('-m "${DOM_MARKERS}"', '--manifest-files "${MANIFEST}"', '--ci-shard-file="${MANIFEST}"'):
         assert argument in run_script
+    assert not re.search(r"(^|\s)(-n|--numprocesses)\b", run_script)
 
 
 def test_every_known_browser_failure_names_a_test_and_a_reason() -> None:
@@ -1384,8 +1366,8 @@ def test_a_known_failure_that_passes_and_a_new_failure_both_fail(tmp_path: Path)
     }
 
 
-def test_a_parallel_shard_reports_its_whole_manifest(tmp_path: Path) -> None:
-    sample = tmp_path / "test_parallel.py"
+def test_a_browser_shard_reports_its_whole_manifest_and_keeps_other_timings(tmp_path: Path) -> None:
+    sample = tmp_path / "test_browser.py"
     sample.write_text(
         "import pytest\n"
         "@pytest.mark.parametrize('n', range(4))\n"
@@ -1406,7 +1388,7 @@ def test_a_parallel_shard_reports_its_whole_manifest(tmp_path: Path) -> None:
         res = subprocess.run(
             [
                 sys.executable, "-m", "pytest", str(sample),
-                "-p", "tests.utils.ci_shard_plugin", "-n", "2", "--dist", "loadfile",
+                "-p", "tests.utils.ci_shard_plugin",
                 f"--ci-shard-file={manifest}",
                 f"--ci-shard-report={artifacts / 'shard-report-1.json'}",
                 "-p", "no:cacheprovider", "-q",
