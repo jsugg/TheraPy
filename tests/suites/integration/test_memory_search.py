@@ -87,7 +87,7 @@ def test_it_finds_by_the_users_own_words_by_summary_and_by_day(
     {"from_date": "2026-12-01"}, {"query": "Aurora", "from_date": "2026-12-01"},
 ])
 def test_it_says_when_nothing_matches(
-    app: ContextAssembler, past: dict[str, str], arguments: dict[str, object]
+    app: ContextAssembler, past: dict[str, str], arguments: dict[str, Any]
 ) -> None:
     assert search(app, **arguments) == NOTHING
 
@@ -172,7 +172,7 @@ def _wire(
         }
         if not body.get("stream"):
             return httpx.Response(200, json={**message, "content": content, "stop_reason": stop})
-        events: list[dict[str, object]] = [
+        events: list[dict[str, Any]] = [
             {"type": "message_start", "message": {**message, "content": [], "stop_reason": None}}
         ]
         for index, block in enumerate(content):
