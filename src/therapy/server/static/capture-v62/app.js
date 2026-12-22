@@ -5021,6 +5021,7 @@ function handleCaptureGraphFailure(graph, reason) {
     if (graph.kind === "mstp") pinWorkletCapture();
     if (active) {
       if (reason === "mstp_attach_error") holdColdPressForRebuild(graph);
+      if (reason === "startup_timeout") dropSilentMicrophone();
       retireNativeCapture({failed: true});
       captureActiveGraphRecoveryPending = true;
       captureUnavailable = true;
@@ -5064,6 +5065,31 @@ function handleCaptureGraphFailure(graph, reason) {
   if (standby) captureStandbyGraph = null;
   syncCaptureGraphGlobals();
   prepareStandbyWhenQuiet();
+}
+
+// After the app was away, iOS can leave a microphone that says it is live and delivers nothing.
+// Offered to the next graph it would fail that one too, so a new one is opened.
+function dropSilentMicrophone() {
+  if (!micTrack) return;
+  cancelVoiceMicrophoneRequest();
+  micTrack.stop();
+  micTrack = null;
+  stopMicLevel();
+  if (micSenderRoute) void queueMicSenderTrack(micSenderRoute, null).catch(() => {});
+  queueMicrotask(() => {
+    if (voiceMicrophoneEnabled && !micTrack && !hangUpInProgress()) void requestVoiceMicrophone();
+  });
+}
+
+// For the button that offers to try again: everything is opened anew inside the tap.
+function restartMicrophone() {
+  cancelVoiceMicrophoneRequest();
+  micTrack?.stop();
+  micTrack = null;
+  stopMicLevel();
+  teardownAudioCapture({closeGraph: true, closeStandby: true});
+  void prepareStandbyCaptureGraph();
+  return startVoiceInput();
 }
 
 function prepareStandbyCaptureGraph() {
@@ -11915,8 +11941,9 @@ document.addEventListener("therapy:covered", () => {
   if (micSenderRoute) void queueMicSenderTrack(micSenderRoute, null).catch(() => {});
   micTrack.stop();
   micTrack = null;
-  // The next press waits for the microphone again.
-  voiceCaptureWasLive = false;
+  // The next press waits for the microphone again. The worklet's ledger already refuses sound to a
+  // press let go before it, and on iOS such a wait could last for ever.
+  if (window.__therapyCaptureKind !== "worklet") voiceCaptureWasLive = false;
   stopMicLevel();
 });
 
