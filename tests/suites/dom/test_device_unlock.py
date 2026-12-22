@@ -299,13 +299,13 @@ def test_a_request_left_open_gives_way_to_the_pin_and_is_not_repeated(device: De
 
 def test_the_request_waits_for_the_focus_and_for_the_crisis_resources(device: DeviceFactory) -> None:
     phone = _with_pin_and_reader(device())
-    phone.page.evaluate("() => { window.__focus(false); document.querySelector('#crisis-resources').showModal(); }")
+    phone.page.evaluate("() => document.querySelector('#crisis-resources').showModal()")
     phone.lock_after_being_away()
     expect(phone.page.locator(LOCK)).to_be_visible()
     phone.page.wait_for_timeout(500)
-    assert [ask["kind"] for ask in phone.asks()] == ["create"]
+    assert [ask["kind"] for ask in phone.asks()] == ["create"], "it asked over the crisis resources"
 
-    phone.page.evaluate("() => document.querySelector('#crisis-resources').close()")
+    phone.page.evaluate("() => { window.__focus(false); document.querySelector('#crisis-resources').close(); }")
     phone.page.wait_for_timeout(300)
     assert [ask["kind"] for ask in phone.asks()] == ["create"], "it asked a page without focus"
     phone.page.evaluate("() => window.__focus(true)")
