@@ -6282,23 +6282,6 @@ function notifyOwnerLeftServer(ownerPeer, pendingTurnIds = []) {
     method: "POST",
     keepalive: true,
   }).catch(() => {});
-  // Client-seen record of the owner-left attempt, to the test-hop probe server
-  // (:9099, adb-reversed, lives only in the e2e harness). Lets the next T2 run
-  // say from the CLIENT whether the signal was emitted.
-  try {
-    void fetch("http://localhost:9099/", {
-      method: "POST",
-      keepalive: true,
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        name: "owner_left_client",
-        phase: "owner-left",
-        pc: ownerPeer,
-      }),
-    }).catch(() => {});
-  } catch (_) {
-    /* best-effort probe */
-  }
 }
 
 function disconnectConversationForHiddenPage() {

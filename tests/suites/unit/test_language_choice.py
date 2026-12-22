@@ -9,6 +9,7 @@ from therapy.dialogue.language_choice import (
     preload_language_models,
     reply_language_override_effect,
 )
+from therapy.dialogue.policy import follow_words_note
 
 # --- dominant_language: word-level majority ---------------------------------
 
@@ -158,6 +159,17 @@ def test_short_fragments_never_flip_an_established_language() -> None:
     assert choice.note_phrase("Mejor sigamos hablando en español ahora.") == "es"
 
 
+@pytest.mark.parametrize(("ongoing", "text"), [
+    ("es", "Thanks."), ("pt", "Ok, thanks!"), ("pt", "Hey"), ("es", "Good night"), ("es", "Não."),
+    ("en", "Obrigado."), ("pt", "Gracias."), ("en", "Gracias."), ("en", "muriendo de sueño"), ("en", "Te sueño."),
+])
+def test_a_courtesy_or_a_quote_never_flips_an_ongoing_conversation(ongoing: str, text: str) -> None:
+    """The recogniser's label, or a typed message's, agrees with the words here, as it does in the app."""
+    for heard in ("en", "es", "pt", label_language(text, "") or None):
+        choice = ReplyLanguage(initial=ongoing, established=True)
+        assert choice.note_phrase(text, heard) == ongoing, heard
+
+
 def test_first_phrase_adopts_the_greeting_language() -> None:
     # Cold start: "¡Hola! ¿Cómo estás?" is only three words — the hysteresis
     # must not glue the session to the English default (field test: Spanish
@@ -167,6 +179,106 @@ def test_first_phrase_adopts_the_greeting_language() -> None:
     # From then on the hysteresis applies as usual.
     assert choice.note_phrase("Te sueño.") == "es"
     assert choice.note_phrase("Actually, let me switch to English now.") == "en"
+
+
+_OPENINGS = {
+    "pt": [
+        "Oi", "Olá, Luna.", "Oi, Luna. Bom dia!", "E aí, Luna?", "Luna, tudo bem?", "Luna, está aí?", "Preciso falar.",
+        "Quero conversar.", "Estou triste.", "Tô mal hoje.", "Luna, quero desabafar.", "Vamos conversar?", "Que dia!",
+        "Luna, bora conversar.", "Luna, que saudade!", "Fala, Nico!", "Não dormi nada.", "Está tudo bem.", "Alô, Luna?",
+    ],
+    "es": [
+        "Hola", "Hola, Luna. ¡Buen día!", "Luna, ¿estás ahí?", "Necesito hablar.", "Estoy triste.", "No dormí nada.",
+        "Me acabo de despertar.", "Che, Luna.", "Está todo bien.", "¿Hablamos?", "Me peleé con mi mamá.", "¡Qué día!",
+    ],
+    "en": [
+        "Hi Luna", "Hello", "Luna, are you there?", "I'm sad.", "I'm scared.", "Luna, help me.", "Let's talk.",
+        "I'm nervous.", "So so.", "Morning, Nico.", "What a day!", "I need to talk.",
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    ("text", "language"), [(text, language) for language, said in _OPENINGS.items() for text in said]
+)
+@pytest.mark.parametrize("heard", ["en", "es", "pt", "it", None])
+@pytest.mark.parametrize("known", ["en", "es", "pt", None])
+def test_no_opening_is_given_a_wrong_language(
+    text: str, language: str, heard: str | None, known: str | None
+) -> None:
+    choice = ReplyLanguage()
+    choice.note_known_language(known)
+    told = choice.note_phrase(text, heard)
+    assert choice.unsure or told == language
+
+
+@pytest.mark.parametrize("known", ["es", None])
+def test_the_conversation_takes_the_language_the_model_answered_in(known: str | None) -> None:
+    choice = ReplyLanguage()
+    choice.note_known_language(known)
+    choice.note_phrase("E aí, Luna?", "es")
+    assert choice.unsure
+    assert choice.follow_words == follow_words_note(known)
+    choice.note_reply("pt")
+    assert choice.language == "pt"
+    assert not choice.unsure
+    assert choice.note_phrase("Tô mal.", "pt") == "pt"
+
+
+def test_an_unclear_message_wrongly_heard_does_not_change_an_ongoing_conversation() -> None:
+    choice = ReplyLanguage(initial="pt", established=True)
+    assert choice.note_phrase("E aí, Luna?", "es") == "pt"
+    assert choice.note_phrase("Vamos conversar?", "es") == "pt"
+
+
+@pytest.mark.parametrize("known", ["en", "es", "pt"])
+@pytest.mark.parametrize("heard", ["en", "es", "it", None])
+def test_a_companions_name_alone_follows_the_person_until_they_say_more(known: str, heard: str | None) -> None:
+    choice = ReplyLanguage()
+    choice.note_known_language(known)
+    assert choice.note_phrase("Luna?", heard) == known
+    assert not choice.unsure
+    assert choice.note_phrase("Hoje eu não dormi nada bem.", "pt") == "pt"
+
+
+def test_recent_conversations_say_more_than_the_language_of_the_app() -> None:
+    choice = ReplyLanguage()
+    choice.note_known_language("pt")
+    choice.note_known_language("es")
+    assert choice.note_phrase("Luna?") == "pt"
+
+
+def test_a_chosen_language_is_never_left_to_the_words() -> None:
+    choice = ReplyLanguage()
+    choice.set_pin("es")
+    assert choice.note_phrase("E aí, Luna?") == "es"
+    assert not choice.unsure
+
+
+def test_an_ongoing_conversation_switches_with_the_first_whole_sentence() -> None:
+    choice = ReplyLanguage(initial="en", established=True)
+    assert choice.note_phrase("Estou bem.", "pt") == "en"
+    assert choice.note_phrase("Estou bem, só um pouco cansada.", "pt") == "pt"
+
+
+@pytest.mark.parametrize("text", ["Ok", "…", "Sim", "E aí?"])
+def test_words_that_do_not_say_follow_what_the_person_is_known_to_use(text: str) -> None:
+    choice = ReplyLanguage()
+    choice.note_known_language("pt")
+    choice.note_known_language("en")
+    choice.note_known_language("it")
+    assert choice.note_phrase(text) == "pt"
+
+
+def test_what_the_person_is_known_to_use_never_outweighs_their_words() -> None:
+    for text, language in [("Good morning", "en"), ("I'm fine", "en"), ("Hola, ¿cómo estás?", "es")]:
+        choice = ReplyLanguage()
+        choice.note_known_language("pt")
+        told = choice.note_phrase(text)
+        assert choice.unsure or told == language
+        choice.note_reply(language)
+        choice.note_known_language("pt")
+        assert choice.language == language
 
 
 # --- reply_language_override_effect: connect/change replay ------------------
@@ -332,3 +444,4 @@ def test_code_switched_english_still_counts_against_the_spanish_or_portuguese_wo
 @pytest.mark.parametrize("current", ["en", "es", "pt"])
 def test_an_even_english_and_portuguese_mix_keeps_current(current: str) -> None:
     assert dominant_language("Hoje eu estou bem cansado, but I guess it's fine", current) == current
+

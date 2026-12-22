@@ -85,6 +85,11 @@ def persona_read_ids(persona_id: str) -> tuple[str, ...]:
     )
 
 
+def persona_names() -> frozenset[str]:
+    """Every name a companion answers to, in lower case."""
+    return frozenset({*(persona.name.lower() for persona in _REGISTRY.values()), *_ALIASES})
+
+
 def persona_for(persona_id: str | None) -> Persona:
     """Resolve an id to a persona, defaulting to Luna.
 

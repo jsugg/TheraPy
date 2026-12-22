@@ -89,6 +89,7 @@ from difflib import SequenceMatcher
 from enum import Enum
 from functools import cache, partial, wraps
 from pathlib import Path
+from statistics import median
 from time import time as _recovery_wall_time
 from types import CoroutineType, TracebackType
 from typing import (
@@ -240,6 +241,7 @@ from therapy.dialogue.language_choice import (
     dominant_language,
     label_language,
     reply_language_override_effect,
+    supported_language,
     utterance_language,
 )
 from therapy.dialogue.llm_transport import llm_request_scope
@@ -248,6 +250,7 @@ from therapy.dialogue.policy import (
     build_system_prompt,
     continuation_prompt_note,
     crisis_location_code,
+    is_reply_language_note,
     language_pin_note,
     language_switch_note,
     plain_text_reply_note,
@@ -1703,6 +1706,13 @@ def _is_memory_note(message: LLMContextMessage) -> bool:
     return isinstance(content, str) and content.startswith(MEMORY_MARKER)
 
 
+def _is_language_note(message: LLMContextMessage) -> bool:
+    return (
+        isinstance(message, dict) and message.get("role") == "system"
+        and is_reply_language_note(message.get("content"))
+    )
+
+
 async def _recall_note_within(
     deadline_s: float,
     recall: Callable[[], Awaitable[str | None]],
@@ -2717,6 +2727,15 @@ def tts_settings_for(
 #: Distinct from `_QUIET_PEAK_ABS`, which only words the unheard notice.
 _SILENT_CLIP_PEAK_ABS = 150
 
+#: Hands-free, a recording peaking 24 dB (a factor of 15.85) below the person's own
+#: recent ones is somebody or something else in the room. Field 2026-12-22: their
+#: speech peaked at 15,000-32,000 and once at 2,753; the room, at 1,264 and 864.
+_ROOM_SOUND_FACTOR = 15.85
+#: The person's level is the median peak of their latest recordings with words, for
+#: this long after each: one who has gone quiet for good is not shut out.
+_OWN_LEVEL_RECORDINGS = 5
+_OWN_LEVEL_KEPT_S = 300.0
+
 
 #: How many recordings are being turned into words right now, counted across
 #: every worker thread that might be doing it. Only the ones nothing has named
@@ -3413,8 +3432,12 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         on_decode_started: Callable[[str | None, str | None], None] | None = None,
         on_transcription_unavailable: Callable[[str | None, str | None], Awaitable[Frame | None]] | None = None,
         on_reply_ingress: Callable[[VoiceReplyRecovery, _DecodeBlockers], None] | None = None,
+        capture_mode_of: Callable[[str], str | None] | None = None,
     ) -> None:
         _initialize_whisper_service(self)
+        self._capture_mode_of = capture_mode_of
+        #: When each of the person's latest recordings with words was heard, and its peak.
+        self._own_peaks: deque[tuple[float, int]] = deque(maxlen=_OWN_LEVEL_RECORDINGS)
         self._current_language: str = initial_language
         self._language_established: bool = language_established
         self._pending_close_language_flip: str | None = None
@@ -3639,6 +3662,13 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         stops = tuple(stop for stop in self._decode_dependencies.values() if stop.ready_at(now) is None)
         return _DecodeBlockers(stops) if stops else None
 
+    def _is_sound_from_the_room(self, turn_id: str | None, peak: int) -> bool:
+        if turn_id is None or self._capture_mode_of is None or self._capture_mode_of(turn_id) != "hands_free":
+            return False
+        since = time.monotonic() - _OWN_LEVEL_KEPT_S
+        recent = [own for heard_at, own in self._own_peaks if heard_at > since]
+        return bool(recent) and peak * _ROOM_SOUND_FACTOR < median(recent)
+
     async def run_stt(self, audio: bytes) -> AsyncGenerator[_DecodedTurnTranscriptionFrame, None]:
         """Decode one segment, tracking it when the VAD handler blocks ingress."""
         remote = _uses_inference_service()
@@ -3708,7 +3738,12 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                     loudest = audio_float.max() if sample_count else 0.0
                     quietest = audio_float.min() if sample_count else 0.0
                     peak = round(max(float(loudest), -float(quietest)) * 32768)
-                    if peak < _SILENT_CLIP_PEAK_ABS:
+                    skipped = (
+                        "silent_clip" if peak < _SILENT_CLIP_PEAK_ABS
+                        else "room_sound" if self._is_sound_from_the_room(decoding_for_turn, peak)
+                        else None
+                    )
+                    if skipped is not None:
                         # Nothing to hear, so nothing is asked to listen: the
                         # recogniser has made words out of exact silence, and
                         # spent most of a minute doing it.
@@ -3725,7 +3760,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                             "voice.decode_skipped",
                             component="voice",
                             operation="recogniser",
-                            outcome="silent_clip",
+                            outcome=skipped,
                             count=sample_count,
                             peak_abs=peak,
                             turn_id=decoding_for_turn,
@@ -3786,6 +3821,9 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         label = label_language(text, fallback="")
         if label and not is_supported(label):
             detected = label
+        elif detected and not is_supported(detected):
+            # A short "Oi, Luna. Bom dia!" came back tagged Italian.
+            detected = supported_language(text) or detected
         used_redecode_fallback = False
         if genuine_foreign_speech(detected, text):
             # The user really is speaking a language TheraPy doesn't (the
@@ -3916,6 +3954,8 @@ class MultilingualWhisperSTTService(WhisperSTTService):
             1,
             {"outcome": "speech" if text else "silence"},
         )
+        if text.strip():
+            self._own_peaks.append((time.monotonic(), peak))
         if not text:
             record_metric("therapy_stt_empty_total", 1, {"reason": "no_speech"})
         if self._turn_buffer is not None:
@@ -8222,6 +8262,8 @@ class _ReplyRequestFrame(LLMContextFrame, UninterruptibleFrame):
     voice_turns: tuple[_VoiceReplyTurn, ...] = ()
     voice_language_base: ReplyLanguageBaseline | None = None
     voice_reply_language: str | None = None
+    #: The reply language of a recovered message, whose words join the request last.
+    language_note: LLMContextMessage | None = None
     #: Unkeyed voice turn row IDs whose pending-dispatch exclusion marker is
     #: owned by this request (carried across floor-hold takeovers).
     pending_unkeyed_turn_ids: tuple[int, ...] = ()
@@ -8273,6 +8315,8 @@ def _provider_request(
         # after any eligible history that landed while the request was queued.
         if recovery.memory_note is not None:
             frame.context.add_message(recovery.memory_note)
+        if frame.language_note is not None:
+            frame.context.add_message(frame.language_note)
         frame.context.add_message(
             {"role": "user", "content": recovery.target.words}
         )
@@ -8330,6 +8374,12 @@ def _provider_request(
                 first_row = min(candidates) if candidates else None
             if first_row is not None and frame.context.holds(first_row):
                 frame.context.reposition_before(first_row, _is_memory_note)
+                if not frame.voice_turns:
+                    # Memory is long and mostly English: the reply language is said after it.
+                    newest = next(
+                        (m for m in reversed(frame.context.get_messages()) if _is_language_note(m)), None
+                    )
+                    frame.context.reposition_before(first_row, lambda message: message is newest)
     request = LLMContextFrame(context=frame.context)
     request.metadata.update(frame.metadata)
     user_turn = recovery.target.id if recovery is not None else _answered_turn(frame) or frame.history_through_row
@@ -10325,26 +10375,55 @@ class TurnRelay(FrameProcessor):
         if settings is None:
             return False
         await self.push_frame(settings)
-        await self._note(language_switch_note(language))
+        unsure = self._reply_language.unsure
+        await self._note(self._reply_language.follow_words if unsure else language_switch_note(language))
         self.announce_voice_language(language)
         return True
 
+    def _name_the_recovered_language(
+        self, request: _ReplyRequestFrame, context: DialogueContext
+    ) -> None:
+        """Say which language answers a message first asked on an earlier connection."""
+        row = request.history_through_row
+        if request.recognized_input is not None:
+            words = request.recognized_input.target.words
+        elif isinstance(request, _ReconnectCourtesyRequestFrame) and row is not None:
+            words = context.words_for(row, "user")
+        else:
+            return
+        reply = self._reply_language.note_phrase(words or "")
+        unsure = self._reply_language.unsure
+        note: LLMContextMessage = {
+            "role": "system",
+            "content": self._reply_language.follow_words if unsure else reply_language_reminder(reply),
+        }
+        if request.recognized_input is not None:
+            request.language_note = note
+        elif row is not None:
+            context.note_before(row, note)
+
     def prepare_voice_reply(self, request: _ReplyRequestFrame) -> tuple[Frame, ...]:
         context = request.context
-        if not isinstance(context, DialogueContext) or not any(
-            turn.client_turn_id is not None for turn in request.voice_turns
-        ):
+        if not isinstance(context, DialogueContext):
+            return ()
+        if not any(turn.client_turn_id is not None for turn in request.voice_turns):
+            self._name_the_recovered_language(request, context)
             return ()
         base = request.voice_language_base or self._reply_language.baseline
         request.voice_language_base = base
         text = " ".join(
             turn.text for turn in request.voice_turns
-            if not turn.language or is_supported(turn.language)
+            if not turn.language or is_supported(turn.language) or supported_language(turn.text)
         )
-        reply = self._reply_language.recompute_coalesced_turn(base, text)
+        heard = {turn.language for turn in request.voice_turns}
+        reply = self._reply_language.recompute_coalesced_turn(
+            base, text, heard.pop() if len(heard) == 1 else None
+        )
         request.voice_reply_language = reply
         settings = self._voice_settings(reply)
-        if settings is not None or self._reply_language.drifted(reply):
+        if self._reply_language.unsure:
+            note = self._reply_language.follow_words
+        elif settings is not None or self._reply_language.drifted(reply):
             note = language_switch_note(reply)
         elif self._reply_language.pinned and request.voice_turns[-1].language != reply:
             note = language_pin_note(reply)
@@ -10537,7 +10616,7 @@ class TurnRelay(FrameProcessor):
                 # Read once, before the interruption; reading it again would
                 # count the same phrase twice toward the reply language.
                 language, reply = resumed
-            elif base and not is_supported(base):
+            elif base and not is_supported(base) and supported_language(frame.text) is None:
                 # Genuine speech in a language TheraPy doesn't speak: the
                 # transcript keeps its honest tag, but it must not steer
                 # the reply language — lingua only knows es/en/pt and
@@ -10545,10 +10624,12 @@ class TurnRelay(FrameProcessor):
                 language = base
                 reply = self._reply_language.language
             else:
+                if base and not is_supported(base):
+                    base = supported_language(frame.text)
                 language = clamp_language(base, self._language or DEFAULT_LANGUAGE)
                 reply = (
                     self._reply_language.language if defer_voice_reply
-                    else self._reply_language.note_phrase(frame.text)
+                    else self._reply_language.note_phrase(frame.text, base)
                 )
             # Held for UserTurnAssembler to send once, whole, at the turn
             # boundary — not one client transcript per VAD-split fragment.
@@ -10630,7 +10711,9 @@ class TurnRelay(FrameProcessor):
                 if not defer_voice_reply:
                     switched = await self._maybe_switch(reply)
                     if not switched and clock.now() - self._last_note_at > 4.0:
-                        if self._reply_language.pinned and language != reply:
+                        if self._reply_language.unsure:
+                            await self._note(self._reply_language.follow_words)
+                        elif self._reply_language.pinned and language != reply:
                             await self._note(language_pin_note(reply))
                         elif self._reply_language.drifted(reply):
                             await self._note(language_switch_note(reply))
@@ -12968,6 +13051,7 @@ class BotTextRelay(FrameProcessor):
         recorder: Callable[[str, VoiceReplyRecovery | None, int | None, tuple[int, ...], bool], RecordedReply]
         | None = None,
         get_pinned: Callable[[], str | None] = lambda: None,
+        get_unsure: Callable[[], bool] = lambda: False,
         persona: str | None = None,
         pc_id: str = "",
         clock: TurnClock | None = None,
@@ -13069,6 +13153,7 @@ class BotTextRelay(FrameProcessor):
         self._tts_language: str | None = initial_tts_language
         self._get_modality = get_modality
         self._get_pinned = get_pinned
+        self._get_unsure = get_unsure
         self._recorder = recorder
         self._buffering = False
         self._buffered_start: LLMFullResponseStartFrame | None = None
@@ -13508,6 +13593,9 @@ class BotTextRelay(FrameProcessor):
         stream, and voice it once the store holds it."""
         opening = self._finished_sentence("".join(self._parts))
         if opening is None:
+            return
+        if self._get_unsure() and not label_language(opening, fallback=""):
+            # "Claro, vamos." could be either: voiced wrong, it would cost the sentences after it.
             return
         actual, mismatch = self._language_of(opening)
         if mismatch:
@@ -16294,7 +16382,7 @@ class HeldTurnBuffer:
             str(int(bucket.max())) for bucket in buckets if bucket.size
         )
         if client_turn_id is not None:
-            _note_how_loud(client_turn_id, peak_abs)
+            _note_how_loud(client_turn_id, peak_abs, audio_seconds)
         emit_event(
             "voice.held_turn_replayed",
             component="voice",
@@ -20105,13 +20193,16 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
 #: unheard. Field 2026-12-08: spoken turns peaked at 16,844-32,641, empty taps
 #: at 50-2,428.
 _QUIET_PEAK_ABS = 4000
-_quiet_turns: OrderedDict[str, None] = OrderedDict()
+#: A button held this long was meant: its owner is told, however quiet it was.
+_MEANT_HOLD_S = 1.0
+#: The length in seconds of each quiet recording.
+_quiet_turns: OrderedDict[str, float] = OrderedDict()
 
 
-def _note_how_loud(turn_id: str, peak_abs: int) -> None:
+def _note_how_loud(turn_id: str, peak_abs: int, seconds: float) -> None:
     _quiet_turns.pop(turn_id, None)
     if peak_abs < _QUIET_PEAK_ABS:
-        _quiet_turns[turn_id] = None
+        _quiet_turns[turn_id] = seconds
         while len(_quiet_turns) > _DELIVERED_TURNS_CAP:
             _quiet_turns.popitem(last=False)
 
@@ -20592,20 +20683,30 @@ async def run_bot(
 
     # Language state survives the reconnect too — pick up where the user
     # left off instead of snapping back to English.
-    initial_language = DEFAULT_LANGUAGE
+    resumed_language: str | None = None
     for turn in reversed(resumed_turns):
         # Skip out-of-scope turns (e.g. a German aside tagged "de"): the reply
         # language resumes from the last turn actually in a supported language.
-        if turn["role"] == "user" and is_supported(str(turn["language"])):
-            initial_language = clamp_language(str(turn["language"]), DEFAULT_LANGUAGE)
-            break
+        if turn["role"] == "user":
+            tag = str(turn["language"])
+            resumed_language = (
+                clamp_language(tag, DEFAULT_LANGUAGE) if is_supported(tag)
+                else supported_language(str(turn.get("text") or ""))
+            )
+            if resumed_language is not None:
+                break
+    initial_language = resumed_language or DEFAULT_LANGUAGE
 
     modality = ReplyModality()
     # established: only a resumed session has real history behind `initial`
     # — a fresh one must adopt the user's first phrase (greeting) outright.
     reply_language = ReplyLanguage(
-        initial=initial_language, established=bool(resumed_turns)
+        initial=initial_language, established=resumed_language is not None
     )
+    if resumed_language is None:
+        reply_language.note_known_language(
+            await run_in_thread(WorkloadClass.REALTIME, store.usual_user_language)
+        )
     # The replies the model will read are in this language: a pin replayed on
     # connect sets the relay's language before the first turn, so only this
     # marks that turn as a switch away from them.
@@ -22872,6 +22973,11 @@ async def run_bot(
         decode ran under; one under a claim that ended here says nothing."""
         if client_turn_id is None or _of_an_ended_claim(client_turn_id, claim_token):
             return None
+        if (
+            capture_modes.get(client_turn_id) == "manual"
+            and _quiet_turns.get(client_turn_id, 0.0) >= _MEANT_HOLD_S
+        ):
+            del _quiet_turns[client_turn_id]
         outcome = await _settle_accepted_intake(
             client_turn_id, "unheard", claim_token, quality="empty",
         )
@@ -23168,6 +23274,7 @@ async def run_bot(
                 claim_is_current=_claim_is_current,
                 on_decode_started=_a_decode_started,
                 on_reply_ingress=_bind_retry_to_stt,
+                capture_mode_of=capture_modes.get,
             )
         )
     )
@@ -23531,6 +23638,19 @@ async def run_bot(
                 default=0,
             )
             max_answered_pseq = max(answered_user_pseqs, default=-1)
+            # An earlier reply still to be spoken: its words reach the context only as they
+            # are, and this request would repeat what it says.
+            for turn_row in turns:
+                reply_tid, ans_tid = turn_row.get("id"), turn_row.get("answers_turn_id")
+                if (
+                    turn_row.get("role") == "assistant"
+                    and isinstance(reply_tid, int)
+                    and isinstance(ans_tid, int)
+                    and pseq_by_id.get(ans_tid, min_voice_pseq) < min_voice_pseq
+                    and replies_in_context.is_coming(reply_tid)
+                    and reply_tid not in barged_in_replies
+                ):
+                    reconcilable_coming.add(reply_tid)
             if any(
                 pseq_by_id.get(vt.row, max_answered_pseq + 1) < max_answered_pseq
                 for vt in request.voice_turns
@@ -23903,6 +24023,7 @@ async def run_bot(
         initial_tts_language=initial_language,
         on_reply_language=reply_language.note_reply,
         get_pinned=lambda: reply_language.pinned,
+        get_unsure=lambda: reply_language.unsure,
         get_modality=lambda: modality.last_input,
         recorder=record_assistant,
         persona=persona,
@@ -24887,6 +25008,8 @@ async def run_bot(
             async def confirm_release(text: str, index: int) -> bool:
                 nonlocal stream_handle, gated_language
                 if not current_epoch():
+                    return False
+                if not index and reply_language.unsure and not label_language(text, fallback=""):
                     return False
                 target_lang = gated_language or expected_language
                 actual, mismatch = _judge_reply_language(
@@ -27747,6 +27870,9 @@ async def run_bot(
         # Re-sent on every connect from persisted client state.
         if message.get("type") == "reply_language":
             code = message.get("language")
+            app_language = message.get("app_language")
+            if isinstance(app_language, str):
+                reply_language.note_known_language(app_language)
             try:
                 reply = reply_language.set_pin(code if isinstance(code, str) else None)
             except ValueError:
@@ -27797,9 +27923,9 @@ async def run_bot(
         # No audio to detect from: lingua's word-level majority picks the reply
         # language (es/en/pt); label_language names the turn honestly for the
         # shown/stored tag (German stays "de", not forced onto Portuguese).
-        language = dominant_language(text, current=stt.current_language)
+        reply = reply_language.note_phrase(text, label_language(text, fallback=""))
+        language = dominant_language(text, current=stt.current_language or reply)
         label = label_language(text, fallback=language)
-        reply = reply_language.note_phrase(text)
         nonlocal held_typed_deadline, held_typed_task
         frames: list[Frame] = []
         if reply != turn_relay.language:
@@ -27812,6 +27938,8 @@ async def run_bot(
         else:
             # Per-turn anchor, mirroring TurnRelay (small-model drift).
             note = reply_language_reminder(reply)
+        if reply_language.unsure:
+            note = reply_language.follow_words
         frames.append(
             LLMMessagesAppendFrame(messages=[{"role": "system", "content": note}])
         )
@@ -28086,7 +28214,10 @@ async def run_bot(
                 if held_typed_task is current:
                     held_typed_task = None
                 primary = owned_batch[-1]
-                lang_note = reply_language_reminder(primary.reply_lang)
+                lang_note = (
+                    reply_language.follow_words if reply_language.unsure
+                    else reply_language_reminder(primary.reply_lang)
+                )
                 await _queue_typed_batch(
                     owned_batch,
                     [LLMMessagesAppendFrame(messages=[{"role": "system", "content": lang_note}])],
