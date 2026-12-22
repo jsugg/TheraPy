@@ -129,7 +129,7 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None, object, object]:
         failure = error
     fixtures = cast("dict[str, object]", getattr(item, "funcargs", {})).values()
     app = next((value for value in fixtures if isinstance(value, AppHarness)), None)
-    if app is not None and item.get_closest_marker("realtime_audio"):
+    if app is not None:
         try:
             void_a_lost_block(app, failure)
         except AssertionError as red:
