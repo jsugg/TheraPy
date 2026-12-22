@@ -14,9 +14,6 @@ _STAMP_RULES: Final = (
     "The generated model still cuts turns by render stamps. The ledger cuts them by frames, "
     "which capture_turn_ledger_v4_dom_suite.js covers."
 )
-_PENDING_CLOCK: Final = (
-    "The page does not save when it first drew a waiting message, so a reload starts its deadline again."
-)
 
 KNOWN_FAILURES: Final[Mapping[str, str]] = {
     "test_capture_admission_diagnostics.py::"
@@ -29,10 +26,6 @@ KNOWN_FAILURES: Final[Mapping[str, str]] = {
         for seed in ("0xb1b8", "0x10501100", "0xc6153f4")
         for host in ("page", "worker")
     },
-    "test_voice_turn_terminal_disposition.py::"
-    "test_a_reload_after_a_late_ack_keeps_my_messages_first_render_deadline": _PENDING_CLOCK,
-    "test_voice_turn_terminal_disposition.py::"
-    "test_a_reloads_history_keeps_the_earlier_of_my_first_render_and_the_servers_age": _PENDING_CLOCK,
 }
 
 
