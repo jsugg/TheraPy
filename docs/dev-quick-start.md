@@ -289,7 +289,7 @@ Things that are easy to get wrong:
 | `make gates` | definition-of-done + security baseline |
 | `make preflight` | quiet-host pre-flight only: Ollama up, no competing GUI, no gate already running |
 | `make gate` | **the canonical 3x gate** — `preflight`, then 3x `make e2e` and 3x `make test` back to back. A flaky lane cannot pass it by being re-run, which is the whole point; expect it to take a long time |
-| `make check` | **lint + typecheck + gates + coverage** — the pre-push gate (see [§11](#11-contributor-checklist-runnable)) |
+| `make check` | **lint + typecheck + gates + coverage** in the container (see [§11](#11-contributor-checklist-runnable)). The pre-push hook runs only lint and types, and CI runs the tests |
 | `make hooks` | install the repo git hooks (`.githooks`) into your clone |
 
 **Emulator + standalone verifiers**
@@ -552,7 +552,7 @@ new one.
 
 Each item maps to a real command — don't eyeball it:
 
-- [ ] **`make check`** passes — lint + Pyright + suite w/ coverage floor (the pre-push gate)
+- [ ] **`make check`** passes — lint + Pyright + suite w/ coverage floor, or a green CI run
 - [ ] **`make e2e`** passes (if you touched voice/UI/transport)
 - [ ] Voice loop verified — `docker compose exec therapy uv run --no-dev python tests/scripts/verify_voice_text_loop.py`
 - [ ] Memory continuity verified — `docker compose exec therapy uv run --no-dev python tests/scripts/verify_memory_continuity.py`
