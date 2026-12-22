@@ -37,7 +37,7 @@ from playwright.sync_api import Request, Route
 from tests.suites.dom.harness import AppHarness
 from tests.suites.dom.voice_capture_observer import wait_until_heard
 
-pytestmark = [pytest.mark.dom, pytest.mark.fake_clock]
+pytestmark = [pytest.mark.dom, pytest.mark.fake_clock, pytest.mark.usefixtures("speaking_microphone")]
 
 # Spelled here rather than read from what they judge.
 _GRACE_MS = 3000  # CHANNEL_OPEN_GRACE_MS

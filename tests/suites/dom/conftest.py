@@ -68,7 +68,11 @@ from tests.suites.dom.harness import (
     wait_for_client,
 )
 from tests.suites.dom.known_failures import expect_known_failures
-from tests.suites.dom.ramp_microphone import void_a_lost_block
+from tests.suites.dom.ramp_microphone import (
+    RAMP_MICROPHONE,
+    SPEAK_AT_EVERY_PRESS,
+    void_a_lost_block,
+)
 from tests.utils import current_chrome
 from tests.utils.deadline import observed_deadline
 from tests.utils.type_contracts import MarkerRequest
@@ -396,6 +400,17 @@ def static_page(dom_browser: Browser, request: pytest.FixtureRequest) -> Generat
 def v61_shell(monkeypatch: pytest.MonkeyPatch) -> None:
     """Serve the client old tabs still run, whatever lane this is. Requested by `usefixtures`."""
     monkeypatch.setenv("THERAPY_DOM_CAPTURE_V61", "1")
+
+
+@pytest.fixture
+def speaking_microphone(app: AppHarness) -> None:
+    """Speak a ramp into every press. Requested by `usefixtures`.
+
+    Chromium's fake microphone beeps once a second, and nothing else can tell what it delivered.
+    """
+    app.page.add_init_script(RAMP_MICROPHONE)
+    app.page.add_init_script(SPEAK_AT_EVERY_PRESS)
+    app.reopen()
 
 
 @pytest.fixture(scope="session")

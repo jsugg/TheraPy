@@ -29,7 +29,7 @@ from tests.suites.dom.test_capture_graph_failure_recovery import (
 )
 from tests.suites.dom.voice_capture_observer import wait_until_heard
 
-pytestmark = pytest.mark.dom
+pytestmark = [pytest.mark.dom, pytest.mark.usefixtures("speaking_microphone")]
 
 PENDING_BUBBLES = ".msg.user[data-voice-pending]:not([data-voice-transcribing])"
 

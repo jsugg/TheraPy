@@ -11,6 +11,8 @@ from tests.suites.dom.voice_capture_observer import wait_until_heard
 _SESSION = "test-session"
 _WORDS = "My words became durable after the empty resume."
 
+pytestmark = [pytest.mark.dom, pytest.mark.usefixtures("speaking_microphone")]
+
 
 def _empty_resume_after_the_deadline(app: AppHarness) -> str:
     """Send a reliable turn, then resume with acceptance but no canonical words."""

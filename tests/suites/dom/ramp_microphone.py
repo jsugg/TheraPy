@@ -17,6 +17,7 @@ import array
 import json
 import math
 from base64 import b64decode
+from itertools import pairwise
 from typing import Any, Final, cast
 
 from playwright.sync_api import Error as PlaywrightError
@@ -55,8 +56,8 @@ RAMP_MICROPHONE: Final = """(() => {
     : Math.floor(k / SPEECH_BAND_HALF_PERIOD) % 2 ? (k + 0.5) / 32767 : -k / 32768;
   window.__rampMic = mic;
   // A second, independent consumer of the microphone, and what the page keeps instead of sending.
-  // A hole is `at` this many samples heard, `after` this ramp index. `runs` are the ramps heard.
-  // See `void_a_lost_block`.
+  // `runs` are the ramps it heard, and 0 to 0 for silence. A hole lies `at` this many samples,
+  // between the ramp indexes `after` and `next`. See `void_a_lost_block`.
   mic.heard = null;
   mic.kept = [];
   const listen = async (reader, heard) => {
@@ -70,14 +71,15 @@ RAMP_MICROPHONE: Final = """(() => {
       frame.close();
       // Frames come a few milliseconds late as a rule. Over 20 ms late the page counts sound as lost.
       if (endUs !== null && timestamp - endUs > 20_000) {
-        heard.holes.push({at: heard.samples, after: last, lostMs: Math.round((timestamp - endUs) / 1000)});
+        heard.holes.push({at: heard.samples, after: last, next: Math.round(Math.abs(data[0]) * 32768),
+          lostMs: Math.round((timestamp - endUs) / 1000)});
       }
       endUs = timestamp + numberOfFrames * 1e6 / sampleRate;
       heard.samples += numberOfFrames;
       for (const sample of data) {
         const index = Math.round(Math.abs(sample) * 32768);
-        if (index && index === last + 1 && heard.runs.length) heard.runs.at(-1)[1] = index;
-        else if (index) heard.runs.push([index, index]);
+        if (!heard.runs.length || index !== (last && last + 1)) heard.runs.push([index, index]);
+        else heard.runs.at(-1)[1] = index;
         last = index;
       }
     }
@@ -271,6 +273,21 @@ RAMP_IN_THE_CAPTURE_CONTEXT: Final = """(() => {
   mic.indexNow = () => mic.input?.startedAt == null
     ? indexNow()
     : Math.round((mic.input.context.currentTime - mic.input.startedAt) * RATE);
+})();"""
+
+
+#: After RAMP_MICROPHONE: every press is spoken into, from its start, for two seconds.
+SPEAK_AT_EVERY_PRESS: Final = """(() => {
+  const mic = window.__rampMic;
+  let until = 0;
+  const speak = (event) => {
+    if (event.type === "pointerdown" && !event.target.closest?.("#mic")) return;
+    if (mic.context.currentTime < until) return;
+    until = mic.context.currentTime + 2;
+    void mic.play(32_000, 0);
+  };
+  document.addEventListener("pointerdown", speak, true);
+  document.addEventListener("therapy:voice-start", speak, true);
 })();"""
 
 
@@ -598,6 +615,13 @@ _LOSS_EVIDENCE: Final = """() => window.__rampMic?.heard ? {
 } : null"""
 
 
+def _breaks(samples: list[int]) -> set[tuple[int, int]]:
+    """Where the ramp in `samples` does not go on to its next index, silence inside it included."""
+    spoken = [position for position, sample in enumerate(samples) if sample]
+    indexes = [-sample for sample in samples[spoken[0] : spoken[-1] + 1]]
+    return {(before, after) for before, after in pairwise(indexes) if after != (before and before + 1)}
+
+
 def void_a_lost_block(app: AppHarness, failure: Exception) -> None:
     """Void the failed test when the runner, not the page, lost a block of its microphone.
 
@@ -611,12 +635,21 @@ def void_a_lost_block(app: AppHarness, failure: Exception) -> None:
         return
     if evidence is None:
         return
+    runs = cast("list[list[int]]", evidence["runs"])
+    # A hole may swallow a piece of the ramp, which is then still one ramp.
+    ramps: list[list[int]] = []
+    for start, end in runs:
+        if ramps and any(hole["after"] == ramps[-1][1] and hole["next"] == start > hole["after"]
+                         for hole in evidence["holes"]):
+            ramps[-1][1] = end
+        else:
+            ramps.append([start, end])
     for turn in evidence["kept"]:
         pcm = decode_speech_band(turn["pcm"]) if evidence["speechBand"] else turn["pcm"]
-        first, last, unbroken = ramp_span(pcm)
+        first, last, _ = ramp_span(pcm)
         gestures = {gesture["type"]: gesture for gesture in evidence["gestures"] if gesture["id"] == turn["id"]}
-        run = next((run for run in evidence["runs"] if run[0] <= first <= run[1]), None)
-        if turn["reason"] != "producer_drop" or "arm" not in gestures or run is None:
+        ramp = next((ramp for ramp in ramps if ramp[0] <= first <= ramp[1]), None)
+        if turn["reason"] != "producer_drop" or "arm" not in gestures or ramp is None:
             continue
         # The consumer reads at most a frame or two behind the page's own gestures.
         opened = gestures["arm"]["heard"] - 2 * FRAME_SAMPLES
@@ -624,7 +657,7 @@ def void_a_lost_block(app: AppHarness, failure: Exception) -> None:
         hole = next((hole for hole in evidence["holes"] if opened <= hole["at"] <= closed), None)
         if hole is None:
             continue
-        starts, ends = run
+        starts, ends = ramp
         if starts <= gestures["arm"]["rampIndex"] <= ends:
             starts = gestures["arm"]["rampIndex"] + 1 + FRAME_SAMPLES
         if "release" in gestures and starts <= gestures["release"]["rampIndex"] <= ends:
@@ -639,7 +672,9 @@ def void_a_lost_block(app: AppHarness, failure: Exception) -> None:
                 "the turn is held back": turn["id"] not in sent,
                 "a released turn is posted or waits to be": not released
                 or turn["id"] in evidence["held"] + evidence["posted"],
-                "the page added no silence": unbroken,
+                "the page kept what was heard as it was heard": _breaks(pcm) <= {
+                    (before[1], after[0]) for before, after in pairwise(runs)
+                },
                 "the page lost nothing else": first <= starts and (last >= ends or not released),
             },
             explains={"the turn is live": f"the microphone delivered nothing for {hole['lostMs']} ms"},

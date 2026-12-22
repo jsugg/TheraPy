@@ -28,7 +28,7 @@ from tests.suites.dom.voice_storage_observer import (
 )
 from tests.utils.page_waits import wait_for_async_predicate
 
-pytestmark = pytest.mark.dom
+pytestmark = [pytest.mark.dom, pytest.mark.usefixtures("speaking_microphone")]
 
 
 def _live(app: AppHarness) -> None:

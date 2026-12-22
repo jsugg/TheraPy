@@ -21,7 +21,7 @@ from tests.suites.dom.test_a_message_finished_as_its_channel_opens_stays_in_its_
 )
 from tests.suites.dom.voice_capture_observer import wait_until_heard
 
-pytestmark = pytest.mark.dom
+pytestmark = [pytest.mark.dom, pytest.mark.usefixtures("speaking_microphone")]
 
 _NAMED = "named-by-the-channel"
 _CARDS = "[data-voice-unsent], [data-voice-kept-for], [data-voice-kept-publication]"

@@ -49,7 +49,7 @@ from tests.suites.dom.voice_storage_observer import (
 )
 from tests.utils.ramp_clips import locate_with_whole_buffer_inserts
 
-pytestmark = pytest.mark.dom
+pytestmark = [pytest.mark.dom, pytest.mark.usefixtures("speaking_microphone")]
 
 PENDING_BUBBLES = ".msg[data-voice-pending]"
 VOICE_MESSAGE_UNHEARD = "Voice message — I could not make out any words."

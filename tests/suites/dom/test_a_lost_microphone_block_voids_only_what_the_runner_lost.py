@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import suppress
+from typing import cast
 
 import pytest
 
@@ -35,6 +36,24 @@ _THE_PAGE_LOSES_A_FRAME = """(() => {
   };
 })();"""
 
+# Every consumer of the microphone misses the same 80 ms, and the ramp goes on meanwhile.
+_THE_MICROPHONE_CAN_DROP = """(() => {
+  const Processor = window.MediaStreamTrackProcessor;
+  let first = true, from = null;
+  window.MediaStreamTrackProcessor = function (options) {
+    const real = new Processor(options);
+    const microphone = first || window.__captureLedger.clones.includes(options.track);
+    first = false;
+    if (!microphone) return real;
+    const readable = real.readable.pipeThrough(new TransformStream({transform(frame, controller) {
+      if (window.__dropSound) from ??= frame.timestamp + 150_000;
+      if (from !== null && frame.timestamp >= from && frame.timestamp < from + 80_000) frame.close();
+      else controller.enqueue(frame);
+    }}));
+    return {readable, get discardedFrames() { return real.discardedFrames; }};
+  };
+})();"""
+
 _THE_MICROPHONE_STALLS = """async () => {
   await window.__rampMic.context.suspend();
   await new Promise((resolve) => setTimeout(resolve, 60));
@@ -43,8 +62,10 @@ _THE_MICROPHONE_STALLS = """async () => {
 
 
 def _a_hold_that_is_kept(
-    app: AppHarness, *, microphone: bool, page: bool, stalls_before: bool = False,
+    app: AppHarness, *, microphone: bool, page: bool, stalls_before: bool = False, drops: bool = False,
 ) -> None:
+    if drops:
+        app.page.add_init_script(_THE_MICROPHONE_CAN_DROP)
     if page:
         app.page.add_init_script(_THE_PAGE_LOSES_A_FRAME)
     open_ramp_microphone(app)
@@ -56,7 +77,9 @@ def _a_hold_that_is_kept(
     wait_for_phase(app, "begin")
     app.page.evaluate("() => { void window.__rampMic.play(16_000, 0); }")
     app.page.wait_for_function("() => window.__rampMic.indexNow() >= 4_000")
-    if microphone:
+    if drops:
+        app.page.evaluate("() => { window.__dropSound = true; }")
+    elif microphone:
         app.page.evaluate(_THE_MICROPHONE_STALLS)
     app.page.wait_for_function("() => window.__rampMic.indexNow() >= 8_000")
     if page:
@@ -67,12 +90,15 @@ def _a_hold_that_is_kept(
     assert wire_turns(app) == {}, "precondition: the page sent the turn live"
 
 
-def test_a_block_the_microphone_lost_voids_the_test(app: AppHarness) -> None:
-    _a_hold_that_is_kept(app, microphone=True, page=False)
+@pytest.mark.parametrize("drops", [False, True], ids=["stalls", "drops"])
+def test_a_block_the_microphone_lost_voids_the_test(app: AppHarness, drops: bool) -> None:
+    _a_hold_that_is_kept(app, microphone=True, page=False, drops=drops)
     with pytest.raises(pytest.fail.Exception, match="VOID_STIMULUS") as raised:
         void_a_lost_block(app, AssertionError("the turn is not on the wire"))
     declaration = declaration_of(raised.value)
     assert declaration is not None
+    hole = cast("dict[str, int]", declaration.evidence["hole"])
+    assert (hole["next"] == hole["after"] + 1) is not drops, hole
     assert declaration.evidence["failure"] == "the turn is not on the wire"
 
 
