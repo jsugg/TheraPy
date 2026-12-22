@@ -67,6 +67,7 @@ from tests.suites.dom.harness import (
     through_a_crashing_renderer,
     wait_for_client,
 )
+from tests.suites.dom.known_failures import expect_known_failures
 from tests.utils import current_chrome
 from tests.utils.deadline import observed_deadline
 from tests.utils.type_contracts import MarkerRequest
@@ -111,6 +112,7 @@ _REALTIME_AUDIO_FILES = frozenset(
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     """Mark real-time audio files and skip processor tests in the worklet lane."""
+    expect_known_failures(item for item in items if item.path.parent == HERE)
     worklet_pinned = bool(getenv("THERAPY_DOM_CAPTURE_WORKLET"))
     for item in items:
         if item.path.parent != HERE:

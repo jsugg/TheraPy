@@ -20,6 +20,7 @@ import pytest
 import yaml
 
 from tests.scripts import ci_shard_tests, fetch_test_models
+from tests.suites.dom import known_failures
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -1340,6 +1341,47 @@ def test_ci_runs_every_browser_test_of_both_lanes() -> None:
         '-m "${MARKERS}"', '-n "${WORKERS}"', '--manifest-files "${MANIFEST}"', '--ci-shard-file="${MANIFEST}"',
     ):
         assert argument in run_script
+
+
+def test_every_known_browser_failure_names_a_test_and_a_reason() -> None:
+    for nodeid, reason in known_failures.KNOWN_FAILURES.items():
+        file, _, name = nodeid.partition("::")
+        source = (REPO_ROOT / "tests" / "suites" / "dom" / file).read_text(encoding="utf-8")
+        assert f"def {name.partition('[')[0]}(" in source, nodeid
+        assert reason.endswith("."), nodeid
+
+
+def test_a_known_failure_that_passes_and_a_new_failure_both_fail(tmp_path: Path) -> None:
+    (tmp_path / "conftest.py").write_text(
+        "from tests.suites.dom.known_failures import expect_known_failures\n"
+        "KNOWN = {f'test_lane.py::test_known[{n}]': 'It fails.' for n in (0, 1)}\n"
+        "def pytest_collection_modifyitems(items): expect_known_failures(items, KNOWN)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_lane.py").write_text(
+        "import pytest\n"
+        "@pytest.mark.parametrize('fixed', [0, 1])\n"
+        "def test_known(fixed): assert fixed\n"
+        "def test_new(): assert False\n",
+        encoding="utf-8",
+    )
+    report = tmp_path / "report.json"
+    subprocess.run(
+        [sys.executable, "-m", "pytest", str(tmp_path / "test_lane.py"), "-q", "-p", "no:cacheprovider",
+         "-p", "tests.utils.ci_shard_plugin", f"--ci-shard-report={report}", f"--rootdir={tmp_path}"],
+        cwd=REPO_ROOT,
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    payload = cast(dict[str, dict[str, dict[str, object]]], json.loads(report.read_text(encoding="utf-8")))
+    nodes = payload["node_outcomes"]
+    assert {nodeid: node["outcome"] for nodeid, node in nodes.items()} == {
+        "test_lane.py::test_known[0]": "xfailed",
+        "test_lane.py::test_known[1]": "failed",
+        "test_lane.py::test_new": "failed",
+    }
 
 
 def test_a_parallel_shard_reports_its_whole_manifest(tmp_path: Path) -> None:
