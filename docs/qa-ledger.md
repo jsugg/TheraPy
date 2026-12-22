@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-22 — One hands-free message drawn as several bubbles
+
+Hands-free sends speech in parts while the owner goes on. The page drew a bubble for each part and joined them only once their reply arrived, and the test for that join expected three bubbles before the reply. In `test_a_hands_free_utterance_is_one_bubble.py` play real speech into the worklet recorder and count the visible user bubbles on every frame, from the first sound to the settled reply. Repeat across a reload with a slow device store, a reconnect and opening from the list. Compare the length, the words and the played samples with what was recorded. Draw a reply late and check that it separates the two utterances. At review, watch the page while the owner is still speaking: a test of the settled page cannot see this.
+
 ## 2026-12-22 — Recording after the button was let go
 
 Unlocking the app reopens the microphone. A press and release that finished before it was back had no place on the clock, so on Safari and Firefox the next 8 to 11 seconds were recorded and sent as that message. On Chrome a button still held lost its message. In `test_a_hold_released_before_the_microphone_returns_records_nothing.py` delay the microphone after an unlock and compare the sent samples with what was said before and after the release, on both capture paths. Review every press against a microphone that arrives later than the release.
