@@ -13,8 +13,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # The parallel half of `make test-dom`.
-  DOM_MARKERS: dom and not ac1_native_campaign and not realtime_audio and not real_device
+  # The two halves of `make test-dom`.
+  DOM_PARALLEL_MARKERS: dom and not ac1_native_campaign and not realtime_audio and not real_device
+  DOM_REALTIME_MARKERS: dom and realtime_audio and not ac1_native_campaign and not real_device
 
 jobs:
   static:
@@ -143,15 +144,19 @@ jobs:
             --timings .local/ci-timings/node-timings.json \
             tests/suites/unit tests/suites/integration
 
-      - name: Plan all 6 browser test shards
+      - name: Plan the browser test shards
         if: steps.changes.outputs.run_tests == 'true'
         run: |
           uv run --locked python tests/scripts/ci_shard_tests.py plan-all \
             --shards 6 \
-            --out-dir .local/ci-plan/dom \
+            --out-dir .local/ci-plan/parallel \
             --timings .local/ci-timings/node-timings.json \
-            -- tests/suites/dom \
-            -m "${DOM_MARKERS}"
+            -- tests/suites/dom -m "${DOM_PARALLEL_MARKERS}"
+          uv run --locked python tests/scripts/ci_shard_tests.py plan-all \
+            --shards 3 \
+            --out-dir .local/ci-plan/realtime \
+            --timings .local/ci-timings/node-timings.json \
+            -- tests/suites/dom -m "${DOM_REALTIME_MARKERS}"
 
       - name: Upload shard plan
         if: steps.changes.outputs.run_tests == 'true'
@@ -232,7 +237,7 @@ jobs:
           retention-days: 7
 
   dom:
-    name: Browser tests (shard ${{ matrix.shard }}/6)
+    name: Browser tests (${{ matrix.lane }}, shard ${{ matrix.shard }})
     needs: [static]
     if: needs.static.outputs.run_tests == 'true'
     runs-on: ubuntu-24.04
@@ -240,7 +245,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        lane: [parallel]
         shard: [1, 2, 3, 4, 5, 6]
+        # Sample-exact audio: one test at a time on its own runner.
+        include:
+          - { lane: realtime, shard: 1 }
+          - { lane: realtime, shard: 2 }
+          - { lane: realtime, shard: 3 }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -255,8 +266,13 @@ jobs:
       - name: Sync locked dependencies
         run: uv sync --locked
 
-      - name: Install browsers
-        run: uv run --locked playwright install --with-deps chromium firefox webkit
+      # Firefox starts no AudioContext on a machine without an audio output.
+      - name: Install browsers and a silent audio output
+        run: |
+          uv run --locked playwright install --with-deps chromium firefox webkit
+          sudo apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink
 
       - name: Download shard plan
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -264,26 +280,32 @@ jobs:
           name: ci-plan
           path: .local/ci-plan
 
-      - name: Run browser shard ${{ matrix.shard }}/6
+      - name: Run ${{ matrix.lane }} browser shard ${{ matrix.shard }}
+        env:
+          MARKERS: ${{ matrix.lane == 'realtime' && env.DOM_REALTIME_MARKERS || env.DOM_PARALLEL_MARKERS }}
+          # More workers starve the audio thread of a hosted runner, and the page keeps the
+          # recording back instead of sending it.
+          WORKERS: ${{ matrix.lane == 'realtime' && '0' || '2' }}
+          MANIFEST: .local/ci-plan/${{ matrix.lane }}/manifest-${{ matrix.shard }}.json
         run: |
           uv run --locked python tests/scripts/ci_shard_tests.py run \
             --interval-s 600 \
-            --manifest-files .local/ci-plan/dom/manifest-${{ matrix.shard }}.json \
+            --manifest-files "${MANIFEST}" \
             -- uv run --locked python -m pytest \
-              -m "${DOM_MARKERS}" \
-              -n 4 --dist loadfile --max-worker-restart=1 \
-              --ci-shard-file=.local/ci-plan/dom/manifest-${{ matrix.shard }}.json \
+              -m "${MARKERS}" \
+              -n "${WORKERS}" --dist loadfile --max-worker-restart=1 \
+              --ci-shard-file="${MANIFEST}" \
               --ci-shard-report=.local/ci-shards/shard-report-${{ matrix.shard }}.json \
               --junitxml=.local/ci-shards/junit-${{ matrix.shard }}.xml \
               --tb=short \
               --durations=25 \
               -p no:cacheprovider
 
-      - name: Upload browser shard ${{ matrix.shard }} evidence
+      - name: Upload ${{ matrix.lane }} browser shard ${{ matrix.shard }} evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ci-dom-shard-${{ matrix.shard }}
+          name: ci-dom-${{ matrix.lane }}-${{ matrix.shard }}
           path: .local/ci-shards/
           overwrite: true
           retention-days: 7
@@ -359,12 +381,19 @@ jobs:
           pattern: ci-shard-*
           path: .local/ci-artifacts
 
-      - name: Download browser shard artifacts
+      - name: Download parallel browser shard artifacts
         if: needs.static.outputs.run_tests == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: ci-dom-shard-*
-          path: .local/ci-dom-artifacts
+          pattern: ci-dom-parallel-*
+          path: .local/ci-dom/parallel
+
+      - name: Download real-time browser shard artifacts
+        if: needs.static.outputs.run_tests == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ci-dom-realtime-*
+          path: .local/ci-dom/realtime
 
       - name: Verify shard completeness and enforce coverage floor
         if: needs.static.outputs.run_tests == 'true'
@@ -384,11 +413,17 @@ jobs:
           uv run --locked python tests/scripts/ci_shard_tests.py aggregate \
             --shards 6 \
             --no-coverage \
-            --artifacts-dir .local/ci-dom-artifacts \
-            --expected-plan .local/ci-plan/dom/expected-nodeids.json \
+            --artifacts-dir .local/ci-dom/parallel \
+            --expected-plan .local/ci-plan/parallel/expected-nodeids.json \
             --write-timings .local/ci-timings/node-timings.json \
-            -- tests/suites/dom \
-            -m "${DOM_MARKERS}"
+            -- tests/suites/dom -m "${DOM_PARALLEL_MARKERS}"
+          uv run --locked python tests/scripts/ci_shard_tests.py aggregate \
+            --shards 3 \
+            --no-coverage \
+            --artifacts-dir .local/ci-dom/realtime \
+            --expected-plan .local/ci-plan/realtime/expected-nodeids.json \
+            --write-timings .local/ci-timings/node-timings.json \
+            -- tests/suites/dom -m "${DOM_REALTIME_MARKERS}"
 
       - name: Save updated test timings cache
         if: needs.static.outputs.run_tests == 'true'

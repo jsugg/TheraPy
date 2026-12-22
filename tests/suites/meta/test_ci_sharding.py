@@ -1232,12 +1232,16 @@ def test_quality_records_the_tree_only_after_every_check_passed() -> None:
     assert cast(dict[str, object], save["with"])["path"] == record["path"]
 
 
-def test_ci_runs_every_browser_test_of_the_parallel_lane() -> None:
+def test_ci_runs_every_browser_test_of_both_lanes() -> None:
     workflow = _ci_workflow()
+    env = cast(dict[str, object], workflow["env"])
     makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
-    lane = re.search(r'tests/suites/dom -m "(dom and [^"$]+)" -n 4 --dist loadfile', makefile)
-    assert lane is not None
-    assert cast(dict[str, object], workflow["env"])["DOM_MARKERS"] == lane.group(1)
+    parallel = re.search(r'tests/suites/dom -m "(dom and [^"$]+)" -n 4 --dist loadfile', makefile)
+    realtime = re.search(r"^REALTIME_AUDIO_MARKERS := (.+)$", makefile, re.M)
+    assert parallel is not None
+    assert realtime is not None
+    assert env["DOM_PARALLEL_MARKERS"] == parallel.group(1)
+    assert env["DOM_REALTIME_MARKERS"] == realtime.group(1)
 
     jobs = cast(dict[str, dict[str, object]], workflow["jobs"])
     dom_job = jobs["dom"]
@@ -1245,26 +1249,45 @@ def test_ci_runs_every_browser_test_of_the_parallel_lane() -> None:
     assert dom_job["if"] == "needs.static.outputs.run_tests == 'true'"
     strategy = cast(dict[str, object], dom_job["strategy"])
     assert strategy["fail-fast"] is False
-    shards = cast(list[int], cast(dict[str, object], strategy["matrix"])["shard"])
-    assert shards == list(range(1, len(shards) + 1))
+    matrix = cast(dict[str, list[object]], strategy["matrix"])
+    assert matrix["lane"] == ["parallel"]
+    shards = {
+        "parallel": cast(list[int], matrix["shard"]),
+        "realtime": [
+            cast(int, entry["shard"]) for entry in cast(list[dict[str, object]], matrix["include"])
+            if entry["lane"] == "realtime"
+        ],
+    }
+    assert len(matrix["include"]) == len(shards["realtime"])
 
-    selection = '-- tests/suites/dom \\\n  -m "${DOM_MARKERS}"'
     for job, command in (("static", "plan-all"), ("quality", "aggregate")):
         script = next(
             str(step["run"]) for step in _ci_steps(job)
             if f"ci_shard_tests.py {command}" in str(step.get("run")) and "suites/dom" in str(step["run"])
         )
-        assert f"--shards {len(shards)} " in script
-        assert selection in script
+        commands = [part for part in script.split("uv run --locked ") if part]
+        assert len(commands) == 2
+        for lane, part in zip(("parallel", "realtime"), commands, strict=True):
+            assert f"--shards {len(shards[lane])} " in part
+            assert shards[lane] == list(range(1, len(shards[lane]) + 1))
+            assert f'-- tests/suites/dom -m "${{DOM_{lane.upper()}_MARKERS}}"' in part
+            assert f".local/ci-plan/{lane}" in part
 
     # The tests skip an engine that is not installed, so all three have to be.
     scripts = [str(step.get("run", "")) for step in _ci_steps("dom")]
     assert any("playwright install --with-deps chromium firefox webkit" in script for script in scripts)
-    run_script = next(script for script in scripts if "ci_shard_tests.py run" in script)
-    assert '-m "${DOM_MARKERS}"' in run_script
-    manifest = ".local/ci-plan/dom/manifest-${{ matrix.shard }}.json"
-    assert f"--manifest-files {manifest}" in run_script
-    assert f"--ci-shard-file={manifest}" in run_script
+    run_step = next(step for step in _ci_steps("dom") if "ci_shard_tests.py run" in str(step.get("run")))
+    run_env = cast(dict[str, object], run_step["env"])
+    assert run_env["MARKERS"] == (
+        "${{ matrix.lane == 'realtime' && env.DOM_REALTIME_MARKERS || env.DOM_PARALLEL_MARKERS }}"
+    )
+    assert run_env["WORKERS"] == "${{ matrix.lane == 'realtime' && '0' || '2' }}"
+    assert run_env["MANIFEST"] == ".local/ci-plan/${{ matrix.lane }}/manifest-${{ matrix.shard }}.json"
+    run_script = str(run_step["run"])
+    for argument in (
+        '-m "${MARKERS}"', '-n "${WORKERS}"', '--manifest-files "${MANIFEST}"', '--ci-shard-file="${MANIFEST}"',
+    ):
+        assert argument in run_script
 
 
 def test_a_parallel_shard_reports_its_whole_manifest(tmp_path: Path) -> None:

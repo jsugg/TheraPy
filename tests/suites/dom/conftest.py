@@ -92,6 +92,9 @@ _REALTIME_AUDIO_FILES = frozenset(
         "test_mstp_startup_extension.py",
         "test_rtc_startup_capture_discriminator.py",
         "test_track_enable_preserves_capture_timeline.py",
+        # A starved capture drops audio, and the page then holds the turn back.
+        "test_capture_v62_a_composer_draft.py",
+        "test_voice_turn_terminal_disposition.py",
     }
 )
 
