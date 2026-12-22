@@ -405,16 +405,20 @@ def test_every_iphone_has_a_launch_picture_of_its_own_size(static_dir: Path) -> 
     head = html.split("</head>", 1)[0]
     # iOS shows no launch picture without it.
     assert '<meta name="apple-mobile-web-app-capable" content="yes">' in head
+    tags = re.findall(r'<link rel="apple-touch-startup-image"[^>]*>', head)
+    # iOS 27 takes the height of Safari's window for device-height, and then uses no picture at all.
+    assert not [tag for tag in tags if "height" in tag or "aspect-ratio" in tag]
     links = re.findall(
-        r'<link rel="apple-touch-startup-image" media="\(device-width: (\d+)px\) and \(device-height: (\d+)px\)'
-        r' and \(-webkit-device-pixel-ratio: (\d)\) and \(orientation: portrait\)" href="/([^"]+)">', head,
+        r'media="\(device-width: (\d+)px\) and \(-webkit-device-pixel-ratio: (\d)\) and \(orientation: portrait\)"'
+        r' href="/([^"]+)">', "".join(tags),
     )
-    assert len(links) == head.count("apple-touch-startup-image") == len(IPHONES)
-    assert {(int(w), int(h), int(ratio)) for w, h, ratio, _ in links} == IPHONES
-    for w, h, ratio, name in links:
-        assert _png_size(static_dir / name) == (int(w) * int(ratio), int(h) * int(ratio))
-        assert (static_dir / name).stat().st_size < 200_000, name
-    assert {f"launch/{file.name}" for file in (static_dir / "launch").iterdir()} == {link[3] for link in links}
+    assert len(links) == len(tags) == len({link[:2] for link in links}) == len(IPHONES)
+    pictures = {(int(w), int(ratio)): name for w, ratio, name in links}
+    for w, h, ratio in IPHONES:
+        picture = static_dir / pictures[w, ratio]
+        assert _png_size(picture) == (w * ratio, h * ratio)
+        assert picture.stat().st_size < 200_000, picture.name
+    assert {f"launch/{file.name}" for file in (static_dir / "launch").iterdir()} == set(pictures.values())
     assert not [url for url in _shell_urls(static_dir) if url.startswith("/launch/")]
 
 

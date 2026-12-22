@@ -14,8 +14,8 @@ from playwright.sync_api import Browser, ViewportSize, sync_playwright
 
 STATIC = Path(__file__).resolve().parents[1] / "src/therapy/server/static"
 LINK = re.compile(
-    r'<link rel="apple-touch-startup-image" media="\(device-width: (\d+)px\) and \(device-height: (\d+)px\)'
-    r' and \(-webkit-device-pixel-ratio: (\d)\) and \(orientation: portrait\)" href="/([^"]+)">'
+    r'<link rel="apple-touch-startup-image" media="\(device-width: (\d+)px\) and \(-webkit-device-pixel-ratio: (\d)\)'
+    r' and \(orientation: portrait\)" href="/(launch/\d+x(\d+)\.png)">'
 )
 # The picture covers the screen, but the page starts below the status bar: the top safe area of each
 # phone, from useyourloaf.com and screens.guide. 375x812 is the 12 and 13 mini; an 11 Pro has 44.
@@ -60,8 +60,9 @@ def main() -> None:
     total = 0
     with sync_playwright() as playwright:
         browser = playwright.webkit.launch()
-        for width, height, ratio, name in LINK.findall(source):
-            data = render(browser, f"<!doctype html>{style}{launch}", int(width), int(height), int(ratio))
+        for width, ratio, name, pixels in LINK.findall(source):
+            height = int(pixels) // int(ratio)
+            data = render(browser, f"<!doctype html>{style}{launch}", int(width), height, int(ratio))
             target = STATIC / name
             target.parent.mkdir(exist_ok=True)
             target.write_bytes(data)

@@ -29,6 +29,7 @@ from tests.suites.dom.test_launch_first_paint import (
 from tests.suites.dom.test_one_unlock_per_launch import INSTALLED, Origin
 from tests.suites.dom.test_one_unlock_per_launch import origin as origin
 from tests.suites.dom.test_one_unlock_per_launch import phone as phone
+from tests.suites.integration.test_static import IPHONES
 
 pytestmark = pytest.mark.dom
 
@@ -47,7 +48,7 @@ FIRST_FRAME = """() => {
 def _picture(width: int, height: int, ratio: int) -> Image.Image:
     html = (STATIC / "index.html").read_text()
     link = re.search(
-        rf'<link rel="apple-touch-startup-image" media="\(device-width: {width}px\) and \(device-height: {height}px\)'
+        rf'<link rel="apple-touch-startup-image" media="\(device-width: {width}px\)[^"]*'
         rf' and \(-webkit-device-pixel-ratio: {ratio}\) and \(orientation: portrait\)" href="/([^"]+)">', html,
     )
     assert link, f"No launch picture for {width}x{height} at {ratio}x"
@@ -147,6 +148,26 @@ def test_the_first_frame_is_the_picture(
     shown.style()
     _same(shown.shot(), picture)
     assert not [path for path in shown.asked if path.startswith("launch/")]
+
+
+# Safari's window is this much shorter than the screen when the app is added: 664 of 812 on a 13 mini.
+@webkit
+@pytest.mark.parametrize("hidden", [0, 148], ids=["screen height", "window height on iOS 27"])
+def test_each_iphone_selects_its_own_picture_and_no_other(dom_browser: Browser, hidden: int) -> None:
+    head = (STATIC / "index.html").read_text().split("</head>", 1)[0]
+    links = "".join(re.findall(r'<link rel="apple-touch-startup-image"[^>]*>', head))
+    selected: dict[tuple[int, int, int], list[str]] = {}
+    for width, height, ratio in IPHONES:
+        with dom_browser.new_context(
+            screen={"width": width, "height": height - hidden}, viewport={"width": width, "height": height - 148},
+            device_scale_factor=ratio,
+        ) as context:
+            page = context.new_page()
+            page.set_content(f"<!doctype html><head>{links}</head>")
+            selected[width, height, ratio] = page.evaluate("""() => [...document.querySelectorAll('link')]
+              .filter(link => matchMedia(link.media).matches).map(link => link.getAttribute('href'))""")
+    # With a single match it does not matter which of several iOS would take.
+    assert selected == {(w, h, ratio): [f"/launch/{w * ratio}x{h * ratio}.png"] for w, h, ratio in IPHONES}
 
 
 @webkit
