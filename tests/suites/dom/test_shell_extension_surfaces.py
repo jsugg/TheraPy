@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import cast
 
 import pytest
 from playwright.sync_api import Page, Route, expect
@@ -349,3 +350,72 @@ def test_open_voice_speed_picker_does_not_save_after_speed_becomes_unavailable(a
     expect(page.locator(".sheet.show")).to_have_count(0)
     page.wait_for_timeout(150)
     assert patch_calls == [], f"Unexpected PATCH /api/preferences after speed became unavailable: {patch_calls}"
+
+
+_PAST_CHATS = {
+    "en": (
+        "Search past chats", "Off", "On",
+        "Lets your companion look through earlier chats on its own when you mention them.",
+        "The current model can't search past chats.",
+    ),
+    "es": (
+        "Buscar en chats anteriores", "Desactivado", "Activado",
+        "Tu acompañante puede buscar por su cuenta en chats anteriores cuando los mencionas.",
+        "El modelo actual no puede buscar en chats anteriores.",
+    ),
+    "pt": (
+        "Buscar em conversas anteriores", "Desligado", "Ligado",
+        "Permite que seu companheiro procure sozinho em conversas anteriores quando você as menciona.",
+        "O modelo atual não consegue buscar em conversas anteriores.",
+    ),
+}
+
+
+@pytest.mark.parametrize("width", [320, 360, 375, 414])
+@pytest.mark.parametrize("locale", ["en", "es", "pt"])
+def test_searching_past_chats_is_switched_on_and_off_from_the_menu(
+    app: AppHarness, width: int, locale: str,
+) -> None:
+    page = app.page
+    state: dict[str, object] = {"voice_speed": 1.0, "memory_search": "off", "memory_search_supported": True}
+    sent: list[object] = []
+
+    def preferences(route: Route) -> None:
+        if route.request.method == "PATCH":
+            sent.append(route.request.post_data_json)
+            state.update(cast("dict[str, object]", route.request.post_data_json))
+        route.fulfill(json=state)
+
+    page.route("**/api/preferences", preferences)
+    page.set_viewport_size({"width": width, "height": 844})
+    page.evaluate("locale => { I18n.setLocale(locale); document.documentElement.style.fontSize = '125%'; }", locale)
+    label, off, on, note, _ = _PAST_CHATS[locale]
+    page.locator("#more").click()
+    row = page.locator('.sheet.show button[data-id="memory-search"]')
+    expect(row.locator(".ot")).to_have_text(label)
+    expect(row.locator(".ov")).to_have_text(off)
+    expect(row.locator(".od")).to_have_text(note)
+    assert not _overflow(app, 'button[data-id="memory-search"]')
+    for choice, shown in (("on", on), ("off", off)):
+        row.click()
+        page.locator(f'.sheet.show button[data-id="{choice}"]').click()
+        expect(row.locator(".ov")).to_have_text(shown)
+    assert sent == [{"memory_search": "on"}, {"memory_search": "off"}]
+
+
+@pytest.mark.parametrize("locale", ["en", "es", "pt"])
+def test_searching_past_chats_is_unavailable_on_a_model_without_it(app: AppHarness, locale: str) -> None:
+    app.api["/api/preferences"] = {"memory_search": "on", "memory_search_supported": False}
+    page = app.page
+    page.evaluate("() => document.dispatchEvent(new Event('therapy:uncovered'))")
+    page.wait_for_function(
+        "() => ConversationSettings.rows('').find(row => row.id === 'memory-search')?.disabled"
+    )
+    page.evaluate("locale => I18n.setLocale(locale)", locale)
+    page.set_viewport_size({"width": 320, "height": 844})
+    page.locator("#more").click()
+    row = page.locator('.sheet.show button[data-id="memory-search"]')
+    expect(row).to_be_disabled()
+    expect(row.locator(".ov")).to_have_text(_PAST_CHATS[locale][1])
+    expect(row.locator(".od")).to_have_text(_PAST_CHATS[locale][4])
+    assert not _overflow(app, 'button[data-id="memory-search"]')

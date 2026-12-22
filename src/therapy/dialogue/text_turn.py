@@ -14,7 +14,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass
 from typing import cast
@@ -56,6 +56,7 @@ from therapy.knowledge.insight import (
     expected_insight_generation,
     reflection_surfaced_in_reply,
 )
+from therapy.knowledge.memory_search import MemorySearch, searching_memory
 from therapy.knowledge.user_model import UserModel
 from therapy.lifecycle import wake_assistant_commit
 from therapy.memory import MemoryStore
@@ -1119,7 +1120,12 @@ class TextTurnService:
                             persona=persona, style=style,
                         )
 
-                    with llm_request_scope(owner, "chat", deadline):
+                    search = (
+                        await run_in_thread(
+                            WorkloadClass.REALTIME, self._memory_search, text, session_id
+                        ) if effective is None else None
+                    )
+                    with llm_request_scope(owner, "chat", deadline), searching_memory(search):
                         return await run_with_handoff_guard(
                             lambda: self.store.hold_responder_handoff(session_id, generation),
                             _invoke,
@@ -1255,6 +1261,19 @@ class TextTurnService:
             return False
         wake_assistant_commit(AssistantTurnCommit(owner, generation, session_id, failure[0]))
         return True
+
+    def _memory_search(self, topic: str, session_id: str) -> MemorySearch | None:
+        if not self.store.get_memory_search():
+            return None
+
+        async def search(arguments: Mapping[str, object]) -> str:
+            with recall_priority("live_recall"), recall_deadline(_TEXT_RECALL_DEADLINE_S):
+                return await run_in_thread(
+                    WorkloadClass.REALTIME, self.context.search_conversations, arguments,
+                    topic=topic, session_id=session_id,
+                )
+
+        return search
 
     def _history_with_pending_voice(
         self,

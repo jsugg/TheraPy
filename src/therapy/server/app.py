@@ -151,6 +151,7 @@ from therapy.extensions import (
     ExtensionAsset,
     ExtensionPushType,
     ExtensionRouteDescriptor,
+    MemorySearchSetting,
     ReadingComfort,
     VoiceTiming,
     get_extensions,
@@ -161,7 +162,7 @@ from therapy.extensions import (
     tts_route_resolvers,
     worker_policies,
 )
-from therapy.inference_routing import canonical_account_id
+from therapy.inference_routing import canonical_account_id, chat_provider
 from therapy.lifecycle import (
     account_erase_operation,
     begin_operation,
@@ -6349,6 +6350,7 @@ def _preferences(store: MemoryStore | None = None) -> dict[str, object]:
         "voice_timing": timing,
         "voice_speed": speed,
         "reading_comfort": comfort,
+        "memory_search": "on" if store.get_memory_search() else "off",
     }
 
 
@@ -6358,6 +6360,7 @@ class AccessibilityPreferencesPatch(BaseModel):
     voice_timing: VoiceTiming | None = None
     voice_speed: StrictFloat | None = None
     reading_comfort: ReadingComfort | None = None
+    memory_search: MemorySearchSetting | None = None
 
 
 @app.patch("/api/preferences")
@@ -6365,11 +6368,18 @@ def set_accessibility_preferences(body: AccessibilityPreferencesPatch) -> dict[s
     try:
         _store().set_accessibility_preferences(
             voice_timing=body.voice_timing, voice_speed=body.voice_speed,
-            reading_comfort=body.reading_comfort,
+            reading_comfort=body.reading_comfort, memory_search=body.memory_search,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return preferences()
+
+
+def _supported(store: MemoryStore, owner: str) -> dict[str, object]:
+    return {
+        "tts_speed_supported": _speech_speed_supported(store, owner),
+        "memory_search_supported": chat_provider(store.data_dir) == "anthropic",
+    }
 
 
 def _speech_speed_supported(store: MemoryStore, owner: str) -> bool:
@@ -6385,7 +6395,7 @@ def preferences() -> dict[str, object]:
     account = current_account.get()
     owner = account.account_id if account else DEFAULT_ACCOUNT_ID
     if not hooks:
-        return {**_preferences(store), "tts_speed_supported": _speech_speed_supported(store, owner)}
+        return {**_preferences(store), **_supported(store, owner)}
     with store.read_snapshot():
         result = _preferences(store)
         saved = store.saved_preference_keys()
@@ -6395,7 +6405,7 @@ def preferences() -> dict[str, object]:
             key: value for key, value in defaults.items()
             if key not in saved and key not in {"styles", "conversation_style_user_set"}
         })
-    result["tts_speed_supported"] = _speech_speed_supported(store, owner)
+    result.update(_supported(store, owner))
     return result
 
 
@@ -6406,7 +6416,7 @@ def set_conversation_style(body: ConversationStylePut) -> dict[str, object]:
     store.set_conversation_style(body.style)
     account = current_account.get()
     owner = account.account_id if account else DEFAULT_ACCOUNT_ID
-    return {**_preferences(store), "tts_speed_supported": _speech_speed_supported(store, owner)}
+    return {**_preferences(store), **_supported(store, owner)}
 
 
 @app.get("/api/crisis-resources")

@@ -125,15 +125,15 @@ def resolve_llm(account_id: str, purpose: InferencePurpose) -> LLMRoute | None:
     return route
 
 
-def replies_locally(data_dir: Path) -> bool:
-    """Whether the account stored here is answered by a model on this machine."""
+def chat_provider(data_dir: Path) -> str | None:
+    """Who answers the account stored here, or None while its route is unavailable."""
     from therapy.lifecycle import account_for_root
 
     try:
         route = resolve_llm(account_for_root(data_dir), "chat")
     except InferenceRouteUnavailable:
-        return False
-    return (route.provider if route else os.environ.get("THERAPY_LLM")) == "ollama"
+        return None
+    return route.provider if route else os.environ.get("THERAPY_LLM", "anthropic")
 
 
 _LOGGER = logging.getLogger(__name__)

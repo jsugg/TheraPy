@@ -10,10 +10,10 @@ from __future__ import annotations
 import hashlib
 import re
 import sqlite3
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any, Literal, TypedDict
 from zoneinfo import ZoneInfo
 
@@ -37,6 +37,7 @@ from therapy.knowledge.user_model import (
     UserModel,
     boundary_matches,
     limit_observations,
+    meaningful_tokens,
     meaningful_topic_overlap,
     render_context,
     render_walk_block,
@@ -80,6 +81,7 @@ RECENT_MARKER = "# Earlier conversations with this user, newest first"
 _ALWAYS_SUMMARISED = 2
 _RECENT_LISTED = 20
 _SUMMARY_CHARS = 1_500
+_SEARCH_RESULTS = 5
 #: Missing vectors are embedded and kept this many at a time. Recall is bounded
 #: for the reply it serves, and live recall is the only place they are filled
 #: in, so a recall that runs out of time must keep what it finished.
@@ -191,6 +193,45 @@ def _utc_now() -> str:
 
 def _content_hash(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class _PastConversations:
+    """Earlier conversations with everything the user has withheld or corrected applied."""
+
+    rows: list[sqlite3.Row]
+    hidden: list[str]
+    withdrawn: set[str]
+    cue: RecallCue
+    zone: ZoneInfo
+
+    def allowed(self, text: str) -> bool:
+        return not any(boundary_matches(pattern, text) for pattern in self.hidden)
+
+    def local(self, stamp: str) -> datetime:
+        started = datetime.fromisoformat(stamp)
+        return (started if started.tzinfo else started.replace(tzinfo=UTC)).astimezone(self.zone)
+
+    def when(self, stamp: str) -> str:
+        return f"{self.local(stamp):%A %d %B %Y, %H:%M}"
+
+    def heading(self, row: sqlite3.Row) -> str:
+        title = str(row["title"] or "").strip()
+        if not title or row["id"] in self.withdrawn or not self.allowed(title):
+            return self.when(row["started_at"])
+        return f'{self.when(row["started_at"])} "{title[:80]}"'
+
+    def summary(self, row: sqlite3.Row) -> str | None:
+        """What may be told of it: None when withheld, empty when nothing is written yet."""
+        text = " ".join(
+            sentence
+            for sentence in re.split(r"(?<=[.!?])\s+", str(row["summary"] or "").strip())
+            if not self.cue.stale_statement(sentence, str(row["ended_at"]))
+            and not self.cue.contradicts(sentence)
+        )
+        if row["id"] in self.withdrawn or not self.allowed(text):
+            return None
+        return text[:_SUMMARY_CHARS]
 
 
 class ContextAssembler:
@@ -422,6 +463,7 @@ class ContextAssembler:
         outcome = "success"
         try:
             from therapy.database import owner_generation, owner_research_revision
+            from therapy.inference_routing import chat_provider
             from therapy.knowledge.insight import (
                 _DEFER_INSIGHT_GENERATION,  # pyright: ignore[reportPrivateUsage]
             )
@@ -478,6 +520,11 @@ class ContextAssembler:
                 cue = cue.continue_exchange(
                     (str(row["role"]), str(row["text"]))
                     for row in reversed(self.store.session_turns(session_id))
+                )
+            if self.store.get_memory_search() and chat_provider(self.model.data_dir) == "anthropic":
+                # The model looks past conversations up itself, so no phrase decides for it.
+                cue = replace(
+                    cue, previous_session=False, before_last=False, calendar="", recent_count=1
                 )
             resolution = None
             if topic.strip():
@@ -1135,12 +1182,11 @@ class ContextAssembler:
                  AND session_id NOT IN (SELECT id FROM session_deletions)"""
         ).fetchall()
 
-    def _recent_conversations(
-        self, topic: str, session_id: str, generation: str
-    ) -> str | None:
-        """The conversations before this one, newest first: summaries while they fit, then titles."""
+    def _past_conversations(
+        self, topic: str, session_id: str, generation: str, *, limit: int
+    ) -> _PastConversations | None:
+        """What this user may be shown of the conversations before this one, newest first."""
         from therapy.database import owner_generation
-        from therapy.inference_routing import replies_locally
 
         hidden = [
             *self.model.never_store_topics(),
@@ -1152,12 +1198,6 @@ class ContextAssembler:
                 "SELECT 1 FROM session_deletions WHERE id = ?", (session_id,)
             ).fetchone():
                 return None
-            cue = RecallCue.from_turn(topic).with_recent_updates(
-                self._recent_user_turns(db), hidden
-            )
-            zone = ZoneInfo(db.execute(
-                "SELECT timezone FROM proactivity_settings WHERE channel = 'check_in'"
-            ).fetchone()[0])
             rows = db.execute(
                 """SELECT id, started_at, ended_at, title, summary FROM sessions AS s
                    WHERE id != :sid
@@ -1165,9 +1205,31 @@ class ContextAssembler:
                      AND EXISTS (SELECT 1 FROM turns WHERE session_id = s.id AND role = 'user')
                      AND started_at <= COALESCE(
                          (SELECT started_at FROM sessions WHERE id = :sid), '9999')
-                   ORDER BY started_at DESC, rowid DESC LIMIT :listed""",
-                {"sid": session_id, "listed": _RECENT_LISTED},
+                   ORDER BY started_at DESC, rowid DESC LIMIT :limit""",
+                {"sid": session_id, "limit": limit},
             ).fetchall()
+            return _PastConversations(
+                rows=rows,
+                hidden=hidden,
+                withdrawn=withdrawn,
+                cue=RecallCue.from_turn(topic).with_recent_updates(
+                    self._recent_user_turns(db), hidden
+                ),
+                zone=ZoneInfo(db.execute(
+                    "SELECT timezone FROM proactivity_settings WHERE channel = 'check_in'"
+                ).fetchone()[0]),
+            )
+
+    def _recent_conversations(
+        self, topic: str, session_id: str, generation: str
+    ) -> str | None:
+        """The conversations before this one, newest first: summaries while they fit, then titles."""
+        from therapy.inference_routing import chat_provider
+
+        past = self._past_conversations(topic, session_id, generation, limit=_RECENT_LISTED)
+        if past is None or not past.rows:
+            return None
+        with self._connect() as db:
             spoken = {
                 row["id"]: " / ".join(
                     text for (text,) in db.execute(
@@ -1177,45 +1239,24 @@ class ContextAssembler:
                         (row["id"],),
                     )
                 )
-                for row in rows[:_ALWAYS_SUMMARISED] if not row["summary"]
+                for row in past.rows[:_ALWAYS_SUMMARISED] if not row["summary"]
             }
-        if not rows:
-            return None
-
-        def allowed(text: str) -> bool:
-            return not any(boundary_matches(pattern, text) for pattern in hidden)
-
-        def current(summary: str, ended_at: str) -> str:
-            return " ".join(
-                sentence for sentence in re.split(r"(?<=[.!?])\s+", summary)
-                if not cue.stale_statement(sentence, ended_at) and not cue.contradicts(sentence)
-            )
-
-        def when(stamp: str) -> str:
-            started = datetime.fromisoformat(stamp)
-            if started.tzinfo is None:
-                started = started.replace(tzinfo=UTC)
-            return f"{started.astimezone(zone):%A %d %B %Y, %H:%M}"
-
         lines = [
             RECENT_MARKER,
-            f"It is now {when(_utc_now())} for the user.",
+            f"It is now {past.when(_utc_now())} for the user.",
         ]
         room = (
-            self.budget.recent_chars_local if replies_locally(self.model.data_dir)
+            self.budget.recent_chars_local if chat_provider(self.model.data_dir) == "ollama"
             else self.budget.recent_chars
         )
-        for position, row in enumerate(rows, 1):
-            title = str(row["title"] or "").strip()
-            head = f"{position}. {when(row['started_at'])}"
-            if title and row["id"] not in withdrawn and allowed(title):
-                head += f' "{title[:80]}"'
-            summary = current(str(row["summary"] or "").strip(), str(row["ended_at"]))
+        for position, row in enumerate(past.rows, 1):
+            head = f"{position}. {past.heading(row)}"
+            summary = past.summary(row)
             said = spoken.get(row["id"], "")
-            if row["id"] in withdrawn or not allowed(summary or said):
+            if summary is None or not past.allowed(said):
                 detail = ": no summary is available."
             elif summary:
-                detail = f": {summary[:_SUMMARY_CHARS]}"
+                detail = f": {summary}"
             elif said:
                 detail = f": not summarised yet. The user's latest words there: {said[-_SUMMARY_CHARS:]}"
             else:
@@ -1228,6 +1269,83 @@ class ContextAssembler:
             "and never guess what was said."
         )
         return "\n".join(lines)
+
+    def search_conversations(
+        self, arguments: Mapping[str, object], *, topic: str, session_id: str
+    ) -> str:
+        """Answer one `search_past_conversations` call. Reads only."""
+        from therapy.database import owner_generation
+        from therapy.inference.client import InferenceUnavailable
+
+        days: list[date | None] = []
+        for name in ("from_date", "to_date"):
+            value = arguments.get(name)
+            try:
+                days.append(date.fromisoformat(str(value)) if value else None)
+            except ValueError:
+                return f"{name} must be a date written as YYYY-MM-DD."
+        first, last = days
+        query = str(arguments.get("query") or "").strip()[:200]
+        with self._connect() as db:
+            generation = owner_generation(db)
+        past = self._past_conversations(topic, session_id, generation, limit=1_000)
+        rows = [
+            row for row in (past.rows if past else [])
+            if past and row["id"] not in past.withdrawn
+            and (first is None or past.local(row["started_at"]).date() >= first)
+            and (last is None or past.local(row["started_at"]).date() <= last)
+        ]
+        if past is None or not rows:
+            return "No earlier conversation matches."
+        found: list[str] = []
+        quotes: dict[str, list[str]] = {}
+        if query:
+            by_id = {row["id"]: row for row in rows}
+            words = meaningful_tokens(query)
+            with self._connect() as db:
+                for row in db.execute(
+                    """SELECT turns.session_id, turns.text FROM turn_search
+                       JOIN turns ON turns.id = turn_search.rowid
+                       WHERE turn_search MATCH ? AND turns.role = 'user'
+                       ORDER BY bm25(turn_search) LIMIT 200""",
+                    (" OR ".join(f'"{word}"' for word in sorted(words)),),
+                ) if words else ():
+                    said = quotes.setdefault(row["session_id"], [])
+                    if row["session_id"] in by_id and len(said) < 3 and past.allowed(row["text"]):
+                        said.append(row["text"][:300])
+            ranked = [sid for sid, said in quotes.items() if said]
+            summaries = {row["id"]: text for row in rows if (text := past.summary(row))}
+            ranked += [
+                sid for sid, text in summaries.items()
+                if sid not in ranked
+                and words & meaningful_tokens(f"{past.heading(by_id[sid])} {text}")
+            ]
+            if not ranked:
+                # Unrelated sentences also score high, so nearness alone is only a suggestion.
+                try:
+                    vectors = self._vectors("episode", [
+                        (sid, str(by_id[sid]["summary"])) for sid in summaries
+                    ])
+                    target = self.embedder.embed_query(query)
+                    near = {sid: cosine_similarity(target, vector) for sid, vector in vectors.items()}
+                except InferenceUnavailable:
+                    near = {}
+                ranked = sorted(
+                    (sid for sid, score in near.items() if score >= self.budget.episode_threshold),
+                    key=lambda sid: -near[sid],
+                )[:3]
+                if not ranked:
+                    return "No earlier conversation matches."
+                found.append(
+                    "No earlier conversation contains those words. The nearest ones, possibly unrelated:"
+                )
+            rows = [by_id[sid] for sid in ranked]
+        for row in rows[:_SEARCH_RESULTS]:
+            text = f"{past.heading(row)}: {past.summary(row) or 'no summary is available.'}"
+            if said := quotes.get(row["id"]):
+                text += " The user said: " + " / ".join(f'"{line}"' for line in said)
+            found.append(text)
+        return "\n".join(found)
 
     def _withdrawn_sources(self) -> tuple[set[tuple[str, int]], set[str]]:
         # Summaries have no sentence-level provenance. A disputed source cannot

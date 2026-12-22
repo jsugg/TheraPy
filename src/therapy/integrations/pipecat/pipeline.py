@@ -93,6 +93,7 @@ from time import time as _recovery_wall_time
 from types import CoroutineType, TracebackType
 from typing import (
     TYPE_CHECKING,
+    Any,
     Final,
     Literal,
     NamedTuple,
@@ -326,6 +327,12 @@ from therapy.knowledge.insight import (
     deferred_insight_delivery,
     expected_insight_generation,
     reflection_surfaced_in_reply,
+)
+from therapy.knowledge.memory_search import (
+    UNAVAILABLE,
+    MemorySearch,
+    offering_search,
+    stream_with_search,
 )
 from therapy.knowledge.user_model import UserModel
 from therapy.lifecycle import user_turn_quality, wake_assistant_commit
@@ -19900,6 +19907,8 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
 
         class RoutedAnthropicLLMService(AnthropicLLMService):
             adapter_class = _signed_thought_adapter()
+            #: Asked per reply, so the setting applies to a conversation already open.
+            memory_search: Callable[[], Awaitable[MemorySearch | None]] | None = None
 
             def _get_llm_invocation_params(
                 self, context: LLMContext
@@ -19914,6 +19923,21 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                 return super()._get_llm_invocation_params(context)
 
             async def _create_message_stream(
+                self, api_call: Callable[..., Awaitable[object]], params: dict[str, object]
+            ) -> object:
+                search = await self.memory_search() if self.memory_search is not None else None
+                if search is None:
+                    return await self._open_message_stream(api_call, params)
+
+                async def open_stream(request: dict[str, object]) -> AsyncIterator[Any]:
+                    return cast(
+                        "AsyncIterator[Any]", await self._open_message_stream(api_call, request)
+                    )
+
+                request = offering_search(params)
+                return stream_with_search(await open_stream(request), request, search, open_stream)
+
+            async def _open_message_stream(
                 self, api_call: Callable[..., Awaitable[object]], params: dict[str, object]
             ) -> object:
                 adapter = cast("_ThoughtTrackingAdapter", self.get_llm_adapter())
@@ -23302,6 +23326,29 @@ async def run_bot(
     except InferenceRouteUnavailable:
         route_unavailable = True
         llm = _UnavailableVoiceLLM()
+
+    async def _memory_search() -> MemorySearch | None:
+        if not await run_in_thread(WorkloadClass.REALTIME, store.get_memory_search):
+            return None
+        topic = next((
+            str(message.get("content")) for message in reversed(context.get_messages())
+            if isinstance(message, dict) and message.get("role") == "user"
+        ), "")
+
+        async def search(arguments: Mapping[str, object]) -> str:
+            assembler = assembler_ref()
+            if assembler is None:
+                return UNAVAILABLE
+            with recall_priority("live_recall"), recall_deadline(_TURN_RECALL_DEADLINE_S):
+                return await run_in_thread(
+                    WorkloadClass.REALTIME, assembler.search_conversations, arguments,
+                    topic=topic, session_id=session_id,
+                )
+
+        return search
+
+    if hasattr(llm, "memory_search"):
+        cast(Any, llm).memory_search = _memory_search
 
     async def _voice_provider_denied(error: InferenceRouteUnavailable | ProviderQuotaOrAuthError) -> str:
         if isinstance(error, ProviderQuotaOrAuthError):

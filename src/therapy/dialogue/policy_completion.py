@@ -36,6 +36,12 @@ from therapy.extensions import (
     ProviderQuotaOrAuthError,
 )
 from therapy.inference_routing import default_credential_ref, llm_key
+from therapy.knowledge.memory_search import (
+    MAX_SEARCHES,
+    active_memory_search,
+    after_searching,
+    offering_search,
+)
 from therapy.observability.capture_policy import (
     MetadataCapture,
     active_metadata_capture,
@@ -1051,15 +1057,27 @@ async def messages_with_metadata(
         "max_tokens": max_tokens,
         **_anthropic_thinking_payload(route),
     }
-    return await _post_with_metadata(
-        endpoint, payload,
-        completion,
-        headers={
-            "x-api-key": key,
-            "anthropic-version": "2023-06-01",
-        },
-        route=route,
-    )
+    headers = {
+        "x-api-key": key,
+        "anthropic-version": "2023-06-01",
+    }
+    search = active_memory_search.get()
+    if search is None:
+        return await _post_with_metadata(endpoint, payload, completion, headers=headers, route=route)
+    payload = offering_search(payload)
+    for searches in range(1, MAX_SEARCHES + 2):
+        content: list[dict[str, object]] = []
+
+        def read(response: httpx.Response, into: list[dict[str, object]] = content) -> str:
+            into.extend(response.json()["content"])
+            return completion(response)
+
+        text = await _post_with_metadata(endpoint, payload, read, headers=headers, route=route)
+        follow_up = await after_searching(payload, content, search, last=searches == MAX_SEARCHES)
+        if follow_up is None:
+            return text
+        payload = follow_up
+    raise ProviderRequestFailed()
 
 
 async def stream_messages_with_metadata(
