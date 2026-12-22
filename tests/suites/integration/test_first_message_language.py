@@ -12,7 +12,13 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import pytest
-from pipecat.frames.frames import Frame, LLMContextFrame
+from pipecat.frames.frames import (
+    Frame,
+    LLMContextFrame,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
+    LLMTextFrame,
+)
 from pipecat.processors.frame_processor import FrameDirection
 
 from tests.suites.integration.test_voice_turn_pipeline import (
@@ -28,6 +34,7 @@ from therapy.dialogue.policy import (
     follow_words_note,
     language_pin_note,
     language_switch_note,
+    misheard_note,
     plain_text_reply_note,
     reply_language_reminder,
 )
@@ -48,7 +55,10 @@ _INSTRUCTIONS = {
     for note in (language_switch_note, reply_language_reminder, language_pin_note)
 }
 
-_FOLLOW = {follow_words_note(usual) for usual in (None, *_ELSEWHERE)}
+#: Notes that leave the language to the model, which reads the words.
+_FOLLOW = {
+    *(follow_words_note(usual) for usual in (None, *_ELSEWHERE)), misheard_note("es"), misheard_note("pt"),
+}
 
 type _Deliver = Callable[[_AppMessageHandler, object], Awaitable[None]]
 
@@ -204,6 +214,78 @@ def test_a_first_message_answered_after_a_dropped_connection_keeps_its_language(
         await asyncio.sleep(0)
 
     _assert_told(_asked(monkeypatch, return_to_it, resume=session), said, language)
+
+
+def _speaks(store: MemoryStore, language: str) -> None:
+    session = store.create_session()
+    for _ in range(2):
+        store.add_turn(session, "user", "voice", language, _ELSEWHERE[language])
+    store.end_session(session, "The user talked about a long working day.")
+
+
+@pytest.mark.parametrize(
+    ("said", "label", "usual"), [("¿Qué día?", "es", "pt"), ("Por quê?", "pt", "es")]
+)
+@pytest.mark.parametrize("spoken", [True, False], ids=["voice", "typed"])
+def test_only_a_short_spoken_opening_may_be_the_usual_language_misheard(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+    said: str, label: str, usual: str, spoken: bool,
+) -> None:
+    _speaks(MemoryStore(data_dir), usual)
+    recognisers: list[pipeline._DeterministicTestPassthrough] = []  # pyright: ignore[reportPrivateUsage]
+    build = pipeline._DeterministicTestPassthrough.__init__  # pyright: ignore[reportPrivateUsage]
+
+    def built(self: pipeline._DeterministicTestPassthrough, language: str = "en") -> None:  # pyright: ignore[reportPrivateUsage]
+        build(self, language)
+        recognisers.append(self)
+
+    monkeypatch.setattr(pipeline._DeterministicTestPassthrough, "__init__", built)  # pyright: ignore[reportPrivateUsage]
+    _simulate_stt_on_release(monkeypatch, [said])
+    add_text = pipeline.UserTurnBuffer.add_text
+
+    def labelled(
+        buffer: pipeline.UserTurnBuffer, text: str, _language: str, *args: object, **kwargs: object
+    ) -> None:
+        recognisers[0].current_language = label
+        add_text(buffer, text, label, *args, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(pipeline.UserTurnBuffer, "add_text", labelled)
+    answer = {"es": "Entiendo que estás cansado.", "pt": "Entendo que você não está bem."}[usual]
+    real_process = pipeline.DeterministicTestLLM.process_frame
+
+    async def answered(
+        llm: pipeline.DeterministicTestLLM, frame: Frame, direction: FrameDirection
+    ) -> None:
+        if isinstance(frame, LLMContextFrame):
+            await llm.push_frame(LLMFullResponseStartFrame())
+            await llm.push_frame(LLMTextFrame(text=answer))
+            await llm.push_frame(LLMFullResponseEndFrame())
+        else:
+            await real_process(llm, frame, direction)
+
+    monkeypatch.setattr(pipeline.DeterministicTestLLM, "process_frame", answered)
+
+    async def say(handler: _AppMessageHandler, transport: object) -> None:
+        if spoken:
+            await _deliver_audio_turn(handler, transport, "first-message")
+        else:
+            await handler(transport, {"type": "user_text", "text": said}, "test-client")
+        store = MemoryStore(data_dir)
+        await _until(
+            lambda: any(
+                turn["text"] == answer
+                for session in store.sessions() for turn in store.session_turns(str(session["id"]))
+            ),
+            "the reply to be stored", 5.0,
+        )
+
+    request = _asked(monkeypatch, say)
+    told = [text for _, text in request if text in _INSTRUCTIONS or text in _FOLLOW]
+    if spoken:
+        assert told == [misheard_note(usual)]
+        assert recognisers[0].current_language == usual, "the next recording would be decoded in the wrong language"
+    else:
+        assert told in ([language_switch_note(label)], [follow_words_note(usual)])
 
 
 def test_a_chosen_reply_language_wins_over_the_first_message(

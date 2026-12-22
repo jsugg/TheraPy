@@ -11,7 +11,9 @@ and lives here as server-authoritative state.
   keep the language currently in use — no ping-ponging. Before any phrase,
   that is the language of recent conversations, else the app's. An opening too
   short for the detector to name leaves the choice to the model, which reads the
-  words itself; a companion's name on its own follows the person.
+  words itself; a companion's name on its own follows the person. So does a
+  short spoken opening written in the sister language of the one the person
+  uses: "Que dia!" comes back as "¿Qué día?", labelled Spanish with certainty.
 - **Pinned (es/en/pt):** replies (text and TTS voice) always come back in
   the pinned language. The pin constrains replies only: STT keeps
   auto-detecting for transcripts and the timeline, and the auto choice
@@ -19,13 +21,19 @@ and lives here as server-authoritative state.
 """
 
 import re
+import unicodedata
 from dataclasses import dataclass
 
 from lingua import Language, LanguageDetector, LanguageDetectorBuilder
 
 from therapy.dialogue.persona import persona_names
-from therapy.dialogue.policy import follow_words_note, language_pin_note
-from therapy.perception.stt import DEFAULT_LANGUAGE, SUPPORTED_LANGUAGES, is_supported
+from therapy.dialogue.policy import follow_words_note, language_pin_note, misheard_note
+from therapy.perception.stt import (
+    CLOSE_LANGUAGE_PAIRS,
+    DEFAULT_LANGUAGE,
+    SUPPORTED_LANGUAGES,
+    is_supported,
+)
 
 _LINGUA_TO_CODE = {
     Language.ENGLISH: "en",
@@ -102,6 +110,12 @@ def names_its_language(text: str) -> bool:
     return utterance_language(_without_names(text))[1] >= _WEAK_CONFIDENCE
 
 
+def _without_spelling(text: str) -> str:
+    """`text` without accents and punctuation, which the recogniser writes for the language it guessed."""
+    letters = "".join(c for c in unicodedata.normalize("NFD", text) if not unicodedata.combining(c))
+    return " ".join(re.findall(r"[^\W\d_]+", letters))
+
+
 def dominant_language(text: str, current: str) -> str:
     """Dominant language; ties, shared acknowledgements and uncertainty keep `current`."""
     text = _without_names(text)
@@ -159,6 +173,7 @@ class ReplyLanguage:
         self._known: str | None = None
         self._last_reply: str | None = None
         self._unsure = False
+        self._misheard = False
 
     def note_known_language(self, language: str | None) -> None:
         """What the person is known to use, for a conversation whose words do not say.
@@ -198,6 +213,8 @@ class ReplyLanguage:
     @property
     def follow_words(self) -> str:
         """The note that leaves the reply language to the model, which reads the words itself."""
+        if self._misheard and self._known:
+            return misheard_note(self._known)
         return follow_words_note(self._known)
 
     @property
@@ -233,10 +250,11 @@ class ReplyLanguage:
     # words the recogniser also heard in that language.
     MIN_WORDS_TO_SWITCH = 4
 
-    def note_phrase(self, text: str, heard: str | None = None) -> str:
+    def note_phrase(self, text: str, heard: str | None = None, *, spoken: bool = False) -> str:
         """Track a user phrase; returns the reply language for this turn.
 
         `heard` is the language the recogniser, or a typed message's label, gave it.
+        `spoken` words are the recogniser's, spelling included.
 
         The auto choice updates even while pinned, so unpinning resumes
         from the user's actual current language, not a stale one.
@@ -246,10 +264,11 @@ class ReplyLanguage:
         cold-start default must yield to the first detectable phrase, or
         the greeting gets answered in English (field test 2026-07-10).
         """
-        return self.recompute_coalesced_turn(self.baseline, text, heard)
+        return self.recompute_coalesced_turn(self.baseline, text, heard, spoken=spoken)
 
     def recompute_coalesced_turn(
-        self, base: ReplyLanguageBaseline, text: str, heard: str | None = None
+        self, base: ReplyLanguageBaseline, text: str, heard: str | None = None,
+        *, spoken: bool = False,
     ) -> str:
         """Read the complete utterance using the state before its first fragment."""
         auto, established = base.auto, base.established
@@ -258,6 +277,7 @@ class ReplyLanguage:
         unsure = not established and not clear
         if self._known and text.strip() and not re.search(r"[^\W\d_]", _without_names(text)):
             unsure = False
+        misheard = False
         if total:
             detected = dominant_language(text, current="")
             short = total < self.MIN_WORDS_TO_SWITCH
@@ -267,10 +287,18 @@ class ReplyLanguage:
                     detected = heard
                 elif not detected or DEFAULT_LANGUAGE not in (detected, self._known):
                     detected = self._known or detected
+            misheard = (
+                spoken and short and not established
+                and frozenset({self._known, detected}) in CLOSE_LANGUAGE_PAIRS
+                and not names_its_language(_without_spelling(text))
+            )
+            if misheard and self._known:
+                detected, unsure = self._known, True
             if detected and (not established or not short or (clear and heard == detected)):
                 auto, established = detected, True
         previous = self._auto
         self._auto, self._established, self._unsure = auto, established and not unsure, unsure
+        self._misheard = misheard
         if auto != previous:
             self._transition("changed")
         return self.language

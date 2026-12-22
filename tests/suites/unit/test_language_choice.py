@@ -9,7 +9,7 @@ from therapy.dialogue.language_choice import (
     preload_language_models,
     reply_language_override_effect,
 )
-from therapy.dialogue.policy import follow_words_note
+from therapy.dialogue.policy import follow_words_note, misheard_note
 
 # --- dominant_language: word-level majority ---------------------------------
 
@@ -212,6 +212,66 @@ def test_the_conversation_takes_the_language_the_model_answered_in(known: str | 
     assert choice.language == "pt"
     assert not choice.unsure
     assert choice.note_phrase("Tô mal.", "pt") == "pt"
+
+
+_WRITTEN_AS_THE_SISTER = [
+    ("pt", "¿Qué día?", "es"), ("pt", "¿Qué día, Luna?", "es"), ("pt", "Dormí mal.", "es"),
+    ("pt", "Hola.", "es"), ("es", "Dormi mal.", "pt"), ("es", "Por quê?", "pt"),
+]
+
+
+@pytest.mark.parametrize(("usual", "text", "heard"), _WRITTEN_AS_THE_SISTER)
+def test_a_short_spoken_opening_in_the_sister_language_is_not_taken_as_certain(
+    usual: str, text: str, heard: str
+) -> None:
+    choice = ReplyLanguage()
+    choice.note_known_language(usual)
+    assert choice.note_phrase(text, heard, spoken=True) == usual
+    assert choice.unsure
+    assert choice.follow_words == misheard_note(usual)
+    choice.note_reply(heard)
+    assert choice.language == heard
+
+
+@pytest.mark.parametrize(("usual", "text", "heard"), _WRITTEN_AS_THE_SISTER)
+def test_a_typed_opening_is_never_taken_as_misheard(usual: str, text: str, heard: str) -> None:
+    choice = ReplyLanguage()
+    choice.note_known_language(usual)
+    told = choice.note_phrase(text, heard)
+    assert told == heard or choice.unsure
+    assert choice.follow_words == follow_words_note(usual)
+
+
+@pytest.mark.parametrize(
+    ("usual", "established", "text", "heard", "language"),
+    [
+        (None, False, "¿Qué día?", "es", "es"),
+        ("en", False, "¿Qué día?", "es", "es"),
+        ("es", False, "¿Qué día?", "es", "es"),
+        ("pt", False, "¿Qué día tan largo tuve?", "es", "es"),
+        ("pt", False, "What a day!", "en", "en"),
+        ("pt", False, "Buenas noches, Luna.", "es", "es"),
+        ("pt", False, "Estoy bien.", "es", "es"),
+        ("es", False, "Tudo bem?", "pt", "pt"),
+        ("es", False, "Obrigada.", "pt", "pt"),
+        ("pt", True, "¿Qué día?", "es", "es"),
+    ],
+)
+def test_other_spoken_messages_keep_the_language_of_their_words(
+    usual: str | None, established: bool, text: str, heard: str, language: str
+) -> None:
+    choice = ReplyLanguage(initial=usual or "en", established=established)
+    choice.note_known_language(usual)
+    assert choice.note_phrase(text, heard, spoken=True) == language
+    assert not choice.unsure
+
+
+def test_only_the_opening_may_be_the_usual_language_misheard() -> None:
+    choice = ReplyLanguage()
+    choice.note_known_language("pt")
+    assert choice.note_phrase("Hoje eu não dormi nada bem.", "pt", spoken=True) == "pt"
+    assert choice.note_phrase("¿Qué día?", "es", spoken=True) == "es"
+    assert not choice.unsure
 
 
 def test_an_unclear_message_wrongly_heard_does_not_change_an_ongoing_conversation() -> None:

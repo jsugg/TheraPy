@@ -10429,7 +10429,7 @@ class TurnRelay(FrameProcessor):
         )
         heard = {turn.language for turn in request.voice_turns}
         reply = self._reply_language.recompute_coalesced_turn(
-            base, text, heard.pop() if len(heard) == 1 else None
+            base, text, heard.pop() if len(heard) == 1 else None, spoken=True
         )
         request.voice_reply_language = reply
         settings = self._voice_settings(reply)
@@ -10641,7 +10641,7 @@ class TurnRelay(FrameProcessor):
                 language = clamp_language(base, self._language or DEFAULT_LANGUAGE)
                 reply = (
                     self._reply_language.language if defer_voice_reply
-                    else self._reply_language.note_phrase(frame.text, base)
+                    else self._reply_language.note_phrase(frame.text, base, spoken=True)
                 )
             # Held for UserTurnAssembler to send once, whole, at the turn
             # boundary — not one client transcript per VAD-split fragment.
@@ -24096,12 +24096,21 @@ async def run_bot(
                 _release_unkeyed_voice_turns(held_unkeyed, wake_reconnect=True)
             raise
 
+    recogniser = ref(stt)
+
+    def _note_reply_language(language: str) -> None:
+        settled = reply_language.unsure and is_supported(language)
+        reply_language.note_reply(language)
+        if settled and (listening := recogniser()) is not None:
+            # A misheard opening must not have the next recording decoded in its language.
+            listening.current_language = language
+
     speech_boundary = tts.speech_boundary if isinstance(tts, _SharedVoiceKokoroTTSService) else None
     bot_text_relay = BotTextRelay(
         speech_boundary=speech_boundary,
         get_language=lambda: reply_language.language,
         initial_tts_language=initial_language,
-        on_reply_language=reply_language.note_reply,
+        on_reply_language=_note_reply_language,
         get_pinned=lambda: reply_language.pinned,
         get_unsure=lambda: reply_language.unsure,
         get_modality=lambda: modality.last_input,

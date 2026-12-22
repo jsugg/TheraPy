@@ -613,6 +613,20 @@ _FOLLOW_WORDS_NOTES = {
     },
 }
 
+_MISHEARD_NOTES = {
+    usual: (
+        f"The user usually speaks {name}. Their next message was written down from a very short "
+        f"recording as {sister}, and its accents and punctuation may be wrong. Take those away and "
+        f"look at the words that are left. If they are also an everyday phrase in {spoken}, reply "
+        f"entirely in {name}. If {spoken} speakers do not say it that way, the user did speak "
+        f"{sister}: reply entirely in {sister}."
+    )
+    for usual, name, spoken, sister in (
+        ("es", "Spanish", "Spanish", "Portuguese"),
+        ("pt", "Portuguese", "Brazilian Portuguese", "Spanish"),
+    )
+}
+
 _PIN_NOTES = {
     "en": (
         "The user asked you to reply only in English from now on, regardless of "
@@ -666,6 +680,11 @@ def follow_words_note(usual: str | None = None) -> str:
     return _FOLLOW_WORDS_NOTES.get(usual, _FOLLOW_WORDS)
 
 
+def misheard_note(usual: str) -> str:
+    """The reminder for a short recording that may be the person's usual language, misheard."""
+    return _MISHEARD_NOTES[usual]
+
+
 _PLAIN_TEXT_NOTES = {
     "en": (
         "Return plain text only. Do not use Markdown or formatting characters "
@@ -698,7 +717,7 @@ def is_reply_form_note(content: object) -> bool:
     """Whether a note gives the language or the format of the next reply."""
     return any(
         content in notes.values()
-        for notes in (_SWITCH_NOTES, _REMINDERS, _FOLLOW_WORDS_NOTES, _PIN_NOTES, _PLAIN_TEXT_NOTES)
+        for notes in (_SWITCH_NOTES, _REMINDERS, _FOLLOW_WORDS_NOTES, _MISHEARD_NOTES, _PIN_NOTES, _PLAIN_TEXT_NOTES)
     )
 
 

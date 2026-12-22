@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-22: A short Portuguese opening was written down as Spanish
+
+The recogniser returned a spoken "Que dia!" as "¿Qué día?", labelled Spanish with 0.99, and the reply came in Spanish. Tests of the language choice used the right transcript with a wrong label, never a transcript already in the other language. In `test_language_choice.py` and `test_first_message_language.py` give a short spoken opening in the sister language of the one the person uses and read the instruction the model gets, then the language the next recording is decoded in. Typed text, longer messages and later turns keep the language of their words. In review, speak short openings with real voices and read what the recogniser wrote before judging the reply.
+
 ## 2026-12-22: The first opening after an update asked for the PIN twice
 
 An idle home reloaded itself to apply a waiting update, and every installed page locks as it opens. Each had its own tests and both passed. In `test_one_unlock_per_launch.py` publish a release while the app is closed, with a real worker and both shells. Open, unlock and wait 10 s: one page, one lock, one PIN. Repeat with the worker ready before and after the PIN, and on a return within the grace period. Refresh keeps the unlock in its own window, while a new window, a later reload, a lapsed grace period and a lock from another window still ask. In review, open the installed app after every deploy and stay in the chat for 15 s. A launch check that ends at the PIN cannot see this.
