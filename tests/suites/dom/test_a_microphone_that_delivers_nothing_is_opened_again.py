@@ -34,6 +34,7 @@ _SILENT_ONCE = """() => {
   const connect = AudioContext.prototype.createMediaStreamSource;
   AudioContext.prototype.createMediaStreamSource = function (stream) {
     // A source that never starts gives the worklet no channel at all.
+    if (silent.has(stream.getAudioTracks()[0])) window.__silentUsed = (window.__silentUsed ?? 0) + 1;
     return silent.has(stream.getAudioTracks()[0]) ? this.createConstantSource() : connect.call(this, stream);
   };
   window.__opened = 0;
@@ -74,7 +75,7 @@ def test_the_press_after_a_silent_microphone_is_recorded(app: AppHarness) -> Non
     app.page.wait_for_timeout(6_500)
     release(app)
     app.page.wait_for_timeout(2_000)
-    print("DBG", app.page.evaluate("""() => JSON.stringify({opened: __opened, src: !!captureGraph?.source, graph: captureGraph?.kind ?? null, standby: !!captureStandbyGraph, mic: micTrack?.readyState ?? null, en: voiceMicrophoneEnabled, req: !!voiceMicrophoneRequest, live: voiceCaptureWasLive, turn: Turn.state + '/' + Turn.reason, un: captureUnavailable, rows: nativeRows.size, wait: captureGraph?.ledger?.waitingForMicrophone, notice: window.Companion?.state?.microphoneNotice})"""), flush=True)
+    print("DBG", app.page.evaluate("""() => JSON.stringify({marks: performance.getEntriesByName('capture.backend').map(e => [Math.round(e.startTime), e.detail.outcome, e.detail.capture_reason]), now: Math.round(performance.now()), used: window.__silentUsed ?? 0, opened: __opened, src: !!captureGraph?.source, graph: captureGraph?.kind ?? null, standby: !!captureStandbyGraph, mic: micTrack?.readyState ?? null, en: voiceMicrophoneEnabled, req: !!voiceMicrophoneRequest, live: voiceCaptureWasLive, turn: Turn.state + '/' + Turn.reason, un: captureUnavailable, rows: nativeRows.size, wait: captureGraph?.ledger?.waitingForMicrophone, notice: window.Companion?.state?.microphoneNotice})"""), flush=True)
     app.page.wait_for_function("() => __opened >= 2 && captureGraph?.source", timeout=8_000)
     app.page.wait_for_timeout(1_000)
     hold(app)
