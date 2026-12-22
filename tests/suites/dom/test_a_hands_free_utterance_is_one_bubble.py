@@ -27,6 +27,7 @@ from tests.suites.dom.ramp_microphone import (
     go_live,
     hold,
     open_ramp_microphone,
+    reconnect_mid_turn,
     release,
     speak_in_band,
     wire_turns,
@@ -81,6 +82,20 @@ window.__frames = [];
 """
 
 
+#: The device's store opens after the conversation has been read, as on a slow phone.
+_SLOW_STORE: Final = """(() => {
+  const open = IDBFactory.prototype.open;
+  const {set} = Object.getOwnPropertyDescriptor(IDBRequest.prototype, "onsuccess");
+  IDBFactory.prototype.open = function (name, ...rest) {
+    const request = Reflect.apply(open, this, [name, ...rest]);
+    if (name === "therapy-voice-outbox") Object.defineProperty(request, "onsuccess", {
+      set(handler) { set.call(request, (event) => setTimeout(() => handler.call(request, event), 400)); },
+    });
+    return request;
+  };
+})();"""
+
+
 @pytest.fixture
 def backend(client: HttpTestClient, data_dir: Path) -> Backend:
     return new_backend(client, data_dir)
@@ -121,7 +136,12 @@ class Voice:
         self.app.receive({"type": "audio_turn_ack", "turn_id": turn_id, "status": "accepted",
                           "acceptance": "durable_audio", "session_id": SESSION})
 
-    def recognize(self, turn_id: str, words: str) -> None:
+    def recognize(self, turn_id: str, words: str) -> dict[str, object]:
+        message = self.hear(turn_id, words)
+        self.app.receive(message)
+        return message
+
+    def hear(self, turn_id: str, words: str) -> dict[str, object]:
         store = self.backend.store
         [claim] = store.claim_pending_voice_intakes(
             SESSION, claimant="floor-hold", limit=1, allow_behind_claims=dict(self.claims),
@@ -133,18 +153,21 @@ class Voice:
             SESSION, "user", "voice", "en", words, client_turn_id=turn_id,
             audio=self.pcm[turn_id], voice_intake_claim=claim.claim_token,
         ).turn_id
-        self._send(self.rows[turn_id], [turn_id])
+        return self._message(self.rows[turn_id], [turn_id])
 
     def answer(self, turn_ids: list[str], words: str) -> None:
+        self.app.receive(self.reply(turn_ids, words))
+
+    def reply(self, turn_ids: list[str], words: str) -> dict[str, object]:
         reply = self.backend.store.commit_voice_reply(
             SESSION, turn_ids, {turn: self.claims.pop(turn) for turn in turn_ids}, "text", "en", words,
         )
         assert reply.verdict == "won"
-        self._send(reply.turn_id, turn_ids)
+        return self._message(reply.turn_id, turn_ids)
 
-    def _send(self, row: int, turn_ids: list[str]) -> None:
+    def _message(self, row: int, turn_ids: list[str]) -> dict[str, object]:
         [message] = [m for m in _live_messages(self.backend, turn_ids) if m["id"] == row]
-        self.app.receive(message)
+        return message
 
 
 def _go_hands_free(app: AppHarness, backend: Backend) -> Voice:
@@ -173,6 +196,15 @@ def _say(app: AppHarness, clip: str) -> None:
 
 def _frames(page: Page) -> list[dict[str, object]]:
     return cast("list[dict[str, object]]", page.evaluate("() => window.__frames"))
+
+
+def _shown(page: Page) -> list[str]:
+    """What the owner reads, bubble by bubble."""
+    return cast("list[str]", page.evaluate(
+        """() => [...document.querySelectorAll('#chat .msg')].filter(m => m.getClientRects().length)
+          .map(m => m.querySelector('.voice-transcript p')?.textContent
+            ?? [...m.childNodes].filter(n => n.nodeType === Node.TEXT_NODE).map(n => n.textContent).join(''))"""
+    ))
 
 
 def _users(frame: dict[str, object]) -> list[dict[str, object]]:
@@ -297,12 +329,44 @@ def test_a_new_utterance_after_the_reply_is_a_new_bubble(app: AppHarness, backen
     voice.accept(second)
     voice.recognize(second, WORDS[1])
     app.page.wait_for_timeout(300)
-    shown = app.page.evaluate(
-        "() => [...document.querySelectorAll('#chat .msg')].filter(m => m.getClientRects().length)"
-        ".map(m => m.querySelector('.voice-transcript p')?.textContent ?? m.textContent)"
-    )
-    assert [text.replace("Luna", "") for text in shown][0::2] == [WORDS[0], WORDS[1]], shown
-    assert len(shown) == 3
+    assert _shown(app.page) == [WORDS[0], "Tell me more.", WORDS[1]]
+
+
+def test_a_reply_drawn_late_parts_the_utterances_it_sits_between(app: AppHarness, backend: Backend) -> None:
+    """The first reply is stored before the second utterance but drawn after its words.
+    Reddening value: the second utterance left in the bubble above a reply that never heard it."""
+    voice = _go_hands_free(app, backend)
+    _say(app, CLIPS[0])
+    [first] = voice.released(1)
+    voice.accept(first)
+    voice.recognize(first, WORDS[0])
+    late = voice.reply([first], "Tell me more.")
+    _say(app, CLIPS[1])
+    _, second = voice.released(2)
+    voice.accept(second)
+    voice.recognize(second, WORDS[1])
+    app.page.wait_for_timeout(300)
+    assert _shown(app.page) == [" ".join(WORDS[:2])]
+    app.receive(late)
+    app.page.wait_for_timeout(300)
+    assert _shown(app.page) == [WORDS[0], "Tell me more.", WORDS[1]]
+    lengths = app.page.locator("#chat .msg.user:visible .voice-duration").all_text_contents()
+    assert lengths == [_label(len(voice.pcm[turn]) / 32_000) for turn in (first, second)]
+
+
+def test_words_that_come_out_of_order_still_play_in_order(app: AppHarness, backend: Backend) -> None:
+    """Reddening value: the third part joined ahead of the second, whose words come last."""
+    voice = _go_hands_free(app, backend)
+    for count, clip in enumerate(CLIPS, 1):
+        _say(app, clip)
+        voice.accept(voice.released(count)[-1])
+    turns = voice.released(3)
+    first, second, third = (voice.hear(turn, words) for turn, words in zip(turns, WORDS, strict=True))
+    for message in (first, third, second):
+        app.receive(message)
+        app.page.wait_for_timeout(200)
+    _never_more_than_one(app.page)
+    _whole_message(voice, turns, " ".join(WORDS))
 
 
 def test_debug_notices_show_the_parts(app: AppHarness, backend: Backend) -> None:
@@ -347,6 +411,16 @@ def _reload(app: AppHarness, backend: Backend) -> None:
     wait_for_client(app.page)
 
 
+def _reconnect(app: AppHarness, backend: Backend) -> None:
+    detail = backend.client.get(f"/api/sessions/{SESSION}").json()
+    app.api["/api/offer"] = {
+        **app.api["/api/offer"], "resumed": True, "turns": detail["turns"],
+        "voice_intakes": detail["voice_intakes"], "owner_generation": detail["owner_generation"],
+        "publication_watermark": detail["publication_watermark"],
+    }
+    reconnect_mid_turn(app)
+
+
 def _open_from_the_list(app: AppHarness, backend: Backend) -> None:
     app.api["/api/resumable"] = {"session_id": None}
     app.page.reload()
@@ -356,6 +430,24 @@ def _open_from_the_list(app: AppHarness, backend: Backend) -> None:
             new CustomEvent('therapy:session-open', { detail: { sessionId: id } }))""",
         SESSION,
     )
+
+
+def test_a_reconnect_mid_utterance_keeps_one_bubble(app: AppHarness, backend: Backend) -> None:
+    """The peer is replaced between two parts. Reddening value: a second user bubble in any frame."""
+    voice = _go_hands_free(app, backend)
+    _say(app, CLIPS[0])
+    [first] = voice.released(1)
+    voice.accept(first)
+    voice.recognize(first, WORDS[0])
+    _say(app, CLIPS[1])
+    _, second = voice.released(2)
+    voice.accept(second)
+    _reconnect(app, backend)
+    app.page.wait_for_timeout(500)
+    voice.recognize(second, WORDS[1])
+    app.page.wait_for_timeout(300)
+    _never_more_than_one(app.page)
+    _whole_message(voice, [first, second], " ".join(WORDS[:2]))
 
 
 @pytest.mark.parametrize("back", [_reload, _open_from_the_list], ids=["reload", "list"])
@@ -375,6 +467,7 @@ def test_coming_back_mid_utterance_still_draws_one_bubble(
     app.page.wait_for_timeout(300)
     _never_more_than_one(app.page)
 
+    app.page.add_init_script(_SLOW_STORE)
     back(app, backend)
     expect(app.page.locator("#chat .msg.user:visible .voice-duration")).to_have_count(1, timeout=WAIT_MS)
     app.page.wait_for_timeout(500)
