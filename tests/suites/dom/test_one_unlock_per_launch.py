@@ -67,6 +67,7 @@ class Origin:
     unlocks: int = 0
     relocks: int = 0
     documents: list[str] = field(default_factory=list[str])
+    requests: list[str] = field(default_factory=list[str])
     worker_ready: Event = field(default_factory=Event)
 
     @property
@@ -102,6 +103,7 @@ def origin(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Origin]:
         def do_GET(self) -> None:  # noqa: N802
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
             path = urlsplit(self.path).path
+            state.requests.append(path)
             shell = state.shell
             if path.startswith("/api/"):
                 body, mime = json.dumps(state.api(self.command, path)).encode(), "application/json"

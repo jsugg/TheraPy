@@ -67,6 +67,18 @@
         font: 1.875rem/1 Georgia, serif; color: #ede9df; letter-spacing: .02em;
       }
     }
+    /* An iPhone opens on a still of the glow's first frame (scripts/render_launch_images.py), so the
+       page shows that frame at once. The name is outlined because its font arrives later. */
+    @supports (-webkit-touch-callout: none) {
+      @media (max-device-width: 440px) {
+        .launch::after { display: none; }
+        .launch-mark { overflow: visible; }
+        .launch-name {
+          animation: none; width: 112px; height: 40px; background: #ede9df; text-indent: 112px;
+          clip-path: path("M8.7 7.5H11.3V25.8L13.7 26.5V27.1H6.3V26.5L8.7 25.8ZM17.9 7.9H2.1L3.5 7.7L1.3 12.3L.6 12.2L1.3 5.6H1.6L3.7 6.9L2.4 6.6H17.5L16.2 6.9L18.4 5.6H18.6L19.3 12.2L18.7 12.3L16.4 7.7ZM29.8 26.5 32.1 25.9V18.2Q32.1 17.4 31.8 16.7Q31.4 16.1 30.7 15.8Q30.1 15.5 29.1 15.5Q27.9 15.5 26.8 15.9Q25.8 16.3 25.4 16.9L24.9 16.4Q25.7 15.6 26.5 15Q27.2 14.4 27.9 14Q28.6 13.7 29.3 13.5Q30 13.4 30.7 13.4Q32.6 13.4 33.5 14.6Q34.4 15.7 34.4 18.3V25.9L36.7 26.5V27.1H29.8ZM27.8 27.1H21V26.5L23.2 25.9V8.5Q23 8.2 22.7 8Q22.4 7.8 21.9 7.6Q21.5 7.3 20.9 7.1V6.8L25.4 5.5H25.7L25.6 9.5V25.9L27.8 26.5ZM45 13.4Q46.4 13.4 47.5 14Q48.6 14.7 49.3 15.9Q49.9 17.2 50.1 19H40.7L40.7 18L48.6 17.7L47.5 18.3Q47.4 17.1 47.1 16.3Q46.7 15.4 46.2 14.9Q45.6 14.5 44.7 14.5Q43.6 14.5 42.8 15.1Q42 15.7 41.5 16.9Q41.1 18 41.1 19.7Q41.1 21.5 41.7 22.8Q42.4 24.1 43.6 24.8Q44.8 25.5 46.4 25.5Q47 25.5 47.6 25.3Q48.2 25.1 48.8 24.8Q49.4 24.5 49.9 24L50.2 24.3Q49.4 25.4 48.6 26.1Q47.8 26.7 46.9 27Q46 27.4 44.9 27.4Q43.1 27.4 41.7 26.5Q40.3 25.6 39.5 24.1Q38.7 22.6 38.7 20.6Q38.7 18.6 39.5 17Q40.2 15.3 41.6 14.4Q43 13.4 45 13.4ZM61.5 13.5Q62.2 13.5 62.6 13.8Q62.9 14.2 62.9 14.8Q62.9 15.5 62.5 15.9Q62 16.4 61.3 16.4Q60.9 16.4 60.6 16.3Q60.3 16.1 59.9 16Q59.5 15.9 59.1 15.9Q58.7 15.9 58.3 16Q57.9 16.1 57.5 16.3Q57.1 16.5 56.8 16.8L56.5 16.3Q57.5 15.5 58.2 14.9Q59 14.4 59.6 14.1Q60.1 13.8 60.6 13.6Q61.1 13.5 61.5 13.5ZM57 16.1V25.9L59.4 26.5V27.1H52.5V26.5L54.7 25.9V16.3Q54.5 16.1 54.2 16Q53.9 15.8 53.5 15.6Q53.1 15.4 52.5 15.2V14.9L56.7 13.4H56.9ZM72.8 18.5 73 19.5Q71.1 19.9 70 20.4Q68.8 20.8 68.2 21.3Q67.5 21.8 67.3 22.3Q67 22.8 67 23.4Q67 24.5 67.7 25.1Q68.3 25.7 69.2 25.7Q70 25.7 70.6 25.3Q71.2 24.9 71.5 24.3Q71.9 23.7 71.9 23V17.3Q71.9 16.1 71.3 15.4Q70.7 14.7 69.3 14.7Q68.8 14.7 68.2 14.9Q67.6 15 67.1 15.3L67.8 14.6Q67.8 15.1 67.7 15.5Q67.6 16 67.5 16.3Q67.4 16.7 67.2 16.9Q67 17.2 66.6 17.3Q66.2 17.4 65.9 17.4Q65.4 17.4 65.1 17.2Q64.8 17 64.8 16.6Q64.8 16.1 65.3 15.6Q65.8 15 66.6 14.6Q67.4 14.1 68.4 13.8Q69.3 13.5 70.3 13.5Q71.7 13.5 72.5 13.9Q73.4 14.3 73.8 15.1Q74.2 15.9 74.2 17.1V24.4Q74.2 24.9 74.3 25.2Q74.5 25.5 74.7 25.6Q75 25.8 75.4 25.8Q75.8 25.8 76.2 25.6Q76.6 25.5 77 25.2V25.9Q76.3 26.7 75.6 27Q74.9 27.3 74.2 27.3Q73.4 27.3 72.9 27Q72.4 26.6 72.1 26Q71.9 25.4 71.9 24.5L72 24.4Q71.8 25.2 71.2 25.9Q70.7 26.6 69.9 27Q69.2 27.4 68.3 27.4Q66.7 27.4 65.7 26.5Q64.6 25.6 64.6 24Q64.6 23.1 65 22.4Q65.3 21.7 66.2 21Q67.1 20.4 68.7 19.8Q70.3 19.2 72.8 18.5ZM92 12.4Q92 11 91.4 10Q90.8 9 89.4 8.5Q88 7.9 85.6 7.9H81.5L81.6 6.6H87.2Q89.9 6.6 91.5 7.4Q93.2 8.1 94 9.4Q94.7 10.6 94.7 12.2Q94.7 13.8 93.9 15.1Q93.1 16.5 91.5 17.3Q89.8 18.1 87.2 18.1H81.6L81.5 16.8H87.3Q88.7 16.8 89.7 16.3Q90.8 15.8 91.4 14.8Q92 13.8 92 12.4ZM83.7 6.6V25.8L86.1 26.5V27.1H78.7V26.5L81.1 25.8V7.9L78.7 7.2V6.6ZM105 24.7 103.8 27.6 98 15 96.1 14.3V13.7H102.5V14.3L100.5 14.9ZM99.4 34.8Q98.6 34.8 98.1 34.3Q97.5 33.9 97.5 33.1Q97.5 32.7 97.7 32.4Q97.8 32.1 98.1 32Q98.4 31.8 98.6 31.8Q98.9 31.8 99.2 32Q99.5 32.1 99.8 32.3Q100.1 32.4 100.5 32.4Q100.9 32.4 101.2 32.2Q101.5 32.1 101.8 31.7Q102.1 31.3 102.4 30.6L104 26.4L104.7 24.6L108.2 14.8L106.2 14.3V13.7H111.1V14.3L109.5 14.8L103.7 30.1Q103 31.9 102.3 32.9Q101.7 34 101 34.4Q100.3 34.8 99.4 34.8Z");
+        }
+      }
+    }
     @keyframes launch-glow {
       0%, 100% { opacity: .42; transform: scale(.65); animation-timing-function: ease; }
       50% { opacity: 1; transform: scale(1.3); }
@@ -81,6 +93,19 @@
         type="font/woff2" crossorigin>
   <link rel="preload" href="/ui/fonts/newsreader-latin.woff2" as="font"
         type="font/woff2" crossorigin>
+  <!-- iOS shows no launch image without this, even with a manifest. -->
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <link rel="apple-touch-startup-image" media="(device-width: 375px) and (device-height: 667px) and (-webkit-device-pixel-ratio: 2) and (orientation: portrait)" href="/launch/750x1334.png">
+  <link rel="apple-touch-startup-image" media="(device-width: 375px) and (device-height: 812px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/launch/1125x2436.png">
+  <link rel="apple-touch-startup-image" media="(device-width: 390px) and (device-height: 844px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/launch/1170x2532.png">
+  <link rel="apple-touch-startup-image" media="(device-width: 393px) and (device-height: 852px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/launch/1179x2556.png">
+  <link rel="apple-touch-startup-image" media="(device-width: 402px) and (device-height: 874px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/launch/1206x2622.png">
+  <link rel="apple-touch-startup-image" media="(device-width: 414px) and (device-height: 896px) and (-webkit-device-pixel-ratio: 2) and (orientation: portrait)" href="/launch/828x1792.png">
+  <link rel="apple-touch-startup-image" media="(device-width: 414px) and (device-height: 896px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/launch/1242x2688.png">
+  <link rel="apple-touch-startup-image" media="(device-width: 420px) and (device-height: 912px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/launch/1260x2736.png">
+  <link rel="apple-touch-startup-image" media="(device-width: 428px) and (device-height: 926px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/launch/1284x2778.png">
+  <link rel="apple-touch-startup-image" media="(device-width: 430px) and (device-height: 932px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/launch/1290x2796.png">
+  <link rel="apple-touch-startup-image" media="(device-width: 440px) and (device-height: 956px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/launch/1320x2868.png">
 </head>
 <body>
   <!-- An installed launch: the mark the OS splash just showed, fading into

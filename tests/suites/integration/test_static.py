@@ -392,6 +392,32 @@ def test_every_icon_is_linked_and_precached(static_dir: Path) -> None:
     assert not missing, f"icons the offline shell cannot show: {sorted(missing)}"
 
 
+# Points and pixel ratio of every iPhone from the SE 2 to the 17 family, and of the 11s, which run the same iOS.
+# From the device profiles in Xcode 26. A 12 or 13 mini draws 375x812 and scales it down to its own panel.
+IPHONES = {
+    (375, 667, 2), (375, 812, 3), (390, 844, 3), (393, 852, 3), (402, 874, 3), (414, 896, 2),
+    (414, 896, 3), (420, 912, 3), (428, 926, 3), (430, 932, 3), (440, 956, 3),
+}
+
+
+def test_every_iphone_has_a_launch_picture_of_its_own_size(static_dir: Path) -> None:
+    html = (static_dir / "index.html").read_text(encoding="utf-8")
+    head = html.split("</head>", 1)[0]
+    # iOS shows no launch picture without it.
+    assert '<meta name="apple-mobile-web-app-capable" content="yes">' in head
+    links = re.findall(
+        r'<link rel="apple-touch-startup-image" media="\(device-width: (\d+)px\) and \(device-height: (\d+)px\)'
+        r' and \(-webkit-device-pixel-ratio: (\d)\) and \(orientation: portrait\)" href="/([^"]+)">', head,
+    )
+    assert len(links) == head.count("apple-touch-startup-image") == len(IPHONES)
+    assert {(int(w), int(h), int(ratio)) for w, h, ratio, _ in links} == IPHONES
+    for w, h, ratio, name in links:
+        assert _png_size(static_dir / name) == (int(w) * int(ratio), int(h) * int(ratio))
+        assert (static_dir / name).stat().st_size < 200_000, name
+    assert {f"launch/{file.name}" for file in (static_dir / "launch").iterdir()} == {link[3] for link in links}
+    assert not [url for url in _shell_urls(static_dir) if url.startswith("/launch/")]
+
+
 def test_launch_splash_draws_the_icon_mark_and_stays_out_of_reach(
     static_dir: Path,
 ) -> None:

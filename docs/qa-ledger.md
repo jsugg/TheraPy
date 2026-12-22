@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-22: An iPhone showed an empty screen while the app opened
+
+Every launch check started at the page's first frame, and only Android was watched before it. iOS shows nothing there unless the page links a picture of exactly the phone's size. `test_static.py` requires one for each iPhone and keeps them out of the offline shell. `test_launch_iphone.py` compares each picture with the page's first frame, before and after the styles arrive, and checks that no visit, worker or installed launch downloads one. The picture covers the whole screen but the page starts below the status bar, so a picture centred on the screen makes the mark jump by half its height. After a change to the launch in `index.html`, run `scripts/render_launch_images.py`. In review, remove the app from an iPhone, add it again from Safari and film a closed launch. Apple does not say when iOS reads the picture. Developers report that it is once, when the app is added, so an app added earlier has to be added again.
+
 ## 2026-12-22: The first opening after an update asked for the PIN twice
 
 An idle home reloaded itself to apply a waiting update, and every installed page locks as it opens. Each had its own tests and both passed. In `test_one_unlock_per_launch.py` publish a release while the app is closed, with a real worker and both shells. Open, unlock and wait 10 s: one page, one lock, one PIN. Repeat with the worker ready before and after the PIN, and on a return within the grace period. Refresh keeps the unlock in its own window, while a new window, a later reload, a lapsed grace period and a lock from another window still ask. In review, open the installed app after every deploy and stay in the chat for 15 s. A launch check that ends at the PIN cannot see this.
