@@ -85,6 +85,8 @@
     "#therapy-lock-message:empty{display:none}" +
     "[data-therapy-gate]:not(:has(> #therapy-lock-crisis))>:has(+ #therapy-lock-message:empty){margin-bottom:auto}" +
     "[data-therapy-gate] #therapy-lock-crisis{margin-top:auto;margin-bottom:0;width:fit-content;padding-inline:1.25rem}";
+  coverStyle.textContent = coverStyle.textContent.replaceAll("[data-therapy-gate]", ":is([data-therapy-gate],[data-gate-leaving])") +
+    "[data-gate-leaving]{pointer-events:none}";
   (document.head || document.documentElement).append(coverStyle);
   // A tap must not leave a ring on a button the sheet focused for itself.
   const focusFirst = (root) => {
@@ -566,15 +568,40 @@
     }
   }
 
+  // The PIN screen stays as a picture until the chat is behind it, then dissolves into it.
+  function leavingPicture() {
+    if (sheet?.id !== "therapy-lock") return null;
+    const picture = element("div", { "data-gate-leaving": "", "aria-hidden": "true" }, [...sheet.cloneNode(true).childNodes]);
+    picture.inert = true;
+    document.body.append(picture);
+    return picture;
+  }
+
+  function dissolve(picture) {
+    const duration = matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 400;
+    const remove = () => picture.remove();
+    picture.animate({ opacity: [1, 0] }, { duration, easing: "ease-in-out", fill: "forwards" }).finished.then(remove, remove);
+  }
+
   async function unlocked() {
     state = Object.assign({}, state, { locked: false });
     usedSince = false;
     lastUseReport = Date.now();
     const next = afterUnlock;
     afterUnlock = null;
+    const picture = leavingPicture();
     closeSheet();
     const epoch = lockEpoch;
-    await apply(state);
+    const leave = () => dissolve(picture);
+    if (picture) document.addEventListener("therapy:uncovered", leave, { once: true });
+    try {
+      await apply(state);
+    } finally {
+      if (document.documentElement.classList.contains(COVERED)) {
+        document.removeEventListener("therapy:uncovered", leave);
+        picture?.remove();
+      }
+    }
     if (epoch === lockEpoch && state && !state.locked && !onboardingActive) next?.();
   }
 

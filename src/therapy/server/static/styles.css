@@ -1592,10 +1592,9 @@ input::placeholder { color: var(--muted); }
 /* Voice-first dock: three targets at rest, one row, no visible mode labels. */
 .dock {
   --dock-button-size: 2.875rem;
-  --dock-aux-size: 4.25rem;
-  --dock-aux-icon: 3rem;
-  --dock-halo-size: 5.5rem;
-  --dock-halo-icon: 3rem;
+  /* Twice the 1.5rem icon: 100% more area, not twice the width. */
+  --dock-aux-icon: 2.125rem;
+  --dock-halo-size: 4.5rem;
   padding: 0.625rem max(1.125rem, var(--safe-r)) calc(0.75rem + var(--safe-b))
     max(1.125rem, var(--safe-l));
   background: var(--ink-000);
@@ -1612,16 +1611,16 @@ input::placeholder { color: var(--muted); }
 .dock .aux {
   display: grid;
   place-items: center;
-  flex: 0 0 var(--dock-aux-size);
-  width: var(--dock-aux-size);
-  min-width: var(--dock-aux-size);
-  height: var(--dock-aux-size);
-  min-height: var(--dock-aux-size);
+  flex: 0 0 var(--dock-button-size);
+  width: var(--dock-button-size);
+  min-width: var(--dock-button-size);
+  height: var(--dock-button-size);
+  min-height: var(--dock-button-size);
   padding: 0;
   border: 0;
-  border-radius: min(1.125rem, 22px);
+  border-radius: 0.875rem;
   background: var(--ink-300);
-  color: var(--text-hi);
+  color: var(--text-mid);
   box-shadow: inset 0 0 0 2px var(--text-low);
 }
 .dock .aux > .icon { width: var(--dock-aux-icon); height: var(--dock-aux-icon); }
@@ -1751,7 +1750,7 @@ html[data-voice-cue] .halo::after { animation: voice-cue 0.8s ease-out 2; }
 }
 .persona-chip:disabled { cursor: default; }
 .persona-chip:disabled .persona-chev { visibility: hidden; }
-.halo > .icon { position: relative; z-index: 2; width: var(--dock-halo-icon); height: var(--dock-halo-icon); }
+.halo > .icon { position: relative; z-index: 2; width: 1.625rem; height: 1.625rem; }
 .halo-level {
   position: absolute;
   inset: 0;
@@ -1771,7 +1770,7 @@ html[data-voice-cue] .halo::after { animation: voice-cue 0.8s ease-out 2; }
 .dock.typing .textfield { display: flex; }
 .dock.typing #text-toggle,
 .dock.typing #hands-free { display: none; }
-.dock.typing { --dock-halo-size: var(--dock-button-size); --dock-halo-icon: 1.625rem; }
+.dock.typing { --dock-halo-size: var(--dock-button-size); }
 .dock #text {
   min-height: var(--dock-button-size);
   border-color: var(--field-edge);
@@ -2680,8 +2679,8 @@ html.sheet-open { overflow: hidden; }
 .toast {
   position: fixed;
   right: max(1rem, var(--safe-r));
-  /* Above the dock (111px tall) and its microphone notice, so it covers neither. */
-  bottom: calc(var(--safe-b) + 7.75rem + var(--microphone-notice-height, 0px));
+  /* Above the dock (95px tall) and its microphone notice, so it covers neither. */
+  bottom: calc(var(--safe-b) + 6.75rem + var(--microphone-notice-height, 0px));
   left: max(1rem, var(--safe-l));
   z-index: 1100;
   display: flex;
@@ -2787,10 +2786,8 @@ html.sheet-open { overflow: hidden; }
 
   .dock {
     --dock-button-size: clamp(44px, 2.875rem, 60px);
-    --dock-aux-size: clamp(60px, 4.25rem, 72px);
-    --dock-aux-icon: clamp(42px, 3rem, 50px);
-    --dock-halo-size: clamp(76px, 5.5rem, 92px);
-    --dock-halo-icon: clamp(42px, 3rem, 50px);
+    --dock-aux-icon: clamp(32px, 2.125rem, 44px);
+    --dock-halo-size: clamp(44px, 4.5rem, 88px);
     padding-left: max(min(1.125rem, 22px), var(--safe-l));
     padding-right: max(min(1.125rem, 22px), var(--safe-r));
   }
