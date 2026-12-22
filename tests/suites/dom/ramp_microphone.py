@@ -258,6 +258,17 @@ def go_live(app: AppHarness, kind: str = "mstp") -> None:
     )
 
 
+def ask_for_relay_clock(app: AppHarness) -> None:
+    """Have the capture worker ask the page to calibrate its clock.
+
+    It asks when the raw track's timestamps are not on the page clock. Chromium's fake
+    microphone never does that, so a test that refuses the clock asks in its place.
+    """
+    app.page.evaluate("""() => captureGraph.worker.dispatchEvent(new MessageEvent('message', {data: {
+      type: 'effect', effect: {type: 'native-relay-clock-needed', source: captureGraph.source.id},
+    }}))""")
+
+
 def hold(app: AppHarness) -> None:
     app.page.evaluate(
         """() => document.dispatchEvent(

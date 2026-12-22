@@ -13,6 +13,7 @@ from playwright.sync_api import Route
 from tests.suites.dom.harness import WORKLET_ONLY, AppHarness
 from tests.suites.dom.ledger_diag import install_ledger_diag
 from tests.suites.dom.ramp_microphone import (
+    ask_for_relay_clock,
     go_live,
     open_ramp_microphone,
     wait_for_phase,
@@ -70,7 +71,7 @@ self.onmessage = event => {
 """
 
 
-def _open_with_held_native_drafts(app: AppHarness, *, sound: bool = True) -> None:
+def _open_with_held_native_drafts(app: AppHarness) -> None:
     def route_with_held_drafts(route: Route) -> None:
         route.fulfill(
             content_type="application/javascript",
@@ -80,19 +81,14 @@ def _open_with_held_native_drafts(app: AppHarness, *, sound: bool = True) -> Non
     app.page.context.route("**/capture-v62/mic-capture-worker.js", route_with_held_drafts)
     app.reopen()
     observe_native_microphone_clones(app)
-    _open(app, sound=sound)
+    _open(app)
 
 
-def _open(app: AppHarness, *, sound: bool = True) -> None:
-    app.page.evaluate("""async()=>{
-      const independent=new NativeCaptureClock.Provider();
-      const measured=await independent.ensure();await independent.dispose();
-      const width=measured.upperUs-measured.lowerUs;
-      const bounds={lowerUs:measured.lowerUs-(160000-width)/2,
-        upperUs:measured.upperUs+(160000-width)/2,widthUs:160000};
+def _open(app: AppHarness) -> None:
+    app.page.evaluate("""()=>{
       NativeCaptureClock.Provider.prototype.measure=function(){
         return new Promise((resolve,reject)=>{
-          window.__rejectParkedClock=()=>reject(Object.assign(new Error('capture_clock_uncertain'),bounds));
+          window.__rejectParkedClock=()=>reject(new Error('capture_clock_timeout'));
           this.abortController.signal.addEventListener('abort',
             ()=>reject(new Error('capture_clock_disposed')),{once:true});
         });
@@ -102,14 +98,10 @@ def _open(app: AppHarness, *, sound: bool = True) -> None:
     app.open_channel()
     app.drive("connected")
     app.page.wait_for_function(
-        """()=>captureGraph?.kind==='mstp'
-      &&captureSource!==null&&typeof __rejectParkedClock==='function'""",
-        timeout=8000,
+        "()=>captureGraph?.kind==='mstp' && captureSource!==null", timeout=8000
     )
-    if sound:
-        # The fake device's opening zeros are past: a parked turn has sound to keep, since an
-        # all-zero one is not kept (lead ruling on R11).
-        app.page.wait_for_function("() => captureGraph.level > 0", timeout=8000)
+    ask_for_relay_clock(app)
+    app.page.wait_for_function("()=>typeof __rejectParkedClock==='function'", timeout=8000)
     _observe_parked_graph(app)
 
 
@@ -119,6 +111,7 @@ def _observe_parked_graph(app: AppHarness) -> None:
       window.__parkedResponse=[];
       window.__parkedStates=[];
       window.__parkedLevels=0;
+      window.__parkedSound=false;
       window.__parkedTerminated=false;
       window.__parkedEffects={};
       window.__parkedFailures=[];
@@ -136,6 +129,7 @@ def _observe_parked_graph(app: AppHarness) -> None:
       graph.worker.addEventListener('message',({data})=>{
         if(data.type==='effect' && data.effect.type==='level') {
           window.__parkedLevels++;
+          window.__parkedSound||=data.effect.level>0;
           window.__parkedLastRead=data.effect;
         }
         else if(data.type==='test-recovery-ready') window.__parkedResponse.push(data.id);
@@ -209,7 +203,8 @@ def _diagnosis(app: AppHarness, turn_id: str) -> dict[str, object]:
 
 
 def _reject_native_clock_and_wait_for_drafts(app: AppHarness, ids: list[str]) -> None:
-    app.page.wait_for_function("() => window.__parkedLevels>=6", timeout=4000)
+    # Push-to-talk opens the microphone at the press, and a turn of zeros alone is not kept.
+    app.page.wait_for_function("() => window.__parkedLevels>=6 && window.__parkedSound", timeout=4000)
     app.page.evaluate("() => window.__rejectParkedClock()")
     app.page.wait_for_function("ids => ids.every(id=>window.__parkedResponse.includes(id))",
                                arg=ids, timeout=5000)
@@ -377,7 +372,7 @@ def test_a_recovery_reply_cannot_finish_a_new_worklet_gesture(app: AppHarness) -
 # Needs the track processor: `_open` parks the turn on a refused `NativeCaptureClock` measure, which only its graph leases.
 @pytest.mark.mstp
 def test_hands_free_recovery_excludes_idle_before_its_preroll_cap(app: AppHarness) -> None:
-    _open_with_held_native_drafts(app, sound=False)
+    _open_with_held_native_drafts(app)
     silence_hands_free_vad(app)
     try:
         app.page.click("#hands-free")
