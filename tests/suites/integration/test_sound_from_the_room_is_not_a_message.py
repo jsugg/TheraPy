@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
+from numpy.typing import NDArray
 
 from tests.suites.integration.inference_decoder_fixture import HEARD_ANY_VOICE
 from tests.suites.integration.test_voice_turn_pipeline import (
@@ -47,10 +48,14 @@ WORDS = {
 def _voice(peak: int, seconds: float = 2.0) -> bytes:
     """Syllables on a 160 Hz voice with quiet around them, the loudest sample at `peak`."""
     t = np.arange(int(16_000 * seconds)) / 16_000
-    tone = np.sum([np.sin(2 * np.pi * 160 * k * t) / k for k in range(1, 9)], axis=0)
-    said = tone * np.clip(np.sin(2 * np.pi * 2 * t), 0, None)
+    said: NDArray[np.float64] = np.zeros_like(t)
+    for k in range(1, 9):
+        said += np.sin(2 * np.pi * 160 * k * t) / k
+    said *= np.clip(np.sin(2 * np.pi * 2 * t), 0, None)
     said[:3200] = said[-6400:] = 0
-    return np.round(said / np.abs(said).max() * peak).astype("<i2").tobytes()
+    said *= peak / float(np.max(np.abs(said)))
+    pcm: NDArray[np.int16] = np.rint(said).astype(np.int16)
+    return pcm.tobytes()
 
 
 class _Listener:
