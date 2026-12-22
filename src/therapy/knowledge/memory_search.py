@@ -118,13 +118,9 @@ async def _resumed(
     request: dict[str, object],
     search: MemorySearch,
     open_stream: Callable[[dict[str, object]], Awaitable[AsyncIterator[Any]]],
-    *,
-    spoke: bool,
 ) -> AsyncIterator[Any]:
-    """The reply after a search. Half an answer must not end as if it were whole."""
-    from anthropic.types.beta import BetaRawContentBlockStartEvent, BetaTextBlock
-
-    for attempt in (1, 2):
+    """The reply after a search, asked for once more if the provider fails before it begins."""
+    for last_try in (False, True):
         search.restart_wait()
         begun = False
         try:
@@ -133,12 +129,8 @@ async def _resumed(
                 yield event
             return
         except Exception:
-            if begun or (attempt == 2 and not (spoke and search.apology)):
+            if begun or last_try:
                 raise
-    yield BetaRawContentBlockStartEvent(
-        type="content_block_start", index=0, content_block=BetaTextBlock(type="text", text="")
-    )
-    yield _said(0, search.apology)
 
 
 def _after(held: list[Any], *, spoke: bool) -> list[Any]:
@@ -171,39 +163,46 @@ async def stream_with_search(
         held: list[Any] | None = []
         ending: list[Any] = []
         opening = 0
-        async for event in stream:
-            kind = event.type
-            if kind == "content_block_start":
-                block = event.content_block.model_dump(exclude_none=True)
-                blocks[event.index] = block
-                if block["type"] != "text":
+        try:
+            async for event in stream:
+                kind = event.type
+                if kind == "content_block_start":
+                    block = event.content_block.model_dump(exclude_none=True)
+                    blocks[event.index] = block
+                    if block["type"] != "text":
+                        continue
+                elif kind == "content_block_delta":
+                    block, delta = blocks[event.index], event.delta
+                    if delta.type == "text_delta":
+                        block["text"] += delta.text
+                        opening += len(delta.text)
+                    elif delta.type == "input_json_delta":
+                        arguments[event.index] = arguments.get(event.index, "") + delta.partial_json
+                    elif delta.type == "thinking_delta":
+                        block["thinking"] += delta.thinking
+                    elif delta.type == "signature_delta":
+                        block["signature"] = delta.signature
+                    if block["type"] != "text":
+                        continue
+                elif kind == "content_block_stop" and blocks[event.index]["type"] != "text":
                     continue
-            elif kind == "content_block_delta":
-                block, delta = blocks[event.index], event.delta
-                if delta.type == "text_delta":
-                    block["text"] += delta.text
-                    opening += len(delta.text)
-                elif delta.type == "input_json_delta":
-                    arguments[event.index] = arguments.get(event.index, "") + delta.partial_json
-                elif delta.type == "thinking_delta":
-                    block["thinking"] += delta.thinking
-                elif delta.type == "signature_delta":
-                    block["signature"] = delta.signature
-                if block["type"] != "text":
+                if held is not None and kind.startswith("content_block"):
+                    held.append(event)
+                    if opening >= OPENING_CHARS:
+                        for waiting in _after(held, spoke=spoke):
+                            yield waiting
+                        spoke, held = True, None
                     continue
-            elif kind == "content_block_stop" and blocks[event.index]["type"] != "text":
-                continue
-            if held is not None and kind.startswith("content_block"):
-                held.append(event)
-                if opening >= OPENING_CHARS:
-                    for waiting in _after(held, spoke=spoke):
-                        yield waiting
-                    spoke, held = True, None
-                continue
-            if kind != "message_delta" or held is None:
-                yield event
-                continue
-            ending.append(event)
+                if kind != "message_delta" or held is None:
+                    yield event
+                    continue
+                ending.append(event)
+        except Exception:
+            # Half an answer must not end as if it were whole, and this half was not heard at all.
+            if not spoke or held is None or not search.apology:
+                raise
+            yield _said(0, f" {search.apology}")
+            return
         searching = any(block["type"] == "tool_use" for block in blocks.values())
         if held and searching:
             for index in {note.index for note in held}:
@@ -227,4 +226,4 @@ async def stream_with_search(
         if follow_up is None:
             return
         request = follow_up
-        stream = _resumed(request, search, open_stream, spoke=spoke)
+        stream = _resumed(request, search, open_stream)

@@ -1708,10 +1708,14 @@ class ContextAssembler:
             for value in private_topics
             if cue.previous_session or cue.offered is not None or not boundary_matches(value, topic)
         )
+        named: set[str] = set()
+        with self._connect() as db:
+            for pattern in boundary_patterns:
+                named |= self._conversations_naming(db, pattern, {str(row["id"]) for row in all_rows})
         rows = [
             row
             for row in all_rows
-            if not any(
+            if row["id"] not in named and not any(
                 boundary_matches(pattern, str(row["summary"] or ""))
                 for pattern in boundary_patterns
             )

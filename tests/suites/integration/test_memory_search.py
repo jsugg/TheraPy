@@ -23,7 +23,7 @@ from tests.suites.integration.test_accounts_locked_speech import (
 from tests.suites.integration.test_context_relevance import CrowdedEmbedder
 from therapy import extensions
 from therapy.dialogue.text_turn import TextTurnService
-from therapy.extensions import ReplyPolicyOverride, WorkerPolicy
+from therapy.extensions import LLMRoute, ReplyPolicyOverride, WorkerPolicy
 from therapy.inference.client import InferenceUnavailable
 from therapy.integrations.pipecat import pipeline
 from therapy.knowledge.context import ContextAssembler
@@ -177,6 +177,22 @@ def test_one_mention_withholds_title_summary_and_words_together(
         assert said not in told
 
 
+@pytest.mark.parametrize("question", [LAST_TIME, "What did I say about violence at home?", "Oi"])
+def test_a_mention_withholds_the_summary_from_every_question(app: ContextAssembler, question: str) -> None:
+    many(app, ["Meu pai me bateu ontem.", "Foi horrível."], "The user described violence at home from a parent.")
+    app.model.add_boundary("never_initiate", "meu pai")
+    assert "violence at home" not in (app.assemble(question, app.store.create_session())["note"] or "")
+
+
+def test_the_latest_words_leave_out_a_cancelled_plan(app: ContextAssembler) -> None:
+    many(app, ["I am going to the recital tomorrow.", "My cat is called Biscuit."], None)
+    sid = app.store.create_session()
+    app.store.add_turn(sid, "user", "text", "en", "I cancelled the recital.")
+    note = app.assemble("Hi", sid)["note"] or ""
+    assert "Biscuit" in note
+    assert "recital tomorrow" not in note
+
+
 def test_a_protected_topic_the_word_index_spells_differently_is_found(app: ContextAssembler) -> None:
     many(app, ["Die Straße war leer.", "It was loud."], "The user had an argument.")
     app.model.add_boundary("never_initiate", "Straße")
@@ -243,6 +259,7 @@ def test_a_day_with_a_conversation_is_not_reported_as_empty(
 def test_a_conversation_deleted_while_the_search_runs_is_not_returned(
     app: ContextAssembler, past: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    search(app, query="submarine")  # Embeds the summaries, so only the question is embedded below.
     embed = app.embedder.embed_query
 
     def slow(text: str) -> np.ndarray:
@@ -336,6 +353,23 @@ def test_a_typed_question_is_answered_from_what_the_search_found(
     [call] = called["content"]
     assert call["id"] == answered["content"][0]["tool_use_id"]
     assert "veleiro chamado Aurora" in answered["content"][0]["content"]
+
+
+def test_a_routed_account_searches_too(
+    app: ContextAssembler, past: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def routed(_account: str, _purpose: str) -> LLMRoute:
+        return LLMRoute("anthropic", "claude-opus-5-5", api_key="fixture")
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(resolve_llm=routed),))
+    app.store.set_accessibility_preferences(memory_search="on")
+    requests = _wire(monkeypatch, lambda n: (
+        [{"type": "text", "text": "Must search."}, _asks("Aurora")] if n == 1
+        else [{"type": "text", "text": "Aurora."}]
+    ))
+    assert _typed(app) == "Aurora."
+    assert "veleiro chamado Aurora" in json.dumps(requests[1], ensure_ascii=False)
+    assert "Must search" not in json.dumps(requests[1])
 
 
 def test_switched_off_the_model_is_offered_nothing(
@@ -437,6 +471,35 @@ def test_a_provider_error_after_a_search_is_retried_then_admitted(
     assert _spoken(frames) == OPENING + ending
     assert not any(isinstance(frame, ErrorFrame) for frame in frames)
     assert len(waits) == 2 if failures == 2 else len(waits) >= 1
+
+
+@pytest.mark.parametrize("cut", ["thinking", "first words"])
+def test_a_follow_up_that_breaks_before_it_is_heard_ends_with_the_apology(
+    monkeypatch: pytest.MonkeyPatch, cut: str
+) -> None:
+    requests = _wire(monkeypatch, lambda n: (
+        [{"type": "text", "text": OPENING}, _asks("Aurora")] if n == 1
+        else [{"type": "thinking", "thinking": "", "signature": "signed"}] if cut == "thinking"
+        else [{"type": "text", "text": "É Aurora."}]
+    ))
+    answer = httpx.AsyncHTTPTransport.handle_async_request
+
+    async def cut_short(transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        response = await answer(transport, request)
+        if len(requests) == 1:
+            return response
+        whole, error = response.text, {"type": "error", "error": {"type": "overloaded_error", "message": "x"}}
+        kept = whole[: whole.index("event: message_delta")]
+        return httpx.Response(200, headers=response.headers, request=request,
+                              text=f"{kept}event: error\ndata: {json.dumps(error)}\n\n")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", cut_short)
+
+    async def found(_: object) -> str:
+        return "Aurora"
+
+    frames = _voice_frames(monkeypatch, MemorySearch(found, apology="Perdi as palavras."))
+    assert _spoken(frames) == f"{OPENING} Perdi as palavras."
 
 
 def test_the_wait_for_a_first_word_starts_again_after_a_search(monkeypatch: pytest.MonkeyPatch) -> None:
