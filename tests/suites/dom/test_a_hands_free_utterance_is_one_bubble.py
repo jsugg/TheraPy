@@ -412,8 +412,8 @@ def test_words_that_come_out_of_order_still_play_in_order(app: AppHarness, backe
     voice = _go_hands_free(app, backend)
     for count, clip in enumerate(CLIPS, 1):
         _say(app, clip)
-        voice.accept(voice.released(count)[-1])
-    turns = voice.released(3)
+        voice.accept(voice.released(count)[count - 1])
+    turns = voice.released(3)[:3]
     first, second, third = (voice.hear(turn, words) for turn, words in zip(turns, WORDS, strict=True))
     for message in (first, third, second):
         app.receive(message)

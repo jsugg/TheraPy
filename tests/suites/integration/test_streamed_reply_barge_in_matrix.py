@@ -662,9 +662,9 @@ def _check_voice_barge_in(mode: str, source: str, window: str, outcome: _Outcome
     first = [row for row in outcome.stored if row[0] != streaming._LATER_REPLY]  # pyright: ignore[reportPrivateUsage]
     if not streamed and source == "audio_turn" and window in _AT_THE_VOICE:
         # EXCEPTIONS["new recording over a reply not yet audible"]: it plays on, whole,
-        # and is not in the context while it does.
+        # and the next request knows it, or its reply says the same again.
         assert outcome.played_settled_ms - outcome.played_at_barge_ms >= 500
-        assert (outcome.told_assistant, outcome.told_notes) == ([], [])
+        assert (outcome.told_assistant, outcome.told_notes) == ([WHOLE], [])
         assert first == [(WHOLE, None, True)]
         return
     # The voice stops at once, and nothing more of the reply, nor any answer, is
