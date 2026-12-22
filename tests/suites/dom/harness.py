@@ -1044,6 +1044,19 @@ class AppHarness:
         )
 
     @property
+    def microphone_notice(self) -> dict[str, str] | None:
+        """What the card above the mic says, or `None` while the microphone is fine."""
+        return self.page.evaluate(
+            """() => {
+                const cause = document.getElementById("microphone-notice").dataset.cause;
+                return cause ? {
+                    cause,
+                    text: document.getElementById("microphone-notice-text").textContent,
+                } : null;
+            }""",
+        )
+
+    @property
     def banner_actions(self) -> list[str]:
         """The controls the outage is offering, in document order.
 

@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-22 — Dock buttons too small and a dead microphone told in small grey text
+
+The keyboard symbol was 20 by 14 px in a button whose edge had 1.2:1 contrast with the bar. A microphone that did not start was one 13 px grey line under the header, far from the button being held, with nothing to tap. In `test_dock_symbols_and_microphone_notice.py` measure the painted symbols, the contrast of each state and every rectangle from 320 to 414 px, at double text size and with the keyboard open. Raise each microphone problem and check it sits above the mic, leaves the last message visible, is announced once and goes away when the microphone is heard. Review the dock at arm's length on a phone, and every failure message from the place where the person is looking.
+
 ## 2026-12-22 — Recording after the button was let go
 
 Unlocking the app reopens the microphone. A press and release that finished before it was back had no place on the clock, so on Safari and Firefox the next 8 to 11 seconds were recorded and sent as that message. On Chrome a button still held lost its message. In `test_a_hold_released_before_the_microphone_returns_records_nothing.py` delay the microphone after an unlock and compare the sent samples with what was said before and after the release, on both capture paths. Review every press against a microphone that arrives later than the release.

@@ -70,11 +70,11 @@ def test_v62_attached_hold_without_pcm_fails(app: AppHarness, action: str) -> No
     if action == "release":
         page.mouse.up()
     else:
-        expect(page.locator("#turn-status")).to_have_text(
-            "The microphone isn’t sending audio.", timeout=8_000
+        expect(page.locator("#microphone-notice-text")).to_contain_text(
+            "The microphone stopped working.", timeout=8_000
         )
         page.mouse.up()
-    expect(page.locator("#turn-status")).to_be_visible()
+    expect(page.locator("#microphone-retry")).to_be_visible()
     expect(page.locator("#mic")).to_have_attribute("aria-pressed", "false")
     assert app.turn == {"state": "failed", "reason": "not_recorded"}
     assert not any(message["type"] == "audio_turn" for message in app.sent())
