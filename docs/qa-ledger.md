@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-22 — The first message was answered in English
+
+The recogniser tagged a short Portuguese greeting as Italian. A message tagged as a language the app does not speak was left out of the choice, so the English default stood and the model was told to reply in English. In `test_first_message_language.py` read the instruction the model gets for short greetings in three languages, spoken with a right and a wrong tag, typed, and answered after a dropped connection, with earlier conversations in other languages in view. In `test_scribe_stt.py` check the stored tag, including speech that really is in another language. Review the first turn of a conversation with wrong recogniser tags, not only the text.
+
 ## 2026-12-21 — English memories in a translated workspace
 
 The interface could localize labels while each new visit restored English statements. `test_memory_translations.py` and `test_review_queue.py` exercise both shells, recurring consent, quote language, errors, account changes and delayed actions. Check the actual card, graph, relationship, counts and evidence in all three languages at phone widths and on desktop. Reopen through each tab. Verify no requests without consent and no translated wording written to the graph. Change the statement and its timestamp independently before saving or forgetting it in `test_graph_api.py`.

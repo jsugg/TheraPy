@@ -169,6 +169,46 @@ def test_first_phrase_adopts_the_greeting_language() -> None:
     assert choice.note_phrase("Actually, let me switch to English now.") == "en"
 
 
+@pytest.mark.parametrize(
+    ("text", "language"),
+    [
+        ("Oi", "pt"), ("Olá", "pt"), ("Olá, Luna.", "pt"), ("Boa noite, Nico", "pt"),
+        ("Hola", "es"), ("Buenas", "es"), ("Buen día, Luna", "es"),
+        ("Hi Luna", "en"), ("Hello", "en"), ("Hey, good morning!", "en"),
+    ],
+)
+@pytest.mark.parametrize("current", ["en", "es", "pt"])
+@pytest.mark.parametrize("established", [False, True])
+def test_a_greeting_is_answered_in_its_own_language(
+    text: str, language: str, current: str, established: bool,
+) -> None:
+    assert ReplyLanguage(initial=current, established=established).note_phrase(text) == language
+
+
+def test_short_words_heard_in_their_own_language_switch_at_once() -> None:
+    choice = ReplyLanguage(initial="en", established=True)
+    assert choice.note_phrase("Estou bem.", "en") == "en"
+    assert choice.note_phrase("Estou bem.", "pt") == "pt"
+
+
+@pytest.mark.parametrize("text", ["Ok", "…", "Sim", "E aí?"])
+def test_words_that_do_not_say_follow_what_the_person_is_known_to_use(text: str) -> None:
+    choice = ReplyLanguage()
+    choice.note_known_language("pt")
+    choice.note_known_language("en")
+    choice.note_known_language("it")
+    assert choice.note_phrase(text) == "pt"
+
+
+def test_what_the_person_is_known_to_use_never_outweighs_their_words() -> None:
+    for text, language in [("Good morning", "en"), ("I'm fine", "en"), ("Hola, ¿cómo estás?", "es")]:
+        choice = ReplyLanguage()
+        choice.note_known_language("pt")
+        assert choice.note_phrase(text) == language
+        choice.note_known_language("pt")
+        assert choice.language == language
+
+
 # --- reply_language_override_effect: connect/change replay ------------------
 
 

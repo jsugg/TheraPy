@@ -633,6 +633,12 @@ def reply_language_reminder(language: str) -> str:
     )
 
 
+def is_reply_language_note(content: object) -> bool:
+    return any(
+        content in notes.values() for notes in (_SWITCH_NOTES, _REMINDERS, _PIN_NOTES)
+    )
+
+
 _PLAIN_TEXT_NOTES = {
     "en": (
         "Return plain text only. Do not use Markdown or formatting characters "

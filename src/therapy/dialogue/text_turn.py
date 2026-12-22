@@ -378,7 +378,8 @@ class TextTurnService:
             WorkloadClass.REALTIME, self.store.transcript_generation
         )
         if language is None:
-            fallback = clamp_language(label_language(text, DEFAULT_LANGUAGE), DEFAULT_LANGUAGE)
+            known = await run_in_thread(WorkloadClass.REALTIME, self.store.usual_user_language)
+            fallback = clamp_language(label_language(text, ""), known or DEFAULT_LANGUAGE)
             language = dominant_language(text, fallback)
         accept_future = asyncio.ensure_future(
             run_in_thread(
