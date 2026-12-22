@@ -22,6 +22,7 @@
     contentRank: new Map(),
     contentTimer: null,
     settledCount: null,
+    placed: null,
     docked: false,
   };
 
@@ -91,6 +92,7 @@
     if (focusSearch || finePointer()) elements.search.focus();
     else elements.panel.focus();
     syncOpening();
+    showCurrent();
     await refresh();
   }
 
@@ -177,17 +179,51 @@
     if (!state.live?.opening || state.live.first || !liveHere(id)) return;
     // A refused send goes back to the outbox and no longer represents a stored turn.
     if (text) state.live.first = text.slice(0, 80);
-    if (state.open) {
-      renderBackground();
-      if (text) void refresh({ background: true });
-    }
+    if (state.open) renderBackground();
+    // Closed too: this stand-in row is lost on a reconnect, and an opening shows the last read.
+    if (text) void refresh({ background: true });
   }
 
   function renderBackground() {
-    if (elements.list.querySelector(".session-rename-input")) return;
-    const scrollTop = elements.list.scrollTop;
+    const { list } = elements;
+    if (list.querySelector(".session-rename-input")) return;
+    const scrollTop = list.scrollTop;
+    const reading = scrollTop > 0 ? [...list.querySelectorAll("[data-session-id]")]
+      .map(row => ({ id: row.dataset.sessionId, top: row.getBoundingClientRect().top }))
+      .filter(row => row.top >= list.getBoundingClientRect().top) : [];
     render();
-    elements.list.scrollTop = scrollTop;
+    list.scrollTop = scrollTop;
+    // Rows can appear or grow above the ones being read, so hold a row, not an offset.
+    for (const { id, top } of reading) {
+      const row = list.querySelector(`[data-session-id="${CSS.escape(id)}"]`);
+      if (!row) continue;
+      list.scrollTop += row.getBoundingClientRect().top - top;
+      break;
+    }
+  }
+
+  // The browser keeps the list's offset while the panel is hidden, so an opening
+  // would otherwise start wherever the last visit ended.
+  function showCurrent() {
+    const { list } = elements;
+    state.placed = null;
+    if (elements.search.value.trim()) return;
+    list.scrollTop = 0;
+    const rows = [...list.querySelectorAll(".session-row")];
+    const active = rows.filter(row => row.querySelector(".session-active"));
+    // The docked list can fill before app.js, which owns openSessionId, has loaded.
+    const openId = typeof openSessionId === "string" ? openSessionId : null;
+    const onScreen = row => row.dataset.sessionId === openId;
+    const current = rows.find(row => row.dataset.opening)
+      || active.find(onScreen) || active[0] || rows.find(onScreen);
+    if (current) {
+      const view = list.getBoundingClientRect();
+      const { top, bottom } = current.getBoundingClientRect();
+      // Clear of the date heading, which sticks to the top of the list.
+      const heading = list.querySelector(".session-group").offsetHeight;
+      if (bottom > view.bottom) list.scrollTop = top - view.top - heading;
+    }
+    state.placed = list.scrollTop;
   }
 
   async function refresh({ background = false } = {}) {
@@ -210,8 +246,10 @@
       }
       state.archived = new Set([...state.archived].filter((id) => ids.has(id)));
       writeArchived();
-      if (background) renderBackground();
-      else render();
+      const unmoved = state.placed === elements.list.scrollTop;
+      renderBackground();
+      if (unmoved) showCurrent();
+      state.placed = null;
     } catch (error) {
       if (sequence !== state.refreshSequence) return;
       console.error("[session list refresh failed]", error);
@@ -918,6 +956,7 @@
       elements.scrim.hidden = true;
       elements.panel.hidden = false;
       elements.panel.setAttribute("aria-hidden", "false");
+      showCurrent();
       void refresh();
     } else {
       state.open = false;

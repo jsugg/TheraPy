@@ -21,6 +21,7 @@ class Element {
   removeAttribute() {}
   addEventListener() {}
   focus() {}
+  querySelector() { return null; }
   querySelectorAll() { return []; }
   set textContent(value) { this.children = [String(value)]; }
   get textContent() {
