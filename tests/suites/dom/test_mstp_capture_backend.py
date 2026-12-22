@@ -22,6 +22,7 @@ from tests.suites.dom.harness import (
     AppHarness,
 )
 from tests.suites.dom.ramp_microphone import WAIT_MS as _WAIT_MS
+from tests.suites.dom.ramp_microphone import ask_for_relay_clock, route_stallable_worker
 from tests.suites.dom.ramp_microphone import assert_whole_ramp as _assert_whole_ramp
 from tests.suites.dom.ramp_microphone import go_live as _live
 from tests.suites.dom.ramp_microphone import hold as _hold
@@ -29,11 +30,16 @@ from tests.suites.dom.ramp_microphone import open_ramp_microphone as _open
 from tests.suites.dom.ramp_microphone import play as _play
 from tests.suites.dom.ramp_microphone import reconnect_mid_turn as _reconnect_mid_turn
 from tests.suites.dom.ramp_microphone import release as _release
-from tests.suites.dom.ramp_microphone import route_stallable_worker
 from tests.suites.dom.ramp_microphone import wait_for_phase as _wait_for_phase
 from tests.suites.dom.ramp_microphone import wire_turn_order as _turn_order
 from tests.suites.dom.ramp_microphone import wire_turns as _turns
 from tests.suites.dom.render_relay import RENDER_RELAY, ruled_render_turn
+from tests.suites.dom.test_capture_graph_failure_recovery import (
+    _assert_sent_by_the_outbox,  # pyright: ignore[reportPrivateUsage]
+    _Deliveries,  # pyright: ignore[reportPrivateUsage]
+    _retained_drafts,  # pyright: ignore[reportPrivateUsage]
+    _spy_on_retained_drafts,  # pyright: ignore[reportPrivateUsage]
+)
 from tests.suites.dom.voice_capture_observer import (
     observe_native_capture,
     wait_for_capture_progress,
@@ -143,18 +149,21 @@ def test_boot_launches_the_audio_service_once_before_any_connect(
 ) -> None:
     """The first microphone request launches the browser's audio service; not on a connect.
 
-    On the track processor nothing else at boot opens an AudioContext, so the
-    connect's getUserMedia launched the service and the browser held the offer
-    answer behind it (AC-1 first connect, 77-372 ms at `55986e0`). Boot makes
-    one context and closes it in the same task, before any connect.
+    Left to the connect's getUserMedia, the launch held the offer answer behind it
+    (AC-1 first connect, 77-372 ms at `55986e0`). Boot makes one context for it and
+    closes it in the same task, before any connect.
     """
     contexts = _contexts_made_at_boot(app)
 
     assert app.page.evaluate("() => window.__therapyCaptureKind") == "mstp"
     assert app.offers == [], "a connect started during boot"
-    assert contexts == [{"options": None, "closed": True, "closedWithinTask": True}], (
-        f"boot did not make exactly one audio context and close it at once: {contexts}"
-    )
+    assert [entry for entry in contexts if entry["closedWithinTask"]] == [
+        {"options": None, "closed": True, "closedWithinTask": True}
+    ], f"boot did not make exactly one audio context and close it at once: {contexts}"
+    # The others are the 16 kHz contexts its capture graphs mark their frames in.
+    assert all(
+        entry["options"] == {"sampleRate": 16_000} for entry in contexts if not entry["closedWithinTask"]
+    ), contexts
 
 
 @pytest.mark.parametrize("producer", ["worklet_pinned", "track_processor_unsupported"])
@@ -230,8 +239,11 @@ def test_the_worker_and_every_module_it_imports_are_precached() -> None:
 
 
 @pytest.mark.parametrize("kind", CAPTURE_KIND_PARAMS)
-def test_a_press_before_the_worker_is_ready_loses_nothing(app: AppHarness, kind: str) -> None:
-    """The producer accepts the press at once; its queue holds the audio meanwhile."""
+def test_a_press_before_the_worker_is_ready_waits_for_it_and_then_loses_nothing(
+    app: AppHarness, kind: str
+) -> None:
+    """The page says the microphone is starting and holds the press until audio is read. Every
+    sample from the turn's opening on is in it."""
     held: list[Route] = []
 
     def hold_worker(route: Route) -> None:
@@ -247,21 +259,22 @@ def test_a_press_before_the_worker_is_ready_loses_nothing(app: AppHarness, kind:
     _open(app, in_capture_context=kind == "worklet")
     _live(app, kind)
     _hold(app)
+    app.page.wait_for_function("() => captureGraph.ledger.waitingForMicrophone", timeout=_WAIT_MS)
+    app.page.get_by_text("Starting microphone…").wait_for(state="visible", timeout=_WAIT_MS)
+    app.page.wait_for_timeout(300)
+    assert app.page.evaluate("""() => {
+      const worker = __captureLedger.workers.find(w=>w.commands.some(c=>c.type==='attach'));
+      return worker && !worker.effects.some(effect=>effect.type==='ready');
+    }"""), "the worker was ready before the press"
+    assert held, "the worker script was never requested"
+    assert not _turn_order(app), "a turn opened before anything could be recorded"
+    for route in held:
+        route.fallback()
     _wait_for_phase(app, "begin")
     _play(app, _RAMP, 0)
     _release(app)
-    not_ready = app.page.evaluate("""() => {
-      if (!captureGraph.ledger) return captureGraph.ready === false && captureStreamMode === 'turn-stopping';
-      const worker = __captureLedger.workers.find(w=>w.commands.some(c=>c.type==='attach'));
-      return worker && worker.commands.some(c=>c.type==='release')
-        && !worker.effects.some(effect=>effect.type==='ready');
-    }""")
-    assert held, "the worker script was never requested"
-    for route in held:
-        route.fallback()
     _wait_for_phase(app, "end")
 
-    assert not_ready is True, "the worker was ready before the release"
     (turn,) = _turns(app).values()
     _assert_whole_ramp(turn, 0, _RAMP)
 
@@ -327,9 +340,10 @@ def test_a_new_microphone_mid_turn_waits_for_the_next_turn(app: AppHarness) -> N
     _play(app, 4_000, 0)
     _reconnect_mid_turn(app)
     app.page.wait_for_function(
-        "() => window.__rampMic.requests === 2 && captureSource?.id === 2",
+        "() => window.__rampMic.requests === 2 && captureSource?.mediaStream?.getAudioTracks()[0] === micTrack",
         timeout=_WAIT_MS,
     )
+    assert app.page.evaluate("() => captureSource.id") == 1, "the held turn changed microphones"
     _play(app, 4_000, 10_000)
     _release(app)
     _wait_for_phase(app, "end")
@@ -471,9 +485,11 @@ def test_a_disabled_shared_track_puts_no_zeros_in_the_recording(
 # Needs the track processor: the gap is seen in `AudioData` timestamps; a worklet renders the pause as silence.
 @pytest.mark.mstp
 @pytest.mark.realtime_audio
-def test_a_paused_source_is_reported_as_a_gap_not_failed(app: AppHarness) -> None:
+def test_a_pause_in_delivery_keeps_every_word_and_the_outbox_posts_them(app: AppHarness) -> None:
     _open(app)
+    deliveries = _Deliveries(app)
     _live(app)
+    _spy_on_retained_drafts(app)
     _hold(app)
     _wait_for_phase(app, "begin")
     app.page.evaluate(
@@ -488,33 +504,24 @@ def test_a_paused_source_is_reported_as_a_gap_not_failed(app: AppHarness) -> Non
         }""",
         [_RAMP, 0],
     )
-    if app.page.evaluate("() => !!captureGraph?.ledger"):
-        # The WebAudio source can end before its resumed tail reaches the processor.
-        wait_for_async_predicate(app.page, """async last => {
-            const saved = await captureRecoveryStore.recoverCheckpoint(nativeGesture);
-            return saved?.raw.pcm.includes(last);
-        }""", -_RAMP, timeout=_WAIT_MS)
+    # The WebAudio source can end before its resumed tail reaches the processor.
+    wait_for_async_predicate(app.page, """async last => {
+        const saved = await captureRecoveryStore.recoverCheckpoint(nativeGesture);
+        return saved?.raw.pcm.includes(last);
+    }""", -_RAMP, timeout=_WAIT_MS)
     _release(app)
     _wait_for_phase(app, "end")
 
-    (turn,) = _turns(app).values()
-    _assert_whole_ramp(turn, 0, _RAMP)
-    if app.page.evaluate("() => !!captureGraph?.ledger"):
-        app.page.wait_for_function(
-            """() => performance.getEntriesByName('capture.continuity','mark').length>0""",
-            timeout=_WAIT_MS,
-        )
-        continuity = app.page.evaluate(
-            """() => performance.getEntriesByName('capture.continuity','mark').at(-1).detail"""
-        )
-        assert continuity["continuity"] in {"confirmed", "unverified"}, continuity
-        assert continuity["gaps"] >= 1, continuity
-        return
-    runs = cast(
-        "list[dict[str, object]]", app.page.evaluate("() => window.__captureRuns")
-    )
-    assert runs[-1]["tail"] == "confirmed", runs
-    assert cast("int", runs[-1]["gaps"]) >= 1, runs
+    # The hole in the recording is no proof of a whole turn, and no reason to lose it.
+    assert _turns(app) == {}
+    app.page.wait_for_function("() => window.__retained.length > 0", timeout=_WAIT_MS)
+    (draft,) = _retained_drafts(app)
+    assert draft["reason"] == "producer_drop", draft["reason"]
+    pcm = cast("list[int]", draft["pcm"])
+    assert [sample for sample in pcm if sample] == [-index for index in range(1, _RAMP + 1)]
+    _assert_sent_by_the_outbox(app, deliveries, draft, pcm)
+    assert app.page.locator("[data-voice-capture-failed]").count() == 0
+    assert app.turn["state"] != "failed", app.turn
 
 
 @pytest.mark.parametrize("lifecycle", ["pagehide", "disconnect"])
@@ -606,7 +613,7 @@ def test_the_microphone_and_the_press_reach_the_producer_in_their_own_task(
           };
         }"""
     )
-    app.begin_conversation()
+    app.start_conversation()
     app.open_channel()
     app.drive("connected")
     app.page.wait_for_function(
@@ -872,6 +879,12 @@ def test_an_ended_microphone_is_silence_not_a_producer_failure(app: AppHarness) 
         "attached": True,
         "warnings": [],
     }
+    # Pressed before the new microphone is heard, a turn cannot prove its opening.
+    app.page.wait_for_function(
+        """() => __captureLedger.workers.some(worker => worker.effects.some(
+          effect => effect.type === 'native-first-pcm' && effect.source === captureSource.id))""",
+        timeout=_WAIT_MS,
+    )
     _hold(app)
     _wait_for_phase(app, "begin")
     _play(app, 4_000, 0)
@@ -881,32 +894,28 @@ def test_an_ended_microphone_is_silence_not_a_producer_failure(app: AppHarness) 
     _assert_whole_ramp(turn, 0, 4_000)
 
 
-# Needs the track processor: reads the `evidence` command its worker gets from `NativeCaptureClock`.
+# Needs the track processor: reads the page clock `NativeCaptureClock` gives its worker.
 @pytest.mark.mstp
-def test_the_default_processor_receives_independent_page_clock_evidence(
+def test_the_default_processor_receives_the_page_clock_its_relay_asks_for(
     app: AppHarness,
 ) -> None:
     _open(app)
     _live(app)
     assert app.page.evaluate("() => captureGraph.kind") == "mstp"
+    _hold(app)
+    _wait_for_phase(app, "begin")
+    ask_for_relay_clock(app)
     app.page.wait_for_function("""() => __captureLedger.workers.some(worker =>
-        worker.commands.some(c=>(c.type??c.cmd)==='attach') &&
-        worker.commands.some(c=>(c.type??c.cmd)==='evidence'))""", timeout=8000)
-    evidence = cast("dict[str,float]", app.page.evaluate("""() => {
+        worker.commands.some(c=>c.type==='attach') &&
+        worker.commands.some(c=>c.type==='native-relay-clock' && c.upperUs !== null))""", timeout=8000)
+    clock = cast("dict[str,float]", app.page.evaluate("""() => {
       const {lowerUs,upperUs} = __captureLedger.workers
-        .find(worker=>worker.commands.some(c=>(c.type??c.cmd)==='attach'))
-        .commands.find(c=>(c.type??c.cmd)==='evidence');
+        .find(worker=>worker.commands.some(c=>c.type==='attach'))
+        .commands.find(c=>c.type==='native-relay-clock');
       return {lowerUs,upperUs};
     }"""))
-    assert 0 <= evidence["upperUs"] - evidence["lowerUs"] <= 90_000, evidence
-    print(
-        "PAGE_CAPTURE_CLOCK " + json.dumps({"evidence": evidence, "maxWidthUs": 90000}),
-        flush=True,
-    )
-    worker = _attached_worker(app)
-    commands = cast("list[dict[str,object]]", worker["commands"])
-    assert any("attach" in (command["type"], command["cmd"]) for command in commands), commands
-    assert any("evidence" in (command["type"], command["cmd"]) for command in commands), commands
+    print("PAGE_CAPTURE_CLOCK " + json.dumps({"clock": clock, "maxWidthUs": 90000}), flush=True)
+    assert 0 <= clock["upperUs"] - clock["lowerUs"] <= 90_000, clock
 
 
 # Needs the track processor: reads `AudioData` timestamps in its worker.
@@ -937,7 +946,7 @@ def test_the_native_fake_microphone_uses_the_pages_clock_bound(app: AppHarness) 
       window.Worker=class extends Native {
         constructor(...args){super(...args);if(!String(args[0]).includes('mic-capture-worker.js'))return;
           this.postMessage=(message,...rest)=>{
-            if ((message.type ?? message.cmd)==='evidence') {
+            if (message.type==='native-relay-clock' && Number.isFinite(message.lowerUs)) {
               __nativeClockEvidence.set(this,{lowerUs:message.lowerUs,upperUs:message.upperUs});
             }
             return super.postMessage(message,...rest);
@@ -953,16 +962,16 @@ def test_the_native_fake_microphone_uses_the_pages_clock_bound(app: AppHarness) 
     })()""")
     app.reopen()
     _live(app)
-    app.page.wait_for_function(
-        """() => captureGraph?.worker && __nativeClockEvidence.has(captureGraph.worker)
-          && window.__nativeMicClock.length>0""",
-        timeout=8000,
-    )
     observe_native_capture(app)
     app.page.evaluate(
         "() => document.dispatchEvent(new CustomEvent('therapy:voice-start',{detail:{mode:'tap'}}))"
     )
     wait_for_capture_progress(app)
+    ask_for_relay_clock(app)
+    app.page.wait_for_function(
+        "() => __nativeClockEvidence.has(captureGraph.worker) && window.__nativeMicClock.length>0",
+        timeout=8000,
+    )
     app.page.evaluate(
         "() => document.dispatchEvent(new CustomEvent('therapy:voice-end',{detail:{cancelled:false}}))"
     )
@@ -1030,186 +1039,19 @@ def test_closing_the_last_native_graph_releases_pending_clock_audio(
 def test_a_clock_failure_keeps_the_released_recording_and_recovers_next_capture(
     app: AppHarness,
 ) -> None:
-    """Window: real PCM, release, worker clock rejection, next turn, reload.
-
-    Contradict the worker's accepted evidence while its stop is held. A partial
-    end, changed PCM/identity, missing uncertainty marker or broken successor
-    routing/persistence reddens this control. Successor input is admitted before
-    release; this is not a worklet capture-time stop-boundary assertion. Only stop delivery is held, not failure or settlement.
-    """
-    app.page.add_init_script("""(() => {
-      const Native = window.AudioWorkletNode;
-      const outputs = window.__workletCaptureOutputs = new WeakMap();
-      window.AudioWorkletNode = class extends Native {
-        constructor(context, name, options) {
-          super(context, name, options);
-          if (name !== 'mic-capture') return;
-          const pcm = [];
-          outputs.set(this, pcm);
-          this.port.addEventListener('message', ({data}) => {
-            if (data instanceof Int16Array) pcm.push(...data);
-          });
-        }
-      };
-    })()""")
+    """The relay's clock is refused in the task that releases the hold. The words are kept whole
+    and posted, and the next hold records whole on the worklet."""
     app.page.add_init_script(RENDER_RELAY)
+    app.page.add_init_script(_EXACT_RAMP_CONTEXT)
     _open(app)
+    deliveries = _Deliveries(app)
+    app.page.evaluate("""() => {
+      NativeCaptureClock.Provider.prototype.measure = () => new Promise((_, reject) => {
+        window.__refuseClock = () => reject(new Error('capture_clock_timeout'));
+      });
+    }""")
     _live(app)
-    native = app.page.evaluate("() => !!captureGraph.ledger") is True
-    if native:
-        _assert_native_clock_fault_keeps_draft_and_recovers(app)
-        return
-    _hold(app)
-    _wait_for_phase(app, "begin")
-    _play(app, 4_000, 0)
-    app.page.wait_for_function("() => capturedChunks.some(c => c.length > 0)")
-    before = cast(
-        "dict[str, object]",
-        app.page.evaluate("""() => {
-          const graph = captureGraph;
-          const post = graph.post.bind(graph);
-          graph.post = command => { if (command.cmd !== 'stop') post(command); };
-          const entry = audioTurnOutbox.get(audioTurnId);
-          return {id: audioTurnId, createdAt: entry.createdAt,
-            owner: entry.ownershipToken, session: entry.sessionId ?? null,
-            prefix: Array.from(concatenatePcmChunks(capturedChunks))};
-        }"""),
-    )
-    _release(app)
-    assert app.page.evaluate("() => stoppingTurns[0].chunks.some(c => c.length > 0)"), (
-        "real producer delivered no PCM before the fault"
-    )
-    app.page.evaluate("""() => {
-      const graph = captureGraph;
-      window.__failedClockGraph = graph;
-      const deliver = graph.worker.onmessage;
-      graph.worker.onmessage = event => {
-        if (event.data?.failure === 'clock_error') {
-          window.__faultExpectedPcm = Array.from(concatenatePcmChunks(stoppingTurns[0].chunks));
-        }
-        deliver.call(graph.worker, event);
-      };
-      const upper = graph.clockEvidence.upperUs;
-      graph.worker.postMessage({cmd: 'evidence', lowerUs: upper + 1e6, upperUs: upper + 2e6});
-    }""")
-    app.page.wait_for_function(
-        "(id) => unsentAudioTurnDrafts.has(id)", arg=before["id"]
-    )
-    state = cast(
-        "dict[str, object]",
-        app.page.evaluate(
-            """(id) => {
-          const record = unsentAudioTurnDrafts.get(id).record;
-          return {pcm: Array.from(record.pcm), createdAt: record.createdAt,
-            owner: record.ownership_token, session: record.session_id,
-            uncertain: record.capture_unconfirmed, outbox: audioTurnOutbox.has(id),
-            failedKind: window.__failedClockGraph.kind,
-            failedClosed: window.__failedClockGraph.closing};
-        }""",
-            before["id"],
-        ),
-    )
-    expected = app.page.evaluate("() => window.__faultExpectedPcm")
-    assert expected, "worker clock rejection was not positively witnessed"
-    assert state["pcm"] == expected, state
-    prefix = cast("list[int]", before["prefix"])
-    assert prefix, before
-    assert cast("list[int]", state["pcm"])[: len(prefix)] == prefix, state
-    _assert_whole_ramp(cast("list[int]", state["pcm"]), 0, 4_000)
-    for key in ("createdAt", "owner", "session"):
-        assert state[key] == before[key], state
-    assert state["uncertain"] is True, state
-    assert state["outbox"] is False, state
-    assert state["failedKind"] == "mstp", state
-    assert state["failedClosed"] is True, state
-    assert app.turn["state"] == "idle", app.turn
-    prior = [m for m in app.sent() if m.get("turn_id") == before["id"]]
-    assert [m["phase"] for m in prior] == ["begin"], prior
-
-    # The next graph uses the existing worklet and real mic routing. Its PCM
-    # reaches the wire while the uncertain predecessor remains an unsent draft.
-    _hold(app)
-    app.page.wait_for_function(
-        "() => captureGraph?.kind === 'worklet' && captureActive && captureSource !== null",
-        timeout=_WAIT_MS,
-    )
-    app.page.evaluate("""() => {
-      window.__successorBatches=[];
-      const deliver=captureGraph.node.port.onmessage;
-      captureGraph.node.port.onmessage=event=>{
-        if(event.data instanceof Int16Array)window.__successorBatches.push(Array.from(event.data));
-        deliver.call(captureGraph.node.port,event);
-      };
-    }""")
-    _play(app, 4_000, 8_000)
-    # A separate MediaStream destination ending is not input admission by the
-    # app's worklet. Positively admit the complete fixture for this routing
-    # control, then verify both complete content and receipt-to-wire identity.
-    app.page.wait_for_function(
-        "() => capturedChunks.some(chunk => chunk.includes(-12000))", timeout=_WAIT_MS
-    )
-    successor_prefix = cast(
-        "list[int]",
-        app.page.evaluate("() => Array.from(concatenatePcmChunks(capturedChunks))"),
-    )
-    _release(app)
-    _wait_for_phase(app, "end")
-    (turn,) = _turns(app).values()
-    batches = cast(
-        "list[list[int]]", app.page.evaluate("() => window.__successorBatches")
-    )
-    produced = [sample for batch in batches for sample in batch]
-    print(
-        "SUCCESSOR_CAPTURE_OUTPUT "
-        + json.dumps(
-            {
-                "wireLength": len(turn),
-                "wireRemainder": len(turn) % 2048,
-                "batchSizes": [len(batch) for batch in batches],
-                "producerLength": len(produced),
-                "lastRampSample": min(turn),
-                "producerEqualsWire": produced == turn,
-            }
-        ),
-        flush=True,
-    )
-    assert turn[: len(successor_prefix)] == successor_prefix
-    assert produced == turn, "the worklet emitted PCM that settlement changed or lost"
-    _assert_whole_ramp(turn, 8_000, 4_000)
-    app.page.evaluate("""async () => {
-      while (audioTurnStorageOperations.size) {
-        await Promise.all([...audioTurnStorageOperations.values()]);
-      }
-    }""")
-    app.reopen()
-    app.page.wait_for_function(
-        "(id) => unsentAudioTurnDrafts.has(id)", arg=before["id"]
-    )
-    restored = app.page.evaluate(
-        """(id) => {
-      const record = unsentAudioTurnDrafts.get(id).record;
-      return {pcm: Array.from(record.pcm), createdAt: record.createdAt,
-        owner: record.ownership_token, session: record.session_id,
-        uncertain: record.capture_unconfirmed, outbox: audioTurnOutbox.has(id)};
-    }""",
-        before["id"],
-    )
-    assert restored == {
-        key: value for key, value in state.items() if not key.startswith("failed")
-    }
-    assert app.page.locator("[data-voice-unsent]").count() == 1
-
-
-_NATIVE_CLOCK_DRAFT = """id => {
-  const record = captureRecoveryStore.items().find(item => item.durable && item.record.id === id)?.record;
-  if (!record) return null;
-  return {pcm:Array.from(record.effect.raw.pcm), createdAt:record.createdAt,
-    owner:record.owner, session:record.session, uncertain:record.effect.disposition === 'unsent-incomplete',
-    outbox:audioTurnOutbox.has(id)};
-}"""
-
-
-def _assert_native_clock_fault_keeps_draft_and_recovers(app: AppHarness) -> None:
+    _spy_on_retained_drafts(app)
     observe_native_capture(app)
     _hold(app)
     _wait_for_phase(app, "begin")
@@ -1219,57 +1061,30 @@ def _assert_native_clock_fault_keeps_draft_and_recovers(app: AppHarness) -> None
         const saved = await captureRecoveryStore.recoverCheckpoint(id);
         return saved?.raw.pcm.includes(-4000);
     }""", turn_id, timeout=_WAIT_MS)
-    before = cast("dict[str, object]", app.page.evaluate("""async id => {
-        const saved = await captureRecoveryStore.recoverCheckpoint(id);
-        const worker = captureGraph.worker;
-        const post = worker.postMessage.bind(worker);
-        const observation = __captureLedger.workers.find(entry => entry.commands.some(c => c.type === 'attach'));
-        const {upperUs} = observation.commands.find(c => c.type === 'evidence');
-        window.__clockFaultWorker = observation;
-        worker.postMessage = (command, ...rest) => {
-            if (command.type === 'release' && command.id === id) window.__withheldRelease = command;
-            else post(command, ...rest);
-        };
-        window.__rejectNativeClock = () => {
-            post({type:'evidence', lowerUs:upperUs + 1e6, upperUs:upperUs + 2e6});
-            post(window.__withheldRelease);
-        };
-        window.__faultPcm = [];
-        let transfer = null;
-        worker.addEventListener('message', ({data}) => {
-            if (data.type === 'effect-start' && data.effect.id === id && data.effect.type === 'draft'
-                && data.effect.reason === 'invalid_clock') transfer = data.id;
-            if (data.type === 'pcm' && data.id === transfer) window.__faultPcm.push(...data.pcm);
-        });
-        return {createdAt:saved.createdAt, owner:saved.owner, session:saved.session,
-            prefix:Array.from(saved.raw.pcm)};
-    }""", turn_id))
-    _release(app)
-    assert app.page.evaluate("() => !!window.__withheldRelease") is True
-    app.page.evaluate("() => window.__rejectNativeClock()")
-    app.page.wait_for_function(_NATIVE_CLOCK_DRAFT, arg=turn_id, timeout=_WAIT_MS)
-    state = cast("dict[str, object]", app.page.evaluate(_NATIVE_CLOCK_DRAFT, turn_id))
-    expected = app.page.evaluate("() => window.__faultPcm")
-    assert expected, "the rejected clock did not produce a recoverable worker result"
-    assert state["pcm"] == expected, state
-    prefix = cast("list[int]", before["prefix"])
-    assert prefix, before
-    assert cast("list[int]", state["pcm"])[: len(prefix)] == prefix, state
-    _assert_whole_ramp(cast("list[int]", state["pcm"]), 0, 4_000)
-    for key in ("createdAt", "owner", "session"):
-        assert state[key] == before[key], state
-    assert state["uncertain"] is True, state
-    assert state["outbox"] is False, state
-    assert app.page.evaluate("() => window.__clockFaultWorker.terminated") is True
+    ask_for_relay_clock(app)
+    app.page.wait_for_function("() => typeof window.__refuseClock === 'function'", timeout=_WAIT_MS)
+    app.page.evaluate("""() => {
+      document.dispatchEvent(new CustomEvent('therapy:voice-end', {detail: {cancelled: false}}));
+      window.__refuseClock();
+    }""")
+    app.page.wait_for_function("() => window.__retained.length > 0", timeout=_WAIT_MS)
+    (draft,) = _retained_drafts(app)
+    assert draft["id"] == turn_id, draft["id"]
+    assert draft["disposition"] == "unsent-incomplete", draft["disposition"]
+    pcm = cast("list[int]", draft["pcm"])
+    _assert_whole_ramp(pcm, 0, 4_000)
+    _assert_sent_by_the_outbox(app, deliveries, draft, pcm)
     assert app.turn["state"] == "idle", app.turn
     prior = [message for message in app.sent() if message.get("turn_id") == turn_id]
     assert [(message["phase"], message["seq"]) for message in prior] == [("begin", 0), ("end", 1)], prior
     assert all("pcm" not in message for message in prior), prior
     app.receive({"type": "audio_turn_ack", "status": "rejected", "reason": "empty", "turn_id": turn_id})
 
+    app.page.wait_for_function(
+        "() => captureGraph?.kind === 'worklet' && captureSource !== null", timeout=_WAIT_MS
+    )
     _hold(app)
-    app.page.wait_for_function("""() => captureGraph?.kind === 'worklet' && captureGraph.ledger
-        && captureSource !== null && nativeRows.get(nativeGesture)?.promoted === true""", timeout=_WAIT_MS)
+    _wait_for_phase(app, "begin", 2)
     app.page.evaluate("""() => {
       window.__rampEndRead = false;
       captureGraph.worker.addEventListener('message', ({data}) => {
@@ -1287,12 +1102,11 @@ def _assert_native_clock_fault_keeps_draft_and_recovers(app: AppHarness) -> None
         "the successor's wire turn is not what the render producer emitted between its cuts"
     )
     app.reopen()
-    app.page.wait_for_function(_NATIVE_CLOCK_DRAFT, arg=turn_id, timeout=_WAIT_MS)
-    assert app.page.evaluate(_NATIVE_CLOCK_DRAFT, turn_id) == state
-    # The journal keeps the draft on reload. Its card belongs to its original conversation.
-    _live(app)
-    assert app.page.evaluate("() => openSessionId") == before["session"]
-    assert app.page.locator("[data-voice-unsent]").count() == 1
+    app.page.evaluate("async () => { await captureRecoveryStore.ready; }")
+    assert app.page.evaluate("() => captureRecoveryStore.items().length") == 0
+    assert app.page.locator("[data-voice-unsent]").count() == 0
+    assert len(deliveries.posted) == 1, "the posted recording was sent again after a reload"
+
 
 
 @pytest.mark.mstp
@@ -1406,10 +1220,11 @@ def test_selected_backend_delivers_pcm_or_reports_reason(
 
 @pytest.mark.mstp
 @pytest.mark.parametrize("probe_accepts", [True, False], ids=["t0", "timeout-mid-hold"])
-def test_pending_capture_probe_preserves_the_hold(
+def test_a_hold_waits_for_the_first_audio_or_the_fallback(
     app: AppHarness, probe_accepts: bool
 ) -> None:
-    """Pause only the readiness effect while the real worker keeps reading PCM."""
+    """Hold back the worker's first-audio report. The press waits for it, or falls back to the
+    worklet at the startup timeout."""
     worker = STATIC / "capture-v62" / "mic-capture-worker.js"
 
     def hold_probe_effect(route: Route) -> None:
@@ -1439,27 +1254,34 @@ def test_pending_capture_probe_preserves_the_hold(
     _live(app)
     observe_native_capture(app)
     _hold(app)
-    _wait_for_phase(app, "begin")
-    _play(app, 8000, 0)
-    wait_for_capture_progress(app, nonzero=True)
+    app.page.wait_for_function("() => captureGraph.ledger.waitingForMicrophone", timeout=_WAIT_MS)
+    app.page.get_by_text("Starting microphone…").wait_for(state="visible", timeout=_WAIT_MS)
     assert app.page.evaluate("""() => !performance.getEntriesByName('capture.backend')
       .some(entry => entry.detail.outcome === 'success')""")
     if probe_accepts:
+        app.page.wait_for_timeout(300)
+        assert not _turn_order(app), "the turn opened before the first audio was reported"
         app.page.evaluate("() => captureGraph.worker.postMessage({type:'test-release-probe'})")
         app.page.wait_for_function(
             """() => performance.getEntriesByName('capture.backend')
               .some(entry => entry.detail.outcome === 'success' && entry.detail.capture_producer === 'native-marked')""",
             timeout=_WAIT_MS,
         )
-        _release(app)
-        _wait_for_phase(app, "end")
-        (pcm,) = _turns(app).values()
-        _assert_whole_ramp(pcm, 0, 8000)
     else:
         app.page.wait_for_function("""() => performance.getEntriesByName('capture.backend')
           .some(entry => entry.detail.capture_reason === 'startup_timeout')""", timeout=8000)
-        app.page.wait_for_function("""() => captureRecoveryStore.items().some(
-          ({record}) => record.effect.type === 'draft' && record.effect.pcm?.some(v => v !== 0))""",
-          timeout=8000)
-        assert not _turns(app)
+        assert not _turn_order(app), "a hold with no audio reached the server"
         _release(app)
+        app.page.wait_for_function(
+            "() => captureGraph?.kind === 'worklet' && captureSource !== null", timeout=_WAIT_MS
+        )
+        _hold(app)
+    _wait_for_phase(app, "begin")
+    _play(app, 8000, 0)
+    _release(app)
+    _wait_for_phase(app, "end")
+    (pcm,) = _turns(app).values()
+    if probe_accepts:
+        _assert_whole_ramp(pcm, 0, 8000)
+    else:
+        assert any(sample != 0 for sample in pcm), "the fallback recorded silence"
