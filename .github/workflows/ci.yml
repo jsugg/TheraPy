@@ -307,6 +307,8 @@ jobs:
         env:
           MANIFEST: .local/ci-plan/dom/manifest-${{ matrix.shard }}.json
         run: |
+          # Lets the browser give its audio threads the priority they have on a real device.
+          sudo prlimit --pid $$ --rtprio=99 --nice=40
           uv run --locked python tests/scripts/ci_shard_tests.py run \
             --interval-s 600 \
             --manifest-files "${MANIFEST}" \

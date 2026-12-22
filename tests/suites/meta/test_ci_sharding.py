@@ -1326,6 +1326,7 @@ def test_ci_runs_every_browser_test_one_at_a_time() -> None:
     report = ".local/ci-shards/shard-report-${{ matrix.shard }}.json"
     assert f"--rerun-voided {report} " in run_script
     assert f"--ci-shard-report={report} " in run_script
+    assert run_script.index("prlimit --pid $$ --rtprio=99") < run_script.index("ci_shard_tests.py run")
 
 
 def test_every_known_browser_failure_names_a_test_and_a_reason() -> None:
