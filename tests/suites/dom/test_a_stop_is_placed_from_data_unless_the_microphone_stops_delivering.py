@@ -9,8 +9,8 @@ placed:
 - continuous (a gain-0 keep-alive renders bit-exact silence into it): the stop
   is placed from the frames read, within the margin plus delivery slack;
 - one that stops delivering after the speech: nothing can confirm the stop, so
-  it waits out the confirmation timeout and keeps every frame in an unsent
-  draft. A turn pressed behind it is released in order, with its own fate.
+  it waits out the release deadline, keeps every frame, and the outbox posts it.
+  A turn pressed behind it is released in order, with its own fate.
 """
 
 from __future__ import annotations
@@ -36,6 +36,12 @@ from tests.suites.dom.ramp_microphone import (
     wire_turns,
 )
 from tests.suites.dom.render_relay import RESOLVED_MAPPING_JS
+from tests.suites.dom.test_capture_graph_failure_recovery import (
+    _assert_sent_by_the_outbox,  # pyright: ignore[reportPrivateUsage]
+    _Deliveries,  # pyright: ignore[reportPrivateUsage]
+    _retained_drafts,  # pyright: ignore[reportPrivateUsage]
+    _spy_on_retained_drafts,  # pyright: ignore[reportPrivateUsage]
+)
 from tests.suites.dom.worklet_capture import connect_worklet_ramp, open_worklet_ramp
 
 pytestmark = pytest.mark.dom
@@ -45,6 +51,10 @@ _PLACED_FROM_DATA_MS: Final = 400
 # The producer's 2 s confirmation timeout, plus its idle probe and slack.
 _TIMEOUT_FROM_MS: Final = 2_000
 _TIMEOUT_TO_MS: Final = 2_600
+# The capture core's STOP_DEADLINE_MS, plus slack. With the track processor the worklet goes on
+# rendering, so the ledger goes on reading and its 2 s idle drain never applies.
+_DEADLINE_FROM_MS: Final = 11_000
+_DEADLINE_TO_MS: Final = 11_600
 _RAMP_SAMPLES: Final = 9_600  # 0.6 s at 16 kHz
 _SECOND_RAMP_BASE: Final = 20_000
 
@@ -53,15 +63,20 @@ _MICROPHONE: Final = """(() => {
   const keepAlive = KEEP_ALIVE;
   const context = rate === null ? new AudioContext() : new AudioContext({ sampleRate: rate });
   const destination = context.createMediaStreamDestination();
-  if (keepAlive) {
-    // Exact zeros keep the destination pulled, as a real microphone keeps
-    // delivering through silence.
-    const hum = context.createConstantSource();
-    const mute = context.createGain();
-    mute.gain.value = 0;
-    hum.connect(mute).connect(destination);
-    hum.start();
-  }
+  // Exact zeros keep the destination pulled, as a real microphone keeps
+  // delivering through silence.
+  const hum = context.createConstantSource();
+  const mute = context.createGain();
+  mute.gain.value = 0;
+  hum.connect(mute);
+  hum.start();
+  window.__deliver = async (on) => {
+    if (!on) return mute.disconnect();
+    mute.connect(destination);
+    await context.resume();
+  };
+  window.__stopsDelivering = !keepAlive;
+  if (keepAlive) mute.connect(destination);
   navigator.mediaDevices.getUserMedia = async () => destination.stream;
   const play = async (data) => {
     await context.resume();
@@ -152,7 +167,8 @@ _TIME_STOPS: Final = """() => {
 }"""
 
 # One held turn per entry of `speech`: press, wait `leadMs` (300 ms by default),
-# speak, release 100 ms after it ends.
+# speak, release 100 ms after it ends. A microphone that stops delivering does so
+# with the speech, and is back 200 ms before the next.
 _HOLDS: Final = """async ({ speech, gapMs }) => {
   const dispatch = (type, detail = {}) => document.dispatchEvent(
     new CustomEvent(type, { detail }),
@@ -162,9 +178,12 @@ _HOLDS: Final = """async ({ speech, gapMs }) => {
     if (index) await wait(gapMs);
     dispatch("therapy:voice-arm");
     dispatch("therapy:voice-start", { mode: "hold" });
-    await wait(say.leadMs ?? 300);
+    await wait((say.leadMs ?? 300) - 200);
+    if (window.__stopsDelivering) await window.__deliver(true);
+    await wait(200);
     if (say.kind === "tone") await window.__playTone(say.seconds);
     else await window.__playRamp(say.samples, say.base);
+    if (window.__stopsDelivering) window.__deliver(false);
     await wait(100);
     dispatch("therapy:voice-end", { cancelled: false });
   }
@@ -187,13 +206,13 @@ def _open(app: AppHarness, *, rate: int | None, keep_alive: bool) -> None:
     app.page.evaluate(_TIME_STOPS)
 
 
-def _stop_reports(app: AppHarness, count: int) -> list[dict[str, object]]:
+def _stop_reports(app: AppHarness, count: int, timeout: int = WAIT_MS) -> list[dict[str, object]]:
     app.page.wait_for_function(
         """(count) => window.__stops.length >= count && window.__stops.every(
             (stop) => window.__dones.some((done) => done.run === stop.run)
         )""",
         arg=count,
-        timeout=WAIT_MS,
+        timeout=timeout,
     )
     return cast("list[dict[str, object]]", app.page.evaluate(_STOP_REPORTS))
 
@@ -208,11 +227,8 @@ def _native_draft(app: AppHarness, turn_id: str) -> dict[str, object]:
 
 def _assert_audio_was_kept_off_wire(app: AppHarness, ids: list[str], evidence: str) -> None:
     messages = [message for message in app.sent_on_every_peer() if message.get("type") == "audio_turn"]
-    native = app.page.evaluate("() => !!captureGraph?.ledger")
-    expected = [(turn_id, "begin", 0) for turn_id in ids]
-    if native:
-        expected = [(turn_id, phase, seq) for turn_id in ids
-                    for phase, seq in (("begin", 0), ("end", 1))]
+    expected = [(turn_id, phase, seq) for turn_id in ids
+                for phase, seq in (("begin", 0), ("end", 1))]
     assert [(message["turn_id"], message["phase"], message["seq"])
             for message in messages] == expected, evidence
     assert all("pcm" not in message for message in messages), evidence
@@ -246,8 +262,10 @@ def test_a_continuous_microphone_has_its_stop_placed_from_data(
 def test_a_microphone_that_stops_delivering_waits_out_the_timeout_and_keeps_every_frame(
     app: AppHarness,
 ) -> None:
-    """Unconfirmed at 2000-2600 ms; the whole ramp stays explicitly unsent."""
+    """Unconfirmed at the release deadline; the whole ramp is kept, then posted by the outbox."""
     _open(app, rate=16_000, keep_alive=False)
+    _spy_on_retained_drafts(app)
+    deliveries = _Deliveries(app)
     held = app.page.evaluate(
         _HOLDS,
         {
@@ -255,16 +273,9 @@ def test_a_microphone_that_stops_delivering_waits_out_the_timeout_and_keeps_ever
             "gapMs": 0,
         },
     )
-    [report] = _stop_reports(app, 1)
+    [report] = _stop_reports(app, 1, _DEADLINE_TO_MS + WAIT_MS)
     (turn_id,) = wire_turn_order(app)
-    native = app.page.evaluate("() => !!captureGraph?.ledger")
-    draft = _native_draft(app, turn_id) if native else cast(
-        "dict[str, object]",
-        app.page.evaluate(
-            "(id) => ({...unsentAudioTurnDrafts.get(id).record, pcm: Array.from(unsentAudioTurnDrafts.get(id).record.pcm)})",
-            turn_id,
-        ),
-    )
+    (draft,) = _retained_drafts(app)
     turn = cast("list[int]", draft["pcm"])
     evidence = json.dumps(
         {"held": held, **report, "samples": len(turn)}, sort_keys=True
@@ -272,15 +283,15 @@ def test_a_microphone_that_stops_delivering_waits_out_the_timeout_and_keeps_ever
     print(f"STOP_WAITS_OUT_THE_TIMEOUT {evidence}", flush=True)
     done = cast("dict[str, object]", report["done"])
     assert done["tail"] == "unconfirmed", evidence
-    assert done["tailBy"] == "idle-timeout", evidence
     waited = cast("float", report["doneAfterStopMs"])
-    assert _TIMEOUT_FROM_MS <= waited <= _TIMEOUT_TO_MS, evidence
+    assert _DEADLINE_FROM_MS <= waited <= _DEADLINE_TO_MS, evidence
     assert_whole_ramp(turn, 0, _RAMP_SAMPLES)
-    assert draft["turn_id"] == turn_id, evidence
-    assert draft["capture_unconfirmed"] is True, evidence
+    assert draft["id"] == turn_id, evidence
+    assert draft["disposition"] == "unsent-incomplete", evidence
     assert wire_turns(app) == {}, evidence
     _assert_audio_was_kept_off_wire(app, [turn_id], evidence)
     assert app.page.evaluate("(id) => !audioTurnOutbox.has(id)", turn_id), evidence
+    _assert_sent_by_the_outbox(app, deliveries, draft, turn)
 
 
 @pytest.mark.mstp
@@ -288,12 +299,14 @@ def test_a_turn_pressed_behind_a_stop_waiting_out_its_timeout_arrives_whole_afte
     app: AppHarness,
 ) -> None:
     """Re-pressed 300 ms after the release, silent until turn 1 has waited out its
-    timeout: turn 2's begin waits for it, then both whole ramps remain unsent."""
+    deadline: turn 2's begin waits for it, then both whole ramps are kept."""
     with capture_clock_observation(
         app,
         "test_a_turn_pressed_behind_a_stop_waiting_out_its_timeout_arrives_whole_after_it",
     ):
         _open(app, rate=16_000, keep_alive=False)
+        _spy_on_retained_drafts(app)
+        deliveries = _Deliveries(app)
         held = app.page.evaluate(
             _HOLDS,
             {
@@ -304,40 +317,28 @@ def test_a_turn_pressed_behind_a_stop_waiting_out_its_timeout_arrives_whole_afte
                         "samples": _RAMP_SAMPLES,
                         "base": _SECOND_RAMP_BASE,
                         # A frame read past turn 1's stop would confirm it from data.
-                        "leadMs": _TIMEOUT_TO_MS - 400,
+                        "leadMs": _DEADLINE_TO_MS,
                     },
                 ],
                 "gapMs": 300,
             },
         )
-        reports = _stop_reports(app, 2)
+        reports = _stop_reports(app, 2, _DEADLINE_TO_MS + WAIT_MS)
         order = wire_turn_order(app)
-        native = app.page.evaluate("() => !!captureGraph?.ledger")
-        native_drafts = {}
-        if native:
-            native_drafts = {turn: _native_draft(app, turn) for turn in order}
-            drafts = {turn: cast("list[int]", row["pcm"]) for turn, row in native_drafts.items()}
-        else:
-            drafts = cast(
-                "dict[str, list[int]]",
-                app.page.evaluate(
-                    "() => Object.fromEntries([...unsentAudioTurnDrafts].map(([id, draft]) => [id, Array.from(draft.record.pcm)]))"
-                ),
-            )
+        kept = _retained_drafts(app)
         evidence = json.dumps(
             {
                 "held": held,
                 "reports": reports,
                 "order": order,
-                "samples": {turn_id: len(drafts.get(turn_id, [])) for turn_id in order},
+                "kept": [(draft["id"], draft["disposition"], len(cast("list[int]", draft["pcm"]))) for draft in kept],
             },
             sort_keys=True,
         )
         print(f"TURN_BEHIND_A_WAITING_STOP {evidence}", flush=True)
         assert len(order) == 2, evidence
-        first_stop = cast("dict[str, object]", reports[0]["done"])
-        assert first_stop["tailBy"] == "idle-timeout", (
-            f"turn 1 did not wait out its timeout, so nothing was held behind it: {evidence}"
+        assert cast("float", reports[0]["doneAfterStopMs"]) >= _DEADLINE_FROM_MS, (
+            f"turn 1 did not wait out its deadline, so nothing was held behind it: {evidence}"
         )
         first, second = order
         events = app.page.evaluate("() => window.__captureOrder")
@@ -346,16 +347,13 @@ def test_a_turn_pressed_behind_a_stop_waiting_out_its_timeout_arrives_whole_afte
             evidence
         )
         _assert_audio_was_kept_off_wire(app, [first, second], evidence)
-        assert set(drafts) == {first, second}, evidence
-        if native:
-            assert all(row["capture_unconfirmed"] is True for row in native_drafts.values()), evidence
-        else:
-            assert app.page.evaluate(
-                "() => [...unsentAudioTurnDrafts.values()].every(draft => draft.record.capture_unconfirmed === true)"
-            ), evidence
+        assert [draft["id"] for draft in kept] == [first, second], evidence
+        assert all(draft["disposition"] == "unsent-incomplete" for draft in kept), evidence
         assert app.page.evaluate("() => audioTurnOutbox.size === 0"), evidence
-        assert_whole_ramp(drafts[first], 0, _RAMP_SAMPLES)
-        assert_whole_ramp(drafts[second], _SECOND_RAMP_BASE, _RAMP_SAMPLES)
+        assert_whole_ramp(cast("list[int]", kept[0]["pcm"]), 0, _RAMP_SAMPLES)
+        assert_whole_ramp(cast("list[int]", kept[1]["pcm"]), _SECOND_RAMP_BASE, _RAMP_SAMPLES)
+        app.page.wait_for_function("() => captureRecoveryStore.items().length === 0", timeout=WAIT_MS)
+        assert [path.rsplit("/", 1)[-1] for path, _ in deliveries.posted] == [first, second]
 
 
 @WORKLET_ONLY
