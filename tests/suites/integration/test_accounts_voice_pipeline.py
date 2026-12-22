@@ -65,6 +65,7 @@ def _call_as(
     data_dir: Path | None,
     said: str,
     language: Language = Language.ES,
+    resume: str | None = None,
 ) -> tuple[list[str], list[str], list[Path | None]]:
     """What the model was given, whose conversation the pipeline said it served, and
     the roots its voice-tone readings were asked for."""
@@ -93,6 +94,8 @@ def _call_as(
     kwargs: dict[str, object] = {}
     if account_id != DEFAULT_ACCOUNT_ID:
         kwargs = {"account_id": account_id, "data_dir": data_dir}
+    if resume is not None:
+        kwargs |= {"resume_session_id": resume, "resume_session_resolved": True}
     monkeypatch.setattr(pipeline, "run_bot", partial(real_run_bot, **kwargs))
     _spoken_call(monkeypatch, [True], said=said, language=language)
     return contexts, owners, readings_for
@@ -157,7 +160,29 @@ def test_spoken_two_chat_request_reaches_the_model_with_both_summaries(
     answered = [context for context in contexts if question in context]
     assert answered
     for context in answered:
-        assert "Saturno pelo telescópio." in context
-        assert "Vaso azul." in context
-        assert "Tambor antigo." not in context
+        newest_first = [
+            context.index(text)
+            for text in ("Saturno pelo telescópio.", "Vaso azul.", "Tambor antigo.")
+        ]
+        assert newest_first == sorted(newest_first)
     assert ("user", question) in [(role, text) for _s, role, text in _rows(data_dir)]
+
+
+def test_a_reconnect_gives_the_model_the_conversation_from_its_first_word(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+) -> None:
+    store = MemoryStore(data_dir)
+    session = store.create_session()
+    for turn in range(60):
+        store.add_turn(session, "user", "voice", "en", f"Remark {turn} of mine.")
+        store.add_turn(session, "assistant", "voice", "en", f"Answer {turn} of yours.")
+    question = "What did I tell you at the start?"
+    contexts, _, _ = _call_as(
+        monkeypatch, account_id=DEFAULT_ACCOUNT_ID, data_dir=None, said=question,
+        language=Language.EN, resume=session,
+    )
+    answered = [context for context in contexts if question in context]
+    assert answered
+    for context in answered:
+        assert "Remark 0 of mine." in context
+        assert "Answer 59 of yours." in context
