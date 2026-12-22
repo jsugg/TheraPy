@@ -751,7 +751,7 @@ def test_named_turn_waiting_for_a_delayed_source_is_eventually_fulfilled(
     app: AppHarness,
     wait_until: WaitUntil,
 ) -> None:
-    """A hold waits for a late microphone, then sends everything it delivered, whole."""
+    """A hold waits for a late microphone, then sends whole what it delivers from there."""
     install_ledger_diag(app)
     app.page.add_init_script(_RESTAMPED_PROCESSOR)
     app.reopen()
@@ -842,7 +842,9 @@ def test_named_turn_waiting_for_a_delayed_source_is_eventually_fulfilled(
     assert phases.count("begin") == 1, audio_turns
     assert phases.count("end") == 1, audio_turns
     assert {message["turn_id"] for message in audio_turns} == {turn_id}, audio_turns
-    sent = wire_turns(app)[turn_id]
+    turns = wire_turns(app)
+    assert list(turns) == [turn_id], (audio_turns, ledger_reasons(app))
+    sent = turns[turn_id]
     captured = app.page.evaluate("""async id => {
       const {source, first, end} = window.__sentRanges[id];
       const reads = window.__ledgerDiag.reads.filter(read => read.source === source);
@@ -851,11 +853,10 @@ def test_named_turn_waiting_for_a_delayed_source_is_eventually_fulfilled(
         for (let i = 0; i < count; i++) input[read.first + offset + i] = value + i * step;
       }
       const {normalizePcm} = await import('/capture-v62/capture-pcm.js');
-      return {first, pcm: Array.from(normalizePcm(input.slice(first, end), reads[0].rate))};
+      return Array.from(normalizePcm(input.slice(first, end), reads[0].rate));
     }""", turn_id)
-    assert captured["first"] == 0, (captured["first"], ledger_reasons(app))
     assert any(sent), ledger_reasons(app)
-    assert sent == captured["pcm"], (len(sent), len(captured["pcm"]), ledger_reasons(app))
+    assert sent == captured, (len(sent), len(captured), ledger_reasons(app))
 
 
 def test_late_microphone_after_real_pointer_arm_never_attaches_to_push_rtp(

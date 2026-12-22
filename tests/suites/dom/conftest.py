@@ -101,6 +101,7 @@ _REALTIME_AUDIO_FILES = frozenset(
         "test_capture_v62_a_release_then_a_hide_on_the_app_page.py",
         "test_capture_v62_a_released_turn_drains_only_on_proof.py",
         "test_mstp_capture_backend.py",
+        "test_sender_attach_is_deferred_during_capture.py",
         "test_v61_keyboard_release.py",
         "test_v62_a_press_just_after_a_stop_keeps_both_whole.py",
         "test_v62_quick_repress.py",
