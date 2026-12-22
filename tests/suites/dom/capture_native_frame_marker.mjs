@@ -76,6 +76,23 @@ test('native marker corruption, reversal, epoch mismatch and unbounded metadata 
   assert.throws(() => waiting.push(new Float32Array(160),tags(0,160)),/buffer/);
 });
 
+test('sound rendered before the new source took over never blocks what follows it', async () => {
+  for (const metadataFirst of [true,false]) {
+    const {value,reads} = await assembler({maxPendingSamples:1024,sourceAnchor:0});
+    const push = (first,length) => value.push(
+      Float32Array.from({length},(_,i) => first + i < 256 ? -.5 : .5),tags(first,length),tags(first,length));
+    if (metadataFirst) value.block(block(256));
+    push(0,160); push(160,160);
+    if (!metadataFirst) value.block(block(256));
+    push(320,160);
+    for (let first=384;first<2048;first+=128) { value.block(block(first)); push(first+96,128); }
+    assert.equal(reads[0].frameBlocks[0].firstFrame,256,'the source starts at its own first block');
+    assert.ok(reads.every(({pcm}) => pcm.every(value => value === .5)),'earlier sound is not this source\'s');
+    assert.equal(reads[0].frameBlocks[0].sourceGap,256,'what the microphone gave before it stays accounted for');
+    assert.ok(value.pendingSamples < 256);
+  }
+});
+
 test('native end waits for its real PCM and trims FIFO padding', async () => {
   const {value,reads} = await assembler();
   value.block(block(0)); value.block(block(128));

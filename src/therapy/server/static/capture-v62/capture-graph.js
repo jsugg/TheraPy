@@ -441,7 +441,8 @@ export class CaptureGraph {
         this.#clearRenderStartup(this.#source);
       }
     }
-    if (!this.#source) return event;
+    // Let go with no microphone, the press has heard nothing and must not wait for the next one.
+    if (!this.#source) return event.type === "release" ? {...event, sourceless:true} : event;
     const mapping = this.#makeMark(atUs / 1000 - performance.timeOrigin, event.type,
       event.type === "cancel" ? null : event.id);
     const press = render.native && ["arm","late-input"].includes(event.type);
