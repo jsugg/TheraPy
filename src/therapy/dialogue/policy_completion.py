@@ -1065,7 +1065,6 @@ async def messages_with_metadata(
     if search is None:
         return await _post_with_metadata(endpoint, payload, completion, headers=headers, route=route)
     payload = offering_search(payload)
-    said: list[str] = []
     for searches in range(1, MAX_SEARCHES + 2):
         content: list[dict[str, object]] = []
 
@@ -1073,10 +1072,13 @@ async def messages_with_metadata(
             into.extend(response.json()["content"])
             return completion(response)
 
-        said.append(await _post_with_metadata(endpoint, payload, read, headers=headers, route=route))
-        follow_up = await after_searching(payload, content, search, last=searches == MAX_SEARCHES)
+        text = await _post_with_metadata(endpoint, payload, read, headers=headers, route=route)
+        follow_up = await after_searching(
+            payload, [block for block in content if block["type"] != "text"],
+            search, last=searches == MAX_SEARCHES,
+        )
         if follow_up is None:
-            return " ".join(filter(None, said))
+            return text
         payload = follow_up
     raise ProviderRequestFailed()
 

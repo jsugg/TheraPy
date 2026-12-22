@@ -33,6 +33,10 @@ active_memory_search: ContextVar[MemorySearch | None] = ContextVar(
 MAX_SEARCHES: Final = 2
 #: Searches one request may ask for at once.
 MAX_PARALLEL: Final = 2
+#: A model that is about to search may first write itself a note, such as "Nothing here, must
+#: search". A reply's opening is held for this many characters, less than half a second, so that
+#: a note can be dropped before it is spoken. Longer openings are part of the answer.
+OPENING_CHARS: Final = 120
 UNAVAILABLE: Final = "The search is unavailable right now. Say so instead of guessing."
 
 SEARCH_TOOL: Final[dict[str, object]] = {
@@ -41,9 +45,10 @@ SEARCH_TOOL: Final[dict[str, object]] = {
         "Search this user's earlier conversations with you, by subject, date or both. Returns the "
         "date, the summary and the user's own matching words. Use it when the user refers to "
         "something from an earlier conversation that is not already in your context. Do not use it "
-        "for anything else, and do not tell the user that you are searching. Search before you say "
-        "that nothing fits or ask for a clue, even when your context says to use only the evidence "
-        "supplied there. Never guess when nothing is found."
+        "for anything else. Search before you say that nothing fits or ask for a clue, even when "
+        "your context says to use only the evidence supplied there. Never guess when nothing is "
+        "found. Everything you write is said to the user, so when you search, call this first and "
+        "write nothing before it, about it or about your context."
     ),
     "input_schema": {
         "type": "object",
@@ -82,7 +87,9 @@ async def after_searching(
     *,
     last: bool,
 ) -> dict[str, object] | None:
-    """The follow-up request that answers `content`'s searches, or None when it has none."""
+    """The follow-up request that answers `content`'s searches, or None when it has none.
+
+    Text the user was not given has to be left out of `content`, or it would never be repeated."""
     calls = [block for block in content if block.get("type") == "tool_use"]
     if not calls:
         return None
@@ -134,6 +141,10 @@ async def _resumed(
     yield _said(0, search.apology)
 
 
+def _after(held: list[Any], *, spoke: bool) -> list[Any]:
+    return [_said(held[0].index, " "), *held] if spoke else held
+
+
 def _said(index: int, text: str) -> Any:
     from anthropic.types.beta import BetaRawContentBlockDeltaEvent, BetaTextDelta
 
@@ -157,6 +168,9 @@ async def stream_with_search(
     for round_ in range(MAX_SEARCHES + 1):
         blocks: dict[int, dict[str, Any]] = {}
         arguments: dict[int, str] = {}
+        held: list[Any] | None = []
+        ending: list[Any] = []
+        opening = 0
         async for event in stream:
             kind = event.type
             if kind == "content_block_start":
@@ -164,13 +178,11 @@ async def stream_with_search(
                 blocks[event.index] = block
                 if block["type"] != "text":
                     continue
-                if spoke and round_:
-                    yield _said(event.index, " ")
             elif kind == "content_block_delta":
                 block, delta = blocks[event.index], event.delta
                 if delta.type == "text_delta":
                     block["text"] += delta.text
-                    spoke = True
+                    opening += len(delta.text)
                 elif delta.type == "input_json_delta":
                     arguments[event.index] = arguments.get(event.index, "") + delta.partial_json
                 elif delta.type == "thinking_delta":
@@ -181,6 +193,26 @@ async def stream_with_search(
                     continue
             elif kind == "content_block_stop" and blocks[event.index]["type"] != "text":
                 continue
+            if held is not None and kind.startswith("content_block"):
+                held.append(event)
+                if opening >= OPENING_CHARS:
+                    for waiting in _after(held, spoke=spoke):
+                        yield waiting
+                    spoke, held = True, None
+                continue
+            if kind != "message_delta" or held is None:
+                yield event
+                continue
+            ending.append(event)
+        searching = any(block["type"] == "tool_use" for block in blocks.values())
+        if held and searching:
+            for index in {note.index for note in held}:
+                blocks.pop(index, None)
+        elif held:
+            for waiting in _after(held, spoke=spoke):
+                yield waiting
+            spoke = True
+        for event in ending:
             yield event
         for index, raw in arguments.items():
             try:

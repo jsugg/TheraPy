@@ -1272,7 +1272,8 @@ class ContextAssembler:
             }
         lines = [
             RECENT_MARKER,
-            f"It is now {past.when(_utc_now())} for the user.",
+            f"It is now {past.when(_utc_now())} for the user. Use this to place dates. "
+            "Do not remark on the hour unless the user does.",
         ]
         room = self.budget.recent_chars_local if local else self.budget.recent_chars
         clip = room // _ALWAYS_SUMMARISED if local else _SUMMARY_CHARS

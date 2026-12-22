@@ -35,6 +35,10 @@ pytestmark = pytest.mark.integration
 
 NOTHING = "No earlier conversation matches."
 LAST_TIME = "What did we discuss last time?"
+OPENING = (
+    "Para dormir melhor, tente deixar as telas de lado uma hora antes, escurecer bem o quarto e "
+    "acordar sempre no mesmo horário."
+)
 
 
 @pytest.fixture
@@ -324,11 +328,13 @@ def test_a_typed_question_is_answered_from_what_the_search_found(
         [{"type": "text", "text": "Um momento."}, _asks("Aurora")] if n == 1
         else [{"type": "text", "text": "Aurora."}]
     ))
-    assert _typed(app) == "Um momento. Aurora."
+    assert _typed(app) == "Aurora."
     first, second = requests
     assert [tool["name"] for tool in first["tools"]] == ["search_past_conversations"]
     called, answered = second["messages"][-2:]
-    assert called["content"][-1]["id"] == answered["content"][0]["tool_use_id"]
+    # The user never got the first text, so the model must not believe it was said.
+    [call] = called["content"]
+    assert call["id"] == answered["content"][0]["tool_use_id"]
     assert "veleiro chamado Aurora" in answered["content"][0]["content"]
 
 
@@ -404,7 +410,7 @@ def test_a_provider_error_after_a_search_is_retried_then_admitted(
     monkeypatch: pytest.MonkeyPatch, failures: int, ending: str
 ) -> None:
     _wire(monkeypatch, lambda n: (
-        [{"type": "text", "text": "Deixa eu ver."}, _asks("Aurora")] if n == 1
+        [{"type": "text", "text": OPENING}, _asks("Aurora")] if n == 1
         else [{"type": "text", "text": "É Aurora."}]
     ))
     answer = httpx.AsyncHTTPTransport.handle_async_request
@@ -428,7 +434,7 @@ def test_a_provider_error_after_a_search_is_retried_then_admitted(
     frames = _voice_frames(monkeypatch, MemorySearch(
         found, apology="Perdi as palavras.", restart_wait=lambda: waits.append(None),
     ))
-    assert _spoken(frames) == "Deixa eu ver." + ending
+    assert _spoken(frames) == OPENING + ending
     assert not any(isinstance(frame, ErrorFrame) for frame in frames)
     assert len(waits) == 2 if failures == 2 else len(waits) >= 1
 
@@ -480,19 +486,44 @@ def test_a_spoken_reply_searches_without_showing_its_calls(
 ) -> None:
     requests = _wire(monkeypatch, lambda n: (
         [{"type": "thinking", "thinking": "", "signature": "signed"},
-         {"type": "text", "text": "Deixa eu ver."}, _asks("Aurora")] if n == 1
+         {"type": "text", "text": OPENING}, _asks("Aurora")] if n == 1
         else [{"type": "text", "text": "É Aurora."}]
     ))
 
     async def look(arguments: Any) -> str:
         return app.search_conversations(arguments, topic="", session_id=app.store.create_session())
 
-    assert _spoken_reply(MemorySearch(look)) == "Deixa eu ver. É Aurora."
+    assert _spoken_reply(MemorySearch(look)) == f"{OPENING} É Aurora."
     called, answered = requests[1]["messages"][-2:]
     assert [block["type"] for block in called["content"]] == ["thinking", "text", "tool_use"]
     assert called["content"][0]["signature"] == "signed"
     assert called["content"][2]["input"] == {"query": "Aurora"}
     assert "veleiro chamado Aurora" in answered["content"][0]["content"]
+
+
+@pytest.mark.parametrize("notes", [1, 2])
+def test_a_note_the_model_writes_itself_before_searching_is_not_spoken(
+    monkeypatch: pytest.MonkeyPatch, notes: int
+) -> None:
+    requests = _wire(monkeypatch, lambda n: (
+        [{"type": "text", "text": "Nothing in context; must search."}, _asks("Aurora")] if n <= notes
+        else [{"type": "text", "text": "É Aurora."}]
+    ))
+
+    async def look(_: object) -> str:
+        return "Aurora"
+
+    assert _spoken_reply(MemorySearch(look)) == "É Aurora."
+    assert "must search" not in json.dumps(requests[-1])
+
+
+def test_a_short_reply_without_a_search_is_spoken_whole(monkeypatch: pytest.MonkeyPatch) -> None:
+    _wire(monkeypatch, lambda _: [{"type": "text", "text": "Oi!"}])
+
+    async def look(_: object) -> str:
+        raise AssertionError
+
+    assert _spoken_reply(MemorySearch(look)) == "Oi!"
 
 
 def test_a_failed_search_is_admitted_instead_of_ending_the_spoken_reply(
