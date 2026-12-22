@@ -27,6 +27,22 @@ _ACCOUNT_RETURN = {
     "pt": "Sua sessão será encerrada e você precisará de um novo convite para voltar.",
 }
 _WIDTHS = (320, 375, 390, 414, 1280)
+_RECORDINGS = """async () => {
+    const {openRecoveryDatabase} = await import('/capture-v62/recovery-store.js');
+    const db = await openRecoveryDatabase('therapy-voice-capture-v62');
+    const rows = db.transaction('publications').objectStore('publications').count();
+    await new Promise(resolve => { rows.onsuccess = resolve; });
+    db.close();
+    return rows.result;
+}"""
+_RECORD = """async () => {
+    const {openRecoveryDatabase} = await import('/capture-v62/recovery-store.js');
+    const db = await openRecoveryDatabase('therapy-voice-capture-v62');
+    const tx = db.transaction('publications', 'readwrite');
+    tx.objectStore('publications').put({id: 'kept-on-device', pcm: Int16Array.of(1, 2, 3)});
+    await new Promise(resolve => { tx.oncomplete = resolve; });
+    db.close();
+}"""
 
 
 @pytest.fixture(autouse=True, params=["v61", "v62"])
@@ -146,13 +162,16 @@ def test_guest_confirms_data_wipe_or_account_removal(
     app.api["/api/auth/me"]["recently_unlocked"] = True
     page.locator(f"#{action}").click()
     field.fill(phrase)
-    with page.expect_response(f"{ORIGIN.rstrip('/')}{path}") as completed:
+    page.evaluate(_RECORD)
+    assert page.evaluate(_RECORDINGS) == 1
+    destination = "**/signin.html" if action == "account-delete" else ORIGIN
+    with (
+        page.expect_navigation(url=destination),
+        page.expect_response(f"{ORIGIN.rstrip('/')}{path}") as completed,
+    ):
         dialog.locator('[data-id="save"]').click()
     assert completed.value.ok
     assert completed.value.request.post_data_json == {"confirmation": phrase}
     assert operations == [f"{ORIGIN.rstrip('/')}{path}"]
-    if action == "account-delete":
-        page.wait_for_url("**/signin.html")
-    else:
-        assert page.url == ORIGIN
-        assert page.evaluate("() => window.TherapyAccountGate.signedIn") is True
+    if action == "data-delete":
+        assert page.evaluate(_RECORDINGS) == 0
