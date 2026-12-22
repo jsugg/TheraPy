@@ -3,6 +3,7 @@ const MODULUS = 2 ** 24;
 // A private Float32 channel carries exact producer positions through native repacketization.
 export class NativeFrameAssembler {
   #blocks = [];
+  #firstFrame = null;
   #pending = [];
   #last = null;
   #through = null;
@@ -26,6 +27,7 @@ export class NativeFrameAssembler {
       throw new Error('native marker metadata');
     }
     this.#blocks.push(block);
+    this.#firstFrame ??= block.firstFrame;
     if (this.#blocks.length > 2048) throw new Error('native marker metadata buffer');
     this.#drain();
     return true;
@@ -92,7 +94,20 @@ export class NativeFrameAssembler {
     if (this.pendingSamples && !allowUnmatchedSuffix) throw new Error('native marker metadata missing at EOF');
   }
 
+  // A new source is wired in before the audio thread knows it. What was rendered in between was
+  // announced as the source before it, so no block will ever come for it here.
+  #dropEarlier() {
+    if (this.#firstFrame === null) return;
+    while (this.#pending.length && this.#pending[0].frames[this.#pending[0].offset] < this.#firstFrame) {
+      const chunk = this.#pending[0], start = chunk.offset;
+      while (chunk.offset < chunk.frames.length && chunk.frames[chunk.offset] < this.#firstFrame) chunk.offset++;
+      this.pendingSamples -= chunk.offset - start;
+      if (chunk.offset === chunk.frames.length) this.#pending.shift();
+    }
+  }
+
   #drain() {
+    this.#dropEarlier();
     while (this.#pending.length) {
       const firstChunk = this.#pending[0], first = firstChunk.frames[firstChunk.offset];
       while (this.#blocks.length && this.#blocks[0].firstFrame + this.#blocks[0].length <= first
