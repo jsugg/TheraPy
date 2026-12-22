@@ -784,6 +784,10 @@ class ProactivityService:
             if self._is_topic_suppressed(settings["topic"]):
                 continue
             due_at, period = self._scheduled_due(settings, current)
+            saved_at = _parse_datetime(settings["updated_at"])
+            # That time had passed when the person chose it, so nothing was missed.
+            if settings["channel"] == CHECK_IN and due_at < saved_at <= current:
+                continue
             key = f"schedule:{settings['channel']}:{settings['frequency']}:{period}"
             zone = _timezone(settings["timezone"])
             chosen = due_at.astimezone(zone).strftime("%u %H:%M")
@@ -795,7 +799,7 @@ class ProactivityService:
             if (
                 made is not None
                 and settings["channel"] == CHECK_IN
-                and _parse_datetime(settings["updated_at"]) <= due_at
+                and saved_at <= due_at
                 and chosen
                 != made["payload"].get(
                     "chosen",
