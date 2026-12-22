@@ -123,3 +123,21 @@ def test_the_press_after_an_engine_that_never_starts_is_recorded(app: AppHarness
     app.page.wait_for_function("() => __opened >= 2 && captureGraph?.source", timeout=8_000)
     app.page.wait_for_timeout(1_000)
     _assert_the_next_press_is_recorded_whole(app, deliveries)
+
+
+@pytest.mark.parametrize("lifted_after_ms", [0, 400])
+def test_a_press_made_before_the_microphone_is_back_is_not_refused(app: AppHarness, lifted_after_ms: int) -> None:
+    """Coming back, an iPhone takes a moment to open the microphone. A press in that moment was
+    thrown away on release and told as "The microphone didn't start."
+    """
+    _go_live_and_say_something(app)
+    app.page.evaluate("""() => { const media = navigator.mediaDevices, open = media.getUserMedia.bind(media);
+      media.getUserMedia = async (...args) => { await new Promise(done => setTimeout(done, 1200)); return open(...args); }; }""")
+    _come_back(app)
+    hold(app)
+    app.page.wait_for_function("() => micTrack?.readyState === 'live' && captureGraph?.source", timeout=5_000)
+    app.page.wait_for_timeout(lifted_after_ms)
+    assert app.page.evaluate("() => captureGraph.ledger.waitingForMicrophone") is False
+    release(app)
+    app.page.wait_for_timeout(500)
+    assert app.page.locator("#microphone-notice strong").count() == 0

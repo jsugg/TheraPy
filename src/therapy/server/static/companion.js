@@ -625,10 +625,11 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     const problem = microphoneProblem();
     if (!problem && document.activeElement === retry) byId("mic")?.focus();
     notice.classList.toggle("sr-only", !problem);
-    retry.hidden = !problem;
+    // A press on the mic is the retry of one that was not ready; a permission is given elsewhere.
+    retry.hidden = !problem || problem === "not-ready";
     const busy = Boolean(state.microphoneRetry?.busy);
     retry.setAttribute("aria-busy", String(busy));
-    retry.dataset.i18n = busy ? "microphoneStarting" : "tryAgainNow";
+    retry.dataset.i18n = busy ? "microphoneStarting" : problem === "microphone_denied" ? "whereToAllow" : "tryAgainNow";
     retry.textContent = bannerCopy(retry.dataset.i18n);
     // Rewriting the text would announce it again.
     if (problem === state.microphoneShown) return;
@@ -657,6 +658,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   async function retryMicrophone() {
     const problem = state.microphoneShown;
     if (!problem || state.microphoneRetry?.busy) return;
+    if (problem === "microphone_denied") return byId("transport-permission-help")?.click();
     const attempt = state.microphoneRetry = { problem, busy: true };
     const late = window.setTimeout(() => {
       attempt.busy = false;

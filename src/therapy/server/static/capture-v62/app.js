@@ -2104,6 +2104,13 @@ function syncReplyPlaying() {
   captureRuntime?.meterPolicy({replyPlaying});
 }
 
+// An iPhone refuses to start sound outside a touch unless the microphone is on, and stops it while
+// the app is away. Asked once, as the call connects, a refused player left every reply silent.
+function playLiveReplies() {
+  if (!botAudio.srcObject || !botAudio.paused || document.visibilityState !== "visible") return;
+  botAudio.play()?.catch(() => { /* the next touch asks again */ });
+}
+
 function duckReply(ducked) {
   const target = ducked ? 0.25 : 1;
   clearInterval(replyDuckRamp);
@@ -4803,7 +4810,7 @@ const CAPTURE_STOP_WATCHDOG_MS = 13_000;
 const RENDER_TAIL_MS = 100;
 
 const coldLedgerMicrophone = {
-  shouldWait: () => (!voiceCaptureWasLive || captureEngineStopped()) && !hangUpInProgress(),
+  shouldWait: () => (!voiceCaptureWasLive || (silentEngineReplaced && captureEngineStopped())) && !hangUpInProgress(),
   reserveTimeout: () => Turn.reserveCaptureFailure?.(),
   start() {
     window.Companion?.setMicrophoneNotice?.("starting");
@@ -5115,7 +5122,10 @@ function handleCaptureGraphFailure(graph, reason) {
     if (graph.kind === "mstp") pinWorkletCapture();
     if (active) {
       if (reason === "mstp_attach_error") holdColdPressForRebuild(graph);
-      if (reason === "startup_timeout") dropSilentMicrophone();
+      if (reason === "startup_timeout") {
+        silentEngineReplaced = true;
+        dropSilentMicrophone();
+      }
       retireNativeCapture({failed: true});
       captureActiveGraphRecoveryPending = true;
       captureUnavailable = true;
@@ -5489,8 +5499,10 @@ async function restoreCaptureGraphWhenQuiet() {
   resumeRequestedAudioCapture();
 }
 
-// A press made while the engine is stopped waits for its first sound: when the engine starts
-// again its clock starts anew, and a press placed on the old one would be sent empty.
+// After an engine that never delivered, a press made while its successor is still stopped waits for
+// the first sound: an engine starts with a new clock, and a press placed on the old one is sent empty.
+let silentEngineReplaced = false;
+
 function captureEngineStopped() {
   const context = captureGraph?.ledger?.renderContext;
   return !!context && context.state !== "running";
@@ -5511,6 +5523,7 @@ function replaceStoppedCaptureEngine() {
 // iOS stops the audio engine while the app is away and starts it again only when a touch ends.
 for (const type of ["pointerup", "touchend", "keyup"]) {
   document.addEventListener(type, () => {
+    playLiveReplies();
     captureGraph?.resume?.();
     captureStandbyGraph?.resume?.();
   }, {capture: true, passive: true});
@@ -8418,6 +8431,7 @@ async function connect(
           name: "playback_failure", outcome: "error",
         }));
       }
+      event.track?.addEventListener?.("unmute", playLiveReplies);
     };
     connection.onsignalingstatechange = () => {
       telemetry.enqueue({
@@ -9089,6 +9103,7 @@ function requestVoiceMicrophone(admission = null) {
       micTrack = track;
       voiceMicrophoneEnabled = true;
       telemetry.enqueue({ name: "media_permission", outcome: "granted" });
+      playLiveReplies();
       const capture = setupAudioCapture(stream, microphoneDeliveredUs);
       startMicLevel(stream);
       const routing = reconcileMicInputPolicy();
@@ -12082,8 +12097,10 @@ document.addEventListener("therapy:covered", () => {
   if (micSenderRoute) void queueMicSenderTrack(micSenderRoute, null).catch(() => {});
   micTrack.stop();
   micTrack = null;
-  // The next press waits for the microphone again.
-  voiceCaptureWasLive = false;
+  // The next press waits for the microphone again. Not on the worklet (Safari): there a press made
+  // before the microphone is back was thrown away on release. Its ledger records it from the first
+  // sound, and already keeps later sound out of a press let go before it.
+  if (window.__therapyCaptureKind !== "worklet") voiceCaptureWasLive = false;
   stopMicLevel();
 });
 
@@ -12645,6 +12662,7 @@ function applyGraphEffect(graph, effect) {
   if (effect.type === "ready" && graph === captureGraph) prepareStandbyWhenQuiet();
   if (graph === captureGraph && (effect.type === "native-first-pcm" || effect.type === "render-first-pcm")) {
     voiceCaptureWasLive = true;
+    silentEngineReplaced = false;
     reportCaptureBackend(graph, "success", null, effect);
   }
   if (effect.type === "sealed" && effect.dropoutCount > 0 && telemetry.enqueue({

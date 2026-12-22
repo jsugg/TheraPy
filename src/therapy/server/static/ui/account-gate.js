@@ -527,9 +527,11 @@
     return element("label", {}, [
       label,
       element("input", {
-        // A password field makes the browser offer saved passwords and ask to save the PIN,
-        // whatever autocomplete says. The digits are hidden by text-security instead.
-        name, type: "text", class: "pin-digits", inputmode: "numeric", autocomplete: "off",
+        // A password field makes Chrome offer saved passwords and ask to save the PIN, whatever
+        // autocomplete says, so there the digits are hidden by text-security instead. An iPhone
+        // keeps it: that is how Face ID fills in a saved PIN.
+        name, type: "standalone" in navigator ? "password" : "text", class: "pin-digits",
+        inputmode: "numeric", autocomplete: "off",
         pattern: "[0-9]*", maxlength: "12",
       }),
     ]);

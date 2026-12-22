@@ -177,9 +177,9 @@ def test_the_composer_keeps_its_field_and_buttons(app: AppHarness, width: int) -
 
 
 COPY = {
-    "en": ("The microphone stopped working.", "Try again"),
-    "es": ("El micrófono dejó de funcionar.", "Reintentar"),
-    "pt": ("O microfone parou de funcionar.", "Tentar de novo"),
+    "en": "The microphone stopped working.",
+    "es": "El micrófono dejó de funcionar.",
+    "pt": "O microfone parou de funcionar.",
 }
 NOTICE = "#microphone-notice"
 RETRY = "#microphone-retry"
@@ -220,10 +220,14 @@ def test_a_microphone_problem_is_told_right_above_the_mic(
     page.evaluate("locale => I18n.setLocale(locale)", locale)
     expect(page.locator(RETRY)).to_be_hidden()
     _fail(page, key)
-    expect(page.locator(RETRY)).to_be_visible()
-    expect(page.locator(RETRY)).to_have_text(COPY[locale][1])
+    expect(page.locator(f"{NOTICE} strong")).to_be_visible()
+    if key == "not-ready":
+        expect(page.locator(RETRY)).to_be_hidden()
+    else:
+        label = page.evaluate("key => I18n.t(key)", "whereToAllow" if key == "microphone_denied" else "tryAgainNow")
+        expect(page.locator(RETRY)).to_have_text(label)
     if key == "no-audio":
-        expect(page.locator(NOTICE)).to_contain_text(COPY[locale][0])
+        expect(page.locator(NOTICE)).to_contain_text(COPY[locale])
     expect(page.locator("#turn-status")).to_be_empty()
     expect(page.locator("#turn-retry")).to_be_hidden()
     expect(page.locator("#network-banner")).to_be_hidden()
@@ -239,12 +243,13 @@ def test_a_microphone_problem_is_told_right_above_the_mic(
         assert notice["left"] >= 12, (width, boxes)
         assert notice["right"] <= width - 12, (width, boxes)
         assert notice["left"] <= (mic["left"] + mic["right"]) / 2 <= notice["right"], (width, boxes)
-        assert retry["height"] >= 48, (width, boxes)
-        assert retry["width"] >= 120, (width, boxes)
+        if key != "not-ready":
+            assert retry["height"] >= 48, (width, boxes)
+            assert retry["width"] >= 120, (width, boxes)
         inside = page.evaluate(
             """() => { const card = document.getElementById('microphone-notice');
               const c = card.getBoundingClientRect();
-              return [...card.querySelectorAll('svg, p, strong, span, button')].filter(el => {
+              return [...card.querySelectorAll('svg, p, strong, span, button:not([hidden])')].filter(el => {
                 const r = el.getBoundingClientRect();
                 return r.left < c.left || r.right > c.right || r.top < c.top || r.bottom > c.bottom
                   || el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 0;
@@ -311,7 +316,7 @@ def test_the_notice_leaves_room_at_double_text(app: AppHarness, key: str) -> Non
     for locale in ("en", "es", "pt"):
         page.evaluate("locale => I18n.setLocale(locale)", locale)
         _fail(page, key)
-        expect(page.locator(RETRY)).to_be_visible()
+        expect(page.locator(f"{NOTICE} strong")).to_be_visible()
         for width in (320, 390):
             _phone(app, width)
             boxes = _boxes(page, NOTICE, RETRY, "#mic", "#chat", ".app-header")
@@ -329,9 +334,9 @@ def test_a_short_start_stays_quiet(app: AppHarness) -> None:
         """async () => {
           const wait = ms => new Promise(done => setTimeout(done, ms));
           const status = () => document.getElementById('turn-status').textContent;
-          const retry = document.getElementById('microphone-retry');
+          const notice = document.getElementById('microphone-notice');
           let shown = 0;
-          new MutationObserver(() => { if (!retry.hidden) shown += 1; }).observe(retry, {attributes: true});
+          new MutationObserver(() => { if (!notice.classList.contains('sr-only')) shown += 1; }).observe(notice, {attributes: true});
           Companion.setMicrophoneNotice('starting');
           const held = status();
           await wait(300);
@@ -354,13 +359,13 @@ def test_the_notice_leaves_once_the_microphone_is_heard(app: AppHarness) -> None
     page.evaluate(
         "() => { Companion.setMicrophoneNotice('starting'); Companion.setMicrophoneNotice('not-ready'); }"
     )
-    expect(page.locator(RETRY)).to_be_visible(timeout=3_000)
+    expect(page.locator(f"{NOTICE} strong")).to_be_visible(timeout=3_000)
     page.evaluate("() => { window.__level = setInterval(() => Companion.setMicLevel(0.05), 50); }")
     page.wait_for_timeout(2_500)
     # The meter of a microphone that died repeats its last level.
-    expect(page.locator(RETRY)).to_be_visible()
+    expect(page.locator(f"{NOTICE} strong")).to_be_visible()
     page.evaluate("() => { clearInterval(window.__level); setInterval(() => Companion.setMicLevel(Math.random() / 5), 50); }")
-    expect(page.locator(RETRY)).to_be_hidden(timeout=3_000)
+    expect(page.locator(f"{NOTICE} strong")).to_have_count(0, timeout=3_000)
     expect(page.locator(NOTICE)).not_to_contain_text("microphone")
 
 
@@ -429,6 +434,16 @@ def test_the_retry_reopens_inside_the_tap(app: AppHarness) -> None:
     retry.click()
     assert page.evaluate("() => window.__calls") == ["start"]
     expect(retry).to_be_hidden()
+
+
+def test_a_blocked_microphone_offers_where_to_allow_it(app: AppHarness) -> None:
+    page = _phone(app, 390)
+    _fail(page, "microphone_denied")
+    page.evaluate("""() => { window.__help = 0;
+      document.getElementById('transport-permission-help').addEventListener('click', () => { window.__help += 1; }); }""")
+    page.locator(RETRY).click()
+    assert page.evaluate("window.__help") == 1
+    expect(page.locator(f"{NOTICE} strong")).to_be_visible()
 
 
 def test_a_lost_connection_speaks_before_the_microphone(app: AppHarness) -> None:

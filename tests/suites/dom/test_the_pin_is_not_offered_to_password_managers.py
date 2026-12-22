@@ -42,3 +42,8 @@ def test_the_digits_are_never_shown(static_page: Page) -> None:
         pictures.append(Image.open(BytesIO(field.screenshot(animations="disabled"))).convert("L"))
     assert ImageChops.difference(pictures[0], pictures[1]).getbbox() is None, "two PINs look different on screen"
 
+
+def test_an_iphone_can_still_fill_in_a_saved_pin_with_face_id(static_page: Page) -> None:
+    static_page.add_init_script("Object.defineProperty(Navigator.prototype, 'standalone', {value: true, configurable: true})")
+    _locked(static_page)
+    assert static_page.locator("#therapy-lock-pin input[type=password]").count() == 1
