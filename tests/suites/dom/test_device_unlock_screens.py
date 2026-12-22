@@ -86,6 +86,9 @@ def test_the_screen_fits(static_page: Page, screen: str, locale: str) -> None:
         page.evaluate("() => void TherapyAccountGate.setDeviceUnlock(false)")
     expect(page.locator(selector)).to_be_visible()
     expect(page.locator("[data-gate-leaving]")).to_have_count(0)
+    if screen == "lock, nothing here":
+        expect(page.locator("#therapy-lock-passkey")).to_have_count(0)
+        expect(page.locator("#therapy-lock-signin")).to_be_focused()
 
     for width in _WIDTHS:
         page.set_viewport_size({"width": width, "height": 640 if width < 600 else 800})
