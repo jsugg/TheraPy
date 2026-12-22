@@ -127,6 +127,8 @@ def _arm(app: AppHarness, arm: Arm) -> None:
               window.__ac1TrackBoundaryConnection(
                 startConversation({ newSession: true }),
               );
+              // Opening a chat leaves the microphone alone until voice is asked for.
+              void startVoiceInput();
             }""",
             app,
         )

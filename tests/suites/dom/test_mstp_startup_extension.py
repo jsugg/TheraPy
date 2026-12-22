@@ -46,7 +46,8 @@ _STALL_PROBE = r"""
       construct(target, args) {
         const before = performance.now();
         const stack = new Error('MSTP hold observation').stack;
-        busyWait();
+        // The microphone's own reader. The marked track's and the clock's come after it.
+        if (!window.__mstpHoldCalls.length) busyWait();
         const processor = Reflect.construct(target, args, target);
         const provider = window.NativeCaptureClock?.forPage();
         window.__mstpHoldCalls.push({before, after: performance.now(), stack,
