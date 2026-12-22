@@ -258,23 +258,29 @@ groups:
               conditions:
                 - evaluator: {type: lt, params: [1]}
               refId: C
-      - uid: voice-pipeline-orphan
-        title: Voice pipeline ownership mismatch
+      - uid: voice-connection-unserved
+        title: Someone is connected but no conversation is running
+        noDataState: OK
         condition: C
         for: 5m
         annotations:
           runbook: deploy/observability/runbooks/availability.md
-          summary: Active pipeline and connection-owner gauges disagree.
+          summary: >-
+            {{ if gt $values.A.Value 0.0 }}Connections with nobody listening for five minutes or more: {{ printf "%.0f" $values.A.Value }}.
+            Speaking has no effect there.{{ else }}Over.{{ end }}
         labels: {severity: warning, group: availability}
         data:
           - refId: A
             relativeTimeRange: {from: 600, to: 0}
             datasourceUid: prometheus
             model:
+              # Gauges are stored only when they change: read the last value, for servers still running.
+              # One direction only: a pipeline may briefly outlive its connection while it drains.
               expr: >-
-                abs((last_over_time(therapy_voice_pipeline_active_ratio[30d]) or last_over_time(therapy_voice_active_connections_ratio[30d]) * 0)
-                - on (instance) (last_over_time(therapy_voice_active_connections_ratio[30d]) or last_over_time(therapy_voice_pipeline_active_ratio[30d]) * 0))
-                and on (instance) count_over_time(process_memory_usage_bytes[2m])
+                sum(clamp_min(last_over_time(therapy_voice_active_connections_ratio[30d])
+                - on (service_instance_id) (last_over_time(therapy_voice_pipeline_active_ratio[30d])
+                or on (service_instance_id) last_over_time(therapy_voice_active_connections_ratio[30d]) * 0), 0)
+                and on (service_instance_id) count_over_time(process_memory_usage_bytes[1m])) or vector(0)
               instant: true
               range: false
               refId: A
@@ -612,3 +618,6 @@ groups:
               conditions:
                 - evaluator: {type: gt, params: [2]}
               refId: C
+# Grafana keeps provisioned rules that leave this file until they are deleted here.
+deleteRules:
+  - {orgId: 1, uid: voice-pipeline-orphan}
