@@ -28,8 +28,8 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from playwright.sync_api import BrowserContext, Page, Route
 from playwright.sync_api import Error as PlaywrightError
-from playwright.sync_api import Page, Route
 
 HERE = Path(__file__).resolve().parent
 
@@ -58,6 +58,14 @@ LANE_CAPTURE_KIND = "worklet" if os.getenv("THERAPY_DOM_CAPTURE_WORKLET") else "
 WORKLET_ONLY = pytest.mark.skipif(
     LANE_CAPTURE_KIND != "worklet", reason="requires the render worklet pin (THERAPY_DOM_CAPTURE_WORKLET=1)"
 )
+
+
+def registered_here(target: Page | BrowserContext, account_id: str = "") -> None:
+    """A device that already unlocks with its own fingerprint or face registration."""
+    target.add_init_script(
+        "try { localStorage.setItem('therapy.lock.device.' + "
+        + json.dumps(account_id) + ", 'cmVnaXN0ZXJlZC1oZXJl'); } catch (_) { /* no storage here */ }"
+    )
 
 
 def as_replayed(messages: list[dict[str, object]]) -> list[dict[str, object]]:

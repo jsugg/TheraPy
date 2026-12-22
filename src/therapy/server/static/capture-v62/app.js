@@ -9460,6 +9460,12 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       value: { es: "Español", en: "English", pt: "Português" }[I18n.locale()],
       group: app,
     },
+    ...((window.TherapyAccountGate?.deviceUnlock?.() ?? null) !== null ? [{
+      id: "device-unlock",
+      label: I18n.t("deviceUnlock"),
+      value: I18n.t(window.TherapyAccountGate.deviceUnlock() ? "soundOn" : "soundOff"),
+      group: app,
+    }] : []),
     {
       id: "debug",
       label: I18n.t("debugNotices"),
@@ -9554,6 +9560,7 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
   if (choice === "interface") { await launch("interface", openInterfaceLanguageSheet, { isSubSheet: true }); return; }
   if (choice === "sound") { await launch("sound", openRecordingSoundSheet, { isSubSheet: true }); return; }
   if (choice === "haptic") { await launch("haptic", openRecordingHapticSheet, { isSubSheet: true }); return; }
+  if (choice === "device-unlock") { await launch("device-unlock", openDeviceUnlockSheet, { isSubSheet: true }); return; }
   if (choice === "debug") { await launch("debug", openDebugNoticesSheet, { isSubSheet: true }); return; }
   if (choice === "seasonal-portraits") {
     await launch("seasonal-portraits", openSeasonalPortraitsSheet, { isSubSheet: true });
@@ -9658,6 +9665,25 @@ async function openRecordingHapticSheet() {
   // A preview, so the owner feels at once whether this phone can buzz.
   if (choice === "on") window.Cues.buzzPreview();
   return outcome;
+}
+
+async function openDeviceUnlockSheet() {
+  const gate = window.TherapyAccountGate;
+  const on = gate.deviceUnlock() === true;
+  const { choice, outcome } = await openMoreSubSheet({
+    title: I18n.t("deviceUnlock"),
+    subtitle: I18n.t("deviceUnlockDesc"),
+    options: [
+      { id: "on", label: I18n.t("soundOn"), selected: on },
+      { id: "off", label: I18n.t("soundOff"), selected: !on },
+    ],
+    cancelLabel: I18n.t("cancel"),
+  });
+  if (outcome !== "selected" || choice === null || (choice === "on") === on) return outcome;
+  if (await gate.setDeviceUnlock(choice === "on")) return outcome;
+  // The gate has a question of its own on the screen, so the menu does not come back over it.
+  window.TherapyMore?.exit?.();
+  return "cancel";
 }
 
 async function openDebugNoticesSheet() {

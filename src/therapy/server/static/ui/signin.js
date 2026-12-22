@@ -189,6 +189,16 @@
 
   if (location.hash) history.replaceState(null, "", location.pathname + location.search);
 
+  // The app reads this on arrival: it does not lock itself again right after a sign-in in this window.
+  function noteSignIn(signedIn) {
+    try {
+      if (signedIn) sessionStorage.setItem("therapy.signed.in", "1");
+      else sessionStorage.removeItem("therapy.signed.in");
+    } catch { /* no storage */ }
+  }
+  noteSignIn(false);
+  google.form.addEventListener("submit", () => noteSignIn(true));
+
   for (const key of ["email", "password", "confirm"]) {
     document.getElementById(`${key}-label`).textContent = t(key);
   }
@@ -382,6 +392,7 @@
       password,
     });
     if (response && response.ok) {
+      noteSignIn(true);
       location.assign(safePath(answer.redirect) ? answer.redirect : "/");
       return;
     }
@@ -429,6 +440,7 @@
       response = null;
     }
     if (response && response.ok) {
+      noteSignIn(true);
       location.assign(safePath(answer.redirect) ? answer.redirect : returnTo);
       return;
     }

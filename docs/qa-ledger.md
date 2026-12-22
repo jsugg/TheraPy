@@ -2,6 +2,12 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-22 — Fingerprint and face were kept per account, not per device
+
+With Face ID set up on the phone, a computer showed "Unlock with fingerprint or face" although nothing was registered there. Whoever chose a PIN was never offered the reader again, and no menu entry could turn it on or off. In the installed app, signing in again led straight back to the lock, so an account without a PIN never got in on a second device. Every test used one browser as the whole account. In `test_device_unlock.py` a phone and a computer are two browser contexts on one account against the real server: each registers, asks, turns off and changes its mind alone. Repeat with no reader, a refused request, a registration deleted on the device or lost from the page, a second window, an unfocused page, and the keyboard alone. In review, open the account on a device that has never seen it, and count what still works there after every "off", "not now" and deletion.
+
+Synced passkeys reach the other devices of the same person, and an authenticator keeps one per user handle. Registering an existing one fails with the same error as a cancelled request in an installed iPhone app. Each device therefore registers under a handle of its own, and no error is read as "already set up".
+
 ## 2026-12-22: The first opening after an update asked for the PIN twice
 
 An idle home reloaded itself to apply a waiting update, and every installed page locks as it opens. Each had its own tests and both passed. In `test_one_unlock_per_launch.py` publish a release while the app is closed, with a real worker and both shells. Open, unlock and wait 10 s: one page, one lock, one PIN. Repeat with the worker ready before and after the PIN, and on a return within the grace period. Refresh keeps the unlock in its own window, while a new window, a later reload, a lapsed grace period and a lock from another window still ask. In review, open the installed app after every deploy and stay in the chat for 15 s. A launch check that ends at the PIN cannot see this.
@@ -39,7 +45,7 @@ A press made before the microphone was open again waited for it and was discarde
 
 ## 2026-12-22 — The browser offered saved passwords for the PIN
 
-The PIN was typed into a password field. Chrome on Android covered the lock screen with "Use saved password?" and asked to save the PIN after every unlock; `autocomplete="off"` does not stop it. `test_the_pin_is_not_offered_to_password_managers.py` allows no password field on the lock screen and checks that the digits stay hidden. In review, unlock on an Android phone that has saved passwords. The first fix also took the password field from iPhones, where Face ID fills in a saved PIN through it, so the PIN had to be typed again; `test_an_iphone_can_still_fill_in_a_saved_pin_with_face_id` keeps it there.
+The PIN was typed into a password field. Chrome on Android covered the lock screen with "Use saved password?" and asked to save the PIN after every unlock; `autocomplete="off"` does not stop it. `test_the_pin_is_not_offered_to_password_managers.py` allows no password field on the lock screen and checks that the digits stay hidden. In review, unlock on an Android phone that has saved passwords. An exception for iPhones then let iOS fill in a saved PIN after Face ID, which was taken for the app's own Face ID while the app had none. No device has a password field now, and the test reads the lock and the first offer in three browsers.
 
 ## 2026-12-22 — The microphone stayed dead after leaving the app on an iPhone
 

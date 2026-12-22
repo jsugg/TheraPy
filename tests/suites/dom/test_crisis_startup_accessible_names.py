@@ -3,7 +3,7 @@ from os import getenv
 import pytest
 from playwright.sync_api import BrowserContext, Page, Route, expect
 
-from tests.suites.dom.harness import wait_for_client
+from tests.suites.dom.harness import registered_here, wait_for_client
 from tests.suites.dom.test_accounts_lock import (
     FakeServer,
     _until,  # pyright: ignore[reportPrivateUsage]
@@ -69,6 +69,8 @@ def test_other_early_crisis_and_account_controls_are_named(
     server.unreachable = cover == "unreachable"
     server.locked = server.pin_set = cover == "lock"
     server.passkeys = 1 if cover == "lock" else 0
+    if cover == "lock":
+        registered_here(context)
     if cover != "checking":
         app = "/app.js" if getenv("THERAPY_DOM_CAPTURE_V61") else "/capture-v62/app.js"
         context.route(f"**{app}", lambda route: route.abort())
