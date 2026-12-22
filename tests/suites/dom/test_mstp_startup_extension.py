@@ -92,7 +92,8 @@ _LEDGER_OBSERVER = """
       const src = new Map(), gestures = new Map(), pending = new Map();
       const send = worker.postMessage.bind(worker);
       worker.postMessage = (message, ...rest) => {
-        const {type, id, source, readable} = message;
+        // The relay reads the microphone itself. The second processor reads what the graph rendered.
+        const {type, id, source, readable: rendered, relayReadable: readable = rendered} = message;
         if (type === 'attach') {
           const sourceId = 'ledger-source-' + events.length;
           src.set(source, sourceId);
@@ -117,10 +118,11 @@ _LEDGER_OBSERVER = """
           if (sampleCount !== frames.length) throw Error('startup PCM witness lost a packet');
           let binary = '';
           for (const byte of new Uint8Array(frames.buffer)) binary += String.fromCharCode(byte);
+          const firstTimestampUs = e.rawCapture?.firstTimestampUs ?? e.sourceFirstTimestampUs;
           runs.push({sourceIdsAtStart:[src.get(e.source)], pcm:btoa(binary), first:e.first,
             startReport:{droppedAtStart:e.first,
-              firstRecord:e.first===0 ? {timestampUs:e.sourceFirstTimestampUs} : null,
-              sourceFirstTimestampsUs:[e.sourceFirstTimestampUs]}});
+              firstRecord:e.first===0 ? {timestampUs:firstTimestampUs} : null,
+              sourceFirstTimestampsUs:[firstTimestampUs]}});
         }
       });
       return worker;

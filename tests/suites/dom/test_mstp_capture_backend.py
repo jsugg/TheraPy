@@ -407,6 +407,7 @@ def test_stale_batches_and_a_done_no_stop_owns_never_reach_the_turn(
 ) -> None:
     _open(app)
     _live(app)
+    _spy_on_retained_drafts(app)
     _hold(app)
     _wait_for_phase(app, "begin")
     if app.page.evaluate("() => !!captureGraph?.ledger"):
@@ -426,7 +427,9 @@ def test_stale_batches_and_a_done_no_stop_owns_never_reach_the_turn(
         _release(app)
         _wait_for_phase(app, "end")
         turns = _turns(app)
-        assert list(turns) == [current["gesture"]], turns.keys()
+        assert list(turns) == [current["gesture"]], [
+            (draft["id"], draft["disposition"], draft["reason"]) for draft in _retained_drafts(app)
+        ]
         assert 31111 not in turns[current["gesture"]]
         _assert_whole_ramp(turns[current["gesture"]], 0, 4_000)
         return
