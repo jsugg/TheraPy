@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import array
 import json
+import math
 from base64 import b64decode
 from typing import Any, Final, cast
 
@@ -54,7 +55,8 @@ RAMP_MICROPHONE: Final = """(() => {
     : Math.floor(k / SPEECH_BAND_HALF_PERIOD) % 2 ? (k + 0.5) / 32767 : -k / 32768;
   window.__rampMic = mic;
   // A second, independent consumer of the microphone, and what the page keeps instead of sending.
-  // `after` is the ramp index before a hole. `runs` are the ramps it heard. See `void_a_lost_block`.
+  // A hole is `at` this many samples heard, `after` this ramp index. `runs` are the ramps heard.
+  // See `void_a_lost_block`.
   mic.heard = null;
   mic.kept = [];
   const listen = async (reader, heard) => {
@@ -66,10 +68,12 @@ RAMP_MICROPHONE: Final = """(() => {
       const data = new Float32Array(numberOfFrames);
       frame.copyTo(data, {planeIndex: 0, format: "f32-planar"});
       frame.close();
-      if (endUs !== null && timestamp - endUs >= 10_000) {
-        heard.holes.push({after: last, lostMs: Math.round((timestamp - endUs) / 1000)});
+      // Frames come a few milliseconds late as a rule. Over 20 ms late the page counts sound as lost.
+      if (endUs !== null && timestamp - endUs > 20_000) {
+        heard.holes.push({at: heard.samples, after: last, lostMs: Math.round((timestamp - endUs) / 1000)});
       }
       endUs = timestamp + numberOfFrames * 1e6 / sampleRate;
+      heard.samples += numberOfFrames;
       for (const sample of data) {
         const index = Math.round(Math.abs(sample) * 32768);
         if (index && index === last + 1 && heard.runs.length) heard.runs.at(-1)[1] = index;
@@ -81,7 +85,7 @@ RAMP_MICROPHONE: Final = """(() => {
   try {
     const track = Reflect.apply(nativeClone, destination.stream.getAudioTracks()[0], []);
     const {readable} = new MediaStreamTrackProcessor({track, maxBufferSize: 3000});
-    void listen(readable.getReader(), mic.heard = {holes: [], runs: []});
+    void listen(readable.getReader(), mic.heard = {samples: 0, holes: [], runs: []});
   } catch { /* no independent consumer here */ }
   addEventListener("load", () => {
     if (typeof captureRecoveryStore === "undefined" || !captureRecoveryStore?.retain) return;
@@ -135,6 +139,7 @@ RAMP_MICROPHONE: Final = """(() => {
           upperUs: message?.upperUs ?? null,
           inSetup: window.__inCaptureSetup === true,
           rampIndex: mic.indexNow(),
+          heard: mic.heard?.samples ?? null,
         });
         return post(message, ...rest);
       };
@@ -609,19 +614,21 @@ def void_a_lost_block(app: AppHarness, failure: Exception) -> None:
     for turn in evidence["kept"]:
         pcm = decode_speech_band(turn["pcm"]) if evidence["speechBand"] else turn["pcm"]
         first, last, unbroken = ramp_span(pcm)
-        hole = next((hole for hole in evidence["holes"] if first - 1 <= hole["after"] < last), None)
+        gestures = {gesture["type"]: gesture for gesture in evidence["gestures"] if gesture["id"] == turn["id"]}
         run = next((run for run in evidence["runs"] if run[0] <= first <= run[1]), None)
-        if turn["reason"] != "producer_drop" or hole is None or run is None:
+        if turn["reason"] != "producer_drop" or "arm" not in gestures or run is None:
+            continue
+        # The consumer reads at most a frame or two behind the page's own gestures.
+        opened = gestures["arm"]["heard"] - 2 * FRAME_SAMPLES
+        closed = gestures["release"]["heard"] + CUT_SAMPLES if "release" in gestures else math.inf
+        hole = next((hole for hole in evidence["holes"] if opened <= hole["at"] <= closed), None)
+        if hole is None:
             continue
         starts, ends = run
-        for gesture in evidence["gestures"]:
-            at = gesture["rampIndex"]
-            if gesture["id"] != turn["id"] or at is None or not starts <= at <= ends:
-                continue
-            if gesture["type"] == "arm":
-                starts = at + 1 + FRAME_SAMPLES
-            elif gesture["type"] == "release":
-                ends = at
+        if starts <= gestures["arm"]["rampIndex"] <= ends:
+            starts = gestures["arm"]["rampIndex"] + 1 + FRAME_SAMPLES
+        if "release" in gestures and starts <= gestures["release"]["rampIndex"] <= ends:
+            ends = gestures["release"]["rampIndex"]
         released = turn["disposition"] == "unsent-incomplete"
         declare_void(
             "stimulus",

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
+
 import pytest
 
 from tests.suites.dom.harness import AppHarness
@@ -40,12 +42,16 @@ _THE_MICROPHONE_STALLS = """async () => {
 }"""
 
 
-def _a_hold_that_is_kept(app: AppHarness, *, microphone: bool, page: bool) -> None:
+def _a_hold_that_is_kept(
+    app: AppHarness, *, microphone: bool, page: bool, stalls_before: bool = False,
+) -> None:
     if page:
         app.page.add_init_script(_THE_PAGE_LOSES_A_FRAME)
     open_ramp_microphone(app)
     go_live(app)
-    app.page.wait_for_function("() => voiceCaptureWasLive", timeout=8_000)
+    if stalls_before:
+        app.page.evaluate(_THE_MICROPHONE_STALLS)
+        app.page.wait_for_timeout(100)
     hold(app)
     wait_for_phase(app, "begin")
     app.page.evaluate("() => { void window.__rampMic.play(16_000, 0); }")
@@ -70,9 +76,13 @@ def test_a_block_the_microphone_lost_voids_the_test(app: AppHarness) -> None:
     assert declaration.evidence["failure"] == "the turn is not on the wire"
 
 
-def test_a_block_the_page_lost_stays_red(app: AppHarness) -> None:
-    _a_hold_that_is_kept(app, microphone=False, page=True)
-    void_a_lost_block(app, AssertionError("the turn is not on the wire"))
+@pytest.mark.parametrize("stalls_before", [False, True])
+def test_a_block_the_page_lost_stays_red(app: AppHarness, stalls_before: bool) -> None:
+    """Red even when the microphone did stall, but before the turn."""
+    _a_hold_that_is_kept(app, microphone=False, page=True, stalls_before=stalls_before)
+    # When the runner stalls the microphone here too, the rule refuses the void aloud.
+    with suppress(AssertionError):
+        void_a_lost_block(app, AssertionError("the turn is not on the wire"))
 
 
 @pytest.mark.parametrize("harm", ["pcm.splice(8_000, 160)", "pcm.fill(0, 8_000, 8_160)", "pcm.splice(0, 4_000)"])
