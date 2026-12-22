@@ -392,7 +392,7 @@
     if (manual) notice?.cancel();
     if (!config.hasNetwork()) return failed();
     if (!ready()) return;
-    if (!manual && !canAutoReload(target)) return;
+    if (!manual && (window.TherapyAccountGate?.reloadLocks?.() || !canAutoReload(target))) return;
 
     preflighting = true;
     let progress;

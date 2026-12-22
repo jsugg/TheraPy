@@ -319,6 +319,8 @@
   const hasLock = (account = state) => Boolean(account && (account.pin_set || account.passkeys > 0));
   const installedLaunch = location.search === "?launch=installed" || navigator.standalone ||
     matchMedia("(display-mode: standalone), (display-mode: minimal-ui), (display-mode: fullscreen)").matches;
+  // Every installed document locks as it opens, so reloading one costs another unlock.
+  gate.reloadLocks = () => installedLaunch && hasLock();
 
   // The first CSS animation can run behind the system splash. Count visible frames
   // in parallel with authentication, before a modal can cover the entire window.
