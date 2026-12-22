@@ -39,6 +39,7 @@ class ExtensionRouteDescriptor:
 
 type VoiceTiming = Literal["quick", "normal", "patient", "extra_patient"]
 type ReadingComfort = Literal["normal", "spacious"]
+type MemorySearchSetting = Literal["off", "on"]
 
 
 @dataclass(frozen=True, slots=True)

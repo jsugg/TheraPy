@@ -425,8 +425,7 @@ class RecallCue:
         terms = meaningful_tokens(_HELP_QUESTION.sub("", spoken)) - _NON_TOPICAL
         if terms in ({"luna"}, {"nico"}) and re.search(r"\b(?:oi|ola|hola|hello|hi|hey|bom|boa|buenos|buenas|good)\b", folded):
             return cls(topic, set(), set(), False)
-        previous_session = not terms and bool(_PRIOR_CONVERSATION.search(folded))
-        return cls(topic, terms, _subjects(terms), previous_session)
+        return cls(topic, terms, _subjects(terms), False)
 
     def continue_exchange(self, newest_first: Iterable[tuple[str, str]]) -> RecallCue:
         """Only a contiguous series of user recall requests can carry a subject."""

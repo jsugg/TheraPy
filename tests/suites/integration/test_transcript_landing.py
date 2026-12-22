@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -87,6 +88,29 @@ def test_private_http_responses_cannot_be_stored(data_dir: Path, client: HttpTes
     assert audio.status_code == 206
     assert audio.content == b"RIFF"
     assert "no-store" in audio.headers["cache-control"]
+
+
+def test_a_route_that_states_its_own_cache_rule_keeps_it() -> None:
+    from starlette.applications import Starlette
+    from starlette.responses import PlainTextResponse, Response
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from therapy.server.app import (
+        _ApiRequestEventMiddleware,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    def public(_: object) -> Response:
+        return PlainTextResponse("icon", headers={"Cache-Control": "private, no-cache"})
+
+    def private(_: object) -> Response:
+        return PlainTextResponse("words")
+
+    served = cast(HttpTestClient, TestClient(_ApiRequestEventMiddleware(Starlette(routes=[
+        Route("/api/extension/icon", public), Route("/api/extension/words", private),
+    ]))))
+    assert served.get("/api/extension/icon").headers["cache-control"] == "private, no-cache"
+    assert served.get("/api/extension/words").headers["cache-control"] == "private, no-store"
 
 
 def test_stale_recording_is_refused_before_creating_a_conversation(

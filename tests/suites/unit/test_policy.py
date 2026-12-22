@@ -1,6 +1,7 @@
 import pytest
 
 from therapy.dialogue.policy import (
+    REHYDRATED_CHARS,
     CrisisConfigurationError,
     build_system_prompt,
     continuity_note,
@@ -35,6 +36,21 @@ def test_rehydrate_messages_maps_turns_verbatim_and_caps() -> None:
     capped = rehydrate_messages(many, limit=40)
     assert len(capped) == 40
     assert capped[0]["content"] == "t20"  # most recent turns win
+
+
+def test_a_reconnect_restores_the_whole_conversation() -> None:
+    turns = [{"role": "user", "text": f"t{i} " + "x" * 300} for i in range(200)]
+    assert len(rehydrate_messages(turns)) == 200
+
+
+def test_a_reconnect_past_the_size_limit_keeps_the_newest_and_says_what_is_missing() -> None:
+    turns = [{"role": "user", "text": f"t{i} " + "x" * 1_000} for i in range(300)]
+    messages = rehydrate_messages(turns)
+    assert messages[-1]["content"].startswith("t299 ")
+    assert REHYDRATED_CHARS - 1_100 < sum(len(m["content"]) for m in messages) <= REHYDRATED_CHARS
+    omitted = len(turns) - len(messages)
+    assert f"first {omitted} messages" in resume_note(omitted)
+    assert "messages are too old" not in resume_note()
 
 
 def test_prompt_covers_trilingual_and_boundaries() -> None:

@@ -802,4 +802,4 @@ def test_standing_edges_survive_budget_clipping_and_bounds_are_enforced(
 
     model50._connect = traced_connect  # type: ignore[method-assign]
     assembler50.assemble("focus habits", "perf-session")
-    assert boundary_queries <= 6, f"Expected O(1) boundary queries, saw {boundary_queries}"
+    assert boundary_queries <= 7, f"Expected O(1) boundary queries, saw {boundary_queries}"

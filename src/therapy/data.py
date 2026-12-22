@@ -576,6 +576,7 @@ _PREFERENCE_CHOICES: Final[dict[str, tuple[str | float, ...]]] = {
     "voice_timing": ("quick", "normal", "patient", "extra_patient"),
     "voice_speed": (0.85, 1.0, 1.15),
     "reading_comfort": ("normal", "spacious"),
+    "memory_search": ("off", "on"),
 }
 
 

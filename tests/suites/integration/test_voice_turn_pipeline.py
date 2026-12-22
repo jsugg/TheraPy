@@ -136,7 +136,12 @@ from therapy.dialogue.styles import recent_reply_note
 from therapy.dialogue.text_turn import TextTurnResult, TextTurnService
 from therapy.inference.supervisor import InferenceSupervisor
 from therapy.integrations.pipecat import pipeline, runtime
-from therapy.knowledge.context import ContextAssembler, TurnContext
+from therapy.knowledge.context import (
+    MEMORY_MARKER,
+    RECENT_MARKER,
+    ContextAssembler,
+    TurnContext,
+)
 from therapy.knowledge.user_model import UserModel
 from therapy.memory import MemoryStore
 from therapy.memory import store as memory_store
@@ -2946,6 +2951,18 @@ class _Dispatch:
         return [content for speaker, content in self.messages if speaker == role]
 
 
+def _dialogue(context: LLMContext) -> tuple[tuple[str, str], ...]:
+    """The prompt without the list of other conversations, which every turn carries.
+
+    `test_recent_conversations.py` checks that list."""
+    listed = f"{MEMORY_MARKER}\n\n{RECENT_MARKER}"
+    return tuple(
+        (str(message.get("role")), str(message.get("content")))
+        for message in context.get_messages()
+        if isinstance(message, dict) and not str(message.get("content")).startswith(listed)
+    )
+
+
 def _record_dispatches(monkeypatch: pytest.MonkeyPatch) -> list[_Dispatch]:
     """Every context the test-mode model is handed, in order, as it was handed."""
     dispatched: list[_Dispatch] = []
@@ -2956,11 +2973,7 @@ def _record_dispatches(monkeypatch: pytest.MonkeyPatch) -> list[_Dispatch]:
                 dispatched.append(
                     _Dispatch(
                         frame.metadata.get("therapy.client_turn_ids"),
-                        tuple(
-                            (str(message.get("role")), str(message.get("content")))
-                            for message in frame.context.get_messages()
-                            if isinstance(message, dict)
-                        ),
+                        _dialogue(frame.context),
                     )
                 )
             await super().process_frame(frame, direction)
@@ -14502,11 +14515,7 @@ def _answers_by_name(
             await FrameProcessor.process_frame(self, frame, direction)
             dispatch = _Dispatch(
                 frame.metadata.get("therapy.client_turn_ids"),
-                tuple(
-                    (str(message.get("role")), str(message.get("content")))
-                    for message in frame.context.get_messages()
-                    if isinstance(message, dict)
-                ),
+                _dialogue(frame.context),
             )
             dispatched.append(dispatch)
             if reply_delay_s:
@@ -24245,6 +24254,8 @@ def exercise_recognized_recovery_projection(monkeypatch: pytest.MonkeyPatch, tim
             "episodes": [], "insight": None, "resolution": None, "research": "",
         }
 
+    if capped:
+        monkeypatch.setenv("THERAPY_LLM", "ollama")  # Only a local model restores a capped tail.
     monkeypatch.setattr(ContextAssembler, "assemble", assemble)
     dispatches = _answers_by_name(monkeypatch)
     naming_llm = pipeline.DeterministicTestLLM
@@ -26028,8 +26039,7 @@ def exercise_reconnect_courtesy_yields_to_fresh_admission(monkeypatch: pytest.Mo
             generation = pipeline._reply_generation(frame)  # pyright: ignore[reportPrivateUsage]
             prompt = _Dispatch(
                 frame.metadata.get("therapy.client_turn_ids"),
-                tuple((str(item.get("role")), str(item.get("content")))
-                      for item in frame.context.get_messages() if isinstance(item, dict)),
+                _dialogue(frame.context),
             )
             providers.append((session_owner().session_id, generation, prompt))
             fresh = generation == registered[0][0]

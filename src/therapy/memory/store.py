@@ -67,6 +67,7 @@ from therapy.dialogue.styles import (
 from therapy.extensions import (
     AssistantTurnCommit,
     LifecycleOperation,
+    MemorySearchSetting,
     ReadingComfort,
     VoiceTiming,
     worker_policies,
@@ -4477,14 +4478,22 @@ class MemoryStore:
     def get_voice_speed(self) -> float:
         return self.get_accessibility_preferences()[1]
 
+    def get_memory_search(self) -> bool:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT value FROM account_preferences WHERE key = 'memory_search'"
+            ).fetchone()
+        return row is not None and row["value"] == "on"
+
     def set_accessibility_preferences(
         self, *, voice_timing: VoiceTiming | None = None, voice_speed: float | None = None,
-        reading_comfort: ReadingComfort | None = None,
+        reading_comfort: ReadingComfort | None = None, memory_search: MemorySearchSetting | None = None,
     ) -> None:
         values = {
             "voice_timing": voice_timing,
             "voice_speed": float(voice_speed) if voice_speed is not None else None,
             "reading_comfort": reading_comfort,
+            "memory_search": memory_search,
         }
         if voice_speed is not None and voice_speed not in (0.85, 1.0, 1.15):
             raise ValueError("unsupported voice speed")

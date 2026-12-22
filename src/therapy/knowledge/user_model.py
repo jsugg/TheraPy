@@ -145,6 +145,12 @@ _STATUS_WEIGHT = {
     "superseded": 0.0,
 }
 _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+
+
+def _forgotten_source(session_id: str) -> str:
+    return f"forgotten-source:{session_id}"
+
+
 _MAX_STATEMENT_CHARS = 4_000
 
 type ClaimKind = Literal["node", "edge"]
@@ -1002,6 +1008,29 @@ class UserModel:
             """,
             (tombstone_digest(key, signature), claim_kind, _utc_now()),
         )
+
+    def _withhold_sources(
+        self, connection: sqlite3.Connection, claim_kind: ClaimKind, claim_id: int
+    ) -> None:
+        """Remember which conversations a forgotten claim came from, not what it said."""
+        for (session_id,) in connection.execute(
+            "SELECT DISTINCT source_session_id FROM claim_evidence "
+            "WHERE claim_kind = ? AND claim_id = ? AND source_session_id IS NOT NULL",
+            (claim_kind, claim_id),
+        ).fetchall():
+            self._tombstone(connection, claim_kind, _forgotten_source(str(session_id)))
+
+    def forgotten_sources(self, connection: sqlite3.Connection) -> set[str]:
+        """The conversations a claim the owner forgot was learned from."""
+        digests = {str(row[0]) for row in connection.execute("SELECT digest FROM tombstones")}
+        if not digests:
+            return set()
+        key = self._require_tombstone_key(connection)
+        return {
+            str(session_id)
+            for (session_id,) in connection.execute("SELECT id FROM sessions")
+            if tombstone_digest(key, _forgotten_source(str(session_id))) in digests
+        }
 
     # ------------------------------------------------------------------
     # Boundaries and privacy purge
@@ -4519,6 +4548,7 @@ class UserModel:
                         str(row["type"]),
                     ),
                 )
+                self._withhold_sources(connection, "edge", edge_id)
                 connection.execute(
                     "DELETE FROM claim_evidence WHERE claim_kind = 'edge' AND claim_id = ?",
                     (edge_id,),
@@ -4584,6 +4614,7 @@ class UserModel:
                             str(edge["type"]),
                         ),
                     )
+                    self._withhold_sources(connection, "edge", int(edge["id"]))
                     connection.execute(
                         "DELETE FROM claim_evidence "
                         "WHERE claim_kind = 'edge' AND claim_id = ?",
@@ -4604,6 +4635,7 @@ class UserModel:
                     "node",
                     self._node_signature(str(row["type"]), str(row["statement"])),
                 )
+                self._withhold_sources(connection, "node", node_id)
                 connection.execute(
                     "DELETE FROM claim_evidence WHERE claim_kind = 'node' AND claim_id = ?",
                     (node_id,),

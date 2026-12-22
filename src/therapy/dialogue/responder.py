@@ -15,7 +15,7 @@ import asyncio
 import os
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import aclosing
-from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import httpx
 
@@ -67,12 +67,18 @@ from therapy.inference_routing import (
     require_route_current,
 )
 from therapy.knowledge.context import TurnContext
+from therapy.knowledge.memory_search import (
+    MAX_SEARCHES,
+    active_memory_search,
+    after_searching,
+    offering_search,
+)
 from therapy.memory.summarizer import LOCAL_REPLY_MAX_TOKENS
 from therapy.observability.capture_policy import active_metadata_capture
 from therapy.observability.telemetry import outbound_tls_context
 
 if TYPE_CHECKING:
-    from anthropic.types import MessageParam
+    from anthropic.types import Message as AnthropicMessage
 
 # One prior conversation turn as the chat APIs expect it: a role and its text.
 Message = dict[str, str]
@@ -259,7 +265,7 @@ class _AnthropicResponder:
                 raise
 
         failure: InferenceRouteUnavailable | ProviderQuotaOrAuthError | ProviderRequestFailed | None = None
-        message = None
+        text = ""
         async with AsyncAnthropic(
             api_key=key,
             base_url=self._endpoint.removesuffix("/v1/messages"),
@@ -272,12 +278,26 @@ class _AnthropicResponder:
             max_retries=0,
         ) as client:
             try:
-                message = await client.messages.create(
-                    model=self._model,
-                    system=system,
-                    messages=cast("list[MessageParam]", conversation),
-                    max_tokens=max_tokens,
-                )
+                request: dict[str, object] = {
+                    "model": self._model,
+                    "system": system,
+                    "messages": conversation,
+                    "max_tokens": max_tokens,
+                }
+                search = active_memory_search.get()
+                if search is not None:
+                    request = offering_search(request)
+                for searches in range(1, MAX_SEARCHES + 2):
+                    message = cast("AnthropicMessage", await client.messages.create(**cast("Any", request)))
+                    text = "".join(b.text for b in message.content if b.type == "text").strip()
+                    follow_up = await after_searching(
+                        request,
+                        [b.model_dump(exclude_none=True) for b in message.content if b.type != "text"],
+                        search, last=searches == MAX_SEARCHES,
+                    ) if search is not None else None
+                    if follow_up is None:
+                        break
+                    request = follow_up
             except APIStatusError as exc:
                 denial = denial_from_response(exc.response)
                 if denial is not None:
@@ -291,10 +311,7 @@ class _AnthropicResponder:
                 failure = denied_route
         if failure is not None:
             raise failure
-        assert message is not None
-        return "".join(
-            block.text for block in message.content if block.type == "text"
-        ).strip()
+        return text
 
     async def _stream(self, messages: list[Message]) -> AsyncGenerator[str]:
         system = "\n\n".join(message["content"] for message in messages if message["role"] == "system")

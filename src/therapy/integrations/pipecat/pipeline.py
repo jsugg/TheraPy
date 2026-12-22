@@ -93,6 +93,7 @@ from time import time as _recovery_wall_time
 from types import CoroutineType, TracebackType
 from typing import (
     TYPE_CHECKING,
+    Any,
     Final,
     Literal,
     NamedTuple,
@@ -315,6 +316,7 @@ from therapy.knowledge.context import (
     replace_longitudinal_context,
 )
 from therapy.knowledge.embeddings import (
+    RECALL_REQUEST_SHARE,
     RecallPriority,
     recall_deadline,
     recall_priority,
@@ -325,6 +327,13 @@ from therapy.knowledge.insight import (
     deferred_insight_delivery,
     expected_insight_generation,
     reflection_surfaced_in_reply,
+)
+from therapy.knowledge.memory_search import (
+    UNAVAILABLE,
+    MemorySearch,
+    offering_search,
+    searching_memory,
+    stream_with_search,
 )
 from therapy.knowledge.user_model import UserModel
 from therapy.lifecycle import user_turn_quality, wake_assistant_commit
@@ -1727,7 +1736,7 @@ async def _recall_note_within(
     outcome = "success"
     error_type: str | None = None
     try:
-        with recall_priority(priority), recall_deadline(deadline_s):
+        with recall_priority(priority), recall_deadline(deadline_s * RECALL_REQUEST_SHARE):
             async with asyncio.timeout(deadline_s):
                 note = await recall()
     except TimeoutError:
@@ -11581,6 +11590,13 @@ class _ForegroundReplyFinalizer(FrameProcessor):
         if task is not None and task is not asyncio.current_task() and not task.done():
             task.cancel()
 
+    def wait_for_first_word_again(self) -> None:
+        """A reply that went to look something up starts a second request, as slow as its first."""
+        if self._active:
+            self._first_word_started_at = time.monotonic()
+            self._last_provider_text_at = None
+            self._arm_deadline()
+
     def _let_go_of_the_request(self) -> None:
         """The current generation ends without retiring: what it owed is let go of."""
         request, self._request = self._request, None
@@ -19455,6 +19471,16 @@ def _valid_anthropic_specific_message(message: LLMContextMessage) -> bool:
     return isinstance(raw.get("role"), str) and isinstance(raw.get("content"), (str, list))
 
 
+def _newest_user_text(messages: Sequence[object]) -> str:
+    """What the user said in the request being answered."""
+    for message in reversed(messages):
+        if isinstance(message, dict):
+            raw = cast("dict[str, object]", message)
+            if raw.get("role") == "user" and isinstance(content := raw.get("content"), str):
+                return content
+    return ""
+
+
 def _is_thinking_block(block: object) -> bool:
     return isinstance(block, dict) and cast("dict[str, object]", block).get("type") in (
         "thinking",
@@ -19899,6 +19925,9 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
 
         class RoutedAnthropicLLMService(AnthropicLLMService):
             adapter_class = _signed_thought_adapter()
+            #: Asked per reply, so the setting applies to a conversation already open.
+            memory_search: Callable[[str], Awaitable[MemorySearch | None]] | None = None
+            _asked = ""
 
             def _get_llm_invocation_params(
                 self, context: LLMContext
@@ -19910,9 +19939,27 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                     and cast("dict[str, object]", thinking_cfg).get("type") == "adaptive"
                 )
                 adapter.set_adaptive_thinking(is_adaptive)
+                self._asked = _newest_user_text(context.get_messages())
                 return super()._get_llm_invocation_params(context)
 
             async def _create_message_stream(
+                self, api_call: Callable[..., Awaitable[object]], params: dict[str, object]
+            ) -> object:
+                search = (
+                    await self.memory_search(self._asked) if self.memory_search is not None else None
+                )
+                if search is None:
+                    return await self._open_message_stream(api_call, params)
+
+                async def open_stream(request: dict[str, object]) -> AsyncIterator[Any]:
+                    return cast(
+                        "AsyncIterator[Any]", await self._open_message_stream(api_call, request)
+                    )
+
+                request = offering_search(params)
+                return stream_with_search(await open_stream(request), request, search, open_stream)
+
+            async def _open_message_stream(
                 self, api_call: Callable[..., Awaitable[object]], params: dict[str, object]
             ) -> object:
                 adapter = cast("_ThoughtTrackingAdapter", self.get_llm_adapter())
@@ -23302,6 +23349,29 @@ async def run_bot(
         route_unavailable = True
         llm = _UnavailableVoiceLLM()
 
+    async def _memory_search(topic: str) -> MemorySearch | None:
+        if not await run_in_thread(WorkloadClass.REALTIME, store.get_memory_search):
+            return None
+
+        async def search(arguments: Mapping[str, object]) -> str:
+            assembler = assembler_ref()
+            if assembler is None:
+                return UNAVAILABLE
+            with recall_priority("live_recall"), recall_deadline(_TURN_RECALL_DEADLINE_S):
+                return await run_in_thread(
+                    WorkloadClass.REALTIME, assembler.search_conversations, arguments,
+                    topic=topic, session_id=session_id,
+                )
+
+        return MemorySearch(
+            search,
+            apology=reply_fallback(reply_language.language),
+            restart_wait=foreground_reply_finalizer.wait_for_first_word_again,
+        )
+
+    if hasattr(llm, "memory_search"):
+        cast(Any, llm).memory_search = _memory_search
+
     async def _voice_provider_denied(error: InferenceRouteUnavailable | ProviderQuotaOrAuthError) -> str:
         if isinstance(error, ProviderQuotaOrAuthError):
             await asyncio.to_thread(
@@ -23341,22 +23411,27 @@ async def run_bot(
         ),
         "",
     )
+    context_assembler.local_model = (
+        chat_route.provider if chat_route else os.environ.get("THERAPY_LLM")
+    ) == "ollama"
     # Recalled in the background: the connect path never waits on memory, and
     # the reply that needs this note waits for it at most its deadline.
     opening_memory = _OpeningMemoryNote(
         _assemble_opening_memory, opening_topic, session_id
     )
     start.resources.push_async_callback(opening_memory.close)
+    # A local model rereads all of it before its first word, minutes for a long conversation.
+    restored_limit = 40 if context_assembler.local_model else None
     if resumed_turns:
-        messages.append({"role": "system", "content": resume_note()})
-        messages.extend(
-            cast(list[LLMContextMessage], rehydrate_messages(resumed_turns))
-        )
+        restored = rehydrate_messages(resumed_turns, restored_limit)
+        omitted = sum(1 for turn in resumed_turns if turn.get("text")) - len(restored)
+        messages.append({"role": "system", "content": resume_note(omitted)})
+        messages.extend(cast(list[LLMContextMessage], restored))
     #: The stored replies this context holds, by turn id: rehydrated, reconciled in
     #: from the store (R34), or its own as their words are spoken (Sol #3).
     replies_in_context = _RepliesInContext(
         turn_id
-        for turn in rehydrated_turns(resumed_turns)
+        for turn in rehydrated_turns(resumed_turns, restored_limit)
         if turn["role"] == "assistant" and isinstance(turn_id := turn.get("id"), int)
     )
     #: The stored turns this context was built from, by turn id: rehydrated, or left
@@ -23371,7 +23446,7 @@ async def run_bot(
     context.identify_tail(
         [
             row_id if isinstance(row_id := turn.get("id"), int) else None
-            for turn in rehydrated_turns(resumed_turns)
+            for turn in rehydrated_turns(resumed_turns, restored_limit)
         ],
         orders=_causal_turn_orders(resumed_turns),
     )
@@ -24715,7 +24790,9 @@ async def run_bot(
             effective: ReplyDispatch | None, deadline: float,
         ) -> str:
             route = await resolve_chat_route(policy_account_id)
-            with llm_request_scope(policy_account_id, "chat", deadline):
+            asked = messages(effective)
+            search = await _memory_search(_newest_user_text(asked)) if effective is None else None
+            with llm_request_scope(policy_account_id, "chat", deadline), searching_memory(search):
                 return await _dispatch_with_voice_memory_guard(
                     frame, lambda: complete_policy_reply(lambda: messages(effective), route)
                 )
@@ -25453,11 +25530,11 @@ async def run_bot(
         )
         note = next((message for message in reversed(messages) if _is_memory_note(message)), None)
         previous = [item for item in turns if item is not turn]
-        tail = rehydrated_turns(previous)
+        tail = rehydrated_turns(previous, restored_limit)
         private = DialogueContext(LLMContext(
             messages=[
                 *(message for message in messages[:first_dialogue] if not _is_memory_note(message)),
-                *cast(list[LLMContextMessage], rehydrate_messages(previous)),
+                *cast(list[LLMContextMessage], rehydrate_messages(previous, restored_limit)),
             ],
         ))
         private.identify_tail(

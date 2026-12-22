@@ -199,15 +199,16 @@ def test_request_for_last_session_returns_latest_permitted_summary(
 ) -> None:
     assembler = _assembler(tmp_path)
     session = assembler.store.create_session()
+    assembler.store.add_turn(session, "user", "text", "en", "Hello.")
     assembler.store.end_session(session, "The user discussed astronomy.")
     for topic in (
         "What did we discuss last time?",
         "Qual foi nossa última conversa?",
         "¿Qué hablamos la última vez?",
     ):
-        result = assembler.assemble(topic, "live")
-        assert [item["session_id"] for item in result["episodes"]] == [session]
-        assert "ceramic" not in (result["note"] or "").lower()
+        note = assembler.assemble(topic, "live")["note"] or ""
+        assert "discussed astronomy" in note
+        assert "ceramic" not in note.lower()
 
 
 def test_mixed_summary_cannot_restore_an_unrelated_story(tmp_path: Path) -> None:
