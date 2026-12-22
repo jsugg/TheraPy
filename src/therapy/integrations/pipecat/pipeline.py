@@ -3954,7 +3954,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
             1,
             {"outcome": "speech" if text else "silence"},
         )
-        if text.strip():
+        if text.strip() and self._capture_mode_of is not None:
             self._own_peaks.append((time.monotonic(), peak))
         if not text:
             record_metric("therapy_stt_empty_total", 1, {"reason": "no_speech"})
