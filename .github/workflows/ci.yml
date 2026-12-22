@@ -16,6 +16,11 @@ env:
   # The two halves of `make test-dom`.
   DOM_PARALLEL_MARKERS: dom and not ac1_native_campaign and not realtime_audio and not real_device
   DOM_REALTIME_MARKERS: dom and realtime_audio and not ac1_native_campaign and not real_device
+  TEST_MODELS: |
+    ~/.cache/huggingface/hub
+    ~/.cache/pipecat/kokoro-onnx
+    ~/.cache/therapy/test-embeddings
+    ~/nltk_data
 
 jobs:
   static:
@@ -158,6 +163,27 @@ jobs:
             --timings .local/ci-timings/node-timings.json \
             -- tests/suites/dom -m "${DOM_REALTIME_MARKERS}"
 
+      # Downloaded once, checked, and kept for every shard. Main runs this too, so that a new
+      # pull request finds the models there.
+      - name: Look for the test models
+        id: models
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ env.TEST_MODELS }}
+          key: test-models-${{ hashFiles('tests/scripts/fetch_test_models.py') }}
+          lookup-only: true
+
+      - name: Fetch the test models
+        if: steps.models.outputs.cache-hit != 'true'
+        run: uv run --locked python tests/scripts/fetch_test_models.py
+
+      - name: Save the test models
+        if: steps.models.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ env.TEST_MODELS }}
+          key: test-models-${{ hashFiles('tests/scripts/fetch_test_models.py') }}
+
       - name: Upload shard plan
         if: steps.changes.outputs.run_tests == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -203,11 +229,16 @@ jobs:
           name: ci-plan
           path: .local/ci-plan
 
+      - name: Restore the test models
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ env.TEST_MODELS }}
+          key: test-models-${{ hashFiles('tests/scripts/fetch_test_models.py') }}
+          fail-on-cache-miss: true
+
       - name: Run shard ${{ matrix.shard }}/8 with sysmon coverage and disk telemetry
         env:
           THERAPY_DATA_DIR: ${{ runner.temp }}/therapy-data
-          # A fresh runner downloads the pinned model weights during the run.
-          THERAPY_TESTS_ALLOW_NETWORK: "1"
           COVERAGE_CORE: sysmon
           COVERAGE_FILE: .local/ci-shards/coverage.shard-${{ matrix.shard }}
         run: |

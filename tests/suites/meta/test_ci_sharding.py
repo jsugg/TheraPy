@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 import os
@@ -18,7 +19,7 @@ import coverage
 import pytest
 import yaml
 
-from tests.scripts import ci_shard_tests
+from tests.scripts import ci_shard_tests, fetch_test_models
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -1230,6 +1231,57 @@ def test_quality_records_the_tree_only_after_every_check_passed() -> None:
         assert step["if"] == "steps.passed.outputs.run_id != ''"
     assert cast(dict[str, object], fetch["with"])["run-id"] == "${{ steps.passed.outputs.run_id }}"
     assert cast(dict[str, object], save["with"])["path"] == record["path"]
+
+
+def test_every_shard_starts_with_the_models_and_downloads_none() -> None:
+    env = cast(dict[str, object], _ci_workflow()["env"])
+    cached = str(env["TEST_MODELS"]).split()
+    assert cached == [
+        "~/.cache/huggingface/hub",
+        "~/.cache/pipecat/kokoro-onnx",
+        "~/.cache/therapy/test-embeddings",
+        "~/nltk_data",
+    ]
+    static_steps, test_steps = _ci_steps("static"), _ci_steps("test")
+    look, fetch, save = (
+        next(step for step in static_steps if step.get("name") == name)
+        for name in ("Look for the test models", "Fetch the test models", "Save the test models")
+    )
+    names = [step.get("name") for step in test_steps]
+    restored = names.index("Restore the test models")
+    run = next(i for i, name in enumerate(names) if str(name).startswith("Run shard"))
+    assert restored < run
+    key = {
+        "path": "${{ env.TEST_MODELS }}",
+        "key": "test-models-${{ hashFiles('tests/scripts/fetch_test_models.py') }}",
+    }
+    # Main looks too: a pull request finds only the models kept there or by its own runs.
+    assert "if" not in look
+    assert look["with"] == {**key, "lookup-only": True}
+    assert test_steps[restored]["with"] == {**key, "fail-on-cache-miss": True}
+    assert save["with"] == key
+    for step in (fetch, save):
+        assert step["if"] == "steps.models.outputs.cache-hit != 'true'"
+    assert "tests/scripts/fetch_test_models.py" in str(fetch["run"])
+    # Without this setting the tests refuse every connection off the host.
+    workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "THERAPY_TESTS_ALLOW_NETWORK" not in workflow
+
+
+def test_a_model_takes_its_name_only_whole(tmp_path: Path) -> None:
+    served = tmp_path / "served"
+    served.write_bytes(b"weights")
+    whole = hashlib.sha256(b"weights").hexdigest()
+    model = tmp_path / "cache" / "model.onnx"
+
+    served.write_bytes(b"weig")
+    with pytest.raises(ValueError, match="expected " + whole):
+        fetch_test_models.fetch(served.as_uri(), whole, model)
+    assert list(model.parent.iterdir()) == []
+
+    served.write_bytes(b"weights")
+    fetch_test_models.fetch(served.as_uri(), whole, model)
+    assert {path.name: path.read_bytes() for path in model.parent.iterdir()} == {"model.onnx": b"weights"}
 
 
 def test_ci_runs_every_browser_test_of_both_lanes() -> None:
