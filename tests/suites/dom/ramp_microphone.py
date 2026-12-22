@@ -15,17 +15,24 @@ from __future__ import annotations
 
 import array
 import json
+import math
 from base64 import b64decode
-from typing import Final, cast
+from itertools import pairwise
+from typing import Any, Final, cast
 
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Route
 
 from tests.suites.dom.harness import PIN_WORKLET_CAPTURE, AppHarness
+from tests.utils.gate_void import declare_void
 
 WAIT_MS: Final = 8_000
 RATE: Final = 16_000
 #: The worker's capture-time margin and frame, in samples at 16 kHz.
 MARGIN_SAMPLES: Final = 1_600
+#: How far past its release a turn may run: the margin, plus the frames the release may lie in
+#: (128), their block (128) and the rounding of the end up to a block (64).
+CUT_SAMPLES: Final = MARGIN_SAMPLES + 320
 FRAME_SAMPLES: Final = 160
 
 #: Speech-band mode flips the ramp's sign every this many indices: a 500 Hz carrier at 16 kHz.
@@ -48,6 +55,49 @@ RAMP_MICROPHONE: Final = """(() => {
   mic.sample = (k) => !mic.speechBand ? -k / 32768
     : Math.floor(k / SPEECH_BAND_HALF_PERIOD) % 2 ? (k + 0.5) / 32767 : -k / 32768;
   window.__rampMic = mic;
+  // A second, independent consumer of the microphone, and what the page keeps instead of sending.
+  // `runs` are the ramps it heard, and 0 to 0 for silence. A hole lies `at` this many samples,
+  // between the ramp indexes `after` and `next`. See `void_a_lost_block`.
+  mic.heard = null;
+  mic.kept = [];
+  const listen = async (reader, heard) => {
+    let last = 0, endUs = null;
+    for (;;) {
+      const {done, value: frame} = await reader.read();
+      if (done) return;
+      const {numberOfFrames, sampleRate, timestamp} = frame;
+      const data = new Float32Array(numberOfFrames);
+      frame.copyTo(data, {planeIndex: 0, format: "f32-planar"});
+      frame.close();
+      // Frames come a few milliseconds late as a rule. Over 20 ms late the page counts sound as lost.
+      if (endUs !== null && timestamp - endUs > 20_000) {
+        heard.holes.push({at: heard.samples, after: last, next: Math.round(Math.abs(data[0]) * 32768),
+          lostMs: Math.round((timestamp - endUs) / 1000)});
+      }
+      endUs = timestamp + numberOfFrames * 1e6 / sampleRate;
+      heard.samples += numberOfFrames;
+      for (const sample of data) {
+        const index = Math.round(Math.abs(sample) * 32768);
+        if (!heard.runs.length || index !== (last && last + 1)) heard.runs.push([index, index]);
+        else heard.runs.at(-1)[1] = index;
+        last = index;
+      }
+    }
+  };
+  try {
+    const track = Reflect.apply(nativeClone, destination.stream.getAudioTracks()[0], []);
+    const {readable} = new MediaStreamTrackProcessor({track, maxBufferSize: 3000});
+    void listen(readable.getReader(), mic.heard = {samples: 0, holes: [], runs: []});
+  } catch { /* no independent consumer here */ }
+  addEventListener("load", () => {
+    if (typeof captureRecoveryStore === "undefined" || !captureRecoveryStore?.retain) return;
+    const retain = captureRecoveryStore.retain.bind(captureRecoveryStore);
+    captureRecoveryStore.retain = (effect) => {
+      mic.kept.push({id: effect.id, disposition: effect.disposition ?? null, reason: effect.reason ?? null,
+        pcm: Array.from(effect.pcm ?? effect.raw?.pcm ?? [])});
+      return retain(effect);
+    };
+  });
   navigator.mediaDevices.getUserMedia = async () => {
     mic.requests += 1;
     await context.resume();
@@ -90,6 +140,8 @@ RAMP_MICROPHONE: Final = """(() => {
           lowerUs: message?.lowerUs ?? null,
           upperUs: message?.upperUs ?? null,
           inSetup: window.__inCaptureSetup === true,
+          rampIndex: mic.indexNow(),
+          heard: mic.heard?.samples ?? null,
         });
         return post(message, ...rest);
       };
@@ -165,6 +217,7 @@ RAMP_IN_THE_CAPTURE_CONTEXT: Final = """(() => {
     return result;
   };
   mic.inputs = [];
+  mic.heard = null;  // This ramp does not pass through the microphone.
   const playInto = (input, samples, base, offset) => {
     const {context} = input;
     const buffer = context.createBuffer(1, samples, RATE);
@@ -223,6 +276,21 @@ RAMP_IN_THE_CAPTURE_CONTEXT: Final = """(() => {
 })();"""
 
 
+#: After RAMP_MICROPHONE: every press is spoken into, from its start, for two seconds.
+SPEAK_AT_EVERY_PRESS: Final = """(() => {
+  const mic = window.__rampMic;
+  let until = 0;
+  const speak = (event) => {
+    if (event.type === "pointerdown" && !event.target.closest?.("#mic")) return;
+    if (mic.context.currentTime < until) return;
+    until = mic.context.currentTime + 2;
+    void mic.play(32_000, 0);
+  };
+  document.addEventListener("pointerdown", speak, true);
+  document.addEventListener("therapy:voice-start", speak, true);
+})();"""
+
+
 def open_ramp_microphone(app: AppHarness, kind: str = "mstp", *, in_capture_context: bool = False) -> None:
     if kind == "worklet":
         app.page.add_init_script(PIN_WORKLET_CAPTURE)
@@ -247,8 +315,8 @@ def decode_speech_band(samples: list[int]) -> list[int]:
     return [-abs(sample) if sample == speech_band_sample(abs(sample)) else abs(sample) for sample in samples]
 
 
-def go_live(app: AppHarness, kind: str = "mstp") -> None:
-    app.start_conversation()
+def go_live(app: AppHarness, kind: str = "mstp", *, microphone_delivers: bool = True) -> None:
+    app.start_conversation(microphone_delivers=microphone_delivers)
     app.open_channel()
     app.drive("connected")
     app.page.wait_for_function(
@@ -256,6 +324,17 @@ def go_live(app: AppHarness, kind: str = "mstp") -> None:
         arg=kind,
         timeout=WAIT_MS,
     )
+
+
+def ask_for_relay_clock(app: AppHarness) -> None:
+    """Have the capture worker ask the page to calibrate its clock.
+
+    It asks once a packet's timestamp is not on the page clock. Push-to-talk delivers no packet
+    before the press, so a test that refuses the clock earlier, or on any machine, asks itself.
+    """
+    app.page.evaluate("""() => captureGraph.worker.dispatchEvent(new MessageEvent('message', {data: {
+      type: 'effect', effect: {type: 'native-relay-clock-needed', source: captureGraph.source.id},
+    }}))""")
 
 
 def hold(app: AppHarness) -> None:
@@ -523,6 +602,94 @@ def ramp_span(samples: list[int]) -> tuple[int, int, bool]:
     indexes = [-sample for sample in samples[positions[0] : positions[-1] + 1]]
     unbroken = indexes == list(range(indexes[0], indexes[0] + len(indexes)))
     return (indexes[0], indexes[-1], unbroken)
+
+
+_LOSS_EVIDENCE: Final = """() => window.__rampMic?.heard ? {
+  ...__rampMic.heard,
+  kept: __rampMic.kept,
+  speechBand: __rampMic.speechBand,
+  gestures: __captureLedger.workers.flatMap(({commands}) => commands),
+  held: captureRecoveryStore.items().map(({record}) => record.id),
+  posted: performance.getEntriesByType("resource").flatMap(({name}) =>
+    new RegExp("/voice-turns/([^/?]+)").exec(name)?.[1] ?? []),
+} : null"""
+
+
+def _breaks(samples: list[int]) -> set[tuple[int, int]]:
+    """Where the ramp in `samples` does not go on to its next index, silence inside it included."""
+    spoken = [position for position, sample in enumerate(samples) if sample]
+    indexes = [-sample for sample in samples[spoken[0] : spoken[-1] + 1]]
+    return {(before, after) for before, after in pairwise(indexes) if after != (before and before + 1)}
+
+
+def void_a_lost_block(app: AppHarness, failure: Exception) -> None:
+    """Void the failed test when the runner, not the page, lost a block of its microphone.
+
+    Returns, and so leaves the failure red, when nothing else heard the microphone or when what
+    did heard no hole inside a turn the page held back.
+    """
+    try:
+        evidence = cast("dict[str, Any] | None", app.page.evaluate(_LOSS_EVIDENCE))
+        sent = wire_turns(app)
+    except PlaywrightError:
+        return
+    if evidence is None:
+        return
+    runs = cast("list[list[int]]", evidence["runs"])
+    # A hole may swallow a piece of the ramp, which is then still one ramp.
+    ramps: list[list[int]] = []
+    for start, end in runs:
+        if ramps and any(hole["after"] == ramps[-1][1] and hole["next"] == start > hole["after"]
+                         for hole in evidence["holes"]):
+            ramps[-1][1] = end
+        else:
+            ramps.append([start, end])
+    for turn in evidence["kept"]:
+        pcm = decode_speech_band(turn["pcm"]) if evidence["speechBand"] else turn["pcm"]
+        first, last, _ = ramp_span(pcm)
+        gestures = {gesture["type"]: gesture for gesture in evidence["gestures"] if gesture["id"] == turn["id"]}
+        ramp = next((ramp for ramp in ramps if ramp[0] <= first <= ramp[1]), None)
+        if turn["reason"] != "producer_drop" or "arm" not in gestures or ramp is None:
+            continue
+        # The consumer reads at most a frame or two behind the page's own gestures.
+        opened = gestures["arm"]["heard"] - 2 * FRAME_SAMPLES
+        closed = gestures["release"]["heard"] + CUT_SAMPLES if "release" in gestures else math.inf
+        hole = next((hole for hole in evidence["holes"] if opened <= hole["at"] <= closed), None)
+        if hole is None:
+            continue
+        starts, ends = ramp
+        if starts <= gestures["arm"]["rampIndex"] <= ends:
+            starts = gestures["arm"]["rampIndex"] + 1 + FRAME_SAMPLES
+        if "release" in gestures and starts <= gestures["release"]["rampIndex"] <= ends:
+            ends = gestures["release"]["rampIndex"]
+        released = turn["disposition"] == "unsent-incomplete"
+        declare_void(
+            "stimulus",
+            "the test microphone lost a block",
+            {"turn": turn["id"], "hole": hole, "kept": [first, last], "failure": str(failure)[:300]},
+            pending={
+                "the turn is live": False,
+                "the turn is held back": turn["id"] not in sent,
+                "a released turn is posted or waits to be": not released
+                or turn["id"] in evidence["held"] + evidence["posted"],
+                "the page kept what was heard as it was heard": _breaks(pcm) <= {
+                    (before[1], after[0]) for before, after in pairwise(runs)
+                },
+                "the page lost nothing else": first <= starts and (last >= ends or not released),
+            },
+            explains={"the turn is live": f"the microphone delivered nothing for {hole['lostMs']} ms"},
+        )
+
+
+def whole_from(samples: list[int], index: int) -> bool:
+    """Whether every ramp sample from `index` to the last one is there, with nothing inside.
+
+    Between two turns the page switches the microphone off, so what a turn holds from before
+    its own press may be followed by silence.
+    """
+    if -index not in samples:
+        return False
+    return ramp_span(samples[samples.index(-index):])[2]
 
 
 def route_stallable_worker(app: AppHarness) -> None:

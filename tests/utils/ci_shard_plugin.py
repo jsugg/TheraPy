@@ -214,6 +214,10 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
         "executed": executed,
         "verdict": verdict,
         "void": voids.voids,
+        "voided": voids.signals,
+        "sound_tests": sum(
+            item.get_closest_marker("realtime_audio") is not None for item in session.items
+        ),
         "red": reds,
         "exitstatus": int(session.exitstatus),
         "coverage_core": recorder.coverage_core,

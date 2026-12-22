@@ -92,13 +92,18 @@ def test_second_cover_ends_dock_press_waiting_for_warm_microphone(
     page.wait_for_function("() => voiceMicrophoneRequest && review.requests === 2 && !micTrack")
     press(page)
     try:
-        page.wait_for_function("() => pendingLedgerPress?.dockId || nativeRows.size > 0")
+        # The cover took the microphone, so the press waits for the next one.
+        page.wait_for_function("() => captureGraph.ledger.waitingForMicrophone")
         if gesture == "tap":
+            # A tap does not wait. It ends as not recorded.
             page.mouse.up()
-        page.wait_for_function("() => [...nativeRows.values()].some(row => row.promoted && !row.ended)")
-        assert page.evaluate("() => !micTrack && !!voiceMicrophoneRequest")
+        assert page.evaluate("""waiting => captureGraph.ledger.waitingForMicrophone === waiting
+            && !micTrack && !!voiceMicrophoneRequest""", gesture == "hold")
         page.evaluate(COVER, True)
         covered = state(page)
+        assert not page.evaluate("() => captureGraph.ledger.waitingForMicrophone"), (
+            "the cover left the press waiting for the microphone"
+        )
         page.evaluate("() => { review.coverMark = review.states.length; }")
         page.evaluate(COVER, False)
         page.evaluate("() => review.deliver()")

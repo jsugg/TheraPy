@@ -11,7 +11,7 @@ from tests.suites.dom.v61_recorder_witness import (
     _wait_for_tag,
 )
 
-pytestmark = pytest.mark.dom
+pytestmark = [pytest.mark.dom, pytest.mark.usefixtures("v61_shell")]
 
 
 @pytest.mark.parametrize("kind", CAPTURE_KINDS)

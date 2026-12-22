@@ -6,12 +6,10 @@ unchanged nodes cannot wait through, so these nodes take the live helpers and
 assertions and change only those steps:
 
 - v62 sends turn 2 only once turn 1 is acknowledged (`ordered-dispatch.js`), so the
-  release node acknowledges turn 1 as the live file's other v62 paths do
-  (`_two_turns`) before it waits for both turns to settle.
+  release node acknowledges turn 1 (`_settled`) before it waits for both turns to settle.
 - A cancelled turn's opening closes empty on the wire on both clients, but v62 sends the
   next turn only once the server has answered that empty close, so the cancel nodes
-  answer it as the live file's lost-`done` node does (`_ack_first_native_turn(empty=True)`,
-  which also asserts the close is a bare begin and end). They also require the ledger to
+  answer it (`_settled(cancelled=True)`, which also asserts the close is a bare begin and end). They also require the ledger to
   discard the cancelled turn exactly once.
 """
 
@@ -31,13 +29,12 @@ from tests.suites.dom.ramp_microphone import (
     go_live,
     open_ramp_microphone,
     ramp_span,
-    wait_for_phase,
+    whole_from,
     wire_turn_order,
     wire_turns,
 )
 from tests.suites.dom.test_a_re_press_while_a_turn_is_stopping_keeps_both_whole import (
     _CLOCK_LATE_SAMPLES,  # pyright: ignore[reportPrivateUsage]
-    _ack_first_native_turn,  # pyright: ignore[reportPrivateUsage]
     _assert_pressed_turns,  # pyright: ignore[reportPrivateUsage]
     _run_timeline,  # pyright: ignore[reportPrivateUsage]
     _settled,  # pyright: ignore[reportPrivateUsage]
@@ -69,25 +66,23 @@ def test_a_press_just_after_a_release_sends_both_turns_whole(app: AppHarness) ->
     assert _uses_v62(app)
     app.page.wait_for_function(
         """() => window.__captureLedger.workers.some(({commands}) =>
-            commands.some(({cmd}) => cmd === "evidence"))""",
+            commands.some(({cmd}) => cmd === "native-relay-clock"))""",
         timeout=WAIT_MS,
     )
     width_us = cast(
         "float",
         app.page.evaluate(
             """() => Math.min(...window.__captureLedger.workers.flatMap(({commands}) =>
-                commands.filter(({cmd}) => cmd === "evidence")
+                commands.filter(({cmd}) => cmd === "native-relay-clock")
                   .map(({lowerUs, upperUs}) => upperUs - lowerUs)))"""
         ),
     )
     marks = _run_timeline(app, gap_ms=math.ceil(width_us / 1000) + 10 + 5)
-    wait_for_phase(app, "end", 1)
-    _ack_first_native_turn(app)
     settled = _settled(app, 2)
     evidence = json.dumps({"marks": marks, **settled}, sort_keys=True)
     print(f"QUICK_RE_PRESS {evidence}", flush=True)
     assert settled["drafts"] == [], f"a turn was kept unsent: {evidence}"
-    measured = _two_turns(app, marks)
+    measured = _two_turns(app, marks, acknowledged=True)
     _assert_pressed_turns(measured)
     last1 = cast("dict[str, int]", measured["turn1"])["last"]
     first2 = cast("dict[str, int]", measured["turn2"])["first"]
@@ -108,9 +103,7 @@ def test_a_press_just_after_a_cancel_sends_its_turn_whole(
     assert _uses_v62(app)
     marks = _run_timeline(app, gap_ms=gap_ms, cancel_first=True)
     # The cancelled turn closes empty on the wire.
-    wait_for_phase(app, "end", 1)
-    _ack_first_native_turn(app, empty=True)
-    settled = _settled(app, 2)
+    settled = _settled(app, 2, cancelled=True)
     discarded = _discarded(app)
     order = wire_turn_order(app)
     turns = wire_turns(app)
@@ -143,8 +136,11 @@ def test_a_press_just_after_a_cancel_sends_its_turn_whole(
         f"the cancelled turn's frames: {cancelled_wire} {evidence}"
     )
     assert (pressed, "end") in _wire_phases(app), evidence
-    assert unbroken, evidence
-    assert first <= marks["press2"], f"the turn lost words after its press: {evidence}"
+    # The ramp is 1-based. The first sample after a press at N is N + 1. The cancel switched the
+    # microphone off, so the press hears it from the next frame on.
+    heard_from = marks["press2"] + 1 + FRAME_SAMPLES
+    assert first <= heard_from, f"the turn lost words after its press: {evidence}"
+    assert whole_from(turns[pressed], heard_from), f"the turn has a hole: {evidence}"
     clock = cast("list[dict[str, float]]", settled["clock"])
     width_samples = math.ceil(clock[-1]["widthUs"] * RATE / 1_000_000)
     first_frame_it_may_own = (

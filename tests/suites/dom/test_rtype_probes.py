@@ -1,6 +1,7 @@
 """Independent startup and typing checks."""
 from __future__ import annotations
 
+import re
 from os import getenv
 from typing import cast
 
@@ -81,7 +82,9 @@ def test_typing_survives_reload_with_a_stored_conversation(app: AppHarness) -> N
     app.await_connection_attempt()
     app.open_channel()
     app.drive("connected")
-    assert app.sent()[-1] == {"type": "user_text", "text": "after reload"}
+    sent = app.sent()[-1]
+    assert re.fullmatch(r"webrtc-text:[0-9a-f]+", cast("str", sent.pop("client_turn_id")))
+    assert sent == {"type": "user_text", "text": "after reload"}
     app.receive({"type": "transcript", "role": "assistant", "text": "Reply after reload"})
     expect(app.page.locator("#chat .msg.assistant").last).to_contain_text("Reply after reload")
     assert app.microphone_requests == 0

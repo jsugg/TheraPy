@@ -19,7 +19,9 @@ from tests.suites.dom.test_capture_v62_timed_render_stop import (
 pytestmark = pytest.mark.dom
 
 _OBSERVE = r"""(() => {
-  const state = window.__hideEdge = {active: false, timers: []};
+  const state = window.__hideEdge = {active: false, timers: [], longTasks: []};
+  new PerformanceObserver(list => state.longTasks.push(...list.getEntries()
+    .map(({startTime, duration}) => ({startTime, duration})))).observe({type: 'longtask'});
   document.addEventListener('visibilitychange', event => {
     if (state.active && state.delayListener) {
       const end = performance.now() + state.delayListener;
@@ -38,7 +40,13 @@ _OBSERVE = r"""(() => {
     const at = performance.now();
     const caller = new Error().stack.split('\n')[2] ?? '';
     if (state.active && /\/capture-graph\.js:/.test(caller)) {
-      state.timers.push({at, delay: Number(delay)});
+      const timer = {at, delay: Number(delay), entered: null};
+      const run = callback;
+      callback = (...given) => {
+        timer.entered = performance.now();
+        return run(...given);
+      };
+      state.timers.push(timer);
     }
     return Reflect.apply(schedule, this, [callback, delay, ...args]);
   };
@@ -143,7 +151,10 @@ def _edge(app: AppHarness, producer: str, scenario: str, *, graph_handler: bool 
       const state = window.__hideEdge, drain = window.__drain;
       const stops = drain.stops.filter(stop => stop.id === drain.clone.id);
       const timer = state.timers[0];
-      return {...state, stops, delay: timer?.delay,
+      const due = timer ? timer.at + timer.delay : null;
+      // With the page idle, a timer that starts late is the machine's delay.
+      const busy = state.longTasks.some(({startTime, duration}) => startTime + duration > due - 50 && startTime < stops[0]?.at);
+      return {...state, late: busy || !timer?.entered ? 0 : Math.max(0, timer.entered - due), stops, delay: timer?.delay,
         due: timer ? timer.at + timer.delay - state.begin : null,
         elapsed: stops[0]?.at - state.begin,
         fromDispatch: stops[0]?.at - state.dispatchBegin,
@@ -163,10 +174,10 @@ def test_stop_deadline_belongs_to_the_current_lifecycle(
     report = _edge(app, producer, scenario)
     if scenario.startswith("visible-park"):
         assert report["delay"] == 250, report
-        assert 200 <= report["elapsed"] <= 300, report
+        assert 200 <= report["elapsed"] <= 300 + report["late"], report
     else:
         assert 200 <= report["due"] <= 250, report
-        assert 200 <= report["elapsed"] <= 255, report
+        assert 200 <= report["elapsed"] <= 255 + report["late"], report
 
 
 @pytest.mark.parametrize(("producer", "graph_handler"), [
@@ -190,4 +201,4 @@ def test_hide_timer_validates_the_event_clock(
         assert 0 <= report["fromDispatch"] < 100, report
     else:
         assert 200 <= report["due"] <= 250, report
-        assert 200 <= report["elapsed"] <= 255, report
+        assert 200 <= report["elapsed"] <= 255 + report["late"], report
