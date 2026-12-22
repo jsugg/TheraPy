@@ -6,6 +6,10 @@ Defects that reached the owner, the test added for each one, and the review chec
 
 183 of 3,754 browser tests had been failing on main without anybody seeing it, and the pre-push hook that ran them took hours, so everybody bypassed it. Most had fallen behind the client. Five described real defects: a hold released before the microphone came back kept recording, a hold kept through its return was lost, a turn stayed on "sending", a reload restarted the deadline of a waiting message, and the desktop menu scrolled. CI now runs every browser test and requires them. In review, run a changed screen's browser tests and read `known_failures.py`: a new entry needs a reason that is not "flaky".
 
+## 2026-12-22 — Recording after the button was let go
+
+Unlocking the app reopens the microphone. A press and release that finished before it was back had no place on the clock, so on Safari and Firefox the next 8 to 11 seconds were recorded and sent as that message. On Chrome a button still held lost its message. In `test_a_hold_released_before_the_microphone_returns_records_nothing.py` delay the microphone after an unlock and compare the sent samples with what was said before and after the release, on both capture paths. Review every press against a microphone that arrives later than the release.
+
 ## 2026-12-22 — Past conversations depended on the wording of the question
 
 Fixed phrases decided whether an earlier conversation reached the model. Of 42 natural questions in three languages, 17 matched no phrase and 6 naming a day received the latest conversation as if it were that day's. A voice reconnect also dropped everything before the last 40 turns. In `test_recent_conversations.py` ask in many ways and check the summaries, local dates and order in the model input. Repeat with a protected topic, a corrected fact, a cancelled plan, a deleted conversation, one not summarised yet and an embedder that times out. In `test_accounts_voice_pipeline.py` reconnect to a long conversation and find its first words. Review with questions the author did not write, and ask a real model.
