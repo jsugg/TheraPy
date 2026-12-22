@@ -277,6 +277,9 @@ Things that are easy to get wrong:
   belongs in `_REALTIME_AUDIO_FILES` (`tests/suites/dom/conftest.py`), which runs alone. A test
   that fails for a reason nobody can fix now goes in `tests/suites/dom/known_failures.py` with
   that reason, and fails CI as soon as it passes.
+- **A sound test can be void.** When the machine starves the ramp microphone, and an independent
+  consumer of it heard the gap, the failure reads `VOID_STIMULUS` and the run exits 98. Run that
+  test again. CI does so once. A gap only the page has is a failure.
 - **Tests stay on this host.** `tests/conftest.py` removes every `ANTHROPIC_*`, `OPENAI_*`
   and `OPENROUTER_*` variable, points the Anthropic client at a closed local port, and fails
   any test that connects to an address this machine does not own. A cold test cache still
