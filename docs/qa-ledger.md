@@ -2,6 +2,12 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-22: Check-ins listed as sent that never left the server
+
+A scheduled check-in only wrote an English sentence for the page and counted as delivered. Nothing reached a device, each day added the same card, and the history said "Sent". The old tests asserted the job state and never asked what a push service had received. In `test_check_in_delivery.py` count the accepted notifications for a due check-in with a device, without one, after a 404, 410 and 500, two days in a row, after moving the time on the same day and with rows from the previous version. In `test_check_ins.py` read the card, the note and the history in three languages at 320 to 414 px, and check that a card behind another tab or the lock is not counted as seen. In `ui-offline-shell.test.cjs` check the notification text in the app language and that the topic never appears.
+
+Review check: for every "sent" label, name the outside party that accepted it.
+
 ## 2026-12-21 — English memories in a translated workspace
 
 The interface could localize labels while each new visit restored English statements. `test_memory_translations.py` and `test_review_queue.py` exercise both shells, recurring consent, quote language, errors, account changes and delayed actions. Check the actual card, graph, relationship, counts and evidence in all three languages at phone widths and on desktop. Reopen through each tab. Verify no requests without consent and no translated wording written to the graph. Change the statement and its timestamp independently before saving or forgetting it in `test_graph_api.py`.

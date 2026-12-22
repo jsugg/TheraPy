@@ -60,6 +60,14 @@ _MAX_ATTEMPTS = 3
 # AC-8 allows 30 s from completion to receipt; push services answer in ~1 s (max 3.6 s
 # measured) but ~1.3% exceed 10 s and still deliver, so 10 s misreported real sends.
 _WEBPUSH_TIMEOUT_SECONDS = 25
+_WEBPUSH_TTL_SECONDS = 3_600
+_GREETING_LEAD = "One observation is waiting for your take: "
+# The channel names the page shows in its three languages. As a topic they say nothing.
+_FEATURE_NAMES = frozenset(
+    "check-in check-ins checkin checkins seguimiento seguimientos acompanhamento "
+    "acompanhamentos push greeting saludo saudação digest resumen resumo".split()
+    + ["check in", "check ins"]
+)
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +90,20 @@ def digest_payload(job_id: str) -> str:
     check-ins ledger can mark that contact opened without ever guessing.
     """
     return _content_free(type="reflection_available", url="/#model", job_id=job_id)
+
+
+def check_in_payload(job_id: str) -> str:
+    """A content-free push for a scheduled check-in; its topic never leaves the server.
+
+    It keeps the type older service workers know: they drop an unknown one without
+    showing anything, and Safari revokes a subscription for that.
+    """
+    return _content_free(
+        type="reflection_available",
+        channel=CHECK_IN,
+        url="/#check-ins",
+        job_id=job_id,
+    )
 
 
 def answer_payload(session_id: str) -> str:
@@ -143,6 +165,10 @@ class OutreachJob(TypedDict):
     updated_at: str
     delivered_at: str | None
     opened_at: str | None
+    #: The topic worth naming, or None when it only repeats the channel's name.
+    about: str | None
+    #: How it reached the person. "app_only" never left the server.
+    reach: Literal["opened", "sent", "seen", "app_only"] | None
 
 
 def _utc_now() -> datetime:
@@ -185,6 +211,32 @@ def _matches(topic: str, boundaries: list[str]) -> bool:
     )
 
 
+def _about(topic: str | None) -> str | None:
+    named = (topic or "").strip()
+    return None if named.strip(" .:!").casefold() in _FEATURE_NAMES else named or None
+
+
+def _notified(result: object) -> bool:
+    """Whether a push service accepted this contact for at least one device."""
+    accepted = (
+        cast(dict[object, object], result).get("push_subscriptions")
+        if isinstance(result, dict)
+        else None
+    )
+    return isinstance(accepted, int) and accepted > 0
+
+
+def _reach(job: OutreachJob) -> Literal["opened", "sent", "seen", "app_only"] | None:
+    if _notified(job["result"]):
+        return "opened" if job["opened_at"] else "sent"
+    if job["opened_at"]:
+        return "seen"
+    kept = job["state"] == "delivered" or (
+        job["state"] == "failed" and job["channel"] != PUSH
+    )
+    return "app_only" if kept else None
+
+
 def _bounded_channel(channel: object) -> str:
     """Normalize persisted channel data before it becomes a metric label."""
     return str(channel) if channel in CHANNELS else "unknown"
@@ -206,7 +258,7 @@ def _record_webpush(status_class: str) -> None:
     from therapy.observability.telemetry import record_metric
 
     record_metric("therapy_webpush_deliveries_total", 1, {"status_class": status_class})
-    record_metric("therapy_webpush_ttl_seconds", 3_600)
+    record_metric("therapy_webpush_ttl_seconds", _WEBPUSH_TTL_SECONDS)
 
 
 def _record_active_subscriptions(count: int) -> None:
@@ -418,7 +470,7 @@ class WebPushSender:
                         "THERAPY_VAPID_SUBJECT", "mailto:therapy@localhost"
                     )
                 },
-                ttl=3_600,
+                ttl=_WEBPUSH_TTL_SECONDS,
                 timeout=_WEBPUSH_TIMEOUT_SECONDS,
                 headers=headers,
             )
@@ -512,7 +564,10 @@ class ProactivityService:
         item["payload"] = json.loads(str(item.pop("payload_json")))
         result = item.pop("result_json")
         item["result"] = json.loads(str(result)) if result else None
-        return cast(OutreachJob, item)
+        job = cast(OutreachJob, item)
+        job["about"] = _about(job["topic"])
+        job["reach"] = _reach(job)
+        return job
 
     def settings(self) -> list[ChannelSettings]:
         """Return all four channel settings in canonical order."""
@@ -730,13 +785,30 @@ class ProactivityService:
                 continue
             due_at, period = self._scheduled_due(settings, current)
             key = f"schedule:{settings['channel']}:{settings['frequency']}:{period}"
-            before = len(self.jobs())
+            zone = _timezone(settings["timezone"])
+            chosen = due_at.astimezone(zone).strftime("%u %H:%M")
+            jobs = self.jobs()
+            before = len(jobs)
+            made = next((job for job in jobs if job["idempotency_key"] == key), None)
+            # Today's already went out and the person then chose a time still to
+            # come. Only a new wall clock counts: a new time zone is no request.
+            if (
+                made is not None
+                and settings["channel"] == CHECK_IN
+                and _parse_datetime(settings["updated_at"]) <= due_at
+                and chosen
+                != made["payload"].get(
+                    "chosen",
+                    _parse_datetime(made["due_at"]).astimezone(zone).strftime("%u %H:%M"),
+                )
+            ):
+                key = f"{key}:{chosen}"
             self.enqueue(
                 settings["channel"],
                 due_at,
                 idempotency_key=key,
                 topic=settings["topic"],
-                payload={"period": period},
+                payload={"period": period, "chosen": chosen},
             )
             created += int(len(self.jobs()) > before)
         return created
@@ -1099,12 +1171,17 @@ class ProactivityService:
                         "SELECT * FROM proactivity_settings WHERE channel = 'push'"
                     ).fetchone()
                 )
-                if (
-                    not settings["enabled"]
-                    or (settings["topic"] and settings["topic"] != job["topic"])
-                    or _quiet(settings, now)[0]
-                ):
+                # Off here means no reflection schedule. A check-in has its own card,
+                # and its consent is that card plus the device's subscription.
+                if not settings["enabled"]:
+                    if job["channel"] != CHECK_IN:
+                        return False
+                elif (
+                    settings["topic"] and settings["topic"] != job["topic"]
+                ) or _quiet(settings, now)[0]:
                     return False
+                if job["channel"] == CHECK_IN:
+                    return self._authorized_topic(connection, job, now) is not None
                 statements, current = self._live_content(
                     connection, job, now, readings or []
                 )
@@ -1112,7 +1189,8 @@ class ProactivityService:
                     return bool(current or statements.items() & digest.items())
                 return bool(statements)
 
-        return self._deliver_to_devices(digest_payload(job["id"]), admitted=admitted)
+        payload = check_in_payload if job["channel"] == CHECK_IN else digest_payload
+        return self._deliver_to_devices(payload(job["id"]), admitted=admitted)
 
     def _deliver_to_devices(
         self,
@@ -1212,8 +1290,8 @@ class ProactivityService:
 
         if job["channel"] == CHECK_IN:
             message = (
-                f"A gentle check-in about {job['topic']} is here whenever useful."
-                if job["topic"]
+                f"A gentle check-in about {job['about']} is here whenever useful."
+                if job["about"]
                 else "A gentle check-in is here whenever it would be useful."
             )
             with self._connect() as connection, connection:
@@ -1221,7 +1299,13 @@ class ProactivityService:
                 if self._authorized_topic(connection, job, now) is None:
                     return {"suppressed": "nothing_due"}
                 self._local_message(connection, job, message)
-            return {"in_app": 1}
+            # Past the push lifetime it is no longer the time the person chose.
+            ready_at = _parse_datetime(job["next_attempt_at"] or job["due_at"])
+            on_time = now - ready_at <= timedelta(seconds=_WEBPUSH_TTL_SECONDS)
+            sent = 0
+            if on_time and not job["opened_at"] and self._subscriptions():
+                sent = self._send_push(job, now)
+            return {"in_app": 1, "push_subscriptions": sent}
 
         InsightService(self.model).sync_proposals()
         if job["channel"] == PUSH:
@@ -1256,7 +1340,7 @@ class ProactivityService:
                 self._local_message(
                     connection,
                     job,
-                    f"One observation is waiting for your take: {next(iter(statements.values()))}",
+                    f"{_GREETING_LEAD}{next(iter(statements.values()))}",
                 )
                 return {"in_app": 1}
 
@@ -1514,21 +1598,72 @@ class ProactivityService:
         return len(rows)
 
     def in_app_messages(self, *, consume: bool = False) -> list[dict[str, object]]:
-        """Return queued local greetings/check-ins, optionally marking seen."""
+        """Return what waits in the app: the newest per channel and topic.
+
+        `consume` serves pages opened before `mark_seen` existed. They ask for it
+        while the messages may still be off screen, so it never counts as an open.
+        """
         with self._connect() as connection:
             with connection:
                 rows = connection.execute(
-                    "SELECT * FROM in_app_messages WHERE state = 'queued' ORDER BY created_at"
+                    """
+                    SELECT m.*, j.topic, j.result_json
+                    FROM in_app_messages m JOIN proactivity_jobs j ON j.id = m.job_id
+                    ORDER BY m.created_at, m.rowid
+                    """
                 ).fetchall()
-                if consume and rows:
-                    ids = [str(row["id"]) for row in rows]
-                    marks = ",".join("?" for _ in ids)
-                    connection.execute(
-                        f"UPDATE in_app_messages SET state = 'seen', seen_at = ? "
-                        f"WHERE id IN ({marks})",
-                        (_iso(_utc_now()), *ids),
+                newest: dict[tuple[str, str], dict[str, object]] = {}
+                for row in rows:
+                    item = dict(row)
+                    about = _about(item.pop("topic"))
+                    result = item.pop("result_json")
+                    text = str(item["message"])
+                    item["about"] = about
+                    item["notified"] = _notified(json.loads(result) if result else None)
+                    item["statement"] = (
+                        text.removeprefix(_GREETING_LEAD)
+                        if item["channel"] == GREETING
+                        else None
                     )
-        return [dict(row) for row in rows]
+                    key = (str(item["channel"]), (about or "").casefold())
+                    newest.pop(key, None)
+                    newest[key] = item
+                waiting = [
+                    item for item in newest.values() if item["state"] == "queued"
+                ]
+                if consume:
+                    connection.executemany(
+                        "UPDATE in_app_messages SET state = 'seen', seen_at = ? "
+                        "WHERE id = ?",
+                        [(_iso(_utc_now()), item["id"]) for item in waiting],
+                    )
+        return waiting
+
+    def mark_seen(self, message_id: str, *, now: datetime | None = None) -> bool:
+        """Record that a waiting message was on the person's screen."""
+        current = _iso((now or _utc_now()).astimezone(UTC))
+        with self._connect() as connection:
+            with connection:
+                row = connection.execute(
+                    "SELECT job_id FROM in_app_messages WHERE id = ?", (message_id,)
+                ).fetchone()
+                if row is None:
+                    return False
+                connection.execute(
+                    "UPDATE in_app_messages SET state = 'seen', "
+                    "seen_at = COALESCE(seen_at, ?) WHERE id = ?",
+                    (current, message_id),
+                )
+                connection.execute(
+                    "UPDATE proactivity_jobs SET opened_at = ?, updated_at = ? "
+                    "WHERE id = ? AND opened_at IS NULL",
+                    (current, current, row["job_id"]),
+                )
+        return True
+
+    def device_count(self) -> int:
+        """Return how many devices currently accept notifications."""
+        return len(self._subscriptions())
 
     def digests(self) -> list[dict[str, object]]:
         """Return owner-local written digests, newest first."""

@@ -62,6 +62,7 @@ function worker(options = {}) {
     },
     self: {
       location: { origin: "https://example.test" },
+      navigator: { language: options.language },
       registration: Object.assign(registration, { update: async () => { updated += 1; } }),
       addEventListener: (name, handler) => handlers.set(name, handler),
       skipWaiting: async () => { skips += 1; },
@@ -421,4 +422,37 @@ test("a slow navigation body must stream before the cache write finishes on an o
   }
   await Promise.all(pending);
   assert.equal(createHash("sha256").update(await probe.active.get("/").text()).digest("hex"), homeDigest);
+});
+
+test("notifications speak the app language and never reveal the check-in topic", async () => {
+  const pushes = {
+    check_in: { type: "reflection_available", channel: "check_in", url: "/#check-ins", job_id: "j1", topic: "private" },
+    reflection: { type: "reflection_available", url: "/#model", job_id: "j2" },
+    answer: { type: "answer_available", url: "/#session/s1", session_id: "s1" },
+  };
+  const words = {
+    en: ["Just checking in to see how you are.", "A reflection is available whenever you want it.", "Your answer is ready."],
+    es: ["Paso a ver cómo estás.", "Tienes una reflexión para ver cuando quieras.", "Tu respuesta está lista."],
+    pt: ["Passando para saber como você está.", "Há uma reflexão para você ver quando quiser.", "Sua resposta está pronta."],
+  };
+  // The device language, unless the person chose another one in the app.
+  for (const [language, chosen, expected] of [
+    ["en-US", null, "en"], ["es-419", null, "es"], ["pt-BR", null, "pt"],
+    ["fr-FR", null, "en"], [undefined, null, "en"], ["en-US", "pt", "pt"],
+  ]) {
+    const shown = [];
+    const stores = new Map();
+    if (chosen) stores.set("therapy-app-language", new Map([["/app-language", new Response(chosen)]]));
+    const probe = worker({ language, stores, registration: {
+      showNotification: async (title, options) => { shown.push({ title, ...options }); },
+    } });
+    for (const payload of Object.values(pushes)) {
+      await probe.event("push", { data: { json: () => ({ title: "TheraPy", ...payload }) } });
+    }
+    assert.deepEqual(shown.map(({ body }) => body), words[expected]);
+    assert.doesNotMatch(JSON.stringify(shown), /private/);
+    assert.equal(new Set(shown.map(({ tag }) => tag)).size, 3, "one notification replaced another kind");
+    assert.deepEqual(shown.map(({ renotify }) => renotify), [true, false, true]);
+    assert.equal(shown[0].data.url, "/#check-ins");
+  }
 });
