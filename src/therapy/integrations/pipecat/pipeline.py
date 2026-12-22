@@ -89,6 +89,7 @@ from difflib import SequenceMatcher
 from enum import Enum
 from functools import cache, partial, wraps
 from pathlib import Path
+from statistics import median
 from time import time as _recovery_wall_time
 from types import CoroutineType, TracebackType
 from typing import (
@@ -2727,6 +2728,15 @@ def tts_settings_for(
 #: Distinct from `_QUIET_PEAK_ABS`, which only words the unheard notice.
 _SILENT_CLIP_PEAK_ABS = 150
 
+#: Hands-free, a recording peaking 24 dB (a factor of 15.85) below the person's own
+#: recent ones is somebody or something else in the room. Field 2026-12-22: their
+#: speech peaked at 15,000-32,000 and once at 2,753; the room, at 1,264 and 864.
+_ROOM_SOUND_FACTOR = 15.85
+#: The person's level is the median peak of their latest recordings with words, for
+#: this long after each: one who has gone quiet for good is not shut out.
+_OWN_LEVEL_RECORDINGS = 5
+_OWN_LEVEL_KEPT_S = 300.0
+
 
 #: How many recordings are being turned into words right now, counted across
 #: every worker thread that might be doing it. Only the ones nothing has named
@@ -3423,8 +3433,12 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         on_decode_started: Callable[[str | None, str | None], None] | None = None,
         on_transcription_unavailable: Callable[[str | None, str | None], Awaitable[Frame | None]] | None = None,
         on_reply_ingress: Callable[[VoiceReplyRecovery, _DecodeBlockers], None] | None = None,
+        capture_mode_of: Callable[[str], str | None] | None = None,
     ) -> None:
         _initialize_whisper_service(self)
+        self._capture_mode_of = capture_mode_of
+        #: When each of the person's latest recordings with words was heard, and its peak.
+        self._own_peaks: deque[tuple[float, int]] = deque(maxlen=_OWN_LEVEL_RECORDINGS)
         self._current_language: str = initial_language
         self._language_established: bool = language_established
         self._pending_close_language_flip: str | None = None
@@ -3649,6 +3663,13 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         stops = tuple(stop for stop in self._decode_dependencies.values() if stop.ready_at(now) is None)
         return _DecodeBlockers(stops) if stops else None
 
+    def _is_sound_from_the_room(self, turn_id: str | None, peak: int) -> bool:
+        if turn_id is None or self._capture_mode_of is None or self._capture_mode_of(turn_id) != "hands_free":
+            return False
+        since = time.monotonic() - _OWN_LEVEL_KEPT_S
+        recent = [own for heard_at, own in self._own_peaks if heard_at > since]
+        return bool(recent) and peak * _ROOM_SOUND_FACTOR < median(recent)
+
     async def run_stt(self, audio: bytes) -> AsyncGenerator[_DecodedTurnTranscriptionFrame, None]:
         """Decode one segment, tracking it when the VAD handler blocks ingress."""
         remote = _uses_inference_service()
@@ -3718,7 +3739,12 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                     loudest = audio_float.max() if sample_count else 0.0
                     quietest = audio_float.min() if sample_count else 0.0
                     peak = round(max(float(loudest), -float(quietest)) * 32768)
-                    if peak < _SILENT_CLIP_PEAK_ABS:
+                    skipped = (
+                        "silent_clip" if peak < _SILENT_CLIP_PEAK_ABS
+                        else "room_sound" if self._is_sound_from_the_room(decoding_for_turn, peak)
+                        else None
+                    )
+                    if skipped is not None:
                         # Nothing to hear, so nothing is asked to listen: the
                         # recogniser has made words out of exact silence, and
                         # spent most of a minute doing it.
@@ -3735,7 +3761,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                             "voice.decode_skipped",
                             component="voice",
                             operation="recogniser",
-                            outcome="silent_clip",
+                            outcome=skipped,
                             count=sample_count,
                             peak_abs=peak,
                             turn_id=decoding_for_turn,
@@ -3926,6 +3952,8 @@ class MultilingualWhisperSTTService(WhisperSTTService):
             1,
             {"outcome": "speech" if text else "silence"},
         )
+        if text.strip():
+            self._own_peaks.append((time.monotonic(), peak))
         if not text:
             record_metric("therapy_stt_empty_total", 1, {"reason": "no_speech"})
         if self._turn_buffer is not None:
@@ -16326,7 +16354,7 @@ class HeldTurnBuffer:
             str(int(bucket.max())) for bucket in buckets if bucket.size
         )
         if client_turn_id is not None:
-            _note_how_loud(client_turn_id, peak_abs)
+            _note_how_loud(client_turn_id, peak_abs, audio_seconds)
         emit_event(
             "voice.held_turn_replayed",
             component="voice",
@@ -20168,13 +20196,16 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
 #: unheard. Field 2026-12-08: spoken turns peaked at 16,844-32,641, empty taps
 #: at 50-2,428.
 _QUIET_PEAK_ABS = 4000
-_quiet_turns: OrderedDict[str, None] = OrderedDict()
+#: A button held this long was meant: its owner is told, however quiet it was.
+_MEANT_HOLD_S = 1.0
+#: The length in seconds of each quiet recording.
+_quiet_turns: OrderedDict[str, float] = OrderedDict()
 
 
-def _note_how_loud(turn_id: str, peak_abs: int) -> None:
+def _note_how_loud(turn_id: str, peak_abs: int, seconds: float) -> None:
     _quiet_turns.pop(turn_id, None)
     if peak_abs < _QUIET_PEAK_ABS:
-        _quiet_turns[turn_id] = None
+        _quiet_turns[turn_id] = seconds
         while len(_quiet_turns) > _DELIVERED_TURNS_CAP:
             _quiet_turns.popitem(last=False)
 
@@ -22935,6 +22966,11 @@ async def run_bot(
         decode ran under; one under a claim that ended here says nothing."""
         if client_turn_id is None or _of_an_ended_claim(client_turn_id, claim_token):
             return None
+        if (
+            capture_modes.get(client_turn_id) == "manual"
+            and _quiet_turns.get(client_turn_id, 0.0) >= _MEANT_HOLD_S
+        ):
+            del _quiet_turns[client_turn_id]
         outcome = await _settle_accepted_intake(
             client_turn_id, "unheard", claim_token, quality="empty",
         )
@@ -23231,6 +23267,7 @@ async def run_bot(
                 claim_is_current=_claim_is_current,
                 on_decode_started=_a_decode_started,
                 on_reply_ingress=_bind_retry_to_stt,
+                capture_mode_of=capture_modes.get,
             )
         )
     )
