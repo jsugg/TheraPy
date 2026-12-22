@@ -218,6 +218,8 @@ def _assert_turn_whole(
     sealed_report: dict[str, object] | None,
     label: str,
     evidence: str,
+    *,
+    opens_microphone: bool = False,
 ) -> tuple[int, int]:
     first, last, unbroken = ramp_span(pcm)
     assert first > 0, f"{label} had no ramp audio: {evidence}"
@@ -232,8 +234,10 @@ def _assert_turn_whole(
         assert last >= release_idx - _WORKLET_BATCH_SAMPLES, f"{label} lost tail on worklet: {evidence}"
     else:
         assert unbroken is True, f"{label} has a hole: {evidence}"
-        # The ramp is 1-based. The first sample after a press at N is N + 1.
-        assert first <= press_idx + 1, f"{label} lost audio after press: {evidence}"
+        # The ramp is 1-based. The first sample after a press at N is N + 1. A press that opens
+        # the microphone hears it from the next frame on.
+        opening = FRAME_SAMPLES if opens_microphone else 0
+        assert first <= press_idx + 1 + opening, f"{label} lost audio after press: {evidence}"
         assert sealed_report is not None, f"{label} missing sealed report: {evidence}"
         assert last >= release_idx, f"{label} lost audio before release: {evidence}"
         assert last <= release_idx + MARGIN_SAMPLES + FRAME_SAMPLES, (
@@ -409,6 +413,7 @@ def test_quick_repress_50ms_after_release_sends_both_turns_whole(app: AppHarness
         sealed[0] if len(sealed) > 0 else None,
         "turn 1",
         evidence,
+        opens_microphone=True,
     )
     first2, _ = _assert_turn_whole(
         kind,

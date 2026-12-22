@@ -208,7 +208,7 @@ def test_a_press_on_a_live_graph_starts_recording_before_anything_else_runs(
     app.drive("connected")
     app.page.wait_for_function(
         "() => captureNode !== null && captureSource !== null"
-        " && captureStreamMode === 'idle'",
+        " && captureStreamMode === 'idle' && voiceCaptureWasLive",
         timeout=8000,
     )
     observed = cast(
