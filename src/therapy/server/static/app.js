@@ -8221,6 +8221,11 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       label: `${I18n.t("appLanguage")} · ${I18n.locale().toUpperCase()}`,
       description: I18n.t("appLanguageDesc"),
     },
+    {
+      id: "appearance",
+      label: I18n.t("appearance"),
+      value: I18n.t(window.Appearance.mode === "light" ? "appearanceLight" : "appearanceDark"),
+    },
     ...window.ConversationSettings.rows(I18n.t("menuGroupConversation")),
     { id: "crisis", label: I18n.t("crisisResources") },
     {
@@ -8279,6 +8284,7 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
   if (choice === "crisis") { await launch("crisis", () => openCrisisResources()); return; }
   if (choice === "language") { await launch("language", openLanguageSheet, { isSubSheet: true }); return; }
   if (choice === "interface") { await launch("interface", openInterfaceLanguageSheet, { isSubSheet: true }); return; }
+  if (choice === "appearance") { await launch("appearance", openAppearanceSheet, { isSubSheet: true }); return; }
   if (choice === "sound") { await launch("sound", openRecordingSoundSheet, { isSubSheet: true }); return; }
   if (choice === "seasonal-portraits") {
     await launch("seasonal-portraits", openSeasonalPortraitsSheet, { isSubSheet: true });
@@ -8428,6 +8434,20 @@ async function openInterfaceLanguageSheet() {
   });
   if (outcome !== "selected" || choice === null) return outcome;
   I18n.setLocale(choice);
+  return outcome;
+}
+
+async function openAppearanceSheet() {
+  const current = window.Appearance.mode;
+  const { choice, outcome } = await openMoreSubSheet({
+    title: I18n.t("appearance"),
+    options: [
+      { id: "light", label: I18n.t("appearanceLight"), selected: current === "light" },
+      { id: "dark", label: I18n.t("appearanceDark"), selected: current === "dark" },
+    ],
+    cancelLabel: I18n.t("cancel"),
+  });
+  if (outcome === "selected" && choice !== null) window.Appearance.mode = choice;
   return outcome;
 }
 

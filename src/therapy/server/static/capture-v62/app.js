@@ -9461,6 +9461,12 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       group: app,
     },
     {
+      id: "appearance",
+      label: I18n.t("appearance"),
+      value: I18n.t(window.Appearance.mode === "light" ? "appearanceLight" : "appearanceDark"),
+      group: app,
+    },
+    {
       id: "debug",
       label: I18n.t("debugNotices"),
       value: I18n.t(voiceDebugOn() ? "soundOn" : "soundOff"),
@@ -9552,6 +9558,7 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
   if (choice === "language") { await launch("language", openLanguageSheet, { isSubSheet: true }); return; }
   if (choice === "style") { await launch("style", openConversationStyleSheet, { isSubSheet: true }); return; }
   if (choice === "interface") { await launch("interface", openInterfaceLanguageSheet, { isSubSheet: true }); return; }
+  if (choice === "appearance") { await launch("appearance", openAppearanceSheet, { isSubSheet: true }); return; }
   if (choice === "sound") { await launch("sound", openRecordingSoundSheet, { isSubSheet: true }); return; }
   if (choice === "haptic") { await launch("haptic", openRecordingHapticSheet, { isSubSheet: true }); return; }
   if (choice === "debug") { await launch("debug", openDebugNoticesSheet, { isSubSheet: true }); return; }
@@ -9749,6 +9756,20 @@ async function openInterfaceLanguageSheet() {
   });
   if (outcome !== "selected" || choice === null) return outcome;
   I18n.setLocale(choice);
+  return outcome;
+}
+
+async function openAppearanceSheet() {
+  const current = window.Appearance.mode;
+  const { choice, outcome } = await openMoreSubSheet({
+    title: I18n.t("appearance"),
+    options: [
+      { id: "light", label: I18n.t("appearanceLight"), selected: current === "light" },
+      { id: "dark", label: I18n.t("appearanceDark"), selected: current === "dark" },
+    ],
+    cancelLabel: I18n.t("cancel"),
+  });
+  if (outcome === "selected" && choice !== null) window.Appearance.mode = choice;
   return outcome;
 }
 

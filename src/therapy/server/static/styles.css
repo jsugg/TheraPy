@@ -349,7 +349,6 @@ body {
   font: inherit;
   font-size: max(16px, 1rem);
   box-shadow: none;
-  color-scheme: dark;
 }
 .workspace textarea { min-height: 5.5rem; resize: vertical; }
 .claim-inline-editor { display: grid; gap: 0.75rem; }
@@ -457,6 +456,7 @@ button.confirm:hover { border-color: var(--positive); }
   border-radius: 0.75rem;
 }
 .graph-mark { cursor: pointer; }
+:root[data-theme="light"] .graph-mark image { filter: url("#light-mark"); }
 /* Lines are decoration. They radiate from the centre, so leaving them hit-
    testable puts an invisible wall over the centre mark — the only way back
    out of a drilled-in type. */
@@ -572,7 +572,6 @@ button.confirm:hover { border-color: var(--positive); }
   color: var(--text-hi);
   font: inherit;
   font-size: max(16px, 1rem);
-  color-scheme: dark;
 }
 #crisis-country:disabled { opacity: .6; }
 /* The app's chevron, clear of the border, instead of the browser's arrow. */
@@ -580,7 +579,7 @@ button.confirm:hover { border-color: var(--positive); }
 #crisis-country {
   appearance: none;
   padding-inline-end: 2.25rem;
-  background: var(--ink-200) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23A7B4B1' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right .8rem center / 1.125rem;
+  background: var(--ink-200) var(--select-arrow) no-repeat right .8rem center / 1.125rem;
 }
 #model-detail h2, #crisis-resources h2 { margin: .35rem 0 .75rem; font: 500 var(--t-title)/1.25 var(--font-display); }
 #crisis-resources .dialog-head h2 {
@@ -1476,6 +1475,7 @@ button.primary {
 }
 
 button.toggle[aria-pressed="false"] { opacity: 0.44; }
+:root[data-theme="light"] button.toggle[aria-pressed="false"] { opacity: 0.52; }
 #send { background: var(--accent); color: #fff; }
 
 .send-button {
@@ -1965,7 +1965,7 @@ html.sessions-open { overflow: hidden; }
   padding-top: var(--safe-t);
   border-right: 1px solid var(--ink-300);
   background: var(--ink-000);
-  box-shadow: 0.125rem 0 1.875rem rgb(0 0 0 / 0.52);
+  box-shadow: 0.125rem 0 1.875rem rgb(0 0 0 / calc(0.52 * var(--shade)));
   transform: translateX(-102%);
   transition: transform var(--dur) var(--ease);
 }
@@ -2253,7 +2253,7 @@ html.sessions-open { overflow: hidden; }
      spends the screen's one accent. Emphasis, not fluorescence. */
   padding: 0 0.15rem;
   border-radius: 0.1875rem;
-  background: var(--accent-dim);
+  background: var(--accent-soft);
   color: var(--text-hi);
 }
 /* A straight bar inside the rounded card, not an inset shadow that bends round it. */
@@ -2481,7 +2481,7 @@ html.sheet-open { overflow: hidden; }
   border-radius: 1.375rem 1.375rem 0 0;
   background: var(--ink-100);
   color: var(--text-hi);
-  box-shadow: 0 -0.75rem 2.5rem rgb(0 0 0 / 0.55);
+  box-shadow: 0 -0.75rem 2.5rem rgb(0 0 0 / calc(0.55 * var(--shade)));
   transform: translateY(102%);
   transition: transform var(--dur) var(--ease);
   touch-action: pan-y;
@@ -2672,6 +2672,9 @@ html.sheet-open { overflow: hidden; }
     box-shadow: inset 0 0 0 1px var(--accent);
   }
   .msg.user .voice-wave .play-button:hover:not(:disabled) { background: var(--ink-400); }
+  :root[data-theme="light"] .msg.user .voice-wave .play-button:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--ink-400) 40%, var(--ink-300));
+  }
 }
 
 .toast {
@@ -2690,7 +2693,7 @@ html.sheet-open { overflow: hidden; }
   padding: 0.8125rem 0.9375rem;
   border-radius: 0.875rem;
   background: var(--ink-300);
-  box-shadow: var(--edge-2), 0 0.625rem 1.875rem rgb(0 0 0 / 0.5);
+  box-shadow: var(--edge-2), 0 0.625rem 1.875rem rgb(0 0 0 / calc(0.5 * var(--shade)));
   opacity: 0;
   pointer-events: none;
   transform: translateY(140%);
@@ -3063,7 +3066,7 @@ html.focus-active {
   border-radius: 1.375rem 1.375rem 0 0;
   background: var(--ink-100);
   color: var(--text-hi);
-  box-shadow: 0 -0.75rem 2.5rem rgb(0 0 0 / 0.55);
+  box-shadow: 0 -0.75rem 2.5rem rgb(0 0 0 / calc(0.55 * var(--shade)));
 }
 .owner-accounts::backdrop { background: rgb(0 0 0 / 0.55); }
 @media (min-width: 40rem) {
