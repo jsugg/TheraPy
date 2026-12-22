@@ -91,8 +91,9 @@ def test_each_dog_picture_matches_the_cat_picture_it_replaces(persona: str, seas
     with Image.open(cat) as before, Image.open(dog) as after:
         assert (after.format, after.size, after.mode) == (before.format, before.size, before.mode)
         for corner in ((0, 0), (after.width - 1, 0)):
-            pairs = zip(before.convert("RGB").getpixel(corner), after.convert("RGB").getpixel(corner), strict=True)
-            assert all(abs(a - b) <= 6 for a, b in pairs), corner
+            box = (*corner, corner[0] + 1, corner[1] + 1)
+            edges = ImageChops.difference(before.convert("RGB").crop(box), after.convert("RGB").crop(box))
+            assert max(ImageStat.Stat(edges).mean) <= 6, corner
     assert abs(dog.stat().st_size - cat.stat().st_size) < 1500
     shell = (STATIC / "sw.js").read_text().split("const SHELL = [", 1)[1].split("];", 1)[0]
     assert f'"/avatars/{persona}/{dog.name}"' in shell
@@ -228,8 +229,9 @@ def _solid(colour: tuple[int, int, int]) -> bytes:
 
 def _painted(page: Page, colour: tuple[int, int, int]) -> bool:
     shot = Image.open(BytesIO(page.screenshot())).convert("RGB")
-    colours = shot.getcolors(shot.width * shot.height) or []
-    return any(all(abs(a - b) < 40 for a, b in zip(seen, colour, strict=True)) for _, seen in colours)
+    apart = ImageChops.difference(shot, Image.new("RGB", shot.size, colour))
+    red, green, blue = (channel.point([255] * 40 + [0] * 216) for channel in apart.split())
+    return ImageChops.darker(ImageChops.darker(red, green), blue).getbbox() is not None
 
 
 @pytest.mark.parametrize(
@@ -286,10 +288,11 @@ def test_the_installed_app_shows_the_chosen_animal_offline(
     _unlock(page)
     wait_for_client(page)
     # The server has none of these pictures any more: they can only come from the installed app.
-    origin.releases = tuple(
+    first, second = (
         replace(shell, assets={path: asset for path, asset in shell.assets.items() if "/portrait" not in path})
         for shell in origin.releases
     )
+    origin.releases = (first, second)
     # Playwright's WebKit cuts a page off from its service worker too.
     if phone.browser is not None and phone.browser.browser_type.name == "chromium":
         phone.set_offline(True)
