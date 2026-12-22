@@ -260,7 +260,9 @@ def test_a_press_before_the_worker_is_ready_waits_for_it_and_then_loses_nothing(
         app.page.add_init_script(_EXACT_RAMP_CONTEXT)
     # Whether anything is lost is the property: on the worklet the ramp plays in the capture context.
     _open(app, in_capture_context=kind == "worklet")
-    _live(app, kind)
+    # The worklet keeps 2.3 s of sound for a worker that is not there yet.
+    _live(app, kind, microphone_delivers=False)
+    _spy_on_retained_drafts(app)
     _hold(app)
     app.page.wait_for_function("() => captureGraph.ledger.waitingForMicrophone", timeout=_WAIT_MS)
     app.page.get_by_text("Starting microphone…").wait_for(state="visible", timeout=_WAIT_MS)
@@ -278,8 +280,9 @@ def test_a_press_before_the_worker_is_ready_waits_for_it_and_then_loses_nothing(
     _release(app)
     _wait_for_phase(app, "end")
 
-    (turn,) = _turns(app).values()
-    _assert_whole_ramp(turn, 0, _RAMP)
+    turns = _turns(app)
+    assert len(turns) == 1, [(draft["disposition"], draft["reason"]) for draft in _retained_drafts(app)]
+    _assert_whole_ramp(next(iter(turns.values())), 0, _RAMP)
 
 
 @pytest.mark.parametrize("kind", CAPTURE_KIND_PARAMS)

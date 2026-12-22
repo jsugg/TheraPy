@@ -298,8 +298,8 @@ def decode_speech_band(samples: list[int]) -> list[int]:
     return [-abs(sample) if sample == speech_band_sample(abs(sample)) else abs(sample) for sample in samples]
 
 
-def go_live(app: AppHarness, kind: str = "mstp") -> None:
-    app.start_conversation()
+def go_live(app: AppHarness, kind: str = "mstp", *, microphone_delivers: bool = True) -> None:
+    app.start_conversation(microphone_delivers=microphone_delivers)
     app.open_channel()
     app.drive("connected")
     app.page.wait_for_function(

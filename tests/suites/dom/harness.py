@@ -779,7 +779,7 @@ class AppHarness:
             timeout=8000,
         )
 
-    def start_conversation(self) -> None:
+    def start_conversation(self, *, microphone_delivers: bool = True) -> None:
         """Take the client from idle to a live conversation, and wait for it.
 
         Returning before `connect()` resolves would leave the peer half-built,
@@ -794,6 +794,8 @@ class AppHarness:
         # A press before the microphone's first sound waits for it and owns nothing said meanwhile,
         # so a test that presses next would pass or fail by the speed of the machine. A test that
         # starves the microphone goes on without it.
+        if not microphone_delivers:
+            return
         with suppress(PlaywrightTimeoutError):
             self.page.wait_for_function(
                 "() => typeof voiceCaptureWasLive === 'undefined' || voiceCaptureWasLive || !micTrack",
