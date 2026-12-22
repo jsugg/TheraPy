@@ -23,6 +23,13 @@ In hands-free, a sound 26 dB below the person's own messages was transcribed, sh
 
 The browser keeps the list's scroll position while the drawer is closed. After someone had read down the older conversations, the next opening started there and left the active card above the visible rows. Tapping that card and opening the list again showed it, because finding it had scrolled the list back up. A conversation begun since the last opening was also missing after a return from the background, until the server answered. Earlier tests asked whether the row, Active and End were in the page, used lists too short to scroll, or tapped End through a tool that scrolls it into view first. In `test_the_list_opens_at_the_current_conversation.py` drag the list to its end, close it, start a conversation and read every painted frame of the next two openings at 320 to 414 px. Repeat with the answer held, with the reader scrolling before it lands, with the current conversation 40 rows down, and in the docked list. Review any list after an earlier visit left it scrolled, by where the row sits inside the visible area and not by whether it exists. Before calling it fixed, repeat the reported steps against a running server in one browser profile, first on the unfixed code.
 
+## 2026-12-22 — A chosen reply language was lost in the update
+
+Choices moved from the device to the account, and the new version deleted the old ones on its first load without copying them. In `test_transcript_cache.py` and `test_language_ui.py` start with the storage of the previous version, load before and after the account is known, and check the choice, the dismissed note and the archived conversations. Repeat with accounts off, a newer choice, and a second account after sign-out. Review every renamed or moved storage key against a device that holds the old one.
+
+## 2026-12-22 — The first message was answered in English
+
+The recogniser tagged a short Portuguese greeting as Italian. A message tagged as a language the app does not speak was left out of the choice, so the English default stood and the model was told to reply in English. In `test_first_message_language.py` read the instruction the model gets for short greetings in three languages, spoken with a right and a wrong tag, typed, and answered after a dropped connection, with earlier conversations in other languages in view. In `test_scribe_stt.py` check the stored tag, including speech that really is in another language. Review the first turn of a conversation with wrong recogniser tags, not only the text.
 ## 2026-12-22 — Recording after the button was let go
 
 Unlocking the app reopens the microphone. A press and release that finished before it was back had no place on the clock, so on Safari and Firefox the next 8 to 11 seconds were recorded and sent as that message. On Chrome a button still held lost its message. In `test_a_hold_released_before_the_microphone_returns_records_nothing.py` delay the microphone after an unlock and compare the sent samples with what was said before and after the release, on both capture paths. Review every press against a microphone that arrives later than the release.
@@ -46,9 +53,6 @@ Only one HTTP responder removed an answer marker. Native voice deltas could reac
 ## 2026-12-21 — Consecutive recordings and abandoned reconnects
 
 In `capture_native_source_marker.mjs`, stall the reader across a release and a second press. Compare both published recordings sample for sample with the input. In `test_a_re_press_while_a_turn_is_stopping_keeps_both_whole.py`, check the transmitted audio and the retained draft across cancellation and hang-up. Abandon a reconnect on both capture paths. Watch the original track, its clones and the worker through the pending stop. Repeat with a held button and with hands-free listening enabled to verify that deliberate input survives.
-## 2026-12-22 — The first message was answered in English
-
-The recogniser tagged a short Portuguese greeting as Italian. A message tagged as a language the app does not speak was left out of the choice, so the English default stood and the model was told to reply in English. In `test_first_message_language.py` read the instruction the model gets for short greetings in three languages, spoken with a right and a wrong tag, typed, and answered after a dropped connection, with earlier conversations in other languages in view. In `test_scribe_stt.py` check the stored tag, including speech that really is in another language. Review the first turn of a conversation with wrong recogniser tags, not only the text.
 
 ## 2026-12-21 — English memories in a translated workspace
 
