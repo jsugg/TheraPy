@@ -84,6 +84,7 @@ from fastapi import (
     FastAPI,
     File,
     Form,
+    Header,
     HTTPException,
     Query,
     Request,
@@ -102,7 +103,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, StrictFloat
 from starlette import formparsers
 from starlette.background import BackgroundTask
-from starlette.datastructures import Headers
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect
@@ -150,6 +151,7 @@ from therapy.extensions import (
     ExtensionAsset,
     ExtensionPushType,
     ExtensionRouteDescriptor,
+    MemorySearchSetting,
     ReadingComfort,
     VoiceTiming,
     get_extensions,
@@ -160,7 +162,7 @@ from therapy.extensions import (
     tts_route_resolvers,
     worker_policies,
 )
-from therapy.inference_routing import canonical_account_id
+from therapy.inference_routing import canonical_account_id, chat_provider
 from therapy.lifecycle import (
     account_erase_operation,
     begin_operation,
@@ -1971,6 +1973,11 @@ class _ApiRequestEventMiddleware:
             nonlocal status
             if message["type"] == "http.response.start":
                 status = int(message["status"])
+                if method in ("GET", "HEAD"):
+                    headers = MutableHeaders(scope=message)
+                    # A route that states its own rule serves something public on purpose.
+                    if "cache-control" not in headers:
+                        headers["cache-control"] = "private, no-store"
                 if trace_id is not None:
                     stamp_offer("response_started", trace=trace_id)
                     message["headers"] = [
@@ -3463,8 +3470,15 @@ def ice_config() -> dict[str, object]:
     }
 
 
-@app.get("/api/resumable")
-def resumable() -> dict[str, object]:
+def _transcript_account(request: Request) -> None:
+    expected = request.headers.get("X-Therapy-Account")
+    account = current_account.get()
+    if expected is not None and expected != (account.account_id if account else "local"):
+        raise HTTPException(status_code=403, detail="Conversation belongs to a different account")
+
+
+@app.get("/api/resumable", dependencies=[Depends(_transcript_account)])
+def resumable(x_therapy_tail: Annotated[str | None, Header()] = None) -> dict[str, object]:
     """Whether connecting now would resume a session.
 
     The client labels its connect button accordingly — "Resume" must not
@@ -3473,7 +3487,16 @@ def resumable() -> dict[str, object]:
     """
     from therapy.observability.telemetry import record_metric
 
-    candidate = _store().resume_candidate(resume_window_secs())
+    store = _store()
+    with store.read_snapshot():
+        candidate = store.resume_candidate(resume_window_secs())
+        result: dict[str, object] = {"session_id": candidate}
+        if x_therapy_tail is not None:
+            active, previous = store.landing_sessions()
+            result["previous"] = previous
+            result["landing"] = (
+                _session_read(store, active, tail=x_therapy_tail) if active is not None else None
+            )
     record_metric(
         "therapy_voice_signal_total",
         1,
@@ -3482,7 +3505,7 @@ def resumable() -> dict[str, object]:
             "outcome": "resumable" if candidate else "none",
         },
     )
-    return {"session_id": candidate}
+    return result
 
 
 def _session_summary(
@@ -3590,12 +3613,14 @@ def _session_cursor(cursor: str | None) -> tuple[str, int, int] | None:
     return parts[0], turn, ordinal
 
 
-@app.get("/api/sessions/{session_id}")
+@app.get("/api/sessions/{session_id}", dependencies=[Depends(_transcript_account)])
 def session_detail(
     session_id: str,
     after: str | None = None,
     turn: Annotated[list[int] | None, Query()] = None,
     intake: Annotated[list[str] | None, Query()] = None,
+    before: Annotated[int | None, Query(ge=1, le=_SQLITE_INTEGER_MAX)] = None,
+    x_therapy_tail: Annotated[str | None, Header()] = None,
 ) -> dict[str, object]:
     """Return the session, ordered turns and durable intakes from one WAL view.
 
@@ -3606,38 +3631,60 @@ def session_detail(
     rows this session no longer holds, or from another generation, gets the full read.
     """
     store = _store()
+    if after and (before is not None or x_therapy_tail is not None):
+        raise HTTPException(status_code=422, detail="A delta cannot also request a history page")
+    with store.read_snapshot():
+        return _session_read(store, session_id, after, turn, intake, before, x_therapy_tail)
+
+
+def _session_read(
+    store: MemoryStore,
+    session_id: str,
+    after: str | None = None,
+    turn: list[int] | None = None,
+    intake: list[str] | None = None,
+    before: int | None = None,
+    tail: str | None = None,
+) -> dict[str, object]:
     named_turns = turn or []
     named_intakes = intake or []
     since = _session_cursor(after)
     if len(named_turns) > _SESSION_DELTA_NAMED_MAX or len(named_intakes) > _SESSION_DELTA_NAMED_MAX:
         since = None
-    # One keyed read; fetching every session to filter in Python paid the full
-    # list query on every transcript view.
-    with store.read_snapshot():
-        # The fence wins over a row beside it (an archive an older build installed).
-        if store.session_deleted(session_id):
-            raise HTTPException(status_code=404, detail="Session deleted")
-        session = store.session(session_id)
-        if session is None:
-            raise HTTPException(status_code=404, detail="Session not found")
-        generation = store.transcript_generation()
-        if since is not None and (
-            since[0] != generation or not store.holds_conversation_marks(session_id, since[1], since[2])
-        ):
-            since = None
-        if since is None:
-            stored_turns = store.session_transcript(session_id)
-            intakes = store.session_voice_intakes(session_id)
-        else:
-            intakes = store.session_voice_intakes(session_id, after=since[2], naming=named_intakes)
-            replies = [
-                cast(int, item["assistant_turn_id"]) for item in intakes if "assistant_turn_id" in item
-            ]
-            stored_turns = store.session_transcript(
-                session_id, after=since[1], naming=[*named_turns, *replies],
-            )
-        last_turn, last_intake = store.conversation_marks(session_id)
-        watermark = store.publication_watermark(session_id)
+    # The fence wins over a row beside it (an archive an older build installed).
+    if store.session_deleted(session_id):
+        raise HTTPException(status_code=404, detail="Session deleted")
+    session = store.session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    generation = store.transcript_generation()
+    if since is not None and (
+        since[0] != generation or not store.holds_conversation_marks(session_id, since[1], since[2])
+    ):
+        since = None
+    last_turn, last_intake = store.conversation_marks(session_id)
+    has_older = False
+    paged = tail is not None or before is not None
+    if paged:
+        stored_turns = store.session_transcript(session_id, limit=SESSION_STATE_LIMIT + 1, before=before)
+        has_older = len(stored_turns) > SESSION_STATE_LIMIT
+        stored_turns = stored_turns[-SESSION_STATE_LIMIT:]
+        # Keep unresolved recordings even when their words fall outside the page.
+        intakes = [] if before is not None else store.session_voice_intakes(
+            session_id, after=max(0, last_intake - SESSION_STATE_LIMIT),
+        )
+    elif since is None:
+        stored_turns = store.session_transcript(session_id)
+        intakes = store.session_voice_intakes(session_id)
+    else:
+        intakes = store.session_voice_intakes(session_id, after=since[2], naming=named_intakes)
+        replies = [
+            cast(int, item["assistant_turn_id"]) for item in intakes if "assistant_turn_id" in item
+        ]
+        stored_turns = store.session_transcript(
+            session_id, after=since[1], naming=[*named_turns, *replies],
+        )
+    watermark = store.publication_watermark(session_id)
     turns = _client_turns(stored_turns)
     account = current_account.get()
     safety_turns = safety_action_turns(account.account_id if account else DEFAULT_ACCOUNT_ID, session_id)
@@ -3653,6 +3700,13 @@ def session_detail(
         "publication_watermark": watermark,
         "cursor": f"{generation}.{last_turn}.{last_intake}",
     }
+    if paged:
+        detail["older_before"] = turns[0]["presentation_seq"] if has_older else None
+        if before is None and tail is not None:
+            digest = sha256(json.dumps([generation, session_id, turns], separators=(",", ":")).encode()).hexdigest()
+            detail["tail_digest"] = digest
+            if digest in tail.split(",", 3)[:3]:
+                del detail["turns"]
     if since is not None:
         detail["delta"] = True
     return detail
@@ -3726,6 +3780,9 @@ async def deliver_voice_turn(
             if not admitted:
                 _raise_destructive_operation()
             store = _store()
+            expected_generation = request.headers.get("X-Therapy-Owner-Generation")
+            if expected_generation is not None and expected_generation != store.transcript_generation():
+                raise HTTPException(status_code=412, detail="Recording belongs to an earlier archive")
             if existing and not store.has_session(session_id):
                 raise HTTPException(status_code=404, detail="Conversation not stored yet")
             record_capture_onset(store, session_id, turn_id, client_session_epoch_id, onset_mono_ms)
@@ -3867,7 +3924,7 @@ def merged_turn_audio(session_id: str, ids: str, request: Request) -> Response:
         raise HTTPException(status_code=422, detail="Unsupported audio archive") from failure
     if body is None:
         raise HTTPException(status_code=404, detail="No audio for these turns")
-    headers = {"Accept-Ranges": "bytes", "Cache-Control": "private, max-age=3600"}
+    headers = {"Accept-Ranges": "bytes", "Cache-Control": "private, no-store"}
     size = len(body)
     requested = re.fullmatch(r"bytes=(\d*)-(\d*)", request.headers.get("range", "").strip())
     if requested is None or requested.groups() == ("", ""):
@@ -4097,6 +4154,8 @@ def graph(
     source: str | None = None,
 ) -> dict[str, object]:
     """Return filterable graph data and the durable review queue."""
+    from therapy.knowledge.translation import statement_language
+
     model = _model()
     try:
         nodes = model.nodes(type_=node_type, status=status)
@@ -4112,8 +4171,8 @@ def graph(
     insights.sync_proposals()
     _read_rows("graph", len(nodes) + len(edges))
     return {
-        "nodes": nodes,
-        "edges": edges,
+        "nodes": [{**node, "statement_language": statement_language(node["statement"])} for node in nodes],
+        "edges": [{**edge, "statement_language": statement_language(edge["statement"])} for edge in edges],
         "boundaries": model.boundaries(),
         "pending_insights": insights.list(),
     }
@@ -4135,7 +4194,8 @@ async def translate_memory(body: MemoryTranslation) -> JSONResponse:
         raise HTTPException(status_code=503, detail="Translation unavailable") from None
     return JSONResponse(
         {"revision": revision, "translations": [
-            {"kind": item.kind, "id": item.id, "statement": text}
+            {"kind": item.kind, "id": item.id, "statement": text or item.statement,
+             **({} if text else {"original": True})}
             for item, text in zip(body.items, translated, strict=True)
         ]},
         headers={"Cache-Control": "no-store"},
@@ -6291,6 +6351,7 @@ def _preferences(store: MemoryStore | None = None) -> dict[str, object]:
         "voice_timing": timing,
         "voice_speed": speed,
         "reading_comfort": comfort,
+        "memory_search": "on" if store.get_memory_search() else "off",
     }
 
 
@@ -6300,6 +6361,7 @@ class AccessibilityPreferencesPatch(BaseModel):
     voice_timing: VoiceTiming | None = None
     voice_speed: StrictFloat | None = None
     reading_comfort: ReadingComfort | None = None
+    memory_search: MemorySearchSetting | None = None
 
 
 @app.patch("/api/preferences")
@@ -6307,11 +6369,18 @@ def set_accessibility_preferences(body: AccessibilityPreferencesPatch) -> dict[s
     try:
         _store().set_accessibility_preferences(
             voice_timing=body.voice_timing, voice_speed=body.voice_speed,
-            reading_comfort=body.reading_comfort,
+            reading_comfort=body.reading_comfort, memory_search=body.memory_search,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return preferences()
+
+
+def _supported(store: MemoryStore, owner: str) -> dict[str, object]:
+    return {
+        "tts_speed_supported": _speech_speed_supported(store, owner),
+        "memory_search_supported": chat_provider(store.data_dir) == "anthropic",
+    }
 
 
 def _speech_speed_supported(store: MemoryStore, owner: str) -> bool:
@@ -6327,17 +6396,17 @@ def preferences() -> dict[str, object]:
     account = current_account.get()
     owner = account.account_id if account else DEFAULT_ACCOUNT_ID
     if not hooks:
-        return {**_preferences(store), "tts_speed_supported": _speech_speed_supported(store, owner)}
+        return {**_preferences(store), **_supported(store, owner)}
     with store.read_snapshot():
         result = _preferences(store)
         saved = store.saved_preference_keys()
+    result.update(_supported(store, owner))
     for hook in hooks:
         defaults = hook(owner) or {}
         result.update({
             key: value for key, value in defaults.items()
             if key not in saved and key not in {"styles", "conversation_style_user_set"}
         })
-    result["tts_speed_supported"] = _speech_speed_supported(store, owner)
     return result
 
 
@@ -6348,7 +6417,7 @@ def set_conversation_style(body: ConversationStylePut) -> dict[str, object]:
     store.set_conversation_style(body.style)
     account = current_account.get()
     owner = account.account_id if account else DEFAULT_ACCOUNT_ID
-    return {**_preferences(store), "tts_speed_supported": _speech_speed_supported(store, owner)}
+    return {**_preferences(store), **_supported(store, owner)}
 
 
 @app.get("/api/crisis-resources")

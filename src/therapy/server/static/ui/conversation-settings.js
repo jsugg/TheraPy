@@ -5,15 +5,21 @@
     voice_timing: { quick: "voiceQuick", normal: "voiceNormal", patient: "voicePatient", extra_patient: "voiceExtraPatient" },
     voice_speed: { "0.85": "voiceSlow", "1": "voiceNormal", "1.15": "voiceFast" },
     reading_comfort: { normal: "voiceNormal", spacious: "readingSpacious" },
+    memory_search: { off: "soundOff", on: "soundOn" },
   };
   const controls = [
     { id: "voice", field: "voice_timing", label: "voiceTiming", description: "voiceTimingDesc" },
     { id: "voice-speed", field: "voice_speed", label: "voiceSpeed" },
     { id: "reading-comfort", field: "reading_comfort", label: "readingComfort" },
+    { id: "memory-search", field: "memory_search", label: "memorySearch", description: "memorySearchDesc" },
   ];
+  const FIXED = {
+    voice_speed: { value: "voiceNormal", description: "voiceSpeedUnavailable" },
+    memory_search: { value: "soundOff", description: "memorySearchUnavailable" },
+  };
   const extensions = new Map();
-  let preferences = { voice_speed: 1, reading_comfort: "normal" };
-  let speedSupported = true;
+  let preferences = { voice_speed: 1, reading_comfort: "normal", memory_search: "off" };
+  const supported = { voice_speed: true, memory_search: true };
   let revision = 0;
 
   // Navigation stack and browser history controller for the More menu.
@@ -453,7 +459,8 @@
     for (const [field, labels] of Object.entries(LABELS)) {
       if (Object.hasOwn(labels, data[field])) preferences[field] = data[field];
     }
-    if (typeof data.tts_speed_supported === "boolean") speedSupported = data.tts_speed_supported;
+    if (typeof data.tts_speed_supported === "boolean") supported.voice_speed = data.tts_speed_supported;
+    if (typeof data.memory_search_supported === "boolean") supported.memory_search = data.memory_search_supported;
     if (preferences.voice_timing && window.VoiceDock?.endpoint() !== preferences.voice_timing) {
       window.VoiceDock?.setEndpoint(preferences.voice_timing);
     }
@@ -473,10 +480,10 @@
 
   function rows(group) {
     return controls.map(({ id, field, label, description }) => {
-      if (field === "voice_speed" && !speedSupported) {
+      if (supported[field] === false) {
         return {
-          id, group, label: I18n.t(label), description: I18n.t("voiceSpeedUnavailable"),
-          value: I18n.t("voiceNormal"), disabled: true,
+          id, group, label: I18n.t(label), description: I18n.t(FIXED[field].description),
+          value: I18n.t(FIXED[field].value), disabled: true,
         };
       }
       return {
@@ -517,7 +524,7 @@
     const control = controls.find((entry) => entry.id === id);
     if (!control) return "cancel";
     const { field, label, description } = control;
-    if (field === "voice_speed" && !speedSupported) return "back";
+    if (supported[field] === false) return "back";
     const current = String(selected(field));
     const { choice, outcome } = await openSectionSheet({
       title: I18n.t(label),
@@ -530,7 +537,7 @@
     });
     if (outcome !== "selected" || choice === null) return outcome;
     if (choice === current) return "selected";
-    if (field === "voice_speed" && !speedSupported) return "selected";
+    if (supported[field] === false) return "selected";
     const version = ++revision;
     try {
       const value = field === "voice_speed" ? Number(choice) : choice;

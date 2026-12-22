@@ -132,6 +132,10 @@ def test_a_failed_sign_in_says_why(static_page: Page, error: str) -> None:
 
 def test_with_accounts_off_the_app_makes_no_account_request(app: AppHarness) -> None:
     """The shipped page is today's: it neither loads the gate nor asks about accounts."""
+    app.api["/api/preferences"] = {"conversation_style": "standard"}
+    app.page.wait_for_load_state("networkidle")
+    start = len(app.console_messages)
+    app.reopen()
     app.page.wait_for_load_state("networkidle")
 
     loaded = app.page.evaluate(
@@ -146,5 +150,5 @@ def test_with_accounts_off_the_app_makes_no_account_request(app: AppHarness) -> 
     # are the page's at base too; any other failed load would be new.
     failed = [path for path, status in loaded if status >= 400]
     assert failed == ["/api/sessions"]
-    errors = [m for m in app.console_messages if m["type"] == "error"]
+    errors = [m for m in app.console_messages[start:] if m["type"] == "error"]
     assert len(errors) == len(failed)

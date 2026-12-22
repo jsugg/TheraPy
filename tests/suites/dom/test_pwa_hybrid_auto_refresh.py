@@ -27,7 +27,10 @@ WORKER = """
   let version = current;
   const controller = {
     postMessage(message, [port]) {
-      if (message.type === 'sw_version') port.postMessage({version});
+      if (message.type === 'sw_version') {
+        probe.currentPage = message.pageVersion;
+        port.postMessage({version});
+      }
     },
   };
   const sw = Object.assign(new EventTarget(), {
@@ -48,9 +51,11 @@ WORKER = """
     checks: 0,
     registration: Object.assign(new EventTarget(), {update: async () => { probe.checks += 1; }}),
     install(next) {
+      probe.currentPage = null;
       const worker = Object.assign(new EventTarget(), {
         state: 'installing',
         postMessage(message, [port]) {
+          if (!("firstWaitingPage" in probe)) probe.firstWaitingPage = probe.currentPage;
           if (message.type === 'sw_version') port.postMessage({version: next});
           if (message.type === 'SKIP_WAITING') {
             worker.state = 'activated';
@@ -261,6 +266,7 @@ def test_delayed_install_does_not_interrupt_a_turn_started_after_wake(update_app
     update_app.state("Turn.capture()")
     update_app.page.evaluate("next => updateFixture.install(next)", NEXT)
     expect(update_app.page.locator(UPDATE)).to_be_visible()
+    assert update_app.page.evaluate("updateFixture.firstWaitingPage") == CURRENT
     update_app.idle()
     assert update_app.calls == []
 

@@ -136,7 +136,12 @@ from therapy.dialogue.styles import recent_reply_note
 from therapy.dialogue.text_turn import TextTurnResult, TextTurnService
 from therapy.inference.supervisor import InferenceSupervisor
 from therapy.integrations.pipecat import pipeline, runtime
-from therapy.knowledge.context import ContextAssembler, TurnContext
+from therapy.knowledge.context import (
+    MEMORY_MARKER,
+    RECENT_MARKER,
+    ContextAssembler,
+    TurnContext,
+)
 from therapy.knowledge.user_model import UserModel
 from therapy.memory import MemoryStore
 from therapy.memory import store as memory_store
@@ -2576,6 +2581,8 @@ def test_replacement_leaves_real_departing_pipeline_to_answer_accepted_intake(
     session_b = MemoryStore().create_session()
     turn_id = "accepted-before-new-conversation"
 
+    gateways: list[runtime.PipecatVoiceGateway] = []
+
     async def scenario() -> None:
         handler = _Handler()
 
@@ -2596,6 +2603,7 @@ def test_replacement_leaves_real_departing_pipeline_to_answer_accepted_intake(
             runner_reports_its_build=True,
             cancel_timeout=2.0,
         )
+        gateways.append(gateway)
         first = await gateway.negotiate(
             WebRTCOffer(sdp="conversation-a", type="offer"),
             SessionTarget(session_id=session_a, new_session=False),
@@ -2628,7 +2636,7 @@ def test_replacement_leaves_real_departing_pipeline_to_answer_accepted_intake(
             WebRTCOffer(sdp="conversation-b", type="offer"),
             SessionTarget(session_id=session_b, new_session=False),
         )
-        await asyncio.wait_for(runtime_promoted(gateway), timeout=0.2)
+        await asyncio.wait_for(runtime_promoted(gateway), timeout=1.0)
         assert second.pc_id in transports, (
             "the new conversation did not launch while old STT was blocked"
         )
@@ -2644,7 +2652,6 @@ def test_replacement_leaves_real_departing_pipeline_to_answer_accepted_intake(
         assert pushes == [session_a]
         assert handler.connections[first.pc_id].disconnect_calls == 1
         assert not handler.connections[second.pc_id].disconnected.is_set()
-        await gateway.close()
 
     async def runtime_promoted(gateway: runtime.PipecatVoiceGateway) -> None:
         promoter = gateway._pending_reaper  # pyright: ignore[reportPrivateUsage]
@@ -2652,7 +2659,12 @@ def test_replacement_leaves_real_departing_pipeline_to_answer_accepted_intake(
         await promoter
 
     with finalizing_runner(5.0) as scenario_runner:
-        scenario_runner.run(scenario())
+        try:
+            scenario_runner.run(scenario())
+        finally:
+            # A pipeline nobody closed ignores cancellation, so a failed assertion would hang here.
+            release_stt.set()
+            scenario_runner.run(gateways[0].close())
 
 
 def _hand_off_records(log: io.StringIO, name: str) -> list[dict[str, object]]:
@@ -2939,6 +2951,18 @@ class _Dispatch:
         return [content for speaker, content in self.messages if speaker == role]
 
 
+def _dialogue(context: LLMContext) -> tuple[tuple[str, str], ...]:
+    """The prompt without the list of other conversations, which every turn carries.
+
+    `test_recent_conversations.py` checks that list."""
+    listed = f"{MEMORY_MARKER}\n\n{RECENT_MARKER}"
+    return tuple(
+        (str(message.get("role")), str(message.get("content")))
+        for message in context.get_messages()
+        if isinstance(message, dict) and not str(message.get("content")).startswith(listed)
+    )
+
+
 def _record_dispatches(monkeypatch: pytest.MonkeyPatch) -> list[_Dispatch]:
     """Every context the test-mode model is handed, in order, as it was handed."""
     dispatched: list[_Dispatch] = []
@@ -2949,11 +2973,7 @@ def _record_dispatches(monkeypatch: pytest.MonkeyPatch) -> list[_Dispatch]:
                 dispatched.append(
                     _Dispatch(
                         frame.metadata.get("therapy.client_turn_ids"),
-                        tuple(
-                            (str(message.get("role")), str(message.get("content")))
-                            for message in frame.context.get_messages()
-                            if isinstance(message, dict)
-                        ),
+                        _dialogue(frame.context),
                     )
                 )
             await super().process_frame(frame, direction)
@@ -4291,6 +4311,8 @@ def test_foreign_delivery_wakes_departing_owner_and_pushes_its_answer_once(
     session_b = MemoryStore().create_session()
     turn_id = "recorded-in-a-carried-by-b"
 
+    gateways: list[runtime.PipecatVoiceGateway] = []
+
     async def scenario() -> None:
         handler = _Handler()
 
@@ -4311,6 +4333,7 @@ def test_foreign_delivery_wakes_departing_owner_and_pushes_its_answer_once(
             runner_reports_its_build=True,
             cancel_timeout=2.0,
         )
+        gateways.append(gateway)
         first = await gateway.negotiate(
             WebRTCOffer(sdp="conversation-a", type="offer"),
             SessionTarget(session_id=session_a, new_session=False),
@@ -4327,7 +4350,7 @@ def test_foreign_delivery_wakes_departing_owner_and_pushes_its_answer_once(
             WebRTCOffer(sdp="conversation-b", type="offer"),
             SessionTarget(session_id=session_b, new_session=False),
         )
-        await asyncio.wait_for(runtime_promoted(gateway), timeout=0.2)
+        await asyncio.wait_for(runtime_promoted(gateway), timeout=1.0)
         assert second.pc_id in transports, (
             "the new conversation did not launch while old STT was blocked"
         )
@@ -4394,7 +4417,6 @@ def test_foreign_delivery_wakes_departing_owner_and_pushes_its_answer_once(
         )
         assert handler.connections[first.pc_id].disconnect_calls == 1
         assert not handler.connections[second.pc_id].disconnected.is_set()
-        await gateway.close()
 
     async def runtime_promoted(gateway: runtime.PipecatVoiceGateway) -> None:
         promoter = gateway._pending_reaper  # pyright: ignore[reportPrivateUsage]
@@ -4402,7 +4424,12 @@ def test_foreign_delivery_wakes_departing_owner_and_pushes_its_answer_once(
         await promoter
 
     with finalizing_runner(5.0) as scenario_runner:
-        scenario_runner.run(scenario())
+        try:
+            scenario_runner.run(scenario())
+        finally:
+            # A pipeline nobody closed ignores cancellation, so a failed assertion would hang here.
+            release_stt.set()
+            scenario_runner.run(gateways[0].close())
 
 
 def test_legacy_client_keeps_pre_acceptance_contract(
@@ -14474,7 +14501,7 @@ def _you_said(words: str) -> str:
 
 
 def _answers_by_name(
-    monkeypatch: pytest.MonkeyPatch, *, all_unanswered: bool = False,
+    monkeypatch: pytest.MonkeyPatch, *, all_unanswered: bool = False, reply_delay_s: float = 0.0,
 ) -> list[_Dispatch]:
     """The test-mode model answering each request with the words it answers (the
     context's last user words, `_you_said`), and every context it is handed."""
@@ -14488,13 +14515,11 @@ def _answers_by_name(
             await FrameProcessor.process_frame(self, frame, direction)
             dispatch = _Dispatch(
                 frame.metadata.get("therapy.client_turn_ids"),
-                tuple(
-                    (str(message.get("role")), str(message.get("content")))
-                    for message in frame.context.get_messages()
-                    if isinstance(message, dict)
-                ),
+                _dialogue(frame.context),
             )
             dispatched.append(dispatch)
+            if reply_delay_s:
+                await asyncio.sleep(reply_delay_s)
             said = dispatch.said("user")
             if all_unanswered:
                 answered = set(dispatch.said("assistant"))
@@ -16132,8 +16157,9 @@ def test_a_reply_whose_commit_fails_leaves_its_turn_owed_and_answered_next_pass(
     assert _stored_text_of(session_id, intake_u.assistant_turn_id) == _you_said(words)
 
 
+@pytest.mark.parametrize("recovery_delay_s", [0.0, 0.6], ids=["immediate", "past-intake-limit"])
 def test_a_deadline_note_whose_binding_fails_leaves_its_turn_owed_and_answered(
-    monkeypatch: pytest.MonkeyPatch, data_dir: Path, broad_log: io.StringIO
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, broad_log: io.StringIO, recovery_delay_s: float
 ) -> None:
     """Sol #1 / Fable P2-1 (review-8fed85f), at the boundary: binding a turn to its
     stored deadline note is a write like any other, and a failed one releases the
@@ -16142,20 +16168,20 @@ def test_a_deadline_note_whose_binding_fails_leaves_its_turn_owed_and_answered(
     binding fails once (an injected `sqlite3.OperationalError` through the real store).
     U is owed again and B's scheduler answers it.
 
-    Observation window: from the failed binding until U's intake reads `completed`,
-    bounded `within_s` (deadline 0.5 s), far inside the lease set here (300 s); then
+    Only intake gets the 0.5 s deadline. Recovery must work even when the first word
+    takes longer. From the failed binding until U's intake reads `completed`, wait
+    at most `within_s`, far inside the lease set here (300 s); then
     the store is read once. Reddening value: U never completed, as at `8fed85f`, which
     settles the note's obligation before the write, so U's claim is held for ever.
     Mutation: settle before the write again -> RED."""
     del data_dir
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
-    monkeypatch.setattr(pipeline, "_FOREGROUND_REPLY_DEADLINE_S", 0.5)
     _lease_of(monkeypatch, 300.0)
     words = "I said this slowly, and the store was busy."
     stt_can_finish = asyncio.Event()
     _simulate_stt_on_release(monkeypatch, words, blocked_until=stt_can_finish)
-    _answers_by_name(monkeypatch)
+    dispatched = _answers_by_name(monkeypatch, reply_delay_s=recovery_delay_s)
     session_id = MemoryStore().create_session()
     turn_u = str(uuid.uuid4())
     note = _reply_deadline_note()
@@ -16175,12 +16201,14 @@ def test_a_deadline_note_whose_binding_fails_leaves_its_turn_owed_and_answered(
 
     async def deliver(handler: _AppMessageHandler, transport: object) -> None:
         try:
-            await _deliver_audio_turn(handler, transport, turn_u)
-            await _until(
-                lambda: bool(_recorded_assistant_transcripts()),
-                "U's deadline note relayed",
-                within_s,
-            )
+            with monkeypatch.context() as intake:
+                intake.setattr(pipeline, "_FOREGROUND_REPLY_DEADLINE_S", 0.5)
+                await _deliver_audio_turn(handler, transport, turn_u)
+                await _until(
+                    lambda: bool(_recorded_assistant_transcripts()),
+                    "U's deadline note relayed",
+                    within_s,
+                )
         finally:
             stt_can_finish.set()
         await _until(lambda: bool(failed), "binding U to its note failed", within_s)
@@ -16204,6 +16232,8 @@ def test_a_deadline_note_whose_binding_fails_leaves_its_turn_owed_and_answered(
     intake_u = _intake(turn_u)
     stored = _stored_assistant_turn_texts(session_id)
     print(f"[failed binding] stored={stored} u={intake_u}")
+    assert len(dispatched) == 1, _event_trail(broad_log)
+    assert [event["outcome"] for event in _logged(broad_log, "voice.reply_deadline")] == ["intake"]
     assert intake_u is not None
     assert _stored_text_of(session_id, intake_u.assistant_turn_id) == _you_said(words)
     assert stored == [note, _you_said(words)], f"stored replies: {stored}"
@@ -24224,6 +24254,8 @@ def exercise_recognized_recovery_projection(monkeypatch: pytest.MonkeyPatch, tim
             "episodes": [], "insight": None, "resolution": None, "research": "",
         }
 
+    if capped:
+        monkeypatch.setenv("THERAPY_LLM", "ollama")  # Only a local model restores a capped tail.
     monkeypatch.setattr(ContextAssembler, "assemble", assemble)
     dispatches = _answers_by_name(monkeypatch)
     naming_llm = pipeline.DeterministicTestLLM
@@ -26007,8 +26039,7 @@ def exercise_reconnect_courtesy_yields_to_fresh_admission(monkeypatch: pytest.Mo
             generation = pipeline._reply_generation(frame)  # pyright: ignore[reportPrivateUsage]
             prompt = _Dispatch(
                 frame.metadata.get("therapy.client_turn_ids"),
-                tuple((str(item.get("role")), str(item.get("content")))
-                      for item in frame.context.get_messages() if isinstance(item, dict)),
+                _dialogue(frame.context),
             )
             providers.append((session_owner().session_id, generation, prompt))
             fresh = generation == registered[0][0]

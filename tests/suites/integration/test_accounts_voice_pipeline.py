@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 from pipecat.frames.frames import Frame, LLMContextFrame
 from pipecat.processors.frame_processor import FrameDirection
+from pipecat.transcriptions.language import Language
 
 from tests.suites.integration.test_accounts_locked_speech import (
     _spoken_call,  # pyright: ignore[reportPrivateUsage]
@@ -63,6 +64,8 @@ def _call_as(
     account_id: str,
     data_dir: Path | None,
     said: str,
+    language: Language = Language.ES,
+    resume: str | None = None,
 ) -> tuple[list[str], list[str], list[Path | None]]:
     """What the model was given, whose conversation the pipeline said it served, and
     the roots its voice-tone readings were asked for."""
@@ -91,8 +94,10 @@ def _call_as(
     kwargs: dict[str, object] = {}
     if account_id != DEFAULT_ACCOUNT_ID:
         kwargs = {"account_id": account_id, "data_dir": data_dir}
+    if resume is not None:
+        kwargs |= {"resume_session_id": resume, "resume_session_resolved": True}
     monkeypatch.setattr(pipeline, "run_bot", partial(real_run_bot, **kwargs))
-    _spoken_call(monkeypatch, [True], said=said)
+    _spoken_call(monkeypatch, [True], said=said, language=language)
     return contexts, owners, readings_for
 
 
@@ -133,8 +138,52 @@ def test_the_owners_spoken_turn_still_recalls_his_own_memory(
     )
 
     assert any(OWNER_PREFERENCE in context for context in contexts)
-    assert any(OWNER_MARK in context for context in contexts) is recall_pattern
+    assert any(f"{OWNER_MARK} pattern." in context for context in contexts) is recall_pattern
+    assert any(f"{OWNER_MARK} said aloud" in context for context in contexts)
     assert ("user", said) in [(role, text) for _s, role, text in _rows(data_dir)]
     assert _rows(member_root) == []
     assert set(owners) == {DEFAULT_ACCOUNT_ID}
     assert readings_for == [None]
+
+
+def test_spoken_two_chat_request_reaches_the_model_with_both_summaries(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+) -> None:
+    store = MemoryStore(data_dir)
+    for summary in ("Tambor antigo.", "Vaso azul.", "Saturno pelo telescópio."):
+        previous = store.create_session()
+        store.add_turn(previous, "user", "voice", "pt", summary)
+        store.end_session(previous, summary)
+    question = "Aqui testando a voooz. Aliás, o que você lembraaa dos nossos últimos dois papos?"
+    contexts, _, _ = _call_as(
+        monkeypatch, account_id=DEFAULT_ACCOUNT_ID, data_dir=None, said=question, language=Language.PT
+    )
+    answered = [context for context in contexts if question in context]
+    assert answered
+    for context in answered:
+        newest_first = [
+            context.index(text)
+            for text in ("Saturno pelo telescópio.", "Vaso azul.", "Tambor antigo.")
+        ]
+        assert newest_first == sorted(newest_first)
+    assert ("user", question) in [(role, text) for _s, role, text in _rows(data_dir)]
+
+
+def test_a_reconnect_gives_the_model_the_conversation_from_its_first_word(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+) -> None:
+    store = MemoryStore(data_dir)
+    session = store.create_session()
+    for turn in range(60):
+        store.add_turn(session, "user", "voice", "en", f"Remark {turn} of mine.")
+        store.add_turn(session, "assistant", "voice", "en", f"Answer {turn} of yours.")
+    question = "What did I tell you at the start?"
+    contexts, _, _ = _call_as(
+        monkeypatch, account_id=DEFAULT_ACCOUNT_ID, data_dir=None, said=question,
+        language=Language.EN, resume=session,
+    )
+    answered = [context for context in contexts if question in context]
+    assert answered
+    for context in answered:
+        assert "Remark 0 of mine." in context
+        assert "Answer 59 of yours." in context

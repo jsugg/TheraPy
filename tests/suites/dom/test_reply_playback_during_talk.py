@@ -570,10 +570,6 @@ def test_returning_reply_gets_late_play_attachment_without_starting_by_itself(
     ]
     if order == "attachment-first":
         events.reverse()
-    for event in events:
-        live.receive(event)
-    play = live.page.locator(f'.msg.assistant[data-turn-id="{id_}"] .play-button')
-    expect(play).to_have_count(1)
     live.page.evaluate("""() => {
       window.__quotaWrites = 0;
       const setItem = Storage.prototype.setItem;
@@ -585,7 +581,11 @@ def test_returning_reply_gets_late_play_attachment_without_starting_by_itself(
     }""")
     for event in events:
         live.receive(event)
-    assert live.page.evaluate("() => window.__quotaWrites") > 0
+    play = live.page.locator(f'.msg.assistant[data-turn-id="{id_}"] .play-button')
+    expect(play).to_have_count(1)
+    for event in events:
+        live.receive(event)
+    assert live.page.evaluate("() => window.__quotaWrites") == 0
     with live.page.expect_console_message(
         lambda event: event.text == "[landing] old-reply-after-return playing",
         timeout=WAIT,

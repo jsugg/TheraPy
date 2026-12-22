@@ -455,7 +455,11 @@ def graph_continuity_note(
     return "\n\n".join(parts) if parts else None
 
 
-def resume_note() -> str:
+#: About four times the longest conversation seen in real use.
+REHYDRATED_CHARS = 240_000
+
+
+def resume_note(omitted: int = 0) -> str:
     """Marker preceding rehydrated turns after a reconnect.
 
     A dropped WebRTC connection is not a session boundary: the prior turns
@@ -466,19 +470,31 @@ def resume_note() -> str:
         "The connection dropped briefly and was restored. The messages below "
         "are the same ongoing conversation — continue it naturally; do not "
         "greet the user again or treat their next message as an opener."
+        + (
+            f" Its first {omitted} messages are too old to show. If the user asks about them, say so."
+            if omitted else ""
+        )
     )
 
 
 def rehydrated_turns[T: Mapping[str, object]](
-    turns: Sequence[T], limit: int = 40
+    turns: Sequence[T], limit: int | None = None
 ) -> list[T]:
     """The stored turns `rehydrate_messages` rebuilds, in order.
 
-    Capped to the most recent turns so a marathon session cannot blow up the
-    context on reconnect without splitting a coalesced `covered_by_reply`
+    The whole conversation, up to `REHYDRATED_CHARS`, so a marathon session cannot
+    blow up the context on reconnect, without splitting a coalesced `covered_by_reply`
     exchange or orphaning an assistant reply from its answered user turns;
     a turn with no words has nothing to rebuild.
     """
+    if limit is None:
+        chars = 0
+        limit = 0
+        for turn in reversed(turns):
+            chars += len(str(turn.get("text") or ""))
+            if chars > REHYDRATED_CHARS:
+                break
+            limit += 1
     if limit <= 0 or not turns:
         return []
     start = max(0, len(turns) - limit)
@@ -542,7 +558,7 @@ def rehydrated_turns[T: Mapping[str, object]](
 
 
 def rehydrate_messages(
-    turns: Sequence[Mapping[str, object]], limit: int = 40
+    turns: Sequence[Mapping[str, object]], limit: int | None = None
 ) -> list[dict[str, str]]:
     """Verbatim chat messages rebuilt from a resumed session's stored turns.
 

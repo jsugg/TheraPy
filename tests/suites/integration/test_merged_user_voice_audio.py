@@ -90,7 +90,7 @@ def test_the_merged_recording_is_every_piece_end_to_end(
 
     assert served.status_code == 200, served.text
     assert served.headers["content-type"] == "audio/wav"
-    assert served.headers["cache-control"] == "private, max-age=3600"
+    assert served.headers["cache-control"] == "private, no-store"
     body = served.content
     assert body[:4] == b"RIFF"
     assert body[8:12] == b"WAVE"

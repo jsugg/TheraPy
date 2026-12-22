@@ -25,16 +25,19 @@
       quote_unknown: "Language unknown", translatedLabel: "AI translation",
       originalToSave: "Check the original statement", originalNotice: "Confirm only if you agree with this wording.",
       translateOnce: "Just this time", translateVisits: "Translate each time I open Memories",
-      visitsNotice: "This account and language on this device. Each visit sends the list and may use credits.",
+      visitsNotice: "For this account and language on this device. Only new translations may use credits.",
       stopVisits: "Turn off automatic translation", preferenceFailed: "Couldn’t update the translation preference.",
       memoryChanged: "This memory changed. Reopen Memories to review the latest version.",
       pushSettings: "Settings", pushSetupFailed: "Couldn’t turn on notifications. Please try again.",
       pushPermissionGranted: "Your browser allows notifications. Turn them on here to finish setup.",
+      pushPreparing: "Preparing", pushPreparingDetail: "Getting this device ready for notifications…",
+      pushDeviceUnavailable: "This device isn’t ready for notifications. Check again to retry setup.",
       pushServerUnavailable: "Push notifications are unavailable on this server. You’ll see check-ins when you open the app.",
       translateMemories: "Translate memories", memoryOriginals: "Show originals",
       translationCount_one: "Translate {count} item?", translationCount_other: "Translate {count} items?",
-      translateNotice: "Your account’s AI provider will translate the memories and relationships in this list into English. This may use credits. The originals stay unchanged.",
+      translateNotice: "English translations are saved to your account. Only new or changed text from these memories and connections goes to your AI provider and may use credits. Originals stay unchanged.",
       translatingMemories: "Translating…", translatedMemories: "AI translation · Check the original before saving.",
+      protectedMemories: "Protected items stay in their original language.",
       translationFailed: "Couldn’t translate. The originals are still here.",
     },
     pt: {
@@ -46,16 +49,19 @@
       quote_unknown: "Idioma desconhecido", translatedLabel: "Tradução por IA",
       originalToSave: "Confira o texto original", originalNotice: "Confirme apenas se concordar com este texto.",
       translateOnce: "Só desta vez", translateVisits: "Traduzir sempre que eu abrir Memórias",
-      visitsNotice: "Para esta conta e idioma neste dispositivo. Cada visita envia a lista e pode consumir créditos.",
+      visitsNotice: "Para esta conta e idioma neste dispositivo. Só novas traduções podem consumir créditos.",
       stopVisits: "Desativar tradução automática", preferenceFailed: "Não foi possível mudar a preferência de tradução.",
       memoryChanged: "Esta memória mudou. Reabra Memórias para ver a versão atual.",
       pushSettings: "Ajustes", pushSetupFailed: "Não foi possível ativar as notificações. Tente de novo.",
       pushPermissionGranted: "O navegador permite notificações. Ative-as aqui para concluir a configuração.",
+      pushPreparing: "Preparando", pushPreparingDetail: "Preparando este dispositivo para receber notificações…",
+      pushDeviceUnavailable: "Este dispositivo ainda não está pronto para receber notificações. Toque em Verificar de novo.",
       pushServerUnavailable: "As notificações estão indisponíveis neste servidor. Você verá os check-ins ao abrir o app.",
       translateMemories: "Traduzir memórias", memoryOriginals: "Ver originais",
       translationCount_one: "Traduzir {count} item?", translationCount_other: "Traduzir {count} itens?",
-      translateNotice: "O provedor de IA da sua conta vai traduzir as memórias e relações desta lista para o português. Isso pode consumir créditos. Os originais serão preservados.",
+      translateNotice: "As traduções para o português ficam salvas na sua conta. Seu provedor de IA só recebe textos novos ou alterados destas memórias e relações, o que pode consumir créditos. Os originais não mudam.",
       translatingMemories: "Traduzindo…", translatedMemories: "Tradução por IA · Confira o original antes de salvar.",
+      protectedMemories: "Os itens protegidos ficam no idioma original.",
       translationFailed: "Não foi possível traduzir. Os originais continuam aqui.",
     },
     es: {
@@ -67,16 +73,19 @@
       quote_unknown: "Idioma desconocido", translatedLabel: "Traducción por IA",
       originalToSave: "Comprueba el texto original", originalNotice: "Confirma solo si estás de acuerdo con este texto.",
       translateOnce: "Solo esta vez", translateVisits: "Traducir cada vez que abra Recuerdos",
-      visitsNotice: "Para esta cuenta e idioma en este dispositivo. Cada visita envía la lista y puede consumir créditos.",
+      visitsNotice: "Para esta cuenta e idioma en este dispositivo. Solo las traducciones nuevas pueden consumir créditos.",
       stopVisits: "Desactivar traducción automática", preferenceFailed: "No se pudo cambiar la preferencia de traducción.",
       memoryChanged: "Este recuerdo cambió. Vuelve a abrir Recuerdos para ver la versión actual.",
       pushSettings: "Ajustes", pushSetupFailed: "No se pudieron activar las notificaciones. Inténtalo de nuevo.",
       pushPermissionGranted: "Tu navegador permite las notificaciones. Actívalas aquí para terminar la configuración.",
+      pushPreparing: "Preparando", pushPreparingDetail: "Preparando este dispositivo para recibir notificaciones…",
+      pushDeviceUnavailable: "Este dispositivo aún no está listo para recibir notificaciones. Pulsa Comprobar de nuevo.",
       pushServerUnavailable: "Las notificaciones no están disponibles en este servidor. Verás los mensajes de seguimiento al abrir la app.",
       translateMemories: "Traducir recuerdos", memoryOriginals: "Ver originales",
       translationCount_one: "¿Traducir {count} elemento?", translationCount_other: "¿Traducir {count} elementos?",
-      translateNotice: "El proveedor de IA de tu cuenta traducirá al español los recuerdos y las relaciones de esta lista. Puede consumir créditos. Se conservarán los originales.",
+      translateNotice: "Las traducciones al español se guardan en tu cuenta. Tu proveedor de IA solo recibe textos nuevos o modificados de estos recuerdos y relaciones, lo que puede consumir créditos. Los originales no cambian.",
       translatingMemories: "Traduciendo…", translatedMemories: "Traducción por IA · Comprueba el original antes de guardar.",
+      protectedMemories: "Los elementos protegidos se muestran en el idioma original.",
       translationFailed: "No se pudo traducir. Aún puedes ver los originales.",
     },
   });
@@ -116,7 +125,8 @@
   function decorate(item, claim) {
     item.querySelector(".claim-translation, .claim-evidence")?.remove();
     const translated = view?.show && view.translations.has(claim);
-    const excerpt = view?.failed && claim.quotes?.find(q => q.text && (!q.source_state || q.source_state === "active"));
+    const excerpt = view?.failed && view.eligible.has(claim)
+      && claim.quotes?.find(q => q.text && (!q.source_state || q.source_state === "active"));
     if (!translated && !excerpt) return;
     const label = document.createElement(translated ? "small" : "blockquote");
     label.className = translated ? "claim-translation" : "claim-evidence";
@@ -185,6 +195,10 @@
     toggle.disabled = false;
     toggle.textContent = I18n.t(show ? "memoryOriginals" : "translateMemories");
     status.textContent = message ? I18n.t(message) : "";
+    if (show && view.translations.size < view.eligible.size) {
+      const notice = I18n.t("protectedMemories");
+      status.textContent = view.translations.size ? status.textContent + " " + notice : notice;
+    }
     const names = new Map(view.payload.nodes.map(node => [node.id, statement(node)]));
     for (const item of document.querySelectorAll("#memory-panel-memories [data-claim-id]")) {
       if (item.inert) continue;
@@ -199,7 +213,7 @@
       const claim = view.claims.get(line.dataset.memoryKey);
       if (claim) {
         line.textContent = statement(claim);
-        line.nextElementSibling.hidden = !show;
+        line.nextElementSibling.hidden = !show || !view.translations.has(claim);
       }
     }
     view.draw(view.payload);
@@ -225,15 +239,18 @@
     const claims = new Map();
     for (const node of payload.nodes) claims.set("node:" + node.id, node);
     for (const edge of payload.edges) claims.set("edge:" + edge.id, edge);
-    view = { payload, api, draw, relationship, claims, show: false };
+    const language = I18n.locale();
+    const eligible = new Set([...claims.values()].filter(claim =>
+      ["en", "es", "pt"].includes(claim.statement_language) && claim.statement_language !== language));
+    view = { payload, api, draw, relationship, claims, eligible, show: false };
     toggle.textContent = I18n.t("translateMemories");
     toggle.disabled = false;
     status.textContent = "";
     const key = visitKey();
     stop.textContent = I18n.t("stopVisits");
     stop.hidden = !enabled(key);
-    controls.hidden = !claims.size && stop.hidden;
-    toggle.hidden = !claims.size;
+    controls.hidden = !eligible.size && stop.hidden;
+    toggle.hidden = !eligible.size;
     view.opening = opening;
     translateVisit();
   }
@@ -242,12 +259,12 @@
     if (!view?.opening || document.getElementById("model-workspace").hidden
         || document.getElementById("memory-panel-memories").hidden) return;
     view.opening = false;
-    if (view.claims.size && enabled(visitKey())) void translate(true);
+    if (view.eligible.size && enabled(visitKey())) void translate(true);
   }
 
   async function translate(automatic = false) {
     const active = view;
-    if (!active) return;
+    if (!active?.eligible.size) return;
     if (active.translations) {
       display(!active.show, active.show ? "" : "translatedMemories");
       return;
@@ -261,7 +278,7 @@
         id: "visits", label: I18n.t("translateVisits"), description: I18n.t("visitsNotice"),
       });
       const choice = await Sheet.open({
-        title: I18n.plural("translationCount", active.claims.size), subtitle: I18n.t("translateNotice"),
+        title: I18n.plural("translationCount", active.eligible.size), subtitle: I18n.t("translateNotice"),
         options, cancelLabel: I18n.t("cancel"),
       });
       if (active !== view || toggle.disabled || key !== visitKey()) return;
@@ -278,7 +295,7 @@
     toggle.disabled = true;
     toggle.textContent = I18n.t("translatingMemories");
     const translations = new Map();
-    const items = [...active.claims].map(([key, claim]) => ({
+    const items = [...active.claims].filter(([, claim]) => active.eligible.has(claim)).map(([key, claim]) => ({
       kind: key.split(":")[0], id: Number(claim.id), statement: claim.statement,
     }));
     try {
@@ -308,10 +325,14 @@
         if (typeof result.revision !== "string" || !result.revision.trim()
             || (revision !== undefined && result.revision !== revision)) throw new Error();
         revision ??= result.revision;
-        if (result.translations?.length !== batch.length) throw new Error();
-        batch.forEach(({ kind, id }, index) => {
+        if (!Array.isArray(result.translations) || result.translations.length !== batch.length) throw new Error();
+        batch.forEach(({ kind, id, statement }, index) => {
           const row = result.translations[index];
           if (row.id !== id || row.kind !== kind || !row.statement?.trim()) throw new Error();
+          if ("original" in row) {
+            if (row.original !== true || row.statement !== statement) throw new Error();
+            return;
+          }
           translations.set(active.claims.get(kind + ":" + id), row.statement);
         });
       }
@@ -348,6 +369,7 @@
     const PUSH_STATE_KEYS = {
       on: "pushStateOn", off: "pushStateOff", blocked: "pushStateBlocked",
       unsupported: "pushStateUnavailable", server: "pushStateUnavailable",
+      device: "pushStateUnavailable", preparing: "pushPreparing",
       "home-screen": "pushStateHomeScreen", unknown: "pushSettings",
     };
     const unavailable = {
@@ -355,6 +377,8 @@
       unsupported: ["pushUnavailable", "pushUnsupportedConsequence"],
       "home-screen": ["pushAddToHomeScreen", "pushHomeScreenConsequence"],
       server: ["pushStateUnavailable", "pushServerUnavailable"],
+      device: ["pushStateUnavailable", "pushDeviceUnavailable"],
+      preparing: ["pushPreparing", "pushPreparingDetail"],
     };
     let state = "unknown";
     let prepared = null;
@@ -388,9 +412,9 @@
       label(caption, message || (chrome ? "pushHomeScreenChromeConsequence" : granted ? "pushPermissionGranted" : info));
       label(button, action);
       button.disabled = state !== "off";
-      button.hidden = state === "server";
+      button.hidden = state === "server" || state === "device" || state === "preparing";
       remove.hidden = state !== "on";
-      recheck.hidden = state !== "blocked" && state !== "server";
+      recheck.hidden = state !== "blocked" && state !== "server" && state !== "device";
       recheck.disabled = false;
     }
 
@@ -410,10 +434,25 @@
         ]);
         const applicationServerKey = urlBase64ToUint8Array(key.public_key);
         if (applicationServerKey.length !== 65 || applicationServerKey[0] !== 4) throw new Error();
-        const subscription = await registration?.pushManager.getSubscription();
         if (revision !== current) return;
-        prepared = { registration, applicationServerKey };
-        paint(browserProblem() || (subscription ? "on" : "off"));
+        async function prepare(worker) {
+          try {
+            if (!worker) worker = await window.AppUpdate.ensureRegistration();
+            const subscription = await worker.pushManager.getSubscription();
+            if (revision !== current) return;
+            prepared = { registration: worker, applicationServerKey };
+            paint(browserProblem() || (subscription ? "on" : "off"));
+          } catch {
+            if (revision === current) paint(browserProblem() || "device");
+          }
+        }
+        if (registration?.pushManager && registration.active?.state === "activated") {
+          await prepare(registration);
+        } else {
+          // Don't hold up the check-in schedule while the app shell installs.
+          paint("preparing");
+          void prepare();
+        }
       } catch {
         if (revision === current) paint(browserProblem() || "server");
       }
@@ -427,7 +466,6 @@
       saving = button.disabled = true;
       let subscription;
       try {
-        if (!registration?.pushManager) return paint("server", "pushSetupFailed");
         const permission = Notification.permission === "granted"
           ? "granted" : await Notification.requestPermission();
         if (current !== revision) return;
@@ -454,6 +492,9 @@
     });
 
     recheck.addEventListener("click", renderPushState);
+    navigator.serviceWorker?.addEventListener("controllerchange", () => {
+      if (state === "device") void renderPushState();
+    });
     document.addEventListener("therapy:account-changed", () => {
       ++revision;
       prepared = null;
@@ -515,7 +556,8 @@
       try {
         localStorage.removeItem(key);
         stop.hidden = true;
-        toggle.focus();
+        controls.hidden = toggle.hidden;
+        if (!toggle.hidden) toggle.focus();
       } catch {
         status.textContent = I18n.t("preferenceFailed");
       }

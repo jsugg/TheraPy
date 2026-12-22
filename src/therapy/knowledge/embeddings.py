@@ -69,6 +69,11 @@ _RECALL_ENDS_AT: ContextVar[float | None] = ContextVar(
 )
 
 
+#: The share of a caller's wait its recall requests may use. The rest is for the
+#: assembler to answer without them.
+RECALL_REQUEST_SHARE = 0.8
+
+
 @contextmanager
 def recall_deadline(seconds: float) -> Generator[None]:
     """Bound every recall request the block makes, threads included, to `seconds`.

@@ -411,6 +411,71 @@ def test_the_first_list_after_an_exchange_keeps_the_live_row_actionable(
     expect(app.page.locator(".session-end")).to_have_count(0)
 
 
+@pytest.mark.parametrize("live", [True, False])
+def test_reopening_history_while_end_is_saving_keeps_the_conversation_ended(
+    app: AppHarness, live: bool,
+) -> None:
+    app.page.set_viewport_size({"width": 360, "height": 800})
+    if live:
+        _new_exchange(app)
+        app.break_endpoint("/api/sessions/new/finalize", 409)
+    else:
+        app.api["/api/sessions/new/finalize"] = {"status": "finalizing"}
+    rows = [_session("new", ended_at=None, turn_count=10), _session("other", ended_at=None)]
+    _open_list(app, rows)
+    card = app.page.locator(".session-row[data-session-id='new']")
+    card.locator(".session-end").click()
+    expect(app.page.locator(".toast")).to_contain_text("Conversation ended")
+    expect(card.locator(".session-end")).to_have_count(0)
+    for _ in range(2):
+        app.page.locator("#sessions-close").click()
+        with app.page.expect_response("**/api/sessions"):
+            _open_list(app, rows)
+        app.page.wait_for_function("!document.querySelector('#session-list').hasAttribute('aria-busy')")
+        expect(card).to_contain_text("10 messages")
+        expect(card.locator(".session-active, .session-end")).to_have_count(0, timeout=700)
+        expect(app.page.locator(".session-row[data-session-id='other'] .session-end")).to_be_visible()
+    app.api["/api/sessions"] = {"sessions": [_session("new")]}
+    app.page.evaluate("Sessions.refresh()")
+    expect(card.locator(".session-end")).to_have_count(0)
+    app.api["/api/sessions"] = {"sessions": rows}
+    app.page.evaluate("Sessions.refresh()")
+    expect(card.locator(".session-end")).to_be_visible()
+
+
+def test_a_confirmed_resume_supersedes_a_pending_end_before_the_list_returns(app: AppHarness) -> None:
+    app.api["/api/sessions/new/finalize"] = {"status": "finalizing"}
+    _open_list(app, [_session("new", ended_at=None)])
+    app.page.locator(".session-end").click()
+    expect(app.page.locator(".session-end")).to_have_count(0)
+    app.api["/api/offer"] = {**app.api["/api/offer"], "session_id": "new", "resumed": True}
+    app.page.evaluate("startConversation({sessionId: 'new'})")
+    app.drive("connected")
+    app.open_channel()
+    app.hang("/api/sessions")
+    with app.page.expect_request("**/api/sessions"):
+        app.receive({"type": "session", "session_id": "new", "resumed": True, "turns": []})
+    _expect_active(app)
+
+
+def test_end_wins_while_the_connect_label_still_says_resume(app: AppHarness) -> None:
+    _new_exchange(app)
+    app.break_endpoint("/api/sessions/new/finalize", 409)
+    rows = [_session("new", ended_at=None, turn_count=10)]
+    _open_list(app, rows)
+    app.hang("/api/resumable")
+    with app.page.expect_request("**/api/resumable"):
+        app.page.locator(".session-end").click()
+    expect(app.page.locator(".toast")).to_contain_text("Conversation ended")
+    expect(app.page.locator(".session-active, .session-end")).to_have_count(0, timeout=800)
+    app.answer_held("/api/resumable", {"session_id": "new"})
+    app.page.locator("#sessions-close").click()
+    with app.page.expect_request("**/api/offer?*") as offer:
+        app.type_message("Start somewhere else")
+    assert "new_session=1" in offer.value.url
+    assert "session_id=new" not in offer.value.url
+
+
 @pytest.mark.parametrize("late", [False, True])
 def test_reconnecting_updates_the_already_open_list(app: AppHarness, late: bool) -> None:
     _new_exchange(app)

@@ -95,11 +95,19 @@
     document.dispatchEvent(new Event(covered ? "therapy:covered" : "therapy:uncovered"));
   };
   const cover = () => setCovered(true);
-  const uncover = () => setCovered(false);
+  // The Care onboarding check can still be running after sign-in succeeds.
+  const finishLaunch = () => document.querySelector(".launch[data-launch=pending]")?.setAttribute("data-launch", "ready");
+  const uncover = () => {
+    finishLaunch();
+    setCovered(false);
+  };
   cover();
 
   const TEXT = {
     en: {
+      signOutTitle: "Sign out?",
+      discardAndSignOut: "Discard recordings and sign out",
+      discardRecordings: "Signing out will discard unsent recordings on this device. Sign out anyway?",
       locked: "TheraPy is locked",
       passkey: "Unlock with fingerprint or face",
       pin: "PIN",
@@ -129,6 +137,9 @@
       retry: "Try again",
     },
     es: {
+      signOutTitle: "¿Cerrar sesión?",
+      discardAndSignOut: "Borrar grabaciones y cerrar sesión",
+      discardRecordings: "Si cierras sesión, se borrarán las grabaciones sin enviar de este dispositivo. ¿Cerrar sesión de todos modos?",
       locked: "TheraPy está bloqueada",
       passkey: "Desbloquear con huella o cara",
       pin: "PIN",
@@ -158,6 +169,9 @@
       retry: "Reintentar",
     },
     pt: {
+      signOutTitle: "Sair?",
+      discardAndSignOut: "Apagar gravações e sair",
+      discardRecordings: "Ao sair, as gravações não enviadas neste dispositivo serão apagadas. Sair mesmo assim?",
       locked: "O TheraPy está bloqueado",
       passkey: "Desbloquear com digital ou rosto",
       pin: "PIN",
@@ -282,6 +296,8 @@
   }
 
   function signIn() {
+    if (!gate.accountId) void window.TranscriptCache?.purge();
+    resolveStartup?.(false);
     accountTransition = "leaving";
     lockEpoch += 1;
     setAccount(undefined);
@@ -300,7 +316,64 @@
     }, extra || {}));
   }
 
-  const hasLock = () => Boolean(state && (state.pin_set || state.passkeys > 0));
+  const hasLock = (account = state) => Boolean(account && (account.pin_set || account.passkeys > 0));
+  const installedLaunch = location.search === "?launch=installed" || navigator.standalone ||
+    matchMedia("(display-mode: standalone), (display-mode: minimal-ui), (display-mode: fullscreen)").matches;
+
+  // The first CSS animation can run behind the system splash. Count visible frames
+  // in parallel with authentication, before a modal can cover the entire window.
+  function firstPulse() {
+    const launch = document.querySelector(".launch[data-launch=pending]");
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+    if (!launch || !launch.getClientRects().length || reduced.matches) return;
+    return new Promise(resolve => {
+      launch.classList.add("launch-pulse");
+      let elapsed = 0;
+      let last;
+      function reset() {
+        elapsed = 0;
+        last = undefined;
+      }
+      function frame(now) {
+        if (reduced.matches || launch.dataset.launch !== "pending" || elapsed >= 1200) {
+          document.removeEventListener("visibilitychange", reset);
+          launch.classList.remove("launch-pulse");
+          launch.style.removeProperty("--first-pulse");
+          resolve();
+          return;
+        }
+        if (document.visibilityState === "visible") {
+          if (last !== undefined) elapsed += Math.min(now - last, 80);
+          last = now;
+          const phase = Math.min(elapsed / 1200, 1);
+          launch.style.setProperty("--first-pulse", String(Math.sin(Math.PI * phase) ** 2));
+        }
+        requestAnimationFrame(frame);
+      }
+      document.addEventListener("visibilitychange", reset);
+      requestAnimationFrame(frame);
+    });
+  }
+  let resolveStartup;
+  let startup = installedLaunch && new Promise(resolve => { resolveStartup = resolve; });
+
+  function allowPrivateRequests() {
+    resolveStartup?.(true);
+    startup = null;
+  }
+
+  function waitForStartup(signal) {
+    if (!signal) return startup;
+    signal.throwIfAborted();
+    return new Promise((resolve, reject) => {
+      const abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      startup.then(allowed => {
+        signal.removeEventListener("abort", abort);
+        resolve(allowed);
+      });
+    });
+  }
 
   function encode(buffer) {
     let text = "";
@@ -328,7 +401,25 @@
     if (message) message.textContent = text;
   }
 
+  let pendingDiscard = null;
+
+  function askToDiscard() {
+    return new Promise(resolve => {
+      openSheet("therapy-signout", t("signOutTitle"), [
+        element("p", {text: t("discardRecordings")}),
+        button("therapy-signout-cancel", t("cancel"), closeSheet, "is-primary"),
+        button("therapy-signout-discard", t("discardAndSignOut"), () => {
+          resolve(true);
+          closeSheet();
+        }, "is-quiet"),
+      ]);
+      pendingDiscard = resolve;
+    });
+  }
+
   function closeSheet() {
+    pendingDiscard?.(false);
+    pendingDiscard = null;
     const back = focusReturn;
     focusReturn = null;
     sheet?.close?.();
@@ -341,6 +432,7 @@
   }
 
   function openSheet(id, title, children, required = false) {
+    if (required) finishLaunch();
     const crisis = document.getElementById("crisis-resources");
     const keepCrisis = required && crisis?.matches(":modal");
     const crisisButton = children.find((node) => node?.id === "therapy-lock-crisis");
@@ -375,8 +467,11 @@
     if (required) {
       sheet.addEventListener("cancel", (event) => event.preventDefault());
       sheet.showModal();
-      focusFirst(sheet);
-      if (keepCrisis) openLockedCrisis(crisis);
+      if (keepCrisis) {
+        // showModal() remembers this as the focus target when Crisis closes.
+        crisisButton?.focus();
+        openLockedCrisis(crisis);
+      } else focusFirst(sheet);
     } else {
       // Everything behind is inert, so focus has to come in here, and Escape
       // closes it like any other dismissible dialog.
@@ -465,6 +560,7 @@
   }
 
   function showUnreachable() {
+    resolveStartup?.(false);
     stopHeartbeat();
     cover();
     if (document.getElementById("therapy-unreachable")) return;
@@ -637,13 +733,19 @@
   }, true);
 
   const pageFetch = window.fetch.bind(window);
+  const publicStartup = new Set(["/api/version", "/api/crisis-resources", "/api/push/public-key", "/api/telemetry/client"]);
   window.fetch = async function (input, init) {
+    const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+    const app = url.origin === location.origin && url.pathname.startsWith("/api/") && !url.pathname.startsWith("/api/auth/");
+    // Startup reads can race the lock POST while the last window's grace period is still valid.
+    if (startup && app && !publicStartup.has(url.pathname)) {
+      const signal = init?.signal ?? (input instanceof Request ? input.signal : null);
+      if (!await waitForStartup(signal)) return new Response(null, { status: 503 });
+    }
     const response = await pageFetch(input, init);
     if (response.status === 401 || response.status === 423) {
-      const url = new URL(input instanceof Request ? input.url : String(input), location.href);
       // The gate's own /api/auth calls handle their 401 and 423 themselves.
-      const app = url.pathname.startsWith("/api/") && !url.pathname.startsWith("/api/auth/");
-      if (url.origin === location.origin && app) {
+      if (app) {
         if (response.status === 401) signIn();
         // The server locked on its own clock before a heartbeat told this tab.
         else if (state && !state.locked) {
@@ -752,6 +854,7 @@
 
   async function apply(body) {
     if (accountTransition) return;
+    if (typeof body.owner_generation === "string") gate.ownerGeneration = body.owner_generation;
     if (typeof body.account_id === "string" && body.account_id && !confirmAccount(body.account_id)) return;
     state = body;
     const deleteAccount = document.getElementById("account-delete");
@@ -761,6 +864,8 @@
     if (state.locked) return showLock();
     const epoch = lockEpoch;
     try {
+      // Care onboarding also needs private API access.
+      allowPrivateRequests();
       if (!await runOnboarding() || lockEpoch !== epoch || state.locked) return;
       if (document.visibilityState !== "visible") return;
       const wasCovered = document.documentElement.classList.contains(COVERED);
@@ -774,18 +879,24 @@
 
   const domReady = () => document.readyState !== "loading" ? Promise.resolve() :
     new Promise((resolve) => document.addEventListener("DOMContentLoaded", resolve, { once: true }));
+  const launchPulse = installedLaunch && domReady().then(firstPulse);
 
   async function report(visible, returning) {
     if (!hasLock()) return;
     if (!visible) {
       stopHeartbeat();
+      if (pendingDiscard) closeSheet();
       cover();
       api("POST", "/api/auth/presence", { visible: false, tab: TAB }, { keepalive: true }).catch(() => {});
       return;
     }
-    if (returning && document.documentElement.classList.contains(COVERED) && !sheet?.matches(":modal")) {
-      showChecking();
-    }
+    // A resumed app reuses its document, including the finished splash.
+    const glow = returning && setTimeout(() => {
+      if (document.visibilityState === "visible" && document.documentElement.classList.contains(COVERED)
+          && !sheet?.matches(":modal") && !onboardingActive) {
+        document.querySelector(".launch[data-launch=ready]")?.setAttribute("data-launch", "pending");
+      }
+    }, 250);
     const active = usedSince;
     usedSince = false;
     if (active) lastUseReport = Date.now();
@@ -801,6 +912,8 @@
       }
     } catch (_) {
       /* offline: the server locks on its own clock */
+    } finally {
+      if (glow) clearTimeout(glow);
     }
     if (returning) showUnreachable();
   }
@@ -857,17 +970,36 @@
       response = null;
     }
     await domReady();
-    document.querySelector(".launch")?.setAttribute("data-launch", "ready");
     if (accountTransition || epoch !== lockEpoch) return;
     if (response && response.status === 401) return signIn();
     // A server without the account routes runs with accounts off: today's app.
     if (response && (response.status === 404 || (body && body.mode === "legacy"))) {
       if (!confirmAccount(null)) return;
+      allowPrivateRequests();
       closeSheet();
       return uncover();
     }
     if (!body || body.mode !== "required" || !body.signed_in) return showUnreachable();
+    // A new installed window must not inherit the previous window's grace period.
+    if (installedLaunch && hasLock(body) && !body.locked) {
+      try {
+        const locked = await api("POST", "/api/auth/lock");
+        if (locked.status === 401) return signIn();
+        if (!locked.ok || (await locked.json()).locked !== true) return showUnreachable();
+      } catch {
+        return showUnreachable();
+      }
+      if (accountTransition || epoch !== lockEpoch) return;
+      body.locked = true;
+      tabs?.postMessage("locked");
+    }
+    if (typeof body.owner_generation === "string") gate.ownerGeneration = body.owner_generation;
     if (typeof body.account_id === "string" && body.account_id && !confirmAccount(body.account_id)) return;
+    if (launchPulse) {
+      if (!body.locked) allowPrivateRequests();
+      await launchPulse;
+      if (accountTransition || epoch !== lockEpoch) return;
+    }
     gate.signedIn = true;
     gate.owner = body.owner === true;
     if (gate.owner) {
@@ -884,6 +1016,10 @@
   gate.signOut = async () => {
     if (accountTransition) return;
     const accountId = gate.accountId;
+    const pending = await window.voiceHasUnsentRecordings?.();
+    if (accountTransition || gate.accountId !== accountId || state?.locked || document.hidden) return false;
+    if (pending && !await askToDiscard()) return false;
+    if (accountTransition || gate.accountId !== accountId || state?.locked) return false;
     lockEpoch += 1;
     accountTransition = "signing-out";
     setAccount(undefined);
@@ -906,7 +1042,12 @@
     stopHeartbeat();
     state = null;
     try { localStorage.removeItem(OFFER_LATER_KEY); } catch (_) { /* no storage */ }
+    document.dispatchEvent(new CustomEvent("therapy:signed-out", { detail: { accountId } }));
     tabs?.postMessage("signed-out");
+    await Promise.allSettled([
+      window.clearSignedOutRecordings?.(accountId),
+      window.TranscriptCache?.purge(),
+    ]);
     location.replace("/signin.html");
   };
 

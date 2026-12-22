@@ -19,6 +19,7 @@
   let hiddenAt = null;
   let wake = null;
   let registration;
+  let registering;
   let waitingWorker;
   let lastUpdateAt = -Infinity;
   let checkingWorker = false;
@@ -56,7 +57,7 @@
   }
 
   window.AppUpdate = Object.freeze({
-    start, isAvailable, applyManualRefresh, registerGuard, recheck: offerUpdate,
+    start, ensureRegistration, isAvailable, applyManualRefresh, registerGuard, recheck: offerUpdate,
   });
 
   function start(options) {
@@ -88,8 +89,13 @@
 
     if (!visible()) markHidden();
     void queryController();
-    void worker.register("/sw.js").then(
-      (result) => {
+    void registerWorker().catch(() => {});
+  }
+
+  function registerWorker() {
+    if (registering) return registering;
+    registering = navigator.serviceWorker.register("/sw.js").then(
+      result => {
         registration = result;
         config.reportRegistration("success");
         registration.addEventListener?.("updatefound", watchInstalling);
@@ -99,9 +105,39 @@
           legacyControllerUpdateNeeded = false;
           void registration.update?.().catch(() => {});
         }
+        return registration;
       },
-      () => config.reportRegistration("error"),
-    );
+      error => {
+        config.reportRegistration("error");
+        throw error;
+      },
+    ).finally(() => { registering = null; });
+    return registering;
+  }
+
+  // register() resolves before the install finishes. A failed first install
+  // can also remove the registration while the page stays open.
+  async function ensureRegistration() {
+    const signal = AbortSignal.timeout(120_000);
+    const timeout = new Promise((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+    const current = await Promise.race([navigator.serviceWorker.getRegistration(), timeout]);
+    const result = current?.active || current?.installing || current?.waiting
+      ? current : await Promise.race([registerWorker(), timeout]);
+    const worker = result.active || result.installing || result.waiting;
+    if (!worker) throw new Error("No service worker");
+    await Promise.race([new Promise((resolve, reject) => {
+      const check = () => {
+        if (worker.state === "activated") resolve();
+        else if (worker.state === "redundant") reject(new Error("Service worker install failed"));
+        else return;
+        worker.removeEventListener("statechange", check);
+      };
+      worker.addEventListener("statechange", check, { signal });
+      check();
+    }), timeout]);
+    return result;
   }
 
   function isLegacyControllerForHashedPage(version) {
@@ -169,7 +205,8 @@
   function watchInstalling() {
     const installing = registration?.installing;
     installing?.addEventListener?.("statechange", () => {
-      if (installing.state === "installed") void queryWaiting();
+      // The controller may have restarted since the window reported its shell.
+      if (installing.state === "installed") void queryController();
     });
   }
 
@@ -252,7 +289,7 @@
   async function checkForWorkerUpdate() {
     const allowed = () => visible() && navigator.onLine !== false && !navigator.connection?.saveData
       && Date.now() - lastUpdateAt >= UPDATE_INTERVAL_MS;
-    if (checkingWorker || !registration?.update || !allowed()) return;
+    if (checkingWorker || !allowed()) return;
     checkingWorker = true;
     try {
       const attempt = config.getConnectionAttempt();
@@ -262,7 +299,11 @@
       }
       if (!allowed()) return;
       lastUpdateAt = Date.now();
-      await registration.update();
+      if (!registration || (navigator.serviceWorker.getRegistration && !await navigator.serviceWorker.getRegistration())) {
+        await registerWorker();
+      } else {
+        await registration.update?.();
+      }
       await queryWaiting();
     } catch {
       // A subsequent foreground can check again after the normal interval.

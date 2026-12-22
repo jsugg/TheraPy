@@ -68,7 +68,6 @@ def ingest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Ingest]:
         stream_ingest.StoreAcceptor(
             lambda: store, woken.append, lambda: app_module._destructive_freeze.held  # pyright: ignore[reportPrivateUsage]
         ),
-        abandon_after=2.0,
     )
     monkeypatch.setattr(app_module, "voice_stream_hub", hub)
     monkeypatch.setattr(app_module, "_store", lambda: store)
@@ -408,6 +407,7 @@ def test_a_post_of_the_same_turn_stores_once_and_other_bytes_conflict(ingest: In
 
 
 def test_an_unbound_turn_is_abandoned_with_an_end_event(ingest: Ingest) -> None:
+    ingest.hub.abandon_after = 2.0
     consumer = Consumer()
     consumer.attach(ingest.hub, ingest.server.loop)
     session = uuid4().hex
@@ -731,25 +731,32 @@ def test_a_turn_id_stored_under_another_session_is_a_conflict(ingest: Ingest) ->
 
 
 def test_a_post_discards_an_unbound_spool_and_a_resume_gets_the_stored_ack(ingest: Ingest) -> None:
-    from fastapi.testclient import TestClient
+    import httpx
 
+    assert ingest.hub.abandon_after == stream_ingest.ABANDON_AFTER_S
     session = uuid4().hex
     pcm = speech(1600 * 3)
     consumer = Consumer()
     consumer.attach(ingest.hub, ingest.server.loop)
+
+    async def wait_for_unbind() -> None:
+        async with asyncio.timeout(5):
+            while ingest.hub.table.bound((session, "t-unbound-post")) is not None:
+                await asyncio.sleep(0.01)
+        assert ingest.hub.stream(session, "t-unbound-post") is not None
 
     async def scenario() -> None:
         first = await Client.open(ingest.server.url)
         await first.begin("t-unbound-post", session)
         for start, chunk in frames(pcm):
             await first.frame(0, start, chunk)
-        await first.drain(0.2)
+        await first.expect("turn_progress", "t-unbound-post", acked_samples=len(pcm) // 2)
         first.kill()
-        await asyncio.sleep(0.2)
-        http = cast(HttpTestClient, TestClient(app_module.app))
-        response = await asyncio.to_thread(
-            http.post, f"/api/sessions/{session}/voice-turns/t-unbound-post", content=pcm
-        )
+        await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(wait_for_unbind(), ingest.server.loop))
+        # Handle the fallback POST on the same loop that owns the WebSocket spool.
+        origin = ingest.server.url.replace("ws://", "http://").removesuffix("/api/voice/stream")
+        async with httpx.AsyncClient(base_url=origin) as http:
+            response = await http.post(f"/api/sessions/{session}/voice-turns/t-unbound-post", content=pcm)
         assert response.status_code == 202
         assert consumer.done.wait(5)
         second = await Client.open(ingest.server.url)
@@ -762,6 +769,9 @@ def test_a_post_discards_an_unbound_spool_and_a_resume_gets_the_stored_ack(inges
     assert consumer.events["t-unbound-post"][-1][1] == TurnEnded("abandoned", "posted", None, None, 0, None)
     assert ingest.hub.stream(session, "t-unbound-post") is None
     assert _intake_count(ingest.store, session) == 1
+    intake = ingest.store.voice_intake("t-unbound-post")
+    assert intake is not None
+    assert intake.pcm == pcm
 
 
 def test_spooled_bytes_count_the_live_stream_copy(ingest: Ingest) -> None:
@@ -884,11 +894,13 @@ def test_a_slow_store_does_not_hold_up_another_turns_frames(
         await client.begin("t-fast", session, slot=1)
         await client.send({"type": "turn_end", "turn_id": "t-slow", "first_sample": 0,
                            "end_sample": 1600, "sha256": sha256(first)})
-        for start, chunk in frames(speech(1600 * 5, seed=9)):
+        fast = speech(1600 * 5, seed=9)
+        for start, chunk in frames(fast):
             sent[start] = time.monotonic()
             await client.frame(1, start, chunk)
             await asyncio.sleep(0.1)
         assert (await client.expect("audio_turn_ack", "t-slow", timeout=5.0))["status"] == "accepted"
+        assert (await client.end("t-fast", 0, len(fast) // 2, sha256(fast)))["status"] == "accepted"
         await client.ws.close()
 
     run(scenario())

@@ -7,7 +7,11 @@ from pathlib import Path
 import pytest
 
 from tests.suites.integration.test_context_relevance import CrowdedEmbedder
-from therapy.knowledge.context import ContextAssembler, replace_longitudinal_context
+from therapy.knowledge.context import (
+    RECENT_MARKER,
+    ContextAssembler,
+    replace_longitudinal_context,
+)
 from therapy.knowledge.user_model import UserModel
 from therapy.memory import MemoryStore
 
@@ -427,7 +431,7 @@ def test_dated_plan_correction_survives_reopen_without_mutating_the_plan(
         assert "recital is tomorrow" not in note
         assert "photo album" in note
         assert unrelated in note
-        assert closed not in note
+        assert closed not in note.split(RECENT_MARKER)[0]
         assert plan not in prompt(reloaded, "Hello", sid)
     stored = app.model.get_node(claim)
     assert stored is not None
@@ -610,3 +614,98 @@ def test_explicit_preference_change_filters_matching_positive_claim_not_the_topi
     assert positive not in prompt(app, "Hello", current)
     app.store.add_turn(current, "user", "text", "en", reversal)
     assert positive in prompt(app, subject, current)
+
+
+@pytest.mark.parametrize("question", [
+    "Tô testando a voooz e o sistema de memória. Aliás, o que você lembraaa dos nossos últimos dois papos?",
+    "O que você lembra das nossas duas últimas conversas?",
+    "Você lembra dos últimos 2 papos?",
+    "What do you remember about our last two chats?",
+    "What did we discuss in the previous 2 sessions?",
+    "¿Qué recuerdas de nuestras dos últimas conversaciones?",
+    "¿Qué hablamos en las últimas dos charlas?",
+])
+def test_spoken_recall_anchors_both_prior_chats_before_topic_matching(
+    app: ContextAssembler, question: str,
+) -> None:
+    app.store.end_session(app.store.create_session(), "Testando o sistema de memória.")
+    app.store.end_session(app.store.create_session(), "Ceramics class.")
+    app.store.end_session(app.store.create_session(), "Clock restoration.")
+    sid = app.store.create_session()
+    app.store.end_session(app.store.create_session(), "A later recital.")
+    note = prompt(app, question, sid)
+    assert "Clock restoration." in note
+    assert "Ceramics class." in note
+    assert "memória" not in note
+    assert "recital" not in note
+    assert "two preceding conversations" in note
+    assert note.index("Clock restoration.") < note.index("Ceramics class.")
+
+
+@pytest.mark.parametrize("latest", [None, "Private studio."])
+def test_missing_recent_summary_does_not_shift_the_two_chat_window(
+    app: ContextAssembler, latest: str | None,
+) -> None:
+    app.model.add_boundary("never_initiate", "private studio")
+    app.store.end_session(app.store.create_session(), "Older recital.")
+    app.store.end_session(app.store.create_session(), "Ceramics class.")
+    app.store.end_session(app.store.create_session(), latest)
+    sid = app.store.create_session()
+    question = "Testando. Aliás, o que você lembraaa dos nossos últimos dois papos?"
+    note = prompt(app, question, sid)
+    assert "Ceramics class." in note
+    assert "second most recent" in note
+    assert "Older recital." not in note
+    assert "Private studio." not in note
+    app.store.add_turn(sid, "user", "voice", "pt", question)
+    app.store.add_turn(sid, "assistant", "voice", "pt", "Ceramics class.")
+    more = prompt(app, "E o que mais?", sid)
+    assert "two preceding conversations" in more
+    assert "Older recital." not in more
+    assert "Private studio." not in more
+
+
+def test_scoped_recall_keeps_the_requested_topic_and_respects_indirect_speech(app: ContextAssembler) -> None:
+    app.store.end_session(app.store.create_session(), "Older ceramics discussion.")
+    app.store.end_session(app.store.create_session(), "A recital.")
+    app.store.end_session(app.store.create_session(), "Ceramics class. A bike ride.")
+    sid = app.store.create_session()
+    note = prompt(app, "What did we discuss about ceramics in our last two chats?", sid)
+    assert "Ceramics class." in note
+    assert "Older ceramics" not in note
+    assert "bike ride" not in note
+    assert "recital" not in note
+    for indirect in (
+        "Translate: what do you remember from our last two chats?",
+        "Ele perguntou: o que você lembra dos nossos dois últimos papos?",
+        "Não responda. Aliás, o que você lembra das últimas duas conversas?",
+        "Can you access our last two conversations?",
+    ):
+        assert "two preceding conversations" not in prompt(app, indirect, sid)
+
+
+def test_two_chat_scope_ignores_an_empty_connection_and_keeps_both_topic_matches(app: ContextAssembler) -> None:
+    app.store.end_session(app.store.create_session(), "Ceramics at the old studio.")
+    for text in ["Ceramics glaze. A fishing trip.", "Ceramics exhibition. A concert."]:
+        sid = app.store.create_session()
+        app.store.add_turn(sid, "user", "text", "en", text)
+        app.store.end_session(sid, text)
+    app.store.create_session()
+    note = prompt(app, "What did we discuss about ceramics in our last two chats?", app.store.create_session())
+    note = note.split(RECENT_MARKER)[0]
+    assert "glaze" in note
+    assert "exhibition" in note
+    assert "old studio" not in note
+    assert "fishing" not in note
+    assert "concert" not in note
+
+
+def test_first_spoken_recall_can_precede_storage_but_not_follow_deletion(app: ContextAssembler) -> None:
+    app.store.end_session(app.store.create_session(), "Previous recital.")
+    question = "What do you remember from our last two chats?"
+    assert "Previous recital." in prompt(app, question, "first-spoken-turn")
+    result = app.assemble(question, "missing", require_stored_session=True)
+    assert "Previous recital." not in str(result["note"])
+    deleted = app.store.create_session()
+    app.store.delete_session(deleted)
+    assert "Previous recital." not in prompt(app, question, deleted)

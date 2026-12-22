@@ -87,6 +87,23 @@ def test_a_quick_tap_that_records_nothing_says_nothing(
     assert app.turn["state"] != "failed"
 
 
+def test_a_quick_press_that_records_nothing_is_not_left_sending(
+    app: AppHarness, producer: str
+) -> None:
+    """Let go, the press is being sent. When it turns out nothing was recorded, it no longer is."""
+    open_ramp_microphone(app)
+    use_capture_kind(app, producer)
+    feed_continuous_input(app)
+    go_live(app, producer)
+    _press(app, 0.3)
+    app.page.wait_for_function("() => Turn.state === 'sending'", timeout=2_000)
+    app.page.evaluate("""() => applyCaptureEffect({
+        type: "not-recorded", id: sendingNativeTurn, session: openSessionId, reason: "unproved_capture",
+    })""")
+    assert app.turn["state"] == "idle"
+    assert app.page.locator(_FAILED).count() == 0
+
+
 def test_a_capture_failure_is_told_once_and_the_notice_leaves(
     app: AppHarness, producer: str
 ) -> None:

@@ -62,6 +62,7 @@ from tests.suites.dom.test_capture_v62_a_release_then_a_hide_on_the_app_page imp
     KEPT_SPY,
     VoiceTurnPosts,
     assert_kept_turn_delivered,
+    assert_kept_turn_let_go,
     kept_drafts,
 )
 from tests.suites.dom.test_device_rate_quick_repress import (
@@ -95,8 +96,15 @@ _CLOCK_MIN_FRAME_US: Final = 10_000
 def _release_floor(report: object, release1: int) -> int:
     """Turn 1's exact end, less the width its own sealed cut declares, within the design's bound."""
     assert isinstance(report, dict), f"turn 1 has no sealed report: {report}"
-    sealed = cast("dict[str, int]", report)
+    sealed = cast("dict[str, Any]", report)
     assert sealed.get("type") == "sealed", f"turn 1 has no sealed report: {report}"
+    if sealed.get("rawCapture") is not None:
+        assert sealed["rawCapture"]["rate"] == sealed["rate"] == RATE
+        assert any(block["delivered"] and block["present"] for block in sealed["frameClock"]["blocks"])
+        assert sealed["tail"] in ("rendered", "endpoint", "stopped")
+        assert sealed["width"] == (0 if sealed["tail"] == "endpoint" else _CLOCK_WIDTH_LIMIT_US)
+        # The render tail adds audio after release. It cannot justify losing a whole tail before it.
+        return release1 - FRAME_SAMPLES
     bound_us = _CLOCK_WIDTH_LIMIT_US - max(_CLOCK_MIN_FRAME_US, sealed["sourceFirstDurationUs"])
     assert 0 <= sealed["width"] <= bound_us, (
         f"turn 1's cut declares a width past the design's bound of {bound_us} us: {report}"
@@ -205,7 +213,9 @@ _TIMELINE: Final = """async ({
   marks.release1At = performance.now();
   if (cancelFirst) dispatch("therapy:voice-end", { cancelled: true });
   else end();
-  if (nextAfterDone) await firstReported;
+  if (nextAfterDone) await Promise.race([firstReported, wait(8000).then(() => {
+    throw new Error("first capture never sealed: " + JSON.stringify(window.__ledgerDiag?.cuts));
+  })]);
   else await wait(gapMs);
   if (cancelNext) {
     // The next gesture is abandoned before its turn opens, in one task.
@@ -228,48 +238,45 @@ _TIMELINE: Final = """async ({
 }"""
 
 
-def _silence_the_voice_detector(app: AppHarness) -> None:
-    """Hands-free turns here come from explicit events, never from the meter."""
-    app.page.evaluate(
-        """() => {
-          if (captureGraph?.ledger) {
-            const dock = captureGraph.ledger.mountDock();
-            const deliver = dock.effect;
-            dock.effect = effect => {
-              if (effect.type !== 'detector') deliver(effect);
-            };
-            window.__fixtureDetectorEdge = edge => {
-              const source = captureGraph.source.id;
-              const worker = __captureLedger.workers.find(entry =>
-                entry.commands.some(command => command.type === 'attach'));
-              const {lowerUs, upperUs} = worker.commands.find(command => command.type === 'evidence');
-              // On a gap-free input the edge is the stamp of the frame carrying the ramp's current
-              // sample, as the product's detector reports it; otherwise the page clock less the bound.
-              const input = window.__gapFreeInput;
-              const ramp = window.__rampMic.indexNow();
-              const nativeUs = input?.phase != null
-                ? input.anchor + Math.floor((ramp - input.phase) / input.size) * input.size * 1e6 / input.rate
-                : captureClockUs() - lowerUs;
-              (window.__detectorEdges ??= []).push({edge, ramp, nativeUs, widthUs: upperUs - lowerUs});
-              deliver({type:'detector', edge, source, nativeUs});
-            };
-            return;
-          }
-          for (const graph of [captureGraph, captureStandbyGraph]) {
-            if (!graph || graph.kind !== "mstp") continue;
-            Object.defineProperty(graph, "level", {
-              configurable: true, get: () => 0, set(_level) {},
-            });
-          }
-        }"""
-    )
+def _open_native_ramp(app: AppHarness, *, hands_free: bool = True) -> None:
+    simulate_default_audio_rate(app, RATE)
+    route_stallable_worker(app)
+    install_ledger_diag(app, anchor_ramp=True)
+    app.page.add_init_script(RAMP_MICROPHONE)
+    app.page.add_init_script(_GAP_FREE_PROCESSOR_RAMP)
+    app.reopen()
+    go_live(app)
+    if hands_free:
+        _enable_fixture_detector(app)
+    # Wait for two look-back windows of input so marker startup is outside the captured span.
+    app.page.wait_for_function("""handsFree => pushToTalk !== handsFree && __gapFreeInput.frames * __gapFreeInput.size
+        >= AUDIO_TURN_PRE_ROLL_SAMPLES * 2 && __captureLedger.workers.some(worker =>
+            worker.effects.some(effect => effect.type === "native-first-pcm"))""", arg=hands_free, timeout=WAIT_MS)
 
 
-def _hands_free_is_listening(app: AppHarness) -> None:
-    app.page.wait_for_function("""() => captureGraph?.ledger
-        ? !pushToTalk && !!captureGraph.source && __captureLedger.workers.some(worker =>
-            worker.commands.some(command => command.type === 'evidence'))
-        : captureStreamMode === 'pre-roll'""", timeout=WAIT_MS)
+def _enable_fixture_detector(app: AppHarness) -> None:
+    """The detector reports sample offsets in the ledger, independently of worker delivery lag."""
+    app.page.evaluate("""timeoutMs => {
+          document.dispatchEvent(new CustomEvent("therapy:hands-free", {detail: {enabled: true}}));
+          const dock = captureGraph.ledger.mountDock();
+          const deliver = dock.effect;
+          dock.effect = effect => {
+            if (effect.type !== "detector") deliver(effect);
+          };
+          window.__waitForFixtureDetectorAnchor = async () => {
+            const worker = captureGraph.worker;
+            const deadline = performance.now() + timeoutMs;
+            while (!window.__rampAnchors.has(worker)) {
+              if (performance.now() >= deadline) throw new Error("fixture detector ramp anchor did not arrive");
+              await new Promise(resolve => setTimeout(resolve, 0));
+            }
+          };
+          window.__fixtureDetectorEdge = edge => {
+            const {source, offset} = window.__rampAnchors.get(captureGraph.worker);
+            const sample = window.__rampMic.indexNow() - offset;
+            deliver({type: "detector", edge, source, sample, nativeUs: Date.now() * 1000});
+          };
+        }""", WAIT_MS)
 
 
 def _run_timeline(
@@ -317,9 +324,9 @@ def _wire_phases(app: AppHarness) -> list[tuple[str, str]]:
     ]
 
 
-def _two_turns(app: AppHarness, marks: dict[str, int]) -> dict[str, object]:
+def _two_turns(app: AppHarness, marks: dict[str, int], *, acknowledged: bool = False) -> dict[str, object]:
     """Measure both turns against the ramp, every value printed on failure."""
-    if _uses_v62(app):
+    if _uses_v62(app) and not acknowledged:
         wait_for_phase(app, "end", 1)
         _ack_first_native_turn(app)
     wait_for_phase(app, "end", 2)
@@ -388,7 +395,8 @@ def _turn_one_whole_and_first(measured: dict[str, object]) -> tuple[int, int, st
     assert last1 <= marks["release1"] + MARGIN_SAMPLES + FRAME_SAMPLES, (
         f"turn 1 ran past its release by more than the margin: {evidence}"
     )
-    assert first2 <= marks["press2"], f"turn 2 lost words after its press: {evidence}"
+    # The ramp is 1-based. The first sample after a press at N is N + 1.
+    assert first2 <= marks["press2"] + 1, f"turn 2 lost words after its press: {evidence}"
     assert cast("int", measured["end1_at"]) < cast("int", measured["begin2_at"]), (
         f"turn 2's begin reached the wire before turn 1's end: {evidence}"
     )
@@ -416,18 +424,19 @@ def _assert_contiguous_turns(measured: dict[str, object]) -> None:
     assert first2 == last1 + 1, f"turn 2 does not start where turn 1 ended: {evidence}"
 
 
-# mstp: reads the sealed cut's `sourceFirstDurationUs`, which only the track processor's clock has.
+# mstp: measures the track processor's raw microphone samples across both turns.
 @pytest.mark.mstp
 def test_a_re_press_under_worker_lag_keeps_both_turns_whole(app: AppHarness) -> None:
     """P1: the worker is busy for 600 ms across the release, then turn 2 begins."""
     route_stallable_worker(app)
+    simulate_default_audio_rate(app, RATE)
     open_ramp_microphone(app)
     go_live(app)
     marks = _run_timeline(app, stall_ms=600)
     _assert_pressed_turns(_two_turns(app, marks))
 
 
-# mstp: reads the sealed cut's `sourceFirstDurationUs`, which only the track processor's clock has.
+# mstp: measures the track processor's raw microphone samples across both turns.
 @pytest.mark.mstp
 def test_a_re_press_on_a_fresh_worker_keeps_both_turns_whole(app: AppHarness) -> None:
     """Control: no lag, so turn 1 has answered its stop before turn 2's press.
@@ -436,6 +445,7 @@ def test_a_re_press_on_a_fresh_worker_keeps_both_turns_whole(app: AppHarness) ->
     margin, after turn 1's last sample, and nothing after the press is lost.
     """
     route_stallable_worker(app)
+    simulate_default_audio_rate(app, RATE)
     open_ramp_microphone(app)
     go_live(app)
     marks = _run_timeline(app)
@@ -518,27 +528,19 @@ def _assert_device_rate_repress(
 @pytest.mark.mstp
 def test_consecutive_hands_free_turns_under_lag_stay_whole(app: AppHarness) -> None:
     """Hands-free: the next utterance opens while the last is still stopping."""
-    route_stallable_worker(app)
-    open_ramp_microphone(app)
-    go_live(app)
-    app.page.evaluate(
-        """() => document.dispatchEvent(
-            new CustomEvent("therapy:hands-free", { detail: { enabled: true } }),
-        )"""
-    )
-    _hands_free_is_listening(app)
-    _silence_the_voice_detector(app)
+    _open_native_ramp(app)
     marks = _run_timeline(app, mode="hands-free", stall_ms=600)
     _assert_contiguous_turns(_two_turns(app, marks))
 
 
-# mstp: reads the sealed cut's `sourceFirstDurationUs`, which only the track processor's clock has.
+# mstp: measures the track processor's raw microphone samples across both turns.
 @pytest.mark.mstp
 def test_cancelling_the_next_gesture_keeps_the_turn_still_stopping(
     app: AppHarness,
 ) -> None:
     """An abandoned press cannot discard the turn whose `done` is still owed."""
     route_stallable_worker(app)
+    simulate_default_audio_rate(app, RATE)
     open_ramp_microphone(app)
     go_live(app)
     # Hold delivery at the page even after the capture-boundary window has closed.
@@ -564,32 +566,36 @@ def test_cancelling_the_next_gesture_keeps_the_turn_still_stopping(
     assert len(order) == 1, f"the abandoned press put a turn on the wire: {evidence}"
     first, last, unbroken = ramp_span(turns.get(order[0], []))
     assert unbroken, evidence
-    assert first <= marks["press1"], evidence
+    assert first <= marks["press1"] + 1, evidence
     report = app.page.evaluate("() => window.__firstRunReport ?? null")
     assert last >= _release_floor(report, marks["release1"]), (
         f"turn 1 was cut or discarded: {evidence} {report}"
     )
 
 
-def _settled(app: AppHarness, count: int) -> dict[str, object]:
+def _settled(app: AppHarness, count: int, *, cancelled: bool = False) -> dict[str, object]:
     """Wait until `count` turns are sent or kept unsent; what each became, the
     capture clock's evidence and every run's report."""
+    if _uses_v62(app):
+        wait_for_phase(app, "end", 1)
+        _ack_first_native_turn(app, empty=cancelled)
     app.page.wait_for_function(
         """(count) => window.__rtc.peers
             .flatMap((peer) => peer.channels || [])
             .flatMap((channel) => channel.sent || [])
             .map((raw) => JSON.parse(raw))
             .filter((message) => message.type === "audio_turn" && message.phase === "end")
-            .length + unsentAudioTurnDrafts.size >= count""",
+            .length + (captureGraph?.ledger ? captureRecoveryStore.items().length : unsentAudioTurnDrafts.size) >= count""",
         arg=count,
         timeout=WAIT_MS,
     )
     return {
-        "drafts": app.page.evaluate("() => [...unsentAudioTurnDrafts.keys()]"),
+        "drafts": app.page.evaluate("""() => captureGraph?.ledger
+            ? captureRecoveryStore.items().map(({record}) => record.id) : [...unsentAudioTurnDrafts.keys()]"""),
         "wire": _wire_phases(app),
         "clock": app.page.evaluate(
             """() => window.__captureLedger.workers.flatMap(({commands}) => commands
-                .filter(({cmd}) => cmd === "evidence")
+                .filter(({cmd}) => cmd === "native-relay-clock" || cmd === "evidence")
                 .map(({lowerUs, upperUs}) => ({lowerUs, upperUs, widthUs: upperUs - lowerUs})))"""
         ),
         "runs": app.page.evaluate("() => window.__captureRuns"),
@@ -605,14 +611,14 @@ def test_a_press_just_after_a_release_sends_both_turns_whole(app: AppHarness) ->
     go_live(app)
     app.page.wait_for_function(
         """() => window.__captureLedger.workers.some(({commands}) =>
-            commands.some(({cmd}) => cmd === "evidence"))""",
+            commands.some(({cmd}) => cmd === "native-relay-clock" || cmd === "evidence"))""",
         timeout=WAIT_MS,
     )
     width_us = cast(
         "float",
         app.page.evaluate(
             """() => Math.min(...window.__captureLedger.workers.flatMap(({commands}) =>
-                commands.filter(({cmd}) => cmd === "evidence")
+                commands.filter(({cmd}) => cmd === "native-relay-clock" || cmd === "evidence")
                   .map(({lowerUs, upperUs}) => upperUs - lowerUs)))"""
         ),
     )
@@ -621,7 +627,7 @@ def test_a_press_just_after_a_release_sends_both_turns_whole(app: AppHarness) ->
     evidence = json.dumps({"marks": marks, **settled}, sort_keys=True)
     print(f"QUICK_RE_PRESS {evidence}", flush=True)
     assert settled["drafts"] == [], f"a turn was kept unsent: {evidence}"
-    measured = _two_turns(app, marks)
+    measured = _two_turns(app, marks, acknowledged=True)
     _assert_pressed_turns(measured)
     last1 = cast("dict[str, int]", measured["turn1"])["last"]
     first2 = cast("dict[str, int]", measured["turn2"])["first"]
@@ -641,7 +647,7 @@ def test_a_press_just_after_a_cancel_sends_its_turn_whole(
     go_live(app)
     marks = _run_timeline(app, gap_ms=gap_ms, cancel_first=True)
     # The cancelled turn closes empty on the wire.
-    settled = _settled(app, 2)
+    settled = _settled(app, 2, cancelled=True)
     order = wire_turn_order(app)
     turns = wire_turns(app)
     first, last, unbroken = ramp_span(turns.get(order[-1], []))
@@ -654,7 +660,7 @@ def test_a_press_just_after_a_cancel_sends_its_turn_whole(
     assert cancelled not in turns, f"the cancelled turn sent audio: {evidence}"
     assert (pressed, "end") in _wire_phases(app), evidence
     assert unbroken, evidence
-    assert first <= marks["press2"], f"the turn lost words after its press: {evidence}"
+    assert first <= marks["press2"] + 1, f"the turn lost words after its press: {evidence}"
     clock = cast("list[dict[str, float]]", settled["clock"])
     width_samples = math.ceil(clock[-1]["widthUs"] * RATE / 1_000_000)
     first_frame_it_may_own = (
@@ -674,6 +680,8 @@ def test_a_reconnect_while_a_turn_is_stopping_resends_it_before_the_next(
     kind: str,
 ) -> None:
     """A new channel replays every unconfirmed turn whole, oldest first."""
+    if kind == "mstp":
+        simulate_default_audio_rate(app, RATE)
     route_stallable_worker(app)
     open_ramp_microphone(app, kind)
     go_live(app, kind)
@@ -810,7 +818,7 @@ def test_two_turns_still_stopping_both_reach_the_wire_when_the_page_goes_away(
     assert set(persisted) == {first, second}, evidence
 
 
-# mstp: reads the sealed cut's `sourceFirstDurationUs`, which only the track processor's clock has.
+# mstp: measures the track processor's raw microphone samples across both turns.
 @pytest.mark.mstp
 def test_a_later_turns_done_handled_first_still_puts_both_turns_on_the_wire(
     app: AppHarness,
@@ -835,7 +843,7 @@ def test_a_later_turns_done_handled_first_still_puts_both_turns_on_the_wire(
     _assert_pressed_turns(_two_turns(app, marks))
 
 
-# mstp: reads the sealed cut's `sourceFirstDurationUs`, which only the track processor's clock has.
+# mstp: measures the track processor's raw microphone samples across both turns.
 @pytest.mark.mstp
 def test_a_superseded_reconnect_after_a_re_touch_keeps_the_stopping_turn_whole(
     app: AppHarness,
@@ -1002,9 +1010,7 @@ def test_a_done_that_never_comes_does_not_hold_back_the_next_turn(
             <= span1[1]
             <= marks["release1"] + MARGIN_SAMPLES + FRAME_SAMPLES
         ), evidence
-        # Exact input: the second turn's first sample is the first after the press index; on the
-        # bridge its latency put earlier samples in (lead's ruling, 2026-11-28).
-        assert span1[1] < span2[0] <= marks["press2"] + (1 if kind == "worklet" else 0), evidence
+        assert span1[1] < span2[0] <= marks["press2"] + 1, evidence
         assert (
             span2[0]
             >= marks["press2"] - MARGIN_SAMPLES - FRAME_SAMPLES + 1 - _CLOCK_LATE_SAMPLES
@@ -1022,26 +1028,14 @@ def test_hands_free_listens_on_from_where_a_lagging_turn_ended(
     app: AppHarness,
 ) -> None:
     """A late `done` restarts pre-roll at the prior tail, subject to the look-back."""
-    route_stallable_worker(app)
-    # Where the second turn starts is the property: the processor reads frames with no gap.
-    app.page.add_init_script(RAMP_MICROPHONE)
-    app.page.add_init_script(_GAP_FREE_PROCESSOR_RAMP)
-    app.reopen()
-    go_live(app)
-    app.page.evaluate(
-        """() => document.dispatchEvent(
-            new CustomEvent("therapy:hands-free", { detail: { enabled: true } }),
-        )"""
-    )
-    _hands_free_is_listening(app)
-    _silence_the_voice_detector(app)
+    _open_native_ramp(app)
     marks = _run_timeline(app, mode="hands-free", stall_ms=700, next_after_done=True)
     measured = _two_turns(app, marks)
     last1, first2, evidence = _turn_one_whole_and_first(measured)
     lookback = cast("int", app.page.evaluate("() => AUDIO_TURN_PRE_ROLL_SAMPLES"))
     cutoff = marks["press2"] - lookback
     read = app.page.evaluate("() => window.__gapFreeInput")
-    edges = app.page.evaluate("() => window.__detectorEdges")
+    edges = app.page.evaluate("() => window.__ledgerDiag.inputs.filter(i => ['arm','release'].includes(i.type))")
     print(f"HANDS_FREE_EDGES {json.dumps({'input': read, 'edges': edges})}", flush=True)
     assert read["frames"] > 0, ("precondition: the processor read no gap-free frame", read)
     assert read["phase"] is not None, ("precondition: the ramp never reached the processor", read)
@@ -1105,7 +1099,8 @@ _GAP_FREE_PROCESSOR_RAMP: Final = """(() => {
         controller.enqueue(pending.shift());
       },
       cancel: (reason) => reader.cancel(reason),
-    }, {highWaterMark: 0});
+    // Keep pulling at the device cadence while the worker is stalled.
+    }, {highWaterMark: init.maxBufferSize});
     return {readable, get discardedFrames() { return real.discardedFrames === undefined ? undefined : 0; }};
   };
 })();"""
@@ -1304,11 +1299,16 @@ def test_a_failed_attempt_with_no_successor_releases_the_recorder_after_the_stop
     )
     # The attempt that took the new microphone fails, and nothing replaces it.
     app.page.evaluate(
-        "() => { window.__cancelledAt = performance.now(); cancelConnectionAttempt(); }"
+        """() => {
+          window.__cancelledAt = performance.now();
+          window.__abandonedTrack = micTrack;
+          Reconnect.onAbandon();
+        }"""
     )
     # Its cleanup, which gives the microphone up, runs as the attempt unwinds.
     app.page.wait_for_function(
-        "() => connectionAttempt === null && micTrack === null", timeout=WAIT_MS
+        """() => connectionAttempt === null && micTrack === null
+            && window.__abandonedTrack.readyState === "ended" """, timeout=WAIT_MS
     )
     during = app.page.evaluate(
         """native => ({
@@ -1363,11 +1363,49 @@ def test_a_failed_attempt_with_no_successor_releases_the_recorder_after_the_stop
 
 
 @pytest.mark.parametrize("kind", CAPTURE_KIND_PARAMS)
-def test_a_press_while_a_hang_up_waits_for_a_stop_is_refused(app: AppHarness, kind: str) -> None:
-    """K1: the ending conversation admits no turn its hang-up could not name."""
-    route_stallable_worker(app)
+@pytest.mark.parametrize("monitoring", [False, True], ids=["hold", "hands-free"])
+def test_abandoned_reconnect_preserves_deliberate_voice_input(
+    app: AppHarness, kind: str, monitoring: bool,
+) -> None:
     open_ramp_microphone(app, kind)
     go_live(app, kind)
+    app.hang("/api/offer")
+    app.page.evaluate("""() => {
+      window.__attempt = startConversation().catch(observeConnectionRejection);
+    }""")
+    app.page.wait_for_function("""() => connectionAttempt?.stage === "offer_request"
+        && micTrack?.readyState === "live" && captureGraph?.source?.track === micTrack""", timeout=WAIT_MS)
+    if monitoring:
+        app.page.click("#hands-free")
+        app.page.wait_for_function("() => !pushToTalk", timeout=WAIT_MS)
+    else:
+        app.page.locator("#mic").hover()
+        app.page.mouse.down()
+        app.page.wait_for_function("() => nativeRows.get(nativeGesture)?.policyAdmitted", timeout=WAIT_MS)
+    try:
+        assert app.page.evaluate("""async () => {
+          const track = micTrack;
+          Reconnect.onAbandon();
+          await window.__attempt;
+          return !pc && !connectionAttempt && micTrack === track && track.readyState === "live"
+            && captureGraph?.source?.track === track && (!pushToTalk || !!nativeGesture);
+        }""")
+    finally:
+        if monitoring:
+            app.page.click("#hands-free")
+        else:
+            app.page.mouse.up()
+
+
+@pytest.mark.parametrize("kind", CAPTURE_KIND_PARAMS)
+def test_a_press_while_a_hang_up_waits_for_a_stop_is_refused(app: AppHarness, kind: str) -> None:
+    """K1: the ending conversation admits no turn its hang-up could not name."""
+    if kind == "mstp":
+        _open_native_ramp(app, hands_free=False)
+    else:
+        route_stallable_worker(app)
+        open_ramp_microphone(app, kind)
+        go_live(app, kind)
     _record_disconnects(app)
     marks = cast(
         "dict[str, int]",
@@ -1471,11 +1509,27 @@ _HANG_UP_DURING_A_HANDS_FREE_TURN: Final = """async () => {
   if (window.__waitForFixtureDetectorAnchor) await window.__waitForFixtureDetectorAnchor();
   start();
   await wait(400);
-  captureGraph.worker.postMessage({ cmd: "__stall", ms: 2000 });
+  // The native detector cannot observe an endpoint while the same worker is blocked reading
+  // its input. Hold publication through the second onset, then stall the worker at hang-up.
+  let releasePublication, publicationStarted;
+  if (native && captureGraph.kind === "mstp") {
+    const stage = captureRecoveryStore.stagePublication.bind(captureRecoveryStore);
+    const gate = new Promise(resolve => { releasePublication = resolve; });
+    publicationStarted = new Promise(resolve => {
+      captureRecoveryStore.stagePublication = async intent => {
+        resolve();
+        await gate;
+        return stage(intent);
+      };
+    });
+  } else captureGraph.worker.postMessage({ cmd: "__stall", ms: 2000 });
   await wait(300);
   marks.release1 = mic.indexNow();
   end();
   await wait(250);
+  if (publicationStarted) await Promise.race([publicationStarted, wait(8000).then(() => {
+    throw Error("missing pending release: " + JSON.stringify(__ledgerDiag.cuts));
+  })]);
   start();
   await wait(200);
   marks.atEnd = native ? {
@@ -1488,7 +1542,9 @@ _HANG_UP_DURING_A_HANDS_FREE_TURN: Final = """async () => {
     stopping: stoppingTurns.length,
     held: audioTurnHeldMessages?.length ?? null,
   };
+  if (releasePublication) captureGraph.worker.postMessage({cmd: "__stall", ms: 2000});
   void disconnectVoice();
+  releasePublication?.();
   return marks;
 }"""
 
@@ -1499,17 +1555,9 @@ def test_a_turn_still_recording_at_a_hang_up_is_kept_as_a_draft(
     app: AppHarness,
 ) -> None:
     """B4-1: nothing completes during the wait, so nothing reaches the wire unnamed."""
-    route_stallable_worker(app)
-    open_ramp_microphone(app)
-    go_live(app)
-    app.page.evaluate(
-        """() => document.dispatchEvent(
-            new CustomEvent("therapy:hands-free", { detail: { enabled: true } }),
-        )"""
-    )
-    _hands_free_is_listening(app)
-    _silence_the_voice_detector(app)
-    native = _uses_v62(app)
+    app.page.add_init_script(KEPT_SPY)
+    _open_native_ramp(app)
+    posts = VoiceTurnPosts(app)
     _record_disconnects(app, hold=True)
     marks = cast(
         "dict[str, object]", app.page.evaluate(_HANG_UP_DURING_A_HANDS_FREE_TURN)
@@ -1525,8 +1573,7 @@ def test_a_turn_still_recording_at_a_hang_up_is_kept_as_a_draft(
         }))"""
     )
     app.page.wait_for_function(
-        """native => native ? !nativeRows.size && captureRecoveryStore.items().some(entry => entry.durable)
-            : stoppingTurns.length === 0 && !captureActive""", arg=native, timeout=WAIT_MS
+        """() => !nativeRows.size && window.__kept.some(e => e.type === 'draft')""", timeout=WAIT_MS
     )
     on_wire_before_answer = _wire_audio_turn_ids(app)
     app.page.evaluate("() => window.__answerDisconnect()")
@@ -1543,10 +1590,7 @@ def test_a_turn_still_recording_at_a_hang_up_is_kept_as_a_draft(
         ),
     )
     order = wire_turn_order(app)
-    drafts = cast(
-        "list[str]", app.page.evaluate("""native => native
-            ? captureRecoveryStore.items().map(entry => entry.record.id) : [...unsentAudioTurnDrafts.keys()]""", native)
-    )
+    drafts = kept_drafts(app)
     evidence = json.dumps(
         {
             "marks": marks,
@@ -1555,7 +1599,7 @@ def test_a_turn_still_recording_at_a_hang_up_is_kept_as_a_draft(
             "order": order,
             "on_wire": _wire_audio_turn_ids(app),
             "on_wire_before_answer": on_wire_before_answer,
-            "drafts": drafts,
+            "drafts": [draft["id"] for draft in drafts],
         },
         sort_keys=True,
     )
@@ -1565,7 +1609,9 @@ def test_a_turn_still_recording_at_a_hang_up_is_kept_as_a_draft(
     assert named == order, f"the hang-up did not name turn 1: {evidence}"
     assert order[0] in cast("list[str]", request["endTurnIds"]), evidence
     assert len(drafts) == 1, f"the turn still recording was not kept: {evidence}"
-    assert drafts[0] not in order, evidence
+    assert drafts[0]["id"] not in order, evidence
+    assert drafts[0]["pcm"], evidence
+    assert_kept_turn_let_go(app, posts, drafts[0])
 
 
 @pytest.mark.parametrize("kind", CAPTURE_KIND_PARAMS)
@@ -1652,27 +1698,7 @@ def _open_worklet_overlap(app: AppHarness, *, hands_free: bool = False, frame_ta
     open_worklet_ramp(app)
     connect_worklet_ramp(app)
     if hands_free:
-        app.page.evaluate("""timeoutMs => {
-          document.dispatchEvent(new CustomEvent("therapy:hands-free", {detail: {enabled: true}}));
-          const dock = captureGraph.ledger.mountDock();
-          const deliver = dock.effect;
-          dock.effect = effect => {
-            if (effect.type !== "detector") deliver(effect);
-          };
-          window.__waitForFixtureDetectorAnchor = async () => {
-            const worker = captureGraph.worker;
-            const deadline = performance.now() + timeoutMs;
-            while (!window.__rampAnchors.has(worker)) {
-              if (performance.now() >= deadline) throw new Error("fixture detector ramp anchor did not arrive");
-              await new Promise(resolve => setTimeout(resolve, 0));
-            }
-          };
-          window.__fixtureDetectorEdge = edge => {
-            const {source, offset} = window.__rampAnchors.get(captureGraph.worker);
-            const sample = window.__rampMic.indexNow() - offset;
-            deliver({type: "detector", edge, source, sample, nativeUs: Date.now() * 1000});
-          };
-        }""", WAIT_MS)
+        _enable_fixture_detector(app)
 
 
 def _assert_render_pair(
@@ -1852,7 +1878,9 @@ def test_worklet_hands_free_listens_on_from_where_a_lagging_turn_ended(app: AppH
 
 @WORKLET_ONLY
 def test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft(app: AppHarness) -> None:
+    app.page.add_init_script(KEPT_SPY)
     _open_worklet_overlap(app, hands_free=True)
+    posts = VoiceTurnPosts(app)
     _record_disconnects(app, hold=True)
     marks = cast("dict[str, object]", app.page.evaluate(_HANG_UP_DURING_A_HANDS_FREE_TURN))
     assert marks["atEnd"] == {"capturing": True, "stopping": 1, "held": 1}, marks
@@ -1860,7 +1888,7 @@ def test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft(app: AppHarnes
     app.page.evaluate("""() => document.dispatchEvent(new CustomEvent("therapy:voice-end",
         {detail: {cancelled: false}}))""")
     app.page.wait_for_function("""() => !nativeRows.size
-        && captureRecoveryStore.items().some(entry => entry.durable)""", timeout=WAIT_MS)
+        && window.__kept.some(e => e.type === "draft")""", timeout=WAIT_MS)
     before = _wire_audio_turn_ids(app)
     app.page.evaluate("() => window.__answerDisconnect()")
     app.page.wait_for_function("() => disconnectAttempt === null", timeout=WAIT_MS)
@@ -1871,10 +1899,8 @@ def test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft(app: AppHarnes
     [sent] = wire_turn_order(app)
     assert before == _wire_audio_turn_ids(app) == named == [sent]
     assert sent in cast("list[str]", request["endTurnIds"])
-    [draft] = cast("list[dict[str, object]]", app.page.evaluate("""() =>
-        captureRecoveryStore.items().map(({record}) => ({
-          id: record.id, type: record.effect.type, pcm: Array.from(record.effect.pcm ?? []),
-        }))"""))
+    [draft] = kept_drafts(app)
+    assert_kept_turn_let_go(app, posts, draft)
     assert draft["type"] == "draft", draft["type"]
     assert draft["id"] != sent
     _, last = assert_render_span(wire_turns(app)[sent], stop=cast("int", marks["release1"]))

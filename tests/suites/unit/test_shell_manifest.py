@@ -63,6 +63,24 @@ def test_rollout_keeps_the_previous_digest_addressable_by_mode(tmp_path: Path) -
     assert archive.lookup(f"/_shell/{previous.version}/../script.js") is None
 
 
+def test_release_timestamps_can_share_a_filesystem_tick(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    module = import_module("therapy.server.shell_manifest")
+    archive = module.ShellManifestArchive(tmp_path, accounts_enabled=True)
+    replace = os.replace
+
+    def publish_in_one_tick(source: Path, destination: Path) -> None:
+        replace(source, destination)
+        os.utime(destination, ns=(1000000000, 1000000000))
+
+    monkeypatch.setattr(os, "replace", publish_in_one_tick)
+    versions = [f"{12 - index:064x}" for index in range(12)]
+    for version in versions:
+        archive.persist(module.ShellManifest(version, {
+            "/script.js": module.ShellAsset(version.encode(), "text/javascript", ""),
+        }))
+    assert {p.stem for p in (tmp_path / "accounts").glob("*.zip")} == set(versions[-10:])
+
+
 def test_archive_retains_the_ten_most_recent_shells_in_its_mode(tmp_path: Path) -> None:
     module = import_module("therapy.server.shell_manifest")
     account_archive = module.ShellManifestArchive(tmp_path, accounts_enabled=True)

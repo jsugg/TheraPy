@@ -8,16 +8,20 @@ Embeddings and all owner text remain in the local SQLite/data directory.
 from __future__ import annotations
 
 import hashlib
+import json
+import os
+import re
 import sqlite3
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any, Literal, TypedDict
 from zoneinfo import ZoneInfo
 
 import numpy as np
 
+from therapy import extensions
 from therapy.database import open_database_path
 from therapy.knowledge.embeddings import (
     EmbeddingBackend,
@@ -35,7 +39,9 @@ from therapy.knowledge.user_model import (
     GraphNode,
     UserModel,
     boundary_matches,
+    fold_boundary_text,
     limit_observations,
+    meaningful_tokens,
     meaningful_topic_overlap,
     render_context,
     render_walk_block,
@@ -75,6 +81,14 @@ def _context_stage(stage: ContextStage) -> Generator[None, None, None]:
 
 
 MEMORY_MARKER = "# Longitudinal context (refreshed per turn)"
+RECENT_MARKER = "# Other conversations with this user, newest first"
+_ALWAYS_SUMMARISED = 2
+_RECENT_LISTED = 20
+_RECENT_LISTED_LOCAL = 5
+_SUMMARY_CHARS = 1_500
+_SEARCH_RESULTS = 5
+_INDEXED_WORD = re.compile(r"\w+")
+_NOTHING_FOUND = "No earlier conversation matches."
 #: Missing vectors are embedded and kept this many at a time. Recall is bounded
 #: for the reply it serves, and live recall is the only place they are filled
 #: in, so a recall that runs out of time must keep what it finished.
@@ -99,6 +113,25 @@ class TurnContext(TypedDict):
     insight: DeliveredInsight | None
     resolution: InsightRecord | None
     research: str
+
+
+def empty_turn_context() -> TurnContext:
+    return {
+        "note": None,
+        "graph": {
+            "identity": [],
+            "preferences": [],
+            "goals": [],
+            "threads": [],
+            "never_initiate": [],
+            "walk_nodes": [],
+            "walk_edges": [],
+        },
+        "episodes": [],
+        "insight": None,
+        "resolution": None,
+        "research": "",
+    }
 
 
 @dataclass(slots=True, repr=False)
@@ -145,6 +178,10 @@ class ContextBudget:
     max_tokens: int = 1_200
     node_threshold: float = 0.46
     episode_threshold: float = 0.52
+    #: Room for earlier conversations. Real summaries run to about 500 characters, so
+    #: this holds the last twenty. A local model rereads them on every turn, slowly.
+    recent_chars: int = 12_000
+    recent_chars_local: int = 1_500
 
     def __post_init__(self) -> None:
         if not 1 <= self.max_nodes <= 50:
@@ -163,6 +200,47 @@ def _utc_now() -> str:
 
 def _content_hash(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class _PastConversations:
+    """Earlier conversations with everything the user has withheld or corrected applied."""
+
+    rows: list[sqlite3.Row]
+    #: Those that may be told about at all. A protected topic named once in a
+    #: conversation makes its title, its summary and every other line of it suspect.
+    shareable: set[str]
+    cue: RecallCue
+    zone: ZoneInfo
+
+    def current(self, text: str, stamp: str) -> bool:
+        return not self.cue.stale_statement(text, stamp) and not self.cue.contradicts(text)
+
+    def local(self, stamp: str) -> datetime:
+        started = datetime.fromisoformat(stamp)
+        return (started if started.tzinfo else started.replace(tzinfo=UTC)).astimezone(self.zone)
+
+    def when(self, stamp: str) -> str:
+        return f"{self.local(stamp):%A %d %B %Y, %H:%M}"
+
+    def heading(self, row: sqlite3.Row) -> str:
+        title = str(row["title"] or "").strip()
+        if not title or row["id"] not in self.shareable or not self.current(title, _ended(row)):
+            return self.when(row["started_at"])
+        return f'{self.when(row["started_at"])} "{title[:80]}"'
+
+    def summary(self, row: sqlite3.Row) -> str | None:
+        """What may be told of it: None when withheld, empty when nothing is written yet."""
+        if row["id"] not in self.shareable:
+            return None
+        return " ".join(
+            sentence for sentence in re.split(r"(?<=[.!?])\s+", str(row["summary"] or "").strip())
+            if self.current(sentence, _ended(row))
+        )[:_SUMMARY_CHARS]
+
+
+def _ended(row: sqlite3.Row) -> str:
+    return str(row["ended_at"] or row["started_at"])
 
 
 class ContextAssembler:
@@ -185,6 +263,10 @@ class ContextAssembler:
         self.insights = insight_service or InsightService(model)
         self.research = research or ResearchKB(model.data_dir, embedder=self.embedder)
         self._db_path = open_database_path(model.data_dir)
+        #: Whether a local model answers, set by whoever resolves the route. Recall never does.
+        self.local_model = os.environ.get("THERAPY_LLM") == "ollama" and all(
+            policy.resolve_llm is None for policy in extensions.worker_policies()
+        )
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
@@ -343,13 +425,47 @@ class ContextAssembler:
         require_stored_session: bool = False,
         trace: RecallTrace | None = None,
     ) -> TurnContext:
+        """Recall for one turn, always with the latest conversations beside it.
+
+        Those are read without the embedder, so they survive a recall it fails.
+        """
+        if not session_id:
+            raise ValueError("session_id is required")
+        from therapy.database import owner_generation
+        from therapy.inference.client import InferenceUnavailable
+        from therapy.knowledge.insight import (
+            _DEFER_INSIGHT_GENERATION,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        with self._connect() as db:
+            generation = _DEFER_INSIGHT_GENERATION.get() or owner_generation(db)
+        try:
+            context = self._recall(
+                topic, session_id, require_stored_session=require_stored_session, trace=trace
+            )
+        except InferenceUnavailable:
+            if (recent := self._recent_conversations(topic, session_id, generation)) is None:
+                raise
+            context = empty_turn_context()
+        else:
+            recent = self._recent_conversations(topic, session_id, generation)
+        if recent is not None:
+            context["note"] = f"{context['note'] or MEMORY_MARKER}\n\n{recent}"
+        return context
+
+    def _recall(
+        self,
+        topic: str,
+        session_id: str,
+        *,
+        require_stored_session: bool,
+        trace: RecallTrace | None,
+    ) -> TurnContext:
         """Refresh semantic/episodic memory and adjacent insight for one turn."""
         import time as time_module
 
         from therapy.observability.telemetry import record_metric
 
-        if not session_id:
-            raise ValueError("session_id is required")
         if trace is not None:
             trace.nodes = trace.edges = trace.episodes = ()
             trace.rendered_nodes = trace.rendered_episodes = ()
@@ -370,12 +486,7 @@ class ContextAssembler:
                 start_rev = owner_memory_revision(connection)
                 # Read at most one recent tail by rowid, even in an assistant-only
                 # history. An update can suppress older evidence, never add a claim.
-                recent_turns = connection.execute(
-                    """SELECT ts, text FROM (
-                           SELECT role, session_id, ts, text FROM turns ORDER BY id DESC LIMIT 64
-                       ) WHERE role='user' AND length(text) <= 160
-                         AND session_id NOT IN (SELECT id FROM session_deletions)"""
-                ).fetchall()
+                recent_turns = self._recent_user_turns(connection)
                 pre_research_rev = owner_research_revision(connection)
                 purge_row = connection.execute(
                     "SELECT COALESCE(MAX(id), 0) FROM privacy_purge_events"
@@ -586,7 +697,10 @@ class ContextAssembler:
             never_store = self.model.never_store_topics()
             cue = cue.with_recent_updates(recent_turns, [*never_store, *never_initiate])
             paused, excluded_sessions = self._withdrawn_sources()
-            allowed_sessions = self._session_scope(cue, session_id) if cue.previous_session else None
+            allowed_sessions = (
+                self._session_scope(cue, session_id, require_stored_session=require_stored_session)
+                if cue.previous_session else None
+            )
             with _context_stage("embed"):
                 query = self.embedder.embed_query(cue.topic)
             with _context_stage("graph"):
@@ -893,9 +1007,13 @@ class ContextAssembler:
                 for key in ("identity", "preferences", "goals", "threads", "walk_nodes")
                 for node in graph[key]
             }
+            period = cue.period_instruction
+            if cue.recent_count == 2 and allowed_sessions and len(episodes) == 1:
+                rank = "most recent" if episodes[0]["session_id"] == next(iter(allowed_sessions)) else "second most recent"
+                period += f" The single supplied summary is from the {rank} conversation."
             note = self._render(
                 graph, episodes, insight, research, resolution, followup=cue.offered is not None,
-                period=cue.period_instruction,
+                period=period,
             )
             if trace is not None:
                 trace.selected(graph, episodes, note)
@@ -1028,13 +1146,23 @@ class ContextAssembler:
                         matches.add(node_id)
         return matches
 
-    def _session_scope(self, cue: RecallCue, session_id: str) -> dict[str, str]:
+    def _session_scope(
+        self, cue: RecallCue, session_id: str, *, require_stored_session: bool,
+    ) -> dict[str, str]:
         # Anchor first. Missing and blocked summaries still occupy their place.
         with self._connect() as db:
-            rows = db.execute("SELECT id, started_at FROM sessions ORDER BY started_at DESC, rowid DESC").fetchall()
+            rows = db.execute(
+                """SELECT id, started_at FROM sessions
+                   WHERE ? = 1 OR id = ? OR resume_eligible = 1 OR ended_at IS NOT NULL
+                   ORDER BY started_at DESC, rowid DESC""", (cue.recent_count, session_id),
+            ).fetchall()
             position = next((i for i, row in enumerate(rows) if row[0] == session_id), None)
-            if position is None and (cue.before_last or cue.offered is not None):
-                return {}
+            if position is None:
+                # Live voice can ask before the first turn materializes its session.
+                if require_stored_session or cue.before_last or cue.offered is not None:
+                    return {}
+                if db.execute("SELECT 1 FROM session_deletions WHERE id = ?", (session_id,)).fetchone():
+                    return {}
             prior = rows[position + 1:] if position is not None else rows
             if cue.calendar:
                 zone = ZoneInfo(db.execute(
@@ -1050,7 +1178,232 @@ class ContextAssembler:
                     if start <= local.date() < end:
                         dated[sid] = local.isoformat()
                 return dated
-        return dict(prior[1:] if cue.before_last else prior[:1])
+        return dict(prior[1:] if cue.before_last else prior[:cue.recent_count])
+
+    @staticmethod
+    def _recent_user_turns(db: sqlite3.Connection) -> list[tuple[str, str]]:
+        return db.execute(
+            """SELECT ts, text FROM (
+                   SELECT role, session_id, ts, text FROM turns ORDER BY id DESC LIMIT 64
+               ) WHERE role='user' AND length(text) <= 160
+                 AND session_id NOT IN (SELECT id FROM session_deletions)"""
+        ).fetchall()
+
+    def _past_conversations(
+        self, topic: str, session_id: str, generation: str, *, limit: int
+    ) -> _PastConversations | None:
+        """What may be told of this user's other conversations, newest first."""
+        from therapy.database import owner_generation
+
+        hidden = [
+            str(boundary["value"]) for boundary in self.model.boundaries()
+            if boundary["kind"] == "never_store"
+            or not boundary_matches(str(boundary["value"]), topic)
+        ]
+        _, withdrawn = self._withdrawn_sources()
+        with self._connect() as db:
+            if owner_generation(db) != generation or db.execute(
+                "SELECT 1 FROM session_deletions WHERE id = ?", (session_id,)
+            ).fetchone():
+                return None
+            rows = db.execute(
+                """SELECT id, started_at, ended_at, title, summary FROM sessions AS s
+                   WHERE id != :sid
+                     AND id NOT IN (SELECT id FROM session_deletions)
+                     AND EXISTS (SELECT 1 FROM turns WHERE session_id = s.id AND role = 'user')
+                   ORDER BY started_at DESC, rowid DESC LIMIT :limit""",
+                {"sid": session_id, "limit": limit},
+            ).fetchall()
+            shareable = {
+                str(row["id"]) for row in rows if row["id"] not in withdrawn
+                and not any(
+                    boundary_matches(pattern, f"{row['title'] or ''}\n{row['summary'] or ''}")
+                    for pattern in hidden
+                )
+            }
+            for pattern in hidden:
+                shareable -= self._conversations_naming(db, pattern, shareable)
+            return _PastConversations(
+                rows=rows,
+                shareable=shareable,
+                cue=RecallCue.from_turn(topic).with_recent_updates(
+                    self._recent_user_turns(db), hidden
+                ),
+                zone=ZoneInfo(db.execute(
+                    "SELECT timezone FROM proactivity_settings WHERE channel = 'check_in'"
+                ).fetchone()[0]),
+            )
+
+    @staticmethod
+    def _conversations_naming(
+        db: sqlite3.Connection, pattern: str, sessions: set[str]
+    ) -> set[str]:
+        """Those of `sessions` with a line that names `pattern`."""
+        words = _INDEXED_WORD.findall(fold_boundary_text(pattern))
+        # The index only narrows down the lines to check, and it folds fewer spellings than we do.
+        indexed = bool(words) and "\u00df" not in pattern and all(ord(c) < 0x250 for c in pattern)
+        lines = db.execute(
+            """SELECT turns.session_id, turns.text FROM turn_search
+               JOIN turns ON turns.id = turn_search.rowid WHERE turn_search MATCH ?""",
+            (" ".join(f'"{word}"' for word in words),),
+        ) if indexed else db.execute("SELECT session_id, text FROM turns")
+        return {
+            str(sid) for sid, text in lines if sid in sessions and boundary_matches(pattern, text)
+        }
+
+    def _recent_conversations(
+        self, topic: str, session_id: str, generation: str
+    ) -> str | None:
+        """The other conversations, newest first: summaries while they fit, then titles."""
+        local = self.local_model
+        past = self._past_conversations(
+            topic, session_id, generation, limit=_RECENT_LISTED_LOCAL if local else _RECENT_LISTED
+        )
+        if past is None or not past.rows:
+            return None
+        with self._connect() as db:
+            spoken = {
+                row["id"]: " / ".join(
+                    text for text, stamp in db.execute(
+                        """SELECT text, ts FROM (SELECT id, text, ts FROM turns
+                               WHERE session_id = ? AND role = 'user' AND text != ''
+                               ORDER BY id DESC LIMIT 8) ORDER BY id""",
+                        (row["id"],),
+                    ) if past.current(text, stamp)
+                )
+                for row in past.rows[:_ALWAYS_SUMMARISED]
+                if not row["summary"] and row["id"] in past.shareable
+            }
+        lines = [
+            RECENT_MARKER,
+            f"It is now {past.when(_utc_now())} for the user. Use this to place dates. "
+            "Do not remark on the hour unless the user does.",
+        ]
+        room = self.budget.recent_chars_local if local else self.budget.recent_chars
+        clip = room // _ALWAYS_SUMMARISED if local else _SUMMARY_CHARS
+        for position, row in enumerate(past.rows, 1):
+            head = f"{position}. {past.heading(row)}"
+            summary = past.summary(row)
+            said = spoken.get(row["id"], "")
+            if summary is None:
+                detail = ": no summary is available."
+            elif summary:
+                detail = f": {summary[:clip]}"
+            elif said:
+                detail = f": not summarised yet. The user's latest words there: {said[-clip:]}"
+            else:
+                detail = ""
+            room -= len(head) + len(detail)
+            lines.append(head + detail if position <= _ALWAYS_SUMMARISED or room >= 0 else head)
+        lines.append(
+            "Use this whenever the user refers to an earlier conversation, by order, date or subject. "
+            "Otherwise do not bring it up. Where only a title is listed, say that is all you have "
+            "and never guess what was said."
+        )
+        return "\n".join(lines)
+
+    def search_conversations(
+        self, arguments: Mapping[str, object], *, topic: str, session_id: str
+    ) -> str:
+        """Answer one `search_past_conversations` call. Reads only."""
+        from therapy.database import owner_generation
+        from therapy.inference.client import InferenceUnavailable
+
+        days: list[date | None] = []
+        for name in ("from_date", "to_date"):
+            value = arguments.get(name)
+            try:
+                days.append(date.fromisoformat(str(value)) if value else None)
+            except ValueError:
+                return f"{name} must be a date written as YYYY-MM-DD."
+        first, last = days
+        dated = first is not None or last is not None
+        query = str(arguments.get("query") or "").strip()[:200]
+        words = meaningful_tokens(query)
+        with self._connect() as db:
+            generation = owner_generation(db)
+
+        def candidates() -> tuple[_PastConversations, dict[str, sqlite3.Row]] | None:
+            past = self._past_conversations(topic, session_id, generation, limit=1_000)
+            if past is None:
+                return None
+            return past, {
+                str(row["id"]): row for row in past.rows
+                if (dated or row["id"] in past.shareable)
+                and (first is None or past.local(row["started_at"]).date() >= first)
+                and (last is None or past.local(row["started_at"]).date() <= last)
+            }
+
+        if (found := candidates()) is None or not found[1]:
+            return _NOTHING_FOUND
+        past, rows = found
+        intro = ""
+        quotes = self._matching_words(past, rows, words) if words else {}
+        if query:
+            ranked = list(quotes)
+            ranked += [
+                sid for sid, row in rows.items() if sid not in quotes
+                and words & meaningful_tokens(f"{past.heading(row)} {past.summary(row) or ''}")
+            ]
+            if not ranked and dated:
+                intro = "No conversation in that period contains those words. What there was then:"
+                ranked = list(rows)
+            elif not ranked:
+                # Unrelated sentences also score high, so nearness alone is only a suggestion.
+                intro = "No earlier conversation contains those words. The nearest ones, possibly unrelated:"
+                try:
+                    vectors = self._vectors("episode", [
+                        (sid, str(row["summary"])) for sid, row in rows.items() if past.summary(row)
+                    ])
+                    target = self.embedder.embed_query(query)
+                    near = {sid: cosine_similarity(target, vector) for sid, vector in vectors.items()}
+                except InferenceUnavailable:
+                    near = {}
+                ranked = sorted(
+                    (sid for sid, score in near.items() if score >= self.budget.episode_threshold),
+                    key=lambda sid: -near[sid],
+                )[:3]
+                # The embedder may take a second, and the user may delete or withhold meanwhile.
+                if not ranked or (found := candidates()) is None:
+                    return _NOTHING_FOUND
+                past, rows = found
+                ranked = [sid for sid in ranked if sid in rows and past.summary(rows[sid])]
+                if not ranked:
+                    return _NOTHING_FOUND
+        else:
+            ranked = list(rows)
+        lines = [intro] if intro else []
+        for sid in ranked[:_SEARCH_RESULTS]:
+            line = f"{past.heading(rows[sid])}: {past.summary(rows[sid]) or 'no summary is available.'}"
+            if said := quotes.get(sid):
+                line += " The user said: " + " / ".join(f'"{text}"' for text in said)
+            lines.append(line)
+        if len(ranked) > _SEARCH_RESULTS:
+            lines.append(
+                f"{len(ranked) - _SEARCH_RESULTS} more match. Narrow the dates or the words to see them."
+            )
+        return "\n".join(lines)
+
+    def _matching_words(
+        self, past: _PastConversations, rows: Mapping[str, sqlite3.Row], words: set[str]
+    ) -> dict[str, list[str]]:
+        """The user's own best-matching sentences, by conversation, best conversation first."""
+        quotes: dict[str, list[str]] = {}
+        with self._connect() as db:
+            for sid, text, stamp in db.execute(
+                """SELECT turns.session_id, turns.text, turns.ts FROM turn_search
+                   JOIN turns ON turns.id = turn_search.rowid
+                   WHERE turn_search MATCH ? AND turns.role = 'user'
+                     AND turns.session_id IN (SELECT value FROM json_each(?))
+                   ORDER BY bm25(turn_search) LIMIT 200""",
+                (
+                    " OR ".join(f'"{word}"' for word in sorted(words)),
+                    json.dumps(sorted(past.shareable & set(rows))),
+                ),
+            ):
+                if len(quotes.get(sid, ())) < 3 and past.current(text, stamp):
+                    quotes.setdefault(sid, []).append(text[:300])
+        return quotes
 
     def _withdrawn_sources(self) -> tuple[set[tuple[str, int]], set[str]]:
         # Summaries have no sentence-level provenance. A disputed source cannot
@@ -1071,9 +1424,10 @@ class ContextAssembler:
                    LEFT JOIN claim_evidence e ON e.claim_kind=b.kind AND e.claim_id=b.id""",
                 (_utc_now(),),
             ).fetchall()
+            forgotten = self.model.forgotten_sources(db)
         return (
             {(kind, claim) for kind, claim, _ in rows},
-            {sid for _, _, sid in rows if sid is not None},
+            {sid for _, _, sid in rows if sid is not None} | forgotten,
         )
 
     def _graph_context(
@@ -1358,10 +1712,14 @@ class ContextAssembler:
             for value in private_topics
             if cue.previous_session or cue.offered is not None or not boundary_matches(value, topic)
         )
+        named: set[str] = set()
+        with self._connect() as db:
+            for pattern in boundary_patterns:
+                named |= self._conversations_naming(db, pattern, {str(row["id"]) for row in all_rows})
         rows = [
             row
             for row in all_rows
-            if not any(
+            if row["id"] not in named and not any(
                 boundary_matches(pattern, str(row["summary"] or ""))
                 for pattern in boundary_patterns
             )
@@ -1398,7 +1756,9 @@ class ContextAssembler:
             )
             if translated is not None:
                 cue = replace(translated, offered=cue.offered, corrections=cue.corrections)
-        limit = min(1, self.budget.max_episodes) if len(cue.terms) == 1 else self.budget.max_episodes
+        limit = self.budget.max_episodes
+        if len(cue.terms) == 1 and cue.recent_count == 1:
+            limit = min(1, limit)
         prior_slots = len(cue.offered or ()) * limit
         original = replace(cue, offered=())
         seen = 0

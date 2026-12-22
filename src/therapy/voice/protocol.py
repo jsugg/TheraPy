@@ -204,7 +204,7 @@ def session_state_message(
 
     The client replaces its rendered conversation with these turns, so a
     reconnect (or a page reload mid-session) shows the resumed transcript
-    instead of an empty pane. Capped like LLM rehydration — the full
+    instead of an empty pane. Capped to the latest turns: the full
     record stays in the transcript browser. The persona names the character
     the transcript was spoken by, resolved the same way the pipeline resolves
     it, so the client renders each turn as that identity and not the pick it

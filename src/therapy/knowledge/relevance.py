@@ -172,11 +172,29 @@ _CALENDAR = re.compile(
     r"(?:la )?semana pasada)|(?P<month>last month|(?:no )?mes passado|(?:el )?mes pasado)|"
     r"(?P<day>\d{4} \d{2} \d{2}))$"
 )
+_LAST_TWO = re.compile(
+    r"\b(?:(?:(?:in|during|from|about) )?(?:(?:our|the) )?(?:last|previous) (?:two|2) "
+    r"(?:chats|conversations|sessions)|"
+    r"(?:(?:nas|nos|das|dos) )?(?:noss[ao]s )?"
+    r"(?:ultim[ao]s (?:dois|duas|2)|(?:dois|duas|2) ultim[ao]s) (?:papos|conversas|sessoes)|"
+    r"(?:(?:en|de) )?(?:(?:las|nuestras) )?"
+    r"(?:ultimas (?:dos|2)|(?:dos|2) ultimas) (?:charlas|conversaciones|sesiones))$"
+)
 _LAST_SESSION = re.compile(
     r"\b(?:(?:(?:in|during|from) )?(?:(?:our|the) )?(?:last|previous) (?:conversation|session)|"
     r"last time|(?:(?:na|da) )?(?:nossa )?ultima (?:conversa|sessao)|"
     r"(?:(?:en|de) )?(?:(?:la|nuestra) )?ultima (?:vez|conversacion|sesion))$"
 )
+
+
+def _recall_clause(request: str) -> str:
+    # Keep the full turn for boundary checks. Only the final question defines the subject.
+    clause = re.split(r"[.?!;]\s*", request)[-1].lstrip(" ¿¡")
+    clause = re.sub(r"^(?:alias|por cierto|by the way)[, ]+", "", clause)
+    if opening := _OPENING.match(clause):
+        clause = clause[opening.end():]
+    return re.sub(r"\blembraa+\b", "lembra", clause)
+
 
 # Use only the narrow concept families for retrieval. For example, a sibling
 # and a parent are both family, but one is not an invitation to raise the other.
@@ -279,6 +297,7 @@ class RecallCue:
     calendar: str = ""
     indirect: bool = False
     corrections: tuple[tuple[str, str, datetime], ...] = ()
+    recent_count: int = 1
 
     def with_recent_updates(
         self, turns: Iterable[tuple[str, str]], boundaries: Sequence[str],
@@ -328,6 +347,12 @@ class RecallCue:
             return ""
         if self.calendar:
             return "Use only sources from sessions in the requested local calendar period."
+        if self.recent_count == 2:
+            return (
+                "Use only evidence from the two preceding conversations. Summaries are newest first, "
+                "even on the same date. Distinguish the conversations and mention any missing evidence. "
+                "Session order does not establish event dates."
+            )
         when = (
             "before the immediately preceding conversation, excluding that conversation itself"
             if self.before_last else "in the immediately preceding conversation"
@@ -362,18 +387,21 @@ class RecallCue:
         if _CORRECTION.search(folded) or ((update := _owner_update(spoken)) and not update[2]):
             return cls(topic, set(), set(), False)
         before_last = _BEFORE_LAST.search(spoken)
-        if period := before_last or _CALENDAR.search(spoken) or _LAST_SESSION.search(spoken):
+        pair = _LAST_TWO.search(spoken)
+        if period := before_last or pair or _CALENDAR.search(spoken) or _LAST_SESSION.search(spoken):
             request = spoken[:period.start()].rstrip(" ¿¡?!.,")
-            if opening := _OPENING.match(request):
+            if pair:
+                request = _recall_clause(request)
+            elif opening := _OPENING.match(request):
                 request = request[opening.end():]
-            if _RECALL_REQUEST.match(request) or _MORE.match(request):
+            if _RECALL_REQUEST.match(request) or _MORE.match(request) or (pair and request == "voce lembra"):
                 calendar = period.lastgroup or ""
                 if calendar == "day":
                     calendar = period.group().replace(" ", "-")
                 subject = cls.from_turn(request)
                 return replace(subject, topic=topic, previous_session=True, calendar=calendar,
-                               before_last=bool(before_last), personal_overview=False)
-            if before_last:
+                               before_last=bool(before_last), recent_count=2 if pair else 1, personal_overview=False)
+            if before_last or pair:
                 return cls(topic, set(), set(), False)
         if more := _MORE.search(spoken):
             prefix = spoken[:more.start()]
@@ -397,8 +425,7 @@ class RecallCue:
         terms = meaningful_tokens(_HELP_QUESTION.sub("", spoken)) - _NON_TOPICAL
         if terms in ({"luna"}, {"nico"}) and re.search(r"\b(?:oi|ola|hola|hello|hi|hey|bom|boa|buenos|buenas|good)\b", folded):
             return cls(topic, set(), set(), False)
-        previous_session = not terms and bool(_PRIOR_CONVERSATION.search(folded))
-        return cls(topic, terms, _subjects(terms), previous_session)
+        return cls(topic, terms, _subjects(terms), False)
 
     def continue_exchange(self, newest_first: Iterable[tuple[str, str]]) -> RecallCue:
         """Only a contiguous series of user recall requests can carry a subject."""
@@ -422,13 +449,14 @@ class RecallCue:
             spoken = fold_boundary_text(text).strip(" ¿¡?!.,")
             if opening := _OPENING.match(spoken):
                 spoken = spoken[opening.end():]
-            if prior.offered is None and not prior.personal_overview and not _RECALL_REQUEST.match(spoken):
+            if (prior.offered is None and not prior.personal_overview and prior.recent_count == 1
+                    and not _RECALL_REQUEST.match(spoken)):
                 break
             if prior.terms or prior.personal_overview or prior.previous_session:
                 if (scope.terms or scope.personal_overview or scope.previous_session) and (
                     scope.terms != prior.terms or scope.personal_overview != prior.personal_overview
                     or scope.before_last != prior.before_last or scope.previous_session != prior.previous_session
-                    or scope.calendar != prior.calendar
+                    or scope.calendar != prior.calendar or scope.recent_count != prior.recent_count
                 ):
                     break
                 scope = prior

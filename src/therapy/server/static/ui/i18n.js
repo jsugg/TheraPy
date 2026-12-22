@@ -111,6 +111,8 @@
         + "this conversation.",
       voiceMessageDeliveryUnconfirmed:
         "Voice message — delivery unconfirmed. Kept until you resend or discard it.",
+      voiceStorageLow:
+        "Voice recording is paused. Free up space on your device or wait for earlier messages to send.",
       voiceStorageFull:
         "Voice recording is paused until your earlier voice messages are sent.",
       voiceRecoveryUnavailable:
@@ -292,6 +294,9 @@
       voiceFast: "Faster",
       readingComfort: "Reading comfort",
       readingSpacious: "Spacious",
+      memorySearch: "Search past chats",
+      memorySearchDesc: "Lets your companion look through earlier chats on its own when you mention them.",
+      memorySearchUnavailable: "Searching past chats isn't available here.",
       crisisCountryChoose: "Choose your location",
       crisisNunavut: "Nunavut, Canada",
       voiceTiming: "Voice timing",
@@ -535,6 +540,8 @@
       voiceMessageDeliveryUnconfirmed:
         "Mensaje de voz — entrega sin confirmar. Se guardará hasta que lo "
         + "reenvíes o lo descartes.",
+      voiceStorageLow:
+        "La grabación está en pausa. Libera espacio en tu dispositivo o espera a que se envíen los mensajes anteriores.",
       voiceStorageFull:
         "La grabación de voz está pausada hasta que se envíen tus mensajes de "
         + "voz anteriores.",
@@ -690,6 +697,9 @@
       voiceFast: "Más rápida",
       readingComfort: "Comodidad de lectura",
       readingSpacious: "Espaciosa",
+      memorySearch: "Buscar en chats anteriores",
+      memorySearchDesc: "Tu acompañante puede buscar por su cuenta en chats anteriores cuando los mencionas.",
+      memorySearchUnavailable: "La búsqueda en chats anteriores no está disponible aquí.",
       crisisCountryChoose: "Elige tu ubicación",
       crisisNunavut: "Nunavut, Canadá",
       voiceTiming: "Ritmo de voz",
@@ -929,6 +939,8 @@
       voiceMessageDeliveryUnconfirmed:
         "Mensagem de voz — entrega não confirmada. Ela ficará guardada até "
         + "você reenviá-la ou descartá-la.",
+      voiceStorageLow:
+        "A gravação está pausada. Libere espaço no dispositivo ou aguarde o envio das mensagens anteriores.",
       voiceStorageFull:
         "A gravação de voz está pausada até que suas mensagens de voz "
         + "anteriores sejam enviadas.",
@@ -1084,6 +1096,9 @@
       voiceFast: "Mais rápida",
       readingComfort: "Conforto de leitura",
       readingSpacious: "Espaçoso",
+      memorySearch: "Buscar em conversas anteriores",
+      memorySearchDesc: "Permite que seu companheiro procure sozinho em conversas anteriores quando você as menciona.",
+      memorySearchUnavailable: "A busca em conversas anteriores não está disponível aqui.",
       crisisCountryChoose: "Escolha sua localização",
       crisisNunavut: "Nunavut, Canadá",
       voiceTiming: "Ritmo da voz",
