@@ -216,7 +216,7 @@ def build_shell_manifest(
     if presentation_enabled:
         html = html.replace("<head>", '<head>\n  <meta name="therapy-presentation-receipts" content="1">', 1)
     if accounts_enabled:
-        html = html.replace("<script", '<script src="/ui/account-gate.js"></script>\n  <script', 1)
+        html = html.replace("<script src=", '<script src="/ui/account-gate.js"></script>\n  <script src=', 1)
     required_extensions: list[str] = []
     optional_extensions: list[str] = []
     scripts: list[str] = []

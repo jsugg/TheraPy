@@ -757,6 +757,8 @@ html.conversation-active .avatar-chip-frame > .breath-ring { display: block; }
   box-shadow: var(--shadow);
 }
 
+html[data-awaiting-dogs] :is(#avatar, #avatar-chip, #focus-avatar) { visibility: hidden; }
+
 #avatar-tagline {
   /* Clear of the breathing ring, which draws 0.75rem outside the portrait. */
   margin: 0.5rem 0 0;

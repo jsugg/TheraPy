@@ -9,6 +9,11 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <script>
+    try {
+      if (localStorage.getItem("companionAnimal") === "dogs") document.documentElement.dataset.awaitingDogs = "true";
+    } catch { /* Storage can be unavailable. */ }
+  </script>
   <link rel="stylesheet" href="/ui/tokens.css">
   <link rel="stylesheet" href="/styles.css">
   <link rel="preload" href="/ui/fonts/inter-latin.woff2" as="font"

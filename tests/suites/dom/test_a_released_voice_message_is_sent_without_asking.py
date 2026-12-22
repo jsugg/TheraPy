@@ -177,7 +177,7 @@ def test_a_kept_nico_message_returns_only_to_the_account_that_recorded_it(
     app: AppHarness, repo_root: Path,
 ) -> None:
     shell = (repo_root / "src/therapy/server/static/index.html").read_text()
-    shell = shell.replace("<script", '<script src="/ui/account-gate.js"></script><script', 1)
+    shell = shell.replace("<script src=", '<script src="/ui/account-gate.js"></script><script src=', 1)
     app.page.set_viewport_size({"width": 360, "height": 780})
     app.page.route(ORIGIN, lambda route: route.fulfill(status=200, content_type="text/html", body=shell))
     account = "acct_a"
