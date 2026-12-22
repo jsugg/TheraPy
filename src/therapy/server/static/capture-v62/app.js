@@ -3193,9 +3193,10 @@ function pendingAgeMs(pendingSince) {
  * wall clock too, with the turn's outbox record: a turn restored after a reload
  * keeps the promise it made when first drawn (C3 Part 3b), never a fresh one. */
 function startPendingClock(entry) {
-  if (entry.pendingSince != null) return;
-  entry.pendingSince = performance.now();
-  entry.pendingSinceWallMs = Date.now();
+  if (entry.pendingSinceWallMs != null) return;
+  // The wait may have started on a bubble drawn before this entry existed.
+  entry.pendingSince ??= performance.now();
+  entry.pendingSinceWallMs = Math.round(Date.now() - (performance.now() - entry.pendingSince));
   if (entry.ledger) void captureRecoveryStore.setPublicationFirstRender(
     entry.turnId, entry.sessionId, entry.pendingSinceWallMs,
   );
