@@ -418,7 +418,8 @@ def test_sticky_explorer_is_opaque_and_flush_in_dark_and_light_themes(
         # Exercise a genuine light surface palette on top of prefers-color-scheme: light
         # so translucent or dark-hardcoded masks cannot hide against a dark ground.
         app.page.add_style_tag(
-            content=":root { --ink-000: #f6f4ef; --ink-100: #ffffff; --bg: #f6f4ef; color-scheme: light; }"
+            # Doubled so it outranks the app's stylesheets, which load after <head>.
+            content=":root:root { --ink-000: #f6f4ef; --ink-100: #ffffff; --bg: #f6f4ef; color-scheme: light; }"
         )
     for width in (390, 1280):
         app.page.set_viewport_size({"width": width, "height": 844})
