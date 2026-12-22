@@ -1,4 +1,5 @@
 from io import BytesIO
+from itertools import pairwise
 
 import pytest
 from PIL import Image, ImageStat
@@ -52,7 +53,7 @@ def test_launch_during_account_check(static_page: Page, width: int, reduced: boo
     assert mark.evaluate("el => getComputedStyle(el).pointerEvents") == "none"
     levels = page.locator(".launch").evaluate("""el => {
       const glow = el.getAnimations({subtree: true}).find(a => a.animationName === 'launch-glow');
-      return [0, 1000, 2000].map(t => {
+      return [0, 2000, 4000].map(t => {
         if (glow) { glow.pause(); glow.currentTime = t; }
         return Number(getComputedStyle(el, '::before').opacity);
       });
@@ -294,29 +295,29 @@ def test_installed_private_reads_wait_for_account_and_lock(static_page: Page, ou
     assert sorted(reads) == sorted(expected)
 
 
-def _cold_start(page: Page, width: int) -> None:
+def _cold_start(page: Page, width: int, held: list[Route] | None = None) -> None:
     page.set_viewport_size({"width": width, "height": 800})
     _installed_page(page)
     page.add_init_script("""
       const media = window.matchMedia.bind(window);
       window.matchMedia = q => q.includes("display-mode: standalone") ? {matches: true} : media(q);
     """)
-    page.route("**/api/auth/me", lambda route: route.fulfill(json={
-        "mode": "required", "account_id": "qa", "signed_in": True,
-        "pin_set": True, "locked": width in (320, 390),
-    }))
+    account = {"mode": "required", "account_id": "qa", "signed_in": True,
+               "pin_set": True, "locked": width in (320, 390)}
+    page.route("**/api/auth/me", lambda route: route.fulfill(json=account) if held is None else held.append(route))
     page.route("**/api/auth/lock", lambda route: route.fulfill(json={"locked": True}))
     page.goto(ORIGIN, wait_until="domcontentloaded")
 
 
 @pytest.mark.parametrize("width", [320, 360, 390, 414])
-def test_installed_cold_launch_pulses_before_immediate_pin(static_page: Page, width: int) -> None:
+def test_an_immediate_pin_is_not_held_back_by_the_glow(static_page: Page, width: int) -> None:
     page = static_page
     page.add_init_script("""
       window.framesBeforePIN = [];
+      addEventListener('DOMContentLoaded', () => { window.readyAt = performance.now(); });
       function sample(t) {
         const launch = document.querySelector('.launch');
-        if (document.querySelector('#therapy-lock[open]')) return;
+        if (document.querySelector('#therapy-lock[open]')) { window.pinAt = performance.now(); return; }
         if (launch && launch.getClientRects().length && getComputedStyle(launch).visibility === 'visible') {
           const mic = document.querySelector('#mic');
           framesBeforePIN.push([t, Number(getComputedStyle(launch, '::before').opacity),
@@ -329,13 +330,28 @@ def test_installed_cold_launch_pulses_before_immediate_pin(static_page: Page, wi
     _cold_start(page, width)
     expect(page.locator("#therapy-lock")).to_be_visible(timeout=5000)
     expect(page.locator("#mic")).to_be_hidden()
-    frames = page.evaluate("framesBeforePIN")
-    assert frames
-    assert frames[-1][0] - frames[0][0] >= 900, frames
-    assert not any(frame[2] for frame in frames)
-    levels = [frame[1] for frame in frames]
-    peak = levels.index(max(levels))
-    assert levels[peak] - max(min(levels[:peak + 1]), min(levels[peak:])) > 0.4, levels
+    page.wait_for_function("window.pinAt")
+    assert page.evaluate("pinAt - readyAt") < 700
+    assert not any(frame[2] for frame in page.evaluate("framesBeforePIN"))
+
+
+@pytest.mark.parametrize("width", [320, 390, 414])
+def test_the_still_picture_fades_into_the_glow(static_page: Page, width: int) -> None:
+    page = static_page
+    held: list[Route] = []
+    _cold_start(page, width, held)
+    page.wait_for_function("document.querySelector('.launch')?.getAnimations({subtree: true}).length")
+    name = page.locator(".launch-name")
+    shown: list[tuple[float, float]] = []
+    for moment in (0, 200, 400, 600, 800):
+        halo = _halo(page, moment)
+        shown.append((halo, name.evaluate("el => Number(getComputedStyle(el).opacity)")))
+    # What the phone drew: the icon, without its name and without the glow.
+    assert shown[0][1] == 0
+    assert shown[0][0] < 21, shown
+    assert all(after[0] > before[0] and after[1] > before[1] for before, after in pairwise(shown)), shown
+    assert shown[-1][1] == 1
+    assert shown[-1][0] - shown[0][0] > 15, shown
 
 
 @pytest.mark.parametrize("hidden", [False, True])
@@ -345,20 +361,22 @@ def test_installed_pre_pin_halo_pixels(static_page: Page, hidden: bool) -> None:
         page.add_init_script("""
           Object.defineProperty(document, 'visibilityState', {value: 'hidden', configurable: true});
         """)
-    _cold_start(page, 360)
+    held: list[Route] = []
+    _cold_start(page, 360, held)
+    page.wait_for_function("document.querySelector('.launch')?.getAnimations({subtree: true}).length")
     if hidden:
-        page.wait_for_timeout(2300)
+        page.wait_for_timeout(500)
         page.evaluate("""() => {
           delete document.visibilityState;
           document.dispatchEvent(new Event("visibilitychange"));
         }""")
     levels: list[float] = []
     # Hold the breath at each moment so a slow screenshot cannot miss the peak.
-    for moment in (64, 1000, 1936):
+    for moment in (64, 2000, 3936):
         levels.append(_halo(page, moment))
         expect(page.locator(".launch-name")).to_be_visible(timeout=1000)
         expect(page.locator("#mic")).to_be_hidden()
         expect(page.locator("#therapy-lock")).to_be_hidden()
     assert levels[1] - max(levels[0], levels[-1]) > 12, levels
-    _halo(page, 2000)
+    held[0].fulfill(json={"mode": "required", "account_id": "qa", "signed_in": True, "pin_set": True, "locked": True})
     expect(page.locator("#therapy-lock")).to_be_visible()

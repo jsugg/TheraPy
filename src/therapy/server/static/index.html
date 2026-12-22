@@ -27,7 +27,7 @@
       content: "";
       opacity: .55;
       /* One animation until the page is ready: a second on these properties, or new timing, makes it stutter. */
-      animation: launch-glow 2s ease-in-out infinite;
+      animation: launch-glow 4s ease-in-out infinite;
       position: absolute;
       z-index: -1;
       left: 50%;
@@ -42,13 +42,24 @@
         radial-gradient(closest-side, rgb(44 62 57 / .5), rgb(23 33 32 / .3) 45%, transparent);
       mask-image: radial-gradient(closest-side, #000 55%, transparent);
     }
+    /* The still picture the OS drew, over the glow and fading into it. Its own layer: a second
+       animation on the glow would restart it. */
+    .launch::after {
+      content: "";
+      position: absolute;
+      z-index: -1;
+      inset: 0;
+      background: inherit;
+      animation: launch-still .8s ease-in-out both;
+    }
+    .launch-name { animation: launch-still .8s ease-in-out reverse both; }
     @media (display-mode: standalone), (display-mode: fullscreen), (display-mode: minimal-ui) {
       .launch {
         position: fixed; inset: 0; z-index: 2000; display: grid; place-items: center;
         overflow: hidden; pointer-events: none;
       }
       .launch-light {
-        position: absolute; width: 340px; height: 340px; max-width: none; opacity: .08;
+        position: absolute; z-index: -1; width: 340px; height: 340px; max-width: none; opacity: .08;
       }
       .launch-mark { grid-area: 1 / 1; width: 120px; height: 120px; position: relative; }
       .launch-name {
@@ -60,7 +71,11 @@
       0%, 100% { opacity: .42; transform: scale(.65); animation-timing-function: ease; }
       50% { opacity: 1; transform: scale(1.3); }
     }
-    @media (prefers-reduced-motion: reduce) { .launch::before { animation: none; } }
+    @keyframes launch-still { to { opacity: 0; } }
+    @media (prefers-reduced-motion: reduce) {
+      .launch::before, .launch-name { animation: none; }
+      .launch::after { display: none; }
+    }
   </style>
   <link rel="preload" href="/ui/fonts/inter-latin.woff2" as="font"
         type="font/woff2" crossorigin>

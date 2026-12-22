@@ -3030,8 +3030,8 @@ html.focus-active {
   /* Block taps through the splash before the account script installs its cover. */
   .launch[data-launch="pending"] ~ .app-shell { animation: launch-cover 12s step-end; }
   .therapy-covered .launch[data-launch="pending"] { animation: none; }
-  .launch:not([data-launch])::before { animation-iteration-count: 15; }
-  .launch[data-launch="ready"]::before { animation: launch-glow 2s ease-in-out 15, launch-bloom .45s ease-in-out forwards; }
+  .launch:not([data-launch])::before { animation-iteration-count: 8; }
+  .launch[data-launch="ready"]::before { animation: launch-glow 4s ease-in-out 8, launch-bloom .45s ease-in-out forwards; }
 }
 .launch-mark { grid-area: 1 / 1; width: 120px; height: 120px; overflow: visible; }
 .launch-name {

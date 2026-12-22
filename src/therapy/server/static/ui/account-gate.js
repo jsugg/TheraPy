@@ -336,32 +336,6 @@
     location.reload();
   };
 
-  // The glow starts with the page's first frame. Let its first breath finish in view,
-  // in parallel with authentication, before a modal can cover the entire window.
-  function firstBreath() {
-    const launch = document.querySelector(".launch[data-launch=pending]");
-    if (!launch?.getClientRects().length) return;
-    const glow = launch.getAnimations({ subtree: true }).find(a => a.animationName === "launch-glow");
-    if (!glow) return;
-    return new Promise(resolve => {
-      const breath = glow.effect.getTiming().duration;
-      const restart = () => { glow.currentTime = 0; };
-      function frame() {
-        const breathed = document.visibilityState === "visible" && glow.currentTime >= breath;
-        // Reduced motion, switched on meanwhile, leaves the glow idle.
-        if (launch.dataset.launch !== "pending" || glow.playState === "idle" || breathed) {
-          document.removeEventListener("visibilitychange", restart);
-          // A longer wait breathes more slowly.
-          glow.updatePlaybackRate(.5);
-          resolve();
-          return;
-        }
-        requestAnimationFrame(frame);
-      }
-      document.addEventListener("visibilitychange", restart);
-      requestAnimationFrame(frame);
-    });
-  }
   let resolveStartup;
   let startup = installedLaunch && new Promise(resolve => { resolveStartup = resolve; });
 
@@ -887,7 +861,6 @@
 
   const domReady = () => document.readyState !== "loading" ? Promise.resolve() :
     new Promise((resolve) => document.addEventListener("DOMContentLoaded", resolve, { once: true }));
-  const launchBreath = installedLaunch && domReady().then(firstBreath);
 
   async function report(visible, returning) {
     if (!hasLock()) return;
@@ -1007,9 +980,10 @@
     }
     if (typeof body.owner_generation === "string") gate.ownerGeneration = body.owner_generation;
     if (typeof body.account_id === "string" && body.account_id && !confirmAccount(body.account_id)) return;
-    if (launchBreath) {
+    if (installedLaunch) {
       if (!body.locked) allowPrivateRequests();
-      await launchBreath;
+      // The PIN shows as soon as it can: the glow never holds it back.
+      await domReady();
       if (accountTransition || epoch !== lockEpoch) return;
     }
     if (lockedElsewhere) body.locked = true;

@@ -118,7 +118,7 @@ def test_the_same_glow_carries_into_the_pin_or_the_chat(static_page: Page, locke
     assert page.evaluate("marks.exposed") is not locked
 
 
-def test_a_launch_opened_in_the_background_breathes_when_it_is_seen(static_page: Page) -> None:
+def test_a_launch_opened_in_the_background_shows_the_pin_when_it_is_seen(static_page: Page) -> None:
     page = static_page
     page.add_init_script("""
       Object.defineProperty(document, 'visibilityState', {value: 'hidden', configurable: true});
@@ -127,13 +127,15 @@ def test_a_launch_opened_in_the_background_breathes_when_it_is_seen(static_page:
     held[0].fulfill(json={"mode": "required", "account_id": "qa", "signed_in": True, "locked": True,
                           "pin_set": True, "passkeys": 0})
     page.wait_for_timeout(1000)
+    page.route("**/api/auth/presence", lambda route: route.fulfill(json={
+        "mode": "required", "account_id": "qa", "signed_in": True, "locked": True, "pin_set": True, "passkeys": 0}))
     page.evaluate("""() => {
       delete document.visibilityState;
       window.seenAt = performance.timeOrigin + performance.now();
       document.dispatchEvent(new Event('visibilitychange'));
     }""")
     expect(page.locator("#therapy-lock")).to_be_visible()
-    assert 1900 < page.evaluate("marks.pin - seenAt") < 2600
+    assert page.evaluate("marks.pin - seenAt") < 500
 
 
 def test_nothing_that_arrives_later_restarts_or_stalls_the_glow(static_page: Page) -> None:

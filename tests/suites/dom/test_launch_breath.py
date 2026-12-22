@@ -55,7 +55,10 @@ class Film:
     exposed: bool
 
 
-def _film(phone: BrowserContext, origin: Origin, width: int, *, slowdown: int = 1, reduced: bool = False) -> Film:
+def _film(
+    phone: BrowserContext, origin: Origin, width: int, *,
+    slowdown: int = 1, reduced: bool = False, check_takes: int = 0,
+) -> Film:
     page = phone.new_page()
     page.set_viewport_size({"width": width, "height": 800})
     page.emulate_media(reduced_motion="reduce" if reduced else "no-preference")
@@ -72,7 +75,14 @@ def _film(phone: BrowserContext, origin: Origin, width: int, *, slowdown: int = 
     session.on("Page.screencastFrame", keep)
     cdp.send("Emulation.setCPUThrottlingRate", {"rate": slowdown})
     cdp.send("Page.startScreencast", {"format": "png", "everyNthFrame": 1})
+    held: list[Route] = []
+    if check_takes:
+        page.route("**/api/auth/me", lambda route: held.append(route))
     page.goto(origin.url + "?launch=installed", wait_until="commit")
+    if check_takes:
+        page.wait_for_timeout(check_takes)
+        origin.locked = True
+        held[0].fulfill(json=origin.api("GET", "/api/auth/me"))
     button = page.locator("#therapy-lock-pin button")
     expect(button).to_be_visible(timeout=15000)
     page.wait_for_timeout(700)
@@ -104,15 +114,15 @@ def _film(phone: BrowserContext, origin: Origin, width: int, *, slowdown: int = 
 
 
 @pytest.mark.parametrize(("width", "slowdown"), [(320, 1), (360, 4), (414, 6)])
-def test_one_breath_from_the_first_frame_to_the_pin(
+def test_one_calm_breath_while_the_app_opens(
     phone: BrowserContext, origin: Origin, width: int, slowdown: int,
 ) -> None:
-    film = _film(phone, origin, width, slowdown=slowdown)
+    film = _film(phone, origin, width, slowdown=slowdown, check_takes=4_200)
     levels = [level for _, level in film.halo]
     peak = levels.index(max(levels))
     trough = levels.index(min(levels[peak:]), peak)
 
-    assert next(at for at, level in film.halo if level > levels[0] + 3) < 300, film.halo
+    assert next(at for at, level in film.halo if level > levels[0] + 3) < 400, film.halo
     rising, falling = film.halo[:peak + 1], film.halo[peak:trough + 1]
     back = [(at, before - level) for (_, before), (at, level) in pairwise(rising) if before - level > 3]
     assert not back, f"The glow fell back while rising: {back}"
@@ -120,13 +130,23 @@ def test_one_breath_from_the_first_frame_to_the_pin(
     assert not again, f"The glow rose again while falling: {again}"
     assert levels[peak] - levels[0] > 30, levels
     assert levels[peak] - levels[trough] > 30, levels
-    assert 700 < film.halo[peak][0] < 1400, film.halo
-    assert film.halo[trough][0] > 1700, film.halo
-
-    assert film.pin > 1900
-    # The earlier glow took 1.2 s from the moment the page was ready.
-    assert film.pin - max(0, film.page_ready) < 2000 + 250
+    # A full rise takes two seconds: at 1.2 s, and again at 1 s, it felt hurried.
+    assert 1500 < film.halo[peak][0] < 2600, film.halo
+    assert film.halo[trough][0] > 3400, film.halo
     assert not film.exposed
+
+
+def test_the_pin_does_not_wait_for_the_glow(phone: BrowserContext, origin: Origin) -> None:
+    page = phone.new_page()
+    page.add_init_script(MARKS)
+    page.goto(origin.url + "?launch=installed", wait_until="commit")
+    expect(page.locator("#therapy-lock-pin button")).to_be_visible(timeout=15000)
+    waited, exposed = page.evaluate("""() => [marks.pin - performance.timeOrigin - Math.max(
+      performance.getEntriesByType('navigation')[0].domContentLoadedEventStart,
+      performance.getEntriesByType('resource').find(({name}) => name.endsWith('/api/auth/me')).responseEnd),
+      marks.exposed]""")
+    assert waited < 400
+    assert not exposed
 
 
 def test_the_pin_fades_in_over_the_glow(phone: BrowserContext, origin: Origin) -> None:
