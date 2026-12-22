@@ -105,7 +105,11 @@ _REALTIME_AUDIO_FILES = frozenset(
         "test_v62_a_press_just_after_a_stop_keeps_both_whole.py",
         "test_v62_quick_repress.py",
         "test_voice_modes_use_the_acked_path.py",
+        "test_voice_turn_delivery.py",
         "test_voice_turn_terminal_disposition.py",
+        # Limits of a few milliseconds past a timer, and of one second for WebKit's launch screen.
+        "test_capture_v62_hide_timer_edges.py",
+        "test_launch_pending.py",
     }
 )
 
