@@ -16,7 +16,7 @@ from threading import Event, Thread
 from urllib.parse import urlsplit
 
 import pytest
-from playwright.sync_api import Browser, BrowserContext, Page, expect
+from playwright.sync_api import Browser, BrowserContext, Page, Route, expect
 
 from tests.suites.dom.conftest import STATIC
 from tests.suites.dom.harness import DEFAULT_API, wait_for_client
@@ -226,16 +226,12 @@ def test_an_update_waits_while_the_app_comes_back_within_its_grace(
     expect(page.locator("#mic")).to_be_visible()
 
 
-def test_the_owner_can_still_apply_the_update_and_a_relock_still_asks(
-    phone: BrowserContext, origin: Origin,
-) -> None:
+def test_a_real_relock_still_asks(phone: BrowserContext, origin: Origin) -> None:
     origin.current = 1
     page = _open(phone, origin)
     wait_for_client(page)
     page.wait_for_function(WAITING, timeout=20000)
     _unlock(page)
-    expect(page.locator(UPDATE)).to_be_visible()
-
     origin.locked = True
     page.evaluate("""() => {
       Object.defineProperty(document, "visibilityState", {value: "hidden", configurable: true});
@@ -246,9 +242,84 @@ def test_the_owner_can_still_apply_the_update_and_a_relock_still_asks(
     expect(page.locator("#therapy-lock")).to_be_visible()
     expect(page.locator("#mic")).to_be_hidden()
     _unlock(page)
+    page.wait_for_timeout(3000)
+    assert len(origin.documents) == 1
+    expect(page.locator("#therapy-lock")).to_have_count(0)
 
-    page.locator("#more").click()
-    with page.expect_navigation(wait_until="domcontentloaded"):
-        page.locator('.sheet [data-id="update"]').click()
-    expect(page.locator("#therapy-lock")).to_be_visible()
+
+def _ready_to_refresh(phone: BrowserContext, origin: Origin) -> Page:
+    origin.current = 1
+    page = _open(phone, origin)
+    wait_for_client(page)
+    page.wait_for_function(WAITING, timeout=20000)
+    _unlock(page)
+    expect(page.locator(UPDATE)).to_be_visible()
+    return page
+
+
+def _refresh(page: Page, control: str = UPDATE + " .undo") -> None:
+    with page.expect_navigation(wait_until="commit"):
+        page.locator(control).click()
+
+
+@pytest.mark.parametrize("place", ["notice", "menu"])
+def test_refresh_applies_the_update_without_another_unlock(
+    phone: BrowserContext, origin: Origin, place: str,
+) -> None:
+    page = _ready_to_refresh(phone, origin)
+    if place == "menu":
+        page.locator("#more").click()
+        _refresh(page, '.sheet [data-id="update"]')
+    else:
+        _refresh(page)
+    expect(page.locator("#mic")).to_be_visible()
+    expect(page.locator("#therapy-lock")).to_have_count(0)
     assert page.locator('meta[name="therapy-shell-version"]').get_attribute("content") == origin.shell.cache_name
+    assert (origin.unlocks, origin.relocks) == (1, 1)
+    assert "ownReload" not in (page.evaluate("history.state") or {})
+
+    # Neither a later reload nor a new window inherits it.
+    page.reload()
+    expect(page.locator("#therapy-lock")).to_be_visible()
+    _unlock(page)
+    _open(phone, origin)
+    assert origin.relocks == 3
+
+
+def test_refresh_asks_when_the_server_has_locked_meanwhile(phone: BrowserContext, origin: Origin) -> None:
+    page = _ready_to_refresh(phone, origin)
+    phone.route("**/api/version", lambda route: (setattr(origin, "locked", True), route.continue_()))
+    _refresh(page)
+    expect(page.locator("#therapy-lock")).to_be_visible()
+    expect(page.locator("#mic")).to_be_hidden()
+
+
+@pytest.mark.parametrize("moment", ["account check", "opening glow"])
+def test_a_lock_from_another_window_during_the_refresh_is_not_lost(
+    phone: BrowserContext, origin: Origin, moment: str,
+) -> None:
+    page = _ready_to_refresh(phone, origin)
+    held: list[Route] = []
+    page.route("**/api/auth/me", lambda route: held.append(route))
+    with page.expect_request("**/api/auth/me"):
+        _refresh(page)
+    page.wait_for_load_state("domcontentloaded")
+    glow = page.evaluate_handle("""() => {
+      const glow = document.querySelector('.launch').getAnimations({subtree: true})
+        .find(a => a.animationName === 'launch-glow');
+      glow.pause();
+      return glow;
+    }""")
+    # Opened only now: the new worker does not take over while a second window is open.
+    other = phone.new_page()
+    other.goto(origin.url + "manifest.webmanifest")
+    if moment == "opening glow":
+        held[0].fulfill(json=origin.api("GET", "/api/auth/me"))
+        page.wait_for_timeout(300)
+    other.evaluate("new BroadcastChannel('therapy-lock').postMessage('locked')")
+    page.wait_for_timeout(200)
+    if moment == "account check":
+        held[0].fulfill(json=origin.api("GET", "/api/auth/me"))
+    glow.evaluate("glow => glow.play()")
+    expect(page.locator("#therapy-lock")).to_be_visible()
+    expect(page.locator("#mic")).to_be_hidden()
