@@ -28,9 +28,9 @@ def fetch(url: str, sha256: str, destination: Path) -> None:
 
 
 def main() -> None:
-    # Pipecat downloads the tokenizer data itself when it is first imported.
-    import nltk
-    from faster_whisper import download_model
+    from huggingface_hub import (
+        snapshot_download,  # pyright: ignore[reportUnknownVariableType]
+    )
     from pipecat.services.kokoro.tts import (
         KOKORO_CACHE_DIR,
         KOKORO_MODEL_URL,
@@ -39,7 +39,9 @@ def main() -> None:
 
     from therapy.knowledge.embeddings import FastEmbedBackend
 
-    nltk.data.find("tokenizers/punkt_tab")
+    # Importing Pipecat downloads the tokenizer data, and only logs a failure.
+    if not (Path.home() / "nltk_data/tokenizers/punkt_tab").is_dir():
+        raise FileNotFoundError("nltk_data/tokenizers/punkt_tab")
     fetch(
         KOKORO_MODEL_URL,
         "7d5df8ecf7d4b1878015a32686053fd0eebe2bc377234608764cc0ef3636a6c5",
@@ -51,7 +53,7 @@ def main() -> None:
         KOKORO_CACHE_DIR / "voices-v1.0.bin",
     )
     # The hub renames a file only once it is whole.
-    download_model("small")
+    snapshot_download("Systran/faster-whisper-small")
     os.environ["THERAPY_EMBEDDINGS_CACHE_DIR"] = str(Path.home() / ".cache/therapy/test-embeddings")
     FastEmbedBackend().warm()
 
