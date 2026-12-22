@@ -139,7 +139,9 @@ def _set_safe_top(app: AppHarness, safe_top: int) -> None:
 def _probe_sticky_geometry(app: AppHarness, width: int, safe_top: int) -> dict[str, Any]:
     """Measure sticky alignment, elementFromPoint hits, opacity, and containment."""
     return app.page.evaluate(
-        """({ width, safeTop }) => {
+        """async ({ width, safeTop }) => {
+            // The page measures the resized card on its next frame.
+            await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
             const ws = document.getElementById("model-workspace");
             const panel = document.getElementById("memory-panel-memories");
             const header = ws.querySelector(".workspace-header");
