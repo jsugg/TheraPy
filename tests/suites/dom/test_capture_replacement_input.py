@@ -96,6 +96,9 @@ def _replacement(app: AppHarness, kind: str, operation: str, *, device_rate: int
     after: dict[str, Any] = app.page.evaluate("() => __captureInputIdentity()")
     app.page.wait_for_function("""point=>__captureInputObservation.native.some(r=>r.worker===point.worker&&r.source===point.source)
       ||__captureInputObservation.raw.some(r=>r.sourceEpoch===point.sourceEpoch&&r.node===point.node)""", arg=after, timeout=3000)
+    # The new microphone's first blocks may render before it fills them. The page posts a hold that
+    # starts on one of those instead of sending it live.
+    app.page.wait_for_timeout(200)
     second = hold(None)
     wait_for_phase(app, "end", 2)
     app.page.evaluate("async()=>{await __replacementPlayed;}")

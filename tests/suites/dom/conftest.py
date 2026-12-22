@@ -98,6 +98,8 @@ _REALTIME_AUDIO_FILES = frozenset(
         "test_a_re_press_while_a_turn_is_stopping_keeps_both_whole.py",
         "test_a_stop_is_placed_from_data_unless_the_microphone_stops_delivering.py",
         "test_capture_boundary_publication.py",
+        "test_capture_navigation_input_prefix.py",
+        "test_capture_replacement_input.py",
         "test_capture_v62_a_composer_draft.py",
         "test_capture_v62_a_release_then_a_hide_on_the_app_page.py",
         "test_capture_v62_a_released_turn_drains_only_on_proof.py",
