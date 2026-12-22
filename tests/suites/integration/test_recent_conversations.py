@@ -232,8 +232,11 @@ def test_an_account_routed_to_a_hosted_model_gets_the_full_room_beside_a_local_d
         chat(app, f"Event{age}. " + "word " * 200, started=now - timedelta(days=age))
     monkeypatch.setenv("THERAPY_LLM", "ollama")
     assert "Event5." not in note(app)
-    route = LLMRoute(provider="anthropic", model="claude-opus-5-5", api_key="x")
-    monkeypatch.setattr(inference_routing, "resolve_llm", lambda *_: route)
+
+    def hosted(_account: str, _purpose: str) -> LLMRoute:
+        return LLMRoute(provider="anthropic", model="claude-opus-5-5", api_key="x")
+
+    monkeypatch.setattr(inference_routing, "resolve_llm", hosted)
     assert "Event5." in note(app)
 
 
