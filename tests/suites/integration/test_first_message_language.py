@@ -1,7 +1,8 @@
 """The first message of a conversation is answered in its own language.
 
 Each test reads what the model is given: the last instruction before the person's words
-must name the language of those words, with earlier conversations in other languages in view.
+must name the language of those words, or tell the model to read it from them, with earlier
+conversations in other languages in view.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from tests.suites.integration.test_voice_turn_pipeline import (
 )
 from tests.utils.voice_pipeline_scenario import finalizing_runner
 from therapy.dialogue.policy import (
+    follow_words_note,
     language_pin_note,
     language_switch_note,
     plain_text_reply_note,
@@ -45,6 +47,8 @@ _INSTRUCTIONS = {
     for language in _ELSEWHERE
     for note in (language_switch_note, reply_language_reminder, language_pin_note)
 }
+
+_FOLLOW = {follow_words_note(usual) for usual in (None, *_ELSEWHERE)}
 
 type _Deliver = Callable[[_AppMessageHandler, object], Awaitable[None]]
 
@@ -94,13 +98,17 @@ def _talked_before(store: MemoryStore, language: str) -> None:
 def _assert_told(request: list[tuple[str, str]], said: str, language: str) -> None:
     words = request.index(("user", said))
     memory = [i for i, (_, text) in enumerate(request) if text.startswith(MEMORY_MARKER)]
-    named = [(i, _INSTRUCTIONS[text]) for i, (_, text) in enumerate(request) if text in _INSTRUCTIONS]
+    named = [
+        (i, language if text in _FOLLOW else _INSTRUCTIONS[text])
+        for i, (_, text) in enumerate(request) if text in _INSTRUCTIONS or text in _FOLLOW
+    ]
     assert named, "the model was left to guess the language"
     assert {named_language for _, named_language in named} == {language}
     last = named[-1][0]
     assert last < words
     assert all(i < last for i in memory), "English memory came between the instruction and the words"
-    assert all(text == plain_text_reply_note(language) for _, text in request[last + 1 : words])
+    notes = {plain_text_reply_note(either) for either in (_ELSEWHERE if request[last][1] in _FOLLOW else [language])}
+    assert all(text in notes for _, text in request[last + 1 : words])
 
 
 @pytest.mark.parametrize(

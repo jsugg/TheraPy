@@ -34,6 +34,7 @@ from therapy.dialogue.llm_transport import (
 )
 from therapy.dialogue.policy import (
     build_system_prompt,
+    follow_words_note,
     plain_text_reply_note,
     reply_language_reminder,
 )
@@ -128,8 +129,12 @@ def system_text(
     if note:
         prompt = f"{prompt}\n\n{note}"
     if language is not None:
+        reminder = (
+            follow_words_note(context["follow_words"]) if "follow_words" in context
+            else reply_language_reminder(language)
+        )
         prompt = (
-            f"{prompt}\n\n{reply_language_reminder(language)}\n"
+            f"{prompt}\n\n{reminder}\n"
             f"{plain_text_reply_note(language)}"
         )
     return prompt

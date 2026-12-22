@@ -601,6 +601,18 @@ _REMINDERS = {
     "pt": "Responda à próxima mensagem do usuário inteiramente em português.",
 }
 
+_FOLLOW_WORDS = (
+    "Reply entirely in the language the user's next message is written in: English, Spanish or "
+    "Portuguese. Read it from the user's own words, never from the language of these notes."
+)
+_FOLLOW_WORDS_NOTES = {
+    None: _FOLLOW_WORDS,
+    **{
+        code: f"{_FOLLOW_WORDS} If those words fit more than one of these languages, reply in {name}."
+        for code, name in (("en", "English"), ("es", "Spanish"), ("pt", "Portuguese"))
+    },
+}
+
 _PIN_NOTES = {
     "en": (
         "The user asked you to reply only in English from now on, regardless of "
@@ -649,9 +661,14 @@ def reply_language_reminder(language: str) -> str:
     )
 
 
+def follow_words_note(usual: str | None = None) -> str:
+    """The reminder for a message too short for the detector to name its language."""
+    return _FOLLOW_WORDS_NOTES.get(usual, _FOLLOW_WORDS)
+
+
 def is_reply_language_note(content: object) -> bool:
     return any(
-        content in notes.values() for notes in (_SWITCH_NOTES, _REMINDERS, _PIN_NOTES)
+        content in notes.values() for notes in (_SWITCH_NOTES, _REMINDERS, _FOLLOW_WORDS_NOTES, _PIN_NOTES)
     )
 
 

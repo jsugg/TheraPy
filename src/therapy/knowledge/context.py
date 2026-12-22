@@ -16,7 +16,7 @@ from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -113,6 +113,8 @@ class TurnContext(TypedDict):
     insight: DeliveredInsight | None
     resolution: InsightRecord | None
     research: str
+    #: Set when the message is too short to name its language: what the person usually uses, if known.
+    follow_words: NotRequired[str | None]
 
 
 def empty_turn_context() -> TurnContext:

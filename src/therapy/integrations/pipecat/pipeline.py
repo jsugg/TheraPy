@@ -10385,7 +10385,8 @@ class TurnRelay(FrameProcessor):
         if settings is None:
             return False
         await self.push_frame(settings)
-        await self._note(language_switch_note(language))
+        unsure = self._reply_language.unsure
+        await self._note(self._reply_language.follow_words if unsure else language_switch_note(language))
         self.announce_voice_language(language)
         return True
 
@@ -10401,7 +10402,11 @@ class TurnRelay(FrameProcessor):
         else:
             return
         reply = self._reply_language.note_phrase(words or "")
-        note: LLMContextMessage = {"role": "system", "content": reply_language_reminder(reply)}
+        unsure = self._reply_language.unsure
+        note: LLMContextMessage = {
+            "role": "system",
+            "content": self._reply_language.follow_words if unsure else reply_language_reminder(reply),
+        }
         if request.recognized_input is not None:
             request.language_note = note
         elif row is not None:
@@ -10426,7 +10431,9 @@ class TurnRelay(FrameProcessor):
         )
         request.voice_reply_language = reply
         settings = self._voice_settings(reply)
-        if settings is not None or self._reply_language.drifted(reply):
+        if self._reply_language.unsure:
+            note = self._reply_language.follow_words
+        elif settings is not None or self._reply_language.drifted(reply):
             note = language_switch_note(reply)
         elif self._reply_language.pinned and request.voice_turns[-1].language != reply:
             note = language_pin_note(reply)
@@ -10714,7 +10721,9 @@ class TurnRelay(FrameProcessor):
                 if not defer_voice_reply:
                     switched = await self._maybe_switch(reply)
                     if not switched and clock.now() - self._last_note_at > 4.0:
-                        if self._reply_language.pinned and language != reply:
+                        if self._reply_language.unsure:
+                            await self._note(self._reply_language.follow_words)
+                        elif self._reply_language.pinned and language != reply:
                             await self._note(language_pin_note(reply))
                         elif self._reply_language.drifted(reply):
                             await self._note(language_switch_note(reply))
@@ -13074,6 +13083,7 @@ class BotTextRelay(FrameProcessor):
         recorder: Callable[[str, VoiceReplyRecovery | None, int | None, tuple[int, ...], bool], RecordedReply]
         | None = None,
         get_pinned: Callable[[], str | None] = lambda: None,
+        get_unsure: Callable[[], bool] = lambda: False,
         persona: str | None = None,
         pc_id: str = "",
         clock: TurnClock | None = None,
@@ -13175,6 +13185,7 @@ class BotTextRelay(FrameProcessor):
         self._tts_language: str | None = initial_tts_language
         self._get_modality = get_modality
         self._get_pinned = get_pinned
+        self._get_unsure = get_unsure
         self._recorder = recorder
         self._buffering = False
         self._buffered_start: LLMFullResponseStartFrame | None = None
@@ -13614,6 +13625,9 @@ class BotTextRelay(FrameProcessor):
         stream, and voice it once the store holds it."""
         opening = self._finished_sentence("".join(self._parts))
         if opening is None:
+            return
+        if self._get_unsure() and not label_language(opening, fallback=""):
+            # "Claro, vamos." could be either: voiced wrong, it would cost the sentences after it.
             return
         actual, mismatch = self._language_of(opening)
         if mismatch:
@@ -24087,6 +24101,7 @@ async def run_bot(
         initial_tts_language=initial_language,
         on_reply_language=reply_language.note_reply,
         get_pinned=lambda: reply_language.pinned,
+        get_unsure=lambda: reply_language.unsure,
         get_modality=lambda: modality.last_input,
         recorder=record_assistant,
         persona=persona,
@@ -25073,6 +25088,8 @@ async def run_bot(
             async def confirm_release(text: str, index: int) -> bool:
                 nonlocal stream_handle, gated_language
                 if not current_epoch():
+                    return False
+                if not index and reply_language.unsure and not label_language(text, fallback=""):
                     return False
                 target_lang = gated_language or expected_language
                 actual, mismatch = _judge_reply_language(
@@ -28001,6 +28018,8 @@ async def run_bot(
         else:
             # Per-turn anchor, mirroring TurnRelay (small-model drift).
             note = reply_language_reminder(reply)
+        if reply_language.unsure:
+            note = reply_language.follow_words
         frames.append(
             LLMMessagesAppendFrame(messages=[{"role": "system", "content": note}])
         )
@@ -28275,7 +28294,10 @@ async def run_bot(
                 if held_typed_task is current:
                     held_typed_task = None
                 primary = owned_batch[-1]
-                lang_note = reply_language_reminder(primary.reply_lang)
+                lang_note = (
+                    reply_language.follow_words if reply_language.unsure
+                    else reply_language_reminder(primary.reply_lang)
+                )
                 await _queue_typed_batch(
                     owned_batch,
                     [LLMMessagesAppendFrame(messages=[{"role": "system", "content": lang_note}])],
