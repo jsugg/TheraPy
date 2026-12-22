@@ -9194,25 +9194,22 @@ function channelLabel(channel) {
   return I18n.t(`channel_${channel}`);
 }
 
-// The ledger of contacts that actually went out, which the server keeps and the
-// page had been ignoring. Delivered only — an undelivered job is not history —
-// newest first, under the same date headers every other dated list uses. Each
-// carries an honest opened/sent marker: "opened" only where a real signal (a
-// notification tap pinging the server) proves it, "sent" everywhere else. Never
-// a guessed "seen", which would be a lie on the one screen that must not tell one.
+// What reached the person, as the server can prove it: a push service accepted it,
+// the notification was tapped, or its card was on screen. The rest only waited in
+// the app; it is counted below the list and never called sent.
+const REACH_LABELS = { opened: "checkInOpened", sent: "checkInSent", seen: "checkInSeen" };
+
 function renderPastCheckIns(jobs) {
   const root = $("past-check-ins"); root.replaceChildren();
+  const reachedAt = (job) => (job.reach === "seen" ? job.opened_at : job.delivered_at);
   const sent = jobs
-    .filter((job) => job.state === "delivered" && job.delivered_at)
-    .sort((a, b) => Date.parse(b.delivered_at) - Date.parse(a.delivered_at));
-  if (!sent.length) {
-    root.appendChild(textElement("p", I18n.t("noPastCheckIns")));
-    return;
-  }
+    .filter((job) => Object.hasOwn(REACH_LABELS, job.reach))
+    .sort((a, b) => Date.parse(reachedAt(b)) - Date.parse(reachedAt(a)));
+  if (!sent.length) root.appendChild(textElement("p", I18n.t("noPastCheckIns")));
   let previous = "";
   let group = null;
   for (const job of sent) {
-    const key = window.DateGroups.group(job.delivered_at);
+    const key = window.DateGroups.group(reachedAt(job));
     if (key !== previous) {
       previous = key;
       group = document.createElement("section"); group.className = "check-in-group";
@@ -9222,19 +9219,16 @@ function renderPastCheckIns(jobs) {
     const label = channelLabel(job.channel);
     const entry = textElement(
       "div",
-      job.topic ? I18n.t("checkInAbout", { channel: label, topic: job.topic }) : label,
+      job.about ? I18n.t("checkInAbout", { channel: label, topic: job.about }) : label,
       "check-in-entry",
     );
-    const opened = Boolean(job.opened_at);
-    const status = textElement(
-      "span",
-      I18n.t(opened ? "checkInOpened" : "checkInSent"),
-      "check-in-status",
-    );
-    status.dataset.opened = String(opened);
+    const status = textElement("span", I18n.t(REACH_LABELS[job.reach]), "check-in-status");
+    status.dataset.opened = String(job.reach === "opened");
     entry.appendChild(status);
     group.appendChild(entry);
   }
+  const kept = jobs.filter((job) => job.reach === "app_only").length;
+  if (kept) root.appendChild(textElement("p", I18n.plural("checkInsKept", kept), "check-ins-kept"));
 }
 
 // The next scheduled contact, said in words with the two controls the section
@@ -9256,8 +9250,8 @@ function renderUpcoming(jobs) {
     ? I18n.t("upcomingWhen", { day: I18n.t(when.weekday), part: I18n.t(when.daypart) })
     : I18n.t("upcomingSoon");
   const label = channelLabel(next.channel);
-  const detail = next.topic
-    ? I18n.t("checkInAbout", { channel: label, topic: next.topic })
+  const detail = next.about
+    ? I18n.t("checkInAbout", { channel: label, topic: next.about })
     : label;
   root.appendChild(textElement("p", `${phrase} — ${detail}`, "upcoming-when"));
 
@@ -9282,6 +9276,7 @@ function renderUpcoming(jobs) {
 }
 
 const { renderPushState } = MemorySurface.bindPushSettings(api);
+const { renderWaiting } = MemorySurface.bindCheckIns(api);
 
 // Cadence is one control with three states, not an on/off switch beside a
 // frequency: a disabled channel has no rhythm, so "off" belongs on the same axis
@@ -9364,7 +9359,7 @@ function renderProactivity(channels) {
 async function loadProactivity() {
   const [settings, outreach, digests, ledger] = await Promise.all([
     api("/api/proactivity"),
-    api("/api/proactivity/in-app?consume=true"),
+    api("/api/proactivity/in-app?consume=false"),
     api("/api/proactivity/digests"),
     api("/api/proactivity/jobs"),
     renderPushState(),
@@ -9372,15 +9367,12 @@ async function loadProactivity() {
   renderProactivity(settings.channels || []);
   renderUpcoming(ledger.jobs || []);
   renderPastCheckIns(ledger.jobs || []);
-  const messages = $("in-app-outreach"); messages.replaceChildren();
-  for (const message of outreach.messages || []) {
-    messages.appendChild(textElement("p", message.message, "outreach-message"));
-  }
+  renderWaiting(outreach);
   const digestRoot = $("digest-list"); digestRoot.replaceChildren();
   for (const digest of digests.digests || []) {
     const article = document.createElement("article"); article.className = "model-item";
     article.append(textElement("strong", `${digest.period_start} – ${digest.period_end}`));
-    const content = textElement("pre", digest.content); article.appendChild(content);
+    const content = textElement("pre", MemorySurface.digestText(digest.content)); article.appendChild(content);
     digestRoot.appendChild(article);
   }
 }
@@ -10699,6 +10691,17 @@ window.addEventListener("hashchange", openConversationNamedInTheHash);
 void refreshConnectLabel({ autoResume: true });
 openConversationNamedInTheHash();
 if (location.hash === "#model") setWorkspaceVisible(true, false);
+
+// A tapped check-in opens its card. The hash is spent at once: a second tap on
+// the same address would not fire another hashchange.
+function openCheckInsNamedInTheHash() {
+  if (location.hash !== "#check-ins") return;
+  history.replaceState(history.state, "", location.href.split("#")[0]);
+  setWorkspaceVisible(true, false);
+  MemorySurface.select("outreach", { focus: false });
+}
+window.addEventListener("hashchange", openCheckInsNamedInTheHash);
+openCheckInsNamedInTheHash();
 
 // AC-1: resolve the static TURN config at boot, not inside the budgeted connect
 // segment, so co-loaded warm pipelines can't inflate create -> negotiate.

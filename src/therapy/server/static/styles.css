@@ -527,7 +527,9 @@ button.confirm:hover { border-color: var(--positive); }
 .channel-settings > .cadence-field + label { grid-column: 1 / -1; }
 .channel-settings .cadence-field .filter-chips { flex-wrap: wrap; overflow-x: visible; mask-image: none; }
 .channel-settings button { align-self: end; min-width: 0; }
-.outreach-message { background: var(--accent-soft); border-left: .25rem solid var(--accent); padding: .75rem; }
+.outreach-message { background: var(--accent-soft); border-left: .25rem solid var(--accent); padding: .75rem; margin-bottom: .75rem; overflow-wrap: anywhere; }
+.outreach-message p { margin: 0; }
+.outreach-message .outreach-note { margin-top: .35rem; font-size: .85rem; }
 #digest-list pre { white-space: pre-wrap; font: inherit; overflow-x: auto; }
 #model-detail, #crisis-resources {
   width: min(42rem, calc(100% - 2rem)); max-height: 85vh; overflow: auto;
@@ -1505,6 +1507,7 @@ button.toggle[aria-pressed="false"] { opacity: 0.44; }
 .check-in-entry { padding: 0.35rem 0; border-top: 1px solid var(--border); }
 .check-in-status { margin-left: 0.4rem; color: var(--muted); font-size: 0.8rem; white-space: nowrap; }
 .check-in-status::before { content: "· "; }
+.check-ins-kept { margin: 0.75rem 0 0; color: var(--text-low); font-size: 0.85rem; }
 
 .upcoming-when { margin: 0 0 0.6rem; }
 .upcoming-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
