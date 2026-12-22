@@ -327,6 +327,21 @@ def test_a_later_time_chosen_the_same_day_is_kept(
     assert len(push.accepted) == 1, "a time already past was sent on the spot"
 
 
+def test_turning_check_ins_on_leaves_no_card_for_an_earlier_time(
+    service: ProactivityService, push: _PushService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "therapy.dialogue.outreach._utc_now", lambda: DUE + timedelta(minutes=30)
+    )
+    _allow(service)
+    _configure(service)
+    service.tick(now=DUE + timedelta(minutes=31))
+    assert (push.attempts, service.jobs()) == (0, [])
+
+    service.tick(now=DUE + timedelta(days=1))
+    assert len(push.accepted) == 1
+
+
 def test_a_new_time_zone_does_not_repeat_todays_check_in(
     service: ProactivityService, push: _PushService, monkeypatch: pytest.MonkeyPatch
 ) -> None:
