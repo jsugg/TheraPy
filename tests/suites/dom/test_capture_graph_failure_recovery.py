@@ -90,7 +90,7 @@ _SPY_RETAINED = """() => {
     window.__retained = [];
     store.retain = (effect) => {
         const kept = retain(effect);
-        window.__retained.push({kept, type: effect.type, id: effect.id,
+        window.__retained.push({kept, type: effect.type, id: effect.id, session: effect.session ?? null,
             disposition: effect.disposition ?? null, continuity: effect.continuity ?? null,
             reason: effect.reason ?? null, rate: effect.rate ?? null,
             missingPcm: effect.missingPcm ?? null, pcm: effect.pcm ? Array.from(effect.pcm) : []});
