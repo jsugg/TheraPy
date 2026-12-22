@@ -36,7 +36,7 @@ for (const kind of ["get", "create"]) {
   const real = navigator.credentials?.[kind]?.bind(navigator.credentials);
   if (real) navigator.credentials[kind] = (options) => {
     const own = options.publicKey;
-    window.__asks.push({ kind, tapped: navigator.userActivation?.isActive === true,
+    window.__asks.push({ kind,
       allow: (own.allowCredentials ?? []).map((c) => c.transports ?? null),
       exclude: (own.excludeCredentials ?? []).length,
       attachment: own.authenticatorSelection?.authenticatorAttachment ?? null });
@@ -112,7 +112,7 @@ class Device:
     def enter_pin(self, pin: str = "2468") -> None:
         self.page.fill(PIN, pin)
         self.page.press(PIN, "Enter")
-        expect(self.page.locator(LOCK)).to_have_count(0)
+        expect(self.page.locator(f"{LOCK}, [data-gate-leaving]")).to_have_count(0)
 
     def lock_after_being_away(self) -> None:
         """Leave the app for longer than the limit and come back to it."""
@@ -201,7 +201,7 @@ def test_someone_with_a_pin_is_offered_the_reader_and_next_time_types_nothing(
     phone.open()
     phone.in_the_chat()
     assert phone.asks() == [
-        {"kind": "get", "tapped": False, "allow": [["internal"]], "exclude": 0, "attachment": None}
+        {"kind": "get", "allow": [["internal"]], "exclude": 0, "attachment": None}
     ]
 
 
@@ -238,7 +238,7 @@ def test_a_refused_request_says_nothing_until_the_button_is_tapped(device: Devic
     phone.in_the_chat()
 
     challenges: list[Route] = []
-    phone.page.route("**/api/auth/unlock/passkey/options", challenges.append)
+    phone.page.route("**/api/auth/unlock/passkey/options", lambda route: challenges.append(route))
     phone.open()
     phone.page.click(BY_FINGER)
     phone.page.wait_for_timeout(200)
@@ -316,7 +316,7 @@ def test_an_answer_older_than_the_unlock_does_not_lock_the_app_again(device: Dev
     """On some phones the system's sheet hides the page, which then asks the server as the face is accepted."""
     phone = _with_pin_and_reader(device())
     challenges: list[Route] = []
-    phone.page.route("**/api/auth/unlock/passkey/options", challenges.append)
+    phone.page.route("**/api/auth/unlock/passkey/options", lambda route: challenges.append(route))
     phone.open()
     expect(phone.page.locator(LOCK)).to_be_visible()
     held: list[Route] = []

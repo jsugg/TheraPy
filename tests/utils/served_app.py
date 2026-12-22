@@ -9,7 +9,7 @@ from __future__ import annotations
 import ipaddress
 import socket
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -89,7 +89,7 @@ def _certificate(directory: Path) -> tuple[Path, Path]:
 @contextmanager
 def served_app(
     data_dir: Path, monkeypatch: pytest.MonkeyPatch, *, tls: Path | None = None
-) -> Iterator[ServedApp]:
+) -> Generator[ServedApp]:
     """Serve one account on ``localhost``; ``tls`` is where a browser that wants HTTPS gets its key."""
     from therapy.server import app as app_mod
 
