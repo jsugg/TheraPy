@@ -24,7 +24,6 @@ from pipecat.processors.frame_processor import FrameDirection
 
 from tests.suites.integration.test_voice_turn_pipeline import (
     _AppMessageHandler,  # pyright: ignore[reportPrivateUsage]
-    _dialogue,  # pyright: ignore[reportPrivateUsage]
     _RecordingTransport,  # pyright: ignore[reportPrivateUsage]
     _run_bot_with_delivery,  # pyright: ignore[reportPrivateUsage]
     _simulate_stt_on_release,  # pyright: ignore[reportPrivateUsage]
@@ -57,7 +56,11 @@ def test_a_message_before_the_last_reply_is_spoken_is_answered_knowing_it(
             if not isinstance(frame, LLMContextFrame):
                 await super().process_frame(frame, direction)
                 return
-            requests.append([said for said in _dialogue(frame.context) if said[0] != "system"])
+            requests.append([
+                (str(message.get("role")), str(message.get("content")))
+                for message in frame.context.get_messages()
+                if isinstance(message, dict) and message.get("role") != "system"
+            ])
             reply = f"This is reply number {len(requests)}."
             await model_free.wait()
             await self.push_frame(LLMFullResponseStartFrame())
