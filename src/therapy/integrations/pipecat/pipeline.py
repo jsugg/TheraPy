@@ -251,7 +251,7 @@ from therapy.dialogue.policy import (
     build_system_prompt,
     continuation_prompt_note,
     crisis_location_code,
-    is_reply_language_note,
+    is_reply_form_note,
     language_pin_note,
     language_switch_note,
     plain_text_reply_note,
@@ -1716,11 +1716,16 @@ def _is_memory_note(message: LLMContextMessage) -> bool:
     return isinstance(content, str) and content.startswith(MEMORY_MARKER)
 
 
-def _is_language_note(message: LLMContextMessage) -> bool:
-    return (
-        isinstance(message, dict) and message.get("role") == "system"
-        and is_reply_language_note(message.get("content"))
-    )
+def _form_notes_before_memory(messages: Sequence[LLMContextMessage]) -> set[int]:
+    """The ids of a turn's language and format notes that memory was put after."""
+    memory = next((i for i in reversed(range(len(messages))) if _is_memory_note(messages[i])), 0)
+    found: set[int] = set()
+    for message in reversed(messages[:memory]):
+        if not isinstance(message, dict) or message.get("role") != "system":
+            break
+        if is_reply_form_note(message.get("content")):
+            found.add(id(message))
+    return found
 
 
 async def _recall_note_within(
@@ -8384,12 +8389,9 @@ def _provider_request(
                 first_row = min(candidates) if candidates else None
             if first_row is not None and frame.context.holds(first_row):
                 frame.context.reposition_before(first_row, _is_memory_note)
-                if not frame.voice_turns:
-                    # Memory is long and mostly English: the reply language is said after it.
-                    newest = next(
-                        (m for m in reversed(frame.context.get_messages()) if _is_language_note(m)), None
-                    )
-                    frame.context.reposition_before(first_row, lambda message: message is newest)
+                # Memory is long and mostly English: the reply language is said after it.
+                form = _form_notes_before_memory(frame.context.get_messages())
+                frame.context.reposition_before(first_row, lambda message: id(message) in form)
     request = LLMContextFrame(context=frame.context)
     request.metadata.update(frame.metadata)
     user_turn = recovery.target.id if recovery is not None else _answered_turn(frame) or frame.history_through_row

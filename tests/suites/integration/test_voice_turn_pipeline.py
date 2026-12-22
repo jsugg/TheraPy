@@ -24434,7 +24434,8 @@ def exercise_recognized_recovery_projection(monkeypatch: pytest.MonkeyPatch, tim
         assert request.messages == (
             *request.messages[:1], ("system", pipeline.resume_note()),
             ("user", typed), ("assistant", historical_reply),
-            _reply_cue(historical_reply), ("system", memory_note), ("user", words),
+            _reply_cue(historical_reply), ("system", memory_note),
+            ("system", pipeline.reply_language_reminder("en")), ("user", words),
         )
         intake = _intake(turn)
         assert intake is not None
@@ -24476,7 +24477,8 @@ def exercise_recognized_recovery_projection(monkeypatch: pytest.MonkeyPatch, tim
     header = recovered.messages[:1] if older else (recovered.messages[0], ("system", pipeline.resume_note()))
     assert recovered.messages == (
         *header, *tail, ("user", typed), ("assistant", historical_reply),
-        _reply_cue(historical_reply), ("system", memory_note), ("user", words),
+        _reply_cue(historical_reply), ("system", memory_note),
+        ("system", pipeline.reply_language_reminder("en")), ("user", words),
     ), (
         "recovery reconciled history outside its rebuilt tail"
         if capped else "recognized recovery target was not last at the provider"
@@ -24690,6 +24692,7 @@ def exercise_recognized_recovery_recording_ownership(monkeypatch: pytest.MonkeyP
     assert recovered.messages == (
         *header,
         *((("user", new_words), ("assistant", new_reply), _reply_cue(new_reply)) if not recovery_first else ()),
+        ("system", pipeline.reply_language_reminder("en")),
         ("user", old_words),
     )
     # The fresh recording can emit its system notes while recovery commits.
@@ -25128,7 +25131,8 @@ def exercise_unnamed_speech_identity(monkeypatch: pytest.MonkeyPatch, case: str)
             *persona, *speech_notes, ("user", words), ("assistant", _you_said(words)), *prior,
         )
         assert recognized.messages == (
-            *recovered_history, _reply_cue(_you_said(words), earlier_answer), ("user", recovered),
+            *recovered_history, _reply_cue(_you_said(words), earlier_answer),
+            ("system", pipeline.reply_language_reminder("en")), ("user", recovered),
         )
         assert following.messages == (
             *recovered_history, ("user", recovered), ("assistant", _you_said(recovered)),
@@ -25441,7 +25445,8 @@ def exercise_reconnect_courtesy_speech_ownership(monkeypatch: pytest.MonkeyPatch
         assert target == pipeline.ReplyTarget(answers_turn_id=owed)
         assert dispatched[0].boundary == ()
         assert dispatched[0].messages == (
-            *header, ("user", old_words), *(notes if case == "held-unnamed" else ()),
+            *header, ("system", pipeline.reply_language_reminder("en")), ("user", old_words),
+            *(notes if case == "held-unnamed" else ()),
         ), "reconnect courtesy answered from newly filed speech"
         ids = [generation]
         if case == "held-unnamed":
