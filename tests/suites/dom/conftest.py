@@ -68,6 +68,7 @@ from tests.suites.dom.harness import (
     wait_for_client,
 )
 from tests.suites.dom.known_failures import expect_known_failures
+from tests.suites.dom.ramp_microphone import void_a_lost_block
 from tests.utils import current_chrome
 from tests.utils.deadline import observed_deadline
 from tests.utils.type_contracts import MarkerRequest
@@ -114,6 +115,23 @@ _REALTIME_AUDIO_FILES = frozenset(
         "test_launch_pending.py",
     }
 )
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item: pytest.Item) -> Generator[None, object, object]:
+    """A sound test that fails is void when an independent consumer shows the runner lost its input."""
+    try:
+        return (yield)
+    except Exception as error:
+        failure = error
+    fixtures = cast("dict[str, object]", getattr(item, "funcargs", {})).values()
+    app = next((value for value in fixtures if isinstance(value, AppHarness)), None)
+    if app is not None and item.get_closest_marker("realtime_audio"):
+        try:
+            void_a_lost_block(app, failure)
+        except AssertionError as red:
+            raise red from failure
+    raise failure
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:

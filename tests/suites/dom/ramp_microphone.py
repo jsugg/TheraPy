@@ -16,11 +16,13 @@ from __future__ import annotations
 import array
 import json
 from base64 import b64decode
-from typing import Final, cast
+from typing import Any, Final, cast
 
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Route
 
 from tests.suites.dom.harness import PIN_WORKLET_CAPTURE, AppHarness
+from tests.utils.gate_void import declare_void
 
 WAIT_MS: Final = 8_000
 RATE: Final = 16_000
@@ -51,6 +53,45 @@ RAMP_MICROPHONE: Final = """(() => {
   mic.sample = (k) => !mic.speechBand ? -k / 32768
     : Math.floor(k / SPEECH_BAND_HALF_PERIOD) % 2 ? (k + 0.5) / 32767 : -k / 32768;
   window.__rampMic = mic;
+  // A second, independent consumer of the microphone, and what the page keeps instead of sending.
+  // `after` is the ramp index before a hole. `runs` are the ramps it heard. See `void_a_lost_block`.
+  mic.heard = null;
+  mic.kept = [];
+  const listen = async (reader, heard) => {
+    let last = 0, endUs = null;
+    for (;;) {
+      const {done, value: frame} = await reader.read();
+      if (done) return;
+      const {numberOfFrames, sampleRate, timestamp} = frame;
+      const data = new Float32Array(numberOfFrames);
+      frame.copyTo(data, {planeIndex: 0, format: "f32-planar"});
+      frame.close();
+      if (endUs !== null && timestamp - endUs >= 10_000) {
+        heard.holes.push({after: last, lostMs: Math.round((timestamp - endUs) / 1000)});
+      }
+      endUs = timestamp + numberOfFrames * 1e6 / sampleRate;
+      for (const sample of data) {
+        const index = Math.round(Math.abs(sample) * 32768);
+        if (index && index === last + 1 && heard.runs.length) heard.runs.at(-1)[1] = index;
+        else if (index) heard.runs.push([index, index]);
+        last = index;
+      }
+    }
+  };
+  try {
+    const track = Reflect.apply(nativeClone, destination.stream.getAudioTracks()[0], []);
+    const {readable} = new MediaStreamTrackProcessor({track, maxBufferSize: 3000});
+    void listen(readable.getReader(), mic.heard = {holes: [], runs: []});
+  } catch { /* no independent consumer here */ }
+  addEventListener("load", () => {
+    if (typeof captureRecoveryStore === "undefined" || !captureRecoveryStore?.retain) return;
+    const retain = captureRecoveryStore.retain.bind(captureRecoveryStore);
+    captureRecoveryStore.retain = (effect) => {
+      mic.kept.push({id: effect.id, disposition: effect.disposition ?? null, reason: effect.reason ?? null,
+        pcm: Array.from(effect.pcm ?? effect.raw?.pcm ?? [])});
+      return retain(effect);
+    };
+  });
   navigator.mediaDevices.getUserMedia = async () => {
     mic.requests += 1;
     await context.resume();
@@ -93,6 +134,7 @@ RAMP_MICROPHONE: Final = """(() => {
           lowerUs: message?.lowerUs ?? null,
           upperUs: message?.upperUs ?? null,
           inSetup: window.__inCaptureSetup === true,
+          rampIndex: mic.indexNow(),
         });
         return post(message, ...rest);
       };
@@ -168,6 +210,7 @@ RAMP_IN_THE_CAPTURE_CONTEXT: Final = """(() => {
     return result;
   };
   mic.inputs = [];
+  mic.heard = null;  // This ramp does not pass through the microphone.
   const playInto = (input, samples, base, offset) => {
     const {context} = input;
     const buffer = context.createBuffer(1, samples, RATE);
@@ -537,6 +580,63 @@ def ramp_span(samples: list[int]) -> tuple[int, int, bool]:
     indexes = [-sample for sample in samples[positions[0] : positions[-1] + 1]]
     unbroken = indexes == list(range(indexes[0], indexes[0] + len(indexes)))
     return (indexes[0], indexes[-1], unbroken)
+
+
+_LOSS_EVIDENCE: Final = """() => window.__rampMic?.heard ? {
+  ...__rampMic.heard,
+  kept: __rampMic.kept,
+  speechBand: __rampMic.speechBand,
+  gestures: __captureLedger.workers.flatMap(({commands}) => commands),
+  held: captureRecoveryStore.items().map(({record}) => record.id),
+  posted: performance.getEntriesByType("resource").flatMap(({name}) =>
+    new RegExp("/voice-turns/([^/?]+)").exec(name)?.[1] ?? []),
+} : null"""
+
+
+def void_a_lost_block(app: AppHarness, failure: Exception) -> None:
+    """Void the failed test when the runner, not the page, lost a block of its microphone.
+
+    Returns, and so leaves the failure red, when nothing else heard the microphone or when what
+    did heard no hole inside a turn the page held back.
+    """
+    try:
+        evidence = cast("dict[str, Any] | None", app.page.evaluate(_LOSS_EVIDENCE))
+        sent = wire_turns(app)
+    except PlaywrightError:
+        return
+    if evidence is None:
+        return
+    for turn in evidence["kept"]:
+        pcm = decode_speech_band(turn["pcm"]) if evidence["speechBand"] else turn["pcm"]
+        first, last, unbroken = ramp_span(pcm)
+        hole = next((hole for hole in evidence["holes"] if first - 1 <= hole["after"] < last), None)
+        run = next((run for run in evidence["runs"] if run[0] <= first <= run[1]), None)
+        if turn["reason"] != "producer_drop" or hole is None or run is None:
+            continue
+        starts, ends = run
+        for gesture in evidence["gestures"]:
+            at = gesture["rampIndex"]
+            if gesture["id"] != turn["id"] or at is None or not starts <= at <= ends:
+                continue
+            if gesture["type"] == "arm":
+                starts = at + 1 + FRAME_SAMPLES
+            elif gesture["type"] == "release":
+                ends = at
+        released = turn["disposition"] == "unsent-incomplete"
+        declare_void(
+            "stimulus",
+            "the test microphone lost a block",
+            {"turn": turn["id"], "hole": hole, "kept": [first, last], "failure": str(failure)[:300]},
+            pending={
+                "the turn is live": False,
+                "the turn is held back": turn["id"] not in sent,
+                "a released turn is posted or waits to be": not released
+                or turn["id"] in evidence["held"] + evidence["posted"],
+                "the page added no silence": unbroken,
+                "the page lost nothing else": first <= starts and (last >= ends or not released),
+            },
+            explains={"the turn is live": f"the microphone delivered nothing for {hole['lostMs']} ms"},
+        )
 
 
 def whole_from(samples: list[int], index: int) -> bool:
