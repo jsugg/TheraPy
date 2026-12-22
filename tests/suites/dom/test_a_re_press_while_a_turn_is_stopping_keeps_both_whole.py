@@ -46,6 +46,7 @@ from tests.suites.dom.ramp_microphone import (
     reconnect_mid_turn,
     route_stallable_worker,
     wait_for_phase,
+    whole_from,
     wire_turn_order,
     wire_turns,
 )
@@ -671,8 +672,10 @@ def test_a_press_just_after_a_cancel_sends_its_turn_whole(
     cancelled, pressed = order
     assert cancelled not in turns, f"the cancelled turn sent audio: {evidence}"
     assert (pressed, "end") in _wire_phases(app), evidence
-    assert unbroken, evidence
-    assert first <= marks["press2"] + 1, f"the turn lost words after its press: {evidence}"
+    # The cancel switched the microphone off, so the press hears it from the next frame on.
+    heard_from = marks["press2"] + 1 + FRAME_SAMPLES
+    assert first <= heard_from, f"the turn lost words after its press: {evidence}"
+    assert whole_from(turns[pressed], heard_from), f"the turn has a hole: {evidence}"
     clock = cast("list[dict[str, float]]", settled["clock"])
     width_samples = math.ceil(clock[-1]["widthUs"] * RATE / 1_000_000)
     first_frame_it_may_own = (
