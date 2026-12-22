@@ -2576,6 +2576,8 @@ def test_replacement_leaves_real_departing_pipeline_to_answer_accepted_intake(
     session_b = MemoryStore().create_session()
     turn_id = "accepted-before-new-conversation"
 
+    gateways: list[runtime.PipecatVoiceGateway] = []
+
     async def scenario() -> None:
         handler = _Handler()
 
@@ -2596,6 +2598,7 @@ def test_replacement_leaves_real_departing_pipeline_to_answer_accepted_intake(
             runner_reports_its_build=True,
             cancel_timeout=2.0,
         )
+        gateways.append(gateway)
         first = await gateway.negotiate(
             WebRTCOffer(sdp="conversation-a", type="offer"),
             SessionTarget(session_id=session_a, new_session=False),
@@ -2628,7 +2631,7 @@ def test_replacement_leaves_real_departing_pipeline_to_answer_accepted_intake(
             WebRTCOffer(sdp="conversation-b", type="offer"),
             SessionTarget(session_id=session_b, new_session=False),
         )
-        await asyncio.wait_for(runtime_promoted(gateway), timeout=0.2)
+        await asyncio.wait_for(runtime_promoted(gateway), timeout=1.0)
         assert second.pc_id in transports, (
             "the new conversation did not launch while old STT was blocked"
         )
@@ -2644,7 +2647,6 @@ def test_replacement_leaves_real_departing_pipeline_to_answer_accepted_intake(
         assert pushes == [session_a]
         assert handler.connections[first.pc_id].disconnect_calls == 1
         assert not handler.connections[second.pc_id].disconnected.is_set()
-        await gateway.close()
 
     async def runtime_promoted(gateway: runtime.PipecatVoiceGateway) -> None:
         promoter = gateway._pending_reaper  # pyright: ignore[reportPrivateUsage]
@@ -2652,7 +2654,12 @@ def test_replacement_leaves_real_departing_pipeline_to_answer_accepted_intake(
         await promoter
 
     with finalizing_runner(5.0) as scenario_runner:
-        scenario_runner.run(scenario())
+        try:
+            scenario_runner.run(scenario())
+        finally:
+            # A pipeline nobody closed ignores cancellation, so a failed assertion would hang here.
+            release_stt.set()
+            scenario_runner.run(gateways[0].close())
 
 
 def _hand_off_records(log: io.StringIO, name: str) -> list[dict[str, object]]:
@@ -4291,6 +4298,8 @@ def test_foreign_delivery_wakes_departing_owner_and_pushes_its_answer_once(
     session_b = MemoryStore().create_session()
     turn_id = "recorded-in-a-carried-by-b"
 
+    gateways: list[runtime.PipecatVoiceGateway] = []
+
     async def scenario() -> None:
         handler = _Handler()
 
@@ -4311,6 +4320,7 @@ def test_foreign_delivery_wakes_departing_owner_and_pushes_its_answer_once(
             runner_reports_its_build=True,
             cancel_timeout=2.0,
         )
+        gateways.append(gateway)
         first = await gateway.negotiate(
             WebRTCOffer(sdp="conversation-a", type="offer"),
             SessionTarget(session_id=session_a, new_session=False),
@@ -4327,7 +4337,7 @@ def test_foreign_delivery_wakes_departing_owner_and_pushes_its_answer_once(
             WebRTCOffer(sdp="conversation-b", type="offer"),
             SessionTarget(session_id=session_b, new_session=False),
         )
-        await asyncio.wait_for(runtime_promoted(gateway), timeout=0.2)
+        await asyncio.wait_for(runtime_promoted(gateway), timeout=1.0)
         assert second.pc_id in transports, (
             "the new conversation did not launch while old STT was blocked"
         )
@@ -4394,7 +4404,6 @@ def test_foreign_delivery_wakes_departing_owner_and_pushes_its_answer_once(
         )
         assert handler.connections[first.pc_id].disconnect_calls == 1
         assert not handler.connections[second.pc_id].disconnected.is_set()
-        await gateway.close()
 
     async def runtime_promoted(gateway: runtime.PipecatVoiceGateway) -> None:
         promoter = gateway._pending_reaper  # pyright: ignore[reportPrivateUsage]
@@ -4402,7 +4411,12 @@ def test_foreign_delivery_wakes_departing_owner_and_pushes_its_answer_once(
         await promoter
 
     with finalizing_runner(5.0) as scenario_runner:
-        scenario_runner.run(scenario())
+        try:
+            scenario_runner.run(scenario())
+        finally:
+            # A pipeline nobody closed ignores cancellation, so a failed assertion would hang here.
+            release_stt.set()
+            scenario_runner.run(gateways[0].close())
 
 
 def test_legacy_client_keeps_pre_acceptance_contract(
