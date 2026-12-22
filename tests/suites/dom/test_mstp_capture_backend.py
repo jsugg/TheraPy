@@ -358,6 +358,12 @@ def test_a_new_microphone_mid_turn_waits_for_the_next_turn(app: AppHarness) -> N
             "type": "audio_turn_ack", "status": "accepted", "acceptance": "durable_audio",
             "session_id": "test-session", "turn_id": first_id,
         })
+        # A press within some 30 ms of the swap finds a block with no sound and is posted later.
+        app.page.wait_for_function(
+            """() => window.__captureLedger.workers.some(({effects}) => effects.some(
+              ({type, source}) => type === 'native-first-pcm' && source === 2))""",
+            timeout=_WAIT_MS,
+        )
     _hold(app)
     _wait_for_phase(app, "begin", 2)
     _play(app, 4_000, 20_000)

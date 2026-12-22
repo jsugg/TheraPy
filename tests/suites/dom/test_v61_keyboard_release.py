@@ -62,6 +62,8 @@ def test_tab_during_enter_preserves_a_latched_tap(
     p.mouse.up()
     wait_for_phase(app, "begin")
     play(app, 1600, 8300)
+    # The recorder hands over the words in batches of 128 ms.
+    p.wait_for_function("() => capturedChunks.some((chunk) => chunk.some((sample) => sample <= -9_800))")
 
     mic = p.locator("#mic")
     mic.focus()

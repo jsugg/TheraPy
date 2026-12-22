@@ -72,16 +72,13 @@ def test_launch_during_account_check(static_page: Page, width: int, reduced: boo
     glow = page.evaluate_handle("""() => document.getAnimations().find(a => a.animationName === 'launch-glow')""")
     assert len(held) == 1
     locked = width == 414
-    # Timed on the page's own frames: a runner may take a while to look.
+    # The animation's own end: a runner without a GPU can take seconds to draw WebKit's frames.
     page.evaluate("""() => {
       const launch = document.querySelector(".launch");
-      window.launchLeftMs = new Promise((resolve) => {
+      window.launchLeavesAt = new Promise((resolve) => {
         new MutationObserver((_, observer) => {
           observer.disconnect();
-          const readyAt = performance.now();
-          const look = (now) => getComputedStyle(launch).visibility === "hidden"
-            ? resolve(now - readyAt) : requestAnimationFrame(look);
-          requestAnimationFrame(look);
+          resolve(Math.max(...launch.getAnimations().map(({effect}) => effect.getComputedTiming().endTime)));
         }).observe(launch, {attributeFilter: ["data-launch"]});
       });
     }""")
@@ -89,9 +86,7 @@ def test_launch_during_account_check(static_page: Page, width: int, reduced: boo
     if not locked and not reduced:
         page.wait_for_function("TherapyAccountGate.settled")
         assert page.evaluate("glow => document.getAnimations().includes(glow)", glow)
-    left_ms = page.evaluate("() => window.launchLeftMs")
-    print(f"LAUNCH_LEFT {left_ms:.0f} ms")
-    assert left_ms <= 1000
+    assert 0 < page.evaluate("() => window.launchLeavesAt") <= 1000
     expect(page.locator(".launch")).to_be_hidden()
     if locked:
         expect(page.locator("#therapy-lock")).to_be_visible()

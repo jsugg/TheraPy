@@ -304,6 +304,8 @@ def test_the_native_recorder_keeps_the_next_turn_after_reconnect(
         "() => !!captureSource && captureSource !== window.__retiringSource",
         timeout=8000,
     )
+    # A press within some 30 ms of the swap finds a block with no sound and is posted later.
+    app.page.wait_for_timeout(300)
     _press(app)
     _wait_queued_phase(app, "begin")
     second_producer = app.page.evaluate("() => captureGraph?.kind")
