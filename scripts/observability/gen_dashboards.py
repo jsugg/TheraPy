@@ -311,7 +311,7 @@ DASHBOARDS: dict[str, JsonObject] = {
         [
             timeseries(
                 "Process CPU utilization",
-                'process_cpu_utilization{service_name=~"therapy|therapy-ser"}',
+                'process_cpu_utilization_ratio{service_name=~"therapy|therapy-ser"}',
                 unit="percentunit",
                 grid=g(0, 0),
             ),
@@ -339,8 +339,8 @@ DASHBOARDS: dict[str, JsonObject] = {
             ),
             timeseries(
                 "HTTP server duration p95 by route",
-                'histogram_quantile(0.95, sum(rate(http_server_duration_milliseconds_bucket{service_name="therapy"}[5m])) by (le, http_route))',
-                unit="ms",
+                'histogram_quantile(0.95, sum(rate(http_server_request_duration_seconds_bucket{service_name="therapy"}[5m])) by (le, http_route))',
+                unit="s",
                 grid=g(12, 16),
             ),
             # Relay: the collector scrapes coturn's internal 9641; the STUN
@@ -376,14 +376,16 @@ DASHBOARDS: dict[str, JsonObject] = {
             row("Service-level indicators", grid=g(0, 40, 24, 1)),
             stat(
                 "SLI: external liveness/readiness success ratio",
-                'sum(rate(http_server_duration_milliseconds_count{service_name="therapy", http_route=~"/health|/ready", http_status_code=~"2.."}[30m])) / clamp_min(sum(rate(http_server_duration_milliseconds_count{service_name="therapy", http_route=~"/health|/ready"}[30m])), 0.000001)',
+                'sum(rate(http_server_request_duration_seconds_count{service_name="therapy", http_route=~"/health|/ready", http_response_status_code=~"2.."}[30m])) / clamp_min(sum(rate(http_server_request_duration_seconds_count{service_name="therapy", http_route=~"/health|/ready"}[30m])), 0.000001)',
                 unit="percentunit",
                 grid=g(0, 41),
                 description=(
                     "Definition: successful external /health and /ready probes divided "
                     "by all such probes, evaluated only inside the owner-declared service "
                     "window; deliberate host sleep/shutdown is excluded. Target: numeric "
-                    "objective unset until hostwatch service-window evidence exists."
+                    "objective unset until hostwatch service-window evidence exists. "
+                    "Empty today: /health and /ready are excluded from HTTP instrumentation, "
+                    "so no series records these probes."
                 ),
             ),
             stat(
