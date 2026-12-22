@@ -649,12 +649,6 @@ def reply_language_reminder(language: str) -> str:
     )
 
 
-def is_reply_language_note(content: object) -> bool:
-    return any(
-        content in notes.values() for notes in (_SWITCH_NOTES, _REMINDERS, _PIN_NOTES)
-    )
-
-
 _PLAIN_TEXT_NOTES = {
     "en": (
         "Return plain text only. Do not use Markdown or formatting characters "
@@ -681,6 +675,14 @@ def plain_text_reply_note(language: str = "en") -> str:
     Spanish anchor right in front of it (2026-07-29).
     """
     return _PLAIN_TEXT_NOTES.get(language) or _PLAIN_TEXT_NOTES["en"]
+
+
+def is_reply_form_note(content: object) -> bool:
+    """Whether a note gives the language or the format of the next reply."""
+    return any(
+        content in notes.values()
+        for notes in (_SWITCH_NOTES, _REMINDERS, _PIN_NOTES, _PLAIN_TEXT_NOTES)
+    )
 
 
 def continuation_prompt_note(continuation_prefix: str, language: str = "en") -> str:
