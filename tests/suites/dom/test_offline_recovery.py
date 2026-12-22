@@ -232,7 +232,7 @@ def test_every_way_of_failing_says_something_different(app: AppHarness) -> None:
         app.reopen()
         app.restore_environment()
         fail(app)
-        banner = app.banner
+        banner = app.microphone_notice if name.startswith("microphone_") else app.banner
         app.screenshot(f"outage-{name}")
         assert banner is not None, f"{name} was not announced at all"
         seen[name] = banner["text"]
@@ -255,9 +255,9 @@ def test_each_failure_names_itself(app: AppHarness, cause: str) -> None:
     FAILURES[cause](app)
 
     if cause.startswith("microphone_"):
-        banner = app.banner
-        assert banner is not None
-        assert banner["cause"] == cause
+        notice = app.microphone_notice
+        assert notice is not None
+        assert notice["cause"] == cause
         assert app.transport == "connected"
     else:
         assert app.transport_cause == cause
@@ -271,12 +271,12 @@ def test_a_denied_microphone_is_told_how_to_allow_it(app: AppHarness) -> None:
     fails again.
     """
     _microphone_denied(app)
-    banner = app.banner
+    notice = app.microphone_notice
 
-    assert banner is not None
-    assert banner["cause"] == "microphone_denied"
-    assert "transport-permission-help" in app.banner_actions, (
-        f"nothing said where the microphone permission lives: {banner}"
+    assert notice is not None
+    assert notice["cause"] == "microphone_denied"
+    assert "settings" in notice["text"], (
+        f"nothing said where the microphone permission lives: {notice}"
     )
 
 
@@ -288,11 +288,11 @@ def test_a_microphone_someone_else_is_holding_offers_a_retry(app: AppHarness) ->
     permission must not be confused with, because there the retry is theatre.
     """
     _microphone_unavailable(app)
-    banner = app.banner
+    notice = app.microphone_notice
 
-    assert banner is not None
-    assert banner["cause"] == "microphone_unavailable"
-    assert "transport-retry" in app.banner_actions
+    assert notice is not None
+    assert notice["cause"] == "microphone_unavailable"
+    assert app.page.locator("#microphone-retry").is_visible()
 
 
 @pytest.mark.fake_clock

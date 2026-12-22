@@ -153,21 +153,21 @@ def test_hands_free_attachment_failure_reports_microphone_error(app: AppHarness,
     observed = app.page.evaluate("""() => ({
         handsFree: document.getElementById("hands-free").getAttribute("aria-pressed"),
         cue: document.getElementById("turn-status").textContent,
-        cause: document.getElementById("network-banner").dataset.cause ?? null,
+        problem: document.getElementById("microphone-notice-text").firstChild?.dataset.i18n ?? null,
         senderTrack: window.__rtc.latest().getSenders()[0].track?.readyState ?? null,
     })""")
     assert observed == {
-        "handsFree": "false", "cue": "", "cause": "microphone_unavailable", "senderTrack": None,
+        "handsFree": "false", "cue": "", "problem": "microphoneUnavailable", "senderTrack": None,
     }
-    expect(app.page.locator("#network-banner")).to_be_visible()
+    expect(app.page.locator("#microphone-retry")).to_be_visible()
     assert app.transport == "connected"
     assert app.peer_id() == peer
     app.page.evaluate("() => window.__repairVoiceRoute()")
-    app.page.locator("#transport-retry").click()
+    app.page.locator("#microphone-retry").click()
     app.page.wait_for_function(
         "() => window.__rtc.latest().getSenders()[0].track?.readyState === 'live'"
     )
-    expect(app.page.locator("#network-banner")).to_be_hidden()
+    expect(app.page.locator("#microphone-retry")).to_be_hidden()
     assert app.microphone_requests == 1
     assert app.peer_id() == peer
     assert len(app.offers) == 1
@@ -190,7 +190,7 @@ def test_named_hold_released_before_grant_never_enters_ledger(app: AppHarness) -
     expect(mic).to_have_attribute("aria-pressed", "true")
     expect(app.page.locator("#turn-status")).to_have_text("Starting microphone…")
     app.page.mouse.up()
-    expect(app.page.locator("#turn-status")).to_contain_text("The microphone wasn't ready.")
+    expect(app.page.locator("#microphone-notice-text")).to_contain_text("The microphone didn't start.")
     app.page.evaluate("() => window.__rtypeGrant()")
     app.page.wait_for_function("() => !!captureSource")
     assert app.page.evaluate("() => window.__coldLedgerInput") == []

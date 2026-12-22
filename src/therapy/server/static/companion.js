@@ -40,6 +40,13 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   // one she is about to speak.
   const LIVE_BIND_WINDOW_MS = 4000;
 
+  // Until this long after it starts, a microphone is starting, not failing.
+  const MICROPHONE_START_MS = 2000;
+  // Once told, a problem stays long enough to be read.
+  const MICROPHONE_NOTICE_MS = 2000;
+  // A reopening that takes longer gives its button back.
+  const MICROPHONE_REOPEN_MS = 6000;
+
   // How long a companion's own description may take to arrive before I carry on
   // without it. Nothing here is worth blocking on: every one of these files has
   // a working stand-in, and the picker waits for this list, so a request that
@@ -95,6 +102,11 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     turn: window.Turn?.state || "idle",
     turnReason: null,
     microphoneNotice: null,
+    microphoneStartedAt: -Infinity,
+    microphoneShown: null, // the problem the card above the mic is telling
+    microphoneShownAt: 0,
+    microphoneRetry: null, // the reopening the owner asked for from that card
+    micLevel: 0,
     thinkingTimer: null,
     thinkingRotations: 0,
   };
@@ -107,9 +119,10 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     setMicrophoneNotice(key, previous = state.microphoneNotice) {
       if (state.microphoneNotice !== previous) return;
       if (key === "no-audio" && (state.turn !== "failed" || state.turnReason !== "not_recorded")) return;
+      if (key === "starting" && state.microphoneNotice !== key) state.microphoneStartedAt = performance.now();
       state.microphoneNotice = key;
-      renderTransport();
-      renderTurn();
+      if (key === "not-ready") window.setTimeout(renderMicrophoneState, MICROPHONE_START_MS);
+      renderMicrophoneState();
     },
     avatarId: () => state.avatarId,
     pickedPersona,
@@ -176,6 +189,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     setupPickerShell();
     setupMicMode();
     setupTransport();
+    setupMicrophoneNotice();
     setupMessageObservers();
     setupAudioPresence();
     setupSessionPlaybackListeners();
@@ -426,7 +440,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   function render() {
     applyPresence(resolvePresence());
     renderTransport();
-    renderTurn();
+    renderMicrophoneState();
   }
 
   function applyPresence(next) {
@@ -480,6 +494,13 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     for (const id of ["avatar-frame", "avatar-chip-frame"]) {
       byId(id)?.style.setProperty("--mic-level", normalized.toFixed(3));
     }
+    // A level that moves is a microphone being heard; a dead one leaves it still.
+    const heard = normalized > 0 && normalized !== state.micLevel;
+    state.micLevel = normalized;
+    if (heard && state.microphoneNotice === "not-ready" && (!state.microphoneShown
+      || performance.now() >= state.microphoneShownAt + MICROPHONE_NOTICE_MS)) {
+      api.setMicrophoneNotice(null);
+    }
   }
 
   // What each way of failing says, and what it offers. The remedies genuinely
@@ -520,8 +541,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   function renderTransport() {
     const failed = state.transport === "failed";
     const transportFailed = failed || state.transport === "offline";
-    const cause = transportFailed ? state.transportCause : state.microphoneNotice;
-    const outage = OUTAGES[cause] || (transportFailed ? UNNAMED_OUTAGE : null);
+    const cause = state.transportCause;
+    const outage = transportFailed ? OUTAGES[cause] || UNNAMED_OUTAGE : null;
     const banner = byId("network-banner");
     if (banner) {
       banner.hidden = !outage;
@@ -543,6 +564,104 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     if (halo) halo.disabled = transportFailed;
   }
 
+  // What happened to the microphone and what to do. A problem not named here is
+  // a microphone that stopped.
+  const MICROPHONE_PROBLEMS = Object.freeze({
+    "not-ready": ["microphoneNotReady", "microphoneNotRecorded"],
+    "no-audio": ["microphoneStopped", "microphoneNotRecorded"],
+    microphone_unavailable: ["microphoneUnavailable", "microphoneUnavailableHelp"],
+    microphone_denied: ["microphoneBlocked", "microphoneBlockedHelp"],
+  });
+  const MICROPHONE_STOPPED = ["microphoneStopped", "microphoneStoppedHelp"];
+
+  function renderMicrophoneState() {
+    renderMicrophoneNotice();
+    renderTurn();
+  }
+
+  function microphoneStarting() {
+    return state.microphoneNotice === "starting" || (state.microphoneNotice === "not-ready"
+      && performance.now() < state.microphoneStartedAt + MICROPHONE_START_MS);
+  }
+
+  function microphoneProblem() {
+    if (state.transport === "failed" || state.transport === "offline") return null;
+    if (microphoneStarting()) return state.microphoneRetry?.problem ?? null;
+    return state.microphoneNotice;
+  }
+
+  function renderMicrophoneNotice() {
+    const notice = byId("microphone-notice");
+    const text = byId("microphone-notice-text");
+    const retry = byId("microphone-retry");
+    if (!notice || !text || !retry) return;
+    const problem = microphoneProblem();
+    if (!problem && document.activeElement === retry) byId("mic")?.focus();
+    notice.classList.toggle("sr-only", !problem);
+    retry.hidden = !problem;
+    const busy = Boolean(state.microphoneRetry?.busy);
+    retry.setAttribute("aria-busy", String(busy));
+    retry.dataset.i18n = busy ? "microphoneStarting" : "tryAgainNow";
+    retry.textContent = bannerCopy(retry.dataset.i18n);
+    // Rewriting the text would announce it again.
+    if (problem === state.microphoneShown) return;
+    state.microphoneShown = problem;
+    state.microphoneShownAt = performance.now();
+    if (problem) notice.dataset.cause = problem;
+    else delete notice.dataset.cause;
+    const lines = problem ? MICROPHONE_PROBLEMS[problem] || MICROPHONE_STOPPED : [];
+    text.replaceChildren(...lines.map((key, index) => {
+      const line = document.createElement(index ? "span" : "strong");
+      line.dataset.i18n = key;
+      line.textContent = bannerCopy(key);
+      return line;
+    }));
+  }
+
+  function setupMicrophoneNotice() {
+    byId("microphone-retry")?.addEventListener("click", () => { void retryMicrophone(); });
+    const notice = byId("microphone-notice");
+    if (!notice || typeof ResizeObserver !== "function") return;
+    new ResizeObserver(() => {
+      root.style.setProperty("--microphone-notice-height", `${notice.offsetHeight}px`);
+    }).observe(notice);
+  }
+
+  async function retryMicrophone() {
+    const problem = state.microphoneShown;
+    if (!problem || state.microphoneRetry?.busy) return;
+    const attempt = state.microphoneRetry = { problem, busy: true };
+    const late = window.setTimeout(() => {
+      attempt.busy = false;
+      renderMicrophoneState();
+    }, MICROPHONE_REOPEN_MS);
+    let reopened = false;
+    try {
+      const reopening = reopenMicrophone(problem);
+      renderMicrophoneState();
+      reopened = await reopening !== false;
+    } catch (error) {
+      console.warn("[microphone retry failed]", error);
+    }
+    window.clearTimeout(late);
+    if (state.microphoneRetry !== attempt) return;
+    state.microphoneRetry = null;
+    if (reopened) api.setMicrophoneNotice(null, problem);
+    else {
+      if (state.microphoneNotice === "starting") state.microphoneNotice = problem;
+      state.microphoneShown = null; // it failed again, which is news
+    }
+    renderMicrophoneState();
+  }
+
+  function reopenMicrophone(problem) {
+    if (typeof window.restartMicrophone === "function") return window.restartMicrophone();
+    // The microphone is open but the call refused it: hands-free takes it up again.
+    if (problem === "microphone_unavailable" && typeof micTrack !== "undefined"
+      && micTrack?.readyState === "live") return byId("hands-free")?.click();
+    return window.startVoiceInput?.();
+  }
+
   // What went wrong, in the owner's words rather than the pipeline's. A reason
   // nobody can read is the same silence the turn machine exists to end.
   const TURN_REASON_KEYS = Object.freeze({
@@ -552,20 +671,19 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   });
 
   function renderTurn() {
-    // A capture failure is told once, in the chat where the recording would have been.
-    const failed = state.turn === "failed"
-      && (state.turnReason !== "not_recorded" || state.microphoneNotice === "no-audio");
+    // A capture failure is told once: in the chat where the recording would have
+    // been, or above the mic when the microphone is the cause.
+    const failed = state.turn === "failed" && state.turnReason !== "not_recorded";
     const status = byId("turn-status");
-    const microphoneCopy = state.microphoneNotice === "starting" ? bannerCopy("microphoneStarting")
-      : state.microphoneNotice === "not-ready" ? bannerCopy("microphoneNotReady") : "";
+    const microphoneCopy = microphoneStarting() && !state.microphoneRetry
+      ? bannerCopy("microphoneStarting") : "";
     if (status) status.textContent = microphoneCopy || (failed ? turnFailureCopy(state.turnReason) : "");
     const retry = byId("turn-retry");
     if (retry) retry.hidden = Boolean(microphoneCopy) || !failed;
   }
 
   function turnFailureCopy(reason) {
-    const key = state.microphoneNotice === "no-audio" ? "microphoneNoAudio"
-      : TURN_REASON_KEYS[reason] || "turnNotDelivered";
+    const key = TURN_REASON_KEYS[reason] || "turnNotDelivered";
     return window.I18n?.t(key) || "Your message didn't reach me.";
   }
 
