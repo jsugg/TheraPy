@@ -496,6 +496,37 @@ def _validate_coverage_database(cov_path: Path) -> str | None:
     return None
 
 
+def _combine_coverage(
+    coverage_paths: Sequence[Path],
+    *,
+    combined_db: Path,
+    cov_min: float,
+    cov_xml: Path,
+    coverage_bin: str | None,
+    cwd: Path,
+) -> None:
+    """Combine raw shard coverage, write the XML report and enforce the floor."""
+    cov_exe = coverage_bin or shutil.which("coverage") or str(Path(sys.executable).with_name("coverage"))
+    combined_db.unlink(missing_ok=True)
+    combine_cmd = [cov_exe, "combine", "--keep", f"--data-file={combined_db}", *(str(p) for p in coverage_paths)]
+    combine_res = subprocess.run(combine_cmd, cwd=cwd, capture_output=True, text=True, check=False)
+    if combine_res.returncode != 0:
+        raise RuntimeError(f"coverage combine failed:\n{combine_res.stdout}\n{combine_res.stderr}")
+
+    xml_cmd = [cov_exe, "xml", f"--data-file={combined_db}", "-o", str(cov_xml)]
+    xml_res = subprocess.run(xml_cmd, cwd=cwd, capture_output=True, text=True, check=False)
+    if xml_res.returncode != 0:
+        raise RuntimeError(f"coverage xml failed:\n{xml_res.stdout}\n{xml_res.stderr}")
+
+    report_cmd = [cov_exe, "report", f"--data-file={combined_db}", "--show-missing", f"--fail-under={cov_min}"]
+    report_res = subprocess.run(report_cmd, cwd=cwd, capture_output=True, text=True, check=False)
+    sys.stdout.write(report_res.stdout)
+    if report_res.stderr:
+        sys.stderr.write(report_res.stderr)
+    if report_res.returncode != 0:
+        raise RuntimeError(f"coverage report failed (floor {cov_min}%, exit {report_res.returncode})")
+
+
 def verify_and_aggregate(
     *,
     expected_nodeids: Sequence[str],
@@ -507,6 +538,7 @@ def verify_and_aggregate(
     expected_plan_path: Path | None = None,
     write_timings_path: Path | None = None,
     coverage_bin: str | None = None,
+    measures_coverage: bool = True,
     cwd: Path = REPO_ROOT,
 ) -> dict[str, object]:
     """Verify shard completeness/disjointness/verdicts and combine raw coverage data."""
@@ -544,7 +576,7 @@ def verify_and_aggregate(
                         f"expected-nodeids plan drifted from fresh collection "
                         f"(missing={missing_from_plan}, extra={extra_in_plan})"
                     )
-    for idx in range(1, shard_count + 1):
+    for idx in range(1, shard_count + 1) if measures_coverage else ():
         matches = coverage_by_shard.get(idx, [])
         if len(matches) != 1:
             errors.append(f"expected 1 raw coverage file for shard {idx}, found {len(matches)}")
@@ -652,31 +684,20 @@ def verify_and_aggregate(
     if errors:
         raise RuntimeError("CI shard verification failed:\n- " + "\n- ".join(errors))
 
-    cov_exe = coverage_bin or shutil.which("coverage") or str(Path(sys.executable).with_name("coverage"))
-    combined_db = artifacts_dir / ".coverage.combined"
-    combined_db.unlink(missing_ok=True)
-    combine_cmd = [cov_exe, "combine", "--keep", f"--data-file={combined_db}", *(str(p) for p in coverage_paths)]
-    combine_res = subprocess.run(combine_cmd, cwd=cwd, capture_output=True, text=True, check=False)
-    if combine_res.returncode != 0:
-        raise RuntimeError(f"coverage combine failed:\n{combine_res.stdout}\n{combine_res.stderr}")
-
-    xml_cmd = [cov_exe, "xml", f"--data-file={combined_db}", "-o", str(cov_xml)]
-    xml_res = subprocess.run(xml_cmd, cwd=cwd, capture_output=True, text=True, check=False)
-    if xml_res.returncode != 0:
-        raise RuntimeError(f"coverage xml failed:\n{xml_res.stdout}\n{xml_res.stderr}")
-
-    report_cmd = [cov_exe, "report", f"--data-file={combined_db}", "--show-missing", f"--fail-under={cov_min}"]
-    report_res = subprocess.run(report_cmd, cwd=cwd, capture_output=True, text=True, check=False)
-    sys.stdout.write(report_res.stdout)
-    if report_res.stderr:
-        sys.stderr.write(report_res.stderr)
-    if report_res.returncode != 0:
-        raise RuntimeError(f"coverage report failed (floor {cov_min}%, exit {report_res.returncode})")
+    if measures_coverage:
+        _combine_coverage(
+            coverage_paths,
+            combined_db=artifacts_dir / ".coverage.combined",
+            cov_min=cov_min,
+            cov_xml=cov_xml,
+            coverage_bin=coverage_bin,
+            cwd=cwd,
+        )
 
     if write_timings_path is not None:
         write_timings_path.parent.mkdir(parents=True, exist_ok=True)
         write_timings_path.write_text(
-            json.dumps(dict(sorted(node_timings.items())), indent=2) + "\n",
+            json.dumps(dict(sorted({**load_timings(write_timings_path), **node_timings}.items())), indent=2) + "\n",
             encoding="utf-8",
         )
 
@@ -842,7 +863,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
     )
     p_agg.add_argument("--expected-plan", type=Path, default=None)
-    p_agg.add_argument("--write-timings", type=Path, default=None)
+    p_agg.add_argument("--write-timings", type=Path, default=None, help="Add node timings to this JSON file.")
+    p_agg.add_argument(
+        "--no-coverage",
+        action="store_true",
+        help="Verify the shard reports of a lane that measures no Python coverage.",
+    )
     p_agg.add_argument("--cov-xml", type=Path, default=Path("coverage.xml"))
     p_agg.add_argument("paths", nargs="+")
 
@@ -958,6 +984,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             expected_coverage_core=args.require_coverage_core,
             expected_plan_path=args.expected_plan,
             write_timings_path=args.write_timings,
+            measures_coverage=not args.no_coverage,
         )
         printable = {
             key: value

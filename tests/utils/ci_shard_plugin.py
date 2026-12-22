@@ -189,7 +189,8 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
             for rep in reporter.stats.get(category, ()):
                 if isinstance(rep, pytest.TestReport):
                     executed_ids.add(rep.nodeid)
-    selected = len(session.items) or recorder.selected
+    # An xdist controller collects nothing itself; its workers check the manifest.
+    selected = len(session.items) or recorder.selected or len(recorder.allowed_nodeids or ())
     executed = len(executed_ids)
     verdict = "VALID" if selected and executed >= selected else "VOID"
     from tests.utils.gate_void_plugin import GateVoidPlugin

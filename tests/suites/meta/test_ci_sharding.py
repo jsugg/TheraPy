@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -1231,9 +1232,99 @@ def test_quality_records_the_tree_only_after_every_check_passed() -> None:
     assert cast(dict[str, object], save["with"])["path"] == record["path"]
 
 
+def test_ci_runs_every_browser_test_of_the_parallel_lane() -> None:
+    workflow = _ci_workflow()
+    makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
+    lane = re.search(r'tests/suites/dom -m "(dom and [^"$]+)" -n 4 --dist loadfile', makefile)
+    assert lane is not None
+    assert cast(dict[str, object], workflow["env"])["DOM_MARKERS"] == lane.group(1)
+
+    jobs = cast(dict[str, dict[str, object]], workflow["jobs"])
+    dom_job = jobs["dom"]
+    assert dom_job["needs"] == ["static"]
+    assert dom_job["if"] == "needs.static.outputs.run_tests == 'true'"
+    strategy = cast(dict[str, object], dom_job["strategy"])
+    assert strategy["fail-fast"] is False
+    shards = cast(list[int], cast(dict[str, object], strategy["matrix"])["shard"])
+    assert shards == list(range(1, len(shards) + 1))
+
+    selection = '-- tests/suites/dom \\\n  -m "${DOM_MARKERS}"'
+    for job, command in (("static", "plan-all"), ("quality", "aggregate")):
+        script = next(
+            str(step["run"]) for step in _ci_steps(job)
+            if f"ci_shard_tests.py {command}" in str(step.get("run")) and "suites/dom" in str(step["run"])
+        )
+        assert f"--shards {len(shards)} " in script
+        assert selection in script
+
+    # The tests skip an engine that is not installed, so all three have to be.
+    scripts = [str(step.get("run", "")) for step in _ci_steps("dom")]
+    assert any("playwright install --with-deps chromium firefox webkit" in script for script in scripts)
+    run_script = next(script for script in scripts if "ci_shard_tests.py run" in script)
+    assert '-m "${DOM_MARKERS}"' in run_script
+    manifest = ".local/ci-plan/dom/manifest-${{ matrix.shard }}.json"
+    assert f"--manifest-files {manifest}" in run_script
+    assert f"--ci-shard-file={manifest}" in run_script
+
+
+def test_a_parallel_shard_reports_its_whole_manifest(tmp_path: Path) -> None:
+    sample = tmp_path / "test_parallel.py"
+    sample.write_text(
+        "import pytest\n"
+        "@pytest.mark.parametrize('n', range(4))\n"
+        "def test_n(n):\n"
+        "    assert n < 4\n",
+        encoding="utf-8",
+    )
+    nodeids = ci_shard_tests.collect_nodeids([str(sample)], cwd=REPO_ROOT)
+    artifacts = tmp_path / "artifacts"
+
+    def run_shard(names: list[str]) -> None:
+        shutil.rmtree(artifacts, ignore_errors=True)
+        artifacts.mkdir()
+        manifest = tmp_path / "manifest-1.json"
+        manifest.write_text(
+            json.dumps({"shard_index": 1, "shard_count": 1, "nodeids": names}), encoding="utf-8",
+        )
+        res = subprocess.run(
+            [
+                sys.executable, "-m", "pytest", str(sample),
+                "-p", "tests.utils.ci_shard_plugin", "-n", "2", "--dist", "loadfile",
+                f"--ci-shard-file={manifest}",
+                f"--ci-shard-report={artifacts / 'shard-report-1.json'}",
+                "-p", "no:cacheprovider", "-q",
+            ],
+            cwd=REPO_ROOT,
+            env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")},
+            capture_output=True, text=True, check=False,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+
+    def aggregate() -> dict[str, object]:
+        return ci_shard_tests.verify_and_aggregate(
+            expected_nodeids=nodeids,
+            shard_count=1,
+            artifacts_dir=artifacts,
+            cov_min=0.0,
+            cov_xml=tmp_path / "unused.xml",
+            measures_coverage=False,
+            write_timings_path=timings,
+        )
+
+    timings = tmp_path / "timings.json"
+    timings.write_text('{"tests/other.py::test_kept": 3.0}', encoding="utf-8")
+    run_shard(nodeids)
+    assert aggregate()["executed"] == len(nodeids) == 4
+    assert set(ci_shard_tests.load_timings(timings)) == {*nodeids, "tests/other.py::test_kept"}
+
+    run_shard(nodeids[:-1])
+    with pytest.raises(RuntimeError, match="missing from shard union"):
+        aggregate()
+
+
 def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() -> None:
     jobs = cast(dict[str, dict[str, object]], _ci_workflow()["jobs"])
-    assert {"static", "test", "quality"} <= set(jobs)
+    assert {"static", "test", "dom", "quality"} <= set(jobs)
 
     # All third-party actions must be pinned to 40-hex commit SHAs.
     sha_pin = re.compile(r"^[^@]+@[0-9a-f]{40}$")
@@ -1265,6 +1356,7 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
     plan_all_step = next(
         step for step in static_steps
         if "ci_shard_tests.py plan-all" in str(step.get("run", ""))
+        and "tests/suites/unit" in str(step["run"])
     )
     assert plan_all_step.get("if") == "steps.changes.outputs.run_tests == 'true'"
     assert "--shards 8" in str(plan_all_step["run"])
@@ -1329,7 +1421,7 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
 
     quality_job = jobs["quality"]
     assert quality_job["name"] == "Lint, types, and tests"
-    assert set(cast(list[str], quality_job["needs"])) == {"static", "test"}
+    assert set(cast(list[str], quality_job["needs"])) == {"static", "test", "dom"}
     # Never let a failed upstream job skip the required combined check.
     assert quality_job.get("if") == "always()"
     quality_steps = cast(list[dict[str, object]], quality_job["steps"])
@@ -1337,37 +1429,33 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
     first_env = cast(dict[str, object], first_step["env"])
     assert first_env["STATIC_RESULT"] == "${{ needs.static.result }}"
     assert first_env["TEST_RESULT"] == "${{ needs.test.result }}"
+    assert first_env["DOM_RESULT"] == "${{ needs.dom.result }}"
     assert first_env["RUN_TESTS"] == "${{ needs.static.outputs.run_tests }}"
 
-    # Execute the actual gate shell script across all 48 (static, test, run_tests) combinations.
+    # Execute the actual gate shell script across every (static, test, dom, run_tests) combination.
     gate_script = str(first_step["run"])
     statuses = ("success", "failure", "cancelled", "skipped")
-    for static_res in statuses:
-        for test_res in statuses:
-            for run_tests in ("true", "false", ""):
-                proc = subprocess.run(
-                    ["bash", "-euo", "pipefail", "-c", gate_script],
-                    env={
-                        **os.environ,
-                        "STATIC_RESULT": static_res,
-                        "TEST_RESULT": test_res,
-                        "RUN_TESTS": run_tests,
-                    },
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                allowed = (
-                    static_res == "success"
-                    and (
-                        (run_tests == "true" and test_res == "success")
-                        or (run_tests == "false" and test_res == "skipped")
-                    )
-                )
-                if allowed:
-                    assert proc.returncode == 0, (static_res, test_res, run_tests, proc.stdout, proc.stderr)
-                else:
-                    assert proc.returncode != 0, (static_res, test_res, run_tests, proc.stdout, proc.stderr)
+    for static_res, test_res, dom_res, run_tests in itertools.product(
+        statuses, statuses, statuses, ("true", "false", ""),
+    ):
+        proc = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", gate_script],
+            env={
+                **os.environ,
+                "STATIC_RESULT": static_res,
+                "TEST_RESULT": test_res,
+                "DOM_RESULT": dom_res,
+                "RUN_TESTS": run_tests,
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        required = {"true": "success", "false": "skipped"}.get(run_tests)
+        allowed = static_res == "success" and test_res == dom_res == required
+        assert (proc.returncode == 0) is allowed, (
+            static_res, test_res, dom_res, run_tests, proc.stdout, proc.stderr,
+        )
 
     for step in quality_steps[1:]:
         assert step.get("if") == "needs.static.outputs.run_tests == 'true'", (
