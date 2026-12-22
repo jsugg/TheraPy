@@ -29,6 +29,10 @@ from tests.suites.dom.test_capture_graph_failure_recovery import (
     _Deliveries,  # pyright: ignore[reportPrivateUsage]
     _spy_on_retained_drafts,  # pyright: ignore[reportPrivateUsage]
 )
+from tests.suites.dom.voice_capture_observer import (
+    report_hands_free_onset,
+    watch_source_anchor,
+)
 from tests.suites.dom.worklet_capture import connect_worklet_ramp, open_worklet_ramp
 
 pytestmark = pytest.mark.dom
@@ -99,12 +103,8 @@ def _open(app: AppHarness) -> None:
             ()=>reject(new Error('capture_clock_disposed')),{once:true});
         });
       };
-      const post=Worker.prototype.postMessage;
-      Worker.prototype.postMessage=function(message,...rest){
-        if(message?.type==='attach')window.__parkedFrameAnchor=message.frameAnchor;
-        return post.call(this,message,...rest);
-      };
     }""")
+    watch_source_anchor(app)
     app.start_conversation()
     app.open_channel()
     app.drive("connected")
@@ -398,16 +398,9 @@ def test_hands_free_recovery_excludes_idle_before_its_preroll_cap(app: AppHarnes
         app.page.wait_for_function("() => !pushToTalk && window.__parkedLevels>=20", timeout=5000)
         app.page.evaluate("""() => {
           window.__handsFreeAdmissionAt=performance.now()-100;
-          const {source,readThroughUs:nativeUs}=window.__parkedLastRead;
-          // The edge is a sample index: what the graph has rendered since its source was attached,
-          // less 100 ms the worker may not have read yet.
-          const rendered=Math.floor(__parkedGraph.ledger.renderContext.currentTime*16000);
-          const sample=rendered-window.__parkedFrameAnchor-1600;
           window.__parkedLevels=0;
-          __parkedGraph.worker.dispatchEvent(new MessageEvent('message',{data:{
-            type:'effect',effect:{type:'detector',source,sample,nativeUs,edge:'onset'},
-          }}));
         }""")
+        report_hands_free_onset(app)
         app.page.wait_for_function("""() => nativeRows.get(nativeGesture)?.policyAdmitted
           && nativeRows.get(nativeGesture)?.mode==='hands-free'""", timeout=3000)
         turn = cast("str", app.page.evaluate("() => nativeGesture"))

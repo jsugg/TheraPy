@@ -38,7 +38,9 @@ from tests.suites.dom.sender_stability import (
 )
 from tests.suites.dom.voice_capture_observer import (
     observe_native_capture,
+    report_hands_free_onset,
     wait_for_capture_progress,
+    watch_source_anchor,
 )
 
 pytestmark = pytest.mark.dom
@@ -1304,6 +1306,8 @@ def test_late_genuine_microphone_is_suppressed_while_arm_owns_capture(
     sender_observed = False
     try:
         _start_tracked_conversation(app)
+        # Opening a chat leaves the microphone alone until voice is asked for.
+        app.page.evaluate("() => { void startVoiceInput(); }")
         app.page.wait_for_function(
             "() => window.__armHeldStreams.length === 1",
             timeout=12_000,
@@ -1592,6 +1596,7 @@ def test_hands_free_turn_overtaking_push_done_releases_push_ownership(
 ) -> None:
     """A new hands-free turn cannot strand ownership from the push stop."""
     use_capture_kind(app, kind)
+    watch_source_anchor(app)
     _live(app, kind)
     if app.page.evaluate("() => !!captureGraph.ledger"):
         observe_native_capture(app)
@@ -1618,11 +1623,7 @@ def test_hands_free_turn_overtaking_push_done_releases_push_ownership(
         try:
             app.page.wait_for_function("""id => !pushToTalk && nativeRows.get(id)?.released
               && window.__pushStopStaged && !!window.__pushLastRead""", arg=first, timeout=5000)
-            app.page.evaluate("""() => {
-              const {source,readThroughUs:nativeUs}=window.__pushLastRead;
-              captureGraph.worker.dispatchEvent(new MessageEvent('message',{data:{type:'effect',
-                effect:{type:'detector',source,nativeUs,edge:'onset'}}}));
-            }""")
+            report_hands_free_onset(app)
             app.page.wait_for_function("""() => nativeRows.get(nativeGesture)?.policyAdmitted
               && nativeRows.get(nativeGesture)?.mode==='hands-free'""", timeout=3000)
             second = app.page.evaluate("() => nativeGesture")

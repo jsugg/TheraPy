@@ -14,7 +14,6 @@ These tests drive the shipped v62 page with real pointer events on `#mic` and a
 from __future__ import annotations
 
 import json
-import math
 from typing import Final, cast
 
 import pytest
@@ -149,7 +148,8 @@ _QUICK_REPRESS_SCRIPT: Final = """async ({ firstAction, gapMs }) => {
 _ON_THE_FEED: Final = """(marks) => {
   const input = window.__gapFreeInput;
   const lowerUs = Math.max(...window.__captureLedger.workers.flatMap(({commands}) => commands
-    .filter(({cmd}) => cmd === "evidence").map(({lowerUs}) => lowerUs)));
+    .filter(({cmd, lowerUs}) => cmd === "native-relay-clock" && lowerUs !== null).map(({lowerUs}) => lowerUs)));
+  if (!Number.isFinite(lowerUs)) throw new Error("the relay asked for no page clock");
   const out = {...marks, feed: {frames: input.frames, phase: input.phase, breaks: input.breaks, lowerUs}};
   for (const [key, atUs] of Object.entries(marks.at)) {
     out[key] = input.phase + Math.floor((atUs - lowerUs - input.anchor) * input.rate / 1e6);
@@ -233,14 +233,8 @@ def _assert_turn_whole(
     else:
         assert unbroken is True, f"{label} has a hole: {evidence}"
         assert first <= press_idx, f"{label} lost audio after press: {evidence}"
-        assert isinstance(sealed_report, dict), f"{label} missing sealed report: {evidence}"
-        width = cast("int", sealed_report["width"])
-        rate = cast("int", sealed_report["rate"])
-        first_dur = cast("int", sealed_report["sourceFirstDurationUs"])
-        bound_us = _CLOCK_WIDTH_LIMIT_US - max(_CLOCK_MIN_FRAME_US, first_dur)
-        assert 0 <= width <= bound_us, f"{label} width {width} > {bound_us}: {evidence}"
-        floor = release_idx - math.ceil(width * rate / 1_000_000)
-        assert last >= floor, f"{label} lost audio before release: {evidence}"
+        assert sealed_report is not None, f"{label} missing sealed report: {evidence}"
+        assert last >= release_idx, f"{label} lost audio before release: {evidence}"
         assert last <= release_idx + MARGIN_SAMPLES + FRAME_SAMPLES, (
             f"{label} ran past release by more than margin: {evidence}"
         )
@@ -253,21 +247,13 @@ def test_quick_repress_50ms_after_cancel_sends_second_turn_whole(app: AppHarness
     _cancel_then_repress(app, producer, _GAP_MS)
 
 
-_DISABLED_TRACK_ZEROS: Final = pytest.mark.xfail(
-    strict=False,
-    reason="worklet: between the cancel and the re-press the ledger signals capture-live false and "
-    "the page disables the track; the turn's opening can start before the re-enable and carry "
-    "those zeros, which the ruled worklet bound does not admit (report section 18)",
-)
-
-
 @pytest.mark.parametrize(
     ("producer", "gap_ms"),
     [
         pytest.param("mstp", 0, marks=MSTP_WITH_WORKLET_TWIN),
         pytest.param("mstp", 10, marks=MSTP_WITH_WORKLET_TWIN),
         ("worklet", 0),
-        pytest.param("worklet", 10, marks=_DISABLED_TRACK_ZEROS),
+        ("worklet", 10),
     ],
 )
 def test_a_repress_within_the_clock_width_of_a_cancel_sends_its_turn_whole(

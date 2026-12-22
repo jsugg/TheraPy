@@ -103,3 +103,29 @@ def wait_for_capture_progress(
         timeout=5000,
     )
     return capture_progress(app)
+
+
+def watch_source_anchor(app: AppHarness) -> None:
+    """Record the frame each capture source starts at. Call before the microphone is attached."""
+    app.page.evaluate("""() => {
+      const post = Worker.prototype.postMessage;
+      Worker.prototype.postMessage = function (message, ...rest) {
+        if (message?.type === 'attach') window.__sourceFrameAnchor = message.frameAnchor;
+        return post.call(this, message, ...rest);
+      };
+    }""")
+
+
+def report_hands_free_onset(app: AppHarness) -> None:
+    """Report the detector's onset 100 ms back, for audio the worker has certainly read.
+
+    An edge is a sample index of its source: what the graph has rendered since the anchor.
+    """
+    app.page.evaluate("""() => {
+      const {renderContext} = captureGraph.ledger;
+      const rendered = Math.floor(renderContext.currentTime * renderContext.sampleRate);
+      captureGraph.worker.dispatchEvent(new MessageEvent('message', {data: {type: 'effect', effect: {
+        type: 'detector', edge: 'onset', source: captureGraph.source.id, nativeUs: null,
+        sample: rendered - window.__sourceFrameAnchor - 1600,
+      }}}));
+    }""")
