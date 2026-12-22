@@ -930,7 +930,9 @@ export class TurnLedger {
       case "release":
         if (row && !released(row)) {
           this.#release(row, event);
-          if (released(row) && !row.source && row.terminalEmptySource) this.#draft(row, event.atUs, effects);
+          if (released(row) && !row.source && (row.terminalEmptySource || event.sourceless && row.promoted)) {
+            this.#draft(row, event.atUs, effects);
+          }
         }
         break;
       case "cancel":
