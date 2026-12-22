@@ -2,6 +2,15 @@
 # only; thresholds tuned after the O4 dogfood baseline. Content, product
 # IDs, session counts, insight decisions, and engagement proxies are never
 # alert inputs. Every group has a runbook in deploy/observability/runbooks.
+#
+# Names are the ones Prometheus stores, not the manifest's: a gauge with unit
+# "1" arrives with a `_ratio` suffix and `process.memory.usage` as
+# `process_memory_usage_bytes`. A labelled counter's series starts at its first
+# event, so `increase()` reads 0 for it; counter rules subtract the value one
+# window ago and fall back to the whole value for a series born inside the
+# window. A synchronous gauge is exported only for a short while after it is set,
+# so a rule on one reads its last value and keeps it to processes still
+# exporting (`and on (instance)`).
 apiVersion: 1
 groups:
   - orgId: 1
@@ -22,7 +31,7 @@ groups:
             relativeTimeRange: {from: 600, to: 0}
             datasourceUid: prometheus
             model:
-              expr: sum(rate(therapy_llm_capture_records_total{status="failed"}[5m]))
+              expr: sum(((therapy_llm_capture_records_total{status="failed"} - therapy_llm_capture_records_total{status="failed"} offset 5m) or therapy_llm_capture_records_total{status="failed"}))
               instant: true
               range: false
               refId: A
@@ -72,7 +81,7 @@ groups:
             relativeTimeRange: {from: 600, to: 0}
             datasourceUid: prometheus
             model:
-              expr: (sum(rate(therapy_broad_span_attribute_drops_total{scope="therapy.broad"}[5m])) or vector(0)) + (sum(rate(therapy_broad_spans_dropped_total[5m])) or vector(0))
+              expr: (sum(((therapy_broad_span_attribute_drops_total{scope="therapy.broad"} - therapy_broad_span_attribute_drops_total{scope="therapy.broad"} offset 5m) or therapy_broad_span_attribute_drops_total{scope="therapy.broad"})) or vector(0)) + (sum(((therapy_broad_spans_dropped_total - therapy_broad_spans_dropped_total offset 5m) or therapy_broad_spans_dropped_total)) or vector(0))
               instant: true
               range: false
               refId: A
@@ -97,7 +106,7 @@ groups:
             relativeTimeRange: {from: 600, to: 0}
             datasourceUid: prometheus
             model:
-              expr: sum(increase(therapy_llm_capture_records_total{status="incomplete"}[10m]))
+              expr: sum(((therapy_llm_capture_records_total{status="incomplete"} - therapy_llm_capture_records_total{status="incomplete"} offset 10m) or therapy_llm_capture_records_total{status="incomplete"}))
               instant: true
               range: false
               refId: A
@@ -137,7 +146,7 @@ groups:
               # existed. Negating the one success value also keeps a failure
               # outcome added later inside the alert by default, which is the
               # safe direction for this to drift.
-              expr: sum(increase(therapy_voice_connections_total{outcome!="success"}[5m]))
+              expr: sum(((therapy_voice_connections_total{outcome!="success"} - therapy_voice_connections_total{outcome!="success"} offset 5m) or therapy_voice_connections_total{outcome!="success"}))
               instant: true
               range: false
               refId: A
@@ -162,7 +171,7 @@ groups:
             relativeTimeRange: {from: 600, to: 0}
             datasourceUid: prometheus
             model:
-              expr: sum(increase(therapy_voice_pipeline_transitions_total{transition="replace", outcome="startup_failed"}[5m]))
+              expr: sum(((therapy_voice_pipeline_transitions_total{transition="replace", outcome="startup_failed"} - therapy_voice_pipeline_transitions_total{transition="replace", outcome="startup_failed"} offset 5m) or therapy_voice_pipeline_transitions_total{transition="replace", outcome="startup_failed"}))
               instant: true
               range: false
               refId: A
@@ -187,7 +196,7 @@ groups:
             relativeTimeRange: {from: 600, to: 0}
             datasourceUid: prometheus
             model:
-              expr: time() - therapy_proactivity_scheduler_last_tick_unixtime_seconds
+              expr: time() - last_over_time(therapy_proactivity_scheduler_last_tick_unixtime_seconds[30d]) and on (instance) count_over_time(process_memory_usage_bytes[2m])
               instant: true
               range: false
               refId: A
@@ -212,7 +221,7 @@ groups:
             relativeTimeRange: {from: 600, to: 0}
             datasourceUid: prometheus
             model:
-              expr: sum(increase(therapy_proactivity_ticks_total{outcome="error"}[5m]))
+              expr: sum(((therapy_proactivity_ticks_total{outcome="error"} - therapy_proactivity_ticks_total{outcome="error"} offset 5m) or therapy_proactivity_ticks_total{outcome="error"}))
               instant: true
               range: false
               refId: A
@@ -262,7 +271,10 @@ groups:
             relativeTimeRange: {from: 600, to: 0}
             datasourceUid: prometheus
             model:
-              expr: abs(therapy_voice_pipeline_active - therapy_voice_active_connections)
+              expr: >-
+                abs((last_over_time(therapy_voice_pipeline_active_ratio[30d]) or last_over_time(therapy_voice_active_connections_ratio[30d]) * 0)
+                - on (instance) (last_over_time(therapy_voice_active_connections_ratio[30d]) or last_over_time(therapy_voice_pipeline_active_ratio[30d]) * 0))
+                and on (instance) count_over_time(process_memory_usage_bytes[2m])
               instant: true
               range: false
               refId: A
@@ -318,7 +330,7 @@ groups:
             relativeTimeRange: {from: 600, to: 0}
             datasourceUid: prometheus
             model:
-              expr: therapy_ser_sidecar_ready
+              expr: last_over_time(therapy_ser_sidecar_ready_ratio[30d]) and on (instance) count_over_time(process_memory_usage_bytes[2m])
               instant: true
               range: false
               refId: A
@@ -366,10 +378,19 @@ groups:
         labels: {severity: critical, group: resources}
         data:
           - refId: A
-            relativeTimeRange: {from: 1200, to: 0}
+            relativeTimeRange: {from: 1800, to: 0}
             datasourceUid: prometheus
             model:
-              expr: changes(process_start_time_seconds{service_name=~"therapy|therapy-ser"}[15m])
+              # Each start is a new service instance; nothing exports a start
+              # time. One server process per start carries the event-loop
+              # histogram (the inference and voice workers report as `therapy`
+              # too), and the SER sidecar is its own service.
+              expr: >-
+                count by (service_name) (
+                (group by (service_name, instance) (count_over_time(therapy_event_loop_lag_seconds_count[15m]))
+                or group by (service_name, instance) (count_over_time(process_memory_usage_bytes{service_name="therapy-ser"}[15m])))
+                unless (group by (service_name, instance) (count_over_time(therapy_event_loop_lag_seconds_count[15m] offset 15m))
+                or group by (service_name, instance) (count_over_time(process_memory_usage_bytes{service_name="therapy-ser"}[15m] offset 15m))))
               instant: true
               range: false
               refId: A
@@ -394,7 +415,7 @@ groups:
             relativeTimeRange: {from: 2400, to: 0}
             datasourceUid: prometheus
             model:
-              expr: predict_linear(process_memory_usage{service_name=~"therapy|therapy-ser"}[30m], 3600)
+              expr: predict_linear(process_memory_usage_bytes{service_name=~"therapy|therapy-ser"}[30m], 3600)
               instant: true
               range: false
               refId: A
@@ -424,7 +445,7 @@ groups:
             relativeTimeRange: {from: 600, to: 0}
             datasourceUid: prometheus
             model:
-              expr: sum(increase(therapy_storage_operations_total{outcome="error"}[5m]))
+              expr: sum(((therapy_storage_operations_total{outcome="error"} - therapy_storage_operations_total{outcome="error"} offset 5m) or therapy_storage_operations_total{outcome="error"}))
               instant: true
               range: false
               refId: A
@@ -449,7 +470,7 @@ groups:
             relativeTimeRange: {from: 900, to: 0}
             datasourceUid: prometheus
             model:
-              expr: sum(increase(therapy_sqlite_busy_total[10m]))
+              expr: sum(((therapy_sqlite_busy_total - therapy_sqlite_busy_total offset 10m) or therapy_sqlite_busy_total))
               instant: true
               range: false
               refId: A
@@ -474,7 +495,7 @@ groups:
             relativeTimeRange: {from: 1800, to: 0}
             datasourceUid: prometheus
             model:
-              expr: time() - therapy_sqlite_checkpoint_last_success_unixtime_seconds{component="journal"}
+              expr: time() - last_over_time(therapy_sqlite_checkpoint_last_success_unixtime_seconds{component="journal"}[30d]) and on (instance) count_over_time(process_memory_usage_bytes[2m])
               instant: true
               range: false
               refId: A
@@ -499,7 +520,7 @@ groups:
             relativeTimeRange: {from: 9000, to: 0}
             datasourceUid: prometheus
             model:
-              expr: time() - therapy_sqlite_integrity_last_success_unixtime_seconds{component="journal"}
+              expr: time() - last_over_time(therapy_sqlite_integrity_last_success_unixtime_seconds{component="journal"}[30d]) and on (instance) count_over_time(process_memory_usage_bytes[2m])
               instant: true
               range: false
               refId: A
@@ -529,7 +550,7 @@ groups:
             relativeTimeRange: {from: 900, to: 0}
             datasourceUid: prometheus
             model:
-              expr: sum(increase(therapy_llm_requests_total{outcome=~"error|timeout"}[10m])) by (provider)
+              expr: sum(((therapy_llm_requests_total{outcome=~"error|timeout"} - therapy_llm_requests_total{outcome=~"error|timeout"} offset 10m) or therapy_llm_requests_total{outcome=~"error|timeout"})) by (provider)
               instant: true
               range: false
               refId: A
@@ -554,7 +575,7 @@ groups:
             relativeTimeRange: {from: 900, to: 0}
             datasourceUid: prometheus
             model:
-              expr: sum(increase(therapy_llm_rate_limits_total[10m])) by (provider)
+              expr: sum(((therapy_llm_rate_limits_total - therapy_llm_rate_limits_total offset 10m) or therapy_llm_rate_limits_total)) by (provider)
               instant: true
               range: false
               refId: A

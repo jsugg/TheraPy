@@ -162,7 +162,7 @@ DASHBOARDS: dict[str, JsonObject] = {
             ),
             stat(
                 "Pending session finalizers",
-                "therapy_session_finalizers_pending",
+                "therapy_session_finalizers_pending_ratio",
                 grid=g(0, 8, 6),
             ),
             stat(
@@ -317,7 +317,7 @@ DASHBOARDS: dict[str, JsonObject] = {
             ),
             timeseries(
                 "Process RSS",
-                'process_memory_usage{service_name="therapy"}',
+                'process_memory_usage_bytes{service_name="therapy"}',
                 unit="bytes",
                 grid=g(12, 0),
             ),
@@ -329,7 +329,7 @@ DASHBOARDS: dict[str, JsonObject] = {
             ),
             stat(
                 "Active voice connections",
-                "therapy_voice_active_connections",
+                "therapy_voice_active_connections_ratio",
                 grid=g(12, 8, 6),
             ),
             timeseries(
@@ -558,25 +558,25 @@ DASHBOARDS: dict[str, JsonObject] = {
             ),
             timeseries(
                 "SER stream slots used and configured",
-                "therapy_ser_stream_slots",
+                "therapy_ser_stream_slots_ratio",
                 unit="short",
                 grid=g(0, 106),
             ),
             timeseries(
                 "SER jobs waiting for offline inference",
-                "therapy_ser_fallback_queue_depth",
+                "therapy_ser_fallback_queue_depth_ratio",
                 unit="short",
                 grid=g(12, 106),
             ),
             timeseries(
                 "SER sidecar ready",
-                "therapy_ser_sidecar_ready",
+                "therapy_ser_sidecar_ready_ratio",
                 unit="short",
                 grid=g(0, 114),
             ),
             timeseries(
                 "SER sidecar RSS",
-                'process_memory_usage{service_name="therapy-ser"}',
+                'process_memory_usage_bytes{service_name="therapy-ser"}',
                 unit="bytes",
                 grid=g(12, 114),
             ),

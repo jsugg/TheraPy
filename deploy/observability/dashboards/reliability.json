@@ -58,7 +58,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "process_memory_usage{service_name=\"therapy\"}",
+          "expr": "process_memory_usage_bytes{service_name=\"therapy\"}",
           "refId": "A"
         }
       ],
@@ -120,7 +120,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "therapy_voice_active_connections",
+          "expr": "therapy_voice_active_connections_ratio",
           "refId": "A"
         }
       ],
@@ -839,7 +839,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "therapy_ser_stream_slots",
+          "expr": "therapy_ser_stream_slots_ratio",
           "refId": "A"
         }
       ],
@@ -870,7 +870,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "therapy_ser_fallback_queue_depth",
+          "expr": "therapy_ser_fallback_queue_depth_ratio",
           "refId": "A"
         }
       ],
@@ -901,7 +901,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "therapy_ser_sidecar_ready",
+          "expr": "therapy_ser_sidecar_ready_ratio",
           "refId": "A"
         }
       ],
@@ -932,7 +932,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "process_memory_usage{service_name=\"therapy-ser\"}",
+          "expr": "process_memory_usage_bytes{service_name=\"therapy-ser\"}",
           "refId": "A"
         }
       ],
