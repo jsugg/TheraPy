@@ -289,9 +289,11 @@ globalThis.indexedDB = {databases: async () => [{name: 'therapy-voice-capture-v6
 const held = new Map();
 Object.defineProperty(globalThis.navigator, 'locks', {configurable: true, value: {
   async request(name, options, callback) {
-    assert.equal(options.ifAvailable, true, 'only ifAvailable lock requests are modelled');
     const mode = options.mode ?? 'exclusive', current = held.get(name);
-    if (current && (mode === 'exclusive' || current.mode === 'exclusive')) return callback(null);
+    if (current && (mode === 'exclusive' || current.mode === 'exclusive')) {
+      assert.equal(options.ifAvailable, true, 'waiting for a held lock is not modelled');
+      return callback(null);
+    }
     held.set(name, {mode, count: (current?.count ?? 0) + 1});
     try {return await callback({name, mode});} finally {if (--held.get(name).count === 0) held.delete(name);}
   },
