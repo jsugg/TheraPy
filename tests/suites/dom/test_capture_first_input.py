@@ -97,7 +97,7 @@ def test_a_source_epoch_with_its_own_delivered_audio_keeps_the_exact_draft(start
 def test_a_released_sourceless_hold_cannot_keep_a_microphone_attached_later(static_page: Page, push_to_talk: bool):
     result = static_page.evaluate(_SOURCE_EPOCH_BROWSER, push_to_talk)
     assert result["attachDelayMs"] >= 300, result
-    assert result["release"]["sourceEpoch"] is None, result
+    assert result["releaseMark"] is None, ("a release with no microphone got a place on its clock", result)
     assert result["nextEpoch"] is not None, result
     assert result["rawSamples"] > 0, result
     if push_to_talk:
@@ -117,7 +117,7 @@ _SOURCE_EPOCH_BROWSER = r"""async pushToTalk => {
   const {CaptureGraph} = await import('/capture-v62/capture-graph.js');
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   const now = () => (performance.timeOrigin + performance.now()) * 1000;
-  const effects = [], raw = [], receipts = [];
+  const effects = [], raw = [];
   let published = 0, running = false, releaseMark, nextEpoch;
   const Node = window.AudioWorkletNode;
   window.AudioWorkletNode = class extends Node {
@@ -130,7 +130,6 @@ _SOURCE_EPOCH_BROWSER = r"""async pushToTalk => {
       };
       this.port.addEventListener('message', ({data}) => {
         if (data.type === 'render-frame') running = true;
-        if (data.type === 'frame-mark') receipts.push(data);
         if (data.type === 'render-source-opened') nextEpoch = data.sourceEpoch;
         if (data.type === 'fixture-source-input') raw.push(...data.pcm);
       });
@@ -152,8 +151,8 @@ _SOURCE_EPOCH_BROWSER = r"""async pushToTalk => {
     createContext:()=>context,workletSource:async()=>url,
     onEffect:effect=>effects.push(effect),publish:()=>{published++;return true;},
   });
-  const wait = async predicate => {
-    for (let i = 0; i < 300 && !predicate(); i++) await sleep(10);
+  const wait = async (predicate, steps = 300) => {
+    for (let i = 0; i < steps && !predicate(); i++) await sleep(10);
     if (!predicate()) throw new Error('source epoch fixture timed out: ' + effects.map(e=>e.type));
   };
   const terminal = e => e.id === 'A' && ['not-recorded','draft','sealed'].includes(e.type);
@@ -167,8 +166,6 @@ _SOURCE_EPOCH_BROWSER = r"""async pushToTalk => {
     const released = now();
     graph.input({type:'release',id:'A',atUs:released});
     await sleep(320);
-    const release = receipts.find(receipt=>receipt.markId === releaseMark);
-    if (!release) throw new Error('no release receipt before the new microphone');
     const attached = now();
     const microphone = context.createMediaStreamDestination();
     const [track] = microphone.stream.getAudioTracks();
@@ -184,10 +181,11 @@ _SOURCE_EPOCH_BROWSER = r"""async pushToTalk => {
     await sleep(380);
     const cloneEnabledBeforeDetach = laterClone?.enabled ?? null;
     graph.detach();
-    await wait(()=>effects.some(terminal));
+    // With no place on the clock, the hold ends at its 11 s deadline.
+    await wait(()=>effects.some(terminal), 1200);
     const draft = effects.find(e=>e.id === 'A' && e.type === 'draft');
     const kept = Array.from(draft?.pcm ?? draft?.raw?.pcm ?? []);
-    return {attachDelayMs:(attached-released)/1000,release,nextEpoch,rawSamples:raw.length,
+    return {attachDelayMs:(attached-released)/1000,releaseMark:releaseMark ?? null,nextEpoch,rawSamples:raw.length,
       soundedSamples:raw.filter(Boolean).length,cloneEnabledAtAttach,cloneEnabledBeforeDetach,
       publications:published,terminals:effects.filter(terminal).map(({type,reason})=>({type,reason})),
       draftSamples:kept.length,draftIsNewInput:kept.length>0 && kept.every((sample,i)=>sample===raw[i])};

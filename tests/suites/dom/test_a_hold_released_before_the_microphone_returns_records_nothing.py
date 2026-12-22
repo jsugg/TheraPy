@@ -91,12 +91,19 @@ def test_a_press_that_did_not_wait_for_the_microphone_records_nothing_later(app:
     deliveries = _Deliveries(app)
     before = _spoken_before(app, kind)
     _lock_and_unlock(app)
-    app.page.evaluate("() => { voiceCaptureWasLive = true; }")
+    app.page.evaluate("""() => {
+      voiceCaptureWasLive = true;
+      window.__captured = [];
+      const clone = MediaStreamTrack.prototype.clone;
+      MediaStreamTrack.prototype.clone = function () { __captured.push(clone.call(this)); return __captured.at(-1); };
+    }""")
     hold(app)
     app.page.wait_for_timeout(350)
     release(app)
     app.page.evaluate("() => __answerMicrophone()")
     app.page.wait_for_timeout(500)
+    if kind == "worklet":
+        assert app.page.evaluate("() => __captured.at(-1).enabled") is False, "the microphone was left on"
     play(app, 8000, 10000)
     app.page.wait_for_timeout(12_000)
     assert _said_late(app, before, deliveries) == 0
