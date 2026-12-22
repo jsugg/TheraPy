@@ -361,7 +361,11 @@ def test_a_new_microphone_mid_turn_waits_for_the_next_turn(app: AppHarness) -> N
     _wait_for_phase(app, "end", 2)
 
     turns = _turns(app)
-    first, second = (turns[turn_id] for turn_id in _turn_order(app))
+    assert list(turns) == _turn_order(app), json.dumps([
+        effect for effect in cast("list[dict[str, object]]", _attached_worker(app)["effects"])
+        if effect["type"] not in ("level", "capture-live")
+    ])
+    first, second = turns.values()
     _assert_whole_ramp(first, 0, 4_000)
     _assert_whole_ramp(first, 10_000, 4_000)
     _assert_whole_ramp(second, 20_000, 4_000)
@@ -618,7 +622,7 @@ def test_the_microphone_and_the_press_reach_the_producer_in_their_own_task(
     app.drive("connected")
     app.page.wait_for_function(
         """() => captureSource !== null &&
-          (captureGraph.ledger ? nativeGesture === null : captureStreamMode === 'idle')""",
+          (captureGraph.ledger ? nativeGesture === null && voiceCaptureWasLive : captureStreamMode === 'idle')""",
         timeout=_WAIT_MS,
     )
     pressed = cast(

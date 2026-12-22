@@ -45,6 +45,7 @@ pytestmark = pytest.mark.dom
 _ARTIFACT_ROOT = Path(__file__).parents[3] / ".e2e-tmp"
 _WAIT_MS = 15_000
 _GAP_SAMPLES = 1_600
+_RENDER_QUANTUM = 128
 # Never-zero index ramps: a lost prefix sample cannot hide inside a zero lead.
 _RAMP_A_SAMPLES = 16_000
 _RAMP_B_SAMPLES = 8_064
@@ -380,19 +381,19 @@ def _event_ms(boundary: dict[str, object], kind: str, **match: object) -> float:
     return float(moment)
 
 
-def _cold_speech_oracle(
+def _speech_onset_oracle(
     artifact: Path,
     boundary: dict[str, object],
     selected: dict[str, object],
     capture_kind: object,
 ) -> dict[str, object]:
-    """The cold speech arm on the track processor (lead RCA: upstream onset).
+    """A speech arm on the track processor (lead RCA: upstream onset).
 
-    The app cannot hold the microphone before its own `source-created`, so the
-    capture may begin up to one source buffer plus the press-to-attach latency
-    into the stimulus. It passes when the run holds `expected[k:]` exactly, with
-    nothing dropped or inserted, `expected[:k]` is all silence, and `k` is within
-    that bound.
+    Push-to-talk opens the microphone at the press, so the capture may begin into
+    the stimulus: by up to one source buffer, one render quantum of the relay and,
+    from cold, the press-to-attach latency. It passes when the run holds
+    `expected[k:]` exactly, with nothing dropped or inserted, `expected[:k]` is all
+    silence, and `k` is within that bound.
     """
     exact = _dict(
         json.loads(artifact.read_text(encoding="utf-8"))["exact_audio"], "exact audio"
@@ -410,7 +411,8 @@ def _cold_speech_oracle(
     source_id = _list(selected.get("sourceIds"), "selected sources")[0]
     source_created_ms = _event_ms(boundary, "source-created", sourceId=source_id)
     pointerdown_ms = _event_ms(boundary, "mic-pointerdown-dispatched")
-    bound = SOURCE_BUFFER_SAMPLES + math.ceil((source_created_ms - pointerdown_ms) * 16)
+    attach_ms = max(0.0, source_created_ms - pointerdown_ms)
+    bound = SOURCE_BUFFER_SAMPLES + _RENDER_QUANTUM + math.ceil(attach_ms * 16)
     checks = {
         "producer_is_mstp": capture_kind == "mstp",
         "exact_after_k": k is not None,
@@ -633,10 +635,10 @@ def test_exact_capture_source_boundary(app: AppHarness, arm: Arm) -> None:
     assert _int(selected.get("pcmMessages"), "selected PCM messages") > 0, selected
     assert selected.get("done") is True, selected
     assert _list(selected.get("sourceIds"), "selected sources"), selected
-    if arm == "cold" and capture_kind == "mstp":
-        cold = _cold_speech_oracle(artifact, boundary, selected, capture_kind)
-        print(f"AC1_EXACT_SOURCE cold {json.dumps(cold, sort_keys=True)}", flush=True)
-        assert cold["passed"] is True, cold
+    if not arm.endswith("_ramp") and capture_kind == "mstp":
+        speech = _speech_onset_oracle(artifact, boundary, selected, capture_kind)
+        print(f"AC1_EXACT_SOURCE {arm} {json.dumps(speech, sort_keys=True)}", flush=True)
+        assert speech["passed"] is True, speech
         return
     if not arm.endswith("_ramp"):
         # Exact except whole 10 ms inserts, which are reported (spec Decisions

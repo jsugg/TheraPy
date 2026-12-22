@@ -136,7 +136,8 @@ def test_a_press_just_after_a_cancel_sends_its_turn_whole(
     )
     assert (pressed, "end") in _wire_phases(app), evidence
     assert unbroken, evidence
-    assert first <= marks["press2"], f"the turn lost words after its press: {evidence}"
+    # The ramp is 1-based. The first sample after a press at N is N + 1.
+    assert first <= marks["press2"] + 1, f"the turn lost words after its press: {evidence}"
     clock = cast("list[dict[str, float]]", settled["clock"])
     width_samples = math.ceil(clock[-1]["widthUs"] * RATE / 1_000_000)
     first_frame_it_may_own = (

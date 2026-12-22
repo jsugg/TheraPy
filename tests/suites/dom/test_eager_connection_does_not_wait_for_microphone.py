@@ -406,6 +406,7 @@ def test_buffered_turn_waits_for_the_latest_sender_route_and_client_ready(
     assert _peer_shape(app)["senderTrack"] is None
 
 
+@pytest.mark.usefixtures("v61_shell")
 def test_sender_churn_serializes_while_capture_demand_stays_armed(
     app: AppHarness,
     wait_until: WaitUntil,

@@ -64,6 +64,8 @@ def _live(app: AppHarness) -> None:
     app.start_conversation()
     app.open_channel()
     app.drive("connected")
+    # A press before the microphone's first sound waits for it.
+    app.page.wait_for_function("() => !captureGraph?.ledger || voiceCaptureWasLive", timeout=8_000)
     observe_native_capture(app)
 
 

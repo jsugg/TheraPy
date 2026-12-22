@@ -512,7 +512,8 @@ def _observe_sent_tail_input(app: AppHarness) -> None:
           let offset = 0;
           for (const block of blocks) {
             offset += block.length;
-            if (block.firstFrame + block.length >= target) return {index: offset, frame: block.firstFrame + block.length};
+            if (block.firstFrame + block.length >= target) return {index: offset,
+              frame: block.firstFrame + block.length, width: mapping.frameHigh - mapping.frameLow};
           }
           return null;
         };
@@ -535,7 +536,8 @@ def _observe_sent_tail_input(app: AppHarness) -> None:
       }});
     })()""".replace("RESOLVED_INPUT_HELPER", RESOLVED_MAPPING_JS))
 
-def _assert_sent_tail_input(app: AppHarness, pcm: list[int], tail_ms: int) -> None:
+def _assert_sent_tail_input(app: AppHarness, pcm: list[int], tail_ms: int) -> int:
+    """The turn ends exactly at its cut. Returns how many frames the page's release may span."""
     app.page.wait_for_function("""({pcm, tailMs}) => {
       const input = window.__sentTailInput;
       const at = pcm.findIndex(sample => sample < 0);
@@ -551,11 +553,13 @@ def _assert_sent_tail_input(app: AppHarness, pcm: list[int], tail_ms: int) -> No
       const end = first + pcm.length;
       const cut = input.inclusiveEnd(tailMs);
       return {first, end, E: cut.index, contextEnd: cut.frame, mapping: input.releaseFrames,
+        width: cut.width,
         dropped: input.dropped, mismatch: pcm.findIndex((sample, i) => sample !== input.pcm[first + i])};
     }""", {"pcm": pcm, "tailMs": tail_ms})
     assert observed["dropped"] == 0, observed
     assert observed["mismatch"] == -1, observed
     assert observed["end"] == observed["E"], observed
+    return cast("int", observed["width"])
 
 
 def test_a_released_worklet_turn_keeps_no_more_than_the_products_tail(app: AppHarness) -> None:
@@ -578,7 +582,8 @@ def test_a_released_worklet_turn_keeps_no_more_than_the_products_tail(app: AppHa
                 "released_at": released_at, "tail": tail}
     print(f"RENDER_TAIL_TURN {json.dumps(evidence)}", flush=True)
     assert ramp, ("the turn holds none of the ramp", evidence)
-    _assert_sent_tail_input(app, pcm, tail_ms)
+    # The page knows the release to a range of frames and cuts after the last of them.
+    tail += _assert_sent_tail_input(app, pcm, tail_ms)
     assert ramp[-1] <= released_at + tail, ("the turn ran past the release plus the tail", evidence)
 
 

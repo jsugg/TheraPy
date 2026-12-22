@@ -53,7 +53,12 @@ def _open(app: AppHarness) -> None:
       const input=new AudioContext();
       const silent=input.createMediaStreamDestination();
       navigator.mediaDevices.getUserMedia=async()=>silent.stream;
-      window.__startSilentAdmissionMicrophone=()=>input.resume();
+      window.__startSilentAdmissionMicrophone=async()=>{
+        const silence=input.createConstantSource({offset:0});
+        silence.connect(silent);
+        silence.start();
+        await input.resume();
+      };
       window.__resumeAdmissionMicrophone=async()=>{
         const tone=input.createConstantSource({offset:0.125});
         tone.connect(silent);
