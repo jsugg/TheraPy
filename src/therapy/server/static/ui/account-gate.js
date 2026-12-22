@@ -41,13 +41,17 @@
   const COVERED = "therapy-covered";
   const coverStyle = document.createElement("style");
   coverStyle.textContent =
-    "html." + COVERED + " body > :not(.launch[data-launch=pending]):not([data-therapy-gate]):not([data-therapy-onboarding]):not(#crisis-resources[open]){visibility:hidden!important}" +
+    "html." + COVERED + " body > :not(.launch):not([data-therapy-gate]):not([data-therapy-onboarding]):not(#crisis-resources[open]){visibility:hidden!important}" +
     "[data-therapy-gate]{position:fixed;inset:0;z-index:2147483647;box-sizing:border-box;display:flex;" +
     "flex-direction:column;gap:1rem;width:100%;height:100%;max-width:none;max-height:none;margin:0;border:0;" +
     "padding:calc(1.5rem + env(safe-area-inset-top,0px)) max(1.5rem,env(safe-area-inset-right,0px))" +
     " calc(1.5rem + env(safe-area-inset-bottom,0px)) max(1.5rem,env(safe-area-inset-left,0px));" +
     "overflow:auto;background:var(--ink-000,#0b0f0e);color:var(--text-hi,#e8edeb);" +
     "font:var(--t-body,.9375rem)/1.55 var(--font-body,system-ui,sans-serif);text-align:center}" +
+    "[data-therapy-gate]::backdrop{background:transparent}" +
+    "@media (prefers-reduced-motion:no-preference){dialog[data-therapy-gate]{animation:therapy-gate-in .2s ease-out}" +
+    "dialog[data-therapy-gate]>*{animation:therapy-gate-in .3s ease-in-out .1s backwards}}" +
+    "@keyframes therapy-gate-in{from{opacity:0}}" +
     "[data-therapy-gate]>*{box-sizing:border-box;width:100%;max-width:22rem;margin-inline:auto}" +
     "[data-therapy-gate]>:first-child{margin-top:auto}[data-therapy-gate]>:last-child{margin-bottom:auto}" +
     "[data-therapy-gate] h1{margin-block:0 .25rem;font:400 2rem/1.2 var(--font-display,Georgia,serif);text-wrap:balance}" +
@@ -225,6 +229,7 @@
   let usedSince = false;
   let lastUseReport = 0;
   let lockEpoch = 0;
+  let lockedElsewhere = false;
   let accountTransition = null;
   const onboardingSteps = new Set();
   const beforeSignOut = new Set();
@@ -319,38 +324,41 @@
   const hasLock = (account = state) => Boolean(account && (account.pin_set || account.passkeys > 0));
   const installedLaunch = location.search === "?launch=installed" || navigator.standalone ||
     matchMedia("(display-mode: standalone), (display-mode: minimal-ui), (display-mode: fullscreen)").matches;
+  // Once unlocked, an installed app stays in the chat. An update waits for Refresh or the next opening.
+  gate.holdsUpdate = () => installedLaunch && hasLock();
+  // The app's own reload is not a new window, so there the server's grace period decides. Its mark
+  // is spent on arrival and lives in this window's history, which a new window does not have.
+  const { ownReload, ...historyEntry } = history.state ?? {};
+  if (ownReload) history.replaceState(Object.keys(historyEntry).length ? historyEntry : null, "");
+  const sameWindow = ownReload && performance.getEntriesByType("navigation")[0]?.type === "reload";
+  gate.reload = () => {
+    history.replaceState({ ...history.state, ownReload: true }, "");
+    location.reload();
+  };
 
-  // The first CSS animation can run behind the system splash. Count visible frames
+  // The glow starts with the page's first frame. Let its first breath finish in view,
   // in parallel with authentication, before a modal can cover the entire window.
-  function firstPulse() {
+  function firstBreath() {
     const launch = document.querySelector(".launch[data-launch=pending]");
-    const reduced = matchMedia("(prefers-reduced-motion: reduce)");
-    if (!launch || !launch.getClientRects().length || reduced.matches) return;
+    if (!launch?.getClientRects().length) return;
+    const glow = launch.getAnimations({ subtree: true }).find(a => a.animationName === "launch-glow");
+    if (!glow) return;
     return new Promise(resolve => {
-      launch.classList.add("launch-pulse");
-      let elapsed = 0;
-      let last;
-      function reset() {
-        elapsed = 0;
-        last = undefined;
-      }
-      function frame(now) {
-        if (reduced.matches || launch.dataset.launch !== "pending" || elapsed >= 1200) {
-          document.removeEventListener("visibilitychange", reset);
-          launch.classList.remove("launch-pulse");
-          launch.style.removeProperty("--first-pulse");
+      const breath = glow.effect.getTiming().duration;
+      const restart = () => { glow.currentTime = 0; };
+      function frame() {
+        const breathed = document.visibilityState === "visible" && glow.currentTime >= breath;
+        // Reduced motion, switched on meanwhile, leaves the glow idle.
+        if (launch.dataset.launch !== "pending" || glow.playState === "idle" || breathed) {
+          document.removeEventListener("visibilitychange", restart);
+          // A longer wait breathes more slowly.
+          glow.updatePlaybackRate(.5);
           resolve();
           return;
         }
-        if (document.visibilityState === "visible") {
-          if (last !== undefined) elapsed += Math.min(now - last, 80);
-          last = now;
-          const phase = Math.min(elapsed / 1200, 1);
-          launch.style.setProperty("--first-pulse", String(Math.sin(Math.PI * phase) ** 2));
-        }
         requestAnimationFrame(frame);
       }
-      document.addEventListener("visibilitychange", reset);
+      document.addEventListener("visibilitychange", restart);
       requestAnimationFrame(frame);
     });
   }
@@ -879,7 +887,7 @@
 
   const domReady = () => document.readyState !== "loading" ? Promise.resolve() :
     new Promise((resolve) => document.addEventListener("DOMContentLoaded", resolve, { once: true }));
-  const launchPulse = installedLaunch && domReady().then(firstPulse);
+  const launchBreath = installedLaunch && domReady().then(firstBreath);
 
   async function report(visible, returning) {
     if (!hasLock()) return;
@@ -951,7 +959,11 @@
   if (tabs) {
     tabs.addEventListener("message", (event) => {
       if (event.data === "signed-out") return signIn();
-      if (event.data !== "locked" || !state) return;
+      if (event.data !== "locked") return;
+      if (!state) {
+        lockedElsewhere = true;
+        return;
+      }
       lockEpoch += 1;
       state = Object.assign({}, state, { locked: true });
       showLock();
@@ -981,7 +993,7 @@
     }
     if (!body || body.mode !== "required" || !body.signed_in) return showUnreachable();
     // A new installed window must not inherit the previous window's grace period.
-    if (installedLaunch && hasLock(body) && !body.locked) {
+    if (installedLaunch && !sameWindow && hasLock(body) && !body.locked) {
       try {
         const locked = await api("POST", "/api/auth/lock");
         if (locked.status === 401) return signIn();
@@ -995,11 +1007,12 @@
     }
     if (typeof body.owner_generation === "string") gate.ownerGeneration = body.owner_generation;
     if (typeof body.account_id === "string" && body.account_id && !confirmAccount(body.account_id)) return;
-    if (launchPulse) {
+    if (launchBreath) {
       if (!body.locked) allowPrivateRequests();
-      await launchPulse;
+      await launchBreath;
       if (accountTransition || epoch !== lockEpoch) return;
     }
+    if (lockedElsewhere) body.locked = true;
     gate.signedIn = true;
     gate.owner = body.owner === true;
     if (gate.owner) {

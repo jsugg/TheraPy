@@ -2,6 +2,12 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-22: The first opening after an update asked for the PIN twice
+
+An idle home reloaded itself to apply a waiting update, and every installed page locks as it opens. Each had its own tests and both passed. In `test_one_unlock_per_launch.py` publish a release while the app is closed, with a real worker and both shells. Open, unlock and wait 10 s: one page, one lock, one PIN. Repeat with the worker ready before and after the PIN, and on a return within the grace period. Refresh keeps the unlock in its own window, while a new window, a later reload, a lapsed grace period and a lock from another window still ask. In review, open the installed app after every deploy and stay in the chat for 15 s. A launch check that ends at the PIN cannot see this.
+
+The opening glow was three animations. It snapped back to dark when the page was ready, and the PIN cut it off. Earlier checks measured brightness at chosen moments and missed the frames between them. `test_launch_breath.py` films a launch on a slowed CPU and requires one rise and one fall from the first frame. In review, watch the film in order and confirm the glow stays on the compositor: a second animation of the same properties, or a change to `body` layout when the styles arrive, makes it stall or restart. On an Android phone record the change from the system icon to the page, which no desktop run shows.
+
 ## 2026-12-22 — Recording after the button was let go
 
 Unlocking the app reopens the microphone. A press and release that finished before it was back had no place on the clock, so on Safari and Firefox the next 8 to 11 seconds were recorded and sent as that message. On Chrome a button still held lost its message. In `test_a_hold_released_before_the_microphone_returns_records_nothing.py` delay the microphone after an unlock and compare the sent samples with what was said before and after the release, on both capture paths. Review every press against a microphone that arrives later than the release.
