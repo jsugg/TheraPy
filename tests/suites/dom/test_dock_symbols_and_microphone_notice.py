@@ -313,7 +313,7 @@ def test_the_notice_reads_as_a_warning(app: AppHarness) -> None:
     assert found["buttonEdge"] >= 3, found
 
 
-def test_the_notice_fits_above_the_keyboard_and_at_double_text(app: AppHarness) -> None:
+def test_the_notice_fits_above_the_keyboard(app: AppHarness) -> None:
     page = _conversation(app)
     _fail(page, "no-audio")
     page.locator("#text-toggle").click()
@@ -325,12 +325,23 @@ def test_the_notice_fits_above_the_keyboard_and_at_double_text(app: AppHarness) 
     assert boxes["#mic"]["bottom"] <= 420, boxes
     assert boxes["#chat"]["height"] >= 60, f"nothing of the conversation is left: {boxes}"
 
+
+@pytest.mark.parametrize("key", ["not-ready", "no-audio", "microphone_unavailable", "microphone_denied"])
+def test_the_notice_leaves_room_at_double_text(app: AppHarness, key: str) -> None:
+    page = _conversation(app)
     page.evaluate("() => { document.documentElement.style.fontSize = '200%'; }")
-    _phone(app, 320, 844)
-    boxes = _boxes(page, NOTICE, RETRY, "#mic", ".app-header")
-    assert boxes[NOTICE]["top"] >= boxes[".app-header"]["bottom"], boxes
-    assert boxes[RETRY]["bottom"] <= boxes["#mic"]["top"], boxes
-    assert boxes["#mic"]["bottom"] <= 844, boxes
+    for locale in ("en", "es", "pt"):
+        page.evaluate("locale => I18n.setLocale(locale)", locale)
+        _fail(page, key)
+        expect(page.locator(RETRY)).to_be_visible()
+        for width in (320, 390):
+            _phone(app, width)
+            boxes = _boxes(page, NOTICE, RETRY, "#mic", "#chat", ".app-header")
+            assert boxes[".app-header"]["top"] >= 0, (locale, width, boxes)
+            assert boxes["#chat"]["height"] >= 100, (locale, width, boxes)
+            assert boxes[NOTICE]["top"] >= boxes[".app-header"]["bottom"], (locale, width, boxes)
+            assert boxes[RETRY]["bottom"] <= boxes["#mic"]["top"], (locale, width, boxes)
+            assert boxes["#mic"]["bottom"] <= 844, (locale, width, boxes)
 
 
 def test_a_short_start_stays_quiet(app: AppHarness) -> None:

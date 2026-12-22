@@ -301,7 +301,7 @@ def test_a_press_ended_while_the_microphone_starts_leaves_no_turn(
 
     expect(app.page.get_by_text("Starting microphone…", exact=True)).to_be_hidden()
     if end == "release":
-        expect(app.page.get_by_text("The microphone wasn't ready.", exact=False)).to_be_visible()
+        expect(app.page.get_by_text("The microphone didn't start.", exact=False)).to_be_visible()
     app.page.evaluate("() => window.__grantMicrophone()")
     app.page.wait_for_function("() => !!captureSource", timeout=8_000)
     assert app.page.evaluate("() => window.__coldLedgerInput") == []

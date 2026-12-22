@@ -1619,7 +1619,7 @@ input::placeholder { color: var(--muted); }
   min-height: var(--dock-aux-size);
   padding: 0;
   border: 0;
-  border-radius: 1.125rem;
+  border-radius: min(1.125rem, 22px);
   background: var(--ink-300);
   color: var(--text-hi);
   box-shadow: inset 0 0 0 2px var(--text-low);
@@ -1632,33 +1632,36 @@ input::placeholder { color: var(--muted); }
   box-shadow: inset 0 0 0 2px var(--accent-glow);
 }
 
-/* A microphone problem, told where the person is looking: right above the mic. */
+/* A microphone problem, told where the person is looking: right above the mic.
+   Its sizes are capped so large text leaves the header and the last message. */
 .microphone-notice:not(.sr-only) {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.75rem;
+  gap: min(0.75rem, 14px);
   max-width: 40rem;
-  margin: 0 auto 0.875rem;
+  margin: 0 auto min(0.875rem, 16px);
   padding: min(0.75rem, 14px) min(0.875rem, 16px);
   border: 2px solid var(--warn);
-  border-radius: 1.125rem;
+  border-radius: min(1.125rem, 22px);
   background: color-mix(in srgb, var(--warn) 14%, var(--ink-100));
   color: var(--text-hi);
 }
-.microphone-notice > .icon { flex: none; width: 2.25rem; height: 2.25rem; color: var(--warn); }
-.microphone-notice > p { flex: 3 1 11rem; min-width: 0; margin: 0; overflow-wrap: anywhere; }
-.microphone-notice strong { display: block; font-size: 1.125rem; font-weight: 600; line-height: 1.3; }
-.microphone-notice span { display: block; margin-top: 0.125rem; font-size: 1rem; line-height: 1.4; }
+.microphone-notice > .icon { flex: none; width: min(2.25rem, 44px); height: min(2.25rem, 44px); color: var(--warn); }
+.microphone-notice > p { flex: 3 1 min(11rem, 180px); min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.microphone-notice strong { display: block; font-size: min(1.125rem, 26px); font-weight: 600; line-height: 1.3; }
+.microphone-notice span { display: block; margin-top: 0.125rem; font-size: min(1rem, 22px); line-height: 1.4; }
 .dock.typing .microphone-notice span { display: none; }
+@media (max-height: 22rem) { .microphone-notice span { display: none; } }
 #microphone-retry {
   flex: 1 1 12rem;
-  min-height: 3.25rem;
+  min-height: min(3.25rem, 64px);
+  padding: 0.25rem min(0.85rem, 14px);
   border: 0;
-  border-radius: 0.875rem;
+  border-radius: min(0.875rem, 18px);
   background: var(--warn);
   color: var(--ink-000);
-  font-size: 1.125rem;
+  font-size: min(1.125rem, 26px);
   font-weight: 600;
 }
 #microphone-retry[aria-busy="true"] {
