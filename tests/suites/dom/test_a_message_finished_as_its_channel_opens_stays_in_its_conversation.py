@@ -35,8 +35,9 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Request, Route
 
 from tests.suites.dom.harness import AppHarness
+from tests.suites.dom.voice_capture_observer import wait_until_heard
 
-pytestmark = [pytest.mark.dom, pytest.mark.fake_clock]
+pytestmark = [pytest.mark.dom, pytest.mark.fake_clock, pytest.mark.usefixtures("speaking_microphone")]
 
 # Spelled here rather than read from what they judge.
 _GRACE_MS = 3000  # CHANNEL_OPEN_GRACE_MS
@@ -721,6 +722,7 @@ def _a_v62_turn_held_and_released_while_connecting(app: AppHarness) -> None:
     app.drive("connecting")
     _pointer(app, "pointerdown")
     app.page.wait_for_function(_QUEUED, arg="begin", timeout=8000)
+    wait_until_heard(app)
     app.page.wait_for_timeout(300)  # the message being spoken
     _pointer(app, "pointerup")
     app.page.wait_for_function("() => hasNativeReleasedTurn()", timeout=8000)
@@ -796,6 +798,7 @@ def test_a_v62_turn_released_after_its_peer_connected_gets_the_same_bounded_reco
     connected_at = _the_first_peer_connects_before_its_channel(app)
     _pointer(app, "pointerdown")
     app.page.wait_for_function(_QUEUED, arg="begin", timeout=8000)
+    wait_until_heard(app)
     app.page.wait_for_timeout(300)  # the message being spoken
     _pointer(app, "pointerup")
     app.page.wait_for_function("() => hasNativeReleasedTurn()", timeout=8000)
@@ -906,6 +909,7 @@ def test_a_v62_held_turn_after_a_failure_gets_a_whole_bounded_recovery_of_its_ow
     app.page.evaluate("() => { window.performance = window.__pwClock.builtins.performance; }")
     _warm_voice_input(app)
     _pointer(app, "pointerdown")
+    wait_until_heard(app)
     app.page.wait_for_timeout(600)
     _pointer(app, "pointerup")
     app.page.wait_for_function("() => hasNativeReleasedTurn()", timeout=8000)
@@ -944,6 +948,7 @@ def test_a_v62_channel_that_opened_before_its_peer_connected_is_not_given_a_grac
     )
     _warm_voice_input(app)
     _pointer(app, "pointerdown")
+    wait_until_heard(app)
     app.page.wait_for_timeout(400)
     _pointer(app, "pointerup")
     app.page.wait_for_function(_QUEUED, arg="end", timeout=8000)
@@ -975,6 +980,7 @@ def _released_on_an_open_channel_not_yet_named(app: AppHarness) -> int:
     app.receive({"type": "control_ready"})
     _pointer(app, "pointerdown")
     app.page.wait_for_function(_QUEUED, arg="begin", timeout=8000)
+    wait_until_heard(app)
     app.page.wait_for_timeout(300)  # the message being spoken
     _pointer(app, "pointerup")
     app.page.wait_for_function("() => hasNativeReleasedTurn()", timeout=8000)

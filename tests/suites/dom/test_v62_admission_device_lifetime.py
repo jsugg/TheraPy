@@ -5,7 +5,7 @@ from typing import Any
 import pytest
 from playwright.sync_api import Page
 
-from tests.suites.dom.harness import AppHarness
+from tests.suites.dom.harness import AppHarness, use_capture_kind
 from tests.suites.dom.test_capture_graph_failure_recovery import (
     _hold_the_rebuild,  # pyright: ignore[reportPrivateUsage]
 )
@@ -64,6 +64,8 @@ STATUS = """() => ({
 
 
 def open_chat(app: AppHarness) -> Page:
+    """A live chat on the worklet producer: these tests fail its node to queue an admission."""
+    use_capture_kind(app, "worklet")
     app.api["/api/voice/disconnect"] = {}
     app.api["/api/sessions"] = {"sessions": []}
     app.attempt_conversation()

@@ -1,6 +1,7 @@
 """AC-10: the capture workers are released on pagehide. With no turn held every worker is
-terminated at the event; a held turn's parked worker lives until it has handed back the turn's
-draft, then is terminated too. The event is dispatched so the page's realm stays observable."""
+terminated at the event; a held turn's worker lives until the turn is saved, by its stored
+checkpoint or by the draft the worker hands back, then is terminated too. The event is dispatched
+so the page's realm stays observable."""
 
 from __future__ import annotations
 
@@ -42,7 +43,8 @@ def test_pagehide_terminates_every_capture_worker(app: AppHarness, held: bool) -
     app.page.evaluate("() => window.dispatchEvent(new Event('pagehide'))")
     if held:
         app.page.wait_for_function(
-            "() => window.__captureLedger.workers.some((w) => w.effects.some((e) => e.type === 'draft'))",
+            """() => window.__captureLedger.workers.some((w) => w.effects.some((e) => e.type === 'draft')
+                || w.commands.some((c) => (c.type ?? c.cmd) === 'checkpoint-ack'))""",
             timeout=5_000,
         )
     try:

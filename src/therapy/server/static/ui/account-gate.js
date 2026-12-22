@@ -809,6 +809,7 @@
   function showLock() {
     stopHeartbeat();
     cover();
+    document.querySelector("[data-gate-leaving]")?.remove();
     cancelOnboarding();
     proved = false;
     if (!document.getElementById("therapy-lock")) {

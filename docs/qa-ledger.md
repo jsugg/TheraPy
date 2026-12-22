@@ -7,6 +7,13 @@ Defects that reached the owner, the test added for each one, and the review chec
 With Face ID set up on the phone, a computer showed "Unlock with fingerprint or face" although nothing was registered there. Whoever chose a PIN was never offered the reader again, and no menu entry could turn it on or off. In the installed app, signing in again led straight back to the lock, so an account without a PIN never got in on a second device. Every test used one browser as the whole account. In `test_device_unlock.py` a phone and a computer are two browser contexts on one account against the real server: each registers, asks, turns off and changes its mind alone. Repeat with no reader, a refused request, a registration deleted on the device or lost from the page, a second window, an unfocused page, and the keyboard alone. In review, open the account on a device that has never seen it, and count what still works there after every "off", "not now" and deletion.
 
 Synced passkeys reach the other devices of the same person, and an authenticator keeps one per user handle. Registering an existing one fails with the same error as a cancelled request in an installed iPhone app. Each device therefore registers under a handle of its own, and no error is read as "already set up".
+## 2026-12-22: The second of two replies repeated the first
+
+Two recordings waited out a lost connection and were answered one after the other. A reply joins the model's context only as it is spoken, so the second request did not contain the first reply. In `test_the_next_message_knows_the_reply_before_it.py` hold the first voice back and read the whole second and third request. In review, for every reply, ask what the request made before it is heard will contain.
+
+## 2026-12-22: A long hands-free message never appeared
+
+It was said while the message before it still waited for its reply. The page took it for one more part of that message: it stayed hidden, then its words went into the earlier bubble, above a reply that had not heard them. The one-bubble tests only had parts that one reply answered. In `test_a_hands_free_utterance_is_one_bubble.py` let the first reply answer only the first message, before and after the second one's words, live and across a reconnect, and check that each message has its own bubble, words and length. In review, for every element the page hides, name what shows it again.
 
 ## 2026-12-22: The first opening after an update asked for the PIN twice
 
@@ -16,7 +23,6 @@ The opening glow was three animations. It snapped back to dark when the page was
 ## 2026-12-22 — Dock buttons too small and a dead microphone told in small grey text
 
 The keyboard symbol was 20 by 14 px in a button whose edge had 1.2:1 contrast with the bar. A microphone that did not start was one 13 px grey line under the header, far from the button being held, with nothing to tap. In `test_dock_symbols_and_microphone_notice.py` measure the painted symbols, the contrast of each state and every rectangle from 320 to 414 px, at double text size and with the keyboard open. Raise each microphone problem and check it sits above the mic, leaves the last message visible, is announced once and goes away when the microphone is heard. Review the dock at arm's length on a phone, and every failure message from the place where the person is looking. "Double the size" was then built as twice the width and twice the height, which is four times as big, with heavier drawings and a larger microphone nobody had asked for. Twice as big is 100% more area. `test_the_side_symbols_are_exactly_twice_as_big_and_nothing_else_grew` measures it. The buttons were also filled when only a brighter outline was asked for; `test_the_side_buttons_only_got_a_brighter_outline` rejects a fill. In review, compare each size with the request and reject what was not requested.
-## 2026-12-22 — Check-ins listed as sent that never left the server
 ## 2026-12-22: Check-ins listed as sent that never left the server
 
 A scheduled check-in only wrote an English sentence for the page and counted as delivered. Nothing reached a device, each day added the same card, and the history said "Sent". The old tests asserted the job state and never asked what a push service had received. In `test_check_in_delivery.py` count the accepted notifications for a due check-in with a device, without one, after a 404, 410 and 500, two days in a row, after moving the time on the same day and with rows from the previous version. In `test_check_ins.py` read the card, the note and the history in three languages at 320 to 414 px, and check that a card behind another tab or the lock is not counted as seen. In `ui-offline-shell.test.cjs` check the notification text in the app language and that the topic never appears.
@@ -50,6 +56,9 @@ The PIN was typed into a password field. Chrome on Android covered the lock scre
 ## 2026-12-22 — The microphone stayed dead after leaving the app on an iPhone
 
 iOS stops the audio engine while the app is away and starts it again only when a touch ends. Coming back opened the microphone again while the engine was still stopped. The engine then started with a new clock, the microphone stayed on the old one, its sound was ignored, and every press failed until the app was closed. In `test_a_microphone_that_delivers_nothing_is_opened_again.py` stop the engine while the app is covered, touch the screen, talk, and find every sample of the next press; do the same with an engine that never starts. Review anything opened on returning to the app against an audio engine that starts later than it.
+## 2026-12-22 — The browser tests ran in no CI job
+
+183 of 3,754 browser tests had been failing on main without anybody seeing it, and the pre-push hook that ran them took hours, so everybody bypassed it. Most had fallen behind the client. Five described real defects: a hold released before the microphone came back kept recording, a hold kept through its return was lost, a turn stayed on "sending", a reload restarted the deadline of a waiting message, and the desktop menu scrolled. CI now runs every browser test and requires them. In review, run a changed screen's browser tests and read `known_failures.py`: a new entry needs a reason that is not "flaky".
 
 ## 2026-12-22 — Recording after the button was let go
 

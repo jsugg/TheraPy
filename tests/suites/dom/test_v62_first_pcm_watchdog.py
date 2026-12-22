@@ -74,7 +74,7 @@ def test_v62_attached_hold_without_pcm_fails(app: AppHarness, action: str) -> No
             "The microphone stopped working.", timeout=8_000
         )
         page.mouse.up()
-    expect(page.locator("#microphone-retry")).to_be_visible()
+    expect(page.locator("#microphone-notice-text strong")).to_be_visible()
     expect(page.locator("#mic")).to_have_attribute("aria-pressed", "false")
     assert app.turn == {"state": "failed", "reason": "not_recorded"}
     assert not any(message["type"] == "audio_turn" for message in app.sent())

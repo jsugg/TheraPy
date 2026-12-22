@@ -12,7 +12,7 @@ from tests.suites.dom.ramp_microphone import (
 )
 from tests.suites.dom.v61_recorder_input import aim, connect_from_text, setup
 
-pytestmark = [pytest.mark.dom, pytest.mark.ac1_native_rtc]
+pytestmark = [pytest.mark.dom, pytest.mark.ac1_native_rtc, pytest.mark.usefixtures("v61_shell")]
 
 # Only the audio sender is native. The ordinary DOM fixture still handles
 # application signaling and lets us read the framed turns on its data channel.

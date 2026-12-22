@@ -25,7 +25,7 @@ from tests.utils.capture_boundary_probe import (
     CAPTURE_BOUNDARY_PROBE as CAPTURE_BOUNDARY_PROBE,
 )
 from tests.utils.ramp_clips import (
-    SOURCE_BUFFER_SAMPLES,
+    STARTUP_WINDOW_SAMPLES,
     locate_with_whole_buffer_inserts,
     ramp_wav,
     startup_oracle,
@@ -127,6 +127,8 @@ def _arm(app: AppHarness, arm: Arm) -> None:
               window.__ac1TrackBoundaryConnection(
                 startConversation({ newSession: true }),
               );
+              // Opening a chat leaves the microphone alone until voice is asked for.
+              void startVoiceInput();
             }""",
             app,
         )
@@ -378,19 +380,19 @@ def _event_ms(boundary: dict[str, object], kind: str, **match: object) -> float:
     return float(moment)
 
 
-def _cold_speech_oracle(
+def _speech_onset_oracle(
     artifact: Path,
     boundary: dict[str, object],
     selected: dict[str, object],
     capture_kind: object,
 ) -> dict[str, object]:
-    """The cold speech arm on the track processor (lead RCA: upstream onset).
+    """A speech arm on the track processor (lead RCA: upstream onset).
 
-    The app cannot hold the microphone before its own `source-created`, so the
-    capture may begin up to one source buffer plus the press-to-attach latency
-    into the stimulus. It passes when the run holds `expected[k:]` exactly, with
-    nothing dropped or inserted, `expected[:k]` is all silence, and `k` is within
-    that bound.
+    Push-to-talk opens the microphone at the press, so the capture may begin into
+    the stimulus: within the start-up window the ramp arms allow and, from cold,
+    the press-to-attach latency. It passes when the run holds `expected[k:]`
+    exactly, with nothing dropped or inserted, `expected[:k]` is all silence, and
+    `k` is within that bound.
     """
     exact = _dict(
         json.loads(artifact.read_text(encoding="utf-8"))["exact_audio"], "exact audio"
@@ -408,7 +410,8 @@ def _cold_speech_oracle(
     source_id = _list(selected.get("sourceIds"), "selected sources")[0]
     source_created_ms = _event_ms(boundary, "source-created", sourceId=source_id)
     pointerdown_ms = _event_ms(boundary, "mic-pointerdown-dispatched")
-    bound = SOURCE_BUFFER_SAMPLES + math.ceil((source_created_ms - pointerdown_ms) * 16)
+    attach_ms = max(0.0, source_created_ms - pointerdown_ms)
+    bound = STARTUP_WINDOW_SAMPLES + math.ceil(attach_ms * 16)
     checks = {
         "producer_is_mstp": capture_kind == "mstp",
         "exact_after_k": k is not None,
@@ -631,10 +634,10 @@ def test_exact_capture_source_boundary(app: AppHarness, arm: Arm) -> None:
     assert _int(selected.get("pcmMessages"), "selected PCM messages") > 0, selected
     assert selected.get("done") is True, selected
     assert _list(selected.get("sourceIds"), "selected sources"), selected
-    if arm == "cold" and capture_kind == "mstp":
-        cold = _cold_speech_oracle(artifact, boundary, selected, capture_kind)
-        print(f"AC1_EXACT_SOURCE cold {json.dumps(cold, sort_keys=True)}", flush=True)
-        assert cold["passed"] is True, cold
+    if not arm.endswith("_ramp") and capture_kind == "mstp":
+        speech = _speech_onset_oracle(artifact, boundary, selected, capture_kind)
+        print(f"AC1_EXACT_SOURCE {arm} {json.dumps(speech, sort_keys=True)}", flush=True)
+        assert speech["passed"] is True, speech
         return
     if not arm.endswith("_ramp"):
         # Exact except whole 10 ms inserts, which are reported (spec Decisions

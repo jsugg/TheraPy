@@ -44,6 +44,8 @@ def test_navigation_recovers_the_first_speech_as_an_exact_input_prefix(
     ))
     open_ramp_microphone(app, kind, in_capture_context=kind == "worklet")
     go_live(app, kind)
+    # A press before the microphone's first sound waits for it, and owns nothing said meanwhile.
+    app.page.wait_for_function("() => voiceCaptureWasLive", timeout=8000)
     app.page.evaluate("""() => {
       void __rampMic.play(128000,0);
       document.dispatchEvent(new CustomEvent('therapy:voice-start',{detail:{mode:'hold'}}));

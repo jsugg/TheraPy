@@ -1,9 +1,8 @@
 #!/bin/sh
-# TheraPy pre-push — the real gate: lint + strict types + FULL in-container test
-# suite + coverage floor. The container is the authoritative test bed: pipecat
-# and pyright live only there, so host 'make test-fast' silently skips the five
-# pipecat suites — exactly the least-covered code (live-voice pipeline). This
-# gate refuses to give that false green. Bypass in emergencies: git push --no-verify
+# TheraPy pre-push: attribution, lint and strict types. The tests, including the
+# browser lane and the coverage floor, run on every pull request in CI. Before a
+# push, run the tests your change touches. `make check` runs the container suite.
+# Bypass in emergencies: git push --no-verify
 set -eu
 
 cd "$(git rev-parse --show-toplevel)"
@@ -65,17 +64,5 @@ if [ "$fail" -ne 0 ]; then
   exit 1
 fi
 
-# Cheap host lint first — fail fast before the heavier container gates.
 make lint
-
-# Types + suite + coverage need the running stack.
-if ! python3 tests/scripts/compose_test_env.py docker compose ps --status running --format '{{.Service}}' 2>/dev/null | grep -qx therapy; then
-  echo "pre-push: 'therapy' container is not running — run 'make up' first." >&2
-  echo "          (pre-push runs the container test bed; a host-only run would" >&2
-  echo "           skip the live-voice pipecat suites — the least-covered code.)" >&2
-  exit 1
-fi
-
-make typecheck   # pyright strict, warnings-as-errors, in-container
-make coverage    # full unit+integration suite in-container + COV_MIN fail-under
-                 # (e2e stays opt-in: run 'make test-e2e' deliberately)
+make typecheck-host

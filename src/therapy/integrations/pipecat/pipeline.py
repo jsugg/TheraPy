@@ -23731,6 +23731,19 @@ async def run_bot(
                 default=0,
             )
             max_answered_pseq = max(answered_user_pseqs, default=-1)
+            # An earlier reply still to be spoken: its words reach the context only as they
+            # are, and this request would repeat what it says.
+            for turn_row in turns:
+                reply_tid, ans_tid = turn_row.get("id"), turn_row.get("answers_turn_id")
+                if (
+                    turn_row.get("role") == "assistant"
+                    and isinstance(reply_tid, int)
+                    and isinstance(ans_tid, int)
+                    and pseq_by_id.get(ans_tid, min_voice_pseq) < min_voice_pseq
+                    and replies_in_context.is_coming(reply_tid)
+                    and reply_tid not in barged_in_replies
+                ):
+                    reconcilable_coming.add(reply_tid)
             if any(
                 pseq_by_id.get(vt.row, max_answered_pseq + 1) < max_answered_pseq
                 for vt in request.voice_turns

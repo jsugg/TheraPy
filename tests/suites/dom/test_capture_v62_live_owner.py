@@ -202,7 +202,7 @@ def test_owner_settles_while_second_page_is_open_and_releases_its_lock(
     second = _second(static_page, name)
     assert (
         static_page.evaluate(
-            "async name => (await navigator.locks.query()).held.filter(lock=>lock.name.includes(name)).length",
+            "async name => (await navigator.locks.query()).held.filter(lock=>lock.name.includes(name+':turn:')).length",
             name,
         )
         == 1
@@ -215,7 +215,7 @@ def test_owner_settles_while_second_page_is_open_and_releases_its_lock(
     }
     assert (
         static_page.evaluate(
-            "async name => (await navigator.locks.query()).held.filter(lock=>lock.name.includes(name)).length",
+            "async name => (await navigator.locks.query()).held.filter(lock=>lock.name.includes(name+':turn:')).length",
             name,
         )
         == 0

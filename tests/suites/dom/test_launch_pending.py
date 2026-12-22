@@ -73,11 +73,22 @@ def test_launch_during_account_check(static_page: Page, width: int, reduced: boo
     glow = page.evaluate_handle("""() => document.getAnimations().find(a => a.animationName === 'launch-glow')""")
     assert len(held) == 1
     locked = width == 414
+    # The animation's own end: a runner without a GPU can take seconds to draw WebKit's frames.
+    page.evaluate("""() => {
+      const launch = document.querySelector(".launch");
+      window.launchLeavesAt = new Promise((resolve) => {
+        new MutationObserver((_, observer) => {
+          observer.disconnect();
+          resolve(Math.max(...launch.getAnimations().map(({effect}) => effect.getComputedTiming().endTime)));
+        }).observe(launch, {attributeFilter: ["data-launch"]});
+      });
+    }""")
     held[0].fulfill(json={"mode": "required", "signed_in": True, "pin_set": True, "locked": locked})
     if not locked and not reduced:
         page.wait_for_function("TherapyAccountGate.settled")
         assert page.evaluate("glow => document.getAnimations().includes(glow)", glow)
-    expect(page.locator(".launch")).to_be_hidden(timeout=1000)
+    assert 0 < page.evaluate("() => window.launchLeavesAt") <= 1000
+    expect(page.locator(".launch")).to_be_hidden()
     if locked:
         expect(page.locator("#therapy-lock")).to_be_visible()
         expect(page.locator("#mic")).to_be_hidden()
