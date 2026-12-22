@@ -45,6 +45,9 @@ Only one HTTP responder removed an answer marker. Native voice deltas could reac
 ## 2026-12-21 — Consecutive recordings and abandoned reconnects
 
 In `capture_native_source_marker.mjs`, stall the reader across a release and a second press. Compare both published recordings sample for sample with the input. In `test_a_re_press_while_a_turn_is_stopping_keeps_both_whole.py`, check the transmitted audio and the retained draft across cancellation and hang-up. Abandon a reconnect on both capture paths. Watch the original track, its clones and the worker through the pending stop. Repeat with a held button and with hands-free listening enabled to verify that deliberate input survives.
+## 2026-12-22 — The first message was answered in English
+
+The recogniser tagged a short Portuguese greeting as Italian. A message tagged as a language the app does not speak was left out of the choice, so the English default stood and the model was told to reply in English. In `test_first_message_language.py` read the instruction the model gets for short greetings in three languages, spoken with a right and a wrong tag, typed, and answered after a dropped connection, with earlier conversations in other languages in view. In `test_scribe_stt.py` check the stored tag, including speech that really is in another language. Review the first turn of a conversation with wrong recogniser tags, not only the text.
 
 ## 2026-12-21 — English memories in a translated workspace
 

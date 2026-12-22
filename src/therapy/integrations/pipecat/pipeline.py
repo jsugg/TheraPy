@@ -242,6 +242,7 @@ from therapy.dialogue.language_choice import (
     dominant_language,
     label_language,
     reply_language_override_effect,
+    supported_language,
     utterance_language,
 )
 from therapy.dialogue.llm_transport import llm_request_scope
@@ -250,6 +251,7 @@ from therapy.dialogue.policy import (
     build_system_prompt,
     continuation_prompt_note,
     crisis_location_code,
+    is_reply_language_note,
     language_pin_note,
     language_switch_note,
     plain_text_reply_note,
@@ -1712,6 +1714,13 @@ def _is_memory_note(message: LLMContextMessage) -> bool:
         return False
     content = message.get("content")
     return isinstance(content, str) and content.startswith(MEMORY_MARKER)
+
+
+def _is_language_note(message: LLMContextMessage) -> bool:
+    return (
+        isinstance(message, dict) and message.get("role") == "system"
+        and is_reply_language_note(message.get("content"))
+    )
 
 
 async def _recall_note_within(
@@ -3822,6 +3831,9 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         label = label_language(text, fallback="")
         if label and not is_supported(label):
             detected = label
+        elif detected and not is_supported(detected):
+            # A short "Oi, Luna. Bom dia!" came back tagged Italian.
+            detected = supported_language(text) or detected
         used_redecode_fallback = False
         if genuine_foreign_speech(detected, text):
             # The user really is speaking a language TheraPy doesn't (the
@@ -8260,6 +8272,8 @@ class _ReplyRequestFrame(LLMContextFrame, UninterruptibleFrame):
     voice_turns: tuple[_VoiceReplyTurn, ...] = ()
     voice_language_base: ReplyLanguageBaseline | None = None
     voice_reply_language: str | None = None
+    #: The reply language of a recovered message, whose words join the request last.
+    language_note: LLMContextMessage | None = None
     #: Unkeyed voice turn row IDs whose pending-dispatch exclusion marker is
     #: owned by this request (carried across floor-hold takeovers).
     pending_unkeyed_turn_ids: tuple[int, ...] = ()
@@ -8311,6 +8325,8 @@ def _provider_request(
         # after any eligible history that landed while the request was queued.
         if recovery.memory_note is not None:
             frame.context.add_message(recovery.memory_note)
+        if frame.language_note is not None:
+            frame.context.add_message(frame.language_note)
         frame.context.add_message(
             {"role": "user", "content": recovery.target.words}
         )
@@ -8368,6 +8384,12 @@ def _provider_request(
                 first_row = min(candidates) if candidates else None
             if first_row is not None and frame.context.holds(first_row):
                 frame.context.reposition_before(first_row, _is_memory_note)
+                if not frame.voice_turns:
+                    # Memory is long and mostly English: the reply language is said after it.
+                    newest = next(
+                        (m for m in reversed(frame.context.get_messages()) if _is_language_note(m)), None
+                    )
+                    frame.context.reposition_before(first_row, lambda message: message is newest)
     request = LLMContextFrame(context=frame.context)
     request.metadata.update(frame.metadata)
     user_turn = recovery.target.id if recovery is not None else _answered_turn(frame) or frame.history_through_row
@@ -10367,19 +10389,41 @@ class TurnRelay(FrameProcessor):
         self.announce_voice_language(language)
         return True
 
+    def _name_the_recovered_language(
+        self, request: _ReplyRequestFrame, context: DialogueContext
+    ) -> None:
+        """Say which language answers a message first asked on an earlier connection."""
+        row = request.history_through_row
+        if request.recognized_input is not None:
+            words = request.recognized_input.target.words
+        elif isinstance(request, _ReconnectCourtesyRequestFrame) and row is not None:
+            words = context.words_for(row, "user")
+        else:
+            return
+        reply = self._reply_language.note_phrase(words or "")
+        note: LLMContextMessage = {"role": "system", "content": reply_language_reminder(reply)}
+        if request.recognized_input is not None:
+            request.language_note = note
+        elif row is not None:
+            context.note_before(row, note)
+
     def prepare_voice_reply(self, request: _ReplyRequestFrame) -> tuple[Frame, ...]:
         context = request.context
-        if not isinstance(context, DialogueContext) or not any(
-            turn.client_turn_id is not None for turn in request.voice_turns
-        ):
+        if not isinstance(context, DialogueContext):
+            return ()
+        if not any(turn.client_turn_id is not None for turn in request.voice_turns):
+            self._name_the_recovered_language(request, context)
             return ()
         base = request.voice_language_base or self._reply_language.baseline
         request.voice_language_base = base
         text = " ".join(
             turn.text for turn in request.voice_turns
-            if not turn.language or is_supported(turn.language)
+            if not turn.language or is_supported(turn.language) or supported_language(turn.text)
         )
-        reply = self._reply_language.recompute_coalesced_turn(base, text)
+        heard = {turn.language for turn in request.voice_turns}
+        reply = self._reply_language.recompute_coalesced_turn(
+            base, text, heard.pop() if len(heard) == 1 else None
+        )
         request.voice_reply_language = reply
         settings = self._voice_settings(reply)
         if settings is not None or self._reply_language.drifted(reply):
@@ -10575,7 +10619,7 @@ class TurnRelay(FrameProcessor):
                 # Read once, before the interruption; reading it again would
                 # count the same phrase twice toward the reply language.
                 language, reply = resumed
-            elif base and not is_supported(base):
+            elif base and not is_supported(base) and supported_language(frame.text) is None:
                 # Genuine speech in a language TheraPy doesn't speak: the
                 # transcript keeps its honest tag, but it must not steer
                 # the reply language — lingua only knows es/en/pt and
@@ -10583,10 +10627,12 @@ class TurnRelay(FrameProcessor):
                 language = base
                 reply = self._reply_language.language
             else:
+                if base and not is_supported(base):
+                    base = supported_language(frame.text)
                 language = clamp_language(base, self._language or DEFAULT_LANGUAGE)
                 reply = (
                     self._reply_language.language if defer_voice_reply
-                    else self._reply_language.note_phrase(frame.text)
+                    else self._reply_language.note_phrase(frame.text, base)
                 )
             # Held for UserTurnAssembler to send once, whole, at the turn
             # boundary — not one client transcript per VAD-split fragment.
@@ -20686,20 +20732,30 @@ async def run_bot(
 
     # Language state survives the reconnect too — pick up where the user
     # left off instead of snapping back to English.
-    initial_language = DEFAULT_LANGUAGE
+    resumed_language: str | None = None
     for turn in reversed(resumed_turns):
         # Skip out-of-scope turns (e.g. a German aside tagged "de"): the reply
         # language resumes from the last turn actually in a supported language.
-        if turn["role"] == "user" and is_supported(str(turn["language"])):
-            initial_language = clamp_language(str(turn["language"]), DEFAULT_LANGUAGE)
-            break
+        if turn["role"] == "user":
+            tag = str(turn["language"])
+            resumed_language = (
+                clamp_language(tag, DEFAULT_LANGUAGE) if is_supported(tag)
+                else supported_language(str(turn.get("text") or ""))
+            )
+            if resumed_language is not None:
+                break
+    initial_language = resumed_language or DEFAULT_LANGUAGE
 
     modality = ReplyModality()
     # established: only a resumed session has real history behind `initial`
     # — a fresh one must adopt the user's first phrase (greeting) outright.
     reply_language = ReplyLanguage(
-        initial=initial_language, established=bool(resumed_turns)
+        initial=initial_language, established=resumed_language is not None
     )
+    if resumed_language is None:
+        reply_language.note_known_language(
+            await run_in_thread(WorkloadClass.REALTIME, store.usual_user_language)
+        )
     # The replies the model will read are in this language: a pin replayed on
     # connect sets the relay's language before the first turn, so only this
     # marks that turn as a switch away from them.
@@ -27877,6 +27933,9 @@ async def run_bot(
         # Re-sent on every connect from persisted client state.
         if message.get("type") == "reply_language":
             code = message.get("language")
+            app_language = message.get("app_language")
+            if isinstance(app_language, str):
+                reply_language.note_known_language(app_language)
             try:
                 reply = reply_language.set_pin(code if isinstance(code, str) else None)
             except ValueError:
@@ -27927,9 +27986,9 @@ async def run_bot(
         # No audio to detect from: lingua's word-level majority picks the reply
         # language (es/en/pt); label_language names the turn honestly for the
         # shown/stored tag (German stays "de", not forced onto Portuguese).
-        language = dominant_language(text, current=stt.current_language)
+        reply = reply_language.note_phrase(text, label_language(text, fallback=""))
+        language = dominant_language(text, current=stt.current_language or reply)
         label = label_language(text, fallback=language)
-        reply = reply_language.note_phrase(text)
         nonlocal held_typed_deadline, held_typed_task
         frames: list[Frame] = []
         if reply != turn_relay.language:

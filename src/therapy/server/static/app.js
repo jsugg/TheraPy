@@ -324,6 +324,7 @@ function sendReplyLanguage() {
   channel.send(JSON.stringify({
     type: "reply_language",
     language: langSelect.value || null,
+    app_language: I18n.locale(),
   }));
 }
 

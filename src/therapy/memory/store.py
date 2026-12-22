@@ -4886,6 +4886,21 @@ class MemoryStore:
             ).fetchall()
         return current, [str(row["id"]) for row in previous]
 
+    def usual_user_language(self) -> str | None:
+        """The language most of the user's recent messages were in."""
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT language FROM (
+                    SELECT id, language FROM turns
+                    WHERE role = 'user' AND language IN ('en', 'es', 'pt')
+                    ORDER BY id DESC LIMIT 20
+                )
+                GROUP BY language ORDER BY COUNT(*) DESC, MAX(id) DESC LIMIT 1
+                """
+            ).fetchone()
+        return None if row is None else str(row["language"])
+
     def resume_candidate(
         self, window_secs: float, now: datetime | None = None
     ) -> str | None:

@@ -1927,6 +1927,34 @@ def test_short_pt_scribe_misdetection_produces_pt_transcript_frame_and_no_langua
     assert whisper.heard == []
 
 
+@pytest.mark.parametrize(
+    ("said", "tag", "language"),
+    [
+        ("Oi, Luna. Bom dia!", "ita", "pt"),
+        ("Bom dia, Luna, como vai?", "glg", "pt"),
+        ("Hola, ¿cómo estás?", "cat", "es"),
+        ("Good morning", "cym", "en"),
+        ("Buongiorno, come stai?", "ita", "it"),
+        ("Ich bin heute müde.", "deu", "de"),
+        ("Hoe gaat het met je?", "nld", "nl"),
+    ],
+)
+def test_a_first_message_tagged_as_an_unsupported_language_is_tagged_by_its_words(
+    monkeypatch: pytest.MonkeyPatch, whisper: _Whisper, said: str, tag: str, language: str,
+) -> None:
+    def respond(_audio: bytes, _query: Mapping[str, str]) -> tuple[str, str]:
+        return said, tag
+
+    async def scenario() -> None:
+        async with scribe_server(reply_with_query=respond) as server:
+            _use(monkeypatch, _stt(server))
+            stt = MultilingualWhisperSTTService()
+            assert await _decode_turn(stt, _clip_seconds(PT_SPEECH, 2.5)) == [(said, Language(language))]
+
+    asyncio.run(scenario())
+    assert whisper.heard == []
+
+
 def test_mixed_long_scribe_flip_rechecks_the_recording_before_switching(
     monkeypatch: pytest.MonkeyPatch, whisper: _Whisper,
 ) -> None:
