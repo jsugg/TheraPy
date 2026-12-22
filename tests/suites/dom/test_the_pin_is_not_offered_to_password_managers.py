@@ -35,10 +35,10 @@ def test_the_pin_screen_has_no_password_field(static_page: Page) -> None:
 def test_the_digits_are_never_shown(static_page: Page) -> None:
     _locked(static_page)
     field = static_page.locator("#therapy-lock-pin input")
-    pictures = []
+    pictures: list[Image.Image] = []
     for digits in ("1111", "8888"):
         field.fill(digits)
         field.evaluate("el => el.blur()")
         pictures.append(Image.open(BytesIO(field.screenshot(animations="disabled"))).convert("L"))
-    assert ImageChops.difference(*pictures).getbbox() is None, "two PINs look different on screen"
+    assert ImageChops.difference(pictures[0], pictures[1]).getbbox() is None, "two PINs look different on screen"
 
