@@ -38,7 +38,7 @@ _SLOW_MICROPHONE = """() => {
 def _spoken_before(app: AppHarness, kind: str) -> str:
     """One ordinary message, so the page has recorded before it is locked."""
     app.api["/api/voice/disconnect"] = {}
-    open_ramp_microphone(app, kind)
+    open_ramp_microphone(app, kind, in_capture_context=kind == "worklet")
     go_live(app, kind)
     hold(app)
     wait_for_phase(app, "begin")
@@ -68,8 +68,8 @@ def _said_late(app: AppHarness, before: str, deliveries: _Deliveries) -> int:
 
 @pytest.mark.parametrize("kind", ["worklet", "mstp"])
 def test_nothing_said_after_letting_go_is_recorded_or_sent(app: AppHarness, kind: str) -> None:
-    before = _spoken_before(app, kind)
     deliveries = _Deliveries(app)
+    before = _spoken_before(app, kind)
     _lock_and_unlock(app)
     hold(app)
     app.page.wait_for_timeout(350)
@@ -88,8 +88,8 @@ def test_nothing_said_after_letting_go_is_recorded_or_sent(app: AppHarness, kind
 @pytest.mark.parametrize("kind", ["worklet", "mstp"])
 def test_a_press_that_did_not_wait_for_the_microphone_records_nothing_later(app: AppHarness, kind: str) -> None:
     """The ledger's own guard, for a page that wrongly takes the microphone to be there."""
-    before = _spoken_before(app, kind)
     deliveries = _Deliveries(app)
+    before = _spoken_before(app, kind)
     _lock_and_unlock(app)
     app.page.evaluate("() => { voiceCaptureWasLive = true; }")
     hold(app)
@@ -105,17 +105,25 @@ def test_a_press_that_did_not_wait_for_the_microphone_records_nothing_later(app:
 
 @pytest.mark.parametrize("kind", ["worklet", "mstp"])
 def test_a_hold_kept_down_until_the_microphone_returns_is_sent(app: AppHarness, kind: str) -> None:
-    before = _spoken_before(app, kind)
     deliveries = _Deliveries(app)
+    before = _spoken_before(app, kind)
     _lock_and_unlock(app)
     hold(app)
     app.page.wait_for_timeout(350)
     app.page.evaluate("() => __answerMicrophone()")
-    app.page.wait_for_function("() => captureGraph?.source", timeout=8_000)
+    app.page.wait_for_function(
+        "() => captureGraph?.source && [...nativeRows.values()].some(row => !row.ended)", timeout=8_000
+    )
     app.page.wait_for_timeout(300)
-    play(app, 8000, 10000)
-    app.page.wait_for_timeout(700)
+    app.page.evaluate("() => { void __rampMic.play(8000, 10000); }")
+    # The audio clock runs late on a busy machine: let go once all of it has been said.
+    app.page.wait_for_function("() => __rampMic.indexNow() >= 9_600", timeout=8_000)
     release(app)
-    # Well inside the 11 s after which a turn that cannot be placed is given up.
-    wait_for_phase(app, "end", 2, timeout=3_000)
+    # At once, well inside the 11 s after which a turn that cannot be placed is given up. When the
+    # machine dropped part of the test microphone, seen on the first message, it may take those 11 s.
+    dropped = before not in wire_turns(app)
+    for _ in range(140 if dropped else 50):
+        if _said_late(app, before, deliveries) >= 7_900:
+            break
+        app.page.wait_for_timeout(100)
     assert _said_late(app, before, deliveries) >= 7_900

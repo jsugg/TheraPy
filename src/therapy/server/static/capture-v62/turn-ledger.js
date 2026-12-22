@@ -1269,7 +1269,7 @@ export class TurnLedger {
     for (const row of this.#rows.values()) {
       // Released with no microphone, a turn has no place on the clock and owns none of its sound.
       if (row.source || released(row) && (row.endFrames?.sourceEpoch === null
-        || timeKind === "render" && !row.endFrames)) continue;
+        || timeKind === "render" && row.pressSample === null && !row.endFrames)) continue;
       row.source = source;
       row.armedBeforeSource = true;
       row.releasedBeforeSource = released(row);
