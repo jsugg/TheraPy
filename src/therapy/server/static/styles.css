@@ -3295,13 +3295,24 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
   margin: 0;
   padding-block: .6875rem;
   border-radius: 0;
+  align-content: start;
   box-shadow: none;
 }
 .sheet .opt-group .opt + .opt { border-top: 1px solid var(--ink-300); }
 @media (min-width: 60rem) {
   .sheet .opt-group-label { margin: .625rem .25rem .25rem; }
-  .sheet .opt-group { margin-bottom: .375rem; }
-  .sheet .opt-group .opt { padding-block: .5rem; }
+  /* Two columns, so the whole menu shows without scrolling. The gap draws the hairlines. */
+  .sheet:has(.opt-group) { max-width: 46rem; }
+  .sheet .opt-group {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1px;
+    margin-bottom: .375rem;
+    background: var(--ink-300);
+  }
+  .sheet .opt-group .opt { min-height: 2.75rem; padding-block: .625rem; }
+  .sheet .opt-group .opt + .opt { border-top: 0; }
+  .sheet .opt-group .opt:last-child:nth-child(odd) { grid-column: 1 / -1; }
 }
 
 /* A value that is also a call to act reads as a badge, not as grey text. */
@@ -3375,7 +3386,7 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
   .workspace-card .push-panel #push-subscribe { padding-inline: .75rem; font-size: .9375rem; }
 }
 @media (min-width: 60rem) {
-  .sheet .opt-group .opt::after { top: .6875rem; }
+  .sheet .opt-group .opt::after { top: .8125rem; }
 }
 
 /* Cancel's fade says "more below" only when there is more below. */
