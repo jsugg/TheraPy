@@ -315,6 +315,7 @@ from therapy.knowledge.context import (
     replace_longitudinal_context,
 )
 from therapy.knowledge.embeddings import (
+    RECALL_REQUEST_SHARE,
     RecallPriority,
     recall_deadline,
     recall_priority,
@@ -1727,7 +1728,7 @@ async def _recall_note_within(
     outcome = "success"
     error_type: str | None = None
     try:
-        with recall_priority(priority), recall_deadline(deadline_s):
+        with recall_priority(priority), recall_deadline(deadline_s * RECALL_REQUEST_SHARE):
             async with asyncio.timeout(deadline_s):
                 note = await recall()
     except TimeoutError:
@@ -23348,10 +23349,10 @@ async def run_bot(
     )
     start.resources.push_async_callback(opening_memory.close)
     if resumed_turns:
-        messages.append({"role": "system", "content": resume_note()})
-        messages.extend(
-            cast(list[LLMContextMessage], rehydrate_messages(resumed_turns))
-        )
+        restored = rehydrate_messages(resumed_turns)
+        omitted = sum(1 for turn in resumed_turns if turn.get("text")) - len(restored)
+        messages.append({"role": "system", "content": resume_note(omitted)})
+        messages.extend(cast(list[LLMContextMessage], restored))
     #: The stored replies this context holds, by turn id: rehydrated, reconciled in
     #: from the store (R34), or its own as their words are spoken (Sol #3).
     replies_in_context = _RepliesInContext(

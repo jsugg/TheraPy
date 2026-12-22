@@ -45,7 +45,12 @@ from therapy.extensions import (
 from therapy.inference.client import warm_timeout_s
 from therapy.inference_routing import canonical_account_id, resolve_chat_route
 from therapy.knowledge.context import ContextAssembler, TurnContext
-from therapy.knowledge.embeddings import recall_deadline, recall_priority
+from therapy.knowledge.context import empty_turn_context as _empty_turn_context
+from therapy.knowledge.embeddings import (
+    RECALL_REQUEST_SHARE,
+    recall_deadline,
+    recall_priority,
+)
 from therapy.knowledge.insight import (
     deferred_insight_delivery,
     expected_insight_generation,
@@ -215,23 +220,6 @@ def _schedule_background_release(
     return task
 
 
-def _empty_turn_context() -> TurnContext:
-    return {
-        "note": None,
-        "graph": {
-            "identity": [],
-            "preferences": [],
-            "goals": [],
-            "threads": [],
-            "never_initiate": [],
-            "walk_nodes": [],
-            "walk_edges": [],
-        },
-        "episodes": [],
-        "insight": None,
-        "resolution": None,
-        "research": "",
-    }
 def _schedule_background_observation(
     obs_fn: Callable[[], int | None],
     *,
@@ -994,7 +982,7 @@ class TextTurnService:
                     async with asyncio.timeout(recall_budget):
                         with (
                             recall_priority("live_recall"),
-                            recall_deadline(recall_budget),
+                            recall_deadline(recall_budget * RECALL_REQUEST_SHARE),
                             deferred_insight_delivery(expected_generation=generation),
                         ):
                             context = await run_in_thread(
