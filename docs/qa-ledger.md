@@ -33,6 +33,9 @@ The recogniser tagged a short Portuguese greeting as Italian. A message tagged a
 ## 2026-12-22: One hands-free message drawn as several bubbles
 
 Hands-free sends speech in parts while the owner goes on. The page drew a bubble for each part and joined them only once their reply arrived, and the test for that join expected three bubbles before the reply. In `test_a_hands_free_utterance_is_one_bubble.py` play real speech into the worklet recorder and count the visible user bubbles on every frame, from the first sound to the settled reply. Repeat across a reload with a slow device store, a reconnect and opening from the list. Compare the length, the words and the played samples with what was recorded. Draw a reply late and check that it separates the two utterances. At review, watch the page while the owner is still speaking: a test of the settled page cannot see this.
+## 2026-12-22 — The microphone stayed dead after leaving the app on an iPhone
+
+iOS stops the audio engine while the app is away and starts it again only when a touch ends. Coming back opened the microphone again while the engine was still stopped. The engine then started with a new clock, the microphone stayed on the old one, its sound was ignored, and every press failed until the app was closed. In `test_a_microphone_that_delivers_nothing_is_opened_again.py` stop the engine while the app is covered, touch the screen, talk, and find every sample of the next press; do the same with an engine that never starts. Review anything opened on returning to the app against an audio engine that starts later than it.
 
 ## 2026-12-22 — Recording after the button was let go
 
