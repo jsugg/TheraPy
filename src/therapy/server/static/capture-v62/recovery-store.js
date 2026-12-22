@@ -9,6 +9,7 @@ const CHECKPOINT_PCM = "checkpoint-pcm";
 const PUBLICATIONS = "publications";
 const DATABASE = "therapy-voice-capture-v62";
 const STORES = [RECORDS, REVOCATIONS, CHECKPOINTS, CHECKPOINT_PCM, PUBLICATIONS];
+const REVOCATION_LIFETIME_MS = 24 * 60 * 60 * 1000;
 const PARTIAL_LIFETIME_MS = 60 * 60 * 1000;
 const DRAFT_PCM_VERSION = 1;
 const CHECKPOINT_PROOF_VERSION = 1;
@@ -203,11 +204,40 @@ export class RecoveryStore {
   #pinning = new Map();
   #attempted = new Set();
   #owners = new Map();
+  #checkpointBytes = new Map();
+  #publicationBytes = new Map();
+  #leave;
 
   constructor({accountReady = null, open = openRecoveryDatabase, newId = () => crypto.randomUUID()} = {}) {
     this.#newId = newId;
     this.ready = this.#adopt(accountReady ? () => accountReady.then(accountId =>
-      open(accountId ? `${DATABASE}:${accountId}` : undefined)) : open);
+      open(accountId ? globalThis.VoiceStorage?.name(DATABASE, accountId) ?? `${DATABASE}:${accountId}` : undefined)) : open);
+  }
+
+  // Only compact discard markers when no other page can still hold a stale writer.
+  async #join(database) {
+    const key = `capture-v62:${database.name}:pages`;
+    await navigator.locks.request(key, {ifAvailable: true}, async lock => {
+      if (!lock) return;
+      await transaction(database, "readwrite", async (records, revocations, checkpoints, _, publications) => {
+        const cutoff = Date.now() - REVOCATION_LIFETIME_MS;
+        const entries = await resultOf(revocations.getAll());
+        await Promise.all(entries.map(async ({id, revokedAt}) => {
+          if (!Number.isFinite(revokedAt)) {
+            revocations.put({id, revokedAt: Date.now()});
+          } else if (revokedAt < cutoff) {
+            const present = await Promise.all([records.index("originals"), checkpoints, publications]
+              .map(store => resultOf(store.getKey(id))));
+            if (present.every(item => item === undefined)) revocations.delete(id);
+          }
+        }));
+      }).catch(() => {}); // A full disk must not block reading queued recordings.
+    });
+    const held = new Promise(resolve => { this.#leave = resolve; });
+    await new Promise((resolve, reject) => {
+      navigator.locks.request(key, {mode: "shared"}, () => { resolve(); return held; }).catch(reject);
+    });
+    if (this.#closed) this.#leave();
   }
 
   async #adopt(open) {
@@ -215,7 +245,7 @@ export class RecoveryStore {
     try {
       if (!globalThis.navigator?.locks?.request) throw new Error("capture ownership unavailable");
       database = await open();
-      await navigator.locks.request(`capture-v62:${database.name}:probe`, {ifAvailable: true}, () => true);
+      await this.#join(database);
       if (this.#closed) { database.close();return false; }
       this.#storageState = "lost";
       const [records, tombstones, publications, checkpoints, chunks] = await transaction(database, "readonly",
@@ -224,6 +254,9 @@ export class RecoveryStore {
           resultOf(checkpoints.getAll()), resultOf(audio.getAll()),
         ]));
       if (this.#closed) { database.close();return false; }
+      for (const chunk of chunks) this.#checkpointBytes.set(chunk.id,
+        (this.#checkpointBytes.get(chunk.id) ?? 0) + (chunk.pcm?.byteLength ?? 0));
+      for (const intent of publications) this.#publicationBytes.set(intent.id, intent.pcm?.byteLength ?? 0);
       for (const intent of publications) if (intent.attempted) this.#attempted.add(intent.id);
       for (const id of tombstones) this.#revoked.add(id);
       for (let record of records) {
@@ -243,7 +276,7 @@ export class RecoveryStore {
       const pinned = new Set(publications.map(intent => intent.id));
       // A checkpoint an older page wrote while its hold was silent is discarded, not offered. One
       // whose samples are missing is not silence and stays as it was.
-      const silent = [];
+      const obsolete = [];
       // One whose safe slice is all zero while its raw samples have sound cannot be sent, and is
       // kept as an unsent card (lead ruling on R39 4).
       const silentSafe = new Set();
@@ -251,7 +284,7 @@ export class RecoveryStore {
         const pcm = readCheckpointPcm(stamp, chunks.filter(chunk => chunk.id === stamp.id));
         if (pcm === null) continue;
         if (!heard(pcm, stamp.rate)) {
-          if (!pinned.has(stamp.id)) silent.push(stamp);
+          if (!pinned.has(stamp.id)) obsolete.push(stamp);
         } else if (safeCheckpoint(stamp)
           && !heard(pcm.slice(stamp.safe.first - stamp.first, stamp.safe.end - stamp.first), stamp.rate)) {
           silentSafe.add(stamp.id);
@@ -261,6 +294,10 @@ export class RecoveryStore {
         await this.#withLocks(database, [stamp.id], async () => {
           const {id, owner, session, persona, accountId, releaseUs, createdAt, revision, onset, captureMode} = stamp;
           if (replaced.has(id) || this.#revoked.has(id) || this.#entries.has(id)) return;
+          if (releaseUs === null && !pinned.has(id) && Date.now() - createdAt > PARTIAL_LIFETIME_MS) {
+            obsolete.push(stamp);
+            return;
+          }
           this.#entries.set(id, {durable: true, record: {id, owner, session, persona, accountId, ids: [id],
             createdAt, ...(onset ? {onset} : {}), ...(captureMode ? {captureMode} : {}),
             checkpointRevision: revision, checkpointProofVersion: stamp.checkpointProofVersion,
@@ -272,7 +309,7 @@ export class RecoveryStore {
       this.#database = database;
       this.#storageState = "durable";
       database.onversionchange = database.onclose = () => this.#loseDatabase(database);
-      for (const {id, revision, epoch} of silent) {
+      for (const {id, revision, epoch} of obsolete) {
         if (!replaced.has(id) && !this.#revoked.has(id)) this.discard(id, {ifUnchanged: {id, revision, epoch}});
       }
       // An older page pinned an all-zero checkpoint for a retry; unless that send was attempted it
@@ -286,6 +323,7 @@ export class RecoveryStore {
       void this.flush();
       return true;
     } catch {
+      this.#leave?.();
       database?.close();
       if (this.#storageState === "opening") this.#storageState = "never-opened";
       this.#notify();
@@ -347,6 +385,24 @@ export class RecoveryStore {
 
   items() { return [...this.#entries.values()]; }
 
+  get audioBytes() {
+    let bytes = 0;
+    for (const size of this.#checkpointBytes.values()) bytes += size;
+    for (const size of this.#publicationBytes.values()) bytes += size;
+    for (const {record: {effect, intent}} of this.#entries.values()) {
+      bytes += (effect.pcm?.byteLength ?? 0) + (effect.raw?.pcm?.byteLength ?? 0) + (intent?.pcm?.byteLength ?? 0);
+      for (const part of effect.parts ?? []) bytes += part.pcm?.byteLength ?? 0;
+    }
+    return bytes;
+  }
+
+  #forgetBytes(ids) {
+    for (const id of ids) {
+      this.#checkpointBytes.delete(id);
+      this.#publicationBytes.delete(id);
+    }
+  }
+
   wasDiscarded(id) { return this.#revoked.has(id); }
 
   hasResendableRecovery(id) {
@@ -362,6 +418,7 @@ export class RecoveryStore {
   #loseDatabase(database) {
     if (database !== this.#database) return;
     this.#database = null;
+    this.#leave?.();
     this.#storageState = "lost";
     this.#releaseOwners([...this.#owners.keys()]);
     this.#committedCheckpoints.clear();
@@ -454,11 +511,12 @@ export class RecoveryStore {
           createdAt: previous?.createdAt ?? (Number.isFinite(stamp.createdAt) ? stamp.createdAt : Date.now())};
         checkpoints.put(next);
         const proof = published ? null : await this.#checkpointProof(next, previous, raw, audio);
-        return {proof};
+        return {proof, bytes: (next.end - next.first) * 2};
       });
       committed = Boolean(saved);
       if (!saved || this.#revoked.has(id)) return false;
       if (this.#database === database) {
+        this.#checkpointBytes.set(id, saved.bytes);
         if (saved.proof) this.#committedCheckpoints.set(id, saved.proof);
         else this.#committedCheckpoints.delete(id);
       }
@@ -564,7 +622,10 @@ export class RecoveryStore {
         return candidate;
       });
       committed = Boolean(result);
-      if (result) this.#committedCheckpoints.delete(id);
+      if (result) {
+        this.#committedCheckpoints.delete(id);
+        this.#publicationBytes.set(id, result.pcm.byteLength);
+      }
       return this.#revoked.has(id) ? null : result;
     } catch {
       // A write error only fences the dispatcher if reads fail too.
@@ -638,15 +699,16 @@ export class RecoveryStore {
         const originals = recovery?.intent?.turnId === id ? recovery.ids : [];
         if (recovery?.intent?.turnId === id) {
           records.delete(recovery.id);
-          for (const original of originals) revocations.put({id: original});
+          for (const original of originals) revocations.put({id: original, revokedAt: Date.now()});
           await Promise.all(originals.map(original => removeCheckpoint(original, checkpoints, audio)));
         }
         publications.delete(id);
-        revocations.put({id});
+        revocations.put({id, revokedAt: Date.now()});
         await removeCheckpoint(id, checkpoints, audio);
         return originals;
       });
       if (!deleted) return false;
+      this.#forgetBytes([id, ...deleted]);
       this.#releaseOwners([id, ...deleted]);
       this.#attempted.delete(id);
       this.#revoked.add(id);
@@ -675,6 +737,7 @@ export class RecoveryStore {
         await removeCheckpoint(id, checkpoints, audio);
         return true;
       });
+      if (saved) this.#checkpointBytes.delete(id);
       if (saved === "revoked") { this.#releaseOwners([id]);return false; }
       return saved;
     } catch {
@@ -693,16 +756,17 @@ export class RecoveryStore {
         const recovery = current.recoveryId && await resultOf(records.get(current.recoveryId));
         if (recovery?.intent?.turnId === id) {
           records.delete(recovery.id);
-          for (const original of recovery.ids) revocations.put({id: original});
+          for (const original of recovery.ids) revocations.put({id: original, revokedAt: Date.now()});
           await Promise.all(recovery.ids.map(original => removeCheckpoint(original, checkpoints, audio)));
         }
         publications.delete(id);
-        revocations.put({id});
+        revocations.put({id, revokedAt: Date.now()});
         await removeCheckpoint(id, checkpoints, audio);
         return recovery?.intent?.turnId === id ? recovery.ids : [];
       });
       if (accepted === "revoked") { this.#releaseOwners([id]);return false; }
       if (!accepted) return false;
+      this.#forgetBytes([id, ...accepted]);
       this.#releaseOwners([id, ...accepted]);
       this.#attempted.delete(id);
       this.#revoked.add(id);
@@ -887,6 +951,7 @@ export class RecoveryStore {
           continue;
         }
         if (op.type === "discard" && saved === false) return false;
+        if (saved) this.#forgetBytes(op.type === "discard" ? saved : op.record.ids);
         this.#dirty.delete(key);
         if (op.type === "retain") {
           if (saved) this.#entries.set(key, {record: saved, durable: true, resendable: resendableDraft(saved)});
@@ -918,12 +983,13 @@ export class RecoveryStore {
 
   async #writeDiscard(records, revocations, checkpoints, audio, publications, ids, ifUnchanged = null) {
     if (ifUnchanged) {
-      // Decided on a snapshot of a silent checkpoint: a newer revision may have brought sound (R46 8).
-      const stamp = await resultOf(checkpoints.get(ifUnchanged.id));
-      if (stamp && (stamp.revision !== ifUnchanged.revision || stamp.epoch !== ifUnchanged.epoch)) {
-        const pcm = readCheckpointPcm(stamp, await resultOf(audio.index("turn").getAll(stamp.id)));
-        if (pcm === null || heard(pcm, stamp.rate)) return "stale";
-      }
+      // A newer checkpoint, completed draft or prepared upload supersedes the cleanup snapshot.
+      const {id, revision, epoch} = ifUnchanged;
+      const [stamp, record, intent] = await Promise.all([
+        resultOf(checkpoints.get(id)), resultOf(records.index("originals").getKey(id)), resultOf(publications.getKey(id)),
+      ]);
+      if (!stamp || stamp.revision !== revision || stamp.epoch !== epoch
+        || record !== undefined || intent !== undefined) return "stale";
     }
     const index = records.index("originals");
     const matches = await Promise.all(ids.map(id => resultOf(index.getAll(id))));
@@ -939,7 +1005,7 @@ export class RecoveryStore {
     }
     for (const id of affected) {
       this.#revoked.add(id);
-      revocations.put({id});
+      revocations.put({id, revokedAt: Date.now()});
       publications.delete(id);
     }
     await Promise.all([...affected].map(id => removeCheckpoint(id, checkpoints, audio)));
@@ -948,6 +1014,7 @@ export class RecoveryStore {
 
   close() {
     this.#closed = true;
+    this.#leave?.();
     this.#releaseOwners([...this.#owners.keys()]);
     this.#database?.close();
     this.#database = null;

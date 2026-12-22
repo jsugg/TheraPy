@@ -98,3 +98,26 @@ def test_standby_track_allows_refresh_only_after_answer_finishes(
     wait_for_client(page)
     page.wait_for_load_state("networkidle")
     assert len(update_app.calls) == 1
+
+
+def test_a_lost_registration_reinstalls_once_and_waits_for_activation(update_app: UpdateApp) -> None:
+    page = update_app.page
+    result = page.evaluate("""async () => {
+      const sw = navigator.serviceWorker;
+      const candidate = Object.assign(new EventTarget(), {state: "installing"});
+      const replacement = Object.assign(new EventTarget(), {installing: candidate});
+      let registrations = 0;
+      sw.getRegistration = async () => undefined;
+      sw.register = async () => { registrations++; return replacement; };
+      let settled = false;
+      const ready = Promise.all([AppUpdate.ensureRegistration(), AppUpdate.ensureRegistration()])
+        .then(results => { settled = true; return results.every(r => r === replacement); });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      const premature = settled;
+      replacement.active = candidate;
+      replacement.installing = null;
+      candidate.state = 'activated';
+      candidate.dispatchEvent(new Event("statechange"));
+      return [registrations, premature, await ready];
+    }""")
+    assert result == [1, False, True]

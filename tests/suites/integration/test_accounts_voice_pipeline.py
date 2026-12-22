@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 from pipecat.frames.frames import Frame, LLMContextFrame
 from pipecat.processors.frame_processor import FrameDirection
+from pipecat.transcriptions.language import Language
 
 from tests.suites.integration.test_accounts_locked_speech import (
     _spoken_call,  # pyright: ignore[reportPrivateUsage]
@@ -63,6 +64,7 @@ def _call_as(
     account_id: str,
     data_dir: Path | None,
     said: str,
+    language: Language = Language.ES,
 ) -> tuple[list[str], list[str], list[Path | None]]:
     """What the model was given, whose conversation the pipeline said it served, and
     the roots its voice-tone readings were asked for."""
@@ -92,7 +94,7 @@ def _call_as(
     if account_id != DEFAULT_ACCOUNT_ID:
         kwargs = {"account_id": account_id, "data_dir": data_dir}
     monkeypatch.setattr(pipeline, "run_bot", partial(real_run_bot, **kwargs))
-    _spoken_call(monkeypatch, [True], said=said)
+    _spoken_call(monkeypatch, [True], said=said, language=language)
     return contexts, owners, readings_for
 
 
@@ -138,3 +140,24 @@ def test_the_owners_spoken_turn_still_recalls_his_own_memory(
     assert _rows(member_root) == []
     assert set(owners) == {DEFAULT_ACCOUNT_ID}
     assert readings_for == [None]
+
+
+def test_spoken_two_chat_request_reaches_the_model_with_both_summaries(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+) -> None:
+    store = MemoryStore(data_dir)
+    for summary in ("Tambor antigo.", "Vaso azul.", "Saturno pelo telescópio."):
+        previous = store.create_session()
+        store.add_turn(previous, "user", "voice", "pt", summary)
+        store.end_session(previous, summary)
+    question = "Aqui testando a voooz. Aliás, o que você lembraaa dos nossos últimos dois papos?"
+    contexts, _, _ = _call_as(
+        monkeypatch, account_id=DEFAULT_ACCOUNT_ID, data_dir=None, said=question, language=Language.PT
+    )
+    answered = [context for context in contexts if question in context]
+    assert answered
+    for context in answered:
+        assert "Saturno pelo telescópio." in context
+        assert "Vaso azul." in context
+        assert "Tambor antigo." not in context
+    assert ("user", question) in [(role, text) for _s, role, text in _rows(data_dir)]

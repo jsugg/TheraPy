@@ -121,7 +121,8 @@ def test_the_turn_under_way_when_the_lock_arrives_finishes_and_the_next_is_refus
 
 
 def _spoken_call(
-    monkeypatch: pytest.MonkeyPatch, answers: list[bool], *, said: str = "No me dejes solo."
+    monkeypatch: pytest.MonkeyPatch, answers: list[bool], *, said: str = "No me dejes solo.",
+    language: Language = Language.ES,
 ) -> tuple[list[type[Frame]], list[str], list[str]]:
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _FakeTransport)
@@ -170,7 +171,7 @@ def _spoken_call(
                     await worker.queue_frames([VADUserStartedSpeakingFrame()])
                     await asyncio.sleep(0.1)
                     await worker.queue_frames(
-                        [TranscriptionFrame(text=said, user_id="user", timestamp="2026-11-28T00:00:00Z", language=Language.ES)]
+                        [TranscriptionFrame(text=said, user_id="user", timestamp="2026-11-28T00:00:00Z", language=language)]
                     )
                     with_transcript = asyncio.ensure_future(transcribed.wait())
                     await asyncio.wait({with_transcript}, timeout=2.0)

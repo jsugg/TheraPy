@@ -398,3 +398,29 @@ def test_a_stolen_unlocked_cookie_on_another_device_changes_no_pin_or_passkey(
         == 200
     )
     assert accounts.member.get("/api/auth/me").json()["passkeys"] == 0
+
+
+def test_transcript_cache_key_requires_an_unlocked_personal_device(
+    accounts: Accounts, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    url = "/api/auth/transcript-cache"
+    assert accounts.anonymous.get(url).status_code == 401
+    assert accounts.member.get(url).json().get("key") is None
+    _locked_with_pin(accounts.member, "2468")
+    assert accounts.member.get(url).status_code == 423
+    assert accounts.member.post("/api/auth/unlock/pin", json={"pin": "2468"}).status_code == 200
+    reply = accounts.member.get(url)
+    assert "no-store" in reply.headers["cache-control"]
+    body = reply.json()
+    assert len(body["key"]) == 43
+    assert body["key"] == accounts.member.get(url).json()["key"]
+    me = accounts.member.get("/api/auth/me").json()
+    assert body["owner_generation"] == me["owner_generation"]
+    assert "key" not in me
+    _locked_with_pin(accounts.owner, "1357")
+    assert accounts.owner.post("/api/auth/unlock/pin", json={"pin": "1357"}).status_code == 200
+    assert accounts.owner.get(url).json()["key"] != body["key"]
+    monkeypatch.setattr("therapy.accounts.routes.get_extensions", lambda: (
+        Extension(personal_device=lambda event: False),
+    ))
+    assert accounts.member.get(url).json().get("key") is None

@@ -72,7 +72,7 @@ def _serve_ranged(route: Route, body: bytes) -> None:
         route.fulfill(
             status=200,
             content_type="audio/wav",
-            headers={"Accept-Ranges": "bytes", "Content-Length": str(total)},
+            headers={"Accept-Ranges": "bytes", "Content-Length": str(total), "Cache-Control": "private, no-store"},
             body=body,
         )
         return
@@ -88,7 +88,7 @@ def _serve_ranged(route: Route, body: bytes) -> None:
     if start >= total or start > end:
         route.fulfill(
             status=416,
-            headers={"Accept-Ranges": "bytes", "Content-Range": f"bytes */{total}"},
+            headers={"Accept-Ranges": "bytes", "Content-Range": f"bytes */{total}", "Cache-Control": "private, no-store"},
         )
         return
     chunk = body[start : end + 1]
@@ -98,6 +98,7 @@ def _serve_ranged(route: Route, body: bytes) -> None:
         headers={
             "Accept-Ranges": "bytes",
             "Content-Range": f"bytes {start}-{end}/{total}",
+            "Cache-Control": "private, no-store",
             "Content-Length": str(len(chunk)),
         },
         body=chunk,
@@ -206,9 +207,11 @@ def _msg(app: AppHarness, turn_id: int) -> Locator:
 
 
 def _wave_box(bars: Locator) -> dict[str, float]:
-    box = bars.bounding_box()
-    assert box is not None
-    return cast(dict[str, float], box)
+    expect(bars).to_be_visible()
+    box = cast(dict[str, float], bars.evaluate("bars => bars.getBoundingClientRect().toJSON()"))
+    assert box["width"] > 0
+    assert box["height"] > 0
+    return box
 
 
 def _tap_wave(bars: Locator, ratio: float) -> None:
@@ -1503,6 +1506,41 @@ def test_play_before_buffered_bytes_arrive_preserves_pending_paused_seek(
                     pass
 
 
+def test_rebuild_between_media_end_and_ended_listener_resets_the_visible_waveform(app: AppHarness) -> None:
+    _route_audio(app, {1: 2.4, 2: 0.5})
+    _install_recorders(app)
+    _open_session(app, [
+        _turn(1, "user", "Rebuild at end", duration_ms=2400),
+        _turn(2, "assistant", "Next", duration_ms=500),
+    ], 390)
+    page = app.page
+    first = _msg(app, 1)
+    page.evaluate("""() => {
+        document.addEventListener('ended', () => {
+            const msg = document.querySelector('#chat .msg[data-turn-id="1"]');
+            const wave = msg.querySelector('.voice-wave');
+            wave.remove();
+            Companion.addPlayButton(msg, msg.dataset.audioUrl, {durationMs: 2400});
+            msg.dataset.rebuilt = 'true';
+        }, {capture: true, once: true});
+    }""")
+    first.locator(".play-button").click()
+    bars = first.locator(".wave-bars")
+    box = _wave_box(bars)
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    page.mouse.down()
+    expect(bars).to_have_attribute("data-scrubbing", "true")
+    expect(first).to_have_attribute("data-rebuilt", "true")
+    page.mouse.up()
+    page.wait_for_function("""() => {
+        const a = document.querySelector('audio[hidden]');
+        return a.ended && a.src.includes('/turns/2/audio');
+    }""", timeout=8_000)
+    assert _played_runs(app) == [1, 2]
+    _expect_reset_idle(first)
+    _expect_reset_idle(_msg(app, 2))
+
+
 def test_rebuilding_waveform_after_deferred_end_clears_stale_scrub_state(
     app: AppHarness,
 ) -> None:
@@ -1510,16 +1548,17 @@ def test_rebuilding_waveform_after_deferred_end_clears_stale_scrub_state(
     and rebound via addPlayButton, the stale deferred end and scrub state must be cleared cleanly
     so a subsequent tap on the rebuilt ended waveform stays paused instead of starting playback.
     """
+    # A 600 ms clip can finish and advance while WebKit is still delivering pointerdown.
     turns = [
-        _turn(1, "user", "Rebuild me (no next)", duration_ms=600),
+        _turn(1, "user", "Rebuild me (no next)", duration_ms=2400),
         _turn(2, "assistant", "Text barrier", has_audio=False),
-        _turn(3, "user", "Rebuild me (source changed)", duration_ms=600),
+        _turn(3, "user", "Rebuild me (source changed)", duration_ms=2400),
         _turn(4, "assistant", "Next clip", duration_ms=500),
         _turn(5, "assistant", "Barrier 2", has_audio=False),
-        _turn(6, "user", "Rebuild me (in-place next)", duration_ms=600),
+        _turn(6, "user", "Rebuild me (in-place next)", duration_ms=2400),
         _turn(7, "assistant", "Auto-advance after rebuild", duration_ms=500),
     ]
-    _route_audio(app, {1: 0.6, 3: 0.6, 4: 0.5, 6: 0.6, 7: 0.5})
+    _route_audio(app, {1: 2.4, 3: 2.4, 4: 0.5, 6: 2.4, 7: 0.5})
     _install_recorders(app)
     _open_session(app, turns, 390)
 
@@ -1538,6 +1577,7 @@ def test_rebuilding_waveform_after_deferred_end_clears_stale_scrub_state(
     page.mouse.move(box1["x"] + box1["width"] * 0.20, y1)
     page.mouse.down()
     expect(bars1).to_have_attribute("data-scrubbing", "true")
+    assert _played_runs(app) == [1]
     page.mouse.move(box1["x"] + box1["width"] * 0.50, y1, steps=3)
 
     page.wait_for_function(
@@ -1573,7 +1613,7 @@ def test_rebuilding_waveform_after_deferred_end_clears_stale_scrub_state(
         """() => {
             const a = document.querySelector('audio[hidden]');
             return a && a.src.includes('/turns/1/audio') && !a.seeking
-                && a.currentTime >= 0.12 && a.currentTime <= 0.36;
+                && Math.abs(a.currentTime - 0.40 * a.duration) <= 0.12;
         }""",
         timeout=8_000,
     )
@@ -1607,6 +1647,7 @@ def test_rebuilding_waveform_after_deferred_end_clears_stale_scrub_state(
     page.mouse.move(box3["x"] + box3["width"] * 0.20, y3)
     page.mouse.down()
     expect(bars3).to_have_attribute("data-scrubbing", "true")
+    assert _played_runs(app) == [3]
     page.mouse.move(box3["x"] + box3["width"] * 0.45, y3, steps=3)
     page.wait_for_function(
         "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && a.src.includes('/turns/3/audio'); }",
@@ -1639,6 +1680,7 @@ def test_rebuilding_waveform_after_deferred_end_clears_stale_scrub_state(
     page.mouse.move(box6["x"] + box6["width"] * 0.20, y6)
     page.mouse.down()
     expect(bars6).to_have_attribute("data-scrubbing", "true")
+    assert _played_runs(app) == [6]
     page.mouse.move(box6["x"] + box6["width"] * 0.45, y6, steps=3)
     page.wait_for_function(
         "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && a.src.includes('/turns/6/audio'); }",

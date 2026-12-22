@@ -2,15 +2,47 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-22 — Recall of the last two conversations
+
+A spoken introduction and an elongated verb turned a request for the last two chats into a topic search. In `test_accounts_voice_pipeline.py` inspect the model input on the first Portuguese transcription, before the session is saved, including both recent summaries and excluding a third. In `test_recall_scope.py` check the same request across languages, with an empty connection, a withheld or missing summary and a follow-up. Review which conversations reached the model even when history shows both titles.
+
+## 2026-12-21 — Returning to a conversation on a full or shared phone
+
+The old receiver saved an entire plaintext transcript before drawing a reply. A refused write hid the reply. In `test_reply_playback_during_talk.py` refuse storage before the first receipt and deliver text and audio in both orders. Verify a single visible reply, silence on reconnect and one deliberate playback. In `test_transcript_cache.py` reload, lock, switch accounts and interrupt prefetch during deletion. Inspect the stored bytes and require a fresh server match for the current conversation and the two previous ones. In `test_landing_tail.py` check the visible scroll anchor and cancel a read while changing accounts. In `test_voice_storage_retention.py` fill the queue and verify older unsent recordings survive. Check the shared-device toggle in both browser engines and measure the text itself inside the Back label.
+
 ## 2026-12-21 — Provider markup and private drafts in voice replies
 
 Only one HTTP responder removed an answer marker. Native voice deltas could reach speech, saved audio and the transcript before filtering. In `test_reply_framing.py` split each marker at every character, including the end of a private block and an unfinished draft. In `test_voice_reply_framing.py` check the speech request, played PCM, archived WAV, displayed transcript, stored words and first-word deadline. Repeat with streaming on and off. In `test_assistant_reply_history.py` reopen a contaminated turn and search for it. The original recording must be unavailable and ordinary mentions must survive.
 
+## 2026-12-21 — Consecutive recordings and abandoned reconnects
+
+In `capture_native_source_marker.mjs`, stall the reader across a release and a second press. Compare both published recordings sample for sample with the input. In `test_a_re_press_while_a_turn_is_stopping_keeps_both_whole.py`, check the transmitted audio and the retained draft across cancellation and hang-up. Abandon a reconnect on both capture paths. Watch the original track, its clones and the worker through the pending stop. Repeat with a held button and with hands-free listening enabled to verify that deliberate input survives.
+
 ## 2026-12-21 — English memories in a translated workspace
+
+The translation prompt counted every statement, including those already in the app language. In a mixed graph, compare the prompt count and provider payload with the current node and edge wording after edits and locale changes. Check both manual and automatic translation, including an all-English graph in English. Same-language statements and uncertain names must stay out of the request. Verify original text and evidence after switching back in `test_memory_translations.py` and `test_memory_translation.py`.
 
 The interface could localize labels while each new visit restored English statements. `test_memory_translations.py` and `test_review_queue.py` exercise both shells, recurring consent, quote language, errors, account changes and delayed actions. Check the actual card, graph, relationship, counts and evidence in all three languages at phone widths and on desktop. Reopen through each tab. Verify no requests without consent and no translated wording written to the graph. Change the statement and its timestamp independently before saving or forgetting it in `test_graph_api.py`.
 
 `test_memory_translation_cache.py` checks provider calls across visits, concurrent devices, changed wording and account switches. Toggle between translations and originals, reopen with automatic translation on, then opt out. Compare provider usage with the original graph and quotes. Cancel during reservation, add a storage restriction during a mixed batch, restore an archive and forget the claim. Each should leave no stale translation.
+
+## 2026-12-21 — Restoring an open conversation
+
+In `test_a_delta_read_sees_what_changed_under_it.py`, restore while a history request is in flight. Reuse an ID with changed text and remove a reply. Release the old response last and compare the rendered transcript with a fresh load. In `test_a_turn_costs_the_page_only_what_changed.py`, check out-of-order voice arrivals for both visible order and repeated scans of the whole conversation.
+
+## 2026-12-21 — Ended conversation marked Active again
+
+The first refresh hid Active, but reopening the drawer read a null end time while the server finished saving. In `test_sessions.py`, tap End on both live and idle rows, reopen twice before the write, and check the badge, End button and next send. Verify that another active row stays usable and an explicit resume wins even if history stalls. Check the stored end time separately on staging.
+
+## 2026-12-21 — Cold launch, app lock and unavailable notifications
+
+An installed launch still requested scripts and fonts over the network, and the first artwork followed the button symbols. In `test_launch_first_paint.py`, truncate the response before those symbols and verify a decoded image and moving halo. Compare a closed-process launch before and after an upgrade with network latency. Count actual transfers before PIN and check both time to artwork and time to unlock. `ui-offline-shell.test.cjs` verifies unchanged-file reuse, changed or corrupted files, failed-install cleanup, query variants, private requests and older windows.
+
+Immediate authentication let the opaque PIN dialog cover the first pulse. `test_launch_pending.py` checks visible time, protected controls and halo pixels, including a background start. Run `tests/scripts/verify_installed_launch.py` with Chrome fully closed, once already locked and once within the grace period. On Android, record an installed staging launch from the home screen. Count only the mark and wordmark together before PIN. Verify a visible rise and fall, no chat flash or private reads, and a still reduced-motion path. A desktop recording cannot verify Android’s handoff.
+
+Earlier launch checks registered the worker by hand. Start with an empty profile, stall the stylesheets and measure the halo before releasing them (`test_launch_first_paint.py`). Reopen the installed app within the unlock grace period. Verify a PIN or passkey challenge, a failed lock request and a slow return with private controls covered (`test_launch_pending.py`). Record the transition from the system icon on Android. Verify private requests wait for unlock and both preferences and history load afterward (`test_installed_private_reads_wait_for_account_and_lock`). Check keyboard focus when a second window locks an open support dialog.
+
+At 512 kbit/s the shell installation timed out while Check-ins still offered to enable push. Exercise the full install, a missing worker, a failed asset and late activation before enabling notifications (`ui-offline-shell.test.cjs`, `test_manual_update_activation.py`, `test_push_registration.py`). Verify one delivery and removal on a disposable device. Tap a notification during a delayed resume and confirm the intended conversation opens without ending the previous one in both shells (`test_a_notification_tap_reads_its_conversation.py`).
 
 ## 2026-12-21 — A remembered assertion lost its scope
 

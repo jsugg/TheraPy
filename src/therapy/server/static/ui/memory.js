@@ -30,6 +30,8 @@
       memoryChanged: "This memory changed. Reopen Memories to review the latest version.",
       pushSettings: "Settings", pushSetupFailed: "Couldn’t turn on notifications. Please try again.",
       pushPermissionGranted: "Your browser allows notifications. Turn them on here to finish setup.",
+      pushPreparing: "Preparing", pushPreparingDetail: "Getting this device ready for notifications…",
+      pushDeviceUnavailable: "This device isn’t ready for notifications. Check again to retry setup.",
       pushServerUnavailable: "Push notifications are unavailable on this server. You’ll see check-ins when you open the app.",
       translateMemories: "Translate memories", memoryOriginals: "Show originals",
       translationCount_one: "Translate {count} item?", translationCount_other: "Translate {count} items?",
@@ -52,6 +54,8 @@
       memoryChanged: "Esta memória mudou. Reabra Memórias para ver a versão atual.",
       pushSettings: "Ajustes", pushSetupFailed: "Não foi possível ativar as notificações. Tente de novo.",
       pushPermissionGranted: "O navegador permite notificações. Ative-as aqui para concluir a configuração.",
+      pushPreparing: "Preparando", pushPreparingDetail: "Preparando este dispositivo para receber notificações…",
+      pushDeviceUnavailable: "Este dispositivo ainda não está pronto para receber notificações. Toque em Verificar de novo.",
       pushServerUnavailable: "As notificações estão indisponíveis neste servidor. Você verá os check-ins ao abrir o app.",
       translateMemories: "Traduzir memórias", memoryOriginals: "Ver originais",
       translationCount_one: "Traduzir {count} item?", translationCount_other: "Traduzir {count} itens?",
@@ -74,6 +78,8 @@
       memoryChanged: "Este recuerdo cambió. Vuelve a abrir Recuerdos para ver la versión actual.",
       pushSettings: "Ajustes", pushSetupFailed: "No se pudieron activar las notificaciones. Inténtalo de nuevo.",
       pushPermissionGranted: "Tu navegador permite las notificaciones. Actívalas aquí para terminar la configuración.",
+      pushPreparing: "Preparando", pushPreparingDetail: "Preparando este dispositivo para recibir notificaciones…",
+      pushDeviceUnavailable: "Este dispositivo aún no está listo para recibir notificaciones. Pulsa Comprobar de nuevo.",
       pushServerUnavailable: "Las notificaciones no están disponibles en este servidor. Verás los mensajes de seguimiento al abrir la app.",
       translateMemories: "Traducir recuerdos", memoryOriginals: "Ver originales",
       translationCount_one: "¿Traducir {count} elemento?", translationCount_other: "¿Traducir {count} elementos?",
@@ -119,7 +125,8 @@
   function decorate(item, claim) {
     item.querySelector(".claim-translation, .claim-evidence")?.remove();
     const translated = view?.show && view.translations.has(claim);
-    const excerpt = view?.failed && claim.quotes?.find(q => q.text && (!q.source_state || q.source_state === "active"));
+    const excerpt = view?.failed && view.eligible.has(claim)
+      && claim.quotes?.find(q => q.text && (!q.source_state || q.source_state === "active"));
     if (!translated && !excerpt) return;
     const label = document.createElement(translated ? "small" : "blockquote");
     label.className = translated ? "claim-translation" : "claim-evidence";
@@ -188,7 +195,7 @@
     toggle.disabled = false;
     toggle.textContent = I18n.t(show ? "memoryOriginals" : "translateMemories");
     status.textContent = message ? I18n.t(message) : "";
-    if (show && view.translations.size < view.claims.size) {
+    if (show && view.translations.size < view.eligible.size) {
       const notice = I18n.t("protectedMemories");
       status.textContent = view.translations.size ? status.textContent + " " + notice : notice;
     }
@@ -232,15 +239,18 @@
     const claims = new Map();
     for (const node of payload.nodes) claims.set("node:" + node.id, node);
     for (const edge of payload.edges) claims.set("edge:" + edge.id, edge);
-    view = { payload, api, draw, relationship, claims, show: false };
+    const language = I18n.locale();
+    const eligible = new Set([...claims.values()].filter(claim =>
+      ["en", "es", "pt"].includes(claim.statement_language) && claim.statement_language !== language));
+    view = { payload, api, draw, relationship, claims, eligible, show: false };
     toggle.textContent = I18n.t("translateMemories");
     toggle.disabled = false;
     status.textContent = "";
     const key = visitKey();
     stop.textContent = I18n.t("stopVisits");
     stop.hidden = !enabled(key);
-    controls.hidden = !claims.size && stop.hidden;
-    toggle.hidden = !claims.size;
+    controls.hidden = !eligible.size && stop.hidden;
+    toggle.hidden = !eligible.size;
     view.opening = opening;
     translateVisit();
   }
@@ -249,12 +259,12 @@
     if (!view?.opening || document.getElementById("model-workspace").hidden
         || document.getElementById("memory-panel-memories").hidden) return;
     view.opening = false;
-    if (view.claims.size && enabled(visitKey())) void translate(true);
+    if (view.eligible.size && enabled(visitKey())) void translate(true);
   }
 
   async function translate(automatic = false) {
     const active = view;
-    if (!active) return;
+    if (!active?.eligible.size) return;
     if (active.translations) {
       display(!active.show, active.show ? "" : "translatedMemories");
       return;
@@ -268,7 +278,7 @@
         id: "visits", label: I18n.t("translateVisits"), description: I18n.t("visitsNotice"),
       });
       const choice = await Sheet.open({
-        title: I18n.plural("translationCount", active.claims.size), subtitle: I18n.t("translateNotice"),
+        title: I18n.plural("translationCount", active.eligible.size), subtitle: I18n.t("translateNotice"),
         options, cancelLabel: I18n.t("cancel"),
       });
       if (active !== view || toggle.disabled || key !== visitKey()) return;
@@ -285,7 +295,7 @@
     toggle.disabled = true;
     toggle.textContent = I18n.t("translatingMemories");
     const translations = new Map();
-    const items = [...active.claims].map(([key, claim]) => ({
+    const items = [...active.claims].filter(([, claim]) => active.eligible.has(claim)).map(([key, claim]) => ({
       kind: key.split(":")[0], id: Number(claim.id), statement: claim.statement,
     }));
     try {
@@ -359,6 +369,7 @@
     const PUSH_STATE_KEYS = {
       on: "pushStateOn", off: "pushStateOff", blocked: "pushStateBlocked",
       unsupported: "pushStateUnavailable", server: "pushStateUnavailable",
+      device: "pushStateUnavailable", preparing: "pushPreparing",
       "home-screen": "pushStateHomeScreen", unknown: "pushSettings",
     };
     const unavailable = {
@@ -366,6 +377,8 @@
       unsupported: ["pushUnavailable", "pushUnsupportedConsequence"],
       "home-screen": ["pushAddToHomeScreen", "pushHomeScreenConsequence"],
       server: ["pushStateUnavailable", "pushServerUnavailable"],
+      device: ["pushStateUnavailable", "pushDeviceUnavailable"],
+      preparing: ["pushPreparing", "pushPreparingDetail"],
     };
     let state = "unknown";
     let prepared = null;
@@ -399,9 +412,9 @@
       label(caption, message || (chrome ? "pushHomeScreenChromeConsequence" : granted ? "pushPermissionGranted" : info));
       label(button, action);
       button.disabled = state !== "off";
-      button.hidden = state === "server";
+      button.hidden = state === "server" || state === "device" || state === "preparing";
       remove.hidden = state !== "on";
-      recheck.hidden = state !== "blocked" && state !== "server";
+      recheck.hidden = state !== "blocked" && state !== "server" && state !== "device";
       recheck.disabled = false;
     }
 
@@ -421,10 +434,25 @@
         ]);
         const applicationServerKey = urlBase64ToUint8Array(key.public_key);
         if (applicationServerKey.length !== 65 || applicationServerKey[0] !== 4) throw new Error();
-        const subscription = await registration?.pushManager.getSubscription();
         if (revision !== current) return;
-        prepared = { registration, applicationServerKey };
-        paint(browserProblem() || (subscription ? "on" : "off"));
+        async function prepare(worker) {
+          try {
+            if (!worker) worker = await window.AppUpdate.ensureRegistration();
+            const subscription = await worker.pushManager.getSubscription();
+            if (revision !== current) return;
+            prepared = { registration: worker, applicationServerKey };
+            paint(browserProblem() || (subscription ? "on" : "off"));
+          } catch {
+            if (revision === current) paint(browserProblem() || "device");
+          }
+        }
+        if (registration?.pushManager && registration.active?.state === "activated") {
+          await prepare(registration);
+        } else {
+          // Don't hold up the check-in schedule while the app shell installs.
+          paint("preparing");
+          void prepare();
+        }
       } catch {
         if (revision === current) paint(browserProblem() || "server");
       }
@@ -438,7 +466,6 @@
       saving = button.disabled = true;
       let subscription;
       try {
-        if (!registration?.pushManager) return paint("server", "pushSetupFailed");
         const permission = Notification.permission === "granted"
           ? "granted" : await Notification.requestPermission();
         if (current !== revision) return;
@@ -465,6 +492,9 @@
     });
 
     recheck.addEventListener("click", renderPushState);
+    navigator.serviceWorker?.addEventListener("controllerchange", () => {
+      if (state === "device") void renderPushState();
+    });
     document.addEventListener("therapy:account-changed", () => {
       ++revision;
       prepared = null;
@@ -526,7 +556,8 @@
       try {
         localStorage.removeItem(key);
         stop.hidden = true;
-        toggle.focus();
+        controls.hidden = toggle.hidden;
+        if (!toggle.hidden) toggle.focus();
       } catch {
         status.textContent = I18n.t("preferenceFailed");
       }

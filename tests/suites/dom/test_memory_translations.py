@@ -13,11 +13,12 @@ from tests.suites.dom.test_holiday_portraits import dom_browser as dom_browser
 pytestmark = pytest.mark.dom
 _TRANSLATE = "/api/graph/translations"
 _ORIGINAL = "I restore clocks."
+_PORTUGUESE = "Eu restauro relógios."
 _BUTTON = "#memory-translate"
 
 
 def _claim(number: int, **fields: object) -> dict[str, object]:
-    return {"id": number, "status": "proposed", "source": "conversation", "type": "goal",
+    return {"id": number, "statement_language": "en", "status": "proposed", "source": "conversation", "type": "goal",
             "last_seen": "2026-12-15T10:00", **fields}
 
 
@@ -35,15 +36,18 @@ def _stub(
     app.api["/api/sessions"] = {"sessions": []}
 
 
-def _show(app: AppHarness, locale: str = "pt", width: int = 360) -> None:
+def _show(app: AppHarness, locale: str = "pt", width: int = 360) -> str:
     app.page.set_viewport_size({"width": width, "height": 820})
     app.page.evaluate("lang => I18n.setLocale(lang)", locale)
-    _stub(app, nodes=[_claim(7, status="observation", statement=_ORIGINAL)])
+    original, language = (_PORTUGUESE, "pt") if locale == "en" else (_ORIGINAL, "en")
+    _stub(app, nodes=[_claim(7, status="observation", statement=original, statement_language=language)])
     app.page.evaluate("() => setWorkspaceVisible(true)")
-    expect(app.page.locator("#model-nodes .claim-statement")).to_have_text(_ORIGINAL)
+    expect(app.page.locator("#model-nodes .claim-statement")).to_have_text(original)
+    return original
 
 
 def _request(app: AppHarness) -> None:
+    expect(app.page.locator("#model-nodes")).not_to_have_attribute("aria-busy", "true", timeout=1800)
     app.page.locator(_BUTTON).click(timeout=1800)
     app.page.locator('.sheet.show .opt[data-id="translate"]').click()
 
@@ -52,10 +56,56 @@ def _result(text: str) -> dict[str, object]:
     return {"revision": "opaque-v1", "translations": [{"kind": "node", "id": 7, "statement": text}]}
 
 
+def test_matching_and_unknown_memories_never_offer_or_auto_translate(app: AppHarness) -> None:
+    page = app.page
+    page.evaluate("""() => {
+      window.TherapyAccountGate = {settled:true,accountId:'owner-7'};
+      localStorage.setItem("memory.translateVisits:owner-7:en", "1");
+    }""")
+    _stub(app, nodes=[
+        _claim(7, statement=_ORIGINAL, statement_language="en", quotes=[{"text": "Relojes", "language": "es"}]),
+        _claim(8, statement="Ana", statement_language="und"),
+    ])
+    sent: list[Request] = []
+    page.on("request", lambda req: sent.append(req) if req.url.endswith(_TRANSLATE) else None)
+    page.evaluate("() => setWorkspaceVisible(true)")
+    expect(page.locator("#model-nodes .claim-statement")).to_have_text([_ORIGINAL, "Ana"])
+    expect(page.locator(_BUTTON)).to_be_hidden(timeout=1000)
+    page.locator("#memory-stop-translation").click()
+    expect(page.locator(".memory-translation")).to_be_hidden()
+    page.evaluate("() => I18n.setLocale('pt')")
+    expect(page.locator(_BUTTON)).to_be_visible()
+    page.evaluate("() => I18n.setLocale('en')")
+    expect(page.locator(_BUTTON)).to_be_hidden()
+    assert not sent
+
+
+def test_mixed_memories_count_and_send_only_foreign_statements(app: AppHarness) -> None:
+    page = app.page
+    edge = {"kind": "edge", "id": 7, "statement": "Pintar me ajuda a descansar."}
+    _stub(app, nodes=[_claim(7, statement=_ORIGINAL, statement_language="en"),
+                      _claim(8, statement="Rest", statement_language="en")],
+          edges=[_claim(7, type="supports", src=7, dst=8, statement=edge["statement"], statement_language="pt")])
+    app.api[_TRANSLATE] = {"revision": "opaque-v1", "translations": [
+        {**edge, "statement": "Painting helps me rest."},
+    ]}
+    page.evaluate("() => setWorkspaceVisible(true)")
+    page.locator(_BUTTON).click()
+    expect(page.locator(".sheet.show")).to_contain_text("Translate 1 item", timeout=1000)
+    with page.expect_request("**" + _TRANSLATE) as sent:
+        page.locator('.sheet.show .opt[data-id="translate"]').click()
+    assert sent.value.post_data_json == {"language": "en", "items": [edge]}
+    expect(page.locator("#model-edges .claim-statement")).to_have_text("Painting helps me rest.")
+    expect(page.locator("#model-nodes .claim-translation")).to_have_count(0)
+    expect(page.locator("#memory-translation-status")).not_to_contain_text("Protected")
+    page.locator(_BUTTON).click()
+    expect(page.locator("#model-edges .claim-statement")).to_have_text(str(edge["statement"]))
+
+
 @pytest.mark.parametrize(("locale", "width", "action", "originals", "cache", "warning", "translated"), [
     ("pt", 320, "Traduzir memórias", "Ver originais", "salvas na sua conta", "créditos", "Eu restauro relógios."),
     ("es", 414, "Traducir recuerdos", "Ver originales", "guardan en tu cuenta", "créditos", "Restauro relojes."),
-    ("en", 1280, "Translate memories", "Show originals", "saved to your account", "credits", "I repair clocks."),
+    ("en", 1280, "Translate memories", "Show originals", "saved to your account", "credits", _ORIGINAL),
 ])
 def test_translation_is_explicit_and_reversible(
     app: AppHarness, locale: str, width: int, action: str, originals: str, cache: str, warning: str, translated: str,
@@ -64,7 +114,7 @@ def test_translation_is_explicit_and_reversible(
     page.evaluate("() => {window.TherapyAccountGate = {settled:true,accountId:'owner-7'};}")
     sent: list[Request] = []
     page.on("request", lambda req: sent.append(req) if req.url.endswith(_TRANSLATE) else None)
-    _show(app, locale, width)
+    original = _show(app, locale, width)
     app.api[_TRANSLATE] = _result(translated)
     button = page.locator(_BUTTON)
     expect(button).to_have_text(action, timeout=1800)
@@ -91,11 +141,11 @@ def test_translation_is_explicit_and_reversible(
     assert button.evaluate(fits)
     assert sent[0].method == "POST"
     assert sent[0].post_data_json == {
-        "language": locale, "items": [{"kind": "node", "id": 7, "statement": _ORIGINAL}],
+        "language": locale, "items": [{"kind": "node", "id": 7, "statement": original}],
     }
     expect(page.locator("#memory-translation-status")).not_to_be_empty()
     button.click()
-    expect(statement).to_have_text(_ORIGINAL)
+    expect(statement).to_have_text(original)
     expect(button).to_have_text(action)
     button.click()
     expect(statement).to_have_text(translated)
@@ -103,7 +153,7 @@ def test_translation_is_explicit_and_reversible(
     page.evaluate("() => {setWorkspaceVisible(false); setWorkspaceVisible(true);}")
     expect(button).to_be_visible()
     expect(page.locator("#memory-stop-translation")).to_be_hidden()
-    expect(statement).to_have_text(_ORIGINAL)
+    expect(statement).to_have_text(original)
     expect(button).to_have_text(action)
     assert len(sent) == 1
 
@@ -184,14 +234,16 @@ def test_protected_originals_have_no_translation_label(
 ) -> None:
     page = app.page
     page.evaluate("lang => I18n.setLocale(lang)", locale)
-    _stub(app, nodes=[_claim(7, statement=_ORIGINAL), _claim(8, statement="Rest")])
+    original, rest, language = (_PORTUGUESE, "Eu descanso.", "pt") if locale == "en" else (_ORIGINAL, "Rest", "en")
+    _stub(app, nodes=[_claim(7, statement=original, statement_language=language),
+                      _claim(8, statement=rest, statement_language=language)])
     app.api["/api/graph"]["pending_insights"] = [
-        {"id": "i1", "state": "queued", "claim_kind": "node", "claim_id": 7, "statement_snapshot": _ORIGINAL},
+        {"id": "i1", "state": "queued", "claim_kind": "node", "claim_id": 7, "statement_snapshot": original},
     ]
     app.api[_TRANSLATE] = {"revision": "opaque-v1", "translations": [
-        {"kind": "node", "id": 7, "statement": _ORIGINAL, "original": True},
+        {"kind": "node", "id": 7, "statement": original, "original": True},
         {"kind": "node", "id": 8, "statement": translated} if translated else
-        {"kind": "node", "id": 8, "statement": "Rest", "original": True},
+        {"kind": "node", "id": 8, "statement": rest, "original": True},
     ]}
     sent: list[Request] = []
     page.on("request", lambda req: sent.append(req) if req.url.endswith(_TRANSLATE) else None)
@@ -201,7 +253,7 @@ def test_protected_originals_have_no_translation_label(
     action = button.inner_text()
     _request(app)
     expect(button).to_have_text(originals)
-    expect(page.locator("#model-nodes .claim-statement")).to_have_text([_ORIGINAL, translated or "Rest"])
+    expect(page.locator("#model-nodes .claim-statement")).to_have_text([original, translated or rest])
     expect(page.locator("#model-nodes .claim-translation")).to_have_count(int(bool(translated)), timeout=1300)
     expect(page.locator("#pending-insights .claim-translation")).to_be_hidden()
     expect(status).to_contain_text(notice)
@@ -215,11 +267,11 @@ def test_protected_originals_have_no_translation_label(
     button.click()
     expect(status).to_be_empty()
     expect(button).to_have_text(action)
-    expect(page.locator("#model-nodes .claim-statement")).to_have_text([_ORIGINAL, "Rest"])
+    expect(page.locator("#model-nodes .claim-statement")).to_have_text([original, rest])
     button.click()
     expect(status).to_contain_text(notice)
     expect(button).to_have_text(originals)
-    expect(page.locator("#model-nodes .claim-statement")).to_have_text([_ORIGINAL, translated or "Rest"])
+    expect(page.locator("#model-nodes .claim-statement")).to_have_text([original, translated or rest])
     assert len(sent) == 1
 
 
@@ -228,6 +280,7 @@ def test_protected_originals_have_no_translation_label(
 ])
 def test_invalid_protected_original_rejects_whole_batch(app: AppHarness, invalid: dict[str, object]) -> None:
     page = app.page
+    app.page.evaluate("() => I18n.setLocale('pt')")
     _stub(app, nodes=[_claim(8, statement="Rest"), _claim(7, statement=_ORIGINAL)])
     app.api[_TRANSLATE] = {"revision": "opaque-v1", "translations": [
         {"kind": "node", "id": 8, "statement": "Descanso"},
@@ -235,12 +288,13 @@ def test_invalid_protected_original_rejects_whole_batch(app: AppHarness, invalid
     ]}
     page.evaluate("() => setWorkspaceVisible(true)")
     _request(app)
-    expect(page.locator("#memory-translation-status")).to_contain_text("Couldn’t translate", timeout=1800)
+    expect(page.locator("#memory-translation-status")).to_contain_text("Não foi possível traduzir", timeout=1800)
     expect(page.locator("#model-nodes .claim-statement")).to_have_text(["Rest", _ORIGINAL])
     expect(page.locator("#model-nodes .claim-translation")).to_have_count(0)
 
 
 def test_queue_and_relationship_use_the_same_translations_as_the_list(app: AppHarness) -> None:
+    app.page.evaluate("() => I18n.setLocale('pt')")
     _stub(app, nodes=[_claim(7, statement="Painting"), _claim(8, statement="Rest")],
           edges=[_claim(7, type="supports", src=7, dst=8, statement="Painting helps me rest")])
     app.api["/api/graph"]["pending_insights"] = [
@@ -310,6 +364,7 @@ def test_invalid_translation_revision_discards_every_batch(
 ) -> None:
     page = app.page
     originals = [f"Original {i}" for i in range(1, 12)]
+    app.page.evaluate("() => I18n.setLocale('pt')")
     _stub(app, nodes=[_claim(i, statement=text) for i, text in enumerate(originals, 1)])
     page.evaluate("() => setWorkspaceVisible(true)")
     sent: list[Request] = []
@@ -326,7 +381,7 @@ def test_invalid_translation_revision_discards_every_batch(
     app.answer_held(_TRANSLATE, {**first, "translations": [
         {"kind": "node", "id": i, "statement": f"Translated {i}"} for i in range(1, 11)
     ]})
-    expect(page.locator("#memory-translation-status")).to_contain_text("Couldn’t translate", timeout=1800)
+    expect(page.locator("#memory-translation-status")).to_contain_text("Não foi possível traduzir", timeout=1800)
     expect(page.locator("#model-nodes .claim-statement")).to_have_text(originals)
     assert len(sent) == (2 if first.get("revision") == "opaque-v1" else 1)
     page.locator(_BUTTON).click()
@@ -345,6 +400,7 @@ def test_memory_quote_language_date_and_recovery(
     page.set_viewport_size({"width": width, "height": 840})
     source = {"language": language, "observed_at": "2026-01-20T12:00:00Z"}
     node = _claim(7, statement=_ORIGINAL, quotes=[{**source, "text": quote}])
+    app.page.evaluate("() => I18n.setLocale('pt')")
     _stub(app, nodes=[node])
     app.api["/api/graph/nodes/7"] = {
         "node": node, "lifecycle": [],

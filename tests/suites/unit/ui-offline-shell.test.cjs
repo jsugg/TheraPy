@@ -40,7 +40,7 @@ function worker(options = {}) {
     return url.pathname + url.search;
   };
   vm.runInNewContext((options.source ?? source).replace(`const CACHE = "${cacheName}"`, `const CACHE = "${current}"`), {
-    URL, URLSearchParams, AbortSignal, Response, crypto: webcrypto,
+    URL, URLSearchParams, Headers, AbortSignal: options.AbortSignal ?? AbortSignal, Response, crypto: webcrypto,
     setTimeout: (callback) => timers.push(callback),
     fetch: options.fetch ?? (async () => asset("shell", version)),
     caches: {
@@ -118,6 +118,49 @@ test("a cold service-worker install caches every UI script the page loads", asyn
   await probe.event("install");
   assert.ok(uiScripts.length > 0, "the page must declare UI scripts");
   assert.deepEqual(uiScripts.filter((url) => !probe.active.has(url)), []);
+});
+
+test("a phone can install the whole shell over a 384 kbit/s link without expiring queued assets", async () => {
+  let now = 0, pending = 0, peak = 0;
+  const probe = worker({
+    windows: [1],
+    AbortSignal: { timeout: ms => {
+      assert.ok(ms > 0 && ms <= 60000, "a stalled install fetch must still time out");
+      return { deadline: now + ms };
+    } },
+    fetch: async (url, { signal }) => {
+      peak = Math.max(peak, ++pending);
+      // Share one FIFO link. Make elapsed time depend on the shipped files, not CPU speed.
+      await new Promise(setImmediate);
+      const bytes = fs.readFileSync(path.join(staticDir, url === "/" ? "index.html" : url));
+      now += Math.ceil(bytes.length / 48);
+      pending--;
+      assert.ok(signal.deadline >= now, `${url} expired at ${signal.deadline}ms before delivery at ${now}ms`);
+      return asset(bytes);
+    },
+  });
+  await probe.event("install");
+  assert.ok(now > 60000, "the fixture must outlast a single install-wide deadline");
+  assert.ok(peak > 1 && peak <= 4, `peak simultaneous downloads: ${peak}`);
+  assert.ok(probe.active.has("/ui/account-gate.js"));
+  assert.deepEqual(uiScripts.filter(url => !probe.active.has(url)), []);
+  assert.ok(probe.messages.some(([, data]) => data.event?.outcome === "installed"));
+});
+
+test("a refused precache stops scheduling downloads and never activates a partial shell", async () => {
+  const calls = [];
+  const probe = worker({ windows: [1], fetch: async url => {
+    calls.push(url);
+    if (url === "/") return asset("denied", manifest, 403);
+    await new Promise(setImmediate);
+    return asset();
+  } });
+  await assert.rejects(probe.event("install"), /manifest/i);
+  await new Promise(setImmediate);
+  assert.ok(calls.length <= 4, `started ${calls.length} downloads on a refused install`);
+  assert.equal(probe.active.has("/"), false);
+  assert.equal(probe.skips, 0);
+  assert.deepEqual(probe.messages.map(([, data]) => data.event.outcome), ["failed"]);
 });
 
 test("service worker passes /api audio range requests straight through without intercepting", () => {
@@ -421,4 +464,178 @@ test("a slow navigation body must stream before the cache write finishes on an o
   }
   await Promise.all(pending);
   assert.equal(createHash("sha256").update(await probe.active.get("/").text()).digest("hex"), homeDigest);
+});
+
+test("release-pinned startup scripts and fonts need no network after install", async () => {
+  const version = "a".repeat(64);
+  const paths = ["/ui/account-gate.js", "/ui/fonts/newsreader-latin.woff2",
+    "/capture-v62/bootstrap.js", "/static/extension/ui.js", "/app.js", ...uiScripts];
+  const digests = Object.fromEntries(paths.map(path => [path, createHash("sha256").update(path).digest("hex")]));
+  const requests = [];
+  const probe = worker({
+    version, source: source.replace("const ASSET_DIGESTS = null;", "const ASSET_DIGESTS = " + JSON.stringify(digests) + ";"),
+    fetch: async request => { requests.push(request.url); return asset("network", version); },
+  });
+  const alias = "/_shell/" + version;
+  for (const path of paths) {
+    probe.active.set(path, asset(path, version));
+    assert.equal(await (await probe.request(alias + path, "no-cors")).text(), path);
+  }
+  assert.deepEqual(requests, []);
+  const gate = "/ui/account-gate.js";
+  for (const invalid of [asset("other", "previous"), asset("denied", version, 403), asset("changed", version), null]) {
+    probe.active.set(gate, invalid);
+    assert.equal(await (await probe.request(alias + gate, "no-cors")).text(), "network");
+  }
+  assert.equal(await (await probe.request("/?invite=123")).text(), "network");
+  assert.equal(requests.length, 5);
+  assert.equal(probe.request("/api/auth/me", "cors"), undefined);
+});
+
+test("an update downloads only missing, changed or damaged files and preserves the running release", async () => {
+  const version = "a".repeat(64);
+  const old = "b".repeat(64);
+  const paths = ["/", "/app.js", "/styles.css", "/icon.svg", "/avatars/luna/portrait.webp", "/ui/account-gate.js"];
+  const digests = Object.fromEntries(paths.map(path => [path, createHash("sha256").update(path).digest("hex")]));
+  const previous = new Map(paths.map(path => [path, asset(path, old)]));
+  previous.delete("/icon.svg");
+  previous.set("/", asset("old document", old));
+  previous.set("/app.js", asset("damaged", old));
+  const calls = [];
+  const probe = worker({
+    version, windows: [1], stores: new Map([["therapy-shell-" + old, previous]]),
+    source: source.replace(/const SHELL = \[[\s\S]*?\];/, "const SHELL = " + JSON.stringify(paths.slice(0, -1)) + ";")
+      .replace(/const OPTIONAL_SHELL = .*;/, 'const OPTIONAL_SHELL = ["/ui/account-gate.js", "/ui/removed.js"];')
+      .replace("const ASSET_DIGESTS = null;", "const ASSET_DIGESTS = " + JSON.stringify(digests) + ";"),
+    fetch: async path => { calls.push(path); return asset(path, version, path === "/ui/removed.js" ? 404 : 200); },
+  });
+  await probe.event("install");
+  assert.deepEqual(calls.sort(), ["/", "/app.js", "/icon.svg"]);
+  for (const path of paths) {
+    assert.equal(probe.active.get(path).headers.get(HEADER), version);
+    assert.equal(await probe.active.get(path).clone().text(), path);
+  }
+  assert.equal(previous.get("/styles.css").headers.get(HEADER), old);
+  assert.equal(await previous.get("/app.js").text(), "damaged");
+  assert.equal(probe.active.has("/ui/removed.js"), false);
+  assert.equal(probe.skips, 0);
+});
+
+test("a failed update drops its partial cache without touching the installed release", async () => {
+  const version = "c".repeat(64);
+  const old = "therapy-shell-" + "d".repeat(64);
+  const stores = new Map([[old, new Map([["/", asset("installed", old.slice("therapy-shell-".length))]])]]);
+  const probe = worker({
+    version, stores, windows: [1],
+    fetch: async url => {
+      if (url === "/styles.css") return asset("full", version, 503);
+      await new Promise(setImmediate);
+      return asset("fresh", version);
+    },
+  });
+  stores.delete("therapy-shell-" + version);
+  await assert.rejects(probe.event("install"), /manifest/i);
+  assert.deepEqual([...stores.keys()], [old]);
+  assert.equal(await stores.get(old).get("/").text(), "installed");
+});
+
+test("navigation and query variants cannot grow the public cache or corrupt a verified entry", async () => {
+  const probe = worker({ source: pinned, fetch: async () => asset("variant") });
+  probe.active.set("/", asset(html));
+  for (const url of ["/?invite=a", "/?invite=b", "/?return_to=somewhere", "/other"]) {
+    assert.equal(await (await probe.request(url)).text(), "variant");
+  }
+  assert.deepEqual([...probe.active.keys()], ["/"]);
+  assert.equal(await probe.active.get("/").text(), html);
+});
+
+test("old windows retain their own release but not every intermediate release", async () => {
+  const old = "therapy-shell-" + "a".repeat(64);
+  const middle = "therapy-shell-" + "b".repeat(64);
+  const current = "therapy-shell-" + manifest;
+  const stores = new Map([[old, new Map()], [middle, new Map()], ["not-therapy", new Map()]]);
+  const probe = worker({ stores, windows: [1, 2] });
+  const hello = (id, pageVersion) => probe.event("message", {data: {type: "sw_version", pageVersion}, source: {id}});
+  await probe.event("activate");
+  await hello(1, current);
+  assert.ok(stores.has(middle), "unknown window still protected");
+  await hello(2, "");
+  assert.ok(stores.has(old), "a missing shell version cannot authorize eviction");
+  await hello(2, old);
+  assert.deepEqual([...stores.keys()], [old, "not-therapy", current]);
+  probe.windows.pop();
+  await hello(1, current);
+  assert.deepEqual([...stores.keys()], ["not-therapy", current]);
+});
+
+test("a replacement waiting worker identifies its own cache before the controller prunes", async () => {
+  const active = "therapy-shell-" + manifest;
+  const superseded = "therapy-shell-" + "a".repeat(64);
+  const version = "b".repeat(64);
+  const current = "therapy-shell-" + version;
+  const stores = new Map([[active, new Map()], [superseded, new Map()], [current, new Map()]]);
+  const waiting = {};
+  const registration = { waiting };
+  const probe = worker({ windows: [1], stores, registration });
+  await probe.event("message", { data: { type: "sw_version", pageVersion: active }, source: { id: 1 } });
+  const deliver = (source, data) => probe.event("message", { data, source });
+  let notice;
+  const next = worker({ version, stores, registration: { waiting, active: {postMessage(data) {notice = data;}}} });
+  await next.event("message", { data: { type: "sw_version" }, source: {id: 1} });
+  assert.equal(notice?.version, current);
+  await deliver({id: 1}, notice);
+  assert.ok(stores.has(superseded), "a window does not identify the waiting release");
+  registration.installing = {};
+  await deliver(waiting, notice);
+  assert.ok(stores.has(superseded), "a successor may be reusing this release");
+  registration.installing = null;
+  await deliver(waiting, notice);
+  assert.deepEqual([...stores.keys()], [active, current]);
+});
+
+const vadCache = "therapy-vendor-vad-v1";
+const model = "/vendor/vad/model.onnx";
+const vadSource = source.replace("const ASSET_DIGESTS = null;", "const ASSET_DIGESTS = " +
+  JSON.stringify({[model]: createHash("sha256").update("voice").digest("hex")}) + ";");
+
+test("retire obsolete voice models and reclaim the optional download only when idle", async () => {
+  const retired = "therapy-vendor-vad-v0";
+  const stores = new Map([[retired, new Map()], [vadCache, new Map()], ["therapy-shell-" + manifest, new Map()]]);
+  const probe = worker({windows: [1, 2], stores, source: vadSource});
+  const trim = () => probe.event("message", {data: {type: "trim_public_cache"}, source: {id: 1}});
+  await probe.event("activate");
+  for (const id of [1, 2]) {
+    await probe.event("message", {data: {type: "sw_version", pageVersion: "therapy-shell-" + manifest}, source: {id}});
+  }
+  assert.equal(stores.has(retired), false);
+  await trim();
+  assert.ok(stores.has(vadCache), "other window may be recording");
+  probe.windows.pop();
+  await trim();
+  assert.deepEqual([...stores.keys()], ["therapy-shell-" + manifest]);
+});
+
+test("a corrupt or unlisted VAD file never enters the voice runtime cache", async () => {
+  const cache = new Map([[model, asset("corrupt")]]);
+  const probe = worker({stores: new Map([[vadCache, cache]]), source: vadSource, fetch: async () => asset("voice")});
+  assert.equal(await (await probe.request(model + "?version=1", "cors")).text(), "voice");
+  assert.equal(await cache.get(model).clone().text(), "voice");
+  assert.equal(probe.request("/vendor/vad/unused.onnx", "cors"), undefined);
+  assert.deepEqual([...cache.keys()], [model]);
+  const bad = worker({source: vadSource, fetch: async () => asset("damaged")});
+  assert.equal((await bad.request(model, "cors")).status, 503);
+  assert.equal(bad.stores.get(vadCache).size, 0);
+});
+
+test("VAD remains usable when cache storage is full and pressure during download is harmless", async () => {
+  const cache = new Map();
+  const stores = new Map([[vadCache, cache]]);
+  cache.set = () => { throw new Error("QuotaExceededError"); };
+  const probe = worker({stores, windows: [1], source: vadSource, fetch: async () => {
+    await probe.event("message", {data: {type: "trim_public_cache"}, source: {id: 1}});
+    return asset("voice");
+  }});
+  assert.equal(await (await probe.request(model, "cors")).text(), "voice");
+  assert.ok(stores.has(vadCache));
+  assert.equal(cache.size, 0);
 });

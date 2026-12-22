@@ -229,6 +229,7 @@ def _fake_push_subscription(app: AppHarness, *, subscribed: bool) -> None:
     app.page.evaluate(
         """(subscribed) => {
             navigator.serviceWorker.getRegistration = async () => ({
+                active: { state: "activated" },
                 pushManager: {
                     getSubscription: async () =>
                         subscribed ? { endpoint: "https://example.test/x" } : null,
@@ -325,6 +326,7 @@ def test_turn_off_deletes_the_subscription_and_says_push_is_off(
             const subscription = { endpoint, unsubscribe: async () => {
                 window.__subscribed = false; return true; } };
             navigator.serviceWorker.getRegistration = async () => ({
+                active: { state: "activated" },
                 pushManager: { getSubscription: async () => (window.__subscribed ? subscription : null) },
             });
         }""",

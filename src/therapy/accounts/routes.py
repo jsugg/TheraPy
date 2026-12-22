@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import hmac
 import logging
 import os
 import re
 import secrets
+import sqlite3
 import threading
 from collections.abc import Awaitable, Callable
+from contextlib import closing
 from datetime import UTC, datetime
 from functools import cache
+from pathlib import Path
 from typing import Annotated, Final
 from urllib.parse import urlsplit
 
@@ -46,6 +50,7 @@ from therapy.accounts.unlock import (
     verify_assertion,
     verify_registration,
 )
+from therapy.database import database_path, owner_generation
 from therapy.extensions import SessionTransition, get_extensions
 from therapy.server import limits
 
@@ -216,12 +221,42 @@ def _signed_in() -> SignedIn:
     return account
 
 
+def _generation(account: SignedIn) -> str:
+    directory = account.data_dir or Path(os.environ.get("THERAPY_DATA_DIR", "data"))
+    path = database_path(directory)
+    if not path.is_file():
+        return "original"
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        return owner_generation(db)
+
+
+@router.get("/transcript-cache")
+def transcript_cache(request: Request) -> JSONResponse:
+    account = _signed_in()
+    installation = get_installation_id(request)
+    event = SessionTransition(installation_id=installation, account_id=account.account_id,
+                              session_id=account.session_id)
+    headers = {"cache-control": "private, no-store"}
+    if account.locked or not any(catalog_for().unlock_methods(account.account_id)) or any(
+        extension.personal_device is None or not extension.personal_device(event)
+        for extension in get_extensions()
+    ):
+        return JSONResponse({"key": None}, headers=headers)
+    generation = _generation(account)
+    # A new sign-in, account, installation or archive cannot decrypt an earlier tail.
+    binding = "\0".join(("therapy-transcript-v1", account.account_id, installation or "", generation))
+    key = hmac.digest(request.cookies[SESSION_COOKIE].encode(), binding.encode(), "sha256")
+    return JSONResponse({"key": b64url(key), "owner_generation": generation,
+                         "account_id": account.account_id}, headers=headers)
+
+
 def _me_body(account: SignedIn, *, locked: bool) -> dict[str, object]:
     pin_set, passkeys = catalog_for().unlock_methods(account.account_id)
     return {
         "mode": "required",
         "signed_in": True,
         "account_id": account.account_id,
+        "owner_generation": _generation(account),
         "owner": account.is_owner,
         "locked": locked,
         "pin_set": pin_set,

@@ -34,6 +34,8 @@ def test_a_covered_page_lets_go_of_the_microphone_and_takes_it_back_after_the_un
     app: AppHarness,
 ) -> None:
     _a_live_conversation(app)
+    assert app.microphone_requests == 0
+    assert app.page.evaluate("() => startVoiceInput()") is True
     app.page.wait_for_function("() => micTrack?.readyState === 'live'", timeout=8000)
     held = app.page.evaluate("() => { window.__heldTrack = micTrack; return true; }")
     assert held
@@ -59,6 +61,8 @@ def test_uncovering_a_page_that_kept_its_microphone_asks_for_nothing(
     app: AppHarness,
 ) -> None:
     _a_live_conversation(app)
+    assert app.microphone_requests == 0
+    assert app.page.evaluate("() => startVoiceInput()") is True
     app.page.wait_for_function("() => micTrack?.readyState === 'live'", timeout=8000)
     before = _track_state(app)
 
@@ -78,6 +82,7 @@ def test_a_connection_begun_behind_the_lock_waits_for_the_unlock_to_ask_for_the_
             document.documentElement.classList.add("therapy-covered");
             document.dispatchEvent(new Event("therapy:covered"));
             void startConversation().catch(() => {});
+            void startVoiceInput();
         }"""
     )
     app.page.wait_for_timeout(500)

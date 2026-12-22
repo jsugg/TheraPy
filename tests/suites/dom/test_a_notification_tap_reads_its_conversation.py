@@ -119,7 +119,9 @@ def test_end_after_a_notification_can_only_finalize_the_routed_conversation(
     assert finalized == [f"/api/sessions/{_TARGET}/finalize"]
 
 
-@pytest.mark.parametrize("window", ["same_hash", "changed_hash", "older_tab", "other_document"])
+@pytest.mark.parametrize("window", [
+    "same_hash", "changed_hash", "installed", "older_tab", "other_document", "other_query",
+])
 def test_a_notification_tap_routes_an_existing_window(
     app: AppHarness, window: str,
 ) -> None:
@@ -135,7 +137,11 @@ def test_a_notification_tap_routes_an_existing_window(
         """async ([source, hash, windowKind]) => {
           const actions = [];
           const client = {
-            url: location.origin + (windowKind === "other_document" ? "/signin" : "/"),
+            url: location.origin + ({
+              other_document: "/signin",
+              installed: "/?launch=installed",
+              other_query: "/?return_to=/signin.html",
+            }[windowKind] || "/"),
             navigate: async (target) => {
               actions.push("navigate");
               await Promise.resolve();
@@ -175,7 +181,9 @@ def test_a_notification_tap_routes_an_existing_window(
     expected_actions = {
         "same_hash": ["message", "focus"],
         "changed_hash": ["message", "focus"],
+        "installed": ["message", "focus"],
         "older_tab": ["message", "navigate", "navigated", "focus"],
         "other_document": ["navigate", "navigated", "focus"],
+        "other_query": ["navigate", "navigated", "focus"],
     }
     assert actions == expected_actions[window]

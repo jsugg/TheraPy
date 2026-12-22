@@ -47,7 +47,7 @@ def _browser(app: AppHarness, permission: str = "default") -> None:
                 toJSON: () => ({endpoint: "https://example.test/push", keys: {p256dh:"x",auth:"y"}}),
                 unsubscribe: async () => { state.subscribed = false; return true; },
             };
-            const registration = { pushManager: {
+            const registration = { active: { state: "activated" }, pushManager: {
                 getSubscription: async () => state.subscribed ? sub : null,
                 subscribe: async options => {
                     state.attempts++;
@@ -157,3 +157,59 @@ def test_denied_prompt_cannot_be_repeated_by_rechecking(device: AppHarness) -> N
     expect(page.locator("#push-state")).to_have_text("Blocked")
     page.locator("#push-recheck").click(timeout=1800)
     assert page.evaluate("() => [pushTest.prompts, pushTest.attempts, pushTest.writes]") == [1, 0, []]
+
+
+@pytest.mark.parametrize("initial", ["missing", "installing"])
+def test_push_repairs_a_missing_or_installing_worker_before_the_tap(device: AppHarness, initial: str) -> None:
+    _browser(device, "granted")
+    page = device.page
+    page.evaluate(
+        """async initial => {
+            const ready = await navigator.serviceWorker.getRegistration();
+            const pending = { active: null, installing: {}, pushManager: ready.pushManager };
+            navigator.serviceWorker.getRegistration = async () => initial === "missing" ? undefined : pending;
+            window.AppUpdate = { ...AppUpdate, ensureRegistration: async () => {
+                if (pushTest.offline) throw new Error("worker unavailable");
+                return ready;
+            }};
+            pushTest.offline = true;
+        }""",
+        initial,
+    )
+    open_check_ins(device)
+    expect(page.locator("#push-subscribe")).to_be_hidden(timeout=1500)
+    expect(page.locator("#push-recheck")).to_be_visible()
+    expect(page.locator("#push-consequence")).to_contain_text("Check again")
+    page.evaluate("() => pushTest.offline = false")
+    if initial == "missing":
+        page.locator("#push-recheck").click()
+    else:
+        page.evaluate("() => navigator.serviceWorker.dispatchEvent(new Event('controllerchange'))")
+    expect(page.locator("#push-subscribe")).to_be_enabled()
+    assert page.evaluate("() => [pushTest.prompts, pushTest.attempts, pushTest.writes]") == [0, 0, []]
+    page.locator("#push-subscribe").click()
+    expect(page.locator("#push-state")).to_have_text("On")
+    assert page.evaluate("() => [pushTest.prompts, pushTest.attempts, pushTest.writes]") == [0, 1, [SUBSCRIPTIONS]]
+
+
+def test_worker_setup_leaves_schedule_usable_and_permission_on_the_tap(device: AppHarness) -> None:
+    _browser(device)
+    page = device.page
+    page.evaluate(
+        """async () => {
+            const ready = await navigator.serviceWorker.getRegistration();
+            navigator.serviceWorker.getRegistration = async () => undefined;
+            window.AppUpdate = { ...AppUpdate, ensureRegistration: () => new Promise(resolve => {
+                pushTest.activate = () => resolve(ready);
+            }) };
+        }"""
+    )
+    open_check_ins(device)
+    expect(page.locator("#push-state")).to_have_text("Preparing")
+    expect(page.locator("#proactivity-channels [data-cadence='off'].filter-chip")).to_be_enabled()
+    page.evaluate("() => pushTest.activate()")
+    expect(page.locator("#push-subscribe")).to_be_enabled()
+    assert page.evaluate("() => [pushTest.prompts, pushTest.attempts, pushTest.writes]") == [0, 0, []]
+    page.locator("#push-subscribe").click()
+    expect(page.locator("#push-state")).to_have_text("On")
+    assert page.evaluate("() => [pushTest.userGesture, pushTest.prompts, pushTest.attempts]") == [True, 1, 1]

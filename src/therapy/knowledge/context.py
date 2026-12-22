@@ -586,7 +586,10 @@ class ContextAssembler:
             never_store = self.model.never_store_topics()
             cue = cue.with_recent_updates(recent_turns, [*never_store, *never_initiate])
             paused, excluded_sessions = self._withdrawn_sources()
-            allowed_sessions = self._session_scope(cue, session_id) if cue.previous_session else None
+            allowed_sessions = (
+                self._session_scope(cue, session_id, require_stored_session=require_stored_session)
+                if cue.previous_session else None
+            )
             with _context_stage("embed"):
                 query = self.embedder.embed_query(cue.topic)
             with _context_stage("graph"):
@@ -893,9 +896,13 @@ class ContextAssembler:
                 for key in ("identity", "preferences", "goals", "threads", "walk_nodes")
                 for node in graph[key]
             }
+            period = cue.period_instruction
+            if cue.recent_count == 2 and allowed_sessions and len(episodes) == 1:
+                rank = "most recent" if episodes[0]["session_id"] == next(iter(allowed_sessions)) else "second most recent"
+                period += f" The single supplied summary is from the {rank} conversation."
             note = self._render(
                 graph, episodes, insight, research, resolution, followup=cue.offered is not None,
-                period=cue.period_instruction,
+                period=period,
             )
             if trace is not None:
                 trace.selected(graph, episodes, note)
@@ -1028,13 +1035,23 @@ class ContextAssembler:
                         matches.add(node_id)
         return matches
 
-    def _session_scope(self, cue: RecallCue, session_id: str) -> dict[str, str]:
+    def _session_scope(
+        self, cue: RecallCue, session_id: str, *, require_stored_session: bool,
+    ) -> dict[str, str]:
         # Anchor first. Missing and blocked summaries still occupy their place.
         with self._connect() as db:
-            rows = db.execute("SELECT id, started_at FROM sessions ORDER BY started_at DESC, rowid DESC").fetchall()
+            rows = db.execute(
+                """SELECT id, started_at FROM sessions
+                   WHERE ? = 1 OR id = ? OR resume_eligible = 1 OR ended_at IS NOT NULL
+                   ORDER BY started_at DESC, rowid DESC""", (cue.recent_count, session_id),
+            ).fetchall()
             position = next((i for i, row in enumerate(rows) if row[0] == session_id), None)
-            if position is None and (cue.before_last or cue.offered is not None):
-                return {}
+            if position is None:
+                # Live voice can ask before the first turn materializes its session.
+                if require_stored_session or cue.before_last or cue.offered is not None:
+                    return {}
+                if db.execute("SELECT 1 FROM session_deletions WHERE id = ?", (session_id,)).fetchone():
+                    return {}
             prior = rows[position + 1:] if position is not None else rows
             if cue.calendar:
                 zone = ZoneInfo(db.execute(
@@ -1050,7 +1067,7 @@ class ContextAssembler:
                     if start <= local.date() < end:
                         dated[sid] = local.isoformat()
                 return dated
-        return dict(prior[1:] if cue.before_last else prior[:1])
+        return dict(prior[1:] if cue.before_last else prior[:cue.recent_count])
 
     def _withdrawn_sources(self) -> tuple[set[tuple[str, int]], set[str]]:
         # Summaries have no sentence-level provenance. A disputed source cannot
@@ -1398,7 +1415,9 @@ class ContextAssembler:
             )
             if translated is not None:
                 cue = replace(translated, offered=cue.offered, corrections=cue.corrections)
-        limit = min(1, self.budget.max_episodes) if len(cue.terms) == 1 else self.budget.max_episodes
+        limit = self.budget.max_episodes
+        if len(cue.terms) == 1 and cue.recent_count == 1:
+            limit = min(1, limit)
         prior_slots = len(cue.offered or ()) * limit
         original = replace(cue, offered=())
         seen = 0

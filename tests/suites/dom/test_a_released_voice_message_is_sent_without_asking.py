@@ -173,8 +173,9 @@ def test_a_hold_that_was_never_released_is_not_sent(app: AppHarness) -> None:
     _no_card(app, "after an unreleased hold")
 
 
+@pytest.mark.parametrize("discard", [False, True], ids=["cancel", "discard"])
 def test_a_kept_nico_message_returns_only_to_the_account_that_recorded_it(
-    app: AppHarness, repo_root: Path,
+    app: AppHarness, repo_root: Path, discard: bool,
 ) -> None:
     shell = (repo_root / "src/therapy/server/static/index.html").read_text()
     shell = shell.replace("<script", '<script src="/ui/account-gate.js"></script><script', 1)
@@ -206,8 +207,15 @@ def test_a_kept_nico_message_returns_only_to_the_account_that_recorded_it(
           await captureRecoveryStore.flush();
         }""", {"id": TURN, "session": SESSION})
     assert retry.value.status == 503
-    app.page.evaluate("() => TherapyAccountGate.signOut().catch(() => {})")
-    app.page.wait_for_url("**/signin.html")
+    app.page.evaluate("() => { window.signOutResult = TherapyAccountGate.signOut(); }")
+    app.page.locator("#therapy-signout-cancel").wait_for(timeout=5000)
+    if discard:
+        app.page.locator("#therapy-signout-discard").click()
+        app.page.wait_for_url("**/signin.html", timeout=5000)
+    else:
+        app.page.locator("#therapy-signout-cancel").click()
+        assert app.page.evaluate("() => window.signOutResult") is False
+        assert app.page.evaluate("() => TherapyAccountGate.signedIn") is True
     before_switch = list(uploads)
 
     account = "acct_b"
@@ -220,6 +228,12 @@ def test_a_kept_nico_message_returns_only_to_the_account_that_recorded_it(
     account = "acct_a"
     deliveries = _Deliveries(app, [202])
     app.reopen()
+    if discard:
+        assert app.page.evaluate("() => captureRecoveryStore.ready") is True
+        assert app.page.evaluate("() => Companion.pickedPersona()") == "luna"
+        assert app.page.evaluate("() => captureRecoveryStore.items().length") == 0
+        assert deliveries.bodies == []
+        return
     assert app.page.evaluate("() => Companion.pickedPersona()") == "nico"
     app.page.wait_for_function("() => captureRecoveryStore.items().length === 0")
     assert deliveries.bodies == [(f"{ORIGIN}api/sessions/{SESSION}/voice-turns/{TURN}?persona=nico",

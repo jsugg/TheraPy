@@ -395,6 +395,7 @@ class Extension(WorkerPolicy):
     push_types: tuple[ExtensionPushType, ...] = ()
     start: Callable[[FastAPI], Awaitable[None]] | None = None
     stop: Callable[[FastAPI], Awaitable[None]] | None = None
+    personal_device: Callable[[SessionTransition], bool] | None = field(default=None, kw_only=True)
     on_sign_in_switch: Callable[[SessionTransition], None] | None = None
     on_sign_out: Callable[[SessionTransition], None] | None = None
     on_account_removed: Callable[[SessionTransition], None] | None = None

@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -26,6 +27,72 @@ def _request(model: UserModel) -> dict[str, object]:
         {"kind": "node", "id": source, "statement": "I avoid late meetings."},
         {"kind": "edge", "id": edge, "statement": "This helps me sleep."},
     ]}
+
+
+def test_same_language_and_unknown_skip_provider_even_for_old_clients(
+    data_dir: Path, client: HttpTestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = UserModel(data_dir)
+    body = _request(model)
+    requests: list[str] = []
+
+    async def translate(system: str, user: str, **kwargs: object) -> str:
+        requests.append(user)
+        return '{"1":"I restore clocks."}'
+
+    monkeypatch.setattr(summarizer, "complete", translate)
+    english = {"language": "en", "items": body["items"]}
+    response = client.post(URL, json=english)
+    assert not requests
+    assert response.status_code == 200
+    assert all(row["original"] for row in response.json()["translations"])
+    revision = response.json()["revision"]
+    statements = ["I prefer tea.", "Ana", "Eu restauro relógios.", "Me gusta correr.", "São Paulo", "Mary"]
+    rows = [
+        {"kind": "node", "id": model.add_user_statement("goal", text), "statement": text}
+        for text in statements
+    ]
+    graph = client.get("/api/graph").json()
+    assert {node["statement"]: node["statement_language"] for node in graph["nodes"]} == {
+        "I avoid late meetings.": "en", "I sleep well.": "en", "I prefer tea.": "en",
+        "Ana": "und", "Eu restauro relógios.": "pt", "Me gusta correr.": "es",
+        "São Paulo": "und", "Mary": "und",
+    }
+    assert graph["edges"][0]["statement_language"] == "en"
+    response = client.post(URL, json={"language": "en", "items": rows[:3]})
+    assert response.status_code == 200
+    assert [json.loads(user) for user in requests] == [{"1": "Eu restauro relógios."}]
+    assert response.json()["translations"] == [
+        {**rows[0], "original": True}, {**rows[1], "original": True}, {**rows[2], "statement": "I restore clocks."},
+    ]
+    model.add_boundary("never_initiate", "meetings")
+    assert client.post(URL, json={**english, "revision": revision}).status_code == 409
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize(("language", "text"), [
+    ("pt", "Pintar me ajuda a descansar."),
+    ("pt", "Me sinto bem."),
+    ("es", "Me gusta el café."),
+    ("es", "No me gusta tomar café."),
+    ("en", "Lives in São Paulo."),
+])
+def test_edited_statement_determines_language(
+    data_dir: Path, client: HttpTestClient, monkeypatch: pytest.MonkeyPatch, language: str, text: str,
+) -> None:
+    model = UserModel(data_dir)
+    node = model.upsert_node("pattern", "I paint on Sundays.", session_id="old")
+    assert node is not None
+    assert model.edit_node(node, statement=text)
+
+    unexpected = AsyncMock(return_value='{}')
+    monkeypatch.setattr(summarizer, "complete", unexpected)
+    claim = client.get("/api/graph").json()["nodes"][0]
+    assert claim["statement_language"] == language
+    item = {"kind": "node", "id": node, "statement": text}
+    response = client.post(URL, json={"language": language, "items": [item]})
+    unexpected.assert_not_called()
+    assert response.json()["translations"] == [{**item, "original": True}]
 
 
 def test_display_only_translation(

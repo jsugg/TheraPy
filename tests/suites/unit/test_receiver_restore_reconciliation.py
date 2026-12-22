@@ -65,7 +65,7 @@ const app = fs.readFileSync(process.argv[1], "utf8");
 const storage = new Map();
 const key = "transcript:" + session;
 storage.set(key, JSON.stringify({sessionId: session, generation: oldGeneration, rows: before}));
-const answer = {session_id: session, owner_generation: newGeneration};
+const answer = {resumed: true, session_id: session, owner_generation: newGeneration};
 const detail = {owner_generation: newGeneration, publication_watermark: watermark, turns: after};
 const afterText = after.map(row => row.text);
 function client(opened, initial) {
@@ -102,7 +102,7 @@ function client(opened, initial) {
   assert.equal(env.transcriptEventInSnapshot({...fresh, text: "different revision"}), false);
   assert.equal(env.persistTranscriptEvent(fresh), true);
   assert.equal(env.persistTranscriptEvent(fresh), true);
-  const saved = JSON.parse(storage.get(key));
+  const saved = JSON.parse(JSON.stringify(env.savedTranscript(session)));
   assert.equal(saved.generation, newGeneration);
   assert.equal(saved.publicationWatermark, detail.publication_watermark);
   assert.deepEqual(saved.rows.map(row => row.text), afterText);
@@ -119,7 +119,7 @@ function client(opened, initial) {
   assert.ok(current, "same-generation reconnect skipped the full transcript");
   env.replaceAuthoritativeTranscript(session, current.turns, newGeneration, null, [], current.publication_watermark);
   assert.deepEqual(visible, latest.map(row => row.text));
-  assert.equal(JSON.parse(storage.get(key)).publicationWatermark, latestWatermark);
+  assert.equal(env.savedTranscript(session).publicationWatermark, latestWatermark);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
 
@@ -144,7 +144,7 @@ def test_retired_generation_cannot_reserve_or_acknowledge_a_restored_answer(tmp_
 
 
 @pytest.mark.parametrize("case", ["storage-refused", "attachment-first"])
-def test_receiver_persists_assistant_before_render_and_ack(case: str) -> None:
+def test_receiver_tracks_assistant_before_render_and_acks_visible_answer_without_disk(case: str) -> None:
     node = shutil.which("node")
     if node is None:
         pytest.skip("requires the host Node runtime")
@@ -166,8 +166,9 @@ const channel = {
   readyState: "open",
   send: json => {
     const receipt = JSON.parse(json);
-    const saved = JSON.parse(storage.get(transcriptKey));
+    const saved = env.savedTranscript("case-session");
     assert.ok(saved.rows.some(row => row.id === receipt.answer_id));
+    assert.ok(visible.has(receipt.answer_id));
     receipts.push(receipt);
   },
 };
@@ -186,8 +187,8 @@ const env = {
     return true;
   },
   addMessage: (_role, _text, _language, msg) => {
-    const saved = JSON.parse(storage.get(transcriptKey) || "null");
-    assert.ok(saved?.rows.some(row => row.id === msg.id), "assistant reached the renderer before persistence");
+    const saved = env.savedTranscript("case-session");
+    assert.ok(saved?.rows.some(row => row.id === msg.id), "renderer lost the reply identity");
     rendered += 1;
     visible.set(msg.id, msg);
   },
@@ -201,12 +202,7 @@ const words = {
   type: "transcript", role: "assistant", id: 2, session_id: "case-session",
   owner_generation: "case-generation", text: "Canonical answer", language: "en", display_token: "receipt",
 };
-if (mode === "storage-refused") {
-  receive(words);
-  assert.equal(visible.size, 0, "assistant reached the renderer before persistence");
-  assert.equal(receipts.length, 0);
-  refused = false;
-} else {
+if (mode === "attachment-first") {
   receive({...words, type: "transcript_audio", has_audio: true, peaks: "0.4"});
   assert.equal(visible.size, 0, "the attachment rendered the head before its ordered text");
   assert.equal(receipts.length, 0);
@@ -217,9 +213,11 @@ assert.deepEqual(receipts.map(receipt => receipt.answer_id), [2]);
 assert.equal(visible.get(2).text, words.text);
 if (mode === "attachment-first") {
   assert.ok(visible.get(2).has_audio, "the early attachment was lost when its text arrived");
-  assert.equal(JSON.parse(storage.get(transcriptKey)).rows[0].peaks, "0.4");
+  assert.equal(env.savedTranscript("case-session").rows[0].peaks, "0.4");
 }
+refused = false;
 receive(words);
+assert.equal(storage.has(transcriptKey), false);
 assert.equal(visible.size, 1);
 assert.deepEqual(receipts.map(receipt => receipt.answer_id), [2, 2]);
 assert.equal(rendered, 1, "replay rendered the same answer twice");

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import base64
 import json
-import time
 import uuid
 from itertools import count
 from typing import cast
@@ -173,12 +172,22 @@ def _a_first_message_left_unaccepted(
     app.page.evaluate("() => document.getElementById('session-new').click()")
     server.carry(app)
     session = app.page.evaluate("() => openSessionId")
+    failed: list[bytes] = []
+
+    def reject_live_upload(route: Route) -> None:
+        assert parse_qs(urlparse(route.request.url).query).get("existing") == ["1"]
+        failed.append(route.request.post_data_buffer or b"")
+        route.fulfill(status=503, json={})
+
+    app.page.route("**/api/sessions/*/voice-turns/*", reject_live_upload, times=1)
     turn_id = _release(app)
     _wait_for_end(app, turn_id)
     begin = next(
         m for m in _audio(app) if m["turn_id"] == turn_id and m["phase"] == "begin"
     )
     assert begin["session_id"] == session
+    assert failed == [_wire_pcm(app, turn_id)]
+    assert failed[0]
     app.close_channel()
     app.drive("failed")
     return session, turn_id
@@ -280,6 +289,7 @@ _CARDS = "[data-voice-unsent], [data-voice-kept-for], [data-voice-kept-publicati
 
 class _Deliveries:
     def __init__(self, app: AppHarness, status: int = 202) -> None:
+        self.page = app.page
         self.posted: list[tuple[str, bytes]] = []
         self.status = status
         app.page.route("**/api/sessions/*/voice-turns/*", self._answer)
@@ -292,7 +302,7 @@ class _Deliveries:
         for _ in range(80):
             if len(self.posted) >= count:
                 return
-            time.sleep(0.1)
+            self.page.wait_for_timeout(100)
         raise AssertionError(f"expected {count} delivery(ies), saw {self.posted}")
 
 

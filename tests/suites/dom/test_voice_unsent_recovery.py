@@ -132,9 +132,12 @@ def _advance_to_bound(app: AppHarness, earlier: str, later: str, *, require_bloc
 def _unconfirmed_in_order(app: AppHarness, count: int) -> dict[str, list[dict[str, object]]]:
     app.page.evaluate("""() => {
         if (!captureGraph?.ledger) return;
-        const now = captureClockUs;
-        // Chromium's native audio clock continues normally during a page clock jump.
-        captureClockUs = () => now() - (window.__deliveryClockAdvanceMs ?? 0)*1000;
+        // Delivery timers advance, but the microphone and worker stay on real time.
+        // Keep DOM presses, frame marks and releases on the same capture timeline.
+        const origin = performance.timeOrigin;
+        Object.defineProperty(performance, "timeOrigin", {
+            get: () => origin - (window.__deliveryClockAdvanceMs ?? 0),
+        });
     }""")
     first, frames = _finish_on_wire(app, _release(app, request_checkpoint=True))
     originals = {first: frames}
@@ -192,7 +195,9 @@ def _stored(app: AppHarness) -> list[dict[str, object]]:
             const drafts = captureRecoveryStore.items().filter(item => item.durable);
             return [...legacy, ...published.map(row => ({...row, turn_id:row.id,
                 store:row.manualOnly && !audioTurnOutbox.get(row.id)?.manualReplay ? 'partials' : 'turns',
-                messages:completeAudioTurnMessages(row.id, row.pcm, row.session)})),
+                messages:completeAudioTurnMessages(row.id, row.pcm, row.session).map(message =>
+                    message.phase === 'begin' ? {...message, ...row.onset,
+                        ...(row.captureMode ? {capture_mode:row.captureMode} : {})} : message)})),
                 ...drafts.map(({record}) => ({...record, turn_id:record.id, store:'partials'}))];
         }""",
     )

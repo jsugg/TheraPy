@@ -42,7 +42,8 @@ def account_client(dom_browser: Browser, rollout_origin: Origin) -> Iterator[tup
         )
     server = FakeServer()
     with dom_browser.new_context(service_workers="block") as context:
-        context.route(url, lambda route: route.fulfill(body=html, content_type="text/html"))
+        for target in (url, f"{url}?launch=installed"):
+            context.route(target, lambda route: route.fulfill(body=html, content_type="text/html"))
 
         def auth(route: Route) -> None:
             request = route.request
@@ -136,10 +137,9 @@ def test_second_tab_lock_keeps_open_crisis_usable(
     context, url, server = account_client
     server.pin_set = True
     first, second = context.new_page(), context.new_page()
-    for page in (first, second):
-        page.goto(url)
-        wait_for_client(page)
-        page.wait_for_function("TherapyAccountGate.settled")
+    first.goto(url)
+    wait_for_client(first)
+    first.wait_for_function("TherapyAccountGate.settled")
     first.route("**/api/graph*", lambda route: route.fulfill(json={"nodes": [], "edges": []}))
     first.route("**/api/research", lambda route: route.fulfill(json={"documents": [{
         "id": "doc", "title": "Private research", "format": "text", "status": "indexed",
@@ -161,7 +161,8 @@ def test_second_tab_lock_keeps_open_crisis_usable(
     open_crisis_from_menu(first)
     expect(first.locator(CLOSE)).to_be_focused()
     with second.expect_response("**/api/auth/lock"):
-        second.locator("#therapy-lock-now").click()
+        second.goto(f"{url}?launch=installed")
+    expect(second.locator("#therapy-lock")).to_be_visible()
     assert server.locks == 1
     expect(first.locator("#therapy-lock")).to_be_attached()
     with first.expect_response("**/api/timezone"):
@@ -215,9 +216,17 @@ def test_startup_locked_screen_can_open_crisis_without_helper(
 
 
 @pytest.mark.parametrize("order", ["tray-first", "timezone-first"])
-def test_escape_resolves_only_the_focused_tray_or_timezone_prompt(app: AppHarness, order: str) -> None:
+@pytest.mark.parametrize("pointer", ["fine", "coarse"])
+def test_escape_resolves_only_the_focused_tray_or_timezone_prompt(
+    app: AppHarness, order: str, pointer: str,
+) -> None:
     page = app.page
     page.set_viewport_size({"width": 414, "height": 740})
+    page.add_init_script("""
+      const media = window.matchMedia.bind(window);
+      window.matchMedia = query => query === "(pointer: fine)" ? media(POINTER) : media(query);
+    """.replace("POINTER", '"all"' if pointer == "fine" else '"not all"'))
+    app.api["/api/sessions"] = {"sessions": []}
     held: list[Route] = []
     decisions: list[str] = []
 
@@ -236,11 +245,18 @@ def test_escape_resolves_only_the_focused_tray_or_timezone_prompt(app: AppHarnes
     wait_for_client(page)
     page.evaluate("I18n.setLocale('en')")
     search = page.locator("#session-search")
+
+    def open_search() -> None:
+        if pointer == "coarse" and order == "tray-first":
+            page.locator("#history").click()
+            expect(page.locator("#sessions-panel")).to_be_focused()
+        page.keyboard.press("Control+k")
+        expect(search).to_be_focused()
+
     sheet = page.locator(SHEET)
     accept = sheet.locator('[data-id="accept"]')
     if order == "tray-first":
-        page.keyboard.press("Control+k")
-        expect(search).to_be_focused()
+        open_search()
     else:
         open_crisis_from_menu(page)
     with page.expect_response("**/api/timezone"):
@@ -258,8 +274,7 @@ def test_escape_resolves_only_the_focused_tray_or_timezone_prompt(app: AppHarnes
         expect(search).to_be_focused()
         return
 
-    page.keyboard.press("Control+k")
-    expect(search).to_be_focused()
+    open_search()
     page.keyboard.type("draft")
     expect(search).to_have_value("draft")
     page.keyboard.press("Escape")

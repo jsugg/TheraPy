@@ -155,6 +155,11 @@ def _become(
             if (!{str(push_api).lower()}) {{
                 delete window.PushManager;
                 delete window.Notification;
+            }} else {{
+                navigator.serviceWorker.getRegistration = async () => ({{
+                    active: {{ state: "activated" }},
+                    pushManager: {{ getSubscription: async () => null }},
+                }});
             }}
         }})();"""
     )

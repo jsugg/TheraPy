@@ -149,3 +149,220 @@ def test_launch_stays_visible_until_the_app_can_be_revealed(static_page: Page, w
     assert 8 < _halo(page, 350, elapsed=elapsed) - first < 50
     _halo(page, 800, elapsed=elapsed)
     expect(page.locator(".launch")).to_be_hidden(timeout=1000)
+
+
+def test_installed_return_glows_during_a_slow_presence_check(static_page: Page) -> None:
+    page = static_page
+    _installed_page(page)
+    unlocked = {"mode": "required", "account_id": "qa", "signed_in": True, "pin_set": True, "locked": False}
+    held: list[Route] = []
+
+    def presence(route: Route) -> None:
+        body = route.request.post_data_json
+        assert isinstance(body, dict)
+        if body["visible"]:
+            held.append(route)
+        else:
+            route.fulfill(json=unlocked)
+
+    page.route("**/api/auth/me", lambda route: route.fulfill(json=unlocked))
+    page.route("**/api/auth/presence", presence)
+    page.goto(ORIGIN)
+    page.wait_for_function("TherapyAccountGate.settled")
+    expect(page.locator(".launch")).to_be_hidden()
+    page.evaluate("""() => {
+      Object.defineProperty(document, 'visibilityState', {value: 'hidden', configurable: true});
+      document.dispatchEvent(new Event('visibilitychange'));
+      delete document.visibilityState;
+      document.dispatchEvent(new Event('visibilitychange'));
+    }""")
+    expect(page.locator("#mic")).to_be_hidden()
+    expect(page.locator(".launch-name")).to_be_visible(timeout=1800)
+    assert held
+    first = _halo(page, 0)
+    assert 8 < _halo(page, 450) - first < 50
+    held[0].fulfill(json=unlocked)
+    expect(page.locator("#mic")).to_be_visible()
+    expect(page.locator(".launch")).to_be_hidden()
+
+
+@pytest.mark.parametrize("method", ["pin", "passkey", "offline"])
+def test_installed_launch_requires_unlock_even_with_a_recent_session(static_page: Page, method: str) -> None:
+    page = static_page
+    _installed_page(page)
+    page.add_init_script("""
+      const actual = window.matchMedia.bind(window);
+      window.PublicKeyCredential ||= class {};
+      window.matchMedia = query => query.includes('display-mode: standalone') ? {matches: true} : actual(query);
+    """)
+    unlocked = {"mode": "required", "account_id": "qa", "signed_in": True, "recently_unlocked": True,
+                "pin_set": method != "passkey", "passkeys": int(method == "passkey"), "locked": False}
+    page.route("**/api/auth/me", lambda route: route.fulfill(json=unlocked))
+    held: list[Route] = []
+    page.route("**/api/auth/lock", lambda route: held.append(route))
+    with page.expect_request("**/api/auth/lock", timeout=3000):
+        page.goto(ORIGIN)
+    expect(page.locator("#mic")).to_be_hidden()
+    assert len(held) == 1
+    assert held[0].request.method == "POST"
+    if method == "offline":
+        held[0].abort()
+        expect(page.locator("#therapy-unreachable")).to_be_visible()
+    else:
+        held[0].fulfill(json={"locked": True})
+        expect(page.locator("#therapy-lock")).to_be_visible()
+        if method == "pin":
+            page.route("**/api/auth/unlock/pin", lambda route: route.fulfill(json={"unlocked": True}))
+            page.locator("#therapy-lock-pin input").fill("1234")
+            page.locator("#therapy-lock-pin input").press("Enter")
+            expect(page.locator("#mic")).to_be_visible()
+            return
+        expect(page.locator("#therapy-lock-passkey")).to_be_visible()
+    expect(page.locator("#mic")).to_be_hidden()
+
+
+@pytest.mark.parametrize("outcome", ["locked", "offline", "unprotected", "signed-out"])
+def test_installed_private_reads_wait_for_account_and_lock(static_page: Page, outcome: str) -> None:
+    page = static_page
+    _installed_page(page)
+    page.add_init_script("""
+      const media = window.matchMedia.bind(window);
+      window.matchMedia = query => query.includes('display-mode: standalone') ? {matches: true} : media(query);
+      localStorage.setItem('therapy.lock.offer.later', String(Date.now()));
+    """)
+    auth: list[Route] = []
+    reads: list[str] = []
+
+    def private(route: Route) -> None:
+        path = route.request.url.removeprefix(ORIGIN)
+        reads.append(path)
+        route.fulfill(json={"path": path})
+
+    page.route("**/api/auth/me", lambda route: auth.append(route))
+    page.route("**/api/auth/lock", lambda route: route.abort() if outcome == "offline"
+               else route.fulfill(json={"locked": True}))
+    for path in ("sessions", "preferences", "resumable"):
+        page.route(f"**/api/{path}", private)
+    page.route("**/api/crisis-resources", lambda route: route.fulfill(json={}))
+    page.goto(ORIGIN)
+    page.evaluate("""async () => {
+      window.reads = Promise.all([new Request('/api/sessions'), '/api/preferences', '/api/resumable']
+        .map(async path => {
+          const response = await fetch(path);
+          return response.ok ? (await response.json()).path : response.status;
+        })).then(data => window.results = data);
+      await fetch('/api/crisis-resources');
+    }""")
+    assert not reads
+    if outcome == "signed-out":
+        auth[0].fulfill(status=401, json={"detail": "signed_out"})
+        page.wait_for_url("**/signin.html**", timeout=3000)
+        assert not reads
+        return
+    account = {"mode": "required", "account_id": "qa", "signed_in": True, "locked": False,
+               "pin_set": outcome != "unprotected"}
+    expected = ["api/sessions", "api/preferences", "api/resumable"]
+    if outcome == "unprotected":
+        auth[0].fulfill(json=account)
+        page.wait_for_function("window.results", timeout=2000)
+        assert page.evaluate("window.results") == expected
+        return
+    with page.expect_request("**/api/auth/lock"):
+        auth[0].fulfill(json=account)
+    assert not reads
+    if outcome == "offline":
+        expect(page.locator("#therapy-unreachable")).to_be_visible()
+        page.wait_for_function("window.results", timeout=2000)
+        assert page.evaluate("window.results") == [503, 503, 503]
+        assert not reads
+        return
+    expect(page.locator("#therapy-lock")).to_be_visible()
+    assert page.evaluate("window.results") is None
+    page.evaluate("""() => {
+      const controller = new AbortController();
+      fetch('/api/sessions', { signal: controller.signal }).catch(e => window.canceled = e.name);
+      controller.abort();
+    }""")
+    page.wait_for_function("window.canceled === 'AbortError'", timeout=1000)
+    assert not reads
+    page.route("**/api/auth/unlock/pin", lambda route: route.fulfill(json={"unlocked": True}))
+    page.locator("#therapy-lock-pin input").fill("1234")
+    page.locator("#therapy-lock-pin input").press("Enter")
+    expect(page.locator("#mic")).to_be_visible()
+    page.wait_for_function("window.results", timeout=2000)
+    assert page.evaluate("window.results") == expected
+    assert sorted(reads) == sorted(expected)
+
+
+def _cold_start(page: Page, width: int) -> None:
+    page.set_viewport_size({"width": width, "height": 800})
+    _installed_page(page)
+    page.add_init_script("""
+      const media = window.matchMedia.bind(window);
+      window.matchMedia = q => q.includes("display-mode: standalone") ? {matches: true} : media(q);
+    """)
+    page.route("**/api/auth/me", lambda route: route.fulfill(json={
+        "mode": "required", "account_id": "qa", "signed_in": True,
+        "pin_set": True, "locked": width in (320, 390),
+    }))
+    page.route("**/api/auth/lock", lambda route: route.fulfill(json={"locked": True}))
+    page.goto(ORIGIN, wait_until="domcontentloaded")
+
+
+@pytest.mark.parametrize("width", [320, 360, 390, 414])
+def test_installed_cold_launch_pulses_before_immediate_pin(static_page: Page, width: int) -> None:
+    page = static_page
+    page.add_init_script("""
+      window.framesBeforePIN = [];
+      function sample(t) {
+        const launch = document.querySelector('.launch');
+        if (document.querySelector('#therapy-lock[open]')) return;
+        if (launch && launch.getClientRects().length && getComputedStyle(launch).visibility === 'visible') {
+          const mic = document.querySelector('#mic');
+          framesBeforePIN.push([t, Number(getComputedStyle(launch, '::before').opacity),
+            mic && getComputedStyle(mic).visibility === 'visible' && mic.getClientRects().length > 0]);
+        }
+        requestAnimationFrame(sample);
+      }
+      requestAnimationFrame(sample);
+    """)
+    _cold_start(page, width)
+    expect(page.locator("#therapy-lock")).to_be_visible(timeout=5000)
+    expect(page.locator("#mic")).to_be_hidden()
+    frames = page.evaluate("framesBeforePIN")
+    assert frames
+    assert frames[-1][0] - frames[0][0] >= 900, frames
+    assert not any(frame[2] for frame in frames)
+    levels = [frame[1] for frame in frames]
+    peak = levels.index(max(levels))
+    assert levels[peak] - max(min(levels[:peak + 1]), min(levels[peak:])) > 0.4, levels
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+def test_installed_pre_pin_halo_pixels(static_page: Page, hidden: bool) -> None:
+    page = static_page
+    # Drive frames separately so a slow screenshot cannot miss the peak.
+    page.clock.install(time=1_700_000_000)
+    page.clock.pause_at(1_700_000_010)
+    if hidden:
+        page.add_init_script("""
+          Object.defineProperty(document, 'visibilityState', {value: 'hidden', configurable: true});
+        """)
+    _cold_start(page, 360)
+    if hidden:
+        page.clock.run_for(2000)
+        page.evaluate("""() => {
+          delete document.visibilityState;
+          document.dispatchEvent(new Event("visibilitychange"));
+        }""")
+    levels: list[float] = []
+    for advance in (64, 560, 544):
+        page.clock.run_for(advance)
+        expect(page.locator(".launch-name")).to_be_visible(timeout=1000)
+        expect(page.locator("#mic")).to_be_hidden()
+        expect(page.locator("#therapy-lock")).to_be_hidden()
+        strip = page.screenshot(clip={"x": 140, "y": 316, "width": 80, "height": 20})
+        levels.append(ImageStat.Stat(Image.open(BytesIO(strip)).convert("L")).mean[0])
+    assert levels[1] - max(levels[0], levels[-1]) > 12, levels
+    page.clock.run_for(200)
+    expect(page.locator("#therapy-lock")).to_be_visible()

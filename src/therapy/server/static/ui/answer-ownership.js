@@ -1,7 +1,7 @@
 const VOICE_CLIENT_CAPABILITIES = Object.freeze(["durable_voice_acceptance_v1", "ordered_reply_receipts_v1"]);
 
 // Durable display receipts refer to the same transcript generation as the
-// committed answer. Keep the rows and their generation in one storage write.
+// committed answer. Receipt tracking must work even with storage disabled.
 let activeTranscriptGeneration = null;
 let durableTranscript = null;
 let authoritativeTranscript = null;
@@ -103,6 +103,8 @@ function forgetConversationReads() {
 }
 
 async function readConversationChanges(sessionId, { turns = [], intakes = [], ...init } = {}) {
+  const generation = activeTranscriptGeneration;
+  const view = conversationViewGeneration;
   const reads = conversationReads?.sessionId === sessionId ? conversationReads : null;
   const query = new URLSearchParams();
   const unsettled = [];
@@ -126,6 +128,16 @@ async function readConversationChanges(sessionId, { turns = [], intakes = [], ..
   }
   const path = `/api/sessions/${encodeURIComponent(sessionId)}`;
   const detail = await api(reads?.cursor ? `${path}?${query}` : path, init);
+  if (openSessionId === sessionId && activeTranscriptGeneration && detail.owner_generation
+      && detail.owner_generation !== activeTranscriptGeneration) {
+    // A restore can reuse turn IDs. Only a full read from the current view may replace its rows.
+    if (detail.delta || view !== conversationViewGeneration || generation !== activeTranscriptGeneration) {
+      throw new DOMException("Transcript read superseded", "AbortError");
+    }
+    repliesAwaitingVoice.clear();
+    replaceAuthoritativeTranscript(sessionId, detail.turns, detail.owner_generation,
+      detail.session?.persona, detail.voice_intakes || [], detail.publication_watermark);
+  }
   noteConversationRead(sessionId, detail);
   if (openSessionId === sessionId) {
     if (unsettled.length) settleDrawnRows(detail.turns, new Set(unsettled));
@@ -175,28 +187,13 @@ function setVoiceStatus(element, key) {
   element.dataset.voiceStatus = key;
 }
 
-function transcriptStorageKey(sessionId) {
-  return `transcript:${sessionId}`;
-}
-
 function savedTranscript(sessionId) {
-  try {
-    const saved = JSON.parse(localStorage.getItem(transcriptStorageKey(sessionId)));
-    return saved?.sessionId === sessionId && typeof saved.generation === "string"
-      && Array.isArray(saved.rows) ? saved : null;
-  } catch {
-    return null;
-  }
+  return durableTranscript?.sessionId === sessionId ? durableTranscript : null;
 }
 
 function persistTranscript(state) {
-  try {
-    localStorage.setItem(transcriptStorageKey(state.sessionId), JSON.stringify(state));
-    durableTranscript = state;
-    return true;
-  } catch {
-    return false;
-  }
+  durableTranscript = state;
+  return true;
 }
 
 function transcriptEventInSnapshot(message) {
@@ -219,8 +216,7 @@ function transcriptEventInSnapshot(message) {
 function persistTranscriptEvent(message) {
   if (!message.owner_generation) return true; // legacy server
   if (!message.session_id || !Number.isSafeInteger(message.id)) return false;
-  const current = durableTranscript?.sessionId === message.session_id
-    ? durableTranscript : savedTranscript(message.session_id);
+  const current = savedTranscript(message.session_id);
   const rows = current?.generation === message.owner_generation ? [...current.rows] : [];
   const index = rows.findIndex((row) => row.id === message.id);
   // Attachments may arrive before a duplicate text event. Preserve attachment
@@ -246,8 +242,7 @@ function persistTranscriptEvent(message) {
 function applyDurableAssistantEvent(message, channel) {
   const { owner_generation: generation, session_id: sessionId, id } = message;
   const key = JSON.stringify([generation, sessionId, id]);
-  const current = durableTranscript?.sessionId === sessionId
-    ? durableTranscript : savedTranscript(sessionId);
+  const current = savedTranscript(sessionId);
   const textRow = current?.generation === generation
     ? current.rows.find(row => row.id === id && row.role === "assistant") : null;
   const attachment = message.type === "transcript_audio";
@@ -375,7 +370,7 @@ async function transcriptForOffer(answer) {
   const generation = answer.owner_generation || null;
   if (!sessionId || !generation) return null;
   const saved = savedTranscript(sessionId);
-  if (!saved && openSessionId !== sessionId) return null;
+  if (!saved && openSessionId !== sessionId && !answer.resumed && !answer.turns?.length) return null;
   let detail;
   try {
     detail = await api(`/api/sessions/${encodeURIComponent(sessionId)}`);
@@ -573,8 +568,6 @@ function reconcileCanonicalVoiceTurns(turns) {
             for (let node = before?.nextSibling; node; node = node.nextSibling) appended.push(node);
             sentAt.replaceWith(...appended);
           }
-        } else if (typeof placeSettledTranscript === "function") {
-          placeSettledTranscript(message, null, turn.presentation_seq);
         }
         sentAt?.remove();
       } else if (turn.role === "user") {
@@ -1066,5 +1059,126 @@ function renderOfferTranscript(answer, transcript) {
     }
     renderHistoryOnce(answer.session_id, answer.turns || [], answer.resumed,
       answer.persona, answer.voice_intakes || []);
+  }
+}
+
+function transcriptReadLifetime(sessionId) {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  const options = {signal: controller.signal};
+  document.addEventListener("therapy:account-changed", cancel, options);
+  document.addEventListener("therapy:data-reset", cancel, options);
+  document.addEventListener("therapy:session-deleted", event => {
+    if (!sessionId || sessionId === event.detail?.sessionId) cancel();
+  }, options);
+  return controller;
+}
+
+// A cached tail can supply words only after the server has matched its exact rows.
+async function fetchTranscriptTail(path, {arrival = false, full = false, sessionId = null} = {}) {
+  const cache = window.TranscriptCache;
+  const gate = window.TherapyAccountGate;
+  const account = gate?.accountId ?? await gate?.accountReady;
+  const generation = gate?.ownerGeneration;
+  const lifetime = transcriptReadLifetime(sessionId);
+  const checkOwner = () => {
+    if (lifetime.signal.aborted || gate?.accountId !== account || gate?.ownerGeneration !== generation) {
+      throw new DOMException("Account changed", "AbortError");
+    }
+  };
+  const read = async headers => {
+    checkOwner();
+    if (account) headers = {...headers, "X-Therapy-Account": account};
+    const response = await api(path, {headers, cache: "no-store", signal: lifetime.signal});
+    checkOwner();
+    return response;
+  };
+  try {
+    if (full) return await read();
+    if (arrival && account) await cache?.prepareLanding?.(lifetime.signal);
+    let headers;
+    try { headers = await cache?.headers(); } catch { /* Storage unavailable. */ }
+    const response = await read(headers || { "X-Therapy-Tail": "1" });
+    const detail = arrival ? response.landing : response;
+    if (detail?.tail_digest && !Array.isArray(detail.turns)) {
+      let hydrated;
+      try { hydrated = await cache?.hydrate(detail); } catch { /* Cache entry evicted. */ }
+      checkOwner();
+      if (!Array.isArray(hydrated?.turns)) return await read({ "X-Therapy-Tail": "1" });
+      if (!arrival) return hydrated;
+      response.landing = hydrated;
+    }
+    return response;
+  } finally {
+    lifetime.abort();
+  }
+}
+
+function readSessionTail(sessionId, place = null) {
+  // A refresh while reading back can be anchored on a turn outside the latest page.
+  return fetchTranscriptTail(`/api/sessions/${encodeURIComponent(sessionId)}`, {sessionId, full: Boolean(place)});
+}
+
+// The gate may allow startup reads before onboarding and the launch cover finish.
+async function cacheAfterUnlock(detail, save) {
+  const cache = window.TranscriptCache;
+  if (!cache) return;
+  const gate = window.TherapyAccountGate;
+  const account = gate?.accountId;
+  const generation = gate?.ownerGeneration;
+  if (!account || !generation || (detail && detail.owner_generation !== generation)) return;
+  const view = conversationViewGeneration;
+  if (document.documentElement.classList.contains("therapy-covered")) {
+    const controller = transcriptReadLifetime();
+    document.addEventListener("therapy:device-sharing", () => controller.abort(), {signal: controller.signal});
+    try { await waitForPageUncovered(controller.signal); }
+    catch { return; }
+    finally { controller.abort(); }
+  }
+  if (view !== conversationViewGeneration || gate.accountId !== account || gate.ownerGeneration !== generation
+      || (detail && openSessionId !== detail.session?.id)) return;
+  try { await save(cache); } catch { /* An unavailable cache cannot prevent reading. */ }
+}
+
+let olderTranscriptPage = null;
+
+function startHistoryPaging(sessionId, detail) {
+  olderTranscriptPage = Number.isSafeInteger(detail.older_before) ? {
+    sessionId, before: detail.older_before, generation: detail.owner_generation,
+    view: conversationViewGeneration, account: window.TherapyAccountGate?.accountId,
+  } : null;
+  if (detail.tail_digest) void cacheAfterUnlock(detail, cache => cache.remember(detail));
+}
+
+async function loadOlderTranscript() {
+  const page = olderTranscriptPage;
+  if (!page || page.loading) return;
+  const current = () => page === olderTranscriptPage && page.sessionId === openSessionId
+    && page.view === conversationViewGeneration && page.generation === activeTranscriptGeneration
+    && page.account === window.TherapyAccountGate?.accountId
+    && (!window.TherapyAccountGate?.ownerGeneration || page.generation === window.TherapyAccountGate.ownerGeneration);
+  if (!current()) return;
+  page.loading = true;
+  try {
+    const detail = await fetchTranscriptTail(`/api/sessions/${encodeURIComponent(page.sessionId)}?before=${page.before}`,
+      {sessionId: page.sessionId, full: true});
+    if (!current() || detail.session?.id !== page.sessionId || detail.owner_generation !== page.generation) return;
+    const place = readingPlace();
+    for (const turn of detail.turns) {
+      if (!messageForTurn(page.sessionId, turn.id)) {
+        addMessage(turn.role, turn.text, turn.language, turn, detail.session.persona);
+      }
+    }
+    // Older rows cannot move the live delta cursor, even if the server saw a later turn.
+    if (Number.isSafeInteger(detail.older_before) && detail.older_before < page.before) {
+      page.before = detail.older_before;
+    } else olderTranscriptPage = null;
+    returnToReadingPlace(place);
+  } catch (error) {
+    if (current() && error.name !== "AbortError") {
+      Toast.show({ message: I18n.t("connectionFailed"), duration: 4000 });
+    }
+  } finally {
+    page.loading = false;
   }
 }

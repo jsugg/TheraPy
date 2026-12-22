@@ -74,7 +74,7 @@ def _serve_ranged(route: Route, body: bytes) -> None:
             status=200,
             content_type="audio/wav",
             body=body,
-            headers={"Accept-Ranges": "bytes"},
+            headers={"Accept-Ranges": "bytes", "Cache-Control": "private, no-store"},
         )
         return
     first, _, last = requested.removeprefix("bytes=").partition("-")
@@ -86,6 +86,7 @@ def _serve_ranged(route: Route, body: bytes) -> None:
         body=body[start : end + 1],
         headers={
             "Accept-Ranges": "bytes",
+            "Cache-Control": "private, no-store",
             "Content-Range": f"bytes {start}-{end}/{len(body)}",
         },
     )
@@ -208,6 +209,34 @@ def _played_turn_ids(app: AppHarness) -> list[int]:
             if tid.isdigit():
                 ids.append(int(tid))
     return ids
+
+
+@pytest.mark.parametrize("event", [
+    "therapy:covered", "therapy:account-changed", "therapy:data-reset", "pagehide",
+    "therapy:session-new", "therapy:session-deleted", "therapy:session-open",
+])
+def test_private_playback_releases_the_previous_source(app: AppHarness, event: str) -> None:
+    _route_audio(app, {1: 8, 2: 1})
+    _install_playback_recorder(app)
+    _open_session(app, SESSION, [_turn(1, "assistant", "Private clip", duration_ms=8000), _turn(2, "user", "Next")])
+    _msg(app, 1).locator(".play-button").click()
+    app.page.wait_for_function("() => [...__audioElements][0]?.currentTime > 0.05", timeout=8_000)
+    app.page.evaluate("""other => document.dispatchEvent(
+        new CustomEvent("therapy:session-deleted", {detail: {sessionId: other}}))""", OTHER_SESSION)
+    assert app.page.evaluate("() => ![...__audioElements][0].paused")
+    if event == "therapy:covered":
+        _msg(app, 1).locator(".play-button").click()
+        assert app.page.evaluate("() => [...__audioElements][0].paused && !![...__audioElements][0].currentSrc")
+    if event == "therapy:session-open":
+        _open_session(app, OTHER_SESSION, [_turn(3, "assistant", "Other", session_id=OTHER_SESSION)])
+    else:
+        app.page.evaluate("""([name, sessionId]) => (name === 'pagehide' ? window : document)
+            .dispatchEvent(new CustomEvent(name, {detail: {sessionId}}))""", [event, SESSION])
+    assert app.page.evaluate("""() => {
+        const [clip] = __audioElements;
+        return clip.paused && !clip.getAttribute('src') && clip.readyState === HTMLMediaElement.HAVE_NOTHING;
+    }""")
+    assert _played_turn_ids(app) == [1]
 
 
 def test_consecutive_voice_messages_auto_advance_across_roles_and_dividers(
