@@ -52,7 +52,7 @@ def test_launch_during_account_check(static_page: Page, width: int, reduced: boo
     assert mark.evaluate("el => getComputedStyle(el).pointerEvents") == "none"
     levels = page.locator(".launch").evaluate("""el => {
       const glow = el.getAnimations({subtree: true}).find(a => a.animationName === 'launch-glow');
-      return [0, 2000, 4000].map(t => {
+      return [0, 1000, 2000].map(t => {
         if (glow) { glow.pause(); glow.currentTime = t; }
         return Number(getComputedStyle(el, '::before').opacity);
       });
@@ -341,28 +341,24 @@ def test_installed_cold_launch_pulses_before_immediate_pin(static_page: Page, wi
 @pytest.mark.parametrize("hidden", [False, True])
 def test_installed_pre_pin_halo_pixels(static_page: Page, hidden: bool) -> None:
     page = static_page
-    # Drive frames separately so a slow screenshot cannot miss the peak.
-    page.clock.install(time=1_700_000_000)
-    page.clock.pause_at(1_700_000_010)
     if hidden:
         page.add_init_script("""
           Object.defineProperty(document, 'visibilityState', {value: 'hidden', configurable: true});
         """)
     _cold_start(page, 360)
     if hidden:
-        page.clock.run_for(2000)
+        page.wait_for_timeout(2300)
         page.evaluate("""() => {
           delete document.visibilityState;
           document.dispatchEvent(new Event("visibilitychange"));
         }""")
     levels: list[float] = []
-    for advance in (64, 560, 544):
-        page.clock.run_for(advance)
+    # Hold the breath at each moment so a slow screenshot cannot miss the peak.
+    for moment in (64, 1000, 1936):
+        levels.append(_halo(page, moment))
         expect(page.locator(".launch-name")).to_be_visible(timeout=1000)
         expect(page.locator("#mic")).to_be_hidden()
         expect(page.locator("#therapy-lock")).to_be_hidden()
-        strip = page.screenshot(clip={"x": 140, "y": 316, "width": 80, "height": 20})
-        levels.append(ImageStat.Stat(Image.open(BytesIO(strip)).convert("L")).mean[0])
     assert levels[1] - max(levels[0], levels[-1]) > 12, levels
-    page.clock.run_for(200)
+    _halo(page, 2000)
     expect(page.locator("#therapy-lock")).to_be_visible()

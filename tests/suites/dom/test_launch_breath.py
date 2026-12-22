@@ -1,0 +1,162 @@
+"""The opening glow as the screen shows it, from the first painted frame to the PIN."""
+
+import time
+from base64 import b64decode
+from dataclasses import dataclass
+from io import BytesIO
+from itertools import pairwise
+from typing import TypedDict, cast
+
+import pytest
+from PIL import Image, ImageStat
+from playwright.sync_api import BrowserContext, Route, expect
+
+from tests.suites.dom.test_one_unlock_per_launch import Origin
+from tests.suites.dom.test_one_unlock_per_launch import origin as origin
+from tests.suites.dom.test_one_unlock_per_launch import phone as phone
+from tests.utils.type_contracts import CdpCommands
+
+pytestmark = pytest.mark.dom
+
+MARKS = """
+  window.marks = {exposed: false};
+  const now = () => performance.timeOrigin + performance.now();
+  new MutationObserver(() => {
+    if (marks.pin || !document.querySelector('#therapy-lock[open]')) return;
+    marks.pin = now();
+    marks.behind = getComputedStyle(document.querySelector('.launch')).visibility;
+  }).observe(document, {subtree: true, childList: true, attributes: true});
+  (function sample() {
+    const mic = document.querySelector('#mic');
+    if (mic?.getClientRects().length && getComputedStyle(mic).visibility === 'visible') marks.exposed = true;
+    requestAnimationFrame(sample);
+  })();
+"""
+
+
+class ScreencastMetadata(TypedDict):
+    timestamp: float
+
+
+class ScreencastFrame(TypedDict):
+    data: str
+    metadata: ScreencastMetadata
+    sessionId: int
+
+
+@dataclass
+class Film:
+    """Times in ms after the first frame that shows the mark."""
+
+    halo: list[tuple[float, float]]
+    button: list[tuple[float, float]]
+    pin: float
+    page_ready: float
+    exposed: bool
+
+
+def _film(phone: BrowserContext, origin: Origin, width: int, *, slowdown: int = 1, reduced: bool = False) -> Film:
+    page = phone.new_page()
+    page.set_viewport_size({"width": width, "height": 800})
+    page.emulate_media(reduced_motion="reduce" if reduced else "no-preference")
+    page.add_init_script(MARKS)
+    session = phone.new_cdp_session(page)
+    cdp = cast(CdpCommands, session)
+    shots: list[tuple[float, bytes]] = []
+
+    def keep(event: dict[str, object]) -> None:
+        frame = cast(ScreencastFrame, event)
+        shots.append((frame["metadata"]["timestamp"] * 1000, b64decode(frame["data"])))
+        cdp.send("Page.screencastFrameAck", {"sessionId": frame["sessionId"]})
+
+    session.on("Page.screencastFrame", keep)
+    cdp.send("Emulation.setCPUThrottlingRate", {"rate": slowdown})
+    cdp.send("Page.startScreencast", {"format": "png", "everyNthFrame": 1})
+    page.goto(origin.url + "?launch=installed", wait_until="commit")
+    button = page.locator("#therapy-lock-pin button")
+    expect(button).to_be_visible(timeout=15000)
+    page.wait_for_timeout(700)
+    cdp.send("Page.stopScreencast")
+    box = button.bounding_box()
+    assert box is not None
+    pin, ready, exposed = page.evaluate("""() => [marks.pin, performance.timeOrigin
+      + performance.getEntriesByType('navigation')[0].domContentLoadedEventStart, marks.exposed]""")
+
+    middle = width // 2
+    halo: list[tuple[float, float]] = []
+    pressed: list[tuple[float, float]] = []
+    for at, data in sorted(shots):
+        image = Image.open(BytesIO(data)).convert("L")
+
+        def mean(left: float, top: float, right: float, bottom: float, image: Image.Image = image) -> float:
+            return ImageStat.Stat(image.crop((round(left), round(top), round(right), round(bottom)))).mean[0]
+
+        if at < pin and 105 < mean(middle - 48, 352, middle + 48, 448) < 180:
+            halo.append((at, mean(middle - 40, 316, middle + 40, 336)))
+        pressed.append((at, mean(box["x"] + 20, box["y"] + 6, box["x"] + 60, box["y"] + box["height"] - 6)))
+    assert halo, "No launch artwork before the PIN"
+    start = halo[0][0]
+    page.close()
+    return Film(
+        [(at - start, level) for at, level in halo], [(at - start, level) for at, level in pressed],
+        pin - start, ready - start, bool(exposed),
+    )
+
+
+@pytest.mark.parametrize(("width", "slowdown"), [(320, 1), (360, 4), (414, 6)])
+def test_one_breath_from_the_first_frame_to_the_pin(
+    phone: BrowserContext, origin: Origin, width: int, slowdown: int,
+) -> None:
+    film = _film(phone, origin, width, slowdown=slowdown)
+    levels = [level for _, level in film.halo]
+    peak = levels.index(max(levels))
+    trough = levels.index(min(levels[peak:]), peak)
+
+    assert next(at for at, level in film.halo if level > levels[0] + 3) < 300, film.halo
+    rising, falling = film.halo[:peak + 1], film.halo[peak:trough + 1]
+    back = [(at, before - level) for (_, before), (at, level) in pairwise(rising) if before - level > 3]
+    assert not back, f"The glow fell back while rising: {back}"
+    again = [(at, level - before) for (_, before), (at, level) in pairwise(falling) if level - before > 3]
+    assert not again, f"The glow rose again while falling: {again}"
+    assert levels[peak] - levels[0] > 30, levels
+    assert levels[peak] - levels[trough] > 30, levels
+    assert 700 < film.halo[peak][0] < 1400, film.halo
+    assert film.halo[trough][0] > 1700, film.halo
+
+    assert film.pin > 1900
+    # The earlier glow took 1.2 s from the moment the page was ready.
+    assert film.pin - max(0, film.page_ready) < 2000 + 250
+    assert not film.exposed
+
+
+def test_the_pin_fades_in_over_the_glow(phone: BrowserContext, origin: Origin) -> None:
+    film = _film(phone, origin, 390)
+    lit = film.button[-1][1]
+    glow = max(level for at, level in film.button if 0 <= at < film.pin)
+    assert lit - glow > 50
+    between = [level for at, level in film.button if at >= film.pin and glow + 5 < level < lit - 5]
+    assert between, film.button
+
+
+def test_a_slow_account_check_adds_no_wait_of_its_own(phone: BrowserContext, origin: Origin) -> None:
+    answered: list[float] = []
+
+    def answer(route: Route) -> None:
+        time.sleep(2.6)
+        answered.append(time.time() * 1000)
+        route.fulfill(json=origin.api("GET", "/api/auth/me"))
+
+    origin.locked = True
+    phone.route("**/api/auth/me", answer)
+    page = phone.new_page()
+    page.add_init_script(MARKS)
+    page.goto(origin.url + "?launch=installed", wait_until="commit")
+    expect(page.locator("#therapy-lock")).to_be_visible(timeout=15000)
+    assert page.evaluate("marks.pin") - answered[0] < 400
+
+
+def test_reduced_motion_stays_still_and_adds_no_wait(phone: BrowserContext, origin: Origin) -> None:
+    film = _film(phone, origin, 360, reduced=True)
+    levels = [level for _, level in film.halo]
+    assert max(levels) - min(levels) < 1.5, levels
+    assert film.pin - max(0, film.page_ready) < 700

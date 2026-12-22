@@ -2971,50 +2971,16 @@ html.focus-active {
     place-items: center;
     overflow: hidden;
     pointer-events: none;
-    /* The maskable icon's own ground, at the size the OS splash drew it. */
-    background:
-      radial-gradient(circle 77px at calc(50% - 2px) calc(50% - 3px),
-        #2C3E39, #22312D 28%, #172120 58%, #0F1513 84%, var(--ink-000));
     animation: launch-out .72s ease-in-out forwards;
   }
-  .launch-light { position: absolute; animation: none; opacity: .08; }
-  .launch::before { animation: launch-light .72s ease-out both; }
+  .launch-light { position: absolute; opacity: .08; }
   /* A script failure must still let the splash clear. */
   .launch[data-launch="pending"] { animation: launch-fallback .24s ease-out 12s forwards; }
   /* Block taps through the splash before the account script installs its cover. */
   .launch[data-launch="pending"] ~ .app-shell { animation: launch-cover 12s step-end; }
-  .launch[data-launch]::before { animation: launch-glow 4s ease-in-out 3; }
   .therapy-covered .launch[data-launch="pending"] { animation: none; }
-  .therapy-covered .launch[data-launch="pending"]::before { animation-iteration-count: infinite; }
-  @media (prefers-reduced-motion: no-preference) {
-    .therapy-covered .launch.launch-pulse::before {
-      animation: none;
-      opacity: calc(.38 + .62 * var(--first-pulse, 0));
-      transform: scale(calc(.65 + .65 * var(--first-pulse, 0)));
-    }
-  }
-  /* The initial pulse may have run behind the system splash. */
-  .launch[data-launch="ready"]::before {
-    animation: launch-glow 4s ease-in-out 3, launch-bloom .45s ease-in-out forwards;
-  }
-}
-/* Grain dithers the dark gradient, which otherwise bands into rings. */
-.launch::before {
-  opacity: .55;
-  content: "";
-  position: absolute;
-  z-index: -1;
-  left: 50%;
-  top: 50%;
-  width: 600px;
-  height: 600px;
-  translate: -50% -50%;
-  background:
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 .12 0 0 0 -.02'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E"),
-    radial-gradient(circle 78px at 58% 41%, rgb(222 154 89 / .24), transparent),
-    radial-gradient(circle 162px, rgb(113 185 162 / .48), transparent),
-    radial-gradient(closest-side, rgb(44 62 57 / .5), rgb(23 33 32 / .3) 45%, transparent);
-  mask-image: radial-gradient(closest-side, #000 55%, transparent);
+  .launch:not([data-launch])::before { animation-iteration-count: 15; }
+  .launch[data-launch="ready"]::before { animation: launch-glow 2s ease-in-out 15, launch-bloom .45s ease-in-out forwards; }
 }
 .launch-mark { grid-area: 1 / 1; width: 120px; height: 120px; overflow: visible; }
 .launch-name {
@@ -3032,15 +2998,6 @@ html.focus-active {
 @keyframes launch-fallback { to { opacity: 0; visibility: hidden; } }
 @keyframes launch-cover { from { visibility: hidden; } to { visibility: visible; } }
 @keyframes launch-bloom { to { filter: brightness(1.35); } }
-@keyframes launch-light {
-  from { opacity: .55; transform: scale(.72); }
-  to { opacity: .98; transform: scale(1.18); }
-}
-@keyframes launch-glow {
-  0%, 100% { opacity: .55; transform: scale(.72); }
-  16% { opacity: .92; transform: scale(1.06); }
-  50% { opacity: .98; transform: scale(1.18); }
-}
 @media (prefers-reduced-motion: reduce) {
   .launch::before, .launch[data-launch]::before { animation: none; }
 }
