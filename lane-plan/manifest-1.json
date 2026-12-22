@@ -1,0 +1,39 @@
+{
+  "shard_index": 1,
+  "shard_count": 9,
+  "total_collected": 4045,
+  "estimated_s": 1104.56,
+  "files": [
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py"
+  ],
+  "nodeids": [
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[post-hold-3s-mstp]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[post-hold-3s-worklet]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[post-hold-10s-mstp]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[post-hold-10s-worklet]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[post-hold-35s-mstp]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[post-hold-35s-worklet]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[post-hands-free-3s-mstp]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[post-hands-free-3s-worklet]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[post-hands-free-10s-mstp]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[post-hands-free-10s-worklet]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[post-hands-free-35s-mstp]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[post-hands-free-35s-worklet]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[unstored-hold-10s-mstp]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[unstored-hold-10s-worklet]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[unstored-hold-35s-mstp]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[unstored-hold-35s-worklet]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[unstored-hands-free-10s-mstp]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[unstored-hands-free-10s-worklet]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[legacy-hold-10s-mstp]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[legacy-hold-10s-worklet]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[legacy-hold-35s-mstp]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[legacy-hold-35s-worklet]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[legacy-hands-free-10s-mstp]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[legacy-hands-free-10s-worklet]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[legacy-hands-free-35s-mstp]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_turn_the_server_accepted_is_never_drawn_as_not_delivered[legacy-hands-free-35s-worklet]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_hide_while_the_post_is_in_flight_sends_the_turn_whole_on_the_channel[mstp]",
+    "tests/suites/dom/test_capture_v62_a_turn_the_server_accepted_is_never_not_delivered.py::test_a_hide_while_the_post_is_in_flight_sends_the_turn_whole_on_the_channel[worklet]"
+  ]
+}

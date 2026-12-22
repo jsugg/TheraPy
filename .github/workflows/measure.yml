@@ -1,0 +1,127 @@
+name: Measure browser tests
+on:
+  push:
+    branches: [ci/measure-browser-lane]
+permissions:
+  contents: read
+concurrency:
+  group: measure-browser-lane
+  cancel-in-progress: true
+env:
+  # Both halves of `make test-dom`.
+  DOM_MARKERS: dom and not ac1_native_campaign and not real_device
+  TEST_MODELS: |
+    ~/.cache/huggingface/hub
+    ~/.cache/pipecat/kokoro-onnx
+    ~/.cache/therapy/test-embeddings
+    ~/nltk_data
+
+jobs:
+  models:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          version: "0.13.9"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - run: uv sync --locked
+      # Downloaded once, checked, and kept for every shard. Main runs this too, so that a new
+      # pull request finds the models there.
+      - name: Look for the test models
+        id: models
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ env.TEST_MODELS }}
+          key: test-models-${{ hashFiles('tests/scripts/fetch_test_models.py') }}
+          lookup-only: true
+
+      - name: Fetch the test models
+        if: steps.models.outputs.cache-hit != 'true'
+        run: uv run --locked python tests/scripts/fetch_test_models.py
+
+      - name: Save the test models
+        if: steps.models.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ env.TEST_MODELS }}
+          key: test-models-${{ hashFiles('tests/scripts/fetch_test_models.py') }}
+
+  dom:
+    name: Lane (${{ matrix.attempt }} shard ${{ matrix.shard }})
+    needs: [models]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        attempt: [1, 2]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          version: "0.13.9"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Sync locked dependencies
+        run: uv sync --locked
+
+      # Firefox starts no AudioContext on a machine without an audio output.
+      - name: Install browsers and a silent audio output
+        run: |
+          uv run --locked playwright install --with-deps chromium firefox webkit
+          sudo apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink
+
+      - run: mkdir -p .local/ci-plan && cp -r lane-plan .local/ci-plan/dom
+
+      # Some start the whole server, which loads its models.
+      - name: Restore the test models
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ env.TEST_MODELS }}
+          key: test-models-${{ hashFiles('tests/scripts/fetch_test_models.py') }}
+          fail-on-cache-miss: true
+
+      # One test at a time. A second one starves the audio thread of a hosted runner, and the
+      # page then keeps the recording back instead of sending it.
+      - name: Run browser shard ${{ matrix.shard }}/9
+        env:
+          MANIFEST: .local/ci-plan/dom/manifest-${{ matrix.shard }}.json
+          HF_HUB_OFFLINE: "1"
+        run: |
+          # Lets the browser give its audio threads the priority they have on a real device.
+          sudo prlimit --pid $$ --rtprio=99 --nice=40
+          uv run --locked python tests/scripts/ci_shard_tests.py run \
+            --interval-s 600 \
+            --manifest-files "${MANIFEST}" \
+            --rerun-voided .local/ci-shards/shard-report-${{ matrix.shard }}.json \
+            -- uv run --locked python -m pytest \
+              -m "${DOM_MARKERS}" \
+              --ci-shard-file="${MANIFEST}" \
+              --ci-shard-report=.local/ci-shards/shard-report-${{ matrix.shard }}.json \
+              --junitxml=.local/ci-shards/junit-${{ matrix.shard }}.xml \
+              --tb=short \
+              --durations=25 \
+              -p no:cacheprovider
+
+      - name: Upload browser shard ${{ matrix.shard }} evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lane-${{ matrix.attempt }}-${{ matrix.shard }}
+          path: .local/ci-shards/
+          overwrite: true
+          retention-days: 7
+
