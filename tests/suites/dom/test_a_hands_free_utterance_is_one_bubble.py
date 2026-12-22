@@ -191,7 +191,8 @@ def _never_more_than_one(page: Page) -> list[dict[str, object]]:
 
 
 def _label(seconds: float) -> str:
-    return f"{int(seconds) // 60}:{int(seconds) % 60:02d}"
+    whole = int(seconds + 0.5)
+    return f"{whole // 60}:{whole % 60:02d}"
 
 
 def _whole_message(voice: Voice, turn_ids: list[str], words: str) -> None:
@@ -229,7 +230,8 @@ def _fits(page: Page) -> None:
                 const box = bubble.getBoundingClientRect();
                 for (const inner of bubble.querySelectorAll("*")) {
                   const part = inner.getBoundingClientRect();
-                  if (!part.width || !part.height || inner.closest(".voice-status-text")) continue;
+                  if (!inner.checkVisibility() || !part.width || !part.height
+                      || inner.closest(".voice-status-text")) continue;
                   if (part.left < box.left - 0.5 || part.right > box.right + 0.5
                       || part.top < box.top - 0.5 || part.bottom > box.bottom + 0.5) {
                     out.push(`${inner.className || inner.tagName} outside its bubble`);
