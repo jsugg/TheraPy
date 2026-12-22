@@ -10092,7 +10092,8 @@ def test_a_reply_whose_service_never_answers_warm_fails_once_at_the_warm_up_hori
 
 
 async def _say_a_held_turn(
-    handler: _AppMessageHandler, transport: object, turn_id: str, pcm: bytes
+    handler: _AppMessageHandler, transport: object, turn_id: str, pcm: bytes,
+    *, capture_mode: str | None = None,
 ) -> None:
     """Send one held recording as the browser does: begin, half-second chunks, end."""
     await handler(
@@ -10103,6 +10104,7 @@ async def _say_a_held_turn(
             "seq": 0,
             "rate": 16_000,
             "turn_id": turn_id,
+            **({} if capture_mode is None else {"capture_mode": capture_mode}),
         },
         "test-client",
     )

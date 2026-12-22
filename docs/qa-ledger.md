@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-22: A sound in the room became the person's words
+
+In hands-free, a sound 26 dB below the person's own messages was transcribed, shown as theirs and answered. Since 2510a7e2 the browser's speech model opens a turn on any speech, however faint, where the detector before it needed a minimum level, and the server only refused near silence. `test_sound_from_the_room_is_not_a_message.py` plays the field levels through the whole conversation, before and after the reply, and checks what is stored, shown and answered. It also checks soft, whispered and fading voices, and push-to-talk at any level. Review every detector change with somebody else talking across the room, and with a person who whispers from the first word.
+
 ## 2026-12-22 — Recording after the button was let go
 
 Unlocking the app reopens the microphone. A press and release that finished before it was back had no place on the clock, so on Safari and Firefox the next 8 to 11 seconds were recorded and sent as that message. On Chrome a button still held lost its message. In `test_a_hold_released_before_the_microphone_returns_records_nothing.py` delay the microphone after an unlock and compare the sent samples with what was said before and after the release, on both capture paths. Review every press against a microphone that arrives later than the release.
