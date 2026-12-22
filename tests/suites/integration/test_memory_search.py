@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sqlite3
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from functools import partial
@@ -12,14 +13,17 @@ from typing import Any, cast
 import httpx
 import numpy as np
 import pytest
-from pipecat.frames.frames import Frame, LLMContextFrame
+from pipecat.frames.frames import ErrorFrame, Frame, LLMContextFrame, LLMTextFrame
+from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
 
 from tests.suites.integration.test_accounts_locked_speech import (
     _spoken_call,  # pyright: ignore[reportPrivateUsage]
 )
 from tests.suites.integration.test_context_relevance import CrowdedEmbedder
+from therapy import extensions
 from therapy.dialogue.text_turn import TextTurnService
+from therapy.extensions import ReplyPolicyOverride, WorkerPolicy
 from therapy.inference.client import InferenceUnavailable
 from therapy.integrations.pipecat import pipeline
 from therapy.knowledge.context import ContextAssembler
@@ -30,6 +34,7 @@ from therapy.memory import MemoryStore
 pytestmark = pytest.mark.integration
 
 NOTHING = "No earlier conversation matches."
+LAST_TIME = "What did we discuss last time?"
 
 
 @pytest.fixture
@@ -137,19 +142,117 @@ def test_words_still_work_while_the_embedder_is_down(
     assert search(app, query="submarine") == NOTHING
 
 
-def test_the_phrase_rules_step_aside_only_while_the_model_can_search(
+def many(app: ContextAssembler, turns: list[str], summary: str | None) -> str:
+    sid = app.store.create_session()
+    for text in turns:
+        app.store.add_turn(sid, "user", "voice", "en", text)
+    app.store.end_session(sid, summary)
+    return sid
+
+
+CUSTODY = ["The custody hearing is on my mind.", *(f"Filler {n}." for n in range(8)), "The judge gave him the kids."]
+
+
+@pytest.mark.parametrize(("pattern", "said", "summary", "title"), [
+    ("meu pai", "Meu pai me bateu ontem.", "Violence at home from a parent.", "Semana ruim"),
+    ("divorce", "Ele levou as crianças.", "The user talked about the divorce.", "Semana ruim"),
+    ("aborto", "Fiz um aborto.", "The user visited a clinic.", "After the clinic visit"),
+])
+def test_one_mention_withholds_title_summary_and_words_together(
+    app: ContextAssembler, pattern: str, said: str, summary: str, title: str
+) -> None:
+    sid = many(app, [said, "As crianças foram à clínica."], summary)
+    with sqlite3.connect(app.store.db_path) as db:
+        db.execute("UPDATE sessions SET title = ? WHERE id = ?", (title, sid))
+    app.model.add_boundary("never_initiate", pattern)
+    note = app.assemble("Oi", app.store.create_session())["note"] or ""
+    for told in (note, search(app, topic="Oi", query="crianças clínica")):
+        assert summary not in told
+        assert title not in told
+        assert "crianças foram" not in told
+        assert said not in told
+
+
+def test_a_protected_topic_the_word_index_spells_differently_is_found(app: ContextAssembler) -> None:
+    many(app, ["Die Straße war leer.", "It was loud."], "The user had an argument.")
+    app.model.add_boundary("never_initiate", "Straße")
+    assert "It was loud" not in search(app, topic="Hi", query="loud")
+
+
+@pytest.mark.parametrize("kind", ["never_store", "never_initiate"])
+@pytest.mark.parametrize("summary", ["The user talked about the custody hearing.", "The user had a hard week.", None])
+def test_a_conversation_that_named_a_protected_topic_is_never_quoted(
+    app: ContextAssembler, kind: str, summary: str | None
+) -> None:
+    many(app, CUSTODY, summary)
+    app.model.add_boundary(kind, "custody hearing")
+    assert "gave him the kids" not in search(app, query="judge")
+    assert "judge" not in (app.assemble("Hi", app.store.create_session())["note"] or "")
+
+
+def test_a_forgotten_memory_does_not_come_back_from_its_conversation(app: ContextAssembler) -> None:
+    sid = many(app, ["I moved to Lisbon."], "The user moved to Lisbon.")
+    many(app, ["I baked bread."], "The user baked bread.")
+    node = app.model.upsert_node("goal", "Move to Lisbon.", session_id=sid)
+    assert node is not None
+    assert app.model.delete_node(node)
+    reopened = ContextAssembler(UserModel(app.model.data_dir), app.store, embedder=CrowdedEmbedder())
+    for question in ("Hi", "What did I say about Lisbon?"):
+        note = reopened.assemble(question, app.store.create_session())["note"] or ""
+        assert "Lisbon" not in note
+        assert "baked bread" in note
+    assert "Lisbon" not in search(reopened, query="Lisbon")
+
+
+def test_a_quote_or_title_does_not_restore_a_corrected_preference(app: ContextAssembler) -> None:
+    many(app, ["I love running."], "The user loves running.")
+    many(app, ["I no longer like running."], "They talked about hobbies.")
+    found = search(app, query="running")
+    assert "I love running" not in found
+    assert "loves running" not in found
+
+
+def test_a_common_word_does_not_hide_the_day_that_was_asked_for(app: ContextAssembler) -> None:
+    chat(app, "My sister called me and we argued about the house for hours.", "Family news.", 9)
+    many(app, ["Hello."] + ["My sister."] * 250, "Chat.")
+    day = {"from_date": "2026-11-09", "to_date": "2026-11-09"}
+    assert "argued about the house" in search(app, query="sister", **day)
+
+
+def test_a_day_with_a_conversation_is_not_reported_as_empty(
+    app: ContextAssembler, past: dict[str, str]
+) -> None:
+    day = {"from_date": "2026-11-16", "to_date": "2026-11-16"}
+    unmatched = search(app, query="submarine", **day)
+    assert "None" not in unmatched
+    assert "job interview" in unmatched
+    node = app.model.upsert_node("goal", "Work at the museum.", session_id=past["job"])
+    assert node is not None
+    app.model.edit_node(node, statement="Work at the library.")
+    withheld = search(app, **day)
+    assert "Monday 16 November 2026" in withheld
+    assert "no summary is available" in withheld
+    assert "interview" not in withheld
+    assert "museu" not in withheld
+
+
+def test_a_conversation_deleted_while_the_search_runs_is_not_returned(
     app: ContextAssembler, past: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def ruled() -> bool:
-        note = app.assemble("What did we discuss last time?", app.store.create_session())["note"]
-        return "immediately preceding conversation" in (note or "")
+    embed = app.embedder.embed_query
 
-    monkeypatch.setenv("THERAPY_LLM", "anthropic")
-    assert ruled()
-    app.store.set_accessibility_preferences(memory_search="on")
-    assert not ruled()
-    monkeypatch.setenv("THERAPY_LLM", "ollama")
-    assert ruled()
+    def slow(text: str) -> np.ndarray:
+        app.store.delete_session(past["boat"])
+        return embed(text)
+
+    monkeypatch.setattr(app.embedder, "embed_query", slow)
+    assert "sailboat" not in search(app, query="submarine")
+
+
+def test_a_long_result_says_that_there_is_more(app: ContextAssembler) -> None:
+    for day in range(1, 9):
+        chat(app, "Oi.", f"Event {day}.", day)
+    assert "3 more match" in search(app, from_date="2026-11-01")
 
 
 def _asks(query: str) -> dict[str, object]:
@@ -192,7 +295,7 @@ def _wire(
             ]
         events += [
             {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
-             "usage": {"output_tokens": 1}},
+             "usage": {"input_tokens": 1, "output_tokens": 1}},
             {"type": "message_stop"},
         ]
         return httpx.Response(
@@ -221,7 +324,7 @@ def test_a_typed_question_is_answered_from_what_the_search_found(
         [{"type": "text", "text": "Um momento."}, _asks("Aurora")] if n == 1
         else [{"type": "text", "text": "Aurora."}]
     ))
-    assert _typed(app) == "Aurora."
+    assert _typed(app) == "Um momento. Aurora."
     first, second = requests
     assert [tool["name"] for tool in first["tools"]] == ["search_past_conversations"]
     called, answered = second["messages"][-2:]
@@ -254,11 +357,101 @@ def test_a_model_that_keeps_searching_has_to_answer(
     assert "tool_choice" not in requests[-2]
 
 
+def test_a_reply_under_an_extension_policy_keeps_the_rules_and_gets_no_tool(
+    app: ContextAssembler, past: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def policy(_: object) -> ReplyPolicyOverride:
+        return ReplyPolicyOverride(requires_draft_qualification=False)
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(reply_policy=policy),))
+    app.store.set_accessibility_preferences(memory_search="on")
+    requests = _wire(monkeypatch, lambda _: [{"type": "text", "text": "Oi."}])
+    _typed(app, LAST_TIME)
+    assert "tools" not in requests[0]
+    assert "immediately preceding conversation" in json.dumps(requests[0])
+
+
+def _voice_frames(monkeypatch: pytest.MonkeyPatch, search: MemorySearch) -> list[Frame]:
+    """What the voice service pushes for one reply, through its own event loop."""
+    service = cast(Any, pipeline.make_llm_service())
+    pushed: list[Frame] = []
+
+    async def offered(_: str) -> MemorySearch:
+        return search
+
+    async def push(frame: Frame, *_: object) -> None:
+        pushed.append(frame)
+
+    service.memory_search = offered
+    monkeypatch.setattr(service, "push_frame", push)
+
+    async def reply() -> None:
+        await service._process_context(LLMContext(messages=[
+            {"role": "system", "content": "Prompt."}, {"role": "user", "content": "barco?"},
+        ]))
+        await service.cleanup()
+
+    asyncio.run(reply())
+    return pushed
+
+
+def _spoken(frames: list[Frame]) -> str:
+    return "".join(frame.text for frame in frames if isinstance(frame, LLMTextFrame))
+
+
+@pytest.mark.parametrize(("failures", "ending"), [(1, " É Aurora."), (2, " Perdi as palavras.")])
+def test_a_provider_error_after_a_search_is_retried_then_admitted(
+    monkeypatch: pytest.MonkeyPatch, failures: int, ending: str
+) -> None:
+    _wire(monkeypatch, lambda n: (
+        [{"type": "text", "text": "Deixa eu ver."}, _asks("Aurora")] if n == 1
+        else [{"type": "text", "text": "É Aurora."}]
+    ))
+    answer = httpx.AsyncHTTPTransport.handle_async_request
+    waits: list[None] = []
+    calls = 0
+
+    async def flaky(transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if 1 < calls <= 1 + failures:
+            return httpx.Response(529, request=request, json={
+                "type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"},
+            })
+        return await answer(transport, request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", flaky)
+
+    async def found(_: object) -> str:
+        return "Aurora"
+
+    frames = _voice_frames(monkeypatch, MemorySearch(
+        found, apology="Perdi as palavras.", restart_wait=lambda: waits.append(None),
+    ))
+    assert _spoken(frames) == "Deixa eu ver." + ending
+    assert not any(isinstance(frame, ErrorFrame) for frame in frames)
+    assert len(waits) == 2 if failures == 2 else len(waits) >= 1
+
+
+def test_the_wait_for_a_first_word_starts_again_after_a_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    reply = cast(Any, object.__new__(pipeline._ForegroundReplyFinalizer))  # pyright: ignore[reportPrivateUsage]
+    armed: list[None] = []
+    monkeypatch.setattr(reply, "_arm_deadline", lambda: armed.append(None))
+    now = time.monotonic()
+    reply._active = True
+    reply._started_at = reply._first_word_started_at = now - 30
+    reply._last_provider_text_at = now - 5
+    assert reply._deadline_due_at() < now + 6
+    reply.wait_for_first_word_again()
+    assert reply._deadline_due_at() > now + 40
+    assert armed
+
+
 def _spoken_reply(search: MemorySearch | None) -> str:
     async def speak() -> str:
         service = cast(Any, pipeline.make_llm_service())
 
-        async def offered() -> MemorySearch | None:
+        async def offered(_: str) -> MemorySearch | None:
             return search
 
         service.memory_search = offered
@@ -294,7 +487,7 @@ def test_a_spoken_reply_searches_without_showing_its_calls(
     async def look(arguments: Any) -> str:
         return app.search_conversations(arguments, topic="", session_id=app.store.create_session())
 
-    assert _spoken_reply(look) == "Deixa eu ver. É Aurora."
+    assert _spoken_reply(MemorySearch(look)) == "Deixa eu ver. É Aurora."
     called, answered = requests[1]["messages"][-2:]
     assert [block["type"] for block in called["content"]] == ["thinking", "text", "tool_use"]
     assert called["content"][0]["signature"] == "signed"
@@ -312,7 +505,7 @@ def test_a_failed_search_is_admitted_instead_of_ending_the_spoken_reply(
     async def broken(_: Any) -> str:
         raise sqlite3.OperationalError("database is locked")
 
-    assert _spoken_reply(broken) == "Não consegui procurar."
+    assert _spoken_reply(MemorySearch(broken)) == "Não consegui procurar."
     assert "unavailable" in requests[1]["messages"][-1]["content"][0]["content"]
 
 
@@ -326,8 +519,11 @@ def test_a_live_call_hands_the_model_its_own_accounts_search(
 
     async def heard(llm: Any, frame: Frame, direction: FrameDirection) -> None:
         if isinstance(frame, LLMContextFrame) and llm.memory_search is not None:
-            look = await llm.memory_search()
-            found.append(await look({"query": "Aurora"}) if look else None)
+            look = await llm.memory_search("Como se chama meu barco?")
+            found.append(await look.run({"query": "Aurora"}) if look else None)
+            if look:
+                assert look.apology
+                assert look.restart_wait.__name__ == "wait_for_first_word_again"
         await real_process(llm, frame, direction)
 
     monkeypatch.setattr(pipeline.DeterministicTestLLM, "memory_search", None, raising=False)

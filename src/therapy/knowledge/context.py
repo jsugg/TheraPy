@@ -8,6 +8,7 @@ Embeddings and all owner text remain in the local SQLite/data directory.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import sqlite3
 from collections.abc import Generator, Iterable, Mapping, Sequence
@@ -36,6 +37,7 @@ from therapy.knowledge.user_model import (
     GraphNode,
     UserModel,
     boundary_matches,
+    fold_boundary_text,
     limit_observations,
     meaningful_tokens,
     meaningful_topic_overlap,
@@ -77,11 +79,14 @@ def _context_stage(stage: ContextStage) -> Generator[None, None, None]:
 
 
 MEMORY_MARKER = "# Longitudinal context (refreshed per turn)"
-RECENT_MARKER = "# Earlier conversations with this user, newest first"
+RECENT_MARKER = "# Other conversations with this user, newest first"
 _ALWAYS_SUMMARISED = 2
 _RECENT_LISTED = 20
+_RECENT_LISTED_LOCAL = 5
 _SUMMARY_CHARS = 1_500
 _SEARCH_RESULTS = 5
+_INDEXED_WORD = re.compile(r"\w+")
+_NOTHING_FOUND = "No earlier conversation matches."
 #: Missing vectors are embedded and kept this many at a time. Recall is bounded
 #: for the reply it serves, and live recall is the only place they are filled
 #: in, so a recall that runs out of time must keep what it finished.
@@ -200,13 +205,14 @@ class _PastConversations:
     """Earlier conversations with everything the user has withheld or corrected applied."""
 
     rows: list[sqlite3.Row]
-    hidden: list[str]
-    withdrawn: set[str]
+    #: Those that may be told about at all. A protected topic named once in a
+    #: conversation makes its title, its summary and every other line of it suspect.
+    shareable: set[str]
     cue: RecallCue
     zone: ZoneInfo
 
-    def allowed(self, text: str) -> bool:
-        return not any(boundary_matches(pattern, text) for pattern in self.hidden)
+    def current(self, text: str, stamp: str) -> bool:
+        return not self.cue.stale_statement(text, stamp) and not self.cue.contradicts(text)
 
     def local(self, stamp: str) -> datetime:
         started = datetime.fromisoformat(stamp)
@@ -217,21 +223,22 @@ class _PastConversations:
 
     def heading(self, row: sqlite3.Row) -> str:
         title = str(row["title"] or "").strip()
-        if not title or row["id"] in self.withdrawn or not self.allowed(title):
+        if not title or row["id"] not in self.shareable or not self.current(title, _ended(row)):
             return self.when(row["started_at"])
         return f'{self.when(row["started_at"])} "{title[:80]}"'
 
     def summary(self, row: sqlite3.Row) -> str | None:
         """What may be told of it: None when withheld, empty when nothing is written yet."""
-        text = " ".join(
-            sentence
-            for sentence in re.split(r"(?<=[.!?])\s+", str(row["summary"] or "").strip())
-            if not self.cue.stale_statement(sentence, str(row["ended_at"]))
-            and not self.cue.contradicts(sentence)
-        )
-        if row["id"] in self.withdrawn or not self.allowed(text):
+        if row["id"] not in self.shareable:
             return None
-        return text[:_SUMMARY_CHARS]
+        return " ".join(
+            sentence for sentence in re.split(r"(?<=[.!?])\s+", str(row["summary"] or "").strip())
+            if self.current(sentence, _ended(row))
+        )[:_SUMMARY_CHARS]
+
+
+def _ended(row: sqlite3.Row) -> str:
+    return str(row["ended_at"] or row["started_at"])
 
 
 class ContextAssembler:
@@ -463,7 +470,6 @@ class ContextAssembler:
         outcome = "success"
         try:
             from therapy.database import owner_generation, owner_research_revision
-            from therapy.inference_routing import chat_provider
             from therapy.knowledge.insight import (
                 _DEFER_INSIGHT_GENERATION,  # pyright: ignore[reportPrivateUsage]
             )
@@ -520,11 +526,6 @@ class ContextAssembler:
                 cue = cue.continue_exchange(
                     (str(row["role"]), str(row["text"]))
                     for row in reversed(self.store.session_turns(session_id))
-                )
-            if self.store.get_memory_search() and chat_provider(self.model.data_dir) == "anthropic":
-                # The model looks past conversations up itself, so no phrase decides for it.
-                cue = replace(
-                    cue, previous_session=False, before_last=False, calendar="", recent_count=1
                 )
             resolution = None
             if topic.strip():
@@ -1185,12 +1186,13 @@ class ContextAssembler:
     def _past_conversations(
         self, topic: str, session_id: str, generation: str, *, limit: int
     ) -> _PastConversations | None:
-        """What this user may be shown of the conversations before this one, newest first."""
+        """What may be told of this user's other conversations, newest first."""
         from therapy.database import owner_generation
 
         hidden = [
-            *self.model.never_store_topics(),
-            *(t for t in self.model.never_initiate_topics() if not boundary_matches(t, topic)),
+            str(boundary["value"]) for boundary in self.model.boundaries()
+            if boundary["kind"] == "never_store"
+            or not boundary_matches(str(boundary["value"]), topic)
         ]
         _, withdrawn = self._withdrawn_sources()
         with self._connect() as db:
@@ -1203,15 +1205,21 @@ class ContextAssembler:
                    WHERE id != :sid
                      AND id NOT IN (SELECT id FROM session_deletions)
                      AND EXISTS (SELECT 1 FROM turns WHERE session_id = s.id AND role = 'user')
-                     AND started_at <= COALESCE(
-                         (SELECT started_at FROM sessions WHERE id = :sid), '9999')
                    ORDER BY started_at DESC, rowid DESC LIMIT :limit""",
                 {"sid": session_id, "limit": limit},
             ).fetchall()
+            shareable = {
+                str(row["id"]) for row in rows if row["id"] not in withdrawn
+                and not any(
+                    boundary_matches(pattern, f"{row['title'] or ''}\n{row['summary'] or ''}")
+                    for pattern in hidden
+                )
+            }
+            for pattern in hidden:
+                shareable -= self._conversations_naming(db, pattern, shareable)
             return _PastConversations(
                 rows=rows,
-                hidden=hidden,
-                withdrawn=withdrawn,
+                shareable=shareable,
                 cue=RecallCue.from_turn(topic).with_recent_updates(
                     self._recent_user_turns(db), hidden
                 ),
@@ -1220,45 +1228,64 @@ class ContextAssembler:
                 ).fetchone()[0]),
             )
 
+    @staticmethod
+    def _conversations_naming(
+        db: sqlite3.Connection, pattern: str, sessions: set[str]
+    ) -> set[str]:
+        """Those of `sessions` with a line that names `pattern`."""
+        words = _INDEXED_WORD.findall(fold_boundary_text(pattern))
+        # The index only narrows down the lines to check, and it folds fewer spellings than we do.
+        indexed = bool(words) and "\u00df" not in pattern and all(ord(c) < 0x250 for c in pattern)
+        lines = db.execute(
+            """SELECT turns.session_id, turns.text FROM turn_search
+               JOIN turns ON turns.id = turn_search.rowid WHERE turn_search MATCH ?""",
+            (" ".join(f'"{word}"' for word in words),),
+        ) if indexed else db.execute("SELECT session_id, text FROM turns")
+        return {
+            str(sid) for sid, text in lines if sid in sessions and boundary_matches(pattern, text)
+        }
+
     def _recent_conversations(
         self, topic: str, session_id: str, generation: str
     ) -> str | None:
-        """The conversations before this one, newest first: summaries while they fit, then titles."""
+        """The other conversations, newest first: summaries while they fit, then titles."""
         from therapy.inference_routing import chat_provider
 
-        past = self._past_conversations(topic, session_id, generation, limit=_RECENT_LISTED)
+        local = chat_provider(self.model.data_dir) == "ollama"
+        past = self._past_conversations(
+            topic, session_id, generation, limit=_RECENT_LISTED_LOCAL if local else _RECENT_LISTED
+        )
         if past is None or not past.rows:
             return None
         with self._connect() as db:
             spoken = {
                 row["id"]: " / ".join(
-                    text for (text,) in db.execute(
-                        """SELECT text FROM (SELECT id, text FROM turns
+                    text for text, stamp in db.execute(
+                        """SELECT text, ts FROM (SELECT id, text, ts FROM turns
                                WHERE session_id = ? AND role = 'user' AND text != ''
                                ORDER BY id DESC LIMIT 8) ORDER BY id""",
                         (row["id"],),
-                    )
+                    ) if past.current(text, stamp)
                 )
-                for row in past.rows[:_ALWAYS_SUMMARISED] if not row["summary"]
+                for row in past.rows[:_ALWAYS_SUMMARISED]
+                if not row["summary"] and row["id"] in past.shareable
             }
         lines = [
             RECENT_MARKER,
             f"It is now {past.when(_utc_now())} for the user.",
         ]
-        room = (
-            self.budget.recent_chars_local if chat_provider(self.model.data_dir) == "ollama"
-            else self.budget.recent_chars
-        )
+        room = self.budget.recent_chars_local if local else self.budget.recent_chars
+        clip = room // _ALWAYS_SUMMARISED if local else _SUMMARY_CHARS
         for position, row in enumerate(past.rows, 1):
             head = f"{position}. {past.heading(row)}"
             summary = past.summary(row)
             said = spoken.get(row["id"], "")
-            if summary is None or not past.allowed(said):
+            if summary is None:
                 detail = ": no summary is available."
             elif summary:
-                detail = f": {summary}"
+                detail = f": {summary[:clip]}"
             elif said:
-                detail = f": not summarised yet. The user's latest words there: {said[-_SUMMARY_CHARS:]}"
+                detail = f": not summarised yet. The user's latest words there: {said[-clip:]}"
             else:
                 detail = ""
             room -= len(head) + len(detail)
@@ -1285,46 +1312,43 @@ class ContextAssembler:
             except ValueError:
                 return f"{name} must be a date written as YYYY-MM-DD."
         first, last = days
+        dated = first is not None or last is not None
         query = str(arguments.get("query") or "").strip()[:200]
+        words = meaningful_tokens(query)
         with self._connect() as db:
             generation = owner_generation(db)
-        past = self._past_conversations(topic, session_id, generation, limit=1_000)
-        rows = [
-            row for row in (past.rows if past else [])
-            if past and row["id"] not in past.withdrawn
-            and (first is None or past.local(row["started_at"]).date() >= first)
-            and (last is None or past.local(row["started_at"]).date() <= last)
-        ]
-        if past is None or not rows:
-            return "No earlier conversation matches."
-        found: list[str] = []
-        quotes: dict[str, list[str]] = {}
+
+        def candidates() -> tuple[_PastConversations, dict[str, sqlite3.Row]] | None:
+            past = self._past_conversations(topic, session_id, generation, limit=1_000)
+            if past is None:
+                return None
+            return past, {
+                str(row["id"]): row for row in past.rows
+                if (dated or row["id"] in past.shareable)
+                and (first is None or past.local(row["started_at"]).date() >= first)
+                and (last is None or past.local(row["started_at"]).date() <= last)
+            }
+
+        if (found := candidates()) is None or not found[1]:
+            return _NOTHING_FOUND
+        past, rows = found
+        intro = ""
+        quotes = self._matching_words(past, rows, words) if words else {}
         if query:
-            by_id = {row["id"]: row for row in rows}
-            words = meaningful_tokens(query)
-            with self._connect() as db:
-                for row in db.execute(
-                    """SELECT turns.session_id, turns.text FROM turn_search
-                       JOIN turns ON turns.id = turn_search.rowid
-                       WHERE turn_search MATCH ? AND turns.role = 'user'
-                       ORDER BY bm25(turn_search) LIMIT 200""",
-                    (" OR ".join(f'"{word}"' for word in sorted(words)),),
-                ) if words else ():
-                    said = quotes.setdefault(row["session_id"], [])
-                    if row["session_id"] in by_id and len(said) < 3 and past.allowed(row["text"]):
-                        said.append(row["text"][:300])
-            ranked = [sid for sid, said in quotes.items() if said]
-            summaries = {row["id"]: text for row in rows if (text := past.summary(row))}
+            ranked = list(quotes)
             ranked += [
-                sid for sid, text in summaries.items()
-                if sid not in ranked
-                and words & meaningful_tokens(f"{past.heading(by_id[sid])} {text}")
+                sid for sid, row in rows.items() if sid not in quotes
+                and words & meaningful_tokens(f"{past.heading(row)} {past.summary(row) or ''}")
             ]
-            if not ranked:
+            if not ranked and dated:
+                intro = "No conversation in that period contains those words. What there was then:"
+                ranked = list(rows)
+            elif not ranked:
                 # Unrelated sentences also score high, so nearness alone is only a suggestion.
+                intro = "No earlier conversation contains those words. The nearest ones, possibly unrelated:"
                 try:
                     vectors = self._vectors("episode", [
-                        (sid, str(by_id[sid]["summary"])) for sid in summaries
+                        (sid, str(row["summary"])) for sid, row in rows.items() if past.summary(row)
                     ])
                     target = self.embedder.embed_query(query)
                     near = {sid: cosine_similarity(target, vector) for sid, vector in vectors.items()}
@@ -1334,18 +1358,47 @@ class ContextAssembler:
                     (sid for sid, score in near.items() if score >= self.budget.episode_threshold),
                     key=lambda sid: -near[sid],
                 )[:3]
+                # The embedder may take a second, and the user may delete or withhold meanwhile.
+                if not ranked or (found := candidates()) is None:
+                    return _NOTHING_FOUND
+                past, rows = found
+                ranked = [sid for sid in ranked if sid in rows and past.summary(rows[sid])]
                 if not ranked:
-                    return "No earlier conversation matches."
-                found.append(
-                    "No earlier conversation contains those words. The nearest ones, possibly unrelated:"
-                )
-            rows = [by_id[sid] for sid in ranked]
-        for row in rows[:_SEARCH_RESULTS]:
-            text = f"{past.heading(row)}: {past.summary(row) or 'no summary is available.'}"
-            if said := quotes.get(row["id"]):
-                text += " The user said: " + " / ".join(f'"{line}"' for line in said)
-            found.append(text)
-        return "\n".join(found)
+                    return _NOTHING_FOUND
+        else:
+            ranked = list(rows)
+        lines = [intro] if intro else []
+        for sid in ranked[:_SEARCH_RESULTS]:
+            line = f"{past.heading(rows[sid])}: {past.summary(rows[sid]) or 'no summary is available.'}"
+            if said := quotes.get(sid):
+                line += " The user said: " + " / ".join(f'"{text}"' for text in said)
+            lines.append(line)
+        if len(ranked) > _SEARCH_RESULTS:
+            lines.append(
+                f"{len(ranked) - _SEARCH_RESULTS} more match. Narrow the dates or the words to see them."
+            )
+        return "\n".join(lines)
+
+    def _matching_words(
+        self, past: _PastConversations, rows: Mapping[str, sqlite3.Row], words: set[str]
+    ) -> dict[str, list[str]]:
+        """The user's own best-matching sentences, by conversation, best conversation first."""
+        quotes: dict[str, list[str]] = {}
+        with self._connect() as db:
+            for sid, text, stamp in db.execute(
+                """SELECT turns.session_id, turns.text, turns.ts FROM turn_search
+                   JOIN turns ON turns.id = turn_search.rowid
+                   WHERE turn_search MATCH ? AND turns.role = 'user'
+                     AND turns.session_id IN (SELECT value FROM json_each(?))
+                   ORDER BY bm25(turn_search) LIMIT 200""",
+                (
+                    " OR ".join(f'"{word}"' for word in sorted(words)),
+                    json.dumps(sorted(past.shareable & set(rows))),
+                ),
+            ):
+                if len(quotes.get(sid, ())) < 3 and past.current(text, stamp):
+                    quotes.setdefault(sid, []).append(text[:300])
+        return quotes
 
     def _withdrawn_sources(self) -> tuple[set[tuple[str, int]], set[str]]:
         # Summaries have no sentence-level provenance. A disputed source cannot
@@ -1366,9 +1419,10 @@ class ContextAssembler:
                    LEFT JOIN claim_evidence e ON e.claim_kind=b.kind AND e.claim_id=b.id""",
                 (_utc_now(),),
             ).fetchall()
+            forgotten = self.model.forgotten_sources(db)
         return (
             {(kind, claim) for kind, claim, _ in rows},
-            {sid for _, _, sid in rows if sid is not None},
+            {sid for _, _, sid in rows if sid is not None} | forgotten,
         )
 
     def _graph_context(

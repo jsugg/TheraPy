@@ -112,17 +112,14 @@ def test_a_conversation_still_being_summarised_shows_the_users_latest_words(
     assert "My cat Biscuit is ill." in note(app)
 
 
-def test_empty_later_and_deleted_conversations_are_left_out(app: ContextAssembler) -> None:
+def test_empty_and_deleted_conversations_are_left_out(app: ContextAssembler) -> None:
     kept = chat(app, "The user repaired a violin.")
     gone = chat(app, "The user baked rye bread.")
     app.store.delete_session(gone)
     app.store.end_session(app.store.create_session(), None)
-    current = app.store.create_session()
-    chat(app, "The user sailed a boat.")
-    text = note(app, sid=current)
+    text = note(app)
     assert "violin" in text
     assert "rye" not in text
-    assert "boat" not in text
     assert text.count("\n1. ") == 1
     assert "\n2. " not in text
     assert kept not in text
@@ -221,7 +218,8 @@ def test_past_its_room_the_block_keeps_titles_and_always_two_summaries(
     block = note(app).split(RECENT_MARKER)[1]
     assert "Event2." in block
     assert "Event3." not in block
-    assert '"Chat 20"' in block
+    assert '"Chat 5"' in block
+    assert len(block) < 2_500
 
 
 def test_an_account_routed_to_a_hosted_model_gets_the_full_room_beside_a_local_default(
@@ -238,6 +236,14 @@ def test_an_account_routed_to_a_hosted_model_gets_the_full_room_beside_a_local_d
 
     monkeypatch.setattr(inference_routing, "resolve_llm", hosted)
     assert "Event5." in note(app)
+
+
+def test_reopening_an_older_conversation_keeps_the_newer_ones_in_view(app: ContextAssembler) -> None:
+    older = chat(app, "The user repaired a violin.")
+    chat(app, "The user baked rye bread.")
+    text = note(app, sid=older)
+    assert "rye bread" in text
+    assert "violin" not in text
 
 
 def test_a_first_conversation_has_no_such_section(app: ContextAssembler) -> None:

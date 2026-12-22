@@ -265,7 +265,7 @@ class _AnthropicResponder:
                 raise
 
         failure: InferenceRouteUnavailable | ProviderQuotaOrAuthError | ProviderRequestFailed | None = None
-        message = None
+        said: list[str] = []
         async with AsyncAnthropic(
             api_key=key,
             base_url=self._endpoint.removesuffix("/v1/messages"),
@@ -289,6 +289,7 @@ class _AnthropicResponder:
                     request = offering_search(request)
                 for searches in range(1, MAX_SEARCHES + 2):
                     message = cast("AnthropicMessage", await client.messages.create(**cast("Any", request)))
+                    said.append("".join(b.text for b in message.content if b.type == "text").strip())
                     follow_up = await after_searching(
                         request,
                         [block.model_dump(exclude_none=True) for block in message.content],
@@ -310,10 +311,7 @@ class _AnthropicResponder:
                 failure = denied_route
         if failure is not None:
             raise failure
-        assert message is not None
-        return "".join(
-            block.text for block in message.content if block.type == "text"
-        ).strip()
+        return " ".join(filter(None, said))
 
     async def _stream(self, messages: list[Message]) -> AsyncGenerator[str]:
         system = "\n\n".join(message["content"] for message in messages if message["role"] == "system")

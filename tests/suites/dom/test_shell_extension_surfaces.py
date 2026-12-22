@@ -356,17 +356,17 @@ _PAST_CHATS = {
     "en": (
         "Search past chats", "Off", "On",
         "Lets your companion look through earlier chats on its own when you mention them.",
-        "The current model can't search past chats.",
+        "Searching past chats isn't available here.",
     ),
     "es": (
         "Buscar en chats anteriores", "Desactivado", "Activado",
         "Tu acompañante puede buscar por su cuenta en chats anteriores cuando los mencionas.",
-        "El modelo actual no puede buscar en chats anteriores.",
+        "La búsqueda en chats anteriores no está disponible aquí.",
     ),
     "pt": (
         "Buscar em conversas anteriores", "Desligado", "Ligado",
         "Permite que seu companheiro procure sozinho em conversas anteriores quando você as menciona.",
-        "O modelo atual não consegue buscar em conversas anteriores.",
+        "A busca em conversas anteriores não está disponível aqui.",
     ),
 }
 

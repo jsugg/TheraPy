@@ -1975,7 +1975,8 @@ class _ApiRequestEventMiddleware:
                 status = int(message["status"])
                 if method in ("GET", "HEAD"):
                     headers = MutableHeaders(scope=message)
-                    if "no-store" not in headers.get("cache-control", ""):
+                    # A route that states its own rule serves something public on purpose.
+                    if "cache-control" not in headers:
                         headers["cache-control"] = "private, no-store"
                 if trace_id is not None:
                     stamp_offer("response_started", trace=trace_id)
@@ -6399,13 +6400,13 @@ def preferences() -> dict[str, object]:
     with store.read_snapshot():
         result = _preferences(store)
         saved = store.saved_preference_keys()
+    result.update(_supported(store, owner))
     for hook in hooks:
         defaults = hook(owner) or {}
         result.update({
             key: value for key, value in defaults.items()
             if key not in saved and key not in {"styles", "conversation_style_user_set"}
         })
-    result.update(_supported(store, owner))
     return result
 
 

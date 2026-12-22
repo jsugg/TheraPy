@@ -138,7 +138,8 @@ def test_the_owners_spoken_turn_still_recalls_his_own_memory(
     )
 
     assert any(OWNER_PREFERENCE in context for context in contexts)
-    assert any(OWNER_MARK in context for context in contexts) is recall_pattern
+    assert any(f"{OWNER_MARK} pattern." in context for context in contexts) is recall_pattern
+    assert any(f"{OWNER_MARK} said aloud" in context for context in contexts)
     assert ("user", said) in [(role, text) for _s, role, text in _rows(data_dir)]
     assert _rows(member_root) == []
     assert set(owners) == {DEFAULT_ACCOUNT_ID}

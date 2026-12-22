@@ -1273,7 +1273,7 @@ class TextTurnService:
                     topic=topic, session_id=session_id,
                 )
 
-        return search
+        return MemorySearch(search)
 
     def _history_with_pending_voice(
         self,
