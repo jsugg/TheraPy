@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-22: The conversation list opened away from the active conversation
+
+The browser keeps the list's scroll position while the drawer is closed. After someone had read down the older conversations, the next opening started there and left the active card above the visible rows. Tapping that card and opening the list again showed it, because finding it had scrolled the list back up. A conversation begun since the last opening was also missing after a return from the background, until the server answered. Earlier tests asked whether the row, Active and End were in the page, used lists too short to scroll, or tapped End through a tool that scrolls it into view first. In `test_the_list_opens_at_the_current_conversation.py` drag the list to its end, close it, start a conversation and read every painted frame of the next two openings at 320 to 414 px. Repeat with the answer held, with the reader scrolling before it lands, with the current conversation 40 rows down, and in the docked list. Review any list after an earlier visit left it scrolled, by where the row sits inside the visible area and not by whether it exists. Before calling it fixed, repeat the reported steps against a running server in one browser profile, first on the unfixed code.
+
 ## 2026-12-22 — Recording after the button was let go
 
 Unlocking the app reopens the microphone. A press and release that finished before it was back had no place on the clock, so on Safari and Firefox the next 8 to 11 seconds were recorded and sent as that message. On Chrome a button still held lost its message. In `test_a_hold_released_before_the_microphone_returns_records_nothing.py` delay the microphone after an unlock and compare the sent samples with what was said before and after the release, on both capture paths. Review every press against a microphone that arrives later than the release.
