@@ -63,6 +63,8 @@ def test_the_press_after_a_silent_microphone_is_recorded(app: AppHarness) -> Non
     hold(app)
     app.page.wait_for_timeout(6_500)
     release(app)
+    app.page.wait_for_timeout(2_000)
+    print("DBG", app.page.evaluate("""() => JSON.stringify({opened: __opened, src: !!captureGraph?.source, graph: captureGraph?.kind ?? null, standby: !!captureStandbyGraph, mic: micTrack?.readyState ?? null, en: voiceMicrophoneEnabled, req: !!voiceMicrophoneRequest, live: voiceCaptureWasLive, turn: Turn.state + '/' + Turn.reason, un: captureUnavailable, rows: nativeRows.size, wait: captureGraph?.ledger?.waitingForMicrophone, notice: window.Companion?.state?.microphoneNotice})"""), flush=True)
     app.page.wait_for_function("() => __opened >= 2 && captureGraph?.source", timeout=8_000)
     app.page.wait_for_timeout(1_000)
     hold(app)
