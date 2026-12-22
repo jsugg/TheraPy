@@ -1624,7 +1624,7 @@ input::placeholder { color: var(--muted); }
   box-shadow: inset 0 0 0 2px var(--text-low);
 }
 .dock .aux > .icon { width: var(--dock-aux-icon); height: var(--dock-aux-icon); }
-.dock .aux:active { background: color-mix(in srgb, var(--field-edge) 65%, var(--ink-300)); }
+.dock .aux:active { background: color-mix(in srgb, var(--field-edge) 65%, var(--ink-300)); color: var(--text-hi); }
 .dock .aux[aria-pressed="true"] {
   background: var(--accent);
   color: var(--accent-ink);

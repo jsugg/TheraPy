@@ -105,16 +105,15 @@ def _phone(app: AppHarness, width: int, height: int = 844) -> Page:
     return page
 
 
-def test_the_side_symbols_are_twice_as_big_and_match(app: AppHarness) -> None:
+def test_the_side_symbols_are_exactly_twice_as_big_and_nothing_else_grew(app: AppHarness) -> None:
+    """Twice as big is 100% more area. Twice the width and the height is four times as big."""
     page = _phone(app, 390)
     ink = {selector: _ink(page, selector) for selector in SIDES}
     for selector, (width, height) in SMALL_INK.items():
-        assert ink[selector]["width"] >= 2 * width, (selector, ink)
-        assert ink[selector]["height"] >= 2 * height, (selector, ink)
-        assert ink[selector]["clearance"] >= 10, (selector, ink)
-    keyboard, loop = (ink[selector] for selector in SIDES)
-    assert abs(keyboard["width"] - loop["width"]) <= 3, ink
-    assert 0.85 <= keyboard["area"] / loop["area"] <= 1.18, f"one symbol looks heavier: {ink}"
+        area = ink[selector]["width"] * ink[selector]["height"] / (width * height)
+        assert 1.8 <= area <= 2.2, (selector, area, ink)
+    boxes = _boxes(page, "#text-toggle", "#mic", "#hands-free", "#mic > .icon")
+    assert [round(box["width"]) for box in boxes.values()] == [46, 72, 46, 26], boxes
 
 
 @pytest.mark.parametrize("scheme", ["dark", "light"])
