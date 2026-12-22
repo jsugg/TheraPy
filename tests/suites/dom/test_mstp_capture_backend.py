@@ -22,7 +22,10 @@ from tests.suites.dom.harness import (
     AppHarness,
 )
 from tests.suites.dom.ramp_microphone import WAIT_MS as _WAIT_MS
-from tests.suites.dom.ramp_microphone import ask_for_relay_clock, route_stallable_worker
+from tests.suites.dom.ramp_microphone import (
+    ask_for_relay_clock,
+    route_stallable_worker,
+)
 from tests.suites.dom.ramp_microphone import assert_whole_ramp as _assert_whole_ramp
 from tests.suites.dom.ramp_microphone import go_live as _live
 from tests.suites.dom.ramp_microphone import hold as _hold
@@ -335,6 +338,7 @@ def test_a_new_microphone_mid_turn_waits_for_the_next_turn(app: AppHarness) -> N
     """No mid-run source switch: the held turn stays on its own clone, whole."""
     _open(app)
     _live(app)
+    _spy_on_retained_drafts(app)
     _hold(app)
     _wait_for_phase(app, "begin")
     _play(app, 4_000, 0)
@@ -361,10 +365,9 @@ def test_a_new_microphone_mid_turn_waits_for_the_next_turn(app: AppHarness) -> N
     _wait_for_phase(app, "end", 2)
 
     turns = _turns(app)
-    assert list(turns) == _turn_order(app), json.dumps([
-        effect for effect in cast("list[dict[str, object]]", _attached_worker(app)["effects"])
-        if effect["type"] not in ("level", "capture-live")
-    ])
+    assert list(turns) == _turn_order(app), [
+        (draft["id"], draft["disposition"], draft["reason"]) for draft in _retained_drafts(app)
+    ]
     first, second = turns.values()
     _assert_whole_ramp(first, 0, 4_000)
     _assert_whole_ramp(first, 10_000, 4_000)

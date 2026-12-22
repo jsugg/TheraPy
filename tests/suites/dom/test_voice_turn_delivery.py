@@ -23,6 +23,10 @@ import pytest
 
 from tests.suites.dom.harness import AppHarness
 from tests.suites.dom.ramp_microphone import open_ramp_microphone, play
+from tests.suites.dom.test_capture_graph_failure_recovery import (
+    _retained_drafts,  # pyright: ignore[reportPrivateUsage]
+    _spy_on_retained_drafts,  # pyright: ignore[reportPrivateUsage]
+)
 
 pytestmark = pytest.mark.dom
 
@@ -274,6 +278,7 @@ def test_the_native_recorder_keeps_the_next_turn_after_reconnect(
     _hold_a_turn_into_the_void(app)
     assert app.page.evaluate("() => captureGraph?.kind") == "mstp"
     app.page.evaluate("() => { window.__retiringSource = captureSource; }")
+    _spy_on_retained_drafts(app)
     app.page.wait_for_function("() => window.__rtc.peers.length >= 2", timeout=4000)
     app.await_connection_attempt()
     app.drive("connected")
@@ -316,5 +321,5 @@ def test_the_native_recorder_keeps_the_next_turn_after_reconnect(
         and m.get("phase") == "chunk"
         and m.get("pcm")
         for m in app.sent()
-    )
+    ), [(draft["id"], draft["disposition"], draft["reason"]) for draft in _retained_drafts(app)]
     assert second_producer == "mstp", f"the next turn used {second_producer}"

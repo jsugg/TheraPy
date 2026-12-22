@@ -239,6 +239,8 @@ jobs:
       - name: Run shard ${{ matrix.shard }}/8 with sysmon coverage and disk telemetry
         env:
           THERAPY_DATA_DIR: ${{ runner.temp }}/therapy-data
+          # The hub otherwise asks its server for a newer model at every load.
+          HF_HUB_OFFLINE: "1"
           COVERAGE_CORE: sysmon
           COVERAGE_FILE: .local/ci-shards/coverage.shard-${{ matrix.shard }}
         run: |
