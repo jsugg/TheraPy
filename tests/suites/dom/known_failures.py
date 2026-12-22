@@ -20,11 +20,6 @@ KNOWN_FAILURES: Final[Mapping[str, str]] = {
     "test_clock_refusal_behind_policy_completion_ends_a_never_admitted_gesture_at_once": (
         "A refused capture clock ends a press that heard only silence without telling the owner."
     ),
-    "test_capture_first_input.py::"
-    "test_a_released_sourceless_hold_cannot_keep_a_microphone_attached_later[push-to-talk]": (
-        "A hold released with no microphone leaves the next one switched on until the hold's 11 s "
-        "deadline. Nothing it hears is kept."
-    ),
     **{
         "test_capture_turn_ledger.py::"
         f"test_generated_render_producer_follows_the_worklet_rules[{seed}-{host}]": _STAMP_RULES

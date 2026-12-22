@@ -301,11 +301,20 @@ jobs:
           name: ci-plan
           path: .local/ci-plan
 
+      # Some start the whole server, which loads its models.
+      - name: Restore the test models
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ env.TEST_MODELS }}
+          key: test-models-${{ hashFiles('tests/scripts/fetch_test_models.py') }}
+          fail-on-cache-miss: true
+
       # One test at a time. A second one starves the audio thread of a hosted runner, and the
       # page then keeps the recording back instead of sending it.
       - name: Run browser shard ${{ matrix.shard }}/9
         env:
           MANIFEST: .local/ci-plan/dom/manifest-${{ matrix.shard }}.json
+          HF_HUB_OFFLINE: "1"
         run: |
           # Lets the browser give its audio threads the priority they have on a real device.
           sudo prlimit --pid $$ --rtprio=99 --nice=40

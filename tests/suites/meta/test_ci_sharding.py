@@ -1243,15 +1243,11 @@ def test_every_shard_starts_with_the_models_and_downloads_none() -> None:
         "~/.cache/therapy/test-embeddings",
         "~/nltk_data",
     ]
-    static_steps, test_steps = _ci_steps("static"), _ci_steps("test")
+    static_steps = _ci_steps("static")
     look, fetch, save = (
         next(step for step in static_steps if step.get("name") == name)
         for name in ("Look for the test models", "Fetch the test models", "Save the test models")
     )
-    names = [step.get("name") for step in test_steps]
-    restored = names.index("Restore the test models")
-    run = next(i for i, name in enumerate(names) if str(name).startswith("Run shard"))
-    assert restored < run
     key = {
         "path": "${{ env.TEST_MODELS }}",
         "key": "test-models-${{ hashFiles('tests/scripts/fetch_test_models.py') }}",
@@ -1259,7 +1255,14 @@ def test_every_shard_starts_with_the_models_and_downloads_none() -> None:
     # Main looks too: a pull request finds only the models kept there or by its own runs.
     assert "if" not in look
     assert look["with"] == {**key, "lookup-only": True}
-    assert test_steps[restored]["with"] == {**key, "fail-on-cache-miss": True}
+    for job in ("test", "dom"):
+        steps = _ci_steps(job)
+        restored = next(i for i, step in enumerate(steps) if step.get("name") == "Restore the test models")
+        run = next(i for i, step in enumerate(steps) if "ci_shard_tests.py run" in str(step.get("run")))
+        assert restored < run
+        assert steps[restored]["with"] == {**key, "fail-on-cache-miss": True}
+        # The hub otherwise asks its server for a newer model at every load.
+        assert cast(dict[str, object], steps[run]["env"])["HF_HUB_OFFLINE"] == "1"
     assert save["with"] == key
     for step in (fetch, save):
         assert step["if"] == "steps.models.outputs.cache-hit != 'true'"
@@ -1318,7 +1321,8 @@ def test_ci_runs_every_browser_test_one_at_a_time() -> None:
     scripts = [str(step.get("run", "")) for step in _ci_steps("dom")]
     assert any("playwright install --with-deps chromium firefox webkit" in script for script in scripts)
     run_step = next(step for step in _ci_steps("dom") if "ci_shard_tests.py run" in str(step.get("run")))
-    assert run_step["env"] == {"MANIFEST": ".local/ci-plan/dom/manifest-${{ matrix.shard }}.json"}
+    run_env = cast(dict[str, object], run_step["env"])
+    assert run_env["MANIFEST"] == ".local/ci-plan/dom/manifest-${{ matrix.shard }}.json"
     run_script = str(run_step["run"])
     for argument in ('-m "${DOM_MARKERS}"', '--manifest-files "${MANIFEST}"', '--ci-shard-file="${MANIFEST}"'):
         assert argument in run_script

@@ -53,6 +53,7 @@ pytestmark = pytest.mark.dom
 
 _GAP_MS: Final = 50
 _WORKLET_BATCH_SAMPLES: Final = 2_048
+_RENDER_QUANTUM: Final = 128
 _CLOCK_WIDTH_LIMIT_US: Final = 100_000
 _CLOCK_MIN_FRAME_US: Final = 10_000
 _KEPT_TURNS: Final = "() => window.__kept.filter((effect) => ['draft', 'overlap'].includes(effect.type)).length"
@@ -221,6 +222,7 @@ def _assert_turn_whole(
     evidence: str,
     *,
     opens_microphone: bool = False,
+    previous_last: int | None = None,
 ) -> tuple[int, int]:
     first, last, _ = ramp_span(pcm)
     assert first > 0, f"{label} had no ramp audio: {evidence}"
@@ -237,6 +239,9 @@ def _assert_turn_whole(
         # The ramp is 1-based. The first sample after a press at N is N + 1. A press that opens
         # the microphone hears it from the next frame on.
         opening = FRAME_SAMPLES if opens_microphone else 0
+        if previous_last is not None and first == previous_last + 1:
+            # The turns meet: the block that holds the press went to the one before.
+            opening = _RENDER_QUANTUM
         assert first <= press_idx + 1 + opening, f"{label} lost audio after press: {evidence}"
         assert whole_from(pcm, max(first, press_idx + 1 + opening)), f"{label} has a hole: {evidence}"
         assert sealed_report is not None, f"{label} missing sealed report: {evidence}"
@@ -425,6 +430,7 @@ def test_quick_repress_50ms_after_release_sends_both_turns_whole(app: AppHarness
         sealed[1] if len(sealed) > 1 else None,
         "turn 2",
         evidence,
+        previous_last=last1,
     )
     assert last1 < first2, f"turn 2 overlaps turn 1 on wire: {evidence}"
 
