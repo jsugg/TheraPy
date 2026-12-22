@@ -147,7 +147,7 @@ def _gated_index(route: Route) -> None:
         status=200,
         content_type="text/html",
         body=html.replace(
-            "<script", '<script src="/ui/account-gate.js"></script><script', 1
+            "<script src=", '<script src="/ui/account-gate.js"></script><script src=', 1
         ),
     )
 

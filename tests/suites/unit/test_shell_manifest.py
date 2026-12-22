@@ -26,7 +26,7 @@ def test_shell_snapshots_registered_assets_and_shares_one_manifest(tmp_path: Pat
     assert live.version.encode() in live.assets["/sw.js"].content
     assert hashlib.sha256(live.assets["/ext/setup.js"].content).hexdigest().encode() in live.assets["/sw.js"].content
     html = live.assets["/"].content
-    assert html.index(b"/ui/account-gate.js") < html.index(b"/capture-v62/i18n.js")
+    assert html.index(b'id="focus-mode"') < html.index(b"/ui/account-gate.js") < html.index(b"/capture-v62/i18n.js")
     assert html.index(b"/capture-v62/i18n.js") < html.index(b"/ext/setup.js") < html.index(b"/ui/crisis-resources.js")
     assert "/ui/account-gate.js" not in legacy.assets
 

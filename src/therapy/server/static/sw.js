@@ -43,8 +43,12 @@ const SHELL = [
   "/avatars/index.json", "/avatars/luna/manifest.json",
   "/avatars/luna/portrait.webp", "/avatars/luna/portrait-sm.webp",
   "/avatars/luna/portrait-holiday.webp", "/avatars/luna/portrait-sm-holiday.webp",
+  "/avatars/luna/portrait-dog.webp", "/avatars/luna/portrait-sm-dog.webp",
+  "/avatars/luna/portrait-dog-holiday.webp", "/avatars/luna/portrait-sm-dog-holiday.webp",
   "/avatars/nico/manifest.json", "/avatars/nico/portrait.webp", "/avatars/nico/portrait-sm.webp",
   "/avatars/nico/portrait-holiday.webp", "/avatars/nico/portrait-sm-holiday.webp",
+  "/avatars/nico/portrait-dog.webp", "/avatars/nico/portrait-sm-dog.webp",
+  "/avatars/nico/portrait-dog-holiday.webp", "/avatars/nico/portrait-sm-dog-holiday.webp",
 ];
 // Served only when accounts are enabled; precached when present (200) and skipped on 404.
 const OPTIONAL_SHELL = ["/ui/account-gate.js", "/signin.html", "/ui/signin.js", "/ui/owner-accounts.js"];
