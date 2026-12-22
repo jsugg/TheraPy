@@ -1115,10 +1115,124 @@ def test_disk_monitor_samples_periodically_and_tracks_pytest_basetemp(
     assert str(pytest_of) in out
 
 
-def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() -> None:
+def _ci_workflow() -> dict[str, object]:
     workflow_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    workflow = cast(dict[str, object], yaml.safe_load(workflow_text))
-    jobs = cast(dict[str, dict[str, object]], workflow["jobs"])
+    return cast(dict[str, object], yaml.safe_load(workflow_text))
+
+
+def _ci_steps(job: str) -> list[dict[str, object]]:
+    jobs = cast(dict[str, dict[str, object]], _ci_workflow()["jobs"])
+    return cast(list[dict[str, object]], jobs[job]["steps"])
+
+
+def test_a_push_reuses_only_a_pass_of_the_same_tree_from_this_repository(tmp_path: Path) -> None:
+    """Run the workflow's own lookup and decision scripts against artifact listings."""
+    static_steps = _ci_steps("static")
+    lookup = next(step for step in static_steps if step.get("id") == "passed")
+    changes = next(step for step in static_steps if step.get("id") == "changes")
+    assert lookup.get("if") == "github.event_name == 'push'"
+    assert static_steps.index(lookup) < static_steps.index(changes)
+    assert (
+        cast(dict[str, object], changes["env"])["PASSED_RUN_ID"]
+        == "${{ steps.passed.outputs.run_id }}"
+    )
+    tree = subprocess.run(
+        ["git", "rev-parse", "HEAD^{tree}"],
+        cwd=REPO_ROOT, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+
+    shims = tmp_path / "bin"
+    shims.mkdir()
+    (shims / "gh").write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$*" > "$GH_CALL"\ncat "$GH_ANSWER"\nexit "$GH_EXIT"\n',
+        encoding="utf-8",
+    )
+    (shims / "uv").write_text(f'#!/bin/sh\nshift 3\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+    for shim in shims.iterdir():
+        shim.chmod(0o755)
+
+    def decide(answer: str, gh_exit: int = 0) -> tuple[str, str]:
+        """Return (run_id, run_tests) for a push whose diff changes code."""
+        answer_file, call_file = tmp_path / "answer.json", tmp_path / "call.txt"
+        answer_file.write_text(answer, encoding="utf-8")
+        outputs: dict[str, str] = {}
+        for step, extra in ((lookup, {}), (changes, {"EVENT_NAME": "push", "PUSH_BEFORE_SHA": ""})):
+            output_file = tmp_path / "github-output"
+            output_file.write_text("", encoding="utf-8")
+            subprocess.run(
+                ["bash", "-e", "-c", str(step["run"])],
+                cwd=REPO_ROOT,
+                env={
+                    **os.environ,
+                    **extra,
+                    "PATH": f"{shims}{os.pathsep}{os.environ['PATH']}",
+                    "GH_ANSWER": str(answer_file),
+                    "GH_CALL": str(call_file),
+                    "GH_EXIT": str(gh_exit),
+                    "GITHUB_REPOSITORY": "owner/name",
+                    "GITHUB_OUTPUT": str(output_file),
+                    "PASSED_RUN_ID": outputs.get("run_id", ""),
+                },
+                capture_output=True, text=True, check=True,
+            )
+            for line in output_file.read_text(encoding="utf-8").splitlines():
+                key, _, value = line.partition("=")
+                outputs[key] = value
+        assert f"repos/owner/name/actions/artifacts?name=ci-passed-{tree}&" in call_file.read_text(
+            encoding="utf-8",
+        )
+        return outputs["run_id"], outputs["run_tests"]
+
+    def listing(**changed: object) -> str:
+        run: dict[str, object] = {"id": 42, "repository_id": 7, "head_repository_id": 7}
+        entry: dict[str, object] = {
+            "name": f"ci-passed-{tree}", "expired": False, "workflow_run": run,
+        }
+        run.update({key: value for key, value in changed.items() if key in run})
+        entry.update({key: value for key, value in changed.items() if key in entry})
+        return json.dumps({"total_count": 1, "artifacts": [entry]})
+
+    assert decide(listing()) == ("42", "false")
+    for refused in (
+        listing(expired=True),
+        listing(head_repository_id=8),
+        listing(head_repository_id=None),
+        listing(name="ci-passed-" + "0" * 40),
+        listing(workflow_run=None),
+        json.dumps({"total_count": 0, "artifacts": []}),
+        json.dumps({"message": "Not Found"}),
+        "",
+    ):
+        assert decide(refused) == ("", "true"), refused
+    assert decide(json.dumps({"message": "Server Error"}), gh_exit=1) == ("", "true")
+
+
+def test_quality_records_the_tree_only_after_every_check_passed() -> None:
+    quality_steps = _ci_steps("quality")
+    name_step, record_step = quality_steps[-2:]
+    assert name_step["id"] == "tree"
+    assert "git rev-parse 'HEAD^{tree}'" in str(name_step["run"])
+    record = cast(dict[str, object], record_step["with"])
+    assert record["name"] == "ci-passed-${{ steps.tree.outputs.sha }}"
+    assert record["path"] == ".local/ci-timings/node-timings.json"
+    for step in (name_step, record_step):
+        assert step["if"] == "needs.static.outputs.run_tests == 'true'"
+        assert "continue-on-error" not in step
+
+    # On main the reused run's timings replace the ones main would have measured.
+    static_steps = _ci_steps("static")
+    fetch, save = (
+        next(step for step in static_steps if str(step.get("name")) == name)
+        for name in ("Fetch the timings of the passing run", "Save the timings of the passing run")
+    )
+    for step in (fetch, save):
+        assert step["if"] == "steps.passed.outputs.run_id != ''"
+    assert cast(dict[str, object], fetch["with"])["run-id"] == "${{ steps.passed.outputs.run_id }}"
+    assert cast(dict[str, object], save["with"])["path"] == record["path"]
+
+
+def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() -> None:
+    jobs = cast(dict[str, dict[str, object]], _ci_workflow()["jobs"])
     assert {"static", "test", "quality"} <= set(jobs)
 
     # All third-party actions must be pinned to 40-hex commit SHAs.

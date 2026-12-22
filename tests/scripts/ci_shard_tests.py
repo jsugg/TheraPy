@@ -207,6 +207,22 @@ def should_run_tests(
     return False, f"docs-only changes ({len(files)} file(s))", files
 
 
+def passing_run(listing: str, artifact: str) -> int | None:
+    """Return the run of this repository that uploaded `artifact`, given the API's artifact listing."""
+    try:
+        for entry in json.loads(listing)["artifacts"]:
+            run = entry["workflow_run"]
+            if (
+                entry["name"] == artifact
+                and entry["expired"] is False
+                and run["head_repository_id"] == run["repository_id"]
+            ):
+                return int(run["id"])
+    except (KeyError, TypeError, ValueError) as exc:
+        print(f"ci-passed: unusable artifact listing: {exc!r}", file=sys.stderr)
+    return None
+
+
 def file_is_safe_to_node_split(
     file_path: Path,
     *,
@@ -788,6 +804,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_changes.add_argument("--github-output", type=Path, default=None)
     p_changes.add_argument("--cwd", type=Path, default=REPO_ROOT)
 
+    p_passing = sub.add_parser(
+        "passing-run", help="Find the run that uploaded an artifact in the API listing on stdin.",
+    )
+    p_passing.add_argument("--artifact", required=True)
+    p_passing.add_argument("--github-output", type=Path, required=True)
+
     p_plan = sub.add_parser("plan", help="Collect tests and write one shard's nodeid manifest.")
     p_plan.add_argument("--shards", type=int, required=True)
     p_plan.add_argument("--shard", type=int, required=True)
@@ -845,6 +867,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.github_output.parent.mkdir(parents=True, exist_ok=True)
             with args.github_output.open("a", encoding="utf-8") as handle:
                 handle.write(f"run_tests={flag}\n")
+        return 0
+    if args.command == "passing-run":
+        run_id = passing_run(sys.stdin.read(), args.artifact)
+        print(f"{args.artifact}: {run_id or 'no passing run'}", flush=True)
+        with args.github_output.open("a", encoding="utf-8") as handle:
+            handle.write(f"run_id={run_id or ''}\n")
         return 0
     if args.command == "disk-report":
         print_disk_report(args.label, basetemp=args.basetemp)
