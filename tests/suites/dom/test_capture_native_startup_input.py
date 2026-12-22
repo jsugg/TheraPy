@@ -1,4 +1,5 @@
-"""A native press before source attachment owns only its later microphone input."""
+"""A native press before source attachment records nothing: the app holds such a press back
+until the microphone is there (test_a_hold_released_before_the_microphone_returns_records_nothing)."""
 from __future__ import annotations
 
 import pytest
@@ -7,28 +8,18 @@ from playwright.sync_api import Page
 pytestmark = [pytest.mark.dom, pytest.mark.mstp]
 
 
-@pytest.mark.parametrize("release_before_attach", [False, True], ids=["held", "released-null-epoch"])
-def test_native_pre_attach_press_keeps_only_its_source_input(
+@pytest.mark.parametrize("release_before_attach", [False, True], ids=["held", "released"])
+def test_native_pre_attach_press_records_nothing(
     static_page: Page, release_before_attach: bool,
 ) -> None:
     result = static_page.evaluate(_CAPTURE, release_before_attach)
-    assert result["nativeReaders"] == 1, result
+    assert result["readers"] == ["microphone", "marked"], result
     assert result["raw"], result
     assert any(result["raw"]), result
     assert result["publications"] == 0, result
     assert len(result["terminals"]) == 1, result
-    terminal = result["terminals"][0]
-    if release_before_attach:
-        assert terminal["type"] == "not-recorded", result
-        assert result["kept"] == [], result
-    else:
-        assert terminal["type"] == "draft", result
-        assert terminal["reason"] == "late_source", result
-        first = terminal["first"]
-        kept = result["kept"]
-        first_speech = next(i for i, sample in enumerate(result["raw"]) if sample)
-        assert 0 <= first <= first_speech < first + len(kept), result
-        assert kept == result["raw"][first:first + len(kept)], result
+    assert result["terminals"][0]["type"] == "not-recorded", result
+    assert result["kept"] == [], result
 
 
 _CAPTURE = r"""async releaseBeforeAttach => {
@@ -36,7 +27,8 @@ _CAPTURE = r"""async releaseBeforeAttach => {
   const context = new AudioContext({sampleRate:16000});
   const destination = context.createMediaStreamDestination();
   const effects = [], raw = [];
-  let nativeReaders = 0, publications = 0, source;
+  const readers = [];
+  let publications = 0, source;
   const now = () => (performance.timeOrigin + performance.now()) * 1000;
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   const wait = async predicate => {
@@ -47,16 +39,19 @@ _CAPTURE = r"""async releaseBeforeAttach => {
   const terminal = e => e.id === 'A' && ['draft','not-recorded','sealed','discarded'].includes(e.type);
   const graph = new CaptureGraph({producer:'native-marked',tailMs:100,createContext:()=>context,
     route:()=>({owner:'O',session:'S'}),admit:()=>true,onEffect:e=>effects.push(e),
+    acquireClock:()=>({promise:new Promise(()=>{}),release(){}}),
     publish:()=>{publications++;return true;},
     createProcessor(track) {
-      nativeReaders++;
+      // The relay reads the microphone, and the ledger reads what the worklet marked.
       const processor = new MediaStreamTrackProcessor({track,maxBufferSize:1000});
+      readers.push(readers.length ? 'marked' : 'microphone');
+      if (readers.length === 1) return processor;
       const reader = processor.readable.getReader();
       return {readable:new ReadableStream({
         async pull(controller) {
           const {done,value:frame} = await reader.read();
           if (done) {controller.close();return;}
-          if (frame.numberOfChannels !== 2) throw Error('native marker channel missing');
+          if (frame.numberOfChannels !== 3) throw Error('native marker channel missing');
           const channel = new Float32Array(frame.numberOfFrames);
           frame.copyTo(channel,{planeIndex:0,format:'f32-planar'});
           for (const value of channel) raw.push(Math.trunc(value*(value<0?32768:32767)));
@@ -84,7 +79,7 @@ _CAPTURE = r"""async releaseBeforeAttach => {
     if (!releaseBeforeAttach) graph.input({type:'release',id:'A',atUs:now()});
     await wait(()=>effects.some(terminal));
     const terminals = effects.filter(terminal);
-    return {nativeReaders,publications,raw,kept:Array.from(terminals[0]?.pcm??[]),
+    return {readers,publications,raw,kept:Array.from(terminals[0]?.pcm??[]),
       terminals:terminals.map(e=>({type:e.type,reason:e.reason,first:e.first,end:e.end}))};
   } finally {
     graph.close();

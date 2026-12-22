@@ -1267,7 +1267,9 @@ export class TurnLedger {
     this.#source = source;
     this.#sources.set(id, source);
     for (const row of this.#rows.values()) {
-      if (row.source || released(row) && row.endFrames?.sourceEpoch === null) continue;
+      // Released with no microphone, a turn has no place on the clock and owns none of its sound.
+      if (row.source || released(row) && (row.endFrames?.sourceEpoch === null
+        || timeKind === "render" && !row.endFrames)) continue;
       row.source = source;
       row.armedBeforeSource = true;
       row.releasedBeforeSource = released(row);

@@ -25,7 +25,7 @@ _NEW_OPENING = {
     "test_the_halo_starts_the_next_conversation_after_one_ends",
     "test_a_hold_whose_graph_fails_before_promotion_is_replayed_into_the_rebuilt_graph",
     "test_a_tap_held_for_the_next_graph_is_not_overwritten_by_another_tap",
-    "test_native_pre_attach_press_keeps_only_its_source_input",
+    "test_native_pre_attach_press_records_nothing",
 }
 _SUSPENDED = {
     "test_a_microphone_that_ends_mid_hold_is_never_sent_as_complete",

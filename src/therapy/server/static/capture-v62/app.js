@@ -11914,6 +11914,8 @@ document.addEventListener("therapy:covered", () => {
   if (micSenderRoute) void queueMicSenderTrack(micSenderRoute, null).catch(() => {});
   micTrack.stop();
   micTrack = null;
+  // The next press waits for the microphone again.
+  voiceCaptureWasLive = false;
   stopMicLevel();
 });
 
@@ -12618,6 +12620,7 @@ function applyCaptureEffect(effect) {
   } else if (type === "not-recorded" || type === "refused") {
     telemetry.enqueue({name: "audio_turn_undelivered", outcome: "not_recorded"});
     tellCaptureFailure(nativeRows.get(id), nativeGesture === id || (!nativeGesture && !captureActive && !bufferedTurnMode));
+    if (sendingNativeTurn === id && Turn.state === Turn.STATES.SENDING) Turn.reset();
   } else if (type === "publication-storage-unavailable" || type === "join-conflict") {
     showAudioTurnRecoveryUnavailableNotice();
   } else if (type === "publication-manual") {
