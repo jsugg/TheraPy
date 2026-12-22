@@ -1323,6 +1323,9 @@ def test_ci_runs_every_browser_test_one_at_a_time() -> None:
     for argument in ('-m "${DOM_MARKERS}"', '--manifest-files "${MANIFEST}"', '--ci-shard-file="${MANIFEST}"'):
         assert argument in run_script
     assert not re.search(r"(^|\s)(-n|--numprocesses)\b", run_script)
+    report = ".local/ci-shards/shard-report-${{ matrix.shard }}.json"
+    assert f"--rerun-voided {report} " in run_script
+    assert f"--ci-shard-report={report} " in run_script
 
 
 def test_every_known_browser_failure_names_a_test_and_a_reason() -> None:
@@ -1364,6 +1367,68 @@ def test_a_known_failure_that_passes_and_a_new_failure_both_fail(tmp_path: Path)
         "test_lane.py::test_known[1]": "failed",
         "test_lane.py::test_new": "failed",
     }
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "exit_code", "reruns"),
+    [
+        (["void"], "pass", 0, 1),
+        (["void"], "void", 98, 1),
+        (["void"], "red", 1, 1),
+        # A red beside a void is not run again, and too many voids are the machine's.
+        (["void", "red"], "pass", 1, 0),
+        (["void", "void"], "pass", 98, 0),
+    ],
+    ids=["passes-again", "void-again", "red-again", "red-beside-it", "unfit-machine"],
+)
+def test_a_void_test_runs_once_more_by_itself(
+    tmp_path: Path, first: list[str], second: str, exit_code: int, reruns: int,
+) -> None:
+    (tmp_path / "test_sound.py").write_text(
+        "from pathlib import Path\n"
+        "import pytest\n"
+        "from tests.utils.gate_void import declare_void\n"
+        "RUNS = Path(__file__).with_name('runs')\n"
+        f"FIRST, SECOND = {first!r}, {second!r}\n"
+        "@pytest.mark.realtime_audio\n"
+        "@pytest.mark.parametrize('n', range(20))\n"
+        "def test_sound(n):\n"
+        "    with RUNS.open('a') as runs: print(n, file=runs)\n"
+        "    again = RUNS.read_text().split().count(str(n)) > 1\n"
+        "    does = SECOND if again else dict(enumerate(FIRST)).get(n, 'pass')\n"
+        "    if does == 'void':\n"
+        "        declare_void('stimulus', 'the test microphone lost a block', {'lostMs': 60},\n"
+        "                     pending={}, explains={}, record_dir=RUNS.parent)\n"
+        "    assert does == 'pass'\n",
+        encoding="utf-8",
+    )
+    nodeids = [f"test_sound.py::test_sound[{n}]" for n in range(20)]
+    manifest, artifacts = tmp_path / "manifest-1.json", tmp_path / "artifacts"
+    manifest.write_text(json.dumps({"shard_index": 1, "shard_count": 1, "nodeids": nodeids}), encoding="utf-8")
+    report, summary = artifacts / "shard-report-1.json", tmp_path / "summary.md"
+    res = subprocess.run(
+        [
+            sys.executable, "tests/scripts/ci_shard_tests.py", "run", "--rerun-voided", str(report), "--",
+            sys.executable, "-m", "pytest", str(tmp_path / "test_sound.py"), f"--rootdir={tmp_path}",
+            "-p", "tests.conftest", "-p", "no:cacheprovider", "-q",
+            f"--ci-shard-file={manifest}", f"--ci-shard-report={report}",
+        ],
+        cwd=REPO_ROOT,
+        env={**os.environ, "PYTHONPATH": f"{REPO_ROOT}:{REPO_ROOT / 'src'}", "GITHUB_STEP_SUMMARY": str(summary)},
+        capture_output=True, text=True, check=False,
+    )
+    assert res.returncode == exit_code, res.stdout + res.stderr
+    ran = (tmp_path / "runs").read_text(encoding="utf-8").split()
+    assert ran[20:] == ["0"] * reruns, "only the void test runs again, once"
+    if "red" not in first:
+        said = summary.read_text(encoding="utf-8")
+        assert f"{len(first)} of 20 sound tests void" in said
+        assert '`test_sound.py::test_sound[0]`: `{"lostMs": 60}`' in said
+    outcome = json.loads(report.read_text(encoding="utf-8"))
+    passed = exit_code == 0
+    assert outcome["void"] == (0 if passed else first.count("void"))
+    assert (outcome["exitstatus"] == 0) is passed
+    assert outcome["node_outcomes"][nodeids[0]]["outcome"] == ("passed" if passed else "failed")
 
 
 def test_a_browser_shard_reports_its_whole_manifest_and_keeps_other_timings(tmp_path: Path) -> None:

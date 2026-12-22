@@ -310,6 +310,7 @@ jobs:
           uv run --locked python tests/scripts/ci_shard_tests.py run \
             --interval-s 600 \
             --manifest-files "${MANIFEST}" \
+            --rerun-voided .local/ci-shards/shard-report-${{ matrix.shard }}.json \
             -- uv run --locked python -m pytest \
               -m "${DOM_MARKERS}" \
               --ci-shard-file="${MANIFEST}" \

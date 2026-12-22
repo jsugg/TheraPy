@@ -19,11 +19,16 @@ import threading
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import coverage
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+#: `tests.utils.gate_void.VOID_EXIT_STATUS`. This script also runs outside the `tests` package.
+VOID_EXIT_STATUS = 98
+#: The share of a shard's sound tests that may be void before its machine is unfit for them.
+_VOID_LIMIT = 0.05
 
 #: Allowed passing node outcomes in a valid CI shard report.
 _ALLOWED_PASSING_OUTCOMES: frozenset[str] = frozenset({"passed", "xfailed", "skipped"})
@@ -785,6 +790,50 @@ def run_with_disk_monitor(
         print_disk_report("after-tests", basetemp=basetemp)
 
 
+def rerun_voided_tests(command: Sequence[str], report_path: Path) -> int:
+    """Run once more, by themselves, the tests a shard certified void (exit 98).
+
+    A second void or a red fails the shard. So does a run whose machine lost the microphone of
+    more than one sound test in twenty: it proves nothing.
+    """
+    report = cast(dict[str, Any], json.loads(report_path.read_text(encoding="utf-8")))
+    voided = cast(dict[str, dict[str, Any]], report["voided"])
+    lines = [f"### {len(voided)} of {report['sound_tests']} sound tests void: the runner lost their microphone"]
+    lines += [f"- `{nodeid}`: `{json.dumps(void['evidence'])}`" for nodeid, void in voided.items()]
+    if len(voided) > max(1, report["sound_tests"] * _VOID_LIMIT):
+        code = VOID_EXIT_STATUS
+        lines.append("Too many. This runner is unfit for them.")
+    else:
+        manifest = report_path.with_name("voided-manifest.json")
+        manifest.write_text(
+            json.dumps({**{key: report[key] for key in ("shard_index", "shard_count")}, "nodeids": list(voided)}),
+            encoding="utf-8",
+        )
+        second_path = report_path.with_name("voided-report.json")
+        replaced = {
+            "--ci-shard-file": manifest,
+            "--ci-shard-report": second_path,
+            "--junitxml": report_path.with_name("voided-junit.xml"),
+        }
+        options = [part.partition("=")[0] for part in command]
+        again = [
+            f"{option}={replaced[option]}" if option in replaced else part
+            for option, part in zip(options, command, strict=True)
+        ]
+        code = subprocess.run(again, check=False).returncode
+        lines.append("Each passed when run again." if code == 0 else "Run again, they did not all pass.")
+    if code == 0:
+        second = cast(dict[str, Any], json.loads(second_path.read_text(encoding="utf-8")))
+        report["node_outcomes"].update(second["node_outcomes"])
+        report.update(void=0, exitstatus=0)
+        report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print("\n".join(lines), flush=True)
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with Path(summary).open("a", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+    return code
+
+
 def _write_manifest(
     out_path: Path,
     *,
@@ -880,6 +929,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_run.add_argument("--interval-s", type=float, default=120.0)
     p_run.add_argument("--basetemp", type=Path, default=None)
     p_run.add_argument("--manifest-files", type=Path, default=None)
+    p_run.add_argument(
+        "--rerun-voided", type=Path, default=None, metavar="REPORT",
+        help="When the command exits 98, run the void tests of this shard report once more.",
+    )
     p_run.add_argument("cmd", nargs=argparse.REMAINDER)
 
     args = parser.parse_args(argv)
@@ -911,7 +964,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error("run requires a command after --")
         if args.manifest_files is not None:
             cmd.extend(load_manifest_files(args.manifest_files))
-        return run_with_disk_monitor(cmd, interval_s=float(args.interval_s), basetemp=args.basetemp)
+        code = run_with_disk_monitor(cmd, interval_s=float(args.interval_s), basetemp=args.basetemp)
+        if code == VOID_EXIT_STATUS and args.rerun_voided is not None:
+            return rerun_voided_tests(cmd, args.rerun_voided)
+        return code
     if args.command == "plan":
         shard_num = int(args.shard)
         shard_total = int(args.shards)
