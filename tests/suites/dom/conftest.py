@@ -93,11 +93,15 @@ _REALTIME_AUDIO_FILES = frozenset(
         "test_rtc_startup_capture_discriminator.py",
         "test_track_enable_preserves_capture_timeline.py",
         # A starved capture drops audio, and the page then holds the turn back.
+        "test_a_re_press_while_a_turn_is_stopping_keeps_both_whole.py",
         "test_capture_boundary_publication.py",
         "test_capture_v62_a_composer_draft.py",
         "test_capture_v62_a_release_then_a_hide_on_the_app_page.py",
         "test_capture_v62_a_released_turn_drains_only_on_proof.py",
         "test_mstp_capture_backend.py",
+        "test_v62_a_press_just_after_a_stop_keeps_both_whole.py",
+        "test_v62_quick_repress.py",
+        "test_voice_modes_use_the_acked_path.py",
         "test_voice_turn_terminal_disposition.py",
     }
 )

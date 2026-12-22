@@ -19,6 +19,7 @@ from tests.suites.dom.ramp_microphone import (
     ledger_reasons,
     observe_ledger_reasons,
     open_ramp_microphone,
+    wire_turns,
 )
 from tests.suites.dom.sender_stability import (
     assert_silent_hands_free_sender_is_stable,
@@ -750,7 +751,7 @@ def test_named_turn_waiting_for_a_delayed_source_is_eventually_fulfilled(
     app: AppHarness,
     wait_until: WaitUntil,
 ) -> None:
-    """The named hold retains its delivered input as a late-source draft, never wire PCM."""
+    """A hold waits for a late microphone, then sends everything it delivered, whole."""
     install_ledger_diag(app)
     app.page.add_init_script(_RESTAMPED_PROCESSOR)
     app.reopen()
@@ -770,6 +771,23 @@ def test_named_turn_waiting_for_a_delayed_source_is_eventually_fulfilled(
         }"""
     )
     app.begin_conversation()
+    app.page.wait_for_function("() => captureGraph?.ledger", timeout=8_000)
+    observe_native_capture(app)
+    observe_ledger_reasons(app)
+    app.page.evaluate("""() => {
+      window.__sentRanges = {};
+      captureGraph.worker.addEventListener('message', ({data}) => {
+        const effect = data.effect;
+        if (effect?.type === 'publication') {
+          window.__sentRanges[effect.id] = {source: effect.source, first: effect.first, end: effect.end};
+        }
+      });
+    }""")
+    app.page.evaluate(
+        """() => document.dispatchEvent(new CustomEvent(
+          "therapy:voice-start", { detail: { mode: "hold" } },
+        ))"""
+    )
     wait_until(
         lambda: app.page.evaluate(
             "() => typeof window.__releaseNamedTurnSource === 'function'"
@@ -777,25 +795,8 @@ def test_named_turn_waiting_for_a_delayed_source_is_eventually_fulfilled(
         12.0,
     )
     app.page.wait_for_function(
-        "() => captureGraph !== null && captureSource === null",
-        timeout=8_000,
-    )
-    observe_native_capture(app)
-    observe_ledger_reasons(app)
-    app.page.evaluate(
-        """() => document.dispatchEvent(new CustomEvent(
-          "therapy:voice-start", { detail: { mode: "hold" } },
-        ))"""
-    )
-    app.page.wait_for_function(
-        """() => {
-          if (captureGraph?.ledger) {
-            const row = nativeRows.get(nativeGesture);
-            return row?.mode === 'hold' && row.promoted && !row.policyAdmitted && captureSource === null;
-          }
-          return bufferedTurnMode === 'hold' && captureRequested === true
-            && captureActive === false && captureStreamMode === 'idle';
-        }""",
+        """() => captureGraph.ledger.waitingForMicrophone && captureSource === null
+            && nativeRows.size === 0""",
         timeout=3_000,
     )
 
@@ -840,33 +841,21 @@ def test_named_turn_waiting_for_a_delayed_source_is_eventually_fulfilled(
     phases = [message.get("phase") for message in audio_turns]
     assert phases.count("begin") == 1, audio_turns
     assert phases.count("end") == 1, audio_turns
-    assert not any(message.get("phase") == "chunk" for message in audio_turns), (
-        audio_turns, ledger_reasons(app)
-    )
-    app.page.wait_for_function(
-        """id => captureRecoveryStore.items().some(({record}) => record.id === id
-          && record.effect.type === 'draft')""", arg=turn_id, timeout=3000,
-    )
-    retained = app.page.evaluate("""async id => {
-      const {effect} = captureRecoveryStore.items().find(({record}) => record.id === id).record;
-      const reads = window.__ledgerDiag.reads.filter(read => read.source === effect.source);
+    assert {message["turn_id"] for message in audio_turns} == {turn_id}, audio_turns
+    sent = wire_turns(app)[turn_id]
+    captured = app.page.evaluate("""async id => {
+      const {source, first, end} = window.__sentRanges[id];
+      const reads = window.__ledgerDiag.reads.filter(read => read.source === source);
       const input = new Int16Array(Math.max(...reads.map(read => read.first + read.n)));
       for (const read of reads) for (const [offset, value, count, step] of read.runs) {
         for (let i = 0; i < count; i++) input[read.first + offset + i] = value + i * step;
       }
       const {normalizePcm} = await import('/capture-v62/capture-pcm.js');
-      const expected = normalizePcm(input.slice(effect.first, effect.end), reads[0].rate);
-      return {id:effect.id, first:effect.first, reason:effect.reason, samples:effect.pcm.length,
-        sounded:effect.pcm.some(sample => sample !== 0), expectedSamples:expected.length,
-        exact:effect.pcm.length === expected.length
-          && effect.pcm.every((sample, i) => sample === expected[i])};
+      return {first, pcm: Array.from(normalizePcm(input.slice(first, end), reads[0].rate))};
     }""", turn_id)
-    assert retained["id"] == turn_id, retained
-    assert retained["first"] == 0, retained
-    assert retained["reason"] == "late_source", retained
-    assert retained["sounded"] is True, retained
-    assert retained["samples"] > 0, retained
-    assert retained["exact"] is True, retained
+    assert captured["first"] == 0, (captured["first"], ledger_reasons(app))
+    assert any(sent), ledger_reasons(app)
+    assert sent == captured["pcm"], (len(sent), len(captured["pcm"]), ledger_reasons(app))
 
 
 def test_late_microphone_after_real_pointer_arm_never_attaches_to_push_rtp(

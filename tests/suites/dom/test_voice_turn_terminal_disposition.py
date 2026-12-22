@@ -29,6 +29,7 @@ from tests.suites.dom.ramp_microphone import (
     assert_whole_ramp,
     open_ramp_microphone,
     play,
+    wire_turns,
 )
 from tests.suites.dom.render_relay import RENDER_RELAY, frame_turn_input
 from tests.suites.dom.scheduled_render_ramp import (
@@ -2882,12 +2883,11 @@ def _assert_sent_by_the_outbox(
 
 
 def _uncertain_render_capture(
-    app: AppHarness, outcome: str, cancelled: bool, *, device_rate: int | None = None,
+    app: AppHarness, outcome: str, cancelled: bool, *, device_rate: int,
 ) -> None:
     """The rebuilt path: a tail that never arrives, or a pool drop inside the turn, drafts it."""
-    if device_rate in (None, RATE):
-        if device_rate == RATE:
-            simulate_default_audio_rate(app, device_rate)
+    if device_rate == RATE:
+        simulate_default_audio_rate(app, device_rate)
         app.page.add_init_script(RENDER_RELAY)
         open_ramp_microphone(app)
     else:
@@ -2895,8 +2895,7 @@ def _uncertain_render_capture(
         observe_scheduled_render(app, device_rate, direct_mic=True)
         app.reopen()
     _live(app)
-    if device_rate is not None:
-        assert app.page.evaluate("() => captureContext.sampleRate") == device_rate
+    assert app.page.evaluate("() => captureContext.sampleRate") == device_rate
     observe_native_capture(app)
     app.page.evaluate(_SPY_RETAINED)
     deliveries = _Accepted(app)
@@ -2914,7 +2913,7 @@ def _uncertain_render_capture(
         app.page.evaluate("() => { window.__renderRelay.giveBack = false; }")
     play(app, 8_000, 0)
     schedule = None
-    if device_rate not in (None, RATE):
+    if device_rate != RATE:
         schedule = app.page.evaluate("() => window.__rampMic.input.scheduledRamp")
         assert schedule is not None
         assert schedule["rate"] == device_rate, schedule
@@ -2936,10 +2935,15 @@ def _uncertain_render_capture(
               window.__renderRelay.exhaustedAt ??= captureContext.currentTime;
               return captureContext.currentTime >= window.__renderRelay.exhaustedAt + 3 * 128 / rate;
             }""",
-            arg=device_rate or RATE,
+            arg=device_rate,
             timeout=8_000,
         )
     else:
+        # The last word has reached the capture before the relay goes silent.
+        app.page.wait_for_function(
+            "() => window.__renderRelay.streams.some(({pcm}) => pcm.some((batch) => batch.includes(-8_000)))",
+            timeout=3_000,
+        )
         app.page.evaluate("() => { window.__renderRelay.forward = false; }")
     app.page.evaluate(
         """(cancelled) => {
@@ -3010,8 +3014,7 @@ def test_an_uncertain_capture_is_kept_unsent_instead_of_committed(
     app: AppHarness, outcome: str, cancelled: bool
 ) -> None:
     use_capture_kind(app, "worklet")
-    device_rate = RATE if not cancelled and outcome == "unconfirmed" else None
-    _uncertain_render_capture(app, outcome, cancelled, device_rate=device_rate)
+    _uncertain_render_capture(app, outcome, cancelled, device_rate=RATE)
 
 
 @pytest.mark.parametrize("device_rate", DEVICE_RATES[1:])
@@ -3091,12 +3094,13 @@ def test_lifecycle_flush_of_an_uncertain_turn_does_not_reopen_live_input(
 
 # Needs the track processor: the refusal comes from `NativeCaptureClock`, which only its graph leases.
 @pytest.mark.mstp
-def test_a_released_turn_with_clock_failure_is_unsent_and_no_longer_sending(
+def test_a_released_turn_with_clock_failure_is_sent_whole_and_no_longer_sending(
     app: AppHarness,
 ) -> None:
     open_ramp_microphone(app)
     _live(app)
     observe_native_capture(app)
+    app.page.evaluate(_SPY_RETAINED)
     _begin_turn(app)
     _wait_for_phase(app, "begin")
     play(app, 4_000, 0)
@@ -3108,29 +3112,10 @@ def test_a_released_turn_with_clock_failure_is_unsent_and_no_longer_sending(
       return before;
     }""")
     assert prior == "sending"
-    app.page.wait_for_function("""id => captureRecoveryStore.items().some(
-      ({record})=>record.id===id && record.effect.disposition==='unsent-incomplete')""",
-      arg=turn, timeout=5000)
-    pcm = app.page.evaluate("""id => Array.from(captureRecoveryStore.items().find(
-      ({record})=>record.id===id).record.effect.pcm)""", turn)
-    assert_whole_ramp(pcm, 0, 4_000)
-    assert app.page.evaluate("id => !audioTurnOutbox.has(id) && Turn.state==='idle'", turn)
-    assert not any(m.get("phase") == "chunk" for m in app.sent_on_every_peer())
-    result = cast(
-        "dict[str, object]",
-        app.page.evaluate(
-            """({id, before}) => ({
-                before, after: Turn.state, outbox: audioTurnOutbox.has(id),
-                draft: captureRecoveryStore.items().some(({record}) =>
-                    record.id === id && record.effect.disposition === 'unsent-incomplete'),
-            })""",
-            {"id": turn, "before": prior},
-        ),
-    )
-    assert result["before"] == "sending", result
-    assert result["draft"] is True, result
-    assert result["outbox"] is False, result
-    assert result["after"] == "idle", result
+    _wait_for_phase(app, "end")
+    assert_whole_ramp(wire_turns(app)[turn], 0, 4_000)
+    assert app.page.evaluate("() => __retained") == []
+    app.page.wait_for_function("() => Turn.state === 'idle'", timeout=5000)
 
 
 @WORKLET_ONLY
@@ -3202,13 +3187,15 @@ def test_words_replacing_my_waiting_bubble_bring_their_language_divider(
     app: AppHarness,
 ) -> None:
     """My stored words take my waiting bubble's place in another language: the
-    divider that introduces them comes with them. Reddening value: the divider
-    left at the tail, after the later reply."""
+    divider that introduces them comes with them, and the later reply gets its own back
+    into its language. Reddening value: one divider, left at the tail."""
     _a_waiting_bubble_between_replies(app, detached=False)
 
     order = _my_words_arrive_in_spanish(app)
 
-    assert order == ["An earlier reply.", "divider", "Tuve un día largo.", "A later reply."], order
+    assert order == [
+        "An earlier reply.", "divider", "Tuve un día largo.", "divider", "A later reply.",
+    ], order
 
 
 def test_words_for_a_detached_waiting_bubble_are_drawn_once(app: AppHarness) -> None:
