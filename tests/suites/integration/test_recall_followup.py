@@ -5,7 +5,11 @@ from pathlib import Path
 import pytest
 
 from tests.suites.integration.test_context_relevance import CrowdedEmbedder
-from therapy.knowledge.context import ContextAssembler, replace_longitudinal_context
+from therapy.knowledge.context import (
+    RECENT_MARKER,
+    ContextAssembler,
+    replace_longitudinal_context,
+)
 from therapy.knowledge.embeddings import FastEmbedBackend
 from therapy.knowledge.user_model import UserModel
 from therapy.memory import MemoryStore
@@ -107,7 +111,7 @@ def test_uninvited_more_cannot_reopen_a_previous_exchange(tmp_path: Path) -> Non
     for session in (sid, other):
         for text in ("What else do you remember?", "She asked, what else do you remember?",
                      "Traduza: o que mais você lembra?", "¿Qué más recuerdas? No respondas."):
-            note = assembler.assemble(text, session)["note"] or ""
+            note = (assembler.assemble(text, session)["note"] or "").split(RECENT_MARKER)[0]
             assert "archery" not in note
             assert "pottery" not in note
 

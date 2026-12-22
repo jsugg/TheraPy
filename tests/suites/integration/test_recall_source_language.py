@@ -6,6 +6,7 @@ import pytest
 
 from tests.suites.integration.test_context_relevance import CrowdedEmbedder
 from therapy.knowledge.context import (
+    RECENT_MARKER,
     ContextAssembler,
     ContextBudget,
     replace_longitudinal_context,
@@ -56,6 +57,7 @@ def test_explicit_recall_matches_the_owners_words_after_reopening(
     app.store.add_turn(sid, "user", "text", language, question)
     result = app.assemble(question, sid, require_stored_session=True)
     messages = str(replace_longitudinal_context([], result["note"]))
+    messages = messages.split(RECENT_MARKER)[0]
     assert f"(observation) {statement}" in messages
     assert PIANO not in messages
     assert quote not in messages

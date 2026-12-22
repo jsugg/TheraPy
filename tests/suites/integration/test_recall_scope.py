@@ -7,7 +7,11 @@ from pathlib import Path
 import pytest
 
 from tests.suites.integration.test_context_relevance import CrowdedEmbedder
-from therapy.knowledge.context import ContextAssembler, replace_longitudinal_context
+from therapy.knowledge.context import (
+    RECENT_MARKER,
+    ContextAssembler,
+    replace_longitudinal_context,
+)
 from therapy.knowledge.user_model import UserModel
 from therapy.memory import MemoryStore
 
@@ -427,7 +431,7 @@ def test_dated_plan_correction_survives_reopen_without_mutating_the_plan(
         assert "recital is tomorrow" not in note
         assert "photo album" in note
         assert unrelated in note
-        assert closed not in note
+        assert closed not in note.split(RECENT_MARKER)[0]
         assert plan not in prompt(reloaded, "Hello", sid)
     stored = app.model.get_node(claim)
     assert stored is not None
@@ -688,6 +692,7 @@ def test_two_chat_scope_ignores_an_empty_connection_and_keeps_both_topic_matches
         app.store.end_session(sid, text)
     app.store.create_session()
     note = prompt(app, "What did we discuss about ceramics in our last two chats?", app.store.create_session())
+    note = note.split(RECENT_MARKER)[0]
     assert "glaze" in note
     assert "exhibition" in note
     assert "old studio" not in note

@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass
 from typing import cast
@@ -45,12 +46,18 @@ from therapy.extensions import (
 from therapy.inference.client import warm_timeout_s
 from therapy.inference_routing import canonical_account_id, resolve_chat_route
 from therapy.knowledge.context import ContextAssembler, TurnContext
-from therapy.knowledge.embeddings import recall_deadline, recall_priority
+from therapy.knowledge.context import empty_turn_context as _empty_turn_context
+from therapy.knowledge.embeddings import (
+    RECALL_REQUEST_SHARE,
+    recall_deadline,
+    recall_priority,
+)
 from therapy.knowledge.insight import (
     deferred_insight_delivery,
     expected_insight_generation,
     reflection_surfaced_in_reply,
 )
+from therapy.knowledge.memory_search import MemorySearch, searching_memory
 from therapy.knowledge.user_model import UserModel
 from therapy.lifecycle import wake_assistant_commit
 from therapy.memory import MemoryStore
@@ -215,23 +222,6 @@ def _schedule_background_release(
     return task
 
 
-def _empty_turn_context() -> TurnContext:
-    return {
-        "note": None,
-        "graph": {
-            "identity": [],
-            "preferences": [],
-            "goals": [],
-            "threads": [],
-            "never_initiate": [],
-            "walk_nodes": [],
-            "walk_edges": [],
-        },
-        "episodes": [],
-        "insight": None,
-        "resolution": None,
-        "research": "",
-    }
 def _schedule_background_observation(
     obs_fn: Callable[[], int | None],
     *,
@@ -994,7 +984,7 @@ class TextTurnService:
                     async with asyncio.timeout(recall_budget):
                         with (
                             recall_priority("live_recall"),
-                            recall_deadline(recall_budget),
+                            recall_deadline(recall_budget * RECALL_REQUEST_SHARE),
                             deferred_insight_delivery(expected_generation=generation),
                         ):
                             context = await run_in_thread(
@@ -1098,6 +1088,9 @@ class TextTurnService:
                 async def generate(effective: ReplyDispatch | None) -> str:
                     nonlocal dispatched, used_context
                     route = await resolve_chat_route(owner) if self.responder is None else None
+                    self.context.local_model = (
+                        route.provider if route else os.environ.get("THERAPY_LLM")
+                    ) == "ollama"
                     responder = self.responder
                     if responder is None:
                         responder = (
@@ -1131,7 +1124,12 @@ class TextTurnService:
                             persona=persona, style=style,
                         )
 
-                    with llm_request_scope(owner, "chat", deadline):
+                    search = (
+                        await run_in_thread(
+                            WorkloadClass.REALTIME, self._memory_search, text, session_id
+                        ) if effective is None else None
+                    )
+                    with llm_request_scope(owner, "chat", deadline), searching_memory(search):
                         return await run_with_handoff_guard(
                             lambda: self.store.hold_responder_handoff(session_id, generation),
                             _invoke,
@@ -1267,6 +1265,19 @@ class TextTurnService:
             return False
         wake_assistant_commit(AssistantTurnCommit(owner, generation, session_id, failure[0]))
         return True
+
+    def _memory_search(self, topic: str, session_id: str) -> MemorySearch | None:
+        if not self.store.get_memory_search():
+            return None
+
+        async def search(arguments: Mapping[str, object]) -> str:
+            with recall_priority("live_recall"), recall_deadline(_TEXT_RECALL_DEADLINE_S):
+                return await run_in_thread(
+                    WorkloadClass.REALTIME, self.context.search_conversations, arguments,
+                    topic=topic, session_id=session_id,
+                )
+
+        return MemorySearch(search)
 
     def _history_with_pending_voice(
         self,

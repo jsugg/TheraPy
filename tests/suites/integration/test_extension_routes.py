@@ -179,7 +179,9 @@ def test_extension_preference_defaults_yield_to_explicit_values(
 def test_accessibility_patch_keeps_inherited_defaults(client: HttpTestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     from therapy import extensions
 
-    defaults = {"voice_timing": "extra_patient", "reading_comfort": "spacious"}
+    defaults = {
+        "voice_timing": "extra_patient", "reading_comfort": "spacious", "memory_search_supported": False,
+    }
     monkeypatch.setattr(extensions, "_extensions", (extensions.Extension(
         default_preferences=lambda _account: defaults,
     ),))
