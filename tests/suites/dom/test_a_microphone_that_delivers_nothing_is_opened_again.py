@@ -25,13 +25,23 @@ pytestmark = pytest.mark.dom
 
 _SILENT_ONCE = """() => {
   const media = navigator.mediaDevices, open = media.getUserMedia.bind(media);
+  const silent = new WeakSet(), clone = MediaStreamTrack.prototype.clone;
+  MediaStreamTrack.prototype.clone = function () {
+    const copy = clone.call(this);
+    if (silent.has(this)) silent.add(copy);
+    return copy;
+  };
+  const connect = AudioContext.prototype.createMediaStreamSource;
+  AudioContext.prototype.createMediaStreamSource = function (stream) {
+    // A source that never starts gives the worklet no channel at all.
+    return silent.has(stream.getAudioTracks()[0]) ? this.createConstantSource() : connect.call(this, stream);
+  };
   window.__opened = 0;
   media.getUserMedia = async (...args) => {
     window.__opened += 1;
-    if (window.__opened > 1) return (await open(...args)).clone();
-    const context = new AudioContext();
-    await context.suspend();
-    return context.createMediaStreamDestination().stream;
+    const stream = (await open(...args)).clone();
+    if (window.__opened === 1) silent.add(stream.getAudioTracks()[0]);
+    return stream;
   };
 }"""
 
