@@ -86,7 +86,7 @@
     "[data-therapy-gate]:not(:has(> #therapy-lock-crisis))>:has(+ #therapy-lock-message:empty){margin-bottom:auto}" +
     "[data-therapy-gate] #therapy-lock-crisis{margin-top:auto;margin-bottom:0;width:fit-content;padding-inline:1.25rem}";
   coverStyle.textContent = coverStyle.textContent.replaceAll("[data-therapy-gate]", ":is([data-therapy-gate],[data-gate-leaving])") +
-    "[data-gate-leaving]{pointer-events:none}";
+    "[data-gate-leaving]{pointer-events:none}.pin-digits{-webkit-text-security:disc}";
   (document.head || document.documentElement).append(coverStyle);
   // A tap must not leave a ring on a button the sheet focused for itself.
   const focusFirst = (root) => {
@@ -527,7 +527,9 @@
     return element("label", {}, [
       label,
       element("input", {
-        name, type: "password", inputmode: "numeric", autocomplete: "off",
+        // A password field makes the browser offer saved passwords and ask to save the PIN,
+        // whatever autocomplete says. The digits are hidden by text-security instead.
+        name, type: "text", class: "pin-digits", inputmode: "numeric", autocomplete: "off",
         pattern: "[0-9]*", maxlength: "12",
       }),
     ]);

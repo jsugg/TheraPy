@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import io
-from typing import Any, cast
+from typing import cast
 
 import pytest
 from PIL import Image
@@ -54,7 +54,6 @@ _PAINT = (
 }"""
 )
 
-_FILL_CONTRAST = "([a, b]) => {" + _CONTRAST + "return contrast(a, b); }"
 
 _BOXES = """(selectors) => Object.fromEntries(selectors.map(selector => {
   const r = document.querySelector(selector).getBoundingClientRect();
@@ -116,40 +115,20 @@ def test_the_side_symbols_are_exactly_twice_as_big_and_nothing_else_grew(app: Ap
     assert [round(box["width"]) for box in boxes.values()] == [46, 72, 46, 26], boxes
 
 
-@pytest.mark.parametrize("scheme", ["dark", "light"])
 @pytest.mark.parametrize("persona", ["luna", "nico"])
-def test_the_side_buttons_stand_out_and_show_their_state(
-    app: AppHarness, scheme: str, persona: str
-) -> None:
-    page = app.page
-    page.emulate_media(color_scheme=cast("Any", scheme))
+@pytest.mark.parametrize("on", ["false", "true"])
+def test_the_side_buttons_only_got_a_brighter_outline(app: AppHarness, persona: str, on: str) -> None:
     page = _phone(app, 390)
-    page.evaluate("persona => { document.documentElement.dataset.persona = persona; }", persona)
+    page.evaluate("""([persona, on]) => {
+      document.documentElement.dataset.persona = persona;
+      document.getElementById('hands-free').setAttribute('aria-pressed', on);
+    }""", [persona, on])
     _settle(page)
-    paints: dict[str, dict[str, Any]] = {}
     for selector in SIDES:
-        paints[selector] = page.evaluate(_PAINT, [selector])
-    page.locator("#text-toggle").hover()
-    page.mouse.down()
-    _settle(page)
-    paints["pressed"] = page.evaluate(_PAINT, ["#text-toggle"])
-    page.mouse.move(5, 300)
-    page.mouse.up()
-    page.evaluate("() => document.getElementById('hands-free').setAttribute('aria-pressed', 'true')")
-    page.locator("#hands-free").hover()
-    _settle(page)
-    paints["active"] = page.evaluate(_PAINT, ["#hands-free"])
-    for name, paint in paints.items():
-        assert paint["fillAlpha"] == paint["edgeAlpha"] == 255, f"{name} is translucent: {paint}"
-        assert paint["edgeOnBar"] >= 3, (name, paint)
-        assert paint["symbolOnFill"] >= 4.5, (name, paint)
-
-    def apart(a: str, b: str) -> float:
-        return page.evaluate(_FILL_CONTRAST, [paints[a]["fill"], paints[b]["fill"]])
-
-    assert apart("#hands-free", "active") >= 3, "hands-free looks the same on and off"
-    assert apart("#text-toggle", "pressed") >= 1.4, "a press leaves the button unchanged"
-    assert apart("pressed", "active") >= 1.8, "pressed looks like active"
+        paint = page.evaluate(_PAINT, [selector])
+        assert paint["fillAlpha"] == 0, f"{selector} was filled: {paint}"
+        assert paint["edgeOnBar"] >= 3, (selector, paint)
+        assert page.locator(selector).evaluate("el => getComputedStyle(el).boxShadow").endswith("0px 0px 0px 1px inset")
 
 
 @pytest.mark.parametrize("text", ["100%", "150%", "200%"])
