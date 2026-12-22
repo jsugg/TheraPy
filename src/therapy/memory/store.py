@@ -39,12 +39,13 @@ from contextlib import (
 )
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
 from io import BufferedReader, BytesIO
 from pathlib import Path
 from time import time as _display_wall_time
 from typing import Final, Literal, NamedTuple, ParamSpec, TypeVar, cast
+from zoneinfo import ZoneInfo
 
 from therapy import write_fence
 from therapy.accounts.catalog import deployment_root
@@ -58,6 +59,14 @@ from therapy.database import (
 )
 from therapy.dialogue.dispatch import unavailable_reply
 from therapy.dialogue.persona import persona_for
+from therapy.dialogue.profile import (
+    Profile,
+    Standing,
+    is_birthday,
+    names_birthdays,
+    person_note,
+    wishes_happy_birthday,
+)
 from therapy.dialogue.reply_framing import answer_body
 from therapy.dialogue.styles import (
     CONVERSATION_STYLES,
@@ -413,6 +422,12 @@ class AnswerMemberWriteError(sqlite3.IntegrityError):
 
 #: Default short TTL for an `active_reply_streams` lease (renewed on progress).
 ACTIVE_REPLY_STREAM_LEASE_S: Final[float] = 15.0
+#: How long a reply that may wish a happy birthday keeps the others from it, unless it ends first.
+_BIRTHDAY_OFFER_S: Final = 180.0
+#: How long after a reply the safety rules decided the birthday stays unsaid.
+_BIRTHDAY_HOLD_S: Final = 1800.0
+#: The birthday never makes a reply wait longer than this for the database.
+_BIRTHDAY_WAIT_MS: Final = 250
 #: Retention window for delivered `assistant_commit_outbox` rows before opportunistic pruning.
 ASSISTANT_COMMIT_OUTBOX_RETENTION_S: Final[float] = 7 * 24 * 3600.0
 
@@ -4485,6 +4500,83 @@ class MemoryStore:
             ).fetchone()
         return row is not None and row["value"] == "on"
 
+    def get_profile(self) -> Profile:
+        with self._connect() as connection:
+            values = {
+                str(row["key"]): str(row["value"])
+                for row in connection.execute(
+                    "SELECT key, value FROM account_preferences"
+                    " WHERE key IN ('preferred_name', 'birthday', 'birthday_celebration')"
+                )
+            }
+        birthday = values.get("birthday")
+        return Profile(
+            name=values.get("preferred_name"),
+            birthday=date.fromisoformat(birthday) if birthday else None,
+            celebrate=values.get("birthday_celebration") != "off",
+        )
+
+    def set_profile(
+        self, *, name: str | None = None, birthday: date | None = None, celebrate: bool | None = None,
+    ) -> None:
+        """Save the answers given; the others keep what they had."""
+        self._save_preferences({
+            "preferred_name": name,
+            "birthday": birthday.isoformat() if birthday else None,
+            "birthday_celebration": None if celebrate is None else "on" if celebrate else "off",
+        })
+
+    def person_zone(self) -> ZoneInfo:
+        """The clock the person's days follow, as reported by their browser or set by them."""
+        with self._connect() as connection:
+            return _person_zone_tx(connection)
+
+    def person_note(self, turn_id: int | None, *, withheld: bool = False) -> str:
+        """What the reply to `turn_id` is told about the person.
+
+        On their birthday one reply at a time may wish them a happy one, until a stored
+        reply has said it. `withheld`: the safety rules decide this reply, so it and
+        the ones of the next minutes hear nothing of the day.
+        """
+        profile = self.get_profile()
+        today = datetime.now(self.person_zone()).date()
+        standing: Standing = "held"
+        if profile.celebrate and profile.birthday is not None and is_birthday(profile.birthday, today):
+            with suppress(sqlite3.Error):
+                standing = self._birthday_standing(turn_id, today, withheld=withheld)
+        return person_note(profile, today, standing)
+
+    def _birthday_standing(self, turn_id: int | None, today: date, *, withheld: bool) -> Standing:
+        now = datetime.now(UTC).timestamp()
+        with (
+            self._connect() as connection,
+            sqlite_busy_timeout(connection, _BIRTHDAY_WAIT_MS),
+            _voice_write(connection, enforce_process=False),
+        ):
+            saved = {
+                str(row["key"]): str(row["value"])
+                for row in connection.execute(
+                    "SELECT key, value FROM account_preferences"
+                    " WHERE key IN ('birthday_wished', 'birthday_offer')"
+                )
+            }
+            if saved.get("birthday_wished") == today.isoformat():
+                return "held" if withheld else "said"
+            if _table_present(connection, "boundaries") and any(
+                names_birthdays(str(row["value"]))
+                for row in connection.execute("SELECT value FROM boundaries WHERE kind = 'never_initiate'")
+            ):
+                return "held"
+            offered, until = (saved.get("birthday_offer") or " 0").split(" ")
+            if not withheld and float(until) > now and offered != str(turn_id) and (
+                not offered or not _turn_settled(connection, int(offered))
+            ):
+                return "held"
+            holder = "" if withheld or turn_id is None else turn_id
+            until = now + (_BIRTHDAY_HOLD_S if withheld else _BIRTHDAY_OFFER_S)
+            _save_preferences_tx(connection, {"birthday_offer": f"{holder} {until}"})
+        return "held" if withheld else "say"
+
     def set_accessibility_preferences(
         self, *, voice_timing: VoiceTiming | None = None, voice_speed: float | None = None,
         reading_comfort: ReadingComfort | None = None, memory_search: MemorySearchSetting | None = None,
@@ -4497,16 +4589,11 @@ class MemoryStore:
         }
         if voice_speed is not None and voice_speed not in (0.85, 1.0, 1.15):
             raise ValueError("unsupported voice speed")
-        now = _utc_now()
+        self._save_preferences(values)
+
+    def _save_preferences(self, values: Mapping[str, object]) -> None:
         with self._connect() as connection, connection:
-            connection.executemany(
-                """
-                INSERT INTO account_preferences (key, value, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-                """,
-                [(key, str(value), now) for key, value in values.items() if value is not None],
-            )
+            _save_preferences_tx(connection, values)
 
     def session_persona(self, session_id: str) -> str:
         """The persona this session was opened under, resolved to a real id.
@@ -5577,6 +5664,7 @@ class MemoryStore:
                     )
                 if role == "assistant":
                     _queue_answer_display(connection, session_id, turn_id)
+                    _record_birthday_wish(connection, text)
 
                 # Named from the opening line, in the same transaction that
                 # records it. A session is therefore never title-less between
@@ -8898,6 +8986,46 @@ class MemoryStore:
         shutil.rmtree(self._audio_dir, ignore_errors=True)
 
 
+def _save_preferences_tx(connection: sqlite3.Connection, values: Mapping[str, object]) -> None:
+    now = _utc_now()
+    connection.executemany(
+        """
+        INSERT INTO account_preferences (key, value, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        """,
+        [(key, str(value), now) for key, value in values.items() if value is not None],
+    )
+
+
+def _person_zone_tx(connection: sqlite3.Connection) -> ZoneInfo:
+    row = connection.execute(
+        "SELECT timezone FROM proactivity_settings WHERE channel = 'check_in'"
+    ).fetchone() if _table_present(connection, "proactivity_settings") else None
+    return ZoneInfo(str(row["timezone"]) if row is not None else "UTC")
+
+
+def _turn_settled(connection: sqlite3.Connection, turn_id: int) -> bool:
+    """Whether the reply to a user turn is stored, given up on, or gone with its conversation."""
+    return connection.execute(
+        """
+        SELECT 1 FROM turns WHERE id = ? AND covered_by_reply IS NULL AND reconnect_failure_turn IS NULL
+          AND NOT EXISTS (SELECT 1 FROM turns AS answer WHERE answer.answers_turn_id = turns.id)
+        """,
+        (turn_id,),
+    ).fetchone() is None
+
+
+def _record_birthday_wish(connection: sqlite3.Connection, text: str) -> None:
+    """Remember, with the reply that says it, that this birthday has been wished."""
+    if not wishes_happy_birthday(text):
+        return
+    row = connection.execute("SELECT value FROM account_preferences WHERE key = 'birthday'").fetchone()
+    today = datetime.now(_person_zone_tx(connection)).date()
+    if row is not None and is_birthday(date.fromisoformat(row["value"]), today):
+        _save_preferences_tx(connection, {"birthday_wished": today.isoformat()})
+
+
 def _record_pending_delete_modes(connection: sqlite3.Connection) -> None:
     columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({PENDING_SER_DELETES})")}
     if "mode" not in columns:
@@ -10309,6 +10437,7 @@ def _answer_user_turn(
     ).fetchone()
     if inserted is None:
         raise RuntimeError("SQLite did not return the answer's id")
+    _record_birthday_wish(connection, answer.text)
     answer_id = cast(int, inserted["id"])
     _queue_answer_display(
         connection,
