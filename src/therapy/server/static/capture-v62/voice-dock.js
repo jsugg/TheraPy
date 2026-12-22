@@ -227,7 +227,8 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
   });
   listen(doc.getElementById("text-toggle"), "click", event => startTyping({atUs: occurrence(event)}));
   listen(doc.getElementById("send"), "click", submitText);
-  listen(text, "keydown", event => { if (event.key === "Enter") submitText(); });
+  // Shift+Enter means a new line on a computer, and Enter can still be finishing an accent.
+  listen(text, "keydown", event => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) submitText(); });
   listen(text, "blur", () => {
     setTimeout(() => {
       if (events.signal.aborted) return;
