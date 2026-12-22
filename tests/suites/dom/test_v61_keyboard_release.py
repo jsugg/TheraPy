@@ -11,7 +11,7 @@ from tests.suites.dom.ramp_microphone import (
 from tests.suites.dom.v61_recorder_input import aim, connect_from_text, setup
 from tests.suites.dom.v61_recorder_witness import LATER, _open, _wait_for_tag
 
-pytestmark = pytest.mark.dom
+pytestmark = [pytest.mark.dom, pytest.mark.usefixtures("v61_shell")]
 
 
 @pytest.mark.parametrize("kind", CAPTURE_KINDS)

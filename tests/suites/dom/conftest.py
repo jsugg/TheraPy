@@ -350,6 +350,12 @@ def static_page(dom_browser: Browser, request: pytest.FixtureRequest) -> Generat
         context.close()
 
 
+@pytest.fixture
+def v61_shell(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Serve the client old tabs still run, whatever lane this is. Requested by `usefixtures`."""
+    monkeypatch.setenv("THERAPY_DOM_CAPTURE_V61", "1")
+
+
 @pytest.fixture(scope="session")
 def renderer_crash_ledger() -> CrashLedger:
     """The one crash ledger this session counts into. See `CrashLedger`.
