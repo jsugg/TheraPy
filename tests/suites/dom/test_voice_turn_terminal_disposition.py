@@ -3191,7 +3191,7 @@ def _a_waiting_bubble_between_replies(app: AppHarness, *, detached: bool) -> Non
 def _my_words_arrive_in_spanish(app: AppHarness) -> list[str]:
     app.page.evaluate(
         """() => reconcileCanonicalVoiceTurns([{
-            id: 7, session_id: "session-durable", role: "user",
+            id: 7, session_id: "session-durable", role: "user", modality: "voice",
             text: "Tuve un día largo.", language: "es", client_turn_id: "turn-es",
         }])"""
     )

@@ -637,19 +637,10 @@ def test_a_release_then_a_hide_soon_after_sends_the_turn_whole(
     ramp = [-sample for sample in pcm if sample < 0]
     located = locate_with_whole_buffer_inserts(pcm, [-index for index in range(ramp[0], ramp[-1] + 1)])
     assert located["mismatch"] is None, (located, evidence)
-    if kind != "mstp":
-        assert ramp[-1] >= released_at, ("the delivered turn does not reach its release", evidence)
-        return
-    # The track processor cuts at its clock's lower bound: early by at most the width it measured,
-    # which is narrower than 100 ms, so losing the final 100 ms always fails here.
-    assert len(sealed) == 1, ("the delivered turn has no sealed cut", evidence)
-    width, rate = sealed[0]["width"], sealed[0]["rate"]
-    bound_us = _CLOCK_WIDTH_LIMIT_US - max(_CLOCK_MIN_FRAME_US, sealed[0]["sourceFirstDurationUs"])
-    assert 0 <= width <= bound_us, ("the cut's clock is wider than its bound", evidence)
-    floor = released_at - math.ceil(width * rate / 1_000_000)
-    assert ramp[-1] >= floor, ("the delivered turn ends before its release less the clock width", evidence)
+    assert ramp[-1] >= released_at, ("the delivered turn does not reach its release", evidence)
     ceiling = released_at + MARGIN_SAMPLES + FRAME_SAMPLES
-    assert ramp[-1] <= ceiling, ("the delivered turn runs past its release by more than the margin", evidence)
+    if kind == "mstp":
+        assert ramp[-1] <= ceiling, ("the delivered turn runs past its release by more than the margin", evidence)
 
 
 @pytest.mark.parametrize("producer", CAPTURE_KIND_PARAMS)

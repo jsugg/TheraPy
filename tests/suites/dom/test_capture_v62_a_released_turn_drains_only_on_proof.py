@@ -85,6 +85,8 @@ _RELEASE = """
 # 50 ms at 16 kHz: above the few milliseconds the track trails the context, below any lost frame run.
 _DELIVERY_LAG_SAMPLES = 800
 _RENDER_QUANTUM = 128
+# `PARKED_TAIL_MS` in capture-graph.js.
+_PARKED_TAIL_MS = 250
 
 _CLONE = "window.__captureLedger.clones[window.__captureLedger.clones.length - 1]"
 
@@ -288,38 +290,47 @@ def test_a_conversation_boundary_stops_a_draining_clone_in_its_own_task(
 
 # Needs the track processor: reads its microphone clone and the clone's drain (`captureGraph.kind` is asserted).
 @pytest.mark.mstp
-@pytest.mark.parametrize("when", ["first-park", "after-a-normal-park"])
-def test_a_failure_stops_the_clone_at_once(app: AppHarness, when: str) -> None:
-    if when == "first-park":
-        _held_and_released(
-            app,
-            stall_ms=1_500,
-            hide=False,
-            then="handleCaptureGraphFailure(captureGraph, 'clock_domain');"
-            " window.__drain.after = window.__drain.clone.readyState;",
-        )
-    else:
-        _held_and_released(
-            app,
-            stall_ms=1_500,
-            then="""
-          window.__drain.liveBefore = window.__drain.clone.readyState;
-          window.__drain.parkedWorker.dispatchEvent(new MessageEvent('message',
-            {data: {type: 'effect', effect: {type: 'fault', reason: 'command_error'}}}));
-          window.__drain.after = window.__drain.clone.readyState;""",
-        )
+def test_a_failure_after_a_hide_stops_the_draining_clone_at_once(app: AppHarness) -> None:
+    _held_and_released(
+        app,
+        stall_ms=1_500,
+        then="""
+      window.__drain.liveBefore = window.__drain.clone.readyState;
+      window.__drain.parkedWorker.dispatchEvent(new MessageEvent('message',
+        {data: {type: 'effect', effect: {type: 'fault', reason: 'command_error'}}}));
+      window.__drain.after = window.__drain.clone.readyState;""",
+    )
     result = cast(
         "dict[str, str]",
-        app.page.evaluate(
-            "() => ({before: window.__drain.liveBefore ?? null, after: window.__drain.after})"
-        ),
+        app.page.evaluate("() => ({before: window.__drain.liveBefore, after: window.__drain.after})"),
     )
-    if when == "after-a-normal-park":
-        assert result["before"] == "live", ("the drain never held the clone", result)
-    assert result["after"] == "ended", (
-        f"a failure ({when}) did not stop the clone at once",
-        result,
+    assert result["before"] == "live", ("the drain never held the clone", result)
+    assert result["after"] == "ended", ("the failure did not stop the clone at once", result)
+    app.page.wait_for_timeout(2_000)
+    _assert_each_clone_stopped_once(_state(app))
+
+
+# Needs the track processor: reads its microphone clone and the clone's drain (`captureGraph.kind` is asserted).
+@pytest.mark.mstp
+def test_a_failure_right_after_a_release_stops_the_clone_with_the_turns_tail(app: AppHarness) -> None:
+    """The released turn still owns its rendered tail, so the clone gets that long and no longer."""
+    _held_and_released(
+        app,
+        stall_ms=1_500,
+        hide=False,
+        then="""
+      const failedAt = performance.now();
+      const stop = window.__drain.clone.stop.bind(window.__drain.clone);
+      window.__drain.clone.stop = () => {
+        window.__drain.stoppedAfterMs ??= performance.now() - failedAt;
+        return stop();
+      };
+      captureGraph.worker.dispatchEvent(new MessageEvent('message',
+        {data: {type: 'effect', effect: {type: 'fault', reason: 'command_error'}}}));""",
     )
+    app.page.wait_for_function("() => window.__drain.clone.readyState === 'ended'", timeout=2_000)
+    stopped = app.page.evaluate("() => window.__drain.stoppedAfterMs")
+    assert 0 < stopped <= _PARKED_TAIL_MS + 100, f"the clone recorded {stopped:.0f} ms past the failure"
     app.page.wait_for_timeout(2_000)
     _assert_each_clone_stopped_once(_state(app))
 
@@ -573,11 +584,11 @@ def test_a_released_worklet_turn_keeps_no_more_than_the_products_tail(app: AppHa
 
 # Needs the track processor: reads its microphone clone and the clone's drain (`captureGraph.kind` is asserted).
 @pytest.mark.mstp
-def test_a_replacement_source_is_never_kept_for_the_old_sources_turn(
+def test_a_new_microphone_mid_hold_is_never_read_for_the_old_ones_turn(
     app: AppHarness,
 ) -> None:
-    """A new microphone mid-hold (S2) while the turn is on S1. At the hide S1 drains until the turn's
-    proof; S2 holds no turn and is released by the ledger at once, not kept for S1's turn."""
+    """The turn stays on the microphone it started on. The new one waits, unread, and at the hide
+    the old one drains until the turn's proof."""
     app.page.add_init_script(RAMP_MICROPHONE)
     app.page.add_init_script(_OBSERVE)
     app.reopen()
@@ -606,51 +617,42 @@ def test_a_replacement_source_is_never_kept_for_the_old_sources_turn(
         "() => window.__rampMic.indexNow() >= 6_400", timeout=8_000
     )
     reconnect_mid_turn(app)
-    app.page.wait_for_function(
-        "() => window.__captureLedger.clones.length >= 2 && CLONE !== window.__drain.s1".replace(
-            "CLONE", _CLONE
-        ),
-        timeout=8_000,
-    )
+    app.page.wait_for_function("() => window.__rampMic.requests === 2", timeout=8_000)
     app.page.wait_for_function(
         "() => window.__rampMic.indexNow() >= 16_000", timeout=8_000
     )
     app.page.evaluate(
         """() => {
-          window.__drain.s2 = CLONE;
           document.dispatchEvent(new CustomEvent("therapy:voice-end", {detail: {cancelled: false}}));
           HIDE
-        }""".replace("CLONE", _CLONE).replace("HIDE", _HIDE)
+          window.__drain.newMicrophoneEnabled = micTrack.enabled;
+        }""".replace("HIDE", _HIDE)
     )
-    app.page.wait_for_function(
-        "() => window.__drain.s1.readyState === 'ended' && window.__drain.s2.readyState === 'ended'",
-        timeout=5_000,
-    )
+    app.page.wait_for_function("() => window.__drain.s1.readyState === 'ended'", timeout=5_000)
+    app.page.wait_for_timeout(500)
     state = cast(
         "dict[str, object]",
         app.page.evaluate(
-            """() => ({s1: window.__drain.s1.id, s2: window.__drain.s2.id, stops: window.__drain.stops,
-          effects: window.__drain.effects})"""
+            """() => ({s1: window.__drain.s1.id, stops: window.__drain.stops,
+          clones: window.__captureLedger.clones.map((clone) => clone.id),
+          newMicrophoneEnabled: window.__drain.newMicrophoneEnabled, effects: window.__drain.effects})"""
         ),
     )
     print(f"DRAIN_REPLACEMENT {json.dumps(state)}", flush=True)
-    stops = {
-        s["id"]: cast("float", s["at"])
-        for s in cast("list[dict[str, object]]", state["stops"])
-        if s["live"]
-    }
+    assert state["clones"] == [state["s1"]], ("the new microphone was read", state)
+    assert state["newMicrophoneEnabled"] is False, ("the new microphone was left on", state)
+    [stopped] = [
+        cast("float", stop["at"]) for stop in cast("list[dict[str, object]]", state["stops"])
+        if stop["live"] and stop["id"] == state["s1"]
+    ]
     terminal = [
         cast("float", e["at"])
         for e in cast("list[dict[str, object]]", state["effects"])
         if e["type"] in ("sealed", "draft")
     ]
-    assert terminal, ("the turn on S1 has no outcome", state)
-    assert stops[state["s1"]] >= terminal[0], (
-        "S1 was stopped before its turn's proof",
-        state,
-    )
-    assert stops[state["s2"]] < terminal[0], ("S2 was kept alive for S1's turn", state)
-    assert wire_turns(app), "the turn on S1 was not sent"
+    assert terminal, ("the turn has no outcome", state)
+    assert stopped >= terminal[0], ("the microphone was stopped before its turn's proof", state)
+    assert wire_turns(app), "the turn was not sent"
 
 
 def _render_drain(app: AppHarness, **kwargs: object) -> None:
