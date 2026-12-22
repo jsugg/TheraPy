@@ -57,6 +57,7 @@ def test_http_turn_resolves_current_route_for_canonical_owner(
     monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(resolve_llm=resolve),))
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
     service = _service(tmp_path)
+    service.context.local_model = True
 
     async def run() -> tuple[str, str]:
         first = await service.turn("First question", "en")
@@ -64,6 +65,7 @@ def test_http_turn_resolves_current_route_for_canonical_owner(
         return first.reply, second.reply
 
     assert asyncio.run(run()) == ("Routed.", "Routed.")
+    assert not service.context.local_model
     assert seen == [("canonical-owner", "chat")] * 2
     assert sent == [
         ("https://gateway.invalid/v1/chat/completions", "Bearer first-key"),

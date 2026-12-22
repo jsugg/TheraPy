@@ -11,8 +11,8 @@ import numpy as np
 import pytest
 
 from tests.suites.integration.test_context_relevance import CrowdedEmbedder
-from therapy import inference_routing
-from therapy.extensions import LLMRoute
+from therapy import extensions
+from therapy.extensions import LLMRoute, WorkerPolicy
 from therapy.inference.client import InferenceUnavailable
 from therapy.knowledge.context import RECENT_MARKER, ContextAssembler
 from therapy.knowledge.user_model import UserModel
@@ -203,9 +203,7 @@ def test_twenty_ordinary_conversations_keep_their_summaries(app: ContextAssemble
     assert "Event21." not in text
 
 
-def test_past_its_room_the_block_keeps_titles_and_always_two_summaries(
-    app: ContextAssembler, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_past_its_room_the_block_keeps_titles_and_always_two_summaries(app: ContextAssembler) -> None:
     now = datetime.now(UTC)
     for age in range(20, 0, -1):
         chat(app, f"Event{age}. " + "word " * 1_000, title=f"Chat {age}", started=now - timedelta(days=age))
@@ -214,7 +212,7 @@ def test_past_its_room_the_block_keeps_titles_and_always_two_summaries(
     assert "Event9." not in block
     assert '"Chat 20"' in block
     assert len(block) < 14_500
-    monkeypatch.setenv("THERAPY_LLM", "ollama")
+    app.local_model = True
     block = note(app).split(RECENT_MARKER)[1]
     assert "Event2." in block
     assert "Event3." not in block
@@ -229,13 +227,15 @@ def test_an_account_routed_to_a_hosted_model_gets_the_full_room_beside_a_local_d
     for age in range(5, 0, -1):
         chat(app, f"Event{age}. " + "word " * 200, started=now - timedelta(days=age))
     monkeypatch.setenv("THERAPY_LLM", "ollama")
-    assert "Event5." not in note(app)
+    local = ContextAssembler(app.model, app.store, embedder=app.embedder)
+    assert "Event5." not in note(local)
 
-    def hosted(_account: str, _purpose: str) -> LLMRoute:
-        return LLMRoute(provider="anthropic", model="claude-opus-5-5", api_key="x")
+    def resolve(_account: str, _purpose: str) -> LLMRoute:
+        raise AssertionError("recall asked for a route")
 
-    monkeypatch.setattr(inference_routing, "resolve_llm", hosted)
-    assert "Event5." in note(app)
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(resolve_llm=resolve),))
+    routed = ContextAssembler(app.model, app.store, embedder=app.embedder)
+    assert "Event5." in note(routed)
 
 
 def test_reopening_an_older_conversation_keeps_the_newer_ones_in_view(app: ContextAssembler) -> None:

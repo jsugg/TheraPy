@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
 from collections.abc import Generator, Iterable, Mapping, Sequence
@@ -20,6 +21,7 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 
+from therapy import extensions
 from therapy.database import open_database_path
 from therapy.knowledge.embeddings import (
     EmbeddingBackend,
@@ -261,6 +263,10 @@ class ContextAssembler:
         self.insights = insight_service or InsightService(model)
         self.research = research or ResearchKB(model.data_dir, embedder=self.embedder)
         self._db_path = open_database_path(model.data_dir)
+        #: Whether a local model answers, set by whoever resolves the route. Recall never does.
+        self.local_model = os.environ.get("THERAPY_LLM") == "ollama" and all(
+            policy.resolve_llm is None for policy in extensions.worker_policies()
+        )
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
@@ -1249,9 +1255,7 @@ class ContextAssembler:
         self, topic: str, session_id: str, generation: str
     ) -> str | None:
         """The other conversations, newest first: summaries while they fit, then titles."""
-        from therapy.inference_routing import chat_provider
-
-        local = chat_provider(self.model.data_dir) == "ollama"
+        local = self.local_model
         past = self._past_conversations(
             topic, session_id, generation, limit=_RECENT_LISTED_LOCAL if local else _RECENT_LISTED
         )

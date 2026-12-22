@@ -23411,6 +23411,9 @@ async def run_bot(
         ),
         "",
     )
+    context_assembler.local_model = (
+        chat_route.provider if chat_route else os.environ.get("THERAPY_LLM")
+    ) == "ollama"
     # Recalled in the background: the connect path never waits on memory, and
     # the reply that needs this note waits for it at most its deadline.
     opening_memory = _OpeningMemoryNote(
@@ -23418,9 +23421,7 @@ async def run_bot(
     )
     start.resources.push_async_callback(opening_memory.close)
     # A local model rereads all of it before its first word, minutes for a long conversation.
-    restored_limit = 40 if (
-        chat_route.provider if chat_route else os.environ.get("THERAPY_LLM")
-    ) == "ollama" else None
+    restored_limit = 40 if context_assembler.local_model else None
     if resumed_turns:
         restored = rehydrate_messages(resumed_turns, restored_limit)
         omitted = sum(1 for turn in resumed_turns if turn.get("text")) - len(restored)

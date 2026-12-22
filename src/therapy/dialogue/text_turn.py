@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sqlite3
 import threading
 import time
@@ -1087,6 +1088,9 @@ class TextTurnService:
                 async def generate(effective: ReplyDispatch | None) -> str:
                     nonlocal dispatched, used_context
                     route = await resolve_chat_route(owner) if self.responder is None else None
+                    self.context.local_model = (
+                        route.provider if route else os.environ.get("THERAPY_LLM")
+                    ) == "ollama"
                     responder = self.responder
                     if responder is None:
                         responder = (
