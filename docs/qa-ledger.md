@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-22 — Recall of the last two conversations
+
+A spoken introduction and an elongated verb turned a request for the last two chats into a topic search. In `test_accounts_voice_pipeline.py` inspect the model input on the first Portuguese transcription, before the session is saved, including both recent summaries and excluding a third. In `test_recall_scope.py` check the same request across languages, with an empty connection, a withheld or missing summary and a follow-up. Review which conversations reached the model even when history shows both titles.
+
 ## 2026-12-21 — Returning to a conversation on a full or shared phone
 
 The old receiver saved an entire plaintext transcript before drawing a reply. A refused write hid the reply. In `test_reply_playback_during_talk.py` refuse storage before the first receipt and deliver text and audio in both orders. Verify a single visible reply, silence on reconnect and one deliberate playback. In `test_transcript_cache.py` reload, lock, switch accounts and interrupt prefetch during deletion. Inspect the stored bytes and require a fresh server match for the current conversation and the two previous ones. In `test_landing_tail.py` check the visible scroll anchor and cancel a read while changing accounts. In `test_voice_storage_retention.py` fill the queue and verify older unsent recordings survive. Check the shared-device toggle in both browser engines and measure the text itself inside the Back label.
