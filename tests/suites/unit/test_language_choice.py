@@ -214,6 +214,12 @@ def test_the_conversation_takes_the_language_the_model_answered_in(known: str | 
     assert choice.note_phrase("Tô mal.", "pt") == "pt"
 
 
+def test_an_unclear_message_wrongly_heard_does_not_change_an_ongoing_conversation() -> None:
+    choice = ReplyLanguage(initial="pt", established=True)
+    assert choice.note_phrase("E aí, Luna?", "es") == "pt"
+    assert choice.note_phrase("Vamos conversar?", "es") == "pt"
+
+
 @pytest.mark.parametrize("known", ["en", "es", "pt"])
 @pytest.mark.parametrize("heard", ["en", "es", "it", None])
 def test_a_companions_name_alone_follows_the_person_until_they_say_more(known: str, heard: str | None) -> None:

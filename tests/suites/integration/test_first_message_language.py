@@ -225,15 +225,14 @@ def test_a_first_message_that_names_no_language_follows_the_person(
 ) -> None:
     store = MemoryStore(data_dir)
     if known_from == "history":
+        _talked_before(store, "pt")
         session = store.create_session()
-        for words in ("Hoje dormi mal.", "Estou cansado."):
+        for words in ("Hoje dormi mal.", "Estou cansado.", "Vou descansar."):
             store.add_turn(session, "user", "voice", "pt", words)
         store.end_session(session, "The user slept badly.")
-    else:
-        _talked_before(store, "pt")
 
     async def write(handler: _AppMessageHandler, transport: object) -> None:
-        app_language = "pt" if known_from == "app" else "en"
+        app_language = "pt" if known_from == "app" else "es"
         await handler(
             transport,
             {"type": "reply_language", "language": None, "app_language": app_language},

@@ -254,8 +254,9 @@ class ReplyLanguage:
         """Read the complete utterance using the state before its first fragment."""
         auto, established = base.auto, base.established
         total = sum(word_language_counts(_without_names(text)).values())
-        unsure = not established and not (total and names_its_language(text))
-        if self._known and not re.search(r"[^\W\d_]", _without_names(text)):
+        clear = bool(total) and names_its_language(text)
+        unsure = not established and not clear
+        if self._known and text.strip() and not re.search(r"[^\W\d_]", _without_names(text)):
             unsure = False
         if total:
             detected = dominant_language(text, current="")
@@ -266,7 +267,7 @@ class ReplyLanguage:
                     detected = heard
                 elif not detected or DEFAULT_LANGUAGE not in (detected, self._known):
                     detected = self._known or detected
-            if detected and (not established or not short or heard == detected):
+            if detected and (not established or not short or (clear and heard == detected)):
                 auto, established = detected, True
         previous = self._auto
         self._auto, self._established, self._unsure = auto, established and not unsure, unsure
@@ -356,6 +357,11 @@ def supported_language(text: str) -> str | None:
     None when the words are in that other language. A short "Oi, Luna. Bom dia!" comes
     back tagged Italian; its words are still Portuguese.
     """
+    if label_language(_without_names(text), "") not in ("", *SUPPORTED_LANGUAGES):
+        return None
+    if len(re.findall(r"[^\W\d_]+", _without_names(text))) < ReplyLanguage.MIN_WORDS_TO_SWITCH:
+        # Too short to tell another language from es/en/pt: the tag alone is not believed.
+        return dominant_language(text, "") or None
     confidences = _label_detector_instance().compute_language_confidence_values(_without_names(text))
     # Dutch, Polish or Swedish, which the detector does not know, stay under this.
     if not confidences or confidences[0].value < 0.40:
