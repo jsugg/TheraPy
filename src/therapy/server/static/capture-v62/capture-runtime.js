@@ -103,8 +103,9 @@ export class CaptureRuntime {
       }) ?? null;
       if (Array.isArray(prior)) for (const intent of eligible ?? []) {
         if (!intent.explicit && !intent.manualOnly && intent.attempted) {
-          const {id, owner, session, createdAt, firstRenderWallMs, failed} = intent;
-          this.#onEffect({type: "publication-restored", id, owner, session, createdAt, firstRenderWallMs, failed});
+          const {id, owner, session, createdAt, firstRenderWallMs, failed, captureMode} = intent;
+          this.#onEffect({type: "publication-restored", id, owner, session, createdAt, firstRenderWallMs, failed,
+            captureMode});
         }
       }
       this.#joined = this.#dispatch.join(memoryScope

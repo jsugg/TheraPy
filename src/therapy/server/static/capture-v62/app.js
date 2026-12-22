@@ -953,6 +953,7 @@ function bindSpokenAudio(message, audioUrl, turn, text) {
 const MERGED_VOICE_PIECES_MAX = 10;
 const MERGED_VOICE_PEAK_BUCKETS = 40;
 const mergedVoicePieces = new WeakMap();
+const mergedVoiceMarkers = new WeakMap();
 
 function voicePieces(message) {
   return mergedVoicePieces.get(message) || [{
@@ -963,11 +964,15 @@ function voicePieces(message) {
   }];
 }
 
-function mergeableVoice(message, reply, sessionId) {
+function joinableVoice(message, sessionId) {
   return Boolean(message?.classList.contains("user") && message.dataset.audioUrl
-    && message.dataset.coveredByReply === reply && message.dataset.sessionId === sessionId
+    && message.dataset.sessionId === sessionId
     && voicePieces(message).every((piece) => piece.turnId
       && Number.isSafeInteger(piece.durationMs) && piece.durationMs >= 0));
+}
+
+function mergeableVoice(message, reply, sessionId) {
+  return message?.dataset.coveredByReply === reply && joinableVoice(message, sessionId);
 }
 
 function adjacentMessage(node, step) {
@@ -1026,15 +1031,23 @@ function coalesceVoiceTurns(message) {
     pieces = [...pieces, ...voicePieces(next)];
   }
   if (run.length < 2) return;
-  for (const piece of run.slice(1)) {
-    const marker = document.createElement("div");
-    marker.className = "merged-voice-piece";
-    marker.hidden = true;
-    for (const key of ["clientTurnId", "turnId", "sessionId", "presentationSeq", "coveredByReply"]) {
-      if (piece.dataset[key] !== undefined) marker.dataset[key] = piece.dataset[key];
-    }
-    piece.replaceWith(marker);
+  for (const piece of run.slice(1)) replaceWithMarker(piece, head);
+  drawMergedVoice(head, pieces);
+}
+
+function replaceWithMarker(piece, head) {
+  const marker = document.createElement("div");
+  marker.className = "merged-voice-piece";
+  marker.hidden = true;
+  for (const key of ["clientTurnId", "turnId", "sessionId", "presentationSeq", "coveredByReply"]) {
+    if (piece.dataset[key] !== undefined) marker.dataset[key] = piece.dataset[key];
   }
+  mergedVoiceMarkers.set(marker, { head, piece });
+  piece.replaceWith(marker);
+}
+
+function drawMergedVoice(head, pieces) {
+  const { sessionId } = head.dataset;
   const text = pieces.map((piece) => piece.text.trim()).filter(Boolean).join(" ");
   const durationMs = pieces.reduce((total, piece) => total + piece.durationMs, 0);
   const peaks = mergedVoicePeaks(pieces, durationMs);
@@ -1054,6 +1067,74 @@ function coalesceVoiceTurns(message) {
   window.Companion?.addPlayButton(head, audioUrl, { peaks, durationMs, transcript: text });
   rederiveLanguageDividers();
 }
+
+// Hands-free sends speech in parts while the owner goes on: one message, not one per part. The
+// first part keeps its place and takes in each next one as its words land; until then that part
+// is not drawn, and dots on the message stand for it. Debug notices draw the parts.
+const handsFreeTurns = new Set();
+const HANDS_FREE_PARTS_WAIT_MS = 1000;
+
+function joinHandsFreeParts() {
+  if (!handsFreeTurns.size) return;
+  const debug = voiceDebugOn();
+  let head = null;
+  let previous = null;
+  let waiting = false;
+  for (let node of [...chat.children]) {
+    const merged = mergedVoiceMarkers.get(node);
+    if (merged) {
+      if (!handsFreeTurns.has(node.dataset.clientTurnId) || (merged.head === previous && !waiting)) continue;
+      // Something landed between them: that part is a message of its own again.
+      drawMergedVoice(merged.head, voicePieces(merged.head)
+        .filter((piece) => piece.turnId !== merged.piece.dataset.turnId));
+      node.replaceWith(merged.piece);
+      node = merged.piece;
+    }
+    if (!node.classList.contains("msg") || (!debug && node.dataset.voiceDiagnostic)) continue;
+    const { sessionId } = node.dataset;
+    const part = !debug && handsFreeTurns.has(node.dataset.clientTurnId)
+      && (Boolean(node.dataset.voicePending) || joinableVoice(node, sessionId));
+    const ready = part && head && !waiting && joinableVoice(node, sessionId) && joinableVoice(head, sessionId);
+    const pieces = ready ? [...voicePieces(head), ...voicePieces(node)] : [];
+    const joins = Boolean(part && head) && pieces.length <= MERGED_VOICE_PIECES_MAX;
+    if (joins && ready) {
+      replaceWithMarker(node, head);
+      drawMergedVoice(head, pieces);
+      continue;
+    }
+    node.toggleAttribute("data-voice-continues", joins);
+    if (joins) {
+      waiting = true;
+      continue;
+    }
+    showNextVoicePart(head, waiting);
+    head = part ? node : null;
+    previous = node;
+    waiting = false;
+  }
+  showNextVoicePart(head, waiting);
+}
+
+function showNextVoicePart(message, waiting) {
+  if (!message) return;
+  const shown = message.querySelector(":scope > [data-voice-next-part]");
+  const wanted = waiting && !message.dataset.voicePending
+    && !message.querySelector(":scope > .voice-processing-notice:not([data-voice-next-part])");
+  if (!wanted) shown?.remove();
+  else if (!shown) {
+    const dots = document.createElement("div");
+    dots.className = "voice-processing-notice";
+    dots.dataset.voiceNextPart = "true";
+    setVoiceStatus(dots, "voiceMessageTranscribing");
+    message.appendChild(dots);
+  }
+}
+
+// Before the next paint, whichever path drew, settled or removed a part.
+new MutationObserver(joinHandsFreeParts).observe(chat, {
+  childList: true, subtree: true, attributes: true,
+  attributeFilter: ["data-client-turn-id", "data-voice-pending", "data-audio-url"],
+});
 
 // The transcript follows its end while the owner is there: a bubble that grows
 // after it lands (the waveform, the assistant chip, a language divider) or a
@@ -1817,6 +1898,13 @@ async function readConversation(sessionId, {keptPermit = null, landing = null} =
   showTranscriptSkeleton();
   try {
     const detail = landing ?? await readSessionTail(sessionId, place);
+    // Only this device's store says which unanswered recordings are parts of one hands-free message.
+    if (audioTurnOutboxHydrationState === "pending"
+      && (detail.voice_intakes || []).filter((intake) => intake?.status === "processing").length > 1) {
+      await Promise.race([
+        audioTurnOutboxHydration, new Promise((resolve) => { setTimeout(resolve, HANDS_FREE_PARTS_WAIT_MS); }),
+      ]);
+    }
     // Superseded by a later read, or by a connection that now owns the
     // transcript: either way this answer is about a conversation that is no
     // longer the one on screen.
@@ -3232,7 +3320,7 @@ warmWorkletSource();
 const AUDIO_TURN_OUTBOX_DB_VERSION = 3;
 const AUDIO_TURN_OUTBOX_STORE = "turns";
 // When each accepted turn was first drawn, from its ACK to its visible resolution:
-// `{ turn_id, first_render_wall_ms }`, no audio. Pruned with the outbox's day.
+// `{ turn_id, first_render_wall_ms, hands_free }`, no audio. Pruned with the outbox's day.
 const AUDIO_TURN_FIRST_RENDER_STORE = "first_renders";
 // The named durable draft store, and the only place audio I never finished is
 // kept. Deliberately not the outbox beside it: the outbox is for turns awaiting
@@ -3777,6 +3865,7 @@ function voiceDebugOn() {
 function setVoiceDebugNotices(on, persist = true) {
   document.documentElement.dataset.voiceDebug = on ? "true" : "false";
   if (!persist) return;
+  joinHandsFreeParts();
   try {
     localStorage.setItem(VOICE_DEBUG_KEY, on ? "on" : "off");
   } catch {}
@@ -4194,6 +4283,7 @@ function deletePersistedAudioTurn(turnId, firstRenderWallMs = null, { protectedD
           transaction.objectStore(AUDIO_TURN_FIRST_RENDER_STORE).put({
             turn_id: turnId,
             first_render_wall_ms: firstRenderWallMs,
+            hands_free: handsFreeTurns.has(turnId),
           });
         }
       },
@@ -4353,6 +4443,7 @@ async function rehydrateAudioTurnOutbox() {
   recoveries = recoveries.filter(record => !protectedIds.has(record.turn_id));
   retained = retained.filter(record => !protectedIds.has(record.turn_id));
   for (const record of firstRenders) {
+    if (record.hands_free === true) handsFreeTurns.add(record.turn_id);
     if (!acceptedAudioTurnFirstRenders.has(record.turn_id)) {
       acceptedAudioTurnFirstRenders.set(record.turn_id, record.first_render_wall_ms);
     }
@@ -4369,6 +4460,7 @@ async function rehydrateAudioTurnOutbox() {
     deletePersistedAudioTurn(turnId, record?.pending_since ?? null);
   }
   applyKeptAudioTurnFirstRenders();
+  joinHandsFreeParts();
   const unsent = [...protectedDrafts, ...drafts, ...recoveries]
     .filter((record) => !held.has(record.turn_id) && !audioTurnOutbox.get(record.turn_id)?.protectedDraft)
     .sort((left, right) => (
@@ -5765,6 +5857,7 @@ async function startAudioTurnCapture(mode, policyLease = micInputPolicyLease) {
   // server can confirm it and dedupe a resend, and the client can hold it until
   // then. Registered before the first message so every one of them is retained.
   audioTurnId = newAudioTurnId();
+  if (mode === "hands-free") handsFreeTurns.add(audioTurnId);
   audioTurnOutbox.set(audioTurnId, {
     turnId: audioTurnId,
     messages: [],
@@ -12228,7 +12321,8 @@ async function askTurnComplete(pcm, signal) {
   return response.ok ? (await response.json()).decision : "commit";
 }
 
-function keptRecordingSettled({id, session, outcome}) {
+function keptRecordingSettled({id, session, outcome, captureMode}) {
+  if (captureMode === "hands_free") handsFreeTurns.add(id);
   const waiting = waitingAudioTurnBubbles.get(id);
   waitingAudioTurnBubbles.delete(id);
   const alreadyRendered = Boolean(
@@ -12435,6 +12529,7 @@ async function admitNativeGesture(graph, {id, mode}) {
   }
   row.mode = mode;
   row.promoted = true;
+  if (mode === "hands-free") handsFreeTurns.add(id);
   if (mode === "hands-free" && !row.ended) userSpeakingBegan(id);
   if (!row.ended && nativeGesture === id) {
     Turn.capture();
@@ -12631,6 +12726,7 @@ function applyCaptureEffect(effect) {
   } else if (["publication-ready", "publication-restored", "completed-end"].includes(type)) {
     const prepared = type === "publication-ready";
     const restored = type === "publication-restored";
+    if (effect.captureMode === "hands_free") handsFreeTurns.add(id);
     // Published now: adopt the waiting bubble in place so the indicator never blinks.
     const priorWaiting = waitingAudioTurnBubbles.get(id);
     waitingAudioTurnBubbles.delete(id);
