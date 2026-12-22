@@ -10936,10 +10936,11 @@ $("model-graph").addEventListener("click", (event) => {
 // permanent chrome.
 (() => {
   const note = $("memory-note");
-  const seen = (() => {
-    try { return window.AccountPrefs.get("memoryNoteSeen") === "1"; } catch { return false; }
-  })();
-  note.hidden = seen;
+  const sync = () => {
+    try { note.hidden = window.AccountPrefs.get("memoryNoteSeen") === "1"; } catch { note.hidden = false; }
+  };
+  sync();
+  document.addEventListener("therapy:account-changed", sync);
   $("memory-note-dismiss").addEventListener("click", () => {
     note.hidden = true;
     try { window.AccountPrefs.set("memoryNoteSeen", "1"); } catch { /* no-op */ }

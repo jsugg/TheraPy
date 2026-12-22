@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-22 — A chosen reply language was lost in the update
+
+Choices moved from the device to the account, and the new version deleted the old ones on its first load without copying them. In `test_transcript_cache.py` and `test_language_ui.py` start with the storage of the previous version, load before and after the account is known, and check the choice, the dismissed note and the archived conversations. Repeat with accounts off, a newer choice, and a second account after sign-out. Review every renamed or moved storage key against a device that holds the old one.
+
 ## 2026-12-22 — The first message was answered in English
 
 The recogniser tagged a short Portuguese greeting as Italian. A message tagged as a language the app does not speak was left out of the choice, so the English default stood and the model was told to reply in English. In `test_first_message_language.py` read the instruction the model gets for short greetings in three languages, spoken with a right and a wrong tag, typed, and answered after a dropped connection, with earlier conversations in other languages in view. In `test_scribe_stt.py` check the stored tag, including speech that really is in another language. Review the first turn of a conversation with wrong recogniser tags, not only the text.

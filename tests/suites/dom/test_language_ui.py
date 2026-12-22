@@ -226,3 +226,30 @@ def test_the_ui_language_is_independent_of_the_reply_language(app: AppHarness) -
     assert app.page.evaluate("() => window.I18n.locale()") == "es", (
         "changing the reply language moved the interface language with it"
     )
+
+
+@pytest.mark.parametrize("client", ["v61", "v62"])
+def test_an_earlier_choice_returns_once_the_account_is_known(
+    app: AppHarness, monkeypatch: pytest.MonkeyPatch, client: str
+) -> None:
+    if client == "v61":
+        monkeypatch.setenv("THERAPY_DOM_CAPTURE_V61", "1")
+    app.page.add_init_script("""() => {
+      localStorage.setItem("uiLanguage", "es");
+      localStorage.setItem("replyLanguage", "pt");
+      localStorage.setItem("memoryNoteSeen", "1");
+      window.TherapyAccountGate = {accountId: undefined, accountReady: Promise.resolve("one")};
+    }""".replace("() => {", "(() => {", 1) + ")()")
+    app.reopen()
+    app.page.evaluate("""() => {
+      TherapyAccountGate.accountId = "one";
+      document.dispatchEvent(new Event("therapy:account-changed"));
+    }""")
+    assert app.page.evaluate("document.getElementById('lang').value") == "pt"
+    assert app.page.evaluate("document.getElementById('memory-note').hidden") is True
+
+    app.start_conversation()
+    app.await_connection_attempt()
+    app.open_channel()
+    chosen = [message for message in app.sent() if message["type"] == "reply_language"]
+    assert chosen == [{"type": "reply_language", "language": "pt", "app_language": "es"}]

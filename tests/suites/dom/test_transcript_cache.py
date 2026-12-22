@@ -118,6 +118,52 @@ def test_preferences_follow_the_account_without_changing_device_language(static_
     assert page.evaluate("localStorage.getItem('uiLanguage')") == "es"
 
 
+_EARLIER = {"replyLanguage": "pt", "memoryNoteSeen": "1", "archivedSessions": '["old"]'}
+
+
+@pytest.mark.parametrize("known", ["at_load", "later"])
+def test_choices_made_before_accounts_kept_their_own_reach_the_account(
+    static_page: Page, known: str,
+) -> None:
+    page = static_page
+    page.evaluate("values => Object.entries(values).forEach(([k, v]) => localStorage.setItem(k, v))", _EARLIER)
+    page.evaluate(_SETUP)
+    if known == "later":
+        page.evaluate("TherapyAccountGate.accountId = undefined")
+    page.add_script_tag(url="/ui/transcript-cache.js")
+    if known == "later":
+        assert page.evaluate("AccountPrefs.get('replyLanguage')") is None
+        page.evaluate("""() => {
+          TherapyAccountGate.accountId = "one";
+          document.dispatchEvent(new Event("therapy:account-changed"));
+        }""")
+    read = "names => Object.fromEntries(names.map(name => [name, AccountPrefs.get(name)]))"
+    assert page.evaluate(read, list(_EARLIER)) == _EARLIER
+    assert page.evaluate("name => localStorage.getItem(name)", "replyLanguage") == "pt"
+
+    page.evaluate("AccountPrefs.set('replyLanguage', '')")
+    page.reload()
+    _start(page)
+    assert page.evaluate("AccountPrefs.get('replyLanguage')") == ""
+
+    page.evaluate("""() => document.dispatchEvent(
+      new CustomEvent("therapy:signed-out", {detail: {accountId: "one"}}))""")
+    page.evaluate("""() => {
+      TherapyAccountGate.accountId = "two";
+      document.dispatchEvent(new Event("therapy:account-changed"));
+    }""")
+    assert page.evaluate(read, list(_EARLIER)) == dict.fromkeys(_EARLIER)
+
+
+def test_choices_survive_a_reload_while_accounts_are_off(static_page: Page) -> None:
+    page = static_page
+    page.evaluate("localStorage.setItem('replyLanguage', 'pt')")
+    page.evaluate(_SETUP)
+    page.evaluate("TherapyAccountGate.accountId = null")
+    page.add_script_tag(url="/ui/transcript-cache.js")
+    assert page.evaluate("AccountPrefs.get('replyLanguage')") == "pt"
+
+
 def test_browsing_an_older_thread_never_evicts_the_latest_two(static_page: Page) -> None:
     page = static_page
     _start(page)
