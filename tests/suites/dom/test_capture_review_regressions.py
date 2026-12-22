@@ -26,6 +26,12 @@ from tests.suites.dom.ramp_microphone import (
     wait_for_phase,
     wire_turns,
 )
+from tests.suites.dom.test_capture_graph_failure_recovery import (
+    _assert_sent_by_the_outbox,  # pyright: ignore[reportPrivateUsage]
+    _Deliveries,  # pyright: ignore[reportPrivateUsage]
+    _retained_drafts,  # pyright: ignore[reportPrivateUsage]
+    _spy_on_retained_drafts,  # pyright: ignore[reportPrivateUsage]
+)
 from tests.suites.dom.test_capture_v62_runtime import run_capture_runtime
 from tests.suites.dom.test_capture_v62_worker_and_dock import run_ledger_session
 
@@ -489,13 +495,14 @@ def test_live_release_without_storage_sends_and_shows_memory_only(
 
 
 @pytest.mark.parametrize("kind", CAPTURE_KIND_PARAMS)
-def test_closure_retry_without_indexeddb_queues_the_saved_audio(
+def test_closure_a_kept_recording_without_indexeddb_is_posted_from_memory(
     ledger_app: AppHarness, kind: str
 ) -> None:
     app = ledger_app
     if kind == "worklet":
         app.page.add_init_script(PIN_WORKLET_CAPTURE)
     _disable_indexeddb(app)
+    deliveries = _Deliveries(app)
     go_live(app, kind)
     app.page.evaluate("""async () => {
       await captureRuntime.ready;
@@ -503,13 +510,10 @@ def test_closure_retry_without_indexeddb_queues_the_saved_audio(
         rate:16000,disposition:'unsent-incomplete',continuity:'unconfirmed',
         granted:true,pcm:Int16Array.of(35,36)});
     }""")
-    assert app.page.get_by_text("Not saved on this device.", exact=True).is_visible()
-    assert wire_turns(app) == {}
-    app.page.locator('[data-capture-action="retry"]').click()
-    wait_for_phase(app, "end")
-    frames = [m for m in app.sent() if m.get("type") == "audio_turn"]
-    assert [m["phase"] for m in frames] == ["begin", "chunk", "end"], frames
-    assert [m["pcm"] for m in frames if m["phase"] == "chunk"] == ["IwAkAA=="]
+    _assert_sent_by_the_outbox(
+        app, deliveries, {"id": "memory", "rate": 16_000, "missingPcm": None}, [35, 36]
+    )
+    assert not [m for m in app.sent() if m.get("type") == "audio_turn"]
 
 
 @pytest.mark.parametrize("released", [False, True], ids=["held", "released"])
@@ -570,31 +574,36 @@ def _assert_deferred_press(app: AppHarness, kind: str) -> None:
         app.page.wait_for_function("() => performance.timeOrigin + performance.now() > __deferredPress.pressAt")
         app.page.evaluate("""() => document.dispatchEvent(new CustomEvent(
           'therapy:voice-start',{detail:{mode:'hold'}}))""")
-    app.page.wait_for_function(
-        "() => __deferredPress.commands.some(e=>e.type==='promote')", timeout=4000
+    # No microphone yet: the page holds the press, and the worker has not heard of it.
+    app.page.wait_for_function("() => captureGraph.ledger.waitingForMicrophone", timeout=4000)
+    assert app.page.evaluate(
+        "() => captureSource === null && !__deferredPress.commands.some(e=>['arm','promote','policy'].includes(e.type))"
     )
-    before = app.page.evaluate("""() => {
-      const {commands,pressAt}=__deferredPress;
-      const [arm]=commands.filter(e=>e.type==='arm');
-      const promotion=commands.find(e=>e.type==='promote');
-      return {deferred:!captureSource && !commands.some(e=>e.type==='policy'),
-        driftUs:arm.pressUs-pressAt*1000,sameId:arm.id===promotion.id,render:captureGraph.kind==='worklet',
-        shiftUs:Date.now()*1000-(performance.timeOrigin+performance.now())*1000};
-    }""")
-    assert before["deferred"] is True, before
-    assert before["sameId"] is True, before
-    if kind == "pointer-arm":
-        # The arm event timestamps itself at delivery, before the later promotion.
-        assert 0 <= before["driftUs"] < 10_000, before
-    else:
-        assert abs(before["driftUs"]) <= 1, before
     app.page.evaluate("() => __deferredPress.release()")
     app.page.wait_for_function(
         """() => __deferredPress.commands.some(e=>e.type==='attach')
           && __deferredPress.commands.some(e=>e.type==='policy'&&e.granted)""",
         timeout=8000,
     )
-    assert app.page.evaluate("() => __deferredPress.commands.filter(e=>e.type==='arm').length") == 1
+    sent = app.page.evaluate("""() => {
+      const {commands,pressAt}=__deferredPress;
+      const arms=commands.filter(e=>e.type==='arm');
+      const [arm]=arms;
+      return {arms:arms.length,render:captureGraph.kind==='worklet',
+        sameId:arm.id===commands.find(e=>e.type==='promote').id,
+        waitedUs:arm.pressUs-pressAt*1000,driftUs:(arm.coldStart?.pressUs??NaN)-pressAt*1000};
+    }""")
+    assert sent["arms"] == 1, sent
+    assert sent["sameId"] is True, sent
+    # The turn opens at the microphone's first sound, so it is never timed before the press.
+    assert sent["waitedUs"] > 0, sent
+    if sent["render"]:
+        return
+    if kind == "pointer-arm":
+        # The arm event timestamps itself at delivery, before the later promotion.
+        assert 0 <= sent["driftUs"] < 10_000, sent
+    else:
+        assert abs(sent["driftUs"]) <= 1, sent
 
 
 # Needs the track processor: waits for `NativeCaptureClock.forPage()` and the native ledger row.
@@ -614,7 +623,9 @@ def test_worklet_cancel_removes_direct_failure_draft(ledger_app: AppHarness, inp
 
 def _review_cancel_removes_failure_draft(app: AppHarness, input_kind: str, producer: str) -> None:
     open_ramp_microphone(app, producer, in_capture_context=producer == "worklet")
+    deliveries = _Deliveries(app)
     go_live(app, producer)
+    _spy_on_retained_drafts(app)
     app.page.evaluate("""kind => {
       captureGraph.worker.addEventListener('message',({data})=>{
         if(data.type==='pcm'&&data.pcm.includes(-8000)) window.__capturedFailureTail=true;
@@ -639,16 +650,11 @@ def _review_cancel_removes_failure_draft(app: AppHarness, input_kind: str, produ
         app.page.evaluate("""() => captureGraph.worker.dispatchEvent(new MessageEvent('message',{
       data:{type:'effect',effect:{type:'fault',reason:'readable_error'}},
     }))""")
-    app.page.wait_for_function("""() => captureRecoveryStore.items().some(
-      ({record})=>record.id===__failedNativeWitness)""", timeout=8000)
-    before = cast("list[int]", app.page.evaluate("""async () => {
-      const saved=await captureRecoveryStore.flush();
-      const retained=captureRecoveryStore.items().find(({record})=>record.id===__failedNativeWitness);
-      if (!saved || !retained?.durable) throw Error('The failure draft was not saved');
-      return Array.from(retained.record.effect.pcm);
-    }"""))
-    assert_whole_ramp(before, 0, 8000)
+    app.page.wait_for_function("() => window.__retained.some(({type}) => type === 'draft')", timeout=8000)
+    (draft,) = _retained_drafts(app)
+    assert_whole_ramp(cast("list[int]", draft["pcm"]), 0, 8000)
     original = cast("str", app.page.evaluate("() => __failedNativeWitness"))
+    assert draft["id"] == original
     app.page.evaluate("""kind => {
       if (kind==='named') {
         document.dispatchEvent(new CustomEvent('therapy:voice-end',{detail:{cancelled:true}}));
@@ -666,10 +672,10 @@ def _review_cancel_removes_failure_draft(app: AppHarness, input_kind: str, produ
       return captureRecoveryStore.items().some(({record})=>record.id===id);
     }""", original)
     assert restored is False, original
+    assert deliveries.posted == [], "a cancelled recording was sent"
 
 
 def test_review_empty_failure_is_visible_while_a_newer_hold_records(ledger_app: AppHarness) -> None:
-    ledger_app.show_debug_notices()
     app = ledger_app
     current = _expire_older_hold(app)
     app.page.evaluate("() => __emptyHoldWitness.allowMicrophone()")
@@ -679,20 +685,17 @@ def test_review_empty_failure_is_visible_while_a_newer_hold_records(ledger_app: 
         "id => nativeGesture===id && nativeRows.get(id)?.policyAdmitted",
         arg=current, timeout=8000,
     )
+    assert app.turn == {"state": "capturing", "reason": None}
     play(app, 8000, 0)
     release(app)
     wait_for_phase(app, "end")
-    app.page.wait_for_function("""id => captureRecoveryStore.items().some(
-      ({record}) => record.id === id && record.effect.type === 'draft')""", arg=current, timeout=8000)
-    pcm = cast("list[int]", app.page.evaluate("""id => Array.from(captureRecoveryStore.items()
-      .find(({record}) => record.id === id).record.effect.pcm)""", current))
-    assert_whole_ramp(pcm, 0, 8000)
-    assert current not in wire_turns(app)
-    assert app.page.locator("[data-voice-capture-failed]").is_visible()
+    turns = wire_turns(app)
+    assert list(turns) == [current], turns
+    assert_whole_ramp(turns[current], 0, 8000)
 
 
 def _expire_older_hold(app: AppHarness) -> str:
-    app.show_debug_notices()
+    """Release one hold before the microphone opens, then hold again."""
     open_ramp_microphone(app)
     result = app.page.evaluate("""() => {
       const media=navigator.mediaDevices;
@@ -700,37 +703,45 @@ def _expire_older_hold(app: AppHarness) -> str:
       let allowMicrophone;
       const gate=new Promise(resolve=>{allowMicrophone=resolve;});
       media.getUserMedia=async (...args)=>{await gate;return get(...args);};
+      window.__emptyHoldWitness={allowMicrophone};
       const start=()=>document.dispatchEvent(new CustomEvent(
         'therapy:voice-start',{detail:{mode:'hold'}}));
       start();
-      const older=nativeGesture;
+      const older=externalNativeId;
+      const held=captureGraph.ledger.holdsColdPress(older);
       document.dispatchEvent(new CustomEvent('therapy:voice-end',{detail:{}}));
+      const failure={state:Turn.state,reason:Turn.reason};
       start();
-      const current=nativeGesture;
-      window.__emptyHoldWitness={allowMicrophone,older,current};
-      const before=Turn.state;
-      captureGraph.worker.postMessage({type:'deadline',id:older,
-        atUs:(performance.timeOrigin+performance.now())*1000});
-      return {older,current,before};
+      return {older,held,failure,current:externalNativeId};
     }""")
-    assert isinstance(result["older"], str), result
-    assert result["older"] != result["current"], result
-    assert result["before"] == "capturing", result
-    app.page.locator("[data-voice-capture-failed]").wait_for(state="visible", timeout=8000)
+    assert result["held"] is True, result
+    # The dock says at once that the older hold was not recorded.
+    assert result["failure"] == {"state": "failed", "reason": "not_recorded"}, result
     current = cast("str", result["current"])
-    assert app.page.evaluate("id => nativeGesture===id && nativeRows.get(id).mode==='hold'", current)
-    assert app.turn == {"state": "capturing", "reason": None}
-    older = result["older"]
-    assert not [m for m in app.sent() if m.get("turn_id") == older and m.get("pcm")]
+    assert isinstance(current, str), result
+    assert current != result["older"], result
+    app.page.wait_for_timeout(700)
+    assert app.page.evaluate(
+        "id => externalNativeId===id && captureGraph.ledger.holdsColdPress(id)", current
+    )
+    assert not [m for m in app.sent() if m.get("type") == "audio_turn"]
     return current
 
 
 @pytest.mark.parametrize("kind", CAPTURE_KIND_PARAMS)
-def test_review_released_uncertain_audio_survives_age_pressure_and_manual_retry(
+def test_review_released_uncertain_audio_survives_age_pressure_until_the_server_takes_it(
     ledger_app: AppHarness, kind: str
 ) -> None:
     app = ledger_app
     use_capture_kind(app, kind)
+    status = 503
+    posted: list[bytes | None] = []
+
+    def answer(route: Route) -> None:
+        posted.append(route.request.post_data_buffer)
+        route.fulfill(status=status, content_type="application/json", body='{"status": "accepted"}')
+
+    app.page.route("**/api/sessions/*/voice-turns/manual-only*", answer)
     go_live(app, kind)
     result = app.page.evaluate(
         """async()=>{
@@ -759,15 +770,14 @@ def test_review_released_uncertain_audio_survives_age_pressure_and_manual_retry(
     assert result["before"] is True, result
     assert result["pcm"] == [25, 26], result
     assert result["outboxBefore"] is False, result
-    retry = app.page.locator('[data-capture-action="retry"]')
-    assert retry.is_visible()
-    assert retry.is_enabled()
+    assert posted, "the released recording was never offered to the server"
+    status = 202
+    app.page.evaluate("() => voiceOutbox.retryNow()")
+    app.page.wait_for_function(
+        "() => !captureRecoveryStore.items().some(({record}) => record.id === 'manual-only')", timeout=8000
+    )
+    assert set(posted) == {b"\x19\x00\x1a\x00"}, posted
     assert wire_turns(app) == {}
-    retry.click()
-    wait_for_phase(app, "end")
-    wire = [m for m in app.sent() if m.get("type") == "audio_turn"]
-    assert [m["phase"] for m in wire] == ["begin", "chunk", "end"], wire
-    assert list(wire_turns(app).values()) == [[25, 26]]
 
 
 _RATE_CONTEXT_AND_TAP = """(() => {
