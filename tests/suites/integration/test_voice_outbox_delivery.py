@@ -53,6 +53,29 @@ def test_a_released_recording_is_accepted_once_into_its_conversation(
     assert store.session_owes_voice_work(session) == frozenset({"released"})
 
 
+@pytest.mark.parametrize(
+    ("said", "kept"),
+    [("hands_free", True), ("manual", False), ("", False), ("something-newer", False)],
+)
+def test_the_capture_mode_the_page_names_is_kept_with_the_recording(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, said: str, kept: bool,
+) -> None:
+    store = MemoryStore(tmp_path)
+    api = _api(store, monkeypatch)
+    session = uuid4().hex
+
+    query = f"?capture_mode={said}" if said else ""
+    assert _post(api, session, f"part{query}", b"\x15\x00" * 8000) == 202
+
+    for intake in (
+        store.voice_intake("part"),
+        store.voice_intake("part", include_pcm=False),
+        *store.claim_pending_voice_intakes(session, claimant="worker"),
+    ):
+        assert intake is not None
+        assert intake.hands_free is kept
+
+
 def test_other_audio_under_an_accepted_turn_id_is_a_conflict(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

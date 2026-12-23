@@ -204,6 +204,20 @@ class RecoveryPlacement:
 _recovery_filter: ContextVar[tuple[str, tuple[str, ...]] | None] = ContextVar("recovery_filter", default=None)
 
 
+#: The session a recovery job finishes and the lease it started under.
+_recovery_lease: ContextVar[tuple[str, int] | None] = ContextVar("recovery_lease", default=None)
+
+
+@contextmanager
+def recovering_under_lease(session_id: str, lease_g: int) -> Generator[None]:
+    """A recovery job claims nothing once a live conversation has taken its session."""
+    token = _recovery_lease.set((session_id, lease_g))
+    try:
+        yield
+    finally:
+        _recovery_lease.reset(token)
+
+
 @contextmanager
 def place_fenced_voice_work(session_id: str, epochs: tuple[str, ...] | None) -> Generator[None]:
     """An assigned headless job beside a live peer may take only its named fences."""
@@ -310,6 +324,7 @@ class VoiceIntakeRecord:
     assistant_turn_id: int | None
     revision: int
     generation: str | None = None
+    hands_free: bool = False
 
     def emotion_recording(self) -> EmotionRecording | None:
         if self.generation is None or self.claim_token is None:
@@ -902,10 +917,19 @@ def _placement_epoch(alias: str) -> str:
     """
 
 
-def _within_recovery_job(alias: str, *, include_reply: bool = False) -> tuple[str, tuple[str, ...]]:
+def _within_recovery_job(
+    alias: str, *, include_reply: bool = False,
+) -> tuple[str, tuple[str | int, ...]]:
     scope = _recovery_filter.get()
     if scope is None:
-        return "1", ()
+        lease = _recovery_lease.get()
+        if lease is None:
+            return "1", ()
+        return (
+            f"{alias}.session_id = ? AND EXISTS (SELECT 1 FROM sessions"
+            f" WHERE sessions.id = {alias}.session_id AND sessions.lease_g <= ?)",
+            lease,
+        )
     session_id, epochs = scope
     encoded = json.dumps(epochs)
     own = f"""
@@ -1223,13 +1247,40 @@ def _none_of(column: str, turn_ids: Collection[str]) -> tuple[str, tuple[str, ..
     return f"{column} NOT IN ({', '.join('?' for _ in excluded)})", excluded
 
 
+def _hands_free(alias: str) -> str:
+    """SQL: `alias`'s recording was captured hands-free, as its page said."""
+    return f"""
+        CASE WHEN json_valid({alias}.stream_provenance)
+             THEN json_extract({alias}.stream_provenance, '$.capture_mode') = 'hands_free'
+             ELSE 0 END
+    """
+
+
+def _same_message(earlier: str, later: str) -> str:
+    """SQL: two recordings of one session are parts of one hands-free message: nothing
+    typed or answered stands between them."""
+    return f"""
+        ({_hands_free(earlier)}) AND ({_hands_free(later)}) AND NOT EXISTS (
+            SELECT 1 FROM turns AS between_them
+            WHERE between_them.session_id = {earlier}.session_id
+              AND between_them.presentation_seq > {earlier}.presentation_seq
+              AND between_them.presentation_seq < {later}.presentation_seq
+              AND NOT EXISTS (
+                  SELECT 1 FROM voice_intake AS spoken
+                  WHERE spoken.client_turn_id = between_them.client_turn_id
+              )
+        )
+    """
+
+
 def _behind_own_claims(
-    claims: Mapping[str, str] | None, *, claimant: str, now: float
+    claims: Mapping[str, str] | None, *, claimant: str, now: float, same_message: bool = False,
 ) -> tuple[str, tuple[object, ...]]:
     """A SQL condition that `earlier` is a recognized, unanswered turn still held, under
     a live lease, by one of `claims` (turn to claim) that `claimant` made: the open
     request of the claimant asking, which a recording behind it may join. Never true
-    when none of `claims` is `claimant`'s."""
+    when none of `claims` is `claimant`'s. With `same_message`, only the parts of one
+    hands-free message join."""
     own = [(turn_id, token) for turn_id, token in (claims or {}).items() if token.startswith(f"{claimant}:")]
     if not own:
         return "0", ()
@@ -1239,7 +1290,8 @@ def _behind_own_claims(
     return (
         "earlier.state = 'transcribed' AND earlier.assistant_turn_id IS NULL"
         f" AND {_voice_claim_until('earlier.')} > ?"
-        f" AND NOT ({_active_stream_covers_intake('earlier')}) AND ({pairs})",
+        f" AND NOT ({_active_stream_covers_intake('earlier')}) AND ({pairs})"
+        + (f" AND ({_same_message('earlier', 'candidate')})" if same_message else ""),
         (now, *(value for item in own for value in item)),
     )
 
@@ -2596,6 +2648,7 @@ class MemoryStore:
         persona: str | None = None,
         lease_g: int = 0,
         capture_generation: bool = False,
+        capture_mode: str | None = None,
     ) -> VoiceIntakeRecord:
         """Atomically materialize a session and accept its raw PCM work item.
 
@@ -2603,7 +2656,8 @@ class MemoryStore:
         matches. Its original session remains immutable across reconnects.
         Conflicting audio is rejected rather than silently acknowledged under
         one dedupe key. A session this creates carries `lease_g`, as
-        `ensure_session` records it.
+        `ensure_session` records it. `capture_mode` is kept with the recording: which
+        ones are parts of one message is not in the audio.
 
         Raises:
             ValueError: If identifiers or PCM metadata are invalid or conflict.
@@ -2678,9 +2732,9 @@ class MemoryStore:
                             sample_rate, sample_count, sha256, state, attempts,
                             created_at, updated_at, outcome, claim_token,
                             claim_expires_at, assistant_turn_id, revision,
-                            presentation_seq, recovery_admit_until
+                            presentation_seq, recovery_admit_until, stream_provenance
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending_transcription',
-                                  0, ?, ?, NULL, NULL, NULL, NULL, 1, ?, ?)
+                                  0, ?, ?, NULL, NULL, NULL, NULL, 1, ?, ?, ?)
                         """,
                         (
                             client_turn_id,
@@ -2694,6 +2748,8 @@ class MemoryStore:
                             now,
                             position,
                             admitted_at + _recovery_placement_s(),
+                            json.dumps({"capture_mode": capture_mode})
+                            if capture_mode in ("manual", "hands_free") else None,
                         ),
                     )
                     _pause_ordinal_placement(connection, admitted_at, turn=client_turn_id)
@@ -2718,13 +2774,15 @@ class MemoryStore:
     ) -> bool:
         """Keep a streamed turn's capture records and marks (JSON) on its intake row.
 
-        Only on the row this turn's own session and audio stored, and only once.
+        Only on the row this turn's own session and audio stored, and only once. The
+        capture mode the row was accepted with stays.
         """
         with self._connect() as connection, connection:
             cursor = connection.execute(
-                "UPDATE voice_intake SET stream_provenance = ? WHERE client_turn_id = ?"
-                " AND session_id = ? AND sha256 = ? AND stream_provenance IS NULL",
-                (provenance, client_turn_id, session_id, sha256),
+                "UPDATE voice_intake SET stream_provenance = CASE WHEN stream_provenance IS NULL"
+                " THEN ? ELSE json_patch(?, stream_provenance) END WHERE client_turn_id = ?"
+                " AND session_id = ? AND sha256 = ? AND json_type(stream_provenance, '$.version') IS NULL",
+                (provenance, provenance, client_turn_id, session_id, sha256),
             )
         return cursor.rowcount > 0
 
@@ -2748,7 +2806,7 @@ class MemoryStore:
             client_turn_id, session_id, session_ordinal, NULL AS pcm,
             sample_rate, sample_count, sha256, state, attempts, created_at,
             synthesis_attempts, updated_at, outcome, claim_token, claim_expires_at,
-            assistant_turn_id, revision
+            assistant_turn_id, revision, stream_provenance
         """
         )
         with self._connect() as connection:
@@ -2770,13 +2828,15 @@ class MemoryStore:
         excluding: Collection[str] = (),
         capture_generation: bool = False,
         allow_behind_claims: Mapping[str, str] | None = None,
+        same_message: bool = False,
     ) -> list[VoiceIntakeRecord]:
         """Fence and return pending rows for one session in ordinal order; none of the
         turns `excluding` names (the claimant still holds work under an older claim of
         it), which then holds back what follows it in the session. A recognized turn
         still unanswered under a live claim `allow_behind_claims` names for it (turn to
         claim: the caller's open request holds it) holds nothing back: what follows
-        joins that request's reply."""
+        joins that request's reply. With `same_message`, only a further part of its
+        hands-free message does."""
         if not claimant:
             raise ValueError("claimant must not be empty")
         if not 1 <= limit <= 1000:
@@ -2806,7 +2866,7 @@ class MemoryStore:
                 within, within_ids = _within_departure("candidate.client_turn_id", departure)
                 permitted, epochs = _within_recovery_job("candidate")
                 behind, behind_params = _behind_own_claims(
-                    allow_behind_claims, claimant=claimant, now=now
+                    allow_behind_claims, claimant=claimant, now=now, same_message=same_message,
                 )
                 rows = connection.execute(
                     f"""
@@ -2873,6 +2933,66 @@ class MemoryStore:
                     claimed.append(_voice_intake_record(claimed_row, generation))
                     claimed_bytes += byte_count
         return claimed
+
+    def hands_free_message_goes_on(
+        self,
+        session_id: str,
+        turn_ids: Collection[str],
+        *,
+        claimant: str,
+        pause_s: float,
+    ) -> bool:
+        """Whether more of the hands-free message `turn_ids` are parts of is still to be
+        answered with them by `claimant`: its next part is stored, or the newest of them
+        was stored less than `pause_s` ago and nothing after it. False for any other
+        recording, and once `claimant` may claim no more here."""
+        departure = current_departure_claim()
+        within, within_ids = _within_departure("candidate.client_turn_id", departure)
+        permitted, epochs = _within_recovery_job("candidate")
+        with self._connect() as connection:
+            newest = connection.execute(
+                f"""
+                SELECT session_ordinal, created_at FROM voice_intake AS newest
+                WHERE newest.session_id = ? AND ({_hands_free("newest")})
+                  AND newest.client_turn_id IN (SELECT value FROM json_each(?))
+                ORDER BY newest.session_ordinal DESC LIMIT 1
+                """,  # noqa: S608 - fixed predicate, values bound
+                (session_id, json.dumps(tuple(turn_ids))),
+            ).fetchone()
+            if newest is None:
+                return False
+            following = connection.execute(
+                f"""
+                SELECT candidate.claim_token,
+                       ({within}) AND ({permitted}) AS claimable,
+                       ({_same_message("newest", "candidate")}) AS same_message
+                FROM voice_intake AS candidate
+                JOIN voice_intake AS newest
+                  ON newest.session_id = candidate.session_id AND newest.session_ordinal = ?
+                WHERE candidate.session_id = ? AND candidate.session_ordinal > ?
+                  AND ({_ordinal_blocker("candidate.")})
+                ORDER BY candidate.session_ordinal LIMIT 1
+                """,  # noqa: S608 - fixed predicates, values bound
+                (
+                    *within_ids, *epochs, newest["session_ordinal"], session_id,
+                    newest["session_ordinal"],
+                ),
+            ).fetchone()
+            if following is not None:
+                claim = cast(str | None, following["claim_token"])
+                return bool(following["same_message"]) and (
+                    bool(following["claimable"]) if claim is None else claim.startswith(f"{claimant}:")
+                )
+            stored_at = datetime.fromisoformat(cast(str, newest["created_at"])).timestamp()
+            if time.time() - stored_at >= pause_s:
+                return False
+            return connection.execute(
+                f"""
+                SELECT 1 FROM voice_intake AS candidate
+                WHERE candidate.session_id = ? AND candidate.session_ordinal = ? AND ({permitted})
+                """,  # noqa: S608 - fixed predicate, values bound
+                (session_id, newest["session_ordinal"], *epochs),
+            ).fetchone() is not None
 
     def claim_voice_intake(
         self,
@@ -3300,9 +3420,12 @@ class MemoryStore:
         claimant: str,
         lease_seconds: float | None = None,
         excluding: Collection[str] = (),
+        allow_behind_claims: Mapping[str, str] | None = None,
+        same_message: bool = False,
     ) -> list[VoiceIntakeRecord]:
         """Claim canonical recognition whose reply text has not been committed; none of
-        the turns `excluding` names (as `claim_pending_voice_intakes`)."""
+        the turns `excluding` names, and behind which claims (as
+        `claim_pending_voice_intakes`)."""
         if not claimant:
             raise ValueError("claimant must not be empty")
         lease_seconds = _claim_lease(lease_seconds)
@@ -3325,6 +3448,9 @@ class MemoryStore:
                 )
                 within, within_ids = _within_departure("candidate.client_turn_id", departure)
                 permitted, epochs = _within_recovery_job("candidate")
+                behind, behind_params = _behind_own_claims(
+                    allow_behind_claims, claimant=claimant, now=now, same_message=same_message,
+                )
                 row = connection.execute(
                     f"""
                     SELECT client_turn_id
@@ -3345,11 +3471,15 @@ class MemoryStore:
                           WHERE earlier.session_id = candidate.session_id
                             AND earlier.session_ordinal < candidate.session_ordinal
                             AND ({_ordinal_blocker("earlier.")})
+                            AND NOT COALESCE(({behind}), 0)
                       )
                     ORDER BY candidate.session_ordinal ASC
                     LIMIT 1
                     """,  # noqa: S608 - placeholders match the excluded turn ids
-                    (session_id, now, now, *held_back_ids, *within_ids, *epochs),
+                    (
+                        session_id, now, now, *held_back_ids, *within_ids, *epochs,
+                        *behind_params,
+                    ),
                 ).fetchone()
                 if row is None:
                     claimed_result: list[VoiceIntakeRecord] = []
@@ -3398,7 +3528,8 @@ class MemoryStore:
                                        sample_rate, sample_count, sha256, state, attempts,
                                        synthesis_attempts,
                                        created_at, updated_at, outcome, claim_token,
-                                       claim_expires_at, assistant_turn_id, revision
+                                       claim_expires_at, assistant_turn_id, revision,
+                                       stream_provenance
                                 FROM voice_intake WHERE client_turn_id = ?
                                 """,
                                 (turn_id,),
@@ -4372,7 +4503,7 @@ class MemoryStore:
                        NULL AS pcm, sample_rate, sample_count, sha256, state,
                        attempts, synthesis_attempts, created_at, updated_at,
                        outcome, claim_token, claim_expires_at,
-                       assistant_turn_id, revision, length(pcm) AS retained_bytes
+                       assistant_turn_id, revision, stream_provenance, length(pcm) AS retained_bytes
                 FROM voice_intake
                 WHERE session_id = ? {changed}
                 ORDER BY session_ordinal {order}
@@ -9548,7 +9679,16 @@ def _voice_intake_record(
         assistant_turn_id=cast(int | None, row["assistant_turn_id"]),
         revision=cast(int, row["revision"]),
         generation=generation,
+        hands_free=_captured_hands_free(cast(str | None, row["stream_provenance"])),
     )
+
+
+def _captured_hands_free(provenance: str | None) -> bool:
+    try:
+        record: object = json.loads(provenance or "null")
+    except ValueError:
+        return False
+    return isinstance(record, dict) and cast("dict[str, object]", record).get("capture_mode") == "hands_free"
 
 
 def _claimant_of(claim_token: str) -> str:
