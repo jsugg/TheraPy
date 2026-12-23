@@ -10392,6 +10392,16 @@ class TurnRelay(FrameProcessor):
         self.announce_voice_language(language)
         return True
 
+    @staticmethod
+    def _unsay_the_form(context: DialogueContext, row: int) -> None:
+        """Take out what an earlier preparation of the same request said about the reply's form."""
+        said = {
+            id(note) for owner, note in context.notes()
+            if owner == row and isinstance(note, dict) and is_reply_form_note(note.get("content"))
+        }
+        if said:
+            context.set_messages([message for message in context.get_messages() if id(message) not in said])
+
     def _name_the_recovered_language(
         self, request: _ReplyRequestFrame, context: DialogueContext
     ) -> None:
@@ -10412,6 +10422,7 @@ class TurnRelay(FrameProcessor):
         if request.recognized_input is not None:
             request.language_note = note
         elif row is not None:
+            self._unsay_the_form(context, row)
             context.note_before(row, note)
 
     def prepare_voice_reply(self, request: _ReplyRequestFrame) -> tuple[Frame, ...]:
@@ -10442,6 +10453,7 @@ class TurnRelay(FrameProcessor):
         else:
             note = reply_language_reminder(reply)
         row = request.voice_turns[0].row
+        self._unsay_the_form(context, row)
         language_note: LLMContextMessage = {"role": "system", "content": note}
         if note != language_pin_note(reply) or language_note not in context.get_messages():
             context.note_before(row, language_note)

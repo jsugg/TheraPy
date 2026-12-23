@@ -12557,7 +12557,10 @@ function applyNativeInput(graph, event) {
     if (row) {
       row.ended = true;
       row.released = type === "release" && !blocked;
-      if (type === "release") row.releaseUs = event.atUs ?? captureClockUs();
+      if (type === "release") {
+        row.releaseUs = event.atUs ?? captureClockUs();
+        row.unheard = !graph.source;
+      }
     }
     // A released turn waiting on a channel still opening waits as a typed message does:
     // within the grace, then one bounded recovery.
@@ -12710,7 +12713,9 @@ function tellCaptureFailure(row, ownsTurn) {
   const held = Number.isFinite(row?.pressUs) && !Number.isFinite(row.releaseUs) && row.mode !== "tap";
   if (!held) {
     if (!briefPress(row)) {
-      showAudioTurnCaptureFailedNotice();
+      // Let go before the microphone was there: said where the person looks for it.
+      if (row?.unheard) window.Companion?.setMicrophoneNotice?.("not-ready");
+      else showAudioTurnCaptureFailedNotice();
       if (ownsTurn) Turn.captureFailed();
     } else if (ownsTurn && Turn.state === Turn.STATES.CAPTURING) Turn.reset();
     return;
