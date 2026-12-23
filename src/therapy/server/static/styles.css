@@ -2787,6 +2787,11 @@ html.sheet-open { overflow: hidden; }
     padding-right: max(min(1.125rem, 22px), var(--safe-r));
   }
 
+  /* Above 185% text the symbol would cross the outline: only there the button grows around it. */
+  .dock .aux {
+    --dock-button-size: max(clamp(44px, 2.875rem, 60px), min(5rem - 88px, 2.25rem, 50vw - 78px));
+  }
+
   .dock #controls { gap: min(0.875rem, 16px); }
   .dock #send { padding: 0; }
   .dock #text { padding-inline: min(0.95rem, 16px); }

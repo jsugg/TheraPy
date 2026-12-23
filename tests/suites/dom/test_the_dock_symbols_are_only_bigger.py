@@ -48,7 +48,7 @@ def _symbol(page: Page, selector: str, colour: Rgb) -> tuple[list[list[float]], 
 def test_a_symbol_has_twice_the_area_and_the_same_line(dom_browser: Browser, width: int, text: int) -> None:
     page = still_page(dom_browser, width, scale=SCALE)
     # At double text the symbol reaches the outline, so it is measured without it.
-    page.add_style_tag(content=f"html {{ font-size: {text}% }} .dock .aux {{ box-shadow: none !important }}")
+    page.add_style_tag(content=f"html {{ font-size: {text}% }} .dock .aux {{ box-shadow: none !important; transition: none !important }}")
     page.wait_for_timeout(300)
     for selector, was in WAS.items():
         cover, colour, middles = _symbol(page, selector, COLOUR)
@@ -75,8 +75,65 @@ def test_a_symbol_has_twice_the_area_and_the_same_line(dom_browser: Browser, wid
 @pytest.mark.parametrize("width", [320, 390, 414, 1280])
 def test_hands_free_keeps_its_colour_when_on(dom_browser: Browser, width: int) -> None:
     page = still_page(dom_browser, width, scale=SCALE)
-    page.add_style_tag(content=".dock .aux { box-shadow: none !important }")
+    page.add_style_tag(content=".dock .aux { box-shadow: none !important; transition: none !important }")
     page.locator("#hands-free").evaluate("el => { el.ariaPressed = 'true'; el.setAttribute('aria-pressed', 'true'); }")
     page.wait_for_timeout(300)
     _, colour, _ = _symbol(page, "#hands-free", PRESSED)
     assert all(abs(a - b) <= 2 for a, b in zip(colour, PRESSED, strict=True)), colour
+
+
+_DOCK = """() => Object.fromEntries(["#composer", "#text-toggle", "#mic", "#hands-free"].map(id => {
+  const box = document.querySelector(id).getBoundingClientRect();
+  return [id, [box.left, box.top, box.right, box.bottom]];
+}))"""
+
+
+@pytest.mark.parametrize("text", [100, 125, 150, 175, 190, 200])
+@pytest.mark.parametrize("width", [320, 390, 414])
+def test_a_symbol_lies_inside_the_outline_of_its_button(dom_browser: Browser, width: int, text: int) -> None:
+    page = still_page(dom_browser, width, scale=SCALE)
+    page.add_style_tag(content=f"html {{ font-size: {text}% }} .dock .aux {{ box-shadow: none !important; transition: none !important }}")
+    page.wait_for_timeout(300)
+    dock = page.evaluate(_DOCK)
+    bar, *buttons = dock.values()
+    assert bar[0] >= 0 and bar[2] <= width and bar[3] <= 844.5, dock
+    for button in buttons:
+        assert button[0] >= bar[0] + 12 and button[2] <= bar[2] - 12, dock
+        assert button[1] >= bar[1] and button[3] <= bar[3], dock
+    keyboard, mic, loop = buttons
+    assert keyboard[2] + 12 <= mic[0] and mic[2] + 12 <= loop[0], dock
+    assert abs(mic[0] + mic[2] - width) <= 1, dock
+
+    for selector in WAS:
+        cover, _, middle = _symbol(page, selector, COLOUR)
+        box = dock[selector]
+        half = (box[2] - box[0]) / 2
+        # The outline is one pixel wide, inside the edge.
+        corner = min(page.locator(selector).evaluate("el => parseFloat(getComputedStyle(el).borderTopLeftRadius)"), half)
+        clear = half
+        for y, row in enumerate(cover):
+            for x, level in enumerate(row):
+                if level <= 0.5:
+                    continue
+                across, down = (abs(at + 0.5 - centre) / SCALE - (half - corner) for at, centre in zip((x, y), middle, strict=True))
+                reach = math.hypot(max(across, 0), max(down, 0)) + min(max(across, down), 0)
+                clear = min(clear, corner - 1 - reach)
+        assert clear >= 2, f"{selector} is {clear:.1f} px from its outline at {text}% text"
+
+
+@pytest.mark.parametrize(("text", "size"), [(100, 46), (125, 57.5), (150, 60), (175, 60), (185, 60)])
+@pytest.mark.parametrize("width", [320, 390, 414])
+def test_a_button_whose_symbol_fits_keeps_its_size_and_place(
+    dom_browser: Browser, width: int, text: int, size: float,
+) -> None:
+    page = still_page(dom_browser, width)
+    page.add_style_tag(content=f"html {{ font-size: {text}% }}")
+    page.wait_for_timeout(300)
+    bar, keyboard, mic, loop = page.evaluate(_DOCK).values()
+    side = min(18 * text / 100, 22)
+    wanted = [side, side + size, width - side - size, width - side]
+    assert [keyboard[0], keyboard[2], loop[0], loop[2]] == wanted
+    halo = min(72 * text / 100, 88)
+    assert [mic[0], mic[2]] == [(width - halo) / 2, (width + halo) / 2]
+    assert keyboard[3] - keyboard[1] == size
+    assert abs((bar[3] - bar[1]) - (halo + 22 * text / 100 + 1)) <= 0.5, bar
