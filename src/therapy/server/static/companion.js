@@ -737,11 +737,6 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     if (!overlay || isFocusOpen()) return;
     updateFocusPortrait();
     mirrorFocusPresence(state.presence);
-    const hint = byId("focus-hint");
-    if (hint) {
-      hint.dataset.i18n = byId("hands-free")?.getAttribute("aria-pressed") === "true" ? "focusHint" : "focusHintPress";
-      hint.textContent = bannerCopy(hint.dataset.i18n);
-    }
     overlay.hidden = false;
     overlay.setAttribute("aria-hidden", "false");
     root.classList.add("focus-active");

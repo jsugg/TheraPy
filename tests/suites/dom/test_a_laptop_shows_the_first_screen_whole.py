@@ -1,46 +1,17 @@
-"""What the app says and shows on a laptop has to be true there.
+"""The first screen and the companions' list stay whole on a laptop.
 
-The large portrait said "just speak" while nothing was listening, a companion's line
-slipped under its picture, and a short window cut the portrait and the hint that says
-how to talk.
+A companion's line slipped under its picture, and a short window cut the portrait and the
+hint that says how to talk.
 """
 
 from __future__ import annotations
 
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import expect
 
 from tests.suites.dom.harness import AppHarness
 
 pytestmark = pytest.mark.dom
-
-
-def _phone(page: Page) -> None:
-    """The lane's browser has a mouse; a phone answers this query with no."""
-    page.evaluate(
-        """() => {
-            const real = window.matchMedia.bind(window);
-            window.matchMedia = query => query.includes("pointer: fine")
-              ? {matches: false, media: query, addEventListener() {}, removeEventListener() {}} : real(query);
-        }"""
-    )
-
-
-@pytest.mark.parametrize("device", ["computer", "phone"])
-def test_the_large_portrait_asks_for_a_press_unless_it_is_listening(app: AppHarness, device: str) -> None:
-    if device == "phone":
-        _phone(app.page)
-    hint = app.page.locator("#focus-hint")
-    app.page.locator("#avatar-frame").click()
-    expect(hint).to_have_text("Close this view and press the microphone to talk")
-    app.page.evaluate("() => I18n.setLocale('pt')")
-    expect(hint).to_have_text("Feche esta tela e pressione o microfone para falar")
-    app.page.locator("#focus-exit").click()
-
-    app.page.evaluate("() => I18n.setLocale('en')")
-    # Hands-free starts the conversation, and the portrait leaves with it.
-    app.page.evaluate("() => { document.querySelector('#hands-free').click(); document.querySelector('#avatar-frame').click(); }")
-    expect(hint).to_have_text("Just speak to talk; use the close button to leave focus")
 
 
 @pytest.mark.parametrize("width", [320, 360, 375, 390, 414, 1366])
