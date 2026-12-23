@@ -222,27 +222,24 @@ def test_the_ack_deadline_starts_only_after_end_reaches_channel_send(
     assert _audio_turns(app) == first_transmission * 2
 
 
-def test_automatic_resends_stop_at_the_bound_but_the_turn_is_not_dropped(
+def test_automatic_resends_end_in_words_and_the_turn_is_not_dropped(
     app: AppHarness,
 ) -> None:
-    """The channel's one retry runs out without discarding the turn."""
+    """A silent channel is asked again, whole, until nothing is left to try."""
     turn_id, first_transmission = _send_a_turn(app)
 
-    for _ in range(5):
-        _advance_past_ack_deadline(app)
+    app.let_the_tries_run_out()
 
-    # The first send and the one resend the channel policy allows, and no more:
-    # the deadline after that is what gives up on this channel rather than
-    # spending the recording a third time over it.
-    assert _audio_turns(app) == first_transmission + as_replayed(first_transmission)
+    sent = [message for message in app.sent_on_every_peer() if message.get("type") == "audio_turn"]
+    tries = sum(message.get("phase") == "end" for message in sent)
+    assert 8 <= tries <= 14, f"sent {tries} times"
+    assert sent == first_transmission + as_replayed(first_transmission) * (tries - 1)
     assert app.page.evaluate(
         "(pendingId) => audioTurnOutbox.has(pendingId)",
         turn_id,
     ), "the retry bound discarded a turn that reconnect still owes"
-    # Out of automatic attempts, so the bubble stops promising: it says the turn
-    # is undelivered and offers the retry that asks for a connection now. It used
-    # to sit here still reading "sending…" over a channel that had demonstrably
-    # stopped answering for it.
+    # Out of patience, so the bubble stops promising: it says the turn is undelivered
+    # and offers the retry.
     assert _pending_bubbles(app) == 0, (
         "the bubble kept claiming to be in flight after the last attempt ran out"
     )
@@ -260,7 +257,7 @@ def test_automatic_resends_stop_at_the_bound_but_the_turn_is_not_dropped(
         for event in app.telemetry_events
         if event.get("name") == "audio_turn_undelivered"
     ]
-    assert delivery_outcomes == ["timeout", "failed"]
+    assert delivery_outcomes == ["timeout"] * tries + ["failed"]
 
     app.receive(
         {"type": "audio_turn_ack", "turn_id": turn_id, "status": "accepted",

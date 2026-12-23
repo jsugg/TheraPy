@@ -23,8 +23,9 @@ if TYPE_CHECKING:
     from therapy.voice.push import ConversationReports
 
 #: A peer that never connects is held pending for this long before it is reaped.
-#: Must exceed the client's own `OFFER_BUDGET_MS` (10 s), so a peer the client is
-#: still allowed to keep trying is never dropped by the server first. Under
+#: Exceeds the client's wait for its relay (`OFFER_BUDGET_MS`, 10 s) and is under the
+#: silence it gives an attempt before replacing it (`Reconnect.STALL_MS`, 15 s), so
+#: the client never throws away a peer this server would still promote. Under
 #: trickle the client posts its offer immediately and gathers afterwards, so a
 #: pending peer is expected to spend real seconds attached to an in-flight
 #: gathering before its `pc` reaches `connected`.

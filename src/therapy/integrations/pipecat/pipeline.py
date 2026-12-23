@@ -260,6 +260,7 @@ from therapy.dialogue.policy import (
     reply_language_reminder,
     resume_note,
 )
+from therapy.dialogue.policy_completion import ask_until_it_answers
 from therapy.dialogue.publication import reserve_display
 from therapy.dialogue.reply_framing import AnswerFraming
 from therapy.dialogue.reply_warmth import ollama_endpoint
@@ -303,6 +304,8 @@ from therapy.inference_routing import (
     require_credential,
     require_route_current,
     resolve_chat_route,
+    resolve_llm,
+    voice_account_id,
 )
 from therapy.integrations.pipecat.dialogue_context import DialogueContext, DialogueRow
 from therapy.integrations.pipecat.headless import (
@@ -17149,6 +17152,10 @@ class AssistantVoiceArchiver(FrameProcessor):
         self._playout_generation: Callable[[], str] | None = None
         self._playout: _LiveAnswerPlayout | None = None
         self._live_speaking_active: dict[str, dict[str, object]] = {}
+        #: Who each voice still to be heard belongs to, by the frame that starts it, and the
+        #: start the output has reached.
+        self._to_be_heard: OrderedDict[int, dict[str, object]] = OrderedDict()
+        self._output_start_id: int | None = None
         self._transport_tts_start: TTSStartedFrame | None = None
         self._transport_tts_overlap = False
         #: Each streamed reply's playout, by execution, and its voice's context.
@@ -17210,7 +17217,8 @@ class AssistantVoiceArchiver(FrameProcessor):
     async def _note_live_speaking(
         self, context: _SynthesisBuffer, frame: TTSAudioRawFrame
     ) -> None:
-        """Announce the start of live assistant speech at first PCM before archive finishes."""
+        """Announce the start of live assistant speech at first PCM before archive finishes,
+        and that it is the one being heard once the output has reached it."""
         generation = self._playout_generation
         execution = context.execution
         execution_id = execution.execution_id
@@ -17220,7 +17228,6 @@ class AssistantVoiceArchiver(FrameProcessor):
             or context.playout_truncated
             or context.live_speaking_sent
             or execution_id in self._live_speaking_active
-            or execution_id in self._preview_sent
         ):
             return
         transcript = self._pending_transcripts.get(execution_id)
@@ -17264,6 +17271,13 @@ class AssistantVoiceArchiver(FrameProcessor):
             identity["id"] = turn_id
         if execution.stream_id is not None:
             identity["stream_id"] = execution.stream_id
+        self._to_be_heard[context.start_frame_id] = identity
+        while len(self._to_be_heard) > _STREAM_PLAYOUTS_KEPT:
+            self._to_be_heard.popitem(last=False)
+        if execution_id in self._preview_sent:
+            context.live_speaking_sent = True
+            await self._say_who_is_heard()
+            return
         start_message: dict[str, object] = {
             **identity,
             "phase": "start",
@@ -17277,6 +17291,17 @@ class AssistantVoiceArchiver(FrameProcessor):
         context.live_speaking_sent = True
         self._live_speaking_active[execution_id] = identity
         await self.push_frame(OutputTransportMessageUrgentFrame(message=start_message))
+        await self._say_who_is_heard()
+
+    async def _say_who_is_heard(self) -> None:
+        """Replies queue for the output; the client marks the one it is playing."""
+        if self._output_start_id is None:
+            return
+        identity = self._to_be_heard.pop(self._output_start_id, None)
+        if identity is not None:
+            await self.push_frame(
+                OutputTransportMessageUrgentFrame(message={**identity, "phase": "sounding"})
+            )
 
     def _clear_live_speaking_for_transcript(
         self, message: Mapping[str, object], execution_id: str | None = None
@@ -17315,6 +17340,8 @@ class AssistantVoiceArchiver(FrameProcessor):
         )
         self._observe_stream_playout(frame)
         if isinstance(frame, TTSStartedFrame):
+            self._output_start_id = frame.id
+            await self._say_who_is_heard()
             if start is None:
                 self._transport_tts_start = frame
             elif start.context_id != frame.context_id:
@@ -19270,11 +19297,13 @@ def _local_reply_service() -> type[OLLamaLLMService]:
 
         # pipecat's own name: its processors, traces and metrics are named after it.
         class OLLamaLLMService(Pipecat):
+            asked_again: Callable[[], None] | None = None
+
             async def get_chat_completions(
                 self, context: LLMContext
             ) -> AsyncStream[ChatCompletionChunk]:
                 ask = super().get_chat_completions
-                stream = await ask(context)
+                stream = await ask_until_it_answers(lambda: ask(context), failed=self.asked_again)
                 previous = next(
                     (
                         text
@@ -19405,6 +19434,12 @@ def _hosted_free_reply_service() -> type[OpenRouterLLMService]:
         from pipecat.services.openrouter.llm import OpenRouterLLMService as Pipecat
 
         class OpenRouterLLMService(Pipecat):
+            asked_again: Callable[[], None] | None = None
+
+            async def get_chat_completions(self, context: LLMContext) -> AsyncStream[ChatCompletionChunk]:
+                ask = super().get_chat_completions
+                return await ask_until_it_answers(lambda: ask(context), failed=self.asked_again)
+
             def create_client(
                 self,
                 api_key: str | None = None,
@@ -19424,23 +19459,51 @@ def _hosted_free_reply_service() -> type[OpenRouterLLMService]:
     return cast("type[OpenRouterLLMService]", found)
 
 
+#: What a provider's first conversation and first reply import: its service, and
+#: the resource packages its SDK's client resolves lazily.
+_REPLY_SERVICE_MODULES: Final[Mapping[str, tuple[str, ...]]] = {
+    "anthropic": (
+        "pipecat.services.anthropic.llm",
+        "anthropic.resources.beta.messages",
+        "therapy.dialogue.policy_completion",
+    ),
+    "openrouter": ("pipecat.services.openrouter.llm", "openai.resources.chat"),
+    "openai_compatible": ("pipecat.services.openai.llm", "openai.resources.chat"),
+    "ollama": ("pipecat.services.ollama.llm", "openai.resources.chat"),
+}
+
+
+def load_reply_service(provider: str) -> None:
+    """Import all of `provider`'s reply service. Seconds on a busy machine: never on the loop."""
+    if os.environ.get("THERAPY_TEST_MODE") == "1":
+        return
+    for name in ("httpcore", *_REPLY_SERVICE_MODULES.get(provider, ())):
+        __import__(name)
+    if provider == "anthropic":
+        _signed_thought_adapter()
+
+
+def _reply_provider() -> str:
+    """Who answers this server's own account, by the route its conversations resolve."""
+    try:
+        route = resolve_llm(voice_account_id(DEFAULT_ACCOUNT_ID), "chat")
+    except InferenceRouteUnavailable:
+        route = None
+    return route.provider if route else os.environ.get("THERAPY_LLM", "anthropic")
+
+
 def prewarm_reply_client() -> None:
     """Pay the reply client's once-per-process costs before anyone is waiting.
 
     Two of them used to land on the loop in the middle of a conversation: the
-    TLS context (`outbound_tls_context`) on every conversation, and on the first
-    reply the SDK's resource packages — the client resolves ``chat`` lazily, so
-    the first request imported every resource module on the loop, ~350 ms
-    (AC-12 hold census). Runs from the startup reply warm, in its worker thread.
+    TLS context (`outbound_tls_context`) on every conversation, and the provider's
+    packages on the first one. Imported there on an overloaded machine they froze
+    the loop for 15 s, and the worker was killed for it (2026-12-22). Runs from the
+    startup reply warm, in its worker thread.
     """
     if os.environ.get("THERAPY_TEST_MODE") == "1":
         return
-    if os.environ.get("THERAPY_LLM", "anthropic") not in {"ollama", "openrouter", "openai_compatible"} and not any(
-        policy.resolve_llm is not None for policy in extensions.worker_policies()
-    ):
-        return
-    # For its cost, not a name: the import statement is what the first reply paid.
-    __import__("openai.resources.chat")
+    load_reply_service(_reply_provider())
     outbound_tls_context()
 
 
@@ -19502,6 +19565,12 @@ def _streaming_route_service(route: LLMRoute, account_id: str | None) -> FramePr
                 api_key=api_key, base_url=base_url, organization=organization, project=project,
                 default_headers=default_headers, before_request=authorize,
             )
+
+        asked_again: Callable[[], None] | None = None
+
+        async def get_chat_completions(self, context: LLMContext) -> AsyncStream[ChatCompletionChunk]:
+            ask = super().get_chat_completions
+            return await ask_until_it_answers(lambda: ask(context), failed=self.asked_again)
 
         async def cleanup(self) -> None:
             try:
@@ -20034,6 +20103,7 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
             adapter_class = _signed_thought_adapter()
             #: Asked per reply, so the setting applies to a conversation already open.
             memory_search: Callable[[str], Awaitable[MemorySearch | None]] | None = None
+            asked_again: Callable[[], None] | None = None
             _asked = ""
 
             def _get_llm_invocation_params(
@@ -20096,7 +20166,9 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                 )
                 sent_sigs = _message_thinking_signatures(sent_messages)
                 try:
-                    stream = await create_stream(api_call, active_params)
+                    stream = await ask_until_it_answers(
+                        lambda: create_stream(api_call, active_params), failed=self.asked_again
+                    )
                 except Exception as exc:
                     if not (sent_sigs and _is_prefix_mismatch_400(exc)) or used_drop_block:
                         raise
@@ -23470,6 +23542,12 @@ async def run_bot(
                 )
                 else {}
             )
+            # Loaded at warm-up for this server's own account; another account's
+            # route can name another provider.
+            await asyncio.to_thread(
+                load_reply_service,
+                chat_route.provider if chat_route else os.environ.get("THERAPY_LLM", "anthropic"),
+            )
             llm = make_llm_service(*llm_args, **llm_kwargs)
     except InferenceRouteUnavailable:
         route_unavailable = True
@@ -23497,6 +23575,8 @@ async def run_bot(
 
     if hasattr(llm, "memory_search"):
         cast(Any, llm).memory_search = _memory_search
+    if hasattr(llm, "asked_again"):
+        cast(Any, llm).asked_again = lambda: foreground_reply_finalizer.wait_for_first_word_again()
 
     async def _voice_provider_denied(error: InferenceRouteUnavailable | ProviderQuotaOrAuthError) -> str:
         if isinstance(error, ProviderQuotaOrAuthError):
@@ -24933,8 +25013,11 @@ async def run_bot(
             asked = messages(effective)
             search = await _memory_search(_newest_user_text(asked)) if effective is None else None
             with llm_request_scope(policy_account_id, "chat", deadline), searching_memory(search):
-                return await _dispatch_with_voice_memory_guard(
-                    frame, lambda: complete_policy_reply(lambda: messages(effective), route)
+                return await ask_until_it_answers(
+                    lambda: _dispatch_with_voice_memory_guard(
+                        frame, lambda: complete_policy_reply(lambda: messages(effective), route)
+                    ),
+                    failed=foreground_reply_finalizer.wait_for_first_word_again,
                 )
 
         async def _stream_policy_attempt(
@@ -24953,7 +25036,10 @@ async def run_bot(
                     raise
 
             with llm_request_scope(policy_account_id, "chat", deadline):
-                stream, first = await _dispatch_with_voice_memory_guard(frame, open_and_pull_first)
+                stream, first = await ask_until_it_answers(
+                    lambda: _dispatch_with_voice_memory_guard(frame, open_and_pull_first),
+                    failed=foreground_reply_finalizer.wait_for_first_word_again,
+                )
                 async with aclosing(stream):
                     if first is not None:
                         yield first

@@ -40,7 +40,7 @@ def test_next_timeout_owns_display_after_chat_notice(app: AppHarness) -> None:
 
     _turn_report(app, "failed", "reply_unavailable")
     status = page.locator("#turn-status")
-    expect(status).to_have_text(page.evaluate("() => I18n.t('turnNoReply')"))
+    expect(status).to_be_empty()
     _press(app)
     page.wait_for_function("() => __firstPcmTimers.filter(t => 'elapsed' in t).length === 2", timeout=8_000)
     _wait_for_expiry(page)

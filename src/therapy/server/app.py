@@ -262,6 +262,7 @@ from therapy.voice.contracts import (
     OfferOrderingToken,
     PageRef,
     SessionTarget,
+    VoiceFull,
     VoiceUnavailable,
     VoiceWarming,
     WebRTCIceCandidate,
@@ -3129,7 +3130,11 @@ async def offer(
             record_metric("therapy_offers_total", 1, {"outcome": "unavailable"})
             raise HTTPException(
                 status_code=503,
-                detail={"reason": "warming", "message": str(exc)},
+                detail={
+                    "reason": "warming",
+                    "message": str(exc),
+                    **({"full": True} if isinstance(exc, VoiceFull) else {}),
+                },
                 headers={"Retry-After": "1"},
             ) from exc
         except VoiceUnavailable as exc:

@@ -195,6 +195,7 @@ def test_retry_that_conflicts_reconciles_through_a_delta_read(
     open_conversation(app, backend)
     store.accept_voice_intake(SESSION, "failed-once", PCM, 16_000)
     assert store.finish_voice_intake("failed-once", "failed", claim_token=_claim(store, "failed-once"))
+    app.page.route("**/voice-retry", lambda route: route.abort())
     app.page.evaluate(READ_AND_APPLY_INTAKES, SESSION)
     note = app.page.locator('[data-voice-recovery="failed-once"]')
     expect(note).to_have_count(1)
@@ -206,9 +207,9 @@ def test_retry_that_conflicts_reconciles_through_a_delta_read(
     _words(store, "failed-once", token)
     _text_reply(store, "failed-once", token)
 
-    note.locator("button").evaluate("button => button.click()")
-
-    expect(note).to_have_count(0)
+    # The page asks again by itself, and finds it done.
+    app.page.unroute("**/voice-retry")
+    expect(note).to_have_count(0, timeout=20_000)
     assert any(read.delta for read in backend.reads[-1:]), backend.reads[-1]
     matches_reload(app, backend)
 

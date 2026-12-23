@@ -48,7 +48,7 @@ def test_replacing_peer_retires_unconfirmed_press_before_old_pointerup(app: AppH
     print("Old press after replacement", pressed, "after pointerup", after_release, "typed state", app.turn)
     assert after_release == {"state": "answering", "reason": None}
     assert app.turn == {"state": "failed", "reason": "reply_unavailable"}
-    expect(status).to_have_text(page.evaluate("() => I18n.t('turnNoReply')"))
+    expect(status).to_be_empty()
     assert pressed == "false"
 
 

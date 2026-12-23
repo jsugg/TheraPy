@@ -41,6 +41,6 @@ def test_replacing_peer_retires_cold_contact_before_old_pointerup(app: AppHarnes
     status = page.locator("#turn-status")
     print("Before releasing old contact", before_release, "replacement status", status.inner_text())
     assert app.turn == {"state": "failed", "reason": "reply_unavailable"}
-    expect(status).to_have_text(page.evaluate("() => I18n.t('turnNoReply')"))
+    expect(status).to_be_empty()
     assert before_release == {"pressed": "false", "waiting": False, "copy": ""}
     assert not any(message["type"] == "audio_turn" for message in app.sent_on_every_peer())

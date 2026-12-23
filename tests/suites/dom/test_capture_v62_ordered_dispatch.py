@@ -193,3 +193,21 @@ def test_worklet_and_ledger_share_the_peer_train_and_acceptance_frontier(static_
         "blocked": False, "legacyAckConsumed": False, "accepted": True, "next": True,
         "wire": ["worklet/begin/0", "worklet/chunk/1", "worklet/end/2",
                  "next/begin/0", "next/chunk/1", "next/end/2"]}
+
+
+def test_what_was_said_after_a_kept_turn_waits_until_that_turn_has_been_delivered(static_page: Page) -> None:
+    """The first turn found no channel and is kept, to go another way; the channel comes back
+    before it has gone. Mutation: forget a kept turn -> RED, the second one overtakes it."""
+    assert _run(static_page, """
+      dispatcher.join({v62:[],legacy:[]});
+      reserve('first');reserve('second');
+      const kept=dispatcher.handOver('first');
+      const p=peer('back');dispatcher.setPeer(p);
+      const waits=dispatcher.publish(intent('second'));
+      const blocked=dispatcher.blockedByPrior({id:'second'});
+      const before=frames(p);
+      dispatcher.omit('first');
+      const goes=dispatcher.publish(intent('second'));
+      return {kept,waits,blocked,before,goes,wire:frames(p)};
+    """) == {"kept": True, "waits": False, "blocked": True, "before": ["second/begin/0"], "goes": True,
+             "wire": ["second/begin/0", "second/chunk/1", "second/end/2"]}

@@ -69,8 +69,7 @@ let conversationReads = null;
 // change. A reply can stay voiceless for good (a call cut short), so one is awaited for
 // the recovery horizon from its words at most.
 const repliesAwaitingVoice = new Map();
-const REPLY_VOICE_HORIZON_MS = typeof DURABLE_VOICE_RECOVERY_HORIZON_MS === "number"
-  ? DURABLE_VOICE_RECOVERY_HORIZON_MS : 120000;
+const REPLY_VOICE_HORIZON_MS = 120000;
 // Try again rows a read names, newest first: one a later read can retire.
 const NAMED_RETRY_REPLIES_MAX = 16;
 
@@ -359,6 +358,12 @@ function replaceAuthoritativeTranscript(sessionId, rows, generation, persona, in
   }
   drawQueuedMessagesForOpenSession();
   for (const entry of audioTurnOutbox.values()) ensurePendingAudioTurnBubble(entry);
+  if (typeof waitingAudioTurnBubbles !== "undefined") {
+    const stored = new Set(rows.map((row) => row.client_turn_id));
+    for (const [turnId, { bubble, owner }] of waitingAudioTurnBubbles) {
+      if (owner === conversationOwnershipToken && !stored.has(turnId)) chat.append(bubble);
+    }
+  }
   ensureUnsentAudioTurnDraftBubbles();
   ensureAudioTurnAdmissionNotice();
   reconcileDurableVoiceIntakeHistory(intakes);
@@ -390,6 +395,31 @@ let onVoiceIntakeAccepted = null;
 
 const voiceIntakeRevisionByTurn = new Map(); // Survives removal or rebuilding of the bubble.
 
+// A question the server could not answer, asked again by the page: its turn id -> { tries, told }.
+const replyRecoveries = new Map();
+
+// The newest question is asked again without a word, and the row that says it could not be
+// answered shows itself once that has failed enough. Older ones are left as they stand.
+function askReplyAgain(div, retry, questionId) {
+  const newest = [...chat.querySelectorAll(".msg.user[data-turn-id]")].at(-1);
+  if (Number(newest?.dataset.turnId) !== questionId || !retry.isConnected) return;
+  const recovery = replyRecoveries.get(questionId)
+    ?? { tries: Reconnect.patience(Reconnect.MESSAGE_DELAYS_MS, Reconnect.TOLD_DELAYS_MS) };
+  replyRecoveries.set(questionId, recovery);
+  div.hidden = !recovery.told;
+  const again = () => {
+    const told = recovery.tries.failed(() => {
+      if (!retry.isConnected) return;
+      retry.click();
+      again();
+    });
+    if (!told) return;
+    recovery.told = true;
+    div.hidden = false;
+  };
+  again();
+}
+
 function appendReplyRetry(div, role, turn) {
   if (role === "assistant" && Number.isSafeInteger(turn?.retry_user_turn_id)
       && Number.isSafeInteger(turn.id) && typeof turn.session_id === "string") {
@@ -405,6 +435,8 @@ function appendReplyRetry(div, role, turn) {
       }));
     });
     div.appendChild(retry);
+    // Once the rows drawn with it are in place.
+    queueMicrotask(() => askReplyAgain(div, retry, turn.retry_user_turn_id));
   }
 }
 
@@ -412,7 +444,6 @@ function clearVoiceRetryAttempt(turnId) {
   const pending = pendingDurableAudioTurns.get(turnId);
   if (pending) {
     clearTimeout(pending.statusTimer);
-    clearTimeout(pending.deadlineTimer);
     pending.bubble?.remove();
     pendingDurableAudioTurns.delete(turnId);
   }
@@ -434,35 +465,44 @@ function removeVoiceRecovery(turnId) {
   chat.querySelector(`[data-voice-recovery="${CSS.escape(turnId)}"]`)?.remove();
 }
 
+// What the server could not do with a recording it still holds, and how often this page has
+// asked it again by itself: turn id -> { tries, revision, view }.
+const voiceRecoveries = new Map();
+
+function endVoiceRecovery(turnId) {
+  voiceRecoveries.get(turnId)?.tries.stop();
+  voiceRecoveries.delete(turnId);
+}
+
+/* The server gave up on processing a recording, or on the audio of its reply, and holds what it
+ * needs to do it again. The page asks it to, as the button would: the message keeps its dots, and
+ * a written reply stands by itself. The button and its words come once enough of that has failed. */
 function showVoiceRecovery(intake) {
   const { turn_id: turnId, session_id: sessionId, status, revision } = intake;
   if (openSessionId !== sessionId || !Number.isSafeInteger(revision)) return;
+  const view = conversationViewGeneration;
+  const recovery = voiceRecoveries.get(turnId)
+    ?? { tries: Reconnect.patience(Reconnect.MESSAGE_DELAYS_MS, Reconnect.TOLD_DELAYS_MS) };
+  if (recovery.view === view && recovery.revision >= revision) return;
+  voiceRecoveries.set(turnId, Object.assign(recovery, { revision, view }));
   const selector = `[data-voice-recovery="${CSS.escape(turnId)}"]`;
-  const existing = chat.querySelector(selector);
-  if (existing && Number(existing.dataset.voiceRecoveryRevision) >= revision) return;
+  const place = document.createComment("voice recovery");
+  (chat.querySelector(selector) ?? pendingDurableAudioTurns.get(turnId)?.bubble
+    ?? audioTurnOutbox.get(turnId)?.pendingBubble)?.before(place);
   clearDurableVoiceNotice(turnId);
   if (audioTurnOutbox.has(turnId) || unsentAudioTurnDrafts.has(turnId)) {
     settleAcceptedAudioTurn(turnId, { keepFirstRender: true });
   }
   clearVoiceRetryAttempt(turnId);
-  existing?.remove();
+  chat.querySelector(selector)?.remove();
   chat.querySelector(`[data-voice-audio-failed="${CSS.escape(turnId)}"]`)?.remove();
-  const note = addMessage(status === "audio_failed" ? "assistant" : "user", I18n.t(
-    status === "audio_failed" ? "voiceAudioRetry" : "voiceRecordingRetry",
-  ), null);
-  note.dataset.voiceRecovery = turnId;
-  note.dataset.voiceRecoveryRevision = String(revision);
-  const retry = document.createElement("button");
-  retry.type = "button";
-  retry.className = "voice-unsent-send";
-  retry.textContent = I18n.t("tryAgainNow");
+  const audioOnly = status === "audio_failed";
+  let note = null;
   let needsReconciliation = false;
-  retry.addEventListener("click", async () => {
-    if (retry.disabled || openSessionId !== sessionId || !note.isConnected) return;
-    retry.disabled = true;
-    const view = conversationViewGeneration;
-    const ownsView = () => openSessionId === sessionId
-      && conversationViewGeneration === view && note.isConnected;
+  const ownsView = () => openSessionId === sessionId && conversationViewGeneration === view
+    && voiceRecoveries.get(turnId) === recovery && recovery.revision === revision;
+  const ask = async () => {
+    if (!ownsView()) return;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), DURABLE_VOICE_STATUS_TIMEOUT_MS);
     try {
@@ -490,27 +530,75 @@ function showVoiceRecovery(intake) {
         ));
         reconcileDurableVoiceIntakeHistory(detail.voice_intakes);
         const current = detail.voice_intakes.find((item) => item?.turn_id === turnId);
-        if (!current) note.remove();
+        if (!current) {
+          note?.remove();
+          endVoiceRecovery(turnId);
+        }
         // Only the same authoritative, retryable revision can make another POST safe.
         needsReconciliation = !(current?.revision === revision && current.retryable === true);
+        if (ownsView()) again();
         return;
       }
       // A successful retry moves the durable revision forward before its status read.
       observeVoiceIntakeRevision({ turn_id: turnId, session_id: sessionId, revision: revision + 1 });
-      setVoiceStatus(note, "voiceMessageStillProcessing");
+      if (note) setVoiceStatus(note, "voiceMessageStillProcessing");
       pendingDurableAudioTurns.set(turnId, {
         bubble: note, sessionId, manualRetry: true, pendingSince: firstRenderOf(turnId) ?? performance.now(),
-        processingReportedAt: performance.now(), statusTimer: null, deadlineTimer: null,
+        processingReportedAt: performance.now(), statusTimer: null,
       });
       void refreshDurableVoiceStatus(turnId);
     } catch (_) {
-      // A conflicted revision keeps reading on later clicks, even if this read failed.
+      // A conflicted revision keeps reading on later tries, even if this read failed.
+      if (ownsView()) again();
     } finally {
       clearTimeout(timer);
-      if (ownsView()) retry.disabled = false;
     }
-  });
-  note.appendChild(retry);
+  };
+  const tell = () => {
+    recovery.told = true;
+    place.remove();
+    note?.before(place);
+    note?.remove();
+    note = addMessage(audioOnly ? "assistant" : "user", I18n.t(
+      audioOnly ? "voiceAudioRetry" : "voiceRecordingRetry",
+    ), null);
+    note.dataset.voiceRecovery = turnId;
+    note.dataset.voiceRecoveryRevision = String(revision);
+    if (place.isConnected) place.replaceWith(note);
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "voice-unsent-send";
+    retry.textContent = I18n.t("tryAgainNow");
+    retry.addEventListener("click", () => {
+      if (retry.disabled || !ownsView() || !note.isConnected) return;
+      retry.disabled = true;
+      // The owner asked: a new wait, with its own patience.
+      recovery.told = false;
+      recovery.tries.stop();
+      setVoiceStatus(note, "voiceMessageStillProcessing");
+      void ask();
+    });
+    note.appendChild(retry);
+  };
+  const again = () => {
+    if (recovery.tries.failed(() => { void ask(); })) tell();
+  };
+  if (recovery.told) {
+    tell();
+    again();
+    return;
+  }
+  if (!audioOnly) {
+    note = addMessage("user", I18n.t("voiceMessageStillProcessing"), null);
+    setVoiceStatus(note, "voiceMessageStillProcessing");
+    note.dataset.voiceRecovery = turnId;
+    note.dataset.voiceRecoveryRevision = String(revision);
+    note.dataset.voicePending = "true";
+    note.dataset.voiceProcessing = "true";
+    if (place.isConnected) place.replaceWith(note);
+  }
+  place.remove();
+  again();
 }
 
 function reconcileCanonicalVoiceTurns(turns) {
@@ -529,7 +617,6 @@ function reconcileCanonicalVoiceTurns(turns) {
           const pending = pendingDurableAudioTurns.get(turn.client_turn_id);
           if (pending && !pending.manualRetry) {
             clearTimeout(pending.statusTimer);
-            clearTimeout(pending.deadlineTimer);
             pendingDurableAudioTurns.delete(turn.client_turn_id);
           }
         }
@@ -544,7 +631,7 @@ function reconcileCanonicalVoiceTurns(turns) {
       const selector = `[data-client-turn-id="${CSS.escape(clientTurnId)}"]`;
       const pending = pendingDurableAudioTurns.get(clientTurnId);
       // Its waiting bubble names no turn: the words take its place.
-      const existing = chat.querySelector(selector)
+      const existing = chat.querySelector(selector) || recoveringMessage(clientTurnId)
         || (pending && !pending.manualRetry && pending.bubble?.isConnected ? pending.bubble : null);
       if (!existing?.dataset.turnId) {
         const sentAt = existing ? document.createComment("sent") : null;
@@ -573,10 +660,9 @@ function reconcileCanonicalVoiceTurns(turns) {
       } else if (turn.role === "user") {
         upgradePersistedMessage(turn.role, turn.text, turn);
       }
-      if (pending?.manualRetry) continue;
+      if (pending?.manualRetry && existing !== pending.bubble) continue;
       if (pending) {
         clearTimeout(pending.statusTimer);
-        clearTimeout(pending.deadlineTimer);
       }
       pendingDurableAudioTurns.delete(clientTurnId);
       continue;
@@ -619,19 +705,71 @@ function reconcileCanonicalVoiceTurns(turns) {
   }
 }
 
+/* A read that did not find the turn being worked on: it failed, or the server knows
+ * nothing of it. Its owner is told once the app gives up, counted from when the server
+ * last vouched for it, and never for a connection the banner speaks for. */
+function noteDurableVoiceMiss(turnId, pending) {
+  pending.misses = (pending.misses ?? 0) + 1;
+  const since = Math.max(pending.pendingSince, pending.processingReportedAt ?? -Infinity);
+  if (!Reconnect.recovering && Reconnect.gaveUp(pending.readAt - since)) {
+    markDurableVoiceRetryable(turnId);
+  }
+}
+
+/* A live channel brings the reply to a message already in words. While there is none, past the
+ * last place for one, the page reads for it until nothing is being worked on. */
+function readForReplyWithoutChannel(turnId, sessionId, notice, misses = 0) {
+  setTimeout(async () => {
+    const owed = () => durableVoiceNotices.get(turnId) === notice && openSessionId === sessionId;
+    if (!owed()) return;
+    if (channel?.readyState !== "open" && !pendingDurableAudioTurns.has(turnId)) {
+      const view = conversationViewGeneration;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), DURABLE_VOICE_STATUS_TIMEOUT_MS);
+      try {
+        const detail = await readConversationChanges(sessionId, { signal: controller.signal, intakes: [turnId] });
+        if (!owed() || conversationViewGeneration !== view) return;
+        const intakes = detail.voice_intakes || [];
+        const inProgress = intakes.some((intake) => intake?.status === "processing");
+        reconcileCanonicalVoiceTurns((detail.turns || []).filter(
+          (turn) => !inProgress || turn?.role !== "assistant" || spokenTurnAudio(turn),
+        ));
+        reconcileDurableVoiceIntakeHistory(intakes);
+        if (!inProgress) return;
+        misses = 0;
+      } catch (_) {
+        misses += 1;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    readForReplyWithoutChannel(turnId, sessionId, notice, misses);
+  }, Math.min(DURABLE_VOICE_RECONCILE_MAX_MS, DURABLE_VOICE_RECONCILE_INTERVAL_MS * 2 ** misses));
+}
+
+// Back to dots: the turn is being asked after again.
+function waitForDurableVoiceAgain(turnId, pending) {
+  // Told, and taken back: a whole patience again.
+  if (pending.toldAt != null) pending.processingReportedAt = performance.now();
+  pending.misses = 0;
+  pending.toldAt = null;
+  const { bubble } = pending;
+  if (!bubble?.isConnected || bubble.dataset.voiceRetryable !== "true") return;
+  delete bubble.dataset.voiceRetryable;
+  setVoiceStatus(bubble, "voiceMessageStillProcessing");
+  bubble.dataset.voiceProcessing = "true";
+  bubble.dataset.voicePending = "true";
+  scheduleDurableVoiceReconciliation(turnId, pending);
+}
+
 function markDurableVoiceRetryable(turnId) {
   const pending = pendingDurableAudioTurns.get(turnId);
   if (!pending || pending.status) return;
-  if (pending.manualRetry) {
-    scheduleDurableVoiceReconciliation(turnId, pending);
-    return;
-  }
   const bubble = pending?.bubble;
   if (!bubble?.isConnected) return;
+  pending.toldAt ??= performance.now();
   clearTimeout(pending.statusTimer);
-  clearTimeout(pending.deadlineTimer);
   pending.statusTimer = null;
-  pending.deadlineTimer = null;
   // Repainting an unchanged bubble re-announces it and drops focus on its button.
   if (bubble.dataset.voiceRetryable === "true" && bubble.querySelector("button.voice-unsent-send")) {
     scheduleDurableVoiceReconciliation(turnId, pending);
@@ -668,7 +806,14 @@ function waitingAudioTurnBubble(turnId) {
   if (typeof turnId !== "string" || !turnId) return null;
   return chat.querySelector(
     `.msg.user[data-client-turn-id="${CSS.escape(turnId)}"]:not([data-turn-id])`,
-  );
+  ) ?? recoveringMessage(turnId);
+}
+
+// The dots of a message being heard again, for as long as none of its words are here.
+function recoveringMessage(turnId) {
+  const id = CSS.escape(turnId);
+  return chat.querySelector(`.msg.user[data-client-turn-id="${id}"]`) ? null
+    : chat.querySelector(`.msg.user[data-voice-recovery="${id}"]`);
 }
 
 function settleDurableAudioTranscript(turnId, sessionId) {
@@ -687,9 +832,9 @@ function settleDurableAudioTranscript(turnId, sessionId) {
     return settled;
   }
   if (pending.sessionId && sessionId && pending.sessionId !== sessionId) return settled;
-  if (pending.manualRetry) return settled;  // Existing words do not settle the new attempt.
+  // Existing words do not settle the new attempt.
+  if (pending.manualRetry && !recoveringMessage(turnId)) return settled;
   clearTimeout(pending.statusTimer);
-  clearTimeout(pending.deadlineTimer);
   pending.bubble?.remove();
   pendingDurableAudioTurns.delete(turnId);
   if (!durableVoiceNotices.has(turnId)) forgetAudioTurnFirstRender(turnId);
@@ -700,13 +845,20 @@ function settleDurableAudioTranscript(turnId, sessionId) {
 // carries only some of them, and a bubble is placed against all of them.
 const voiceIntakeOrdinals = new Map();
 
+// The first message that was said after this one. A stored one without a place was typed.
+function laterThan(intake) {
+  return [...chat.querySelectorAll("[data-client-turn-id]")].find((element) => {
+    const { clientTurnId, turnId } = element.dataset;
+    return (voiceIntakeOrdinals.get(clientTurnId) ?? (turnId ? -Infinity : Infinity)) > Number(intake.ordinal);
+  });
+}
+
 function reconcileDurableVoiceIntakeHistory(intakes) {
   for (const intake of intakes) {
     if (typeof intake?.turn_id !== "string") continue;
     voiceIntakeOrdinals.set(intake.turn_id, Number(intake.ordinal));
     if (intake.status !== "processing") conversationReads?.inProgress.delete(intake.turn_id);
   }
-  const ordinals = voiceIntakeOrdinals;
   for (const intake of intakes) {
     if (!observeVoiceIntakeRevision(intake)) continue;
     const turnId = intake.turn_id;
@@ -741,6 +893,7 @@ function reconcileDurableVoiceIntakeHistory(intakes) {
       clearVoiceRetryAttempt(turnId);
     }
     removeVoiceRecovery(turnId);
+    if (status !== "processing") endVoiceRecovery(turnId);
     // The stored message, or the live one whose words already arrived ahead of
     // its stored id: a snapshot taken before the words must not stand a
     // placeholder beside them.
@@ -761,7 +914,6 @@ function reconcileDurableVoiceIntakeHistory(intakes) {
       const pending = pendingDurableAudioTurns.get(turnId);
       if (pending) {
         clearTimeout(pending.statusTimer);
-        clearTimeout(pending.deadlineTimer);
         pending.bubble?.remove();
         pendingDurableAudioTurns.delete(turnId);
       }
@@ -778,7 +930,6 @@ function reconcileDurableVoiceIntakeHistory(intakes) {
       const pending = pendingDurableAudioTurns.get(turnId);
       if (pending) {
         clearTimeout(pending.statusTimer);
-        clearTimeout(pending.deadlineTimer);
         if (pending.bubble !== canonical) pending.bubble?.remove();
         pendingDurableAudioTurns.delete(turnId);
       }
@@ -801,7 +952,7 @@ function reconcileDurableVoiceIntakeHistory(intakes) {
         chat.appendChild(bubble);
         pending = pending || {
           bubble: null, sessionId: intake.session_id || null,
-          statusTimer: null, deadlineTimer: null,
+          statusTimer: null,
         };
         pending.bubble = bubble;
         pendingDurableAudioTurns.set(turnId, pending);
@@ -810,39 +961,36 @@ function reconcileDurableVoiceIntakeHistory(intakes) {
       if (pending.status !== status) {
         settleDurableAudioOutcome(turnId, intake.session_id, status);
       }
-      const later = [...chat.querySelectorAll("[data-client-turn-id]")].find(
-        (element) => (ordinals.get(element.dataset.clientTurnId) ?? Infinity)
-          > Number(intake.ordinal),
-      );
+      const later = laterThan(intake);
       if (later && pending.bubble !== later) later.before(pending.bubble);
       continue;
     }
     let pending = pendingDurableAudioTurns.get(turnId);
     if (!pending || !pending.bubble) {
-      const bubble = document.createElement("div");
+      // One this page still thought it had to deliver: the server took it, its answer got lost.
+      const waiting = typeof waitingAudioTurnBubbles !== "undefined" ? waitingAudioTurnBubbles.get(turnId) : null;
+      if (waiting) waitingAudioTurnBubbles.delete(turnId);
+      const bubble = waiting?.bubble ?? document.createElement("div");
       bubble.className = "msg user";
       bubble.dataset.clientTurnId = turnId;
       bubble.dataset.voicePending = "true";
       bubble.dataset.voiceTranscribing = "true";
       setVoiceStatus(bubble, "voiceMessageTranscribing");
-      chat.appendChild(bubble);
+      if (!bubble.isConnected) chat.appendChild(bubble);
       pending = pending || {
         bubble: null, sessionId: intake.session_id || null,
-        statusTimer: null, deadlineTimer: null, pendingSince: drawnSince,
+        statusTimer: null, pendingSince: drawnSince ?? waiting?.pendingSince,
       };
       pending.bubble = bubble;
       pendingDurableAudioTurns.set(turnId, pending);
     } else if (pending.bubble && !pending.bubble.isConnected) {
       chat.appendChild(pending.bubble);
     }
-    pending.statusReadOwed = true;
+    waitForDurableVoiceAgain(turnId, pending);
     scheduleDurableVoiceResolution(
       turnId, pending, intake.accepted_at, intake.age_ms,
     );
-    const later = [...chat.querySelectorAll("[data-client-turn-id]")].find(
-      (element) => (ordinals.get(element.dataset.clientTurnId) ?? Infinity)
-        > Number(intake.ordinal),
-    );
+    const later = laterThan(intake);
     if (later && pending.bubble !== later) later.before(pending.bubble);
   }
 }
@@ -987,7 +1135,9 @@ function handleDurableAssistantMessage(msg, dataChannel) {
   }
   if (msg.type === "retry_reply_status" && msg.session_id === openSessionId
       && Number.isSafeInteger(msg.failed_turn_id)) {
-    chat.querySelector(`[data-retry-reply="${msg.failed_turn_id}"]`)?.remove();
+    const retry = chat.querySelector(`[data-retry-reply="${msg.failed_turn_id}"]`);
+    if (retry && msg.status === "accepted") retry.closest(".msg").hidden = true;
+    retry?.remove();
   }
   if (msg.type === "transcript" && msg.role === "user" && msg.text) {
     window.Sessions?.openingTurn(msg.session_id || openSessionId, msg.text);
@@ -1158,6 +1308,7 @@ async function loadOlderTranscript() {
     && page.account === window.TherapyAccountGate?.accountId
     && (!window.TherapyAccountGate?.ownerGeneration || page.generation === window.TherapyAccountGate.ownerGeneration);
   if (!current()) return;
+  page.patience ??= Reconnect.patience();
   page.loading = true;
   try {
     const detail = await fetchTranscriptTail(`/api/sessions/${encodeURIComponent(page.sessionId)}?before=${page.before}`,
@@ -1174,10 +1325,11 @@ async function loadOlderTranscript() {
       page.before = detail.older_before;
     } else olderTranscriptPage = null;
     returnToReadingPlace(place);
+    page.patience.stop();
   } catch (error) {
-    if (current() && error.name !== "AbortError") {
-      Toast.show({ message: I18n.t("connectionFailed"), duration: 4000 });
-    }
+    if (!current() || error.name === "AbortError") return;
+    const told = !Reconnect.mayPass(error) || page.patience.failed(() => { void loadOlderTranscript(); });
+    if (told) Toast.show({ message: I18n.t("connectionFailed"), duration: 4000, noticeKey: "connection-failed" });
   } finally {
     page.loading = false;
   }

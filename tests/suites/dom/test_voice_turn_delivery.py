@@ -158,28 +158,29 @@ def test_a_held_turn_rides_a_peer_that_is_still_connecting(app: AppHarness) -> N
 
 
 @pytest.mark.fake_clock
-def test_an_undelivered_turn_is_reported_within_a_bounded_time(
+def test_a_turn_no_channel_takes_waits_in_dots_until_the_outage_is_told(
     app: AppHarness,
 ) -> None:
-    """A turn that never reached the wire ends as a named failure, not limbo.
+    """A turn that never reached the wire is not limbo, and not a failure of its own either.
 
-    The turn machine sat in "sending" for four minutes in the field. Sending is
-    a promise with a horizon: when the queue has not drained after the client's
-    own recovery budget, the turn fails as undelivered and the retry affordance
-    appears where the failure is explained.
+    The turn machine sat in "sending" for four minutes in the field, with no word.
+    The app keeps trying meanwhile; the message shows its dots, nothing beside it
+    asks me to say it again, and what is wrong is told once, by the banner.
     """
     _connected_without_a_channel(app)
 
     _hold_a_turn_into_the_void(app)
 
-    for _ in range(25):
-        app.fast_forward(1)
-    app.page.wait_for_function("() => window.Turn.state === 'failed'", timeout=4000)
-    turn = app.turn
-    assert turn == {"state": "failed", "reason": "not_delivered"}
-    assert app.page.evaluate(
-        "() => document.getElementById('turn-status').textContent",
-    ), "the failure has no copy where the owner is looking"
+    app.let_attempts_run(60)
+    assert _pending_bubbles(app) >= 1, "the waiting message lost its place on screen"
+    assert not app.banner_visible, "a minute of trying was told as an outage"
+    assert app.page.evaluate("() => document.getElementById('turn-status').textContent") == ""
+
+    app.exhaust_recovery()
+
+    assert app.banner_visible, "nobody ever said what was wrong"
+    assert _pending_bubbles(app) >= 1
+    assert app.page.evaluate("() => document.getElementById('turn-status').textContent") == ""
 
 
 @pytest.mark.fake_clock

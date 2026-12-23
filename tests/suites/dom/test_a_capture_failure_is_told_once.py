@@ -66,7 +66,7 @@ def _banner(app: AppHarness) -> dict[str, object]:
         "dict[str, object]",
         app.page.evaluate("""() => ({
             status: document.getElementById('turn-status').textContent,
-            retry: !document.getElementById('turn-retry').hidden,
+            retry: Boolean(document.querySelector('.turn-banner button')),
         })"""),
     )
 

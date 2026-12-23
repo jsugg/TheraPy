@@ -9972,6 +9972,7 @@ def _record_reconnect_failure(
 ) -> tuple[int, str] | None:
     """Insert a visible settlement separately from the canonical answer relation."""
     text = {
+        "es": "No se pudo procesar tu pregunta.",
         "pt": "Sua pergunta não pôde ser processada.",
         "ru": "Не удалось обработать ваш вопрос.",
     }.get(language, "Your question couldn't be processed.")

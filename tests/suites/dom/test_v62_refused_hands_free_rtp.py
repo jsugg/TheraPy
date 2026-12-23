@@ -114,12 +114,11 @@ def _fill_recovery_slots(app: AppHarness) -> _UnavailableServer:
 def _slots_are_full(app: AppHarness, server: _UnavailableServer) -> None:
     app.page.wait_for_function("() => captureRecoveryStore.items().length === 16")
     assert app.page.evaluate("unresolvedAudioTurnCount()") == 16
-    every = {f"capacity-{i}" for i in range(16)}
     for _ in range(50):
-        if set(server.posted) == every:
+        if server.posted:
             break
         app.page.wait_for_timeout(100)
-    assert set(server.posted) == every, "a kept released turn was never offered to the server"
+    assert set(server.posted) == {"capacity-0"}, "one conversation's kept turns go one at a time, the first one first"
 
 
 def _free_a_slot(app: AppHarness, server: _UnavailableServer) -> None:
