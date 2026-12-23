@@ -283,7 +283,8 @@ def _said_by_the_app(conversation: _Conversation, *, offline: bool = False) -> l
             banner = ""
         notices = {
             name: value for name, value in (
-                ("banner", banner), ("turn", frame["turn"]), ("microphone", frame["microphone"]),
+                ("banner", banner), ("turn", frame["turn"] if frame["turn"] != "Starting microphone…" else ""),
+                ("microphone", frame["microphone"]),
                 ("toast", frame["toast"]), ("buttons", buttons),
                 ("words", [row["text"] for row in frame["chat"] if row["text"].startswith("Voice message")]),
             ) if value
