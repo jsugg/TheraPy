@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
 
@@ -50,9 +51,15 @@ jobs:
         id: changes
         env:
           EVENT_NAME: ${{ github.event_name }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ "${PR_DRAFT}" = "true" ]; then
+            echo "Draft PR: skipping heavy test shards; static checks only."
+            echo "run_tests=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
           if [ "${EVENT_NAME}" = "pull_request" ]; then
             BASE_SHA="${PR_BASE_SHA}"
             DIFF_MODE="three-dot"
