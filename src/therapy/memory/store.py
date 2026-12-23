@@ -778,6 +778,18 @@ _RESUME_MEMBERSHIP = f"""(
         WHERE voice_intake.session_id = sessions.id AND {_VIABLE_VOICE_INTAKE_PREDICATE}
     )
 )"""
+#: The person said something in it after they last asked for a new conversation.
+_SPOKEN_IN_SINCE = f"""(
+    EXISTS (
+        SELECT 1 FROM turns
+        WHERE turns.session_id = sessions.id AND role = 'user' AND ts > :last_new
+    )
+    OR EXISTS (
+        SELECT 1 FROM voice_intake
+        WHERE voice_intake.session_id = sessions.id AND created_at > :last_new
+          AND {_VIABLE_VOICE_INTAKE_PREDICATE}
+    )
+)"""
 #: Accepted voice work the intake scheduler takes up, every unfinished state: a
 #: recording to decode, a recognition with no reply, a voice reply with no voice, and
 #: a voice reply published before its intake's completion (a legacy split, which the
@@ -1409,6 +1421,62 @@ def _row_dict(row: sqlite3.Row) -> RowDict:
 def resume_window_secs() -> float:
     """How long after its last activity a session is still resumable."""
     return float(os.environ.get("THERAPY_RESUME_WINDOW_SECS", "900"))
+
+
+#: `account_preferences` row saying who closed each recent conversation:
+#: `{session id: ["person" | "server", when]}`. Only a closing it names as the
+#: server's is resumed, so one it does not know stays closed. Beside them, when the
+#: person last ended a conversation and last asked for a new one: neither leaves
+#: anything closed before it to come back to.
+_CLOSINGS_KEY: Final = "conversation_closings"
+_LAST_END: Final = "last_end"
+_LAST_NEW: Final = "last_new"
+_CLOSINGS_KEPT_S: Final = 24 * 3600.0
+
+
+def _read_closings(connection: sqlite3.Connection) -> dict[str, tuple[str, str]]:
+    row = connection.execute(
+        "SELECT value FROM account_preferences WHERE key = ?", (_CLOSINGS_KEY,)
+    ).fetchone()
+    if row is None:
+        return {}
+    try:
+        stored = cast(dict[str, list[str]], json.loads(row[0]))
+        return {session: (by, at) for session, (by, at) in stored.items()}
+    except (AttributeError, TypeError, ValueError):
+        return {}
+
+
+def _write_closing_tx(
+    connection: sqlite3.Connection,
+    session_id: str,
+    by: Literal["person", "server"] | None,
+    at: str,
+) -> None:
+    """Record who closed a session, or with None that it is a conversation again."""
+    closings = _read_closings(connection)
+    if by is None and session_id not in closings:
+        return
+    closings.pop(session_id, None)
+    kept_s = max(_CLOSINGS_KEPT_S, resume_window_secs())
+    oldest = (datetime.fromisoformat(at) - timedelta(seconds=kept_s)).isoformat(
+        timespec="microseconds"
+    )
+    closings = {
+        key: value
+        for key, value in closings.items()
+        if value[1] >= oldest or key in {_LAST_END, _LAST_NEW}
+    }
+    if by is not None:
+        closings[session_id] = (by, at)
+    connection.execute(
+        """
+        INSERT INTO account_preferences (key, value, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value, updated_at = excluded.updated_at
+        """,
+        (_CLOSINGS_KEY, json.dumps(closings), at),
+    )
 
 
 #: Long enough to carry a thought, short enough for one line in the history
@@ -4692,7 +4760,7 @@ class MemoryStore:
             lease_g: The lease the finalizer read when it started. Given, the
                 write lands only while the session still carries it: a start
                 that committed since has revoked it (C2 LD20). None for a
-                caller that is not a finalizer.
+                caller that is not a finalizer, whose closing is the person's.
 
         Returns:
             Whether the session was written.
@@ -4707,6 +4775,11 @@ class MemoryStore:
                 ):
                     effective_summary = None
                     suppressed = True
+                now = _utc_now()
+                was_open = connection.execute(
+                    "SELECT 1 FROM sessions WHERE id = ? AND ended_at IS NULL",
+                    (session_id,),
+                ).fetchone() is not None
                 cursor = connection.execute(
                     """
                     UPDATE sessions
@@ -4714,13 +4787,38 @@ class MemoryStore:
                         summary = COALESCE(?, summary)
                     WHERE id = ? AND (? IS NULL OR lease_g = ?)
                     """,
-                    (_utc_now(), effective_summary, session_id, lease_g, lease_g),
+                    (now, effective_summary, session_id, lease_g, lease_g),
                 )
+                if cursor.rowcount > 0:
+                    if lease_g is None:
+                        _write_closing_tx(connection, session_id, "person", now)
+                        _write_closing_tx(connection, _LAST_END, "person", now)
+                    elif was_open and _read_closings(connection).get(
+                        session_id, ("", "")
+                    )[0] != "person":
+                        _write_closing_tx(connection, session_id, "server", now)
                 if cursor.rowcount > 0 and suppressed:
                     record_session_artifact_state_tx(
                         connection, session_id, "summary", "suppressed"
                     )
         return cursor.rowcount > 0
+
+    def record_ended_by_person(
+        self, session_id: str | None, *, for_new: bool = False
+    ) -> None:
+        """The person ended this conversation, or left it for a new one: only they continue it.
+
+        None for one with nothing said in it, or a new one asked for from no other.
+        """
+        now = _utc_now()
+        with self._connect() as connection:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if session_id is not None:
+                    _write_closing_tx(connection, session_id, "person", now)
+                _write_closing_tx(
+                    connection, _LAST_NEW if for_new else _LAST_END, "person", now
+                )
 
     def sessions_needing_artifact_retry(
         self,
@@ -4951,18 +5049,15 @@ class MemoryStore:
             ).fetchall()
         return [str(row[0]) for row in rows]
 
-    def landing_sessions(self) -> tuple[str | None, list[str]]:
-        """Newest open conversation and the two most recent others with content."""
+    def landing_sessions(
+        self, resumable: str | None = None
+    ) -> tuple[str | None, list[str]]:
+        """The conversation to arrive in and the two most recent others with content.
+
+        `resumable`, else the newest open one the person did not end.
+        """
         with self._connect() as connection:
-            active = connection.execute(
-                """
-                SELECT id FROM sessions
-                WHERE ended_at IS NULL AND resume_eligible = 1
-                  AND id NOT IN (SELECT id FROM session_deletions)
-                ORDER BY started_at DESC, rowid DESC LIMIT 1
-                """
-            ).fetchone()
-            current = str(active["id"]) if active is not None else None
+            current = resumable or self._newest_open(connection)
             previous = connection.execute(
                 """
                 SELECT id FROM sessions
@@ -4973,6 +5068,24 @@ class MemoryStore:
                 (current,),
             ).fetchall()
         return current, [str(row["id"]) for row in previous]
+
+    @staticmethod
+    def _newest_open(connection: sqlite3.Connection) -> str | None:
+        closings = _read_closings(connection)
+        ended = [session for session, (by, _) in closings.items() if by == "person"]
+        _, last_new = closings.get(_LAST_NEW, ("", None))
+        row = connection.execute(
+            f"""
+            SELECT id FROM sessions
+            WHERE ended_at IS NULL AND resume_eligible = 1
+              AND id NOT IN (SELECT id FROM session_deletions)
+              AND id NOT IN (SELECT value FROM json_each(:ended))
+              AND (:last_new IS NULL OR {_SPOKEN_IN_SINCE})
+            ORDER BY started_at DESC, rowid DESC LIMIT 1
+            """,  # noqa: S608 - fixed module-level SQL predicate
+            {"ended": json.dumps(ended), "last_new": last_new},
+        ).fetchone()
+        return None if row is None else str(row["id"])
 
     def usual_user_language(self) -> str | None:
         """The language most of the user's recent messages were in."""
@@ -4992,12 +5105,12 @@ class MemoryStore:
     def resume_candidate(
         self, window_secs: float, now: datetime | None = None
     ) -> str | None:
-        """Return the newest recent, unfinalized session with something said in it.
+        """Return the recent session with something said in it that coming back continues.
 
         This backs reconnect-resume: a dropped WebRTC connection should not
-        split one conversation into two sessions. Finalized sessions are
-        deliberately excluded so launch never reopens a conversation the user
-        ended.
+        split one conversation into two sessions, whether or not the server has
+        closed it since. One the person ended is deliberately excluded, so launch
+        never reopens it.
 
         A connectivity probe, a `netcheck` run, or a connect that dropped
         before the user said anything creates an empty session; offering it as
@@ -5012,21 +5125,7 @@ class MemoryStore:
         if now is None:
             now = datetime.now(UTC)
 
-        with self._connect() as connection, (nullcontext() if connection.in_transaction else self.read_snapshot()):
-            session = connection.execute(
-                """
-                SELECT id
-                FROM sessions
-                WHERE ended_at IS NULL AND resume_eligible = 1
-                  AND id NOT IN (SELECT id FROM session_deletions)
-                ORDER BY started_at DESC, rowid DESC
-                LIMIT 1
-                """
-            ).fetchone()
-            if session is None:
-                return None
-
-            session_id = str(session["id"])
+        def last_activity(session_id: str) -> datetime | None:
             turn = connection.execute(
                 """
                 SELECT ts
@@ -5048,11 +5147,42 @@ class MemoryStore:
                 (session_id,),
             ).fetchone()
             stamps = [str(row[0]) for row in (turn, intake) if row is not None]
-            if not stamps:
-                return None
+            return max(map(datetime.fromisoformat, stamps), default=None)
 
-        last_activity = max(datetime.fromisoformat(stamp) for stamp in stamps)
-        if (now - last_activity).total_seconds() <= window_secs:
+        with self._connect() as connection, (nullcontext() if connection.in_transaction else self.read_snapshot()):
+            newest_open = self._newest_open(connection)
+            candidates = [] if newest_open is None else [newest_open]
+            closings = _read_closings(connection)
+            _, last_end = closings.get(_LAST_END, ("", ""))
+            _, last_new = closings.get(_LAST_NEW, ("", None))
+            for session_id, (by, at) in closings.items():
+                if (
+                    by == "server"
+                    and at > last_end
+                    and (now - datetime.fromisoformat(at)).total_seconds() <= window_secs
+                    # Reopened since by a version that keeps no record: not this closing.
+                    and connection.execute(
+                        f"""
+                        SELECT 1 FROM sessions
+                        WHERE id = :id AND ended_at = :at AND resume_eligible = 1
+                          AND id NOT IN (SELECT id FROM session_deletions)
+                          AND (:last_new IS NULL OR {_SPOKEN_IN_SINCE})
+                        """,  # noqa: S608 - fixed module-level SQL predicate
+                        {"id": session_id, "at": at, "last_new": last_new},
+                    ).fetchone()
+                    is not None
+                ):
+                    candidates.append(session_id)
+            active = [
+                (activity, session_id)
+                for session_id in candidates
+                if (activity := last_activity(session_id)) is not None
+            ]
+
+        if not active:
+            return None
+        latest, session_id = max(active)
+        if (now - latest).total_seconds() <= window_secs:
             return session_id
         return None
 
@@ -5263,6 +5393,7 @@ class MemoryStore:
                     """,
                     (session_id,),
                 )
+                _write_closing_tx(connection, session_id, None, _utc_now())
 
     @_traced_storage("memory", "commit_session_lease")
     def commit_session_lease(self, session_id: str, lease_g: int) -> bool:
@@ -5292,6 +5423,8 @@ class MemoryStore:
                     """,
                     (lease_g, session_id, lease_g),
                 )
+                if cursor.rowcount > 0:
+                    _write_closing_tx(connection, session_id, None, _utc_now())
         return cursor.rowcount > 0
 
     def session_lease(self, session_id: str) -> int:

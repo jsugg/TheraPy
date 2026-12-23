@@ -115,3 +115,10 @@ class ReportsSlots(Protocol):
     def closes_session(self, account_id: str, session_id: str) -> bool: ...
 
     def closes_any_session(self) -> bool: ...
+
+
+@runtime_checkable
+class NamesPeerSessions(Protocol):
+    """A gateway that knows which conversation a peer is in."""
+
+    def session_of_peer(self, account_id: str, peer_id: str) -> str | None: ...

@@ -1123,6 +1123,11 @@ class WorkerDispatcher:
             self._state.session_slots(AccountId(account_id), SessionId(session_id))
         )
 
+    def session_of_peer(self, account_id: str, peer_id: str) -> str | None:
+        route = self._state.route(AccountId(account_id), PcId(peer_id))
+        slot = None if route is None else self._state.slot(route.slot)
+        return None if slot is None else slot.session
+
     @contextmanager
     def hosting_lock(self) -> Generator[None]:
         """Serialize off-loop deferral decisions with slot hosting transitions."""

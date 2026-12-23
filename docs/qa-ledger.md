@@ -47,6 +47,12 @@ The repair of "A sound in the room became the person's words" refused every hand
 With Face ID set up on the phone, a computer showed "Unlock with fingerprint or face" although nothing was registered there. Whoever chose a PIN was never offered the reader again, and no menu entry could turn it on or off. In the installed app, signing in again led straight back to the lock, so an account without a PIN never got in on a second device. Every test used one browser as the whole account. In `test_device_unlock.py` a phone and a computer are two browser contexts on one account against the real server: each registers, asks, turns off and changes its mind alone. Repeat with no reader, a refused request, a registration deleted on the device or lost from the page, a second window, an unfocused page, and the keyboard alone. In review, open the account on a device that has never seen it, and count what still works there after every "off", "not now" and deletion.
 
 Synced passkeys reach the other devices of the same person, and an authenticator keeps one per user handle. Registering an existing one fails with the same error as a cancelled request in an installed iPhone app. Each device therefore registers under a handle of its own, and no error is read as "already set up".
+## Coming back after the server closed the conversation
+
+| Defect | Regression check | Review check |
+| --- | --- | --- |
+| Coming back within the resume window showed an empty start screen, and what the person said started a new conversation. The server closes a conversation 5 s after the page left, and a closed one was taken for one the person had ended. | Leave a conversation, let the server close it, and return by a second reload and by a new page, on phone and laptop widths. Require the conversation on screen, the next offer naming it, and a model request holding the earlier turns. Wait the real 5 s once. End it, or start a new one, and require that it stays closed. | When a change gives a stored state a new meaning, list everyone who writes that state. Reload twice with more than 5 s between, not once. |
+
 ## 2026-12-22: "Thanks" changed the language of the conversation
 ## 2026-12-23: An installed app opened with no styles after a deploy
 
