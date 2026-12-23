@@ -4531,6 +4531,31 @@ test('raw retention hole cancellation erases transferred PCM in the existing ret
   await relay.close();
 });
 
+for (const [what, sounding, told] of [['silence',null,'no sound'],['a sound',18,'a kept recording']]) {
+  test(`hiding with ${what} the audio thread had not played yet gives ${told}`,async t=>{
+    const c=nativeRelay(t),relay=c.attach(1);
+    for(let i=0;i<30;i++){
+      const pcm=new Float32Array(160);
+      if(i===sounding)pcm.fill(0.25);
+      await relay.push(16000,pcm,i*10000);await c.advance(10);
+      if(i<16){const chunk=relay.written[i];await relay.render(Float32Array.from(plane(chunk,0)),Float32Array.from(plane(chunk,1)));}
+      if(i===3){
+        const atUs=c.timeOriginUs+40001;
+        c.send({type:'arm',id:'R',mode:'hold',owner:'o',session:'s',pressUs:atUs,deliveredUs:atUs,
+          frameMapping:{...mark('arm',640),sourceEpoch:relay.sourceEpoch}});
+        c.send({type:'promote',id:'R'});c.send({type:'policy',id:'R',granted:true});
+      }
+      if(i===19)c.send({type:'interrupt',atUs:c.timeOriginUs+200001,
+        frameMapping:{...mark('hide',2432),sourceEpoch:relay.sourceEpoch}});
+    }
+    await relay.close();
+    const outcomes=c.effects.filter(e=>['not-recorded','draft','publication'].includes(e.type));
+    assert.deepEqual(outcomes.map(e=>[e.type,e.reason]),
+      [sounding===null ? ['not-recorded','no_sound'] : ['draft','source_ended']]);
+    assert.equal(c.payload.some(x=>x!==0),sounding!==null);
+  });
+}
+
 for (const [where, lost] of [['before its onset',4],['after its onset',8],['at its end',14]]) {
   test(`raw retention hole ${where} leaves no cut in a hands-free message`,async t=>{
     const c=nativeRelay(t),relay=c.attach(1),pcm=rawSignal(24*160);
