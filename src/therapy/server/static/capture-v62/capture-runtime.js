@@ -1,6 +1,7 @@
 import {CaptureGraph} from "./capture-graph.js";
 import {OrderedDispatch} from "./ordered-dispatch.js";
 import {pcmDigest} from "./capture-pcm.js";
+import {wasReleased} from "./recovery-store.js";
 
 export const SMART_TURN_TIMEOUT_MS = 950;
 
@@ -43,6 +44,7 @@ export class CaptureRuntime {
   #graphs = new Set();
   #jobs = new Map();
   #cardGraphs = new Map();
+  #handedOver = new Set();
   #combined = new Map();
   #earlyReceipts = new Map();
   #resolutionBudgetMs;
@@ -74,6 +76,7 @@ export class CaptureRuntime {
       for (const id of this.#cardGraphs.keys()) {
         if (store.wasDiscarded(id)) this.#releaseCard(id);
       }
+      this.#settleHandedOver();
       if (store.storageState === "lost") {
         this.#dispatch.fenceAutomatic();
         for (const {effect, graph} of this.#jobs.values()) graph.retainPublication(effect);
@@ -369,7 +372,9 @@ export class CaptureRuntime {
           if (kept) this.#cardGraphs.set(effect.id, graph);
           else graph.releaseCard(effect.id);
         }
-        this.#omit(effect.ids ?? [effect.id]);
+        const ids = effect.ids ?? [effect.id];
+        if (kept && wasReleased({effect})) this.#handOver(ids);
+        else this.#omit(ids);
         break;
       }
       case "discarded":
@@ -405,6 +410,25 @@ export class CaptureRuntime {
   #releaseCard(id) {
     const graph = this.#cardGraphs.get(id);
     if (this.#cardGraphs.delete(id)) graph.releaseCard(id);
+  }
+
+  #handOver(ids) {
+    for (const id of ids) {
+      this.#jobs.delete(id);
+      if (this.#dispatch.handOver(id)) this.#handedOver.add(id);
+      else this.#dispatch.omit(id);
+    }
+  }
+
+  // Delivered, or let go: nothing waits behind it any more.
+  #settleHandedOver() {
+    if (!this.#handedOver.size) return;
+    const kept = new Set(this.#store.items().flatMap(({record}) => record.ids));
+    for (const id of this.#handedOver) {
+      if (kept.has(id)) continue;
+      this.#handedOver.delete(id);
+      this.#dispatch.omit(id);
+    }
   }
 
   #omit(ids) {

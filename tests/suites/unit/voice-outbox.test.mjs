@@ -116,3 +116,65 @@ test("suspending the outbox aborts an in-flight upload and keeps its publication
     outbox.close();
   }
 });
+
+function kept(post, messages) {
+  const listeners = new Set();
+  const records = messages.map(({id, session = "conversation-a", createdAt}) => ({
+    record: {...draft({id}), session, createdAt, ids: [id], effect: draft({id})}, durable: true,
+  }));
+  const store = {
+    storageState: "durable",
+    subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener); },
+    items: () => records,
+    prepareDelivery: async (id, session) => ({...draft({id}), session, turnId: id}),
+    discard: id => {
+      records.splice(records.findIndex(({record}) => record.id === id), 1);
+      for (const listener of listeners) listener();
+    },
+  };
+  return new VoiceOutbox({store, route: () => ({}), accountId: () => "acct_a", post});
+}
+
+test("two messages kept through an outage arrive in the order they were spoken", async () => {
+  // Uploaded together, the shorter second one overtook the first and was answered before it.
+  let away = true;
+  const arrived = [];
+  let uploading = 0;
+  const outbox = kept(async ({id}) => {
+    if (away) return "retry";
+    assert.equal(++uploading, 1, "two messages of one conversation were on their way at once");
+    for (let turn = 0; turn < (id === "first" ? 5 : 1); turn++) await tick();
+    uploading--;
+    arrived.push(id);
+    return "accepted";
+  }, [{id: "second", createdAt: 2}, {id: "first", createdAt: 1}]);
+  try {
+    await tick();
+    away = false;
+    outbox.retryNow();
+    for (let turn = 0; turn < 20; turn++) await tick();
+    assert.deepEqual(arrived, ["first", "second"]);
+  } finally {
+    outbox.close();
+  }
+});
+
+test("a message the server will not have now holds up neither the next one nor another conversation", async () => {
+  const arrived = [];
+  const outbox = kept(async ({id}) => {
+    if (id === "refused") return "refused";
+    if (id === "unreached") return "retry";
+    arrived.push(id);
+    return "accepted";
+  }, [
+    {id: "refused", createdAt: 1}, {id: "after", createdAt: 2},
+    {id: "unreached", session: "conversation-b", createdAt: 1}, {id: "behind", session: "conversation-b", createdAt: 2},
+    {id: "elsewhere", session: "conversation-c", createdAt: 3},
+  ]);
+  try {
+    for (let turn = 0; turn < 10; turn++) await tick();
+    assert.deepEqual(arrived.sort(), ["after", "elsewhere"]);
+  } finally {
+    outbox.close();
+  }
+});

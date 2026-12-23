@@ -8189,6 +8189,7 @@ async function connect(
       if (pc !== connection || channel !== dataChannel) return;
       controlReadyAdvertised = true;
       if (!channelAwaitsItsName(dataChannel)) Reconnect.stop();
+      voiceOutbox?.retryNow();
       setStatus("listening", "listening");
     };
 
@@ -12328,13 +12329,16 @@ function knownLegacyPublications(ready) {
 }
 
 // A kept recording, posted to its own conversation: "accepted" once the server holds it,
-// "gone" when it never will (deleted conversation, conflicting, invalid or oversized audio).
+// "gone" when it never will (deleted conversation, conflicting, invalid or oversized audio),
+// "refused" when it will not now, "retry" when no server, or only a starting or locked one,
+// was there to say.
 async function postKeptRecording(intent) {
   try {
     const response = await uploadVoiceTurn(intent);
     if (!response) return "retry";
     if (response.ok) return "accepted";
-    return [409, 410, 412, 413, 422].includes(response.status) ? "gone" : "retry";
+    if ([409, 410, 412, 413, 422].includes(response.status)) return "gone";
+    return [401, 423, 429, 502, 503, 504].includes(response.status) ? "retry" : "refused";
   } catch {
     return "retry";
   }
@@ -12430,7 +12434,10 @@ function keptRecordingSettled({id, session, outcome, captureMode}) {
   } else {
     waiting?.bubble?.remove();
   }
-  if (outcome === "accepted" && session === openSessionId && !peerConnectionId) void readConversation(session);
+  if (outcome !== "accepted" || session !== openSessionId || peerConnectionId) return;
+  // No channel to bring its words: they are read into the transcript as it stands.
+  if (pendingDurableAudioTurns.has(id)) void refreshDurableVoiceStatus(id);
+  else void readConversation(session);
 }
 
 function initializeCaptureRuntime() {

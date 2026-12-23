@@ -9,6 +9,9 @@ const MAX_AUTO_REPLAYS = 8;
 const REPLAY_AGE_MS = 24 * 60 * 60 * 1000;
 // A channel whose send buffer has not shrunk for this long is stalled, not slow.
 const DRAIN_STALL_MS = 10_000;
+// A post says nothing of how far it is: it is slow, not stuck, for as long as the slowest
+// phone measured (21 KB/s) would take.
+const SLOWEST_POST_BYTES_PER_MS = 20;
 
 function validIntent(intent) {
   return typeof intent?.id === "string" && typeof intent.owner === "string"
@@ -277,7 +280,7 @@ export class OrderedDispatch {
     if (!row?.intent || (!manual && (row.intent.manualOnly || row.failed))
       || (!this.#automatic && !row.intent.explicit && !manual)
       || this.#slot?.row === row && this.#slot.phase === "pcm"
-      || !manual && (row.posting || this.draining(id))) return false;
+      || !manual && this.draining(id)) return false;
     // Send again while the post hangs: the channel carries it instead.
     this.#abortPost(row);
     if (manual && row.failed) {
@@ -340,6 +343,17 @@ export class OrderedDispatch {
     return Boolean(row && (this.#hasPrior(row) || active?.ordinal < row.ordinal));
   }
 
+  // Kept unpublished, a released turn goes out by another way: what was said after it still
+  // waits for it here.
+  handOver(id) {
+    const row = this.#rows.get(id);
+    if (!row || row.intent) return false;
+    row.live = false;
+    row.handedOver = true;
+    this.pump();
+    return true;
+  }
+
   // This path is for a ledger disposition with positively no published PCM.
   omit(id, {unattemptedExplicit = false} = {}) {
     const row = this.#rows.get(id);
@@ -389,11 +403,15 @@ export class OrderedDispatch {
     return true;
   }
 
-  // Its `end` is still in the open channel's send buffer and that buffer is still shrinking: no
-  // answer is owed yet.
+  // Its `end` is still in the open channel's send buffer and that buffer is still shrinking, or
+  // its post is still going out: no answer is owed yet.
   draining(id) {
     const peer = this.#peer;
-    const attempt = this.#rows.get(id)?.attempts.get(peer?.lease);
+    const row = this.#rows.get(id);
+    if (row?.posting) {
+      return this.#now() - row.postedAt < DRAIN_STALL_MS + row.intent.pcm.byteLength / SLOWEST_POST_BYTES_PER_MS;
+    }
+    const attempt = row?.attempts.get(peer?.lease);
     if (!attempt?.ended || peer.channel.readyState !== "open") return false;
     const buffered = peer.channel.bufferedAmount || 0;
     if (buffered <= this.#queued - attempt.queued) return false;
@@ -506,6 +524,7 @@ export class OrderedDispatch {
     const {row} = slot;
     this.#attempt(row, pinned);
     row.posting = true;
+    row.postedAt = this.#now();
     this.#onState({type: "completed-end", id: row.id, session: row.session, lease: slot.lease, posted: true});
     const {id, session, pcm, persona, accountId} = row.intent;
     const abort = new AbortController();
@@ -577,7 +596,7 @@ export class OrderedDispatch {
         continue;
       }
       if (slot) {
-        if (slot.row.settled || replay && replay !== slot.row) {
+        if (slot.row.settled || slot.row.handedOver || replay && replay !== slot.row) {
           if (this.#send(frame(slot.row, "end", 1), slot.lease)) {
             slot.phase = "awaiting-empty";
             slot.waitedFor = replay?.id;
@@ -591,7 +610,7 @@ export class OrderedDispatch {
         if (!this.#open(replay)) return;
         continue;
       }
-      const next = rows.find(row => !row.intent && this.#eligible(row)
+      const next = rows.find(row => !row.intent && !row.handedOver && this.#eligible(row)
         && (!row.legacy || !row.attempts.size));
       if (this.#automatic && next?.live) this.#open(next);
       return;

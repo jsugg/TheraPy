@@ -6,7 +6,8 @@ const RETRY_MAX_MS = 60_000;
 const NAME_WAIT_MS = 25_000;
 
 // Voice messages the page kept instead of sending: one the owner released goes to its own
-// conversation by itself, retried until the server answers; anything else is let go.
+// conversation by itself, retried until the server answers; anything else is let go. Those of
+// one conversation go one at a time, in the order they were spoken.
 // Nothing here asks the owner anything.
 export class VoiceOutbox {
   #store;
@@ -19,11 +20,14 @@ export class VoiceOutbox {
   #uploads = new AbortController();
   #busy = new Set();
   #done = new Set();
+  // Refused for a reason of their own: retried, but nothing waits behind them.
+  #refused = new Set();
   #waits = new Map();
   #unsubscribe;
   #closed = false;
 
-  // `post(intent)` answers "accepted", "gone" or "retry". `accountId()` returns null
+  // `post(intent)` answers "accepted", "gone", "retry" when no server took it, or "refused"
+  // when one would not have it now. `accountId()` returns null
   // for a local installation and undefined until the signed-in account is known.
   constructor({store, route, post, settled = () => {}, newSession = () => crypto.randomUUID().replaceAll("-", ""),
     publications = async () => [], accountId = () => null}) {
@@ -55,21 +59,28 @@ export class VoiceOutbox {
     const {signal} = this.#uploads;
     const current = () => !signal.aborted && this.#accountId() === accountId;
     const belongs = recording => (recording.accountId ?? null) === accountId;
-    // Only once saved, or where nothing can be saved: the store pins only what it holds.
-    const memory = ["never-opened", "lost"].includes(this.#store.storageState);
-    for (const {record, durable, sending} of this.#store.items()) {
-      if (belongs(record) && !sending && (durable || memory)) {
-        this.#start(`record:${record.id}`, () => this.#sendRecord(record, current, signal));
-      }
-    }
-    void this.#publications().then(publications => {
+    void this.#publications().catch(() => []).then(publications => {
       if (!current()) return;
-      for (const publication of publications ?? []) {
-        if (belongs(publication)) {
-          this.#start(`publication:${publication.id}`, () => this.#sendPublication(publication, current, signal));
-        }
+      const kept = (publications ?? []).filter(belongs).map(publication => ({
+        key: `publication:${publication.id}`, message: publication, ready: true,
+        send: () => this.#sendPublication(publication, current, signal),
+      }));
+      // Only once saved, or where nothing can be saved: the store pins only what it holds.
+      const memory = ["never-opened", "lost"].includes(this.#store.storageState);
+      for (const {record, durable, sending} of this.#store.items()) {
+        if (belongs(record)) kept.push({
+          key: `record:${record.id}`, message: record, ready: !sending && (durable || memory),
+          send: () => this.#sendRecord(record, current, signal),
+        });
       }
-    }, () => {});
+      const waitedFor = new Set();
+      for (const {key, message, ready, send} of kept.sort((a, b) => a.message.createdAt - b.message.createdAt)) {
+        const conversation = message.intent?.session ?? message.session ?? message.owner;
+        if (waitedFor.has(conversation)) continue;
+        if (ready) this.#start(key, send);
+        if (!this.#done.has(key) && !this.#refused.has(key)) waitedFor.add(conversation);
+      }
+    });
   }
 
   #start(key, send) {
@@ -77,12 +88,13 @@ export class VoiceOutbox {
     this.#busy.add(key);
     void send().then(outcome => {
       this.#busy.delete(key);
-      if (outcome === "retry") this.#wait(key);
-      else if (outcome === "later") this.pump();
+      if (outcome === "refused") this.#refused.add(key);
+      if (outcome === "retry" || outcome === "refused") this.#wait(key);
       else {
         this.#waits.delete(key);
         if (outcome === "done") this.#done.add(key);
       }
+      if (outcome !== "retry") this.pump();
     }, () => {
       this.#busy.delete(key);
       this.#wait(key);
@@ -135,7 +147,7 @@ export class VoiceOutbox {
     const {turnId, session, pcm, persona, accountId, onset} = intent;
     const outcome = await this.#post({id: turnId, session, pcm, persona, accountId, onset, signal});
     if (!current()) return "later";
-    if (outcome === "retry") return "retry";
+    if (outcome === "retry" || outcome === "refused") return outcome;
     this.#store.discard(id);
     this.#settled({id: intent.turnId, session: intent.session, outcome, captureMode: intent.captureMode});
     return "done";
@@ -144,7 +156,7 @@ export class VoiceOutbox {
   async #sendPublication(publication, current, signal) {
     const outcome = await this.#post({...publication, signal});
     if (!current()) return "later";
-    if (outcome === "retry") return "retry";
+    if (outcome === "retry" || outcome === "refused") return outcome;
     await publication.settle(outcome);
     this.#settled({id: publication.id, session: publication.session, outcome,
       captureMode: publication.captureMode});
