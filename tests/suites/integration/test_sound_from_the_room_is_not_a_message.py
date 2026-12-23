@@ -14,7 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
@@ -177,9 +177,8 @@ def test_what_unsure_means_for_whisper(
         SimpleNamespace(text=WORDS["en"], no_speech_prob=no_speech, avg_logprob=logprob, compression_ratio=1.0)
         for no_speech, logprob in scores
     ]
-    model = SimpleNamespace(transcribe=lambda *_, **__: (
-        segments, SimpleNamespace(language="en", language_probability=0.95),
-    ))
+    model = Mock()
+    model.transcribe.return_value = (segments, SimpleNamespace(language="en", language_probability=0.95))
     decoded = pipeline._transcribe_utterance(  # pyright: ignore[reportPrivateUsage]
         cast("pipeline.WhisperModel", model), np.zeros(16_000, dtype=np.float32), None, 0.4,
     )
