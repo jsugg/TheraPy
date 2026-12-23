@@ -255,7 +255,7 @@ def test_ac5_settlement_timeout_fails_for_the_placeholder(
         None,
         None,
         None,
-        PlaywrightTimeoutError("Page.wait_for_function: Timeout 174321ms exceeded."),
+        PlaywrightTimeoutError("Page.wait_for_function: Timeout 284321ms exceeded."),
     ]
 
     with pytest.raises(AssertionError, match="a placeholder outlived the budget") as failure:
@@ -263,7 +263,7 @@ def test_ac5_settlement_timeout_fails_for_the_placeholder(
             cast("Page", page), "http://localhost", strand_transport=True
         )
 
-    assert page.wait_for_function.call_args.kwargs == {"arg": 176_000, "timeout": 174_321}
+    assert page.wait_for_function.call_args.kwargs == {"arg": 286_000, "timeout": 284_321}
     evidence = capsys.readouterr().out
     assert '"settled_after_pending_ms": null' in evidence
     node = apply_mutation.BY_KEY["AC-5"].carrier
