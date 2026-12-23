@@ -153,11 +153,5 @@ def open_installed(context: BrowserContext, origin: Origin, width: int = 390) ->
     page.set_viewport_size({"width": width, "height": 844})
     page.on("domcontentloaded", lambda shown: origin.documents.append(shown.url))
     page.goto(origin.url + "?launch=installed")
-    expect(page.locator("#therapy-lock")).to_be_visible()
+    expect(page.locator("#therapy-lock" if origin.locked else "#mic")).to_be_visible()
     return page
-
-
-def unlock(page: Page) -> None:
-    page.locator("#therapy-lock-pin input").fill("1234")
-    page.locator("#therapy-lock-pin input").press("Enter")
-    expect(page.locator("#mic")).to_be_visible()

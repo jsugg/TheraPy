@@ -25,7 +25,6 @@ from tests.suites.dom.harness import ORIGIN, AppHarness, wait_for_client
 from tests.suites.dom.installed_origin import (
     Origin,
     open_installed,
-    unlock,
 )
 from tests.suites.dom.installed_origin import origin as origin
 from tests.suites.dom.installed_origin import phone as phone
@@ -384,7 +383,6 @@ def test_the_installed_app_shows_the_chosen_animal_offline(
 ) -> None:
     phone.clock.set_fixed_time(datetime(2026, 12, day, 12))
     page = open_installed(phone, origin)
-    unlock(page)
     wait_for_client(page)
     # The server has none of these pictures any more: they can only come from the installed app.
     first, second = (
