@@ -126,6 +126,7 @@ def test_what_was_said_before_it_was_pulled_out_is_not_lost_without_a_word(app: 
     app.page.wait_for_timeout(600)
     release(app)
 
+    told, sent = False, list[list[int]]()
     for _ in range(80):
         told = app.page.locator("#microphone-notice strong").count() > 0
         sent = [samples for samples in _sent(app, deliveries) if -1 in samples]
@@ -148,4 +149,5 @@ def test_with_no_microphone_left_the_person_is_told(app: AppHarness) -> None:
 
     app.page.evaluate("() => { window.__noMicrophoneLeft = true; __unplug(); }")
 
-    expect(app.page.locator("#microphone-notice-text")).to_contain_text("No microphone was found.", timeout=8000)
+    expect(app.page.locator("#microphone-notice[data-cause=microphone_unavailable] strong")).to_be_visible(timeout=8000)
+    expect(app.page.locator("#microphone-retry")).to_be_visible()

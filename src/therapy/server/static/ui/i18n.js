@@ -80,9 +80,6 @@
       microphoneUnavailableHelp: "Another app may be using it. Close it and try again.",
       microphoneBlocked: "The microphone is blocked.",
       microphoneBlockedHelp: "Allow it in your browser or phone settings, then try again.",
-      microphoneBlockedHelpComputer: "Allow it in your browser or computer settings, then try again.",
-      microphoneMissing: "No microphone was found.",
-      microphoneMissingHelp: "Connect one, or allow it in your computer settings, then try again.",
       microphonePermissionHelp:
         "Your browser holds this one: open the site settings beside the address "
         + "bar and allow the microphone.",
@@ -519,9 +516,6 @@
       microphoneUnavailableHelp: "Puede que otra app lo esté usando. Ciérrala y reintenta.",
       microphoneBlocked: "El micrófono está bloqueado.",
       microphoneBlockedHelp: "Permítelo en los ajustes del navegador o del teléfono y reintenta.",
-      microphoneBlockedHelpComputer: "Permítelo en los ajustes del navegador o del equipo y reintenta.",
-      microphoneMissing: "No se encontró ningún micrófono.",
-      microphoneMissingHelp: "Conecta uno, o permítelo en los ajustes del equipo, y reintenta.",
       microphonePermissionHelp:
         "Esto lo decide tu navegador: abre la configuración del sitio junto a la "
         + "barra de direcciones y permite el micrófono.",
@@ -930,9 +924,6 @@
       microphoneUnavailableHelp: "Outro app pode estar usando. Feche e tente de novo.",
       microphoneBlocked: "O microfone está bloqueado.",
       microphoneBlockedHelp: "Permita nos ajustes do navegador ou do celular e tente de novo.",
-      microphoneBlockedHelpComputer: "Permita nos ajustes do navegador ou do computador e tente de novo.",
-      microphoneMissing: "Nenhum microfone foi encontrado.",
-      microphoneMissingHelp: "Conecte um, ou permita nos ajustes do computador, e tente de novo.",
       microphonePermissionHelp:
         "Isso é do seu navegador: abra as configurações do site ao lado da barra "
         + "de endereço e permita o microfone.",

@@ -9124,16 +9124,13 @@ function requestVoiceMicrophone(admission = null, {quiet = false} = {}) {
       if (signal.aborted) return false;
       const permission = await micPermissionState();
       if (signal.aborted) return false;
-      const computer = window.Companion?.onComputer?.() === true;
-      // The site can be allowed while the computer refuses the browser itself.
       const denied = ["NotAllowedError", "SecurityError"].includes(error?.name)
-        && (permission !== "granted" || (computer && /by system/i.test(error.message)));
-      const missing = computer && error?.name === "NotFoundError";
+        && permission !== "granted";
       telemetry.enqueue({ name: "media_permission", outcome: "denied" });
       voiceMicrophoneEnabled = false;
       if ($("hands-free")?.getAttribute("aria-pressed") === "true") $("hands-free").click();
       window.Companion?.setMicrophoneNotice?.(
-        denied ? "microphone_denied" : missing ? "microphone_missing" : "microphone_unavailable",
+        denied ? "microphone_denied" : "microphone_unavailable",
       );
       return false;
     } finally {

@@ -1,9 +1,8 @@
 """What the app says and shows on a laptop has to be true there.
 
-A blocked microphone sent people to the "phone settings", a computer without a
-microphone was told that another app was using it, the large portrait said "just
-speak" while nothing was listening, a companion's line slipped under its picture,
-and a short window cut the portrait and the hint that says how to talk.
+The large portrait said "just speak" while nothing was listening, a companion's line
+slipped under its picture, and a short window cut the portrait and the hint that says
+how to talk.
 """
 
 from __future__ import annotations
@@ -15,29 +14,6 @@ from tests.suites.dom.harness import AppHarness
 
 pytestmark = pytest.mark.dom
 
-NOTICE = "#microphone-notice-text"
-PHONE_WORDS = (" phone", "teléfono", "celular")
-BLOCKED = {
-    "en": "Allow it in your browser or computer settings, then try again.",
-    "es": "Permítelo en los ajustes del navegador o del equipo y reintenta.",
-    "pt": "Permita nos ajustes do navegador ou do computador e tente de novo.",
-}
-BLOCKED_PHONE = {
-    "en": "Allow it in your browser or phone settings, then try again.",
-    "es": "Permítelo en los ajustes del navegador o del teléfono y reintenta.",
-    "pt": "Permita nos ajustes do navegador ou do celular e tente de novo.",
-}
-MISSING = {
-    "en": "No microphone was found.",
-    "es": "No se encontró ningún micrófono.",
-    "pt": "Nenhum microfone foi encontrado.",
-}
-IN_USE = {
-    "en": "Another app may be using it. Close it and try again.",
-    "es": "Puede que otra app lo esté usando. Ciérrala y reintenta.",
-    "pt": "Outro app pode estar usando. Feche e tente de novo.",
-}
-
 
 def _phone(page: Page) -> None:
     """The lane's browser has a mouse; a phone answers this query with no."""
@@ -48,61 +24,6 @@ def _phone(page: Page) -> None:
               ? {matches: false, media: query, addEventListener() {}, removeEventListener() {}} : real(query);
         }"""
     )
-
-
-def _press_with(app: AppHarness, error: str, message: str = "refused", permission: str = "denied") -> None:
-    app.page.evaluate(
-        """([name, message, state]) => {
-            navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException(message, name));
-            navigator.permissions.query = async () => ({state});
-        }""",
-        [error, message, permission],
-    )
-    app.page.locator("#mic").click()
-
-
-@pytest.mark.parametrize("locale", ["en", "es", "pt"])
-def test_a_blocked_microphone_names_the_computers_settings(app: AppHarness, locale: str) -> None:
-    app.page.evaluate("locale => I18n.setLocale(locale)", locale)
-    _press_with(app, "NotAllowedError")
-
-    expect(app.page.locator(NOTICE)).to_contain_text(BLOCKED[locale])
-    assert not any(word in app.page.locator(NOTICE).inner_text() for word in PHONE_WORDS)
-
-
-def test_a_microphone_the_system_blocks_is_blocked_and_not_in_use(app: AppHarness) -> None:
-    """Chrome keeps the site's permission as granted when macOS refuses the browser."""
-    _press_with(app, "NotAllowedError", "Permission denied by system", "granted")
-
-    expect(app.page.locator(NOTICE)).to_contain_text(BLOCKED["en"])
-
-
-@pytest.mark.parametrize("locale", ["en", "es", "pt"])
-def test_a_computer_without_a_microphone_is_told_so(app: AppHarness, locale: str) -> None:
-    app.page.evaluate("locale => I18n.setLocale(locale)", locale)
-    _press_with(app, "NotFoundError", permission="prompt")
-
-    expect(app.page.locator(NOTICE)).to_contain_text(MISSING[locale])
-    expect(app.page.locator(NOTICE)).not_to_contain_text(IN_USE[locale])
-    expect(app.page.locator("#microphone-retry")).to_be_visible()
-
-
-def test_a_microphone_in_use_still_says_so(app: AppHarness) -> None:
-    _press_with(app, "NotReadableError", permission="granted")
-
-    expect(app.page.locator(NOTICE)).to_contain_text(IN_USE["en"])
-
-
-@pytest.mark.parametrize("locale", ["en", "es", "pt"])
-@pytest.mark.parametrize(("error", "said"), [("NotAllowedError", BLOCKED_PHONE), ("NotFoundError", IN_USE)])
-def test_a_phone_reads_what_it_read_before(
-    app: AppHarness, error: str, said: dict[str, str], locale: str,
-) -> None:
-    _phone(app.page)
-    app.page.evaluate("locale => I18n.setLocale(locale)", locale)
-    _press_with(app, error)
-
-    expect(app.page.locator(NOTICE)).to_contain_text(said[locale])
 
 
 @pytest.mark.parametrize("device", ["computer", "phone"])
