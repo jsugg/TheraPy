@@ -11,10 +11,10 @@ from threading import Event, Thread
 from urllib.parse import urlsplit
 
 import pytest
-from playwright.sync_api import Browser, BrowserContext, Page, Route, expect
+from playwright.sync_api import Browser, BrowserContext, Page, expect
 
 from tests.suites.dom.conftest import STATIC
-from tests.suites.dom.harness import DEFAULT_API, wait_for_client
+from tests.suites.dom.harness import DEFAULT_API
 from therapy.server.shell_manifest import (
     MANIFEST_HEADER,
     ShellManifest,
