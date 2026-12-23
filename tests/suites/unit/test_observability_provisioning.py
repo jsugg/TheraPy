@@ -21,9 +21,9 @@ ALERTS_PATH = (
     ROOT / "deploy/observability/grafana/provisioning/alerting/therapy-alerts.yaml"
 )
 RUNBOOK_DIR = ROOT / "deploy/observability/runbooks"
-EXTERNAL_PREFIXES = ("process_", "http_", "scrape_", "stun_", "turn_")
+EXTERNAL_PREFIXES = ("process_", "http_", "httpcheck_", "scrape_", "stun_", "turn_")
 METRIC_RE = re.compile(
-    r"\b(?:therapy|process|http|scrape|stun|turn)_[A-Za-z0-9_:]+\b|\bup\b"
+    r"\b(?:therapy|process|http|httpcheck|scrape|stun|turn)_[A-Za-z0-9_:]+\b|\bup\b"
 )
 METRIC_FAMILY_RE = re.compile(r'__name__=~"(?:therapy|stun|turn)_')
 
@@ -336,11 +336,44 @@ def test_collector_scrubs_content_in_every_broad_pipeline() -> None:
     } <= deleted
     service = require_json_object(collector["service"], "service")
     pipelines = require_json_object(service["pipelines"], "pipelines")
-    for name in ("logs/broad", "traces/broad", "metrics/broad"):
+    for name in ("logs/broad", "traces/broad", "metrics/broad", "metrics/probes"):
         pipeline = require_json_object(pipelines[name], name)
         stages = pipeline["processors"]
         assert isinstance(stages, list)
         assert "attributes/broad_denylist" in stages
+
+
+def test_collector_probes_health_and_ready_without_free_text() -> None:
+    collector = _load_mapping(ROOT / "deploy/observability/collector.yaml")
+    receivers = require_json_object(collector["receivers"], "receivers")
+    probe = require_json_object(receivers["http_check/therapy"], "probe")
+    targets = probe["targets"]
+    assert isinstance(targets, list)
+    assert {
+        (str(target.get("endpoint")), str(target.get("method")))
+        for raw in targets
+        if (target := require_json_object(raw, "target"))
+    } == {
+        ("http://therapy:8000/health", "GET"),
+        ("http://therapy:8000/ready", "GET"),
+    }
+    # httpcheck.error carries error.message, which is free text.
+    metrics = require_json_object(probe["metrics"], "metrics")
+    assert require_json_object(metrics["httpcheck.error"], "error")["enabled"] is False
+
+    service = require_json_object(collector["service"], "service")
+    pipelines = require_json_object(service["pipelines"], "pipelines")
+    pipeline = require_json_object(pipelines["metrics/probes"], "metrics/probes")
+    assert pipeline["receivers"] == ["http_check/therapy"]
+    stages = pipeline["processors"]
+    assert isinstance(stages, list)
+    # The denylist deletes http.url; the probe's identity must be copied first.
+    assert stages.index("attributes/probe_target") < stages.index("attributes/broad_denylist")
+    processors = require_json_object(collector["processors"], "processors")
+    keep = require_json_object(processors["attributes/probe_target"], "probe_target")
+    assert keep["actions"] == [
+        {"key": "probe.target", "from_attribute": "http.url", "action": "insert"}
+    ]
 
 
 @pytest.mark.parametrize(

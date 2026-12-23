@@ -376,16 +376,16 @@ DASHBOARDS: dict[str, JsonObject] = {
             row("Service-level indicators", grid=g(0, 40, 24, 1)),
             stat(
                 "SLI: external liveness/readiness success ratio",
-                'sum(rate(http_server_request_duration_seconds_count{service_name="therapy", http_route=~"/health|/ready", http_response_status_code=~"2.."}[30m])) / clamp_min(sum(rate(http_server_request_duration_seconds_count{service_name="therapy", http_route=~"/health|/ready"}[30m])), 0.000001)',
+                'sum(sum_over_time(httpcheck_status{http_status_class="2xx"}[30m])) / sum(count_over_time(httpcheck_status{http_status_class="2xx"}[30m]))',
                 unit="percentunit",
                 grid=g(0, 41),
                 description=(
-                    "Definition: successful external /health and /ready probes divided "
-                    "by all such probes, evaluated only inside the owner-declared service "
-                    "window; deliberate host sleep/shutdown is excluded. Target: numeric "
-                    "objective unset until hostwatch service-window evidence exists. "
-                    "Empty today: /health and /ready are excluded from HTTP instrumentation, "
-                    "so no series records these probes."
+                    "Definition: /health and /ready probes answered 2xx divided by all "
+                    "such probes over 30 minutes. The collector sends both every 30s from "
+                    "outside the app process, so a hung or stopped app counts as failed "
+                    "probes. It runs on the same host: a host outage records nothing. "
+                    "Target: numeric objective unset until hostwatch service-window "
+                    "evidence exists."
                 ),
             ),
             stat(
