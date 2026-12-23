@@ -5184,16 +5184,17 @@ function handleCaptureGraphFailure(graph, reason) {
 }
 
 // After the app was away, iOS can leave a microphone that says it is live and delivers nothing.
-// Offered to the next graph it would fail that one too, so a new one is opened.
+// Offered to the next graph it would fail that one too, so a new one is opened. That is quiet:
+// a message lost to the silence stays told until the next press.
 function dropSilentMicrophone() {
   if (!micTrack) return;
-  cancelVoiceMicrophoneRequest();
+  abandonVoiceMicrophoneRequest();
   micTrack.stop();
   micTrack = null;
   stopMicLevel();
   if (micSenderRoute) void queueMicSenderTrack(micSenderRoute, null).catch(() => {});
   queueMicrotask(() => {
-    if (voiceMicrophoneEnabled && !micTrack && !hangUpInProgress()) void requestVoiceMicrophone();
+    if (voiceMicrophoneEnabled && !micTrack && !hangUpInProgress()) void requestVoiceMicrophone(null, {quiet: true});
   });
 }
 
@@ -9043,9 +9044,13 @@ let voiceMicrophoneRequest = null;
 let voiceMicrophoneEnabled = false;
 let voiceCaptureWasLive = false;
 
-function cancelVoiceMicrophoneRequest() {
+function abandonVoiceMicrophoneRequest() {
   voiceMicrophoneRequest?.controller.abort();
   voiceMicrophoneRequest = null;
+}
+
+function cancelVoiceMicrophoneRequest() {
+  abandonVoiceMicrophoneRequest();
   window.Companion?.setMicrophoneNotice?.(null);
 }
 
@@ -9065,7 +9070,7 @@ function startVoiceInput() {
   return prepareVoiceInput() ? requestVoiceMicrophone() : Promise.resolve(false);
 }
 
-function requestVoiceMicrophone(admission = null) {
+function requestVoiceMicrophone(admission = null, {quiet = false} = {}) {
   if (voiceMicrophoneRequest) {
     if (voiceMicrophoneRequest.admission !== admission) voiceMicrophoneRequest.admission = null;
     return voiceMicrophoneRequest.ready;
@@ -9075,7 +9080,7 @@ function requestVoiceMicrophone(admission = null) {
   const {signal} = controller;
   const request = {controller, ready: null, admission};
   voiceMicrophoneRequest = request;
-  window.Companion?.setMicrophoneNotice?.("starting");
+  if (!quiet) window.Companion?.setMicrophoneNotice?.("starting");
   request.ready = (async () => {
     try {
       if (document.visibilityState !== "visible") await waitForPageVisible(signal);
@@ -12529,7 +12534,10 @@ function applyNativeInput(graph, event) {
     if (row) {
       row.ended = true;
       row.released = type === "release" && !blocked;
-      if (type === "release") row.releaseUs = event.atUs ?? captureClockUs();
+      if (type === "release") {
+        row.releaseUs = event.atUs ?? captureClockUs();
+        row.unheard = !graph.source;
+      }
     }
     // A released turn waiting on a channel still opening waits as a typed message does:
     // within the grace, then one bounded recovery.
@@ -12682,7 +12690,9 @@ function tellCaptureFailure(row, ownsTurn) {
   const held = Number.isFinite(row?.pressUs) && !Number.isFinite(row.releaseUs) && row.mode !== "tap";
   if (!held) {
     if (!briefPress(row)) {
-      showAudioTurnCaptureFailedNotice();
+      // Let go before the microphone was there: said where the person looks for it.
+      if (row?.unheard) window.Companion?.setMicrophoneNotice?.("not-ready");
+      else showAudioTurnCaptureFailedNotice();
       if (ownsTurn) Turn.captureFailed();
     } else if (ownsTurn && Turn.state === Turn.STATES.CAPTURING) Turn.reset();
     return;

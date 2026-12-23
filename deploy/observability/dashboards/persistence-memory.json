@@ -89,7 +89,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "therapy_session_finalizers_pending",
+          "expr": "therapy_session_finalizers_pending_ratio",
           "refId": "A"
         }
       ],

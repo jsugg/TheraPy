@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 from pipecat.frames.frames import Frame, LLMContextFrame
+from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
 
 from tests.suites.integration.test_voice_turn_pipeline import (
@@ -24,6 +25,8 @@ from tests.suites.integration.test_voice_turn_pipeline import (
     _until,  # pyright: ignore[reportPrivateUsage]
 )
 from tests.utils.voice_pipeline_scenario import finalizing_runner
+from therapy.dialogue.language_choice import ReplyLanguage
+from therapy.dialogue.modality import ReplyModality
 from therapy.dialogue.policy import (
     follow_words_note,
     language_pin_note,
@@ -32,6 +35,7 @@ from therapy.dialogue.policy import (
     reply_language_reminder,
 )
 from therapy.integrations.pipecat import pipeline
+from therapy.integrations.pipecat.dialogue_context import DialogueContext
 from therapy.knowledge.context import MEMORY_MARKER
 from therapy.memory import MemoryStore
 
@@ -256,3 +260,30 @@ def test_a_short_second_message_after_a_reconnect_leaves_the_wrong_language(
         await handler(transport, {"type": "user_text", "text": "Estou bem."}, "test-client")
 
     _assert_told(_asked(monkeypatch, write, resume=session), "Estou bem.", "pt")
+
+
+@pytest.mark.parametrize("said", ["Oi, Luna. Bom dia!", "Hoje eu acordei muito cansada de tudo."])
+@pytest.mark.parametrize("asked", ["on an earlier connection", "now"])
+def test_a_request_prepared_again_names_the_language_once(asked: str, said: str) -> None:
+    """A request held for the floor comes to the model's door a second time."""
+    context = DialogueContext(LLMContext(messages=[]))
+    context.install_words(1, "user", said)
+    if asked == "now":
+        request = pipeline._ReplyRequestFrame(  # pyright: ignore[reportPrivateUsage]
+            context=context, history_through_row=1,
+            voice_turns=(pipeline._VoiceReplyTurn(1, "turn", said, "pt"),),  # pyright: ignore[reportPrivateUsage]
+        )
+    else:
+        request = pipeline._ReconnectCourtesyRequestFrame(  # pyright: ignore[reportPrivateUsage]
+            context=context, history_through_row=1,
+        )
+    relay = pipeline.TurnRelay(
+        reply_language=ReplyLanguage(), modality=ReplyModality(), persona="luna", defer_voice_reply=True,
+    )
+    for _ in range(2):
+        relay.prepare_voice_reply(request)
+    named = [
+        message.get("content") for message in context.get_messages()
+        if isinstance(message, dict) and message.get("content") in {*_INSTRUCTIONS, *_FOLLOW}
+    ]
+    assert len(named) == 1, named

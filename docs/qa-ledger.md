@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-22: "Thanks" changed the language of the conversation
+
+A short message switched an ongoing conversation at once when its language label agreed with its words, and a typed message's label is read from the same words. The old test for short fragments left the label out, so it passed. `test_language_choice.py` now gives it, right and wrong, as the app does. In review, call the function under test with the arguments the app gives it.
+
 ## 2026-12-22: The second of two replies repeated the first
 
 Two recordings waited out a lost connection and were answered one after the other. A reply joins the model's context only as it is spoken, so the second request did not contain the first reply. In `test_the_next_message_knows_the_reply_before_it.py` hold the first voice back and read the whole second and third request. In review, for every reply, ask what the request made before it is heard will contain.
