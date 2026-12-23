@@ -990,6 +990,14 @@ class AppHarness:
             attempts=_RECOVERY_ATTEMPTS if after_a_deliberate_crash else _OPEN_ATTEMPTS,
         )
 
+    def hear_reply(self, turn_id: int, session_id: str = "test-session") -> None:
+        """The server names the reply its voice is saying, and says that it speaks."""
+        self.receive({
+            "type": "reply_speaking", "phase": "sounding", "session_id": session_id,
+            "id": turn_id, "execution_id": f"reply-{turn_id}",
+        })
+        self.receive({"type": "presence", "state": "speaking"})
+
     def receive(self, message: dict[str, object]) -> None:
         """Say something to the client as the server would."""
         self.page.evaluate("(message) => window.__rtc.deliver(message)", message)

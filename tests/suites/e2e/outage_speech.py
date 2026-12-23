@@ -30,6 +30,8 @@ PHRASES: Final = {
 }
 #: A folder where a file named after an engine makes that engine fail for as long as it is there.
 FAULTS_ENV: Final = "THERAPY_TEST_ENGINE_FAULTS"
+#: How long a spoken reply lasts.
+REPLY_S_ENV: Final = "THERAPY_TEST_REPLY_S"
 _DECODE_S: Final = 0.5
 _WHOLE: Final = 0.8
 
@@ -101,7 +103,8 @@ class _Voice:
     def synthesize(self, batch: object) -> tuple[NDArray[np.float32], int]:
         del batch
         _work("speaking")
-        return (0.05 * np.sin(np.arange(24_000) * 2 * np.pi * 220 / 24_000)).astype(np.float32), 24_000
+        samples = np.arange(int(24_000 * float(os.environ.get(REPLY_S_ENV, "1"))))
+        return (0.05 * np.sin(samples * 2 * np.pi * 220 / 24_000)).astype(np.float32), 24_000
 
 
 def create_synthesizer() -> object:

@@ -547,7 +547,7 @@ def test_tap_live_assistant_waveform_silences_downlink_and_plays_archive_from_ta
         "language": "en",
     }
     app.receive(reply)
-    app.receive({"type": "presence", "state": "speaking"})
+    app.hear_reply(77)
     app.receive({
         **reply,
         "type": "transcript_audio",

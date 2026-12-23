@@ -17147,6 +17147,10 @@ class AssistantVoiceArchiver(FrameProcessor):
         self._playout_generation: Callable[[], str] | None = None
         self._playout: _LiveAnswerPlayout | None = None
         self._live_speaking_active: dict[str, dict[str, object]] = {}
+        #: Who each voice still to be heard belongs to, by the frame that starts it, and the
+        #: start the output has reached.
+        self._to_be_heard: OrderedDict[int, dict[str, object]] = OrderedDict()
+        self._output_start_id: int | None = None
         self._transport_tts_start: TTSStartedFrame | None = None
         self._transport_tts_overlap = False
         #: Each streamed reply's playout, by execution, and its voice's context.
@@ -17208,7 +17212,8 @@ class AssistantVoiceArchiver(FrameProcessor):
     async def _note_live_speaking(
         self, context: _SynthesisBuffer, frame: TTSAudioRawFrame
     ) -> None:
-        """Announce the start of live assistant speech at first PCM before archive finishes."""
+        """Announce the start of live assistant speech at first PCM before archive finishes,
+        and that it is the one being heard once the output has reached it."""
         generation = self._playout_generation
         execution = context.execution
         execution_id = execution.execution_id
@@ -17218,7 +17223,6 @@ class AssistantVoiceArchiver(FrameProcessor):
             or context.playout_truncated
             or context.live_speaking_sent
             or execution_id in self._live_speaking_active
-            or execution_id in self._preview_sent
         ):
             return
         transcript = self._pending_transcripts.get(execution_id)
@@ -17262,6 +17266,13 @@ class AssistantVoiceArchiver(FrameProcessor):
             identity["id"] = turn_id
         if execution.stream_id is not None:
             identity["stream_id"] = execution.stream_id
+        self._to_be_heard[context.start_frame_id] = identity
+        while len(self._to_be_heard) > _STREAM_PLAYOUTS_KEPT:
+            self._to_be_heard.popitem(last=False)
+        if execution_id in self._preview_sent:
+            context.live_speaking_sent = True
+            await self._say_who_is_heard()
+            return
         start_message: dict[str, object] = {
             **identity,
             "phase": "start",
@@ -17275,6 +17286,17 @@ class AssistantVoiceArchiver(FrameProcessor):
         context.live_speaking_sent = True
         self._live_speaking_active[execution_id] = identity
         await self.push_frame(OutputTransportMessageUrgentFrame(message=start_message))
+        await self._say_who_is_heard()
+
+    async def _say_who_is_heard(self) -> None:
+        """Replies queue for the output; the client marks the one it is playing."""
+        if self._output_start_id is None:
+            return
+        identity = self._to_be_heard.pop(self._output_start_id, None)
+        if identity is not None:
+            await self.push_frame(
+                OutputTransportMessageUrgentFrame(message={**identity, "phase": "sounding"})
+            )
 
     def _clear_live_speaking_for_transcript(
         self, message: Mapping[str, object], execution_id: str | None = None
@@ -17313,6 +17335,8 @@ class AssistantVoiceArchiver(FrameProcessor):
         )
         self._observe_stream_playout(frame)
         if isinstance(frame, TTSStartedFrame):
+            self._output_start_id = frame.id
+            await self._say_who_is_heard()
             if start is None:
                 self._transport_tts_start = frame
             elif start.context_id != frame.context_id:

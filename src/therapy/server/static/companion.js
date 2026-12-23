@@ -5,6 +5,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
 (() => {
   "use strict";
 
+  // The end of one reply's speech can be told after the next reply was named.
+  const NEXT_REPLY_NAMED_MS = 1000;
   const DEFAULT_MANIFEST = Object.freeze({
     id: "luna",
     name: "Luna",
@@ -35,10 +37,6 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   });
 
   const SAFE_ID = /^[a-z0-9_-]{1,64}$/i;
-
-  // A bubble that arrived this recently, before Luna started speaking, is the
-  // one she is about to speak.
-  const LIVE_BIND_WINDOW_MS = 4000;
 
   // Until this long after it starts, a microphone is starting, not failing.
   const MICROPHONE_START_MS = 2000;
@@ -92,9 +90,9 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     speechStartedAt: 0,
     speechBound: false, // a bubble already took this stretch of speech
     liveMsg: null, // the assistant bubble following the live speech
+    pausedLiveMsg: null, // the one that goes on when the speech does: still being written, or just named
     liveStartedAt: 0,
     liveDismissed: false, // the owner tapped it; stays off until the speech ends
-    liveCandidate: null, // a bubble that arrived before its speech began
     silencedStretch: null, // when the speech the owner silenced began
     transport: window.Transport?.state || "idle",
     transportCause: window.Transport?.cause || null,
@@ -1011,14 +1009,13 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
           transcript: msg.dataset.transcript || "",
         });
       } else if (live && msg.classList.contains("assistant") && msg.dataset.liveSpeaking === "true") {
-        attachLiveSpeaking(msg);
+        attachLiveSpeaking(msg, { announced: true });
       }
       if (msg.classList.contains("assistant")) {
         decorateAssistant(msg);
         if (live && msg.dataset.liveSpeaking !== "true") {
           if (!state.speaking || state.speechStartedAt !== state.silencedStretch) releaseLiveReply();
           setPresence(liveAudioPlaying() ? "speaking" : baseConnectedPresence());
-          noteLiveAssistant(msg);
         }
       } else if (live && msg.classList.contains("user")) {
         releaseLiveReply();
@@ -1135,30 +1132,32 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       state.speaking = false;
       state.speechBound = false;
       state.liveDismissed = false;
+      state.pausedLiveMsg = state.presence === "thinking"
+        || performance.now() - state.liveStartedAt < NEXT_REPLY_NAMED_MS ? state.liveMsg : null;
       endLiveSpeaking();
       return;
     }
     if (state.speaking) return;
     state.speaking = true;
+    state.liveMsg ??= state.pausedLiveMsg;
+    state.pausedLiveMsg = null;
     const existingLive = state.liveMsg?.isConnected ? state.liveMsg : null;
     state.speechStartedAt = existingLive ? state.liveStartedAt : performance.now();
     if (state.liveDismissed && state.silencedStretch !== null) {
       state.silencedStretch = state.speechStartedAt;
     }
-    if (state.silencedStretch === null) cancelQueuedPlayback({ anySession: true });
-    const candidate = state.liveCandidate;
-    state.liveCandidate = null;
-    if (existingLive) {
-      refreshLiveSpeaking(existingLive);
-    } else if (candidate && performance.now() - candidate.at <= LIVE_BIND_WINDOW_MS) {
-      bindLiveSpeaking(candidate.msg);
-    }
+    yieldToLiveSpeech();
+    if (existingLive) refreshLiveSpeaking(existingLive);
   }
 
-  function attachLiveSpeaking(msgEl) {
+  /* The server names the reply its voice is saying: `announced` when the reply's sound is ready,
+   * and again when it is the one being heard. Only that one follows the live speech. A reply that
+   * is merely drawn, from storage or as text, never does. */
+  function attachLiveSpeaking(msgEl, { announced = false } = {}) {
     if (!(msgEl instanceof HTMLElement) || !msgEl.classList.contains("assistant")) return;
     decorateAssistant(msgEl);
-    if (!msgEl.querySelector(".voice-wave, .message-playback") && window.VoiceWave) {
+    if (msgEl.dataset.liveSpeaking === "true"
+        && !msgEl.querySelector(".voice-wave, .message-playback") && window.VoiceWave) {
       const wrap = VoiceWave.create({
         peaks: null,
         durationMs: NaN,
@@ -1170,45 +1169,38 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       button.addEventListener("click", () => onPlayClick(button));
       msgEl.insertBefore(wrap, msgEl.querySelector(":scope > .voice-processing-notice"));
     }
-    if (!state.speaking || state.speechStartedAt !== state.silencedStretch) releaseLiveReply();
+    // Its sound waits behind the reply being heard.
+    if (announced && state.liveMsg !== msgEl
+        && (state.liveMsg?.isConnected || (state.speaking && state.speechBound))) return;
+    if (state.liveMsg !== msgEl || !state.speaking || state.speechStartedAt !== state.silencedStretch) releaseLiveReply();
     if (state.liveMsg !== msgEl) {
       endLiveSpeaking();
       state.liveDismissed = false;
       state.liveMsg = msgEl;
       state.liveStartedAt = state.speaking && !state.speechBound ? state.speechStartedAt : performance.now();
       state.speechBound = true;
-      if (state.silencedStretch === null) cancelQueuedPlayback({ anySession: true });
+      yieldToLiveSpeech();
     }
     refreshLiveSpeaking(msgEl);
   }
 
+  // One voice at a time: a stored message stops where it is for the reply that is being said.
+  function yieldToLiveSpeech() {
+    if (state.silencedStretch !== null) return;
+    cancelQueuedPlayback({ anySession: true });
+    const { playbackAudio: audio, playbackSelection: selection } = state;
+    if (!audio || audio.paused || audio.ended || byId("bot-audio")?.muted) return;
+    if (selection) selection.intendedToPlay = false;
+    audio.pause();
+    setPlayButton(state.activePlayButton, false);
+  }
+
   function cancelLiveSpeaking(msgEl) {
-    if (msgEl && state.liveCandidate?.msg === msgEl) state.liveCandidate = null;
+    if (msgEl && state.pausedLiveMsg === msgEl) state.pausedLiveMsg = null;
     if (!msgEl || state.liveMsg === msgEl) {
       state.speechBound = false;
       endLiveSpeaking();
     }
-  }
-
-  function noteLiveAssistant(msg) {
-    if (state.speaking) bindLiveSpeaking(msg);
-    else state.liveCandidate = { msg, at: performance.now() };
-  }
-
-  function bindLiveSpeaking(msg) {
-    const latest = [...document.querySelectorAll("#chat .msg.assistant")].pop();
-    if (state.liveDismissed || !msg.isConnected || msg !== latest) return;
-    if (state.liveMsg !== msg) {
-      endLiveSpeaking();
-      state.liveMsg = msg;
-      state.liveStartedAt = state.speechBound ? performance.now() : state.speechStartedAt;
-      state.speechBound = true;
-      if (state.playbackSelection?.awaitingLoad
-          && state.playbackSelection.button.closest(".msg") !== msg) {
-        cancelQueuedPlayback({ anySession: true });
-      }
-    }
-    refreshLiveSpeaking(msg);
   }
 
   function refreshLiveSpeaking(msg) {

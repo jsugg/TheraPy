@@ -134,7 +134,9 @@ def _named(text: str) -> list[str]:
 class _Conversation:
     """One person's page, and everything it showed."""
 
-    def __init__(self, page: Page, server: OutageServer, *, invited_as: str | None = None) -> None:
+    def __init__(
+        self, page: Page, server: OutageServer, *, invited_as: str | None = None, spoken_replies: bool = False,
+    ) -> None:
         self.page = page
         self.server = server
         self.console: list[str] = []
@@ -152,7 +154,8 @@ class _Conversation:
         )
         if invited_as is not None:
             return
-        page.locator("#speaker").click()
+        if not spoken_replies:
+            page.locator("#speaker").click()
         page.evaluate("() => document.dispatchEvent(new CustomEvent('therapy:session-new'))")
         self.wait_connected(60)
 

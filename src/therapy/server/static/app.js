@@ -912,6 +912,16 @@ function handleReplySpeaking(msg) {
     if (removed) rederiveLanguageDividers();
     return;
   }
+  if (msg.phase === "sounding") {
+    const bubble = (turnId && sessionId && messageForTurn(sessionId, msg.id))
+      || [...chat.querySelectorAll(".msg.assistant")].find((el) => (
+        el.dataset.liveExecutionId === executionId
+        || (streamId && el.dataset.streamId === streamId)
+        || (turnId && el.dataset.liveTurnId === turnId)
+      ));
+    if (bubble) window.Companion?.attachLiveSpeaking?.(bubble);
+    return;
+  }
   if (msg.phase !== "start") return;
 
   if (turnId && sessionId) {
@@ -950,7 +960,7 @@ function handleReplySpeaking(msg) {
   if (label) div.dataset.language = label;
   chat.appendChild(div);
   positionByPresentationSeq(div, msg.presentation_seq);
-  window.Companion?.attachLiveSpeaking?.(div);
+  window.Companion?.attachLiveSpeaking?.(div, { announced: true });
   markVoiceReplyShown(div, msg.reply_to_voice_turn_ids);
   if (chatFollowsEnd) scrollChatToEnd();
 }
@@ -7121,6 +7131,8 @@ async function connect(
           ? undefined : Math.min(600000, performance.now() - offerPostedAt),
       });
       sampleTransportProbe(connection, dataChannel, "healthy");
+      // Nothing is being said on it yet, whatever its sound element reports.
+      window.Companion?.setServerPresence?.("listening");
       Transport.observe({ channel: dataChannel.readyState });
       dataChannel.send(JSON.stringify({
         type: "client_ready",
