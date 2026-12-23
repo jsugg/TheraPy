@@ -148,7 +148,7 @@ def phone(dom_browser: Browser, origin: Origin) -> Iterator[BrowserContext]:
         yield context
 
 
-def _open(context: BrowserContext, origin: Origin, width: int = 390) -> Page:
+def open_installed(context: BrowserContext, origin: Origin, width: int = 390) -> Page:
     page = context.new_page()
     page.set_viewport_size({"width": width, "height": 844})
     page.on("domcontentloaded", lambda shown: origin.documents.append(shown.url))
@@ -157,7 +157,7 @@ def _open(context: BrowserContext, origin: Origin, width: int = 390) -> Page:
     return page
 
 
-def _unlock(page: Page) -> None:
+def unlock(page: Page) -> None:
     page.locator("#therapy-lock-pin input").fill("1234")
     page.locator("#therapy-lock-pin input").press("Enter")
     expect(page.locator("#mic")).to_be_visible()
