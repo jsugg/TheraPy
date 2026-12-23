@@ -8,6 +8,7 @@ everything said after it.
 
 import numpy as np
 import pytest
+from playwright.sync_api import expect
 
 from tests.suites.dom.harness import AppHarness
 from tests.suites.dom.ramp_microphone import (
@@ -83,6 +84,24 @@ def test_nothing_said_after_letting_go_is_recorded_or_sent(app: AppHarness, kind
     assert _said_late(app, before, deliveries) == 0
     assert app.page.evaluate("() => captureRecoveryStore.items().length") == 0
     assert settled, "the released hold was still shown as being sent"
+
+
+@pytest.mark.parametrize("answered", ["never", "after-release"])
+@pytest.mark.parametrize("kind", ["worklet", "mstp"])
+def test_the_person_is_told_that_what_they_said_was_not_recorded(app: AppHarness, kind: str, answered: str) -> None:
+    """Reddening value: a press of two seconds that ends with nothing on the screen."""
+    _spoken_before(app, kind)
+    _lock_and_unlock(app)
+    hold(app)
+    app.page.wait_for_timeout(2_000)
+    release(app)
+    if answered == "after-release":
+        app.page.wait_for_timeout(300)
+        app.page.evaluate("() => __answerMicrophone()")
+    card = app.page.locator("#microphone-notice-text")
+    expect(card).to_contain_text("The microphone didn't start.", timeout=5_000)
+    expect(card).to_contain_text("Your message was not recorded.")
+    expect(card.locator("strong")).to_be_visible()
 
 
 @pytest.mark.parametrize("kind", ["worklet", "mstp"])

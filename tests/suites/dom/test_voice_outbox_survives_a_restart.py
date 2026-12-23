@@ -20,6 +20,7 @@ from typing import cast
 import pytest
 
 from tests.suites.dom.harness import AppHarness
+from tests.suites.dom.voice_capture_observer import wait_until_heard
 from tests.suites.dom.voice_storage_observer import (
     READ_STORED_TURNS,
     stored_voice_turns,
@@ -27,7 +28,7 @@ from tests.suites.dom.voice_storage_observer import (
 )
 from tests.utils.page_waits import wait_for_async_predicate
 
-pytestmark = pytest.mark.dom
+pytestmark = [pytest.mark.dom, pytest.mark.usefixtures("speaking_microphone")]
 
 
 def _live(app: AppHarness) -> None:
@@ -81,6 +82,7 @@ def _capture_turn(
     """Capture one dock-owned turn and wait for its framing to close."""
     _begin_turn(app)
     _wait_for_phase(app, "begin")
+    wait_until_heard(app)
     app.page.wait_for_timeout(400)
     _end_turn(app, cancelled=cancelled)
     _wait_for_phase(app, "end")

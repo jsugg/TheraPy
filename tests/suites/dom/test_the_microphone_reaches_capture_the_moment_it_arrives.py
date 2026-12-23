@@ -97,7 +97,7 @@ def test_an_active_graph_takes_the_microphone_before_anything_else_runs(
     app.page.wait_for_function("() => captureStandbyGraph !== null", timeout=5000)
     app.page.evaluate(_SETUP_WITNESS)
 
-    app.begin_conversation()
+    app.start_conversation()
     app.page.wait_for_function(
         "() => window.__setupCalls.length > 0"
         " && window.__setupCalls[0].connectionsOnReturn !== null"
@@ -208,7 +208,7 @@ def test_a_press_on_a_live_graph_starts_recording_before_anything_else_runs(
     app.drive("connected")
     app.page.wait_for_function(
         "() => captureNode !== null && captureSource !== null"
-        " && captureStreamMode === 'idle'",
+        " && captureStreamMode === 'idle' && voiceCaptureWasLive",
         timeout=8000,
     )
     observed = cast(

@@ -233,7 +233,7 @@ def test_durable_history_enriches_an_existing_user_clip(app: AppHarness) -> None
     assert user.locator(".play-button").evaluate("node => node === window.__originalUserPlayer")
 
 
-def test_returning_to_a_playing_clip_toggles_pause(app: AppHarness) -> None:
+def test_opening_another_conversation_releases_the_clip_and_it_replays_on_return(app: AppHarness) -> None:
     page = app.page
     clip: dict[str, object] = {
         "id": 17,
@@ -270,8 +270,16 @@ def test_returning_to_a_playing_clip_toggles_pause(app: AppHarness) -> None:
         return selected && selected.currentTime > 0.15;
     }""")
     switch("b")
+    assert page.locator("audio[hidden]").evaluate(
+        "audio => audio.paused && audio.getAttribute('src') === null"
+    )
     switch("a")
+    button.click()
     player = page.locator("audio[hidden][src$='/turns/17/audio']")
+    page.wait_for_function("""() => {
+        const selected = document.querySelector("audio[hidden][src$='/turns/17/audio']");
+        return selected && selected.currentTime > 0.15;
+    }""")
     assert player.evaluate("audio => !audio.paused")
     button.click()
     assert player.evaluate("audio => audio.paused")

@@ -10,7 +10,7 @@ from tests.suites.dom.ramp_microphone import (
 from tests.suites.dom.v61_recorder_storage import clock_taps, storage_lock
 from tests.suites.dom.v61_recorder_witness import LATER, _open, _release, _wait_for_tag
 
-pytestmark = pytest.mark.dom
+pytestmark = [pytest.mark.dom, pytest.mark.usefixtures("v61_shell")]
 
 
 @pytest.mark.parametrize("kind", CAPTURE_KINDS)

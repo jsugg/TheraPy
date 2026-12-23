@@ -159,6 +159,17 @@ def test_short_fragments_never_flip_an_established_language() -> None:
     assert choice.note_phrase("Mejor sigamos hablando en español ahora.") == "es"
 
 
+@pytest.mark.parametrize(("ongoing", "text"), [
+    ("es", "Thanks."), ("pt", "Ok, thanks!"), ("pt", "Hey"), ("es", "Good night"), ("es", "Não."),
+    ("en", "Obrigado."), ("pt", "Gracias."), ("en", "Gracias."), ("en", "muriendo de sueño"), ("en", "Te sueño."),
+])
+def test_a_courtesy_or_a_quote_never_flips_an_ongoing_conversation(ongoing: str, text: str) -> None:
+    """The recogniser's label, or a typed message's, agrees with the words here, as it does in the app."""
+    for heard in ("en", "es", "pt", label_language(text, "") or None):
+        choice = ReplyLanguage(initial=ongoing, established=True)
+        assert choice.note_phrase(text, heard) == ongoing, heard
+
+
 def test_first_phrase_adopts_the_greeting_language() -> None:
     # Cold start: "¡Hola! ¿Cómo estás?" is only three words — the hysteresis
     # must not glue the session to the English default (field test: Spanish
@@ -244,10 +255,10 @@ def test_a_chosen_language_is_never_left_to_the_words() -> None:
     assert not choice.unsure
 
 
-def test_short_words_heard_in_their_own_language_switch_at_once() -> None:
+def test_an_ongoing_conversation_switches_with_the_first_whole_sentence() -> None:
     choice = ReplyLanguage(initial="en", established=True)
-    assert choice.note_phrase("Estou bem.", "en") == "en"
-    assert choice.note_phrase("Estou bem.", "pt") == "pt"
+    assert choice.note_phrase("Estou bem.", "pt") == "en"
+    assert choice.note_phrase("Estou bem, só um pouco cansada.", "pt") == "pt"
 
 
 @pytest.mark.parametrize("text", ["Ok", "…", "Sim", "E aí?"])

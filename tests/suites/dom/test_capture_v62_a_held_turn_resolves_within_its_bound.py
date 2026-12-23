@@ -5,6 +5,8 @@ misplace it."""
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 import pytest
 from playwright.sync_api import Request, Route
 
@@ -65,7 +67,7 @@ def test_a_released_turn_on_a_channel_that_never_opens_resolves_within_its_bound
     assert resolved_ms <= _BOUND_MS, f"resolved {resolved_ms:.0f} ms after the release"
     assert len(posted) == 1, posted
     url, size = posted[0]
-    assert url.endswith(f"/voice-turns/{turn_id}"), url
+    assert urlsplit(url).path.endswith(f"/voice-turns/{turn_id}"), url
     assert size > 0, "the post carried no audio"
     app.page.wait_for_function(
         "() => !document.querySelector('[data-voice-pending]')", timeout=8000

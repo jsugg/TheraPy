@@ -113,6 +113,7 @@ def test_storage_loss_after_open_keeps_exact_cut_and_the_outbox_delivers_it(
         chunks:sent.filter(m=>m.phase==='chunk').length};
       runtime.ack({type:'audio_turn_ack',status:'rejected',reason:'empty',turn_id:'kept'},'one');
       const posted=[];
+      store.subscribe(()=>wake());
       const outbox=new VoiceOutbox({store,route:()=>({session:'S'}),
         post:async intent=>{posted.push(intent);return 'accepted';}});
       try {

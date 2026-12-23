@@ -25,12 +25,11 @@ def test_a_pre_attached_capture_requires_publication(
             Path(__file__).parents[3]
             / "src/therapy/server/static/capture-v62/turn-ledger.js"
         ).read_text()
-        emission = '''      effects.push({type: "publication", ...this.#identity(a), ...a.proposal,
-        pcm: readRange(source, first, end)});'''
+        emission = 'effects.push({type: "publication", ...this.#identity(a), ...a.proposal, pcm});'
         assert ledger.count(emission) == 1
         mutated = ledger.replace(
             emission,
-            '      this.#draft(a, a.releaseUs, effects, {proved: a.proposal, reason: "deadline"});',
+            'this.#draft(a, a.releaseUs, effects, {proved: a.proposal, reason: "deadline"});',
         )
 
         def force_draft(route: Route) -> None:

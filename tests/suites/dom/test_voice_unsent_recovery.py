@@ -15,7 +15,7 @@ from tests.suites.dom.voice_capture_observer import (
     wait_for_capture_progress,
 )
 
-pytestmark = pytest.mark.dom
+pytestmark = [pytest.mark.dom, pytest.mark.usefixtures("speaking_microphone")]
 
 
 def _live(app: AppHarness) -> None:
@@ -652,6 +652,7 @@ def test_budget_refusal_keeps_the_push_sender_trackless(app: AppHarness) -> None
     app.page.wait_for_function(
         """() => captureGraph?.ledger
             ? nativeRows.size === 0 && document.querySelector('[data-voice-storage-full]')
+              && document.getElementById('mic').getAttribute('aria-pressed') === 'false'
             : captureStreamMode === 'idle' && captureActive === false""",
         timeout=3_000,
     )

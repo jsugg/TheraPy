@@ -3,7 +3,7 @@
   "use strict";
   const gate = window.TherapyAccountGate;
   const fields = new Set(["id", "session_id", "ts", "role", "modality", "language", "text",
-    "client_turn_id", "retry_user_turn_id", "covered_by_reply", "presentation_seq",
+    "client_turn_id", "retry_user_turn_id", "covered_by_reply", "answers_turn_id", "presentation_seq",
     "has_audio", "peaks", "audio_duration_ms", "safety_action"]);
   const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("therapy-view") : null;
   let recent = null;
