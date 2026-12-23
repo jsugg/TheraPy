@@ -5,10 +5,20 @@ from collections.abc import Iterator
 from dataclasses import replace
 from datetime import datetime
 from io import BytesIO
+from typing import Any, cast
+from unittest.mock import patch
 
 import pytest
 from PIL import Image, ImageChops, ImageStat
-from playwright.sync_api import BrowserContext, Page, Request, Route, expect
+from playwright.sync_api import (
+    Browser,
+    BrowserContext,
+    Page,
+    Request,
+    Route,
+    expect,
+    sync_playwright,
+)
 
 from tests.suites.dom.conftest import STATIC
 from tests.suites.dom.harness import ORIGIN, AppHarness, wait_for_client
@@ -25,7 +35,6 @@ from tests.suites.dom.test_holiday_portraits import (
     _wait_assistant_chips_loaded,  # pyright: ignore[reportPrivateUsage]
     _wait_image_loaded,  # pyright: ignore[reportPrivateUsage]
 )
-from tests.suites.dom.test_holiday_portraits import dom_browser as dom_browser
 from tests.suites.dom.test_one_unlock_per_launch import (
     Origin,
     _open,  # pyright: ignore[reportPrivateUsage]
@@ -33,6 +42,7 @@ from tests.suites.dom.test_one_unlock_per_launch import (
 )
 from tests.suites.dom.test_one_unlock_per_launch import origin as origin
 from tests.suites.dom.test_one_unlock_per_launch import phone as phone
+from tests.utils import current_chrome
 
 pytestmark = pytest.mark.dom
 
@@ -43,6 +53,44 @@ COPY = {
     "pt": ("Retratos de Luna e Nico", "Gatos", "Cachorros", "Mostra Luna e Nico como gatos ou cachorros. Gatos por padrão."),
 }
 CAT, DOG = (255, 0, 255), (0, 255, 0)
+# Each portrait with the element it has to stay inside.
+HOME = [["#avatar", "#avatar-frame"], ["#avatar-chip", "#avatar-chip-frame"]]
+FOCUS = [["#focus-avatar", "#focus-avatar-frame"]]
+PICKER = [[".sheet.show .opt.persona img", ".opt.persona"]]
+CHAT = [["#avatar-chip", "#avatar-chip-frame"], ["#chat .assistant-chip img", ".assistant-chip"],
+        ["#chat .assistant-chip img", ".msg.assistant"]]
+
+
+@pytest.fixture(scope="module", params=["chromium", "webkit", "firefox"])
+def dom_browser(request: pytest.FixtureRequest) -> Iterator[Browser]:
+    with sync_playwright() as play:
+        if request.param == "chromium":
+            browser = play.chromium.launch(
+                **cast(dict[str, Any], current_chrome.launch_options()),
+                args=["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"],
+            )
+            current_chrome.confirm(browser)
+        elif request.param == "webkit":
+            browser = play.webkit.launch()
+        else:
+            browser = play.firefox.launch(firefox_user_prefs={
+                "media.navigator.streams.fake": True, "media.navigator.permission.disabled": True,
+            })
+        new_context = browser.new_context
+
+        def without_permissions(**options: Any) -> BrowserContext:
+            # Firefox knows no microphone permission to grant.
+            options.pop("permissions", None)
+            return new_context(**options)
+
+        try:
+            if request.param == "firefox":
+                with patch.object(browser, "new_context", side_effect=without_permissions):
+                    yield browser
+            else:
+                yield browser
+        finally:
+            browser.close()
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -219,6 +267,57 @@ def test_turning_the_hats_off_and_on_repaints_the_dogs(app: AppHarness) -> None:
         expect(page.locator(ROW)).to_be_visible()
         _close_sheet(page)
         _expect_everywhere(page, look)
+
+
+def _fit(page: Page, pairs: list[list[str]]) -> list[list[float]]:
+    """Size of each portrait and its distance to each side of its container, after checking both."""
+    fits = cast("list[list[float]]", page.evaluate("""pairs => {
+        for (const change of document.getAnimations()) if (change instanceof CSSTransition) change.finish();
+        return pairs.flatMap(([portrait, container]) => [...document.querySelectorAll(portrait)].map(img => {
+            const own = img.getBoundingClientRect(), box = img.closest(container).getBoundingClientRect();
+            return [own.width, own.height, own.left - box.left, own.top - box.top, box.right - own.right,
+                box.bottom - own.bottom, own.left, document.documentElement.clientWidth - own.right];
+        }));
+    }""", pairs))
+    assert len(fits) >= len(pairs), pairs
+    for width, height, *gaps in fits:
+        assert width > 20, (pairs, fits)
+        assert abs(width - height) < 0.6, (pairs, fits)
+        assert min(gaps) > -0.6, (pairs, fits)
+    return [[round(value) for value in fit[:6]] for fit in fits]
+
+
+@pytest.mark.parametrize(("day", "season"), [(15, ""), (22, "-holiday")])
+def test_every_dog_stays_inside_its_container_as_the_cat_does(app: AppHarness, day: int, season: str) -> None:
+    _mock_local_date(app, month_zero_based=11, day=day)
+    page = _reopen_settled(app)
+    layouts: dict[str, list[list[float]]] = {}
+    for animal, look in (("cats", season), ("dogs", "-dog" + season)):
+        page.evaluate("animal => window.Companion.setCompanionAnimal(animal)", animal)
+        fits = layouts[animal] = []
+        for width in (320, 360, 390, 414, 1280):
+            page.set_viewport_size({"width": width, "height": 844})
+            _wait_image_loaded(page, "#avatar", f"/avatars/luna/portrait{look}.webp")
+            fits += _fit(page, HOME)
+            page.locator("#avatar-frame").click()
+            _wait_image_loaded(page, "#focus-avatar", f"/avatars/luna/portrait{look}.webp")
+            fits += _fit(page, FOCUS)
+            page.locator("#focus-exit").click()
+            page.locator("#avatar-pick").click()
+            for persona in ("luna", "nico"):
+                _wait_image_loaded(
+                    page, f'.sheet.show .opt.persona[data-id="{persona}"] img',
+                    f"/avatars/{persona}/portrait-sm{look}.webp",
+                )
+            fits += _fit(page, PICKER)
+            _close_sheet(page)
+            _render_assistant_bubbles(page, "luna", "nico")
+            _wait_assistant_chips_loaded(
+                page, [f"/avatars/{persona}/portrait-sm{look}.webp" for persona in ("luna", "nico")],
+            )
+            fits += _fit(page, CHAT)
+            _clear_chat(page)
+    assert layouts["dogs"] == layouts["cats"]
 
 
 def _solid(colour: tuple[int, int, int]) -> bytes:
