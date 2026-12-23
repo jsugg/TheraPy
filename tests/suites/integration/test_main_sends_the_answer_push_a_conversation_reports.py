@@ -53,7 +53,7 @@ def test_a_landing_on_a_departing_slot_reaches_the_owners_device(
     delivered: list[tuple[str, str]] = []
 
     def network(
-        subscription: dict[str, object], payload: str, /, *, urgency: str = "normal"
+        subscription: dict[str, object], payload: str, /, *, urgency: str = "normal", ttl: int = 0
     ) -> None:
         del subscription
         delivered.append((payload, urgency))

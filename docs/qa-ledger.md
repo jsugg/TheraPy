@@ -4,7 +4,7 @@ Defects that reached the owner, the test added for each one, and the review chec
 
 ## 2026-12-22: The Push option decided which check-ins arrived
 
-Whoever has check-ins on gets each one on every device that allows notifications. The Push option only sets when a reflection is announced. A guard shared by both applied its topic and quiet hours to check-ins, and `test_check_in_delivery.py` asserted that as intended. It now runs every state of the option with two devices and counts what each one received, also when one of them fails first.
+Whoever has check-ins on gets each one on every device that allows notifications. The Push option only sets when a reflection is announced. A guard shared by both applied its topic and quiet hours to check-ins, and `test_check_in_delivery.py` asserted that as intended. It now runs every state of the option with two devices and counts what each one received, also when one of them fails first. A check-in also went out at the priority of a digest and was kept for an hour, so a sleeping phone could get it late and one in flight mode not at all; the same file reads both values.
 
 One check-in a day was counted by calendar date, and a new time zone looked like a new choice of time. A flight could bring a second one or none. The same file now lives through days of travel, the date line, both daylight saving nights and random routes, and reads the times at which the phone got something: never less than 12 hours apart, never a day left out. `test_push_registration.py` covers a device the server no longer knows, which still read "On".
 

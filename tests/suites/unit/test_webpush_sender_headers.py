@@ -65,9 +65,11 @@ def test_webpush_sender_defaults_to_normal_urgency_without_topic(
             "keys": {"auth": "auth", "p256dh": "public"},
         },
         '{"title":"Digest ready"}',
+        ttl=14_400,
     )
 
     assert len(calls) == 1
+    assert calls[0]["ttl"] == 14_400
     assert calls[0]["headers"] == {"Urgency": "normal"}
 
 

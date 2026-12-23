@@ -36,6 +36,7 @@ class _PushService:
         self.refusing: dict[str, int] = {}
         self.attempts = 0
         self.accepted: list[tuple[str, str]] = []
+        self.asked: list[tuple[str, int]] = []
 
     def __call__(
         self,
@@ -43,8 +44,9 @@ class _PushService:
         payload: str,
         *,
         urgency: str = "normal",
+        ttl: int = 0,
     ) -> None:
-        del urgency
+        self.asked.append((urgency, ttl))
         self.attempts += 1
         endpoint = str(subscription["endpoint"])
         status = self.refusing.get(endpoint.rsplit("/", 1)[-1], self.status)
@@ -402,11 +404,11 @@ def test_a_restart_between_two_devices_repeats_neither(
         pass
 
     def killed(
-        subscription: dict[str, object], payload: str, *, urgency: str = "normal"
+        subscription: dict[str, object], payload: str, *, urgency: str = "normal", ttl: int = 0
     ) -> None:
         if push.accepted:
             raise _Killed
-        push(subscription, payload, urgency=urgency)
+        push(subscription, payload, urgency=urgency, ttl=ttl)
 
     service.push_sender = killed
     with pytest.raises(_Killed):
@@ -443,6 +445,28 @@ def test_quiet_hours_move_the_notification_to_their_end(
 
     service.tick(now=DUE + timedelta(hours=2, minutes=1))
     assert len(push.accepted) == 1
+
+
+@pytest.mark.parametrize(
+    ("quiet", "zone", "hours"),
+    [
+        (("00:00", "00:00"), "UTC", 12),
+        (("22:00", "08:00"), "UTC", 4),
+        (("07:00", "08:00"), "UTC", 12),
+        (("22:00", "08:00"), "Europe/Lisbon", 4),
+    ],
+)
+def test_a_sleeping_phone_is_woken_and_one_that_is_off_gets_it_before_quiet_hours(
+    service: ProactivityService,
+    push: _PushService,
+    quiet: tuple[str, str],
+    zone: str,
+    hours: int,
+) -> None:
+    _configure(service, quiet=quiet, timezone=zone)
+    _allow(service)
+    service.tick(now=datetime(2026, 7, 15, 18, tzinfo=ZoneInfo(zone)))
+    assert push.asked == [("high", hours * 3600)]
 
 
 def test_a_check_in_hours_late_waits_in_the_app(
