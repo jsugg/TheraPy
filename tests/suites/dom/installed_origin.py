@@ -59,6 +59,7 @@ class Origin:
     url: str = ""
     current: int = 0
     locked: bool = True
+    offline: bool = False
     unlocks: int = 0
     relocks: int = 0
     documents: list[str] = field(default_factory=list[str])
@@ -96,6 +97,9 @@ def origin(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Origin]:
 
         def do_GET(self) -> None:  # noqa: N802
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            if state.offline:
+                self.close_connection = True
+                return
             path = urlsplit(self.path).path
             shell = state.shell
             if path.startswith("/api/"):

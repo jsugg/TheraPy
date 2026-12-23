@@ -2,7 +2,6 @@
 
 import os
 from collections.abc import Iterator
-from dataclasses import replace
 from datetime import datetime
 from io import BytesIO
 from typing import Any, cast
@@ -384,12 +383,8 @@ def test_the_installed_app_shows_the_chosen_animal_offline(
     phone.clock.set_fixed_time(datetime(2026, 12, day, 12))
     page = open_installed(phone, origin)
     wait_for_client(page)
-    # The server has none of these pictures any more: they can only come from the installed app.
-    first, second = (
-        replace(shell, assets={path: asset for path, asset in shell.assets.items() if "/portrait" not in path})
-        for shell in origin.releases
-    )
-    origin.releases = (first, second)
+    # Nothing answers any more: the pictures can only come from the installed app.
+    origin.offline = True
     # Playwright's WebKit cuts a page off from its service worker too.
     if phone.browser is not None and phone.browser.browser_type.name == "chromium":
         phone.set_offline(True)
