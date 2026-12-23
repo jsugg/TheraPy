@@ -10,8 +10,6 @@ not stopping: the tries go on, and the text leaves by itself once one works.
 
 from __future__ import annotations
 
-from typing import cast
-
 import pytest
 
 from scripts import watchdog
@@ -147,16 +145,20 @@ def test_a_message_a_silent_connection_does_not_take_goes_over_a_new_one_before_
 
 
 def test_a_reply_that_is_playing_is_not_cut_off_for_a_message(app: AppHarness) -> None:
-    """Mutation: replace the connection whatever is playing -> RED."""
+    """The new connection waits for the reply to end, and the text for the new connection, even
+    past the server's own time. Mutations: replace the connection whatever is playing -> RED;
+    judge by the last try and not by the connection it went over -> RED."""
     _capture_turn(app)
     app.page.evaluate("() => { replyPlaying = true; }")
     peers = _peers(app)
-    app.let_attempts_run(90)
+    app.let_attempts_run(_repair_s(app) + 30)
     assert _peers(app) == peers
+    assert app.page.locator(_TOLD).count() == 0, "told while a new connection was still owed"
 
     app.page.evaluate("() => { replyPlaying = false; }")
-    app.let_attempts_run(30)
+    app.let_attempts_run(25)
     assert _peers(app) == peers + 1
+    assert app.page.locator(_TOLD).count() == 0, "told while a new connection was still owed"
 
 
 def test_a_message_i_was_told_of_still_goes_and_its_text_leaves_by_itself(app: AppHarness) -> None:
@@ -260,5 +262,5 @@ def test_the_words_of_a_message_i_was_told_of_are_still_looked_for(app: AppHarne
         has_audio: true, modality: "voice"}]}; }""", turn_id)
     app.let_attempts_run(20)
     assert app.page.locator(_TOLD).count() == 0, "the words were there and the text stayed"
-    rows = cast("list[str]", app.page.locator("#chat .msg.user").all_text_contents())
+    rows = app.page.locator("#chat .msg.user").all_text_contents()
     assert sum("I had a long day." in row for row in rows) == 1, rows
