@@ -84,7 +84,7 @@ API: Api = {
     "/api/research": {"documents": []},
     "/api/push/public-key": {"public_key": "B" + "A" * 86},
     "/api/proactivity": {"channels": [
-        _channel("check_in"), _channel("in_app", frequency="daily"), _channel("push", enabled=False),
+        _channel("check_in"), _channel("digest", frequency="daily"), _channel("push", enabled=False),
     ]},
     "/api/proactivity/in-app": {
         "messages": [{"id": "m1", "message": "", "channel": "check_in", "created_at": NOW, "about": "sleep",
