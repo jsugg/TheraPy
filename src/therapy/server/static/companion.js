@@ -435,7 +435,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     // arriving, not that we stopped sending it.
     if (state.micOff) return "mic-off";
     if (state.serverDriven && state.serverPresence) return state.serverPresence;
-    return state.conversation;
+    // Before the server's first word on it, "speaking" is a guess from a sound element that plays silence too.
+    return state.conversation === "speaking" ? "listening" : state.conversation;
   }
 
   function render() {
@@ -786,8 +787,6 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   }
 
   function mirrorFocusPresence(presence) {
-    // Before the server's first word on it, "speaking" is a guess from a sound element that plays silence too.
-    if (presence === "speaking" && !state.serverDriven) presence = "listening";
     if (presence === "listening") {
       if (microphoneProblem()) presence = "mic-off";
       else if (microphoneStarting()) presence = "connecting";
