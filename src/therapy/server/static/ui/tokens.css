@@ -134,10 +134,10 @@
 /* Light mode, chosen in the More menu. The same names and roles: paper instead
    of ink, and accents deep enough to read on it. */
 :root[data-theme="light"] {
-  --ink-000: #F1F2EF;
+  --ink-000: #EDEFEB;
   --ink-100: #FFFFFF;
-  --ink-200: #E7E9E5;
-  --ink-300: #DADCD7;
+  --ink-200: #E3E6E1;
+  --ink-300: #D6D9D3;
   --ink-400: #737974;
   --field-edge: #6B716D;
 
@@ -147,14 +147,14 @@
 
   --warn: #875800;
   --danger: #B0222F;
-  --offline: #363D3A;
-  --positive: #36713A;
+  --offline: #2C3330;
+  --positive: #3F6E2A;
   --positive-ink: #FFFFFF;
 
-  --user: #E2E5E0;
+  --user: #DCE0D9;
   /* As in dark mode, what sits inside a surface is lighter than it, never a grey that looks switched off. */
   --field: #FFFFFF;
-  --quiet-button: #F1F2EF;
+  --quiet-button: #EDEFEB;
   --border: rgb(24 29 27 / .14);
   --shadow: 0 18px 45px rgb(24 29 27 / .1);
   --edge-1: inset 0 0 0 1px rgb(24 29 27 / .07);
@@ -174,15 +174,15 @@
 }
 
 :root[data-theme="light"] :is(.sheet, .owner-accounts) {
-  --ink-100: #F1F2EF;
+  --ink-100: #EDEFEB;
   --ink-200: #FFFFFF;
-  --ink-300: #E7E9E5;
+  --ink-300: #E3E6E1;
 }
 
 :root[data-theme="light"][data-persona="nico"] {
   --accent: #94482A;
   --accent-dim: #A8694D;
-  --accent-soft: #F5E7DF;
+  --accent-soft: #F4E8DE;
   --accent-glow: #6E3219;
 }
 

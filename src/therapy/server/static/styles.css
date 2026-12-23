@@ -475,7 +475,6 @@ button.confirm:hover { border-color: var(--positive); }
 :where(:root[data-theme="light"]) .graph-cluster circle { fill: var(--ink-100); }
 /* Opaque on the band's own ground, so the edge into a star never strikes through its count. */
 .graph-cluster.status-proposed circle { fill: color-mix(in srgb, var(--warn) 26%, var(--bg)); stroke: var(--warn); }
-:root[data-theme="light"] .graph-cluster.status-proposed circle { fill: #F7E9C6; }
 /* Active reads as emphasis, not another fill. */
 .graph-cluster.active circle { stroke: var(--text-hi); stroke-width: 2.5; }
 .graph-cluster.active .graph-label { fill: var(--text-hi); }
@@ -497,6 +496,7 @@ button.confirm:hover { border-color: var(--positive); }
 .graph-node circle { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 2; cursor: pointer; }
 .graph-node.status-confirmed circle { fill: var(--accent); stroke: var(--accent-glow); }
 .graph-node.status-proposed circle { fill: color-mix(in srgb, var(--warn) 26%, var(--bg)); stroke: var(--warn); }
+:root[data-theme="light"] :is(.graph-cluster, .graph-node).status-proposed circle { fill: #F7E9C6; }
 .graph-node.status-rejected circle { fill: color-mix(in srgb, var(--muted) 22%, var(--bg)); stroke: var(--muted); }
 .graph-node.status-needs_revalidation circle { fill: color-mix(in srgb, var(--danger) 25%, var(--bg)); stroke: var(--danger); }
 .constellation-orbit {
@@ -1559,6 +1559,7 @@ input[type="text"] {
 }
 
 input::placeholder { color: var(--muted); }
+:root[data-theme="light"] input::placeholder { color: var(--text-low); }
 
 .hold-button {
   flex: 1;
@@ -1694,6 +1695,7 @@ input::placeholder { color: var(--muted); }
   -webkit-user-select: none;
   -webkit-touch-callout: none;
 }
+:where(:root[data-theme="light"]) .halo { background: var(--accent-soft); }
 .halo::before {
   content: "";
   position: absolute;

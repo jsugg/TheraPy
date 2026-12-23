@@ -11,7 +11,7 @@
       const apply = (mode) => {
         if (mode === "light") root.dataset.theme = "light";
         else delete root.dataset.theme;
-        document.querySelector("meta[name=theme-color]").content = mode === "light" ? "#F1F2EF" : "#0B0F0E";
+        document.querySelector("meta[name=theme-color]").content = mode === "light" ? "#EDEFEB" : "#0B0F0E";
       };
       window.Appearance = {
         get mode() { return root.dataset.theme || "dark"; },
@@ -90,7 +90,7 @@
       --launch-haze: rgb(160 202 189 / .5), rgb(198 222 214 / .3) 45%;
       background:
         radial-gradient(circle 77px at calc(50% - 2px) calc(50% - 3px),
-          #D3E5DF, #DDEAE5 28%, #E7EEEA 58%, #EEF1EE 84%, #F1F2EF);
+          #D3E5DF, #DDEAE5 28%, #E7EEEA 58%, #EBEEEA 84%, #EDEFEB);
     }
     :root[data-theme="light"] .launch-name { color: #181D1B; }
     :root[data-theme="light"] #launch-moonlight stop { stop-color: #6FA899; }
@@ -184,7 +184,7 @@
        style="position:absolute">
     <!-- The memory map's mark is drawn on the dark ground. WebKit applies no CSS filter function to it. -->
     <filter id="light-mark" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB">
-      <feColorMatrix values="0 0 0 0 .165 0 0 0 0 .42 0 0 0 0 .373 0 1.9 0 0 -.18"/>
+      <feColorMatrix values="0 0 0 0 .114 0 0 0 0 .314 0 0 0 0 .278 0 3 0 0 -.28"/>
     </filter>
     <symbol id="i-threads" viewBox="0 0 24 24" fill="none" stroke="currentColor"
             stroke-width="1.6" stroke-linecap="round">
