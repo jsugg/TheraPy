@@ -62,6 +62,8 @@
       outageServerUnreachable: "That's on my side — I'm trying to get back. Nothing you said is lost.",
       outageMicrophoneDenied: "I can't hear you until the microphone is allowed.",
       outageMicrophoneUnavailable: "Something else is using the microphone right now.",
+      microphoneMissing:
+        "No microphone was found. Connect one, or allow it in your computer settings, then try again.",
       outageCallsBlocked:
         "This network is blocking calls. Write to me anyway — I'll get it the "
         + "moment I'm back.",
@@ -483,6 +485,8 @@
       outageServerUnreachable: "Es cosa mía — estoy intentando volver. No se perdió nada de lo que dijiste.",
       outageMicrophoneDenied: "No puedo oírte hasta que permitas el micrófono.",
       outageMicrophoneUnavailable: "Otra cosa está usando el micrófono ahora mismo.",
+      microphoneMissing:
+        "No se encontró ningún micrófono. Conecta uno, o permítelo en los ajustes del equipo, y reintenta.",
       outageCallsBlocked:
         "Esta red está bloqueando las llamadas. Escríbeme igual — lo leeré en "
         + "cuanto vuelva.",
@@ -876,6 +880,8 @@
       outageServerUnreachable: "A culpa é minha — estou tentando voltar. Nada do que você disse se perdeu.",
       outageMicrophoneDenied: "Não consigo te ouvir enquanto o microfone não for permitido.",
       outageMicrophoneUnavailable: "Outra coisa está usando o microfone agora.",
+      microphoneMissing:
+        "Nenhum microfone foi encontrado. Conecte um, ou permita nos ajustes do computador, e tente de novo.",
       outageCallsBlocked:
         "Esta rede está bloqueando chamadas. Escreva mesmo assim — eu recebo "
         + "assim que voltar.",
