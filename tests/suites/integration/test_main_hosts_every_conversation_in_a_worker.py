@@ -191,7 +191,7 @@ def test_two_accounts_offering_at_once_for_one_lane_reserve_it_once(
             return_exceptions=True,
         )
         assert sorted(type(outcome).__name__ for outcome in outcomes) == [
-            "VoiceWarming",
+            "VoiceFull",
             "WebRTCAnswer",
         ]
 

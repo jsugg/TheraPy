@@ -75,6 +75,8 @@ class Refusal(StrEnum):
     PEER_CLOSED = "peer_closed"
     STALE_ATTEMPT = "stale_attempt"
     WARMING = "warming"
+    #: Rule 5 with workers serving: each has a conversation of another account.
+    FULL = "full"
 
 
 class PageStanding(StrEnum):
@@ -640,7 +642,8 @@ class DispatchState:
                 return NamedPeer(slot=named.id, worker=named.worker)
             placement = self._assign(ledger, offer)
             if placement is None:
-                return Refused(Refusal.WARMING)
+                serving = any(not self._is_retiring(lane.worker) for lane in self.lanes())
+                return Refused(Refusal.FULL if serving else Refusal.WARMING)
             worker, rule = placement
             slot = self._mint(offer, worker)
             replaced_held = self._replace_held_attempt(ledger)

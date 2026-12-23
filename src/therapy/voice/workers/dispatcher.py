@@ -70,6 +70,7 @@ from therapy.voice.contracts import (
     OfferOrderingToken,
     PageRef,
     SessionTarget,
+    VoiceFull,
     VoiceUnavailable,
     VoiceWarming,
     WebRTCAnswer,
@@ -2381,6 +2382,8 @@ def _refusal(reason: Refusal) -> Exception:
     """T1's refusal as the gateway's own failures (§4)."""
     if reason is Refusal.WARMING:
         return VoiceWarming("No conversation worker is warm yet")
+    if reason is Refusal.FULL:
+        return VoiceFull("Every conversation place is taken")
     if reason is Refusal.SHUTTING_DOWN:
         return VoiceUnavailable("Voice runtime is shutting down")
     if reason is Refusal.STALE_ATTEMPT:

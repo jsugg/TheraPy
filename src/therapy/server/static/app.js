@@ -6836,7 +6836,7 @@ function offerRetryDelay(response, reason) {
   const asked = Number.isFinite(seconds)
     ? seconds * 1000
     : Date.parse(retryAfter) - Date.now();
-  const minimum = reason === "warming" ? WARMING_RETRY_MS : OFFER_RETRY_FALLBACK_MS;
+  const minimum = ["warming", "full"].includes(reason) ? WARMING_RETRY_MS : OFFER_RETRY_FALLBACK_MS;
   return Math.max(minimum, asked || 0) + Math.random() * OFFER_RETRY_JITTER_MS;
 }
 
@@ -6844,7 +6844,8 @@ async function offerRetryReason(response) {
   if (response.status === 429) return "rate_limited";
   if (response.status !== 503) return null;
   try {
-    const reason = (await response.json())?.detail?.reason;
+    const { reason, full } = (await response.json())?.detail ?? {};
+    if (full === true) return "full";
     return reason === "warming" || reason === "busy" ? reason : null;
   } catch {
     return null;
@@ -6867,14 +6868,19 @@ function waitForOfferRetry(delay, signal) {
 }
 
 async function postOfferUntilTheServerIsUp(url, description, attempt, onAttempt) {
-  const deadline = performance.now() + OFFER_RETRY_PATIENCE_MS;
+  let deadline = performance.now() + OFFER_RETRY_PATIENCE_MS;
   let announced = false;
   for (;;) {
     onAttempt();
     const { response, answer, reason } = await postOffer(url, description, attempt, deadline);
     if (response.ok) return answer;
     if (reason === null) throw new Error(`Offer failed (${response.status})`);
-    Reconnect.refused();
+    // Every place is taken: the server is there and answers what is posted to it, so this is
+    // a wait for a place and no failed try, however long it lasts.
+    if (reason === "full") {
+      deadline = performance.now() + OFFER_RETRY_PATIENCE_MS;
+      Reconnect.progress();
+    } else Reconnect.refused();
     const delay = offerRetryDelay(response, reason);
     const failure = reason === "warming"
       ? "Offer failed (the server is still starting)"

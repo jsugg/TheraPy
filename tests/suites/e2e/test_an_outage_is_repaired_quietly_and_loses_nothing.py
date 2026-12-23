@@ -37,6 +37,7 @@ from playwright.sync_api import Browser, BrowserType, Page, Playwright
 
 from tests.suites.e2e.outage_server import OutageServer
 from tests.suites.e2e.outage_speech import PHRASES
+from therapy.accounts.catalog import Catalog
 
 pytestmark = pytest.mark.e2e
 
@@ -133,7 +134,7 @@ def _named(text: str) -> list[str]:
 class _Conversation:
     """One person's page, and everything it showed."""
 
-    def __init__(self, page: Page, server: OutageServer) -> None:
+    def __init__(self, page: Page, server: OutageServer, *, invited_as: str | None = None) -> None:
         self.page = page
         self.server = server
         self.console: list[str] = []
@@ -142,13 +143,29 @@ class _Conversation:
         page.on("console", lambda message: self._note(message.text))
         page.add_init_script(_MICROPHONE_JS)
         page.add_init_script(_FRAMES_JS)
-        page.goto(f"{server.url}/", wait_until="commit")
+        if invited_as is None:
+            page.goto(f"{server.url}/", wait_until="commit")
+        else:
+            self._accept_an_invitation(invited_as)
         page.wait_for_function(
             "() => typeof startConversation === 'function' && captureRuntime?.hydrated", timeout=90_000,
         )
+        if invited_as is not None:
+            return
         page.locator("#speaker").click()
         page.evaluate("() => document.dispatchEvent(new CustomEvent('therapy:session-new'))")
         self.wait_connected(60)
+
+    def _accept_an_invitation(self, name: str) -> None:
+        page = self.page
+        invitation, _ = Catalog(self.server.data / "data").create_invitation(ttl_seconds=3600)
+        # `localhost`, where the browser keeps the sign-in cookie without TLS.
+        page.goto(f"http://localhost:{self.server.port}/signin.html#invite={invitation}")
+        page.locator("#email").fill(f"{name}@example.test")
+        for field in ("#password", "#confirm"):
+            page.locator(field).fill("a synthetic passphrase")
+        page.locator("#submit").click()
+        page.locator("#therapy-lock-offer-later").click(timeout=60_000)
 
     def _note(self, text: str) -> None:
         self.console.append(f"{time.time() - self.started:7.2f} {text[:240]}")
@@ -371,6 +388,48 @@ def test_a_network_that_goes_and_comes_back_is_followed_at_once(
     assert time.monotonic() - back < 8, "the network came back and the app was slow to notice"
     _finish(conversation, [])
     _judge(conversation, ["before", "after"], offline=True)
+
+
+def test_a_person_past_the_last_place_is_answered_and_takes_the_place_that_comes_free(
+    playwright: Playwright
+) -> None:
+    """One conversation place, two people. The second one's message is answered by the server
+    all the same, so nothing on their screen may call it a failure, and once the first person
+    leaves, their page takes the place by itself.
+
+    Window: from the first word to well past every clock of the page (25, 90 and 150 s).
+    Mutation: count a full house as a failed try -> RED, the outage banner.
+    """
+    server = OutageServer(workers=1, extra_env={"THERAPY_AUTH": "required"})
+    browser = _launch(playwright.chromium)
+    try:
+        server.start()
+        people = [
+            _Conversation(
+                browser.new_context(viewport={"width": 390, "height": 844}, permissions=["microphone"]).new_page(),
+                server, invited_as=name,
+            ) for name in ("first", "second")
+        ]
+        first, second = people
+        first.say("before")
+        first.wait_answered("before")
+
+        second.failed_at = time.time()
+        second.say("during")
+        second.wait_answered("during")
+        while time.time() - second.failed_at < 200:
+            second.tick(500)
+        assert not second.connected(), "there was a second place after all"
+
+        first.page.context.close()
+        second.wait_connected(20)
+        second.say("after")
+        second.wait_answered("after")
+        second.keep("full-house")
+        _judge(second, ["during", "after"])
+    finally:
+        browser.close()
+        server.close()
 
 
 @pytest.fixture

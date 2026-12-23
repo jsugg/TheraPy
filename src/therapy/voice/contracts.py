@@ -48,6 +48,10 @@ class VoiceWarming(VoiceUnavailable):
     """No worker can take a conversation yet; the client retries (C2 §4 rule 5)."""
 
 
+class VoiceFull(VoiceWarming):
+    """Every conversation place is taken: messages are answered, and a place comes free."""
+
+
 @dataclass(frozen=True, slots=True)
 class OfferOrderingToken:
     """Page-scoped order attached to one browser connection attempt.

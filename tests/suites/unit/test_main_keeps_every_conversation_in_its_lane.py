@@ -156,7 +156,7 @@ def test_two_accounts_racing_for_one_lane_reserve_exactly_one() -> None:
     second = state.offer(_offer(_BOB))
 
     assert _reserved(first).worker == _W1
-    assert second == Refused(Refusal.WARMING)
+    assert second == Refused(Refusal.FULL)
     lane = state.lane(_W1)
     assert (lane.account, lane.attempts) == (_ALICE, 1)
 
@@ -201,7 +201,7 @@ def test_rule_two_does_not_fall_back_into_a_taken_lane_with_no_other_lane() -> N
     state.departure_started(alice.slot, v=5)
     _live(state, _BOB)
 
-    assert state.offer(_offer(_ALICE, _FIRST)) == Refused(Refusal.WARMING)
+    assert state.offer(_offer(_ALICE, _FIRST)) == Refused(Refusal.FULL)
     assert state.lane(_W1).account == _BOB
 
 
@@ -292,7 +292,7 @@ def test_a_retiring_slot_counts_against_neither_capacity_but_keeps_its_account()
 
     assert _slot(state, old.slot).state is SlotState.RETIRING
     assert (lane.account, lane.committed, lane.attempts) == (_ALICE, 0, 0)
-    assert state.offer(_offer(_BOB)) == Refused(Refusal.WARMING)
+    assert state.offer(_offer(_BOB)) == Refused(Refusal.FULL)
 
 
 def test_a_cancel_held_behind_its_negotiate_frees_nothing_until_it_is_sent() -> None:

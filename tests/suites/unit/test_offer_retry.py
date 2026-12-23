@@ -13,7 +13,7 @@ _STATIC = Path(__file__).resolve().parents[3] / "src/therapy/server/static"
 @pytest.mark.parametrize(
     "scenario",
     [
-        "rate", "busy", "terminal", "warming", "budget", "cancel",
+        "rate", "busy", "terminal", "warming", "full", "budget", "cancel",
         "late-headers", "late-clock", "body-deadline", "body-cancel", "headers-cancel",
     ],
 )
@@ -43,6 +43,7 @@ const scenarios = {
   busy: [503, "busy", "5"],
   terminal: [503, null, "5"],
   warming: [503, "warming", "1"],
+  full: [503, "warming", "1"],
   budget: [429, null, "120"],
   cancel: [503, "busy", "5"],
   "late-headers": [429, null, "89"],
@@ -86,7 +87,7 @@ const context = vm.createContext({
   Headers,
   window: {},
   OFFER_ANSWER_BUDGET_MS: 12000,
-  Reconnect: {refused: () => { refusals += 1; }},
+  Reconnect: {refused: () => { refusals += 1; }, progress() {}},
   offerClientId: "page",
   telemetry: {traceparent: "trace"},
   clearTimeout: id => timers.delete(id),
@@ -118,7 +119,7 @@ const context = vm.createContext({
     return Promise.resolve({
       status,
       headers: new Headers({"Retry-After": retryAfter}),
-      json: async () => ({detail: reason ? {reason} : "Unavailable"}),
+      json: async () => ({detail: reason ? {reason, full: scenario === "full"} : "Unavailable"}),
     });
   },
   requireCurrentConnectionAttempt(current) {
@@ -182,9 +183,9 @@ vm.runInContext(source.slice(start, source.indexOf("async function connect(", st
     assert.equal(result?.error?.message, "Offer timed out");
     assert.equal(posts[1].signal.aborted, true);
   } else {
-    const minimum = scenario === "warming" ? 3000 : Number(retryAfter) * 1000;
+    const minimum = ["warming", "full"].includes(scenario) ? 3000 : Number(retryAfter) * 1000;
     assert.deepEqual([...timers.values()].map(timer => timer.at), [minimum + 125]);
-    assert.equal(refusals, 1, "a refused offer is one failed try");
+    assert.equal(refusals, scenario === "full" ? 0 : 1, "a refused offer is one failed try, a full house none");
     await advance(minimum + 125);
     const value = result?.value;
     assert.equal(value === accepted ? await value.json() : value, answer);
