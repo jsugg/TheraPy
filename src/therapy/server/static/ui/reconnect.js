@@ -110,12 +110,15 @@
         tries += 1;
         return givesUp;
       },
+      // True when it takes back something that was told.
       stop() {
+        const wasTold = told;
         window.clearTimeout(waiting);
         waiting = null;
         since = 0;
         tries = 0;
         told = false;
+        return wasTold;
       },
     };
   }

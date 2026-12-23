@@ -2054,7 +2054,10 @@ function setWorkspaceVisible(open, visit = true) {
   }
   chat.hidden = open;
   $("composer").hidden = open;
-  if (open) loadWorkspace(visit).catch((err) => setStatus(`error: ${err.message}`));
+  if (open) {
+    workspaceTries.stop();
+    void loadWorkspace(visit);
+  }
 }
 
 // Talk pressed while a reply is heard: the speaker would run into the recording,
@@ -10260,7 +10263,7 @@ function drawGraph(payload) {
     activeType: $("graph-type").value,
     onClearType: () => {
       setTypeFilter("");
-      loadWorkspace().catch((err) => setStatus(`error: ${err.message}`));
+      void loadWorkspace();
     },
     onSelect: (node) => {
       // Scoped to the list: an expanded review queue holds a second copy of
@@ -10956,7 +10959,7 @@ function setTypeFilter(type) {
     chip.setAttribute("aria-label", I18n.t("clearTypeFilter"));
     chip.addEventListener("click", () => {
       setTypeFilter("");
-      loadWorkspace().catch((err) => setStatus(`error: ${err.message}`));
+      void loadWorkspace();
     });
     active.appendChild(chip);
   }
@@ -11020,7 +11023,10 @@ document.addEventListener("therapy:account-changed", () => {
   $("review-queue-wrap").hidden = true;
 });
 
-async function loadWorkspace(opening = false) {
+const workspaceTries = Reconnect.patience();
+
+// `shown`: what is on screen already, when only what follows it could not be read.
+async function loadWorkspace(opening = false, shown = null) {
   const params = new URLSearchParams();
   const type = $("graph-type").value;
   if (NODE_TYPES.includes(type)) params.set("node_type", type);
@@ -11035,18 +11041,21 @@ async function loadWorkspace(opening = false) {
   // ready" rather than three.
   const rebuilding = [$("model-nodes"), $("model-edges")];
   const load = ++latestWorkspaceLoad;
-  MemorySurface.clearTranslations();
+  if (!shown) MemorySurface.clearTranslations();
   workspaceLoadsInFlight += 1;
   for (const list of rebuilding) list.setAttribute("aria-busy", "true");
   try {
-    const payload = await api(`/api/graph?${params}`, { headers: MemorySurface.accountHeaders() });
-    if (load !== latestWorkspaceLoad) return;
-    graphPayload = payload;
-    MemorySurface.setClaims(payload, api, drawGraph, claimRelationship, opening === true);
-    renderMemoryStat(graphPayload);
-    renderGraphList(graphPayload); drawGraph(graphPayload);
-    renderInsights(graphPayload.pending_insights || []);
-    renderBoundaries(graphPayload.boundaries || []);
+    if (!shown) {
+      const payload = await api(`/api/graph?${params}`, { headers: MemorySurface.accountHeaders() });
+      if (load !== latestWorkspaceLoad) return;
+      graphPayload = payload;
+      MemorySurface.setClaims(payload, api, drawGraph, claimRelationship, opening === true);
+      renderMemoryStat(graphPayload);
+      renderGraphList(graphPayload); drawGraph(graphPayload);
+      renderInsights(graphPayload.pending_insights || []);
+      renderBoundaries(graphPayload.boundaries || []);
+      shown = payload;
+    }
     const [, , sessions] = await Promise.all([
       loadResearchDocuments(), loadProactivity(), api("/api/sessions"),
     ]);
@@ -11054,6 +11063,14 @@ async function loadWorkspace(opening = false) {
     // and the counts are drawn from `graphPayload`, which that newer load owns.
     if (load !== latestWorkspaceLoad) return;
     renderStoredCounts(graphPayload, (sessions.sessions || []).length);
+    if (workspaceTries.stop()) setStatus("");
+  } catch (error) {
+    if (load !== latestWorkspaceLoad || workspace.hidden) return;
+    console.error("[memory page read failed]", error);
+    const told = !Reconnect.mayPass(error) || workspaceTries.failed(() => {
+      if (load === latestWorkspaceLoad && !workspace.hidden) void loadWorkspace(opening, shown);
+    });
+    if (told) setStatus(`error: ${error.message}`);
   } finally {
     // Even when the load failed. A list left permanently busy is a list
     // nothing will ever read again, which is a worse outage than a stale one.
@@ -11083,7 +11100,7 @@ $("model-graph").addEventListener("click", (event) => {
   const cluster = event.target.closest?.(".graph-cluster");
   if (!cluster || cluster.classList.contains("active")) return;
   setTypeFilter(cluster.dataset.type);
-  loadWorkspace().catch((err) => setStatus(`error: ${err.message}`));
+  void loadWorkspace();
 });
 
 // The claim list's sticky date headers have to park below the sticky
@@ -11149,7 +11166,7 @@ function buildFilterChips(rootId, values, selectId, allKey, keys) {
       for (const sibling of root.children) {
         sibling.setAttribute("aria-pressed", String(sibling === chip));
       }
-      loadWorkspace().catch((err) => setStatus(`error: ${err.message}`));
+      void loadWorkspace();
     });
     root.appendChild(chip);
   }
@@ -11164,7 +11181,7 @@ document.addEventListener("therapy:ui-language", () => {
   if (count !== undefined) renderStoredCounts(graphPayload, Number(count));
 });
 $("graph-filters").addEventListener("submit", (event) => {
-  event.preventDefault(); loadWorkspace().catch((err) => setStatus(`error: ${err.message}`));
+  event.preventDefault(); void loadWorkspace();
 });
 $("boundary-form").addEventListener("submit", async (event) => {
   event.preventDefault();

@@ -24,6 +24,7 @@
     settledCount: null,
     placed: null,
     docked: false,
+    tries: null,
   };
 
   window.Sessions = Object.freeze({
@@ -93,6 +94,7 @@
     else elements.panel.focus();
     syncOpening();
     showCurrent();
+    state.tries?.stop();
     await refresh();
   }
 
@@ -235,6 +237,7 @@
       if (!response.ok) throw new Error(`Request failed (${response.status})`);
       const payload = await response.json();
       if (sequence !== state.refreshSequence) return;
+      state.tries?.stop();
       state.sessions = Array.isArray(payload.sessions) ? payload.sessions : [];
       for (const row of state.sessions) {
         if (row.ended_at != null) state.ending.delete(row.id);
@@ -253,8 +256,12 @@
     } catch (error) {
       if (sequence !== state.refreshSequence) return;
       console.error("[session list refresh failed]", error);
-      if (background && state.sessions.length) return;
-      elements.list.replaceChildren(empty(String(error.message || error)));
+      state.tries ??= Reconnect.patience();
+      const told = state.tries.failed(() => {
+        if (state.open && sequence === state.refreshSequence) void refresh({ background });
+      });
+      if (!told || (background && state.sessions.length)) return;
+      elements.list.replaceChildren(empty(I18n.t("connectionFailed")));
     } finally {
       if (sequence === state.refreshSequence) elements.list.removeAttribute("aria-busy");
     }
