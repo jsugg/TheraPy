@@ -146,9 +146,28 @@ def test_offer_snapshot_does_not_wait_on_realtime_and_fresh_reads_nothing(
                         assert len(store_reads) == 1
                         assert store_reads[0].startswith("offer-snapshot")
                         store_reads.clear()
+                        snapshot_reads: list[str] = []
+                        orig_transcript = MemoryStore.session_transcript
+                        orig_resume = MemoryStore.resume_candidate
+
+                        def spy_transcript(
+                            self: MemoryStore, *args: object, **kwargs: object
+                        ) -> list[RowDict]:
+                            snapshot_reads.append("transcript")
+                            return orig_transcript(self, *args, **kwargs)  # pyright: ignore[reportArgumentType]
+
+                        def spy_resume(
+                            self: MemoryStore, *args: object, **kwargs: object
+                        ) -> str | None:
+                            snapshot_reads.append("resume")
+                            return orig_resume(self, *args, **kwargs)  # pyright: ignore[reportArgumentType]
+
+                        parked_pool.setattr(MemoryStore, "session_transcript", spy_transcript)
+                        parked_pool.setattr(MemoryStore, "resume_candidate", spy_resume)
                         fresh = await http.post("/api/offer?new_session=1", json=_OFFER)
                         assert fresh.status_code == 200
-                        assert not store_reads
+                        assert all(name.startswith("offer-snapshot") for name in store_reads)
+                        assert not snapshot_reads
                         assert "voice_intakes" not in fresh.json()
                         assert not parked.done()
                 finally:

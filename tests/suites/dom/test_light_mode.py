@@ -460,6 +460,9 @@ def _film(phone: BrowserContext, origin: Origin, width: int) -> list[Image.Image
     """Every frame the screen shows from the tap on the icon to the open chat."""
     page = phone.new_page()
     page.set_viewport_size({"width": width, "height": 800})
+    # Let about:blank finish painting at the wider viewport before filming;
+    # otherwise frame 0 can catch the unpainted 390->414 resize gutter.
+    page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
     session = phone.new_cdp_session(page)
     cdp = cast(CdpCommands, session)
     shots: list[tuple[float, bytes]] = []

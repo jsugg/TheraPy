@@ -172,7 +172,6 @@ def notices(page: Page) -> None:
       document.getElementById('network-banner-text').textContent = I18n.t('connectionFailed');
       document.getElementById('transport-retry').hidden = false;
       document.getElementById('turn-status').textContent = I18n.t('requestFailed');
-      document.getElementById('turn-retry').hidden = false;
       Toast.show({message: I18n.t('requestFailed'), undoLabel: I18n.t('undo'), duration: 600000,
         noticeKey: 'request-failed', onUndo() {}});
     }""")

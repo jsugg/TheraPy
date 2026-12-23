@@ -3066,9 +3066,20 @@ async def offer(
         explicit = request.query_params.get("session")
         if new_session and not explicit:
             left = request.query_params.get("left")
-            _record_ended_by_person(
-                left if left and _store().has_session(left) else None, for_new=True
-            )
+            reader = getattr(request.app.state, "offer_snapshot_reader", None)
+
+            def _record_fresh_new() -> None:
+                store = _store()
+                _record_ended_by_person(
+                    left if left and store.has_session(left) else None,
+                    for_new=True,
+                    store=store,
+                )
+
+            if isinstance(reader, OfferSnapshotReader):
+                await reader.read(_record_fresh_new)
+            else:
+                await asyncio.to_thread(_record_fresh_new)
             resolution = SessionResolution(None, False)
             state = session_state_message("", False, [])
         else:
@@ -3415,9 +3426,15 @@ async def disconnect_voice(
             if pc_id and isinstance(gateway, NamesPeerSessions)
             else None
         )
-        if in_peer is None and session is not None and _store().has_session(session):
-            in_peer = session
-        _record_ended_by_person(in_peer)
+
+        def _record_disconnect_end() -> None:
+            store = _store()
+            target = in_peer
+            if target is None and session is not None and store.has_session(session):
+                target = session
+            _record_ended_by_person(target, store=store)
+
+        await asyncio.to_thread(_record_disconnect_end)
 
     try:
         disconnected = await gateway.disconnect(
@@ -4015,16 +4032,18 @@ async def finalize_session(session_id: str, response: Response) -> dict[str, str
             status_code=409,
             detail="Session is live — disconnect first",
         ) from exc
-    _record_ended_by_person(session_id)
+    await asyncio.to_thread(_record_ended_by_person, session_id)
     if status == "finalized":
         response.status_code = 200
     return {"session_id": session_id, "status": status}
 
 
-def _record_ended_by_person(session_id: str | None, *, for_new: bool = False) -> None:
+def _record_ended_by_person(
+    session_id: str | None, *, for_new: bool = False, store: MemoryStore | None = None
+) -> None:
     """Never a success the store does not hold: coming back would undo it."""
     try:
-        _store().record_ended_by_person(session_id, for_new=for_new)
+        (store or _store()).record_ended_by_person(session_id, for_new=for_new)
     except sqlite3.Error as exc:
         raise HTTPException(status_code=500, detail="Conversation was not ended") from exc
 

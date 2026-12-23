@@ -12,7 +12,7 @@ import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from threading import Thread
 
@@ -26,6 +26,7 @@ from cryptography.x509.oid import NameOID
 from tests.utils.accounts_mode import accounts_required
 from therapy.accounts.catalog import Catalog, catalog_for
 from therapy.accounts.unlock import hash_password
+from therapy.memory.store import MemoryStore
 
 EMAIL = "person@example.test"
 PASSWORD = "a long enough password"
@@ -98,6 +99,9 @@ def served_app(
     monkeypatch.setattr(catalog, "_now", clock)
     invitation, _ = catalog.create_invitation(ttl_seconds=3600)
     account_id = catalog.register_with_password(EMAIL, hash_password(PASSWORD), invitation=invitation)
+    account_root = catalog.account_root(account_id)
+    assert account_root is not None
+    MemoryStore(account_root).set_profile(name="Ana", birthday=date(1990, 5, 17))
     key, certificate = _certificate(tls) if tls is not None else (None, None)
     with accounts_required(monkeypatch), socket.socket() as listener:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
