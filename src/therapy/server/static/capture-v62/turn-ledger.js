@@ -2200,9 +2200,12 @@ export class TurnLedger {
     const position = rows.indexOf(row), priorPending = source.render && position > 0;
     const next = rows[position + 1];
     let right = next && this.#range(next);
-    const successorFirst = source.render
+    let successorFirst = source.render
       ? next ? next.pressSample ?? renderPressCut(source, next.pressFrames) : null
       : right?.coreFirst ?? null;
+    // The next press starts at the same place in its own range: what was said before it stays here.
+    const heardBefore = source.render && successorFirst !== null ? nativePressFloor(next) : 0;
+    if (heardBefore) successorFirst = Math.max(successorFirst, renderRawCut(source, heardBefore));
     const successorFrame = source.render && next ? next.pressSample !== null
       ? right && frameAt(source,right.first) : successorFirst !== null ? next.pressFrames.frameLow : null : null;
     const endMapping = released(row) ? row.endFrames : row.interruptFrames;
