@@ -10159,12 +10159,6 @@ Transport.subscribe((state, previous, cause) => {
   for (const [turnId, pending] of pendingDurableAudioTurns) {
     if (pending.toldAt != null) waitForDurableVoiceAgain(turnId, pending);
   }
-  // We promised a transcript and nothing is bringing it; say so where it was promised.
-  if (!Reconnect.recovering && chat.querySelector(".transcript-loading")) {
-    showTranscriptRetry(() => {
-      void startConversation().catch(observeConnectionRejection);
-    });
-  }
   void refreshConnectLabel();
 });
 

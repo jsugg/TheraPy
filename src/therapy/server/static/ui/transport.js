@@ -36,6 +36,9 @@
     CALLS_BLOCKED: "calls_blocked",
   });
 
+  // What no attempt of ours can put right. Anything else is told once the app gives up.
+  const ONLY_THE_PERSON_CAN_FIX = new Set([CAUSES.MICROPHONE_DENIED, CAUSES.MICROPHONE_UNAVAILABLE]);
+
   // How long connecting waits before marking as slow.
   const SLOW_MS = 3000;
 
@@ -102,12 +105,10 @@
     // otherwise read `connecting` and lose the difference between starting for
     // the first time and coming back.
     if (facts.recovering) return trying;
-    // Nothing is trying any more, so everything short of carrying has settled
-    // into a failure — a merely `disconnected` peer included, because what
-    // separates that from a failed one is whether anybody is coming back for
-    // it. An attempt still on its way up is the exception: it has not dropped
-    // anything yet.
-    return reached === STATES.CONNECTING ? reached : STATES.FAILED;
+    if (reached === STATES.CONNECTING) return reached;
+    // Dropped, and nobody repairs it at this moment: the repair is being handed over, or its
+    // handler forgot it. Neither is the end of trying, so neither is a failure to tell.
+    return ONLY_THE_PERSON_CAN_FIX.has(facts.cause) ? STATES.FAILED : trying;
   }
 
   function causeOf(next) {
