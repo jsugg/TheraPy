@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 from datetime import UTC, datetime, timedelta
 from typing import cast
@@ -2274,6 +2275,23 @@ def test_the_spanish_vibration_setting_says_presionar(app: AppHarness) -> None:
     assert app.page.evaluate("() => I18n.t('recordingHapticDesc')") == (
         "Una vibración breve al presionar y al soltar para hablar. Desactivada por defecto."
     )
+
+
+@pytest.mark.parametrize(
+    ("key", "text"),
+    [
+        ("voicePressStillHeld", "Aún se está terminando tu última grabación. Presiona de nuevo en un momento."),
+        (
+            "pushDeviceUnavailable",
+            "Este dispositivo aún no está listo para recibir notificaciones. Presiona Comprobar de nuevo.",
+        ),
+    ],
+)
+def test_the_spanish_notices_say_presiona(app: AppHarness, key: str, text: str) -> None:
+    if key == "voicePressStillHeld" and os.getenv("THERAPY_DOM_CAPTURE_V61"):
+        pytest.skip("the older client has no such notice")
+    app.page.evaluate("window.I18n.setLocale('es')")
+    assert app.page.evaluate("key => I18n.t(key)", key) == text
 
 
 def test_the_desktop_menu_fits_without_scrolling(app: AppHarness) -> None:
