@@ -270,9 +270,11 @@ def test_a_microphone_problem_is_told_right_above_the_mic(
         assert inside == [], (width, inside)
 
 
+@pytest.mark.parametrize("text", ["100%", "150%", "200%"])
 @pytest.mark.parametrize("key", ["no-audio", "microphone_unavailable", "microphone_denied"])
-def test_the_notice_is_the_banner_only_bigger(app: AppHarness, key: str) -> None:
+def test_the_notice_is_the_banner_only_bigger(app: AppHarness, key: str, text: str) -> None:
     page = _phone(app, 390)
+    page.evaluate("text => { document.documentElement.style.fontSize = text; }", text)
     _fail(page, key)
     expect(page.locator(RETRY)).to_be_visible()
     look = """([card, button]) => [card, button].map(id => {
@@ -287,6 +289,8 @@ def test_the_notice_is_the_banner_only_bigger(app: AppHarness, key: str) -> None
     assert page.locator(f"{NOTICE} strong").evaluate("el => getComputedStyle(el).fontWeight") == "400"
     for ours, banner in (("microphone-notice-text", "network-banner"), ("microphone-retry", "transport-retry")):
         assert page.evaluate(size, ours) >= 1.3 * page.evaluate(size, banner)
+    least = "id => parseFloat(getComputedStyle(document.getElementById(id)).minHeight)"
+    assert page.evaluate(least, "microphone-retry") > page.evaluate(least, "transport-retry")
     contrast = page.evaluate(
         "() => {" + _CONTRAST + """
           const css = getComputedStyle(document.getElementById("microphone-notice"));
