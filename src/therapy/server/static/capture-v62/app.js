@@ -4832,7 +4832,7 @@ const coldLedgerMicrophone = {
   end(outcome, id, held, reason, reportTimeout) {
     if (externalNativeId === id && outcome !== "live") externalNativeId = null;
     if (reason === "startup_timeout") {
-      if (held && reportTimeout?.()) {
+      if (reportTimeout?.()) {
         if (audioTurnCaptureFailedBubble?.dataset.voiceCaptureFailed === "microphoneNoAudio") {
           audioTurnCaptureFailedBubble.remove();
           audioTurnCaptureFailedBubble = null;

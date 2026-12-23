@@ -9,6 +9,9 @@ A message started with one tap ends by itself after a pause. The button went bac
 ## 2026-12-23: Most replies started two seconds late
 
 A message sent as an upload is often taken up before its closing note arrives. The server then waited 2.5 s for that same recording. Every test sent the close first or did not time the reply. `test_a_posted_message_that_is_in_before_its_close_is_answered_at_once` sends it last and times the reply. In review, measure from letting go to the first sound of the reply over many messages, not only the first one, which goes over the channel.
+## 2026-12-22: Screens changed in ways nobody asked for
+
+Three requested changes brought others with them. The PIN became a text field and took the composer's look, the bigger dock symbols got a thicker line and stopped growing with large text, the microphone warning got new words and colours, and every lock faded in. The tests checked that the request was met, not that the rest stayed. `test_the_lock_screen_looks_as_it_did.py` and `test_the_dock_symbols_are_only_bigger.py` measure the former look in three browsers and at large text, and the warning is compared with the banner it came from. In review, put before and after side by side at every width and text size, and name the request behind each difference.
 
 ## 2026-12-22: "Thanks" changed the language of the conversation
 

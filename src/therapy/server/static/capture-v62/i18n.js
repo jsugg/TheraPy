@@ -71,13 +71,7 @@
       microphoneStarting: "Starting microphone…",
       microphoneNoAudio: "The microphone isn’t sending audio.",
       microphoneNotReady: "The microphone didn't start.",
-      microphoneStopped: "The microphone stopped working.",
-      microphoneStoppedHelp: "Try again to turn it back on.",
       microphoneNotRecorded: "Your message was not recorded. Try again and repeat it.",
-      microphoneUnavailable: "The microphone isn't available.",
-      microphoneUnavailableHelp: "Another app may be using it. Close it and try again.",
-      microphoneBlocked: "The microphone is blocked.",
-      microphoneBlockedHelp: "Allow it in your browser or phone settings, then try again.",
       microphonePermissionHelp:
         "Your browser holds this one: open the site settings beside the address "
         + "bar and allow the microphone.",
@@ -502,13 +496,7 @@
       microphoneStarting: "Iniciando el micrófono…",
       microphoneNoAudio: "El micrófono no está enviando audio.",
       microphoneNotReady: "El micrófono no se activó.",
-      microphoneStopped: "El micrófono dejó de funcionar.",
-      microphoneStoppedHelp: "Reintenta para volver a activarlo.",
       microphoneNotRecorded: "Tu mensaje no se grabó. Reintenta y repítelo.",
-      microphoneUnavailable: "El micrófono no está disponible.",
-      microphoneUnavailableHelp: "Puede que otra app lo esté usando. Ciérrala y reintenta.",
-      microphoneBlocked: "El micrófono está bloqueado.",
-      microphoneBlockedHelp: "Permítelo en los ajustes del navegador o del teléfono y reintenta.",
       microphonePermissionHelp:
         "Esto lo decide tu navegador: abre la configuración del sitio junto a la "
         + "barra de direcciones y permite el micrófono.",
@@ -905,13 +893,7 @@
       microphoneStarting: "Iniciando o microfone…",
       microphoneNoAudio: "O microfone não está enviando áudio.",
       microphoneNotReady: "O microfone não ligou.",
-      microphoneStopped: "O microfone parou de funcionar.",
-      microphoneStoppedHelp: "Tente de novo para ligar outra vez.",
       microphoneNotRecorded: "Sua mensagem não foi gravada. Tente de novo e repita.",
-      microphoneUnavailable: "O microfone não está disponível.",
-      microphoneUnavailableHelp: "Outro app pode estar usando. Feche e tente de novo.",
-      microphoneBlocked: "O microfone está bloqueado.",
-      microphoneBlockedHelp: "Permita nos ajustes do navegador ou do celular e tente de novo.",
       microphonePermissionHelp:
         "Isso é do seu navegador: abra as configurações do site ao lado da barra "
         + "de endereço e permita o microfone.",

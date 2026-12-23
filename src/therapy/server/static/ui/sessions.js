@@ -206,13 +206,12 @@
     }
   }
 
-  // The browser keeps the list's offset while the panel is hidden, so an opening
-  // would otherwise start wherever the last visit ended.
+  // The browser keeps the list's offset while the panel is hidden. Only a current
+  // conversation moves it from where the last visit ended.
   function showCurrent() {
     const { list } = elements;
     state.placed = null;
     if (elements.search.value.trim()) return;
-    list.scrollTop = 0;
     const rows = [...list.querySelectorAll(".session-row")];
     const active = rows.filter(row => row.querySelector(".session-active"));
     // The docked list can fill before app.js, which owns openSessionId, has loaded.
@@ -221,6 +220,7 @@
     const current = rows.find(row => row.dataset.opening)
       || active.find(onScreen) || active[0] || rows.find(onScreen);
     if (current) {
+      list.scrollTop = 0;
       const view = list.getBoundingClientRect();
       const { top, bottom } = current.getBoundingClientRect();
       // Clear of the date heading, which sticks to the top of the list.
