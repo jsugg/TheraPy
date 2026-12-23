@@ -27,7 +27,7 @@ from pathlib import Path
 from threading import Thread
 from typing import Final, cast
 
-from tests.suites.e2e.outage_speech import PHRASES
+from tests.suites.e2e.outage_speech import FAULTS_ENV, PHRASES
 
 _ROOT: Final = Path(__file__).resolve().parents[3]
 _ENGINES: Final = "tests.suites.e2e.outage_speech"
@@ -44,12 +44,18 @@ class ReplyModel:
     """An OpenAI-compatible model that answers "Heard: <all that was said since its last reply>"."""
 
     def __init__(self) -> None:
+        self.failing = False
+        model = self
+
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: object) -> None:
                 del format, args
 
             def do_POST(self) -> None:
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if model.failing:
+                    self.send_error(500)
+                    return
                 said: list[str] = []
                 for message in request["messages"]:
                     content = message["content"]
@@ -96,7 +102,8 @@ class OutageServer:
     def __init__(self, *, workers: int = 2, extra_env: dict[str, str] | None = None) -> None:
         self.port = _free_port()
         self.url = f"http://127.0.0.1:{self.port}"
-        self.data = Path(tempfile.mkdtemp(prefix="outage-server-"))
+        # Short, whatever TMPDIR is: a socket's path has 108 bytes at most.
+        self.data = Path(tempfile.mkdtemp(prefix="outage-", dir="/tmp"))  # noqa: S108
         self.log = self.data / "server.log"
         self.model = ReplyModel()
         self._env = {
@@ -116,9 +123,20 @@ class OutageServer:
             "THERAPY_TURN_HOST": "127.0.0.1",
             "THERAPY_RESUME_WINDOW_SECS": "900",
             "THERAPY_VOICE_WORKERS": str(workers),
+            FAULTS_ENV: str(self.data),
+            "TMPDIR": str(self.data),
             **(extra_env or {}),
         }
         self._process: subprocess.Popen[bytes] | None = None
+
+    def fail(self, part: str, failing: bool) -> None:
+        """Have the reply model, the recogniser ("hearing") or the voice ("speaking") fail, or work again."""
+        if part == "model":
+            self.model.failing = failing
+        elif failing:
+            (self.data / part).touch()
+        else:
+            (self.data / part).unlink()
 
     def start(self, *, ready: bool = True) -> None:
         with self.log.open("ab") as log:

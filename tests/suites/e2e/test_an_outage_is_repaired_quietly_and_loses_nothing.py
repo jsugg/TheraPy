@@ -356,6 +356,24 @@ def test_a_voice_process_that_dies_or_freezes_is_replaced_without_a_word(
     _judge(conversation, ["before", "during", "after"])
 
 
+@pytest.mark.parametrize("fails_s", [5, 45])
+@pytest.mark.parametrize("part", ["model", "hearing", "speaking"])
+def test_a_part_that_fails_for_a_while_is_waited_for_without_a_word(
+    conversation: _Conversation, server: OutageServer, part: str, fails_s: int
+) -> None:
+    """The connection holds and what answers behind it does not: the message waits in its dots."""
+    _speak_before(conversation)
+    server.fail(part, True)
+    conversation.tick(500)
+    conversation.say("during")
+    failing_since = time.monotonic()
+    while time.monotonic() - failing_since < fails_s:
+        conversation.tick(200)
+    server.fail(part, False)
+    _finish(conversation, ["during"])
+    _judge(conversation, ["before", "during", "after"])
+
+
 @pytest.mark.parametrize("away_s", [10, 30, 90])
 def test_a_server_that_goes_away_and_comes_back_is_rejoined_without_a_word(
     conversation: _Conversation, server: OutageServer, away_s: int
@@ -404,6 +422,7 @@ def test_a_person_past_the_last_place_is_answered_and_takes_the_place_that_comes
     """
     server = OutageServer(workers=1, extra_env={"THERAPY_AUTH": "required"})
     browser = _launch(playwright.chromium)
+    people: list[_Conversation] = []
     try:
         server.start()
         people = [
@@ -427,9 +446,10 @@ def test_a_person_past_the_last_place_is_answered_and_takes_the_place_that_comes
         second.wait_connected(20)
         second.say("after")
         second.wait_answered("after")
-        second.keep("full-house")
         _judge(second, ["during", "after"])
     finally:
+        if people:
+            people[-1].keep("full-house")
         browser.close()
         server.close()
 

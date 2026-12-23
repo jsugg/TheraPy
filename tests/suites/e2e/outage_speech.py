@@ -7,6 +7,7 @@ answers with the words of the one it was given, only when the whole of it is the
 
 from __future__ import annotations
 
+import os
 import time
 import wave
 from pathlib import Path
@@ -27,8 +28,16 @@ PHRASES: Final = {
     "later": ("hola-alder.wav", "Hola, buenas tardes.", "es"),
     "after": ("como-estas.wav", "¿Cómo estás esta mañana?", "es"),
 }
+#: A folder where a file named after an engine makes that engine fail for as long as it is there.
+FAULTS_ENV: Final = "THERAPY_TEST_ENGINE_FAULTS"
 _DECODE_S: Final = 0.5
 _WHOLE: Final = 0.8
+
+
+def _work(engine: str) -> None:
+    folder = os.environ.get(FAULTS_ENV)
+    if folder and (Path(folder) / engine).exists():
+        raise RuntimeError(f"{engine} fails, as told")
 
 
 def _loudness(samples: NDArray[np.float32]) -> NDArray[np.float32]:
@@ -64,6 +73,7 @@ def create_decoder() -> object:
     def decode(audio: bytes, no_speech: float, language: str | None) -> DecodedUtterance:
         del no_speech, language
         time.sleep(_DECODE_S)
+        _work("hearing")
         heard = _loudness(np.frombuffer(audio, dtype=np.int16).astype(np.float32) / 32768.0)
         likeness = {name: _likeness(heard, outline) for name, outline in outlines.items()}
         best = max(likeness, key=lambda name: likeness[name])
@@ -90,6 +100,7 @@ class _Voice:
 
     def synthesize(self, batch: object) -> tuple[NDArray[np.float32], int]:
         del batch
+        _work("speaking")
         return (0.05 * np.sin(np.arange(24_000) * 2 * np.pi * 220 / 24_000)).astype(np.float32), 24_000
 
 
