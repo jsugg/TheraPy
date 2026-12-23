@@ -49,9 +49,12 @@ class _Segment:
     ([_Segment(0.9, -1.9)], "empty"),
     ([_Segment(0.7, -0.1)], "low"),
     ([_Segment(0.05, -0.91)], "low"),
-    ([_Segment(0.05, -1.21), _Segment(0.05, -0.1)], "low"),
+    ([_Segment(0.05, -1.21), _Segment(0.05, -0.1)], "mixed"),
+    ([_Segment(0.7, -0.1), _Segment(0.05, -0.1)], "mixed"),
+    ([_Segment(0.05, -1.1), _Segment(0.05, -0.75)], "mixed"),
+    ([_Segment(0.7, -0.1), _Segment(0.05, -0.91)], "low"),
     ([_Segment(0.6, -0.9)], "high"),
-], ids=["empty", "whitespace", "rejected", "no_speech", "mean", "min", "high"])
+], ids=["empty", "whitespace", "rejected", "no_speech", "mean", "min", "one_part", "mean_of_parts", "every_part", "high"])
 def test_whisper_quality_is_distinct_from_the_decision_to_keep_words(
     segments: list[_Segment], quality: str,
 ) -> None:

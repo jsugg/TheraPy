@@ -20,7 +20,9 @@ import numpy as np
 SUPPORTED_LANGUAGES = ("en", "es", "pt")
 DEFAULT_LANGUAGE = "en"
 
-type TranscriptQuality = Literal["high", "low", "empty", "unknown"]
+#: "mixed" has doubtful parts and others that are not; in "low" every part is doubtful.
+#: Only the recognisers tell them apart: a turn's words are passed on as "low" for both.
+type TranscriptQuality = Literal["high", "mixed", "low", "empty", "unknown"]
 
 
 def whisper_model() -> str:
@@ -155,13 +157,15 @@ def classify_whisper_quality(
         for segment in segments
     ]):
         return "empty"
+    if all(segment.no_speech_prob > 0.6 or segment.avg_logprob < -0.9 for segment in segments):
+        return "low"
     logprobs = [segment.avg_logprob for segment in segments]
     if (
         any(segment.no_speech_prob > 0.6 for segment in segments)
         or mean(logprobs) < -0.9
         or min(logprobs) < MIN_AVG_LOGPROB
     ):
-        return "low"
+        return "mixed"
     return "high"
 
 
@@ -171,6 +175,13 @@ def joined_transcript_quality(qualities: Sequence[TranscriptQuality]) -> Transcr
     if "unknown" in qualities:
         return "unknown"
     return "high" if "high" in qualities else "empty"
+
+
+def quality_of_parts(qualities: Sequence[TranscriptQuality]) -> TranscriptQuality:
+    """The quality of one recording read in parts: "low" only if every part is."""
+    if "mixed" in qualities or "low" in qualities:
+        return "low" if all(quality == "low" for quality in qualities) else "mixed"
+    return joined_transcript_quality(qualities)
 
 
 def failed_thresholds(
