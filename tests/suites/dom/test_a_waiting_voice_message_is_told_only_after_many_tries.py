@@ -71,7 +71,9 @@ def _reads(app: AppHarness) -> int:
 def test_a_message_the_server_is_working_on_keeps_its_dots_however_long_it_takes(
     app: AppHarness,
 ) -> None:
-    """Window: six minutes of "processing". Mutation: tell on the page's clock -> RED."""
+    """Window: six minutes of "processing", asked after every two seconds. Mutations: tell on the
+    page's clock -> RED; let a read arrange the next one while it is still going -> RED, thousands
+    of requests to a server that is behind."""
     turn_id = _accepted(app, """async () => {
         window.__reads += 1;
         return {turns: window.__turns ?? [], voice_intakes: [{
@@ -85,7 +87,7 @@ def test_a_message_the_server_is_working_on_keeps_its_dots_however_long_it_takes
         app.let_attempts_run(10)
         now = _on_screen(app)
         assert (now["dots"], now["told"], now["buttons"], now["turn"]) == (1, 0, [], ""), now
-    assert _reads(app) > 60, "nobody was asking how my message was doing"
+    assert 60 < _reads(app) < 200, f"my message was asked after {_reads(app)} times"
 
     app.page.evaluate("""([turn, words]) => {
         window.__turnId = turn;

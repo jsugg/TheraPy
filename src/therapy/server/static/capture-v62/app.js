@@ -6785,6 +6785,7 @@ function watchDurableVoiceReply(turnId, sessionId, pendingSince) {
   if (!notice) {
     notice = { sessionId, pendingSince, timer: null, shown: false, node: null };
     durableVoiceNotices.set(turnId, notice);
+    readForReplyWithoutChannel(turnId, sessionId, notice);
   }
   notice.pendingSince = pendingSince;
   if (notice.shown) return;
@@ -6849,6 +6850,8 @@ function scheduleDurableVoiceResolution(
   }
   const elapsed = pendingAgeMs(pending.pendingSince);
   watchDurableVoiceReply(turnId, pending.sessionId, pending.pendingSince);
+  // The read under way arranges the next one when it ends.
+  if (pending.statusReading) return;
   const delay = Math.max(0, AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS - elapsed);
   pending.statusTimer = setTimeout(() => {
     pending.statusTimer = null;

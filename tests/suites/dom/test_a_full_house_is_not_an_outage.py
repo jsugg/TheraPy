@@ -15,6 +15,9 @@ import pytest
 from playwright.sync_api import Route
 
 from tests.suites.dom.harness import AppHarness
+from tests.suites.dom.test_voice_turn_terminal_disposition import (
+    _capture_turn,  # pyright: ignore[reportPrivateUsage]
+)
 
 pytestmark = [pytest.mark.dom, pytest.mark.fake_clock]
 
@@ -78,3 +81,52 @@ def test_a_server_that_never_finishes_starting_is_told_all_the_same(app: AppHarn
     app.exhaust_recovery()
 
     assert app.banner_visible
+
+
+@pytest.mark.parametrize("words_first", [True, False], ids=["words-first", "together"])
+def test_a_reply_that_lands_while_i_have_no_place_is_shown(app: AppHarness, words_first: bool) -> None:
+    """No channel brings it, so the page has to ask. The server recognises my message, and only
+    then writes the reply: the page's look in between must not be its last.
+
+    Mutation: stop asking once the words are here -> RED, a message that is never answered.
+    """
+    turn_id = _capture_turn(app, session_id="session-durable")
+    app.page.evaluate("""(turn) => {
+        window.__reads = 0;
+        window.__server = {words: false, reply: false};
+        api = async () => {
+            window.__reads += 1;
+            const {words, reply} = window.__server;
+            const base = {session_id: "session-durable", modality: "voice", has_audio: true, language: "en"};
+            return {
+                turns: [
+                    ...(words ? [{...base, id: 71, role: "user", client_turn_id: turn, text: "I had a long day."}] : []),
+                    ...(reply ? [{...base, id: 72, role: "assistant", audio_url: "/api/turns/72/audio",
+                        text: "Tell me about it."}] : []),
+                ],
+                voice_intakes: [{turn_id: turn, session_id: "session-durable", ordinal: 1,
+                    revision: reply ? 3 : words ? 2 : 1, status: reply ? "completed" : "processing",
+                    assistant_turn_id: reply ? 72 : null}],
+            };
+        };
+    }""", turn_id)
+    app.receive({
+        "type": "audio_turn_ack", "turn_id": turn_id, "session_id": "session-durable",
+        "status": "accepted", "acceptance": "durable_audio",
+    })
+    app.page.evaluate("() => channel.close()")
+    _refuse_every_offer(app, {"full": True})
+    app.let_attempts_run(40)
+
+    if words_first:
+        app.page.evaluate("() => { window.__server.words = true; }")
+        app.let_attempts_run(10)
+        assert app.page.locator("#chat .msg.user", has_text="I had a long day.").count() == 1
+    app.page.evaluate("() => { window.__server = {words: true, reply: true}; }")
+    app.let_attempts_run(20)
+
+    assert app.page.locator("#chat .msg.assistant", has_text="Tell me about it.").count() == 1
+    assert app.page.locator("#chat .msg.user .voice-status-dots").count() == 0
+    asked = app.page.evaluate("() => window.__reads")
+    app.let_attempts_run(30)
+    assert app.page.evaluate("() => window.__reads") == asked, "still asking after the answer"

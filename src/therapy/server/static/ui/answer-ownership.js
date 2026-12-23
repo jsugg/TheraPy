@@ -717,6 +717,37 @@ function noteDurableVoiceMiss(turnId, pending) {
   }
 }
 
+/* A live channel brings the reply to a message already in words. While there is none, past the
+ * last place for one, the page reads for it until nothing is being worked on. */
+function readForReplyWithoutChannel(turnId, sessionId, notice, misses = 0) {
+  setTimeout(async () => {
+    const owed = () => durableVoiceNotices.get(turnId) === notice && openSessionId === sessionId;
+    if (!owed()) return;
+    if (channel?.readyState !== "open" && !pendingDurableAudioTurns.has(turnId)) {
+      const view = conversationViewGeneration;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), DURABLE_VOICE_STATUS_TIMEOUT_MS);
+      try {
+        const detail = await readConversationChanges(sessionId, { signal: controller.signal, intakes: [turnId] });
+        if (!owed() || conversationViewGeneration !== view) return;
+        const intakes = detail.voice_intakes || [];
+        const inProgress = intakes.some((intake) => intake?.status === "processing");
+        reconcileCanonicalVoiceTurns((detail.turns || []).filter(
+          (turn) => !inProgress || turn?.role !== "assistant" || spokenTurnAudio(turn),
+        ));
+        reconcileDurableVoiceIntakeHistory(intakes);
+        if (!inProgress) return;
+        misses = 0;
+      } catch (_) {
+        misses += 1;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    readForReplyWithoutChannel(turnId, sessionId, notice, misses);
+  }, Math.min(DURABLE_VOICE_RECONCILE_MAX_MS, DURABLE_VOICE_RECONCILE_INTERVAL_MS * 2 ** misses));
+}
+
 // Back to dots: the turn is being asked after again.
 function waitForDurableVoiceAgain(turnId, pending) {
   pending.misses = 0;
