@@ -19,8 +19,14 @@ import pytest
 from tests.suites.dom.harness import AppHarness
 from tests.suites.dom.test_voice_turn_terminal_disposition import (
     _audio_turns,  # pyright: ignore[reportPrivateUsage]
+    _begin_turn,  # pyright: ignore[reportPrivateUsage]
     _capture_turn,  # pyright: ignore[reportPrivateUsage]
+    _end_turn,  # pyright: ignore[reportPrivateUsage]
     _the_page_reloads_holding_my_message,  # pyright: ignore[reportPrivateUsage]
+)
+from tests.suites.dom.voice_capture_observer import (
+    observe_native_capture,
+    wait_for_capture_progress,
 )
 
 pytestmark = [pytest.mark.dom, pytest.mark.fake_clock]
@@ -143,6 +149,29 @@ def test_a_message_no_one_confirms_is_sent_again_by_itself_and_only_then_told(
     told = _on_screen(app)
     assert (told["told"], told["buttons"], told["turn"]) == (1, ["Try again"], ""), told
     assert app.page.evaluate("(id) => audioTurnOutbox.has(id)", turn_id), "the recording was let go"
+
+
+def test_what_i_say_after_a_message_no_one_confirms_does_not_wait_for_it(app: AppHarness) -> None:
+    """Said right after it, and sent whole at the first message's first failed try, not when the
+    person is told. Mutation: keep the later one behind the first -> RED, only its `begin` goes."""
+    first = _capture_turn(app)
+    observe_native_capture(app)
+    _begin_turn(app)
+    wait_for_capture_progress(app, nonzero=True)
+    app.page.wait_for_timeout(400)
+    _end_turn(app)
+
+    def heard() -> list[object]:
+        return [m.get("phase") for m in _audio_turns(app) if m.get("turn_id") != first and m.get("pcm")]
+
+    app.let_attempts_run(3)
+    assert not heard(), "the order was given up before the first message had its time"
+    for _ in range(60):
+        if heard():
+            break
+        app.let_attempts_run(1)
+        app.page.wait_for_timeout(100)
+    assert heard(), "a minute on, what I said next was still waiting"
 
 
 @pytest.mark.parametrize("held", ["by_the_phone", "by_the_server"])
