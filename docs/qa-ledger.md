@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-23: A whisper after normal speech was thrown away
+
+The repair of "A sound in the room became the person's words" refused every hands-free recording 24 dB below the person's own latest ones. Somebody who spoke normally and then whispered or turned away lost those words, and nothing told them. The tests of that repair only had whispers from the first word and voices that faded step by step. In `test_sound_from_the_room_is_not_a_message.py` say two normal messages and then whisper: the words appear and are answered. When the recogniser is unsure of a faint recording nothing is answered and the microphone says so. In review, for every recording a rule refuses, ask who else could have made it and what they see.
+
 ## 2026-12-22: The Push option decided which check-ins arrived
 
 Whoever has check-ins on gets each one on every device that allows notifications. The Push option only sets when a reflection is announced. A guard shared by both applied its topic and quiet hours to check-ins, and `test_check_in_delivery.py` asserted that as intended. It now runs every state of the option with two devices and counts what each one received, also when one of them fails first. A retry that ran into quiet hours forgot who already had the check-in, so it sent it to the phone twice; every way a retry can end is now tried after one device has it. A check-in also went out at the priority of a digest and was kept for an hour, so a sleeping phone could get it late and one in flight mode not at all; the same file reads both values.

@@ -2738,13 +2738,27 @@ def tts_settings_for(
 _SILENT_CLIP_PEAK_ABS = 150
 
 #: Hands-free, a recording peaking 24 dB (a factor of 15.85) below the person's own
-#: recent ones is somebody or something else in the room. Field 2026-12-22: their
-#: speech peaked at 15,000-32,000 and once at 2,753; the room, at 1,264 and 864.
-_ROOM_SOUND_FACTOR = 15.85
+#: recent ones is faint: the room, or the person whispering. No level tells the two
+#: apart, so its words stand unless the recogniser is `_unsure_of_its_words`. Field
+#: 2026-12-22: their speech peaked at 15,000-32,000 and once at 2,753; the room, at
+#: 1,264 and 864.
+_FAINT_FACTOR = 15.85
 #: The person's level is the median peak of their latest recordings with words, for
-#: this long after each: one who has gone quiet for good is not shut out.
+#: this long after each. A faint one does not set it: it may be the room's.
 _OWN_LEVEL_RECORDINGS = 5
 _OWN_LEVEL_KEPT_S = 300.0
+
+
+def _unsure_of_its_words(decode: DecodedUtterance) -> bool:
+    """Whether the recogniser doubts the words it made out.
+
+    Whisper: no-speech probability over 0.6 or average logprob under -1.2 in any
+    segment, or under -0.9 over all of them (`classify_whisper_quality`), or no
+    plausible segment at all (`rejected`).
+    Scribe: a logprob under -0.9 for any word (`scribe._transcript_quality`).
+    Parakeet, and Scribe without word scores, report "unknown", which is no doubt.
+    """
+    return decode.rejected or bool(decode.text) and decode.quality == "low"
 
 
 #: How many recordings are being turned into words right now, counted across
@@ -3672,12 +3686,28 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         stops = tuple(stop for stop in self._decode_dependencies.values() if stop.ready_at(now) is None)
         return _DecodeBlockers(stops) if stops else None
 
-    def _is_sound_from_the_room(self, turn_id: str | None, peak: int) -> bool:
+    def _is_faint(self, turn_id: str | None, peak: int) -> bool:
         if turn_id is None or self._capture_mode_of is None or self._capture_mode_of(turn_id) != "hands_free":
             return False
         since = time.monotonic() - _OWN_LEVEL_KEPT_S
         recent = [own for heard_at, own in self._own_peaks if heard_at > since]
-        return bool(recent) and peak * _ROOM_SOUND_FACTOR < median(recent)
+        return bool(recent) and peak * _FAINT_FACTOR < median(recent)
+
+    def _unless_unsure(self, decode: DecodedUtterance, turn_id: str | None, peak: int) -> DecodedUtterance:
+        """What was heard, or nothing for a faint recording with doubtful words: its
+        person is then told, however quiet it was."""
+        if turn_id is None or not _unsure_of_its_words(decode) or not self._is_faint(turn_id, peak):
+            return decode
+        _quiet_turns.pop(turn_id, None)
+        emit_event(
+            "voice.decode_discarded",
+            component="voice",
+            operation="recogniser",
+            outcome="unsure",
+            peak_abs=peak,
+            turn_id=turn_id,
+        )
+        return replace(decode, text="", language=None, language_probability=0.0, quality="empty")
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[_DecodedTurnTranscriptionFrame, None]:
         """Decode one segment, tracking it when the VAD handler blocks ingress."""
@@ -3748,12 +3778,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                     loudest = audio_float.max() if sample_count else 0.0
                     quietest = audio_float.min() if sample_count else 0.0
                     peak = round(max(float(loudest), -float(quietest)) * 32768)
-                    skipped = (
-                        "silent_clip" if peak < _SILENT_CLIP_PEAK_ABS
-                        else "room_sound" if self._is_sound_from_the_room(decoding_for_turn, peak)
-                        else None
-                    )
-                    if skipped is not None:
+                    if peak < _SILENT_CLIP_PEAK_ABS:
                         # Nothing to hear, so nothing is asked to listen: the
                         # recogniser has made words out of exact silence, and
                         # spent most of a minute doing it.
@@ -3770,7 +3795,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                             "voice.decode_skipped",
                             component="voice",
                             operation="recogniser",
-                            outcome=skipped,
+                            outcome="silent_clip",
                             count=sample_count,
                             peak_abs=peak,
                             turn_id=decoding_for_turn,
@@ -3803,6 +3828,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
             # again from its durable intake once the service is back.
             await self.stop_processing_metrics()
             return
+        decode = self._unless_unsure(decode, decoding_for_turn, peak)
         text, raw_detected, probability = (
             decode.text,
             decode.language,
@@ -3852,6 +3878,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                     remote=remote,
                     claim=decoding_claim,
                     turn_id=decoding_for_turn,
+                    peak=peak,
                     reason="unsupported_detection",
                     listening_pass="recogniser:unsupported_redecode",
                 )
@@ -3903,6 +3930,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                             remote=remote,
                             claim=decoding_claim,
                             turn_id=decoding_for_turn,
+                            peak=peak,
                             reason="low_confidence",
                             listening_pass="recogniser:language_redecode",
                         )
@@ -3964,7 +3992,10 @@ class MultilingualWhisperSTTService(WhisperSTTService):
             1,
             {"outcome": "speech" if text else "silence"},
         )
-        if text.strip() and self._capture_mode_of is not None:
+        if (
+            text.strip() and self._capture_mode_of is not None
+            and not self._is_faint(decoding_for_turn, peak)
+        ):
             self._own_peaks.append((time.monotonic(), peak))
         if not text:
             record_metric("therapy_stt_empty_total", 1, {"reason": "no_speech"})
@@ -4050,6 +4081,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         remote: bool,
         claim: str | None,
         turn_id: str | None,
+        peak: int,
         reason: str,
         listening_pass: str,
     ) -> DecodedUtterance | None:
@@ -4090,7 +4122,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                     heard_again.words = bool(redecode.text.strip())
             if redecode is not None:
                 _record_segment_policy(redecode, retry_span)
-        return redecode
+        return None if redecode is None else self._unless_unsure(redecode, turn_id, peak)
 
     async def _transcription_unavailable(self, turn_id: str | None, claim: str | None) -> None:
         if self._turn_buffer is not None and turn_id is not None:
@@ -4266,6 +4298,8 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         threshold = self._settings.no_speech_prob
         no_speech = threshold if isinstance(threshold, float) else 0.6
         sample_count = len(turn.audio) // 2
+        levels = np.frombuffer(turn.audio, dtype=np.int16)
+        peak = max(int(levels.max()), -int(levels.min())) if sample_count else 0
         with _hearing_someone_out(
             turn_id, "recogniser:whole_turn_redecode", samples=sample_count,
         ) as heard:
@@ -4298,6 +4332,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                 return _WholeTurnRecovery.FAILED
             if not self._owns_decode(turn_id, claim):
                 return _WholeTurnRecovery.WITHDRAWN
+            recovered = self._unless_unsure(recovered, turn_id, peak)
             heard.words = bool(recovered.text.strip())
             return recovered
 

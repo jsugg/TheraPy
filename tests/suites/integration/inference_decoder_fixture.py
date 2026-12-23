@@ -309,13 +309,17 @@ def create_close_messages_decoder() -> CloseMessagesDecoder:
 
 HEARD_ANY_VOICE = "I wanted to tell you about my week"
 HEARD_LIVE = "and one more thing"
+#: What Whisper makes of a door or a cup, and how sure of it it is.
+HEARD_IN_THE_ROOM = "Thank you."
 
 
 class AnyVoiceDecoder:
     """Words for any segment that is not digital silence, logged by length.
 
     While `<log>.slow-live` exists, the next decode takes that file's seconds and
-    is heard as `HEARD_LIVE`; the file is consumed.
+    is heard as `HEARD_LIVE`; the file is consumed. While `<log>.room-sound` exists,
+    every decode is `HEARD_IN_THE_ROOM` with no confidence in it, or refused whole
+    if the file says "refused".
     """
 
     def __call__(self, pcm: bytes, no_speech: float, language: str | None) -> DecodedUtterance:
@@ -329,6 +333,13 @@ class AnyVoiceDecoder:
             slow.unlink()
             time.sleep(delay)
             text = HEARD_LIVE
+        room_sound = log.with_suffix(".room-sound")
+        if room_sound.exists():
+            refused = room_sound.read_text() == "refused"
+            return DecodedUtterance(
+                "" if refused else HEARD_IN_THE_ROOM, language or "en", 0.99, 1, int(refused), refused,
+                no_speech_threshold=no_speech, quality="empty" if refused else "low",
+            )
         return DecodedUtterance(
             text, language or "en", 0.99, 1, int(not text), not text,
             no_speech_threshold=no_speech,
