@@ -5768,8 +5768,15 @@ function scheduleDurableVoiceReconciliation(turnId, pending) {
 async function refreshDurableVoiceStatus(turnId, { requested = false } = {}) {
   const pending = pendingDurableAudioTurns.get(turnId);
   if (!pending || pending.status || pending.statusReading) return;
-  if (!pending?.sessionId) {
-    markDurableVoiceRetryable(turnId);
+  if (pending.bubble?.isConnected) pending.sessionId ??= openSessionId;
+  if (!pending.sessionId) {
+    // Nothing says yet which conversation it opened, so there is nobody to ask.
+    pending.readAt = performance.now();
+    noteDurableVoiceMiss(turnId, pending);
+    pending.statusTimer = setTimeout(() => {
+      pending.statusTimer = null;
+      void refreshDurableVoiceStatus(turnId);
+    }, DURABLE_VOICE_RECONCILE_MAX_MS);
     return;
   }
   const requestedSessionId = pending.sessionId;
