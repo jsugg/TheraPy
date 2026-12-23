@@ -2,7 +2,6 @@
 
 import os
 from collections.abc import Iterator
-from dataclasses import replace
 from datetime import datetime
 from io import BytesIO
 from typing import Any, cast
@@ -25,7 +24,6 @@ from tests.suites.dom.harness import ORIGIN, AppHarness, wait_for_client
 from tests.suites.dom.installed_origin import (
     Origin,
     open_installed,
-    unlock,
 )
 from tests.suites.dom.installed_origin import origin as origin
 from tests.suites.dom.installed_origin import phone as phone
@@ -49,8 +47,8 @@ pytestmark = pytest.mark.dom
 ROW = '.sheet.show button.opt[data-id="companion-animal"]'
 COPY = {
     "en": ("Your companion", "Cats", "Dogs"),
-    "es": ("Tu compañero", "Gatos", "Perros"),
-    "pt": ("Seu companheiro", "Gatos", "Cachorros"),
+    "es": ("Tu compañía", "Gatos", "Perros"),
+    "pt": ("Sua companhia", "Gatos", "Cachorros"),
 }
 CAT, DOG = (255, 0, 255), (0, 255, 0)
 # Each portrait with the element it has to stay inside.
@@ -384,14 +382,9 @@ def test_the_installed_app_shows_the_chosen_animal_offline(
 ) -> None:
     phone.clock.set_fixed_time(datetime(2026, 12, day, 12))
     page = open_installed(phone, origin)
-    unlock(page)
     wait_for_client(page)
-    # The server has none of these pictures any more: they can only come from the installed app.
-    first, second = (
-        replace(shell, assets={path: asset for path, asset in shell.assets.items() if "/portrait" not in path})
-        for shell in origin.releases
-    )
-    origin.releases = (first, second)
+    # Nothing answers any more: the pictures can only come from the installed app.
+    origin.offline = True
     # Playwright's WebKit cuts a page off from its service worker too.
     if phone.browser is not None and phone.browser.browser_type.name == "chromium":
         phone.set_offline(True)

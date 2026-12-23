@@ -59,6 +59,7 @@ class Origin:
     url: str = ""
     current: int = 0
     locked: bool = True
+    offline: bool = False
     unlocks: int = 0
     relocks: int = 0
     documents: list[str] = field(default_factory=list[str])
@@ -96,6 +97,9 @@ def origin(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Origin]:
 
         def do_GET(self) -> None:  # noqa: N802
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            if state.offline:
+                self.close_connection = True
+                return
             path = urlsplit(self.path).path
             shell = state.shell
             if path.startswith("/api/"):
@@ -153,11 +157,5 @@ def open_installed(context: BrowserContext, origin: Origin, width: int = 390) ->
     page.set_viewport_size({"width": width, "height": 844})
     page.on("domcontentloaded", lambda shown: origin.documents.append(shown.url))
     page.goto(origin.url + "?launch=installed")
-    expect(page.locator("#therapy-lock")).to_be_visible()
+    expect(page.locator("#therapy-lock" if origin.locked else "#mic")).to_be_visible()
     return page
-
-
-def unlock(page: Page) -> None:
-    page.locator("#therapy-lock-pin input").fill("1234")
-    page.locator("#therapy-lock-pin input").press("Enter")
-    expect(page.locator("#mic")).to_be_visible()
