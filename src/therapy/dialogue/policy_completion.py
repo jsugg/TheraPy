@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import re
+import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import aclosing, nullcontext
 from contextvars import ContextVar
@@ -149,8 +150,10 @@ class ProviderRequestFailed(RuntimeError):
 
 
 _DENIED: Final = (InferenceRouteUnavailable, ProviderNotAdmitted, ProviderQuotaOrAuthError)
-#: The pause before a model that did not answer is asked again, held at the last.
+#: The pause before a model that did not answer is asked again, held at the last, and for how
+#: long: a reply is given up at the 90 s of `FOREGROUND_REPLY_DEADLINE_S`.
 ASK_AGAIN_S: Final = (0.5, 1.0, 2.0, 4.0, 5.0)
+ASK_AGAIN_FOR_S: Final = 90.0
 
 
 def may_answer_later(error: BaseException) -> bool:
@@ -169,16 +172,17 @@ def may_answer_later(error: BaseException) -> bool:
 async def ask_until_it_answers[T](
     ask: Callable[[], Awaitable[T]], *, failed: Callable[[], None] | None = None
 ) -> T:
-    """Ask a model again while it does not answer. Its caller's deadline ends that.
+    """Ask a model again while it does not answer. Its caller's own deadline may end that sooner.
 
     Only for a request nothing has been said from yet: the person goes on waiting for the reply,
     and is not asked to say again what is already known.
     """
+    until = time.monotonic() + ASK_AGAIN_FOR_S
     for pause in chain(ASK_AGAIN_S, repeat(ASK_AGAIN_S[-1])):
         try:
             return await ask()
         except Exception as error:
-            if not may_answer_later(error):
+            if time.monotonic() >= until or not may_answer_later(error):
                 raise
             emit_event(
                 "llm.asked_again", severity=logging.WARNING, component="dialogue", operation="answer",

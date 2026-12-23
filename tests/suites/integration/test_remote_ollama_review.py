@@ -11,6 +11,7 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.ollama.llm import OLLamaLLMService
 
 from tests.suites.unit.test_remote_ollama import delta
+from therapy.dialogue import policy_completion
 from therapy.integrations.pipecat import pipeline
 
 END = delta(finish="stop") + b"data: [DONE]\n\n"
@@ -78,6 +79,8 @@ def test_local_redirect_does_not_replay_the_reply(
 def test_remote_and_local_500_each_send_one_post(
     routed: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Each time the reply is asked for. That it is asked for again is a rule of its own."""
+    monkeypatch.setattr(policy_completion, "ASK_AGAIN_FOR_S", 0.0)
     posts: list[str] = []
 
     async def receive(

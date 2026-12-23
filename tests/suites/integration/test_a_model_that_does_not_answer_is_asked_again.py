@@ -15,6 +15,7 @@ import pytest
 from openai import APIConnectionError, APIStatusError
 from pipecat.processors.aggregators.llm_context import LLMContext
 
+from therapy.dialogue import policy_completion
 from therapy.dialogue.policy_completion import (
     ProviderRequestFailed,
     ask_until_it_answers,
@@ -84,6 +85,19 @@ def test_an_answer_is_not_asked_for_again(error: Exception) -> None:
     with pytest.raises(type(error)):
         asyncio.run(ask_until_it_answers(_failing([error] * 3, asked)))
     assert len(asked) == 1
+
+
+def test_a_model_that_never_answers_is_given_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mutation: ask without end -> RED, a request that never returns."""
+    monkeypatch.setattr(policy_completion, "ASK_AGAIN_FOR_S", 0.05)
+    asked: list[int] = []
+
+    async def scenario() -> None:
+        await asyncio.wait_for(ask_until_it_answers(_failing([_status(503)] * 10**6, asked)), 5)
+
+    with pytest.raises(APIStatusError):
+        asyncio.run(scenario())
+    assert len(asked) > 1
 
 
 @pytest.mark.parametrize("provider", ["openai_compatible", "openrouter", "ollama", "anthropic"])
