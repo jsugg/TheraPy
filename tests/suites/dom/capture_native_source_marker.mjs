@@ -4531,6 +4531,77 @@ test('raw retention hole cancellation erases transferred PCM in the existing ret
   await relay.close();
 });
 
+for (const [when, lost] of [['before the worker was busy',20],['while the worker was busy',45]]) {
+  test(`a block lost ${when} across the release leaves no cut and no early end`,async t=>{
+    const c=nativeRelay(t),relay=c.attach(1),pcm=rawSignal(140*160),waiting=[];
+    let next=0,frames=0;
+    const render=async()=>{
+      if(next===lost&&relay.written[next])next++;
+      const chunk=relay.written[next];
+      if(chunk)next++;
+      await relay.render(chunk ? Float32Array.from(plane(chunk,0)) : zeros(160),
+        chunk ? Float32Array.from(plane(chunk,1)) : zeros(160));
+      frames+=160;
+    };
+    const at=id=>({...mark(id,Math.floor(frames/128)*128),sourceEpoch:relay.sourceEpoch});
+    for(let i=0;i<140;i++){
+      const read=()=>relay.push(16000,pcm.subarray(i*160,(i+1)*160),i*10000);
+      if(i>=40&&i<100)waiting.push(read);
+      else {
+        for(const late of waiting.splice(0))await late();
+        await read();
+      }
+      await c.advance(10);await render();
+      const atUs=c.timeOriginUs+(i+1)*10000+1;
+      if(i===10){
+        c.send({type:'arm',id:'R',mode:'hold',owner:'o',session:'s',pressUs:atUs,deliveredUs:atUs,frameMapping:at('arm')});
+        c.send({type:'promote',id:'R'});c.send({type:'policy',id:'R',granted:true});
+      }
+      if(i===70){
+        const release={type:'release',id:'R',atUs,frameMapping:at('release')};
+        waiting.unshift(()=>c.send(release));
+      }
+    }
+    await relay.eof();
+    for(let i=0;i<20;i++)await render();
+    await relay.close();
+    const said=int16(pcm),first=said.findIndex((_,i)=>c.payload.slice(0,8).every((v,k)=>v===said[i+k]));
+    assert.ok(first>=0&&first<=11*160);
+    assert.deepEqual(c.payload,said.slice(first,first+c.payload.length),'the message lost sound the page still had');
+    assert.ok(first+c.payload.length>=71*160,'the message ends before its release');
+    assert.deepEqual(outcome(c,'draft')?.missingPcm,[]);
+  });
+}
+
+for (const [where, lost] of [['before its press',7],['after its press',12]]) {
+  test(`raw retention hole ${where} leaves no cut in a held message of an audio thread that is behind`,async t=>{
+    const c=nativeRelay(t),relay=c.attach(1),pcm=rawSignal(30*160);
+    let played=0;
+    const play=async upTo=>{
+      for(;played<upTo;played++)if(played!==lost){
+        const chunk=relay.written[played];
+        await relay.render(Float32Array.from(plane(chunk,0)),Float32Array.from(plane(chunk,1)));
+      }
+    };
+    const at=id=>({...mark(id,Math.floor((played-(lost<played ? 1 : 0))*160/128)*128),sourceEpoch:relay.sourceEpoch});
+    for(let i=0;i<30;i++){
+      await relay.push(16000,pcm.subarray(i*160,(i+1)*160),i*10000);await c.advance(10);
+      await play(Math.max(0,i-2));
+      const atUs=c.timeOriginUs+(i+1)*10000+1;
+      if(i===8){
+        c.send({type:'arm',id:'R',mode:'hold',owner:'o',session:'s',pressUs:atUs,deliveredUs:atUs,frameMapping:at('arm')});
+        c.send({type:'promote',id:'R'});c.send({type:'policy',id:'R',granted:true});
+      }
+      if(i===18)c.send({type:'release',id:'R',atUs,frameMapping:at('release')});
+    }
+    await relay.eof();await play(30);await relay.close();
+    const said=int16(pcm),first=said.findIndex((_,i)=>c.payload.slice(0,8).every((v,k)=>v===said[i+k]));
+    assert.ok(first>=0&&first<9*160,'the message starts before its press here');
+    assert.deepEqual(c.payload,said.slice(first,first+c.payload.length),'the message lost sound the page still had');
+    assert.deepEqual(outcome(c,'draft')?.missingPcm,[]);
+  });
+}
+
 for (const [what, sounding, told] of [['silence',null,'no sound'],['a sound',18,'a kept recording']]) {
   test(`hiding with ${what} the audio thread had not played yet gives ${told}`,async t=>{
     const c=nativeRelay(t),relay=c.attach(1);
