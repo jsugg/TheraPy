@@ -59,7 +59,7 @@ def test_a_symbol_has_twice_the_area_and_the_same_line(dom_browser: Browser, wid
             if line > SCALE / 2 and middle[x] < 0.05:
                 break
             line += middle[x]
-        assert line / SCALE == pytest.approx(LINE * text / 100, abs=0.12), f"{selector}: line {line / SCALE:.2f} px"
+        assert abs(line / SCALE - LINE * text / 100) <= 0.12, f"{selector}: line {line / SCALE:.2f} px"
         assert all(abs(a - b) <= 2 for a, b in zip(colour, COLOUR, strict=True)), (selector, colour)
 
         for edge, length in ((columns, len(cover[0])), (rows, len(cover))):

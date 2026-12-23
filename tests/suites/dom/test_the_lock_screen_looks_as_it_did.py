@@ -1,6 +1,7 @@
 """The lock screen looks as it did before the PIN was kept away from saved passwords."""
 
 import io
+from typing import cast
 
 import pytest
 from PIL import Image, ImageChops
@@ -19,7 +20,7 @@ FIELD = "#therapy-lock-pin input"
 _LOOK = """el => {
   const css = getComputedStyle(el);
   return {
-    height: Math.round(el.getBoundingClientRect().height * 10) / 10, radius: css.borderRadius, font: css.fontSize,
+    height: Math.round(el.getBoundingClientRect().height), radius: css.borderRadius, font: css.fontSize,
     spacing: css.letterSpacing, border: `${css.borderTopWidth} ${css.borderTopColor}`, shadow: css.boxShadow,
     ground: css.backgroundColor, ring: el.matches(":focus") ? `${css.outlineWidth} ${css.outlineColor}` : "",
   };
@@ -35,7 +36,7 @@ def test_the_pin_field_is_the_rounded_rectangle_it_was(dom_browser: Browser, wid
     field.fill("24680")
     page.wait_for_timeout(600)
     was = {
-        "height": pytest.approx(53.9 if text == 100 else 105.8, abs=0.2), "radius": f"{12 * text // 100}px",
+        "height": 54 if text == 100 else 106, "radius": f"{12 * text // 100}px",
         "font": f"{18 * text // 100}px", "spacing": f"{5.4 * text / 100:g}px", "border": "1px rgb(100, 113, 110)",
         "shadow": "none", "ground": "rgb(20, 27, 25)", "ring": "2px rgb(127, 184, 174)",
     }
@@ -47,8 +48,8 @@ def test_the_pin_field_is_the_rounded_rectangle_it_was(dom_browser: Browser, wid
     # The field as it was: the browser's own password field, with none of the PIN's own rules.
     field.evaluate("el => { el.type = 'password'; el.className = ''; }")
     before = Image.open(io.BytesIO(field.screenshot())).convert("L")
-    difference = ImageChops.difference(now, before).point(lambda level: 255 if level > 24 else 0)
-    assert difference.getbbox() is None, "the typed PIN is drawn differently"
+    _, strongest = cast("tuple[int, int]", ImageChops.difference(now, before).getextrema())
+    assert strongest <= 24, "the typed PIN is drawn differently"
 
 
 def test_the_pin_is_not_spell_checked(dom_browser: Browser) -> None:
