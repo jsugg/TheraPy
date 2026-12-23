@@ -41,6 +41,8 @@
   const COVERED = "therapy-covered";
   const coverStyle = document.createElement("style");
   coverStyle.textContent =
+    ":where([data-theme=light]){--ink-000:#edefeb;--ink-100:#ffffff;--ink-300:#d6d9d3;--field-edge:#6b716d;" +
+    "--text-hi:#181d1b;--text-mid:#3c4340;--warn:#875800;--accent:#2a6b5f;--accent-ink:#ffffff;--accent-glow:#1d5047}" +
     "html." + COVERED + " body > :not(.launch):not([data-therapy-gate]):not([data-therapy-onboarding]):not(#crisis-resources[open]){visibility:hidden!important}" +
     "[data-therapy-gate]{position:fixed;inset:0;z-index:2147483647;box-sizing:border-box;display:flex;" +
     "flex-direction:column;gap:1rem;width:100%;height:100%;max-width:none;max-height:none;margin:0;border:0;" +
@@ -60,6 +62,7 @@
     "border:1px solid var(--field-edge,#64716e);border-radius:.75rem;background:var(--ink-100,#141b19);" +
     "color:var(--text-hi,#e8edeb);font:inherit;font-size:max(16px,1.125rem);letter-spacing:.3em;text-align:center}" +
     "[data-therapy-gate] input:focus-visible{outline:2px solid var(--accent,#7fb8ae);outline-offset:1px}" +
+    "[data-theme=light] [data-therapy-gate] input{border-color:var(--field-edge)}" +
     "[data-therapy-gate] input[aria-invalid=true]{border-color:var(--warn,#d9a441)}" +
     "[data-therapy-gate] input[aria-invalid=true]:focus-visible{outline-color:var(--warn,#d9a441)}" +
     "[data-therapy-gate] button{box-sizing:border-box;width:100%;min-height:3rem;margin:0 auto;padding:.8rem 1rem;" +

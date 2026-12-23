@@ -31,6 +31,15 @@ def test_shell_snapshots_registered_assets_and_shares_one_manifest(tmp_path: Pat
     assert "/ui/account-gate.js" not in legacy.assets
 
 
+def test_nothing_is_fetched_before_the_appearance_is_applied() -> None:
+    build = import_module("therapy.server.shell_manifest").build_shell_manifest
+    html = build(STATIC, accounts_enabled=True).assets["/"].content
+    applied = html.index(b"localStorage.getItem")
+    assert applied < min(html.index(tag) for tag in (b"<link", b"<style", b"<body", b"<script src="))
+    # A script ahead of the launch picture would hold the picture back.
+    assert html.index(b'class="launch"') < html.index(b"/ui/account-gate.js")
+
+
 def test_shell_rejects_extension_assets_that_shadow_core(tmp_path: Path) -> None:
     build = import_module("therapy.server.shell_manifest").build_shell_manifest
     script = tmp_path / "setup.js"
