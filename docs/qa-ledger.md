@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-23: Error texts for faults the app can repair
+
+A failed model request, a recording the server gave up on, a page that did not load, a busy server and a full house each put an error text or "Try again" on screen at the first failure, and some asked the person to say it again although the recording was stored. The tests checked that the text appeared. The owner's rule: no error text while the app can recover. `test_a_fault_the_app_can_repair_is_not_told.py` breaks each request and checks that nothing is said, that the app does by itself what the button does, and that somebody who waits for minutes is told. `test_a_full_house_is_not_an_outage.py` holds every place. The outage test also lets the model, the recogniser and the voice fail for 5 and 45 s. Reading every frame of it found two faults nobody had reported: a message heard at the second try stood there twice, and a reply written after its words never reached a page without a channel. In review, for every error text, ask what the app could have done instead; count the requests as well as the texts, because a page that waits in silence can still ask without a pause.
+
 ## 2026-12-22: "Thanks" changed the language of the conversation
 
 A short message switched an ongoing conversation at once when its language label agreed with its words, and a typed message's label is read from the same words. The old test for short fragments left the label out, so it passed. `test_language_choice.py` now gives it, right and wrong, as the app does. In review, call the function under test with the arguments the app gives it.
@@ -9,6 +13,7 @@ A short message switched an ongoing conversation at once when its language label
 ## 2026-12-22: The second of two replies repeated the first
 
 Two recordings waited out a lost connection and were answered one after the other. A reply joins the model's context only as it is spoken, so the second request did not contain the first reply. In `test_the_next_message_knows_the_reply_before_it.py` hold the first voice back and read the whole second and third request. In review, for every reply, ask what the request made before it is heard will contain.
+
 ## 2026-12-22: An outage was told after one failed try, and an answered message was called unanswered
 
 The voice process froze while it imported the reply provider's package on its event loop, and was replaced. The app's next attempt was being answered when the app's own twelve-second clock threw it away and showed the outage banner with "Try again"; nothing was tried after that. The message, held by the server and about to be answered, was called unanswered by a thirty-second clock on the page, with a second "Try again". The tests pinned both clocks, so they passed. They measured when the app speaks and never whether it was right to. `test_an_outage_is_repaired_quietly_and_loses_nothing.py` kills and freezes the voice process and takes the real server away for 10, 30 and 90 s while a person speaks, and reads every text of every frame. `test_a_waiting_voice_message_is_told_only_after_many_tries.py` and `test_offline_recovery.py` hold the rule in `Reconnect`: tell after 8 failed tries and 150 s, keep trying, one button. `test_a_new_conversation_builds_no_tls_context_on_the_loop.py` checks that a warm worker imports nothing of the provider that will answer. In review, for every text that says something failed, ask who said so: a clock on the page does not know. Speak twice during the outage as well as once; two kept messages used to be sent at the same time and arrive in either order.
