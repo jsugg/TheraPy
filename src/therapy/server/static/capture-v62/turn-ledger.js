@@ -643,15 +643,41 @@ function missingPcmRanges(row, first, end, recovered = []) {
   return missing;
 }
 
-function renderLossIn(row, first, end) {
-  const {source} = row;
-  return source.renderLoss.some(loss => loss.unlocated
+// What the audio thread lost and the page still has is known. Digital silence there takes nothing
+// from the proof that the whole hold was silent.
+function soundingLosses(source) {
+  const parts = source.frames.flatMap(frame => frame.recovered ?? []);
+  return source.renderLoss.filter(loss => !loss.recovered
+    || !parts.some(part => part.at === loss.at && part.pcm.length === loss.undeliveredSamples && part.pcm.every(sample => sample === 0)));
+}
+
+// The audio thread can be behind when capture ends. The page's own copy then shows whether what it
+// had not played yet, up to the end of the hold, was digital silence.
+function silentUntilCut(row) {
+  const {source} = row, {raw} = source, atUs = row.releaseUs ?? row.interruptedUs;
+  const bounds = raw?.tail && Number.isFinite(atUs) ? rawClockBounds(raw) : null;
+  const cut = bounds && rawReleaseSample(source, atUs - bounds.lowerUs);
+  const played = source.blocks.at(-1);
+  if (!cut || played?.relayFirst === undefined || raw.tailFenced || raw.finalCounterPending || cut > raw.counterThrough) return false;
+  let cursor = played.relayFirst + played.length;
+  if (rawTailLossIn(raw, cursor, cut)) return false;
+  for (const {first, pcm} of raw.tail.chunks) {
+    if (cursor >= cut || first > cursor) break;
+    if (first + pcm.length <= cursor) continue;
+    if (pcm.subarray(cursor - first, cut - first).some(sample => sample !== 0)) return false;
+    cursor = first + pcm.length;
+  }
+  return cursor >= cut;
+}
+
+function renderLossIn(row, first, end, losses = row.source.renderLoss) {
+  return losses.some(loss => loss.unlocated
     || leadingLossIn(row, loss, first) && loss.at < end
     || loss.first < end && first < loss.end || first < loss.at && loss.at < end);
 }
 
-function frameLossIn(source, low, high, enableOpening) {
-  return source.renderLoss.some(loss => loss.unlocated || loss.frameLow < high && low < loss.frameHigh
+function frameLossIn(source, low, high, enableOpening, losses = source.renderLoss) {
+  return losses.some(loss => loss.unlocated || loss.frameLow < high && low < loss.frameHigh
     && !(enableOpening && loss.absentChannel && enableOpening.low <= loss.frameLow
       && loss.frameHigh <= enableOpening.high));
 }
@@ -2442,26 +2468,31 @@ export class TurnLedger {
       kept.set(pcm.subarray(cursor-first),offset);offset += Math.max(0,end-cursor);
       if (retained) kept.set(retained.pcm,offset);
       const manual = row.pressSample === null;
+      const losses = soundingLosses(source);
+      let unsure = continuity?.continuity === "unconfirmed";
+      if (unsure && reason === "producer_drop") unsure = !!source.raw?.tailFenced || !rawCounterCovers(source, end);
       if (source.nativeFrames) {
         const firstFrame = manual ? row.assignedFrame ?? row.pressFrames?.frameLow ?? frameAt(source, first)
           : frameAt(source, first);
         const low = first > (range?.first ?? first) ? Math.max(firstFrame, frameAt(source, first)) : firstFrame;
         const high = end < (range?.end ?? source.count) ? frameAt(source, end) : target?.frame ?? frameAt(source, end);
-        const producerLoss = recovered.length > 0 || retained?.missingSamples > 0 || retained && rawTailLossIn(source.raw, retained.first, retained.end)
+        const tailLoss = retained?.missingSamples > 0 || retained && rawTailLossIn(source.raw, retained.first, retained.end);
+        unsure ||= tailLoss;
+        const producerLoss = recovered.length > 0 || tailLoss
           || rawLossIn(row, first, end) || renderLossIn(row, first, end)
           || manual && frameLossIn(source, low, high);
         reason = nativeDraftReason(row, reason, producerLoss);
         if (producerLoss) continuity = {continuity:"unconfirmed", gaps:0, discardedFrames:null};
       }
       this.#rows.delete(row.id);
-      const complete = !wideMapping && !lateSource && range !== null && target?.delivered === true
+      const complete = !wideMapping && !lateSource && range !== null && target && (target.delivered || silentUntilCut(row))
         && stamp.state === "none"
         && (source.cutoffFrames === undefined || validMapping(source, source.cutoffFrames)
           && target.frame <= source.cutoffFrames.frameLow)
-        && continuity?.continuity !== "unconfirmed" && !renderLossIn(row, first, end) && !rawLossIn(row, first, end)
+        && !unsure && !renderLossIn(row, first, end, losses) && !rawLossIn(row, first, end)
         && (!manual || validMapping(source, row.pressFrames)
           && !frameLossIn(source, row.pressFrames.frameLow, target.frame,
-            range.enableOpening?.proved ? range.enableOpening : null));
+            range.enableOpening?.proved ? range.enableOpening : null, losses));
       if (kept.length && !(source.raw ? kept.some(sample => sample !== 0) : hasSound(source, first, end))) {
         if (complete) this.#silent(row, end, effects);
         else this.#unproved(row, end, effects);
