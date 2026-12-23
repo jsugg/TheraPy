@@ -660,7 +660,10 @@ function soundingLosses(source) {
 function silentUntilCut(row) {
   const {source} = row, {raw} = source, atUs = row.releaseUs ?? row.interruptedUs;
   const bounds = raw?.tail && Number.isFinite(atUs) ? rawClockBounds(raw) : null;
-  const cut = bounds && rawReleaseSample(source, atUs - bounds.lowerUs);
+  const endUs = bounds && atUs - bounds.lowerUs, last = raw?.spans.at(-1);
+  // Capture can end before its last few milliseconds are read.
+  const cut = bounds && (rawReleaseSample(source, endUs)
+    ?? (last?.clockEpoch === raw.clockEpoch && last.clockEndUs !== null && last.clockEndUs + PROCESSOR_END_LATENCY_US >= endUs ? last.end : null));
   const played = source.blocks.at(-1);
   if (!cut || played?.relayFirst === undefined || raw.tailFenced || raw.finalCounterPending || cut > raw.counterThrough) return false;
   let cursor = played.relayFirst + played.length;

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import math
+from copy import copy
 from typing import Any, Final, cast
 
 import pytest
@@ -391,7 +392,10 @@ def _turn_one_whole_and_first(measured: dict[str, object]) -> tuple[int, int, st
     first2 = cast("int", turn2["first"])
     assert turn1["unbroken"] is True, f"turn 1 has a hole: {evidence}"
     assert turn2["unbroken"] is True, f"turn 2 has a hole: {evidence}"
-    assert last1 >= _release_floor(measured["turn1_run_report"], marks["release1"]), (
+    # A posted turn has no sealed cut. It holds the microphone's own samples up to its release.
+    floor = marks["release1"] - FRAME_SAMPLES if "posted" in turn1 else _release_floor(
+        measured["turn1_run_report"], marks["release1"])
+    assert last1 >= floor, (
         f"turn 1 lost words before its release: {evidence}"
     )
     assert last1 <= marks["release1"] + CUT_SAMPLES, (
@@ -441,10 +445,31 @@ def test_a_re_press_under_worker_lag_keeps_both_turns_whole(app: AppHarness) -> 
     go_live(app)
     marks = _run_timeline(app, stall_ms=600)
     wait_for_phase(app, "end", 1)
-    # A first turn that was posted has nothing on the channel to acknowledge.
-    measured = _two_turns(app, marks, acknowledged=wire_turn_order(app)[0] not in wire_turns(app))
-    for draft in kept_drafts(app):
-        assert_kept_turn_delivered(app, posts, draft)
+    # A first turn that was posted is empty on the channel, and the server says so. A second one
+    # posted after it is delivered whole without opening there.
+    first_posted = wire_turn_order(app)[0] not in wire_turns(app)
+    if first_posted:
+        _ack_first_native_turn(app, empty=True)
+        app.page.wait_for_function("""() => __kept.filter(effect => effect.type === 'draft').length === 2
+            || __rtc.channel().sent.map(raw => JSON.parse(raw)).filter(m => m.type === 'audio_turn' && m.phase === 'end')
+                .length === 2""", timeout=WAIT_MS)
+    drafts = kept_drafts(app)
+    if first_posted and len(drafts) == 2:
+        assert drafts[0]["id"] == wire_turn_order(app)[0], "the second message was finished before the first"
+        measured: dict[str, object] = {"marks": marks, "turn_ids": [draft["id"] for draft in drafts],
+                                       "end1_at": 0, "begin2_at": 1,
+                                       "turn1_run_report": app.page.evaluate("() => window.__firstRunReport ?? null")}
+    else:
+        measured = _two_turns(app, marks, acknowledged=first_posted)
+        drafts = kept_drafts(app)
+    app.page.wait_for_function("() => captureRecoveryStore.items().length === 0", timeout=WAIT_MS)
+    assert [url.rsplit("/", 1)[-1].split("?")[0] for url, _ in posts.posts] == [draft["id"] for draft in drafts], (
+        "the kept messages were not posted once each, in order"
+    )
+    for draft in drafts:
+        own = copy(posts)
+        own.posts = [post for post in posts.posts if draft["id"] in post[0]]
+        assert_kept_turn_delivered(app, own, draft)
         first, last, unbroken = ramp_span(draft["pcm"])
         turn = f"turn{cast('list[str]', measured['turn_ids']).index(draft['id']) + 1}"
         measured[turn] = {"first": first, "last": last, "unbroken": unbroken, "posted": draft["reason"]}

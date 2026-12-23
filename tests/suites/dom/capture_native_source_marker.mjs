@@ -4648,10 +4648,11 @@ for (const [where, lost] of [['before its press',7],['after its press',12]]) {
   });
 }
 
-for (const [what, sounding, told] of [['silence',null,'no sound'],['a sound',18,'a kept recording']]) {
+for (const [what, sounding, told, unread] of [['silence',null,'no sound',0],['a sound',18,'a kept recording',0],
+  ['silence but for 14 ms never read',null,'no sound',14],['silence but for 25 ms never read',null,'no verdict',25]]) {
   test(`hiding with ${what} the audio thread had not played yet gives ${told}`,async t=>{
     const c=nativeRelay(t),relay=c.attach(1);
-    for(let i=0;i<30;i++){
+    for(let i=0;i<(unread ? 20 : 30);i++){
       const pcm=new Float32Array(160);
       if(i===sounding)pcm.fill(0.25);
       await relay.push(16000,pcm,i*10000);await c.advance(10);
@@ -4662,13 +4663,13 @@ for (const [what, sounding, told] of [['silence',null,'no sound'],['a sound',18,
           frameMapping:{...mark('arm',640),sourceEpoch:relay.sourceEpoch}});
         c.send({type:'promote',id:'R'});c.send({type:'policy',id:'R',granted:true});
       }
-      if(i===19)c.send({type:'interrupt',atUs:c.timeOriginUs+200001,
+      if(i===19)c.send({type:'interrupt',atUs:c.timeOriginUs+200001+unread*1000,
         frameMapping:{...mark('hide',2432),sourceEpoch:relay.sourceEpoch}});
     }
     await relay.close();
     const outcomes=c.effects.filter(e=>['not-recorded','draft','publication'].includes(e.type));
     assert.deepEqual(outcomes.map(e=>[e.type,e.reason]),
-      [sounding===null ? ['not-recorded','no_sound'] : ['draft','source_ended']]);
+      [told==='no verdict' ? ['not-recorded','unproved_capture'] : sounding===null ? ['not-recorded','no_sound'] : ['draft','source_ended']]);
     assert.equal(c.payload.some(x=>x!==0),sounding!==null);
   });
 }
