@@ -17,10 +17,6 @@ import httpx
 import pytest
 from pipecat.frames.frames import Frame, LLMContextFrame
 from pipecat.processors.frame_processor import FrameDirection
-from tests.suites.integration.test_accounts_api import Accounts
-from tests.suites.integration.test_offer_api import FakeVoiceGateway
-from tests.utils.hosted_workers import Rig, hosted_workers, state_of, until
-from tests.utils.type_contracts import HttpTestClient
 
 from tests.suites.integration import (
     test_accounts_api,
@@ -29,6 +25,10 @@ from tests.suites.integration import (
 from tests.suites.integration import (
     test_voice_turn_pipeline as voice,
 )
+from tests.suites.integration.test_accounts_api import Accounts
+from tests.suites.integration.test_offer_api import FakeVoiceGateway
+from tests.utils.hosted_workers import Rig, hosted_workers, state_of, until
+from tests.utils.type_contracts import HttpTestClient
 from therapy.data import DataSovereignty
 from therapy.integrations.pipecat import pipeline
 from therapy.memory import MemoryStore
