@@ -510,7 +510,10 @@ def test_a_reply_that_waits_for_the_one_before_it_is_named_when_it_is_heard() ->
     relay = pipeline.BotTextRelay(
         get_language=lambda: "en", recorder=record, may_stream=lambda: False, pc_id="pc",
     )
-    archiver = pipeline.AssistantVoiceArchiver(persist=lambda *_: True, text_hold_s=20.0)
+    def persist(_turn_id: int, _claim: str | None, _pcm: bytes, _rate: int) -> bool:
+        return True
+
+    archiver = pipeline.AssistantVoiceArchiver(persist=persist, text_hold_s=20.0)
     heard = _Heard()
     output = _OutputThatPlays(heard)
     archiver.bind_live_playout(output, lambda: "generation")
