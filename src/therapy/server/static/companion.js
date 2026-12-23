@@ -95,6 +95,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     turn: window.Turn?.state || "idle",
     turnReason: null,
     microphoneNotice: null,
+    microphoneMissing: false,
     thinkingTimer: null,
     thinkingRotations: 0,
   };
@@ -104,10 +105,11 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     setPresence,
     setServerPresence,
     setMicLevel,
-    setMicrophoneNotice(key, previous = state.microphoneNotice) {
+    setMicrophoneNotice(key, previous = state.microphoneNotice, { missing = false } = {}) {
       if (state.microphoneNotice !== previous) return;
       if (key === "no-audio" && (state.turn !== "failed" || state.turnReason !== "not_recorded")) return;
       state.microphoneNotice = key;
+      state.microphoneMissing = missing;
       renderTransport();
       renderTurn();
     },
@@ -530,7 +532,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
         delete banner.dataset.cause;
       }
       const copy = byId("network-banner-text") || banner;
-      copy.textContent = outage ? bannerCopy(outage.copy) : "";
+      const missing = !transportFailed && cause === "microphone_unavailable" && state.microphoneMissing;
+      copy.textContent = outage ? bannerCopy(missing ? "microphoneMissing" : outage.copy) : "";
     }
     // The way out, offered where the failure is explained. A disabled halo says
     // neither what happened nor what to do.

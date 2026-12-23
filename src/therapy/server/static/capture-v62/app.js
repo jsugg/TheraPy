@@ -8907,6 +8907,8 @@ function requestVoiceMicrophone(admission = null) {
       if ($("hands-free")?.getAttribute("aria-pressed") === "true") $("hands-free").click();
       window.Companion?.setMicrophoneNotice?.(
         denied ? "microphone_denied" : "microphone_unavailable",
+        undefined,
+        { missing: error?.name === "NotFoundError" && matchMedia("(pointer: fine)").matches },
       );
       return false;
     } finally {

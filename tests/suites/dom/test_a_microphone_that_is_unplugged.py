@@ -149,5 +149,5 @@ def test_with_no_microphone_left_the_person_is_told(app: AppHarness) -> None:
 
     app.page.evaluate("() => { window.__noMicrophoneLeft = true; __unplug(); }")
 
-    expect(app.page.locator("#network-banner[data-cause=microphone_unavailable]")).to_be_visible(timeout=8000)
+    expect(app.page.locator("#network-banner-text")).to_contain_text("No microphone was found.", timeout=8000)
     expect(app.page.locator("#transport-retry")).to_be_visible()
