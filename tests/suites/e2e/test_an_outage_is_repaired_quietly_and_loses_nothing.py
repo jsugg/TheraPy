@@ -168,6 +168,13 @@ class _Conversation:
         for field in ("#password", "#confirm"):
             page.locator(field).fill("a synthetic passphrase")
         page.locator("#submit").click()
+        # The name and the birthday are asked before a lock is offered.
+        about = page.locator("#profile-ask .profile-form")
+        about.locator("[name=name]").fill(name, timeout=60_000)
+        about.locator("[name=day]").fill("17")
+        about.locator("[name=month]").select_option("5")
+        about.locator("[name=year]").fill("1990")
+        about.locator("[type=submit]").click()
         page.locator("#therapy-lock-offer-later").click(timeout=60_000)
 
     def _note(self, text: str) -> None:
