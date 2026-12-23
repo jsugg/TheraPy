@@ -409,6 +409,37 @@ def test_a_server_that_goes_away_and_comes_back_is_rejoined_without_a_word(
     _judge(conversation, ["before", *during, "after"])
 
 
+def test_a_server_that_stays_away_is_told_once_and_the_text_leaves_when_it_is_back(
+    conversation: _Conversation, server: OutageServer
+) -> None:
+    """The app speaks when it gives up: the server had the time for one whole repair of itself,
+    and an attempt begun after that failed too. Then it comes back by itself all the same.
+
+    Mutations: tell on a count of tries -> RED, too soon; stop trying once told -> RED."""
+    _speak_before(conversation)
+    server.stop()
+    conversation.tick(500)
+    conversation.say("during")
+    repair_s = conversation.page.evaluate("() => Reconnect.SERVER_REPAIR_MS") / 1000
+    banner = conversation.page.locator("#network-banner")
+    while not banner.is_visible():
+        assert time.time() - conversation.failed_at < repair_s + 40, "the app never said that it gave up"
+        conversation.tick(500)
+    told_after = time.time() - conversation.failed_at
+    assert told_after >= repair_s, f"told after {told_after:.0f} s"
+    conversation.tick(20_000)
+    assert banner.is_visible()
+
+    server.start(ready=False)
+    _finish(conversation, ["during"])
+    assert not banner.is_visible(), "the outage was over and the text stayed"
+    conversation.tick(1500)
+    told = _said_by_the_app(conversation)
+    assert all(set(frame) == {"at", "banner"} for frame in told), f"more than the banner spoke: {told[:4]}"
+    faults = _transcript_faults(conversation, ["before", "during", "after"])
+    assert not faults, f"the transcript moved under the person: {faults[:6]}"
+
+
 def test_a_network_that_goes_and_comes_back_is_followed_at_once(
     conversation: _Conversation, server: OutageServer, client_offline: Callable[[bool], None]
 ) -> None:
@@ -430,7 +461,7 @@ def test_a_person_past_the_last_place_is_answered_and_takes_the_place_that_comes
     all the same, so nothing on their screen may call it a failure, and once the first person
     leaves, their page takes the place by itself.
 
-    Window: from the first word to well past every clock of the page (25, 90 and 150 s).
+    Window: from the first word to past the time the page gives the server to repair itself.
     Mutation: count a full house as a failed try -> RED, the outage banner.
     """
     server = OutageServer(workers=1, extra_env={"THERAPY_AUTH": "required"})
@@ -452,7 +483,7 @@ def test_a_person_past_the_last_place_is_answered_and_takes_the_place_that_comes
         second.say("during")
         second.wait_answered("during")
         opened = second.page.evaluate("() => openSessionId")
-        while time.time() - second.failed_at < 200:
+        while time.time() - second.failed_at < 240:
             second.tick(500)
         assert not second.connected(), "there was a second place after all"
 

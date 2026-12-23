@@ -57,7 +57,7 @@ const timers = new Map();
 const posts = [];
 let now = 0;
 let nextTimer = 0;
-let refusals = 0;
+let alive = 0;
 let finishHeaders;
 let startedBody = false;
 const answer = {pc_id: "peer"};
@@ -87,7 +87,7 @@ const context = vm.createContext({
   Headers,
   window: {},
   OFFER_ANSWER_BUDGET_MS: 12000,
-  Reconnect: {refused: () => { refusals += 1; }, progress() {}},
+  Reconnect: {progress: () => { alive += 1; }},
   offerClientId: "page",
   openSessionId: null,
   telemetry: {traceparent: "trace"},
@@ -186,7 +186,7 @@ vm.runInContext(source.slice(start, source.indexOf("async function connect(", st
   } else {
     const minimum = ["warming", "full"].includes(scenario) ? 3000 : Number(retryAfter) * 1000;
     assert.deepEqual([...timers.values()].map(timer => timer.at), [minimum + 125]);
-    assert.equal(refusals, scenario === "full" ? 0 : 1, "a refused offer is one failed try, a full house none");
+    assert.equal(alive, 1, "a server that answers is there: the attempt goes on");
     await advance(minimum + 125);
     const value = result?.value;
     assert.equal(value === accepted ? await value.json() : value, answer);

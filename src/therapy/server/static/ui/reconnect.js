@@ -3,8 +3,8 @@
  * Nearly every dropped connection comes back, most of them inside two attempts,
  * a frozen or killed voice process inside half a minute and a restarting server
  * inside two. So the app keeps trying for as long as somebody can see it, and
- * says nothing while trying is likely to work. Telling is not giving up: the
- * attempts go on behind the banner, which leaves by itself once one carries.
+ * speaks of it only when it gives up: when there is nothing left that it has not
+ * tried. The attempts go on behind the banner, which leaves by itself once one carries.
  */
 (() => {
   "use strict";
@@ -17,20 +17,22 @@
   // again: it is there and has other work, so it is asked less often.
   const MESSAGE_DELAYS_MS = Object.freeze([2000, 4000, 8000, 16000, 20000]);
 
+  // And once its owner was told: ever less often, because each costs the server work.
+  const TOLD_DELAYS_MS = Object.freeze([20000, 40000, 80000, 160000, 300000]);
+
   // Subtracted, never added, so no attempt ever lands later than its slot.
   const JITTER = 0.25;
 
-  /* The one rule for when a failure is told, for the connection and for a
-   * message alike: this many tries in a row have failed AND this long has
-   * passed since the first.
+  /* The one rule for when a failure is told, for the connection and for everything else
+   * the app repairs by itself: when it gives up. That is no number of tries or seconds. It
+   * is the moment a try that began once the server had the time for one whole repair of
+   * itself has failed too, to its own end. Every try uses all there is: a new connection
+   * asks for the relays again, offers, and calls directly and over each relay; a message
+   * goes over the channel, by post, and over a new connection.
    *
-   * A frozen voice process is noticed, replaced and warm again in 25 to 40 s; a
-   * server restart takes 1 to 2 minutes. 150 s is the longer of the two and one
-   * more attempt. Eight is how many attempts fit in it when every one has to
-   * time out (OFFER_ANSWER_BUDGET_MS and a pause), so a few slow failures are
-   * never enough and a server that hangs is not told later than one that refuses. */
-  const TELL_AFTER_TRIES = 8;
-  const TELL_AFTER_MS = 150000;
+   * The longest repair is the watchdog's (scripts/watchdog.py): three checks of 15 and 10 s
+   * to notice a server that hangs, 10 s to stop it, 120 s for the new one to start. */
+  const SERVER_REPAIR_MS = 205000;
 
   // An attempt has failed once nothing about it moved for this long. Longer than
   // the server holds a peer that never connects (PENDING_PEER_BUDGET_S, 12 s), so
@@ -38,8 +40,8 @@
   const STALL_MS = 15000;
 
   let startedAt = 0;
+  let attemptedAt = 0;
   let attempts = 0;
-  let refusals = 0;
   let timer = null;
   let stall = null;
   let onStalled = null;
@@ -58,8 +60,9 @@
       || navigator.onLine === false;
   }
 
-  function worthTelling(tries, elapsedMs) {
-    return tries >= TELL_AFTER_TRIES && elapsedMs >= TELL_AFTER_MS;
+  // Of a try that failed: `failingForMs` is how long it had been failing when that try began.
+  function gaveUp(failingForMs) {
+    return failingForMs >= SERVER_REPAIR_MS;
   }
 
   function delayAfter(tries, delays = DELAYS_MS) {
@@ -75,9 +78,10 @@
   }
 
   /* The same rule for a request the page makes for itself: made again after the same pauses,
-   * while somebody can see the app, and told only once enough of them have failed. */
-  function patience(delays = DELAYS_MS) {
+   * while somebody can see the app, told once the app gives up, and made again after that. */
+  function patience(delays = DELAYS_MS, toldDelays = delays.slice(-1)) {
     let since = 0;
+    let began = 0;
     let tries = 0;
     let told = false;
     let waiting = null;
@@ -85,19 +89,26 @@
       window.clearTimeout(waiting);
       waiting = window.setTimeout(() => {
         waiting = null;
-        if (held()) wait(run, DELAYS_MS.at(-1));
-        else run();
+        if (held()) {
+          wait(run, DELAYS_MS.at(-1));
+          return;
+        }
+        began = Date.now();
+        run();
       }, delay);
     };
     return {
-      // Arrange the next try. True the one time the failure is worth telling.
+      // Arrange the next try. True the one time the app gives up.
       failed(run) {
-        if (since === 0) since = Date.now();
-        wait(run, delayAfter(tries, delays));
+        if (since === 0) since = began = Date.now();
+        const givesUp = !told && gaveUp(began - since);
+        if (givesUp) {
+          told = true;
+          tries = 0;
+        }
+        wait(run, delayAfter(tries, told ? toldDelays : delays));
         tries += 1;
-        if (told || !worthTelling(tries, Date.now() - since)) return false;
-        told = true;
-        return true;
+        return givesUp;
       },
       stop() {
         window.clearTimeout(waiting);
@@ -114,12 +125,6 @@
     stall = null;
   }
 
-  // Judged only when a try fails, so an attempt under way is left to finish.
-  function tellIfWorthIt() {
-    if (!worthTelling(attempts + refusals, Date.now() - startedAt)) return;
-    window.Transport?.observe({ overdue: true });
-  }
-
   function arrange(run, delay) {
     lastRun = run;
     if (startedAt === 0) startedAt = Date.now();
@@ -134,6 +139,7 @@
   function started() {
     if (timer !== null) window.clearTimeout(timer);
     timer = null;
+    attemptedAt = Date.now();
     progress();
   }
 
@@ -151,17 +157,8 @@
       return;
     }
     if (timer !== null) return;
-    if (startedAt !== 0) tellIfWorthIt();
+    if (startedAt !== 0 && gaveUp(attemptedAt - startedAt)) window.Transport?.observe({ gaveUp: true });
     arrange(run, delayAfter(attempts));
-  }
-
-  // The server answered this attempt with "not yet": a try that failed, inside an
-  // attempt that goes on.
-  function refused() {
-    if (startedAt === 0) return;
-    refusals += 1;
-    tellIfWorthIt();
-    progress();
   }
 
   // Now rather than at the end of the pause: the person pressed the microphone.
@@ -187,7 +184,6 @@
     timer = null;
     startedAt = 0;
     attempts = 0;
-    refusals = 0;
   }
 
   /* The recovery is over: it worked, or the owner took over. */
@@ -195,7 +191,7 @@
     forget();
     lastRun = null;
     deferred = null;
-    window.Transport?.observe({ recovering: false, overdue: false });
+    window.Transport?.observe({ recovering: false, gaveUp: false });
   }
 
   function pause() {
@@ -203,7 +199,7 @@
     console.info("[recovery] paused");
     deferred ??= lastRun;
     forget();
-    window.Transport?.observe({ overdue: false });
+    window.Transport?.observe({ gaveUp: false });
   }
 
   function resume() {
@@ -226,11 +222,11 @@
   window.Reconnect = {
     DELAYS_MS,
     MESSAGE_DELAYS_MS,
+    TOLD_DELAYS_MS,
     JITTER,
-    TELL_AFTER_TRIES,
-    TELL_AFTER_MS,
+    SERVER_REPAIR_MS,
     STALL_MS,
-    worthTelling,
+    gaveUp,
     mayPass,
     delayAfter,
     patience,
@@ -249,7 +245,6 @@
     },
     schedule,
     started,
-    refused,
     progress,
     now,
     stop,

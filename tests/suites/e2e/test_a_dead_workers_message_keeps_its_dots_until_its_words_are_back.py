@@ -2,8 +2,7 @@
 
 C3 Part 3 (AC-5, AC-10; spec C2 R33.3). The server holds my message and is answering it,
 or the app is still trying to reach the server: neither is a message that failed. It is
-told only once many tries of the app's own have failed over minutes
-(`Reconnect.worthTelling`), or when the server says it failed.
+told only once the app gives up on it (`Reconnect.gaveUp`).
 
 I record U in conversation A. Its durable acceptance is stored and its ACK is held
 (`hold_before_intake_ack`), the worker holding it is killed (SIGKILL through the

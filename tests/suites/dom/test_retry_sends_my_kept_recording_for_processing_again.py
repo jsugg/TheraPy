@@ -35,7 +35,7 @@ def test_retry_sends_my_kept_recording_for_processing_again(
         reconcileDurableVoiceIntakeHistory([{turn_id: 'recording',
             session_id: 'test-session', status, revision: 4, ordinal: 1, retryable: true}]);
     }""", [locale, status])
-    app.let_attempts_run(180)
+    app.let_attempts_run(240)
     app.page.evaluate("() => { window.__serving = true; }")
     note = app.page.locator('[data-voice-recovery="recording"]')
     # Window: the button's render through two clicks while its POST is held.

@@ -46,7 +46,7 @@ _RETRY_MS = (
     500,
 )  # Reconnect's first slot: 500 ms, jittered down by at most a quarter
 _STALL_MS = 15000  # Reconnect.STALL_MS
-_TRIES = 8  # Reconnect.TELL_AFTER_TRIES
+_TRIES = 12  # those that fit in Reconnect.SERVER_REPAIR_MS, each with its time
 _LEDGER = "capture-v62/app.js"
 
 _STATE = """() => ({

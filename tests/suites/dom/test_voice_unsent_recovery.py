@@ -140,6 +140,8 @@ def _unconfirmed_in_order(app: AppHarness, count: int) -> dict[str, list[dict[st
             get: () => origin - (window.__deliveryClockAdvanceMs ?? 0),
         });
     }""")
+    # All of them on one connection, which is otherwise replaced for being silent about the first.
+    app.page.evaluate("() => { replaceConnection = () => {}; }")
     first, frames = _finish_on_wire(app, _release(app, request_checkpoint=True))
     originals = {first: frames}
     previous = first

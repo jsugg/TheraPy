@@ -1,9 +1,8 @@
 """Late words are found without a click, after my message was told unanswered.
 
-A message is told only once the server has been silent about it through many looks
-(`Reconnect.worthTelling`). The looks go on for one horizon after that: words filed
-meanwhile are drawn, and a server that says it is working on the message after all
-takes the text back to dots.
+A message is told only once the app gives up on it (`Reconnect.gaveUp`). The looks go on
+after that: words filed meanwhile are drawn, and a server that says it is working on the
+message after all takes the text back to dots.
 """
 
 from __future__ import annotations
@@ -257,17 +256,19 @@ def test_hung_status_reads_are_deduplicated_and_stale_words_cannot_change_sessio
 
 
 @pytest.mark.fake_clock
-def test_recovery_reads_end_one_horizon_after_i_was_told(app: AppHarness) -> None:
-    """Told, and the server still knows nothing of it: the search is bounded, the button is not."""
+def test_the_reads_go_on_slowly_after_i_was_told(app: AppHarness) -> None:
+    """Told, and the server still knows nothing of it: the search goes on, seldom, and so does
+    the button. Mutation: end the search a while after telling -> RED."""
     turn = _told_unanswered(app)
     app.let_attempts_run(130)
-    stopped = _reads(app)
-    assert 6 <= stopped <= 12, "background reads need both progress and a bounded cadence"
-    app.let_attempts_run(120)
-    assert _reads(app) == stopped, "an unanswering server renewed the recovery horizon"
+    first = _reads(app)
+    assert 6 <= first <= 12, "background reads need both progress and a bounded cadence"
+    app.let_attempts_run(130)
+    assert 6 <= _reads(app) - first <= 12
     assert _told(app, turn), "the way back went with the search"
+    asked = _reads(app)
     app.page.locator(f"#chat [data-client-turn-id='{turn}'] button").click()
-    assert _reads(app) == stopped + 1
+    assert _reads(app) == asked + 1
 
 
 @pytest.mark.fake_clock
@@ -279,6 +280,6 @@ def test_a_server_that_goes_silent_mid_work_is_given_the_whole_patience_again(
     _the_server_says(app, turn, working=True)
     app.let_attempts_run(60)
     _the_server_says(app, turn)
-    app.let_attempts_run(130)
+    app.let_attempts_run(190)
     assert not _told(app, turn), "told while the server's last word was still fresh"
     app.let_the_tries_run_out(within=60)

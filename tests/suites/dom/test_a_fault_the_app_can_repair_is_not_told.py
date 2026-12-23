@@ -3,8 +3,8 @@
 The owner's rule, 2026-12-23: "Not throwing error messages to the user when the problem is
 recoverable". A read that failed is read again, a message the server would not have now is
 sent again, work the server gave up on is asked for again, each after the shared pauses
-(`Reconnect.patience`). The words that used to come at once come only when that has failed
-many times over minutes, so that nobody waits for ever untold.
+(`Reconnect.patience`). The words that used to come at once come only when the app gives up
+(`Reconnect.gaveUp`), so that nobody waits for ever untold.
 """
 
 from __future__ import annotations
@@ -91,7 +91,7 @@ def test_opening_the_app_with_no_server_for_minutes_is_told_once(app: AppHarness
     app.break_endpoint("/api/resumable")
     app.reopen()
     seen = [False]
-    for _ in range(240):
+    for _ in range(300):
         app.let_attempts_run(1)
         seen.append(_now(app)["toast"] != "")
     assert sum(now and not before for before, now in zip(seen, seen[1:], strict=False)) == 1
@@ -104,7 +104,7 @@ def test_a_conversation_no_server_answers_for_is_read_again_until_it_is_there(ap
     app.page.evaluate("(id) => { void readConversation(id); }", _SESSION)
     _nothing_is_said(app, 120)
 
-    app.let_attempts_run(60)
+    app.let_attempts_run(95)
     assert _now(app)["buttons"] == 1, "nobody ever said that my conversation did not load"
 
     app.repair_endpoint(_PATH)
@@ -147,7 +147,7 @@ def test_a_message_the_server_would_not_have_now_goes_again_by_itself(app: AppHa
         app.let_attempts_run(1)
         assert (_now(app)["buttons"], _now(app)["notices"]) == (0, 0), _now(app)
     assert 4 <= ends() <= 12, f"sent {ends()} times in two minutes"
-    for _ in range(90):
+    for _ in range(130):
         if ends() > answered:
             answered = ends()
             app.receive(refusal)
@@ -235,7 +235,7 @@ def test_work_that_keeps_failing_is_told_in_the_end_with_one_button(app: AppHarn
     app.page.evaluate(_SERVER_GIVES_UP, [status, False])
     _nothing_is_said(app, 120, dots=int(status == "failed"))
 
-    app.let_attempts_run(90)
+    app.let_attempts_run(120)
 
     assert _now(app)["buttons"] == 1, _now(app)
     asked = len(app.page.evaluate("() => window.__asked"))
@@ -313,6 +313,6 @@ def test_a_question_nobody_answers_for_minutes_is_told(app: AppHarness) -> None:
     refused = app.page.locator("#chat .msg.assistant", has_text="couldn't be processed").nth(1)
     app.let_attempts_run(120)
     assert not refused.is_visible()
-    app.let_attempts_run(70)
+    app.let_attempts_run(120)
     assert refused.is_visible()
     assert refused.locator("button").count() == 1

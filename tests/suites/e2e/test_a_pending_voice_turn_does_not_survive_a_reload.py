@@ -3,8 +3,8 @@
 The owner's photograph of this app broken is a column of messages reading
 "waiting for the connection" that never clears. AC-5 says any pending-state
 message resolves to final content or an explicit, retryable error, and zero
-placeholders survive a background->foreground cycle. The error comes once the app's
-own tries have failed for minutes (`Reconnect.worthTelling`), not after a fixed 30s.
+placeholders survive a background->foreground cycle. The error comes once the app
+gives up on it (`Reconnect.gaveUp`), not after a fixed 30s.
 
 This test drives a real, complete spoken turn to the SUT's shipped client,
 waiting until the turn is shown as a pending bubble, then reloads the page
@@ -56,10 +56,10 @@ from tests.utils.page_waits import BROWSER_COMMAND_TIMEOUT_S, wait_for_async_pre
 
 pytestmark = pytest.mark.e2e
 
-# The app tries by itself for TELL_AFTER_MS (ui/reconnect.js, 150s) before it says a
-# turn did not get through, and says it when a try fails, which is one AUDIO_TURN_RETRY_MS
-# later at most. A placeholder still on screen after that has nobody looking after it.
-AC5_TOLD_WITHIN_MS = 170_000
+# The app gives the server SERVER_REPAIR_MS (ui/reconnect.js, 205s) before it gives up on a
+# turn, then a new connection and two more tries on it. A placeholder still on screen after
+# that has nobody looking after it.
+AC5_TOLD_WITHIN_MS = 280_000
 AC5_OBSERVATION_MS = AC5_TOLD_WITHIN_MS + 5_000
 CONNECT_BUDGET_MS = 60_000
 TURN_BUDGET_MS = 120_000
@@ -828,7 +828,7 @@ def test_no_placeholder_survives_a_background_to_foreground_cycle(
         "AC-5",
         "no-placeholder-survives-a-background-to-foreground-cycle",
         start="foreground return after backgrounding with a pending voice turn",
-        end="turn settles on screen or AC5_OBSERVATION_MS; budget <= 30s from pending",
+        end="turn settles on screen or AC5_OBSERVATION_MS; budget AC5_TOLD_WITHIN_MS from pending",
         server=real_voice_server,
         pending_before_hide=pending_before_hide,
         hidden_mechanism=hidden_mechanism,

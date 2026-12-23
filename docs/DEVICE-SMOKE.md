@@ -63,9 +63,10 @@ not the error name (`micPermissionState()`).
 
 Guard: `reconnect.js` (pauses `[500,1000,2000,4000,5000]`, for as long as the app
 is visible) + `transport.js`. An outage of ours, or a voice message nobody answers
-for, is told only after 8 failed tries in a row **and** 150 s
-(`Reconnect.TELL_AFTER_TRIES`, `TELL_AFTER_MS`). Until then the small
-"reconnecting" sign and the message's dots are all there is to see.
+for, is told only when the app gives up: a try that began once the server had the
+time for one whole repair of itself (205 s, `Reconnect.SERVER_REPAIR_MS`) has failed
+too, and nothing is left to try. Until then the small "reconnecting" sign and the
+message's dots are all there is to see.
 
 1. **Airplane mode ON** mid-conversation.
    - ✅ The offline banner, without a button.
@@ -82,7 +83,7 @@ for, is told only after 8 failed tries in a row **and** 150 s
    - ✅ The phone's microphone indicator does not blink while it retries.
    - ❌ "I couldn't answer it", "That's on my side" or a "Try again" before the
      server had time to come back.
-5. **Server down for good** (stop the backend) and wait three minutes.
+5. **Server down for good** (stop the backend) and wait four minutes.
    - ✅ A *server*-cause banner (our fault, plainly), not "check your network",
      with the only "Try again" on the screen. Messages keep their dots.
    - ✅ Start the backend again: the banner leaves by itself.

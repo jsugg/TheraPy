@@ -58,7 +58,7 @@ def _unlock(app: AppHarness) -> None:
 
 def _sleep_past_the_budget(app: AppHarness) -> None:
     """Let more than the whole recovery budget pass, a second at a time."""
-    app.let_attempts_run(app.page.evaluate("() => window.Reconnect.TELL_AFTER_MS") / 1000 + 30)
+    app.let_attempts_run(app.page.evaluate("() => window.Reconnect.SERVER_REPAIR_MS") / 1000 + 30)
     # Work a timer started settles in real time; give it the chance to.
     app.page.wait_for_timeout(300)
 

@@ -682,7 +682,7 @@ def test_a_page_clock_that_is_behind_does_not_move_when_i_am_told(
 
     # Nobody answers for it any more: told a whole patience after the server last did,
     # whatever the page's clock says.
-    assert app.let_the_tries_run_out(within=180) >= 140
+    assert app.let_the_tries_run_out(within=250) >= 195
 
     assert bubble.get_attribute("data-voice-retryable") == "true"
     assert bubble.get_attribute("data-voice-pending") is None

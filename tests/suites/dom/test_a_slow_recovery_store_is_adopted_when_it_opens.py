@@ -103,5 +103,5 @@ def test_a_store_that_does_not_open_is_opened_again_before_anyone_is_told(
         app.let_attempts_run(25)
         app.page.wait_for_function("() => audioTurnOutboxHydrationState === 'ready'", timeout=8000)
     else:
-        app.let_attempts_run(80)
+        app.let_attempts_run(140)
     assert notice.count() == int(not comes_back)

@@ -69,8 +69,7 @@ let conversationReads = null;
 // change. A reply can stay voiceless for good (a call cut short), so one is awaited for
 // the recovery horizon from its words at most.
 const repliesAwaitingVoice = new Map();
-const REPLY_VOICE_HORIZON_MS = typeof DURABLE_VOICE_RECOVERY_HORIZON_MS === "number"
-  ? DURABLE_VOICE_RECOVERY_HORIZON_MS : 120000;
+const REPLY_VOICE_HORIZON_MS = 120000;
 // Try again rows a read names, newest first: one a later read can retire.
 const NAMED_RETRY_REPLIES_MAX = 16;
 
@@ -404,10 +403,10 @@ const replyRecoveries = new Map();
 function askReplyAgain(div, retry, questionId) {
   const newest = [...chat.querySelectorAll(".msg.user[data-turn-id]")].at(-1);
   if (Number(newest?.dataset.turnId) !== questionId || !retry.isConnected) return;
-  const recovery = replyRecoveries.get(questionId) ?? { tries: Reconnect.patience(Reconnect.MESSAGE_DELAYS_MS) };
+  const recovery = replyRecoveries.get(questionId)
+    ?? { tries: Reconnect.patience(Reconnect.MESSAGE_DELAYS_MS, Reconnect.TOLD_DELAYS_MS) };
   replyRecoveries.set(questionId, recovery);
-  if (recovery.told) return;
-  div.hidden = true;
+  div.hidden = !recovery.told;
   const again = () => {
     const told = recovery.tries.failed(() => {
       if (!retry.isConnected) return;
@@ -416,7 +415,6 @@ function askReplyAgain(div, retry, questionId) {
     });
     if (!told) return;
     recovery.told = true;
-    recovery.tries.stop();
     div.hidden = false;
   };
   again();
@@ -483,7 +481,8 @@ function showVoiceRecovery(intake) {
   const { turn_id: turnId, session_id: sessionId, status, revision } = intake;
   if (openSessionId !== sessionId || !Number.isSafeInteger(revision)) return;
   const view = conversationViewGeneration;
-  const recovery = voiceRecoveries.get(turnId) ?? { tries: Reconnect.patience(Reconnect.MESSAGE_DELAYS_MS) };
+  const recovery = voiceRecoveries.get(turnId)
+    ?? { tries: Reconnect.patience(Reconnect.MESSAGE_DELAYS_MS, Reconnect.TOLD_DELAYS_MS) };
   if (recovery.view === view && recovery.revision >= revision) return;
   voiceRecoveries.set(turnId, Object.assign(recovery, { revision, view }));
   const selector = `[data-voice-recovery="${CSS.escape(turnId)}"]`;
@@ -556,7 +555,6 @@ function showVoiceRecovery(intake) {
     }
   };
   const tell = () => {
-    recovery.tries.stop();
     recovery.told = true;
     place.remove();
     note?.before(place);
@@ -576,17 +574,18 @@ function showVoiceRecovery(intake) {
       retry.disabled = true;
       // The owner asked: a new wait, with its own patience.
       recovery.told = false;
+      recovery.tries.stop();
       setVoiceStatus(note, "voiceMessageStillProcessing");
       void ask();
     });
     note.appendChild(retry);
   };
-  // Told once, the button is the way on: the server has failed at this many times over.
   const again = () => {
-    if (!recovery.told && recovery.tries.failed(() => { void ask(); })) tell();
+    if (recovery.tries.failed(() => { void ask(); })) tell();
   };
   if (recovery.told) {
     tell();
+    again();
     return;
   }
   if (!audioOnly) {
@@ -707,12 +706,12 @@ function reconcileCanonicalVoiceTurns(turns) {
 }
 
 /* A read that did not find the turn being worked on: it failed, or the server knows
- * nothing of it. Its owner is told once enough of them have failed since the server
+ * nothing of it. Its owner is told once the app gives up, counted from when the server
  * last vouched for it, and never for a connection the banner speaks for. */
 function noteDurableVoiceMiss(turnId, pending) {
   pending.misses = (pending.misses ?? 0) + 1;
   const since = Math.max(pending.pendingSince, pending.processingReportedAt ?? -Infinity);
-  if (!Reconnect.recovering && Reconnect.worthTelling(pending.misses, pendingAgeMs(since))) {
+  if (!Reconnect.recovering && Reconnect.gaveUp(pending.readAt - since)) {
     markDurableVoiceRetryable(turnId);
   }
 }
@@ -750,6 +749,8 @@ function readForReplyWithoutChannel(turnId, sessionId, notice, misses = 0) {
 
 // Back to dots: the turn is being asked after again.
 function waitForDurableVoiceAgain(turnId, pending) {
+  // Told, and taken back: a whole patience again.
+  if (pending.toldAt != null) pending.processingReportedAt = performance.now();
   pending.misses = 0;
   pending.toldAt = null;
   const { bubble } = pending;

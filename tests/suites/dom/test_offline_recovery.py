@@ -193,25 +193,23 @@ def test_retrying_goes_on_behind_the_banner_and_never_hammers(app: AppHarness) -
 
 
 @pytest.mark.fake_clock
-def test_an_outage_is_told_only_after_many_failed_tries_and_minutes(app: AppHarness) -> None:
-    """The owner, 2026-12-22: "it's supposed to only appear after many failures".
+def test_a_server_that_is_restarting_is_not_told_as_an_outage(app: AppHarness) -> None:
+    """The owner, 2026-12-23: "only when there's nothing else we can do, when we give up".
 
-    Two minutes of failed attempts are a server restarting, and say nothing.
-    Mutation: tell on the clock alone, or on the count alone -> RED.
+    Three minutes of failed attempts are a server restarting, and say nothing. Mutation: tell
+    at the first failed attempt, or after so many -> RED.
     """
     _live(app)
     app.break_endpoint("/api/offer")
 
     app.drive("failed")
-    app.let_attempts_run(120)
+    app.let_attempts_run(180)
     assert not app.banner_visible, "a server still inside a restart was told as an outage"
-    assert app.page.evaluate("() => Reconnect.attempts") > app.page.evaluate("() => Reconnect.TELL_AFTER_TRIES")
+    assert app.page.evaluate("() => Reconnect.attempts") > 30
     assert app.presence == "reconnecting", "nothing small said that it is reconnecting"
 
     app.exhaust_recovery()
     assert app.banner_visible
-    few_slow_failures = "() => Reconnect.worthTelling(Reconnect.TELL_AFTER_TRIES - 1, 10 * Reconnect.TELL_AFTER_MS)"
-    assert app.page.evaluate(few_slow_failures) is False
 
 
 @pytest.mark.fake_clock

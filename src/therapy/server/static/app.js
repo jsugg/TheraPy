@@ -2479,8 +2479,7 @@ const AUDIO_TURN_DELIVERY_BUDGET_MS = 15000;
  * It runs on an open channel that has already carried the turn. Below it sits the
  * server's own no-progress backstop (`_TURN_NO_PROGRESS_S`, 8s): the server speaks
  * for a turn nothing is happening to, and it should get to do that before the phone
- * spends the recording again. After the first, each wait is AUDIO_TURN_RETRY_MS:
- * eight of them (`Reconnect.TELL_AFTER_TRIES`) take `Reconnect.TELL_AFTER_MS`.
+ * spends the recording again. After the first, each wait is AUDIO_TURN_RETRY_MS.
  */
 const AUDIO_TURN_ACK_DEADLINE_MS = 10000;
 const AUDIO_TURN_RETRY_MS = 20000;
@@ -2489,16 +2488,13 @@ const AUDIO_TURN_RETRY_MS = 20000;
  * thing that draws the waiting bubble, `ensurePendingAudioTurnBubble`, so no
  * delivery path can leave one waiting with nothing behind it.
  *
- * What the owner reads meanwhile is dots. Words and a button come only when the
- * server says it failed for good, or when these tries have outlasted
- * `Reconnect.worthTelling`; while the connection itself is being repaired they are
- * the banner's to say, never the message's.
+ * What the owner reads meanwhile is dots. Words and a button come only when the app
+ * gives up on it (`Reconnect.gaveUp`); while the connection itself is being repaired
+ * they are the banner's to say, never the message's.
  */
 const AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS = 25000;
 const VOICE_PROCESSING_NOTICE_MS = 6000;
 const DURABLE_VOICE_STATUS_TIMEOUT_MS = 4000;
-// How long the search for a told message's words goes on by itself.
-const DURABLE_VOICE_RECOVERY_HORIZON_MS = 120000;
 const DURABLE_VOICE_RECONCILE_INTERVAL_MS = 2000;
 const DURABLE_VOICE_RECONCILE_MAX_MS = 15000;
 
@@ -5391,22 +5387,44 @@ function armAudioTurnRetry(
   entry.resolutionTimer = setTimeout(look, wait);
 }
 
-/* What the message's own "Try again" would do, done by the app. The owner is told once enough of
- * these have failed, and never for a connection the banner speaks for. */
+/* Everything the app can do for a message nobody confirmed, one thing at a time. On an
+ * open channel it goes again; a connection silent about it
+ * twice is replaced, soon and once more when the server had the time to repair itself. When
+ * that one is silent too, or the server still refuses it by then, nothing is left and the
+ * owner is told; of a connection being repaired the banner speaks. A message told of is
+ * still tried, less often. */
 function tryAudioTurnAgain(entry) {
-  const { turnId } = entry;
-  if (!Reconnect.recovering) {
-    entry.tries = (entry.tries ?? 0) + 1;
-    if (Reconnect.worthTelling(entry.tries, pendingAgeMs(entry.pendingSince))) {
-      settleUndeliveredAudioTurn(turnId);
+  const told = entry.undelivered;
+  if (told && entry.resolutionTimer !== null) return;
+  if (!told && !Reconnect.recovering) {
+    const silent = isActiveChannel() && entry.triedOn === channel && !entry.refused;
+    const connectedAt = performance.now() - (Date.now() - peerConnectedAt.get(pc));
+    if (Reconnect.gaveUp((silent ? connectedAt : entry.triedAt) - entry.pendingSince)) {
+      settleUndeliveredAudioTurn(entry.turnId);
+      return;
+    }
+    if (silent
+        && (!(connectedAt > entry.pendingSince) || Reconnect.gaveUp(pendingAgeMs(entry.pendingSince)))) {
+      armAudioTurnRetry(entry, AUDIO_TURN_RETRY_MS);
+      replaceConnection();
       return;
     }
   }
+  entry.tries = (entry.tries ?? 0) + 1;
+  entry.triedOn = channel;
+  entry.triedAt = performance.now();
+  entry.refused = false;
+  armAudioTurnRetry(entry, told
+    ? Reconnect.delayAfter(entry.tries, Reconnect.TOLD_DELAYS_MS) : AUDIO_TURN_RETRY_MS);
+  sendAudioTurnAgain(entry);
+}
+
+function sendAudioTurnAgain(entry) {
+  const { turnId } = entry;
   if (isActiveChannel() && !queuedAudioTurns.some((message) => message.turn_id === turnId)) {
     queuedAudioTurns.push(...entry.messages);
     flushQueuedAudioTurns();
   }
-  armAudioTurnRetry(entry, AUDIO_TURN_RETRY_MS);
 }
 
 // The server would not have this one now: it is starting, its storage is busy, or only a
@@ -5414,6 +5432,7 @@ function tryAudioTurnAgain(entry) {
 function sendAudioTurnLater(turnId) {
   const entry = audioTurnOutbox.get(turnId);
   if (!entry || entry.undelivered) return;
+  entry.refused = true;
   clearAudioTurnResolutionBudget(entry);
   armAudioTurnRetry(entry, Reconnect.delayAfter(entry.tries ?? 0, Reconnect.MESSAGE_DELAYS_MS));
 }
@@ -5445,6 +5464,8 @@ function settleUndeliveredAudioTurn(turnId) {
   entry.undelivered = true;
   entry.pendingBubble?.remove();
   entry.pendingBubble = drawUndeliveredAudioTurn(entry);
+  entry.tries = 0;
+  armAudioTurnRetry(entry, Reconnect.delayAfter(0, Reconnect.TOLD_DELAYS_MS));
   // The bubble says it and carries the one button; the dock stops waiting.
   const { SENDING, RECEIVED, TRANSCRIBING, ANSWERING } = Turn.STATES;
   if ([SENDING, RECEIVED, TRANSCRIBING, ANSWERING].includes(Turn.state)) Turn.reset();
@@ -5524,6 +5545,7 @@ function retryUndeliveredAudioTurn(turnId) {
 function waitForAudioTurnAgain(entry) {
   entry.undelivered = false;
   entry.tries = 0;
+  entry.triedOn = null;
   entry.pendingBubble?.remove();
   entry.pendingBubble = null;
 }
@@ -5537,7 +5559,7 @@ function noteAudioTurnReceived(turnId) {
   if (!entry) return;
   clearAudioTurnAckDeadline(entry);
   entry.received = true;
-  if (entry.pendingBubble?.isConnected) {
+  if (entry.pendingBubble?.isConnected && !entry.undelivered) {
     entry.pendingBubble.textContent = I18n.t("voiceMessageHeard");
   }
 }
@@ -5709,12 +5731,6 @@ function settleDurablyAcceptedAudioTurn(turnId, sessionId) {
 }
 
 
-// The search ends only after its owner was told, and a while on: until then it is
-// the one thing behind the dots.
-function durableVoiceRecoveryOver(pending) {
-  return pending.toldAt != null && pendingAgeMs(pending.toldAt) >= DURABLE_VOICE_RECOVERY_HORIZON_MS;
-}
-
 // The open session and each read's view generation fence it (the pending map
 // only against a replaced entry): leaving pauses it, reopening resumes it.
 function scheduleDurableVoiceReconciliation(turnId, pending) {
@@ -5722,14 +5738,12 @@ function scheduleDurableVoiceReconciliation(turnId, pending) {
     pendingDurableAudioTurns.get(turnId) !== pending
     || pending.status || pending.statusReading || pending.statusTimer !== null
     || !pending.sessionId || pending.sessionId !== openSessionId
-    || durableVoiceRecoveryOver(pending)
   ) return;
   pending.statusTimer = setTimeout(() => {
     pending.statusTimer = null;
     if (
       pendingDurableAudioTurns.get(turnId) !== pending || pending.status
       || pending.sessionId !== openSessionId
-      || durableVoiceRecoveryOver(pending)
     ) return;
     void refreshDurableVoiceStatus(turnId);
   }, Math.min(DURABLE_VOICE_RECONCILE_MAX_MS, DURABLE_VOICE_RECONCILE_INTERVAL_MS * 2 ** (pending.misses ?? 0)));
@@ -5753,9 +5767,11 @@ async function refreshDurableVoiceStatus(turnId, { requested = false } = {}) {
   // Recovery can read the status before the notice is drawn.
   durableVoiceStatusReads.add(turnId);
   pending.statusReading = true;
+  pending.readAt = performance.now();
   if (requested) {
     pending.misses = 0;
     pending.toldAt = null;
+    pending.processingReportedAt = pending.readAt;
   }
   clearTimeout(pending.statusTimer);
   pending.statusTimer = null;
@@ -6945,12 +6961,10 @@ async function postOfferUntilTheServerIsUp(url, description, attempt, onAttempt)
     const { response, answer, reason } = await postOffer(url, description, attempt, deadline);
     if (response.ok) return answer;
     if (reason === null) throw new Error(`Offer failed (${response.status})`);
-    // Every place is taken: the server is there and answers what is posted to it, so this is
-    // a wait for a place and no failed try, however long it lasts.
-    if (reason === "full") {
-      deadline = performance.now() + OFFER_RETRY_PATIENCE_MS;
-      Reconnect.progress();
-    } else Reconnect.refused();
+    // The server is there. Starting or busy, it may still take this offer; with every place
+    // taken it answers what is posted to it, and the wait for a place has no end.
+    if (reason === "full") deadline = performance.now() + OFFER_RETRY_PATIENCE_MS;
+    Reconnect.progress();
     const delay = offerRetryDelay(response, reason);
     const failure = reason === "warming"
       ? "Offer failed (the server is still starting)"
@@ -10142,9 +10156,10 @@ Transport.subscribe((state, previous, cause) => {
   void refreshConnectLabel();
 });
 
-// An attempt nothing has moved for a while: a peer that never connected, or one
-// that connected and never carried. It has failed, and the next one follows.
-Reconnect.onStalled = () => {
+// A connection nothing has moved on for a while: a peer that never connected, one that
+// connected and never carried, or one silent about a message. It has failed, and the next
+// one follows.
+function replaceConnection() {
   if (pc?.connectionState === "connected" && channel?.readyState !== "open") {
     sampleTransportProbe(pc, channel, "failed");
   }
@@ -10161,13 +10176,15 @@ Reconnect.onStalled = () => {
       /* already closed */
     }
   }
-  Transport.observe({ peer: "failed" });
+  // Arranged before the drop is published, which would read as a failure nobody is repairing.
   Reconnect.schedule(() => {
     if (connectionAttempt) return;
     void startConversation(attempt?.options, attempt?.conversationIntent)
       .catch(observeConnectionRejection);
   });
-};
+  Transport.observe({ peer: "failed" });
+}
+Reconnect.onStalled = replaceConnection;
 
 $("transport-retry")?.addEventListener("click", () => {
   if ($("network-banner")?.dataset.cause === "microphone_unavailable") {

@@ -793,21 +793,30 @@ class AppHarness:
 
         It goes on trying after that; what this reaches is the banner.
         """
-        tell_after = self.page.evaluate("() => window.Reconnect.TELL_AFTER_MS") / 1000
-        for _ in range(2 * int(tell_after)):
+        repair = self.page.evaluate("() => window.Reconnect.SERVER_REPAIR_MS") / 1000
+        for _ in range(2 * int(repair)):
             if self.transport == "failed":
                 return
             self.let_attempts_run(1)
         raise AssertionError(f"the outage was never told: {self.page.evaluate(_RECOVERY)}")
 
     def let_the_tries_run_out(self, *, within: int = 400) -> int:
-        """Let a waiting voice message's tries fail until its owner is told; the seconds it took."""
+        """Let a waiting voice message's tries fail until its owner is told; the seconds it took.
+
+        A connection the app makes for it comes up, and is as silent about it as the last.
+        """
+        peers = self.page.evaluate("() => window.__rtc.peers.length")
         for passed in range(within):
             if self.page.locator(
                 "#chat [data-voice-retryable] button, #chat [data-voice-undelivered] button"
             ).count():
                 return passed
             self.let_attempts_run(1)
+            if self.page.evaluate("() => window.__rtc.peers.length") > peers:
+                self.await_connection_attempt()
+                self.open_channel()
+                self.drive("connected")
+                peers = self.page.evaluate("() => window.__rtc.peers.length")
         raise AssertionError(f"nobody was told in {within} s: {self.page.locator('#chat').inner_text()}")
 
     def start_conversation(self, *, microphone_delivers: bool = True) -> None:

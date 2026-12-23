@@ -267,7 +267,7 @@ def test_a_hung_status_request_does_not_keep_me_waiting_for_ever(
         },
     )
     app.page.evaluate("() => { api = async () => new Promise(() => {}); }")
-    app.let_the_tries_run_out(within=200)
+    app.let_the_tries_run_out(within=260)
 
     error = app.page.locator(".msg", has_text=VOICE_MESSAGE_NOT_ANSWERED)
     assert error.count() == 1
@@ -2388,28 +2388,28 @@ def _seconds_since(app: AppHarness, wall_ms: float) -> float:
     return float(app.page.evaluate("(then) => (Date.now() - then) / 1000", wall_ms))
 
 
-#: Told after 150 s of failed looks, and the look that decides it comes at most 19 s later.
-#: A clock started again 20 s in or later tells past this.
-_TOLD_BY_S = 170
+#: Told by a look that begins 205 s after it was first drawn, 19 s later at most, and fails.
+#: A clock started again 29 s in or later tells past this.
+_TOLD_BY_S = 235
 
 
 @pytest.mark.fake_clock
 def test_a_late_durable_ack_keeps_the_clock_of_my_messages_first_render(
     app: AppHarness,
 ) -> None:
-    """The ACK 20 s after the bubble was first drawn does not start my wait again.
-    Reddening value: told 20 s later. Mutation: the accepted turn takes a fresh clock at
+    """The ACK 29 s after the bubble was first drawn does not start my wait again.
+    Reddening value: told 29 s later. Mutation: the accepted turn takes a fresh clock at
     its ACK -> RED."""
     turn_id = _capture_turn(app)
     drawn = _first_rendered_at(app, turn_id)
-    app.let_attempts_run(20)
+    app.let_attempts_run(29)
     app.page.evaluate("() => { api = async () => new Promise(() => {}); }")
     app.receive({**_DURABLE_ACK, "session_id": "test-session", "turn_id": turn_id})
     accepted = _bubble_state(app)
     app.let_the_tries_run_out()
 
     assert accepted["pending"], "the accepted message was not shown as still working"
-    assert 150 <= _seconds_since(app, drawn) <= _TOLD_BY_S, _seconds_since(app, drawn)
+    assert 205 <= _seconds_since(app, drawn) <= _TOLD_BY_S, _seconds_since(app, drawn)
     assert _bubble_state(app)["retry"], "its retryable state offered no retry"
 
 
@@ -2524,7 +2524,7 @@ def test_a_reconnects_history_keeps_the_clock_of_my_messages_first_render(
     )
     assert _bubble_state(app)["pending"]
     app.let_the_tries_run_out()
-    assert 150 <= _seconds_since(app, drawn) <= _TOLD_BY_S, _seconds_since(app, drawn)
+    assert 205 <= _seconds_since(app, drawn) <= _TOLD_BY_S, _seconds_since(app, drawn)
 
 
 def test_another_sessions_history_never_settles_my_message(app: AppHarness) -> None:
@@ -2695,7 +2695,7 @@ def test_a_reloads_history_keeps_the_earlier_of_my_first_render_and_the_servers_
     )
     assert _bubble_state(app)["pending"]
     app.let_the_tries_run_out()
-    assert 150 <= _seconds_since(app, drawn) <= _TOLD_BY_S, _seconds_since(app, drawn)
+    assert 205 <= _seconds_since(app, drawn) <= _TOLD_BY_S, _seconds_since(app, drawn)
 
 
 @pytest.mark.fake_clock
@@ -2730,12 +2730,12 @@ def test_a_reload_after_a_late_ack_keeps_my_messages_first_render_clock(
     app: AppHarness,
 ) -> None:
     """Sol #5 (review-613a662). My message is first drawn at t=0; the server accepts it only at
-    t=20, and its durable ACK releases the recording; the page reloads at t=25, while it is
+    t=29, and its durable ACK releases the recording; the page reloads at t=34, while it is
     still being recognized, and history says the server has held it for 5 s. My wait still
     counts from t=0. Mutation: the first render is deleted at the ACK -> RED."""
     turn_id = _capture_turn(app, session_id="session-durable")
     drawn = _first_rendered_at(app, turn_id)
-    app.let_attempts_run(20)
+    app.let_attempts_run(29)
     app.receive(
         {
             "type": "audio_turn_ack",
@@ -2766,7 +2766,7 @@ def test_a_reload_after_a_late_ack_keeps_my_messages_first_render_clock(
     )
     assert _bubble_state(app)["pending"], "it was not waiting after the reload"
     app.let_the_tries_run_out()
-    assert 150 <= _seconds_since(app, drawn) <= _TOLD_BY_S, _seconds_since(app, drawn)
+    assert 205 <= _seconds_since(app, drawn) <= _TOLD_BY_S, _seconds_since(app, drawn)
 
 
 _SPY_RETAINED = """() => {

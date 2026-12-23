@@ -4,10 +4,10 @@ Field 2026-12-22: thirty seconds after it was spoken a message read "this one re
 me, but I couldn't answer it" with a "Try again", while the server held it and was
 answering it. The text came from a clock on the page, not from the server.
 
-The rule now, one place (`Reconnect.worthTelling`): the app does by itself what the
-button would do, and says so only once many tries in a row have failed over minutes,
-or when the server says it failed. While the connection itself is being repaired only
-the banner speaks, so there is one button at most. No message waits for ever unsaid.
+The rule now, one place (`Reconnect.gaveUp`): the app does by itself what the button would
+do and more, and says so only when it gives up, with nothing left to try. While the
+connection itself is being repaired only the banner speaks, so there is one button at most.
+No message waits for ever unsaid.
 """
 
 from __future__ import annotations
@@ -105,19 +105,19 @@ def test_a_message_the_server_is_working_on_keeps_its_dots_however_long_it_takes
 
 
 @pytest.mark.parametrize("silence", sorted(_FAILING_READS))
-def test_a_message_nobody_can_answer_for_is_told_after_many_tries_and_one_press_asks_again(
+def test_a_message_nobody_can_answer_for_is_told_when_the_app_gives_up_and_one_press_asks_again(
     app: AppHarness, silence: str
 ) -> None:
     """The bound on the wait. Mutations: never tell -> RED; tell at the first failed read -> RED."""
     _accepted(app, _FAILING_READS[silence])
-    app.let_attempts_run(100)
+    app.let_attempts_run(180)
     waiting = _on_screen(app)
     assert (waiting["dots"], waiting["told"], waiting["buttons"]) == (1, 0, []), waiting
 
-    app.let_the_tries_run_out(within=120)
+    app.let_the_tries_run_out(within=60)
 
     told = _on_screen(app)
-    assert _reads(app) >= app.page.evaluate("() => Reconnect.TELL_AFTER_TRIES")
+    assert _reads(app) >= 10
     assert (told["told"], told["buttons"], told["turn"]) == (1, ["Try again"], ""), told
 
     asked = _reads(app)
@@ -136,16 +136,23 @@ def test_a_message_no_one_confirms_is_sent_again_by_itself_and_only_then_told(
     turn_id = _capture_turn(app)
     once = len(_audio_turns(app))
 
-    app.let_attempts_run(100)
+    peers = 1
+    for _ in range(100):
+        app.let_attempts_run(1)
+        if app.page.evaluate("() => window.__rtc.peers.length") > peers:
+            peers += 1
+            app.await_connection_attempt()
+            app.open_channel()
+            app.drive("connected")
     waiting = _on_screen(app)
-    sent = _audio_turns(app)
+    sent = [message for message in app.sent_on_every_peer() if message.get("type") == "audio_turn"]
     assert (waiting["dots"], waiting["told"], waiting["buttons"], waiting["turn"]) == (1, 0, [], ""), waiting
     ends = [message for message in sent if message.get("phase") == "end"]
     assert 4 <= len(ends) <= 7, f"sent {len(ends)} times in 100 s"
     assert len(sent) == once * len(ends), "a resend was not the whole message"
     assert {message.get("turn_id") for message in sent} == {turn_id}
 
-    app.let_the_tries_run_out(within=120)
+    app.let_the_tries_run_out(within=200)
     told = _on_screen(app)
     assert (told["told"], told["buttons"], told["turn"]) == (1, ["Try again"], ""), told
     assert app.page.evaluate("(id) => audioTurnOutbox.has(id)", turn_id), "the recording was let go"

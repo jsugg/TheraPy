@@ -227,7 +227,7 @@ def test_late_outbox_restoration_rebases_all_voice_timers(
     assert app.page.locator('[data-voice-retryable="true"]').count() == 0
     # Nobody answers: told a patience after it was first drawn, those eight seconds included.
     app.page.evaluate("() => { window.setTimeout = window.__unstretched; }")
-    assert 100 <= app.let_the_tries_run_out(within=170) <= 150
+    assert 150 <= app.let_the_tries_run_out(within=230) <= 210
     assert app.page.get_by_text(VOICE_MESSAGE_NOT_ANSWERED, exact=False).count() == 1
 
 
