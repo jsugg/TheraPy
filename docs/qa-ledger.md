@@ -2,6 +2,12 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## Coming back after the server closed the conversation
+
+| Defect | Regression check | Review check |
+| --- | --- | --- |
+| Coming back within the resume window showed an empty start screen, and what the person said started a new conversation. The server closes a conversation 5 s after the page left, and a closed one was taken for one the person had ended. | Leave a conversation, let the server close it, and return by a second reload and by a new page, on phone and laptop widths. Require the conversation on screen, the next offer naming it, and a model request holding the earlier turns. Wait the real 5 s once. End it, or start a new one, and require that it stays closed. | When a change gives a stored state a new meaning, list everyone who writes that state. Reload twice with more than 5 s between, not once. |
+
 ## 2026-12-22: The Push option decided which check-ins arrived
 
 Whoever has check-ins on gets each one on every device that allows notifications. The Push option only sets when a reflection is announced. A guard shared by both applied its topic and quiet hours to check-ins, and `test_check_in_delivery.py` asserted that as intended. It now runs every state of the option with two devices and counts what each one received, also when one of them fails first. A retry that ran into quiet hours forgot who already had the check-in, so it sent it to the phone twice; every way a retry can end is now tried after one device has it. A check-in also went out at the priority of a digest and was kept for an hour, so a sleeping phone could get it late and one in flight mode not at all; the same file reads both values.
