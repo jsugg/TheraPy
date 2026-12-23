@@ -1,0 +1,878 @@
+"""A check-in counts as sent only when it reached the person."""
+
+from __future__ import annotations
+
+import json
+import random
+import sqlite3
+from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from tests.utils.type_contracts import HttpTestClient
+from therapy.dialogue.outreach import Channel, ProactivityService
+from therapy.knowledge.user_model import UserModel
+
+DUE = datetime(2026, 7, 15, 18, tzinfo=UTC)
+TOPIC = "the move to Lisbon"
+
+
+class _Refused(Exception):
+    def __init__(self, status: int) -> None:
+        super().__init__(f"push service answered {status}")
+        self.response = SimpleNamespace(status_code=status)
+
+
+class _PushService:
+    """Stands in for the network: records what it accepts, refuses on request."""
+
+    def __init__(self) -> None:
+        self.status = 201
+        self.refusing: dict[str, int] = {}
+        self.attempts = 0
+        self.accepted: list[tuple[str, str]] = []
+        self.asked: list[tuple[str, int]] = []
+
+    def __call__(
+        self,
+        subscription: dict[str, object],
+        payload: str,
+        *,
+        urgency: str = "normal",
+        ttl: int = 0,
+    ) -> None:
+        self.asked.append((urgency, ttl))
+        self.attempts += 1
+        endpoint = str(subscription["endpoint"])
+        status = self.refusing.get(endpoint.rsplit("/", 1)[-1], self.status)
+        if status >= 400:
+            raise _Refused(status)
+        self.accepted.append((endpoint, payload))
+
+    def devices(self) -> list[str]:
+        return [endpoint.rsplit("/", 1)[-1] for endpoint, _ in self.accepted]
+
+
+@pytest.fixture
+def push() -> _PushService:
+    return _PushService()
+
+
+@pytest.fixture
+def service(tmp_path: Path, push: _PushService) -> ProactivityService:
+    service = ProactivityService(tmp_path, push_sender=push)
+    _configure(service)
+    return service
+
+
+def _configure(
+    service: ProactivityService,
+    channel: Channel = "check_in",
+    *,
+    enabled: bool = True,
+    topic: str | None = None,
+    quiet: tuple[str, str] = ("00:00", "00:00"),
+    at: str = "18:00",
+    timezone: str = "UTC",
+    weekly: bool = False,
+) -> None:
+    service.update_settings(
+        channel,
+        enabled=enabled,
+        timezone=timezone,
+        quiet_start=quiet[0],
+        quiet_end=quiet[1],
+        schedule_time=at,
+        schedule_day=2,
+        frequency="weekly" if weekly else "daily",
+        topic=topic,
+    )
+
+
+def _allow(service: ProactivityService, device: str = "phone") -> str:
+    return service.subscribe(f"https://push.example/{device}", "p256dh", "auth")
+
+
+def _old_check_in(service: ProactivityService, due: datetime, topic: str) -> None:
+    """The rows the previous version left for one check-in nobody was sent."""
+    stamp = due.isoformat(timespec="microseconds")
+    period = due.date().isoformat()
+    with sqlite3.connect(service.db_path) as db:
+        db.execute(
+            """
+            INSERT INTO proactivity_jobs (id, channel, due_at, idempotency_key, topic,
+                payload_json, state, attempt_count, result_json, created_at, updated_at,
+                delivered_at)
+            VALUES (?, 'check_in', ?, ?, ?, '{}', 'delivered', 1, '{"in_app": 1}', ?, ?, ?)
+            """,
+            (f"job-{period}", stamp, f"schedule:check_in:daily:{period}", topic,
+             stamp, stamp, stamp),
+        )
+        db.execute(
+            "INSERT INTO in_app_messages VALUES (?, ?, 'check_in', ?, 'queued', ?, NULL)",
+            (f"message-{period}", f"job-{period}",
+             f"A gentle check-in about {topic} is here whenever useful.", stamp),
+        )
+
+
+def test_a_due_check_in_reaches_the_allowed_device_at_its_time(
+    service: ProactivityService, push: _PushService
+) -> None:
+    _configure(service, topic=TOPIC)
+    _allow(service)
+
+    service.tick(now=DUE - timedelta(minutes=1))
+    before = [entry for entry in push.accepted]
+    service.tick(now=DUE + timedelta(seconds=20))
+
+    today = service.jobs()[-1]
+    assert before == [], "yesterday's time is not the time the person chose"
+    assert [endpoint for endpoint, _ in push.accepted] == ["https://push.example/phone"]
+    payload = json.loads(push.accepted[0][1])
+    assert payload["channel"] == "check_in"
+    assert payload["job_id"] == today["id"]
+    assert payload["url"] == "/#check-ins"
+    assert "Lisbon" not in push.accepted[0][1], "the topic left the server"
+    assert today["reach"] == "sent"
+
+    opened = service.mark_opened(today["id"])
+    assert opened is not None
+    assert opened["reach"] == "opened"
+
+
+def test_without_an_allowed_device_it_waits_and_is_not_sent(
+    service: ProactivityService, push: _PushService
+) -> None:
+    _allow(service, "retired")
+    service.unsubscribe(_allow(service, "retired"))
+
+    service.tick(now=DUE)
+
+    job = service.jobs()[0]
+    assert push.attempts == 0
+    assert job["state"] == "delivered"
+    assert job["reach"] == "app_only"
+    message = service.in_app_messages()[0]
+    assert message["notified"] is False
+    assert service.device_count() == 0
+
+    assert service.mark_seen(str(message["id"]))
+    assert service.jobs()[0]["reach"] == "seen"
+    assert service.in_app_messages() == []
+
+
+@pytest.mark.parametrize("status", [404, 410])
+def test_a_dead_subscription_leaves_it_waiting_in_the_app(
+    service: ProactivityService, push: _PushService, status: int
+) -> None:
+    push.status = status
+    _allow(service)
+
+    service.tick(now=DUE)
+    assert service.jobs()[0]["reach"] is None
+    service.tick(now=DUE + timedelta(minutes=5))
+
+    job = service.jobs()[0]
+    assert push.attempts == 1
+    assert service.device_count() == 0
+    assert (job["state"], job["reach"]) == ("delivered", "app_only")
+    assert [m["notified"] for m in service.in_app_messages()] == [False]
+
+
+def test_a_failing_push_service_is_retried_and_never_called_sent(
+    service: ProactivityService, push: _PushService
+) -> None:
+    push.status = 500
+    _allow(service)
+    for minutes in range(0, 60, 5):
+        service.tick(now=DUE + timedelta(minutes=minutes))
+
+    job = service.jobs()[0]
+    assert push.attempts == 3
+    assert (job["state"], job["reach"]) == ("failed", "app_only")
+    messages = service.in_app_messages()
+    assert len(messages) == 1
+    assert messages[0]["notified"] is False
+
+
+def test_a_push_service_that_recovers_sends_it_once(
+    service: ProactivityService, push: _PushService
+) -> None:
+    push.status = 500
+    _allow(service)
+    service.tick(now=DUE)
+    push.status = 201
+    for minutes in (5, 10, 15):
+        service.tick(now=DUE + timedelta(minutes=minutes))
+
+    assert len(push.accepted) == 1
+    assert service.jobs()[0]["reach"] == "sent"
+    assert len(service.in_app_messages()) == 1
+
+
+def test_a_check_in_already_seen_is_not_notified_by_a_retry(
+    service: ProactivityService, push: _PushService
+) -> None:
+    push.status = 500
+    _allow(service)
+    service.tick(now=DUE)
+    assert service.mark_seen(str(service.in_app_messages()[0]["id"]))
+    push.status = 201
+    service.tick(now=DUE + timedelta(minutes=5))
+
+    assert push.accepted == []
+    assert service.jobs()[0]["reach"] == "seen"
+
+
+@pytest.mark.parametrize("devices", [0, 1])
+def test_two_days_leave_one_waiting_card(
+    service: ProactivityService, push: _PushService, devices: int
+) -> None:
+    for number in range(devices):
+        _allow(service, f"device-{number}")
+    for day in range(2):
+        service.tick(now=DUE + timedelta(days=day))
+
+    waiting = service.in_app_messages()
+    assert len(push.accepted) == 2 * devices
+    assert len(service.jobs()) == 2
+    assert [m["job_id"] for m in waiting] == [service.jobs()[-1]["id"]]
+
+    assert service.mark_seen(str(waiting[0]["id"]))
+    assert service.in_app_messages() == [], "the replaced card came back"
+
+
+def test_different_topics_keep_their_own_card(service: ProactivityService) -> None:
+    for day, topic in enumerate(["Sleep", "work", "sleep"]):
+        _configure(service, topic=topic)
+        service.tick(now=DUE + timedelta(days=day))
+
+    assert [m["about"] for m in service.in_app_messages()] == ["work", "sleep"]
+
+
+@pytest.mark.parametrize("off", ["device", "check_in", "skipped", "boundary", "muted"])
+def test_nobody_who_turned_it_off_is_notified(
+    service: ProactivityService, push: _PushService, off: str
+) -> None:
+    _configure(service, topic="Sleep")
+    device = _allow(service)
+    service.ensure_scheduled(DUE)
+    if off == "device":
+        service.unsubscribe(device)
+    elif off == "check_in":
+        _configure(service, topic="Sleep", enabled=False)
+    elif off == "skipped":
+        service.suppress_job(service.jobs()[0]["id"])
+    elif off == "boundary":
+        service.model.add_boundary("never_initiate", "sleep")
+    else:
+        service.suppress_topic("sleep")
+
+    service.tick(now=DUE)
+
+    assert push.attempts == 0
+
+
+@pytest.mark.parametrize("topic", [None, TOPIC])
+@pytest.mark.parametrize(
+    "push_option",
+    [
+        {"enabled": False},
+        {"enabled": True},
+        {"enabled": True, "topic": "Sleep"},
+        {"enabled": True, "quiet": ("17:00", "19:00")},
+        {"enabled": False, "topic": "Sleep", "quiet": ("17:00", "19:00")},
+    ],
+    ids=["off", "on", "on-about-sleep", "on-but-quiet-then", "off-with-both"],
+)
+def test_the_push_option_has_no_say_in_check_ins(
+    service: ProactivityService,
+    push: _PushService,
+    push_option: dict[str, object],
+    topic: str | None,
+) -> None:
+    for device in ("phone", "laptop"):
+        _allow(service, device)
+    _configure(service, topic=topic)
+    _configure(service, "push", **push_option)  # pyright: ignore[reportArgumentType]
+
+    for day in range(3):
+        service.tick(now=DUE + timedelta(days=day))
+
+    assert push.devices() == ["phone", "laptop"] * 3
+    assert [j["reach"] for j in service.jobs() if j["channel"] == "check_in"] == ["sent"] * 3
+
+
+def test_the_push_option_still_decides_about_its_own_messages(
+    service: ProactivityService, push: _PushService
+) -> None:
+    claim = None
+    for index in range(3):
+        claim = service.model.upsert_node(
+            "pattern", "Late meetings drain energy.",
+            session_id=f"s{index}", evidence_key=f"e{index}",
+        )
+    assert claim is not None
+    assert service.model.propose(claim)
+    _configure(service, enabled=False)
+    _allow(service)
+
+    _configure(service, "push", enabled=False)
+    service.tick(now=DUE)
+    _configure(service, "push", topic="piano")
+    service.tick(now=DUE + timedelta(days=1))
+    _configure(service, "push", topic="meetings", quiet=("17:00", "19:00"))
+    service.tick(now=DUE + timedelta(days=2))
+    assert push.attempts == 0
+
+    service.tick(now=DUE + timedelta(days=2, hours=1, minutes=1))
+    assert [json.loads(payload).get("channel") for _, payload in push.accepted] == [None]
+
+    _configure(service, "push", topic="piano")
+    _configure(service, "digest")
+    service.tick(now=DUE + timedelta(days=3))
+    assert len(service.digests()) == 1
+    assert push.attempts == 1, "a digest about everything was announced as one about piano"
+
+
+@pytest.mark.parametrize("trouble", [429, 500, 503])
+def test_a_device_that_fails_once_gets_its_own_retry(
+    service: ProactivityService, push: _PushService, trouble: int
+) -> None:
+    for device in ("phone", "retired", "laptop"):
+        _allow(service, device)
+    push.refusing = {"laptop": trouble, "retired": 410}
+
+    service.tick(now=DUE)
+    job = service.jobs()[0]
+    assert push.devices() == ["phone"]
+    assert job["reach"] == "sent", "the phone has it"
+    assert job["delivered_at"] is not None
+
+    push.refusing = {}
+    for minutes in (5, 10, 15):
+        service.tick(now=DUE + timedelta(minutes=minutes))
+    assert push.devices() == ["phone", "laptop"]
+    job = service.jobs()[0]
+    assert (job["state"], job["reach"]) == ("delivered", "sent")
+    assert len(service.in_app_messages()) == 1
+
+
+def test_a_device_that_keeps_failing_does_not_undo_the_one_that_has_it(
+    service: ProactivityService, push: _PushService
+) -> None:
+    for device in ("phone", "laptop"):
+        _allow(service, device)
+    push.refusing = {"laptop": 500}
+    for minutes in range(0, 60, 5):
+        service.tick(now=DUE + timedelta(minutes=minutes))
+
+    assert push.devices() == ["phone"]
+    assert push.attempts == 4
+    job = service.jobs()[0]
+    assert (job["state"], job["reach"]) == ("delivered", "sent")
+    assert service.in_app_messages()[0]["notified"] is True
+
+
+def test_opening_it_on_one_device_ends_the_retries_for_the_other(
+    service: ProactivityService, push: _PushService
+) -> None:
+    for device in ("phone", "laptop"):
+        _allow(service, device)
+    push.refusing = {"laptop": 500}
+    service.tick(now=DUE)
+    assert service.mark_opened(service.jobs()[0]["id"]) is not None
+
+    push.refusing = {}
+    service.tick(now=DUE + timedelta(minutes=5))
+    assert push.devices() == ["phone"]
+    assert service.jobs()[0]["reach"] == "opened"
+
+
+def test_a_restart_between_two_devices_repeats_neither(
+    service: ProactivityService, push: _PushService, tmp_path: Path
+) -> None:
+    for device in ("phone", "laptop"):
+        _allow(service, device)
+
+    class _Killed(BaseException):
+        pass
+
+    def killed(
+        subscription: dict[str, object], payload: str, *, urgency: str = "normal", ttl: int = 0
+    ) -> None:
+        if push.accepted:
+            raise _Killed
+        push(subscription, payload, urgency=urgency, ttl=ttl)
+
+    service.push_sender = killed
+    with pytest.raises(_Killed):
+        service.tick(now=DUE)
+
+    restarted = ProactivityService(tmp_path, push_sender=push)
+    with sqlite3.connect(service.db_path) as db:
+        db.execute("UPDATE proactivity_jobs SET next_attempt_at = due_at")
+    restarted.tick(now=DUE + timedelta(minutes=1))
+    assert push.devices() == ["phone", "laptop"]
+
+
+def test_a_new_topic_does_not_cost_the_check_in_waiting_for_quiet_hours(
+    service: ProactivityService, push: _PushService
+) -> None:
+    _configure(service, topic="Sleep", quiet=("17:00", "20:00"))
+    _allow(service)
+    service.tick(now=DUE)
+    _configure(service, topic=TOPIC, quiet=("17:00", "20:00"))
+    service.tick(now=DUE + timedelta(hours=2, minutes=1))
+
+    assert push.devices() == ["phone"]
+    assert [m["about"] for m in service.in_app_messages()] == [TOPIC]
+
+
+def test_quiet_hours_move_the_notification_to_their_end(
+    service: ProactivityService, push: _PushService
+) -> None:
+    _configure(service, quiet=("17:00", "20:00"))
+    _allow(service)
+    service.tick(now=DUE)
+    assert push.attempts == 0
+    assert service.in_app_messages() == []
+
+    service.tick(now=DUE + timedelta(hours=2, minutes=1))
+    assert len(push.accepted) == 1
+
+
+@pytest.mark.parametrize(
+    ("quiet", "zone", "hours"),
+    [
+        (("00:00", "00:00"), "UTC", 12),
+        (("22:00", "08:00"), "UTC", 4),
+        (("07:00", "08:00"), "UTC", 12),
+        (("22:00", "08:00"), "Europe/Lisbon", 4),
+    ],
+)
+def test_a_sleeping_phone_is_woken_and_one_that_is_off_gets_it_before_quiet_hours(
+    service: ProactivityService,
+    push: _PushService,
+    quiet: tuple[str, str],
+    zone: str,
+    hours: int,
+) -> None:
+    _configure(service, quiet=quiet, timezone=zone)
+    _allow(service)
+    service.tick(now=datetime(2026, 7, 15, 18, tzinfo=ZoneInfo(zone)))
+    assert push.asked == [("high", hours * 3600)]
+
+
+def test_a_check_in_hours_late_waits_in_the_app(
+    service: ProactivityService, push: _PushService
+) -> None:
+    _allow(service)
+    service.tick(now=DUE + timedelta(hours=5))
+
+    assert push.attempts == 0
+    assert len(service.in_app_messages()) == 1
+
+
+def test_a_later_time_chosen_the_same_day_is_kept(
+    service: ProactivityService, push: _PushService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Moving it to a time still to come must not wait until tomorrow."""
+    clock = DUE
+    monkeypatch.setattr("therapy.dialogue.outreach._utc_now", lambda: clock)
+    _allow(service)
+    _old_check_in(service, DUE, "Acompanhamento")
+    clock = DUE + timedelta(minutes=40)
+    _configure(service, at="19:00")
+    service.tick(now=clock)
+    assert push.attempts == 0
+
+    for minutes in (60, 61, 90):
+        service.tick(now=DUE + timedelta(minutes=minutes))
+    assert len(push.accepted) == 1
+
+    clock = DUE + timedelta(minutes=95)
+    _configure(service, at="19:30")
+    service.tick(now=clock)
+    assert len(push.accepted) == 1, "a time already past was sent on the spot"
+
+
+def test_turning_check_ins_on_leaves_no_card_for_an_earlier_time(
+    service: ProactivityService, push: _PushService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "therapy.dialogue.outreach._utc_now", lambda: DUE + timedelta(minutes=30)
+    )
+    _allow(service)
+    _configure(service, enabled=False)
+    _configure(service)
+    service.tick(now=DUE + timedelta(minutes=31))
+    assert (push.attempts, service.jobs()) == (0, [])
+
+    service.tick(now=DUE + timedelta(days=1))
+    assert len(push.accepted) == 1
+
+
+def test_a_new_time_zone_does_not_repeat_todays_check_in(
+    service: ProactivityService, push: _PushService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = DUE
+    monkeypatch.setattr("therapy.dialogue.outreach._utc_now", lambda: clock)
+    _allow(service)
+    service.tick(now=clock)
+    clock = DUE + timedelta(hours=1)
+    _configure(service, timezone="America/Sao_Paulo")
+    service.tick(now=DUE + timedelta(hours=3, minutes=1))
+
+    assert len(push.accepted) == 1
+    assert len(service.jobs()) == 1
+
+
+class _Trip:
+    """A person who travels while the scheduler ticks and the phone listens."""
+
+    def __init__(
+        self, service: ProactivityService, push: _PushService, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self.service, self.push = service, push
+        self.now = DUE
+        self.received: list[datetime] = []
+        monkeypatch.setattr("therapy.dialogue.outreach._utc_now", lambda: self.now)
+
+    def begin(self, start: str, zone: str, at: str, *, weekly: bool = False) -> None:
+        self.now = datetime.fromisoformat(start).replace(tzinfo=UTC)
+        _configure(self.service, enabled=False)
+        _configure(self.service, timezone=zone, at=at, weekly=weekly)
+        _allow(self.service)
+
+    def move(self, zone: str, how: str = "accepted") -> None:
+        if how == "typed":
+            row = self.service.channel_settings("check_in")
+            _configure(
+                self.service, timezone=zone, at=row["schedule_time"],
+                topic=row["topic"], weekly=row["frequency"] == "weekly",
+            )
+        elif how == "accepted":
+            self.service.accept_timezone(zone)
+        else:
+            with sqlite3.connect(self.service.db_path) as db:
+                db.execute("UPDATE proactivity_settings SET timezone_source = 'auto'")
+            assert self.service.detected_timezone(zone)["timezone"] == zone
+
+    def live(
+        self,
+        hours: float,
+        moves: Mapping[str, str] | None = None,
+        how: str = "auto",
+        every: int = 30,
+    ) -> None:
+        due = {
+            datetime.fromisoformat(at).replace(tzinfo=UTC): zone
+            for at, zone in (moves or {}).items()
+        }
+        end = self.now + timedelta(hours=hours)
+        while self.now < end:
+            if self.now in due:
+                self.move(due.pop(self.now), how)
+            had = len(self.push.accepted)
+            self.service.tick(now=self.now)
+            self.received += [self.now] * (len(self.push.accepted) - had)
+            self.now += timedelta(minutes=every)
+        assert not due, "the trip ended before a move"
+
+    def utc(self) -> list[str]:
+        return [moment.strftime("%d %H:%M") for moment in self.received]
+
+
+@pytest.fixture
+def trip(
+    service: ProactivityService, push: _PushService, monkeypatch: pytest.MonkeyPatch
+) -> _Trip:
+    return _Trip(service, push, monkeypatch)
+
+
+# 18:00 is 18:00 UTC in Lisbon, 21:00 in Sao Paulo, 14:00 in Dubai, 09:00 in Tokyo,
+# 02:00 the next day in Los Angeles, 05:00 in Auckland and 04:00 the next day in Honolulu.
+@pytest.mark.parametrize("how", ["auto", "accepted", "typed"])
+@pytest.mark.parametrize(
+    ("home", "moves", "expected"),
+    [
+        ("Europe/Lisbon", {}, ["12 18:00", "13 18:00", "14 18:00"]),
+        ("Europe/Lisbon", {"2026-01-13T17:00": "America/Sao_Paulo"},
+         ["12 18:00", "13 21:00", "14 21:00"]),
+        ("Europe/Lisbon", {"2026-01-13T19:00": "America/Sao_Paulo"},
+         ["12 18:00", "13 18:00", "14 21:00"]),
+        ("Europe/Lisbon", {"2026-01-13T10:00": "Asia/Dubai"},
+         ["12 18:00", "13 14:00", "14 14:00"]),
+        ("Europe/Lisbon", {"2026-01-13T17:00": "Asia/Dubai"},
+         ["12 18:00", "13 17:00", "14 14:00"]),
+        ("Europe/Lisbon", {"2026-01-13T19:00": "Asia/Dubai"},
+         ["12 18:00", "13 18:00", "14 14:00"]),
+        # West over the date line lives the same date twice, with an evening in each.
+        ("Asia/Tokyo", {"2026-01-13T20:00": "America/Los_Angeles"},
+         ["12 09:00", "13 09:00", "14 02:00"]),
+        ("Pacific/Auckland", {"2026-01-13T14:00": "Pacific/Honolulu"},
+         ["12 05:00", "13 05:00", "14 04:00"]),
+        # East over it skips a date, and nobody was there for its evening.
+        ("Pacific/Honolulu", {"2026-01-13T20:00": "Pacific/Auckland"},
+         ["12 04:00", "13 04:00", "14 05:00"]),
+        ("America/Los_Angeles", {"2026-01-13T10:00": "Asia/Tokyo"},
+         ["12 02:00", "13 02:00", "14 09:00"]),
+        # A laptop at home and a phone abroad take turns in reporting.
+        ("Europe/Lisbon", {
+            "2026-01-13T09:00": "Asia/Dubai", "2026-01-13T13:00": "Europe/Lisbon",
+            "2026-01-13T16:00": "Asia/Dubai", "2026-01-13T17:00": "Europe/Lisbon",
+            "2026-01-13T17:30": "Asia/Dubai", "2026-01-13T19:00": "Europe/Lisbon",
+         }, ["12 18:00", "13 16:00", "14 18:00"]),
+    ],
+    ids=[
+        "stay", "west-before", "west-after", "east-before", "east-over", "east-after",
+        "tokyo-los-angeles", "auckland-honolulu", "honolulu-auckland", "los-angeles-tokyo",
+        "two-devices",
+    ],
+)
+def test_travel_neither_repeats_nor_drops_a_check_in(
+    trip: _Trip, home: str, moves: dict[str, str], expected: list[str], how: str
+) -> None:
+    trip.begin("2026-01-12T00:00", home, "18:00")
+    trip.live(72, moves, how)
+
+    assert trip.utc() == expected
+    cards = [m for m in trip.service.in_app_messages() if not m["notified"]]
+    assert cards == [], "a time nobody lived through left a card"
+
+
+@pytest.mark.parametrize("how", ["auto", "accepted", "typed"])
+def test_arriving_on_the_first_day_keeps_the_first_check_in(trip: _Trip, how: str) -> None:
+    trip.begin("2026-01-12T15:00", "Europe/Lisbon", "18:00")
+    trip.live(48, {"2026-01-12T17:00": "Asia/Dubai"}, how)
+    assert trip.utc() == ["12 17:00", "13 14:00", "14 14:00"]
+
+
+@pytest.mark.parametrize("zone", ["Europe/Madrid", "America/Sao_Paulo", "Asia/Tokyo"])
+def test_a_time_that_had_passed_is_not_made_up_for_by_travel(trip: _Trip, zone: str) -> None:
+    """Chosen at 19:00 for 18:00, the first one is tomorrow's."""
+    trip.begin("2026-01-12T19:00", "Europe/Lisbon", "18:00")
+    trip.live(6, {"2026-01-12T19:30": zone})
+    late = {"America/Sao_Paulo": ["12 21:00"]}
+    assert trip.utc() == late.get(zone, [])
+
+
+def test_a_new_time_and_a_new_zone_saved_together_wait_for_that_time(trip: _Trip) -> None:
+    trip.begin("2026-01-12T00:00", "Europe/Lisbon", "18:00")
+    trip.live(41)
+    _configure(trip.service, timezone="Asia/Dubai", at="14:00")
+    trip.live(24)
+    assert trip.utc() == ["12 18:00", "14 10:00"]
+
+
+@pytest.mark.parametrize("how", ["auto", "accepted", "typed", "before-the-update"])
+def test_travel_on_the_day_of_the_update_does_not_repeat_it(trip: _Trip, how: str) -> None:
+    """The rows of the version before say neither the zone nor the time chosen."""
+    trip.begin("2026-01-10T00:00", "Europe/Lisbon", "18:00")
+    _old_check_in(trip.service, datetime(2026, 1, 12, 18, tzinfo=UTC), "Sono")
+    trip.now = datetime(2026, 1, 12, 19, tzinfo=UTC)
+    if how == "before-the-update":
+        with sqlite3.connect(trip.service.db_path) as db:
+            db.execute(
+                "UPDATE proactivity_settings SET timezone = 'America/Sao_Paulo', updated_at = ?",
+                (trip.now.isoformat(timespec="microseconds"),),
+            )
+    else:
+        trip.move("America/Sao_Paulo", how)
+    trip.live(30)
+    assert trip.utc() == ["13 21:00"]
+
+
+@pytest.mark.parametrize(
+    ("zone", "at", "start", "expected"),
+    [
+        ("Europe/Lisbon", "18:00", "2026-03-27T20:00", ["28 18:00", "29 17:00", "30 17:00"]),
+        ("Europe/Lisbon", "18:00", "2026-10-23T20:00", ["24 17:00", "25 18:00", "26 18:00"]),
+        # 01:30 does not exist on the first of these nights and comes twice on the second.
+        ("Europe/Lisbon", "01:30", "2026-03-27T20:00", ["28 01:30", "29 01:30", "30 00:30"]),
+        ("Europe/Lisbon", "01:30", "2026-10-23T20:00", ["24 00:30", "25 00:30", "26 01:30"]),
+        ("America/New_York", "18:00", "2026-03-06T23:30", ["07 23:00", "08 22:00", "09 22:00"]),
+        ("America/New_York", "01:30", "2026-10-31T00:00", ["31 05:30", "01 05:30", "02 06:30"]),
+    ],
+)
+def test_daylight_saving_keeps_one_a_day_at_the_same_local_time(
+    trip: _Trip, zone: str, at: str, start: str, expected: list[str]
+) -> None:
+    trip.begin(start, zone, at)
+    trip.live(72)
+    assert trip.utc() == expected
+
+
+@pytest.mark.parametrize(
+    ("start", "down_until", "expected"),
+    [
+        ("2026-03-28T23:00", None, ["29 01:30"]),
+        ("2026-10-24T23:00", None, ["25 00:30"]),
+        # A restart across the first 01:30 must not wait for the second one.
+        ("2026-10-24T23:00", "2026-10-25T01:00", ["25 01:00"]),
+    ],
+)
+def test_the_night_the_clocks_change_brings_one(
+    trip: _Trip, start: str, down_until: str | None, expected: list[str]
+) -> None:
+    trip.begin(start, "Europe/Lisbon", "01:30")
+    if down_until:
+        trip.now = datetime.fromisoformat(down_until).replace(tzinfo=UTC)
+    trip.live(6, every=5)
+    assert trip.utc() == expected
+    assert len(trip.service.jobs()) == 1
+
+
+def test_weekly_check_ins_survive_travel(trip: _Trip) -> None:
+    trip.begin("2026-01-12T00:00", "Europe/Lisbon", "18:00", weekly=True)
+    trip.live(24 * 24, {
+        "2026-01-14T19:00": "America/Sao_Paulo",
+        "2026-01-21T20:00": "Europe/Lisbon",
+        "2026-01-28T17:00": "Asia/Dubai",
+    })
+    assert trip.utc() == ["14 18:00", "21 20:00", "28 17:00", "04 14:00"]
+
+
+ZONES = [
+    "Pacific/Kiritimati", "Pacific/Auckland", "Asia/Tokyo", "Asia/Kolkata", "Asia/Dubai",
+    "Europe/Lisbon", "America/Sao_Paulo", "America/New_York", "America/Los_Angeles",
+    "Pacific/Honolulu", "Pacific/Pago_Pago",
+]
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_no_route_brings_two_close_together_or_leaves_a_day_out(trip: _Trip, seed: int) -> None:
+    route = random.Random(seed)
+    trip.begin(
+        route.choice(["2026-03-24T00:00", "2026-10-22T00:00"]), route.choice(ZONES),
+        route.choice(["00:30", "07:00", "12:00", "18:00", "23:30"]),
+    )
+    start = trip.now
+    for _ in range(25):
+        trip.live(route.choice([0.5, 3, 7, 12, 20]))
+        trip.move(route.choice(ZONES), route.choice(["auto", "accepted", "typed"]))
+    trip.live(1)
+
+    stops = [start, *trip.received, trip.now]
+    gaps = [after - before for before, after in zip(stops, stops[1:], strict=False)]
+    assert min(gaps[1:-1]) >= timedelta(hours=12), sorted(gaps)
+    assert max(gaps) <= timedelta(hours=37), sorted(gaps)
+
+
+def test_a_check_in_arrives_at_the_local_time_after_landing(trip: _Trip) -> None:
+    trip.begin("2026-01-12T00:00", "Europe/Lisbon", "18:00")
+    trip.live(96, {"2026-01-13T10:00": "America/New_York", "2026-01-14T15:00": "Asia/Tokyo"})
+    tokyo = ZoneInfo("Asia/Tokyo")
+    assert trip.received[-1].astimezone(tokyo).strftime("%H:%M") == "18:00"
+
+
+def test_old_rows_are_neither_sent_nor_called_sent(
+    tmp_path: Path, push: _PushService
+) -> None:
+    before = ProactivityService(tmp_path, push_sender=push)
+    _configure(before, topic="Acompanhamento")
+    _allow(before)
+    for days in range(12, 0, -1):
+        _old_check_in(before, DUE - timedelta(days=days), "Acompanhamento")
+    with sqlite3.connect(before.db_path) as db:
+        # The old page marked everything seen as soon as any tab loaded.
+        db.execute(
+            "UPDATE in_app_messages SET state = 'seen', seen_at = created_at "
+            "WHERE id < 'message-2026-07-13'"
+        )
+
+    updated = ProactivityService(tmp_path, push_sender=push)
+    updated.tick(now=DUE - timedelta(hours=6))
+
+    assert push.attempts == 0, "an old check-in went out after the update"
+    assert {job["reach"] for job in updated.jobs()} == {"app_only"}
+    assert len(updated.in_app_messages()) == 1
+    exported = updated.export_all()
+    assert len(cast(list[object], exported["in_app_messages"])) == 12
+
+    updated.tick(now=DUE)
+    assert len(push.accepted) == 1
+    assert len(updated.in_app_messages()) == 1
+
+
+@pytest.mark.parametrize(
+    ("topic", "about"),
+    [
+        (None, None),
+        ("Acompanhamento", None),
+        (" seguimiento. ", None),
+        ("Check-in", None),
+        ("check-ins", None),
+        ("Sono", "Sono"),
+        ("Acompanhamento do sono", "Acompanhamento do sono"),
+    ],
+)
+def test_a_topic_that_only_names_the_feature_is_left_out(
+    service: ProactivityService, topic: str | None, about: str | None
+) -> None:
+    _configure(service, topic=topic)
+    service.tick(now=DUE)
+
+    message = service.in_app_messages()[0]
+    assert service.jobs()[0]["about"] == about
+    assert message["about"] == about
+    if about is None:
+        assert "about" not in str(message["message"])
+
+
+def test_a_greeting_and_a_digest_without_a_device_are_not_called_sent(
+    service: ProactivityService,
+) -> None:
+    model: UserModel = service.model
+    claim = None
+    for index in range(3):
+        claim = model.upsert_node(
+            "pattern", "Late meetings drain energy.",
+            session_id=f"s{index}", evidence_key=f"e{index}",
+        )
+    assert claim is not None
+    assert model.propose(claim)
+    _configure(service, enabled=False)
+    _configure(service, "greeting")
+    _configure(service, "digest")
+    for day in range(2):
+        greeting = service.queue_greeting(DUE + timedelta(days=day))
+        assert greeting is not None
+        service.tick(now=DUE + timedelta(days=day))
+
+    assert {job["reach"] for job in service.jobs()} == {"app_only"}
+    waiting = service.in_app_messages()
+    assert sorted(str(m["channel"]) for m in waiting) == ["digest", "greeting"]
+    statements = {m["channel"]: m["statement"] for m in waiting}
+    assert statements == {"greeting": "Late meetings drain energy.", "digest": None}
+
+
+def test_the_api_tells_waiting_from_seen(
+    client: HttpTestClient, data_dir: Path
+) -> None:
+    service = ProactivityService(data_dir)
+    _old_check_in(service, DUE - timedelta(days=1), "Acompanhamento")
+    _old_check_in(service, DUE, "Acompanhamento")
+
+    waiting = cast(dict[str, object], client.get("/api/proactivity/in-app?consume=false").json())
+    messages = cast(list[dict[str, object]], waiting["messages"])
+    assert waiting["devices"] == 0
+    assert [(m["job_id"], m["about"], m["notified"]) for m in messages] == [
+        ("job-2026-07-15", None, False)
+    ]
+
+    def reaches() -> list[object]:
+        body = cast(dict[str, object], client.get("/api/proactivity/jobs").json())
+        return [job["reach"] for job in cast(list[dict[str, object]], body["jobs"])]
+
+    assert reaches() == ["app_only", "app_only"]
+    seen = client.post(f"/api/proactivity/in-app/{messages[0]['id']}/seen")
+    assert seen.status_code == 200, seen.text
+    assert reaches() == ["app_only", "seen"]
+    assert client.post("/api/proactivity/in-app/unknown/seen").status_code == 404

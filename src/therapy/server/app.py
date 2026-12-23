@@ -4766,7 +4766,18 @@ def in_app_outreach(consume: bool = True) -> dict[str, object]:
     job_id = service.queue_greeting()
     if job_id is not None:
         service.deliver(job_id)
-    return {"messages": service.in_app_messages(consume=consume)}
+    return {
+        "messages": service.in_app_messages(consume=consume),
+        "devices": service.device_count(),
+    }
+
+
+@app.post("/api/proactivity/in-app/{message_id}/seen")
+def mark_in_app_outreach_seen(message_id: str) -> dict[str, str]:
+    """Record that a waiting message was displayed to the person."""
+    if not proactivity_service().mark_seen(message_id):
+        raise HTTPException(status_code=404, detail="Message not found")
+    return {"seen": message_id}
 
 
 @app.get("/api/proactivity/digests")

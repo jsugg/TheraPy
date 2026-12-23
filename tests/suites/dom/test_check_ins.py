@@ -31,7 +31,7 @@ from datetime import datetime
 import pytest
 from playwright.sync_api import expect
 
-from tests.suites.dom.harness import AppHarness
+from tests.suites.dom.harness import ORIGIN, AppHarness, wait_for_client
 
 pytestmark = pytest.mark.dom
 
@@ -86,13 +86,16 @@ def _job(**overrides: object) -> dict[str, object]:
         "state": "delivered",
         "attempt_count": 1,
         "next_attempt_at": None,
-        "result": {"in_app": 1},
+        "result": {"in_app": 1, "push_subscriptions": 1},
         "created_at": "2026-07-20T18:00",
         "updated_at": "2026-07-20T18:00",
         "delivered_at": "2026-07-20T18:00",
         "opened_at": None,
     }
     base.update(overrides)
+    reached = "opened" if base["opened_at"] else "sent"
+    base.setdefault("about", base["topic"])
+    base.setdefault("reach", reached if base["state"] == "delivered" else None)
     return base
 
 
@@ -101,6 +104,8 @@ def stub_check_ins(
     *,
     channels: list[dict[str, object]] | None = None,
     jobs: list[dict[str, object]] | None = None,
+    messages: list[dict[str, object]] | None = None,
+    devices: int = 0,
 ) -> None:
     """Answer every endpoint the workspace loads, so the panel reaches render.
 
@@ -118,10 +123,14 @@ def stub_check_ins(
     app.api["/api/research"] = {"documents": []}
     app.api["/api/sessions"] = {"sessions": []}
     app.api["/api/push/public-key"] = {"public_key": "B" + "A" * 86}
+    app.api["/api/push/subscriptions"] = {"subscription_id": "registered"}
     app.api["/api/proactivity"] = {
         "channels": channels if channels is not None else [_channel()],
     }
-    app.api["/api/proactivity/in-app"] = {"messages": []}
+    app.api["/api/proactivity/in-app"] = {"messages": messages or [], "devices": devices}
+    for message in messages or []:
+        path = f"/api/proactivity/in-app/{message['id']}/seen"
+        app.api[path] = {"seen": message["id"]}
     app.api["/api/proactivity/digests"] = {"digests": []}
     app.api["/api/proactivity/jobs"] = {"jobs": jobs or []}
 
@@ -231,7 +240,9 @@ def _fake_push_subscription(app: AppHarness, *, subscribed: bool) -> None:
             navigator.serviceWorker.getRegistration = async () => ({
                 pushManager: {
                     getSubscription: async () =>
-                        subscribed ? { endpoint: "https://example.test/x" } : null,
+                        subscribed ? { toJSON: () => ({
+                            endpoint: "https://example.test/x", keys: { p256dh: "x", auth: "y" },
+                        }) } : null,
                 },
             });
         }""",
@@ -322,8 +333,10 @@ def test_turn_off_deletes_the_subscription_and_says_push_is_off(
     app.page.evaluate(
         """(endpoint) => {
             window.__subscribed = true;
-            const subscription = { endpoint, unsubscribe: async () => {
-                window.__subscribed = false; return true; } };
+            const subscription = {
+                endpoint, toJSON: () => ({ endpoint, keys: { p256dh: "x", auth: "y" } }),
+                unsubscribe: async () => { window.__subscribed = false; return true; },
+            };
             navigator.serviceWorker.getRegistration = async () => ({
                 pushManager: { getSubscription: async () => (window.__subscribed ? subscription : null) },
             });
@@ -860,3 +873,215 @@ def test_a_push_button_that_cannot_act_looks_it(app: AppHarness) -> None:
     )
     assert found[0] <= 0.6, f"a dead button looks live: {found}"
     assert found[1] == "not-allowed", f"a dead button looks live: {found}"
+
+
+def _waiting(**overrides: object) -> dict[str, object]:
+    """One waiting message, as `/api/proactivity/in-app` returns it."""
+    base: dict[str, object] = {
+        "id": "m1",
+        "job_id": "j1",
+        "channel": "check_in",
+        "message": "A gentle check-in is here whenever it would be useful.",
+        "state": "queued",
+        "created_at": "2026-07-20T18:00",
+        "seen_at": None,
+        "about": None,
+        "statement": None,
+        "notified": False,
+    }
+    base.update(overrides)
+    return base
+
+
+_WORDS = {
+    "en": {
+        "card": "Just checking in to see how you are.",
+        "about": "Just checking in to see how you are. Want to talk about Sono?",
+        "no_device": "No device has notifications on, so this waited for you here.",
+        "kept": "12 messages stayed in the app and were not sent to any device.",
+        "empty": "No check-ins have gone out yet.",
+        "statuses": ["Opened", "Sent", "Seen in the app"],
+        "name": "Check-in",
+    },
+    "es": {
+        "card": "Paso a ver cómo estás.",
+        "about": "Paso a ver cómo estás. ¿Quieres hablar sobre Sono?",
+        "no_device": "Ningún dispositivo tiene activadas las notificaciones, "
+        "así que este mensaje te esperó aquí.",
+        "kept": "12 mensajes se quedaron en la app y no se enviaron a ningún dispositivo.",
+        "empty": "Todavía no se ha enviado ningún mensaje.",
+        "statuses": ["Abierto", "Enviado", "Visto en la app"],
+        "name": "Seguimiento",
+    },
+    "pt": {
+        "card": "Passando para saber como você está.",
+        "about": "Passando para saber como você está. Quer falar sobre Sono?",
+        "no_device": "Nenhum aparelho está com as notificações ativadas, "
+        "então esta mensagem esperou por você aqui.",
+        "kept": "12 mensagens ficaram só no app e não foram enviadas a nenhum aparelho.",
+        "empty": "Nenhuma mensagem foi enviada ainda.",
+        "statuses": ["Aberto", "Enviado", "Visto no app"],
+        "name": "Acompanhamento",
+    },
+}
+_CARDS = "#in-app-outreach .outreach-message"
+_PHONES = [320, 360, 390, 414]
+
+
+def _speak(app: AppHarness, locale: str, width: int) -> None:
+    app.page.set_viewport_size({"width": width, "height": 844})
+    app.page.evaluate("lang => I18n.setLocale(lang)", locale)
+
+
+def _assert_each_part_fits(app: AppHarness, *containers: str) -> None:
+    """Every child stays inside its own container, not only inside the viewport."""
+    spills = app.page.evaluate(
+        """(selectors) => selectors.flatMap((selector) =>
+            [...document.querySelectorAll(selector)].flatMap((box) => {
+              const outer = box.getBoundingClientRect();
+              return [...box.querySelectorAll("*")]
+                .filter((el) => {
+                  const inner = el.getBoundingClientRect();
+                  return inner.left < outer.left - 1 || inner.right > outer.right + 1
+                    || inner.top < outer.top - 1 || inner.bottom > outer.bottom + 1
+                    || el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).display !== "inline";
+                }).map((el) => `${selector}: ${el.className || el.tagName} ${el.textContent}`);
+            }))""",
+        list(containers),
+    )
+    assert spills == [], spills
+
+
+@pytest.mark.parametrize("width", _PHONES)
+@pytest.mark.parametrize("locale", ["en", "es", "pt"])
+def test_records_that_never_left_the_server_are_not_listed_as_sent(
+    app: AppHarness, locale: str, width: int
+) -> None:
+    """Twelve old in-app rows and one card: nothing on the page may say "Sent"."""
+    words = _WORDS[locale]
+    _speak(app, locale, width)
+    stub_check_ins(
+        app,
+        jobs=[
+            _job(id=f"old-{day}", topic="Acompanhamento", about=None, reach="app_only",
+                 result={"in_app": 1}, delivered_at=f"2026-07-{day:02}T18:00")
+            for day in range(1, 13)
+        ],
+        messages=[_waiting()],
+    )
+    open_check_ins(app)
+
+    cards = app.page.locator(_CARDS)
+    expect(cards).to_have_count(1)
+    expect(cards.locator("p").first).to_have_text(str(words["card"]))
+    expect(cards.locator(".outreach-note")).to_have_text(str(words["no_device"]))
+    expect(app.page.locator(_PAST_STATUS)).to_have_count(0)
+    expect(app.page.locator("#past-check-ins > p").first).to_have_text(str(words["empty"]))
+    expect(app.page.locator(".check-ins-kept")).to_have_text(str(words["kept"]))
+    _assert_each_part_fits(app, "#in-app-outreach", _CARDS, "#past-check-ins")
+    app.screenshot(f"check-ins-waiting-{locale}-{width}px", OUTREACH_PANEL)
+
+
+@pytest.mark.parametrize("width", _PHONES)
+@pytest.mark.parametrize("locale", ["en", "es", "pt"])
+def test_history_says_how_each_check_in_reached_the_person(
+    app: AppHarness, locale: str, width: int
+) -> None:
+    words = _WORDS[locale]
+    _speak(app, locale, width)
+    stub_check_ins(
+        app,
+        jobs=[
+            _job(id="a", topic="Acompanhamento", about=None, reach="opened",
+                 delivered_at="2026-07-20T18:00", opened_at="2026-07-20T18:05"),
+            _job(id="b", topic=None, reach="sent", delivered_at="2026-07-19T18:00"),
+            _job(id="c", topic=None, reach="seen", state="failed", delivered_at=None,
+                 opened_at="2026-07-18T09:00"),
+        ],
+        messages=[_waiting(about="Sono", notified=True)],
+        devices=1,
+    )
+    open_check_ins(app)
+
+    expect(app.page.locator(_CARDS)).to_have_text(str(words["about"]))
+    expect(app.page.locator(_PAST_STATUS)).to_have_text(list(words["statuses"]))
+    entries = app.page.locator("#past-check-ins .check-in-entry").all_text_contents()
+    assert entries == [f"{words['name']}{status}" for status in words["statuses"]]
+    expect(app.page.locator(".check-ins-kept")).to_have_count(0)
+    _assert_each_part_fits(app, "#in-app-outreach", _CARDS, "#past-check-ins")
+    app.screenshot(f"check-ins-history-{locale}-{width}px", _PAST_CARD)
+
+
+def test_a_waiting_card_is_seen_only_once_it_is_on_screen(app: AppHarness) -> None:
+    """The old page marked it seen from any tab, before the person could read it."""
+    seen: list[str] = []
+    app.page.on(
+        "request",
+        lambda request: seen.append(request.url) if request.url.endswith("/seen") else None,
+    )
+    app.page.set_viewport_size({"width": 390, "height": 844})
+    stub_check_ins(app, messages=[_waiting()])
+    with app.page.expect_request("**/api/proactivity/in-app*") as loaded:
+        app.page.evaluate("() => setWorkspaceVisible(true)")
+    assert "consume=true" not in loaded.value.url
+    app.page.wait_for_selector(_CARDS, state="attached")
+    app.page.wait_for_selector("#model-nodes:not([aria-busy])", state="attached")
+    app.page.wait_for_timeout(300)
+    assert seen == []
+
+    app.page.evaluate("() => document.documentElement.classList.add('therapy-covered')")
+    app.page.evaluate("() => window.MemorySurface.select('outreach')")
+    app.page.wait_for_timeout(300)
+    assert seen == [], "a card behind the lock counted as seen"
+
+    with app.page.expect_request("**/api/proactivity/in-app/m1/seen"):
+        app.page.evaluate(
+            """() => {
+              document.documentElement.classList.remove("therapy-covered");
+              document.dispatchEvent(new Event("therapy:uncovered"));
+            }"""
+        )
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize("arrival", ["launch", "open_app"])
+def test_a_tapped_check_in_lands_on_its_card(app: AppHarness, arrival: str) -> None:
+    app.page.set_viewport_size({"width": 390, "height": 844})
+    if arrival == "launch":
+        app.page.goto("about:blank")
+    stub_check_ins(app, messages=[_waiting(notified=True)])
+    if arrival == "launch":
+        app.page.goto(ORIGIN + "#check-ins")
+        wait_for_client(app.page)
+    else:
+        app.page.evaluate("() => { location.hash = '#check-ins'; }")
+    expect(app.page.locator(_CARDS)).to_be_in_viewport()
+
+    app.page.evaluate("() => setWorkspaceVisible(false)")
+    expect(app.page.locator(_CARDS)).to_be_hidden()
+    app.page.evaluate("() => { location.hash = '#check-ins'; }")
+    expect(app.page.locator(_CARDS)).to_be_in_viewport()
+
+
+def test_greeting_and_digest_speak_the_app_language(app: AppHarness) -> None:
+    _speak(app, "pt", 390)
+    stub_check_ins(
+        app,
+        messages=[
+            _waiting(id="g", channel="greeting", statement="Reuniões tarde cansam."),
+            _waiting(id="d", channel="digest"),
+        ],
+    )
+    app.api["/api/proactivity/digests"] = {"digests": [{
+        "period_start": "2026-07-13", "period_end": "2026-07-20",
+        "content": "Reflection digest\n• Reuniões tarde cansam.\n\nSuggested reading\n• Livro, p. 3",
+    }]}
+    open_check_ins(app)
+
+    expect(app.page.locator(f"{_CARDS} p:first-child")).to_have_text([
+        "Uma observação espera a sua opinião: Reuniões tarde cansam.",
+        "Seu resumo escrito está pronto, mais abaixo nesta página.",
+    ])
+    expect(app.page.locator("#digest-list pre")).to_have_text(
+        "Resumo das reflexões\n• Reuniões tarde cansam.\n\nSugestões de leitura\n• Livro, p. 3"
+    )

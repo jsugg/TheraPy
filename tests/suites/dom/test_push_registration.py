@@ -1,5 +1,6 @@
 """Permission, device subscription and server registration are separate steps."""
 
+import base64
 from typing import cast
 
 import pytest
@@ -32,6 +33,10 @@ def _browser(app: AppHarness, permission: str = "default") -> None:
         r"""permission => {
             const state = window.pushTest = {
                 permission, answer: "granted", prompts: 0, attempts: 0, subscribed: false,
+                leftBy: key => {
+                    state.subscribed = true;
+                    sub.options.applicationServerKey = Uint8Array.from(key).buffer;
+                },
                 userGesture: false, failures: [], writes: [],
             };
             window.addEventListener("unhandledrejection", e => state.failures.push(String(e.reason)));
@@ -44,6 +49,7 @@ def _browser(app: AppHarness, permission: str = "default") -> None:
                 return state.permission = state.answer;
             };
             const sub = {
+                options: {},
                 toJSON: () => ({endpoint: "https://example.test/push", keys: {p256dh:"x",auth:"y"}}),
                 unsubscribe: async () => { state.subscribed = false; return true; },
             };
@@ -53,7 +59,9 @@ def _browser(app: AppHarness, permission: str = "default") -> None:
                     state.attempts++;
                     if (state.reject || !options.userVisibleOnly || options.applicationServerKey.length !== 65)
                         throw new Error("subscription refused");
+                    if (state.subscribed) throw new DOMException("another key", "InvalidStateError");
                     state.subscribed = true;
+                    sub.options.applicationServerKey = options.applicationServerKey.buffer;
                     return sub;
                 },
             }};
@@ -157,3 +165,41 @@ def test_denied_prompt_cannot_be_repeated_by_rechecking(device: AppHarness) -> N
     expect(page.locator("#push-state")).to_have_text("Blocked")
     page.locator("#push-recheck").click(timeout=1800)
     assert page.evaluate("() => [pushTest.prompts, pushTest.attempts, pushTest.writes]") == [1, 0, []]
+
+
+def _server_key(app: AppHarness) -> list[int]:
+    text = str(app.api[PUBLIC_KEY]["public_key"])
+    return list(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)))
+
+
+def test_a_device_the_server_lost_is_registered_again_before_it_reads_on(device: AppHarness) -> None:
+    _browser(device, "granted")
+    page = device.page
+    page.evaluate("key => pushTest.leftBy(key)", _server_key(device))
+    device.break_endpoint(SUBSCRIPTIONS)
+    open_check_ins(device)
+    expect(page.locator("#push-recheck")).to_be_visible(timeout=1800)
+    expect(page.locator("#push-state")).to_have_text("Unavailable")
+
+    device.repair_endpoint(SUBSCRIPTIONS)
+    page.locator("#push-recheck").click()
+    expect(page.locator("#push-state")).to_have_text("On")
+    assert page.evaluate("() => [pushTest.prompts, pushTest.attempts, pushTest.writes]") == [
+        0, 0, [SUBSCRIPTIONS, SUBSCRIPTIONS],
+    ]
+
+
+def test_a_subscription_of_another_account_is_not_on_and_one_tap_replaces_it(device: AppHarness) -> None:
+    _browser(device, "granted")
+    page = device.page
+    page.evaluate("key => pushTest.leftBy(key)", [4] + [7] * 64)
+    open_check_ins(device)
+    expect(page.locator("#push-consequence")).to_contain_text("finish setup", timeout=1800)
+    expect(page.locator("#push-state")).to_have_text("Off")
+    assert page.evaluate("() => pushTest.writes") == []
+
+    page.locator("#push-subscribe").click()
+    expect(page.locator("#push-state")).to_have_text("On")
+    assert page.evaluate("() => [pushTest.prompts, pushTest.attempts, pushTest.writes, pushTest.failures]") == [
+        0, 1, [SUBSCRIPTIONS], [],
+    ]
