@@ -440,7 +440,9 @@ def test_a_re_press_under_worker_lag_keeps_both_turns_whole(app: AppHarness) -> 
     posts = VoiceTurnPosts(app)
     go_live(app)
     marks = _run_timeline(app, stall_ms=600)
-    measured = _two_turns(app, marks)
+    wait_for_phase(app, "end", 1)
+    # A first turn that was posted has nothing on the channel to acknowledge.
+    measured = _two_turns(app, marks, acknowledged=wire_turn_order(app)[0] not in wire_turns(app))
     for draft in kept_drafts(app):
         assert_kept_turn_delivered(app, posts, draft)
         first, last, unbroken = ramp_span(draft["pcm"])
