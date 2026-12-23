@@ -119,18 +119,19 @@ test("suspending the outbox aborts an in-flight upload and keeps its publication
 
 const part = (id, createdAt, extra = {}) => ({...draft({id}), createdAt, captureMode: "hands_free", ...extra});
 
-function orderedOutbox({records = [], published = [], post}) {
+function orderedOutbox({records = [], published = [], route, post}) {
   const kept = new Map(records.map(record => [record.id, {record: {...record, effect: record}, durable: true}]));
   const settled = new Set();
   return new VoiceOutbox({
     accountId: () => "acct_a",
     store: {
       storageState: "durable", subscribe: () => () => {}, items: () => [...kept.values()],
-      prepareDelivery: async (id) => ({...kept.get(id).record, turnId: id}),
+      prepareDelivery: async (id, session) => ({...kept.get(id).record, session, turnId: id}),
       discard: id => kept.delete(id),
     },
     publications: async () => published.filter(({id}) => !settled.has(id))
       .map(row => ({...row, settle: async () => { settled.add(row.id); }})),
+    route,
     post,
   });
 }
@@ -196,4 +197,26 @@ test("a recording the server keeps refusing for now does not hold back the rest 
   } finally {
     outbox.close();
   }
+});
+
+test("parts of a conversation that never got a name go to one conversation, whichever page sends them", async () => {
+  const owner = "0b9f6c1e-6d0f-4c55-9a53-0f3f4a1c7d21";
+  const other = "5e0d3f52-2f0b-4b0e-8a1e-3a5b7c9d1e2f";
+  const unnamed = (id, createdAt, by) => part(id, createdAt, {owner: by, session: null});
+  const went = {};
+  const page = async records => {
+    const outbox = orderedOutbox({
+      records, route: () => ({owner: "a-later-page", session: "on-screen"}),
+      post: async ({id, session}) => { went[id] = session; return "accepted"; },
+    });
+    await wait(30);
+    outbox.close();
+  };
+  await page([unnamed("first", 1, owner)]);
+  await page([unnamed("second", 2, owner), unnamed("third", 3, owner), unnamed("elsewhere", 4, other)]);
+
+  assert.match(went.first, /^[0-9a-f]{32}$/);
+  assert.deepEqual([went.second, went.third], [went.first, went.first]);
+  assert.match(went.elsewhere, /^[0-9a-f]{32}$/);
+  assert.notEqual(went.elsewhere, went.first);
 });

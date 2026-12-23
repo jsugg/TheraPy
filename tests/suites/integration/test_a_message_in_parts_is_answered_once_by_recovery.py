@@ -295,6 +295,20 @@ def test_parts_uploaded_with_nobody_in_the_conversation_get_one_reply_to_each_me
 
 @_BOTH_SPEEDS
 @pytest.mark.usefixtures("clean_app_singletons")
+def test_parts_that_open_their_conversation_get_one_reply(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, turns: tuple[str, ...], model: _Model,
+    answers_after_s: float,
+) -> None:
+    """Spoken offline in a new conversation: the first upload is what stores it."""
+    session_id = uuid.uuid4().hex
+    _upload_and_recover(
+        monkeypatch, data_dir, session_id, turns, "hands_free", model, answers_after_s, apart_s=0.0
+    )
+    _assert_answered(session_id, turns, "hands_free", model)
+
+
+@_BOTH_SPEEDS
+@pytest.mark.usefixtures("clean_app_singletons")
 def test_parts_uploaded_as_each_is_spoken_get_one_reply(
     monkeypatch: pytest.MonkeyPatch, data_dir: Path, session_id: str, turns: tuple[str, ...],
     model: _Model, answers_after_s: float,
