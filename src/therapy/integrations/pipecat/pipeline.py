@@ -224,6 +224,7 @@ from therapy.dialogue.dispatch import (
     qualified_reply_outcome,
     reply_fallback,
     resolve_reply_dispatch,
+    safety_takes_over,
     unavailable_reply,
 )
 from therapy.dialogue.egress_gate import (
@@ -24991,6 +24992,26 @@ async def run_bot(
         key = (context, dispatch.override.policy_revision, dispatch.override.capture_policy)
         return hashlib.blake2s(repr(key).encode(), digest_size=16).hexdigest()
 
+    async def _about_person(
+        frame: LLMContextFrame, effective: ReplyDispatch | None, *, withheld: bool = False,
+    ) -> str:
+        """Read for every reply, so an edit in Profile reaches the conversation under way."""
+        with suppress(OSError, sqlite3.Error):
+            return await run_in_thread(
+                WorkloadClass.REALTIME, store.person_note, _metadata_int(frame, _POLICY_USER_TURN),
+                withheld=withheld or safety_takes_over(effective),
+            )
+        return ""
+
+    async def _introduce_person(frame: LLMContextFrame) -> None:
+        """Add the person to this request's own system prompt, never to the conversation's."""
+        if frame.context is context or not (about_person := await _about_person(frame, None)):
+            return
+        request_messages = frame.context.get_messages()
+        prompt = request_messages[0]
+        if isinstance(prompt, dict) and prompt.get("role") == "system":
+            request_messages[0] = {"role": "system", "content": f"{prompt.get('content')}\n\n{about_person}"}
+
     async def _guarded_provider(frame: LLMContextFrame) -> _GuardedVoiceReply | None:
         expected_language = clamp_language(
             foreground_reply_finalizer.voice_reply_language or reply_language.language,
@@ -25004,6 +25025,7 @@ async def run_bot(
                 position, note = guidance
                 request_messages.insert(position, {"role": "system", "content": note})
         if not extensions.worker_policies() and not route_unavailable:
+            await _introduce_person(frame)
             return None
         try:
             dispatch = await _resolve_voice_reply_dispatch(frame)
@@ -25015,6 +25037,8 @@ async def run_bot(
                 return QualifiedReply(reply_fallback(reply_language.language)), None
 
             return _GuardedVoiceReply(denied, fallback)
+        if dispatch is None:
+            await _introduce_person(frame)
 
         can_stream_reply = (
             reply_streams_for(streaming_mode, _reply_capture_mode_of(frame))
@@ -25023,7 +25047,7 @@ async def run_bot(
         )
 
         def messages(
-            effective: ReplyDispatch | None, *, continuation_prefix: str | None = None,
+            effective: ReplyDispatch | None, *, about_person: str = "", continuation_prefix: str | None = None,
         ) -> list[Message]:
             prompt = (
                 build_system_prompt(
@@ -25031,6 +25055,8 @@ async def run_bot(
                     crisis_country=effective.context.country, override=effective.override,
                 ) if effective else None
             )
+            if prompt is not None and about_person:
+                prompt += "\n\n" + about_person
             history = [
                 {"role": message["role"], "content": content}
                 for message in frame.context.get_messages()
@@ -25045,12 +25071,14 @@ async def run_bot(
             effective: ReplyDispatch | None, deadline: float,
         ) -> str:
             route = await resolve_chat_route(policy_account_id)
-            asked = messages(effective)
+            about_person = await _about_person(frame, effective) if effective else ""
+            asked = messages(effective, about_person=about_person)
             search = await _memory_search(_newest_user_text(asked)) if effective is None else None
             with llm_request_scope(policy_account_id, "chat", deadline), searching_memory(search):
                 return await ask_until_it_answers(
                     lambda: _dispatch_with_voice_memory_guard(
-                        frame, lambda: complete_policy_reply(lambda: messages(effective), route)
+                        frame,
+                        lambda: complete_policy_reply(lambda: messages(effective, about_person=about_person), route),
                     ),
                     failed=foreground_reply_finalizer.wait_for_first_word_again,
                 )
@@ -25060,9 +25088,10 @@ async def run_bot(
             continuation_prefix: str | None = None,
         ) -> AsyncGenerator[str, None]:
             route = await resolve_chat_route(policy_account_id)
+            about_person = await _about_person(frame, effective) if effective else ""
 
             async def open_and_pull_first() -> tuple[AsyncGenerator[str, None], str | None]:
-                built = messages(effective, continuation_prefix=continuation_prefix)
+                built = messages(effective, about_person=about_person, continuation_prefix=continuation_prefix)
                 stream = stream_policy_reply(lambda: built, route)
                 try:
                     return stream, await anext(stream, None)
@@ -25146,6 +25175,8 @@ async def run_bot(
             current = await _resolve_voice_reply_dispatch(
                 frame, attempt=attempt, continuation_prefix=continuation_prefix,
             )
+            if safety_takes_over(current):
+                await _about_person(frame, current)
             return current
 
         async def guarded(deadline: float) -> tuple[QualifiedReply, str | None]:
@@ -25155,6 +25186,8 @@ async def run_bot(
                 return await complete_guarded(effective, deadline)
 
             reply = await qualified_reply_outcome(dispatch, generate, refresh, deadline=deadline)
+            if reply.safety_action:
+                await _about_person(frame, None, withheld=True)
             return reply, _voice_dispatch_key(current)
 
         epoch = foreground_reply_finalizer.dispatch_epoch
@@ -25400,7 +25433,14 @@ async def run_bot(
                     if attempt_id not in relay_pending:
                         settle_disposition(attempt_id, "speculative_discarded")
 
-        return _GuardedVoiceReply(guarded, policy_fallback, stream_guarded if can_stream_reply else None)
+        async def stream_noting_safety(deadline: float) -> AsyncGenerator[_GuardedStreamEvent, None]:
+            async with aclosing(stream_guarded(deadline)) as events:
+                async for event in events:
+                    if isinstance(event, _GuardedStreamEnd) and event.safety_action:
+                        await _about_person(frame, None, withheld=True)
+                    yield event
+
+        return _GuardedVoiceReply(guarded, policy_fallback, stream_noting_safety if can_stream_reply else None)
 
     def _strip_stale_frame_memory(frame: LLMContextFrame) -> None:
         frame.context.set_messages(

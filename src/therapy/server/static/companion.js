@@ -64,6 +64,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     onMicMode: null,
   };
 
+  let birthdayWeek = []; // [start, end) in ms, from the server
   const state = {
     initPromise: null,
     index: { default: DEFAULT_MANIFEST.id, avatars: [DEFAULT_MANIFEST.id] },
@@ -137,6 +138,10 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     setSeasonalPortraits,
     companionAnimal,
     setCompanionAnimal,
+    setBirthdayWeek(week) {
+      birthdayWeek = week;
+      refreshSeasonalPortraits();
+    },
     displayName: () => state.manifest.name,
     selectAvatar,
     decorateAssistant,
@@ -326,14 +331,25 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     return storageGet(COMPANION_ANIMAL_KEY) === "dogs" ? "dogs" : "cats";
   }
 
-  function standardPortraitUrl(id, variant, season = "") {
-    const size = variant === "small" ? "-sm" : "";
-    const animal = companionAnimal() === "dogs" && PACKS_WITH_DOGS.includes(id) ? "-dog" : "";
-    return avatarUrl(id, `portrait${size}${animal}${season}.webp`);
+  function birthdayPortraitsActive() {
+    const [start, end] = birthdayWeek;
+    return Date.now() >= start && Date.now() < end;
   }
 
-  function portraitUrl(id, variant) {
-    return standardPortraitUrl(id, variant, holidayPortraitsActive() ? "-holiday" : "");
+  // The one place that decides which picture is worn: a birthday wins over the holidays.
+  function occasion() {
+    if (birthdayPortraitsActive()) return "-birthday";
+    return holidayPortraitsActive() ? "-holiday" : "";
+  }
+
+  function standardPortraitUrl(id, variant) {
+    return portraitUrl(id, variant, "");
+  }
+
+  function portraitUrl(id, variant, worn = occasion()) {
+    const size = variant === "small" ? "-sm" : "";
+    const animal = companionAnimal() === "dogs" && PACKS_WITH_DOGS.includes(id) ? "-dog" : "";
+    return avatarUrl(id, `portrait${size}${animal}${worn}.webp`);
   }
 
   function setSeasonalPortraits(enabled) {

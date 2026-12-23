@@ -28,6 +28,7 @@ from therapy.dialogue.dispatch import (
     admit_provider,
     qualified_reply_outcome,
     resolve_reply_dispatch,
+    safety_takes_over,
     unavailable_reply,
 )
 from therapy.dialogue.handoff import run_with_handoff_guard
@@ -1094,6 +1095,13 @@ class TextTurnService:
                         used_context = context
                     return used_context
 
+                async def _about_person(*, withheld: bool) -> str:
+                    with suppress(OSError, sqlite3.Error):
+                        return await run_in_thread(
+                            WorkloadClass.REALTIME, self.store.person_note, turn_id, withheld=withheld,
+                        )
+                    return ""
+
                 dispatch = await resolve()
                 async def generate(effective: ReplyDispatch | None) -> str:
                     nonlocal dispatched, used_context
@@ -1118,6 +1126,7 @@ class TextTurnService:
                         effective.context.style if effective is not None
                         else await run_in_thread(WorkloadClass.REALTIME, self.store.get_conversation_style)
                     )
+                    about_person = await _about_person(withheld=safety_takes_over(effective))
                     active_context = await _current_context()
 
                     def _invoke(handoff_rev: tuple[str, int, int]):
@@ -1131,7 +1140,9 @@ class TextTurnService:
                         dispatched = True
                         asked: TurnContext = used_context
                         if follow_words is not None:
-                            asked = {**used_context, "follow_words": follow_words[0]}
+                            asked = {**asked, "follow_words": follow_words[0]}
+                        if about_person:
+                            asked = {**asked, "about_person": about_person}
                         return responder.respond(
                             text, asked, history=history, language=language,
                             persona=persona, style=style,
@@ -1158,6 +1169,8 @@ class TextTurnService:
                 else:
                     outcome = await qualified_reply_outcome(dispatch, generate, resolve, deadline=deadline)
                     reply, safety_action = outcome.text, outcome.safety_action
+                    if safety_action:
+                        await _about_person(withheld=True)
                 if not reply.strip():
                     raise ValueError("Provider returned an empty HTTP reply")
             except Exception as error:

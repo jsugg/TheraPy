@@ -18,7 +18,7 @@ const SHELL = [
   "/ui/transport.js", "/ui/reconnect.js", "/ui/turn.js", "/ui/cues.js",
   "/ui/constellation.js",
   "/ui/voice-dock.js", "/ui/voice-wave.js",
-  "/ui/answer-ownership.js", "/ui/transcript-cache.js", "/ui/voice-storage.js",
+  "/ui/profile.js", "/ui/answer-ownership.js", "/ui/transcript-cache.js", "/ui/voice-storage.js",
   "/ui/crisis-contacts-bundle.js", "/ui/crisis-resources.js",
   "/app.js", "/companion.js", "/mic-capture-worklet.js", "/mic-capture-worker.js",
   "/mic-capture-boundaries.js", "/mic-capture-pcm.js", "/mic-capture-clock.js", "/manifest.webmanifest",

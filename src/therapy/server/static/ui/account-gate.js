@@ -502,6 +502,8 @@
     return [...children, opener];
   }
 
+  gate.crisisButton = () => withCrisisButton([])[0];
+
   function afterCrisis(show) {
     const epoch = lockEpoch;
     const attempt = () => {

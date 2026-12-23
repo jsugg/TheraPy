@@ -12,8 +12,8 @@ import time
 import wave
 from collections import Counter
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
-from datetime import UTC, datetime
+from contextlib import ExitStack, contextmanager, suppress
+from datetime import UTC, date, datetime
 from functools import partial
 from io import BytesIO
 from os import environ
@@ -31,6 +31,7 @@ from therapy.database import (
     sqlite_timeout,
 )
 from therapy.dialogue.outreach import ProactivityService
+from therapy.dialogue.profile import clean_name, parse_birthday
 from therapy.dialogue.styles import (
     CONVERSATION_STYLES,
     resolve_conversation_style,
@@ -577,6 +578,12 @@ _PREFERENCE_CHOICES: Final[dict[str, tuple[str | float, ...]]] = {
     "voice_speed": (0.85, 1.0, 1.15),
     "reading_comfort": ("normal", "spacious"),
     "memory_search": ("off", "on"),
+    "birthday_celebration": ("on", "off"),
+}
+_PREFERENCE_TEXTS: Final[dict[str, Callable[[str], str]]] = {
+    "preferred_name": clean_name,
+    "birthday": lambda value: parse_birthday(value).isoformat(),
+    "birthday_wished": lambda value: date.fromisoformat(value).isoformat(),
 }
 
 
@@ -585,12 +592,17 @@ def _archived_preferences(value: object) -> dict[str, str | float]:
     if not isinstance(value, dict):
         return {}
     raw = cast(dict[object, object], value)
-    return {
+    kept: dict[str, str | float] = {
         key: choice
         for key, choices in _PREFERENCE_CHOICES.items()
         for choice in choices
         if type(raw.get(key)) in (str, int, float) and raw[key] == choice
     }
+    for key, read in _PREFERENCE_TEXTS.items():
+        if isinstance(text := raw.get(key), str):
+            with suppress(ValueError):
+                kept[key] = read(text)
+    return kept
 
 
 def _archived_purge_events(rows: Sequence[dict[str, object]]) -> list[PurgeEvent]:
@@ -779,6 +791,8 @@ def _export_preferences(connection: sqlite3.Connection) -> dict[str, str | float
         key, value = str(row["key"]), str(row["value"])
         if key == "conversation_style":
             choices[key] = resolve_conversation_style(value)
+        elif key in _PREFERENCE_TEXTS:
+            choices[key] = value
         else:
             for choice in _PREFERENCE_CHOICES.get(key, ()):
                 if value == str(choice):

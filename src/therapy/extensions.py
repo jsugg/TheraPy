@@ -113,6 +113,8 @@ class ReplyPolicyOverride:
     allow_opaque_failover: bool = True
     fallback_reply: str | None = None
     safety_action: bool = False
+    #: The person is in distress, whether or not this reply is one the policy writes.
+    elevated: bool = field(default=False, kw_only=True)
     direct_reply: str | None = field(default=None, kw_only=True)
     requires_draft_qualification: bool = field(default=True, kw_only=True)
     egress_gate_mode: EgressGateMode = field(default="whole", kw_only=True)

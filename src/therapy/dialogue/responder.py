@@ -124,6 +124,8 @@ def system_text(
         style_user_set=dispatch.context.style_user_set if dispatch else False,
         override=dispatch.override if dispatch else None,
     )
+    if about_person := context.get("about_person"):
+        prompt += "\n\n" + about_person
     if language is not None and (guidance := recent_reply_note(history, language)):
         prompt += "\n\n" + guidance[1]
     if note:
