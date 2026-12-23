@@ -38,6 +38,9 @@ Whoever has check-ins on gets each one on every device that allows notifications
 One check-in a day was counted by calendar date, and a new time zone looked like a new choice of time. A flight could bring a second one or none. The same file now lives through days of travel, the date line, both daylight saving nights and random routes, and reads the times at which the phone got something: never less than 12 hours apart, never a day left out. `test_push_registration.py` covers a device the server no longer knows, which still read "On".
 
 In review, ask of every guard whose option it is, and move the person as well as the clock.
+## 2026-12-23: A whisper after normal speech was thrown away
+
+The repair of "A sound in the room became the person's words" refused every hands-free recording 24 dB below the person's own latest ones. Somebody who spoke normally and then whispered or turned away lost those words, and nothing told them. The tests of that repair only had whispers from the first word and voices that faded step by step. In `test_sound_from_the_room_is_not_a_message.py` say two normal messages and then whisper: the words appear and are answered. When the recogniser is unsure of a faint recording nothing is answered and the microphone says so. In review, for every recording a rule refuses, ask who else could have made it and what they see.
 
 ## 2026-12-22: "Thanks" changed the language of the conversation
 ## 2026-12-23: An installed app opened with no styles after a deploy
