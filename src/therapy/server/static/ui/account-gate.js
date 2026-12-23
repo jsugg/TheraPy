@@ -42,7 +42,7 @@
   const coverStyle = document.createElement("style");
   coverStyle.textContent =
     ":where([data-theme=light]){--ink-000:#f3f6f5;--ink-100:#ffffff;--ink-300:#dae3e0;--field-edge:#6f7e7a;" +
-    "--text-hi:#14201d;--text-mid:#43514d;--warn:#875300;--accent:#2a6b5f;--accent-ink:#ffffff;--accent-glow:#1d5047}" +
+    "--text-hi:#14201d;--text-mid:#3a4844;--warn:#7a5c00;--accent:#2a6b5f;--accent-ink:#ffffff;--accent-glow:#1d5047}" +
     "html." + COVERED + " body > :not(.launch):not([data-therapy-gate]):not([data-therapy-onboarding]):not(#crisis-resources[open]){visibility:hidden!important}" +
     "[data-therapy-gate]{position:fixed;inset:0;z-index:2147483647;box-sizing:border-box;display:flex;" +
     "flex-direction:column;gap:1rem;width:100%;height:100%;max-width:none;max-height:none;margin:0;border:0;" +

@@ -537,7 +537,7 @@ button.confirm:hover { border-color: var(--positive); }
   background: var(--card); color: var(--ink);
   box-shadow: var(--edge-2), var(--shadow);
 }
-#model-detail::backdrop, #crisis-resources::backdrop { background: rgb(0 0 0 / .55); }
+#model-detail::backdrop, #crisis-resources::backdrop { background: rgb(0 0 0 / var(--scrim, .55)); }
 #model-detail dl { display: grid; grid-template-columns: max-content 1fr; gap: .3rem .8rem; }
 #model-detail dt { font-weight: 700; }
 #model-detail dd { margin: 0; overflow-wrap: anywhere; }
@@ -1950,7 +1950,7 @@ html.sessions-open { overflow: hidden; }
   position: fixed;
   inset: 0;
   z-index: 900;
-  background: rgb(0 0 0 / 0.56);
+  background: rgb(0 0 0 / var(--scrim, 0.56));
   opacity: 0;
   transition: opacity var(--dur) var(--ease);
 }
@@ -2459,7 +2459,7 @@ html.sheet-open { overflow: hidden; }
   position: fixed;
   inset: 0;
   z-index: 1000;
-  background: rgb(0 0 0 / 0.55);
+  background: rgb(0 0 0 / var(--scrim, 0.55));
   opacity: 0;
   pointer-events: none;
   transition: opacity var(--dur) var(--ease);
@@ -3068,7 +3068,7 @@ html.focus-active {
   color: var(--text-hi);
   box-shadow: 0 -0.75rem 2.5rem rgb(0 0 0 / calc(0.55 * var(--shade)));
 }
-.owner-accounts::backdrop { background: rgb(0 0 0 / 0.55); }
+.owner-accounts::backdrop { background: rgb(0 0 0 / var(--scrim, 0.55)); }
 @media (min-width: 40rem) {
   .owner-accounts { margin: auto; border-radius: 1.375rem; box-shadow: var(--edge-2), var(--shadow); }
 }
@@ -3536,6 +3536,10 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 .channel-settings:not([data-cadence="off"]) .channel-state { box-shadow: none; background: var(--accent); color: var(--accent-ink); }
 .channel-settings[data-cadence="off"] .channel-state { padding-inline: 0; background: transparent; color: var(--text-low); font-weight: 500; }
 .channel-settings .cadence-field .filter-chip[data-cadence="off"][aria-pressed="true"] { border-color: transparent; background: var(--ink-400); }
+:root[data-theme="light"] .channel-settings .cadence-field .filter-chip[data-cadence="off"][aria-pressed="true"] {
+  border-color: var(--ink-400);
+  background: var(--ink-300);
+}
 
 /* Every day sits in a read-only field the size of the time beside it. */
 .channel-settings[data-cadence="daily"] .day-field::after {
