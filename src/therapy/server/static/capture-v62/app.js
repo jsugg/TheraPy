@@ -2751,7 +2751,10 @@ function disconnectConversation(
   cancelPending = true,
   // Only the hidden-page flush asks for this: every other caller hangs up
   // through its own path, and a second POST is a second hang-up.
-  { conversationEnded = false, releaseStandby = false, notifyServer = false, resumeMicrophone = false, cutParked = true } = {},
+  {
+    conversationEnded = false, releaseStandby = false, notifyServer = false, resumeMicrophone = false,
+    cutParked = true, keepMicrophone = false,
+  } = {},
 ) {
   if (cancelPending) cancelConnectionAttempt();
   if (conversationEnded && cutParked) captureRuntime?.cutoffParked();
@@ -2802,9 +2805,11 @@ function disconnectConversation(
   if (!hasNativeReleasedTurn()) Turn.reset();
   micSender = null;
   micSenderRoute = null;
-  if (micTrack) micTrack.stop();
-  micTrack = null;
-  stopMicLevel();
+  if (!keepMicrophone) {
+    if (micTrack) micTrack.stop();
+    micTrack = null;
+    stopMicLevel();
+  }
   if (connection) {
     stopStatsSampling(connection, true);
     if (!disconnectedConnections.has(connection)) {
@@ -8522,6 +8527,7 @@ async function connect(
     requireCurrentConnectionAttempt(attempt);
 
     if (micTrack) void reconcileMicInputPolicy();
+    else if (voiceMicrophoneEnabled) void requestVoiceMicrophone();
 
     // No-relay check now runs after the answer, off the critical path. The
     // budget still bounds how long a network with no reachable relay is given
@@ -9214,7 +9220,13 @@ function startConversation(opts = {}, conversationIntent = null) {
     if (captureGraph?.ledger?.waitingForMicrophone) window.VoiceDock?.endGestureForLifecycle();
     window.Companion?.setMicrophoneNotice?.(null, "not-ready");
   }
-  disconnectConversation(false, { conversationEnded: switchesConversation });
+  // An outage is many attempts. What is being said meanwhile keeps its one microphone, and a
+  // microphone nobody is using is not opened again for each: only for a server that answers.
+  const repairing = Reconnect.recovering && !switchesConversation;
+  const listening = localCaptureDemanded();
+  disconnectConversation(false, {
+    conversationEnded: switchesConversation, keepMicrophone: repairing && listening,
+  });
   resumeAudioCaptureGraph();
   const attempt = {
     id: ++connectionAttemptSequence,
@@ -9253,7 +9265,7 @@ function startConversation(opts = {}, conversationIntent = null) {
       if (stoppingTurns.length || nativeRows.size) captureTeardownDeferred = true;
       else teardownAudioCapture({ closeGraph: true });
     });
-  if (voiceMicrophoneEnabled) void requestVoiceMicrophone();
+  if (voiceMicrophoneEnabled && (!repairing || listening)) void requestVoiceMicrophone();
   return attempt.promise;
 }
 
