@@ -14,10 +14,16 @@ import pytest
 from tests.suites.dom.capture_clock_diagnostics import capture_clock_observation
 from tests.suites.dom.harness import WORKLET_ONLY, AppHarness
 from tests.suites.dom.ramp_microphone import (
+    ask_for_relay_clock,
     assert_whole_ramp,
     play,
     wait_for_phase,
     wire_turns,
+)
+from tests.suites.dom.test_capture_graph_failure_recovery import (
+    _Deliveries,  # pyright: ignore[reportPrivateUsage]
+    _retained_drafts,  # pyright: ignore[reportPrivateUsage]
+    _spy_on_retained_drafts,  # pyright: ignore[reportPrivateUsage]
 )
 from tests.suites.dom.voice_capture_observer import observe_native_capture
 from tests.suites.dom.worklet_capture import connect_worklet_ramp, open_worklet_ramp
@@ -47,6 +53,12 @@ def _open(app: AppHarness) -> None:
       const input=new AudioContext();
       const silent=input.createMediaStreamDestination();
       navigator.mediaDevices.getUserMedia=async()=>silent.stream;
+      window.__startSilentAdmissionMicrophone=async()=>{
+        const silence=input.createConstantSource({offset:0});
+        silence.connect(silent);
+        silence.start();
+        await input.resume();
+      };
       window.__resumeAdmissionMicrophone=async()=>{
         const tone=input.createConstantSource({offset:0.125});
         tone.connect(silent);
@@ -59,8 +71,11 @@ def _open(app: AppHarness) -> None:
     app.open_channel()
     app.drive("connected")
     app.page.wait_for_function(
-        """() => captureGraph?.kind==='mstp'
-      && captureSource!==null && typeof __rejectAdmissionClock==='function'
+        "() => captureGraph?.kind==='mstp' && captureSource!==null", timeout=8000
+    )
+    ask_for_relay_clock(app)
+    app.page.wait_for_function(
+        """() => typeof __rejectAdmissionClock==='function'
       && audioTurnOutboxHydrationState==='ready'""",
         timeout=8000,
     )
@@ -167,6 +182,8 @@ def test_clock_refusal_behind_policy_completion_ends_a_never_admitted_gesture_at
             return settled;
           };
         }""")
+        # The policy runs once the microphone delivers, so it delivers silence.
+        app.page.evaluate("() => window.__startSilentAdmissionMicrophone()")
         app.page.evaluate("()=>{" + _PRESS + "}")
         try:
             app.page.wait_for_function(
@@ -198,15 +215,18 @@ def test_clock_refusal_behind_policy_completion_ends_a_never_admitted_gesture_at
 
 # Needs the track processor: the refusal comes from `NativeCaptureClock`, which only its graph leases.
 @pytest.mark.mstp
-def test_clock_refusal_after_begin_keeps_the_captured_audio_as_a_draft_at_once(
+def test_clock_refusal_after_begin_ends_the_press_at_once_and_lets_the_fragment_go(
     app: AppHarness,
 ) -> None:
-    """Lead ruling (refused clock during a press): a definitive refusal ends the press at once, and
-    audio already captured is kept as an unsent draft whose card shows immediately, with its reason.
-    Reds when the press is still capturing 1 s after the refusal, when no card shows by then, or
-    when the kept draft lacks the captured audio or a reason."""
+    """Lead ruling (refused clock during a press): a definitive refusal ends the press at once.
+    The owner never finished the message, so the ledger keeps what it heard, with its reason, and
+    the outbox lets it go: no card, and nothing reaches the server.
+    Reds when the press is still capturing 1 s after the refusal, or when the ledger's draft
+    lacks the captured audio or a reason."""
+    deliveries = _Deliveries(app)
     with capture_clock_observation(app, "refusal_after_admission"):
         _open(app)
+        _spy_on_retained_drafts(app)
         observe_native_capture(app)
         app.page.evaluate("() => window.__resumeAdmissionMicrophone()")
         app.page.evaluate("()=>{" + _PRESS + "}")
@@ -223,18 +243,16 @@ def test_clock_refusal_after_begin_keeps_the_captured_audio_as_a_draft_at_once(
             app.page.wait_for_function("() => captureGraph?.level > 0", timeout=5000)
             app.page.evaluate("async()=>{" + _REJECT + "}")
             app.page.wait_for_function(
-                """() => Turn.state !== 'capturing'
-                  && document.querySelector('[data-voice-unsent]')""",
-                timeout=1000,
+                "() => Turn.state !== 'capturing' && window.__retained.length > 0", timeout=1000,
             )
-            kept = app.page.evaluate("""() => captureRecoveryStore.items().map(({record}) => ({
-              type: record.effect.type, reason: record.effect.reason ?? null,
-              heard: Array.prototype.some.call(record.effect.raw?.pcm ?? [], sample => sample !== 0)}))""")
             _snapshot(app, "refused_with_audio")
-            assert len(kept) == 1, kept
-            assert kept[0]["type"] == "draft", kept
-            assert kept[0]["heard"] is True, kept
-            assert kept[0]["reason"] is not None, kept
+            (kept,) = _retained_drafts(app)
+            assert kept["disposition"] == "unsent-partial", kept["disposition"]
+            assert any(cast("list[int]", kept["pcm"])), "the ledger kept no sound"
+            assert kept["reason"] is not None, kept["reason"]
+            app.page.wait_for_function("() => captureRecoveryStore.items().length === 0", timeout=5000)
+            assert app.page.locator("[data-voice-unsent]").count() == 0
+            assert deliveries.posted == [], "a message the owner never finished was sent"
         finally:
             app.page.evaluate(_CANCEL)
 

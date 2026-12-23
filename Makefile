@@ -313,8 +313,7 @@ typecheck: ## Pyright in the Linux container (the supported runtime)
 # container run remains authoritative because it matches the supported runtime.
 .PHONY: typecheck-host
 typecheck-host: ## Pyright on the host, over every file the container run covers
-	@command -v pyright >/dev/null || { echo "pyright not on PATH; use 'make typecheck'"; exit 1; }
-	pyright --warnings
+	$(UVRUN) pyright --warnings
 
 .PHONY: verify-longitudinal-loop
 verify-longitudinal-loop: ## Verify longitudinal self-knowledge loop (host, isolated data)

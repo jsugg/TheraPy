@@ -754,7 +754,9 @@ def test_live_speaking_pause_disconnect_reload_and_scrolled_up_invariants(
 
     # 3. Scrolled-up reader is NOT pulled to the bottom when reply_speaking arrives.
     app.page.evaluate(
-        """() => {
+        """async () => {
+          // The conversation just drawn scrolls to its end on its next frame.
+          await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
           for (let i = 0; i < 24; i += 1) {
             addMessage(i % 2 === 0 ? 'user' : 'assistant', `Earlier message ${i} ` + 'word '.repeat(12), 'en');
           }

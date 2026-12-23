@@ -18,6 +18,8 @@ from tests.suites.dom.ramp_microphone import (
     assert_whole_ramp,
     open_ramp_microphone,
     play,
+    wait_for_phase,
+    wire_turns,
 )
 from tests.suites.dom.voice_capture_observer import (
     observe_native_capture,
@@ -272,7 +274,7 @@ def test_the_clock_observer_records_an_actual_silent_source_refusal(
         frames = cast("list[dict[str,int]]", observed["frames"])
         assert frames, observed
         assert any(
-            frame["samples"] == 160 and frame["zeros"] == 160 and frame["markers"] == 0
+            frame["samples"] == 128 and frame["zeros"] == 128 and frame["markers"] == 0
             for frame in frames
         ), observed
 
@@ -456,7 +458,7 @@ def test_one_slow_clock_observation_does_not_end_an_admitted_native_press(
             assert observations[0]["widthUs"] > 90000, observations
             frames = cast("list[dict[str,int]]", observed["frames"])
             assert frames, observed
-            assert all(row["samples"] == row["markers"] == 160 for row in frames), (
+            assert all(row["samples"] == row["markers"] == 128 for row in frames), (
                 observed
             )
             outcomes = cast("list[dict[str,object]]", observed["outcomes"])
@@ -836,23 +838,17 @@ def test_terminal_cleanup_cannot_publish_or_authorize_coarse_recovery(
 
 @pytest.mark.realtime_audio
 @pytest.mark.parametrize("placement", ["symmetric", "lower", "upper"])
-def test_a_terminal_coarse_clock_keeps_known_speech_as_an_uncertain_draft(
+def test_a_coarse_clock_keeps_the_hold_and_sends_its_speech_whole(
     app: AppHarness,
     placement: str,
 ) -> None:
-    """Native PCM proves content/fate; pure recovery tests prove inward bounds.
-
-    A closed independent provider supplies valid coarse bounds at the shared
-    provider rejection seam. Acquisition retry cannot erase this terminal case.
-    """
+    """The frame clock places the turn, so a relay clock known only to 160 ms neither ends the
+    hold nor costs it a sample. A closed independent provider supplies the coarse bounds."""
     app.page.add_init_script("""(() => {
       window.__clockRecoveryLevels=[];
-      window.__clockRecoveryRetired=new WeakSet();
       const Native=window.Worker;
       window.Worker=new Proxy(Native,{construct(target,args){
         const worker=Reflect.construct(target,args,target);
-        const terminate=worker.terminate.bind(worker);
-        worker.terminate=()=>{__clockRecoveryRetired.add(worker);terminate();};
         worker.addEventListener('message',({data})=>{
           const reading=data?.type==='effect'?data.effect:data;
           if(typeof reading?.level==='number')window.__clockRecoveryLevels.push({
@@ -885,18 +881,10 @@ def test_a_terminal_coarse_clock_keeps_known_speech_as_an_uncertain_draft(
             baseline = app.page.evaluate("() => __clockRecoveryLevels.length")
             app.page.evaluate("""()=>document.dispatchEvent(new CustomEvent(
               'therapy:voice-start',{detail:{mode:'hold'}}))""")
-            ledger = app.page.evaluate("() => !!captureGraph?.ledger") is True
-            if ledger:
-                app.page.wait_for_function(
-                    "() => nativeRows.get(nativeGesture)?.policyAdmitted", timeout=8000
-                )
-                turn_id = app.page.evaluate("""() => {
-                  window.__coarseClockWorker=captureGraph.worker;
-                  return nativeGesture;
-                }""")
-            else:
-                app.page.wait_for_function("() => audioTurnOutbox.size===1", timeout=8000)
-                turn_id = app.page.evaluate("() => [...audioTurnOutbox.keys()][0]")
+            app.page.wait_for_function(
+                "() => nativeRows.get(nativeGesture)?.policyAdmitted", timeout=8000
+            )
+            turn_id = app.page.evaluate("() => nativeGesture")
             app.page.wait_for_function(
                 "n => __clockRecoveryLevels.length>=n+6", arg=baseline, timeout=8000
             )
@@ -914,77 +902,27 @@ def test_a_terminal_coarse_clock_keeps_known_speech_as_an_uncertain_draft(
             app.page.wait_for_function(
                 "() => __captureClockObservation.outcomes.length>0", timeout=8000
             )
-            if ledger:
-                app.page.wait_for_function(
-                    "id => !nativeRows.has(id) && __clockRecoveryRetired.has(__coarseClockWorker)",
-                    arg=turn_id,
-                    timeout=8000,
-                )
-            else:
-                app.page.wait_for_function(
-                    "id => !audioTurnOutbox.has(id)", arg=turn_id, timeout=8000
-                )
-                app.page.wait_for_function("()=>captureRecoveryGraphs.size===0", timeout=4000)
             observed = cast(
                 "dict[str,object]", app.page.evaluate("() => __captureClockSnapshot()")
-            )
-            drafts = cast(
-                "dict[str,dict[str,object]]",
-                app.page.evaluate("""ledger=>ledger?Object.fromEntries(
-              captureRecoveryStore.items().map(({record})=>[record.id,{
-                pcm:Array.from(record.effect.pcm??[]),
-                unconfirmed:['unsent-incomplete','unsent-partial'].includes(record.effect.disposition),
-                sessionId:record.session}])):Object.fromEntries(
-              [...unsentAudioTurnDrafts].map(([id,draft])=>[id,{pcm:Array.from(draft.record.pcm),
-                unconfirmed:draft.record.capture_unconfirmed,sessionId:draft.record.session_id}]))""",
-                    ledger,
-                ),
-            )
-            print(
-                "COARSE_CLOCK_RECOVERY "
-                + json.dumps(
-                    {
-                        "turn": turn_id,
-                        "independent": measured,
-                        "placement": placement,
-                        "levels": received,
-                        "draftSamples": {
-                            key: len(cast("list[int]", value["pcm"]))
-                            for key, value in drafts.items()
-                        },
-                        "coarseEligibilityCeilingUs": 180000,
-                        "publishedWidthCeilingUs": 90000,
-                        **observed,
-                    },
-                    sort_keys=True,
-                ),
-                flush=True,
             )
             outcomes = cast("list[dict[str,object]]", observed["outcomes"])
             assert outcomes[-1]["error"] == "capture_clock_uncertain", observed
             assert 90_000 < cast("float", outcomes[-1]["widthUs"]) <= 180_000, observed
             assert measured["contextClosed"] is True, measured
-            assert turn_id in drafts, {
-                "turn": turn_id,
-                "drafts": drafts,
-                "observed": observed,
-            }
-            assert drafts[turn_id]["unconfirmed"] is True, drafts
-            assert drafts[turn_id]["sessionId"] == "test-session", drafts
-            assert_whole_ramp(cast("list[int]", drafts[turn_id]["pcm"]), 0, 8000)
-            frames = [
-                m
-                for m in app.sent()
-                if m.get("type") == "audio_turn" and m.get("turn_id") == turn_id
-            ]
-            if ledger:
-                # The ordered dispatcher releases its metadata-only slot with
-                # the next-sequence empty close. No recording has been sent.
-                assert [(m["phase"], m["seq"]) for m in frames] == [("begin", 0), ("end", 1)]
-                assert all("pcm" not in m for m in frames), frames
-                assert app.page.evaluate("id => !audioTurnOutbox.has(id)", turn_id)
-            else:
-                assert [m["phase"] for m in frames] == ["begin"], frames
+            assert app.page.evaluate("() => nativeGesture") == turn_id, observed
+            assert app.turn == {"state": "capturing", "reason": None}, observed
+            app.page.evaluate("""() => document.dispatchEvent(
+              new CustomEvent('therapy:voice-end', {detail:{cancelled:false}}))""")
+            wait_for_phase(app, "end")
+            print(
+                "COARSE_CLOCK_TURN "
+                + json.dumps({"independent": measured, "levels": received, **observed}, sort_keys=True),
+                flush=True,
+            )
+            turns = wire_turns(app)
+            assert list(turns) == [turn_id], turns
+            assert_whole_ramp(turns[turn_id], 0, 8000)
+            assert app.page.evaluate("() => captureRecoveryStore.items().length") == 0
         finally:
             app.page.evaluate("""()=>{
               window.__releaseNativeClock?.();

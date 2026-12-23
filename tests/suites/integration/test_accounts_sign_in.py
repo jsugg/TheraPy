@@ -316,7 +316,7 @@ def test_an_untrustworthy_id_token_signs_nobody_in(
 
     landed = _sign_in(browser, provider, subject="friend", invite=invite)
 
-    assert _fragment(landed) == {"error": "sign_in_failed"}
+    assert _fragment(landed) == {"error": "sign_in_failed", "invite": invite}
     assert catalog.inspect_invitation(invite) == "pending"
     assert browser.get("/api/auth/me").status_code == 401
 
@@ -511,6 +511,32 @@ def test_without_required_auth_no_account_route_exists(
         for method, path in routes
     }
     assert not (data_dir / "accounts").exists()
+
+
+def test_a_sign_in_cancelled_at_google_brings_the_invitation_back(
+    provider: FakeIdentityProvider, catalog: Catalog
+) -> None:
+    invite, _ = catalog.create_invitation(ttl_seconds=3600)
+    browser = _browser()
+    started = browser.post("/api/auth/google/start", data={"invite": invite})
+    state = parse_qs(urlsplit(started.headers["location"]).query)["state"][0]
+
+    landed = browser.get("/api/auth/google/callback", params={"error": "access_denied", "state": state})
+
+    assert _fragment(landed) == {"error": "cancelled", "invite": invite}
+    assert catalog.inspect_invitation(invite) == "pending"
+
+
+def test_google_that_cannot_be_used_brings_the_invitation_back(
+    provider: FakeIdentityProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("THERAPY_GOOGLE_CLIENT_ID")
+    hostile = "tok&error=expired\r\nSet-Cookie: a=b"
+
+    started = _browser().post("/api/auth/google/start", data={"invite": hostile})
+
+    assert _fragment(started) == {"error": "not_configured", "invite": hostile}
+    assert "a=b" not in started.headers.get("set-cookie", "")
 
 
 def test_sign_in_without_a_configured_provider_says_so(

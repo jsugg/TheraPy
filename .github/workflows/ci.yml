@@ -12,11 +12,23 @@ concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
+env:
+  # Both halves of `make test-dom`.
+  DOM_MARKERS: dom and not ac1_native_campaign and not real_device
+  TEST_MODELS: |
+    ~/.cache/huggingface/hub
+    ~/.cache/pipecat/kokoro-onnx
+    ~/.cache/therapy/test-embeddings
+    ~/nltk_data
+
 jobs:
   static:
     name: Docs, lint, and types
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
     outputs:
       run_tests: ${{ steps.changes.outputs.run_tests }}
     steps:
@@ -46,13 +58,34 @@ jobs:
       - name: Verify CI sharding and coverage gates
         run: uv run --locked python -m pytest tests/suites/meta/test_ci_sharding.py -p no:cacheprovider -q
 
+      # A pull request tests its merge with main, so merging it onto an unmoved
+      # main gives a tree that already passed. Only runs of this repository count:
+      # a fork can upload an artifact with any name.
+      - name: Look for a passing run of this tree
+        id: passed
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          artifact="ci-passed-$(git rev-parse 'HEAD^{tree}')"
+          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=${artifact}&per_page=100" \
+            | uv run --locked python tests/scripts/ci_shard_tests.py passing-run \
+              --artifact "${artifact}" \
+              --github-output "${GITHUB_OUTPUT}"
+
       - name: Detect changed paths
         id: changes
         env:
+          PASSED_RUN_ID: ${{ steps.passed.outputs.run_id }}
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
+          if [ -n "${PASSED_RUN_ID}" ]; then
+            echo "ci-changes: run_tests=false (run ${PASSED_RUN_ID} passed this tree)"
+            echo "run_tests=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
           if [ "${EVENT_NAME}" = "pull_request" ]; then
             BASE_SHA="${PR_BASE_SHA}"
             DIFF_MODE="three-dot"
@@ -67,6 +100,26 @@ jobs:
             --base "${BASE_SHA}" \
             --diff-mode "${DIFF_MODE}" \
             --github-output "${GITHUB_OUTPUT}"
+
+      # Pull requests start from main's timings, so main keeps the ones it did not measure.
+      - name: Fetch the timings of the passing run
+        if: steps.passed.outputs.run_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ci-passed-*
+          merge-multiple: true
+          run-id: ${{ steps.passed.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: .local/ci-timings
+
+      - name: Save the timings of the passing run
+        if: steps.passed.outputs.run_id != ''
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: .local/ci-timings/node-timings.json
+          key: ci-test-timings-v1-${{ github.ref_name }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Install native collection libraries
         if: steps.changes.outputs.run_tests == 'true'
@@ -94,6 +147,36 @@ jobs:
             --out-dir .local/ci-plan \
             --timings .local/ci-timings/node-timings.json \
             tests/suites/unit tests/suites/integration
+
+      - name: Plan the browser test shards
+        if: steps.changes.outputs.run_tests == 'true'
+        run: |
+          uv run --locked python tests/scripts/ci_shard_tests.py plan-all \
+            --shards 9 \
+            --out-dir .local/ci-plan/dom \
+            --timings .local/ci-timings/node-timings.json \
+            -- tests/suites/dom -m "${DOM_MARKERS}"
+
+      # Downloaded once, checked, and kept for every shard. Main runs this too, so that a new
+      # pull request finds the models there.
+      - name: Look for the test models
+        id: models
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ env.TEST_MODELS }}
+          key: test-models-${{ hashFiles('tests/scripts/fetch_test_models.py') }}
+          lookup-only: true
+
+      - name: Fetch the test models
+        if: steps.models.outputs.cache-hit != 'true'
+        run: uv run --locked python tests/scripts/fetch_test_models.py
+
+      - name: Save the test models
+        if: steps.models.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ env.TEST_MODELS }}
+          key: test-models-${{ hashFiles('tests/scripts/fetch_test_models.py') }}
 
       - name: Upload shard plan
         if: steps.changes.outputs.run_tests == 'true'
@@ -140,11 +223,18 @@ jobs:
           name: ci-plan
           path: .local/ci-plan
 
+      - name: Restore the test models
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ env.TEST_MODELS }}
+          key: test-models-${{ hashFiles('tests/scripts/fetch_test_models.py') }}
+          fail-on-cache-miss: true
+
       - name: Run shard ${{ matrix.shard }}/8 with sysmon coverage and disk telemetry
         env:
           THERAPY_DATA_DIR: ${{ runner.temp }}/therapy-data
-          # A fresh runner downloads the pinned model weights during the run.
-          THERAPY_TESTS_ALLOW_NETWORK: "1"
+          # The hub otherwise asks its server for a newer model at every load.
+          HF_HUB_OFFLINE: "1"
           COVERAGE_CORE: sysmon
           COVERAGE_FILE: .local/ci-shards/coverage.shard-${{ matrix.shard }}
         run: |
@@ -170,38 +260,115 @@ jobs:
           name: ci-shard-${{ matrix.shard }}
           path: .local/ci-shards/
           include-hidden-files: true
+          overwrite: true
+          retention-days: 7
+
+  dom:
+    name: Browser tests (shard ${{ matrix.shard }}/9)
+    needs: [static]
+    if: needs.static.outputs.run_tests == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          version: "0.13.9"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Sync locked dependencies
+        run: uv sync --locked
+
+      # Firefox starts no AudioContext on a machine without an audio output.
+      - name: Install browsers and a silent audio output
+        run: |
+          uv run --locked playwright install --with-deps chromium firefox webkit
+          sudo apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink
+
+      - name: Download shard plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-plan
+          path: .local/ci-plan
+
+      # Some start the whole server, which loads its models.
+      - name: Restore the test models
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ env.TEST_MODELS }}
+          key: test-models-${{ hashFiles('tests/scripts/fetch_test_models.py') }}
+          fail-on-cache-miss: true
+
+      # One test at a time. A second one starves the audio thread of a hosted runner, and the
+      # page then keeps the recording back instead of sending it.
+      - name: Run browser shard ${{ matrix.shard }}/9
+        env:
+          MANIFEST: .local/ci-plan/dom/manifest-${{ matrix.shard }}.json
+          HF_HUB_OFFLINE: "1"
+        run: |
+          # Lets the browser give its audio threads the priority they have on a real device.
+          sudo prlimit --pid $$ --rtprio=99 --nice=40
+          uv run --locked python tests/scripts/ci_shard_tests.py run \
+            --interval-s 600 \
+            --manifest-files "${MANIFEST}" \
+            --rerun-voided .local/ci-shards/shard-report-${{ matrix.shard }}.json \
+            -- uv run --locked python -m pytest \
+              -m "${DOM_MARKERS}" \
+              --ci-shard-file="${MANIFEST}" \
+              --ci-shard-report=.local/ci-shards/shard-report-${{ matrix.shard }}.json \
+              --junitxml=.local/ci-shards/junit-${{ matrix.shard }}.xml \
+              --tb=short \
+              --durations=25 \
+              -p no:cacheprovider
+
+      - name: Upload browser shard ${{ matrix.shard }} evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-dom-${{ matrix.shard }}
+          path: .local/ci-shards/
+          overwrite: true
           retention-days: 7
 
   quality:
     name: Lint, types, and tests
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    needs: [static, test]
+    needs: [static, test, dom]
     if: always()
     steps:
       - name: Require static and required test shards to succeed
         env:
           STATIC_RESULT: ${{ needs.static.result }}
           TEST_RESULT: ${{ needs.test.result }}
+          DOM_RESULT: ${{ needs.dom.result }}
           RUN_TESTS: ${{ needs.static.outputs.run_tests }}
         run: |
-          echo "static=${STATIC_RESULT} test=${TEST_RESULT} run_tests=${RUN_TESTS}"
+          echo "static=${STATIC_RESULT} test=${TEST_RESULT} dom=${DOM_RESULT} run_tests=${RUN_TESTS}"
           if [ "${STATIC_RESULT}" != "success" ]; then
             echo "Failing combined gate because static did not succeed." >&2
             exit 1
           fi
-          if [ "${RUN_TESTS}" = "false" ]; then
-            if [ "${TEST_RESULT}" != "skipped" ]; then
-              echo "Failing combined gate: docs-only run expected test=skipped, got ${TEST_RESULT}." >&2
+          case "${RUN_TESTS}" in
+            false) expected="skipped" ;;
+            true) expected="success" ;;
+            *)
+              echo "Failing combined gate: unexpected run_tests=${RUN_TESTS}." >&2
               exit 1
-            fi
-          elif [ "${RUN_TESTS}" = "true" ]; then
-            if [ "${TEST_RESULT}" != "success" ]; then
-              echo "Failing combined gate because test shards did not succeed." >&2
-              exit 1
-            fi
-          else
-            echo "Failing combined gate: unexpected run_tests=${RUN_TESTS}." >&2
+              ;;
+          esac
+          if [ "${TEST_RESULT}" != "${expected}" ] || [ "${DOM_RESULT}" != "${expected}" ]; then
+            echo "Failing combined gate: expected test and dom to be ${expected}." >&2
             exit 1
           fi
 
@@ -244,6 +411,13 @@ jobs:
           pattern: ci-shard-*
           path: .local/ci-artifacts
 
+      - name: Download browser shard artifacts
+        if: needs.static.outputs.run_tests == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ci-dom-*
+          path: .local/ci-dom
+
       - name: Verify shard completeness and enforce coverage floor
         if: needs.static.outputs.run_tests == 'true'
         run: |
@@ -255,6 +429,17 @@ jobs:
             --cov-xml coverage.xml \
             --write-timings .local/ci-timings/node-timings.json \
             tests/suites/unit tests/suites/integration
+
+      - name: Verify browser shard completeness
+        if: needs.static.outputs.run_tests == 'true'
+        run: |
+          uv run --locked python tests/scripts/ci_shard_tests.py aggregate \
+            --shards 9 \
+            --no-coverage \
+            --artifacts-dir .local/ci-dom \
+            --expected-plan .local/ci-plan/dom/expected-nodeids.json \
+            --write-timings .local/ci-timings/node-timings.json \
+            -- tests/suites/dom -m "${DOM_MARKERS}"
 
       - name: Save updated test timings cache
         if: needs.static.outputs.run_tests == 'true'
@@ -271,3 +456,17 @@ jobs:
           name: coverage-xml
           path: coverage.xml
           retention-days: 7
+
+      - name: Name the tested tree
+        id: tree
+        if: needs.static.outputs.run_tests == 'true'
+        run: echo "sha=$(git rev-parse 'HEAD^{tree}')" >> "${GITHUB_OUTPUT}"
+
+      - name: Record that this tree passed
+        if: needs.static.outputs.run_tests == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-passed-${{ steps.tree.outputs.sha }}
+          path: .local/ci-timings/node-timings.json
+          if-no-files-found: error
+          retention-days: 30

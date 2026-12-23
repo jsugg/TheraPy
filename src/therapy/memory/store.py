@@ -712,7 +712,8 @@ _SESSION_TURNS_BY_INSERTION = _SESSION_TURNS_PROJECTION + "ORDER BY id ASC"
 _SESSION_PRESENTATION_WITH_RETRY = """
     SELECT turns.id, turns.session_id, turns.ts, turns.role, turns.modality,
            turns.language, turns.text, turns.audio_path, turns.peaks, turns.client_turn_id,
-           turns.presentation_seq, retryable.id AS retry_user_turn_id, turns.covered_by_reply
+           turns.presentation_seq, retryable.id AS retry_user_turn_id, turns.covered_by_reply,
+           turns.answers_turn_id
     FROM turns LEFT JOIN turns AS retryable
       ON retryable.session_id = ? AND retryable.reconnect_failure_turn = turns.id
     WHERE turns.session_id = ?

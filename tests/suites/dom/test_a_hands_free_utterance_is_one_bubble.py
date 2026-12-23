@@ -354,13 +354,66 @@ def test_a_reply_drawn_late_parts_the_utterances_it_sits_between(app: AppHarness
     assert lengths == [_label(len(voice.pcm[turn]) / 32_000) for turn in (first, second)]
 
 
+def _own_bubbles(voice: Voice, turns: list[str], replies: list[str]) -> None:
+    """Each message with its own words and length, then the replies, on screen in stored order."""
+    page = voice.app.page
+    assert _shown(page) == [*WORDS[:len(turns)], *replies]
+    assert page.locator("#chat .msg.user:visible .voice-duration").all_text_contents() == [
+        _label(len(voice.pcm[turn]) / 32_000) for turn in turns
+    ]
+
+
+@pytest.mark.parametrize("away", [False, True], ids=["live", "reply-while-away"])
+@pytest.mark.parametrize("words", ["after-the-reply", "before-the-reply"])
+def test_speech_a_reply_left_out_is_a_message_of_its_own(
+    app: AppHarness, backend: Backend, words: str, away: bool
+) -> None:
+    """The second message is said while the first still waits for its reply, which answers the
+    first alone. Reddening values: the second hidden while its words are awaited, or its words
+    and length added to the first message, above a reply that never heard them."""
+    voice = _go_hands_free(app, backend)
+    _say(app, CLIPS[0])
+    [first] = voice.released(1)
+    voice.accept(first)
+    _say(app, CLIPS[1])
+    voice.recognize(first, WORDS[0])
+    _, second = voice.released(2)
+    voice.accept(second)
+    if words == "before-the-reply":
+        voice.recognize(second, WORDS[1])
+        app.page.wait_for_timeout(300)
+        assert _shown(app.page) == [" ".join(WORDS[:2])]
+    reply = voice.reply([first], "Tell me more.")
+    if away:
+        _reconnect(app, backend)
+    else:
+        app.receive(reply)
+    expect(app.page.locator("#chat .msg.assistant:visible")).to_have_count(1)
+    if words == "after-the-reply":
+        expect(app.page.locator("#chat .msg.user:visible")).to_have_count(2)
+        waiting = app.page.locator("#chat .msg.user:visible").last
+        expect(waiting).to_have_attribute("data-client-turn-id", second)
+        expect(waiting.locator(".voice-status-dots")).to_be_visible()
+        expect(app.page.locator("#chat .msg.user:visible").first.locator(".voice-status-dots")).to_have_count(0)
+        _fits(app.page)
+        voice.recognize(second, WORDS[1])
+    app.page.wait_for_timeout(300)
+    _own_bubbles(voice, [first, second], ["Tell me more."])
+    voice.answer([second], "And then?")
+    app.page.wait_for_timeout(300)
+    _own_bubbles(voice, [first, second], ["Tell me more.", "And then?"])
+    _reload(app, backend)
+    expect(app.page.locator("#chat .msg.assistant:visible")).to_have_count(2)
+    _own_bubbles(voice, [first, second], ["Tell me more.", "And then?"])
+
+
 def test_words_that_come_out_of_order_still_play_in_order(app: AppHarness, backend: Backend) -> None:
     """Reddening value: the third part joined ahead of the second, whose words come last."""
     voice = _go_hands_free(app, backend)
     for count, clip in enumerate(CLIPS, 1):
         _say(app, clip)
-        voice.accept(voice.released(count)[-1])
-    turns = voice.released(3)
+        voice.accept(voice.released(count)[count - 1])
+    turns = voice.released(3)[:3]
     first, second, third = (voice.hear(turn, words) for turn, words in zip(turns, WORDS, strict=True))
     for message in (first, third, second):
         app.receive(message)

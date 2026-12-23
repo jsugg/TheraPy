@@ -698,6 +698,7 @@
   function showLock() {
     stopHeartbeat();
     cover();
+    document.querySelector("[data-gate-leaving]")?.remove();
     cancelOnboarding();
     if (document.getElementById("therapy-lock")) return;
     afterUnlock = null;

@@ -19,8 +19,9 @@ from tests.suites.dom.harness import AppHarness
 from tests.suites.dom.test_a_message_finished_as_its_channel_opens_stays_in_its_conversation import (  # noqa: F401
     client as client,
 )
+from tests.suites.dom.voice_capture_observer import wait_until_heard
 
-pytestmark = pytest.mark.dom
+pytestmark = [pytest.mark.dom, pytest.mark.usefixtures("speaking_microphone")]
 
 _NAMED = "named-by-the-channel"
 _CARDS = "[data-voice-unsent], [data-voice-kept-for], [data-voice-kept-publication]"
@@ -63,6 +64,7 @@ def _released_while_connecting(app: AppHarness) -> None:
     app.drive("connecting")
     n2._pointer(app, "pointerdown")  # pyright: ignore[reportPrivateUsage]
     app.page.wait_for_function(n2._QUEUED, arg="begin", timeout=8000)  # pyright: ignore[reportPrivateUsage]
+    wait_until_heard(app)
     app.page.wait_for_timeout(300)
     n2._pointer(app, "pointerup")  # pyright: ignore[reportPrivateUsage]
     app.page.wait_for_function("() => hasNativeReleasedTurn()", timeout=8000)
@@ -250,6 +252,7 @@ def test_an_open_conversation_keeps_the_pending_bubble_from_release_through_tran
     app.drive("connecting")
     n2._pointer(app, "pointerdown")  # pyright: ignore[reportPrivateUsage]
     app.page.wait_for_function(n2._QUEUED, arg="begin", timeout=8000)  # pyright: ignore[reportPrivateUsage]
+    wait_until_heard(app)
     app.page.wait_for_timeout(300)
     n2._pointer(app, "pointerup")  # pyright: ignore[reportPrivateUsage]
     app.page.wait_for_function("() => hasNativeReleasedTurn()", timeout=8000)

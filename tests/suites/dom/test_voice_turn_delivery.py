@@ -23,8 +23,13 @@ import pytest
 
 from tests.suites.dom.harness import AppHarness
 from tests.suites.dom.ramp_microphone import open_ramp_microphone, play
+from tests.suites.dom.test_capture_graph_failure_recovery import (
+    _retained_drafts,  # pyright: ignore[reportPrivateUsage]
+    _spy_on_retained_drafts,  # pyright: ignore[reportPrivateUsage]
+)
+from tests.suites.dom.voice_capture_observer import wait_until_heard
 
-pytestmark = pytest.mark.dom
+pytestmark = [pytest.mark.dom, pytest.mark.usefixtures("speaking_microphone")]
 
 PENDING_BUBBLES = ".msg.user[data-voice-pending]:not([data-voice-transcribing])"
 
@@ -77,6 +82,7 @@ def _hold_a_turn_into_the_void(app: AppHarness) -> None:
     """Hold, speak, lift — against a channel that never opened."""
     _press(app)
     _wait_queued_phase(app, "begin")
+    wait_until_heard(app)
     app.page.wait_for_timeout(300)  # the message the owner is entrusting to us
     _lift(app)
     _wait_queued_phase(app, "end")
@@ -274,6 +280,7 @@ def test_the_native_recorder_keeps_the_next_turn_after_reconnect(
     _hold_a_turn_into_the_void(app)
     assert app.page.evaluate("() => captureGraph?.kind") == "mstp"
     app.page.evaluate("() => { window.__retiringSource = captureSource; }")
+    _spy_on_retained_drafts(app)
     app.page.wait_for_function("() => window.__rtc.peers.length >= 2", timeout=4000)
     app.await_connection_attempt()
     app.drive("connected")
@@ -299,6 +306,8 @@ def test_the_native_recorder_keeps_the_next_turn_after_reconnect(
         "() => !!captureSource && captureSource !== window.__retiringSource",
         timeout=8000,
     )
+    # A press within some 30 ms of the swap finds a block with no sound and is posted later.
+    app.page.wait_for_timeout(300)
     _press(app)
     _wait_queued_phase(app, "begin")
     second_producer = app.page.evaluate("() => captureGraph?.kind")
@@ -316,5 +325,5 @@ def test_the_native_recorder_keeps_the_next_turn_after_reconnect(
         and m.get("phase") == "chunk"
         and m.get("pcm")
         for m in app.sent()
-    )
+    ), [(draft["id"], draft["disposition"], draft["reason"]) for draft in _retained_drafts(app)]
     assert second_producer == "mstp", f"the next turn used {second_producer}"

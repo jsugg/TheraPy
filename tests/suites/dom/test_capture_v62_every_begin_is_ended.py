@@ -223,7 +223,7 @@ def test_a_press_before_the_microphone_opens_ends_its_opening(v62_app: AppHarnes
     v62_app.reopen()
     v62_app.begin_conversation()
     v62_app.page.wait_for_function(
-        """() => window.__micRequests > 0 && window.__rtc.latest() !== null
+        """() => window.__rtc.latest() !== null
             && document.getElementById('controls').hidden === false""",
         timeout=8_000,
     )
@@ -231,9 +231,12 @@ def test_a_press_before_the_microphone_opens_ends_its_opening(v62_app: AppHarnes
         """() => document.getElementById("mic").dispatchEvent(new PointerEvent("pointerdown", {
             pointerId: 1, isPrimary: true, button: 0, buttons: 1, clientY: 200, bubbles: true}))"""
     )
-    v62_app.page.wait_for_function(_HELD, timeout=8_000)
+    # The press asks for the microphone and waits for it.
+    v62_app.page.wait_for_function(
+        "() => window.__micRequests > 0 && captureGraph?.ledger?.waitingForMicrophone", timeout=8_000
+    )
     v62_app.page.evaluate("() => window.__releaseMicrophone()")
-    v62_app.page.wait_for_function("() => captureSource !== null", timeout=8_000)
+    v62_app.page.wait_for_function(_HELD, timeout=8_000)
     _speak(v62_app)
     v62_app.page.evaluate(
         """() => document.getElementById("mic").dispatchEvent(new PointerEvent("pointerup", {
