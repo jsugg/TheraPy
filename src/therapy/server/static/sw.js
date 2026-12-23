@@ -303,8 +303,8 @@ self.addEventListener("fetch", (e) => {
       const home = await installedHome();
       if (home) return home;
     }
-    // Both stylesheets block the first frame. Installation already verified this release's bytes.
-    if (alias && (assetPath === "/styles.css" || assetPath === "/ui/tokens.css")) {
+    // This release's files never change and installation verified their bytes: no server is needed for them.
+    if (alias) {
       const installed = await caches.open(CACHE).then((cache) => cache.match(assetPath)).catch(() => null);
       if (matchesManifest(installed)) return installed;
     }
