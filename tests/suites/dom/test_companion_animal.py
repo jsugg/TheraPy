@@ -48,9 +48,9 @@ pytestmark = pytest.mark.dom
 
 ROW = '.sheet.show button.opt[data-id="companion-animal"]'
 COPY = {
-    "en": ("Companion portraits", "Cats", "Dogs", "Show Luna and Nico as cats or dogs. Cats by default."),
-    "es": ("Retratos de Luna y Nico", "Gatos", "Perros", "Muestra a Luna y Nico como gatos o perros. Gatos por defecto."),
-    "pt": ("Retratos de Luna e Nico", "Gatos", "Cachorros", "Mostra Luna e Nico como gatos ou cachorros. Gatos por padrão."),
+    "en": ("Your companion", "Cats", "Dogs"),
+    "es": ("Tu compañía", "Gatos", "Perros"),
+    "pt": ("Sua companhia", "Gatos", "Cachorros"),
 }
 CAT, DOG = (255, 0, 255), (0, 255, 0)
 # Each portrait with the element it has to stay inside.
@@ -182,7 +182,7 @@ def test_choosing_dogs_changes_every_portrait_at_once_and_is_remembered(app: App
     _mock_local_date(app, month_zero_based=6, day=15)
     app.page.evaluate("lang => localStorage.setItem('uiLanguage', lang)", locale)
     page = _reopen_settled(app)
-    label, cats, dogs, description = COPY[locale]
+    label, cats, dogs = COPY[locale]
     worn = """() => {
         for (const change of document.getAnimations()) if (change instanceof CSSTransition) change.finish();
         const text = id => document.getElementById(id).textContent;
@@ -198,6 +198,7 @@ def test_choosing_dogs_changes_every_portrait_at_once_and_is_remembered(app: App
     row = page.locator(ROW)
     expect(row.locator(".ot")).to_have_text(label)
     expect(row.locator(".ov")).to_have_text(cats)
+    expect(row.locator(".od")).to_have_count(0)
     if not os.getenv("THERAPY_DOM_CAPTURE_V61"):
         assert row.evaluate("el => el.closest('.opt-group')?.dataset.group") == "App"
     for width in VIEWPORT_WIDTHS:
@@ -207,7 +208,8 @@ def test_choosing_dogs_changes_every_portrait_at_once_and_is_remembered(app: App
     row.click()
     sheet = page.locator(".sheet.show")
     expect(sheet.locator("#sheet-title")).to_have_text(label)
-    expect(sheet.get_by_text(description, exact=True)).to_be_visible()
+    expect(sheet.locator(".sub")).to_be_hidden()
+    expect(sheet.locator(".od")).to_have_count(0)
     expect(sheet.locator(".opt:not(.ghost) .ot")).to_have_text([cats, dogs])
     expect(sheet.locator('[data-id="cats"]')).to_have_attribute("aria-checked", "true")
     expect(sheet.locator('[data-id="dogs"]')).to_have_attribute("aria-checked", "false")
