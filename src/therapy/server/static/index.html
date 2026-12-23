@@ -248,6 +248,11 @@
     </symbol>
   </svg>
 
+  <script>
+    try {
+      if (localStorage.getItem("companionAnimal") === "dogs") document.documentElement.dataset.awaitingDogs = "true";
+    } catch { /* Storage can be unavailable. */ }
+  </script>
   <link rel="stylesheet" href="/ui/tokens.css">
   <link rel="stylesheet" href="/styles.css">
   <div class="app-shell">

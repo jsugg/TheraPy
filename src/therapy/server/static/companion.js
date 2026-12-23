@@ -54,6 +54,9 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   // Resolve retired ids in saved preferences and conversation history.
   const AVATAR_ALIASES = Object.freeze({ rowan: "nico", alder: "nico" });
   const SEASONAL_PORTRAITS_KEY = "seasonalPortraits";
+  const COMPANION_ANIMAL_KEY = "companionAnimal"; // index.html reads it too
+  // Any other pack keeps its own pictures.
+  const PACKS_WITH_DOGS = Object.freeze(["luna", "nico"]);
   const root = document.documentElement;
   const callbacks = {
     onHoldStart: null,
@@ -132,6 +135,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     isHolidayWindow,
     seasonalPortraitsEnabled,
     setSeasonalPortraits,
+    companionAnimal,
+    setCompanionAnimal,
     displayName: () => state.manifest.name,
     selectAvatar,
     decorateAssistant,
@@ -165,6 +170,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   defineCallback("onMicMode");
   defineCallback("onReplySilenced");
   window.Companion = api;
+  replaceStaticCats();
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", () => { init(); }, { once: true });
@@ -316,21 +322,42 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     return isHolidayWindow() && seasonalPortraitsEnabled();
   }
 
-  function standardPortraitUrl(id, variant) {
-    return avatarUrl(id, variant === "small" ? "portrait-sm.webp" : "portrait.webp");
+  function companionAnimal() {
+    return storageGet(COMPANION_ANIMAL_KEY) === "dogs" ? "dogs" : "cats";
+  }
+
+  function standardPortraitUrl(id, variant, season = "") {
+    const size = variant === "small" ? "-sm" : "";
+    const animal = companionAnimal() === "dogs" && PACKS_WITH_DOGS.includes(id) ? "-dog" : "";
+    return avatarUrl(id, `portrait${size}${animal}${season}.webp`);
   }
 
   function portraitUrl(id, variant) {
-    if (!holidayPortraitsActive()) return standardPortraitUrl(id, variant);
-    return avatarUrl(
-      id,
-      variant === "small" ? "portrait-sm-holiday.webp" : "portrait-holiday.webp",
-    );
+    return standardPortraitUrl(id, variant, holidayPortraitsActive() ? "-holiday" : "");
   }
 
   function setSeasonalPortraits(enabled) {
     storageSet(SEASONAL_PORTRAITS_KEY, enabled ? "on" : "off");
     refreshSeasonalPortraits();
+  }
+
+  function setCompanionAnimal(animal) {
+    storageSet(COMPANION_ANIMAL_KEY, animal);
+    refreshSeasonalPortraits();
+  }
+
+  // index.html comes with cats, hidden from someone who chose dogs. An image shows its
+  // old picture until the new one has loaded, so the cats go before the dogs are asked for.
+  function replaceStaticCats() {
+    if (!root.dataset.awaitingDogs) return;
+    for (const id of ["avatar", "avatar-chip", "focus-avatar"]) {
+      byId(id)?.removeAttribute("srcset");
+      byId(id)?.removeAttribute("src");
+    }
+    queueMicrotask(() => {
+      updatePortrait();
+      delete root.dataset.awaitingDogs;
+    });
   }
 
   function refreshSeasonalPortraits() {

@@ -9501,6 +9501,12 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       value: I18n.t(voiceDebugOn() ? "soundOn" : "soundOff"),
       group: app,
     },
+    {
+      id: "companion-animal",
+      label: I18n.t("companionAnimal"),
+      value: I18n.t(window.Companion?.companionAnimal?.() === "dogs" ? "companionDogs" : "companionCats"),
+      group: app,
+    },
     ...(window.Companion?.isHolidayWindow?.() ? [{
       id: "seasonal-portraits",
       label: I18n.t("seasonalPortraits"),
@@ -9590,6 +9596,10 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
   if (choice === "sound") { await launch("sound", openRecordingSoundSheet, { isSubSheet: true }); return; }
   if (choice === "haptic") { await launch("haptic", openRecordingHapticSheet, { isSubSheet: true }); return; }
   if (choice === "debug") { await launch("debug", openDebugNoticesSheet, { isSubSheet: true }); return; }
+  if (choice === "companion-animal") {
+    await launch("companion-animal", openCompanionAnimalSheet, { isSubSheet: true });
+    return;
+  }
   if (choice === "seasonal-portraits") {
     await launch("seasonal-portraits", openSeasonalPortraitsSheet, { isSubSheet: true });
     return;
@@ -9707,6 +9717,22 @@ async function openDebugNoticesSheet() {
     cancelLabel: I18n.t("cancel"),
   });
   if (outcome === "selected" && choice !== null) setVoiceDebugNotices(choice === "on");
+  return outcome;
+}
+
+async function openCompanionAnimalSheet() {
+  if (!window.Companion?.setCompanionAnimal) return "cancel";
+  const animal = window.Companion.companionAnimal();
+  const { choice, outcome } = await openMoreSubSheet({
+    title: I18n.t("companionAnimal"),
+    subtitle: I18n.t("companionAnimalDesc"),
+    options: [
+      { id: "cats", label: I18n.t("companionCats"), selected: animal === "cats" },
+      { id: "dogs", label: I18n.t("companionDogs"), selected: animal === "dogs" },
+    ],
+    cancelLabel: I18n.t("cancel"),
+  });
+  if (outcome === "selected" && choice !== null) window.Companion.setCompanionAnimal(choice);
   return outcome;
 }
 
