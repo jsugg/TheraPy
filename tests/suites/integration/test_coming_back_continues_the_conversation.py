@@ -8,12 +8,13 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import time
+from collections.abc import Mapping
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import httpx
 import pytest
-from fastapi import HTTPException
 from pipecat.frames.frames import Frame, LLMContextFrame
 from pipecat.processors.frame_processor import FrameDirection
 
@@ -128,7 +129,7 @@ def test_a_conversation_the_person_ended_is_never_reopened_by_itself(
     back = client.get("/api/resumable?arrival=1").json()
 
     assert back["session_id"] is None
-    assert back["open"] is None
+    assert back.get("open") is None
 
 
 def test_ending_a_conversation_the_server_had_already_closed_keeps_it_closed(
@@ -142,19 +143,31 @@ def test_ending_a_conversation_the_server_had_already_closed_keeps_it_closed(
     back = client.get("/api/resumable?arrival=1").json()
 
     assert back["session_id"] is None
-    assert back["open"] is None
+    assert back.get("open") is None
+
+
+async def _post_hang_up(rig: Rig, query: Mapping[str, str]) -> httpx.Response:
+    app_module.app.dependency_overrides[app_module.get_voice_gateway] = lambda: rig.dispatcher
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app_module.app), base_url="http://testserver"
+        ) as page:
+            return await page.post("/api/voice/disconnect", params=query)
+    finally:
+        app_module.app.dependency_overrides.pop(app_module.get_voice_gateway, None)
 
 
 def _hang_up(data_dir: Path, session_id: str, ended: bool | None) -> None:
-    """The page's own hang-up over the route, then the server's closing."""
+    """The page's own hang-up over the wire, then the server's closing."""
 
     async def scenario() -> None:
         async with hosted_workers(data_dir, grace_s=0.05) as rig:
             conversation = await rig.live("page", session=session_id)
-            answer = await app_module.disconnect_voice(
-                gateway=rig.dispatcher, pc_id=conversation.connection.pc_id, ended=ended
-            )
-            assert answer == {"disconnected": True}
+            query = {"pc_id": conversation.connection.pc_id}
+            if ended is not None:
+                query["ended"] = str(ended).lower()
+            answer = await _post_hang_up(rig, query)
+            assert answer.json() == {"disconnected": True}
             await until(lambda: _closed(rig.store, session_id), "the server closed it")
 
     asyncio.run(scenario())
@@ -174,21 +187,22 @@ def test_a_live_conversation_comes_back_unless_the_person_ended_it(
     back = client.get("/api/resumable?arrival=1").json()
 
     assert back["session_id"] == (session_id if comes_back else None)
-    assert back["open"] is None
+    assert back.get("open") is None
 
 
 def test_a_live_conversation_ended_before_the_server_closed_it_is_not_reopened_meanwhile(
-    data_dir: Path, client: HttpTestClient
+    data_dir: Path, gateway_client: tuple[HttpTestClient, FakeVoiceGateway]
 ) -> None:
+    client, _ = gateway_client
     store = MemoryStore(data_dir)
     session_id = _said_something(store)
-    store.record_ended_by_person(session_id)
+    client.post(f"/api/voice/disconnect?pc_id=peer-1&ended=true&session={session_id}")
 
     back = client.get("/api/resumable?arrival=1").json()
 
     assert not _closed(store, session_id)
     assert back["session_id"] is None
-    assert back["open"] is None
+    assert back.get("open") is None
 
 
 def test_ending_a_conversation_whose_peer_is_already_gone_still_ends_it(
@@ -206,57 +220,129 @@ def test_ending_a_conversation_whose_peer_is_already_gone_still_ends_it(
     assert store.resume_candidate(resume_window_secs()) is None
 
 
-def _refuse_the_write(monkeypatch: pytest.MonkeyPatch) -> None:
-    def refuse(self: MemoryStore, session_id: str) -> None:
-        del self, session_id
-        raise sqlite3.OperationalError("disk I/O error")
-
-    monkeypatch.setattr(MemoryStore, "record_ended_by_person", refuse)
+def _refuse_the_write(store: MemoryStore) -> None:
+    with closing(sqlite3.connect(store.db_path)) as writer, writer:
+        writer.execute(
+            """CREATE TRIGGER refuse BEFORE INSERT ON account_preferences
+            BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END"""
+        )
 
 
 def test_ending_says_so_when_it_could_not_be_stored(
-    data_dir: Path, client: HttpTestClient, monkeypatch: pytest.MonkeyPatch
+    data_dir: Path, client: HttpTestClient
 ) -> None:
-    session_id = _said_something(MemoryStore(data_dir))
-    _refuse_the_write(monkeypatch)
+    store = MemoryStore(data_dir)
+    session_id = _said_something(store)
+    _refuse_the_write(store)
 
     assert client.post(f"/api/sessions/{session_id}/finalize").status_code == 500
 
 
 def test_ending_a_live_conversation_says_so_and_leaves_it_when_it_could_not_be_stored(
-    data_dir: Path, monkeypatch: pytest.MonkeyPatch
+    data_dir: Path,
 ) -> None:
-    session_id = _said_something(MemoryStore(data_dir))
-    _refuse_the_write(monkeypatch)
+    store = MemoryStore(data_dir)
+    session_id = _said_something(store)
+    _refuse_the_write(store)
 
     async def scenario() -> None:
         async with hosted_workers(data_dir, grace_s=0.05) as rig:
             pc_id = (await rig.live("page", session=session_id)).connection.pc_id
-            with pytest.raises(HTTPException) as refused:
-                await app_module.disconnect_voice(gateway=rig.dispatcher, pc_id=pc_id, ended=True)
-            assert refused.value.status_code == 500
+            refused = await _post_hang_up(rig, {"pc_id": pc_id, "ended": "true"})
+            assert refused.status_code == 500, "the person is told it ended"
             assert state_of(rig, pc_id) == "live"
 
     asyncio.run(scenario())
 
 
-def test_a_new_conversation_ends_only_the_one_being_left(
+def _new_conversation(client: HttpTestClient, left: str | None = None) -> None:
+    query = f"&left={left}" if left else ""
+    answer = client.post(
+        f"/api/offer?new_session=1{query}", json={"sdp": "offer-sdp", "type": "offer"}
+    )
+    assert answer.status_code == 200
+
+
+def _shown_on_return(client: HttpTestClient) -> object:
+    back = client.get("/api/resumable?arrival=1").json()
+    return back["session_id"] or back.get("open")
+
+
+@pytest.mark.parametrize("names_what_it_left", [True, False], ids=["this-page", "an-older-page"])
+def test_new_then_leaving_without_a_word_shows_the_start_screen(
+    data_dir: Path, gateway_client: tuple[HttpTestClient, FakeVoiceGateway], names_what_it_left: bool
+) -> None:
+    client, _ = gateway_client
+    store = MemoryStore(data_dir)
+    earlier, left = _said_something(store, "Earlier"), _said_something(store, "Being left")
+    _leave(data_dir, earlier)
+    _leave(data_dir, left)
+
+    _new_conversation(client, left if names_what_it_left else None)
+
+    assert _shown_on_return(client) is None
+
+
+def test_new_on_a_second_device_leaves_nothing_older_to_return_to(
+    data_dir: Path, gateway_client: tuple[HttpTestClient, FakeVoiceGateway]
+) -> None:
+    """The first device's conversation is still inside the server's grace when New is tapped."""
+    client, _ = gateway_client
+    store = MemoryStore(data_dir)
+    first_device = _said_something(store)
+
+    _new_conversation(client)
+    assert _shown_on_return(client) is None
+    _leave(data_dir, first_device)
+
+    assert _shown_on_return(client) is None
+
+
+def test_new_then_something_said_continues_the_new_one(
     data_dir: Path, gateway_client: tuple[HttpTestClient, FakeVoiceGateway]
 ) -> None:
     client, _ = gateway_client
     store = MemoryStore(data_dir)
-    earlier = _said_something(store, "Earlier")
-    _leave(data_dir, earlier)
-    left = _said_something(store, "The one being left")
-    _leave(data_dir, left)
-    assert store.resume_candidate(resume_window_secs()) == left
+    _leave(data_dir, _said_something(store, "Earlier"))
+    _new_conversation(client)
+    new = _said_something(store, "Something new")
+    assert _shown_on_return(client) == new
+    _leave(data_dir, new)
 
-    answer = client.post(
-        f"/api/offer?new_session=1&left={left}", json={"sdp": "offer-sdp", "type": "offer"}
-    )
+    assert _shown_on_return(client) == new
 
-    assert answer.status_code == 200
-    assert store.resume_candidate(resume_window_secs()) == earlier
+
+def test_end_then_returning_shows_no_conversation_closed_before_it(
+    data_dir: Path, client: HttpTestClient
+) -> None:
+    store = MemoryStore(data_dir)
+    _leave(data_dir, _said_something(store, "Earlier"))
+    ended = _said_something(store, "Ended")
+    _end(client, store, ended)
+
+    assert _shown_on_return(client) is None
+
+
+def test_ending_an_unsaid_conversation_shows_no_conversation_closed_before_it(
+    data_dir: Path, gateway_client: tuple[HttpTestClient, FakeVoiceGateway]
+) -> None:
+    client, _ = gateway_client
+    _leave(data_dir, _said_something(MemoryStore(data_dir), "Earlier"))
+
+    client.post("/api/voice/disconnect?pc_id=peer-1&ended=true")
+
+    assert _shown_on_return(client) is None
+
+
+def test_ending_one_conversation_keeps_the_one_still_live_on_another_device(
+    data_dir: Path, client: HttpTestClient
+) -> None:
+    store = MemoryStore(data_dir)
+    ended, live_elsewhere = _said_something(store, "Ended"), _said_something(store, "Live elsewhere")
+    _end(client, store, ended)
+    _leave(data_dir, live_elsewhere)
+
+    assert _shown_on_return(client) == live_elsewhere
 
 
 def test_a_conversation_the_person_ended_and_then_continued_comes_back_again(
@@ -295,17 +381,17 @@ def test_erasing_everything_forgets_who_closed_what(data_dir: Path) -> None:
         assert reader.execute("SELECT count(*) FROM account_preferences").fetchone() == (0,)
 
 
-def test_only_recent_closings_are_kept(data_dir: Path) -> None:
+def test_only_recent_closings_are_kept(data_dir: Path, client: HttpTestClient) -> None:
     store = MemoryStore(data_dir)
     old, recent = _said_something(store), _said_something(store)
-    store.record_ended_by_person(old)
+    _end(client, store, old)
     with closing(sqlite3.connect(store.db_path)) as writer, writer:
         two_days_ago = (datetime.now(UTC) - timedelta(days=2)).isoformat(timespec="microseconds")
         writer.execute(
             "UPDATE account_preferences SET value = json_set(value, '$.' || json_quote(?) || '[1]', ?)",
             (old, two_days_ago),
         )
-    store.record_ended_by_person(recent)
+    _end(client, store, recent)
 
     with closing(sqlite3.connect(store.db_path)) as reader:
         [value] = reader.execute("SELECT value FROM account_preferences").fetchone()
