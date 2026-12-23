@@ -845,13 +845,20 @@ function settleDurableAudioTranscript(turnId, sessionId) {
 // carries only some of them, and a bubble is placed against all of them.
 const voiceIntakeOrdinals = new Map();
 
+// The first message that was said after this one. A stored one without a place was typed.
+function laterThan(intake) {
+  return [...chat.querySelectorAll("[data-client-turn-id]")].find((element) => {
+    const { clientTurnId, turnId } = element.dataset;
+    return (voiceIntakeOrdinals.get(clientTurnId) ?? (turnId ? -Infinity : Infinity)) > Number(intake.ordinal);
+  });
+}
+
 function reconcileDurableVoiceIntakeHistory(intakes) {
   for (const intake of intakes) {
     if (typeof intake?.turn_id !== "string") continue;
     voiceIntakeOrdinals.set(intake.turn_id, Number(intake.ordinal));
     if (intake.status !== "processing") conversationReads?.inProgress.delete(intake.turn_id);
   }
-  const ordinals = voiceIntakeOrdinals;
   for (const intake of intakes) {
     if (!observeVoiceIntakeRevision(intake)) continue;
     const turnId = intake.turn_id;
@@ -954,10 +961,7 @@ function reconcileDurableVoiceIntakeHistory(intakes) {
       if (pending.status !== status) {
         settleDurableAudioOutcome(turnId, intake.session_id, status);
       }
-      const later = [...chat.querySelectorAll("[data-client-turn-id]")].find(
-        (element) => (ordinals.get(element.dataset.clientTurnId) ?? Infinity)
-          > Number(intake.ordinal),
-      );
+      const later = laterThan(intake);
       if (later && pending.bubble !== later) later.before(pending.bubble);
       continue;
     }
@@ -986,10 +990,7 @@ function reconcileDurableVoiceIntakeHistory(intakes) {
     scheduleDurableVoiceResolution(
       turnId, pending, intake.accepted_at, intake.age_ms,
     );
-    const later = [...chat.querySelectorAll("[data-client-turn-id]")].find(
-      (element) => (ordinals.get(element.dataset.clientTurnId) ?? Infinity)
-        > Number(intake.ordinal),
-    );
+    const later = laterThan(intake);
     if (later && pending.bubble !== later) later.before(pending.bubble);
   }
 }

@@ -185,3 +185,54 @@ def test_a_reply_that_lands_while_i_have_no_place_is_shown(app: AppHarness, word
     asked = app.page.evaluate("() => window.__reads")
     app.let_attempts_run(30)
     assert app.page.evaluate("() => window.__reads") == asked, "still asking after the answer"
+
+
+@pytest.mark.parametrize("older", ["voice", "text"])
+@pytest.mark.parametrize("server", ["lists-it", "does-not-list-it-yet", "has-its-words"])
+def test_my_waiting_message_stays_below_the_older_ones_when_i_come_back_to_it(
+    app: AppHarness, server: str, older: str,
+) -> None:
+    """I speak, look at another conversation and return while the message is worked on. The older
+    messages were drawn after it, so it stood above them until its words came; a typed one
+    pushed it up again, because it has no place in the server's list of recordings.
+
+    Mutations: leave it where it was drawn before the older ones -> RED; take a stored message
+    without a place for a later one -> RED with older typed messages.
+    """
+    turn_id = _capture_turn(app, session_id="session-durable")
+    app.page.evaluate("""([turn, server, older]) => {
+        const row = {session_id: "session-durable", modality: "voice", language: "en"};
+        const intake = {session_id: "session-durable", revision: 1};
+        const listed = [
+            ...(older === "voice" ? [{...intake, turn_id: "older", ordinal: 1, status: "completed",
+                assistant_turn_id: 52}] : []),
+            ...(server === "does-not-list-it-yet" ? []
+                : [{...intake, turn_id: turn, ordinal: 2, status: "processing"}]),
+        ];
+        api = async (path) => path.includes("another") ? {turns: [], voice_intakes: []} : {
+            turns: [
+                {...row, id: 51, role: "user", modality: older, client_turn_id: "older", text: "Yesterday was long."},
+                {...row, id: 52, role: "assistant", modality: older, text: "It sounds like it."},
+                ...(server === "has-its-words" ? [{...row, id: 53, role: "user", client_turn_id: turn,
+                    has_audio: true, text: "Today was longer."}] : []),
+            ],
+            voice_intakes: listed,
+        };
+    }""", [turn_id, server, older])
+    app.receive({
+        "type": "audio_turn_ack", "turn_id": turn_id, "session_id": "session-durable",
+        "status": "accepted", "acceptance": "durable_audio",
+    })
+    _refuse_every_offer(app, {"full": True}, "() => channel.close()")
+    rows = """() => [...document.querySelectorAll('#chat > .msg')].map(row => row.dataset.turnId ?? 'waiting')"""
+    seen: list[list[str]] = []
+    for session in ("another", "session-durable"):
+        app.page.evaluate(
+            "id => document.dispatchEvent(new CustomEvent('therapy:session-open', {detail: {sessionId: id}}))", session,
+        )
+        app.page.wait_for_function("id => openSessionId === id", arg=session)
+        for _ in range(6):
+            app.let_attempts_run(1)
+            seen.append(app.page.evaluate(rows))
+    assert seen[-1] == ["51", "52", "53" if server == "has-its-words" else "waiting"], seen
+    assert not [row for row in seen if "51" in row and row != seen[-1]], seen

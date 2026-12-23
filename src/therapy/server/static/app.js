@@ -1509,9 +1509,12 @@ async function readConversation(sessionId, {landing = null, again = false} = {})
     const persona = detail.session?.persona || null;
     rememberReadTranscript(sessionId, detail);
     startHistoryPaging(sessionId, detail);
+    // What still waits was drawn first and is newer than what is read.
+    const waiting = [...chat.querySelectorAll(":scope > .msg")];
     for (const turn of detail.turns || []) {
       addMessage(turn.role, turn.text, turn.language, turn, persona);
     }
+    chat.append(...waiting.filter((row) => row.isConnected && !row.dataset.turnId));
     drawQueuedMessagesForOpenSession();
     reconcileDurableVoiceIntakeHistory(detail.voice_intakes || []);
     returnToReadingPlace(place);
