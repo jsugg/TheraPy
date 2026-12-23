@@ -4573,6 +4573,52 @@ for (const [when, lost] of [['before the worker was busy',20],['while the worker
   });
 }
 
+for (const lost of [null,20]) {
+  test(`a press while the worker is still busy takes nothing said before it${lost===null ? '' : ' from a kept message'}`,async t=>{
+    const c=nativeRelay(t),relay=c.attach(1),pcm=rawSignal(260*160),asked=[],waiting=[],published=new Set();
+    let next=0,frames=0;
+    const render=async()=>{
+      if(next===lost&&relay.written[next])next++;
+      const chunk=relay.written[next];
+      if(chunk)next++;
+      await relay.render(chunk ? Float32Array.from(plane(chunk,0)) : zeros(160),
+        chunk ? Float32Array.from(plane(chunk,1)) : zeros(160));
+      frames+=160;
+    };
+    const at=id=>({...mark(id,Math.floor(frames/128)*128),sourceEpoch:relay.sourceEpoch});
+    const gestures=new Map([[10,['arm','A']],[70,['release','A']],[95,['arm','B']],[165,['release','B']]]);
+    for(let i=0;i<260;i++){
+      const read=()=>relay.push(16000,pcm.subarray(i*160,(i+1)*160),i*10000);
+      if(i>=40&&i<100)waiting.push(read);
+      else {
+        for(const late of [...asked.splice(0),...waiting.splice(0)])await late();
+        await read();
+      }
+      await c.advance(10);await render();
+      for(const effect of c.effects)if(effect.type==='publication'&&!published.has(effect.id)){
+        published.add(effect.id);c.send({type:'published',id:effect.id,revision:effect.revision});
+      }
+      if(!gestures.has(i))continue;
+      const [type,id]=gestures.get(i),atUs=c.timeOriginUs+(i+1)*10000+1,frameMapping=at(type+id);
+      const send=()=>{
+        if(type==='release')return c.send({type,id,atUs,frameMapping});
+        c.send({type,id,mode:'hold',owner:'o',session:'s',pressUs:atUs,deliveredUs:atUs,frameMapping});
+        c.send({type:'promote',id});c.send({type:'policy',id,granted:true});
+      };
+      if(i>=40&&i<100)asked.push(send);
+      else send();
+    }
+    await relay.eof();
+    for(let i=0;i<20;i++)await render();
+    await relay.close();
+    const first=c.effects.find(effect=>effect.id==='A'&&['draft','publication'].includes(effect.type));
+    const said=int16(pcm),payload=c.payload.slice(0,first.pcm.length);
+    const from=said.findIndex((_,i)=>payload.slice(0,8).every((v,k)=>v===said[i+k]));
+    assert.deepEqual(payload,said.slice(from,from+payload.length));
+    assert.ok(from+payload.length>=71*160,`the first message ends ${71*160-from-payload.length} samples before its release`);
+  });
+}
+
 for (const [where, lost] of [['before its press',7],['after its press',12]]) {
   test(`raw retention hole ${where} leaves no cut in a held message of an audio thread that is behind`,async t=>{
     const c=nativeRelay(t),relay=c.attach(1),pcm=rawSignal(30*160);
