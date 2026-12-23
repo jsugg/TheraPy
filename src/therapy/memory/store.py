@@ -5229,6 +5229,7 @@ class MemoryStore:
                     """,
                     (session_id,),
                 )
+                _write_closing_tx(connection, session_id, None, _utc_now())
 
     @_traced_storage("memory", "commit_session_lease")
     def commit_session_lease(self, session_id: str, lease_g: int) -> bool:
