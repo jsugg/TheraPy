@@ -1624,7 +1624,12 @@ input::placeholder { color: var(--muted); }
   color: var(--text-mid);
   box-shadow: inset 0 0 0 1px var(--text-low);
 }
-.dock .aux > .icon { width: var(--dock-aux-icon); height: var(--dock-aux-icon); }
+/* At large text the symbol is bigger than its button, which stops growing: the margin keeps it centred. */
+.dock .aux > .icon {
+  width: var(--dock-aux-icon);
+  height: var(--dock-aux-icon);
+  margin: -1rem;
+}
 .dock .aux[aria-pressed="true"] {
   color: var(--accent-glow);
   box-shadow: inset 0 0 0 1px var(--accent);
@@ -2785,7 +2790,6 @@ html.sheet-open { overflow: hidden; }
 
   .dock {
     --dock-button-size: clamp(44px, 2.875rem, 60px);
-    --dock-aux-icon: clamp(32px, 2.125rem, 44px);
     --dock-halo-size: clamp(44px, 4.5rem, 88px);
     padding-left: max(min(1.125rem, 22px), var(--safe-l));
     padding-right: max(min(1.125rem, 22px), var(--safe-r));
