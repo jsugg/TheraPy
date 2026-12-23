@@ -541,7 +541,7 @@
         "Ese mensaje de voz no se grabó. Inténtalo de nuevo.",
       voiceNoSound: "No se escuchó sonido.",
       voicePressStillHeld:
-        "Aún se está terminando tu última grabación. Pulsa de nuevo en un momento.",
+        "Aún se está terminando tu última grabación. Presiona de nuevo en un momento.",
       voiceMessageHeard: "Mensaje de voz — ya lo tengo, lo estoy pensando.",
       voiceMessageTranscribing: "Mensaje de voz — recibido, transcribiendo.",
       waitingForVoice: "Esperando tu mensaje de voz...",
