@@ -26,7 +26,7 @@ function fixture() {
 }
 
 for (const promoted of [false, true]) {
-  test(`native keyboard ${promoted ? 'hold is drafted' : 'pre-roll is cancelled'} when focus leaves`, () => {
+  test(`native keyboard ${promoted ? 'hold is sent' : 'pre-roll is cancelled'} when focus leaves`, () => {
     const {dock, inputs, timers, mic, dispatch} = fixture();
     dispatch('keydown', {key: 'Enter', repeat: false});
     if (promoted) timers[0]();
@@ -34,14 +34,14 @@ for (const promoted of [false, true]) {
     dispatch('blur');
     dispatch('keyup', {key: 'Enter'});
     assert.deepEqual(inputs.map(event => event.type),
-      promoted ? ['arm', 'promote', 'draft'] : ['arm', 'cancel']);
+      promoted ? ['arm', 'promote', 'release'] : ['arm', 'cancel']);
     assert.equal(inputs.at(-1).id, id);
     assert.equal(mic.attributes.get('aria-pressed'), 'false');
     assert.equal(dock.openContact(), null);
   });
 }
 
-test('native latched tap is drafted when its stopping key loses focus', () => {
+test('native latched tap is sent when its stopping key loses focus', () => {
   const {dock, inputs, mic, dispatch} = fixture();
   dispatch('pointerdown', {isPrimary: true, button: 0, pointerId: 1, clientY: 0});
   dispatch('pointerup', {pointerId: 1});
@@ -50,7 +50,7 @@ test('native latched tap is drafted when its stopping key loses focus', () => {
   dispatch('keydown', {key: 'Enter', repeat: false});
   dispatch('blur');
   dispatch('keyup', {key: 'Enter'});
-  assert.deepEqual(inputs.map(event => event.type), ['arm', 'promote', 'draft']);
+  assert.deepEqual(inputs.map(event => event.type), ['arm', 'promote', 'release']);
   assert.equal(inputs.at(-1).id, id);
   assert.equal(mic.attributes.get('aria-pressed'), 'false');
   assert.equal(dock.openContact(), null);

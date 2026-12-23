@@ -103,6 +103,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     turn: window.Turn?.state || "idle",
     turnReason: null,
     microphoneNotice: null,
+    microphoneMissing: false,
     microphoneStartedAt: -Infinity,
     microphoneShown: null, // the problem the card above the mic is telling
     microphoneShownAt: 0,
@@ -117,11 +118,12 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     setPresence,
     setServerPresence,
     setMicLevel,
-    setMicrophoneNotice(key, previous = state.microphoneNotice) {
+    setMicrophoneNotice(key, previous = state.microphoneNotice, { missing = false } = {}) {
       if (state.microphoneNotice !== previous) return;
       if (key === "no-audio" && (state.turn !== "failed" || state.turnReason !== "not_recorded")) return;
       if (key === "starting" && state.microphoneNotice !== key) state.microphoneStartedAt = performance.now();
       state.microphoneNotice = key;
+      state.microphoneMissing = missing;
       if (key === "not-ready") window.setTimeout(renderMicrophoneState, MICROPHONE_START_MS);
       renderMicrophoneState();
     },
@@ -617,7 +619,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     state.microphoneShownAt = performance.now();
     if (problem) notice.dataset.cause = problem;
     else delete notice.dataset.cause;
-    const lines = MICROPHONE_PROBLEMS[problem] || [];
+    const lines = problem === "microphone_unavailable" && state.microphoneMissing
+      ? ["microphoneMissing"] : MICROPHONE_PROBLEMS[problem] || [];
     text.replaceChildren(...lines.map((key, index) => {
       const line = document.createElement(index ? "span" : "strong");
       line.dataset.i18n = key;

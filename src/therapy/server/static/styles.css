@@ -691,6 +691,12 @@ button.confirm:hover { border-color: var(--positive); }
     opacity var(--dur) var(--ease);
 }
 
+/* A short laptop window keeps the ring, the line under it and the talk hint whole. */
+@media (pointer: fine) and (max-height: 32rem) {
+  .companion-portrait { padding-top: 1rem; }
+  .avatar-frame { width: min(clamp(180px, 56vw, 220px), calc(100dvh - 17.5rem)); }
+}
+
 .avatar-frame::before {
   content: none;
 }
@@ -3333,7 +3339,7 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 .sheet .opt .ov.badge[data-badge="positive"] { background: var(--positive); color: var(--positive-ink); }
 .sheet .opt .ov.badge[data-badge="warn"] { background: color-mix(in srgb, var(--warn) 22%, var(--ink-200)); }
 /* With the value on the title's line, a description takes the row's full width. */
-.sheet .opt:not(:has(.check)) .od { grid-column: 1 / -1; }
+.sheet .opt:not(.persona, :has(.check)) .od { grid-column: 1 / -1; }
 
 .channel-title { display: flex; align-items: center; gap: .5rem; min-width: 0; }
 .channel-settings:not([data-cadence="off"]) .channel-state { background: color-mix(in srgb, var(--accent) 22%, var(--ink-200)); color: var(--text-hi); }

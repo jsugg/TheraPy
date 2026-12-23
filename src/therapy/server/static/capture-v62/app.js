@@ -9103,6 +9103,8 @@ function requestVoiceMicrophone(admission = null, {quiet = false} = {}) {
       request.stream = stream;
       request.microphoneGrantedUs = microphoneDeliveredUs;
       micTrack = track;
+      // A headset pulled out ends its microphone: the one that is left takes its place.
+      track.addEventListener("ended", () => { if (micTrack === track) dropSilentMicrophone(); }, {once: true});
       voiceMicrophoneEnabled = true;
       telemetry.enqueue({ name: "media_permission", outcome: "granted" });
       playLiveReplies();
@@ -9131,6 +9133,8 @@ function requestVoiceMicrophone(admission = null, {quiet = false} = {}) {
       if ($("hands-free")?.getAttribute("aria-pressed") === "true") $("hands-free").click();
       window.Companion?.setMicrophoneNotice?.(
         denied ? "microphone_denied" : "microphone_unavailable",
+        undefined,
+        { missing: error?.name === "NotFoundError" && matchMedia("(pointer: fine)").matches },
       );
       return false;
     } finally {

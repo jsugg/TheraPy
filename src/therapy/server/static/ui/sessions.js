@@ -22,6 +22,7 @@
     contentRank: new Map(),
     contentTimer: null,
     settledCount: null,
+    refusedByLock: false,
     placed: null,
     docked: false,
   };
@@ -65,6 +66,9 @@
       state.connecting = state.live = null;
       state.ending.clear();
       syncOpening();
+    });
+    document.addEventListener("therapy:uncovered", () => {
+      if (state.open && state.refusedByLock) void refresh();
     });
     window.Transport?.subscribe((next, previous) => {
       if (next !== previous && state.open) syncOpening();
@@ -232,6 +236,8 @@
     elements.list.setAttribute("aria-busy", "true");
     try {
       const response = await fetch("/api/sessions");
+      state.refusedByLock = response.status === 423;
+      if (state.refusedByLock) return; // Not an error: asked for again after the unlock.
       if (!response.ok) throw new Error(`Request failed (${response.status})`);
       const payload = await response.json();
       if (sequence !== state.refreshSequence) return;

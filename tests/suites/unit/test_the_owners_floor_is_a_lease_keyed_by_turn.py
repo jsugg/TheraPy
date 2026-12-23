@@ -74,6 +74,18 @@ def test_an_endpoint_waits_for_its_recording_until_it_is_seen_or_the_handoff_end
     assert not floor.holds
 
 
+def test_an_endpoint_after_its_recording_is_in_waits_for_nothing() -> None:
+    floor = UserFloorLease(now=_Clock())
+    floor.acquire("b", 0)
+    floor.handoff_seen("b")
+    assert floor.active
+    assert floor.release("b", None, "endpoint")
+    assert not floor.holds
+    floor.acquire("c", 0)
+    floor.release("c", None, "endpoint")
+    assert floor.awaiting_handoff == "c"
+
+
 def test_let_go_frees_the_floor_and_any_handoff() -> None:
     floor = UserFloorLease(now=_Clock())
     floor.acquire("b", 1)
