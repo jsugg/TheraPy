@@ -322,21 +322,25 @@ groups:
               conditions:
                 - evaluator: {type: gt, params: [0.5]}
               refId: C
-      - uid: ser-sidecar-unready
-        title: Enabled SER sidecar has been unavailable for five minutes
+      - uid: ser-sidecar-not-ready
+        title: The app cannot read the tone of voice
         condition: C
         for: 5m
         noDataState: OK
         annotations:
           runbook: deploy/observability/runbooks/resources.md
-          summary: Voice replies continue while the server cannot obtain tone readings.
+          summary: >-
+            {{ if lt $values.A.Value 1.0 }}For five minutes or more the server has had no tone readings, for anybody.
+            Voice replies continue.{{ else }}Over.{{ end }}
         labels: {severity: warning, group: resources}
         data:
           - refId: A
             relativeTimeRange: {from: 600, to: 0}
             datasourceUid: prometheus
             model:
-              expr: last_over_time(therapy_ser_sidecar_ready_ratio[30d]) and on (instance) count_over_time(process_memory_usage_bytes[2m])
+              expr: >-
+                min(last_over_time(therapy_ser_sidecar_ready_ratio[30d])
+                and on (service_instance_id) count_over_time(process_memory_usage_bytes[1m])) or vector(1)
               instant: true
               range: false
               refId: A
@@ -408,20 +412,22 @@ groups:
               conditions:
                 - evaluator: {type: gt, params: [1]}
               refId: C
-      - uid: memory-pressure-trend
-        title: Therapy memory trend approaches the dev-stack limit
+      - uid: process-memory-trend
+        title: The app's memory is growing toward its limit
         condition: C
         for: 10m
         annotations:
           runbook: deploy/observability/runbooks/resources.md
-          summary: One-hour projected RSS exceeds 4.5 GB under the 5 GB limit.
+          summary: >-
+            {{ if gt $values.A.Value 4500000000.0 }}At the present rate one app process will use more than 4.5 GB within an hour.
+            {{ else }}Over.{{ end }}
         labels: {severity: warning, group: resources}
         data:
           - refId: A
             relativeTimeRange: {from: 2400, to: 0}
             datasourceUid: prometheus
             model:
-              expr: predict_linear(process_memory_usage_bytes{service_name=~"therapy|therapy-ser"}[30m], 3600)
+              expr: max(predict_linear(process_memory_usage_bytes{service_name=~"therapy|therapy-ser"}[30m], 3600)) or vector(0)
               instant: true
               range: false
               refId: A
@@ -621,3 +627,5 @@ groups:
 # Grafana keeps provisioned rules that leave this file until they are deleted here.
 deleteRules:
   - {orgId: 1, uid: voice-pipeline-orphan}
+  - {orgId: 1, uid: ser-sidecar-unready}
+  - {orgId: 1, uid: memory-pressure-trend}
