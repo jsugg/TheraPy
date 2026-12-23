@@ -2620,6 +2620,7 @@ class UserFloorLease:
         self._until = 0.0
         self._since = 0.0
         self._handoff: tuple[str, float] | None = None
+        self._stored: str | None = None
 
     @property
     def turn_id(self) -> str | None:
@@ -2673,12 +2674,16 @@ class UserFloorLease:
             return False
         self._key = None
         self._handoff = (
-            (turn_id, self._now() + self._handoff_s) if reason == "endpoint" else None
+            (turn_id, self._now() + self._handoff_s)
+            if reason == "endpoint" and turn_id != self._stored
+            else None
         )
         return True
 
     def handoff_seen(self, turn_id: str) -> None:
-        """The finished turn's recording is in: nothing more to wait for."""
+        """The turn's recording is in: nothing more to wait for, nor once it finishes.
+        One sent over HTTP is in before the page can say that it finished."""
+        self._stored = turn_id
         if self._handoff is not None and self._handoff[0] == turn_id:
             self._handoff = None
 

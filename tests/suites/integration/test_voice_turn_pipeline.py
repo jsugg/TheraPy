@@ -27934,6 +27934,65 @@ def test_a_posted_turn_is_answered_once_and_its_empty_close_mid_answer_changes_n
     assert not [c for c in metric_calls if c[0] == "therapy_turn_unanswered_total"]
 
 
+def test_a_posted_message_that_is_in_before_its_close_is_answered_at_once(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, broad_log: io.StringIO
+) -> None:
+    """A hold and a tap, `manual` both: the page closes the message's opening once its POST is
+    accepted, so the recording is often taken up before the close arrives. The reply then waited
+    2.5 s for that same recording.
+
+    Reddening value: the page gets the reply only after that wait, counted from the close."""
+    del data_dir
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    words_ready = asyncio.Event()
+    _simulate_stt_on_release(monkeypatch, "This one was in already.", blocked_until=words_ready)
+    peers = _HandOffPeers()
+    peers.install(monkeypatch)
+    session_id = MemoryStore().create_session()
+    turn = str(uuid.uuid4())
+
+    async def scenario() -> float:
+        gateway = peers.gateway()
+        try:
+            peer = await gateway.negotiate(
+                WebRTCOffer(sdp="posting-page", type="offer"),
+                SessionTarget(session_id=session_id, new_session=False),
+            )
+            await _promoted(gateway)
+            handler, transport = await peers.app_handler(peer.pc_id)
+            opening = {"type": "audio_turn", "turn_id": turn, "rate": 16_000}
+            await handler(
+                transport,
+                {**opening, "phase": "begin", "seq": 0, "session_id": session_id, "live": True,
+                 "capture_mode": "manual"},
+                "test-client",
+            )
+            MemoryStore().accept_voice_intake(session_id, turn, b"\x10\x27\xf0\xd8" * 8000, 16_000)
+            gateway.wake_intake(peer.pc_id)
+
+            def taken_up() -> bool:
+                intake = MemoryStore().voice_intake(turn, include_pcm=False)
+                return intake is not None and intake.claim_token is not None
+
+            await _until(taken_up, "its recording taken up", 10.0)
+            await handler(transport, {**opening, "phase": "end", "seq": 1, "posted": True}, "test-client")
+            closed_at = time.monotonic()
+            words_ready.set()
+            messages = peers.transports[peer.pc_id].output_processor.messages
+            await _until(lambda: any(_is_assistant_transcript(m) for m in messages), "the reply shown", 10.0)
+            return time.monotonic() - closed_at
+        finally:
+            await gateway.close()
+
+    with finalizing_runner(5.0) as scenario_runner:
+        try:
+            shown_after = scenario_runner.run(scenario())
+        except AssertionError as exc:
+            raise AssertionError(f"{exc}; trail={_event_trail(broad_log)}") from exc
+    print(f"[posted before its close] reply shown after {shown_after:.2f} s")
+    assert shown_after < pipeline.USER_FLOOR_HANDOFF_S - 1.0, (shown_after, _event_trail(broad_log))
+
+
 def test_recognized_recovery_writes_owed_observation_without_followup_or_export(
     monkeypatch: pytest.MonkeyPatch, data_dir: Path, broad_log: io.StringIO
 ) -> None:
