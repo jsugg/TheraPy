@@ -192,11 +192,6 @@
       <path d="M17 8a4 4 0 010 8c-2.5 0-4-2-5-4s-2.5-4-5-4a4 4 0 000 8c2.5 0
                4-2 5-4s2.5-4 5-4z"/>
     </symbol>
-    <symbol id="i-mic-off" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-            stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M9 9v2a3 3 0 004.6 2.5M15 11V6a3 3 0 00-5.8-1"/>
-      <path d="M6 11a6 6 0 009.6 4.8M18 11a6 6 0 01-.5 2.4M12 17v4M4 3l16 18"/>
-    </symbol>
     <symbol id="i-send" viewBox="0 0 24 24" fill="none" stroke="currentColor"
             stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
       <path d="M4 12l16-8-6 16-2.5-6.5L4 12z"/>
@@ -485,9 +480,8 @@
         <span class="rec-dot"></span>
       </div>
       <div id="microphone-notice" class="microphone-notice sr-only">
-        <svg class="icon" aria-hidden="true"><use href="#i-mic-off"/></svg>
         <p id="microphone-notice-text" role="alert"></p>
-        <button id="microphone-retry" type="button" data-i18n="tryAgainNow" hidden>Try again</button>
+        <button id="microphone-retry" class="banner-action" type="button" data-i18n="tryAgainNow" hidden>Try again</button>
       </div>
       <div id="controls" class="dock-row">
         <button id="text-toggle" class="aux" type="button" data-i18n-aria="typeMessage"

@@ -49,7 +49,7 @@ def test_next_timeout_owns_display_after_chat_notice(app: AppHarness) -> None:
     assert app.turn == {"state": "failed", "reason": "not_recorded"}
     expect(status).to_be_empty()
     expect(page.locator("#microphone-notice-text")).to_contain_text(
-        page.evaluate("() => I18n.t('microphoneStopped')")
+        page.evaluate("() => I18n.t('microphoneNoAudio')")
     )
     expect(page.locator("#microphone-retry")).to_be_visible()
     expect(no_audio).to_have_count(1)

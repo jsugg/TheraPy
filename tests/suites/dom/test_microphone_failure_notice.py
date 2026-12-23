@@ -21,7 +21,7 @@ def test_no_audio_copy_stays_with_its_failed_voice_turn(app: AppHarness) -> None
         Companion.setMicrophoneNotice("no-audio");
     }""")
     notice = page.locator("#microphone-notice-text")
-    expect(notice).to_contain_text(page.evaluate("() => I18n.t('microphoneStopped')"))
+    expect(notice).to_contain_text(page.evaluate("() => I18n.t('microphoneNoAudio')"))
     expect(page.locator("#microphone-retry")).to_be_visible()
     expect(status).to_be_empty()
 
