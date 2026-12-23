@@ -572,17 +572,18 @@ class ProactivityService:
         self._delivery_enabled = enabled
 
     def recover_interrupted_jobs(self) -> int:
-        """Return interrupted `processing` jobs to `retry` once any prior owner stopped."""
-        now_iso = _iso(_utc_now())
+        """Return interrupted `processing` jobs to `retry` once any prior owner stopped.
+
+        They keep the time they were due, which says whether it is too late to notify.
+        """
         with self._connect() as connection:
             with connection:
                 cursor = connection.execute(
                     """
-                    UPDATE proactivity_jobs SET state = 'retry',
-                        next_attempt_at = ?, updated_at = ?
+                    UPDATE proactivity_jobs SET state = 'retry', updated_at = ?
                     WHERE state = 'processing'
                     """,
-                    (now_iso, now_iso),
+                    (_iso(_utc_now()),),
                 )
         return int(cursor.rowcount)
 
