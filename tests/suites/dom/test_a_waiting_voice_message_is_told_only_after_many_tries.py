@@ -161,6 +161,7 @@ def test_while_the_connection_is_down_only_the_banner_ever_speaks(
     app.break_endpoint("/api/offer")
     app.break_endpoint("/api/resumable")
     app.drive("failed")
+    now: dict[str, object] = {}
     for _ in range(80):
         app.let_attempts_run(5)
         now = _on_screen(app)

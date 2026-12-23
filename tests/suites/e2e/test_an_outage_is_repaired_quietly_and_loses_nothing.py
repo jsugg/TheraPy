@@ -197,7 +197,7 @@ class _Conversation:
 
     def rows(self) -> list[tuple[str, str]]:
         return [
-            (cast(str, row[0]), cast(str, row[1])) for row in cast("list[list[str]]", self.page.evaluate(
+            (row[0], row[1]) for row in cast("list[list[str]]", self.page.evaluate(
                 """() => [...document.querySelectorAll('#chat > .msg')].map(row => [
                     row.classList.contains('user') ? 'user' : 'assistant', row.textContent])"""
             ))
@@ -263,7 +263,9 @@ def conversation(
     try:
         held = _Conversation(context.new_page(), server)
         yield held
-        held.keep(re.sub(r"\W+", "-", request.node.callspec.id if hasattr(request.node, "callspec") else "network"))
+        node = cast(pytest.Item, request.node)  # pyright: ignore[reportUnknownMemberType]
+        case = re.search(r"\[(.+)\]", node.name)
+        held.keep(case.group(1) if case else "network")
     finally:
         context.close()
         browser.close()

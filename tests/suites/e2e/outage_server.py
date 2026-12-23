@@ -53,8 +53,8 @@ class ReplyModel:
                 said: list[str] = []
                 for message in request["messages"]:
                     content = message["content"]
-                    text = content if isinstance(content, str) else " ".join(
-                        part.get("text", "") for part in content or [])
+                    parts = cast("list[dict[str, str]]", content or [])
+                    text = content if isinstance(content, str) else " ".join(part.get("text", "") for part in parts)
                     if message["role"] == "assistant":
                         said = []
                     elif message["role"] == "user":

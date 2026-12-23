@@ -182,9 +182,11 @@ def test_a_conversation_whose_account_names_another_provider_loads_it_beside_the
     route = LLMRoute("openai_compatible", "a-model", api_key="a-key")
     monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(resolve_llm=lambda _owner, _purpose: route),))
     steps: list[tuple[str, int]] = []
-    monkeypatch.setattr(
-        pipeline, "load_reply_service", lambda provider: steps.append((provider, threading.get_ident()))
-    )
+
+    def load(provider: str) -> None:
+        steps.append((provider, threading.get_ident()))
+
+    monkeypatch.setattr(pipeline, "load_reply_service", load)
 
     def build(*_args: object, **_kwargs: object) -> object:
         steps.append(("built", threading.get_ident()))
