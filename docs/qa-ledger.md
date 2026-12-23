@@ -7,6 +7,9 @@ Defects that reached the owner, the test added for each one, and the review chec
 An installed app opens the page it stored and asked the server for that page's files by release. The server keeps ten past releases, and ten went out in four days. An app last opened before them got "not found" for every file: a bare page with a broken portrait, on the owner's phone and three times earlier that week in the request counts. Every deploy check loaded a fresh page, and every update test moved one release ahead with both releases held by the server. `test_installed_app_outlives_its_release.py` installs from one release, drops it from the server and opens the app in a real browser: styles applied, portrait shown, nothing answered "not found", once with the worker as shipped and once with the worker phones already hold. `test_a_release_the_server_dropped_gets_the_current_file` pins the server's answer.
 
 In review, open the change from an app installed several releases ago, not only from a fresh page, and ask of anything kept by count how long that count lasts at the pace we ship.
+## 2026-12-23: A whisper after normal speech was thrown away
+
+The repair of "A sound in the room became the person's words" refused every hands-free recording 24 dB below the person's own latest ones. Somebody who spoke normally and then whispered or turned away lost those words, and nothing told them. The tests of that repair only had whispers from the first word and voices that faded step by step. In `test_sound_from_the_room_is_not_a_message.py` say two normal messages and then whisper: the words appear and are answered. When the recogniser is unsure of a faint recording nothing is answered and the microphone says so. In review, for every recording a rule refuses, ask who else could have made it and what they see.
 
 ## 2026-12-22: The Push option decided which check-ins arrived
 
