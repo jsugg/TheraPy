@@ -42,7 +42,7 @@ class PushSender(Protocol):
     because the caller is the only one who knows whether the owner is waiting:
     a digest can be batched behind a push service's power saving, an answer
     cannot. It carries a default so a caller with no opinion stays a two-argument
-    call.
+    call. `ttl` is how long the push service keeps it for a device it cannot reach.
     """
 
     def __call__(
@@ -52,6 +52,7 @@ class PushSender(Protocol):
         /,
         *,
         urgency: str = "normal",
+        ttl: int = 3_600,
     ) -> None: ...
 
 
@@ -253,12 +254,12 @@ def _record_job(stage: str, channel: object) -> None:
     )
 
 
-def _record_webpush(status_class: str) -> None:
+def _record_webpush(status_class: str, ttl: int) -> None:
     """Record one bounded Web Push delivery outcome."""
     from therapy.observability.telemetry import record_metric
 
     record_metric("therapy_webpush_deliveries_total", 1, {"status_class": status_class})
-    record_metric("therapy_webpush_ttl_seconds", _WEBPUSH_TTL_SECONDS)
+    record_metric("therapy_webpush_ttl_seconds", ttl)
 
 
 def _record_active_subscriptions(count: int) -> None:
@@ -360,6 +361,23 @@ def _quiet(settings: ChannelSettings, now: datetime) -> tuple[bool, datetime | N
     return True, local_end.astimezone(UTC)
 
 
+def _check_in_ttl(settings: ChannelSettings, now: datetime) -> int:
+    """How long a phone that is off may take to receive it: never into quiet hours.
+
+    Half a day at most, the least there can be between two check-ins.
+    """
+    longest = timedelta(hours=12)
+    start, end = settings["quiet_start"], settings["quiet_end"]
+    if _parse_clock(start) != _parse_clock(end):
+        zone = _timezone(settings["timezone"])
+        today = now.astimezone(zone).date()
+        for date in (today, today + timedelta(days=1)):
+            quiet = datetime.combine(date, _parse_clock(start), tzinfo=zone)
+            if quiet.astimezone(UTC) > now:
+                longest = min(longest, quiet.astimezone(UTC) - now)
+    return int(longest.total_seconds())
+
+
 class VapidKeys:
     """Local VAPID key provisioner with a mode-0600 private key."""
 
@@ -442,6 +460,7 @@ class WebPushSender:
         payload: str,
         *,
         urgency: str = "normal",
+        ttl: int = _WEBPUSH_TTL_SECONDS,
         topic: str | None = None,
     ) -> None:
         """Send one minimal encrypted notification with a bounded timeout.
@@ -487,7 +506,7 @@ class WebPushSender:
                         "THERAPY_VAPID_SUBJECT", "mailto:therapy@localhost"
                     )
                 },
-                ttl=_WEBPUSH_TTL_SECONDS,
+                ttl=ttl,
                 timeout=_WEBPUSH_TIMEOUT_SECONDS,
                 headers=headers,
             )
@@ -501,13 +520,14 @@ class WebPushSender:
                 status_class = "5xx"
             else:
                 status_class = "invalid"
-            _record_webpush(status_class)
+            _record_webpush(status_class, ttl)
             raise
         status_code = getattr(response, "status_code", 201)
         _record_webpush(
             "2xx"
             if isinstance(status_code, int) and 200 <= status_code < 300
-            else "invalid"
+            else "invalid",
+            ttl,
         )
 
 
@@ -1320,7 +1340,12 @@ class ProactivityService:
                 )
 
         self._deliver_to_devices(
-            check_in_payload(job["id"]), admitted=admitted, accepted=accepted
+            check_in_payload(job["id"]),
+            # The person chose this minute; `normal` lets a sleeping phone sit on it.
+            urgency="high",
+            ttl=_check_in_ttl(self.channel_settings(CHECK_IN), now),
+            admitted=admitted,
+            accepted=accepted,
         )
 
     def _deliver_to_devices(
@@ -1328,6 +1353,7 @@ class ProactivityService:
         payload: str,
         *,
         urgency: str = "normal",
+        ttl: int = _WEBPUSH_TTL_SECONDS,
         admitted: Callable[[str | None], bool] | None = None,
         accepted: Callable[[str], None] | None = None,
     ) -> int:
@@ -1355,7 +1381,7 @@ class ProactivityService:
             if admitted is not None and not admitted(subscription_id):
                 continue
             try:
-                self.push_sender(subscription, payload, urgency=urgency)
+                self.push_sender(subscription, payload, urgency=urgency, ttl=ttl)
                 sent += 1
             except Exception as exc:
                 response = getattr(exc, "response", None)
@@ -1438,7 +1464,7 @@ class ProactivityService:
                 if self._authorized_topic(connection, job, now) is None:
                     return {"suppressed": "nothing_due"}
                 self._local_message(connection, job, message)
-            # Past the push lifetime it is no longer the time the person chose.
+            # An hour after it was due, the server's own delay has cost the moment.
             ready_at = _parse_datetime(job["next_attempt_at"] or job["due_at"])
             on_time = now - ready_at <= timedelta(seconds=_WEBPUSH_TTL_SECONDS)
             devices = (job["result"] or {}).get("devices")

@@ -37,7 +37,7 @@ from therapy.knowledge.user_model import UserModel
 
 
 def _discard_push(
-    subscription: dict[str, object], payload: str, *, urgency: str = "normal"
+    subscription: dict[str, object], payload: str, *, urgency: str = "normal", ttl: int = 0
 ) -> None:
     del subscription, payload, urgency
 
@@ -285,7 +285,7 @@ def test_push_is_encrypted_adapter_payload_without_sensitive_statement(
     service = ProactivityService(
         tmp_path,
         model=model,
-        push_sender=lambda subscription, payload, *, urgency="normal": deliveries.append(
+        push_sender=lambda subscription, payload, *, urgency="normal", ttl=0: deliveries.append(
             (subscription, payload)
         ),
     )
@@ -348,7 +348,7 @@ def test_withdrawn_reflections_cannot_trigger_outreach(
     sent: list[str] = []
     service = ProactivityService(
         tmp_path,
-        push_sender=lambda sub, payload, *, urgency="normal": sent.append(payload),
+        push_sender=lambda sub, payload, *, urgency="normal", ttl=0: sent.append(payload),
     )
     _settings(service, channel, quiet_start="00:00", quiet_end="00:00")
     service.subscribe("https://push.example/owner", "key", "auth")
@@ -460,7 +460,7 @@ def test_push_rechecks_permission_before_each_device(
     claim = _proposal(model)
     sent: list[str] = []
 
-    def send(sub: dict[str, object], payload: str, *, urgency: str = "normal") -> None:
+    def send(sub: dict[str, object], payload: str, *, urgency: str = "normal", ttl: int = 0) -> None:
         sent.append(payload)
         if withdrawal == "private":
             assert model.edit_node(claim, never_initiate=True)
@@ -487,7 +487,7 @@ def test_push_topic_alone_cannot_announce_a_snoozed_reflection(tmp_path: Path) -
     sent: list[str] = []
     service = ProactivityService(
         tmp_path,
-        push_sender=lambda sub, payload, *, urgency="normal": sent.append(payload),
+        push_sender=lambda sub, payload, *, urgency="normal", ttl=0: sent.append(payload),
     )
     _proposal(service.model)
     insights = InsightService(service.model)
@@ -512,6 +512,7 @@ def test_external_delivery_retries_are_bounded_and_idempotent(tmp_path: Path) ->
         _payload: str,
         *,
         urgency: str = "normal",
+        ttl: int = 0,
     ) -> None:
         del urgency
         raise TimeoutError("push timed out")
@@ -927,7 +928,7 @@ def test_a_delivered_push_names_its_job_for_the_open_signal(tmp_path: Path) -> N
     service = ProactivityService(
         tmp_path,
         model=model,
-        push_sender=lambda subscription, payload, *, urgency="normal": deliveries.append(
+        push_sender=lambda subscription, payload, *, urgency="normal", ttl=0: deliveries.append(
             (subscription, payload)
         ),
     )
@@ -953,7 +954,7 @@ def test_an_answer_push_reaches_every_subscribed_device_at_high_urgency(
     sent: list[tuple[str, str]] = []
     service = ProactivityService(
         tmp_path,
-        push_sender=lambda subscription, payload, *, urgency="normal": sent.append(
+        push_sender=lambda subscription, payload, *, urgency="normal", ttl=0: sent.append(
             (payload, urgency)
         ),
     )
@@ -969,7 +970,7 @@ def test_an_answer_push_says_nothing_about_the_answer(tmp_path: Path) -> None:
     sent: list[str] = []
     service = ProactivityService(
         tmp_path,
-        push_sender=lambda subscription, payload, *, urgency="normal": sent.append(
+        push_sender=lambda subscription, payload, *, urgency="normal", ttl=0: sent.append(
             payload
         ),
     )
@@ -1022,6 +1023,7 @@ def test_a_device_that_has_gone_away_is_dropped_when_the_answer_is_pushed(
         _payload: str,
         *,
         urgency: str = "normal",
+        ttl: int = 0,
     ) -> None:
         del urgency
         raise _Gone
@@ -1061,6 +1063,7 @@ def test_one_dead_device_does_not_silence_the_others(tmp_path: Path) -> None:
         _payload: str,
         *,
         urgency: str = "normal",
+        ttl: int = 0,
     ) -> None:
         del urgency
         endpoint = str(subscription.get("endpoint", ""))
@@ -1086,7 +1089,7 @@ def test_withdrawing_topic_after_claim_blocks_delivery(
 ) -> None:
     sent: list[str] = []
     service = ProactivityService(
-        tmp_path, push_sender=lambda subscription, payload, *, urgency="normal": sent.append(payload),
+        tmp_path, push_sender=lambda subscription, payload, *, urgency="normal", ttl=0: sent.append(payload),
     )
     _proposal(service.model, "Planning on Sundays helps.")
     service.subscribe("https://push.example/owner", "p256dh", "auth")
