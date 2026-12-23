@@ -96,12 +96,17 @@ def test_a_symbol_lies_inside_the_outline_of_its_button(dom_browser: Browser, wi
     page.wait_for_timeout(300)
     dock = page.evaluate(_DOCK)
     bar, *buttons = dock.values()
-    assert bar[0] >= 0 and bar[2] <= width and bar[3] <= 844.5, dock
+    assert bar[0] >= 0, dock
+    assert bar[2] <= width, dock
+    assert bar[3] <= 844.5, dock
     for button in buttons:
-        assert button[0] >= bar[0] + 12 and button[2] <= bar[2] - 12, dock
-        assert button[1] >= bar[1] and button[3] <= bar[3], dock
+        assert button[0] >= bar[0] + 12, dock
+        assert button[2] <= bar[2] - 12, dock
+        assert button[1] >= bar[1], dock
+        assert button[3] <= bar[3], dock
     keyboard, mic, loop = buttons
-    assert keyboard[2] + 12 <= mic[0] and mic[2] + 12 <= loop[0], dock
+    assert keyboard[2] + 12 <= mic[0], dock
+    assert mic[2] + 12 <= loop[0], dock
     assert abs(mic[0] + mic[2] - width) <= 1, dock
 
     for selector in WAS:
