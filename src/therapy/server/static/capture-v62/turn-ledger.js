@@ -233,15 +233,19 @@ function nativeRetainedFloor(source) {
 function recoveredParts(row, first, end, atUs) {
   const {source} = row;
   const {floor, recoveredCap} = nativeExclusion(row);
-  const low = Math.max(nativeReadEnd(source, row.rawPressOrdinal), floor);
   const cutUs = row.interruptedUs ?? atUs;
-  const high = Math.min(recoveredCap,
-    nativeReadEnd(source, row.rawReleaseOrdinal ?? nativeReadOrdinal(source, Number.isFinite(cutUs) ? cutUs : Infinity)));
-  // A turn cut at a sample says no time: only what lies between its own samples is its own.
-  const inside = Number.isSafeInteger(row.pressSample) ? at => first < at && at < end : at => first <= at && at <= end;
+  const low = Math.max(nativeReadEnd(source, row.rawPressOrdinal), floor);
+  const high = nativeReadEnd(source, row.rawReleaseOrdinal ?? nativeReadOrdinal(source, Number.isFinite(cutUs) ? cutUs : Infinity));
+  const bounds = source.raw && Number.isFinite(row.releaseUs) ? rawClockBounds(source.raw) : null;
+  // A busy worker reads what was said before the release only after it.
+  const said = Math.max(high, bounds && rawReleaseSample(source, row.releaseUs - bounds.lowerUs) || 0);
   return source.frames.flatMap(frame => frame.recovered ?? []).flatMap(part => {
-    if (!inside(part.at)) return [];
-    const start = Math.max(part.first, low), limit = Math.min(part.first+part.pcm.length, high);
+    // A turn that starts before its press owns what lies after its first sample. A turn cut at a
+    // sample says no time: only what lies between its own samples is its own.
+    const sampled = Number.isSafeInteger(row.pressSample), opening = part.at === first;
+    if (part.at < first || part.at > end || sampled && (opening || part.at === end)) return [];
+    const start = Math.max(part.first, opening ? low : floor);
+    const limit = Math.min(part.first+part.pcm.length, recoveredCap, opening ? high : said);
     return start < limit ? [{at:part.at, first:start, pcm:part.pcm.subarray(start-part.first,limit-part.first)}] : [];
   });
 }
