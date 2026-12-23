@@ -1593,8 +1593,8 @@ input::placeholder { color: var(--muted); }
 /* Voice-first dock: three targets at rest, one row, no visible mode labels. */
 .dock {
   --dock-button-size: 2.875rem;
-  /* Twice the 1.5rem icon: 100% more area, not twice the width. */
-  --dock-aux-icon: 2.125rem;
+  /* The drawing, line included, covers twice the area it did at 1.5rem. */
+  --dock-aux-icon: 2.15625rem;
   --dock-halo-size: 4.5rem;
   padding: 0.625rem max(1.125rem, var(--safe-r)) calc(0.75rem + var(--safe-b))
     max(1.125rem, var(--safe-l));
