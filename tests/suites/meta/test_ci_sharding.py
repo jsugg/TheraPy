@@ -1692,6 +1692,93 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
     assert 'mounts+=(-v "$worktree/$path:/app/$path:ro")' in helper_text
 
 
+def test_draft_pull_requests_skip_test_shards_until_marked_ready(tmp_path: Path) -> None:
+    workflow_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    workflow = cast(dict[object, object], yaml.safe_load(workflow_text))
+    # PyYAML reads the bare `on` key as the boolean True.
+    triggers = cast(dict[str, dict[str, object]], workflow[True])
+    assert {"opened", "synchronize", "reopened", "ready_for_review"} <= set(
+        cast(list[str], triggers["pull_request"]["types"]),
+    )
+    assert triggers["push"] == {"branches": ["main"]}
+
+    jobs = cast(dict[str, dict[str, object]], workflow["jobs"])
+    changes_step = next(
+        step for step in cast(list[dict[str, object]], jobs["static"]["steps"])
+        if step.get("id") == "changes"
+    )
+    step_env = cast(dict[str, object], changes_step["env"])
+    assert step_env["EVENT_NAME"] == "${{ github.event_name }}"
+    assert step_env["PR_DRAFT"] == "${{ github.event.pull_request.draft }}"
+
+    # Run the real step script with `uv` replaced by a recorder.
+    uv_stub = 'uv() { printf "%s\\n" "$@" > "${UV_STUB_ARGS}"; return "${UV_STUB_RC}"; }\n'
+    script = uv_stub + str(changes_step["run"])
+
+    def run_step(
+        case: str, event_name: str, draft: str, uv_rc: int = 0,
+    ) -> tuple[subprocess.CompletedProcess[str], Path, list[str] | None]:
+        case_dir = tmp_path / case
+        case_dir.mkdir()
+        github_output = case_dir / "github_output"
+        github_output.touch()
+        uv_args = case_dir / "uv_args"
+        proc = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", script],
+            env={
+                **os.environ,
+                "EVENT_NAME": event_name,
+                "PR_DRAFT": draft,
+                "PR_BASE_SHA": "pr-base",
+                "PUSH_BEFORE_SHA": "push-before",
+                "GITHUB_OUTPUT": str(github_output),
+                "UV_STUB_ARGS": str(uv_args),
+                "UV_STUB_RC": str(uv_rc),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        args = (
+            uv_args.read_text(encoding="utf-8").splitlines() if uv_args.exists() else None
+        )
+        return proc, github_output, args
+
+    proc, github_output, args = run_step("draft", "pull_request", "true")
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    assert args is None, "a draft pull request must not run the path filter"
+    assert github_output.read_text(encoding="utf-8") == "run_tests=false\n"
+    assert "Draft PR: skipping heavy test shards; static checks only." in proc.stdout
+
+    # Only a pull_request event that is a draft skips; everything else runs the path filter.
+    for case, event_name, draft, base, diff_mode in (
+        ("ready", "pull_request", "false", "pr-base", "three-dot"),
+        ("push", "push", "", "push-before", "two-dot"),
+        ("push-draft-flag", "push", "true", "push-before", "two-dot"),
+        ("other-draft-flag", "workflow_dispatch", "true", "", "two-dot"),
+    ):
+        proc, github_output, args = run_step(case, event_name, draft)
+        assert proc.returncode == 0, (case, proc.stdout, proc.stderr)
+        assert args == [
+            "run", "--locked", "python", "tests/scripts/ci_shard_tests.py", "changes",
+            "--base", base,
+            "--diff-mode", diff_mode,
+            "--github-output", str(github_output),
+        ], case
+        assert github_output.read_text(encoding="utf-8") == "", case
+        assert "Draft PR" not in proc.stdout, case
+
+    # A path filter that fails must fail the step, never fall back to skipping shards.
+    for case, event_name, draft in (
+        ("ready-filter-fails", "pull_request", "false"),
+        ("push-filter-fails", "push", ""),
+    ):
+        proc, github_output, args = run_step(case, event_name, draft, uv_rc=3)
+        assert proc.returncode != 0, (case, proc.stdout, proc.stderr)
+        assert args is not None, case
+        assert github_output.read_text(encoding="utf-8") == "", case
+
+
 def test_attention_isolation_prevents_conversation_end_from_stalling_later_tests(
     tmp_path: Path,
 ) -> None:
