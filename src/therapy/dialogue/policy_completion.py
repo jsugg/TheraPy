@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
+import logging
 import math
 import os
 import re
@@ -12,7 +14,8 @@ from contextlib import aclosing, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from typing import cast
+from itertools import chain, repeat
+from typing import Final, cast
 from urllib.parse import urlsplit
 
 import httpx
@@ -47,7 +50,7 @@ from therapy.observability.capture_policy import (
     active_metadata_capture,
     metadata_attempt,
 )
-from therapy.observability.telemetry import outbound_tls_context
+from therapy.observability.telemetry import emit_event, outbound_tls_context
 
 MAX_UNCONFIRMED_STREAM_BYTES = 65_536
 
@@ -143,6 +146,48 @@ class ProviderRequestFailed(RuntimeError):
     def __init__(self, status: int | None = None) -> None:
         self.status = status
         super().__init__("Provider request failed" if status is None else f"provider_http_{status}")
+
+
+_DENIED: Final = (InferenceRouteUnavailable, ProviderNotAdmitted, ProviderQuotaOrAuthError)
+#: The pause before a model that did not answer is asked again, held at the last.
+ASK_AGAIN_S: Final = (0.5, 1.0, 2.0, 4.0, 5.0)
+
+
+def may_answer_later(error: BaseException) -> bool:
+    """Nobody answered, or the provider said "not now". Any other refusal is its answer."""
+    cause = error.__cause__ or error
+    if isinstance(error, _DENIED) or isinstance(cause, _DENIED):
+        return False
+    status = getattr(error, "status_code", getattr(error, "status", None))
+    if isinstance(status, int):
+        return getattr(error, "code", None) != "insufficient_quota" and (
+            status >= 500 or status in {408, 409, 425, 429}
+        )
+    return isinstance(error, ProviderRequestFailed) or isinstance(cause, (httpx.TransportError, OSError))
+
+
+async def ask_until_it_answers[T](
+    ask: Callable[[], Awaitable[T]], *, failed: Callable[[], None] | None = None
+) -> T:
+    """Ask a model again while it does not answer. Its caller's deadline ends that.
+
+    Only for a request nothing has been said from yet: the person goes on waiting for the reply,
+    and is not asked to say again what is already known.
+    """
+    for pause in chain(ASK_AGAIN_S, repeat(ASK_AGAIN_S[-1])):
+        try:
+            return await ask()
+        except Exception as error:
+            if not may_answer_later(error):
+                raise
+            emit_event(
+                "llm.asked_again", severity=logging.WARNING, component="dialogue", operation="answer",
+                outcome="retry", error_type=type(error).__name__,
+            )
+        if failed is not None:
+            failed()
+        await asyncio.sleep(pause)
+    raise AssertionError("unreachable")
 
 
 def _provider_slug(value: str) -> str:

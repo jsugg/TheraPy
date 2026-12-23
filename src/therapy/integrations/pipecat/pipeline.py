@@ -260,6 +260,7 @@ from therapy.dialogue.policy import (
     reply_language_reminder,
     resume_note,
 )
+from therapy.dialogue.policy_completion import ask_until_it_answers
 from therapy.dialogue.publication import reserve_display
 from therapy.dialogue.reply_framing import AnswerFraming
 from therapy.dialogue.reply_warmth import ollama_endpoint
@@ -19267,11 +19268,13 @@ def _local_reply_service() -> type[OLLamaLLMService]:
 
         # pipecat's own name: its processors, traces and metrics are named after it.
         class OLLamaLLMService(Pipecat):
+            asked_again: Callable[[], None] | None = None
+
             async def get_chat_completions(
                 self, context: LLMContext
             ) -> AsyncStream[ChatCompletionChunk]:
                 ask = super().get_chat_completions
-                stream = await ask(context)
+                stream = await ask_until_it_answers(lambda: ask(context), failed=self.asked_again)
                 previous = next(
                     (
                         text
@@ -19402,6 +19405,12 @@ def _hosted_free_reply_service() -> type[OpenRouterLLMService]:
         from pipecat.services.openrouter.llm import OpenRouterLLMService as Pipecat
 
         class OpenRouterLLMService(Pipecat):
+            asked_again: Callable[[], None] | None = None
+
+            async def get_chat_completions(self, context: LLMContext) -> AsyncStream[ChatCompletionChunk]:
+                ask = super().get_chat_completions
+                return await ask_until_it_answers(lambda: ask(context), failed=self.asked_again)
+
             def create_client(
                 self,
                 api_key: str | None = None,
@@ -19527,6 +19536,12 @@ def _streaming_route_service(route: LLMRoute, account_id: str | None) -> FramePr
                 api_key=api_key, base_url=base_url, organization=organization, project=project,
                 default_headers=default_headers, before_request=authorize,
             )
+
+        asked_again: Callable[[], None] | None = None
+
+        async def get_chat_completions(self, context: LLMContext) -> AsyncStream[ChatCompletionChunk]:
+            ask = super().get_chat_completions
+            return await ask_until_it_answers(lambda: ask(context), failed=self.asked_again)
 
         async def cleanup(self) -> None:
             try:
@@ -20059,6 +20074,7 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
             adapter_class = _signed_thought_adapter()
             #: Asked per reply, so the setting applies to a conversation already open.
             memory_search: Callable[[str], Awaitable[MemorySearch | None]] | None = None
+            asked_again: Callable[[], None] | None = None
             _asked = ""
 
             def _get_llm_invocation_params(
@@ -20121,7 +20137,9 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                 )
                 sent_sigs = _message_thinking_signatures(sent_messages)
                 try:
-                    stream = await create_stream(api_call, active_params)
+                    stream = await ask_until_it_answers(
+                        lambda: create_stream(api_call, active_params), failed=self.asked_again
+                    )
                 except Exception as exc:
                     if not (sent_sigs and _is_prefix_mismatch_400(exc)) or used_drop_block:
                         raise
@@ -23528,6 +23546,8 @@ async def run_bot(
 
     if hasattr(llm, "memory_search"):
         cast(Any, llm).memory_search = _memory_search
+    if hasattr(llm, "asked_again"):
+        cast(Any, llm).asked_again = lambda: foreground_reply_finalizer.wait_for_first_word_again()
 
     async def _voice_provider_denied(error: InferenceRouteUnavailable | ProviderQuotaOrAuthError) -> str:
         if isinstance(error, ProviderQuotaOrAuthError):
@@ -24964,8 +24984,11 @@ async def run_bot(
             asked = messages(effective)
             search = await _memory_search(_newest_user_text(asked)) if effective is None else None
             with llm_request_scope(policy_account_id, "chat", deadline), searching_memory(search):
-                return await _dispatch_with_voice_memory_guard(
-                    frame, lambda: complete_policy_reply(lambda: messages(effective), route)
+                return await ask_until_it_answers(
+                    lambda: _dispatch_with_voice_memory_guard(
+                        frame, lambda: complete_policy_reply(lambda: messages(effective), route)
+                    ),
+                    failed=foreground_reply_finalizer.wait_for_first_word_again,
                 )
 
         async def _stream_policy_attempt(
@@ -24984,7 +25007,10 @@ async def run_bot(
                     raise
 
             with llm_request_scope(policy_account_id, "chat", deadline):
-                stream, first = await _dispatch_with_voice_memory_guard(frame, open_and_pull_first)
+                stream, first = await ask_until_it_answers(
+                    lambda: _dispatch_with_voice_memory_guard(frame, open_and_pull_first),
+                    failed=foreground_reply_finalizer.wait_for_first_word_again,
+                )
                 async with aclosing(stream):
                     if first is not None:
                         yield first
