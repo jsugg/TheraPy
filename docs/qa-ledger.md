@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-22: Screens changed in ways nobody asked for
+
+Three requested changes brought others with them. The PIN became a text field and took the composer's look, the bigger dock symbols got a thicker line and stopped growing with large text, the microphone warning got new words and colours, and every lock faded in. The tests checked that the request was met, not that the rest stayed. `test_the_lock_screen_looks_as_it_did.py` and `test_the_dock_symbols_are_only_bigger.py` measure the former look in three browsers and at large text, and the warning is compared with the banner it came from. In review, put before and after side by side at every width and text size, and name the request behind each difference.
+
 ## 2026-12-22: "Thanks" changed the language of the conversation
 
 A short message switched an ongoing conversation at once when its language label agreed with its words, and a typed message's label is read from the same words. The old test for short fragments left the label out, so it passed. `test_language_choice.py` now gives it, right and wrong, as the app does. In review, call the function under test with the arguments the app gives it.
