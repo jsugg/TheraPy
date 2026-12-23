@@ -2953,7 +2953,8 @@ async def offer(
     fresh session — test scripts need isolated sessions; real clients
     resume an interrupted one. `?session=<id>` continues that
     specific session (the history browser's explicit choice).
-    `&left=<id>` names the conversation a new one was asked for from: that ends it.
+    `&left=<id>` names the conversation a new one was asked for from: that ends it,
+    and coming back continues nothing the person said before asking.
     `?client_id=<page>&seq=<attempt>` lets the gateway reject an older request
     from the same page when network completion order differs from start order.
     `&answer_shown=1` says the page acks each answer it proves it showed, so main
@@ -3054,8 +3055,9 @@ async def offer(
         explicit = request.query_params.get("session")
         if new_session and not explicit:
             left = request.query_params.get("left")
-            if left and _store().has_session(left):
-                _record_ended_by_person(left)
+            _record_ended_by_person(
+                left if left and _store().has_session(left) else None, for_new=True
+            )
             resolution = SessionResolution(None, False)
             state = session_state_message("", False, [])
         else:
@@ -3398,10 +3400,9 @@ async def disconnect_voice(
             if pc_id and isinstance(gateway, NamesPeerSessions)
             else None
         )
-        if in_peer is not None:
-            _record_ended_by_person(in_peer)
-        elif session is not None and _store().has_session(session):
-            _record_ended_by_person(session)
+        if in_peer is None and session is not None and _store().has_session(session):
+            in_peer = session
+        _record_ended_by_person(in_peer)
 
     try:
         disconnected = await gateway.disconnect(
@@ -3954,10 +3955,10 @@ async def finalize_session(session_id: str, response: Response) -> dict[str, str
     return {"session_id": session_id, "status": status}
 
 
-def _record_ended_by_person(session_id: str) -> None:
+def _record_ended_by_person(session_id: str | None, *, for_new: bool = False) -> None:
     """Never a success the store does not hold: coming back would undo it."""
     try:
-        _store().record_ended_by_person(session_id)
+        _store().record_ended_by_person(session_id, for_new=for_new)
     except sqlite3.Error as exc:
         raise HTTPException(status_code=500, detail="Conversation was not ended") from exc
 

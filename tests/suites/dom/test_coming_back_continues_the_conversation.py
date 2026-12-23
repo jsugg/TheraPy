@@ -21,10 +21,12 @@ from tests.suites.dom.test_a_turn_costs_the_page_only_what_changed import (
     Backend,
     new_backend,
 )
+from tests.suites.integration.test_offer_api import FakeVoiceGateway
 from tests.utils.hosted_workers import hosted_workers, until
 from tests.utils.type_contracts import HttpTestClient
 from therapy.knowledge.user_model import UserModel
 from therapy.memory.finalizer import finalize_owned_session, reconnect_grace_secs
+from therapy.server import app as app_module
 from therapy.voice import live
 
 pytestmark = pytest.mark.dom
@@ -193,6 +195,38 @@ def test_ending_a_live_conversation_tells_the_server_the_person_ended_it(
     query = _query(hang_up.value.url)
     assert query["ended"] == ["true"]
     assert query["session"] == [SESSION]
+
+
+@pytest.mark.parametrize("width", [390, 1280])
+def test_new_conversation_then_leaving_shows_the_start_screen_on_return(
+    shell: str, app: AppHarness, backend: Backend, width: int
+) -> None:
+    app.page.set_viewport_size({"width": width, "height": 844})
+    earlier = backend.store.create_session()
+    backend.store.add_turn(earlier, "user", "text", "en", "An earlier conversation")
+    assert backend.store.end_session(earlier, lease_g=backend.store.session_lease(earlier))
+    _live(app, backend)
+    app.api["/api/offer"] = {**app.api["/api/offer"], "session_id": "new", "resumed": False}
+    with app.page.expect_request(re.compile(r"/api/offer\?.*new_session=1")) as offer:
+        app.page.evaluate("() => document.dispatchEvent(new CustomEvent('therapy:session-new'))")
+    app_module.app.dependency_overrides[app_module.get_voice_gateway] = FakeVoiceGateway
+    try:
+        answer = backend.client.post(
+            f"/api/offer?{urlsplit(offer.value.url).query}", json={"sdp": "v=0", "type": "offer"}
+        )
+    finally:
+        app_module.app.dependency_overrides.clear()
+    assert answer.status_code == 200
+    _the_server_closes_it(backend)
+
+    _serve(app, backend)
+    _close_and_return(app)
+    app.page.wait_for_timeout(1_500)
+    app.screenshot(f"new-then-back-{shell}-{width}")
+
+    assert app.page.evaluate("() => openSessionId") is None
+    assert app.page.evaluate("() => resumableSessionId") is None
+    assert app.page.locator("#chat").inner_text() == ""
 
 
 def test_ending_that_could_not_be_stored_says_so(

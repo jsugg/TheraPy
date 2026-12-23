@@ -759,6 +759,18 @@ _RESUME_MEMBERSHIP = f"""(
         WHERE voice_intake.session_id = sessions.id AND {_VIABLE_VOICE_INTAKE_PREDICATE}
     )
 )"""
+#: The person said something in it after they last asked for a new conversation.
+_SPOKEN_IN_SINCE = f"""(
+    EXISTS (
+        SELECT 1 FROM turns
+        WHERE turns.session_id = sessions.id AND role = 'user' AND ts > :last_new
+    )
+    OR EXISTS (
+        SELECT 1 FROM voice_intake
+        WHERE voice_intake.session_id = sessions.id AND created_at > :last_new
+          AND {_VIABLE_VOICE_INTAKE_PREDICATE}
+    )
+)"""
 #: Accepted voice work the intake scheduler takes up, every unfinished state: a
 #: recording to decode, a recognition with no reply, a voice reply with no voice, and
 #: a voice reply published before its intake's completion (a legacy split, which the
@@ -1379,8 +1391,12 @@ def resume_window_secs() -> float:
 
 #: `account_preferences` row saying who closed each recent conversation:
 #: `{session id: ["person" | "server", when]}`. Only a closing it names as the
-#: server's is resumed, so one it does not know stays closed.
+#: server's is resumed, so one it does not know stays closed. Beside them, when the
+#: person last ended a conversation and last asked for a new one: neither leaves
+#: anything closed before it to come back to.
 _CLOSINGS_KEY: Final = "conversation_closings"
+_LAST_END: Final = "last_end"
+_LAST_NEW: Final = "last_new"
 _CLOSINGS_KEPT_S: Final = 24 * 3600.0
 
 
@@ -1412,7 +1428,11 @@ def _write_closing_tx(
     oldest = (datetime.fromisoformat(at) - timedelta(seconds=kept_s)).isoformat(
         timespec="microseconds"
     )
-    closings = {key: value for key, value in closings.items() if value[1] >= oldest}
+    closings = {
+        key: value
+        for key, value in closings.items()
+        if value[1] >= oldest or key in {_LAST_END, _LAST_NEW}
+    }
     if by is not None:
         closings[session_id] = (by, at)
     connection.execute(
@@ -4658,6 +4678,7 @@ class MemoryStore:
                 if cursor.rowcount > 0:
                     if lease_g is None:
                         _write_closing_tx(connection, session_id, "person", now)
+                        _write_closing_tx(connection, _LAST_END, "person", now)
                     elif was_open and _read_closings(connection).get(
                         session_id, ("", "")
                     )[0] != "person":
@@ -4668,12 +4689,22 @@ class MemoryStore:
                     )
         return cursor.rowcount > 0
 
-    def record_ended_by_person(self, session_id: str) -> None:
-        """The person ended this conversation: only they continue it."""
+    def record_ended_by_person(
+        self, session_id: str | None, *, for_new: bool = False
+    ) -> None:
+        """The person ended this conversation, or left it for a new one: only they continue it.
+
+        None for one with nothing said in it, or a new one asked for from no other.
+        """
+        now = _utc_now()
         with self._connect() as connection:
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
-                _write_closing_tx(connection, session_id, "person", _utc_now())
+                if session_id is not None:
+                    _write_closing_tx(connection, session_id, "person", now)
+                _write_closing_tx(
+                    connection, _LAST_NEW if for_new else _LAST_END, "person", now
+                )
 
     def sessions_needing_artifact_retry(
         self,
@@ -4911,20 +4942,19 @@ class MemoryStore:
 
     @staticmethod
     def _newest_open(connection: sqlite3.Connection) -> str | None:
-        ended = [
-            session
-            for session, (by, _) in _read_closings(connection).items()
-            if by == "person"
-        ]
+        closings = _read_closings(connection)
+        ended = [session for session, (by, _) in closings.items() if by == "person"]
+        _, last_new = closings.get(_LAST_NEW, ("", None))
         row = connection.execute(
-            """
+            f"""
             SELECT id FROM sessions
             WHERE ended_at IS NULL AND resume_eligible = 1
               AND id NOT IN (SELECT id FROM session_deletions)
-              AND id NOT IN (SELECT value FROM json_each(?))
+              AND id NOT IN (SELECT value FROM json_each(:ended))
+              AND (:last_new IS NULL OR {_SPOKEN_IN_SINCE})
             ORDER BY started_at DESC, rowid DESC LIMIT 1
-            """,
-            (json.dumps(ended),),
+            """,  # noqa: S608 - fixed module-level SQL predicate
+            {"ended": json.dumps(ended), "last_new": last_new},
         ).fetchone()
         return None if row is None else str(row["id"])
 
@@ -4993,18 +5023,23 @@ class MemoryStore:
         with self._connect() as connection, (nullcontext() if connection.in_transaction else self.read_snapshot()):
             newest_open = self._newest_open(connection)
             candidates = [] if newest_open is None else [newest_open]
-            for session_id, (by, at) in _read_closings(connection).items():
+            closings = _read_closings(connection)
+            _, last_end = closings.get(_LAST_END, ("", ""))
+            _, last_new = closings.get(_LAST_NEW, ("", None))
+            for session_id, (by, at) in closings.items():
                 if (
                     by == "server"
+                    and at > last_end
                     and (now - datetime.fromisoformat(at)).total_seconds() <= window_secs
                     # Reopened since by a version that keeps no record: not this closing.
                     and connection.execute(
-                        """
+                        f"""
                         SELECT 1 FROM sessions
-                        WHERE id = ? AND ended_at = ? AND resume_eligible = 1
+                        WHERE id = :id AND ended_at = :at AND resume_eligible = 1
                           AND id NOT IN (SELECT id FROM session_deletions)
-                        """,
-                        (session_id, at),
+                          AND (:last_new IS NULL OR {_SPOKEN_IN_SINCE})
+                        """,  # noqa: S608 - fixed module-level SQL predicate
+                        {"id": session_id, "at": at, "last_new": last_new},
                     ).fetchone()
                     is not None
                 ):
