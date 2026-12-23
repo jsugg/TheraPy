@@ -2,6 +2,14 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-22: The Push option decided which check-ins arrived
+
+Whoever has check-ins on gets each one on every device that allows notifications. The Push option only sets when a reflection is announced. A guard shared by both applied its topic and quiet hours to check-ins, and `test_check_in_delivery.py` asserted that as intended. It now runs every state of the option with two devices and counts what each one received, also when one of them fails first.
+
+One check-in a day was counted by calendar date, and a new time zone looked like a new choice of time. A flight could bring a second one or none. The same file now lives through days of travel, the date line, both daylight saving nights and random routes, and reads the times at which the phone got something: never less than 12 hours apart, never a day left out. `test_push_registration.py` covers a device the server no longer knows, which still read "On".
+
+In review, ask of every guard whose option it is, and move the person as well as the clock.
+
 ## 2026-12-22: Check-ins listed as sent that never left the server
 
 A scheduled check-in only wrote an English sentence for the page and counted as delivered. Nothing reached a device, each day added the same card, and the history said "Sent". The old tests asserted the job state and never asked what a push service had received. In `test_check_in_delivery.py` count the accepted notifications for a due check-in with a device, without one, after a 404, 410 and 500, two days in a row, after moving the time on the same day and with rows from the previous version. In `test_check_ins.py` read the card, the note and the history in three languages at 320 to 414 px, and check that a card behind another tab or the lock is not counted as seen. In `ui-offline-shell.test.cjs` check the notification text in the app language and that the topic never appears.
