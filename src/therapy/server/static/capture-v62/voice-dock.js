@@ -105,6 +105,9 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
       input({type: "arm", id, mode: "auto", nativeUs, source, deliveredUs: nowUs(), pressSample: index,
         nativeOnsetBounds});
       promote("hands-free");
+    } else if (edge === "endpoint" && !contact && gesture?.mode === "tap" && index !== undefined) {
+      // The recorder ends only a hands-free turn at a sample. A tapped one ends now, as at a second tap.
+      endGesture("release", nowUs());
     } else if (edge === "endpoint" && !contact && ["tap", "hands-free"].includes(gesture?.mode)) {
       const {id} = gesture;
       gesture = null;
