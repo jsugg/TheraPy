@@ -1,0 +1,59 @@
+name: Laptop voice check
+
+on:
+  push:
+    branches: [check/laptop-voice]
+
+permissions:
+  contents: read
+
+jobs:
+  walk:
+    name: Portrait view in ${{ matrix.engine }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, firefox]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          version: "0.13.9"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - run: uv sync --locked
+
+      - name: Install the browser and a silent audio output
+        env:
+          ENGINE: ${{ matrix.engine }}
+        run: |
+          uv run --locked playwright install --with-deps "$ENGINE"
+          sudo apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils libatomic1 libgl1 libglib2.0-0t64 libxcb1
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink
+
+      - name: Walk
+        env:
+          PYTHONPATH: src:.
+          PYTHONUNBUFFERED: "1"
+          HF_HUB_OFFLINE: "1"
+          ENGINE: ${{ matrix.engine }}
+        run: |
+          sudo prlimit --pid $$ --rtprio=99 --nice=40
+          mkdir -p walked
+          WALK_OUT=walked/portrait timeout 1800 uv run --locked python tests/walk/portrait.py "$ENGINE" 2>&1 | tee walked/portrait.txt || true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: walk-${{ matrix.engine }}
+          path: |
+            walked/
+            !walked/portrait/data/**
+          retention-days: 3
