@@ -8396,6 +8396,13 @@ def _provider_request(
     return request
 
 
+class _AcceptOptions(TypedDict, total=False):
+    """What a recording is accepted with where this pipeline knows it."""
+
+    capture_generation: bool
+    capture_mode: _VoiceCaptureMode
+
+
 class _JoiningClaimOptions(TypedDict, total=False):
     """Which open requests a claimed recording may join."""
 
@@ -21128,6 +21135,11 @@ async def run_bot(
                 else live.session_persona(intake_session_id)
                 or (session_personas or {}).get(intake_session_id)
             )
+            options: _AcceptOptions = {}
+            if emotion_readings is not None:
+                options["capture_generation"] = True
+            if (mode := capture_modes.get(client_turn_id)) is not None:
+                options["capture_mode"] = mode
             intake = store.accept_voice_intake(
                 intake_session_id,
                 client_turn_id,
@@ -21135,8 +21147,7 @@ async def run_bot(
                 _HELD_TURN_RATE,
                 persona=intake_persona,
                 lease_g=start.lease_g if intake_session_id == session_id else 0,
-                capture_mode=capture_modes.get(client_turn_id),
-                **({"capture_generation": True} if emotion_readings is not None else {}),
+                **options,
             )
             if intake.session_id == session_id and not session_persisted:
                 session_persisted = True

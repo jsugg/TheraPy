@@ -126,7 +126,7 @@ def assert_kept_turn_delivered(app: AppHarness, posts: VoiceTurnPosts, draft: di
     app.page.wait_for_function("() => captureRecoveryStore.items().length === 0", timeout=8_000)
     app.page.wait_for_timeout(300)
     assert [url for url, _ in posts.posts] == [
-        f"http://localhost/api/sessions/{session}/voice-turns/{draft['id']}?persona=luna"
+        f"http://localhost/api/sessions/{session}/voice-turns/{draft['id']}?persona=luna&capture_mode=manual"
     ], "the kept released turn was not posted once to its conversation"
     assert posts.posts[0][1] == _delivered_pcm(draft), "what was posted is not what was kept"
     assert app.page.locator(_CARDS).count() == 0
