@@ -58,7 +58,7 @@ from therapy.inference_routing import (
     require_route_current,
     require_speech_admission,
 )
-from therapy.perception.stt import TranscriptQuality
+from therapy.perception.stt import TranscriptQuality, quality_of_parts
 from therapy.speech import providers
 
 SCRIBE_URL: Final = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
@@ -142,6 +142,7 @@ def _transcript_quality(text: str, words: object) -> TranscriptQuality:
     if not isinstance(words, list):
         return "unknown"
     scores: list[float] = []
+    spoken = 0
     incomplete = False
     for word in cast(list[object], words):
         if not isinstance(word, dict):
@@ -150,13 +151,15 @@ def _transcript_quality(text: str, words: object) -> TranscriptQuality:
         fields = cast(dict[str, object], word)
         if fields.get("type") in ("spacing", "audio_event"):
             continue
+        spoken += 1
         score = fields.get("logprob")
         if isinstance(score, (int, float)) and not isinstance(score, bool) and math.isfinite(score) and score <= 0:
             scores.append(score)
         else:
             incomplete = True
-    if any(score < -0.9 for score in scores):
-        return "low"
+    if doubtful := sum(score < -0.9 for score in scores):
+        # Half the words, not their average: one word scored -30 would sink any average.
+        return "low" if 2 * doubtful >= spoken else "mixed"
     return "high" if scores and not incomplete else "unknown"
 
 
@@ -195,14 +198,6 @@ def _joined(segments: list[ScribeTranscript]) -> ScribeTranscript:
         max(weights, key=weights.__getitem__) if weights
         else next((segment.language for segment in segments if segment.language is not None), None)
     )
-    if not spoken:
-        quality: TranscriptQuality = "empty"
-    elif any(segment.quality == "low" for segment in spoken):
-        quality = "low"
-    elif all(segment.quality == "high" for segment in spoken):
-        quality = "high"
-    else:
-        quality = "unknown"
     prob_sum = 0.0
     prob_weight = 0
     for segment in spoken:
@@ -212,7 +207,8 @@ def _joined(segments: list[ScribeTranscript]) -> ScribeTranscript:
             prob_weight += weight
     language_probability = (prob_sum / prob_weight) if prob_weight else None
     return ScribeTranscript(
-        " ".join(segment.text for segment in spoken), language, quality, language_probability,
+        " ".join(segment.text for segment in spoken), language,
+        quality_of_parts([segment.quality for segment in spoken]), language_probability,
     )
 
 

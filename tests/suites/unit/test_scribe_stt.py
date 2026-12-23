@@ -175,10 +175,12 @@ def test_a_forced_language_is_named_to_scribe() -> None:
 @pytest.mark.parametrize(("words", "text", "quality"), [
     ([{"type": "word", "logprob": -1.4}, {"type": "spacing", "logprob": -2.0}], "hello", "low"),
     ([{"type": "word", "logprob": -0.2}, {"type": "spacing", "logprob": -2.0}], "hello", "high"),
+    ([{"type": "word", "logprob": -1.4}] + [{"type": "word", "logprob": -0.2}] * 2, "hello there you", "mixed"),
+    ([{"type": "word", "logprob": -1.4}] * 2 + [{"type": "word"}] * 2, "hello there you two", "low"),
     ([{"type": "word"}], "hello", "unknown"),
     ([{"type": "word", "logprob": -0.2}, {"type": "word"}], "hello there", "unknown"),
     ([], "  ", "empty"),
-], ids=["low", "high", "missing", "partial", "empty"])
+], ids=["low", "high", "mostly-sure", "half-unsure", "missing", "partial", "empty"])
 def test_scribe_reports_only_the_confidence_supported_by_its_words(
     words: list[dict[str, object]], text: str, quality: str,
 ) -> None:
@@ -335,6 +337,12 @@ def test_the_transcript_is_every_segment_in_order_in_the_language_most_of_it_is_
         scribe.ScribeTranscript("y adiós", "es"),
     ]
     assert scribe._joined(segments) == scribe.ScribeTranscript("hola and then a much longer stretch y adiós", "en")
+    joined: dict[tuple[TranscriptQuality, TranscriptQuality], TranscriptQuality] = {
+        ("low", "low"): "low", ("low", "high"): "mixed", ("low", "unknown"): "mixed",
+        ("mixed", "high"): "mixed", ("high", "high"): "high", ("high", "unknown"): "unknown",
+    }
+    for qualities, whole in joined.items():
+        assert scribe._joined([scribe.ScribeTranscript("hola", "es", quality) for quality in qualities]).quality == whole
     assert scribe._joined([scribe.ScribeTranscript("", None), scribe.ScribeTranscript("", "pt")]) == (
         scribe.ScribeTranscript("", "pt", "empty")
     )
@@ -996,6 +1004,10 @@ def test_the_transcript_messages_follow_the_inference_contract() -> None:
     protocol.validate_message({**remember, "language_probability": 0.85}, b"")
     protocol.validate_message({"type": "recall_transcript", "id": "r", "account_id": "a", "turn_id": TURN}, b"\0\0")
     protocol.validate_message({"type": "recalled_transcript", "id": "r", "text": None, "language": None}, b"")
+    protocol.validate_message({**remember, "quality": "mixed"}, b"")
+    protocol.validate_message(
+        {"type": "recalled_transcript", "id": "r", "text": "hola", "language": "es", "quality": "mixed"}, b"",
+    )
     protocol.validate_message(
         {"type": "recalled_transcript", "id": "r", "text": "hola", "language": "es", "language_probability": 0.85},
         b"",
