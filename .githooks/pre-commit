@@ -1,11 +1,13 @@
 #!/bin/sh
-# TheraPy pre-commit — fast static + data-safety gate (host-only, no container).
-# Kept under a second so it never gets in the way. Heavy gates (types, full
-# suite, coverage) live in pre-push. Bypass in emergencies: git commit --no-verify
+# TheraPy pre-commit — static + data-safety gate (host-only, no container).
+# Lints and type-checks the staged Python files. The full suite and coverage
+# live in pre-push. Bypass in emergencies: git commit --no-verify
 set -eu
 
 repo_root=$(git rev-parse --show-toplevel)
 ruff="$repo_root/.venv/bin/ruff"
+pyright="$repo_root/.venv/bin/pyright"
+python="$repo_root/.venv/bin/python"
 attr_lib="$repo_root/.githooks/lib/no-attribution.sh"
 
 # 1) Ruff lint on staged Python files (the enforced rule set: I/UP/B/PT).
@@ -15,6 +17,12 @@ if [ -n "$staged_py" ]; then
     printf '%s\n' "$staged_py" | xargs "$ruff" check --force-exclude
   else
     echo "pre-commit: $ruff missing — run 'uv sync' to lint (skipping)" >&2
+  fi
+  # Types on the same files, with warnings failing as in CI.
+  if [ -x "$pyright" ] && [ -x "$python" ]; then
+    printf '%s\n' "$staged_py" | xargs "$pyright" --warnings --pythonpath "$python"
+  else
+    echo "pre-commit: $pyright missing, run 'uv sync' to type-check (skipping)" >&2
   fi
 fi
 
