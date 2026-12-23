@@ -49,8 +49,8 @@ pytestmark = pytest.mark.dom
 ROW = '.sheet.show button.opt[data-id="companion-animal"]'
 COPY = {
     "en": ("Your companion", "Cats", "Dogs"),
-    "es": ("Tu compañero", "Gatos", "Perros"),
-    "pt": ("Seu companheiro", "Gatos", "Cachorros"),
+    "es": ("Tu compañía", "Gatos", "Perros"),
+    "pt": ("Sua companhia", "Gatos", "Cachorros"),
 }
 CAT, DOG = (255, 0, 255), (0, 255, 0)
 # Each portrait with the element it has to stay inside.
