@@ -22,6 +22,13 @@ from playwright.sync_api import (
 
 from tests.suites.dom.conftest import STATIC
 from tests.suites.dom.harness import ORIGIN, AppHarness, wait_for_client
+from tests.suites.dom.installed_origin import (
+    Origin,
+    _open,  # pyright: ignore[reportPrivateUsage]
+    _unlock,  # pyright: ignore[reportPrivateUsage]
+)
+from tests.suites.dom.installed_origin import origin as origin
+from tests.suites.dom.installed_origin import phone as phone
 from tests.suites.dom.test_holiday_portraits import (
     VIEWPORT_WIDTHS,
     _assert_contained,  # pyright: ignore[reportPrivateUsage]
@@ -35,13 +42,6 @@ from tests.suites.dom.test_holiday_portraits import (
     _wait_assistant_chips_loaded,  # pyright: ignore[reportPrivateUsage]
     _wait_image_loaded,  # pyright: ignore[reportPrivateUsage]
 )
-from tests.suites.dom.installed_origin import (
-    Origin,
-    _open,  # pyright: ignore[reportPrivateUsage]
-    _unlock,  # pyright: ignore[reportPrivateUsage]
-)
-from tests.suites.dom.installed_origin import origin as origin
-from tests.suites.dom.installed_origin import phone as phone
 from tests.utils import current_chrome
 
 pytestmark = pytest.mark.dom
