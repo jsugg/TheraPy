@@ -21,9 +21,9 @@ ALERTS_PATH = (
     ROOT / "deploy/observability/grafana/provisioning/alerting/therapy-alerts.yaml"
 )
 RUNBOOK_DIR = ROOT / "deploy/observability/runbooks"
-EXTERNAL_PREFIXES = ("process_", "http_", "scrape_", "stun_", "turn_")
+EXTERNAL_PREFIXES = ("process_", "http_", "httpcheck_", "scrape_", "stun_", "turn_")
 METRIC_RE = re.compile(
-    r"\b(?:therapy|process|http|scrape|stun|turn)_[A-Za-z0-9_:]+\b|\bup\b"
+    r"\b(?:therapy|process|http|httpcheck|scrape|stun|turn)_[A-Za-z0-9_:]+\b|\bup\b"
 )
 METRIC_FAMILY_RE = re.compile(r'__name__=~"(?:therapy|stun|turn)_')
 
@@ -48,6 +48,9 @@ def _prometheus_instrument_names() -> set[str]:
             )
         elif spec.kind is InstrumentKind.GAUGE and spec.name.endswith("_unixtime"):
             names.add(f"{spec.name}_seconds")
+        elif spec.kind is InstrumentKind.GAUGE and spec.unit == "1":
+            # The translation suffixes a dimensionless gauge, never a counter.
+            names.add(f"{spec.name}_ratio")
         else:
             names.add(spec.name)
     return names
@@ -333,11 +336,44 @@ def test_collector_scrubs_content_in_every_broad_pipeline() -> None:
     } <= deleted
     service = require_json_object(collector["service"], "service")
     pipelines = require_json_object(service["pipelines"], "pipelines")
-    for name in ("logs/broad", "traces/broad", "metrics/broad"):
+    for name in ("logs/broad", "traces/broad", "metrics/broad", "metrics/probes"):
         pipeline = require_json_object(pipelines[name], name)
         stages = pipeline["processors"]
         assert isinstance(stages, list)
         assert "attributes/broad_denylist" in stages
+
+
+def test_collector_probes_health_and_ready_without_free_text() -> None:
+    collector = _load_mapping(ROOT / "deploy/observability/collector.yaml")
+    receivers = require_json_object(collector["receivers"], "receivers")
+    probe = require_json_object(receivers["http_check/therapy"], "probe")
+    targets = probe["targets"]
+    assert isinstance(targets, list)
+    assert {
+        (str(target.get("endpoint")), str(target.get("method")))
+        for raw in targets
+        if (target := require_json_object(raw, "target"))
+    } == {
+        ("http://therapy:8000/health", "GET"),
+        ("http://therapy:8000/ready", "GET"),
+    }
+    # httpcheck.error carries error.message, which is free text.
+    metrics = require_json_object(probe["metrics"], "metrics")
+    assert require_json_object(metrics["httpcheck.error"], "error")["enabled"] is False
+
+    service = require_json_object(collector["service"], "service")
+    pipelines = require_json_object(service["pipelines"], "pipelines")
+    pipeline = require_json_object(pipelines["metrics/probes"], "metrics/probes")
+    assert pipeline["receivers"] == ["http_check/therapy"]
+    stages = pipeline["processors"]
+    assert isinstance(stages, list)
+    # The denylist deletes http.url; the probe's identity must be copied first.
+    assert stages.index("attributes/probe_target") < stages.index("attributes/broad_denylist")
+    processors = require_json_object(collector["processors"], "processors")
+    keep = require_json_object(processors["attributes/probe_target"], "probe_target")
+    assert keep["actions"] == [
+        {"key": "probe.target", "from_attribute": "http.url", "action": "insert"}
+    ]
 
 
 @pytest.mark.parametrize(
@@ -464,7 +500,7 @@ def test_disabled_ser_is_quiet_and_sustained_unreadiness_warns() -> None:
     rules = resources["rules"]
     assert isinstance(rules, list)
     alert = next(rule for rule in rules
-                 if isinstance(rule, dict) and rule["uid"] == "ser-sidecar-unready")
+                 if isinstance(rule, dict) and rule["uid"] == "ser-sidecar-not-ready")
     assert alert["labels"] == {"severity": "warning", "group": "resources"}
     assert alert["noDataState"] == "OK"
     assert alert["for"] == "5m"
@@ -472,7 +508,11 @@ def test_disabled_ser_is_quiet_and_sustained_unreadiness_warns() -> None:
     assert isinstance(queries, list)
     by_ref = {str(q["refId"]): require_json_object(q.get("model"), "model")
               for q in queries if isinstance(q, dict)}
-    assert by_ref["A"]["expr"] == "therapy_ser_sidecar_ready"
+    expr = by_ref["A"]["expr"]
+    assert isinstance(expr, str)
+    assert expr.startswith("min(last_over_time(therapy_ser_sidecar_ready_ratio[30d])")
+    # Always one sample: a server with no reading at all is quiet, not NoData.
+    assert expr.endswith("or vector(1)")
     condition = by_ref[str(alert["condition"])]
     assert condition["expression"] == "A"
     assert condition["conditions"] == [{"evaluator": {"type": "lt", "params": [1]}}]

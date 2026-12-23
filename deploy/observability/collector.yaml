@@ -36,8 +36,25 @@ receivers:
           scrape_interval: 30s
           static_configs:
             - targets: [turn:9641]
+  # Liveness/readiness probes from outside the app process, so a hung or
+  # stopped app is recorded as failed probes instead of as missing data.
+  # /health and /ready are excluded from the app's own HTTP instrumentation.
+  # httpcheck.error is off: it carries error.message, which is free text.
+  http_check/therapy:
+    collection_interval: 30s
+    targets:
+      - {endpoint: "http://therapy:8000/health", method: GET}
+      - {endpoint: "http://therapy:8000/ready", method: GET}
+    metrics:
+      httpcheck.error: {enabled: false}
 
 processors:
+  # The denylist deletes http.url, which is the only thing telling the two
+  # probes apart. Both targets are fixed in this file, so keep the value under
+  # its own key first.
+  attributes/probe_target:
+    actions:
+      - {key: probe.target, from_attribute: http.url, action: insert}
   # Defense in depth: the app's routing scrub is primary; the collector
   # deletes concrete-target/query/address attributes if they ever appear.
   attributes/broad_denylist:
@@ -157,6 +174,10 @@ service:
     metrics/broad:
       receivers: [otlp/broad, prometheus/turn]
       processors: [memory_limiter, attributes/broad_denylist, batch/broad]
+      exporters: [otlphttp/lgtm]
+    metrics/probes:
+      receivers: [http_check/therapy]
+      processors: [memory_limiter, attributes/probe_target, attributes/broad_denylist, batch/broad]
       exporters: [otlphttp/lgtm]
     # Same receiver, same scrub, same exporter as traces/broad. Loki
     # was provisioned in Grafana and reported zero labels because this pipeline
