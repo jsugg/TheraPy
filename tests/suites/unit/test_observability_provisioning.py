@@ -467,7 +467,7 @@ def test_disabled_ser_is_quiet_and_sustained_unreadiness_warns() -> None:
     rules = resources["rules"]
     assert isinstance(rules, list)
     alert = next(rule for rule in rules
-                 if isinstance(rule, dict) and rule["uid"] == "ser-sidecar-unready")
+                 if isinstance(rule, dict) and rule["uid"] == "ser-sidecar-not-ready")
     assert alert["labels"] == {"severity": "warning", "group": "resources"}
     assert alert["noDataState"] == "OK"
     assert alert["for"] == "5m"
@@ -477,7 +477,9 @@ def test_disabled_ser_is_quiet_and_sustained_unreadiness_warns() -> None:
               for q in queries if isinstance(q, dict)}
     expr = by_ref["A"]["expr"]
     assert isinstance(expr, str)
-    assert expr.startswith("last_over_time(therapy_ser_sidecar_ready_ratio[30d])")
+    assert expr.startswith("min(last_over_time(therapy_ser_sidecar_ready_ratio[30d])")
+    # Always one sample: a server with no reading at all is quiet, not NoData.
+    assert expr.endswith("or vector(1)")
     condition = by_ref[str(alert["condition"])]
     assert condition["expression"] == "A"
     assert condition["conditions"] == [{"evaluator": {"type": "lt", "params": [1]}}]
