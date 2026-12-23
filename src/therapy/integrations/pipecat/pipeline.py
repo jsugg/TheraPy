@@ -2764,12 +2764,13 @@ _OWN_LEVEL_KEPT_S = 300.0
 
 
 def _unsure_of_its_words(decode: DecodedUtterance) -> bool:
-    """Whether the recogniser doubts the words it made out.
+    """Whether the recogniser doubts every part of what it made out: one doubtful part
+    does not cost the person the rest of a long message.
 
-    Whisper: no-speech probability over 0.6 or average logprob under -1.2 in any
-    segment, or under -0.9 over all of them (`classify_whisper_quality`), or no
-    plausible segment at all (`rejected`).
-    Scribe: a logprob under -0.9 for any word (`scribe._transcript_quality`).
+    Whisper: a part is a segment, doubtful with a no-speech probability over 0.6 or an
+    average logprob under -0.9 (`classify_whisper_quality`); or none was plausible (`rejected`).
+    Scribe: a part is what one commit carried, up to 25 s, doubtful when at least half its
+    words have a logprob under -0.9 (`scribe._transcript_quality`).
     Parakeet, and Scribe without word scores, report "unknown", which is no doubt.
     """
     return decode.rejected or bool(decode.text) and decode.quality == "low"
@@ -3711,7 +3712,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         """What was heard, or nothing for a faint recording with doubtful words: its
         person is then told, however quiet it was."""
         if turn_id is None or not _unsure_of_its_words(decode) or not self._is_faint(turn_id, peak):
-            return decode
+            return replace(decode, quality="low") if decode.quality == "mixed" else decode
         _quiet_turns.pop(turn_id, None)
         emit_event(
             "voice.decode_discarded",

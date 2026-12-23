@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +24,9 @@ from numpy.typing import NDArray
 from tests.suites.integration.inference_decoder_fixture import (
     HEARD_ANY_VOICE,
     HEARD_IN_THE_ROOM,
+    LONG_ROOM_TALK,
+    LONG_WHISPER,
+    whisper_quality,
 )
 from tests.suites.integration.test_voice_turn_pipeline import (
     _a_stand_in_recogniser,  # pyright: ignore[reportPrivateUsage]
@@ -44,6 +48,7 @@ from tests.utils.voice_pipeline_scenario import finalizing_runner
 from therapy.integrations.pipecat import pipeline
 from therapy.perception.stt import TranscriptQuality
 from therapy.speech import scribe
+from therapy.voice import streaming_stt
 
 pytestmark = pytest.mark.integration
 
@@ -74,6 +79,8 @@ class _Listener:
     def __init__(self, monkeypatch: pytest.MonkeyPatch, language: str = "pt") -> None:
         self._language = language
         self._modes: dict[str, str] = {}
+        #: The confidence the last words were passed on with.
+        self.passed_on: TranscriptQuality | None = None
         monkeypatch.setattr(pipeline, "_uses_inference_service", lambda: True)
         self.stt = pipeline.MultilingualWhisperSTTService(capture_mode_of=self._modes.get)
         monkeypatch.setattr(self.stt, "push_frame", AsyncMock())
@@ -112,7 +119,11 @@ class _Listener:
         self.stt._recordings_awaiting_a_decode = deque([  # pyright: ignore[reportPrivateUsage]
             pipeline._HeardRecording(turn, "live", None),  # pyright: ignore[reportPrivateUsage]
         ])
-        return " ".join([frame.text async for frame in self.stt.run_stt(_voice(peak))])
+        texts: list[str] = []
+        async for frame in self.stt.run_stt(_voice(peak)):
+            texts.append(frame.text)
+            self.passed_on = frame.quality
+        return " ".join(texts)
 
     def _new_turn(self, peak: int, mode: Mode) -> str:
         turn = f"turn-{len(self._modes)}"
@@ -162,14 +173,16 @@ WHISPER_SCORES = [
     pytest.param([(0.54, -0.88)], True, id="just-sure"),
     pytest.param([(0.65, -0.34)], False, id="perhaps-no-speech"),
     pytest.param([(0.28, -0.95)], False, id="unsure-of-the-words"),
-    pytest.param([(0.2, -0.3), (0.2, -1.3)], False, id="unsure-of-one-part"),
+    pytest.param([(0.2, -0.3), (0.2, -1.3)], True, id="unsure-of-one-part"),
+    pytest.param(LONG_WHISPER, True, id="a-long-whisper-with-one-doubtful-part"),
+    pytest.param(LONG_ROOM_TALK, False, id="long-room-talk-doubtful-throughout"),
     pytest.param([(0.7, -1.3)], False, id="refused-whole"),
 ]
 
 
 @pytest.mark.parametrize(("scores", "heard"), WHISPER_SCORES)
 def test_what_unsure_means_for_whisper(
-    scores: list[tuple[float, float]], heard: bool, monkeypatch: pytest.MonkeyPatch,
+    scores: Sequence[tuple[float, float]], heard: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     listener = _Listener(monkeypatch, "en")
     listener.hears(22000, 25000)
@@ -190,7 +203,12 @@ def test_what_unsure_means_for_whisper(
     ("logprobs", "heard"),
     [
         pytest.param([-0.1, -0.85, -0.3], True, id="sure"),
-        pytest.param([-0.1, -0.95, -0.3], False, id="unsure-of-one-word"),
+        pytest.param([-0.95], False, id="unsure-of-its-only-word"),
+        pytest.param([-0.1, -0.95], False, id="unsure-of-one-word-of-two"),
+        pytest.param([-0.1, -0.95, -0.3], True, id="unsure-of-one-word-of-three"),
+        pytest.param([-0.2] * 60 + [-2.5], True, id="a-long-message-with-one-doubtful-word"),
+        pytest.param([-0.2] * 20 + [-30.0], True, id="one-word-doubtful-enough-to-spoil-the-average"),
+        pytest.param([-0.2] * 30 + [-0.95] * 30, False, id="a-long-message-doubtful-in-half-its-words"),
         pytest.param([None, None, None], True, id="no-scores"),
     ],
 )
@@ -215,6 +233,67 @@ def test_what_unsure_means_for_scribe(
 
     assert listener.hears_in_turn(1400, asyncio.run(decode())) == (WORDS["en"] if heard else "")
     assert heard or listener.was_told
+
+
+@pytest.mark.parametrize("doubtful", [(False, True), (True, True)], ids=["one-window", "both-windows"])
+def test_a_long_message_read_by_scribe_in_two_windows(
+    doubtful: tuple[bool, bool], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Scribe commits 40 s in two windows. The scores are made up: no real reply to a long whisper is recorded."""
+    listener = _Listener(monkeypatch, "en")
+    listener.hears(22000, 25000)
+    said = iter(((WORDS["en"], doubtful[0]), ("I want to go home.", doubtful[1])))
+
+    async def decode() -> pipeline.DecodedUtterance:
+        async with scribe_server() as server:
+            def reply(_: bytes) -> tuple[str, str]:
+                text, unsure = next(said)
+                server.words = [{"type": "word", "logprob": -1.4 if unsure else -0.2} for _ in text.split()]
+                return text, "eng"
+
+            server.reply = reply
+            monkeypatch.setattr(scribe, "configured", lambda: scribe.ScribeSTT("key", url=server.url))
+            decoded = await pipeline._heard_by_scribe(  # pyright: ignore[reportPrivateUsage]
+                _voice(1400, seconds=40), None, 0.4, turn_id=None,
+            )
+            assert decoded is not None
+            return decoded
+
+    heard = listener.hears_in_turn(1400, asyncio.run(decode()))
+    assert heard == ("" if all(doubtful) else f"{WORDS['en']} I want to go home.")
+    assert heard or listener.was_told
+
+
+@pytest.mark.parametrize("doubtful", [(True, False), (True, True)], ids=["one-piece", "both-pieces"])
+def test_a_long_message_read_in_pieces_while_it_is_spoken(
+    doubtful: tuple[bool, bool], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listener = _Listener(monkeypatch, "en")
+    listener.hears(22000, 25000)
+    qualities: list[TranscriptQuality] = ["low" if unsure else "high" for unsure in doubtful]
+    pieces = iter([
+        pipeline.DecodedUtterance(WORDS["en"], "en", 0.99, 1, 0, False, quality=quality) for quality in qualities
+    ])
+    decoded = streaming_stt.read_stored_turn(
+        _voice(1400, seconds=4) + bytes(32_000) + _voice(1400, seconds=4), lambda _pcm, _language: next(pieces),
+    )
+    assert decoded is not None
+    heard = listener.hears_in_turn(1400, decoded)
+    assert heard == ("" if all(doubtful) else f"{WORDS['en']} {WORDS['en']}")
+    assert heard or listener.was_told
+
+
+@pytest.mark.parametrize("peak", [1400, 20000], ids=["faint", "at-their-level"])
+def test_words_with_one_doubtful_part_are_passed_on_as_low_confidence(
+    peak: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listener = _Listener(monkeypatch, "en")
+    listener.hears(22000, 25000)
+    decoded = pipeline.DecodedUtterance(
+        WORDS["en"], "en", 0.99, 2, 0, False, quality=whisper_quality(LONG_WHISPER),
+    )
+    assert listener.hears_in_turn(peak, decoded) == WORDS["en"]
+    assert listener.passed_on == "low"
 
 
 def test_doubtful_words_do_not_turn_the_conversation_to_their_language(
@@ -302,6 +381,7 @@ def _is_answered(turn_id: str) -> bool:
 
 def _two_messages_then_a_faint_recording(
     monkeypatch: pytest.MonkeyPatch, *, peak: int, answered_first: bool, room_sound: str | None = None,
+    seconds: float = 2.0,
 ) -> None:
     socket, log = _a_stand_in_recogniser(
         monkeypatch, warm_horizon_s=30.0, decoder="create_any_voice_decoder",
@@ -325,7 +405,9 @@ def _two_messages_then_a_faint_recording(
                     await asyncio.sleep(0.02)
             if room_sound is not None:
                 log.with_suffix(".room-sound").write_text(room_sound)
-            await _say_a_held_turn(handler, transport, "faint", _voice(peak), capture_mode="hands_free")
+            await _say_a_held_turn(
+                handler, transport, "faint", _voice(peak, seconds), capture_mode="hands_free",
+            )
             async with asyncio.timeout(15.0):
                 while not (_is_answered("faint") or _recorded_outcomes() and _is_answered("said-2")):
                     await asyncio.sleep(0.02)
@@ -349,8 +431,20 @@ def test_a_whisper_after_two_messages_is_kept_and_answered(
 
 
 @pytest.mark.usefixtures("fixed_session_artifacts", "data_dir")
+def test_a_long_whisper_with_one_doubtful_part_is_kept_whole_and_answered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _two_messages_then_a_faint_recording(
+        monkeypatch, peak=1400, answered_first=True, room_sound="whisper", seconds=45.0,
+    )
+    assert _stored_user_turn_texts() == [HEARD_ANY_VOICE] * 2 + [f"{HEARD_ANY_VOICE} {HEARD_ANY_VOICE}"]
+    assert _is_answered("faint")
+    assert _recorded_outcomes() == []
+
+
+@pytest.mark.usefixtures("fixed_session_artifacts", "data_dir")
 @pytest.mark.parametrize("answered_first", [True, False], ids=["after-the-reply", "before-the-reply"])
-@pytest.mark.parametrize("room_sound", ["doubted", "refused"])
+@pytest.mark.parametrize("room_sound", ["doubted", "refused", "room-talk"])
 def test_sound_from_the_room_is_neither_kept_nor_answered(
     room_sound: str, answered_first: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

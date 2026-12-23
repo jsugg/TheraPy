@@ -377,8 +377,8 @@ def _validate_transcript(header: Mapping[str, object], payload: bytes) -> None:
 
 
 def _require_transcript_quality(header: Mapping[str, object]) -> None:
-    if header.get("quality", "unknown") not in ("high", "low", "empty", "unknown"):
-        raise _fail("quality must be high, low, empty or unknown")
+    if header.get("quality", "unknown") not in ("high", "mixed", "low", "empty", "unknown"):
+        raise _fail("quality must be high, mixed, low, empty or unknown")
 
 
 def _require_transcript_language(header: Mapping[str, object]) -> None:
