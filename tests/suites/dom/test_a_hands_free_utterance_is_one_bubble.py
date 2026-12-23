@@ -101,9 +101,7 @@ _SLOW_STORE: Final = """(() => {
 def only_the_test_answers(monkeypatch: pytest.MonkeyPatch) -> None:
     """`Voice` is the server here. The real one, once warm, takes up a recording nobody has claimed
     within a second, and would recognize and answer it first."""
-    def idle(_sweep: OwedWorkSweep) -> None: ...
-
-    monkeypatch.setattr(OwedWorkSweep, "start", idle)
+    monkeypatch.setattr(OwedWorkSweep, "start", lambda _sweep: None)
 
 
 @pytest.fixture
