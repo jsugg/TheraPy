@@ -315,6 +315,8 @@ let conversationOwnershipToken = crypto.randomUUID(); // stable across render-on
 // so it has no id to reconnect by, and without this a dropped channel reaches
 // for `resumableSessionId` and hands them back the one they just left.
 let freshConversationWanted = false;
+// The conversation "New conversation" was asked for from, until an offer has said so.
+let conversationLeftForNew = null;
 let pushToTalk = true; // transient halo gestures gate the mic; hands-free leaves it open
 let voiceInputRequested = false;
 let connectionAttempt = null;
@@ -484,7 +486,7 @@ async function mostRecentOpenConversation() {
 // connecting will actually do (the server decides via the resume window).
 async function refreshConnectLabel({ autoResume = false } = {}) {
   try {
-    const state = await (await fetch("/api/resumable")).json();
+    const state = await (await fetch(`/api/resumable${autoResume ? "?arrival=1" : ""}`)).json();
     resumableSessionId = typeof state.session_id === "string" ? state.session_id : null;
     $("connect").textContent = state.session_id
       ? I18n.t("resumeConversationLabel")
@@ -498,7 +500,8 @@ async function refreshConnectLabel({ autoResume = false } = {}) {
     // peer, no microphone, no presence change. If nothing is open, the empty home
     // stands: a finalized session is never auto-opened, only tapped from the list.
     if (autoResume && openSessionId === null) {
-      const sessionId = resumableSessionId ?? await mostRecentOpenConversation();
+      const sessionId = resumableSessionId
+        ?? (state.open === undefined ? await mostRecentOpenConversation() : state.open);
       // Asked again after those awaits, and not with the same question. Arrival
       // is two round trips long and the owner spends them looking at the app, so
       // tapping New inside the window is ordinary rather than exotic — and the
@@ -2629,7 +2632,7 @@ function disconnectConversation(
     releaseVoiceCaptureForEndedConversation({ releaseStandby });
   }
   if (peerId && notifyServer) {
-    const query = new URLSearchParams({ pc_id: peerId, client_id: offerClientId });
+    const query = new URLSearchParams({ pc_id: peerId, client_id: offerClientId, ended: false });
     for (const turnId of unacknowledgedCompletedTurnIds()) {
       query.append("pending_turn", turnId);
     }
@@ -6946,7 +6949,7 @@ function flushQueuedAudioTurns() {
   audioWirePump = null;
 }
 
-function disconnectVoice() {
+function disconnectVoice({ ended = false } = {}) {
   revokeVoiceInput();
   cancelConnectionAttempt();
   captureRuntime?.cutoffParked();
@@ -6957,6 +6960,7 @@ function disconnectVoice() {
   }
   if (disconnectAttempt?.peerId === peerId) return disconnectAttempt.promise;
   if (pc) intentionalConnections.add(pc);
+  const endedSessionId = openSessionId;
   const attempt = { peerId, promise: null };
   disconnectAttempt = attempt;
   const drainingGraph = freezeCaptureForHangUp();
@@ -6965,7 +6969,8 @@ function disconnectVoice() {
   // retires the peer.
   attempt.promise = whenStopsAnswered().then(() => {
     if (drainingGraph && captureGraph === drainingGraph) retireNativeCapture();
-    const query = new URLSearchParams({ pc_id: peerId, client_id: offerClientId });
+    const query = new URLSearchParams({ pc_id: peerId, client_id: offerClientId, ended });
+    if (ended && endedSessionId) query.set("session", endedSessionId);
     for (const turnId of unacknowledgedCompletedTurnIds()) {
       query.append("pending_turn", turnId);
     }
@@ -7211,7 +7216,7 @@ function cleanupConnectionAttempt(connection, dataChannel, answeredPeerId) {
   }
   if (ownsPeerId) {
     setPeerConnection(null);
-    const query = new URLSearchParams({ pc_id: answeredPeerId, client_id: offerClientId });
+    const query = new URLSearchParams({ pc_id: answeredPeerId, client_id: offerClientId, ended: false });
     void fetch(`/api/voice/disconnect?${query}`, {
       method: "POST",
     }).catch(() => {});
@@ -8337,7 +8342,10 @@ async function connect(
     if (opts.sessionId) {
       offerQuery.set("session", opts.sessionId);
     } else {
-      if (opts.newSession) offerQuery.set("new_session", "1");
+      if (opts.newSession) {
+        offerQuery.set("new_session", "1");
+        if (conversationLeftForNew) offerQuery.set("left", conversationLeftForNew);
+      }
       // A conversation this offer opens is had with the owner's pick; one it
       // resumes keeps its own, whatever is sent.
       const persona = window.Companion?.pickedPersona?.();
@@ -8355,6 +8363,7 @@ async function connect(
     );
     requireCurrentConnectionAttempt(attempt);
     answeredPeerId = answer.pc_id;
+    if (opts.newSession) conversationLeftForNew = null;
     setPeerConnection(answer.pc_id);
     if (opts.sessionId && answer.session_id !== opts.sessionId) {
       rehomeQueuedMessages(opts.sessionId, answer.session_id || null, answer.pc_id);
@@ -9526,7 +9535,7 @@ async function endConversation() {
   revokeConversationIntent();
   try {
     if (peerConnectionId) {
-      await disconnectVoice();
+      await disconnectVoice({ ended: true });
     } else if (resumableSessionId) {
       await api(`/api/sessions/${encodeURIComponent(resumableSessionId)}/finalize`, {
         method: "POST",
@@ -9613,6 +9622,7 @@ document.addEventListener("therapy:session-open", (event) => {
   setHistoryVisible(false);
   void runConversationSwitch(() => {
     resumableSessionId = null;
+    conversationLeftForNew = null;
     return readConversation(sessionId, {keptPermit});
   }, { targetSessionId: sessionId });
 });
@@ -9625,6 +9635,7 @@ document.addEventListener("therapy:persona-picked", () => {
   void switchConversation({ newSession: true });
 });
 document.addEventListener("therapy:session-new", () => {
+  conversationLeftForNew = openSessionId ?? conversationLeftForNew;
   keptOpen = null;
   void switchConversation({ newSession: true });
 });

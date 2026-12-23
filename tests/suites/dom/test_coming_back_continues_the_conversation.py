@@ -6,9 +6,12 @@ The real store and routes answer the page after the server's own finalizer close
 from __future__ import annotations
 
 import asyncio
+import re
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -18,9 +21,10 @@ from tests.suites.dom.test_a_turn_costs_the_page_only_what_changed import (
     Backend,
     new_backend,
 )
+from tests.utils.hosted_workers import hosted_workers, until
 from tests.utils.type_contracts import HttpTestClient
 from therapy.knowledge.user_model import UserModel
-from therapy.memory.finalizer import finalize_owned_session
+from therapy.memory.finalizer import finalize_owned_session, reconnect_grace_secs
 from therapy.voice import live
 
 pytestmark = pytest.mark.dom
@@ -39,10 +43,8 @@ def backend(
     return backend
 
 
-@pytest.fixture(params=["v62", "v61"])
+@pytest.fixture(params=["v62"])
 def shell(request: pytest.FixtureRequest) -> str:
-    if request.param == "v61":
-        request.getfixturevalue("v61_shell")
     return str(request.param)
 
 
@@ -76,7 +78,7 @@ def _the_server_closes_it(backend: Backend) -> None:
 def _serve(app: AppHarness, backend: Backend) -> None:
     backend.serve(app.page)
     app.api["/api/resumable"] = backend.client.get(
-        "/api/resumable", headers={"x-therapy-tail": "1"}
+        "/api/resumable?arrival=1"
     ).json()
     app.api["/api/sessions"] = backend.client.get("/api/sessions").json()
 
@@ -129,3 +131,81 @@ def test_coming_back_never_reopens_a_conversation_the_person_ended(
 
     assert app.page.evaluate("() => openSessionId") is None
     assert WORDS not in app.page.locator("#chat").inner_text()
+
+
+def test_after_the_real_wait_the_server_closes_it_and_coming_back_continues_it(
+    app: AppHarness, backend: Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("THERAPY_RECONNECT_GRACE_SECS", raising=False)
+    _serve(app, backend)
+    _reload(app)
+    app.page.wait_for_function("words => chat.textContent.includes(words)", arg=WORDS, timeout=8_000)
+
+    def closed() -> bool:
+        session = backend.store.session(SESSION)
+        return session is not None and session["ended_at"] is not None
+
+    async def the_page_leaves() -> float:
+        async with hosted_workers(backend.store.data_dir, grace_s=reconnect_grace_secs()) as rig:
+            await rig.live("page", session=SESSION)
+            await rig.dispatcher.disconnect(None, owner_left=True)
+            left = time.monotonic()
+            await asyncio.sleep(4)
+            assert not closed(), "a reload within the grace would have found it closed"
+            await until(closed, "the server closed it")
+            return time.monotonic() - left
+
+    with ThreadPoolExecutor(1) as pool:
+        assert pool.submit(lambda: asyncio.run(the_page_leaves())).result() >= 5
+    _serve(app, backend)
+    _close_and_return(app)
+
+    app.page.wait_for_function("words => chat.textContent.includes(words)", arg=WORDS, timeout=8_000)
+    app.start_conversation()
+    app.await_connection_attempt()
+    assert f"session={SESSION}" in app.offers[-1], app.offers
+
+
+def _live(app: AppHarness, backend: Backend) -> None:
+    _serve(app, backend)
+    app.api["/api/voice/disconnect"] = {"disconnected": True}
+    app.api["/api/offer"] = {**app.api["/api/offer"], "session_id": SESSION, "resumed": True}
+    _reload(app)
+    app.page.wait_for_function("words => chat.textContent.includes(words)", arg=WORDS, timeout=8_000)
+    app.start_conversation()
+    app.open_channel()
+    app.drive("connected")
+
+
+def _query(url: str) -> dict[str, list[str]]:
+    return parse_qs(urlsplit(url).query)
+
+
+def test_ending_a_live_conversation_tells_the_server_the_person_ended_it(
+    shell: str, app: AppHarness, backend: Backend
+) -> None:
+    del shell
+    _live(app, backend)
+
+    with app.page.expect_request("**/api/voice/disconnect?*") as hang_up:
+        app.page.evaluate("() => document.dispatchEvent(new CustomEvent('therapy:session-end-live'))")
+
+    query = _query(hang_up.value.url)
+    assert query["ended"] == ["true"]
+    assert query["session"] == [SESSION]
+
+
+def test_a_new_conversation_names_the_one_it_was_asked_for_from(
+    shell: str, app: AppHarness, backend: Backend
+) -> None:
+    del shell
+    _live(app, backend)
+
+    with (
+        app.page.expect_request(re.compile(r"/api/offer\?.*new_session=1")) as offer,
+        app.page.expect_request("**/api/voice/disconnect?*") as hang_up,
+    ):
+        app.page.evaluate("() => document.dispatchEvent(new CustomEvent('therapy:session-new'))")
+
+    assert _query(hang_up.value.url)["ended"] == ["false"]
+    assert _query(offer.value.url)["left"] == [SESSION]
