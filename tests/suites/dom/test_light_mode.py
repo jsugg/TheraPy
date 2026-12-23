@@ -24,7 +24,7 @@ from tests.utils.type_contracts import CdpCommands
 
 pytestmark = pytest.mark.dom
 
-LIGHT_GROUND = "#F3F6F5"
+LIGHT_GROUND = "#F1F2EF"
 DARK_GROUND = "#0B0F0E"
 COPY = {
     "en": ("Appearance", "Light", "Dark"),

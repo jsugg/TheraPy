@@ -1827,6 +1827,7 @@ html[data-voice-cue] .halo::after { animation: voice-cue 0.8s ease-out 2; }
   background: var(--ink-300);
   box-shadow: var(--edge-2);
 }
+:root[data-theme="light"] .msg.user .voice-wave .play-button { background: var(--ink-100); }
 .wave-bars {
   --wave-gap: 2px;
   display: flex;
@@ -1864,6 +1865,7 @@ html[data-voice-cue] .halo::after { animation: voice-cue 0.8s ease-out 2; }
   /* 3:1 on either bubble: the bars are the seek control, not decoration. */
   background: color-mix(in srgb, var(--text-low) 70%, var(--ink-200));
 }
+:where(:root[data-theme="light"]) .wave-bar { background: color-mix(in srgb, var(--text-low) 74%, var(--ink-200)); }
 .wave-bar.played { background: var(--accent); }
 .wave-bars[data-scrubbing="true"] .wave-bar.played { background: var(--accent-glow); }
 .voice-duration {
@@ -2253,9 +2255,10 @@ html.sessions-open { overflow: hidden; }
      spends the screen's one accent. Emphasis, not fluorescence. */
   padding: 0 0.15rem;
   border-radius: 0.1875rem;
-  background: var(--accent-soft);
+  background: var(--accent-dim);
   color: var(--text-hi);
 }
+:root[data-theme="light"] .session-snippet mark { background: color-mix(in srgb, var(--accent) 22%, var(--ink-100)); }
 /* A straight bar inside the rounded card, not an inset shadow that bends round it. */
 .session-card.pinned::before {
   content: "";
@@ -2271,6 +2274,8 @@ html.sessions-open { overflow: hidden; }
   box-shadow: inset 0 0 0 1px var(--accent-dim);
 }
 .session-card:active { background: var(--ink-200); }
+/* On paper a grey card would recede behind its white neighbours. */
+:root[data-theme="light"] .session-card:has(.session-active) { background: color-mix(in srgb, var(--accent) 12%, var(--ink-100)); }
 .session-title {
   display: -webkit-box;
   overflow: hidden;
@@ -2672,9 +2677,7 @@ html.sheet-open { overflow: hidden; }
     box-shadow: inset 0 0 0 1px var(--accent);
   }
   .msg.user .voice-wave .play-button:hover:not(:disabled) { background: var(--ink-400); }
-  :root[data-theme="light"] .msg.user .voice-wave .play-button:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--ink-400) 40%, var(--ink-300));
-  }
+  :root[data-theme="light"] .msg.user .voice-wave .play-button:hover:not(:disabled) { background: var(--ink-000); }
 }
 
 .toast {
