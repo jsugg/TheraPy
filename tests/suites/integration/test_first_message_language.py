@@ -283,7 +283,7 @@ def test_a_request_prepared_again_names_the_language_once(asked: str, said: str)
     for _ in range(2):
         relay.prepare_voice_reply(request)
     named = [
-        message["content"] for message in context.get_messages()
+        message.get("content") for message in context.get_messages()
         if isinstance(message, dict) and message.get("content") in {*_INSTRUCTIONS, *_FOLLOW}
     ]
     assert len(named) == 1, named
