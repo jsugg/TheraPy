@@ -284,10 +284,13 @@ def test_an_attempt_asked_for_meanwhile_is_not_replaced_when_the_pause_ends(app:
 
 
 @pytest.mark.fake_clock
-@pytest.mark.parametrize("sign", ["network", "microphone"])
+@pytest.mark.parametrize("sign", ["network", "microphone", "open-microphone"])
 def test_a_sign_that_it_may_work_now_is_acted_on_at_once(app: AppHarness, sign: str) -> None:
-    """The network back, or a press on the microphone, does not wait out the pause."""
+    """The network back, or a press on the microphone, open or not yet, does not wait out the pause."""
     _live(app)
+    if sign == "open-microphone":
+        app.page.evaluate("() => { void startVoiceInput(); }")
+        app.page.wait_for_function("() => micTrack?.readyState === 'live'")
     app.break_endpoint("/api/offer")
     app.drive("failed")
     app.let_attempts_run(30)
@@ -300,7 +303,10 @@ def test_a_sign_that_it_may_work_now_is_acted_on_at_once(app: AppHarness, sign: 
     else:
         _wait_until_scheduled(app, 6)
         tried = _attempts(app)
-        app.page.evaluate("() => { void startVoiceInput(); }")
+        app.page.evaluate(
+            "() => { void startVoiceInput(); }" if sign == "microphone"
+            else "() => document.dispatchEvent(new CustomEvent('therapy:voice-start', {detail: {mode: 'tap'}}))"
+        )
     app.fast_forward(0.001)
 
     assert _retry_lands(app, tried), f"{sign}: nothing was tried until the pause was over"
