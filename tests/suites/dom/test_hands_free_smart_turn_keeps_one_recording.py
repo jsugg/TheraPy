@@ -44,7 +44,7 @@ window.__playPcm = pcm => {
   return context.resume().then(() => new Promise(resolve => {
     const buffer = context.createBuffer(1, pcm.length, 16000);
     const data = buffer.getChannelData(0);
-    for (let i = 0; i < pcm.length; i++) data[i] = pcm[i] < 0 ? pcm[i] / 32768 : (pcm[i] + 0.5) / 32767;
+    for (let i = 0; i < pcm.length; i++) data[i] = pcm[i] < 0 ? (pcm[i] - 0.5) / 32768 : (pcm[i] + 0.5) / 32767;
     const source = context.createBufferSource();
     source.buffer = buffer;
     source.connect(node);
