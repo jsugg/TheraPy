@@ -28,6 +28,10 @@ class _Refused(Exception):
         self.response = SimpleNamespace(status_code=status)
 
 
+class _Killed(BaseException):
+    """The server stopped here."""
+
+
 class _PushService:
     """Stands in for the network: records what it accepts, refuses on request."""
 
@@ -406,9 +410,6 @@ def test_a_restart_between_two_devices_repeats_neither(
     for device in ("phone", "laptop"):
         _allow(service, device)
 
-    class _Killed(BaseException):
-        pass
-
     def killed(
         subscription: dict[str, object], payload: str, *, urgency: str = "normal", ttl: int = 0
     ) -> None:
@@ -421,10 +422,37 @@ def test_a_restart_between_two_devices_repeats_neither(
         service.tick(now=DUE)
 
     restarted = ProactivityService(tmp_path, push_sender=push)
-    with sqlite3.connect(service.db_path) as db:
-        db.execute("UPDATE proactivity_jobs SET next_attempt_at = due_at")
     restarted.tick(now=DUE + timedelta(minutes=1))
     assert push.devices() == ["phone", "laptop"]
+
+
+@pytest.mark.parametrize(
+    ("back_after", "expected"),
+    [(timedelta(minutes=10), ["phone"]), (timedelta(hours=5), [])],
+)
+def test_a_server_that_stopped_while_sending_does_not_notify_hours_late(
+    service: ProactivityService,
+    push: _PushService,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    back_after: timedelta,
+    expected: list[str],
+) -> None:
+    def killed(
+        subscription: dict[str, object], payload: str, *, urgency: str = "normal", ttl: int = 0
+    ) -> None:
+        del subscription, payload, urgency, ttl
+        raise _Killed
+
+    _allow(service)
+    service.push_sender = killed
+    with pytest.raises(_Killed):
+        service.tick(now=DUE)
+
+    monkeypatch.setattr("therapy.dialogue.outreach._utc_now", lambda: DUE + back_after)
+    ProactivityService(tmp_path, push_sender=push).tick(now=DUE + back_after)
+    assert push.devices() == expected
+    assert len(service.in_app_messages()) == 1
 
 
 def test_a_retry_that_meets_quiet_hours_repeats_no_device(
