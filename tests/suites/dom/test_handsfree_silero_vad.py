@@ -10,6 +10,7 @@ import wave
 from pathlib import Path
 from urllib.parse import urlparse
 
+import numpy as np
 import pytest
 from playwright.sync_api import Route
 
@@ -17,7 +18,6 @@ from tests.suites.dom.harness import AppHarness
 from tests.suites.dom.ramp_microphone import (
     go_live,
     open_ramp_microphone,
-    wait_for_phase,
     wire_turns,
 )
 from therapy.server.browser_headers import SECURITY_HEADERS
@@ -41,7 +41,7 @@ window.__playPcm = pcm => {
   return mic.context.resume().then(() => new Promise(resolve => {
     const buffer = mic.context.createBuffer(1, pcm.length, 16000);
     const data = buffer.getChannelData(0);
-    for (let i = 0; i < pcm.length; i++) data[i] = pcm[i] < 0 ? pcm[i] / 32768 : (pcm[i] + 0.5) / 32767;
+    for (let i = 0; i < pcm.length; i++) data[i] = pcm[i] < 0 ? (pcm[i] - 0.5) / 32768 : (pcm[i] + 0.5) / 32767;
     const source = mic.context.createBufferSource();
     source.buffer = buffer;
     source.connect(mic.destination);
@@ -94,10 +94,35 @@ def with_app_headers(served: list[str]):
     return serve
 
 
+def _uploads(app: AppHarness) -> dict[str, list[int]]:
+    """What the page uploads: a message it noticed a loss in goes this way, not by the channel."""
+    uploaded: dict[str, list[int]] = {}
+
+    def accept(route: Route) -> None:
+        turn = urlparse(route.request.url).path.rsplit("/", 1)[-1]
+        uploaded[turn] = np.frombuffer(route.request.post_data_buffer or b"", "<i2").tolist()
+        route.fulfill(status=202, content_type="application/json", body="{}")
+
+    app.page.route("**/api/sessions/*/voice-turns/*", accept)
+    return uploaded
+
+
+def _received(app: AppHarness, uploaded: dict[str, list[int]], length: int) -> dict[str, list[int]]:
+    """The server's messages by either way, once one of them is at least `length` samples long."""
+    turns: dict[str, list[int]] = {}
+    for _ in range(40):
+        turns = wire_turns(app) | uploaded
+        if any(len(pcm) >= length for pcm in turns.values()):
+            break
+        app.page.wait_for_timeout(250)
+    return turns
+
+
 @pytest.mark.realtime_audio
 def test_hands_free_loads_the_vad_and_opens_only_on_speech(app: AppHarness) -> None:
     served: list[str] = []
     app.page.context.route("**/*", with_app_headers(served))
+    uploaded = _uploads(app)
     open_ramp_microphone(app)
     go_live(app)
     p = app.page
@@ -136,12 +161,7 @@ def test_hands_free_loads_the_vad_and_opens_only_on_speech(app: AppHarness) -> N
     first = next(i for i, v in enumerate(speech) if abs(v) > 0.01 * 32768)
     last = max(i for i, v in enumerate(speech) if abs(v) > 0.01 * 32768)
     said = speech[first : last + 1]
-    turns: dict[str, list[int]] = {}
-    for _ in range(40):
-        turns = wire_turns(app)
-        if any(len(pcm) >= len(said) for pcm in turns.values()):
-            break
-        p.wait_for_timeout(250)
+    turns = _received(app, uploaded, len(said))
     assert len(turns) == 1, {turn: len(pcm) for turn, pcm in turns.items()}
     (pcm,) = turns.values()
     at = next(
@@ -163,6 +183,7 @@ def test_hands_free_loads_the_vad_and_opens_only_on_speech(app: AppHarness) -> N
 @pytest.mark.realtime_audio
 def test_quiet_first_utterance_survives_a_silent_reply_track(app: AppHarness) -> None:
     app.page.context.route("**/*", with_app_headers([]))
+    uploaded = _uploads(app)
     open_ramp_microphone(app)
     go_live(app)
     p = app.page
@@ -183,10 +204,66 @@ def test_quiet_first_utterance_survives_a_silent_reply_track(app: AppHarness) ->
     p.wait_for_function("() => Turn.state === 'capturing'", timeout=8000)
     assert p.evaluate("() => __effects.filter(e => e.edge === 'onset').length") == 1
     p.wait_for_function("() => Turn.state !== 'capturing'", timeout=8000)
-    wait_for_phase(app, "end", timeout=20_000)
-    (pcm,) = wire_turns(app).values()
     first = next(i for i, v in enumerate(speech) if abs(v) > 0.01 * 32768)
     last = max(i for i, v in enumerate(speech) if abs(v) > 0.01 * 32768)
     said = speech[first : last + 1]
+    (pcm,) = _received(app, uploaded, len(said)).values()
+    at = next(i for i, v in enumerate(pcm) if abs(v) > 0.01 * 32768)
+    assert pcm[at : at + len(said)] == said
+
+
+#: The shipped capture worker, whose 30th loud 10 ms block never reaches the audio thread, as when
+#: a busy device drops one.
+_LOSES_A_BLOCK = """
+const write = WritableStreamDefaultWriter.prototype.write;
+let loud = 0;
+WritableStreamDefaultWriter.prototype.write = function (frame) {
+  if (frame instanceof AudioData) {
+    const pcm = new Float32Array(frame.numberOfFrames);
+    frame.copyTo(pcm, {planeIndex: 0, format: "f32-planar"});
+    if (pcm.some(x => Math.abs(x) > 0.05) && ++loud === 30) {
+      frame.close();
+      self.postMessage({type: "__lost"});
+      return Promise.resolve();
+    }
+  }
+  return write.call(this, frame);
+};
+"""
+
+
+@pytest.mark.realtime_audio
+def test_a_block_the_audio_thread_loses_is_still_in_the_message(app: AppHarness) -> None:
+    """Reddening value: 10 ms cut out of what was said, which plays back as a click."""
+
+    def losing(route: Route) -> None:
+        path = urlparse(route.request.url).path
+        route.fulfill(status=200, content_type="text/javascript",
+                      body=f'import "{path}?shipped";\n{_LOSES_A_BLOCK}')
+
+    app.page.context.route("**/*", with_app_headers([]))
+    app.page.context.route(lambda url: url.endswith("/mic-capture-worker.js"), losing)
+    uploaded = _uploads(app)
+    open_ramp_microphone(app)
+    go_live(app)
+    p = app.page
+    p.evaluate(_PLAYER)
+    p.evaluate("""() => captureGraph.worker.addEventListener("message", ({data}) => {
+      if (data?.type === "__lost") window.__lost = true;
+    })""")
+    p.click("#hands-free")
+    p.wait_for_function(
+        "() => __effects.some(e => e.name === 'capture.vad' && e.state === 'ready')",
+        timeout=30_000,
+    )
+    speech = _speech()
+    p.evaluate("pcm => __playPcm(pcm)", speech)
+    p.wait_for_function("() => Turn.state === 'capturing'", timeout=8000)
+    p.wait_for_function("() => Turn.state !== 'capturing'", timeout=8000)
+    assert p.evaluate("() => window.__lost") is True
+    first = next(i for i, v in enumerate(speech) if abs(v) > 0.01 * 32768)
+    last = max(i for i, v in enumerate(speech) if abs(v) > 0.01 * 32768)
+    said = speech[first : last + 1]
+    (pcm,) = _received(app, uploaded, len(said)).values()
     at = next(i for i, v in enumerate(pcm) if abs(v) > 0.01 * 32768)
     assert pcm[at : at + len(said)] == said

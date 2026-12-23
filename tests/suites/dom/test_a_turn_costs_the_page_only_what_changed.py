@@ -12,6 +12,8 @@ conversation, element for element, at phone widths.
 from __future__ import annotations
 
 import statistics
+from collections.abc import Generator, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
@@ -177,15 +179,24 @@ class Backend:
         )
 
 
-def new_backend(client: HttpTestClient, data_dir: Path) -> Backend:
+@contextmanager
+def new_backend(data_dir: Path) -> Generator[Backend]:
+    """The app's endpoints without its lifespan. That starts voice workers on this same store, whose
+    recovery would answer the recordings a test answers itself."""
+    from fastapi.testclient import TestClient
+
+    from therapy.server import app as server_app
+
     store = MemoryStore(data_dir)
     store.ensure_session(SESSION)
-    return Backend(client, store)
+    with closing(TestClient(server_app.app)) as client:
+        yield Backend(cast("HttpTestClient", client), store)
 
 
 @pytest.fixture
-def backend(client: HttpTestClient, data_dir: Path) -> Backend:
-    return new_backend(client, data_dir)
+def backend(data_dir: Path, clean_app_singletons: None) -> Iterator[Backend]:
+    with new_backend(data_dir) as served:
+        yield served
 
 
 def open_conversation(app: AppHarness, backend: Backend) -> None:

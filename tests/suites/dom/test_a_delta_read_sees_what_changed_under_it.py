@@ -10,6 +10,7 @@ endpoint over a real store, and compare the page with a fresh full read at phone
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
 from typing import cast
@@ -29,7 +30,6 @@ from tests.suites.dom.test_a_turn_costs_the_page_only_what_changed import (
 )
 from tests.utils.conversation_rounds import PCM, text_exchange
 from tests.utils.live_reply_words import words_ahead_of_voice
-from tests.utils.type_contracts import HttpTestClient
 from therapy.memory import MemoryStore
 from therapy.memory.store import (
     _record_reconnect_failure,  # pyright: ignore[reportPrivateUsage]
@@ -39,8 +39,9 @@ pytestmark = pytest.mark.dom
 
 
 @pytest.fixture
-def backend(client: HttpTestClient, data_dir: Path) -> Backend:
-    return new_backend(client, data_dir)
+def backend(data_dir: Path, clean_app_singletons: None) -> Iterator[Backend]:
+    with new_backend(data_dir) as served:
+        yield served
 
 # What a status poll or a Retry reconciliation reads, applied the way they apply it.
 READ_AND_APPLY_INTAKES = """async (session) => {

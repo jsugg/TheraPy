@@ -20,6 +20,7 @@ from tests.suites.dom.ramp_microphone import (
     go_live,
     hold,
     open_ramp_microphone,
+    release,
     wait_for_phase,
 )
 from tests.suites.dom.test_a_hold_is_live_from_its_first_sound import (
@@ -64,6 +65,49 @@ def test_hiding_a_silent_hold_keeps_nothing_and_says_no_sound_reached_the_microp
         "checkpoint-pcm": 0,
         "publications": 0,
     }
+
+
+#: One quiet 10 ms block never reaches the audio thread, as when a busy device drops one.
+_LOSES_A_QUIET_BLOCK = """
+const write = WritableStreamDefaultWriter.prototype.write;
+let written = 0;
+WritableStreamDefaultWriter.prototype.write = function (frame) {
+  if (!(frame instanceof AudioData) || ++written !== 100) return write.call(this, frame);
+  frame.close();
+  self.postMessage({type: "__lost"});
+  return Promise.resolve();
+};
+"""
+
+
+@pytest.mark.parametrize("ended", ["released", "hidden"])
+def test_a_silent_hold_says_no_sound_although_the_audio_thread_lost_a_block(
+    app: AppHarness, ended: str
+) -> None:
+    """Reddening value: the page says the recording failed, although it still has the lost block and
+    knows that it was silent too."""
+
+    def losing(route: Route) -> None:
+        path = route.request.url.split("localhost", 1)[-1].removesuffix("?shipped")
+        route.fulfill(status=200, content_type="text/javascript",
+                      body=f'import "{path}?shipped-whole";\n{_LOSES_A_QUIET_BLOCK}')
+
+    app.page.context.route(lambda url: url.endswith("/mic-capture-worker.js?shipped"), losing)
+    app.show_debug_notices()
+    _live(app, "mstp", continuous=True)
+    app.page.evaluate("""() => captureGraph.worker.addEventListener("message", ({data}) => {
+      if (data?.type === "__lost") window.__lost = true;
+    })""")
+    hold(app)
+    wait_for_phase(app, "begin")
+    _microphone_ran(app, 2.2)
+    assert app.page.evaluate("() => window.__lost") is True
+    if ended == "released":
+        release(app)
+    else:
+        _hide(app)
+    app.page.locator(_NO_SOUND).wait_for(timeout=8_000)
+    assert app.page.locator("[data-voice-unsent]").count() == 0
 
 
 def _live_on_the_pages_producer(app: AppHarness) -> None:

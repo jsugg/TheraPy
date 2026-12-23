@@ -1147,8 +1147,12 @@ def test_native_bot_audio_playing_cancels_queued_seek_even_when_server_presence_
     wav = _make_wav(20.0)
     held: list[Route] = []
     page.route("**/api/sessions/test-session/turns/971/audio", lambda r: held.append(r))
-    # Pause bot-audio first while server presence is latched to listening.
-    page.evaluate("() => { const b = document.getElementById('bot-audio'); b.pause(); }")
+    # No downlink yet, as before a peer's track arrives, while server presence is latched to listening.
+    page.evaluate("""() => {
+      const b = document.getElementById('bot-audio');
+      window.__downlink = b.srcObject;
+      b.srcObject = null;
+    }""")
     app.receive({"type": "presence", "state": "listening"})
 
     reply: dict[str, object] = {
@@ -1170,7 +1174,11 @@ def test_native_bot_audio_playing_cancels_queued_seek_even_when_server_presence_
     page.wait_for_timeout(150)
 
     # Start bot-audio natively WITHOUT sending presence: speaking.
-    page.evaluate("async () => { await document.getElementById('bot-audio').play(); }")
+    page.evaluate("""async () => {
+      const b = document.getElementById('bot-audio');
+      b.srcObject = window.__downlink;
+      await b.play();
+    }""")
     page.wait_for_timeout(100)
     for route in held:
         try:
