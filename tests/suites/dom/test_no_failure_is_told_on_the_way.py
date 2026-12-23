@@ -337,6 +337,11 @@ _FAULT_TEXTS: dict[str, dict[str, tuple[str, str]]] = {
         "showStatus": (_OWN, "crisisSaveFailed"),
         "refresh": (_CRISIS, "crisisLoadFailed"),
     },
+    "ui/profile.js": {
+        "profileForm": (_OWN, "requestFailed"),
+        "choose": (_OWN, "requestFailed"),
+        "openCelebration": (_OWN, "requestFailed"),
+    },
     "ui/memory.js": {
         "PUSH_STATE_KEYS": (
             _NO_FAULT, "pushStateBlocked pushStateUnavailable pushStateUnavailable pushStateUnavailable",
