@@ -42,12 +42,23 @@ _CONNECT = "() => { void startConversation().catch(observeConnectionRejection); 
 _NEW = "() => document.dispatchEvent(new CustomEvent('therapy:session-new'))"
 
 
-def _refuse_every_offer(app: AppHarness, detail: dict[str, object], start: str = _CONNECT) -> list[str]:
+class _House:
+    """The server's door: closed, and what was asked at it."""
+
+    def __init__(self) -> None:
+        self.has_a_place = False
+        self.refused: list[str] = []
+
+
+def _refuse_every_offer(app: AppHarness, detail: dict[str, object], start: str = _CONNECT) -> _House:
     """The server answers each offer as it does while it can seat nobody."""
-    refused: list[str] = []
+    house = _House()
 
     def answer(route: Route) -> None:
-        refused.append(route.request.url)
+        if house.has_a_place:
+            route.fallback()
+            return
+        house.refused.append(route.request.url)
         route.fulfill(
             status=503, headers={"Retry-After": "1"}, content_type="application/json",
             body=json.dumps({"detail": {"reason": "warming", "message": "", **detail}}),
@@ -56,22 +67,22 @@ def _refuse_every_offer(app: AppHarness, detail: dict[str, object], start: str =
     app.page.route("**/api/offer*", answer)
     app.page.evaluate(start)
     app.page.wait_for_function("() => connectionAttempt?.stage === 'offer_request'")
-    return refused
+    return house
 
 
 def test_a_full_house_is_never_told_and_the_place_that_comes_free_is_taken(app: AppHarness) -> None:
     """Window: ten minutes without a place, then one. Mutation: count a full house among the
     failed tries -> RED, the outage banner after four minutes."""
-    refused = _refuse_every_offer(app, {"full": True})
+    house = _refuse_every_offer(app, {"full": True})
 
     for _ in range(60):
         app.let_attempts_run(10)
         now = cast("dict[str, object]", app.page.evaluate(_NOW))
         assert (now["banner"], now["buttons"]) == (False, 0), now
         assert now["status"] not in (now["starting"], now["failed"]), now
-    assert len(refused) >= 100, "the app stopped asking for a place"
+    assert len(house.refused) >= 100, "the app stopped asking for a place"
 
-    app.page.unroute("**/api/offer*")
+    house.has_a_place = True
     peers = app.page.evaluate("() => window.__rtc.peers.length")
     app.let_attempts_run(5)
     app.await_connection_attempt()
@@ -94,8 +105,8 @@ def test_the_place_that_comes_free_is_taken_in_the_conversation_my_message_opene
         route.fulfill(status=202, content_type="application/json", body='{"status": "accepted"}')
 
     app.page.route("**/api/sessions/*/voice-turns/*", accept)
-    refused = _refuse_every_offer(app, {"full": True}, _NEW)
-    assert "new_session" in parse_qs(urlsplit(refused[0]).query)
+    house = _refuse_every_offer(app, {"full": True}, _NEW)
+    assert "new_session" in parse_qs(urlsplit(house.refused[0]).query)
     observe_native_capture(app)
     app.page.evaluate("() => document.dispatchEvent(new CustomEvent('therapy:voice-start', {detail: {mode: 'tap'}}))")
     wait_for_capture_progress(app, nonzero=True)
@@ -111,8 +122,8 @@ def test_the_place_that_comes_free_is_taken_in_the_conversation_my_message_opene
     app.let_attempts_run(8)
 
     assert app.page.evaluate("() => openSessionId") == posted[0]
-    asked = parse_qs(urlsplit(refused[-1]).query)
-    assert (asked.get("session"), asked.get("new_session")) == ([posted[0]], None), refused[-1]
+    asked = parse_qs(urlsplit(house.refused[-1]).query)
+    assert (asked.get("session"), asked.get("new_session")) == ([posted[0]], None), house.refused[-1]
 
 
 def test_a_server_that_never_finishes_starting_is_told_all_the_same(app: AppHarness) -> None:
