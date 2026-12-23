@@ -2916,6 +2916,32 @@ def test_cancelling_interrupted_canonical_execution_does_not_mute_next_reply(
         assert archived[0][3] == 24_000
 
 
+class _SteadyLoop(asyncio.SelectorEventLoop):
+    """An event loop whose clock counts only what it meant to wait.
+
+    A busy machine wakes it late. On the wall clock the stop limit then expires together with the
+    keepalive that was due long before it.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._now = 0.0
+        selector: Any = vars(self)["_selector"]
+        select = selector.select
+
+        def wait(timeout: float | None = None) -> Any:
+            started = time.monotonic()
+            events = select(timeout)
+            waited = time.monotonic() - started
+            self._now += waited if timeout is None else min(waited, timeout)
+            return events
+
+        selector.select = wait
+
+    def time(self) -> float:
+        return self._now
+
+
 @pytest.mark.parametrize("slow_stage", ["http_response", "stream_read", "admission"])
 def test_slow_second_chunk_error_does_not_archive_partial_audio_as_complete(
     monkeypatch: pytest.MonkeyPatch,
@@ -3017,7 +3043,7 @@ def test_slow_second_chunk_error_does_not_archive_partial_audio_as_complete(
 
         await _run_pipeline([voice, archiver, collector], feed, timeout_s=5.0)
 
-    asyncio.run(run())
+    asyncio.run(run(), loop_factory=_SteadyLoop)
 
     assert [b["text"] for b in recorder.bodies()] == [c0, c1]
     assert synthesis.requests == []

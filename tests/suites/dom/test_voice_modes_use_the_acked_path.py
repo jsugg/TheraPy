@@ -29,6 +29,9 @@ from tests.suites.dom.ramp_microphone import (
     assert_whole_ramp,
     open_ramp_microphone,
     play,
+    wait_for_phase,
+    wire_turn_order,
+    wire_turns,
 )
 from tests.suites.dom.scheduled_render_ramp import (
     DEVICE_RAMP_PERIOD,
@@ -41,6 +44,9 @@ from tests.suites.dom.sender_stability import (
     restore_hands_free_vad,
     silence_hands_free_vad,
     wait_for_silent_native_read,
+)
+from tests.suites.dom.test_capture_graph_failure_recovery import (
+    _spy_on_retained_drafts,  # pyright: ignore[reportPrivateUsage]
 )
 from tests.suites.dom.voice_capture_observer import (
     observe_native_capture,
@@ -58,6 +64,8 @@ def _live(app: AppHarness) -> None:
     app.start_conversation()
     app.open_channel()
     app.drive("connected")
+    # A press before the microphone's first sound waits for it.
+    app.page.wait_for_function("() => !captureGraph?.ledger || voiceCaptureWasLive", timeout=8_000)
     observe_native_capture(app)
 
 
@@ -1139,7 +1147,9 @@ def test_a_new_turn_preserves_the_turn_that_is_still_stopping(
 ) -> None:
     """The point: a fast second tap cannot wipe the first tap before delivery."""
     use_capture_kind(app, kind)
-    open_ramp_microphone(app)
+    if kind == "worklet":
+        simulate_default_audio_rate(app, 16_000)
+    open_ramp_microphone(app, in_capture_context=kind == "worklet")
     app.page.evaluate("""kind => {
       if (kind !== 'mstp') return;
       const measure=NativeCaptureClock.Provider.prototype.measure;
@@ -1151,6 +1161,7 @@ def test_a_new_turn_preserves_the_turn_that_is_still_stopping(
       };
     }""", kind)
     _live(app)
+    _spy_on_retained_drafts(app)
     _begin_turn(app, "tap")
     _wait_for_phase(app, "begin")
     play(app, 4_000, 0)
@@ -1165,27 +1176,23 @@ def test_a_new_turn_preserves_the_turn_that_is_still_stopping(
     play(app, 4_000, 12_000)
     wait_for_capture_progress(app, turn_id=turn_b, nonzero=True)
     _end_turn(app)
-    app.page.locator("[data-capture-overlap]").wait_for(timeout=5000)
-    evidence = app.page.evaluate("""() => {
-      const {record}=captureRecoveryStore.items().find(({record})=>record.effect.type==='overlap');
-      const parts=record.effect.parts;
-      return {ids:record.ids,pcm:parts.flatMap(part=>Array.from(part.pcm)),
-        shared:parts.some(part=>part.candidates.length===2),
-        contiguous:parts.every((part,i)=>!i || parts[i-1].end===part.first)};
-    }""")
-    assert evidence["ids"] == [turn_a, turn_b], evidence["ids"]
-    assert evidence["shared"]
-    assert evidence["contiguous"]
-    for base in (0, 12_000):
+    wait_for_phase(app, "end", 1)
+    # The second turn waits for the server to take the first.
+    app.receive({"type": "audio_turn_ack", "turn_id": turn_a, "status": "accepted",
+                 "acceptance": "durable_audio", "session_id": "test-session"})
+    wait_for_phase(app, "end", 2)
+    assert app.page.evaluate("() => __retained") == []
+    assert wire_turn_order(app) == [turn_a, turn_b]
+    turns = wire_turns(app)
+    for turn, base in ((turn_a, 0), (turn_b, 12_000)):
         if kind == "worklet":
             # Whole-buffer inserts are reported, not failed (2026-10-13); anything else reds.
-            pcm = cast("list[int]", evidence["pcm"])
+            # The second press cuts the first turn, so what the graph renders after it opens the second.
+            pcm = turns[turn_a] + turns[turn_b]
             assert -(base + 1) in pcm, f"ramp {base} never reached the turn"
             located = locate_with_whole_buffer_inserts(
                 pcm[pcm.index(-(base + 1)) :], [-(base + 1 + i) for i in range(4_000)]
             )
             assert located["mismatch"] is None, f"ramp {base} beyond the ruled bounds: {located}"
         else:
-            assert_whole_ramp(evidence["pcm"], base, 4_000)
-    assert app.page.locator("[data-capture-overlap]").count() == 1
-    assert not any(message.get("phase") == "chunk" for message in _audio_turns(app))
+            assert_whole_ramp(turns[turn], base, 4_000)

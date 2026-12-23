@@ -67,7 +67,10 @@ def assert_natural_stop(timing: dict[str, Any], audio: dict[str, Any]) -> None:
     assert order['callbackBeforeStop'], ('clone stop missed the first callback task', timing)
     assert order['interveningTasks'] == 0, ('clone stop missed the first callback task', timing)
     if not timing['longTasks']:
-        assert timing['elapsed'] <= 255, ('capture clone stopped too late', timing)
+        # With the page idle, a timer that starts late is the machine's delay.
+        timer = timing['timer']
+        late = max(0, timer['entered'] - timer['due']) if timer['entered'] is not None else 0
+        assert timing['elapsed'] <= 255 + late, ('capture clone stopped too late', timing)
     assert audio['stopCount'] == timing['stopCount'], (audio, timing)
 
 

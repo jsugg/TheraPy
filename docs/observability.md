@@ -52,7 +52,7 @@ plain `docker compose up`.
 | Service | Image | Role |
 |---|---|---|
 | `therapy` | local build | The application. Emits all telemetry. |
-| `collector` | `otel/opentelemetry-collector-contrib:0.156.0` | Receives OTLP from the app, fans out to the backends. Has a `file_storage` WAL so a backend restart does not lose data. |
+| `collector` | `otel/opentelemetry-collector-contrib:0.156.0` | Receives OTLP from the app, fans out to the backends. Also probes the app's `/health` and `/ready` every 30s (`httpcheck_status`), so a hung or stopped app shows up as failed probes. Has a `file_storage` WAL so a backend restart does not lose data. |
 | `lgtm` | `grafana/otel-lgtm:0.29.0` | All-in-one Grafana + Prometheus + Tempo + Loki + **Pyroscope**, plus a second OTel collector of its own. This is the **broad** backend. The app pushes profiles straight to Pyroscope; see [Pyroscope](#pyroscope-continuous-profiling). |
 | `phoenix` | Arize Phoenix | LLM tracing. This is the **restricted** backend. |
 

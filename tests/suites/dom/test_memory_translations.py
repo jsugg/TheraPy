@@ -250,6 +250,8 @@ def test_protected_originals_have_no_translation_label(
     page.evaluate("() => setWorkspaceVisible(true)")
     button = page.locator(_BUTTON)
     status = page.locator("#memory-translation-status")
+    expect(button).not_to_be_empty()
+    expect(button).to_be_visible()
     action = button.inner_text()
     _request(app)
     expect(button).to_have_text(originals)

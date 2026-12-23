@@ -226,17 +226,17 @@ class ReplyLanguage:
         self._pin = code
         return self.language
 
-    # A quoted foreign fragment ("what I said was 'muriendo de sueño'") or a
-    # VAD-clipped shard must not flip the conversation language. Phrases
-    # shorter than this keep the current language — deliberate switches are
-    # full sentences (both normative examples are 6+ words) or
-    # words the recogniser also heard in that language.
+    # A quoted foreign fragment ("what I said was 'muriendo de sueño'"), a
+    # courtesy ("Thanks.") or a VAD-clipped shard must not flip the conversation
+    # language. Phrases shorter than this keep the current language — deliberate
+    # switches are full sentences (both normative examples are 6+ words).
     MIN_WORDS_TO_SWITCH = 4
 
     def note_phrase(self, text: str, heard: str | None = None) -> str:
         """Track a user phrase; returns the reply language for this turn.
 
-        `heard` is the language the recogniser, or a typed message's label, gave it.
+        `heard` is the language the recogniser, or a typed message's label, gave it: it helps
+        with an unclear opening, never in an established conversation.
 
         The auto choice updates even while pinned, so unpinning resumes
         from the user's actual current language, not a stale one.
@@ -267,7 +267,7 @@ class ReplyLanguage:
                     detected = heard
                 elif not detected or DEFAULT_LANGUAGE not in (detected, self._known):
                     detected = self._known or detected
-            if detected and (not established or not short or (clear and heard == detected)):
+            if detected and (not established or not short):
                 auto, established = detected, True
         previous = self._auto
         self._auto, self._established, self._unsure = auto, established and not unsure, unsure

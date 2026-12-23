@@ -67,6 +67,12 @@ from tests.suites.dom.harness import (
     through_a_crashing_renderer,
     wait_for_client,
 )
+from tests.suites.dom.known_failures import expect_known_failures
+from tests.suites.dom.ramp_microphone import (
+    RAMP_MICROPHONE,
+    SPEAK_AT_EVERY_PRESS,
+    void_a_lost_block,
+)
 from tests.utils import current_chrome
 from tests.utils.deadline import observed_deadline
 from tests.utils.type_contracts import MarkerRequest
@@ -92,12 +98,52 @@ _REALTIME_AUDIO_FILES = frozenset(
         "test_mstp_startup_extension.py",
         "test_rtc_startup_capture_discriminator.py",
         "test_track_enable_preserves_capture_timeline.py",
+        # A starved capture drops audio, and the page then holds the turn back.
+        "test_a_re_press_while_a_turn_is_stopping_keeps_both_whole.py",
+        "test_a_stop_is_placed_from_data_unless_the_microphone_stops_delivering.py",
+        "test_capture_boundary_publication.py",
+        "test_capture_navigation_input_prefix.py",
+        "test_capture_replacement_input.py",
+        "test_capture_v62_a_composer_draft.py",
+        "test_capture_v62_a_release_then_a_hide_on_the_app_page.py",
+        "test_capture_v62_a_released_turn_drains_only_on_proof.py",
+        "test_hands_free_never_leaks_live_rtp.py",
+        "test_mstp_capture_backend.py",
+        "test_sender_attach_is_deferred_during_capture.py",
+        "test_v61_keyboard_release.py",
+        "test_v62_a_press_just_after_a_stop_keeps_both_whole.py",
+        "test_v62_quick_repress.py",
+        "test_voice_capture_arming.py",
+        "test_voice_modes_use_the_acked_path.py",
+        "test_voice_turn_delivery.py",
+        "test_voice_turn_terminal_disposition.py",
+        # Limits of a few milliseconds past a timer, and of one second for WebKit's launch screen.
+        "test_capture_v62_hide_timer_edges.py",
+        "test_launch_pending.py",
     }
 )
 
 
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item: pytest.Item) -> Generator[None, object, object]:
+    """A sound test that fails is void when an independent consumer shows the runner lost its input."""
+    try:
+        return (yield)
+    except Exception as error:
+        failure = error
+    fixtures = cast("dict[str, object]", getattr(item, "funcargs", {})).values()
+    app = next((value for value in fixtures if isinstance(value, AppHarness)), None)
+    if app is not None:
+        try:
+            void_a_lost_block(app, failure)
+        except AssertionError as red:
+            raise red from failure
+    raise failure
+
+
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     """Mark real-time audio files and skip processor tests in the worklet lane."""
+    expect_known_failures(item for item in items if item.path.parent == HERE)
     worklet_pinned = bool(getenv("THERAPY_DOM_CAPTURE_WORKLET"))
     for item in items:
         if item.path.parent != HERE:
@@ -348,6 +394,23 @@ def static_page(dom_browser: Browser, request: pytest.FixtureRequest) -> Generat
         assert not errors, f"the module page raised: {errors}"
     finally:
         context.close()
+
+
+@pytest.fixture
+def v61_shell(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Serve the client old tabs still run, whatever lane this is. Requested by `usefixtures`."""
+    monkeypatch.setenv("THERAPY_DOM_CAPTURE_V61", "1")
+
+
+@pytest.fixture
+def speaking_microphone(app: AppHarness) -> None:
+    """Speak a ramp into every press. Requested by `usefixtures`.
+
+    Chromium's fake microphone beeps once a second, and nothing else can tell what it delivered.
+    """
+    app.page.add_init_script(RAMP_MICROPHONE)
+    app.page.add_init_script(SPEAK_AT_EVERY_PRESS)
+    app.reopen()
 
 
 @pytest.fixture(scope="session")

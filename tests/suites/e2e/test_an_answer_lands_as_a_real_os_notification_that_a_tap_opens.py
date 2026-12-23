@@ -247,6 +247,11 @@ _PAGE_LIFECYCLE_PROBE = r"""
     if (document.visibilityState === "hidden") send("hidden");
   });
   window.addEventListener("pagehide", () => send("pagehide"));
+  const real = window.fetch;
+  window.fetch = function (input, ...rest) {
+    if (String(input).includes("owner_left=true")) send("owner-left");
+    return real.call(this, input, ...rest);
+  };
 })();
 """
 

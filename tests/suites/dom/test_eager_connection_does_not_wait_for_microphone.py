@@ -406,6 +406,7 @@ def test_buffered_turn_waits_for_the_latest_sender_route_and_client_ready(
     assert _peer_shape(app)["senderTrack"] is None
 
 
+@pytest.mark.usefixtures("v61_shell")
 def test_sender_churn_serializes_while_capture_demand_stays_armed(
     app: AppHarness,
     wait_until: WaitUntil,
@@ -850,7 +851,7 @@ def test_reliable_capture_does_not_wait_for_the_offer_answer(
               worker.postMessage = (message, ...rest) => {
                 if (message?.cmd === "start") window.__captureLiveness.starts += 1;
                 if (message?.cmd === "attach" || message?.type === "attach") {
-                  const clone = readableTracks.get(message.readable);
+                  const clone = readableTracks.get(message.relayReadable ?? message.readable);
                   if (inputTracks.has(cloneOrigins.get(clone))) {
                     window.__captureLiveness.sourceAttachments += 1;
                   }

@@ -915,6 +915,7 @@ function bindMessageTurn(div, turn) {
   }
   if (Number.isSafeInteger(turn?.presentation_seq)) div.dataset.presentationSeq = String(turn.presentation_seq);
   if (Number.isSafeInteger(turn?.covered_by_reply)) div.dataset.coveredByReply = String(turn.covered_by_reply);
+  if (Number.isSafeInteger(turn?.answers_turn_id)) div.dataset.answersTurnId = String(turn.answers_turn_id);
   if (turn?.row_id != null && !div.dataset.turnId) {
     div.dataset.turnId = String(turn.row_id);
   }
@@ -1071,9 +1072,18 @@ function drawMergedVoice(head, pieces) {
 
 // Hands-free sends speech in parts while the owner goes on: one message, not one per part. The
 // first part keeps its place and takes in each next one as its words land; until then that part
-// is not drawn, and dots on the message stand for it. Debug notices draw the parts.
+// is not drawn, and dots on the message stand for it. Speech that a drawn reply left out is a
+// message of its own. Debug notices draw the parts.
 const handsFreeTurns = new Set();
 const HANDS_FREE_PARTS_WAIT_MS = 1000;
+
+function replyDrawnFor(message) {
+  const { clientTurnId, coveredByReply, turnId } = message.dataset;
+  const reply = (clientTurnId && voiceReplyShown(clientTurnId))
+    || (turnId && chat.querySelector(`.msg.assistant[data-answers-turn-id="${CSS.escape(turnId)}"]`));
+  return reply ? reply.dataset.turnId || reply.dataset.liveTurnId || reply.dataset.liveExecutionId
+    : coveredByReply;
+}
 
 function joinHandsFreeParts() {
   if (!handsFreeTurns.size) return;
@@ -1084,8 +1094,9 @@ function joinHandsFreeParts() {
   for (let node of [...chat.children]) {
     const merged = mergedVoiceMarkers.get(node);
     if (merged) {
-      if (!handsFreeTurns.has(node.dataset.clientTurnId) || (merged.head === previous && !waiting)) continue;
-      // Something landed between them: that part is a message of its own again.
+      if (!handsFreeTurns.has(node.dataset.clientTurnId)
+          || (merged.head === previous && !waiting && replyDrawnFor(merged.head) === replyDrawnFor(node))) continue;
+      // Something landed between them, or a reply to one only: that part is a message of its own again.
       drawMergedVoice(merged.head, voicePieces(merged.head)
         .filter((piece) => piece.turnId !== merged.piece.dataset.turnId));
       node.replaceWith(merged.piece);
@@ -1095,9 +1106,10 @@ function joinHandsFreeParts() {
     const { sessionId } = node.dataset;
     const part = !debug && handsFreeTurns.has(node.dataset.clientTurnId)
       && (Boolean(node.dataset.voicePending) || joinableVoice(node, sessionId));
-    const ready = part && head && !waiting && joinableVoice(node, sessionId) && joinableVoice(head, sessionId);
+    const together = Boolean(part && head) && replyDrawnFor(head) === replyDrawnFor(node);
+    const ready = together && !waiting && joinableVoice(node, sessionId) && joinableVoice(head, sessionId);
     const pieces = ready ? [...voicePieces(head), ...voicePieces(node)] : [];
-    const joins = Boolean(part && head) && pieces.length <= MERGED_VOICE_PIECES_MAX;
+    const joins = together && pieces.length <= MERGED_VOICE_PIECES_MAX;
     if (joins && ready) {
       replaceWithMarker(node, head);
       drawMergedVoice(head, pieces);
@@ -1134,7 +1146,7 @@ function showNextVoicePart(message, waiting) {
 // Before the next paint, whichever path drew, settled or removed a part.
 new MutationObserver(joinHandsFreeParts).observe(chat, {
   childList: true, subtree: true, attributes: true,
-  attributeFilter: ["data-client-turn-id", "data-voice-pending", "data-audio-url"],
+  attributeFilter: ["data-client-turn-id", "data-voice-pending", "data-audio-url", "data-reply-to-voice"],
 });
 
 // The transcript follows its end while the owner is there: a bubble that grows
@@ -5172,16 +5184,17 @@ function handleCaptureGraphFailure(graph, reason) {
 }
 
 // After the app was away, iOS can leave a microphone that says it is live and delivers nothing.
-// Offered to the next graph it would fail that one too, so a new one is opened.
+// Offered to the next graph it would fail that one too, so a new one is opened. That is quiet:
+// a message lost to the silence stays told until the next press.
 function dropSilentMicrophone() {
   if (!micTrack) return;
-  cancelVoiceMicrophoneRequest();
+  abandonVoiceMicrophoneRequest();
   micTrack.stop();
   micTrack = null;
   stopMicLevel();
   if (micSenderRoute) void queueMicSenderTrack(micSenderRoute, null).catch(() => {});
   queueMicrotask(() => {
-    if (voiceMicrophoneEnabled && !micTrack && !hangUpInProgress()) void requestVoiceMicrophone();
+    if (voiceMicrophoneEnabled && !micTrack && !hangUpInProgress()) void requestVoiceMicrophone(null, {quiet: true});
   });
 }
 
@@ -7328,23 +7341,6 @@ function notifyOwnerLeftServer(ownerPeer, pendingTurnIds = [], sequence = connec
     method: "POST",
     keepalive: true,
   }).catch(() => {});
-  // Client-seen record of the owner-left attempt, to the test-hop probe server
-  // (:9099, adb-reversed, lives only in the e2e harness). Lets the next T2 run
-  // say from the CLIENT whether the signal was emitted.
-  try {
-    void fetch("http://localhost:9099/", {
-      method: "POST",
-      keepalive: true,
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        name: "owner_left_client",
-        phase: "owner-left",
-        pc: ownerPeer,
-      }),
-    }).catch(() => {});
-  } catch (_) {
-    /* best-effort probe */
-  }
 }
 
 function disconnectConversationForHiddenPage(event) {
@@ -9048,9 +9044,13 @@ let voiceMicrophoneRequest = null;
 let voiceMicrophoneEnabled = false;
 let voiceCaptureWasLive = false;
 
-function cancelVoiceMicrophoneRequest() {
+function abandonVoiceMicrophoneRequest() {
   voiceMicrophoneRequest?.controller.abort();
   voiceMicrophoneRequest = null;
+}
+
+function cancelVoiceMicrophoneRequest() {
+  abandonVoiceMicrophoneRequest();
   window.Companion?.setMicrophoneNotice?.(null);
 }
 
@@ -9070,7 +9070,7 @@ function startVoiceInput() {
   return prepareVoiceInput() ? requestVoiceMicrophone() : Promise.resolve(false);
 }
 
-function requestVoiceMicrophone(admission = null) {
+function requestVoiceMicrophone(admission = null, {quiet = false} = {}) {
   if (voiceMicrophoneRequest) {
     if (voiceMicrophoneRequest.admission !== admission) voiceMicrophoneRequest.admission = null;
     return voiceMicrophoneRequest.ready;
@@ -9080,7 +9080,7 @@ function requestVoiceMicrophone(admission = null) {
   const {signal} = controller;
   const request = {controller, ready: null, admission};
   voiceMicrophoneRequest = request;
-  window.Companion?.setMicrophoneNotice?.("starting");
+  if (!quiet) window.Companion?.setMicrophoneNotice?.("starting");
   request.ready = (async () => {
     try {
       if (document.visibilityState !== "visible") await waitForPageVisible(signal);
@@ -12557,7 +12557,10 @@ function applyNativeInput(graph, event) {
     if (row) {
       row.ended = true;
       row.released = type === "release" && !blocked;
-      if (type === "release") row.releaseUs = event.atUs ?? captureClockUs();
+      if (type === "release") {
+        row.releaseUs = event.atUs ?? captureClockUs();
+        row.unheard = !graph.source;
+      }
     }
     // A released turn waiting on a channel still opening waits as a typed message does:
     // within the grace, then one bounded recovery.
@@ -12710,7 +12713,9 @@ function tellCaptureFailure(row, ownsTurn) {
   const held = Number.isFinite(row?.pressUs) && !Number.isFinite(row.releaseUs) && row.mode !== "tap";
   if (!held) {
     if (!briefPress(row)) {
-      showAudioTurnCaptureFailedNotice();
+      // Let go before the microphone was there: said where the person looks for it.
+      if (row?.unheard) window.Companion?.setMicrophoneNotice?.("not-ready");
+      else showAudioTurnCaptureFailedNotice();
       if (ownsTurn) Turn.captureFailed();
     } else if (ownsTurn && Turn.state === Turn.STATES.CAPTURING) Turn.reset();
     return;

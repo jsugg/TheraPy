@@ -51,13 +51,13 @@ class Film:
     halo: list[tuple[float, float]]
     button: list[tuple[float, float]]
     pin: float
-    page_ready: float
+    answered: float
     exposed: bool
 
 
 def _film(
     phone: BrowserContext, origin: Origin, width: int, *,
-    slowdown: int = 1, reduced: bool = False, check_takes: int = 0,
+    slowdown: int = 1, reduced: bool = False, check_takes: int,
 ) -> Film:
     page = phone.new_page()
     page.set_viewport_size({"width": width, "height": 800})
@@ -75,22 +75,21 @@ def _film(
     session.on("Page.screencastFrame", keep)
     cdp.send("Emulation.setCPUThrottlingRate", {"rate": slowdown})
     cdp.send("Page.startScreencast", {"format": "png", "everyNthFrame": 1})
+    # A fast check shows the PIN before any artwork. The film needs both.
     held: list[Route] = []
-    if check_takes:
-        page.route("**/api/auth/me", lambda route: held.append(route))
+    page.route("**/api/auth/me", lambda route: held.append(route))
     page.goto(origin.url + "?launch=installed", wait_until="commit")
-    if check_takes:
-        page.wait_for_timeout(check_takes)
-        origin.locked = True
-        held[0].fulfill(json=origin.api("GET", "/api/auth/me"))
+    page.wait_for_timeout(check_takes)
+    origin.locked = True
+    answered = time.time() * 1000
+    held[0].fulfill(json=origin.api("GET", "/api/auth/me"))
     button = page.locator("#therapy-lock-pin button")
     expect(button).to_be_visible(timeout=15000)
     page.wait_for_timeout(700)
     cdp.send("Page.stopScreencast")
     box = button.bounding_box()
     assert box is not None
-    pin, ready, exposed = page.evaluate("""() => [marks.pin, performance.timeOrigin
-      + performance.getEntriesByType('navigation')[0].domContentLoadedEventStart, marks.exposed]""")
+    pin, exposed = page.evaluate("() => [marks.pin, marks.exposed]")
 
     middle = width // 2
     halo: list[tuple[float, float]] = []
@@ -109,7 +108,7 @@ def _film(
     page.close()
     return Film(
         [(at - start, level) for at, level in halo], [(at - start, level) for at, level in pressed],
-        pin - start, ready - start, bool(exposed),
+        pin - start, answered - start, bool(exposed),
     )
 
 
@@ -150,7 +149,7 @@ def test_the_pin_does_not_wait_for_the_glow(phone: BrowserContext, origin: Origi
 
 
 def test_the_pin_fades_in_over_the_glow(phone: BrowserContext, origin: Origin) -> None:
-    film = _film(phone, origin, 390)
+    film = _film(phone, origin, 390, check_takes=1_200)
     lit = film.button[-1][1]
     glow = max(level for at, level in film.button if 0 <= at < film.pin)
     assert lit - glow > 50
@@ -176,7 +175,7 @@ def test_a_slow_account_check_adds_no_wait_of_its_own(phone: BrowserContext, ori
 
 
 def test_reduced_motion_stays_still_and_adds_no_wait(phone: BrowserContext, origin: Origin) -> None:
-    film = _film(phone, origin, 360, reduced=True)
+    film = _film(phone, origin, 360, reduced=True, check_takes=1_200)
     levels = [level for _, level in film.halo]
     assert max(levels) - min(levels) < 1.5, levels
-    assert film.pin - max(0, film.page_ready) < 700
+    assert film.pin - film.answered < 400

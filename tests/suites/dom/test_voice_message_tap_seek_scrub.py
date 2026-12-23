@@ -1268,7 +1268,7 @@ def test_second_tap_during_stalled_seek_applies_latest_target_and_invalid_wav_re
         }""",
         timeout=8_000,
     )
-    # Playback is now settled (not stuck as pending), so switching away & back keeps playing.
+    # Opening another conversation releases the clip.
     other_sid = "seek-second-tap-other"
     app.api[f"/api/sessions/{other_sid}"] = {"session": {"id": other_sid, "title": "Other"}, "turns": []}
     page.evaluate(
@@ -1276,7 +1276,7 @@ def test_second_tap_during_stalled_seek_applies_latest_target_and_invalid_wav_re
         other_sid,
     )
     expect(page.locator("#chat .msg")).to_have_count(0)
-    assert _audio_state(page).get("paused") is False
+    assert _audio_state(page).get("paused") is True
 
     # Switch back and tap 90% on invalid WAV -> must restore waveform to 0%, not stay at 90%.
     page.evaluate(

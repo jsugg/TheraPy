@@ -3586,6 +3586,8 @@ def _client_turns(turns: Sequence[RowDict]) -> list[dict[str, object]]:
             row["retry_user_turn_id"] = turn["retry_user_turn_id"]
         if turn.get("covered_by_reply"):
             row["covered_by_reply"] = turn["covered_by_reply"]
+        if turn.get("answers_turn_id"):
+            row["answers_turn_id"] = turn["answers_turn_id"]
         if type(position := turn.get("presentation_seq")) is int:
             row["presentation_seq"] = position
         row["has_audio"] = bool(turn.get("audio_path"))
