@@ -4542,6 +4542,7 @@ function runDeferredCaptureTeardown() {
   if (
     micTrack === null
     && connectionAttempt === null
+    && !localCaptureDemanded()
     && !bufferedTurnMode
     && !captureActive
     && captureStreamMode !== "turn-stopping"
@@ -8834,6 +8835,18 @@ function startVoiceInput() {
   return prepareVoiceInput() ? requestVoiceMicrophone() : Promise.resolve(false);
 }
 
+function dropSilentMicrophone() {
+  if (!micTrack) return;
+  cancelVoiceMicrophoneRequest();
+  micTrack.stop();
+  micTrack = null;
+  stopMicLevel();
+  if (micSenderRoute) void queueMicSenderTrack(micSenderRoute, null).catch(() => {});
+  queueMicrotask(() => {
+    if (voiceMicrophoneEnabled && !micTrack && !hangUpInProgress()) void requestVoiceMicrophone();
+  });
+}
+
 function requestVoiceMicrophone(admission = null) {
   if (voiceMicrophoneRequest) {
     if (voiceMicrophoneRequest.admission !== admission) voiceMicrophoneRequest.admission = null;
@@ -8865,6 +8878,8 @@ function requestVoiceMicrophone(admission = null) {
       request.stream = stream;
       request.microphoneGrantedUs = microphoneDeliveredUs;
       micTrack = track;
+      // A headset pulled out ends its microphone: the one that is left takes its place.
+      track.addEventListener("ended", () => { if (micTrack === track) dropSilentMicrophone(); }, {once: true});
       voiceMicrophoneEnabled = true;
       telemetry.enqueue({ name: "media_permission", outcome: "granted" });
       const capture = setupAudioCapture(stream, microphoneDeliveredUs);
@@ -9100,6 +9115,15 @@ function startConversation(opts = {}, conversationIntent = null) {
     })
     .finally(() => {
       if (connectionAttempt === attempt) connectionAttempt = null;
+      // The microphone request runs independently of the peer. Only its last, idle owner may release it.
+      if (attempt.id !== connectionAttemptSequence || pc || !pushToTalk || localCaptureDemanded()
+        || pendingVoiceAdmission || pendingLedgerPress || captureActive || (!micTrack && !voiceMicrophoneRequest)) return;
+      cancelVoiceMicrophoneRequest();
+      micTrack?.stop();
+      micTrack = null;
+      stopMicLevel();
+      if (stoppingTurns.length || nativeRows.size) captureTeardownDeferred = true;
+      else teardownAudioCapture({ closeGraph: true });
     });
   if (voiceMicrophoneEnabled) void requestVoiceMicrophone();
   return attempt.promise;

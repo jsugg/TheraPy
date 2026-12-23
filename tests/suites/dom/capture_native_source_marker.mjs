@@ -2835,6 +2835,46 @@ test('final2: Provider refusal follows the surviving source on a shared lease', 
   assert.equal(releases,1);
 });
 
+test('a stalled native reader cannot hand a released phrase to the next hold', () => {
+  const ledger = new TurnLedger(), effects = [];
+  const accept = event => effects.push(...ledger.accept({source:1, id:'A', ...event}));
+  accept({type:'attach', epoch:'e', frameEpoch:'f', sourceEpoch:'s', nativeFrames:true, timeKind:'render',
+    rate:16000, atUs:0, tailUs:100000, relayTimeOriginUs:0, rawCounterRequired:true});
+  const press = (id, pressUs, frame) => {
+    accept({type:'arm', id, mode:'hold', owner:'o', session:'s', pressUs, deliveredUs:pressUs,
+      frameMapping:mark('arm'+id, frame)});
+    accept({type:'promote', id});
+    accept({type:'policy', id, granted:true});
+  };
+  const pcm = Int16Array.from({length:20480}, (_, i) => -1-i);
+  const feed = (from, to, afterStall) => {
+    for (let first=from; first<to; first+=160) {
+      const clockEndUs = (first+160)*62.5;
+      accept({type:'native-raw-span', first, end:first+160, timestampUs:first*62.5, clockEndUs,
+        readAtUs:afterStall ? Math.max(clockEndUs,900000) : clockEndUs, ordinal:first/160+1,
+        rate:16000, losses:[], timestampRealm:'page', clockEpoch:0});
+    }
+    accept({type:'native-raw-counter', through:to, discardedFrames:0, losses:[]});
+    for (let first=from; first<to; first+=128) accept({type:'read', rate:16000,
+      pcm:pcm.slice(first,first+128), frameEpoch:'f', sourceEpoch:'s', frameBlocks:[{...block(first),relayFirst:first}]});
+  };
+  press('A',0,0);
+  feed(0,3200,false);
+  accept({type:'release', atUs:600000, frameMapping:mark('endA',3200)});
+  press('B',850000,3200);
+  accept({type:'release', id:'B', atUs:1100000, frameMapping:mark('endB',17600)});
+  accept({type:'input-barrier', atUs:1300000});
+  feed(3200,pcm.length,true);
+  const first = effects.findLast(e => e.type === 'publication' && e.id === 'A');
+  assert.equal(first?.end,9600);
+  assert.deepEqual(first.pcm,pcm.slice(0,9600));
+  accept({type:'published', revision:first.revision});
+  const second = effects.findLast(e => e.type === 'publication' && e.id === 'B');
+  // 850 ms press less the 20 ms processor allowance at 16 kHz.
+  assert.equal(second?.first,13280);
+  assert.deepEqual(second.pcm,pcm.slice(13280,second.end));
+});
+
 test('final2: producer loss waits for the input barrier before claiming a later turn opening', () => {
   const ledger = new TurnLedger(), effects=[];
   const accept = event => effects.push(...ledger.accept({source:1,id:'R',...event}));

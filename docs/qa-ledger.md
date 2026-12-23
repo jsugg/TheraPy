@@ -4,7 +4,7 @@ Defects that reached the owner, the test added for each one, and the review chec
 
 ## 2026-12-22: The Push option decided which check-ins arrived
 
-Whoever has check-ins on gets each one on every device that allows notifications. The Push option only sets when a reflection is announced. A guard shared by both applied its topic and quiet hours to check-ins, and `test_check_in_delivery.py` asserted that as intended. It now runs every state of the option with two devices and counts what each one received, also when one of them fails first. A check-in also went out at the priority of a digest and was kept for an hour, so a sleeping phone could get it late and one in flight mode not at all; the same file reads both values.
+Whoever has check-ins on gets each one on every device that allows notifications. The Push option only sets when a reflection is announced. A guard shared by both applied its topic and quiet hours to check-ins, and `test_check_in_delivery.py` asserted that as intended. It now runs every state of the option with two devices and counts what each one received, also when one of them fails first. A retry that ran into quiet hours forgot who already had the check-in, so it sent it to the phone twice; every way a retry can end is now tried after one device has it. A check-in also went out at the priority of a digest and was kept for an hour, so a sleeping phone could get it late and one in flight mode not at all; the same file reads both values.
 
 One check-in a day was counted by calendar date, and a new time zone looked like a new choice of time. A flight could bring a second one or none. The same file now lives through days of travel, the date line, both daylight saving nights and random routes, and reads the times at which the phone got something: never less than 12 hours apart, never a day left out. `test_push_registration.py` covers a device the server no longer knows, which still read "On".
 
@@ -15,6 +15,9 @@ In review, ask of every guard whose option it is, and move the person as well as
 A scheduled check-in only wrote an English sentence for the page and counted as delivered. Nothing reached a device, each day added the same card, and the history said "Sent". The old tests asserted the job state and never asked what a push service had received. In `test_check_in_delivery.py` count the accepted notifications for a due check-in with a device, without one, after a 404, 410 and 500, two days in a row, after moving the time on the same day and with rows from the previous version. In `test_check_ins.py` read the card, the note and the history in three languages at 320 to 414 px, and check that a card behind another tab or the lock is not counted as seen. In `ui-offline-shell.test.cjs` check the notification text in the app language and that the topic never appears.
 
 Review check: for every "sent" label, name the outside party that accepted it.
+## 2026-12-21 — Consecutive recordings and abandoned reconnects
+
+In `capture_native_source_marker.mjs`, stall the reader across a release and a second press. Compare both published recordings sample for sample with the input. In `test_a_re_press_while_a_turn_is_stopping_keeps_both_whole.py`, check the transmitted audio and the retained draft across cancellation and hang-up. Abandon a reconnect on both capture paths. Watch the original track, its clones and the worker through the pending stop. Repeat with a held button and with hands-free listening enabled to verify that deliberate input survives.
 
 ## 2026-12-21 — English memories in a translated workspace
 
