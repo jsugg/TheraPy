@@ -2,6 +2,12 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-23: An installed app opened with no styles after a deploy
+
+An installed app opens the page it stored and asked the server for that page's files by release. The server keeps ten past releases, and ten went out in four days. An app last opened before them got "not found" for every file: a bare page with a broken portrait, on the owner's phone and three times earlier that week in the request counts. Every deploy check loaded a fresh page, and every update test moved one release ahead with both releases held by the server. `test_installed_app_outlives_its_release.py` installs from one release, drops it from the server and opens the app in a real browser: styles applied, portrait shown, nothing answered "not found", once with the worker as shipped and once with the worker phones already hold. `test_a_release_the_server_dropped_gets_the_current_file` pins the server's answer.
+
+In review, open the change from an app installed several releases ago, not only from a fresh page, and ask of anything kept by count how long that count lasts at the pace we ship.
+
 ## 2026-12-22: The Push option decided which check-ins arrived
 
 Whoever has check-ins on gets each one on every device that allows notifications. The Push option only sets when a reflection is announced. A guard shared by both applied its topic and quiet hours to check-ins, and `test_check_in_delivery.py` asserted that as intended. It now runs every state of the option with two devices and counts what each one received, also when one of them fails first. A check-in also went out at the priority of a digest and was kept for an hour, so a sleeping phone could get it late and one in flight mode not at all; the same file reads both values.
