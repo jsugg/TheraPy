@@ -2274,6 +2274,13 @@ def test_the_spanish_vibration_setting_says_presionar(app: AppHarness) -> None:
     )
 
 
+def test_the_spanish_press_again_notice_says_presiona(app: AppHarness) -> None:
+    app.page.evaluate("window.I18n.setLocale('es')")
+    assert app.page.evaluate("() => I18n.t('voicePressStillHeld')") == (
+        "Aún se está terminando tu última grabación. Presiona de nuevo en un momento."
+    )
+
+
 def test_the_desktop_menu_fits_without_scrolling(app: AppHarness) -> None:
     page = app.page
     page.set_viewport_size({"width": 1280, "height": 800})
