@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {setImmediate as tick} from "node:timers/promises";
+import {setImmediate as tick, setTimeout as wait} from "node:timers/promises";
 import test from "node:test";
 
 import {RecoveryStore} from "../../../src/therapy/server/static/capture-v62/recovery-store.js";
@@ -112,6 +112,87 @@ test("suspending the outbox aborts an in-flight upload and keeps its publication
     finish("accepted");
     await tick();
     assert.equal(settled, 0);
+  } finally {
+    outbox.close();
+  }
+});
+
+const part = (id, createdAt, extra = {}) => ({...draft({id}), createdAt, captureMode: "hands_free", ...extra});
+
+function orderedOutbox({records = [], published = [], post}) {
+  const kept = new Map(records.map(record => [record.id, {record: {...record, effect: record}, durable: true}]));
+  const settled = new Set();
+  return new VoiceOutbox({
+    accountId: () => "acct_a",
+    store: {
+      storageState: "durable", subscribe: () => () => {}, items: () => [...kept.values()],
+      prepareDelivery: async (id) => ({...kept.get(id).record, turnId: id}),
+      discard: id => kept.delete(id),
+    },
+    publications: async () => published.filter(({id}) => !settled.has(id))
+      .map(row => ({...row, settle: async () => { settled.add(row.id); }})),
+    post,
+  });
+}
+
+test("one conversation's kept recordings are posted in the order they were spoken, one after another", async () => {
+  const arrived = [];
+  let sending = 0;
+  const delays = {first: 30, second: 1, third: 15};
+  const outbox = orderedOutbox({
+    records: [part("third", 3), part("first", 1)],
+    published: [part("second", 2)],
+    post: async ({id, captureMode}) => {
+      sending += 1;
+      assert.equal(sending, 1, `${id} was sent beside another`);
+      await wait(delays[id]);
+      sending -= 1;
+      arrived.push([id, captureMode]);
+      return "accepted";
+    },
+  });
+  try {
+    await wait(120);
+    assert.deepEqual(arrived, [["first", "hands_free"], ["second", "hands_free"], ["third", "hands_free"]]);
+  } finally {
+    outbox.close();
+  }
+});
+
+test("a recording waiting to be retried holds back its own conversation only", async () => {
+  const tried = [];
+  const outbox = orderedOutbox({
+    records: [part("first", 1), part("second", 2), part("elsewhere", 3, {session: "conversation-b"})],
+    post: async ({id}) => {
+      tried.push(id);
+      return id === "first" ? "retry" : "accepted";
+    },
+  });
+  try {
+    await wait(30);
+    assert.deepEqual(tried.sort(), ["elsewhere", "first"]);
+  } finally {
+    outbox.close();
+  }
+});
+
+test("a recording the server keeps refusing for now does not hold back the rest for good", async t => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  const tried = [];
+  const outbox = orderedOutbox({
+    records: [part("first", 1), part("second", 2)],
+    post: async ({id}) => {
+      tried.push(id);
+      return id === "first" ? "retry" : "accepted";
+    },
+  });
+  try {
+    for (let second = 0; second < 130 && !tried.includes("second"); second++) {
+      for (let turn = 0; turn < 10; turn++) await tick();
+      t.mock.timers.tick(1_000);
+    }
+    assert.ok(tried.includes("second"), "the second recording was never sent");
+    assert.ok(tried.filter(id => id === "first").length > 3);
   } finally {
     outbox.close();
   }
