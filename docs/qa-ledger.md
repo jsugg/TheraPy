@@ -2,6 +2,12 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## Coming back after the server closed the conversation
+
+| Defect | Regression check | Review check |
+| --- | --- | --- |
+| Coming back within the resume window showed an empty start screen, and what the person said started a new conversation. The server closes a conversation 5 s after the page left, and a closed one was taken for one the person had ended. | Leave a conversation, let the server close it, and return by a second reload and by a new page, on phone and laptop widths. Require the conversation on screen, the next offer naming it, and a model request holding the earlier turns. Wait the real 5 s once. End it, or start a new one, and require that it stays closed. | When a change gives a stored state a new meaning, list everyone who writes that state. Reload twice with more than 5 s between, not once. |
+
 ## 2026-12-22: "Thanks" changed the language of the conversation
 
 A short message switched an ongoing conversation at once when its language label agreed with its words, and a typed message's label is read from the same words. The old test for short fragments left the label out, so it passed. `test_language_choice.py` now gives it, right and wrong, as the app does. In review, call the function under test with the arguments the app gives it.
