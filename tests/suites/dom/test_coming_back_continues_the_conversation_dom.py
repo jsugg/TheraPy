@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -25,7 +25,6 @@ from tests.suites.dom.test_a_turn_costs_the_page_only_what_changed import (
 )
 from tests.suites.integration.test_offer_api import FakeVoiceGateway
 from tests.utils.hosted_workers import hosted_workers, until
-from tests.utils.type_contracts import HttpTestClient
 from therapy.knowledge.user_model import UserModel
 from therapy.memory.finalizer import finalize_owned_session, reconnect_grace_secs
 from therapy.server import app as app_module
@@ -41,13 +40,14 @@ phone = launch.phone
 
 @pytest.fixture
 def backend(
-    client: HttpTestClient, data_dir: Path, monkeypatch: pytest.MonkeyPatch
-) -> Backend:
+    data_dir: Path, clean_app_singletons: None, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[Backend]:
+    del clean_app_singletons
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
-    backend = new_backend(client, data_dir)
-    backend.store.add_turn(SESSION, "user", "text", "en", WORDS)
-    backend.store.add_turn(SESSION, "assistant", "text", "en", "How was it?")
-    return backend
+    with new_backend(data_dir) as served:
+        served.store.add_turn(SESSION, "user", "text", "en", WORDS)
+        served.store.add_turn(SESSION, "assistant", "text", "en", "How was it?")
+        yield served
 
 
 @pytest.fixture(params=["v62", "v61"])
