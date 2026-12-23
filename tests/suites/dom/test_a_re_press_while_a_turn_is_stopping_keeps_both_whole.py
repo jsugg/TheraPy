@@ -878,6 +878,7 @@ def test_a_superseded_reconnect_after_a_re_touch_keeps_the_stopping_turn_whole(
     app.page.evaluate(
         """() => {
             window.__previousMicTrack = micTrack;
+            Reconnect.stop(); // the owner asks: a retry of the app's own opens no idle microphone
             startConversation().catch(observeConnectionRejection);
         }"""
     )
@@ -1316,14 +1317,15 @@ def test_a_failed_attempt_with_no_successor_releases_the_recorder_after_the_stop
     app.page.evaluate(
         """() => {
           window.__cancelledAt = performance.now();
-          window.__abandonedTrack = micTrack;
-          Reconnect.onAbandon();
+          window.__stalledTrack = micTrack;
+          Reconnect.onStalled();
+          Reconnect.stop();
         }"""
     )
     # Its cleanup, which gives the microphone up, runs as the attempt unwinds.
     app.page.wait_for_function(
         """() => connectionAttempt === null && micTrack === null
-            && window.__abandonedTrack.readyState === "ended" """, timeout=WAIT_MS
+            && window.__stalledTrack.readyState === "ended" """, timeout=WAIT_MS
     )
     during = app.page.evaluate(
         """native => ({
@@ -1379,7 +1381,7 @@ def test_a_failed_attempt_with_no_successor_releases_the_recorder_after_the_stop
 
 @pytest.mark.parametrize("kind", CAPTURE_KIND_PARAMS)
 @pytest.mark.parametrize("monitoring", [False, True], ids=["hold", "hands-free"])
-def test_abandoned_reconnect_preserves_deliberate_voice_input(
+def test_a_stalled_reconnect_preserves_deliberate_voice_input(
     app: AppHarness, kind: str, monitoring: bool,
 ) -> None:
     open_ramp_microphone(app, kind)
@@ -1400,7 +1402,7 @@ def test_abandoned_reconnect_preserves_deliberate_voice_input(
     try:
         assert app.page.evaluate("""async () => {
           const track = micTrack;
-          Reconnect.onAbandon();
+          Reconnect.onStalled();
           await window.__attempt;
           return !pc && !connectionAttempt && micTrack === track && track.readyState === "live"
             && captureGraph?.source?.track === track && (!pushToTalk || !!nativeGesture);

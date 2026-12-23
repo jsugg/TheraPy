@@ -561,7 +561,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       if (action) action.hidden = !outage?.actions.includes(id);
     }
     const halo = byId("mic");
-    if (halo) halo.disabled = transportFailed;
+    // Still being repaired, the microphone still takes what is said: it is kept and sent.
+    if (halo) halo.disabled = transportFailed && !(failed && window.Transport?.facts.recovering);
   }
 
   // What happened to the microphone and what to do. A problem not named here is

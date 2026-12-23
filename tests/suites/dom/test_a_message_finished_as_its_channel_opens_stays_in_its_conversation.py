@@ -12,8 +12,8 @@ over the channel), so the reconnect asked for another new one.
 **Rule.** A channel opening on a peer still connecting, or connected for less
 than `CHANNEL_OPEN_GRACE_MS`, is progress. One still closed when that grace
 ends is the dead shape, and a waiting message then starts one recovery through
-`Reconnect`: bounded by its budget, and settled as failed if the replacement
-does not carry either.
+`Reconnect`: each replacement is given its time before the next, and the outage is
+told once enough of them have failed.
 
 **Clock.** Every test freezes the page's clock once the conversation exists and
 advances it itself, so a product timer fires only where the test puts it. Real
@@ -45,7 +45,8 @@ _RETRY_MS = (
     375,
     500,
 )  # Reconnect's first slot: 500 ms, jittered down by at most a quarter
-_BUDGET_MS = 12000  # Reconnect.BUDGET_MS
+_STALL_MS = 15000  # Reconnect.STALL_MS
+_TRIES = 8  # Reconnect.TELL_AFTER_TRIES
 _LEDGER = "capture-v62/app.js"
 
 _STATE = """() => ({
@@ -460,6 +461,32 @@ def _let_the_recovery_run(app: AppHarness, connected_at: int, *, rounds: int) ->
         connected_at = _now(app)
 
 
+def _until_it_is_told(app: AppHarness, connect: Callable[[AppHarness], object]) -> list[int]:
+    """Step the clock, bringing each new peer as far as `connect` does and no further, until the
+    outage is told. When each replacement was built."""
+    connected = int(app.page.evaluate("() => window.__rtc.peers.length"))
+    built: list[int] = []
+    for _ in range(400):
+        if app.transport == "failed":
+            return built
+        _advance(app, 1000)
+        _until(app, "() => connectionAttempt === null", "the attempt to settle")
+        peers = int(app.page.evaluate("() => window.__rtc.peers.length"))
+        if peers > connected:
+            connected = peers
+            built.append(_now(app))
+            connect(app)
+    raise AssertionError(f"never told: {_recovering(app)}, {len(app.offers)} offers")
+
+
+def _told_once_after_tries_that_each_had_their_time(app: AppHarness, built: list[int]) -> None:
+    assert app.banner_visible
+    assert len(_failed_at(app)) == 1
+    assert len(built) >= _TRIES - 1, f"told after {len(built)} replacements"
+    gaps = [later - earlier for earlier, later in zip(built, built[1:], strict=False)]
+    assert min(gaps) >= _STALL_MS - 1000, f"a peer was replaced before its time: {gaps}"
+
+
 def _failed_at(app: AppHarness) -> list[int]:
     return [
         at
@@ -469,42 +496,22 @@ def _failed_at(app: AppHarness) -> list[int]:
 
 
 @_BY_CASE
-def test_channels_that_never_open_end_in_one_bounded_recovery_and_a_visible_failure(
+def test_channels_that_never_open_are_replaced_in_their_time_and_told_in_the_end(
     client: AppHarness, act: _Act, wanted: str
 ) -> None:
     """RED at 417eed2 for a typed message: a new peer every grace, and never `failed`.
 
-    Every peer here connects and none of their channels opens. Window: six
-    graces, then a whole budget, then a minute more. Mutations: reconnect
-    outside `Reconnect` -> RED, more than two peers and no failure; let the
-    grace start a recovery inside a recovery -> RED, the same.
+    Every peer here connects and none of their channels opens. Mutations: reconnect
+    outside `Reconnect` -> RED, a peer replaced before its time; never tell -> RED.
     """
+    del wanted
     app = client
     _a_fresh_conversation_on_a_frozen_clock(app)
 
-    connected_at = act(app)
-    _let_the_recovery_run(app, connected_at, rounds=6)
-    _advance(app, _BUDGET_MS)
-    failed_at = _failed_at(app)
-    app.page.clock.fast_forward(60_000)
-    _until(
-        app, "() => connectionAttempt === null", "nothing left in flight a minute on"
-    )
+    act(app)
+    built = _until_it_is_told(app, _the_peer_connects)
 
-    assert (len(app.offers), app.page.evaluate("() => window.__rtc.peers.length")) == (
-        2,
-        2,
-    ), f"the dead channel was replaced more than once: {app.offers}"
-    assert app.transport == "failed", (
-        "channels that never open never became a failure I can see"
-    )
-    assert app.banner_visible
-    assert len(failed_at) == 1
-    earliest = _GRACE_MS + _RETRY_MS[0] + _BUDGET_MS
-    latest = _GRACE_MS + _RETRY_MS[1] + _BUDGET_MS
-    assert earliest <= failed_at[0] - connected_at <= latest, (
-        failed_at[0] - connected_at
-    )
+    _told_once_after_tries_that_each_had_their_time(app, built)
 
 
 def test_a_grace_that_ends_while_an_attempt_is_in_flight_recovers_once_it_settles(
@@ -553,14 +560,14 @@ def test_a_grace_that_ends_while_an_attempt_is_in_flight_recovers_once_it_settle
 
 
 @_V62
-def test_a_typed_message_on_a_peer_that_fails_while_connecting_is_recovered_and_bounded(
+def test_a_typed_message_on_a_peer_that_fails_while_connecting_is_recovered_and_told_in_the_end(
     client: AppHarness,
 ) -> None:
     """A message waiting on a connecting peer is bounded by that peer's own failure.
 
     Chromium 149 fails a peer whose candidates never answer 15.0 s after it
     began connecting (measured 2026-11-25); the handler then starts the
-    recovery, which this pins: one replacement, then `failed`.
+    recovery, which this pins: a replacement at once, and in the end the banner.
     """
     app = client
     _a_fresh_conversation_on_a_frozen_clock(app)
@@ -575,50 +582,36 @@ def test_a_typed_message_on_a_peer_that_fails_while_connecting_is_recovered_and_
     _until(
         app, "() => connectionAttempt === null", "the replacement's attempt to settle"
     )
-    _let_the_recovery_run(app, _the_peer_connects(app), rounds=3)
-    _advance(app, _BUDGET_MS)
+    _the_peer_connects(app)
+    built = _until_it_is_told(app, _the_peer_connects)
 
     assert waited == (1, (False, 0)), (
         "a peer still connecting was replaced under the message"
     )
-    assert (len(app.offers), app.page.evaluate("() => window.__rtc.peers.length")) == (
-        2,
-        2,
-    )
-    assert app.transport == "failed"
+    _told_once_after_tries_that_each_had_their_time(app, built)
 
 
-@pytest.mark.parametrize("again", ["typed"])
-def test_a_message_after_a_failure_gets_a_whole_bounded_recovery_of_its_own(
-    app: AppHarness, again: str
+def test_a_message_after_i_was_told_reaches_for_the_server_at_once(
+    app: AppHarness,
 ) -> None:
-    """RED at c5fd2ef: the recovery stayed given up, so the next peer's dead channel
-    was never replaced and the status said `connecting` for good.
+    """Behind the banner the app is between two attempts; saying something is a reason not to
+    wait out the pause. The banner stands: nothing has carried yet.
 
-    Window: one cycle after the second message, then a minute. Mutation: do
-    not start a given-up recovery over for a message -> RED, three offers and
-    no second failure.
+    Mutation: leave a message to the next pause -> RED, no attempt on the still clock.
     """
     _a_fresh_conversation(app)
     _freeze(app)
-    connected_at = _typed_on_the_connected_peer(app)
-    _let_the_recovery_run(app, connected_at, rounds=1)
-    _advance(app, _BUDGET_MS)
-    first = (app.transport, len(_failed_at(app)), len(app.offers))
+    _typed_on_the_connected_peer(app)
+    _until_it_is_told(app, _the_peer_connects)
+    tried = int(app.page.evaluate("() => window.__rtc.peers.length"))
 
     _type_again(app)
-    _until(app, "() => window.__rtc.peers.length === 3", "the message's own attempt")
+    _until(app, f"() => window.__rtc.peers.length === {tried + 1}", "the message's own attempt")
     _until(app, "() => connectionAttempt === null", "that attempt to settle")
-    _let_the_recovery_run(app, _the_peer_connects(app), rounds=1)
-    _advance(app, _BUDGET_MS)
-    app.page.clock.fast_forward(60_000)
-    _until(
-        app, "() => connectionAttempt === null", "nothing left in flight a minute on"
-    )
 
-    assert first == ("failed", 1, 2)
-    assert (app.transport, len(_failed_at(app)), len(app.offers)) == ("failed", 2, 4)
+    assert app.transport == "failed"
     assert app.banner_visible
+    assert len(_failed_at(app)) == 1
 
 
 def _type_again(app: AppHarness) -> None:
@@ -629,30 +622,29 @@ def _type_again(app: AppHarness) -> None:
     )
 
 
-def test_a_message_during_a_recovery_does_not_replace_its_peer_or_extend_its_budget(
+def test_a_message_during_a_recovery_does_not_replace_its_peer_or_give_it_longer(
     app: AppHarness,
 ) -> None:
     """The recovery's own replacement is connected, dead and past its grace; I type again.
 
     Mutation: let a message replace the peer a running recovery is waiting on
-    -> RED, a third offer and a later failure.
+    -> RED, a third offer before the peer's time.
     """
     _a_fresh_conversation_on_a_frozen_clock(app)
     connected_at = _typed_on_the_connected_peer(app)
     _let_the_recovery_run(app, connected_at, rounds=1)
+    replaced_at = _now(app)
     _advance(app, _GRACE_MS + 1000)
     recovering = _recovering(app)[0]
 
     _type_again(app)
-    _advance(app, _RETRY_MS[1] + 1000)
+    _advance(app, replaced_at + _STALL_MS - 1000 - _now(app))
     _until(app, "() => connectionAttempt === null", "no attempt left in flight")
     offers = len(app.offers)
-    _advance(app, _BUDGET_MS)
+    _advance(app, 1000 + 1000)
+    _until(app, "() => window.__rtc.peers.length === 3", "the next attempt, in its time")
 
     assert (recovering, offers) == (True, 2)
-    (failed_at,) = _failed_at(app)
-    assert failed_at - connected_at <= _GRACE_MS + _RETRY_MS[1] + _BUDGET_MS
-    assert len(app.offers) == 2
 
 
 def test_a_channel_that_closes_inside_the_retry_slot_is_still_replaced(
@@ -756,46 +748,31 @@ def test_a_v62_held_turn_goes_out_on_the_channel_it_waited_for(
 
 
 @_V62
-def test_a_v62_held_turn_on_channels_that_never_open_gets_one_bounded_recovery_and_is_kept(
+def test_a_v62_held_turn_on_channels_that_never_open_is_kept_sent_and_told_in_the_end(
     client: AppHarness,
 ) -> None:
-    """A released turn waiting on a channel that never opens starts the same bounded recovery a
-    typed message does: one replacement peer, then the visible failure, and the turn is kept and
-    sent by the outbox, never a silent wait."""
+    """A released turn waiting on a channel that never opens starts the same recovery a typed
+    message does, and in the end the outage is told. The turn is kept and sent by the outbox."""
     app = client
     deliveries = _watch_the_outbox(app)
     _a_v62_turn_held_and_released_while_connecting(app)
-    connected_at = _the_first_peer_connects_before_its_channel(app)
-    _let_the_recovery_run(app, connected_at, rounds=6)
-    _advance(app, _BUDGET_MS)
-    failed_at = _failed_at(app)
-    app.page.clock.fast_forward(60_000)
-    _until(
-        app, "() => connectionAttempt === null", "nothing left in flight a minute on"
-    )
-    assert (len(app.offers), app.page.evaluate("() => window.__rtc.peers.length")) == (
-        2,
-        2,
-    ), f"not one bounded recovery: {app.offers}"
-    assert app.transport == "failed", (
-        "the dead channel never became a failure I can see"
-    )
-    assert app.banner_visible
-    assert len(failed_at) == 1
+    _the_first_peer_connects_before_its_channel(app)
+    built = _until_it_is_told(app, _the_peer_connects)
+    _told_once_after_tries_that_each_had_their_time(app, built)
     _sent_to_a_conversation_of_its_own(app, deliveries)
 
 
 @_V62
-def test_a_v62_turn_released_after_its_peer_connected_gets_the_same_bounded_recovery(
+def test_a_v62_turn_released_after_its_peer_connected_gets_the_same_recovery(
     client: AppHarness,
 ) -> None:
     """The peer connected with its channel still closed, then the owner held and released: the
-    turn starts the grace-bounded recovery itself, as a typed message does, and is kept and sent
-    by the outbox when that recovery fails."""
+    turn starts the recovery itself at the grace, as a typed message does, and is kept and sent
+    by the outbox."""
     app = client
     deliveries = _watch_the_outbox(app)
     _a_fresh_conversation(app)
-    connected_at = _the_first_peer_connects_before_its_channel(app)
+    _the_first_peer_connects_before_its_channel(app)
     _pointer(app, "pointerdown")
     app.page.wait_for_function(_QUEUED, arg="begin", timeout=8000)
     wait_until_heard(app)
@@ -803,19 +780,8 @@ def test_a_v62_turn_released_after_its_peer_connected_gets_the_same_bounded_reco
     _pointer(app, "pointerup")
     app.page.wait_for_function("() => hasNativeReleasedTurn()", timeout=8000)
     _freeze(app)
-    _let_the_recovery_run(app, connected_at, rounds=6)
-    _advance(app, _BUDGET_MS)
-    app.page.clock.fast_forward(60_000)
-    _until(
-        app, "() => connectionAttempt === null", "nothing left in flight a minute on"
-    )
-    assert (len(app.offers), app.page.evaluate("() => window.__rtc.peers.length")) == (
-        2,
-        2,
-    ), f"not one bounded recovery: {app.offers}"
-    assert app.transport == "failed", (
-        "the dead channel never became a failure I can see"
-    )
+    built = _until_it_is_told(app, _the_peer_connects)
+    _told_once_after_tries_that_each_had_their_time(app, built)
     _sent_to_a_conversation_of_its_own(app, deliveries)
 
 
@@ -890,42 +856,28 @@ def test_a_v62_page_hidden_with_a_turn_on_a_dead_channel_starts_no_recovery(
 
 
 @_V62
-def test_a_v62_held_turn_after_a_failure_gets_a_whole_bounded_recovery_of_its_own(
+def test_a_v62_press_after_i_was_told_reaches_for_the_server_at_once(
     client: AppHarness,
 ) -> None:
-    """A typed message's recovery failed; the owner then holds and releases a voice turn. That
-    release starts one whole bounded recovery again, as a typed message does."""
+    """The banner is up and the app is between two attempts; I press the microphone and speak.
+    The press does not wait out the pause, and the microphone takes what I say."""
     app = client
     _a_fresh_conversation(app)
     _freeze(app)
-    connected_at = _typed_on_the_connected_peer(app)
-    _let_the_recovery_run(app, connected_at, rounds=1)
-    _advance(app, _BUDGET_MS)
-    first = (app.transport, len(_failed_at(app)), len(app.offers))
+    _typed_on_the_connected_peer(app)
+    _until_it_is_told(app, _the_peer_connects)
+    tried = int(app.page.evaluate("() => window.__rtc.peers.length"))
 
-    app.page.clock.resume()
     # The transport timers advanced by seconds. The capture worker and audio device
     # still run on real time, so put page gesture timestamps back on that clock.
     app.page.evaluate("() => { window.performance = window.__pwClock.builtins.performance; }")
-    _warm_voice_input(app)
+    assert not app.mic_disabled, "the banner took the microphone away"
     _pointer(app, "pointerdown")
+    _until(app, f"() => window.__rtc.peers.length === {tried + 1}", "the press's own attempt")
     wait_until_heard(app)
-    app.page.wait_for_timeout(600)
-    _pointer(app, "pointerup")
-    app.page.wait_for_function("() => hasNativeReleasedTurn()", timeout=8000)
-    _freeze(app)
-    _until(app, "() => window.__rtc.peers.length === 3", "the held turn's own attempt")
-    _until(app, "() => connectionAttempt === null", "that attempt to settle")
-    _let_the_recovery_run(app, _the_peer_connects(app), rounds=1)
-    _advance(app, _BUDGET_MS)
-    app.page.clock.fast_forward(60_000)
-    _until(
-        app, "() => connectionAttempt === null", "nothing left in flight a minute on"
-    )
 
-    assert first == ("failed", 1, 2)
-    assert (app.transport, len(_failed_at(app)), len(app.offers)) == ("failed", 2, 4)
     assert app.banner_visible
+    assert len(_failed_at(app)) == 1
 
 
 @_V62
@@ -1002,48 +954,38 @@ def _released_on_an_open_channel_not_yet_named(app: AppHarness) -> int:
     [False, True],
     ids=["connects_then_opens", "opens_then_connects"],
 )
-def test_a_v62_open_channel_whose_conversation_is_never_named_ends_in_one_bounded_recovery(
+def test_a_v62_open_channel_whose_conversation_is_never_named_is_a_channel_that_never_opened(
     client: AppHarness, act: Callable[[AppHarness], int], replacement_opens_first: bool
 ) -> None:
     """The channel opens but its `session` frame never comes, so the released turn cannot go
-    out: the same grace, the same bounded recovery and the same visible failure as a channel
-    that never opens, and the turn is kept and sent by the outbox."""
+    out: the same grace and the same recovery as for a channel that never opens, and the turn
+    is kept and sent by the outbox, without a word."""
     app = client
     deliveries = _watch_the_outbox(app)
-    connected_at = act(app)
-    connected = 1
-    for _ in range(6):
-        _advance(app, max(0, connected_at + _GRACE_MS - _now(app)))
-        _until(app, "() => connectionAttempt === null", "the grace's attempt to settle")
-        _advance(app, _RETRY_MS[1])
-        _until(app, "() => connectionAttempt === null", "the retry's attempt to settle")
+    act(app)
+
+    def open_unnamed(app: AppHarness) -> None:
+        if replacement_opens_first:
+            app.open_channel()
+            app.receive({"type": "control_ready"})
+        _the_peer_connects(app)
+        if not replacement_opens_first:
+            app.open_channel()
+            app.receive({"type": "control_ready"})
+
+    _advance(app, _GRACE_MS + _RETRY_MS[1])
+    _until(app, "() => window.__rtc.peers.length === 2 && connectionAttempt === null", "the first replacement")
+    open_unnamed(app)
+    for _ in range(30):
+        if app.page.evaluate("() => window.__retained.some((effect) => effect.type === 'draft')"):
+            break
         peers = int(app.page.evaluate("() => window.__rtc.peers.length"))
-        if peers > connected:
-            connected = peers
-            if replacement_opens_first:
-                app.open_channel()
-                app.receive({"type": "control_ready"})
-            _the_peer_connects(app)
-            if not replacement_opens_first:
-                app.open_channel()
-                app.receive({"type": "control_ready"})
-        connected_at = _now(app)
-    _advance(app, _BUDGET_MS)
-    failed_at = _failed_at(app)
-    app.page.clock.fast_forward(60_000)
-    _until(
-        app, "() => connectionAttempt === null", "nothing left in flight a minute on"
-    )
-    assert (len(app.offers), app.page.evaluate("() => window.__rtc.peers.length")) == (
-        2,
-        2,
-    ), f"not one bounded recovery: {app.offers}"
-    assert app.transport == "failed", (
-        "an unnamed channel never became a failure I can see"
-    )
-    assert app.banner_visible
-    assert len(failed_at) == 1
+        _advance(app, 1000)
+        _until(app, "() => connectionAttempt === null", "the attempt to settle")
+        if int(app.page.evaluate("() => window.__rtc.peers.length")) > peers:
+            open_unnamed(app)
     _sent_to_a_conversation_of_its_own(app, deliveries)
+    assert not app.banner_visible
 
 
 @_V62
@@ -1081,7 +1023,7 @@ def test_a_v62_turn_waiting_for_its_name_goes_out_once_the_replacement_names_it(
         "the held turn on the replacement's channel",
     )
     recovering = _recovering(app)
-    _advance(app, _BUDGET_MS)
+    _advance(app, _STALL_MS)
     assert recovering == (False, 0), "the recovery outlived the named replacement"
     assert app.transport != "failed"
     assert len(app.offers) == 2, app.offers

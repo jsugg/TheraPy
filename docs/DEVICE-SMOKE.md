@@ -59,20 +59,33 @@ not the error name (`micPermissionState()`).
    - ✅ Banner: **"Something else is using the microphone right now."** with a retry
      (`transport-retry`) — the *unavailable* copy, distinct from *denied*.
 
-## 4. Real network — try first, announce second
+## 4. Real network: keep trying, say nothing while that is likely to work
 
-Guard: `reconnect.js` (backoff `[500,1000,2000,4000]`, budget 12 s) + `transport.js`.
+Guard: `reconnect.js` (pauses `[500,1000,2000,4000,5000]`, for as long as the app
+is visible) + `transport.js`. An outage of ours, or a voice message nobody answers
+for, is told only after 8 failed tries in a row **and** 150 s
+(`Reconnect.TELL_AFTER_TRIES`, `TELL_AFTER_MS`). Until then the small
+"reconnecting" sign and the message's dots are all there is to see.
 
 1. **Airplane mode ON** mid-conversation.
-   - ✅ No instant banner; after the recovery budget, an offline-class banner.
+   - ✅ The offline banner, without a button.
    - ✅ The transcript stays readable; a message typed while offline shows as
      *queued* and is delivered — in order, none lost — on reconnect.
 2. **Airplane mode OFF.**
-   - ✅ Reconnects **silently** — no "we're back" apology banner.
+   - ✅ Reconnects at once and **silently**, with no "we're back" apology banner.
 3. **Wi-Fi → cellular roam** (walk out of Wi-Fi range) mid-conversation.
    - ✅ The brief drop is not announced; it recovers on its own.
-4. **Server down** (stop the backend) → try to connect.
-   - ✅ A *server*-cause banner (our fault, plainly), not "check your network".
+4. **Server restart** (one to two minutes). Speak twice while it is away.
+   - ✅ Both messages show dots, no text and no button. Within seconds of the
+     server being back both go out, in the order they were spoken, and are
+     answered once each.
+   - ✅ The phone's microphone indicator does not blink while it retries.
+   - ❌ "I couldn't answer it", "That's on my side" or a "Try again" before the
+     server had time to come back.
+5. **Server down for good** (stop the backend) and wait three minutes.
+   - ✅ A *server*-cause banner (our fault, plainly), not "check your network",
+     with the only "Try again" on the screen. Messages keep their dots.
+   - ✅ Start the backend again: the banner leaves by itself.
 
 ## 5. Real WebRTC audio
 

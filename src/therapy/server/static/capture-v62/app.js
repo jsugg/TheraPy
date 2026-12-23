@@ -2471,6 +2471,7 @@ async function iceServers(signal) {
       return servers;
     } catch (error) {
       if (signal.aborted) break;
+      Reconnect.progress();
       lastError = error;
       console.warn(`[ICE relay configuration attempt ${attempt + 1} failed]`, error);
     }
@@ -2701,14 +2702,11 @@ function stopStatsSampling(connection, finalSample) {
 
 /* Move an attempt to its next stage, and remember when.
  *
- * The stage alone answers "where did it stop" and nothing else. When a recovery
- * budget expires it is the wrong question: the attempt stopped at whichever
- * stage it happened to be in, and what decides whether the budget was spent
- * reasonably is how long each of the earlier ones took. Measured on a loaded
- * host, an abandoned attempt had spent about ten of its twelve seconds before
- * the offer was even posted — visible only because the server had timed the
- * offer from its own side. Nothing in the app said so. */
+ * The stage alone answers "where did it stop" and nothing else; how long each of
+ * the earlier ones took says why. A new stage is also the attempt getting
+ * somewhere, which is what keeps it from being replaced. */
 function enterStage(attempt, stage) {
+  Reconnect.progress();
   attempt.stage = stage;
   markStage(attempt, stage);
 }
@@ -7627,6 +7625,9 @@ function waitForIceGathering(connection, signal) {
 // screen. Saying so while the wait runs is the transport's job; ending it is
 // this one's.
 const OFFER_BUDGET_MS = 10000;
+// The server answers an offer or refuses it within ten seconds (`_ANSWER_WITHIN_S`);
+// the rest is for its word to arrive, so an answer given late is not thrown away.
+const OFFER_ANSWER_BUDGET_MS = 12000;
 const CANDIDATE_POST_CONCURRENCY = 2;
 const CANDIDATE_POST_QUEUE_LIMIT = 32;
 const CANDIDATE_POST_TIMEOUT_MS = 5000;
@@ -7637,17 +7638,14 @@ const DISCONNECT_POST_TIMEOUT_MS = CANDIDATE_POST_TIMEOUT_MS;
 
 // How long a peer that has gone quiet is left alone before it is replaced.
 // Long enough for the things that heal by themselves — a Wi-Fi roam, an ICE
-// consent refresh — and short enough that a real drop is still repaired inside
-// the recovery's own twelve-second budget rather than outliving it.
+// consent refresh — and short enough that a real drop is repaired within seconds.
 const QUIET_PEER_GRACE_MS = 3000;
 
 // How long a data channel may stay closed on a peer that has connected before
 // that peer is the dead shape of 2026-07-24, one that connected and never
 // carried, and a waiting message starts a recovery. A live channel opens tens
 // of milliseconds after its peer (about 50 ms on the production host, 2026-11-24), so this is
-// far past progress. Short enough that the recovery, its first slot and its
-// Reconnect.BUDGET_MS, settles within half a second of the moment
-// AUDIO_TURN_DELIVERY_BUDGET_MS reports a turn held at the connect as undelivered.
+// far past progress.
 const CHANNEL_OPEN_GRACE_MS = 3000;
 const peerConnectedAt = new WeakMap();
 
@@ -7662,9 +7660,6 @@ function channelAwaitsItsName(candidate) {
 }
 
 function connectUnlessChannelIsOpening() {
-  // A message is the owner asking again, as the retry button is: a recovery
-  // that was given up on starts over.
-  if (Reconnect.abandoned) Reconnect.stop();
   const opening = channel;
   if (opening?.readyState === "connecting" || channelAwaitsItsName(opening)) {
     const state = pc?.connectionState;
@@ -7680,8 +7675,7 @@ function connectUnlessChannelIsOpening() {
 }
 
 // The grace ran out on a channel still closed. Replacing its peer is a recovery
-// like any other: scheduled, inside the budget, and settled as failed when the
-// replacement does not carry either. A recovery already running owns that.
+// like any other. One already running owns that.
 function recoverUnopenedChannel(opening) {
   if (channel !== opening || (opening.readyState !== "connecting" && !channelAwaitsItsName(opening))) return;
   // The owner is leaving this conversation and its hang-up is on its way.
@@ -7949,7 +7943,7 @@ async function postOffer(url, description, attempt, deadline) {
   const orderedUrl = `${url}${url.includes("?") ? "&" : "?"}${order}`;
   requireCurrentConnectionAttempt(attempt);
   const started = performance.now();
-  const requestDeadline = Math.min(deadline, started + OFFER_BUDGET_MS);
+  const requestDeadline = Math.min(deadline, started + OFFER_ANSWER_BUDGET_MS);
   if (started >= requestDeadline) throw new Error("Offer timed out");
 
   const signal = attempt.controller.signal;
@@ -8044,6 +8038,7 @@ async function postOfferUntilTheServerIsUp(url, description, attempt, onAttempt)
       error.status = response.status;
       throw error;
     }
+    Reconnect.refused();
     const delay = offerRetryDelay(response, reason);
     const failure = reason === "warming"
       ? "Offer failed (the server is still starting)"
@@ -8197,6 +8192,7 @@ async function connect(
       if (channelOpened) return;
       if (pc !== connection || channel !== dataChannel) return;
       channelOpened = true;
+      Reconnect.progress();
       telemetry.enqueue({
         name: "data_channel_state",
         outcome: "connected",
@@ -8404,12 +8400,6 @@ async function connect(
           }
           void startConversation().catch(observeConnectionRejection);
         });
-        // Scheduling marks the transport recovering, which reads as a quiet
-        // retry. This close is the one failure pinned as an outage the owner
-        // sees at once — nothing they say can arrive — so the repair is
-        // arranged and the banner still tells the truth. A hidden page has no
-        // owner to tell; the repair waits for the page to come back.
-        if (document.visibilityState !== "hidden") Transport.observe({ recovering: false });
       }
     };
 
@@ -8441,6 +8431,7 @@ async function connect(
         name: "ice_state",
         outcome: connectionOutcome(connection.iceConnectionState),
       });
+      if (connection === pc) Reconnect.progress();
     };
     connection.onconnectionstatechange = () => {
       const state = connection.connectionState;
@@ -8463,6 +8454,8 @@ async function connect(
           ) {
             connectUnlessChannelIsOpening();
           }
+          // With nothing waiting on it, it is given an attempt's whole silence.
+          else setTimeout(() => recoverUnopenedChannel(dataChannel), Reconnect.STALL_MS);
         }
         startStatsSampling(connection);
         void telemetry.flush();
@@ -8480,6 +8473,7 @@ async function connect(
         telemetry.enqueue({ name: "disconnect", outcome: "error" });
       }
       if (connection !== pc) return;
+      Reconnect.progress();
       // Listening is a promise about the channel, not the peer: a connected
       // peer whose channel never opened can hear nothing, and saying so wore
       // a solid ring over a dead conversation for four field minutes.
@@ -8497,7 +8491,7 @@ async function connect(
       const startOver = () => {
         // A live attempt owns the wire; racing it supersedes a peer that may
         // be about to carry (gate m36). If it truly died, its own failure
-        // path retries within the budget that remains.
+        // path retries.
         if (connectionAttempt) {
           console.info("[recovery] skipped replacement: an attempt is in flight");
           return;
@@ -8511,8 +8505,7 @@ async function connect(
       // again and tears down the answer it was speaking, so a second of silence
       // on the wire was costing a whole reply. So the teardown waits a moment,
       // and only the teardown: the recovery is armed at the drop as it always
-      // was, and the owner is still told inside the same budget rather than
-      // three seconds later.
+      // was.
       const rebuildUnlessItComesBack = () => {
         const quietFor = Date.now() - quietSince;
         if (
@@ -8538,6 +8531,15 @@ async function connect(
         clearTimeout(quietPeerGrace);
         quietPeerGrace = null;
       };
+      if (["failed", "disconnected", "closed"].includes(state)) {
+        if (state !== "disconnected") forgetTheGrace();
+        if (state === "disconnected" && quietSince === 0) quietSince = Date.now();
+        // Arranged before the drop is published: published alone it reads, and is
+        // announced, as a failure nobody is repairing.
+        Reconnect.schedule(
+          state === "disconnected" ? rebuildUnlessItComesBack : startOver,
+        );
+      }
       // Publish the peer and channel atomically before ending recovery.
       // `Reconnect.stop()` clears `recovering`; doing that against stale
       // disconnected facts transiently announces FAILED on a live peer.
@@ -8545,12 +8547,6 @@ async function connect(
       if (state === "connected" && dataChannel.readyState === "open") {
         forgetTheGrace();
         if (!channelAwaitsItsName(dataChannel)) Reconnect.stop();
-      } else if (["failed", "disconnected", "closed"].includes(state)) {
-        if (state !== "disconnected") forgetTheGrace();
-        if (state === "disconnected" && quietSince === 0) quietSince = Date.now();
-        Reconnect.schedule(
-          state === "disconnected" ? rebuildUnlessItComesBack : startOver,
-        );
       }
       if (state === "connected") quietSince = 0;
     };
@@ -8603,11 +8599,6 @@ async function connect(
     renderKeptPublications();
     enterStage(attempt, "remote_description");
     await connection.setRemoteDescription(answer);
-    // The answer is the recovery's first real progress: the refusal stage is
-    // behind it and the ends are negotiating a live peer. Restart the recovery
-    // clock here so its alarm cannot execute this connect (gate m36).
-    Reconnect.progress();
-
     // Flush candidates BEFORE the post-answer abort guard, not after it. The
     // answer is proof the server holds this peer, so wired candidates must be
     // posted even if the attempt is superseded a moment later: the server keeps
@@ -8972,8 +8963,10 @@ function flushQueuedMessages() {
 
 // Trying again is only honest where it can work. A refused permission lives in
 // browser chrome we cannot reach, and a device that is gone does not come back
-// on a timer — retrying either is theatre the owner waits through.
+// on a timer — retrying either is theatre the owner waits through. An offline
+// phone waits for its network (`Reconnect` holds the retry until then).
 const RETRYABLE_CAUSES = new Set([
+  Transport.CAUSES.DEVICE_OFFLINE,
   Transport.CAUSES.SERVER_UNREACHABLE,
   Transport.CAUSES.CALLS_BLOCKED,
 ]);
@@ -9063,6 +9056,9 @@ function revokeVoiceInput() {
 function prepareVoiceInput() {
   if (hangUpInProgress()) return false;
   if (!pc && !connectionAttempt) void startConversation().catch(observeConnectionRejection);
+  // A press still waiting for its microphone reaches for the server once it has it
+  // (`applyNativeInput`): replacing the peer now would end the press.
+  else if (!captureGraph?.ledger?.waitingForMicrophone) Reconnect.now();
   captureGraph?.resume();
   return true;
 }
@@ -9327,6 +9323,7 @@ function startConversation(opts = {}, conversationIntent = null) {
     promise: null,
   };
   connectionAttempt = attempt;
+  Reconnect.started();
   // Immediate feedback: the button yields to the status line right away;
   // it only comes back if the connection attempt fails.
   $("connect").hidden = true;
@@ -11689,16 +11686,17 @@ Transport.subscribe((state, previous, cause) => {
   void refreshConnectLabel();
 });
 
-// The budget ran out with an attempt still in flight, so nobody is on the stack
-// to notice. Cancelling it is what turns "still trying" into a settled failure.
-Reconnect.onAbandon = () => {
+// An attempt nothing has moved for a while: a peer that never connected, or one
+// that connected and never carried. It has failed, and the next one follows.
+Reconnect.onStalled = () => {
   if (pc?.connectionState === "connected" && channel?.readyState !== "open") {
     sampleTransportProbe(pc, channel, "failed");
   }
+  const attempt = connectionAttempt;
   cancelConnectionAttempt();
-  // The peer the budget gave up on keeps emitting states for as long as the
-  // page lives; marked intentional, none of them can overwrite the settled
-  // failure with a spinner, and closed, it stops burning the radio.
+  // The peer keeps emitting states for as long as the page lives; marked
+  // intentional, none of them speaks for the attempt that follows, and closed,
+  // it stops burning the radio.
   if (pc) {
     intentionalConnections.add(pc);
     try {
@@ -11708,6 +11706,11 @@ Reconnect.onAbandon = () => {
     }
   }
   Transport.observe({ peer: "failed" });
+  Reconnect.schedule(() => {
+    if (connectionAttempt) return;
+    void startConversation(attempt?.options, attempt?.conversationIntent)
+      .catch(observeConnectionRejection);
+  });
 };
 
 $("transport-retry")?.addEventListener("click", () => {
@@ -12527,6 +12530,7 @@ function applyNativeInput(graph, event) {
     nativeGesture = id;
     micInputPolicyLease += 1;
     applyMicMode();
+    Reconnect.now();
     if (event.mode === "manual" && (!micTrack || voiceMicrophoneRequest)) void startVoiceInput();
     void reconcileMicInputPolicy();
   } else if (type === "release" || type === "cancel" || type === "draft") {

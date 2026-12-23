@@ -56,6 +56,7 @@ const timers = new Map();
 const posts = [];
 let now = 0;
 let nextTimer = 0;
+let refusals = 0;
 let finishHeaders;
 let startedBody = false;
 const answer = {pc_id: "peer"};
@@ -84,7 +85,8 @@ const context = vm.createContext({
   URLSearchParams,
   Headers,
   window: {},
-  OFFER_BUDGET_MS: 10000,
+  OFFER_ANSWER_BUDGET_MS: 12000,
+  Reconnect: {refused: () => { refusals += 1; }},
   offerClientId: "page",
   telemetry: {traceparent: "trace"},
   clearTimeout: id => timers.delete(id),
@@ -182,6 +184,7 @@ vm.runInContext(source.slice(start, source.indexOf("async function connect(", st
   } else {
     const minimum = scenario === "warming" ? 3000 : Number(retryAfter) * 1000;
     assert.deepEqual([...timers.values()].map(timer => timer.at), [minimum + 125]);
+    assert.equal(refusals, 1, "a refused offer is one failed try");
     await advance(minimum + 125);
     const value = result?.value;
     assert.equal(value === accepted ? await value.json() : value, answer);

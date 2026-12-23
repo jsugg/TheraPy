@@ -55,6 +55,9 @@
     channel: null,
     online: navigator.onLine !== false,
     recovering: false,
+    // The recovery has outlasted its silence (Reconnect.worthTelling): the outage
+    // is told while the attempts go on, until one carries.
+    overdue: false,
     cause: null,
     // Whether this peer ever carried anything. A peer that fails having never
     // connected is a network that will not let calls through; one that fails
@@ -73,8 +76,9 @@
    * bookkeeping around this. */
   function derive() {
     if (!facts.online) return STATES.OFFLINE;
+    const trying = facts.overdue ? STATES.FAILED : STATES.DEGRADED;
     if (facts.peer === null) {
-      return facts.recovering ? STATES.DEGRADED : STATES.IDLE;
+      return facts.recovering ? trying : STATES.IDLE;
     }
     const reached = FROM_PEER[facts.peer] || STATES.FAILED;
     // Carrying means the peer is connected AND its channel is open. Audio and
@@ -97,7 +101,7 @@
     // still trying — including a peer a retry has only just built, which would
     // otherwise read `connecting` and lose the difference between starting for
     // the first time and coming back.
-    if (facts.recovering) return STATES.DEGRADED;
+    if (facts.recovering) return trying;
     // Nothing is trying any more, so everything short of carrying has settled
     // into a failure — a merely `disconnected` peer included, because what
     // separates that from a failed one is whether anybody is coming back for
@@ -164,6 +168,7 @@
     if ("channel" in next) facts.channel = next.channel;
     if ("online" in next) facts.online = next.online !== false;
     if ("recovering" in next) facts.recovering = next.recovering === true;
+    if ("overdue" in next) facts.overdue = next.overdue === true;
     if ("cause" in next) facts.cause = next.cause || null;
     if (derive() === STATES.CONNECTED) {
       facts.carried = true;
