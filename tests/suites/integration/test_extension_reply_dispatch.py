@@ -482,7 +482,7 @@ def test_metadata_capture_contains_no_prompt_or_error_echo(
 
     import httpx
 
-    from therapy.dialogue import responder
+    from therapy.dialogue import policy_completion, responder
     from therapy.extensions import (
         CapturePolicy,
         ProviderIdentity,
@@ -522,6 +522,7 @@ def test_metadata_capture_contains_no_prompt_or_error_echo(
         lambda: (WorkerPolicy(reply_policy=policy, admit_provider=admit),),
     )
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", receive)
+    monkeypatch.setattr(policy_completion, "ASK_AGAIN_FOR_S", 0.0)
     monkeypatch.setenv("THERAPY_LLM_MODEL_REVISION", "approved-v1")
     monkeypatch.setenv("THERAPY_LLM_RETENTION_POLICY", "none")
     fake_responder = responder._OpenAICompatibleResponder("default", endpoint, None, thinking_off=True)
