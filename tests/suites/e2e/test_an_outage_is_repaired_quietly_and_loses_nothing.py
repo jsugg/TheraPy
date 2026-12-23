@@ -504,6 +504,51 @@ def test_a_person_past_the_last_place_is_answered_and_takes_the_place_that_comes
         server.close()
 
 
+def test_a_person_who_gave_the_place_back_returns_to_a_full_house_in_the_same_conversation(
+    playwright: Playwright
+) -> None:
+    """They had talked, their page gave the place back, and somebody else has it now.
+
+    Measured 2026-12-23: the new message stood above the older ones for 14 s, and the reply
+    was on the server long before the page looked for it, 25 s after the message.
+    Mutation: read the whole conversation again once the server has the message -> RED.
+    """
+    server = OutageServer(workers=1, extra_env={"THERAPY_AUTH": "required"})
+    browser = _launch(playwright.chromium)
+    people: list[_Conversation] = []
+    try:
+        server.start()
+        people = [
+            _Conversation(
+                browser.new_context(viewport={"width": 390, "height": 844}, permissions=["microphone"]).new_page(),
+                server, invited_as=name,
+            ) for name in ("other", "returning")
+        ]
+        other, returning = people
+        returning.say("before")
+        returning.wait_answered("before")
+        opened = returning.page.evaluate("() => openSessionId")
+        returning.page.evaluate("() => disconnectConversation(false, {notifyServer: true})")
+        other.say("before")
+        other.wait_connected(60)
+        other.wait_answered("before")
+
+        returning.failed_at = time.time()
+        returning.say("during")
+        let_go = time.time()
+        returning.wait_answered("during")
+        waited = time.time() - let_go
+        assert not returning.connected(), "there was a second place after all"
+        assert returning.page.evaluate("() => openSessionId") == opened
+        _judge(returning, ["before", "during"])
+        assert waited < 15, f"answered on the screen only after {waited:.1f} s"
+    finally:
+        if people:
+            people[-1].keep("returned-to-a-full-house")
+        browser.close()
+        server.close()
+
+
 @pytest.fixture
 def client_offline(conversation: _Conversation) -> Callable[[bool], None]:
     """The phone's network, as the browser reports it and as WebRTC meets it.
