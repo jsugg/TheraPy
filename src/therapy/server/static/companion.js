@@ -786,6 +786,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   }
 
   function mirrorFocusPresence(presence) {
+    // Before the server's first word on it, "speaking" is a guess from a sound element that plays silence too.
+    if (presence === "speaking" && !state.serverDriven) presence = "listening";
     if (presence === "listening") {
       if (microphoneProblem()) presence = "mic-off";
       else if (microphoneStarting()) presence = "connecting";
