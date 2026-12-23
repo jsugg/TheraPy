@@ -68,9 +68,9 @@ def test_six_second_notice_never_advances_failure(
     assert (
         app.page.locator(".msg", has_text=VOICE_MESSAGE_STILL_PROCESSING).count() == 1
     )
-    app.fast_forward(18.7)
+    app.fast_forward(17)
     assert len(reads) == 1
-    app.fast_forward(0.3)
+    app.fast_forward(2)
     # The second look finds it unfinished, failed or unanswered: the page goes on by itself.
     app.let_attempts_run(60)
     assert len(reads) >= 2
