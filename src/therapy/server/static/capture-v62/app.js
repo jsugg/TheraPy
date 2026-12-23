@@ -9101,6 +9101,8 @@ function requestVoiceMicrophone(admission = null, {quiet = false} = {}) {
       request.stream = stream;
       request.microphoneGrantedUs = microphoneDeliveredUs;
       micTrack = track;
+      // A headset pulled out ends its microphone: the one that is left takes its place.
+      track.addEventListener("ended", () => { if (micTrack === track) dropSilentMicrophone(); }, {once: true});
       voiceMicrophoneEnabled = true;
       telemetry.enqueue({ name: "media_permission", outcome: "granted" });
       playLiveReplies();
