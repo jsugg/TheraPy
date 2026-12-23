@@ -1657,7 +1657,7 @@ input::placeholder { color: var(--muted); }
 .microphone-notice span { display: block; margin-top: 0.125rem; font-size: 1rem; line-height: 1.4; }
 .dock.typing .microphone-notice span { display: none; }
 @media (max-height: 22rem) { .microphone-notice span { display: none; } }
-#microphone-retry { min-height: 3.25rem; padding-inline: min(1.375rem, 26px); }
+#microphone-retry { min-height: 3.25rem; padding-inline: min(1.375rem, 26px); line-height: 1.25; }
 /* On a short screen, or over the keyboard, large text must leave the header and the last message. */
 @media (max-height: 700px) {
   .microphone-notice:not(.sr-only) { font-size: min(1.125rem, 26px); }

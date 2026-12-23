@@ -6,7 +6,7 @@ from itertools import pairwise
 from typing import cast
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageChops, ImageStat
 from playwright.sync_api import BrowserContext, Page, expect
 
 from tests.suites.dom.test_launch_breath import ScreencastFrame
@@ -86,9 +86,16 @@ def test_something_is_always_on_the_screen_while_unlocking(phone: BrowserContext
     expect(page.locator("[data-gate-leaving]")).to_have_count(0)
     page.wait_for_timeout(300)
     cdp.send("Page.stopScreencast")
-    bright = [sum(Image.open(BytesIO(shot)).convert("L").histogram()[80:]) for shot in shots]
-    assert len(bright) >= 6, bright
+    pictures = [Image.open(BytesIO(shot)).convert("L") for shot in shots]
+    bright = [sum(picture.histogram()[80:]) for picture in pictures]
     assert min(bright) >= 500, f"a blank screen: {bright}"
+
+    def apart(one: Image.Image, other: Image.Image) -> float:
+        return ImageStat.Stat(ImageChops.difference(one, other)).mean[0]
+
+    between = [(apart(picture, pictures[0]), apart(picture, pictures[-1])) for picture in pictures]
+    fading = [pair for pair in between if min(pair) > 0.5]
+    assert len(fading) >= 3, f"the PIN screen was not seen fading into the chat: {between}"
 
 
 def test_reduced_motion_goes_straight_to_the_chat(phone: BrowserContext, origin: Origin) -> None:
