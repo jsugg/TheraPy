@@ -85,6 +85,7 @@ def _film(
     held[0].fulfill(json=origin.api("GET", "/api/auth/me"))
     button = page.locator("#therapy-lock-pin button")
     expect(button).to_be_visible(timeout=15000)
+    page.wait_for_function("() => !document.querySelector('#therapy-lock').getAnimations({subtree: true}).length")
     page.wait_for_timeout(700)
     cdp.send("Page.stopScreencast")
     box = button.bounding_box()
