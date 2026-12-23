@@ -27,7 +27,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "process_cpu_utilization{service_name=~\"therapy|therapy-ser\"}",
+          "expr": "process_cpu_utilization_ratio{service_name=~\"therapy|therapy-ser\"}",
           "refId": "A"
         }
       ],
@@ -58,7 +58,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "process_memory_usage{service_name=\"therapy\"}",
+          "expr": "process_memory_usage_bytes{service_name=\"therapy\"}",
           "refId": "A"
         }
       ],
@@ -120,7 +120,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "therapy_voice_active_connections",
+          "expr": "therapy_voice_active_connections_ratio",
           "refId": "A"
         }
       ],
@@ -165,7 +165,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "ms"
+          "unit": "s"
         },
         "overrides": []
       },
@@ -182,7 +182,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.95, sum(rate(http_server_duration_milliseconds_bucket{service_name=\"therapy\"}[5m])) by (le, http_route))",
+          "expr": "histogram_quantile(0.95, sum(rate(http_server_request_duration_seconds_bucket{service_name=\"therapy\"}[5m])) by (le, http_route))",
           "refId": "A"
         }
       ],
@@ -331,7 +331,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Definition: successful external /health and /ready probes divided by all such probes, evaluated only inside the owner-declared service window; deliberate host sleep/shutdown is excluded. Target: numeric objective unset until hostwatch service-window evidence exists.",
+      "description": "Definition: successful external /health and /ready probes divided by all such probes, evaluated only inside the owner-declared service window; deliberate host sleep/shutdown is excluded. Target: numeric objective unset until hostwatch service-window evidence exists. Empty today: /health and /ready are excluded from HTTP instrumentation, so no series records these probes.",
       "fieldConfig": {
         "defaults": {
           "unit": "percentunit"
@@ -351,7 +351,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(http_server_duration_milliseconds_count{service_name=\"therapy\", http_route=~\"/health|/ready\", http_status_code=~\"2..\"}[30m])) / clamp_min(sum(rate(http_server_duration_milliseconds_count{service_name=\"therapy\", http_route=~\"/health|/ready\"}[30m])), 0.000001)",
+          "expr": "sum(rate(http_server_request_duration_seconds_count{service_name=\"therapy\", http_route=~\"/health|/ready\", http_response_status_code=~\"2..\"}[30m])) / clamp_min(sum(rate(http_server_request_duration_seconds_count{service_name=\"therapy\", http_route=~\"/health|/ready\"}[30m])), 0.000001)",
           "refId": "A"
         }
       ],
@@ -839,7 +839,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "therapy_ser_stream_slots",
+          "expr": "therapy_ser_stream_slots_ratio",
           "refId": "A"
         }
       ],
@@ -870,7 +870,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "therapy_ser_fallback_queue_depth",
+          "expr": "therapy_ser_fallback_queue_depth_ratio",
           "refId": "A"
         }
       ],
@@ -901,7 +901,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "therapy_ser_sidecar_ready",
+          "expr": "therapy_ser_sidecar_ready_ratio",
           "refId": "A"
         }
       ],
@@ -932,7 +932,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "process_memory_usage{service_name=\"therapy-ser\"}",
+          "expr": "process_memory_usage_bytes{service_name=\"therapy-ser\"}",
           "refId": "A"
         }
       ],

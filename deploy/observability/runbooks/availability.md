@@ -17,10 +17,10 @@ connecting while direct candidates may still work.
 
 - `sum(increase(therapy_voice_connections_total[5m])) by (outcome, reason)`
 - `sum(increase(therapy_voice_pipeline_transitions_total[5m])) by (transition, outcome)`
-- `time() - therapy_proactivity_scheduler_last_tick_unixtime_seconds`
+- `time() - last_over_time(therapy_proactivity_scheduler_last_tick_unixtime_seconds[30d])`
 - `sum(increase(therapy_proactivity_ticks_total[5m])) by (outcome)`
 - `up{job="turn"}`
-- `abs(therapy_voice_pipeline_active - therapy_voice_active_connections)`
+- `last_over_time(therapy_voice_pipeline_active_ratio[30d])` and `last_over_time(therapy_voice_active_connections_ratio[30d])` per `instance`
 - Dashboard 5 (reliability).
 
 ## First three commands

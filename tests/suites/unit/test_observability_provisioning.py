@@ -48,6 +48,9 @@ def _prometheus_instrument_names() -> set[str]:
             )
         elif spec.kind is InstrumentKind.GAUGE and spec.name.endswith("_unixtime"):
             names.add(f"{spec.name}_seconds")
+        elif spec.kind is InstrumentKind.GAUGE and spec.unit == "1":
+            # The translation suffixes a dimensionless gauge, never a counter.
+            names.add(f"{spec.name}_ratio")
         else:
             names.add(spec.name)
     return names
@@ -472,7 +475,9 @@ def test_disabled_ser_is_quiet_and_sustained_unreadiness_warns() -> None:
     assert isinstance(queries, list)
     by_ref = {str(q["refId"]): require_json_object(q.get("model"), "model")
               for q in queries if isinstance(q, dict)}
-    assert by_ref["A"]["expr"] == "therapy_ser_sidecar_ready"
+    expr = by_ref["A"]["expr"]
+    assert isinstance(expr, str)
+    assert expr.startswith("last_over_time(therapy_ser_sidecar_ready_ratio[30d])")
     condition = by_ref[str(alert["condition"])]
     assert condition["expression"] == "A"
     assert condition["conditions"] == [{"evaluator": {"type": "lt", "params": [1]}}]
