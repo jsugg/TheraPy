@@ -216,7 +216,8 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
   listen(mic, "blur", event => {
     if (contact?.kind !== "key") return;
     clearContact();
-    endGesture(gesture?.mode ? "draft" : "cancel", occurrence(event));
+    // The window took the focus, so the key's release never comes: what was said is sent, as with the mouse.
+    endGesture(gesture?.mode ? "release" : "cancel", occurrence(event));
   });
   listen(handsFreeButton, "click", event => {
     clearContact();
