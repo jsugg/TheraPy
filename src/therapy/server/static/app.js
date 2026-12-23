@@ -8327,7 +8327,6 @@ async function openCompanionAnimalSheet() {
   const animal = window.Companion.companionAnimal();
   const { choice, outcome } = await openMoreSubSheet({
     title: I18n.t("companionAnimal"),
-    subtitle: I18n.t("companionAnimalDesc"),
     options: [
       { id: "cats", label: I18n.t("companionCats"), selected: animal === "cats" },
       { id: "dogs", label: I18n.t("companionDogs"), selected: animal === "dogs" },

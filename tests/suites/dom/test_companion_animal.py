@@ -35,22 +35,22 @@ from tests.suites.dom.test_holiday_portraits import (
     _wait_assistant_chips_loaded,  # pyright: ignore[reportPrivateUsage]
     _wait_image_loaded,  # pyright: ignore[reportPrivateUsage]
 )
-from tests.suites.dom.test_one_unlock_per_launch import (
+from tests.suites.dom.installed_origin import (
     Origin,
     _open,  # pyright: ignore[reportPrivateUsage]
     _unlock,  # pyright: ignore[reportPrivateUsage]
 )
-from tests.suites.dom.test_one_unlock_per_launch import origin as origin
-from tests.suites.dom.test_one_unlock_per_launch import phone as phone
+from tests.suites.dom.installed_origin import origin as origin
+from tests.suites.dom.installed_origin import phone as phone
 from tests.utils import current_chrome
 
 pytestmark = pytest.mark.dom
 
 ROW = '.sheet.show button.opt[data-id="companion-animal"]'
 COPY = {
-    "en": ("Companion portraits", "Cats", "Dogs", "Show Luna and Nico as cats or dogs. Cats by default."),
-    "es": ("Retratos de Luna y Nico", "Gatos", "Perros", "Muestra a Luna y Nico como gatos o perros. Gatos por defecto."),
-    "pt": ("Retratos de Luna e Nico", "Gatos", "Cachorros", "Mostra Luna e Nico como gatos ou cachorros. Gatos por padrão."),
+    "en": ("Your companion", "Cats", "Dogs"),
+    "es": ("Tu compañía", "Gatos", "Perros"),
+    "pt": ("Sua companhia", "Gatos", "Cachorros"),
 }
 CAT, DOG = (255, 0, 255), (0, 255, 0)
 # Each portrait with the element it has to stay inside.
@@ -182,7 +182,7 @@ def test_choosing_dogs_changes_every_portrait_at_once_and_is_remembered(app: App
     _mock_local_date(app, month_zero_based=6, day=15)
     app.page.evaluate("lang => localStorage.setItem('uiLanguage', lang)", locale)
     page = _reopen_settled(app)
-    label, cats, dogs, description = COPY[locale]
+    label, cats, dogs = COPY[locale]
     worn = """() => {
         for (const change of document.getAnimations()) if (change instanceof CSSTransition) change.finish();
         const text = id => document.getElementById(id).textContent;
@@ -207,7 +207,7 @@ def test_choosing_dogs_changes_every_portrait_at_once_and_is_remembered(app: App
     row.click()
     sheet = page.locator(".sheet.show")
     expect(sheet.locator("#sheet-title")).to_have_text(label)
-    expect(sheet.get_by_text(description, exact=True)).to_be_visible()
+    expect(sheet.locator(".sub")).to_be_hidden()
     expect(sheet.locator(".opt:not(.ghost) .ot")).to_have_text([cats, dogs])
     expect(sheet.locator('[data-id="cats"]')).to_have_attribute("aria-checked", "true")
     expect(sheet.locator('[data-id="dogs"]')).to_have_attribute("aria-checked", "false")
