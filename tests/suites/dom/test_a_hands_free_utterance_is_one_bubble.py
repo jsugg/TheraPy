@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import io
 import wave
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, cast
@@ -44,7 +44,6 @@ from tests.suites.dom.test_handsfree_silero_vad import (
     _PLAYER,  # pyright: ignore[reportPrivateUsage]
     with_app_headers,
 )
-from tests.utils.type_contracts import HttpTestClient
 
 pytestmark = [pytest.mark.dom, pytest.mark.neural_vad, pytest.mark.realtime_audio]
 
@@ -97,8 +96,9 @@ _SLOW_STORE: Final = """(() => {
 
 
 @pytest.fixture
-def backend(client: HttpTestClient, data_dir: Path) -> Backend:
-    return new_backend(client, data_dir)
+def backend(data_dir: Path, clean_app_singletons: None) -> Iterator[Backend]:
+    with new_backend(data_dir) as served:
+        yield served
 
 
 def _clip(name: str) -> list[int]:
