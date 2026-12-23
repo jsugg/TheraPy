@@ -2252,7 +2252,7 @@ def test_a_chosen_filter_is_not_a_second_accent_fill(app: AppHarness) -> None:
     ("locale", "talk"),
     [
         ("en", "Press or hold to talk"),
-        ("es", "Pulsa o mantén pulsado para hablar"),
+        ("es", "Presiona o mantén presionado para hablar"),
         ("pt", "Pressione ou mantenha pressionado para falar"),
     ],
 )
@@ -2267,6 +2267,13 @@ def test_the_talk_hint_names_no_single_device(
         assert hint == "Just speak to talk; use the close button to leave focus", hint
     for touch_word in ("tap", "toca", "toque"):
         assert touch_word not in hint.lower(), hint
+
+
+def test_the_spanish_vibration_setting_says_presionar(app: AppHarness) -> None:
+    app.page.evaluate("window.I18n.setLocale('es')")
+    assert app.page.evaluate("() => I18n.t('recordingHapticDesc')") == (
+        "Una vibración breve al presionar y al soltar para hablar. Desactivada por defecto."
+    )
 
 
 def test_the_desktop_menu_fits_without_scrolling(app: AppHarness) -> None:
