@@ -32,6 +32,9 @@ def dom_browser(request: pytest.FixtureRequest) -> Generator[Browser]:
 
 def still_page(browser: Browser, width: int, *, scale: float = 1, account: dict[str, object] | None = None) -> Page:
     """The page as first painted. With an account, the account script runs too."""
+    # Dozens of open pages at four times the size made WebKit stop answering.
+    for earlier in browser.contexts:
+        earlier.close()
     page = browser.new_page(viewport={"width": width, "height": 844}, device_scale_factor=scale)
     html = (STATIC / "index.html").read_text().split('<script src="/ui/toast.js">')[0]
     if account:
