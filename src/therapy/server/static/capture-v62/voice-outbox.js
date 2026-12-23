@@ -4,6 +4,7 @@ const RETRY_FIRST_MS = 2_000;
 const RETRY_MAX_MS = 60_000;
 // How long a message kept before its conversation had a name waits for this page to name it.
 const NAME_WAIT_MS = 25_000;
+const OWNER_TOKEN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 
 // Voice messages the page kept instead of sending: one the owner released goes to its own
 // conversation by itself, retried until the server answers; anything else is let go.
@@ -127,14 +128,15 @@ export class VoiceOutbox {
 
   // Where a kept recording goes: its own conversation; one kept before its conversation had a
   // name goes where this page names it, or, from an earlier page or once that wait is over,
-  // into a conversation of its own.
+  // into one named after its owner: a page gives each conversation a token of its own, so
+  // everything said in it stays together whichever page sends it.
   #destination(record) {
     if (record.intent?.session) return record.intent.session;
     if (record.session) return record.session;
     const route = this.#route();
     if (record.owner === route.owner && route.session) return route.session;
     if (record.owner === route.owner && Date.now() - record.createdAt < NAME_WAIT_MS) return null;
-    return this.#newSession();
+    return OWNER_TOKEN.test(record.owner) ? record.owner.replaceAll("-", "") : this.#newSession();
   }
 
   async #sendRecord(record, current, signal) {
