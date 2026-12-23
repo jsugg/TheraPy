@@ -530,7 +530,8 @@ async function refreshConnectLabel({ autoResume = false } = {}) {
     if (error?.reported || error?.name === "AbortError") return;
     console.error("[resumable session probe failed]", error);
     telemetry.enqueue({ name: "signaling_state", outcome: "error" });
-    if (navigator.onLine) {
+    // An outage already told is the banner's to say, and it does not blame the network.
+    if (navigator.onLine && Transport.state !== Transport.STATES.FAILED) {
       const message = I18n.t("connectionFailed");
       setStatus(message, "mic-off");
       Toast.show({

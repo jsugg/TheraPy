@@ -44,6 +44,7 @@ _ON_SCREEN = """() => {
         told: bubbles.filter(b => b.dataset.voiceRetryable || b.dataset.voiceUndelivered).length,
         turn: document.getElementById("turn-status").textContent,
         banner: shown(document.getElementById("network-banner")),
+        toast: document.querySelector(".toast")?.textContent ?? "",
     };
 }"""
 
@@ -148,7 +149,8 @@ def test_while_the_connection_is_down_only_the_banner_ever_speaks(
 ) -> None:
     """One button at most, from the drop to long after the banner. The message had even been
     told before the connection failed: its text goes back to dots under the banner.
-    Mutation: let the message count its tries during an outage -> RED, two buttons."""
+    Mutations: let the message count its tries during an outage -> RED, two buttons; let a read
+    that failed with the rest say so -> RED, a notice that blames my network."""
     if held == "by_the_phone":
         _capture_turn(app)
     else:
@@ -157,11 +159,13 @@ def test_while_the_connection_is_down_only_the_banner_ever_speaks(
     assert _on_screen(app)["buttons"] == ["Try again"]
 
     app.break_endpoint("/api/offer")
+    app.break_endpoint("/api/resumable")
     app.drive("failed")
     for _ in range(80):
         app.let_attempts_run(5)
         now = _on_screen(app)
         assert len(cast("list[str]", now["buttons"])) <= 1, f"two buttons for one fault: {now}"
+        assert now["toast"] == "", f"a second text for one fault: {now}"
     assert (now["banner"], now["told"], now["dots"]) == (True, 0, 1), now
 
 
