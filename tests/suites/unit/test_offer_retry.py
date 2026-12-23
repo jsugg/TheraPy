@@ -89,6 +89,7 @@ const context = vm.createContext({
   OFFER_ANSWER_BUDGET_MS: 12000,
   Reconnect: {refused: () => { refusals += 1; }, progress() {}},
   offerClientId: "page",
+  openSessionId: null,
   telemetry: {traceparent: "trace"},
   clearTimeout: id => timers.delete(id),
   setTimeout(done, delay) {

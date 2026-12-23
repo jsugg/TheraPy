@@ -8010,6 +8010,7 @@ function waitForOfferRetry(delay, signal) {
 async function postOfferUntilTheServerIsUp(url, description, attempt, onAttempt) {
   let deadline = performance.now() + OFFER_RETRY_PATIENCE_MS;
   let announced = false;
+  const opened = openSessionId;
   for (;;) {
     onAttempt();
     const { response, answer, reason } = await postOffer(url, description, attempt, deadline);
@@ -8039,6 +8040,8 @@ async function postOfferUntilTheServerIsUp(url, description, attempt, onAttempt)
     await waitForOfferRetry(delay, attempt.controller.signal);
     requireCurrentConnectionAttempt(attempt);
     if (performance.now() >= deadline) throw new Error(failure);
+    // A message posted while this waited may have opened a conversation: the next one belongs in it.
+    if (openSessionId && openSessionId !== opened) url = `/api/offer?session=${encodeURIComponent(openSessionId)}`;
   }
 }
 

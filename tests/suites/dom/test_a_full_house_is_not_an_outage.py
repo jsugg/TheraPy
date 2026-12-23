@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from typing import cast
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from playwright.sync_api import Route
@@ -17,6 +18,10 @@ from playwright.sync_api import Route
 from tests.suites.dom.harness import AppHarness
 from tests.suites.dom.test_voice_turn_terminal_disposition import (
     _capture_turn,  # pyright: ignore[reportPrivateUsage]
+)
+from tests.suites.dom.voice_capture_observer import (
+    observe_native_capture,
+    wait_for_capture_progress,
 )
 
 pytestmark = [pytest.mark.dom, pytest.mark.fake_clock]
@@ -33,7 +38,11 @@ _NOW = """() => {
 }"""
 
 
-def _refuse_every_offer(app: AppHarness, detail: dict[str, object]) -> list[str]:
+_CONNECT = "() => { void startConversation().catch(observeConnectionRejection); }"
+_NEW = "() => document.dispatchEvent(new CustomEvent('therapy:session-new'))"
+
+
+def _refuse_every_offer(app: AppHarness, detail: dict[str, object], start: str = _CONNECT) -> list[str]:
     """The server answers each offer as it does while it can seat nobody."""
     refused: list[str] = []
 
@@ -45,7 +54,7 @@ def _refuse_every_offer(app: AppHarness, detail: dict[str, object]) -> list[str]
         )
 
     app.page.route("**/api/offer*", answer)
-    app.page.evaluate("() => { void startConversation().catch(observeConnectionRejection); }")
+    app.page.evaluate(start)
     app.page.wait_for_function("() => connectionAttempt?.stage === 'offer_request'")
     return refused
 
@@ -69,6 +78,41 @@ def test_a_full_house_is_never_told_and_the_place_that_comes_free_is_taken(app: 
     app.open_channel()
     app.drive("connected")
     assert app.transport == "connected", f"{peers} peers before the place came free"
+
+
+def test_the_place_that_comes_free_is_taken_in_the_conversation_my_message_opened(app: AppHarness) -> None:
+    """I speak while no place is free: my message is posted and opens a conversation. The offer
+    that was already waiting still asked for a new one, so what I said next went into another
+    conversation, above the reply on the screen.
+
+    Mutation: ask for the place as the wait began -> RED, an offer that names no conversation.
+    """
+    posted: list[str] = []
+
+    def accept(route: Route) -> None:
+        posted.append(urlsplit(route.request.url).path.split("/")[3])
+        route.fulfill(status=202, content_type="application/json", body='{"status": "accepted"}')
+
+    app.page.route("**/api/sessions/*/voice-turns/*", accept)
+    refused = _refuse_every_offer(app, {"full": True}, _NEW)
+    assert "new_session" in parse_qs(urlsplit(refused[0]).query)
+    observe_native_capture(app)
+    app.page.evaluate("() => document.dispatchEvent(new CustomEvent('therapy:voice-start', {detail: {mode: 'tap'}}))")
+    wait_for_capture_progress(app, nonzero=True)
+    app.page.wait_for_timeout(400)
+    app.page.evaluate("() => document.dispatchEvent(new CustomEvent('therapy:voice-end', {detail: {cancelled: false}}))")
+    for _ in range(75):
+        app.let_attempts_run(1)
+        app.page.wait_for_timeout(200)
+        if posted:
+            break
+    assert len(posted) == 1, posted
+
+    app.let_attempts_run(8)
+
+    assert app.page.evaluate("() => openSessionId") == posted[0]
+    asked = parse_qs(urlsplit(refused[-1]).query)
+    assert (asked.get("session"), asked.get("new_session")) == ([posted[0]], None), refused[-1]
 
 
 def test_a_server_that_never_finishes_starting_is_told_all_the_same(app: AppHarness) -> None:

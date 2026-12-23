@@ -451,6 +451,7 @@ def test_a_person_past_the_last_place_is_answered_and_takes_the_place_that_comes
         second.failed_at = time.time()
         second.say("during")
         second.wait_answered("during")
+        opened = second.page.evaluate("() => openSessionId")
         while time.time() - second.failed_at < 200:
             second.tick(500)
         assert not second.connected(), "there was a second place after all"
@@ -460,6 +461,7 @@ def test_a_person_past_the_last_place_is_answered_and_takes_the_place_that_comes
         second.wait_connected(20)
         second.say("after")
         second.wait_answered("after")
+        assert second.page.evaluate("() => openSessionId") == opened, "the next message went into another conversation"
         _judge(second, ["during", "after"])
     finally:
         if people:
