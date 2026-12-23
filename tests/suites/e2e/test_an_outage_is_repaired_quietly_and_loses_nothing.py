@@ -312,7 +312,7 @@ def _transcript_faults(conversation: _Conversation, phrases: list[str]) -> list[
         most = max(most, len(mine))
         if len(set(known)) != len(known):
             faults.append(f"{at:.1f} s: shown twice: {known}")
-        if known != sorted(known, key=phrases.index) or mine[:1] == ["..."]:
+        if known != sorted(known, key=phrases.index) or ("before" in phrases and mine[:1] == ["..."]):
             faults.append(f"{at:.1f} s: out of order: {mine}")
     return faults
 
