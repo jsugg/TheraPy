@@ -33,6 +33,13 @@ A failed model request, a recording the server gave up on, a page that did not l
 The first version told after 8 failed tries and 150 s. That is a number, not giving up: a message on a silent connection was told of although a new connection had never been tried, and nothing was tried after the text. `test_the_app_speaks_only_once_it_gives_up.py` counts what was tried before the text, and lets each fault end after it. In review, for every text that says something failed, list the ways that are left at that moment; there must be none.
 
 ## 2026-12-22: "Thanks" changed the language of the conversation
+## 2026-12-23: An installed app opened with no styles after a deploy
+
+An installed app opens the page it stored and asked the server for that page's files by release. The server keeps ten past releases, and ten went out in four days. An app last opened before them got "not found" for every file: a bare page with a broken portrait, on the owner's phone and three times earlier that week in the request counts. Every deploy check loaded a fresh page, and every update test moved one release ahead with both releases held by the server. `test_installed_app_outlives_its_release.py` installs from one release, drops it from the server and opens the app in a real browser: styles applied, portrait shown, nothing answered "not found", once with the worker as shipped and once with the worker phones already hold. `test_a_release_the_server_dropped_gets_the_current_file` pins the server's answer.
+
+In review, open the change from an app installed several releases ago, not only from a fresh page, and ask of anything kept by count how long that count lasts at the pace we ship.
+
+## 2026-12-22: The Push option decided which check-ins arrived
 
 A short message switched an ongoing conversation at once when its language label agreed with its words, and a typed message's label is read from the same words. The old test for short fragments left the label out, so it passed. `test_language_choice.py` now gives it, right and wrong, as the app does. In review, call the function under test with the arguments the app gives it.
 

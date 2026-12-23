@@ -6521,6 +6521,10 @@ class _RevalidatedStaticFiles(StaticFiles):
             elif archived := await asyncio.to_thread(_shell_archive().lookup, public_path):
                 old_version, old_asset = archived
                 return _shell_asset_response(old_asset, old_version, scope)
+            elif asset := manifest.assets.get(canonical_path):
+                # A release no longer kept. "Not found" would break an installed app from it; this
+                # label makes its worker use the copy it holds.
+                return _shell_asset_response(asset, manifest.version, scope)
             raise HTTPException(status_code=404)
         if (asset := manifest.assets.get(public_path)) is None:
             raise HTTPException(status_code=404)
