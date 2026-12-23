@@ -12,7 +12,7 @@ import re
 import sqlite3
 import time as time_module
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 from typing import Literal, Protocol, TypedDict, cast
@@ -42,7 +42,7 @@ class PushSender(Protocol):
     because the caller is the only one who knows whether the owner is waiting:
     a digest can be batched behind a push service's power saving, an answer
     cannot. It carries a default so a caller with no opinion stays a two-argument
-    call.
+    call. `ttl` is how long the push service keeps it for a device it cannot reach.
     """
 
     def __call__(
@@ -52,6 +52,7 @@ class PushSender(Protocol):
         /,
         *,
         urgency: str = "normal",
+        ttl: int = 3_600,
     ) -> None: ...
 
 
@@ -226,6 +227,13 @@ def _notified(result: object) -> bool:
     return isinstance(accepted, int) and accepted > 0
 
 
+def _outcome(result: Mapping[str, object]) -> str:
+    """The patch that stores a result: who already has the contact stays on record."""
+    return json.dumps(
+        {"error": None, "reason": None, **result}, ensure_ascii=False, sort_keys=True
+    )
+
+
 def _reach(job: OutreachJob) -> Literal["opened", "sent", "seen", "app_only"] | None:
     if _notified(job["result"]):
         return "opened" if job["opened_at"] else "sent"
@@ -253,12 +261,12 @@ def _record_job(stage: str, channel: object) -> None:
     )
 
 
-def _record_webpush(status_class: str) -> None:
+def _record_webpush(status_class: str, ttl: int) -> None:
     """Record one bounded Web Push delivery outcome."""
     from therapy.observability.telemetry import record_metric
 
     record_metric("therapy_webpush_deliveries_total", 1, {"status_class": status_class})
-    record_metric("therapy_webpush_ttl_seconds", _WEBPUSH_TTL_SECONDS)
+    record_metric("therapy_webpush_ttl_seconds", ttl)
 
 
 def _record_active_subscriptions(count: int) -> None:
@@ -319,6 +327,23 @@ def _proactivity_batch_span() -> Generator[SpanLike | None, None, None]:
         yield span
 
 
+def _half_period(settings: ChannelSettings) -> timedelta:
+    return timedelta(days=1 if settings["frequency"] == "daily" else 7) / 2
+
+
+def _chosen_at(
+    settings: ChannelSettings, channels: list[ChannelSettings], now: datetime
+) -> datetime:
+    """When the person chose this time, or the beginning of time if nobody knows.
+
+    Until 2026-12-22 a new time zone stamped all four channels alike, so a stamp
+    they share is no choice.
+    """
+    chosen = _parse_datetime(settings["updated_at"])
+    shared = [item["updated_at"] for item in channels].count(settings["updated_at"]) > 1
+    return datetime.min.replace(tzinfo=UTC) if shared or chosen > now else chosen
+
+
 def _quiet(settings: ChannelSettings, now: datetime) -> tuple[bool, datetime | None]:
     zone = _timezone(settings["timezone"])
     local = now.astimezone(zone)
@@ -341,6 +366,23 @@ def _quiet(settings: ChannelSettings, now: datetime) -> tuple[bool, datetime | N
         end_date += timedelta(days=1)
     local_end = datetime.combine(end_date, end, tzinfo=zone)
     return True, local_end.astimezone(UTC)
+
+
+def _check_in_ttl(settings: ChannelSettings, now: datetime) -> int:
+    """How long a phone that is off may take to receive it: never into quiet hours.
+
+    Half a day at most, the least there can be between two check-ins.
+    """
+    longest = timedelta(hours=12)
+    start, end = settings["quiet_start"], settings["quiet_end"]
+    if _parse_clock(start) != _parse_clock(end):
+        zone = _timezone(settings["timezone"])
+        today = now.astimezone(zone).date()
+        for date in (today, today + timedelta(days=1)):
+            quiet = datetime.combine(date, _parse_clock(start), tzinfo=zone)
+            if quiet.astimezone(UTC) > now:
+                longest = min(longest, quiet.astimezone(UTC) - now)
+    return int(longest.total_seconds())
 
 
 class VapidKeys:
@@ -425,6 +467,7 @@ class WebPushSender:
         payload: str,
         *,
         urgency: str = "normal",
+        ttl: int = _WEBPUSH_TTL_SECONDS,
         topic: str | None = None,
     ) -> None:
         """Send one minimal encrypted notification with a bounded timeout.
@@ -470,7 +513,7 @@ class WebPushSender:
                         "THERAPY_VAPID_SUBJECT", "mailto:therapy@localhost"
                     )
                 },
-                ttl=_WEBPUSH_TTL_SECONDS,
+                ttl=ttl,
                 timeout=_WEBPUSH_TIMEOUT_SECONDS,
                 headers=headers,
             )
@@ -484,13 +527,14 @@ class WebPushSender:
                 status_class = "5xx"
             else:
                 status_class = "invalid"
-            _record_webpush(status_class)
+            _record_webpush(status_class, ttl)
             raise
         status_code = getattr(response, "status_code", 201)
         _record_webpush(
             "2xx"
             if isinstance(status_code, int) and 200 <= status_code < 300
-            else "invalid"
+            else "invalid",
+            ttl,
         )
 
 
@@ -528,17 +572,18 @@ class ProactivityService:
         self._delivery_enabled = enabled
 
     def recover_interrupted_jobs(self) -> int:
-        """Return interrupted `processing` jobs to `retry` once any prior owner stopped."""
-        now_iso = _iso(_utc_now())
+        """Return interrupted `processing` jobs to `retry` once any prior owner stopped.
+
+        They keep the time they were due, which says whether it is too late to notify.
+        """
         with self._connect() as connection:
             with connection:
                 cursor = connection.execute(
                     """
-                    UPDATE proactivity_jobs SET state = 'retry',
-                        next_attempt_at = ?, updated_at = ?
+                    UPDATE proactivity_jobs SET state = 'retry', updated_at = ?
                     WHERE state = 'processing'
                     """,
-                    (now_iso, now_iso),
+                    (_iso(_utc_now()),),
                 )
         return int(cursor.rowcount)
 
@@ -644,18 +689,47 @@ class ProactivityService:
         """One zone across all four channels — a person has one clock.
 
         The column is per-channel because the table is, not because the
-        product ever wanted four different timezones.
+        product ever wanted four different timezones. `updated_at` stays: it
+        says when the person chose their time, and travelling chooses nothing.
         """
-        with self._connect() as connection:
+        with self._moving_check_ins(zone), self._connect() as connection:
             with connection:
                 connection.execute(
                     """
                     UPDATE proactivity_settings
-                    SET timezone = ?, timezone_source = ?,
-                        timezone_declined = ?, updated_at = ?
+                    SET timezone = ?, timezone_source = ?, timezone_declined = ?
                     """,
-                    (zone, source, declined, _iso(_utc_now())),
+                    (zone, source, declined),
                 )
+
+    @contextmanager
+    def _moving_check_ins(self, zone: str) -> Generator[None, None, None]:
+        """Send today's check-in now when the new zone is already past its time.
+
+        Flying east can jump over the chosen time: it had not come at home and
+        is over on arrival.
+        """
+        before = self.channel_settings(CHECK_IN)
+        moving = (
+            self._delivery_enabled and before["enabled"] and before["timezone"] != zone
+        )
+        if moving:
+            self.ensure_scheduled()
+        yield
+        if not moving:
+            return
+        now = _utc_now()
+        channels = self.settings()
+        after = next(item for item in channels if item["channel"] == CHECK_IN)
+        if not after["enabled"] or after["updated_at"] != before["updated_at"]:
+            return
+        passed, period = self._scheduled_due(after, now)
+        # Nothing is owed when it had passed at home too before the person chose it.
+        if passed < _chosen_at(after, channels, now) and (
+            passed - self._scheduled_due(before, now)[0] < _half_period(after)
+        ):
+            return
+        self._schedule_check_in(after, passed, period, now, channels, due_at=now)
 
     def update_settings(
         self,
@@ -683,16 +757,23 @@ class ProactivityService:
         if normalized_topic and len(normalized_topic) > 500:
             raise ValueError("topic exceeds 500 characters")
         now = _iso(_utc_now())
-        with self._connect() as connection:
+        moving = (
+            self._moving_check_ins(timezone) if channel == CHECK_IN else nullcontext()
+        )
+        with moving, self._connect() as connection:
             with connection:
                 # An explicit PUT is a person choosing, so it latches the
                 # source and detection stops overriding it from here on.
+                # `updated_at` moves only when they chose another time.
                 connection.execute(
                     """
                     UPDATE proactivity_settings SET enabled = ?, timezone = ?,
                         timezone_source = 'user', timezone_declined = NULL,
                         quiet_start = ?, quiet_end = ?, schedule_time = ?,
-                        schedule_day = ?, frequency = ?, topic = ?, updated_at = ?
+                        schedule_day = ?, frequency = ?, topic = ?,
+                        updated_at = CASE WHEN enabled = ? AND schedule_time = ?
+                            AND frequency = ? AND (frequency = 'daily' OR schedule_day = ?)
+                            THEN updated_at ELSE ? END
                     WHERE channel = ?
                     """,
                     (
@@ -704,6 +785,10 @@ class ProactivityService:
                         schedule_day,
                         frequency,
                         normalized_topic,
+                        int(enabled),
+                        schedule_time,
+                        frequency,
+                        schedule_day,
                         now,
                         channel,
                     ),
@@ -724,33 +809,45 @@ class ProactivityService:
             raise ValueError(f"Unknown channel: {channel!r}")
         if len(idempotency_key) > 300:
             raise ValueError("idempotency key is too long")
-        job_id = uuid4().hex
-        now = _iso(_utc_now())
         with self._connect() as connection:
             with connection:
-                connection.execute(
-                    """
-                    INSERT OR IGNORE INTO proactivity_jobs (
-                        id, channel, due_at, idempotency_key, topic, payload_json,
-                        state, attempt_count, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)
-                    """,
-                    (
-                        job_id,
-                        channel,
-                        _iso(due_at),
-                        idempotency_key,
-                        topic,
-                        json.dumps(payload or {}, ensure_ascii=False, sort_keys=True),
-                        now,
-                        now,
-                    ),
+                self._insert_job(
+                    connection, channel, due_at, idempotency_key, topic, payload
                 )
                 row = connection.execute(
                     "SELECT id FROM proactivity_jobs WHERE idempotency_key = ?",
                     (idempotency_key,),
                 ).fetchone()
         return str(row["id"])
+
+    @staticmethod
+    def _insert_job(
+        connection: sqlite3.Connection,
+        channel: Channel,
+        due_at: datetime,
+        idempotency_key: str,
+        topic: str | None,
+        payload: Mapping[str, object] | None,
+    ) -> int:
+        now = _iso(_utc_now())
+        return connection.execute(
+            """
+            INSERT OR IGNORE INTO proactivity_jobs (
+                id, channel, due_at, idempotency_key, topic, payload_json,
+                state, attempt_count, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)
+            """,
+            (
+                uuid4().hex,
+                channel,
+                _iso(due_at),
+                idempotency_key,
+                topic,
+                json.dumps(payload or {}, ensure_ascii=False, sort_keys=True),
+                now,
+                now,
+            ),
+        ).rowcount
 
     @staticmethod
     def _scheduled_due(
@@ -761,14 +858,15 @@ class ProactivityService:
         clock = _parse_clock(settings["schedule_time"])
         if settings["frequency"] == "daily":
             local_due = datetime.combine(local_now.date(), clock, tzinfo=zone)
-            if local_due > local_now:
+            # Compared in UTC: on a daylight saving night a wall clock misleads.
+            if local_due.astimezone(UTC) > now:
                 local_due -= timedelta(days=1)
             period = local_due.date().isoformat()
         else:
             days_since = (local_now.weekday() - settings["schedule_day"]) % 7
             due_date = local_now.date() - timedelta(days=days_since)
             local_due = datetime.combine(due_date, clock, tzinfo=zone)
-            if local_due > local_now:
+            if local_due.astimezone(UTC) > now:
                 local_due -= timedelta(days=7)
             year, week, _ = local_due.isocalendar()
             period = f"{year}-W{week:02d}"
@@ -778,44 +876,64 @@ class ProactivityService:
         """Materialize the latest due period; uniqueness makes restarts safe."""
         current = (now or _utc_now()).astimezone(UTC)
         created = 0
-        for settings in self.settings():
+        channels = self.settings()
+        for settings in channels:
             if not settings["enabled"] or settings["channel"] == GREETING:
                 continue
             if self._is_topic_suppressed(settings["topic"]):
                 continue
             due_at, period = self._scheduled_due(settings, current)
-            saved_at = _parse_datetime(settings["updated_at"])
-            # That time had passed when the person chose it, so nothing was missed.
-            if settings["channel"] == CHECK_IN and due_at < saved_at <= current:
+            if settings["channel"] == CHECK_IN:
+                # A time that had passed when the person chose it was not missed.
+                if due_at >= _chosen_at(settings, channels, current):
+                    created += self._schedule_check_in(
+                        settings, due_at, period, current, channels
+                    )
                 continue
-            key = f"schedule:{settings['channel']}:{settings['frequency']}:{period}"
-            zone = _timezone(settings["timezone"])
-            chosen = due_at.astimezone(zone).strftime("%u %H:%M")
-            jobs = self.jobs()
-            before = len(jobs)
-            made = next((job for job in jobs if job["idempotency_key"] == key), None)
-            # Today's already went out and the person then chose a time still to
-            # come. Only a new wall clock counts: a new time zone is no request.
-            if (
-                made is not None
-                and settings["channel"] == CHECK_IN
-                and saved_at <= due_at
-                and chosen
-                != made["payload"].get(
-                    "chosen",
-                    _parse_datetime(made["due_at"]).astimezone(zone).strftime("%u %H:%M"),
-                )
-            ):
-                key = f"{key}:{chosen}"
+            before = len(self.jobs())
             self.enqueue(
                 settings["channel"],
                 due_at,
-                idempotency_key=key,
+                idempotency_key=f"schedule:{settings['channel']}:{settings['frequency']}:{period}",
                 topic=settings["topic"],
-                payload={"period": period, "chosen": chosen},
+                payload={"period": period},
             )
             created += int(len(self.jobs()) > before)
         return created
+
+    def _schedule_check_in(
+        self,
+        settings: ChannelSettings,
+        slot: datetime,
+        period: str,
+        now: datetime,
+        channels: list[ChannelSettings],
+        *,
+        due_at: datetime | None = None,
+    ) -> int:
+        """Create the check-in of the chosen time `slot` unless its day had one.
+
+        A date cannot tell: flying west repeats it and flying east skips it. So
+        two are at least half a period apart, and no route leaves a gap of more
+        than one and a half. Only a time chosen since then asks for another.
+        """
+        since = max(slot - _half_period(settings), _chosen_at(settings, channels, now))
+        key = f"schedule:{CHECK_IN}:{settings['frequency']}:{period}"
+        with self._connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute(
+                "SELECT 1 FROM proactivity_jobs WHERE channel = ? "
+                "AND idempotency_key LIKE 'schedule:%' AND due_at BETWEEN ? AND ?",
+                (CHECK_IN, _iso(since), _iso(now)),
+            ).fetchone():
+                return 0
+            if connection.execute(
+                "SELECT 1 FROM proactivity_jobs WHERE idempotency_key = ?", (key,)
+            ).fetchone():
+                key = f"{key}:{_iso(slot)}"
+            return self._insert_job(
+                connection, CHECK_IN, due_at or slot, key, settings["topic"], {"period": period}
+            )
 
     def queue_greeting(self, now: datetime | None = None) -> str | None:
         """Queue at most one opted-in in-app reflection per local day."""
@@ -859,14 +977,13 @@ class ProactivityService:
             with connection:
                 cursor = connection.execute(
                     """
-                    UPDATE proactivity_jobs SET state = 'suppressed', result_json = ?,
+                    UPDATE proactivity_jobs SET state = 'suppressed',
+                        result_json = json_patch(COALESCE(result_json, '{}'), ?),
                         next_attempt_at = NULL, updated_at = ?
                     WHERE id = ? AND state IN ('pending','retry')
                     """,
                     (
-                        json.dumps(
-                            {"reason": "skipped"}, ensure_ascii=False, sort_keys=True
-                        ),
+                        _outcome({"reason": "skipped"}),
                         _iso(current),
                         job_id,
                     ),
@@ -929,17 +1046,14 @@ class ProactivityService:
                 ).fetchall()
                 connection.execute(
                     """
-                    UPDATE proactivity_jobs SET state = 'suppressed', result_json = ?,
+                    UPDATE proactivity_jobs SET state = 'suppressed',
+                        result_json = json_patch(COALESCE(result_json, '{}'), ?),
                         next_attempt_at = NULL, updated_at = ?
                     WHERE state IN ('pending','retry') AND topic IS NOT NULL
                       AND lower(topic) = lower(?)
                     """,
                     (
-                        json.dumps(
-                            {"reason": "topic_suppressed"},
-                            ensure_ascii=False,
-                            sort_keys=True,
-                        ),
+                        _outcome({"reason": "topic_suppressed"}),
                         _iso(current),
                         normalized,
                     ),
@@ -967,12 +1081,16 @@ class ProactivityService:
                 row = connection.execute(
                     "SELECT * FROM proactivity_jobs WHERE id = ?", (job_id,)
                 ).fetchone()
-                if row is None or self._job(row)["state"] != "delivered":
+                if row is None:
+                    return None
+                job = self._job(row)
+                # One device can have it while another is still retried.
+                if job["state"] != "delivered" and not _notified(job["result"]):
                     return None
                 cursor = connection.execute(
                     """
                     UPDATE proactivity_jobs SET opened_at = ?, updated_at = ?
-                    WHERE id = ? AND state = 'delivered' AND opened_at IS NULL
+                    WHERE id = ? AND opened_at IS NULL
                     """,
                     (_iso(current), _iso(current), job_id),
                 )
@@ -1162,30 +1280,19 @@ class ProactivityService:
         def admitted(subscription_id: str | None) -> bool:
             with self._connect() as connection, connection:
                 connection.execute("BEGIN")
-                if (
-                    subscription_id is not None
-                    and not connection.execute(
-                        "SELECT 1 FROM push_subscriptions WHERE id = ? AND active = 1",
-                        (subscription_id,),
-                    ).fetchone()
-                ):
+                if not self._subscribed(connection, subscription_id):
                     return False
                 settings = self._settings(
                     connection.execute(
                         "SELECT * FROM proactivity_settings WHERE channel = 'push'"
                     ).fetchone()
                 )
-                # Off here means no reflection schedule. A check-in has its own card,
-                # and its consent is that card plus the device's subscription.
-                if not settings["enabled"]:
-                    if job["channel"] != CHECK_IN:
-                        return False
-                elif (
-                    settings["topic"] and settings["topic"] != job["topic"]
-                ) or _quiet(settings, now)[0]:
+                if (
+                    not settings["enabled"]
+                    or (settings["topic"] and settings["topic"] != job["topic"])
+                    or _quiet(settings, now)[0]
+                ):
                     return False
-                if job["channel"] == CHECK_IN:
-                    return self._authorized_topic(connection, job, now) is not None
                 statements, current = self._live_content(
                     connection, job, now, readings or []
                 )
@@ -1193,15 +1300,66 @@ class ProactivityService:
                     return bool(current or statements.items() & digest.items())
                 return bool(statements)
 
-        payload = check_in_payload if job["channel"] == CHECK_IN else digest_payload
-        return self._deliver_to_devices(payload(job["id"]), admitted=admitted)
+        return self._deliver_to_devices(digest_payload(job["id"]), admitted=admitted)
+
+    @staticmethod
+    def _subscribed(connection: sqlite3.Connection, subscription_id: str | None) -> bool:
+        return (
+            subscription_id is None
+            or connection.execute(
+                "SELECT 1 FROM push_subscriptions WHERE id = ? AND active = 1",
+                (subscription_id,),
+            ).fetchone()
+            is not None
+        )
+
+    def _send_check_in(self, job: OutreachJob, now: datetime, reached: list[str]) -> None:
+        """Notify every device not yet in `reached`, adding each one that accepts.
+
+        The consent is the check-in card plus the device's own permission. The
+        push channel is another card and has no say here.
+        """
+
+        def admitted(subscription_id: str | None) -> bool:
+            if subscription_id in reached:
+                return False
+            with self._connect() as connection, connection:
+                connection.execute("BEGIN")
+                return (
+                    self._subscribed(connection, subscription_id)
+                    and self._authorized_topic(connection, job, now) is not None
+                )
+
+        def accepted(subscription_id: str) -> None:
+            reached.append(subscription_id)
+            with self._connect() as connection, connection:
+                connection.execute(
+                    "UPDATE proactivity_jobs SET result_json = ?, "
+                    "delivered_at = COALESCE(delivered_at, ?) WHERE id = ?",
+                    (
+                        json.dumps({"push_subscriptions": len(reached), "devices": reached}),
+                        _iso(now),
+                        job["id"],
+                    ),
+                )
+
+        self._deliver_to_devices(
+            check_in_payload(job["id"]),
+            # The person chose this minute; `normal` lets a sleeping phone sit on it.
+            urgency="high",
+            ttl=_check_in_ttl(self.channel_settings(CHECK_IN), now),
+            admitted=admitted,
+            accepted=accepted,
+        )
 
     def _deliver_to_devices(
         self,
         payload: str,
         *,
         urgency: str = "normal",
+        ttl: int = _WEBPUSH_TTL_SECONDS,
         admitted: Callable[[str | None], bool] | None = None,
+        accepted: Callable[[str], None] | None = None,
     ) -> int:
         """Put one payload on every active subscription, pruning dead endpoints.
 
@@ -1212,10 +1370,12 @@ class ProactivityService:
         retired one sits. The failure is still reported, but only when nothing
         landed anywhere: a send that reached the owner's phone did reach the
         owner, and re-running it would duplicate the notification on the device
-        that already has it.
+        that already has it. A caller that records who `accepted` can skip those
+        next time, so it also hears of a device still worth retrying.
         """
         subscriptions = self._subscriptions()
         sent = 0
+        unsettled = False
         refusal: Exception | None = None
         if not subscriptions and admitted is not None and admitted(None):
             raise RuntimeError(
@@ -1225,7 +1385,7 @@ class ProactivityService:
             if admitted is not None and not admitted(subscription_id):
                 continue
             try:
-                self.push_sender(subscription, payload, urgency=urgency)
+                self.push_sender(subscription, payload, urgency=urgency, ttl=ttl)
                 sent += 1
             except Exception as exc:
                 response = getattr(exc, "response", None)
@@ -1234,9 +1394,14 @@ class ProactivityService:
                     410,
                 }:
                     self.unsubscribe(subscription_id)
+                else:
+                    unsettled = accepted is not None
                 if refusal is None:
                     refusal = exc
-        if sent == 0 and refusal is not None:
+                continue
+            if accepted is not None:
+                accepted(subscription_id)
+        if refusal is not None and (sent == 0 or unsettled):
             raise refusal
         return sent
 
@@ -1303,13 +1468,14 @@ class ProactivityService:
                 if self._authorized_topic(connection, job, now) is None:
                     return {"suppressed": "nothing_due"}
                 self._local_message(connection, job, message)
-            # Past the push lifetime it is no longer the time the person chose.
+            # An hour after it was due, the server's own delay has cost the moment.
             ready_at = _parse_datetime(job["next_attempt_at"] or job["due_at"])
             on_time = now - ready_at <= timedelta(seconds=_WEBPUSH_TTL_SECONDS)
-            sent = 0
+            devices = (job["result"] or {}).get("devices")
+            reached = cast(list[str], devices) if isinstance(devices, list) else []
             if on_time and not job["opened_at"] and self._subscriptions():
-                sent = self._send_push(job, now)
-            return {"in_app": 1, "push_subscriptions": sent}
+                self._send_check_in(job, now, reached)
+            return {"in_app": 1, "push_subscriptions": len(reached), "devices": reached}
 
         InsightService(self.model).sync_proposals()
         if job["channel"] == PUSH:
@@ -1392,6 +1558,15 @@ class ProactivityService:
         _record_job("claimed", job["channel"])
         with _proactivity_span("guards"):
             settings = self.channel_settings(job["channel"])
+            if job["channel"] == CHECK_IN and settings["topic"] != job["topic"]:
+                # Waiting out quiet hours, it takes the topic chosen meanwhile.
+                job["topic"] = settings["topic"]
+                job["about"] = _about(job["topic"])
+                with self._connect() as connection, connection:
+                    connection.execute(
+                        "UPDATE proactivity_jobs SET topic = ? WHERE id = ?",
+                        (job["topic"], job_id),
+                    )
             boundaries = self.model.never_initiate_topics()
             quiet, allowed_at = _quiet(settings, current)
             if not settings["enabled"]:
@@ -1431,7 +1606,7 @@ class ProactivityService:
         self,
         job_id: str,
         state: Literal["delivered", "suppressed"],
-        result: object,
+        result: Mapping[str, object],
         now: datetime,
     ) -> OutreachJob:
         with _proactivity_span("persist"):
@@ -1439,13 +1614,15 @@ class ProactivityService:
                 with connection:
                     connection.execute(
                         """
-                        UPDATE proactivity_jobs SET state = ?, result_json = ?,
-                            next_attempt_at = NULL, delivered_at = ?, updated_at = ?
+                        UPDATE proactivity_jobs SET state = ?,
+                            result_json = json_patch(COALESCE(result_json, '{}'), ?),
+                            next_attempt_at = NULL,
+                            delivered_at = COALESCE(delivered_at, ?), updated_at = ?
                         WHERE id = ?
                         """,
                         (
                             state,
-                            json.dumps(result, ensure_ascii=False, sort_keys=True),
+                            _outcome(result),
                             _iso(now) if state == "delivered" else None,
                             _iso(now),
                             job_id,
@@ -1457,12 +1634,7 @@ class ProactivityService:
         finished = self._job(row)
         _record_job(state, finished["channel"])
         if state == "suppressed":
-            reason = (
-                cast(dict[object, object], result).get("reason")
-                if isinstance(result, dict)
-                else None
-            )
-            _record_suppression(reason, finished["channel"])
+            _record_suppression(result.get("reason"), finished["channel"])
         _record_job("finalized", finished["channel"])
         return finished
 
@@ -1475,13 +1647,14 @@ class ProactivityService:
                     connection.execute(
                         """
                         UPDATE proactivity_jobs SET state = 'retry', attempt_count = 0,
-                            next_attempt_at = ?, result_json = ?, updated_at = ?
+                            next_attempt_at = ?, updated_at = ?,
+                            result_json = json_patch(COALESCE(result_json, '{}'), ?)
                         WHERE id = ?
                         """,
                         (
                             _iso(allowed_at),
-                            json.dumps({"reason": "quiet_hours"}),
                             _iso(now),
+                            _outcome({"reason": "quiet_hours"}),
                             job_id,
                         ),
                     )
@@ -1497,12 +1670,16 @@ class ProactivityService:
             with self._connect() as connection:
                 with connection:
                     row = connection.execute(
-                        "SELECT attempt_count, channel FROM proactivity_jobs WHERE id = ?",
+                        "SELECT attempt_count, channel, result_json "
+                        "FROM proactivity_jobs WHERE id = ?",
                         (job_id,),
                     ).fetchone()
                     attempts = int(row["attempt_count"])
+                    result = json.loads(row["result_json"] or "{}")
+                    if not _notified(result):
+                        result = {}
                     if attempts >= _MAX_ATTEMPTS:
-                        state: JobState = "failed"
+                        state: JobState = "delivered" if result else "failed"
                         retry_at = None
                     else:
                         state = "retry"
@@ -1521,7 +1698,7 @@ class ProactivityService:
                         (
                             state,
                             retry_at,
-                            json.dumps({"error": error[:500]}),
+                            json.dumps({**result, "error": error[:500]}),
                             _iso(now),
                             job_id,
                         ),
@@ -1529,9 +1706,9 @@ class ProactivityService:
                     updated = connection.execute(
                         "SELECT * FROM proactivity_jobs WHERE id = ?", (job_id,)
                     ).fetchone()
-        result = self._job(updated)
-        _record_job("retry" if state == "retry" else "finalized", result["channel"])
-        return result
+        finished = self._job(updated)
+        _record_job("retry" if state == "retry" else "finalized", finished["channel"])
+        return finished
 
     def tick(self, *, now: datetime | None = None, limit: int = 10) -> int:
         """Schedule and deliver a bounded due batch."""
