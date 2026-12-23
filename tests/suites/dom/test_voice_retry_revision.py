@@ -50,10 +50,7 @@ def test_retry_conflict_reads_current_completion_instead_of_reposting(
             retryable: true}]);
     }""", read_fails_first)
     note = app.page.locator('[data-voice-recovery="recording"]')
-    note.locator("button").evaluate("button => button.click()")
-    if read_fails_first:
-        assert note.locator("button").is_enabled()
-        note.locator("button").evaluate("button => button.click()")
+    app.let_attempts_run(10)
     assert app.page.evaluate("() => window.__retryCalls") == (
         ["post", "read", "read"] if read_fails_first else ["post", "read"]
     )
@@ -129,7 +126,7 @@ def test_landed_retry_reconciles_another_view_before_older_failed_history(
             ));
         }""", path)
 
-    # A separate renderer actually clicks Retry and gets the acknowledgement.
+    # A separate renderer asks for it again and gets the acknowledgement.
     posts: list[object] = []
     retry_view = app.page.context.new_page()
     try:
@@ -140,9 +137,8 @@ def test_landed_retry_reconciles_another_view_before_older_failed_history(
         retry_view.route(f"**{path}/voice-retry", retry_post)
         retry_view.goto(ORIGIN)
         wait_for_client(retry_view)
-        retry_view.evaluate("(session) => readConversation(session)", session)
         with retry_view.expect_response(f"**{path}/voice-retry"):
-            retry_view.locator('[data-voice-recovery="recording"] button').click()
+            retry_view.evaluate("(session) => readConversation(session)", session)
         assert posts == [{"turn_id": recording, "revision": 4}]
     finally:
         retry_view.close()
@@ -230,5 +226,5 @@ def test_drawn_landing_acks_while_completion_read_is_parked_then_fences_it(app: 
     })
     app.page.evaluate("() => window.__landingFinished")
     assert app.page.locator('[data-turn-id="41"]').count() == 0, "the former view repainted"
-    assert app.page.locator('[data-voice-recovery="recording"] button').count() == 1
+    assert app.page.locator('[data-voice-recovery="recording"]').count() == 1
     assert app.page.evaluate("(id) => voiceIntakeRevisionByTurn.get(id)", turn_id) == 4

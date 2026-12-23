@@ -665,29 +665,12 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     return window.startVoiceInput?.();
   }
 
-  // What went wrong, in the owner's words rather than the pipeline's. A reason
-  // nobody can read is the same silence the turn machine exists to end.
-  const TURN_REASON_KEYS = Object.freeze({
-    transcription_unavailable: "turnNotHeard",
-    reply_unavailable: "turnNoReply",
-    audio_lost: "turnAudioLost",
-  });
-
+  // A turn that failed is told by its own message, once the app has done what it can for it.
   function renderTurn() {
-    // A capture failure is told once: in the chat where the recording would have
-    // been, or above the mic when the microphone is the cause.
-    const failed = state.turn === "failed" && state.turnReason !== "not_recorded";
     const status = byId("turn-status");
-    const microphoneCopy = microphoneStarting() && !state.microphoneRetry
-      ? bannerCopy("microphoneStarting") : "";
-    if (status) status.textContent = microphoneCopy || (failed ? turnFailureCopy(state.turnReason) : "");
-    const retry = byId("turn-retry");
-    if (retry) retry.hidden = Boolean(microphoneCopy) || !failed;
-  }
-
-  function turnFailureCopy(reason) {
-    const key = TURN_REASON_KEYS[reason] || "turnNotDelivered";
-    return window.I18n?.t(key) || "Your message didn't reach me.";
+    if (status) {
+      status.textContent = microphoneStarting() && !state.microphoneRetry ? bannerCopy("microphoneStarting") : "";
+    }
   }
 
   function bannerCopy(key) {

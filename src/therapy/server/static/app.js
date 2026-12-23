@@ -387,6 +387,8 @@ async function mostRecentOpenConversation() {
 
 // Resuming must not look like starting fresh — label the button by what
 // connecting will actually do (the server decides via the resume window).
+const arrivalPatience = Reconnect.patience();
+
 async function refreshConnectLabel({ autoResume = false } = {}) {
   const switchSequence = conversationSwitchSequence;
   try {
@@ -417,8 +419,13 @@ async function refreshConnectLabel({ autoResume = false } = {}) {
     if (error?.reported || error?.name === "AbortError") return;
     console.error("[resumable session probe failed]", error);
     telemetry.enqueue({ name: "signaling_state", outcome: "error" });
-    // An outage already told is the banner's to say, and it does not blame the network.
-    if (navigator.onLine && Transport.state !== Transport.STATES.FAILED) {
+    // Only a label waits on it. Opening the app waits on it for the conversation to land in.
+    if (!autoResume) return;
+    const untouched = () => switchSequence === conversationSwitchSequence && openSessionId === null
+      && !freshConversationWanted && !connectionAttempt && !pc;
+    if (!untouched()) return;
+    const told = arrivalPatience.failed(() => { if (untouched()) void refreshConnectLabel({ autoResume }); });
+    if (told && navigator.onLine) {
       const message = I18n.t("connectionFailed");
       setStatus(message, "mic-off");
       Toast.show({
@@ -1434,12 +1441,42 @@ function renderHistoryOnce(
 
 // Opening a conversation is reading it. No peer, no microphone, no presence
 // change — connecting is what saying something does, and only then.
-async function readConversation(sessionId, {landing = null} = {}) {
+// The read of the conversation being opened, made again by the page itself while no server
+// answers it. Its skeleton stands meanwhile, and once told the retry row does.
+let transcriptPatience = null;
+
+function keepReadingConversation(sessionId, sequence, error, again) {
+  if (!Reconnect.mayPass(error)) return false;
+  if (transcriptPatience?.sessionId !== sessionId) {
+    transcriptPatience?.tries.stop();
+    transcriptPatience = { sessionId, tries: Reconnect.patience() };
+  }
+  const told = transcriptPatience.tries.failed(() => {
+    if (sequence === conversationReadSequence && !peerConnectionId) again();
+  });
+  if (told) {
+    showTranscriptRetry(() => {
+      transcriptPatience = null;
+      void readConversation(sessionId);
+    });
+  }
+  return true;
+}
+
+function transcriptWasRead() {
+  transcriptPatience?.tries.stop();
+  transcriptPatience = null;
+  chat.querySelector(".transcript-retry")?.remove();
+}
+
+async function readConversation(sessionId, {landing = null, again = false} = {}) {
   if (typeof sessionId !== "string" || !sessionId) return;
   const sequence = ++conversationReadSequence;
   const place = sessionId === openSessionId ? readingPlace() : null;
-  resetTranscript();
-  showTranscriptSkeleton();
+  if (!again) {
+    resetTranscript();
+    showTranscriptSkeleton();
+  }
   try {
     const detail = landing ?? await readSessionTail(sessionId, place);
     // Superseded by a later read, or by a connection that now owns the
@@ -1455,6 +1492,7 @@ async function readConversation(sessionId, {landing = null} = {}) {
       return;
     }
     console.info(`[history] read ${sessionId} turns=${(detail.turns || []).length}`);
+    transcriptWasRead();
     clearTranscriptSkeleton();
     setOpenSession(sessionId);
     setSessionTitle(detail.session?.title || "");
@@ -1474,6 +1512,9 @@ async function readConversation(sessionId, {landing = null} = {}) {
       return;
     }
     console.error("[conversation read failed]", error);
+    if (keepReadingConversation(sessionId, sequence, error, () => {
+      void readConversation(sessionId, { again: true });
+    })) return;
     showTranscriptRetry(() => { void readConversation(sessionId); });
   }
 }
@@ -3053,7 +3094,7 @@ function showAudioTurnCaptureFailedNotice(key = "voiceCaptureFailed") {
 }
 
 function ensureAudioTurnAdmissionNotice() {
-  if (audioTurnOutboxHydrationState === "failed") {
+  if (audioTurnOutboxHydrationState === "failed" && audioTurnStorageTold) {
     audioTurnStorageFullBubble?.remove();
     audioTurnStorageFullBubble = null;
     showAudioTurnRecoveryUnavailableNotice();
@@ -3575,6 +3616,9 @@ async function rehydrateAudioTurnOutbox() {
 }
 
 let audioTurnOutboxHydrationState = "pending";
+// A device store that did not open is opened again; its owner is told once that keeps failing.
+const audioTurnStoragePatience = Reconnect.patience(Reconnect.MESSAGE_DELAYS_MS);
+let audioTurnStorageTold = false;
 let audioTurnOutboxHydration = hydrateAudioTurnOutbox();
 
 VoiceStorage.attach({
@@ -3591,11 +3635,19 @@ function hydrateAudioTurnOutbox() {
   return rehydrateAudioTurnOutbox().then(
     () => {
       audioTurnOutboxHydrationState = "ready";
+      audioTurnStoragePatience.stop();
+      audioTurnStorageTold = false;
       return true;
     },
     (error) => {
       audioTurnOutboxHydrationState = "failed";
       warnAudioTurnStorage(error);
+      if (audioTurnStoragePatience.failed(() => {
+        void openScopedAudioTurnStorage(adoptLateAudioTurnStorage).then(adoptLateAudioTurnStorage);
+      })) {
+        audioTurnStorageTold = true;
+        ensureAudioTurnAdmissionNotice();
+      }
       return false;
     },
   );
@@ -5357,6 +5409,15 @@ function tryAudioTurnAgain(entry) {
   armAudioTurnRetry(entry, AUDIO_TURN_RETRY_MS);
 }
 
+// The server would not have this one now: it is starting, its storage is busy, or only a
+// part arrived. The page holds all of it, so it goes again by itself, soon and then less often.
+function sendAudioTurnLater(turnId) {
+  const entry = audioTurnOutbox.get(turnId);
+  if (!entry || entry.undelivered) return;
+  clearAudioTurnResolutionBudget(entry);
+  armAudioTurnRetry(entry, Reconnect.delayAfter(entry.tries ?? 0, Reconnect.MESSAGE_DELAYS_MS));
+}
+
 function clearAudioTurnResolutionBudget(entry) {
   if (entry.resolutionTimer !== null) clearTimeout(entry.resolutionTimer);
   entry.resolutionTimer = null;
@@ -5939,10 +6000,14 @@ function settleDurableAudioOutcome(turnId, sessionId, status) {
 const AUDIO_TURN_REFUSAL_NOTES = {
   too_long: "voiceMessageTooLong",
   unsupported_rate: "voiceMessageUnsupportedRate",
-  incomplete: "voiceMessageIncomplete",
 };
 
 function settleRejectedAudioTurn(turnId, reason) {
+  if (reason === "incomplete" && audioTurnOutbox.has(turnId)) {
+    noteAudioTurnReceived(turnId);
+    sendAudioTurnLater(turnId);
+    return;
+  }
   const entry = audioTurnOutbox.get(turnId);
   settleAudioTurnAcknowledgementWaiter(entry, true);
   if (entry?.pendingBubble?.isConnected) {
@@ -7175,12 +7240,8 @@ async function connect(
           settleRejectedAudioTurn(msg.turn_id, msg.reason);
         } else if (msg.status === "retryable") {
           noteAudioTurnReceived(msg.turn_id);
-          settleUndeliveredAudioTurn(msg.turn_id);
-          if (msg.reason === "storage_full") {
-            showAudioTurnStorageFullNotice();
-          } else {
-            showAudioTurnRecoveryUnavailableNotice();
-          }
+          if (msg.reason === "conversation_deleted") settleUndeliveredAudioTurn(msg.turn_id);
+          else sendAudioTurnLater(msg.turn_id);
         }
       }
       if (msg.type === "audio_turn_outcome") applyVoiceIntakeOutcome(msg);
@@ -8358,13 +8419,13 @@ async function endConversation() {
 // Hang the live peer up, and treat a voice runtime that is away as hung up.
 // It answers 503 for the seconds after a restart and for every rebuild the
 // watchdog does, and in every one of them the peer this is ending went with it
-// — so there is nothing left to end and nothing the owner could act on. Any
-// other refusal is still a refusal and still stops whatever asked for this.
+// — so there is nothing left to end and nothing the owner could act on. So is a server
+// nobody reaches: it lets the peer go by itself. Any other refusal is still a refusal and still stops whatever asked for this.
 async function hangUpTheLivePeer() {
   try {
     await disconnectVoice();
   } catch (error) {
-    if (error.status !== 503) throw error;
+    if (!Reconnect.mayPass(error)) throw error;
   }
 }
 
@@ -10121,13 +10182,6 @@ $("transport-permission-help")?.addEventListener("click", () => {
 // Calls are blocked, typing is not. Opening the composer is the whole remedy.
 $("transport-text-only")?.addEventListener("click", () => {
   VoiceDock.startTyping();
-});
-
-// The audio is gone and cannot be replayed, so the only thing that can retry a
-// lost turn is the owner. This clears the failure and hands the halo back.
-$("turn-retry")?.addEventListener("click", () => {
-  Turn.reset();
-  $("mic")?.focus();
 });
 
 // Only a press-and-hold fallback suppresses endpointing; the dock closes the

@@ -667,28 +667,29 @@ def test_arriving_returns_to_an_accepted_untranscribed_voice_turn(
 
 
 @pytest.mark.fake_clock
-def test_server_age_bounds_the_voice_deadline_when_the_page_clock_is_behind(
+def test_a_page_clock_that_is_behind_does_not_move_when_i_am_told(
     app: AppHarness,
 ) -> None:
     app.page.clock.set_system_time(SERVER_ACCEPTED_AT - timedelta(minutes=5))
     bubble = _arrive_to_processing_intake(
         app,
-        age_ms=15_000,
+        age_ms=140_000,
         accepted_at=SERVER_ACCEPTED_AT,
         directly_resumable=True,
     )
     bubble.wait_for()
+    app.break_endpoint(f"/api/sessions/{INTAKE_ONLY_SESSION}")
 
-    # 15s already spent on the server's clock leaves 15s of the 30s deadline.
-    # A page that ignored that age would still be waiting here, at 25s or later.
-    app.fast_forward(15.001)
+    # Nobody answers for it any more: told a whole patience after the server last did,
+    # whatever the page's clock says.
+    assert app.let_the_tries_run_out(within=180) >= 140
 
     assert bubble.get_attribute("data-voice-retryable") == "true"
     assert bubble.get_attribute("data-voice-pending") is None
 
 
 @pytest.mark.fake_clock
-def test_server_age_prevents_early_voice_deadline_when_the_page_clock_is_ahead(
+def test_the_servers_age_keeps_a_page_clock_that_is_ahead_from_telling_early(
     app: AppHarness,
 ) -> None:
     app.page.clock.set_system_time(SERVER_ACCEPTED_AT + timedelta(minutes=5))

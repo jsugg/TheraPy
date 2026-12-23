@@ -86,11 +86,6 @@
       tryAgainNow: "Try again",
       voiceRecordingRetry: "Couldn't process this recording.",
       voiceAudioRetry: "Couldn't prepare the audio for this reply.",
-      sayItAgain: "Say it again",
-      turnNotHeard: "I couldn't make out that one.",
-      turnNoReply: "I heard you, but I couldn't answer just then.",
-      turnAudioLost: "That one didn't reach me.",
-      turnNotDelivered: "Your message didn't reach me.",
       voiceMessageWaiting: "Voice message — waiting for the connection.",
       voiceMessageNotDelivered: "Voice message — this one never reached me.",
       voiceMessageNotAnswered:
@@ -139,8 +134,6 @@
       voiceMessageUnsupportedRate:
         "Voice message — that was recorded in a way I cannot play back. "
         + "Could you try again?",
-      voiceMessageIncomplete:
-        "Voice message — only part of that reached me. Could you say it again?",
       requestFailed: "That action did not finish. Try again.",
       updateReady: "Update ready",
       refreshApp: "Refresh",
@@ -521,11 +514,6 @@
       tryAgainNow: "Reintentar",
       voiceRecordingRetry: "No se pudo procesar esta grabación.",
       voiceAudioRetry: "No se pudo preparar el audio de esta respuesta.",
-      sayItAgain: "Dilo otra vez",
-      turnNotHeard: "No llegué a entender eso.",
-      turnNoReply: "Te escuché, pero no pude responder en ese momento.",
-      turnAudioLost: "Eso no me llegó.",
-      turnNotDelivered: "Tu mensaje no me llegó.",
       voiceMessageWaiting: "Mensaje de voz — esperando la conexión.",
       voiceMessageNotDelivered: "Mensaje de voz — este no me llegó.",
       voiceMessageNotAnswered:
@@ -578,8 +566,6 @@
       voiceMessageUnsupportedRate:
         "Mensaje de voz — quedó grabado de una forma que no puedo reproducir. "
         + "¿Lo intentamos de nuevo?",
-      voiceMessageIncomplete:
-        "Mensaje de voz — solo me llegó una parte. ¿Me lo dices otra vez?",
       requestFailed: "La acción no terminó. Inténtalo de nuevo.",
       updateReady: "Actualización lista",
       refreshApp: "Recargar",
@@ -928,11 +914,6 @@
       tryAgainNow: "Tentar de novo",
       voiceRecordingRetry: "Não foi possível processar esta gravação.",
       voiceAudioRetry: "Não foi possível preparar o áudio desta resposta.",
-      sayItAgain: "Diga de novo",
-      turnNotHeard: "Não consegui entender essa.",
-      turnNoReply: "Eu te ouvi, mas não consegui responder naquele momento.",
-      turnAudioLost: "Essa não chegou até mim.",
-      turnNotDelivered: "Sua mensagem não chegou até mim.",
       voiceMessageWaiting: "Mensagem de voz — aguardando a conexão.",
       voiceMessageNotDelivered: "Mensagem de voz — esta não chegou até mim.",
       voiceMessageNotAnswered:
@@ -985,8 +966,6 @@
       voiceMessageUnsupportedRate:
         "Mensagem de voz — ficou gravada de um jeito que não consigo reproduzir. "
         + "Vamos tentar de novo?",
-      voiceMessageIncomplete:
-        "Mensagem de voz — só me chegou uma parte. Pode dizer de novo?",
       requestFailed: "A ação não foi concluída. Tente novamente.",
       updateReady: "Atualização pronta",
       refreshApp: "Recarregar",

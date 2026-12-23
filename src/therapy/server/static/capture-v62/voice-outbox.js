@@ -77,38 +77,39 @@ export class VoiceOutbox {
       for (const {key, message, ready, send} of kept.sort((a, b) => a.message.createdAt - b.message.createdAt)) {
         const conversation = message.intent?.session ?? message.session ?? message.owner;
         if (waitedFor.has(conversation)) continue;
-        if (ready) this.#start(key, send);
+        if (ready) this.#start(key, send, message.createdAt + NAME_WAIT_MS);
         if (!this.#done.has(key) && !this.#refused.has(key)) waitedFor.add(conversation);
       }
     });
   }
 
-  #start(key, send) {
+  #start(key, send, namedBy) {
     if (this.#closed || this.#busy.has(key) || this.#done.has(key) || this.#waits.get(key)?.timer) return;
     this.#busy.add(key);
     void send().then(outcome => {
       this.#busy.delete(key);
       if (outcome === "refused") this.#refused.add(key);
       if (outcome === "retry" || outcome === "refused") this.#wait(key);
+      else if (outcome === "unnamed") this.#wait(key, Math.max(0, namedBy - Date.now()));
       else {
         this.#waits.delete(key);
         if (outcome === "done") this.#done.add(key);
       }
-      if (outcome !== "retry") this.pump();
+      if (outcome !== "retry" && outcome !== "unnamed") this.pump();
     }, () => {
       this.#busy.delete(key);
       this.#wait(key);
     });
   }
 
-  #wait(key) {
+  #wait(key, atMostMs = RETRY_MAX_MS) {
     if (this.#closed) return;
     const wait = this.#waits.get(key) ?? {delayMs: RETRY_FIRST_MS / 2, timer: null};
     wait.delayMs = Math.min(wait.delayMs * 2, RETRY_MAX_MS);
     wait.timer = setTimeout(() => {
       wait.timer = null;
       this.pump();
-    }, wait.delayMs);
+    }, Math.min(wait.delayMs, atMostMs));
     this.#waits.set(key, wait);
   }
 
@@ -131,7 +132,7 @@ export class VoiceOutbox {
       return "done";
     }
     const destination = this.#destination(record);
-    if (!destination) return "retry";
+    if (!destination) return "unnamed";
     let intent;
     try {
       intent = await this.#store.prepareDelivery(id, destination);

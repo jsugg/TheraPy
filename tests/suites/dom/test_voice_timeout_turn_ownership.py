@@ -131,7 +131,7 @@ def test_voice_timeout_while_typed_is_in_flight(app: AppHarness, typed_first: bo
                       "afterTypedFailure": after_typed_failure})
     assert after_typed_failure == {
         "turn": {"state": "failed", "reason": "reply_unavailable"},
-        "copy": page.evaluate("() => I18n.t('turnNoReply')"),
+        "copy": "",
     }
     assert after_timer == {"turn": {"state": "answering", "reason": None}, "copy": ""}
     _expect_separate_failure(page)

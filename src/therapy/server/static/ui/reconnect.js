@@ -13,6 +13,10 @@
   // reached within seconds, and one that is down is asked at most every few.
   const DELAYS_MS = Object.freeze([500, 1000, 2000, 4000, 5000]);
 
+  // The pause before a message, or work on one, that the server would not do now is asked for
+  // again: it is there and has other work, so it is asked less often.
+  const MESSAGE_DELAYS_MS = Object.freeze([2000, 4000, 8000, 16000, 20000]);
+
   // Subtracted, never added, so no attempt ever lands later than its slot.
   const JITTER = 0.25;
 
@@ -58,9 +62,51 @@
     return tries >= TELL_AFTER_TRIES && elapsedMs >= TELL_AFTER_MS;
   }
 
-  function nextDelay() {
-    const base = DELAYS_MS[Math.min(attempts, DELAYS_MS.length - 1)];
+  function delayAfter(tries, delays = DELAYS_MS) {
+    const base = delays[Math.min(tries, delays.length - 1)];
     return Math.round(base * (1 - Math.random() * JITTER));
+  }
+
+  /* No server answered, or one that says "not now": making the request again can work.
+   * Any other refusal is an answer. */
+  function mayPass(error) {
+    if (error?.name === "AbortError" || error?.reported) return false;
+    return error?.status === undefined || error.status >= 500 || [408, 425, 429].includes(error.status);
+  }
+
+  /* The same rule for a request the page makes for itself: made again after the same pauses,
+   * while somebody can see the app, and told only once enough of them have failed. */
+  function patience(delays = DELAYS_MS) {
+    let since = 0;
+    let tries = 0;
+    let told = false;
+    let waiting = null;
+    const wait = (run, delay) => {
+      window.clearTimeout(waiting);
+      waiting = window.setTimeout(() => {
+        waiting = null;
+        if (held()) wait(run, DELAYS_MS.at(-1));
+        else run();
+      }, delay);
+    };
+    return {
+      // Arrange the next try. True the one time the failure is worth telling.
+      failed(run) {
+        if (since === 0) since = Date.now();
+        wait(run, delayAfter(tries, delays));
+        tries += 1;
+        if (told || !worthTelling(tries, Date.now() - since)) return false;
+        told = true;
+        return true;
+      },
+      stop() {
+        window.clearTimeout(waiting);
+        waiting = null;
+        since = 0;
+        tries = 0;
+        told = false;
+      },
+    };
   }
 
   function clearStall() {
@@ -106,7 +152,7 @@
     }
     if (timer !== null) return;
     if (startedAt !== 0) tellIfWorthIt();
-    arrange(run, nextDelay());
+    arrange(run, delayAfter(attempts));
   }
 
   // The server answered this attempt with "not yet": a try that failed, inside an
@@ -179,11 +225,15 @@
 
   window.Reconnect = {
     DELAYS_MS,
+    MESSAGE_DELAYS_MS,
     JITTER,
     TELL_AFTER_TRIES,
     TELL_AFTER_MS,
     STALL_MS,
     worthTelling,
+    mayPass,
+    delayAfter,
+    patience,
     get attempts() {
       return attempts;
     },

@@ -69,9 +69,6 @@ VOICE_MESSAGE_UNSUPPORTED_RATE = (
     "Voice message — that was recorded in a way I cannot play back. "
     "Could you try again?"
 )
-VOICE_MESSAGE_INCOMPLETE = (
-    "Voice message — only part of that reached me. Could you say it again?"
-)
 
 
 def _live(app: AppHarness) -> None:
@@ -302,28 +299,6 @@ def test_durable_acceptance_reconciles_an_undelivered_deadline_race(
     assert app.page.locator("[data-voice-undelivered]").count() == 0
     assert app.page.locator(".msg", has_text=VOICE_MESSAGE_TRANSCRIBING).count() == 1
     assert app.turn["state"] != "failed"
-
-
-def test_retryable_admission_keeps_pcm_and_exposes_the_storage_reason(
-    app: AppHarness,
-) -> None:
-    """A storage refusal is actionable without discarding the recording."""
-    turn_id = _capture_turn(app)
-
-    app.receive(
-        {
-            "type": "audio_turn_ack",
-            "turn_id": turn_id,
-            "status": "retryable",
-            "reason": "storage_full",
-        },
-    )
-
-    assert app.page.evaluate("(id) => audioTurnOutbox.has(id)", turn_id)
-    assert app.page.locator("[data-voice-storage-full]").count() == 1
-    retryable = app.page.locator("[data-voice-undelivered]")
-    assert retryable.count() == 1
-    assert retryable.locator("button", has_text="Try again").count() == 1
 
 
 def test_a_post_acceptance_outcome_replaces_the_placeholder_without_an_outbox(
@@ -1783,7 +1758,6 @@ def test_hidden_page_final_disconnect_reaches_server_with_peer_keepalive(
     [
         ("too_long", VOICE_MESSAGE_TOO_LONG, VOICE_MESSAGE_UNHEARD),
         ("unsupported_rate", VOICE_MESSAGE_UNSUPPORTED_RATE, VOICE_MESSAGE_UNHEARD),
-        ("incomplete", VOICE_MESSAGE_INCOMPLETE, VOICE_MESSAGE_UNHEARD),
     ],
 )
 def test_a_refused_turn_says_what_was_actually_wrong_with_it(

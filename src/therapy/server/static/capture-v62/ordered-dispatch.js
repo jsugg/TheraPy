@@ -54,7 +54,7 @@ function frame(row, phase, seq, pcm = null) {
 
 function record({id, owner, session, ordinal, onset, captureMode, live = false}) {
   return {id, owner, session: session ?? null, ordinal, onset, captureMode: validCaptureMode(captureMode), live,
-    intent: null, attempts: new Map(), attempted: false, replay: false, settled: false, finished: false};
+    intent: null, attempts: new Map(), attempted: false, replay: false, settled: false, finished: false, passed: false};
 }
 
 export class OrderedDispatch {
@@ -107,6 +107,7 @@ export class OrderedDispatch {
       row.intent = {...intent, pcm: intent.pcm.slice()};
       row.attempted = intent.attempted !== false;
       row.failed = intent.failed === true;
+      row.passed = intent.passed === true;
       row.recovered = true;
       row.replay = row.attempted && !intent.explicit && !intent.manualOnly;
       this.#rows.set(row.id, row);
@@ -310,19 +311,34 @@ export class OrderedDispatch {
     return true;
   }
 
+  // Nobody confirmed it in its time: it is sent again, and what was said after it no longer
+  // waits for it on this channel.
+  letOthersPass(id) {
+    const row = this.#rows.get(id);
+    if (!row?.intent || row.failed) return false;
+    row.passed = true;
+    this.#stopHolding(row);
+    this.pump();
+    return true;
+  }
+
+  #stopHolding(row) {
+    // A post still in flight keeps no hold on the channel past its turn's deadline.
+    if (row.posting) this.closeOpening(row.id);
+    const slot = this.#slot;
+    if (slot?.phase === "awaiting-empty" && slot.waitedFor === row.id) {
+      this.#expiredClosures.set(slot.row.id, slot.lease);
+      this.#slot = null;
+    }
+  }
+
   expire(id) {
     const row = this.#rows.get(id);
     if (!row?.intent || row.failed) return false;
     row.failed = true;
     row.replay = false;
     row.manualRequested = false;
-    // A post still in flight keeps no hold on the channel past its turn's deadline.
-    if (row.posting) this.closeOpening(id);
-    const slot = this.#slot;
-    if (slot?.phase === "awaiting-empty" && slot.waitedFor === id) {
-      this.#expiredClosures.set(slot.row.id, slot.lease);
-      this.#slot = null;
-    }
+    this.#stopHolding(row);
     this.#onState({type: "publication-failed", id, session: row.session, memoryOnly: row.intent.memoryOnly});
     this.pump();
     return true;
@@ -380,7 +396,8 @@ export class OrderedDispatch {
     if (row?.legacy) return false;
     if (!row) return false;
     const ended = row.attempts.get(lease)?.ended;
-    if (ended && reply.status === "rejected" && lease === this.#peer?.lease
+    // Only a part arrived: the page has all of it and sends it again.
+    if (ended && reply.status === "rejected" && reply.reason !== "incomplete" && lease === this.#peer?.lease
       && (!reply.session_id || reply.session_id === row.session)
       && ![...row.attempts].some(([otherLease, attempt]) => otherLease !== lease && attempt.ended)) {
       this.#settle(row, "rejected", reply.reason, reply.quiet === true);
@@ -446,7 +463,7 @@ export class OrderedDispatch {
   }
 
   #hasPrior(row) {
-    return [...this.#rows.values()].some(prior => prior.ordinal < row.ordinal && !prior.failed
+    return [...this.#rows.values()].some(prior => prior.ordinal < row.ordinal && !prior.failed && !prior.passed
       && !(row.legacy && prior.legacy)
       && (prior.session === row.session || prior.session === null && prior.owner === row.owner));
   }
@@ -596,7 +613,7 @@ export class OrderedDispatch {
         continue;
       }
       if (slot) {
-        if (slot.row.settled || slot.row.handedOver || replay && replay !== slot.row) {
+        if (slot.row.settled || slot.row.handedOver || replay && replay !== slot.row && !replay.passed) {
           if (this.#send(frame(slot.row, "end", 1), slot.lease)) {
             slot.phase = "awaiting-empty";
             slot.waitedFor = replay?.id;

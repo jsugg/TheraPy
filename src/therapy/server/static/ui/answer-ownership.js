@@ -396,6 +396,32 @@ let onVoiceIntakeAccepted = null;
 
 const voiceIntakeRevisionByTurn = new Map(); // Survives removal or rebuilding of the bubble.
 
+// A question the server could not answer, asked again by the page: its turn id -> { tries, told }.
+const replyRecoveries = new Map();
+
+// The newest question is asked again without a word, and the row that says it could not be
+// answered shows itself once that has failed enough. Older ones are left as they stand.
+function askReplyAgain(div, retry, questionId) {
+  const newest = [...chat.querySelectorAll(".msg.user[data-turn-id]")].at(-1);
+  if (Number(newest?.dataset.turnId) !== questionId || !retry.isConnected) return;
+  const recovery = replyRecoveries.get(questionId) ?? { tries: Reconnect.patience(Reconnect.MESSAGE_DELAYS_MS) };
+  replyRecoveries.set(questionId, recovery);
+  if (recovery.told) return;
+  div.hidden = true;
+  const again = () => {
+    const told = recovery.tries.failed(() => {
+      if (!retry.isConnected) return;
+      retry.click();
+      again();
+    });
+    if (!told) return;
+    recovery.told = true;
+    recovery.tries.stop();
+    div.hidden = false;
+  };
+  again();
+}
+
 function appendReplyRetry(div, role, turn) {
   if (role === "assistant" && Number.isSafeInteger(turn?.retry_user_turn_id)
       && Number.isSafeInteger(turn.id) && typeof turn.session_id === "string") {
@@ -411,6 +437,8 @@ function appendReplyRetry(div, role, turn) {
       }));
     });
     div.appendChild(retry);
+    // Once the rows drawn with it are in place.
+    queueMicrotask(() => askReplyAgain(div, retry, turn.retry_user_turn_id));
   }
 }
 
@@ -439,35 +467,43 @@ function removeVoiceRecovery(turnId) {
   chat.querySelector(`[data-voice-recovery="${CSS.escape(turnId)}"]`)?.remove();
 }
 
+// What the server could not do with a recording it still holds, and how often this page has
+// asked it again by itself: turn id -> { tries, revision, view }.
+const voiceRecoveries = new Map();
+
+function endVoiceRecovery(turnId) {
+  voiceRecoveries.get(turnId)?.tries.stop();
+  voiceRecoveries.delete(turnId);
+}
+
+/* The server gave up on processing a recording, or on the audio of its reply, and holds what it
+ * needs to do it again. The page asks it to, as the button would: the message keeps its dots, and
+ * a written reply stands by itself. The button and its words come once enough of that has failed. */
 function showVoiceRecovery(intake) {
   const { turn_id: turnId, session_id: sessionId, status, revision } = intake;
   if (openSessionId !== sessionId || !Number.isSafeInteger(revision)) return;
+  const view = conversationViewGeneration;
+  const recovery = voiceRecoveries.get(turnId) ?? { tries: Reconnect.patience(Reconnect.MESSAGE_DELAYS_MS) };
+  if (recovery.view === view && recovery.revision >= revision) return;
+  voiceRecoveries.set(turnId, Object.assign(recovery, { revision, view }));
   const selector = `[data-voice-recovery="${CSS.escape(turnId)}"]`;
-  const existing = chat.querySelector(selector);
-  if (existing && Number(existing.dataset.voiceRecoveryRevision) >= revision) return;
+  const place = document.createComment("voice recovery");
+  (chat.querySelector(selector) ?? pendingDurableAudioTurns.get(turnId)?.bubble
+    ?? audioTurnOutbox.get(turnId)?.pendingBubble)?.before(place);
   clearDurableVoiceNotice(turnId);
   if (audioTurnOutbox.has(turnId) || unsentAudioTurnDrafts.has(turnId)) {
     settleAcceptedAudioTurn(turnId, { keepFirstRender: true });
   }
   clearVoiceRetryAttempt(turnId);
-  existing?.remove();
+  chat.querySelector(selector)?.remove();
   chat.querySelector(`[data-voice-audio-failed="${CSS.escape(turnId)}"]`)?.remove();
-  const note = addMessage(status === "audio_failed" ? "assistant" : "user", I18n.t(
-    status === "audio_failed" ? "voiceAudioRetry" : "voiceRecordingRetry",
-  ), null);
-  note.dataset.voiceRecovery = turnId;
-  note.dataset.voiceRecoveryRevision = String(revision);
-  const retry = document.createElement("button");
-  retry.type = "button";
-  retry.className = "voice-unsent-send";
-  retry.textContent = I18n.t("tryAgainNow");
+  const audioOnly = status === "audio_failed";
+  let note = null;
   let needsReconciliation = false;
-  retry.addEventListener("click", async () => {
-    if (retry.disabled || openSessionId !== sessionId || !note.isConnected) return;
-    retry.disabled = true;
-    const view = conversationViewGeneration;
-    const ownsView = () => openSessionId === sessionId
-      && conversationViewGeneration === view && note.isConnected;
+  const ownsView = () => openSessionId === sessionId && conversationViewGeneration === view
+    && voiceRecoveries.get(turnId) === recovery && recovery.revision === revision;
+  const ask = async () => {
+    if (!ownsView()) return;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), DURABLE_VOICE_STATUS_TIMEOUT_MS);
     try {
@@ -495,27 +531,75 @@ function showVoiceRecovery(intake) {
         ));
         reconcileDurableVoiceIntakeHistory(detail.voice_intakes);
         const current = detail.voice_intakes.find((item) => item?.turn_id === turnId);
-        if (!current) note.remove();
+        if (!current) {
+          note?.remove();
+          endVoiceRecovery(turnId);
+        }
         // Only the same authoritative, retryable revision can make another POST safe.
         needsReconciliation = !(current?.revision === revision && current.retryable === true);
+        if (ownsView()) again();
         return;
       }
       // A successful retry moves the durable revision forward before its status read.
       observeVoiceIntakeRevision({ turn_id: turnId, session_id: sessionId, revision: revision + 1 });
-      setVoiceStatus(note, "voiceMessageStillProcessing");
+      if (note) setVoiceStatus(note, "voiceMessageStillProcessing");
       pendingDurableAudioTurns.set(turnId, {
         bubble: note, sessionId, manualRetry: true, pendingSince: firstRenderOf(turnId) ?? performance.now(),
         processingReportedAt: performance.now(), statusTimer: null,
       });
       void refreshDurableVoiceStatus(turnId);
     } catch (_) {
-      // A conflicted revision keeps reading on later clicks, even if this read failed.
+      // A conflicted revision keeps reading on later tries, even if this read failed.
+      if (ownsView()) again();
     } finally {
       clearTimeout(timer);
-      if (ownsView()) retry.disabled = false;
     }
-  });
-  note.appendChild(retry);
+  };
+  const tell = () => {
+    recovery.tries.stop();
+    recovery.told = true;
+    place.remove();
+    note?.before(place);
+    note?.remove();
+    note = addMessage(audioOnly ? "assistant" : "user", I18n.t(
+      audioOnly ? "voiceAudioRetry" : "voiceRecordingRetry",
+    ), null);
+    note.dataset.voiceRecovery = turnId;
+    note.dataset.voiceRecoveryRevision = String(revision);
+    if (place.isConnected) place.replaceWith(note);
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "voice-unsent-send";
+    retry.textContent = I18n.t("tryAgainNow");
+    retry.addEventListener("click", () => {
+      if (retry.disabled || !ownsView() || !note.isConnected) return;
+      retry.disabled = true;
+      // The owner asked: a new wait, with its own patience.
+      recovery.told = false;
+      setVoiceStatus(note, "voiceMessageStillProcessing");
+      void ask();
+    });
+    note.appendChild(retry);
+  };
+  // Told once, the button is the way on: the server has failed at this many times over.
+  const again = () => {
+    if (!recovery.told && recovery.tries.failed(() => { void ask(); })) tell();
+  };
+  if (recovery.told) {
+    tell();
+    return;
+  }
+  if (!audioOnly) {
+    note = addMessage("user", I18n.t("voiceMessageStillProcessing"), null);
+    setVoiceStatus(note, "voiceMessageStillProcessing");
+    note.dataset.voiceRecovery = turnId;
+    note.dataset.voiceRecoveryRevision = String(revision);
+    note.dataset.voicePending = "true";
+    note.dataset.voiceProcessing = "true";
+    if (place.isConnected) place.replaceWith(note);
+  }
+  place.remove();
+  again();
 }
 
 function reconcileCanonicalVoiceTurns(turns) {
@@ -762,6 +846,7 @@ function reconcileDurableVoiceIntakeHistory(intakes) {
       clearVoiceRetryAttempt(turnId);
     }
     removeVoiceRecovery(turnId);
+    if (status !== "processing") endVoiceRecovery(turnId);
     // The stored message, or the live one whose words already arrived ahead of
     // its stored id: a snapshot taken before the words must not stand a
     // placeholder beside them.
@@ -1009,7 +1094,9 @@ function handleDurableAssistantMessage(msg, dataChannel) {
   }
   if (msg.type === "retry_reply_status" && msg.session_id === openSessionId
       && Number.isSafeInteger(msg.failed_turn_id)) {
-    chat.querySelector(`[data-retry-reply="${msg.failed_turn_id}"]`)?.remove();
+    const retry = chat.querySelector(`[data-retry-reply="${msg.failed_turn_id}"]`);
+    if (retry && msg.status === "accepted") retry.closest(".msg").hidden = true;
+    retry?.remove();
   }
   if (msg.type === "transcript" && msg.role === "user" && msg.text) {
     window.Sessions?.openingTurn(msg.session_id || openSessionId, msg.text);
@@ -1180,6 +1267,7 @@ async function loadOlderTranscript() {
     && page.account === window.TherapyAccountGate?.accountId
     && (!window.TherapyAccountGate?.ownerGeneration || page.generation === window.TherapyAccountGate.ownerGeneration);
   if (!current()) return;
+  page.patience ??= Reconnect.patience();
   page.loading = true;
   try {
     const detail = await fetchTranscriptTail(`/api/sessions/${encodeURIComponent(page.sessionId)}?before=${page.before}`,
@@ -1196,10 +1284,11 @@ async function loadOlderTranscript() {
       page.before = detail.older_before;
     } else olderTranscriptPage = null;
     returnToReadingPlace(place);
+    page.patience.stop();
   } catch (error) {
-    if (current() && error.name !== "AbortError") {
-      Toast.show({ message: I18n.t("connectionFailed"), duration: 4000 });
-    }
+    if (!current() || error.name === "AbortError") return;
+    const told = !Reconnect.mayPass(error) || page.patience.failed(() => { void loadOlderTranscript(); });
+    if (told) Toast.show({ message: I18n.t("connectionFailed"), duration: 4000, noticeKey: "connection-failed" });
   } finally {
     page.loading = false;
   }

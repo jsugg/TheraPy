@@ -1,4 +1,4 @@
-"""A terminal Retry sends one fenced request for the recording retained by main."""
+"""Told in the end, Retry sends one fenced request for the recording retained by main."""
 
 import pytest
 
@@ -25,6 +25,7 @@ def test_retry_sends_my_kept_recording_for_processing_again(
             session_id: 'test-session', status: 'processing', revision: 5, ordinal: 1}]};
         api = async (path, options) => {
             if (options?.method !== 'POST') return window.__reading;
+            if (!window.__serving) throw Object.assign(new Error('away'), {status: 503});
             window.__retryPosts.push([path, JSON.parse(options.body)]);
             return await new Promise((resolve) => { window.__retryAccepted = resolve; });
         };
@@ -34,8 +35,10 @@ def test_retry_sends_my_kept_recording_for_processing_again(
         reconcileDurableVoiceIntakeHistory([{turn_id: 'recording',
             session_id: 'test-session', status, revision: 4, ordinal: 1, retryable: true}]);
     }""", [locale, status])
+    app.let_attempts_run(180)
+    app.page.evaluate("() => { window.__serving = true; }")
     note = app.page.locator('[data-voice-recovery="recording"]')
-    # Window: the failed revision's render through two clicks while its POST is held.
+    # Window: the button's render through two clicks while its POST is held.
     # RED: no genuine Retry button, untranslated copy, or a second request for U.
     assert note.count() == 1, "the retained failure has no recovery control"
     assert copy in (note.text_content() or "")

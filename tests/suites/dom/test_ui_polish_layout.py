@@ -1428,8 +1428,7 @@ def test_a_disabled_mic_does_not_look_ready(app: AppHarness) -> None:
         "() => getComputedStyle(document.getElementById('mic')).boxShadow"
     )
     app.start_conversation()
-    app.drive("failed")
-    app.exhaust_recovery()
+    app.go_offline()
     assert app.mic_disabled
     app.page.wait_for_timeout(600)
     off = app.page.evaluate(
