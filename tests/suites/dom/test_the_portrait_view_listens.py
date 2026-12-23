@@ -289,6 +289,19 @@ def test_the_view_does_not_say_it_listens_while_the_browser_still_asks(app: AppH
     expect(page.locator("#focus-avatar-frame")).to_have_attribute("data-presence", "connecting")
 
 
+def test_the_view_says_speaking_only_when_the_server_does(app: AppHarness) -> None:
+    """The live sound element plays from the moment it is connected, silence included."""
+    page = app.page
+    _open(app)
+    _connect(app)
+    page.evaluate("() => document.getElementById('bot-audio').dispatchEvent(new Event('playing'))")
+    expect(page.locator("#presence")).to_have_attribute("data-presence", "speaking")
+    expect(page.locator("#focus-presence")).to_have_text(cast("str", page.evaluate("() => I18n.t('presenceListening')")))
+
+    app.receive({"type": "presence", "state": "speaking"})
+    expect(page.locator("#focus-presence")).to_have_text(cast("str", page.evaluate("() => I18n.t('presenceSpeaking')")))
+
+
 def test_the_view_listens_again_after_an_unlock(app: AppHarness) -> None:
     _open(app)
     _hands_free(app, True)
