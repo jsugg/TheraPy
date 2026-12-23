@@ -80,6 +80,8 @@ def _film(
     page.route("**/api/auth/me", lambda route: held.append(route))
     page.goto(origin.url + "?launch=installed", wait_until="commit")
     page.wait_for_timeout(check_takes)
+    while not held:
+        page.wait_for_timeout(50)
     origin.locked = True
     answered = time.time() * 1000
     held[0].fulfill(json=origin.api("GET", "/api/auth/me"))

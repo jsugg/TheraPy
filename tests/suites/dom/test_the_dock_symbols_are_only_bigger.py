@@ -1,6 +1,7 @@
 """The two side symbols cover twice the area, drawn with the same line, in the same colour."""
 
 import io
+import math
 from typing import cast
 
 import pytest
@@ -23,19 +24,23 @@ PRESSED = (182, 224, 216)
 Rgb = tuple[int, int, int]
 
 
-def _symbol(page: Page, selector: str, colour: Rgb) -> tuple[list[list[float]], Rgb]:
-    """How much of each picture point the drawing covers, and the colour where it covers all of it."""
+def _symbol(page: Page, selector: str, colour: Rgb) -> tuple[list[list[float]], Rgb, tuple[float, float]]:
+    """How much of each picture point the drawing covers, the colour where it covers all of it,
+    and the button's middle in the picture."""
     box = page.locator(selector).bounding_box()
     assert box is not None
+    # In whole pixels: WebKit widens any other cut.
+    left, top = math.floor(box["x"]) - MARGIN, math.floor(box["y"]) - MARGIN
     picture = Image.open(io.BytesIO(page.screenshot(clip={
-        "x": box["x"] - MARGIN, "y": box["y"] - MARGIN,
-        "width": box["width"] + 2 * MARGIN, "height": box["height"] + 2 * MARGIN,
+        "x": left, "y": top,
+        "width": math.ceil(box["width"]) + 2 * MARGIN, "height": math.ceil(box["height"]) + 2 * MARGIN,
     }))).convert("RGB")
     width, height = picture.size
     points = cast("list[Rgb]", [picture.getpixel((x, y)) for y in range(height) for x in range(width)])
     ground = points[0]
     cover = [(point[1] - ground[1]) / (colour[1] - ground[1]) for point in points]
-    return [cover[row * width:(row + 1) * width] for row in range(height)], max(points, key=lambda point: point[1])
+    return [cover[row * width:(row + 1) * width] for row in range(height)], max(points, key=lambda point: point[1]), (
+        (box["x"] + box["width"] / 2 - left) * SCALE, (box["y"] + box["height"] / 2 - top) * SCALE)
 
 
 @pytest.mark.parametrize("text", [100, 150, 200])
@@ -46,7 +51,7 @@ def test_a_symbol_has_twice_the_area_and_the_same_line(dom_browser: Browser, wid
     page.add_style_tag(content=f"html {{ font-size: {text}% }} .dock .aux {{ box-shadow: none !important }}")
     page.wait_for_timeout(300)
     for selector, was in WAS.items():
-        cover, colour = _symbol(page, selector, COLOUR)
+        cover, colour, middles = _symbol(page, selector, COLOUR)
         rows = [y for y, row in enumerate(cover) if max(row) > 0.5]
         columns = [x for x in range(len(cover[0])) if max(row[x] for row in cover) > 0.5]
         size = [(max(edge) - min(edge) + 1) / SCALE for edge in (columns, rows)]
@@ -62,8 +67,9 @@ def test_a_symbol_has_twice_the_area_and_the_same_line(dom_browser: Browser, wid
         assert abs(line / SCALE - LINE * text / 100) <= 0.12, f"{selector}: line {line / SCALE:.2f} px"
         assert all(abs(a - b) <= 2 for a, b in zip(colour, COLOUR, strict=True)), (selector, colour)
 
-        for edge, length in ((columns, len(cover[0])), (rows, len(cover))):
-            assert abs(min(edge) + max(edge) + 1 - length) / 2 / SCALE <= 0.5, f"{selector} is off centre"
+        for edge, centre in zip((columns, rows), middles, strict=True):
+            off = ((min(edge) + max(edge) + 1) / 2 - centre) / SCALE
+            assert abs(off) <= 0.5, f"{selector} is {off:.2f} px off centre"
 
 
 @pytest.mark.parametrize("width", [320, 390, 414, 1280])
@@ -72,5 +78,5 @@ def test_hands_free_keeps_its_colour_when_on(dom_browser: Browser, width: int) -
     page.add_style_tag(content=".dock .aux { box-shadow: none !important }")
     page.locator("#hands-free").evaluate("el => { el.ariaPressed = 'true'; el.setAttribute('aria-pressed', 'true'); }")
     page.wait_for_timeout(300)
-    _, colour = _symbol(page, "#hands-free", PRESSED)
+    _, colour, _ = _symbol(page, "#hands-free", PRESSED)
     assert all(abs(a - b) <= 2 for a, b in zip(colour, PRESSED, strict=True)), colour
