@@ -42,6 +42,11 @@ In review, ask of every guard whose option it is, and move the person as well as
 
 The repair of "A sound in the room became the person's words" refused every hands-free recording 24 dB below the person's own latest ones. Somebody who spoke normally and then whispered or turned away lost those words, and nothing told them. The tests of that repair only had whispers from the first word and voices that faded step by step. In `test_sound_from_the_room_is_not_a_message.py` say two normal messages and then whisper: the words appear and are answered. When the recogniser is unsure of a faint recording nothing is answered and the microphone says so. In review, for every recording a rule refuses, ask who else could have made it and what they see.
 
+## 2026-12-22: Fingerprint and face were kept per account, not per device
+
+With Face ID set up on the phone, a computer showed "Unlock with fingerprint or face" although nothing was registered there. Whoever chose a PIN was never offered the reader again, and no menu entry could turn it on or off. In the installed app, signing in again led straight back to the lock, so an account without a PIN never got in on a second device. Every test used one browser as the whole account. In `test_device_unlock.py` a phone and a computer are two browser contexts on one account against the real server: each registers, asks, turns off and changes its mind alone. Repeat with no reader, a refused request, a registration deleted on the device or lost from the page, a second window, an unfocused page, and the keyboard alone. In review, open the account on a device that has never seen it, and count what still works there after every "off", "not now" and deletion.
+
+Synced passkeys reach the other devices of the same person, and an authenticator keeps one per user handle. Registering an existing one fails with the same error as a cancelled request in an installed iPhone app. Each device therefore registers under a handle of its own, and no error is read as "already set up".
 ## 2026-12-22: "Thanks" changed the language of the conversation
 ## 2026-12-23: An installed app opened with no styles after a deploy
 
@@ -101,7 +106,7 @@ A press made before the microphone was open again waited for it and was discarde
 
 ## 2026-12-22 — The browser offered saved passwords for the PIN
 
-The PIN was typed into a password field. Chrome on Android covered the lock screen with "Use saved password?" and asked to save the PIN after every unlock; `autocomplete="off"` does not stop it. `test_the_pin_is_not_offered_to_password_managers.py` allows no password field on the lock screen and checks that the digits stay hidden. In review, unlock on an Android phone that has saved passwords. The first fix also took the password field from iPhones, where Face ID fills in a saved PIN through it, so the PIN had to be typed again; `test_an_iphone_can_still_fill_in_a_saved_pin_with_face_id` keeps it there.
+The PIN was typed into a password field. Chrome on Android covered the lock screen with "Use saved password?" and asked to save the PIN after every unlock; `autocomplete="off"` does not stop it. `test_the_pin_is_not_offered_to_password_managers.py` allows no password field on the lock screen and checks that the digits stay hidden. In review, unlock on an Android phone that has saved passwords. An exception for iPhones then let iOS fill in a saved PIN after Face ID, which was taken for the app's own Face ID while the app had none. No device has a password field now, and the test reads the lock and the first offer in three browsers.
 
 ## 2026-12-22 — The microphone stayed dead after leaving the app on an iPhone
 

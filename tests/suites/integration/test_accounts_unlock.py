@@ -13,7 +13,7 @@ import pytest
 
 from tests.suites.integration import test_accounts_api
 from tests.suites.integration.test_accounts_api import Accounts
-from tests.utils.fake_passkey import FakePasskey
+from tests.utils.fake_passkey import FakePasskey, b64url
 from tests.utils.type_contracts import HttpTestClient
 from therapy.accounts.catalog import PIN_TRIES, PIN_WAIT_SECONDS, Catalog, catalog_for
 from therapy.accounts.middleware import SESSION_COOKIE
@@ -197,6 +197,74 @@ def test_the_unlock_options_name_only_the_accounts_own_credentials(
     assert options["allow"][0] == mine.register("x")["credential_id"]
 
 
+def _id(device: FakePasskey) -> str:
+    return b64url(device.credential_id)
+
+
+def test_each_device_registers_its_own_credential_and_never_replaces_another(
+    accounts: Accounts,
+) -> None:
+    """An authenticator keeps one passkey per user handle, and a synced one reaches the other devices."""
+    options = [accounts.member.post("/api/auth/passkeys/options").json() for _ in range(2)]
+
+    assert options[0]["user_id"] != options[1]["user_id"]
+    assert all(option["exclude"] == [] for option in options)
+
+
+def test_a_sign_in_names_the_registrations_of_its_account(accounts: Accounts) -> None:
+    _register(accounts.owner, _device())
+    phone, computer = _device(), _device()
+    _register(accounts.member, phone)
+    _register(accounts.member, computer)
+
+    assert accounts.member.get("/api/auth/me").json()["passkey_ids"] == [_id(phone), _id(computer)]
+    accounts.member.post("/api/auth/lock")
+    back = accounts.member.post("/api/auth/presence", json={"visible": True}).json()
+    assert (back["passkeys"], back["passkey_ids"]) == (2, [_id(phone), _id(computer)])
+
+
+def test_turning_one_device_off_leaves_the_other_working(accounts: Accounts) -> None:
+    phone, computer = _device(), _device()
+    _register(accounts.member, phone)
+    _register(accounts.member, computer)
+    accounts.member.put("/api/auth/pin", json={"pin": "2468"})
+
+    removed = accounts.member.delete(f"/api/auth/passkeys/{_id(phone)}")
+
+    assert (removed.status_code, removed.json()) == (200, {"passkeys": 1})
+    accounts.member.post("/api/auth/lock")
+    assert _unlock(accounts.member, phone) == 400
+    assert accounts.member.get("/api/sessions").status_code == 423
+    assert _unlock(accounts.member, computer) == 200
+
+
+def test_without_a_pin_a_registration_stays_until_a_pin_is_set(accounts: Accounts) -> None:
+    device = _device()
+    _register(accounts.member, device)
+
+    refused = accounts.member.delete(f"/api/auth/passkeys/{_id(device)}")
+
+    assert (refused.status_code, refused.json()) == (409, {"detail": "no_pin"})
+    assert accounts.member.get("/api/auth/me").json()["passkeys"] == 1
+    accounts.member.put("/api/auth/pin", json={"pin": "2468"})
+    assert accounts.member.delete(f"/api/auth/passkeys/{_id(device)}").status_code == 200
+    assert accounts.member.get("/api/auth/me").json()["passkey_ids"] == []
+
+
+def test_a_locked_sign_in_or_another_account_removes_no_registration(accounts: Accounts) -> None:
+    device = _device()
+    _register(accounts.member, device)
+    accounts.member.put("/api/auth/pin", json={"pin": "2468"})
+    accounts.owner.put("/api/auth/pin", json={"pin": "1357"})
+
+    assert accounts.owner.delete(f"/api/auth/passkeys/{_id(device)}").status_code == 404
+    assert accounts.member.delete("/api/auth/passkeys/!").status_code == 404
+    assert accounts.anonymous.delete(f"/api/auth/passkeys/{_id(device)}").status_code == 401
+    accounts.member.post("/api/auth/lock")
+    assert accounts.member.delete(f"/api/auth/passkeys/{_id(device)}").status_code == 423
+    assert accounts.member.get("/api/auth/me").json()["passkeys"] == 1
+
+
 def test_an_app_left_in_the_background_locks_even_if_its_requests_go_on(
     accounts: Accounts, clock: Clock
 ) -> None:
@@ -354,6 +422,7 @@ def _refused_a_change(browser: HttpTestClient) -> None:
         ("PUT", "/api/auth/pin", {"pin": "1357"}),
         ("POST", "/api/auth/passkeys/options", None),
         ("POST", "/api/auth/passkeys", _device().register("challenge")),
+        ("DELETE", f"/api/auth/passkeys/{_id(_device())}", None),
     ):
         refused = browser.request(method, path, json=body)
         assert (refused.status_code, refused.json()) == (

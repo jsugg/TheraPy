@@ -17,7 +17,7 @@ from typing import cast
 import pytest
 from playwright.sync_api import Page, Route, expect
 
-from tests.suites.dom.harness import HERE, ORIGIN, AppHarness
+from tests.suites.dom.harness import HERE, ORIGIN, AppHarness, registered_here
 from tests.utils.type_contracts import CdpCommands
 
 pytestmark = pytest.mark.dom
@@ -35,6 +35,8 @@ STATIC = HERE.parents[2] / "src" / "therapy" / "server" / "static"
 
 def _gate(page: Page, me: dict[str, object], width: int, status: int = 200) -> None:
     page.set_viewport_size({"width": width, "height": 800})
+    if me.get("passkeys"):
+        registered_here(page)
 
     def auth(route: Route) -> None:
         route.fulfill(

@@ -10,7 +10,7 @@ import json
 import pytest
 from playwright.sync_api import Page, Route
 
-from tests.suites.dom.harness import ORIGIN
+from tests.suites.dom.harness import ORIGIN, registered_here
 
 pytestmark = pytest.mark.dom
 
@@ -101,6 +101,7 @@ def _assert_keyboard_ring(page: Page, sel: str) -> None:
 
 def _gate(page: Page, width: int) -> None:
     page.set_viewport_size({"width": width, "height": 800})
+    registered_here(page)
 
     def auth(route: Route) -> None:
         route.fulfill(status=200, content_type="application/json", body=json.dumps(_LOCKED))

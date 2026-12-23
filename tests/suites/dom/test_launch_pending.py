@@ -6,7 +6,7 @@ from PIL import Image, ImageStat
 from playwright.sync_api import Page, Route, expect
 
 from tests.suites.dom.conftest import STATIC
-from tests.suites.dom.harness import ORIGIN
+from tests.suites.dom.harness import ORIGIN, registered_here
 from tests.suites.dom.test_holiday_portraits import dom_browser as dom_browser
 
 pytestmark = pytest.mark.dom
@@ -209,6 +209,8 @@ def test_installed_launch_requires_unlock_even_with_a_recent_session(static_page
     """)
     unlocked = {"mode": "required", "account_id": "qa", "signed_in": True, "recently_unlocked": True,
                 "pin_set": method != "passkey", "passkeys": int(method == "passkey"), "locked": False}
+    if method == "passkey":
+        registered_here(page, "qa")
     page.route("**/api/auth/me", lambda route: route.fulfill(json=unlocked))
     held: list[Route] = []
     page.route("**/api/auth/lock", lambda route: held.append(route))

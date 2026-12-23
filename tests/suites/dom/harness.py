@@ -28,8 +28,8 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from playwright.sync_api import BrowserContext, Page, Route
 from playwright.sync_api import Error as PlaywrightError
-from playwright.sync_api import Page, Route
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 HERE = Path(__file__).resolve().parent
@@ -76,6 +76,14 @@ _RECOVERY = """() => ({
     state: Transport.state, facts: Transport.facts, attempts: Reconnect.attempts,
     recovering: Reconnect.recovering, attempt: connectionAttempt?.stage ?? null,
 })"""
+
+
+def registered_here(target: Page | BrowserContext, account_id: str = "") -> None:
+    """A device that already unlocks with its own fingerprint or face registration."""
+    target.add_init_script(
+        "try { localStorage.setItem('therapy.lock.device.' + "
+        + json.dumps(account_id) + ", 'cmVnaXN0ZXJlZC1oZXJl'); } catch (_) { /* no storage here */ }"
+    )
 
 
 def as_replayed(messages: list[dict[str, object]]) -> list[dict[str, object]]:
