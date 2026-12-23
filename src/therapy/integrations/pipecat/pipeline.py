@@ -23918,11 +23918,15 @@ async def run_bot(
         held; a departing conversation takes no new recording, so it waits for none."""
         if not _in_unattended_parts(generation):
             return False
-        return await run_in_thread(
-            WorkloadClass.REALTIME, store.hands_free_message_goes_on,
-            session_id, _turns_of(generation), claimant=intake_claimant,
-            pause_s=USER_FLOOR_TTL_S if recovering else 0.0,
-        )
+        try:
+            return await run_in_thread(
+                WorkloadClass.REALTIME, store.hands_free_message_goes_on,
+                session_id, _turns_of(generation), claimant=intake_claimant,
+                pause_s=USER_FLOOR_TTL_S if recovering else 0.0,
+            )
+        except (OSError, sqlite3.Error):
+            # Asked again at the next look, for as long as the reply's own hold lasts.
+            return True
 
     def _held_for_the_floor_now(client_turn_id: str) -> bool:
         held = floor_hold.held
