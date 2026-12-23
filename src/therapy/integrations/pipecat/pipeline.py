@@ -369,6 +369,7 @@ from therapy.memory.store import (
     VoiceIntakeRecord,
     VoiceReplyRecovery,
     VoiceReplyWriteResult,
+    recovering_under_lease,
     resume_window_secs,
     track_display_delivery,
 )
@@ -8400,11 +8401,17 @@ def _provider_request(
     return request
 
 
-class _PendingClaimOptions(TypedDict, total=False):
+class _JoiningClaimOptions(TypedDict, total=False):
+    """Which open requests a claimed recording may join."""
+
+    allow_behind_claims: Mapping[str, str]
+    same_message: bool
+
+
+class _PendingClaimOptions(_JoiningClaimOptions, total=False):
     """What the scheduler asks of a pending-recording claim beyond its session."""
 
     capture_generation: bool
-    allow_behind_claims: Mapping[str, str]
 
 
 #: A finished reply let go of by the floor's hold: recorded as it is, never held again.
@@ -8450,8 +8457,13 @@ class FloorHoldPark:
     nothing comes of what they go on to say. A request after it takes it over, and
     one reply answers both."""
 
-    def __init__(self, *, now: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self, *, now: Callable[[], float] = time.monotonic, capped: bool = True,
+    ) -> None:
         self._now = now
+        #: Whether a chain is cut at its caps: with everything already stored, the
+        #: caller bounds the wait and cutting would only split the message.
+        self._capped = capped
         self._snapshots: dict[int, _ReplyRequestFrame] = {}
         self._held: _HeldReply | None = None
         #: The owner went on speaking: a held reply's words are withdrawn.
@@ -8480,7 +8492,8 @@ class FloorHoldPark:
     def chain_expired(self) -> bool:
         """The chain has waited as long as one may: its reply goes ahead."""
         return (
-            self._chain_started is not None
+            self._capped
+            and self._chain_started is not None
             and self._now() - self._chain_started >= FLOOR_HOLD_CHAIN_CAP_S
         )
 
@@ -8488,7 +8501,9 @@ class FloorHoldPark:
         """Whether `generation` may be held: the one held, or one more in the chain."""
         if self._held is not None and self._held.generation == generation:
             return True
-        return not self.chain_expired() and self._pieces < FLOOR_HOLD_CHAIN_CAP_PIECES
+        return not self._capped or (
+            not self.chain_expired() and self._pieces < FLOOR_HOLD_CHAIN_CAP_PIECES
+        )
 
     def hold(self, generation: int, staged: _StagedReply | None = None) -> _HeldReply:
         """Hold `generation`, its finished words too if `staged`."""
@@ -20640,6 +20655,14 @@ async def run_bot(
     store, user_model = await load_off_the_event_loop(
         lambda: (_memory_store_for(data_dir), _user_model_for(data_dir))
     )
+    if recovering and resume_session_id is not None:
+        # A live conversation commits a newer lease: what it is told is its own.
+        start_lease = await run_in_thread(
+            WorkloadClass.REALTIME, store.session_lease, resume_session_id,
+        )
+        _pipeline_start.get().resources.enter_context(
+            recovering_under_lease(resume_session_id, start_lease)
+        )
     policy_account_id = account_id
     if extensions.worker_policies() or os.environ.get(HANDS_FREE_STREAMING_ACCOUNTS_ENV):
         policy_account_id = await run_in_thread(
@@ -21182,6 +21205,7 @@ async def run_bot(
                 _HELD_TURN_RATE,
                 persona=intake_persona,
                 lease_g=start.lease_g if intake_session_id == session_id else 0,
+                capture_mode=capture_modes.get(client_turn_id),
                 **({"capture_generation": True} if emotion_readings is not None else {}),
             )
             if intake.session_id == session_id and not session_persisted:
@@ -23889,7 +23913,7 @@ async def run_bot(
     #: waits for them (owner decision 2026-12-10: what they say in pieces is answered
     #: once, as one).
     user_floor = UserFloorLease()
-    floor_hold = FloorHoldPark()
+    floor_hold = FloorHoldPark(capped=not recovering)
     floor_watch: asyncio.Task[None] | None = None
     floor_wakeup = asyncio.Event()
     #: Typed messages on their way to their request, which takes a held reply over:
@@ -23897,6 +23921,8 @@ async def run_bot(
     typed_turns_coming: deque[float] = deque()
     #: Recordings a reply recorded here answers: none of them is still coming.
     answered_here: set[str] = set()
+    #: Recordings claimed here that were captured hands-free, as the store has them.
+    hands_free_recordings: set[str] = set()
     #: The order this pipeline first heard of each recording in.
     turn_order: dict[str, int] = {}
     turn_orders = itertools.count(1)
@@ -23914,8 +23940,8 @@ async def run_bot(
 
     def _may_hold(generation: int) -> bool:
         """Whether a reply may wait for the floor: an ordinary request, not a return's
-        courtesy, a deadline's note, or a recovered turn's, whose words reach the shared
-        context only with its own request."""
+        courtesy, a deadline's note, or, outside a recovery job, a recovered turn's, whose
+        words reach the shared context only with its own request."""
         obligation = reply_ledger.obligation(generation)
         snapshot = floor_hold.snapshot(generation)
         return (
@@ -23925,7 +23951,7 @@ async def run_bot(
             and (
                 snapshot is None
                 or (
-                    snapshot.recognized_input is None
+                    (recovering or snapshot.recognized_input is None)
                     and snapshot.metadata.get(_FLOOR_LET_GO) is not True
                 )
             )
@@ -23977,6 +24003,25 @@ async def run_bot(
             typed_turns_coming.popleft()
         return bool(coming) or (typed and bool(typed_turns_coming))
 
+    def _in_unattended_parts(generation: int | None) -> bool:
+        """Whether `generation` answers a hands-free message nobody is here to finish: its
+        page is gone, so the store says what more of it there is, not the floor."""
+        return _is_departing() and any(
+            turn_id in hands_free_recordings for turn_id in _turns_of(generation)
+        )
+
+    async def _the_message_goes_on(generation: int) -> bool:
+        """Whether more of the unattended message `generation` answers is to be answered
+        with it. A recovery job waits for a next part as long as a floor nobody renews is
+        held; a departing conversation takes no new recording, so it waits for none."""
+        if not _in_unattended_parts(generation):
+            return False
+        return await run_in_thread(
+            WorkloadClass.REALTIME, store.hands_free_message_goes_on,
+            session_id, _turns_of(generation), claimant=intake_claimant,
+            pause_s=USER_FLOOR_TTL_S if recovering else 0.0,
+        )
+
     def _held_for_the_floor_now(client_turn_id: str) -> bool:
         held = floor_hold.held
         return (
@@ -23990,8 +24035,8 @@ async def run_bot(
             typed_turns_coming.popleft()
         _watch_the_floor()
 
-    def _hold_a_request_for_the_floor(_generation: int) -> bool:
-        return user_floor.holds
+    def _hold_a_request_for_the_floor(generation: int) -> bool:
+        return user_floor.holds or _in_unattended_parts(generation)
 
     def _held_for_the_floor(generation: int) -> None:
         """`generation` waits for the floor: its request's hold counts from now, and the
@@ -24000,6 +24045,8 @@ async def run_bot(
             "request", subjects=(("reply", generation),), for_s=_REQUEST_HOLD_S
         )
         _watch_the_floor()
+        if _in_unattended_parts(generation):
+            intake_scheduler_wakeup.set()
 
     def _hold_for_the_floor(generation: int, staged: _StagedReply) -> bool:
         """A finished reply waits, unrecorded, while the owner holds the floor: its words
@@ -24010,7 +24057,9 @@ async def run_bot(
             or (held is not None and held.generation != generation)
             or not _may_hold(generation)
             or not floor_hold.may_hold(generation)
-            or not (user_floor.holds or floor_hold.continuing)
+            or not (
+                user_floor.holds or floor_hold.continuing or _in_unattended_parts(generation)
+            )
         ):
             return False
         floor_hold.hold(generation, staged)
@@ -24039,14 +24088,17 @@ async def run_bot(
                 elif floor_hold.held is not None and not floor_hold.continuing:
                     floor_hold.go_on()
             held = floor_hold.held
+            goes_on = held is not None and await _the_message_goes_on(held.generation)
             if (
                 held is not None
+                and floor_hold.held is held
                 and not foreground_reply_finalizer.reply_in_flight
                 and not bot_text_relay.reply_in_flight
                 and (
                     floor_hold.chain_expired()
                     or not (
                         user_floor.holds
+                        or goes_on
                         or _a_later_turn_is_coming(held.generation, typed=True)
                     )
                 )
@@ -26487,6 +26539,17 @@ async def run_bot(
                 return None
             return recovery
 
+    def _joining_open_requests() -> _JoiningClaimOptions:
+        """A recording behind one this pipeline's open request still holds joins that
+        request's reply (owner decision 2026-12-10); in a recovery job, only a further
+        part of the same hands-free message does."""
+        behind = {
+            turn_id: claim
+            for turn_id, claim in reply_ledger.held_by_requests()
+            if intake_claims.get(turn_id) == claim
+        }
+        return {"allow_behind_claims": behind, "same_message": recovering} if behind else {}
+
     async def _queue_pending_voice_intakes() -> None:
         """Claim one byte-bounded durable intake batch in session order.
 
@@ -26665,7 +26728,7 @@ async def run_bot(
                 return
         if (
             not revoicing_intake_ids
-            and not _a_reply_holds_claims()
+            and (not _a_reply_holds_claims() or (recovering and floor_hold.held is not None))
             and not bot_text_relay.reply_in_flight
         ):
             if not _still_claimed(claimed_recognition):
@@ -26675,12 +26738,17 @@ async def run_bot(
                     session_id,
                     claimant=intake_claimant,
                     excluding=_turns_held_here(),
+                    **_joining_open_requests(),
                 )
                 if recognized:
                     intake = recognized[0]
                     if intake.claim_token is None:
                         raise RuntimeError("recognized voice intake lacks ownership")
                     claimed_recognition = intake
+                    if recovering:
+                        _heard_of(intake.client_turn_id)
+                    if intake.hands_free:
+                        hands_free_recordings.add(intake.client_turn_id)
                     _claimed({intake.client_turn_id: intake.claim_token})
                     claim_holds.hold(
                         ("turn", intake.client_turn_id),
@@ -26734,18 +26802,9 @@ async def run_bot(
                 and not await bot_text_relay.called_off_reservation_settled()
             ):
                 return
-            # A recording behind one this pipeline's open request still holds joins
-            # that request's reply (owner decision 2026-12-10).
-            behind = {
-                turn_id: claim
-                for turn_id, claim in reply_ledger.held_by_requests()
-                if intake_claims.get(turn_id) == claim
-            }
-            options: _PendingClaimOptions = {}
+            options: _PendingClaimOptions = {**_joining_open_requests()}
             if emotion_readings is not None:
                 options["capture_generation"] = True
-            if behind:
-                options["allow_behind_claims"] = behind
             pending = await _claim_on_scheduler(
                 store.claim_pending_voice_intakes,
                 session_id,
@@ -26760,6 +26819,15 @@ async def run_bot(
             for claimed in pending:
                 _heard_of(claimed.client_turn_id)
                 user_floor.handoff_seen(claimed.client_turn_id)
+                if claimed.hands_free:
+                    hands_free_recordings.add(claimed.client_turn_id)
+            if recovering and hands_free_recordings.intersection(
+                claimed.client_turn_id for claimed in pending
+            ) and foreground_reply_finalizer.reply_in_flight:
+                # The message went on after its reply was asked for: it waits for this part.
+                parked = await foreground_reply_finalizer.park_for_floor_hold()
+                if parked is not None:
+                    _held_for_the_floor(parked)
             for claimed in pending:
                 _hold_the_recording(
                     claimed.client_turn_id, cast(str, claimed.claim_token)

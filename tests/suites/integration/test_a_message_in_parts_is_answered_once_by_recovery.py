@@ -6,9 +6,8 @@ The parts enter as the page sends them, over the data channel or over HTTP. Main
 dispatcher and sweep then start the real recovery job, which runs the real pipeline.
 Only the recogniser, the model and the voice are stand-ins.
 
-Recovery takes a part into a reply only while that reply is still being written, whatever
-the capture mode. So each case runs with the model faster than the next part's words
-(`quick-reply`) and slower (`slow-reply`).
+Each case runs with the model faster than the next part's words (`quick-reply`) and
+slower (`slow-reply`).
 """
 
 from __future__ import annotations
@@ -58,7 +57,7 @@ _WORDS = (
     "so I only stayed ten minutes.",
 )
 _PCM = b"\x10\x27\xf0\xd8" * 800
-_WITHIN_S = 30.0
+_WITHIN_S = 60.0
 
 
 #: Longer than the stand-in recogniser takes over every part left.
@@ -197,11 +196,9 @@ def _say_then_lose_the_worker(
 
 
 def _upload(client: HttpTestClient, session_id: str, turn_id: str, mode: _Mode) -> None:
-    """One recording as the page's outbox posts it. The page knows `mode` and the
-    request has nowhere to say it."""
-    del mode
+    """One recording as the page's outbox posts it."""
     response = client.post(
-        f"/api/sessions/{session_id}/voice-turns/{turn_id}",
+        f"/api/sessions/{session_id}/voice-turns/{turn_id}?capture_mode={mode}",
         content=_PCM,
         headers={"Content-Type": "application/octet-stream", "X-Therapy-Account": "local"},
     )
@@ -264,7 +261,10 @@ def _assert_answered(
 
 
 @_BOTH_SPEEDS
-@pytest.mark.parametrize("recognized", [0, 1], ids=["none-recognised", "first-recognised"])
+@pytest.mark.parametrize(
+    "recognized", [0, 1, 2, 3],
+    ids=["none-recognised", "first-recognised", "two-recognised", "all-recognised"],
+)
 @pytest.mark.parametrize("mode", ["hands_free", "manual"])
 def test_a_lost_worker_leaves_one_reply_to_each_message(
     monkeypatch: pytest.MonkeyPatch, data_dir: Path, session_id: str, turns: tuple[str, ...],
@@ -306,6 +306,19 @@ def test_parts_uploaded_as_each_is_spoken_get_one_reply(
         apart_s=answers_after_s + 2.0,
     )
     _assert_answered(session_id, turns, "hands_free", model)
+
+
+@pytest.mark.usefixtures("clean_app_singletons")
+def test_a_pause_longer_than_the_floor_is_held_ends_the_message(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, session_id: str, turns: tuple[str, ...],
+    model: _Model,
+) -> None:
+    """Nobody can say they are still speaking, so past that pause each is a message."""
+    _upload_and_recover(
+        monkeypatch, data_dir, session_id, turns, "hands_free", model, 0.0,
+        apart_s=pipeline.USER_FLOOR_TTL_S + 3.0,
+    )
+    assert _replies(session_id, turns) == [(turn,) for turn in turns]
 
 
 def _upload_and_recover(
