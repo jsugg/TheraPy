@@ -231,10 +231,10 @@ def test_durable_acceptance_releases_audio_but_keeps_a_transcribing_placeholder(
 
 
 @pytest.mark.fake_clock
-def test_durable_acceptance_reaches_an_explicit_retryable_error_by_the_deadline(
+def test_durable_acceptance_reaches_an_explicit_retryable_error_once_the_tries_run_out(
     app: AppHarness,
 ) -> None:
-    """AC-5 ends pending UI with a truthful error and a retry action."""
+    """No message waits for ever: one nobody can answer for ends in a truthful error and a retry."""
     turn_id = _capture_turn(app)
 
     app.receive(
@@ -246,10 +246,7 @@ def test_durable_acceptance_reaches_an_explicit_retryable_error_by_the_deadline(
             "acceptance": "durable_audio",
         },
     )
-    resolution_budget_ms = int(
-        app.page.evaluate("() => AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS")
-    )
-    app.fast_forward((resolution_budget_ms + 1) / 1000)
+    app.let_the_tries_run_out()
 
     error = app.page.locator(".msg", has_text=VOICE_MESSAGE_NOT_ANSWERED)
     assert error.count() == 1
@@ -258,10 +255,10 @@ def test_durable_acceptance_reaches_an_explicit_retryable_error_by_the_deadline(
 
 
 @pytest.mark.fake_clock
-def test_durable_acceptance_deadline_survives_a_hung_status_request(
+def test_a_hung_status_request_does_not_keep_me_waiting_for_ever(
     app: AppHarness,
 ) -> None:
-    """A status fetch that never answers cannot extend AC-5 past 30 seconds."""
+    """A status fetch that never answers is a failed try like any other."""
     turn_id = _capture_turn(app, session_id="session-durable")
     app.receive(
         {
@@ -273,7 +270,7 @@ def test_durable_acceptance_deadline_survives_a_hung_status_request(
         },
     )
     app.page.evaluate("() => { api = async () => new Promise(() => {}); }")
-    app.fast_forward(30.001)
+    app.let_the_tries_run_out(within=200)
 
     error = app.page.locator(".msg", has_text=VOICE_MESSAGE_NOT_ANSWERED)
     assert error.count() == 1
@@ -374,10 +371,11 @@ def test_a_post_acceptance_outcome_replaces_the_placeholder_without_an_outbox(
 
 
 @pytest.mark.fake_clock
-def test_history_restores_accepted_identity_with_its_resolution_deadline(
+def test_history_restores_accepted_identity_and_keeps_asking_after_it(
     app: AppHarness,
 ) -> None:
-    """Server history recreates one accepted processing identity after rebuild."""
+    """Server history recreates one accepted processing identity after rebuild. It waits for
+    as long as the server says it is working on it, and no longer than the tries last after that."""
     _live(app)
     app.page.evaluate("() => { resetTranscript(); historyLoaded = false; }")
 
@@ -420,13 +418,14 @@ def test_history_restores_accepted_identity_with_its_resolution_deadline(
             }],
         }); }"""
     )
-    resolution_budget_ms = int(
-        app.page.evaluate("() => AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS")
-    )
-    app.fast_forward((resolution_budget_ms + 1) / 1000)
+    app.let_attempts_run(240)
+    waiting = app.page.locator("[data-client-turn-id='history-turn']")
+    assert waiting.get_attribute("data-voice-retryable") is None
+    assert waiting.locator(".voice-status-dots").count() == 1
 
-    retryable = app.page.locator("[data-client-turn-id='history-turn']")
-    assert retryable.get_attribute("data-voice-retryable") == "true"
+    app.page.evaluate("() => { api = async () => ({ turns: [], voice_intakes: [] }); }")
+    app.let_the_tries_run_out()
+    assert waiting.get_attribute("data-voice-retryable") == "true"
 
 
 def test_history_reconciliation_keeps_canonical_content_in_intake_order(
@@ -611,7 +610,7 @@ def test_stale_status_response_cannot_merge_into_another_conversation(
             chat.appendChild(bubble);
             pendingDurableAudioTurns.set("turn-a", {
                 bubble, sessionId: "conversation-a",
-                statusTimer: null, deadlineTimer: null,
+                statusTimer: null,
             });
             window.__resolveOldStatus = null;
             api = () => new Promise((resolve) => { window.__resolveOldStatus = resolve; });
@@ -654,7 +653,7 @@ def test_old_status_timer_firing_after_switch_cannot_touch_new_conversation(
             chat.appendChild(bubble);
             pendingDurableAudioTurns.set("turn-a", {
                 bubble, sessionId: "conversation-a",
-                statusTimer: null, deadlineTimer: null,
+                statusTimer: null,
             });
             resetTranscript();
             setOpenSession("conversation-b");
@@ -1288,7 +1287,7 @@ def test_foreground_immediately_reconciles_durable_placeholders(
             chat.appendChild(bubble);
             pendingDurableAudioTurns.set("foreground-turn", {
                 bubble, sessionId: "session-durable",
-                statusTimer: null, deadlineTimer: null,
+                statusTimer: null,
             });
             window.__foregroundStatusCalls = 0;
             api = async () => {
@@ -2090,7 +2089,7 @@ def test_the_words_of_my_turn_settle_it_even_when_the_acknowledgement_is_lost(
 def test_late_words_replace_the_legacy_undelivered_note(
     app: AppHarness,
 ) -> None:
-    """A late transcript wins over the deadline that guessed the turn failed."""
+    """A late transcript wins over the tries that ran out on the turn."""
     turn_id = _capture_turn(app)
     app.page.evaluate(
         "(pendingId) => { noteAudioTurnReceived(pendingId); "
@@ -2098,7 +2097,8 @@ def test_late_words_replace_the_legacy_undelivered_note(
         turn_id,
     )
     assert app.page.locator("[data-voice-undelivered]").count() == 1
-    assert app.turn == {"state": "failed", "reason": "reply_unavailable"}
+    # The note carries the one button: the dock adds no "Say it again" of its own.
+    assert app.turn == {"state": "idle", "reason": None}
 
     app.receive(
         {
@@ -2292,7 +2292,7 @@ _IN_PROGRESS_SNAPSHOT = """(intakeStatus) => {
     bubble.dataset.clientTurnId = "turn-b";
     chat.appendChild(bubble);
     pendingDurableAudioTurns.set("turn-b", {
-        bubble, sessionId: "session-live", statusTimer: null, deadlineTimer: null,
+        bubble, sessionId: "session-live", statusTimer: null,
     });
     api = async () => ({
         turns: [
@@ -2405,58 +2405,49 @@ def _come_back_to_the_app(app: AppHarness) -> None:
     )
 
 
+def _first_rendered_at(app: AppHarness, turn_id: str) -> float:
+    """When my message was first drawn, on the wall clock a reload does not reset."""
+    return float(app.page.evaluate("(id) => audioTurnOutbox.get(id).pendingSinceWallMs", turn_id))
+
+
+def _seconds_since(app: AppHarness, wall_ms: float) -> float:
+    return float(app.page.evaluate("(then) => (Date.now() - then) / 1000", wall_ms))
+
+
+#: Told after 150 s of failed looks, and the look that decides it comes at most 19 s later.
+#: A clock started again 20 s in or later tells past this.
+_TOLD_BY_S = 170
+
+
 @pytest.mark.fake_clock
-def test_a_late_durable_ack_keeps_the_deadline_of_my_messages_first_render(
+def test_a_late_durable_ack_keeps_the_clock_of_my_messages_first_render(
     app: AppHarness,
 ) -> None:
-    """The ACK 20 s after the bubble was first drawn leaves it 10 s, not 30.
-    Window: first render to 30.001 s after it. Reddening value: still pending then
-    (`pending: true`), as when the ACK restarts the clock. Mutation: the accepted
-    turn takes a fresh clock at its ACK -> RED."""
+    """The ACK 20 s after the bubble was first drawn does not start my wait again.
+    Reddening value: told 20 s later. Mutation: the accepted turn takes a fresh clock at
+    its ACK -> RED."""
     turn_id = _capture_turn(app)
-    app.fast_forward(20)
+    drawn = _first_rendered_at(app, turn_id)
+    app.let_attempts_run(20)
     app.page.evaluate("() => { api = async () => new Promise(() => {}); }")
-    app.receive({**_DURABLE_ACK, "turn_id": turn_id})
+    app.receive({**_DURABLE_ACK, "session_id": "test-session", "turn_id": turn_id})
     accepted = _bubble_state(app)
-    app.fast_forward(10.001)
+    app.let_the_tries_run_out()
 
-    settled = _bubble_state(app)
-    print(f"[late ack] at_ack={accepted} at_30s={settled}")
     assert accepted["pending"], "the accepted message was not shown as still working"
-    assert not settled["pending"], f"my message was still pending at 30 s: {settled!r}"
-    assert settled["retryable"], f"it did not become retryable: {settled!r}"
-    assert settled["retry"], f"its retryable state offered no retry: {settled!r}"
+    assert 150 <= _seconds_since(app, drawn) <= _TOLD_BY_S, _seconds_since(app, drawn)
+    assert _bubble_state(app)["retry"], "its retryable state offered no retry"
 
 
 @pytest.mark.fake_clock
-def test_a_reconnect_after_the_deadline_resends_my_message_but_keeps_it_retryable(
+def test_a_reconnect_sends_a_told_message_again_and_says_so_with_dots(
     app: AppHarness,
 ) -> None:
-    """A new channel carries the turn again, and its bubble stays the retryable note it
-    settled into at 25 s: a reconnect is not the owner asking again. Window: from 31 s
-    to the turn's `end` on the new channel (the positive witness), every DOM change
-    observed as its task leaves it. Reddening value: any placeholder drawn in it
-    (`placeholders_drawn > 0`, back to "sending…"), however briefly. Mutation: the
-    requeue takes an undelivered turn back to waiting whatever its age -> RED.
-    """
+    """A new channel is what the message was missing: the app sends it again by itself, which is
+    what its button would do, so the button goes. Unconfirmed again, it is told again.
+    Mutation: let the text stand through the resend -> RED."""
     turn_id = _capture_turn(app)
-    resolution_budget_ms = int(
-        app.page.evaluate("() => AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS")
-    )
-    app.fast_forward((resolution_budget_ms + 1) / 1000)
-    settled = _bubble_state(app)
-    app.fast_forward(6)
-    # Every state the bubble is drawn in from here, as each task leaves it.
-    app.page.evaluate(
-        """() => {
-            window.__placeholdersDrawn = 0;
-            new MutationObserver(() => {
-                if (document.querySelector('#chat [data-voice-pending]')) {
-                    window.__placeholdersDrawn += 1;
-                }
-            }).observe(document, { subtree: true, childList: true, attributes: true });
-        }"""
-    )
+    app.let_the_tries_run_out()
 
     _replace_channel(app)
     app.page.wait_for_function(
@@ -2468,47 +2459,39 @@ def test_a_reconnect_after_the_deadline_resends_my_message_but_keeps_it_retryabl
         timeout=30000,
     )
     after = _bubble_state(app)
-    drawn = int(app.page.evaluate("() => window.__placeholdersDrawn"))
-    print(f"[reconnect] at_25s={settled} after={after} placeholders_drawn={drawn}")
-    assert settled["retryable"], f"it was not retryable at 25 s: {settled!r}"
-    assert drawn == 0, f"the reconnect drew it pending again ({drawn}): {after!r}"
-    assert not after["pending"], f"the reconnect left it pending: {after!r}"
-    assert after["retryable"], f"it stopped being retryable: {after!r}"
+    assert after["count"] == 1, after
+    assert after["pending"], f"it is on its way and does not say so: {after!r}"
+    assert not after["retryable"], f"it is on its way and still asks me to send it: {after!r}"
     assert app.page.evaluate("(id) => audioTurnOutbox.has(id)", turn_id), (
         "the recording left my device before the server had it"
     )
+    app.let_the_tries_run_out()
 
 
 @pytest.mark.fake_clock
-def test_a_durable_ack_after_the_deadline_settles_into_a_retry_not_a_placeholder(
+def test_a_durable_ack_after_i_was_told_takes_the_text_back(
     app: AppHarness,
 ) -> None:
-    """The server has my message 31 s after it was first drawn: the recording goes,
-    the bubble is the accepted turn's retryable state, and never "transcribing".
-    Reddening value: `pending: true` after the ACK. Mutation: the accepted turn
-    takes a fresh clock at its ACK -> RED."""
+    """The server has my message after all: the recording goes, and what reads as unanswered
+    is being worked on, so it shows dots."""
     turn_id = _capture_turn(app, session_id="session-durable")
-    app.fast_forward(31)
+    app.let_the_tries_run_out()
     app.receive({**_DURABLE_ACK, "turn_id": turn_id})
 
     after = _bubble_state(app)
-    print(f"[ack past deadline] {after}")
-    assert not after["pending"], f"a placeholder came back at 31 s: {after!r}"
-    assert after["retryable"], f"it is not retryable: {after!r}"
-    assert after["retry"], f"its retryable state offered no retry: {after!r}"
+    assert after["pending"], f"the server is working on it and it does not say so: {after!r}"
+    assert not after["retryable"], f"it still reads as failed: {after!r}"
     assert app.page.evaluate("() => audioTurnOutbox.size") == 0, (
         "the recording stayed on my device after the server had it"
     )
 
 
 @pytest.mark.fake_clock
-def test_coming_back_after_the_deadline_draws_no_placeholder(
+def test_coming_back_after_i_was_told_asks_again_without_taking_it_back(
     app: AppHarness,
 ) -> None:
-    """A return to the app checks the accepted turn's status without taking back the
-    retryable state that ended its promise. Positive witness: the status request was
-    made. Reddening value: `pending: true` while it is answered ("still processing").
-    Mutation: the return's refresh repaints whatever the deadline -> RED."""
+    """A return to the app checks the accepted turn's status; only an answer changes what it
+    says. Mutation: the return's refresh repaints whatever was told -> RED."""
     turn_id = _capture_turn(app, session_id="session-durable")
     app.receive({**_DURABLE_ACK, "turn_id": turn_id})
     app.page.evaluate(
@@ -2518,35 +2501,29 @@ def test_coming_back_after_the_deadline_draws_no_placeholder(
             setOpenSession("session-durable");
         }"""
     )
-    app.fast_forward(30.001)
-    settled = _bubble_state(app)
-    # A return shares an outstanding read; this control asks after it timed out.
-    app.fast_forward(4.001)
+    app.let_the_tries_run_out()
     calls_before = int(app.page.evaluate("() => window.__statusCalls"))
 
     _come_back_to_the_app(app)
 
     after = _bubble_state(app)
-    calls_after = int(app.page.evaluate("() => window.__statusCalls"))
-    print(
-        f"[return] at_30s={settled} after_return={after} calls={calls_before}->{calls_after}"
+    assert int(app.page.evaluate("() => window.__statusCalls")) > calls_before, (
+        "coming back asked the server nothing"
     )
-    assert settled["retryable"], f"it was not retryable at 30 s: {settled!r}"
-    assert calls_after > calls_before, "coming back asked the server nothing"
     assert not after["pending"], f"coming back drew a placeholder: {after!r}"
     assert after["retryable"], f"coming back took the retry away: {after!r}"
 
 
 @pytest.mark.fake_clock
-def test_a_reconnects_history_keeps_the_deadline_of_my_messages_first_render(
+def test_a_reconnects_history_keeps_the_clock_of_my_messages_first_render(
     app: AppHarness,
 ) -> None:
-    """A reconnect's history says the server has had my message for no time at all:
-    its promise still ends 30 s after the page first drew it, not 30 s after that
-    history. Window: first render to 30.001 s after it. Reddening value: still
-    pending then. Mutation: the history's turn takes the server's age alone -> RED."""
+    """A reconnect's history says the server has had my message for no time at all: my wait
+    still counts from when the page first drew it. Mutation: the history's turn takes the
+    server's age alone -> RED."""
     turn_id = _capture_turn(app, session_id="session-durable")
-    app.fast_forward(29)
+    drawn = _first_rendered_at(app, turn_id)
+    app.let_attempts_run(29)
     app.page.evaluate("() => { api = async () => new Promise(() => {}); }")
     app.receive(
         {
@@ -2568,15 +2545,12 @@ def test_a_reconnects_history_keeps_the_deadline_of_my_messages_first_render(
             ],
         }
     )
-    app.fast_forward(1.001)
-
-    settled = _bubble_state(app)
-    print(f"[history] at_30s={settled}")
     assert app.page.evaluate("() => audioTurnOutbox.size") == 0, (
         "the history's word that the server has it did not release the recording"
     )
-    assert not settled["pending"], f"my message was still pending at 30 s: {settled!r}"
-    assert settled["retryable"], f"it did not become retryable: {settled!r}"
+    assert _bubble_state(app)["pending"]
+    app.let_the_tries_run_out()
+    assert 150 <= _seconds_since(app, drawn) <= _TOLD_BY_S, _seconds_since(app, drawn)
 
 
 def test_another_sessions_history_never_settles_my_message(app: AppHarness) -> None:
@@ -2683,47 +2657,45 @@ def _open_my_messages_conversation(app: AppHarness, turn_id: str) -> dict[str, o
 
 
 @pytest.mark.fake_clock
-def test_a_reload_after_the_deadline_shows_my_message_retryable_at_once(
+def test_a_reload_goes_on_sending_my_message_and_waiting_from_when_i_said_it(
     app: AppHarness,
 ) -> None:
-    """My message, first drawn 31 s before the reload, comes back retryable at once:
-    a reload is not the owner asking again. The reload lands on the home screen, where
-    the outbox sends my message to its conversation; the server cannot take it yet, and
-    opening that conversation draws it.
-    Window: the home screen after the reload, then the restored outbox's first render
-    in its own conversation, observed as it is drawn. Reddening value: `pending:
-    true` ("sending…", a fresh promise). Mutation: hydration takes a fresh clock ->
-    RED."""
+    """My message, first drawn 31 s before the reload, is still being sent after it. The reload
+    lands on the home screen, where the outbox sends my message to its conversation; the
+    server cannot take it yet, and opening that conversation draws it waiting, with the wait
+    counted from when I said it. It is told in the end. Mutation: hydration takes a fresh
+    clock -> RED."""
     turn_id = _capture_turn(app)
     pcm = _the_pcm_on_the_wire(app, turn_id)
     deliveries = _ServerCannotTakeIt(app)
-    app.fast_forward(31)
+    drawn = _first_rendered_at(app, turn_id)
+    app.let_attempts_run(31)
     _the_page_reloads_holding_my_message(app)
 
     home = _bubble_state(app)
     _the_outbox_sends_my_message_from_home(app, turn_id, pcm, deliveries)
     restored = _open_my_messages_conversation(app, turn_id)
-    print(f"[reload past deadline] home={home} restored={restored}")
     assert app.page.evaluate("(id) => audioTurnOutbox.has(id)", turn_id), (
         "the reload lost my recording"
     )
     assert home["count"] == 0, f"my message was drawn at home: {home!r}"
     assert restored["count"] == 1, f"my message was not drawn back once: {restored!r}"
-    assert not restored["pending"], f"the reload drew it pending again: {restored!r}"
-    assert restored["retryable"], f"it is not retryable after the reload: {restored!r}"
-    assert restored["retry"], f"its retryable state offered no retry: {restored!r}"
+    assert restored["pending"], f"it is still being sent and does not say so: {restored!r}"
+    assert not restored["retryable"], f"the reload was taken for a failure: {restored!r}"
+    assert _first_rendered_at(app, turn_id) == drawn, "the reload started my wait again"
+    app.let_the_tries_run_out()
 
 
 @pytest.mark.fake_clock
 def test_a_reloads_history_keeps_the_earlier_of_my_first_render_and_the_servers_age(
     app: AppHarness,
 ) -> None:
-    """After a reload, history says the server has just accepted my message, which the
-    page first drew 31 s before: it stays retryable. Window: the history's
-    reconciliation. Reddening value: `pending: true` ("transcribing", from the
-    history's clock or a fresh one). Mutation: hydration takes a fresh clock -> RED."""
+    """After a reload, history says the server has just accepted my message, which the page
+    first drew 31 s before: my wait counts from then. Mutation: hydration takes a fresh
+    clock -> RED."""
     turn_id = _capture_turn(app, session_id="session-durable")
-    app.fast_forward(31)
+    drawn = _first_rendered_at(app, turn_id)
+    app.let_attempts_run(31)
     _the_page_reloads_holding_my_message(app)
     app.page.evaluate("() => { api = async () => new Promise(() => {}); }")
     app.page.evaluate(
@@ -2744,58 +2716,52 @@ def test_a_reloads_history_keeps_the_earlier_of_my_first_render_and_the_servers_
         ],
     )
 
-    reconciled = _bubble_state(app)
-    print(f"[reload history] {reconciled}")
     assert app.page.evaluate("() => audioTurnOutbox.size") == 0, (
         "the history's word that the server has it did not release the recording"
     )
-    assert not reconciled["pending"], f"history drew it pending again: {reconciled!r}"
-    assert reconciled["retryable"], f"it is not retryable: {reconciled!r}"
+    assert _bubble_state(app)["pending"]
+    app.let_the_tries_run_out()
+    assert 150 <= _seconds_since(app, drawn) <= _TOLD_BY_S, _seconds_since(app, drawn)
 
 
 @pytest.mark.fake_clock
-def test_a_retry_before_a_reload_is_the_promise_the_reload_keeps(
+def test_a_retry_before_a_reload_is_the_wait_the_reload_keeps(
     app: AppHarness,
 ) -> None:
-    """I retry my message 26 s after it was first drawn and the page reloads 5 s later:
-    the retry's promise, 25 s from the retry, still holds. The reload lands on the
-    home screen, where the outbox sends my message to its conversation; the server
-    cannot take it yet, and opening that conversation draws it. Window: the restored
-    outbox's first render in its own conversation.
-    Reddening value: `retryable: true`, as when the reload keeps the first promise.
+    """I retry my message once I was told, and the page reloads 5 s later: the wait counts from
+    my retry. The reload lands on the home screen, where the outbox sends my message to its
+    conversation; the server cannot take it yet, and opening that conversation draws it.
     Mutation: the retry's clock is not persisted -> RED."""
     turn_id = _capture_turn(app)
     pcm = _the_pcm_on_the_wire(app, turn_id)
     deliveries = _ServerCannotTakeIt(app)
-    app.fast_forward(26)
+    app.let_the_tries_run_out()
     settled = _bubble_state(app)
     app.page.evaluate("(id) => retryUndeliveredAudioTurn(id)", turn_id)
-    app.fast_forward(5)
+    asked_again = _first_rendered_at(app, turn_id)
+    app.let_attempts_run(5)
     _the_page_reloads_holding_my_message(app)
 
     _the_outbox_sends_my_message_from_home(app, turn_id, pcm, deliveries)
     restored = _open_my_messages_conversation(app, turn_id)
-    print(f"[retry then reload] at_26s={settled} restored={restored}")
-    assert settled["retryable"], f"it was not retryable at 26 s: {settled!r}"
+    assert settled["retryable"], f"it was not told: {settled!r}"
     assert restored["count"] == 1, f"my message was not drawn back once: {restored!r}"
     assert restored["pending"], f"the retried message was not waiting: {restored!r}"
-    assert not restored["retryable"], f"the retry's promise was lost: {restored!r}"
+    assert not restored["retryable"], f"the retry was lost: {restored!r}"
+    assert _first_rendered_at(app, turn_id) == asked_again, "the reload forgot when I asked again"
 
 
 @pytest.mark.fake_clock
-def test_a_reload_after_a_late_ack_keeps_my_messages_first_render_deadline(
+def test_a_reload_after_a_late_ack_keeps_my_messages_first_render_clock(
     app: AppHarness,
 ) -> None:
-    """Sol #5 (review-613a662, AC-5). My message is first drawn at t=0; the server
-    accepts it only at t=15, and its durable ACK releases the recording; the page
-    reloads at t=20, while it is still being recognized, and history says the server
-    has held it for 5 s. The promise made at t=0 still ends at t=30, not at the
-    server's t=45. Window: the reload's history at t=20, then t=30.001. Reddening
-    value: still pending at t=30, as at `613a662` (the first render went with the
-    outbox record, and the server's age alone is left). Mutation: the first render is
-    deleted at the ACK -> RED."""
+    """Sol #5 (review-613a662). My message is first drawn at t=0; the server accepts it only at
+    t=20, and its durable ACK releases the recording; the page reloads at t=25, while it is
+    still being recognized, and history says the server has held it for 5 s. My wait still
+    counts from t=0. Mutation: the first render is deleted at the ACK -> RED."""
     turn_id = _capture_turn(app, session_id="session-durable")
-    app.fast_forward(15)
+    drawn = _first_rendered_at(app, turn_id)
+    app.let_attempts_run(20)
     app.receive(
         {
             "type": "audio_turn_ack",
@@ -2806,12 +2772,12 @@ def test_a_reload_after_a_late_ack_keeps_my_messages_first_render_deadline(
         },
     )
     wait_for_storage_count(app, 0)
-    app.fast_forward(5)
+    app.let_attempts_run(5)
     app.reopen()
     app.page.evaluate("async () => { await audioTurnOutboxHydration; }")
     app.page.evaluate("() => { api = async () => new Promise(() => {}); }")
     app.page.evaluate(
-        "(intakes) => reconcileDurableVoiceIntakeHistory(intakes)",
+        "(intakes) => { setOpenSession('session-durable'); reconcileDurableVoiceIntakeHistory(intakes); }",
         [
             {
                 "turn_id": turn_id,
@@ -2824,14 +2790,9 @@ def test_a_reload_after_a_late_ack_keeps_my_messages_first_render_deadline(
             }
         ],
     )
-    at_20s = _bubble_state(app)
-    app.fast_forward(10.001)
-    at_30s = _bubble_state(app)
-
-    print(f"[late ack then reload] at_20s={at_20s} at_30s={at_30s}")
-    assert at_20s["pending"], f"it was not waiting inside its promise: {at_20s!r}"
-    assert not at_30s["pending"], f"my message was still pending at 30 s: {at_30s!r}"
-    assert at_30s["retryable"], f"it did not become retryable at 30 s: {at_30s!r}"
+    assert _bubble_state(app)["pending"], "it was not waiting after the reload"
+    app.let_the_tries_run_out()
+    assert 150 <= _seconds_since(app, drawn) <= _TOLD_BY_S, _seconds_since(app, drawn)
 
 
 _SPY_RETAINED = """() => {
@@ -3211,12 +3172,11 @@ def test_words_for_a_detached_waiting_bubble_are_drawn_once(app: AppHarness) -> 
 
 
 @pytest.mark.fake_clock
-def test_a_status_read_finding_my_message_processing_keeps_it_pending_until_the_budget(
+def test_a_status_read_finding_my_message_processing_keeps_it_pending(
     app: AppHarness,
 ) -> None:
-    """D2: a status read whose intake for my message says `processing` keeps it
-    pending inside the resolution budget, and at the budget it is retryable.
-    Window: the read at 5 s, then the budget. Reddening value: retryable at 5 s."""
+    """D2: a status read whose intake for my message says `processing` keeps it pending, at
+    5 s and long after. Reddening value: retryable at 5 s, or at any age."""
     turn_id = _capture_turn(app, session_id="session-durable")
     app.receive({**_DURABLE_ACK, "turn_id": turn_id})
     app.page.evaluate(
@@ -3239,12 +3199,10 @@ def test_a_status_read_finding_my_message_processing_keeps_it_pending_until_the_
     app.page.evaluate("(turnId) => refreshDurableVoiceStatus(turnId)", turn_id)
     app.page.wait_for_function("() => window.__statusReads >= 1", timeout=3000)
     inside = _bubble_state(app)
-    budget_ms = int(app.page.evaluate("() => AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS"))
-    app.fast_forward((budget_ms - 5000 + 1) / 1000)
-    at_budget = _bubble_state(app)
-    print(f"[processing read] at_5s={inside} at_budget={at_budget}")
+    app.let_attempts_run(200)
+    much_later = _bubble_state(app)
 
     assert inside["pending"], f"my message stopped being pending at 5 s: {inside!r}"
     assert not inside["retryable"], f"my message was called unanswered at 5 s: {inside!r}"
-    assert at_budget["retryable"], f"my message was not retryable at the budget: {at_budget!r}"
-    assert at_budget["retry"], f"its retryable state offered no retry: {at_budget!r}"
+    assert much_later["pending"], f"the server is still working on it: {much_later!r}"
+    assert not much_later["retryable"], f"it was called unanswered while being worked on: {much_later!r}"

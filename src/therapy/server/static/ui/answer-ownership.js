@@ -359,6 +359,12 @@ function replaceAuthoritativeTranscript(sessionId, rows, generation, persona, in
   }
   drawQueuedMessagesForOpenSession();
   for (const entry of audioTurnOutbox.values()) ensurePendingAudioTurnBubble(entry);
+  if (typeof waitingAudioTurnBubbles !== "undefined") {
+    const stored = new Set(rows.map((row) => row.client_turn_id));
+    for (const [turnId, { bubble, owner }] of waitingAudioTurnBubbles) {
+      if (owner === conversationOwnershipToken && !stored.has(turnId)) chat.append(bubble);
+    }
+  }
   ensureUnsentAudioTurnDraftBubbles();
   ensureAudioTurnAdmissionNotice();
   reconcileDurableVoiceIntakeHistory(intakes);
@@ -412,7 +418,6 @@ function clearVoiceRetryAttempt(turnId) {
   const pending = pendingDurableAudioTurns.get(turnId);
   if (pending) {
     clearTimeout(pending.statusTimer);
-    clearTimeout(pending.deadlineTimer);
     pending.bubble?.remove();
     pendingDurableAudioTurns.delete(turnId);
   }
@@ -500,7 +505,7 @@ function showVoiceRecovery(intake) {
       setVoiceStatus(note, "voiceMessageStillProcessing");
       pendingDurableAudioTurns.set(turnId, {
         bubble: note, sessionId, manualRetry: true, pendingSince: firstRenderOf(turnId) ?? performance.now(),
-        processingReportedAt: performance.now(), statusTimer: null, deadlineTimer: null,
+        processingReportedAt: performance.now(), statusTimer: null,
       });
       void refreshDurableVoiceStatus(turnId);
     } catch (_) {
@@ -529,7 +534,6 @@ function reconcileCanonicalVoiceTurns(turns) {
           const pending = pendingDurableAudioTurns.get(turn.client_turn_id);
           if (pending && !pending.manualRetry) {
             clearTimeout(pending.statusTimer);
-            clearTimeout(pending.deadlineTimer);
             pendingDurableAudioTurns.delete(turn.client_turn_id);
           }
         }
@@ -576,7 +580,6 @@ function reconcileCanonicalVoiceTurns(turns) {
       if (pending?.manualRetry) continue;
       if (pending) {
         clearTimeout(pending.statusTimer);
-        clearTimeout(pending.deadlineTimer);
       }
       pendingDurableAudioTurns.delete(clientTurnId);
       continue;
@@ -619,19 +622,38 @@ function reconcileCanonicalVoiceTurns(turns) {
   }
 }
 
+/* A read that did not find the turn being worked on: it failed, or the server knows
+ * nothing of it. Its owner is told once enough of them have failed since the server
+ * last vouched for it, and never for a connection the banner speaks for. */
+function noteDurableVoiceMiss(turnId, pending) {
+  pending.misses = (pending.misses ?? 0) + 1;
+  const since = Math.max(pending.pendingSince, pending.processingReportedAt ?? -Infinity);
+  if (!Reconnect.recovering && Reconnect.worthTelling(pending.misses, pendingAgeMs(since))) {
+    markDurableVoiceRetryable(turnId);
+  }
+}
+
+// Back to dots: the turn is being asked after again.
+function waitForDurableVoiceAgain(turnId, pending) {
+  pending.misses = 0;
+  pending.toldAt = null;
+  const { bubble } = pending;
+  if (!bubble?.isConnected || bubble.dataset.voiceRetryable !== "true") return;
+  delete bubble.dataset.voiceRetryable;
+  setVoiceStatus(bubble, "voiceMessageStillProcessing");
+  bubble.dataset.voiceProcessing = "true";
+  bubble.dataset.voicePending = "true";
+  scheduleDurableVoiceReconciliation(turnId, pending);
+}
+
 function markDurableVoiceRetryable(turnId) {
   const pending = pendingDurableAudioTurns.get(turnId);
   if (!pending || pending.status) return;
-  if (pending.manualRetry) {
-    scheduleDurableVoiceReconciliation(turnId, pending);
-    return;
-  }
   const bubble = pending?.bubble;
   if (!bubble?.isConnected) return;
+  pending.toldAt ??= performance.now();
   clearTimeout(pending.statusTimer);
-  clearTimeout(pending.deadlineTimer);
   pending.statusTimer = null;
-  pending.deadlineTimer = null;
   // Repainting an unchanged bubble re-announces it and drops focus on its button.
   if (bubble.dataset.voiceRetryable === "true" && bubble.querySelector("button.voice-unsent-send")) {
     scheduleDurableVoiceReconciliation(turnId, pending);
@@ -689,7 +711,6 @@ function settleDurableAudioTranscript(turnId, sessionId) {
   if (pending.sessionId && sessionId && pending.sessionId !== sessionId) return settled;
   if (pending.manualRetry) return settled;  // Existing words do not settle the new attempt.
   clearTimeout(pending.statusTimer);
-  clearTimeout(pending.deadlineTimer);
   pending.bubble?.remove();
   pendingDurableAudioTurns.delete(turnId);
   if (!durableVoiceNotices.has(turnId)) forgetAudioTurnFirstRender(turnId);
@@ -761,7 +782,6 @@ function reconcileDurableVoiceIntakeHistory(intakes) {
       const pending = pendingDurableAudioTurns.get(turnId);
       if (pending) {
         clearTimeout(pending.statusTimer);
-        clearTimeout(pending.deadlineTimer);
         pending.bubble?.remove();
         pendingDurableAudioTurns.delete(turnId);
       }
@@ -778,7 +798,6 @@ function reconcileDurableVoiceIntakeHistory(intakes) {
       const pending = pendingDurableAudioTurns.get(turnId);
       if (pending) {
         clearTimeout(pending.statusTimer);
-        clearTimeout(pending.deadlineTimer);
         if (pending.bubble !== canonical) pending.bubble?.remove();
         pendingDurableAudioTurns.delete(turnId);
       }
@@ -801,7 +820,7 @@ function reconcileDurableVoiceIntakeHistory(intakes) {
         chat.appendChild(bubble);
         pending = pending || {
           bubble: null, sessionId: intake.session_id || null,
-          statusTimer: null, deadlineTimer: null,
+          statusTimer: null,
         };
         pending.bubble = bubble;
         pendingDurableAudioTurns.set(turnId, pending);
@@ -819,23 +838,26 @@ function reconcileDurableVoiceIntakeHistory(intakes) {
     }
     let pending = pendingDurableAudioTurns.get(turnId);
     if (!pending || !pending.bubble) {
-      const bubble = document.createElement("div");
+      // One this page still thought it had to deliver: the server took it, its answer got lost.
+      const waiting = typeof waitingAudioTurnBubbles !== "undefined" ? waitingAudioTurnBubbles.get(turnId) : null;
+      if (waiting) waitingAudioTurnBubbles.delete(turnId);
+      const bubble = waiting?.bubble ?? document.createElement("div");
       bubble.className = "msg user";
       bubble.dataset.clientTurnId = turnId;
       bubble.dataset.voicePending = "true";
       bubble.dataset.voiceTranscribing = "true";
       setVoiceStatus(bubble, "voiceMessageTranscribing");
-      chat.appendChild(bubble);
+      if (!bubble.isConnected) chat.appendChild(bubble);
       pending = pending || {
         bubble: null, sessionId: intake.session_id || null,
-        statusTimer: null, deadlineTimer: null, pendingSince: drawnSince,
+        statusTimer: null, pendingSince: drawnSince ?? waiting?.pendingSince,
       };
       pending.bubble = bubble;
       pendingDurableAudioTurns.set(turnId, pending);
     } else if (pending.bubble && !pending.bubble.isConnected) {
       chat.appendChild(pending.bubble);
     }
-    pending.statusReadOwed = true;
+    waitForDurableVoiceAgain(turnId, pending);
     scheduleDurableVoiceResolution(
       turnId, pending, intake.accepted_at, intake.age_ms,
     );

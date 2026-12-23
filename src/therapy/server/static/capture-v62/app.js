@@ -1854,7 +1854,7 @@ function needsVoiceUpload(entry) {
   if (!entry.ledger || !entry.sessionId) return false;
   if (openSessionId && entry.sessionId !== openSessionId) return true;
   if (isActiveChannel() || awaitingVoiceReconnect) return false;
-  return !openSessionId || entry.undelivered;
+  return !openSessionId || entry.undelivered || entry.postOwed === true;
 }
 
 async function keptPublications() {
@@ -3224,71 +3224,44 @@ const pendingDurableAudioTurns = new Map();
 // copy restored later is a second copy, whatever the transcript shows by then.
 const serverHeldAudioTurns = new Set();
 // The first render's wall clock of each turn the server accepted and nobody has
-// seen resolved yet, kept with the outbox once the recording is let go: its 30 s
-// promise outlives the PCM (AC-5), a reload included (Sol review of 613a662, #5).
+// seen resolved yet, kept with the outbox once the recording is let go: how long its
+// owner has waited outlives the PCM, a reload included (Sol review of 613a662, #5).
 const acceptedAudioTurnFirstRenders = new Map();
-// The turn machine is intentionally presentation-only and has no turn id. Keep
-// the id for its retryable audio failure so late proof cannot reset a newer turn.
-let failedAudioTurnId = null;
-// Longer than the reconnect budget the flush kicks, so the failure copy only
-// appears once recovery has genuinely lost, not while it is still trying.
+// When a message still without a connection says so in its words (Debug notices).
 const AUDIO_TURN_DELIVERY_BUDGET_MS = 15000;
 /* How long a sent turn waits for the server to confirm it, before going again.
  *
- * This used to alias the delivery budget above, on the grounds that reusing a
- * number adds no new SLA. It does not answer the same question, though. The
- * delivery budget is sized against the reconnect it kicks, so it must be long
- * enough for recovery to lose honestly; this one runs on an open channel that has
- * already carried the turn, and its only job is to notice silence early enough
- * that the retries it governs still fit somewhere.
- *
- * It is squeezed from both sides. Above it sits the resolution budget below: the
- * last automatic attempt lands at RESENDS * this, and that attempt's own deadline
- * expires at (RESENDS + 1) * this, which is when the schedule gives up and says
- * so — that has to happen inside AC-5's promise, with room for the settlement to
- * paint. Below it sits the server's own no-progress backstop
- * (`_TURN_NO_PROGRESS_S`, 8s): the server speaks for a turn nothing is happening
- * to, and it should get to do that before the phone spends the recording again.
- *
- * 10s with one resend puts the attempts at 0s and 10s and the giving-up at 20s,
- * which satisfies both. Aliasing this to the delivery budget put the giving-up at
- * 45s, so the resolution budget preempted the whole schedule and the second
- * resend and the bound below were both unreachable — the constants described
- * retries that could not happen.
- *
- * When changing either number, keep (RESENDS + 1) * this under
- * AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS and this above the server's backstop.
+ * It runs on an open channel that has already carried the turn. Below it sits the
+ * server's own no-progress backstop (`_TURN_NO_PROGRESS_S`, 8s): the server speaks
+ * for a turn nothing is happening to, and it should get to do that before the phone
+ * spends the recording again. After the first, each wait is AUDIO_TURN_RETRY_MS:
+ * eight of them (`Reconnect.TELL_AFTER_TRIES`) take `Reconnect.TELL_AFTER_MS`.
  */
 const AUDIO_TURN_ACK_DEADLINE_MS = 10000;
-const AUDIO_TURN_MAX_ACK_RESENDS_PER_CHANNEL = 1;
-/* The outermost bound on a pending bubble, and the one AC-5 is about.
+const AUDIO_TURN_RETRY_MS = 20000;
+/* How long a message waits on its channel before the app takes another way with it:
+ * sends it again, or with no channel posts it (`needsVoiceUpload`). Armed by the
+ * thing that draws the waiting bubble, `ensurePendingAudioTurnBubble`, so no
+ * delivery path can leave one waiting with nothing behind it.
  *
- * Every other timer here is about a particular way delivery can go wrong, and
- * each of them can be missed: a rehydrated turn has no channel to time out on, a
- * resend budget can run out with nothing left to try, a connection can simply
- * never be asked for because the page just loaded and nobody pressed anything.
- * A bubble that says "sending…" while none of those timers is running is a
- * promise with nothing behind it, and it stays on screen until the tab closes.
- *
- * So the promise gets its own deadline, armed by the thing that makes it —
- * `ensurePendingAudioTurnBubble` — rather than by any one delivery path. Whatever
- * the app failed to do for this turn, by the time this fires it says so. 25s
- * leaves the settlement and its repaint inside AC-5's self-owned 30s.
+ * What the owner reads meanwhile is dots. Words and a button come only when the
+ * server says it failed for good, or when these tries have outlasted
+ * `Reconnect.worthTelling`; while the connection itself is being repaired they are
+ * the banner's to say, never the message's.
  */
 const AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS = 25000;
 const VOICE_PROCESSING_NOTICE_MS = 6000;
-// Leaves one second for the retryable repaint inside AC-5's 30-second bound.
 const DURABLE_VOICE_STATUS_TIMEOUT_MS = 4000;
-const DURABLE_VOICE_ACCEPTANCE_DEADLINE_MS = 30000;
+// How long the search for a told message's words goes on by itself.
 const DURABLE_VOICE_RECOVERY_HORIZON_MS = 120000;
 const DURABLE_VOICE_RECONCILE_INTERVAL_MS = 2000;
+const DURABLE_VOICE_RECONCILE_MAX_MS = 15000;
 
-/* AC-5's clock is the turn's, not any one path's (spec C2 R33.3).
+/* A message's clock is the turn's, not any one path's (spec C2 R33.3).
  *
  * It starts when the turn's pending state is first drawn, and nothing that happens
  * to the turn afterwards starts it again: not its acceptance, not a reconnect that
- * resends it, not the server's recovery of it, not a repaint on coming back. Each
- * deadline above is measured from that one instant, so the budgets never add up.
+ * resends it, not the server's recovery of it, not a repaint on coming back.
  * Only the owner asking again starts a new one: a retry is a new promise.
  */
 function pendingAgeMs(pendingSince) {
@@ -4139,7 +4112,6 @@ function sendUnsentAudioTurnDraft(turnId) {
     resolutionTimer: null,
     undelivered: false,
     ackChannel: null,
-    ackResends: 0,
     // Sent now, so the outbox's own age bound runs from now: what it holds is a
     // turn awaiting delivery, and it has been awaiting it since this moment.
     createdAt: Date.now(),
@@ -4205,7 +4177,6 @@ function queueManualAudioTurn(record, attempt, { protectedDraft = false } = {}) 
     resolutionTimer: null,
     undelivered: false,
     ackChannel: null,
-    ackResends: 0,
     createdAt: attempt.created_at,
     createdOrder: attempt.created_order,
     manualReplay: true,
@@ -4355,11 +4326,9 @@ function applyKeptAudioTurnFirstRenders() {
     if (!pending || pending.status || pending.pendingSince == null) continue;
     if (kept >= pending.pendingSince) continue;
     pending.pendingSince = kept;
-    if (pending.statusTimer === null && pending.deadlineTimer === null) continue;
+    if (pending.statusTimer === null) continue;
     clearTimeout(pending.statusTimer);
-    clearTimeout(pending.deadlineTimer);
     pending.statusTimer = null;
-    pending.deadlineTimer = null;
     scheduleDurableVoiceResolution(turnId, pending);
   }
 }
@@ -4504,7 +4473,6 @@ async function rehydrateAudioTurnOutbox() {
       resolutionTimer: null,
       undelivered: false,
       ackChannel: null,
-      ackResends: 0,
       createdAt: record.created_at,
       createdOrder: record.created_order,
       pendingSince: pendingSinceFromWall(record.pending_since),
@@ -5949,7 +5917,6 @@ async function startAudioTurnCapture(mode, policyLease = micInputPolicyLease) {
     resolutionTimer: null,
     undelivered: false,
     ackChannel: null,
-    ackResends: 0,
     createdAt: Date.now(),
     createdOrder: performance.timeOrigin + performance.now(),
   });
@@ -6174,8 +6141,7 @@ function reopenLiveAfterCapture(turn) {
 /* Visible until confirmed — the voice twin of queueMessage.
  *
  * Every completed turn gets a waiting bubble until its terminal ACK. A turn
- * without a channel also starts recovery and gets the existing queued-delivery
- * horizon; its retained outbox remains the way back after that visible failure.
+ * without a channel also starts recovery.
  */
 function holdPendingAudioTurn(turnId, needsConnection, { persist = true } = {}) {
   const entry = audioTurnOutbox.get(turnId);
@@ -6193,17 +6159,8 @@ function holdPendingAudioTurn(turnId, needsConnection, { persist = true } = {}) 
       || (!entry.ledger && !queuedAudioTurns.some((message) => message.turn_id === turnId))
     ) return;
     if (belongsElsewhere(entry)) return;
-    // The reconnect this flush kicked tears the old peer down, and that
-    // teardown resets the turn machine — but the queue still holds the turn,
-    // so it is still in flight, and saying so is what lets the failure land.
-    Turn.send();
-    Turn.report(Turn.STATES.FAILED, "not_delivered");
-    // Only now, when delivery has genuinely stalled past its budget, does the
-    // bubble drop the reassuring "sending…" for the honest "waiting for the
-    // connection" — the one state AC-1 forbids for a press that just beat warm.
-    if (entry.pendingBubble?.isConnected) {
-      entry.pendingBubble.textContent = I18n.t("voiceMessageWaiting");
-    }
+    const words = entry.pendingBubble?.querySelector(".voice-status-text");
+    if (words) words.textContent = I18n.t("voiceMessageWaiting");
     telemetry.enqueue({ name: "audio_turn_undelivered", outcome: "timeout" });
   }, AUDIO_TURN_DELIVERY_BUDGET_MS);
 }
@@ -6219,7 +6176,7 @@ function belongsElsewhere(entry) {
 function ensurePendingAudioTurnBubble(entry) {
   if (entry.pendingBubble?.isConnected) {
     startPendingClock(entry);
-    armAudioTurnResolutionBudget(entry);
+    armAudioTurnRetry(entry);
     return;
   }
   if (belongsElsewhere(entry)) return;
@@ -6232,46 +6189,56 @@ function ensurePendingAudioTurnBubble(entry) {
     return;
   }
   startPendingClock(entry);
-  // A promise already past its budget, as a turn restored after a reload can be,
-  // is not made again: the turn is drawn as the retryable note it settled into.
-  if (pendingAgeMs(entry.pendingSince) >= AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS
-    && !audioTurnDrainWaitMs(entry)) {
-    settleUndeliveredAudioTurn(entry.turnId);
-    return;
-  }
-  // The turn is captured and buffered; a connection is open or on its way (the
-  // flush kicks one), so it is being sent, not stranded. Say exactly that. The
-  // alarming "waiting for the connection" wording is reserved for a delivery
-  // that has genuinely stalled past its budget (see the deliveryTimer below) —
-  // a press that merely landed before the connection warmed is not that.
   const bubble = addMessage("user", I18n.t("voiceMessageSending"), null);
   setVoiceStatus(bubble, "voiceMessageSending");
   bubble.dataset.voicePending = "true";
   bubble.dataset.clientTurnId = entry.turnId;
   entry.pendingBubble = bubble;
-  armAudioTurnResolutionBudget(entry);
+  armAudioTurnRetry(entry);
 }
 
-/* The promise this bubble makes, given a deadline it cannot outlive.
- *
- * Armed from the one place a pending bubble is made, so no delivery path can
- * forget it and no new one can be added without it. Idempotent, because the
- * callers above re-render bubbles freely and a re-render is not a fresh promise:
- * the budget runs from when the turn started waiting (`pendingSince`), not from
- * when the transcript last repainted or a channel last opened.
+/* A waiting message is looked at again AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS
+ * after it was first drawn, and every AUDIO_TURN_RETRY_MS after that. Idempotent,
+ * because the callers above re-render bubbles freely.
  */
-function armAudioTurnResolutionBudget(entry) {
+function armAudioTurnRetry(
+  entry, wait = Math.max(0, AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS - pendingAgeMs(entry.pendingSince)),
+) {
   if (entry.resolutionTimer !== null) return;
-  const remaining = AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS
-    - pendingAgeMs(entry.pendingSince);
-  const expire = () => {
+  const look = () => {
     entry.resolutionTimer = null;
     if (audioTurnOutbox.get(entry.turnId) !== entry) return;
     const draining = audioTurnDrainWaitMs(entry);
-    if (draining > 0) entry.resolutionTimer = setTimeout(expire, draining);
-    else settleUndeliveredAudioTurn(entry.turnId);
+    if (draining > 0) entry.resolutionTimer = setTimeout(look, draining);
+    // Sent and inside its ack deadline: that deadline is the one looking.
+    else if (entry.ackTimer !== null) entry.resolutionTimer = setTimeout(look, AUDIO_TURN_RETRY_MS);
+    else tryAudioTurnAgain(entry);
   };
-  entry.resolutionTimer = setTimeout(expire, Math.max(0, remaining));
+  entry.resolutionTimer = setTimeout(look, wait);
+}
+
+/* What the message's own "Try again" would do, done by the app: send it again on the
+ * channel, or with none let the outbox post it. The owner is told once enough of
+ * these have failed, and never for a connection the banner speaks for. */
+function tryAudioTurnAgain(entry) {
+  const { turnId } = entry;
+  if (!Reconnect.recovering) {
+    entry.tries = (entry.tries ?? 0) + 1;
+    if (Reconnect.worthTelling(entry.tries, pendingAgeMs(entry.pendingSince))) {
+      settleUndeliveredAudioTurn(turnId);
+      return;
+    }
+  }
+  if (!isActiveChannel()) {
+    entry.postOwed = true;
+    renderKeptPublications();
+  } else if (entry.ledger) {
+    captureRuntime.retry(turnId);
+  } else if (!queuedAudioTurns.some((message) => message.turn_id === turnId)) {
+    queuedAudioTurns.push(...entry.messages);
+    flushQueuedAudioTurns();
+  }
+  armAudioTurnRetry(entry, AUDIO_TURN_RETRY_MS);
 }
 
 function clearAudioTurnResolutionBudget(entry) {
@@ -6286,9 +6253,8 @@ function clearAudioTurnResolutionBudget(entry) {
  * recording and nothing about it needs redoing. The audio stays in the outbox
  * and stays persisted, so the next channel to open carries it like any other
  * unacked turn, and the owner can ask for that channel now with the button in
- * the bubble. That is the "retryable" half of AC-5's retryable error, and it is
- * the reason this is a different settlement from `settleRejectedAudioTurn`
- * rather than a call into it.
+ * the bubble. That is the reason this is a different settlement from
+ * `settleRejectedAudioTurn` rather than a call into it.
  *
  * Two notes, because there are two truths to tell. A turn the server never
  * received did not reach me; one it received and never acknowledged did, and
@@ -6309,17 +6275,12 @@ function settleUndeliveredAudioTurn(turnId) {
     return;
   }
   entry.pendingBubble = drawUndeliveredAudioTurn(entry);
-  // The dock's own failure state carries the halo and the retry the owner
-  // reaches for without reading; the bubble carries which message it was about.
-  const previousTurnState = Turn.state;
-  Turn.report(Turn.STATES.FAILED, entry.received ? "reply_unavailable" : "not_delivered");
-  if (previousTurnState !== Turn.STATES.FAILED && Turn.state === Turn.STATES.FAILED) {
-    failedAudioTurnId = turnId;
-  }
+  // The bubble says it and carries the one button; the dock stops waiting.
+  const { SENDING, RECEIVED, TRANSCRIBING, ANSWERING } = Turn.STATES;
+  if ([SENDING, RECEIVED, TRANSCRIBING, ANSWERING].includes(Turn.state)) Turn.reset();
   // `failed` is the terminal outcome the boundary already accepts for this
-  // event; whether the server had heard the turn is carried by the turn
-  // machine's reason and the bubble's own copy, and inventing a field for it
-  // here would be refused at the schema.
+  // event; inventing a field for whether the server had heard the turn would be
+  // refused at the schema.
   telemetry.enqueue({ name: "audio_turn_undelivered", outcome: "failed" });
 }
 
@@ -6385,16 +6346,21 @@ async function discardUndeliveredAudioTurn(turnId) {
 function retryUndeliveredAudioTurn(turnId) {
   const entry = audioTurnOutbox.get(turnId);
   if (!entry) return;
-  entry.undelivered = false;
-  entry.pendingBubble?.remove();
-  entry.pendingBubble = null;
   entry.pendingSince = null;
   entry.pendingSinceWallMs = null;
-  clearAudioTurnFailure(turnId);
+  waitForAudioTurnAgain(entry);
   // Persisted again: the retry is a new promise, which a reload must keep.
   const activeNative = entry.ledger && isActiveChannel() && channel?.readyState === "open";
   holdPendingAudioTurn(turnId, !activeNative);
-  if (entry.ledger) captureRuntime.retry(turnId, true);
+}
+
+// Back to dots: the turn is on its way again.
+function waitForAudioTurnAgain(entry) {
+  entry.undelivered = false;
+  entry.tries = 0;
+  entry.pendingBubble?.remove();
+  entry.pendingBubble = null;
+  if (entry.ledger) captureRuntime.retry(entry.turnId, true);
 }
 
 // The server has this turn whole. Stop the countdown that would send it all
@@ -6490,15 +6456,6 @@ function persistCompletedAudioTurnRecovery(record) {
   ));
 }
 
-function clearAudioTurnFailure(turnId) {
-  if (failedAudioTurnId !== turnId) return;
-  failedAudioTurnId = null;
-  if (
-    Turn.state === Turn.STATES.FAILED
-    && (Turn.reason === "not_delivered" || Turn.reason === "reply_unavailable")
-  ) Turn.reset();
-}
-
 function retireIneligibleAudioTurns() {
   const candidates = [...audioTurnOutbox.values()].filter((entry) => (
     !entry.ledger && !entry.manualReplay && entry.messages.at(-1)?.phase === "end"
@@ -6543,7 +6500,6 @@ function discardAudioTurn(
   removeQueuedAudioTurn(turnId);
   if (persist) deletePersistedAudioTurn(turnId, firstRender);
   clearAudioTurnStorageFullNotice();
-  clearAudioTurnFailure(turnId);
 }
 
 // Only durable acceptance settles the owner-visible promise and releases PCM.
@@ -6568,48 +6524,34 @@ function settleDurablyAcceptedAudioTurn(turnId, sessionId) {
       && entry.ownershipToken === conversationOwnershipToken
     ) setOpenSession(sessionId);
     const bubble = entry.pendingBubble;
-    // The promise this turn made when it was first drawn, not a fresh one: the
-    // server holding it now does not give its owner another thirty seconds.
     const pending = {
       bubble,
-      sessionId: sessionId || null,
+      sessionId: sessionId || openSessionId,
       statusTimer: null,
-      deadlineTimer: null,
       pendingSince: entry.pendingSince ?? performance.now(),
     };
     if (bubble) {
       delete bubble.dataset.voiceUndelivered;
       delete bubble.dataset.voiceUnheard;
-      if (!durableVoiceDeadlinePassed(pending)) {
-        setVoiceStatus(bubble, "voiceMessageTranscribing");
-        bubble.dataset.voicePending = "true";
-        bubble.dataset.voiceTranscribing = "true";
-      }
+      setVoiceStatus(bubble, "voiceMessageTranscribing");
+      bubble.dataset.voicePending = "true";
+      bubble.dataset.voiceTranscribing = "true";
     }
     pendingDurableAudioTurns.set(turnId, pending);
     scheduleDurableVoiceResolution(turnId, pending);
     entry.pendingBubble = null;
   }
-  // Released, its recording; kept, the instant its promise began (AC-5).
+  // Released, its recording; kept, the instant its owner began to wait.
   discardAudioTurn(turnId, { preservePendingBubble: true, keepFirstRender: true });
 }
 
 
-function durableVoiceDeadlinePassed(pending) {
-  return pendingAgeMs(pending.pendingSince) >= DURABLE_VOICE_ACCEPTANCE_DEADLINE_MS;
-}
-
-// The horizon bounds a search the server has stopped vouching for, not the age
-// of a turn it still reports working on: each such status reply restarts it, and
-// history that says so (a return, however late) is owed one read of its own.
+// The search ends only after its owner was told, and a while on: until then it is
+// the one thing behind the dots.
 function durableVoiceRecoveryOver(pending) {
-  if (pending.pendingSince == null) return true;
-  if (pending.statusReadOwed) return false;
-  const vouchedSince = Math.max(pending.pendingSince, pending.processingReportedAt ?? -Infinity);
-  return pendingAgeMs(vouchedSince) >= DURABLE_VOICE_RECOVERY_HORIZON_MS;
+  return pending.toldAt != null && pendingAgeMs(pending.toldAt) >= DURABLE_VOICE_RECOVERY_HORIZON_MS;
 }
 
-// Retryable ends the placeholder's promise, not the search for accepted words.
 // The open session and each read's view generation fence it (the pending map
 // only against a replaced entry): leaving pauses it, reopening resumes it.
 function scheduleDurableVoiceReconciliation(turnId, pending) {
@@ -6627,15 +6569,14 @@ function scheduleDurableVoiceReconciliation(turnId, pending) {
       || durableVoiceRecoveryOver(pending)
     ) return;
     void refreshDurableVoiceStatus(turnId);
-  }, DURABLE_VOICE_RECONCILE_INTERVAL_MS);
+  }, Math.min(DURABLE_VOICE_RECONCILE_MAX_MS, DURABLE_VOICE_RECONCILE_INTERVAL_MS * 2 ** (pending.misses ?? 0)));
 }
 
 /* Asks the server where an accepted turn stands, and shows what it says.
  *
- * While it asks, the bubble says the turn is still being worked on, but only
- * inside the turn's promise or when the owner asked (`requested`, the retry): a
- * status check of its own accord after the deadline (a return to the app, a
- * reconnect's history) never takes back the retryable state that ended it.
+ * While it asks, the bubble says the turn is still being worked on, unless its owner
+ * was already told otherwise: only their own retry (`requested`), or the server saying
+ * that it is working on it, takes that back.
  */
 async function refreshDurableVoiceStatus(turnId, { requested = false } = {}) {
   const pending = pendingDurableAudioTurns.get(turnId);
@@ -6649,13 +6590,15 @@ async function refreshDurableVoiceStatus(turnId, { requested = false } = {}) {
   // Recovery can read the status before the notice is drawn.
   durableVoiceStatusReads.add(turnId);
   pending.statusReading = true;
-  pending.statusReadOwed = false;
+  if (requested) {
+    pending.misses = 0;
+    pending.toldAt = null;
+  }
   clearTimeout(pending.statusTimer);
   pending.statusTimer = null;
   if (
     pending.bubble?.isConnected
-    && (requested || (!voiceReplyShown(turnId)
-      && !pending.bubble.dataset.voiceRetryable && !durableVoiceDeadlinePassed(pending)))
+    && (requested || (!voiceReplyShown(turnId) && !pending.bubble.dataset.voiceRetryable))
   ) {
     setVoiceStatus(pending.bubble, "voiceMessageStillProcessing");
     delete pending.bubble.dataset.voiceRetryable;
@@ -6697,17 +6640,16 @@ async function refreshDurableVoiceStatus(turnId, { requested = false } = {}) {
       (turn) => !inProgress || turn?.role !== "assistant" || spokenTurnAudio(turn),
     ));
     reconcileDurableVoiceIntakeHistory(detail.voice_intakes || []);
-    // Still being worked on inside its budget: its answer is still coming.
-    if (pendingDurableAudioTurns.has(turnId)
-      && (!processing || pendingAgeMs(pending.pendingSince) >= AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS)
-    ) markDurableVoiceRetryable(turnId);
+    // Still being worked on: its answer is still coming, however long it takes.
+    if (processing) waitForDurableVoiceAgain(turnId, pending);
+    else if (pendingDurableAudioTurns.get(turnId) === pending) noteDurableVoiceMiss(turnId, pending);
   } catch (_) {
     if (
       conversationViewGeneration === requestedViewGeneration
       && openSessionId === requestedOpenSessionId
       && openSessionId === requestedSessionId
       && pendingDurableAudioTurns.get(turnId) === pending
-    ) markDurableVoiceRetryable(turnId);
+    ) noteDurableVoiceMiss(turnId, pending);
   } finally {
     clearTimeout(timeoutId);
     pending.statusReading = false;
@@ -6820,42 +6762,30 @@ function durableVoiceHeldSince(acceptedAt, serverAgeMs) {
   return heldFor == null ? null : performance.now() - heldFor;
 }
 
-/* The two deadlines of an accepted turn, from its own clock (`pendingSince`).
+/* When an accepted turn is first asked after, from its own clock (`pendingSince`).
  *
  * A turn this page drew carries its first render's instant, a reload's restored
  * turn included. History also says how long the server has held it, and the turn
  * keeps the EARLIER of the two, taken once and kept; one this page never drew (a
- * reload's server-held turn, another device's) has only the server's. Past the
- * deadline already, it is drawn retryable at once, never as a placeholder.
+ * reload's server-held turn, another device's) has only the server's.
  */
 function scheduleDurableVoiceResolution(
   turnId, pending, acceptedAt = null, serverAgeMs = null,
 ) {
-  if (pending.statusTimer !== null || pending.deadlineTimer !== null || pending.status) {
-    return;
-  }
+  if (pending.statusTimer !== null || pending.status) return;
   const heldSince = durableVoiceHeldSince(acceptedAt, serverAgeMs);
   if (pending.pendingSince == null) {
     pending.pendingSince = heldSince ?? performance.now();
   } else if (heldSince != null) {
     pending.pendingSince = Math.min(pending.pendingSince, heldSince);
   }
-  if (durableVoiceDeadlinePassed(pending)) {
-    markDurableVoiceRetryable(turnId);
-    return;
-  }
   const elapsed = pendingAgeMs(pending.pendingSince);
   watchDurableVoiceReply(turnId, pending.sessionId, pending.pendingSince);
   const delay = Math.max(0, AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS - elapsed);
-  const deadlineDelay = Math.max(0, DURABLE_VOICE_ACCEPTANCE_DEADLINE_MS - elapsed);
   pending.statusTimer = setTimeout(() => {
     pending.statusTimer = null;
     void refreshDurableVoiceStatus(turnId);
   }, delay);
-  pending.deadlineTimer = setTimeout(() => {
-    pending.deadlineTimer = null;
-    markDurableVoiceRetryable(turnId);
-  }, deadlineDelay);
 }
 
 
@@ -6873,7 +6803,6 @@ function settleDurableAudioOutcome(turnId, sessionId, status, quiet = false) {
     }
     if (pending) {
       clearTimeout(pending.statusTimer);
-      clearTimeout(pending.deadlineTimer);
       pending.bubble?.remove();
       pendingDurableAudioTurns.delete(turnId);
     }
@@ -6888,9 +6817,7 @@ function settleDurableAudioOutcome(turnId, sessionId, status, quiet = false) {
     bubble?.remove();
     if (pending) {
       clearTimeout(pending.statusTimer);
-      clearTimeout(pending.deadlineTimer);
       pendingDurableAudioTurns.delete(turnId);
-      clearAudioTurnFailure(turnId);
     } else {
       entry.pendingBubble = null;
       settleAudioTurnAcknowledgementWaiter(entry, true);
@@ -6913,9 +6840,7 @@ function settleDurableAudioOutcome(turnId, sessionId, status, quiet = false) {
   }
   if (pending) {
     clearTimeout(pending.statusTimer);
-    clearTimeout(pending.deadlineTimer);
     pending.status = status;
-    clearAudioTurnFailure(turnId);
     return;
   }
   if (entry) {
@@ -6926,7 +6851,7 @@ function settleDurableAudioOutcome(turnId, sessionId, status, quiet = false) {
     if (bubble) {
       pendingDurableAudioTurns.set(turnId, {
         bubble, sessionId: sessionId || null,
-        statusTimer: null, deadlineTimer: null, status,
+        statusTimer: null, status,
       });
     }
   }
@@ -7009,7 +6934,6 @@ function armAudioTurnAckDeadline(turnId, sentChannel, delay = null) {
   if (entry.ackChannel !== sentChannel) {
     clearAudioTurnAckDeadline(entry);
     entry.ackChannel = sentChannel;
-    entry.ackResends = 0;
     entry.drainingAt = null;
   }
   clearAudioTurnAckDeadline(entry);
@@ -7027,19 +6951,10 @@ function armAudioTurnAckDeadline(turnId, sentChannel, delay = null) {
       armAudioTurnAckDeadline(turnId, sentChannel, draining);
       return;
     }
-    if (entry.ackResends >= AUDIO_TURN_MAX_ACK_RESENDS_PER_CHANNEL) {
-      // Out of resends on a channel that is still open: sending it again
-      // is not a plan. This used to return here and leave the bubble promising
-      // over a connection that was demonstrably not going to answer for it.
-      settleUndeliveredAudioTurn(turnId);
-      return;
-    }
-    entry.ackResends += 1;
     telemetry.enqueue({ name: "audio_turn_undelivered", outcome: "timeout" });
-    if (entry.ledger) captureRuntime.retry(turnId);
-    else for (const message of entry.messages) queuedAudioTurns.push(message);
-    flushQueuedAudioTurns();
-  }, delay ?? (audioTurnDrainWaitMs(entry) || AUDIO_TURN_ACK_DEADLINE_MS));
+    tryAudioTurnAgain(entry);
+  }, delay ?? (audioTurnDrainWaitMs(entry)
+    || (entry.tries ? AUDIO_TURN_RETRY_MS : AUDIO_TURN_ACK_DEADLINE_MS)));
   entry.ackTimer = timer;
 }
 
@@ -7068,33 +6983,23 @@ function requeueOutboxForNewChannel() {
   retireIneligibleAudioTurns();
   queuedAudioTurns.length = 0;
   for (const entry of audioTurnOutbox.values()) {
+    // A channel is exactly what a turn that had given up was missing.
+    if (entry.undelivered && !belongsElsewhere(entry)) {
+      waitForAudioTurnAgain(entry);
+      if (entry.ledger) ensurePendingAudioTurnBubble(entry);
+    }
     if (entry.ledger) continue;
     clearAudioTurnTimers(entry);
     entry.ackChannel = null;
-    entry.ackResends = 0;
     // Whoever had this turn had it over a connection that is gone. The bubble
     // goes back to saying the message is on its way, because it is — a new
     // channel just opened and the turn is being resent over it.
     entry.received = false;
-    // Every turn goes again, one that had given up included: a channel is exactly
-    // what it was missing. Its bubble keeps the promise it made when first drawn
-    // (R33): inside that promise it goes back to waiting, for what is left of the
-    // budget; past it, the retryable note stays, since a reconnect is not the
-    // owner asking again, and the turn's words replace it if they come.
-    const promised = pendingAgeMs(entry.pendingSince)
-      < AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS;
-    if (entry.undelivered && promised) {
-      entry.undelivered = false;
-      entry.pendingBubble?.remove();
-      entry.pendingBubble = null;
-    }
     ensurePendingAudioTurnBubble(entry);
-    if (!entry.undelivered) {
-      if (entry.pendingBubble?.isConnected) {
-        setVoiceStatus(entry.pendingBubble, "voiceMessageSending");
-      }
-      armAudioTurnResolutionBudget(entry);
+    if (entry.pendingBubble?.isConnected) {
+      setVoiceStatus(entry.pendingBubble, "voiceMessageSending");
     }
+    armAudioTurnRetry(entry);
     for (const message of entry.messages) queuedAudioTurns.push(message);
   }
 }
@@ -11677,8 +11582,17 @@ Transport.subscribe((state, previous, cause) => {
   // app had stopped.
   setStatus(I18n.t("connectionFailed"), "mic-off");
   $("connect").hidden = false;
-  // We promised a transcript and it never came; say so where it was promised.
-  if (chat.querySelector(".transcript-loading")) {
+  // The banner speaks for every message waiting on the connection.
+  for (const entry of audioTurnOutbox.values()) {
+    if (!entry.undelivered || belongsElsewhere(entry)) continue;
+    waitForAudioTurnAgain(entry);
+    ensurePendingAudioTurnBubble(entry);
+  }
+  for (const [turnId, pending] of pendingDurableAudioTurns) {
+    if (pending.toldAt != null) waitForDurableVoiceAgain(turnId, pending);
+  }
+  // We promised a transcript and nothing is bringing it; say so where it was promised.
+  if (!Reconnect.recovering && chat.querySelector(".transcript-loading")) {
     showTranscriptRetry(() => {
       void startConversation().catch(observeConnectionRejection);
     });
@@ -12424,14 +12338,11 @@ function keptRecordingSettled({id, session, outcome, captureMode}) {
       bubble,
       sessionId: session,
       statusTimer: null,
-      deadlineTimer: null,
       pendingSince: waiting?.pendingSince ?? performance.now(),
     };
-    if (!durableVoiceDeadlinePassed(pending)) {
-      setVoiceStatus(bubble, "voiceMessageTranscribing");
-      bubble.dataset.voicePending = "true";
-      bubble.dataset.voiceTranscribing = "true";
-    }
+    setVoiceStatus(bubble, "voiceMessageTranscribing");
+    bubble.dataset.voicePending = "true";
+    bubble.dataset.voiceTranscribing = "true";
     pendingDurableAudioTurns.set(id, pending);
     scheduleDurableVoiceResolution(id, pending);
   } else {
@@ -12825,7 +12736,7 @@ function applyCaptureEffect(effect) {
         ledger: true, turnId: id, messages: [], ownershipToken: effect.owner ?? nativeRows.get(id)?.owner,
         sessionId: session, viewGeneration: conversationViewGeneration,
         pendingBubble: adoptedBubble, deliveryTimer: null, ackTimer: null, resolutionTimer: null,
-        ackChannel: null, ackResends: 0, undelivered: effect.failed === true,
+        ackChannel: null, undelivered: effect.failed === true,
         manualReplay: effect.manualReplay === true,
         createdAt: effect.createdAt ?? Date.now(), createdOrder: performance.timeOrigin + performance.now(),
         pendingSince: priorWaiting?.pendingSince ?? pendingSinceFromWall(effect.firstRenderWallMs),

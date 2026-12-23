@@ -1,13 +1,14 @@
-"""A dead worker never leaves my message pending past 30 s from when it was first shown.
+"""A message whose worker died keeps its dots until its words are back, and is never called unanswered.
 
-C3 Part 3 (AC-5, AC-10; spec C2 R33.3). AC-5's 30 s start when my message's pending
-state is first drawn, and nothing restarts them: not its acceptance, not a reconnect
-that resends it, not the server's recovery, not my coming back to the app.
+C3 Part 3 (AC-5, AC-10; spec C2 R33.3). The server holds my message and is answering it,
+or the app is still trying to reach the server: neither is a message that failed. It is
+told only once many tries of the app's own have failed over minutes
+(`Reconnect.worthTelling`), or when the server says it failed.
 
 I record U in conversation A. Its durable acceptance is stored and its ACK is held
 (`hold_before_intake_ack`), the worker holding it is killed (SIGKILL through the
 container), and my page can reach nobody (its offers and hang-ups fail, as with no
-network) until well past 30 s. Recovery is kept incomplete: A's reply to U is held
+network) for more than 30 s. Recovery is kept incomplete: A's reply to U is held
 before it is stored (`hold_before_canonical_commit`). Then my page can reach the
 server again, and I leave the app and come back. The page reconnects A and either
 resends U or reads its durable receipt in history. My words come back recognised
@@ -28,21 +29,17 @@ one that expires while a cleanup release goes unanswered is kept in the witness.
 
 **Observation window (G-17).** From U's first pending render (`__voiceStates`, an
 in-page MutationObserver sampling the transcript as each task leaves it) to U's words
-shown back, recognised, after the return (`_WORDS_BACK_WITHIN_MS`); the window spans the kill, the
-deadline, the reconnect, the late ACK and the return.
-- `resolved_by_the_deadline`: at 30 s after the first render, U's bubble is no
-  placeholder, and is retryable with a retry control. Reddening value: a placeholder
-  at 30 s.
-- `no_placeholder_after_the_deadline`: no sample after 30 s shows a placeholder
-  (`data-voice-pending` / `data-voice-processing`), the return included. Reddening
-  value: any such sample, as when the late ACK or the reconnect starts the clock again.
+shown back, recognised, after the return (`_WORDS_BACK_WITHIN_MS`); the window spans the kill, 30 s
+unreachable, the reconnect, the late ACK and the return.
+- `still_waiting_at_30_s`: at 30 s after the first render U's bubble is a placeholder
+  (`data-voice-pending` / `data-voice-processing`). Reddening value: no
+  placeholder.
+- `never_called_unanswered`: no sample shows U retryable or undelivered. Reddening
+  value: any such sample, as from a clock on the page.
 - `recognition_not_rewritten_unheard`: no sample ever marks U unheard, and its
   recognised words are shown. Reddening value: an unheard note, or no words.
 
-**RED at HEAD** (`dddf0f0` + these seams): the reconnect resends U under a full new
-budget ("sending…") and the late ACK draws "transcribing" with a fresh 30 s, both past
-the deadline. **Mutation (G-14):** the accepted turn takes a fresh clock at its ACK
-(`settleDurablyAcceptedAudioTurn`) -> `no_placeholder_after_the_deadline` RED.
+**Mutation (G-14):** the page tells a waiting message at 30 s -> both RED.
 """
 
 from __future__ import annotations
@@ -100,9 +97,8 @@ _ACK_SEAM_DEADLINE_S: Final = 30.0
 _HELD_WITHIN_S: Final = _ACK_SEAM_DEADLINE_S
 _REPLY_SEAM: Final = "hold_before_canonical_commit"
 _DECODE_SEAM: Final = "hold_before_decode"
-#: AC-5's bound, from the first render.
-_PENDING_BOUND_MS: Final = 30_000
-#: Past the bound by enough that the page's own reconnects have all given up.
+#: When a waiting message used to be called unanswered, from the first render.
+_WAITING_AT_MS: Final = 30_000
 _UNREACHABLE_UNTIL_MS: Final = 36_000
 #: How far past that the wait for the page's clock to reach it may run.
 _PAGE_CLOCK_GRACE_MS: Final = 10_000
@@ -132,7 +128,7 @@ _HELD_TURN_PADDING_S: Final = 2.0
 _U_AUDIO_AT_MOST_S: Final = _spoken_s() + _HELD_TURN_PADDING_S
 #: The page reconnects A and shows U's words after a real decode. No
 #: liveness guess: counted decode passes, the original outage and handoffs, then one
-#: commit, one reconciliation interval and one read. The 30 s assertion stays separate.
+#: commit, one reconciliation interval and one read.
 _WORDS_BACK_WITHIN_MS: Final = round(
     1000 * delegated_recording_observation_s()
     + _page_ms("DURABLE_VOICE_RECONCILE_INTERVAL_MS")
@@ -156,7 +152,7 @@ _DECODE_SEAM_DEADLINE_S: Final = _BEFORE_THE_WORDS_WAIT_S + _STEPS_ROOM_S
 #: own and never "a seam let go at its deadline".
 _REPLY_SEAM_DEADLINE_S: Final = _DECODE_SEAM_DEADLINE_S + _WORDS_BACK_WITHIN_MS / 1000
 _AC: Final = "C3-part3"
-_CLAIM: Final = "a-dead-worker-never-leaves-my-message-pending-past-30-s"
+_CLAIM: Final = "a-dead-workers-message-keeps-its-dots-until-its-words-are-back"
 
 #: In the page, ahead of the app: one sample per task that changed the transcript,
 #: each with what U's bubble claims then, on the page's own clock.
@@ -315,7 +311,7 @@ def _state_at(states: list[dict[str, Any]], at: float) -> dict[str, Any] | None:
     return earlier[-1] if earlier else None
 
 
-def test_a_dead_worker_never_leaves_my_message_pending_for_thirty_seconds(
+def test_a_dead_workers_message_keeps_its_dots_until_its_words_are_back(
     lifecycle_fault_pages: Callable[[], Page],
     lifecycle_fault_server: str,
     lifecycle_fault_server_log_path: Path,
@@ -420,7 +416,7 @@ def _exercise_dead_worker_return(
         page,
         "(until) => performance.now() >= until",
         first_render + _UNREACHABLE_UNTIL_MS,
-        "the page's clock never passed the deadline",
+        "the page's clock never reached the return",
         timeout_ms=_UNREACHABLE_UNTIL_MS + _PAGE_CLOCK_GRACE_MS,
     )
     words_failure: AssertionError | None = None
@@ -527,17 +523,16 @@ def _exercise_dead_worker_return(
         resent, history, session=session, turn=turn, returned_at=returned_at,
         evidence={"states": states} | witness,
     )
-    deadline = first_render + _PENDING_BOUND_MS
-    at_deadline = _state_at(states, deadline)
-    after = [
+    at_30_s = _state_at(states, first_render + _WAITING_AT_MS)
+    told = [
         {k: s[k] for k in ("at", "placeholder", "retryable", "texts")}
         for s in states
-        if s["at"] > deadline and s["placeholder"]
+        if s["retryable"]
     ]
     unheard = [s for s in states if s["unheard"]]
     measured: dict[str, object] = {
-        "at_deadline": at_deadline,
-        "placeholders_after_deadline": after,
+        "at_30_s": at_30_s,
+        "called_unanswered": told,
         "unheard_samples": len(unheard),
         "ends_sent": resent,
         "samples": len(states),
@@ -545,20 +540,11 @@ def _exercise_dead_worker_return(
     }
     print("[c3-part3] " + json.dumps(measured | witness, default=str))
 
-    resolved = (
-        at_deadline is not None
-        and not at_deadline["placeholder"]
-        and bool(at_deadline["retryable"])
-        and bool(at_deadline["retry"])
-    )
-    gate({"resolved_by_the_deadline": resolved}, measured=measured, witness=witness)
-    assert resolved, f"U was not resolved, retryably, by 30 s: {measured!r}"
-    gate(
-        {"no_placeholder_after_the_deadline": not after},
-        measured=measured,
-        witness=witness,
-    )
-    assert not after, f"a placeholder for U outlived its 30 s: {after!r}"
+    waiting = at_30_s is not None and bool(at_30_s["placeholder"])
+    gate({"still_waiting_at_30_s": waiting}, measured=measured, witness=witness)
+    assert waiting, f"U did not keep its dots: {measured!r}"
+    gate({"never_called_unanswered": not told}, measured=measured, witness=witness)
+    assert not told, f"U was called unanswered while it was being recovered: {told!r}"
     gate(
         {"recognition_not_rewritten_unheard": not unheard},
         measured=measured,

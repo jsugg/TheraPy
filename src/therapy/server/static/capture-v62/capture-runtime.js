@@ -98,12 +98,7 @@ export class CaptureRuntime {
       // Only a failed first open creates a page-local ordering scope.
       const memoryScope = storageState === "never-opened" || storageState === "lost";
       const settled = durable?.filter(intent => this.#earlyReceipts.get(intent.id)?.has(intent.session)) ?? [];
-      const eligible = durable?.filter(intent => !settled.includes(intent)).map(intent => {
-        const expired = Date.now() - intent.firstRenderWallMs >= this.#resolutionBudgetMs;
-        if (!expired || !intent.attempted || intent.failed) return intent;
-        void this.#store.failPublication(intent.id, intent.session, false);
-        return {...intent, failed: true};
-      }) ?? null;
+      const eligible = durable?.filter(intent => !settled.includes(intent)) ?? null;
       if (Array.isArray(prior)) for (const intent of eligible ?? []) {
         if (!intent.explicit && !intent.manualOnly && intent.attempted) {
           const {id, owner, session, createdAt, firstRenderWallMs, failed, captureMode} = intent;

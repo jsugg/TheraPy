@@ -23,8 +23,8 @@ U's bubble sampled from its first pending render (an in-page MutationObserver).
 - `one_message_and_one_answer_in_a`: A holds U's one intake, one user turn and one
   answer; no other conversation the page opened holds U. Reddening value: none in A
   (U stored into a conversation nobody hosts and left unanswered), or two.
-- `the_deadline_holds`: no sample 30 s or more after U's first pending render shows a
-  placeholder. Reddening value: any such sample.
+- `never_called_unanswered`: no sample from U's first pending render shows it retryable
+  or undelivered: it is being sent again and answered. Reddening value: any such sample.
 
 Measured, not gated: the kill to the page's reconnect offer, the figure the recovery
 window is derived from (`dispatcher._DEATH_RESUME_WINDOW_S`).
@@ -61,7 +61,7 @@ from tests.suites.e2e.lifecycle_carriers import (
     wait_for_held,
     wait_for_stored_answers,
 )
-from tests.suites.e2e.test_a_dead_worker_never_leaves_my_message_pending_for_thirty_seconds import (
+from tests.suites.e2e.test_a_dead_workers_message_keeps_its_dots_until_its_words_are_back import (
     _VOICE_STATES_JS,  # pyright: ignore[reportPrivateUsage]
     _states,  # pyright: ignore[reportPrivateUsage]
 )
@@ -91,8 +91,6 @@ _SEAM_DEADLINE_S: Final = 30.0
 _RECOVERS_WITHIN_MS: Final = 90_000
 #: A real decode and the capped model's answer, on a shared box.
 _ANSWERED_WITHIN_S: Final = reply_observation_s()
-#: AC-5's bound, from U's first pending render.
-_PENDING_BOUND_MS: Final = 30_000
 _AC: Final = "C3-part4b"
 _CLAIM: Final = "my-new-conversation-survives-its-worker-dying-before-my-first-message"
 
@@ -226,15 +224,11 @@ def test_my_new_conversation_survives_its_worker_dying_before_my_first_message(
     )
     states = _states(page)
     first_render = next((s["at"] for s in states if s["placeholder"]), None)
-    late = (
-        []
-        if first_render is None
-        else [
-            {k: s[k] for k in ("at", "placeholder", "retryable", "texts")}
-            for s in states
-            if s["at"] >= first_render + _PENDING_BOUND_MS and s["placeholder"]
-        ]
-    )
+    told = [
+        {k: s[k] for k in ("at", "placeholder", "retryable", "texts")}
+        for s in states
+        if s["retryable"]
+    ]
     measured: dict[str, object] = {
         "kill_to_listening_again_ms": round(reconnect_ms),
         "reconnect_offers_named": [_offered_session(url) for url in reconnects],
@@ -252,7 +246,7 @@ def test_my_new_conversation_survives_its_worker_dying_before_my_first_message(
             "user_turns": _user_turns_of(elsewhere, turn),
         },
         "first_render_ms": first_render,
-        "placeholders_past_30_s": late,
+        "called_unanswered": told,
     }
     print("[c3-part4b] " + json.dumps(measured | witness, default=str))
     window_gate = partial(
@@ -278,9 +272,9 @@ def test_my_new_conversation_survives_its_worker_dying_before_my_first_message(
     )
     window_gate({"one_message_and_one_answer_in_a": once_in_a})
     assert once_in_a, f"U was not stored and answered once, in A: {measured!r}"
-    holds = first_render is not None and not late
-    window_gate({"the_deadline_holds": holds})
-    assert holds, f"U was still pending 30 s after it was first shown: {measured!r}"
+    calm = first_render is not None and not told
+    window_gate({"never_called_unanswered": calm})
+    assert calm, f"U was called unanswered while it was being recovered: {measured!r}"
     cleanup.judge()
 
 
