@@ -19,7 +19,10 @@ from playwright.sync_api import Page
 from tests.suites.dom.harness import CAPTURE_KINDS, AppHarness
 from tests.suites.dom.ramp_microphone import wire_turn_order, wire_turns
 from tests.suites.dom.scheduled_render_ramp import simulate_default_audio_rate
-from tests.suites.dom.test_handsfree_silero_vad import with_app_headers
+from tests.suites.dom.test_handsfree_silero_vad import (
+    _uploads,  # pyright: ignore[reportPrivateUsage]
+    with_app_headers,
+)
 from tests.suites.dom.test_v61_refused_hands_free_rtp import CONNECT_AUDIO_PEERS
 from tests.suites.dom.v61_recorder_input import connect_from_text, setup
 
@@ -174,6 +177,7 @@ def _said(speech: list[int]) -> list[int]:
 def _speak_once(app: AppHarness, kind: str, initial: int) -> None:
     """The clip opens one hands-free turn and reaches the durable path whole."""
     p = app.page
+    uploaded = _uploads(app)
     speech = _speech()
     _phase(p, "speech")
     p.evaluate("pcm => __playPcm(pcm)", speech)
@@ -184,7 +188,7 @@ def _speak_once(app: AppHarness, kind: str, initial: int) -> None:
     said = _said(speech)
     turns: dict[str, list[int]] = {}
     for _ in range(40):
-        turns = wire_turns(app)
+        turns = wire_turns(app) | uploaded
         if len(wire_turn_order(app)) > initial and any(
             len(turns.get(turn, [])) >= len(said)
             for turn in wire_turn_order(app)[initial:]
@@ -194,7 +198,7 @@ def _speak_once(app: AppHarness, kind: str, initial: int) -> None:
     p.wait_for_timeout(1000)
     order = wire_turn_order(app)
     assert len(order) == initial + 1, f"{len(order) - initial} turns for one utterance"
-    pcm = wire_turns(app)[order[-1]]
+    pcm = (wire_turns(app) | uploaded)[order[-1]]
     at = next(
         (i for i in range(len(pcm) - len(said) + 1) if pcm[i : i + len(said)] == said),
         None,
