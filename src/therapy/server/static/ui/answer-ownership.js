@@ -632,7 +632,7 @@ function reconcileCanonicalVoiceTurns(turns) {
       const selector = `[data-client-turn-id="${CSS.escape(clientTurnId)}"]`;
       const pending = pendingDurableAudioTurns.get(clientTurnId);
       // Its waiting bubble names no turn: the words take its place.
-      const existing = chat.querySelector(selector)
+      const existing = chat.querySelector(selector) || recoveringMessage(clientTurnId)
         || (pending && !pending.manualRetry && pending.bubble?.isConnected ? pending.bubble : null);
       if (!existing?.dataset.turnId) {
         const sentAt = existing ? document.createComment("sent") : null;
@@ -661,7 +661,7 @@ function reconcileCanonicalVoiceTurns(turns) {
       } else if (turn.role === "user") {
         upgradePersistedMessage(turn.role, turn.text, turn);
       }
-      if (pending?.manualRetry) continue;
+      if (pending?.manualRetry && existing !== pending.bubble) continue;
       if (pending) {
         clearTimeout(pending.statusTimer);
       }
@@ -805,7 +805,14 @@ function waitingAudioTurnBubble(turnId) {
   if (typeof turnId !== "string" || !turnId) return null;
   return chat.querySelector(
     `.msg.user[data-client-turn-id="${CSS.escape(turnId)}"]:not([data-turn-id])`,
-  );
+  ) ?? recoveringMessage(turnId);
+}
+
+// The dots of a message being heard again, for as long as none of its words are here.
+function recoveringMessage(turnId) {
+  const id = CSS.escape(turnId);
+  return chat.querySelector(`.msg.user[data-client-turn-id="${id}"]`) ? null
+    : chat.querySelector(`.msg.user[data-voice-recovery="${id}"]`);
 }
 
 function settleDurableAudioTranscript(turnId, sessionId) {
@@ -824,7 +831,8 @@ function settleDurableAudioTranscript(turnId, sessionId) {
     return settled;
   }
   if (pending.sessionId && sessionId && pending.sessionId !== sessionId) return settled;
-  if (pending.manualRetry) return settled;  // Existing words do not settle the new attempt.
+  // Existing words do not settle the new attempt.
+  if (pending.manualRetry && !recoveringMessage(turnId)) return settled;
   clearTimeout(pending.statusTimer);
   pending.bubble?.remove();
   pendingDurableAudioTurns.delete(turnId);

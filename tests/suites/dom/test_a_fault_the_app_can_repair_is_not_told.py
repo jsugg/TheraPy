@@ -197,6 +197,38 @@ def test_work_the_server_gave_up_on_is_asked_for_again_by_the_page(app: AppHarne
     assert sum("What I said" in text for text in cast("list[str]", now["texts"])) == 1, now
 
 
+@pytest.mark.parametrize("brought_by", ["channel", "read"])
+def test_the_words_of_a_message_heard_at_the_second_try_take_the_place_of_its_dots(
+    app: AppHarness, brought_by: str
+) -> None:
+    """The words come before the reply is written. The message stood there twice until then: its
+    dots, and below them its words. Mutation: leave the dots to the end of the work -> RED."""
+    app.api["/api/offer"] = {**app.api["/api/offer"], "session_id": _SESSION}
+    app.start_conversation()
+    app.open_channel()
+    app.drive("connected")
+    app.page.evaluate(_SERVER_GIVES_UP, ["failed", True])
+    app.page.evaluate("""() => addMessage("user", "Said after it", "en", {id: 80, session_id: "test-session"})""")
+    app.let_attempts_run(3)
+    assert app.page.evaluate("() => window.__asked") == [4]
+
+    words = {
+        "id": 72, "session_id": _SESSION, "role": "user", "text": "What I said", "language": "en",
+        "has_audio": True, "modality": "voice",
+    }
+    if brought_by == "channel":
+        app.receive({"type": "transcript", "turn_id": "recording", "client_turn_id": "recording", **words})
+    else:
+        app.page.evaluate("(turn) => { window.__turns = [turn]; }", {**words, "client_turn_id": "recording"})
+        app.let_attempts_run(3)
+
+    mine = cast("list[str]", app.page.evaluate(
+        "() => [...document.querySelectorAll('#chat .msg.user')].map(e => e.textContent)"
+    ))
+    assert len(mine) == 3, mine
+    assert ["An earlier" in mine[0], "What I said" in mine[1], "Said after" in mine[2]] == [True] * 3, mine
+
+
 @pytest.mark.parametrize("status", ["failed", "audio_failed"])
 def test_work_that_keeps_failing_is_told_in_the_end_with_one_button(app: AppHarness, status: str) -> None:
     """Mutation: ask for ever in silence -> RED."""
@@ -233,8 +265,10 @@ def test_a_message_that_cannot_be_saved_on_the_device_is_sent_and_nothing_is_sai
     app.page.wait_for_timeout(400)
     app.page.evaluate("() => document.dispatchEvent(new CustomEvent('therapy:voice-end', {detail: {cancelled: false}}))")
 
-    for _ in range(60):
+    for _ in range(75):
         app.let_attempts_run(1)
+        # The capture worker, on real time, gives the page 11 s to take a recording.
+        app.page.wait_for_timeout(200)
         assert _now(app)["notices"] == 0, _now(app)
         if posted:
             break
