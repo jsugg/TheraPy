@@ -1540,7 +1540,8 @@ button.toggle[aria-pressed="false"] { opacity: 0.44; }
   color: var(--ink);
 }
 
-input[type="text"] {
+/* The PIN is one too, and its sheet has its own look. */
+input[type="text"]:where(:not(.pin-digits)) {
   flex: 1;
   min-width: 0;
   min-height: 2.75rem;

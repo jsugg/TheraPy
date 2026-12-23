@@ -531,7 +531,7 @@
         // autocomplete says, so there the digits are hidden by text-security instead. An iPhone
         // keeps it: that is how Face ID fills in a saved PIN.
         name, type: "standalone" in navigator ? "password" : "text", class: "pin-digits",
-        inputmode: "numeric", autocomplete: "off",
+        inputmode: "numeric", autocomplete: "off", spellcheck: "false",
         pattern: "[0-9]*", maxlength: "12",
       }),
     ]);
