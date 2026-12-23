@@ -45,6 +45,7 @@ from tests.suites.dom.test_handsfree_silero_vad import (
     with_app_headers,
 )
 from tests.utils.type_contracts import HttpTestClient
+from therapy.voice.workers.recovery import OwedWorkSweep
 
 pytestmark = [pytest.mark.dom, pytest.mark.neural_vad, pytest.mark.realtime_audio]
 
@@ -97,7 +98,14 @@ _SLOW_STORE: Final = """(() => {
 
 
 @pytest.fixture
-def backend(client: HttpTestClient, data_dir: Path) -> Backend:
+def only_the_test_answers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`Voice` is the server here. The real one, once warm, takes up a recording nobody has claimed
+    within a second, and would recognize and answer it first."""
+    monkeypatch.setattr(OwedWorkSweep, "start", lambda _sweep: None)
+
+
+@pytest.fixture
+def backend(only_the_test_answers: None, client: HttpTestClient, data_dir: Path) -> Backend:
     return new_backend(client, data_dir)
 
 
