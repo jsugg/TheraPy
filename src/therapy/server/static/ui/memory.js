@@ -513,6 +513,16 @@
       recheck.disabled = false;
     }
 
+    async function register(subscription) {
+      const { endpoint, keys } = subscription.toJSON();
+      const result = await api("/api/push/subscriptions", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ endpoint, p256dh: keys.p256dh, auth: keys.auth }),
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!result.subscription_id) throw new Error();
+    }
+
     async function renderPushState() {
       if (saving) return;
       const current = ++revision;
@@ -534,9 +544,15 @@
           try {
             if (!worker) worker = await window.AppUpdate.ensureRegistration();
             const subscription = await worker.pushManager.getSubscription();
+            // One left by another account, or from before all data was deleted,
+            // only works with the key it was made for.
+            const madeFor = subscription?.options?.applicationServerKey;
+            const foreign = madeFor && new Uint8Array(madeFor).join() !== applicationServerKey.join();
+            // The server may have lost this device, and "On" promises it has not.
+            if (subscription && !foreign) await register(subscription);
             if (revision !== current) return;
-            prepared = { registration: worker, applicationServerKey };
-            paint(browserProblem() || (subscription ? "on" : "off"));
+            prepared = { registration: worker, applicationServerKey, foreign: foreign && subscription };
+            paint(browserProblem() || (subscription && !foreign ? "on" : "off"));
           } catch {
             if (revision === current) paint(browserProblem() || "device");
           }
@@ -556,7 +572,7 @@
     button.addEventListener("click", async () => {
       if (saving || !prepared || state !== "off") return;
       if (browserProblem()) return renderPushState();
-      const { registration, applicationServerKey } = prepared;
+      const { registration, applicationServerKey, foreign } = prepared;
       const current = revision;
       saving = button.disabled = true;
       let subscription;
@@ -565,15 +581,10 @@
           ? "granted" : await Notification.requestPermission();
         if (current !== revision) return;
         if (permission !== "granted") return paint(permission === "denied" ? "blocked" : "off");
+        if (foreign) await foreign.unsubscribe();
         subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey });
         if (current !== revision) return;
-        const { endpoint, keys } = subscription.toJSON();
-        const result = await api("/api/push/subscriptions", {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ endpoint, p256dh: keys.p256dh, auth: keys.auth }),
-          signal: AbortSignal.timeout(10000),
-        });
-        if (!result.subscription_id) throw new Error();
+        await register(subscription);
         if (current === revision) paint("on");
       } catch {
         if (current !== revision) return;
