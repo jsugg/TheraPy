@@ -1650,9 +1650,9 @@ input::placeholder { color: var(--muted); }
   background: var(--ink-100);
   color: var(--text-hi);
   text-align: center;
-  font-size: 1.125rem;
+  font-size: min(1.125rem, 34px);
 }
-.microphone-notice > p { flex: 1 1 100%; min-width: 0; margin: 0; overflow-wrap: anywhere; line-height: 1.3; }
+.microphone-notice > p { flex: 1 1 100%; min-width: 0; margin: 0; overflow-wrap: anywhere; line-height: 1.25; }
 .microphone-notice strong { display: block; font-weight: inherit; }
 .microphone-notice span { display: block; margin-top: 0.125rem; font-size: 1rem; line-height: 1.4; }
 .dock.typing .microphone-notice span { display: none; }
