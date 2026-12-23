@@ -2,6 +2,14 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-23: A tapped message went on recording for eleven seconds
+
+A message started with one tap ends by itself after a pause. The button went back to idle, but the recorder took no end for it and stopped only at its safety limit: 3.4 s of speech became a 15 s message, the sound after the end was sent too, and the reply waited for it. The tests ended every tapped message with a second tap. `test_a_tapped_message_ends_when_the_person_stops_talking.py` lets it end by itself on both recorders and compares its length and content with what the button showed. In review, let each way of ending a message run to its end, and compare the length of the recording with the time the button showed it.
+
+## 2026-12-23: Most replies started two seconds late
+
+A message sent as an upload is often taken up before its closing note arrives. The server then waited 2.5 s for that same recording. Every test sent the close first or did not time the reply. `test_a_posted_message_that_is_in_before_its_close_is_answered_at_once` sends it last and times the reply. In review, measure from letting go to the first sound of the reply over many messages, not only the first one, which goes over the channel.
+
 ## 2026-12-22: "Thanks" changed the language of the conversation
 
 A short message switched an ongoing conversation at once when its language label agreed with its words, and a typed message's label is read from the same words. The old test for short fragments left the label out, so it passed. `test_language_choice.py` now gives it, right and wrong, as the app does. In review, call the function under test with the arguments the app gives it.
