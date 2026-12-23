@@ -49,9 +49,6 @@
     "overflow:auto;background:var(--ink-000,#0b0f0e);color:var(--text-hi,#e8edeb);" +
     "font:var(--t-body,.9375rem)/1.55 var(--font-body,system-ui,sans-serif);text-align:center}" +
     "[data-therapy-gate]::backdrop{background:transparent}" +
-    "@media (prefers-reduced-motion:no-preference){dialog[data-therapy-gate]{animation:therapy-gate-in .2s ease-out}" +
-    "dialog[data-therapy-gate]>*{animation:therapy-gate-in .3s ease-in-out .1s backwards}}" +
-    "@keyframes therapy-gate-in{from{opacity:0}}" +
     "[data-therapy-gate]>*{box-sizing:border-box;width:100%;max-width:22rem;margin-inline:auto}" +
     "[data-therapy-gate]>:first-child{margin-top:auto}[data-therapy-gate]>:last-child{margin-bottom:auto}" +
     "[data-therapy-gate] h1{margin-block:0 .25rem;font:400 2rem/1.2 var(--font-display,Georgia,serif);text-wrap:balance}" +
@@ -531,7 +528,7 @@
         // autocomplete says, so there the digits are hidden by text-security instead. An iPhone
         // keeps it: that is how Face ID fills in a saved PIN.
         name, type: "standalone" in navigator ? "password" : "text", class: "pin-digits",
-        inputmode: "numeric", autocomplete: "off",
+        inputmode: "numeric", autocomplete: "off", spellcheck: "false",
         pattern: "[0-9]*", maxlength: "12",
       }),
     ]);
@@ -570,6 +567,21 @@
     } catch (_) {
       /* offline: this tab is locked; the server locks on its own clock */
     }
+  }
+
+  // The PIN can be typed from the start. The fade counts drawn frames, at most 60 ms each: on a busy
+  // phone a timed one was over before its first frame, and the PIN cut in.
+  function riseFromGlow(lock) {
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const fade = lock.animate({ opacity: [0, 1] }, { duration: 400, easing: "ease-in-out" });
+    fade.pause();
+    let last;
+    requestAnimationFrame(function step(now) {
+      if (last !== undefined) fade.currentTime += Math.min(now - last, 60);
+      last = now;
+      if (fade.currentTime < 400) requestAnimationFrame(step);
+      else fade.finish();
+    });
   }
 
   // The PIN screen stays as a picture until the chat is behind it, then dissolves into it.
@@ -700,7 +712,9 @@
     cancelOnboarding();
     if (document.getElementById("therapy-lock")) return;
     afterUnlock = null;
-    openSheet("therapy-lock", t("locked"), withCrisisButton(unlockChoices()), true);
+    const glow = document.querySelector(".launch[data-launch=pending]")?.getClientRects().length;
+    const lock = openSheet("therapy-lock", t("locked"), withCrisisButton(unlockChoices()), true);
+    if (glow) riseFromGlow(lock);
   }
 
   function confirmItIsYou(proceed) {

@@ -248,14 +248,18 @@ def test_a_current_conversation_far_down_a_long_list_is_brought_into_view(
         _close(app)
 
 
-def test_a_list_with_nothing_active_opens_at_its_top(app: AppHarness) -> None:
-    _phone(app, 390)
+@pytest.mark.parametrize("width", [320, 390, 414])
+def test_a_list_with_no_current_conversation_reopens_where_it_was_left(app: AppHarness, width: int) -> None:
+    _phone(app, width)
     app.api["/api/sessions"] = {"sessions": _older(12)}
     _open(app)
+    assert _scroll(app) == 0
     _drag_to_the_end(app)
+    left = _scroll(app)
     _close(app)
     _open(app)
-    assert _scroll(app) == 0
+    frames = cast(list[dict[str, object]], app.page.evaluate("() => window.__frames"))
+    assert {frame["scroll"] for frame in frames} == {left}, frames
 
 
 def test_a_past_conversation_being_read_is_in_view_when_the_list_reopens(app: AppHarness) -> None:

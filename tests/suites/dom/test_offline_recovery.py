@@ -275,7 +275,9 @@ def test_a_denied_microphone_is_told_how_to_allow_it(app: AppHarness) -> None:
 
     assert notice is not None
     assert notice["cause"] == "microphone_denied"
-    assert "settings" in notice["text"], (
+    help_button = app.page.locator("#microphone-retry")
+    assert help_button.is_visible()
+    assert help_button.inner_text() == "Where to allow it", (
         f"nothing said where the microphone permission lives: {notice}"
     )
 

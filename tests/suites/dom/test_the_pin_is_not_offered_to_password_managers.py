@@ -22,6 +22,7 @@ def _locked(page: Page) -> None:
         "mode": "required", "account_id": "qa", "signed_in": True, "pin_set": True, "locked": True}))
     page.goto(ORIGIN)
     expect(page.locator("#therapy-lock-pin input")).to_be_visible()
+    page.wait_for_function("() => !document.querySelector('#therapy-lock').getAnimations({subtree: true}).length")
 
 
 def test_the_pin_screen_has_no_password_field(static_page: Page) -> None:

@@ -176,10 +176,23 @@ def test_the_composer_keeps_its_field_and_buttons(app: AppHarness, width: int) -
         expect(page.locator(selector)).to_be_hidden()
 
 
+# What each problem said, and what its button said, before the warning moved above the mic.
 COPY = {
-    "en": "The microphone stopped working.",
-    "es": "El micrófono dejó de funcionar.",
-    "pt": "O microfone parou de funcionar.",
+    "no-audio": {
+        "en": ("The microphone isn’t sending audio.", "Say it again"),
+        "es": ("El micrófono no está enviando audio.", "Dilo otra vez"),
+        "pt": ("O microfone não está enviando áudio.", "Diga de novo"),
+    },
+    "microphone_unavailable": {
+        "en": ("Something else is using the microphone right now.", "Try again"),
+        "es": ("Otra cosa está usando el micrófono ahora mismo.", "Reintentar"),
+        "pt": ("Outra coisa está usando o microfone agora.", "Tentar de novo"),
+    },
+    "microphone_denied": {
+        "en": ("I can't hear you until the microphone is allowed.", "Where to allow it"),
+        "es": ("No puedo oírte hasta que permitas el micrófono.", "Dónde permitirlo"),
+        "pt": ("Não consigo te ouvir enquanto o microfone não for permitido.", "Onde permitir"),
+    },
 }
 NOTICE = "#microphone-notice"
 RETRY = "#microphone-retry"
@@ -224,10 +237,9 @@ def test_a_microphone_problem_is_told_right_above_the_mic(
     if key == "not-ready":
         expect(page.locator(RETRY)).to_be_hidden()
     else:
-        label = page.evaluate("key => I18n.t(key)", "whereToAllow" if key == "microphone_denied" else "tryAgainNow")
+        text, label = COPY[key][locale]
+        expect(page.locator("#microphone-notice-text")).to_have_text(text)
         expect(page.locator(RETRY)).to_have_text(label)
-    if key == "no-audio":
-        expect(page.locator(NOTICE)).to_contain_text(COPY[locale])
     expect(page.locator("#turn-status")).to_be_empty()
     expect(page.locator("#turn-retry")).to_be_hidden()
     expect(page.locator("#network-banner")).to_be_hidden()
@@ -258,42 +270,33 @@ def test_a_microphone_problem_is_told_right_above_the_mic(
         assert inside == [], (width, inside)
 
 
-def test_the_notice_reads_as_a_warning(app: AppHarness) -> None:
+@pytest.mark.parametrize("text", ["100%", "150%", "200%"])
+@pytest.mark.parametrize("key", ["no-audio", "microphone_unavailable", "microphone_denied"])
+def test_the_notice_is_the_banner_only_bigger(app: AppHarness, key: str, text: str) -> None:
     page = _phone(app, 390)
-    _fail(page, "microphone_unavailable")
+    page.evaluate("text => { document.documentElement.style.fontSize = text; }", text)
+    _fail(page, key)
     expect(page.locator(RETRY)).to_be_visible()
-    found = page.evaluate(
-        "() => {"
-        + _CONTRAST
-        + """
-          const card = document.getElementById("microphone-notice");
-          const css = el => getComputedStyle(el);
-          const bar = css(document.getElementById("composer")).backgroundColor;
-          const ground = css(card).backgroundColor;
-          const retry = document.getElementById("microphone-retry");
-          const body = parseFloat(css(document.body).fontSize);
-          return {
-            warn: css(document.documentElement).getPropertyValue("--warn").trim(),
-            edge: contrast(css(card).borderTopColor, bar),
-            icon: contrast(css(card.querySelector("svg")).color, ground),
-            iconIsWarn: rgba(css(card.querySelector("svg")).color).join(),
-            warnPixels: rgba(css(document.documentElement).getPropertyValue("--warn")).join(),
-            text: [...card.querySelectorAll("strong, span")].map(el =>
-              ({size: parseFloat(css(el).fontSize) / body, contrast: contrast(css(el).color, ground)})),
-            button: contrast(css(retry).color, css(retry).backgroundColor),
-            buttonEdge: contrast(css(retry).backgroundColor, ground),
-          };
-        }"""
+    look = """([card, button]) => [card, button].map(id => {
+      const css = getComputedStyle(document.getElementById(id));
+      return [css.borderTopWidth, css.borderTopStyle, css.borderTopColor, css.backgroundColor, css.color,
+        css.fontWeight, css.boxShadow, css.textAlign].join(" | ");
+    })"""
+    now = page.evaluate(look, ["microphone-notice", "microphone-retry"])
+    assert now == page.evaluate(look, ["network-banner", "transport-retry"])
+    assert page.locator(f"{NOTICE} svg").count() == 0
+    size = "id => parseFloat(getComputedStyle(document.getElementById(id)).fontSize)"
+    assert page.locator(f"{NOTICE} strong").evaluate("el => getComputedStyle(el).fontWeight") == "400"
+    for ours, banner in (("microphone-notice-text", "network-banner"), ("microphone-retry", "transport-retry")):
+        assert page.evaluate(size, ours) >= 1.3 * page.evaluate(size, banner)
+    least = "id => parseFloat(getComputedStyle(document.getElementById(id)).minHeight)"
+    assert page.evaluate(least, "microphone-retry") > page.evaluate(least, "transport-retry")
+    contrast = page.evaluate(
+        "() => {" + _CONTRAST + """
+          const css = getComputedStyle(document.getElementById("microphone-notice"));
+          return contrast(css.color, css.backgroundColor); }"""
     )
-    assert found["iconIsWarn"] == found["warnPixels"], found
-    assert found["edge"] >= 3, found
-    assert found["icon"] >= 3, found
-    assert found["text"], found
-    for line in found["text"]:
-        assert line["size"] >= 1, found
-        assert line["contrast"] >= 7, found
-    assert found["button"] >= 4.5, found
-    assert found["buttonEdge"] >= 3, found
+    assert contrast >= 7
 
 
 def test_the_notice_fits_above_the_keyboard(app: AppHarness) -> None:
@@ -453,6 +456,15 @@ def test_a_lost_connection_speaks_before_the_microphone(app: AppHarness) -> None
     app.go_offline()
     expect(page.locator("#network-banner")).to_be_visible()
     expect(page.locator(RETRY)).to_be_hidden()
+
+
+@pytest.mark.parametrize("width", [320, 390, 414, 1280])
+def test_a_toast_stands_where_it_did_without_a_microphone_problem(app: AppHarness, width: int) -> None:
+    page = _phone(app, width)
+    page.evaluate("() => Toast.show({message: 'An update is ready.', duration: 60000})")
+    page.locator(".toast.show").wait_for(state="visible")
+    _settle(page)
+    assert page.locator(".toast").evaluate("el => innerHeight - el.getBoundingClientRect().bottom") == 108
 
 
 def test_a_toast_leaves_the_retry_free(app: AppHarness) -> None:

@@ -572,15 +572,14 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     if (halo) halo.disabled = transportFailed;
   }
 
-  // What happened to the microphone and what to do. A problem not named here is
-  // a microphone that stopped.
+  // What happened to the microphone, and the button that goes with it.
   const MICROPHONE_PROBLEMS = Object.freeze({
     "not-ready": ["microphoneNotReady", "microphoneNotRecorded"],
-    "no-audio": ["microphoneStopped", "microphoneNotRecorded"],
-    microphone_unavailable: ["microphoneUnavailable", "microphoneUnavailableHelp"],
-    microphone_denied: ["microphoneBlocked", "microphoneBlockedHelp"],
+    "no-audio": ["microphoneNoAudio"],
+    microphone_unavailable: [OUTAGES.microphone_unavailable.copy],
+    microphone_denied: [OUTAGES.microphone_denied.copy],
   });
-  const MICROPHONE_STOPPED = ["microphoneStopped", "microphoneStoppedHelp"];
+  const MICROPHONE_ACTIONS = Object.freeze({ "no-audio": "sayItAgain", microphone_denied: "whereToAllow" });
 
   function renderMicrophoneState() {
     renderMicrophoneNotice();
@@ -610,7 +609,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     retry.hidden = !problem || problem === "not-ready";
     const busy = Boolean(state.microphoneRetry?.busy);
     retry.setAttribute("aria-busy", String(busy));
-    retry.dataset.i18n = busy ? "microphoneStarting" : problem === "microphone_denied" ? "whereToAllow" : "tryAgainNow";
+    retry.dataset.i18n = busy ? "microphoneStarting" : MICROPHONE_ACTIONS[problem] || "tryAgainNow";
     retry.textContent = bannerCopy(retry.dataset.i18n);
     // Rewriting the text would announce it again.
     if (problem === state.microphoneShown) return;
@@ -618,7 +617,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     state.microphoneShownAt = performance.now();
     if (problem) notice.dataset.cause = problem;
     else delete notice.dataset.cause;
-    const lines = problem ? MICROPHONE_PROBLEMS[problem] || MICROPHONE_STOPPED : [];
+    const lines = MICROPHONE_PROBLEMS[problem] || [];
     text.replaceChildren(...lines.map((key, index) => {
       const line = document.createElement(index ? "span" : "strong");
       line.dataset.i18n = key;
@@ -632,7 +631,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     const notice = byId("microphone-notice");
     if (!notice || typeof ResizeObserver !== "function") return;
     new ResizeObserver(() => {
-      root.style.setProperty("--microphone-notice-height", `${notice.offsetHeight}px`);
+      const height = notice.classList.contains("sr-only") ? 0 : notice.offsetHeight;
+      root.style.setProperty("--microphone-notice-height", `${height}px`);
     }).observe(notice);
   }
 
