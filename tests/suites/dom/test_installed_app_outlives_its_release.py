@@ -20,6 +20,7 @@ from playwright.sync_api import Browser, Page, expect
 
 from tests.suites.dom.conftest import STATIC
 from tests.suites.dom.harness import DEFAULT_API
+from tests.suites.dom.test_companion_animal import dom_browser as dom_browser
 from therapy.server.shell_manifest import (
     MANIFEST_HEADER,
     ShellManifest,
