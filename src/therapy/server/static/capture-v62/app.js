@@ -12103,11 +12103,12 @@ async function postReleasedTurn(intent) {
   }
 }
 
-function uploadVoiceTurn({id, session, pcm, persona, accountId = null, signal, onset}, existing = false) {
+function uploadVoiceTurn({id, session, pcm, persona, accountId = null, signal, onset, captureMode}, existing = false) {
   if (!navigator.onLine || voiceAccountId() !== accountId) return null;
   const query = new URLSearchParams(onset);
   if (existing) query.set("existing", "1");
   if (persona) query.set("persona", persona);
+  if (captureMode) query.set("capture_mode", captureMode);
   const search = query.toString();
   const suffix = search ? `?${search}` : "";
   const request = fetch(`/api/sessions/${encodeURIComponent(session)}/voice-turns/${encodeURIComponent(id)}${suffix}`, {

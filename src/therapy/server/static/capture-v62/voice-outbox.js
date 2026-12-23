@@ -55,21 +55,44 @@ export class VoiceOutbox {
     const {signal} = this.#uploads;
     const current = () => !signal.aborted && this.#accountId() === accountId;
     const belongs = recording => (recording.accountId ?? null) === accountId;
-    // Only once saved, or where nothing can be saved: the store pins only what it holds.
-    const memory = ["never-opened", "lost"].includes(this.#store.storageState);
-    for (const {record, durable, sending} of this.#store.items()) {
-      if (belongs(record) && !sending && (durable || memory)) {
-        this.#start(`record:${record.id}`, () => this.#sendRecord(record, current, signal));
-      }
-    }
-    void this.#publications().then(publications => {
+    void this.#publications().catch(() => []).then(publications => {
       if (!current()) return;
-      for (const publication of publications ?? []) {
-        if (belongs(publication)) {
-          this.#start(`publication:${publication.id}`, () => this.#sendPublication(publication, current, signal));
+      const kept = [];
+      // Only once saved, or where nothing can be saved: the store pins only what it holds.
+      const memory = ["never-opened", "lost"].includes(this.#store.storageState);
+      for (const {record, durable, sending} of this.#store.items()) {
+        if (belongs(record) && !sending && (durable || memory)) {
+          kept.push({key: `record:${record.id}`, recording: record,
+            send: () => this.#sendRecord(record, current, signal)});
         }
       }
-    }, () => {});
+      for (const publication of publications ?? []) {
+        if (belongs(publication)) {
+          kept.push({key: `publication:${publication.id}`, recording: publication,
+            send: () => this.#sendPublication(publication, current, signal)});
+        }
+      }
+      this.#startInOrder(kept);
+    });
+  }
+
+  // The server takes a conversation's recordings in the order they reach it: each is sent once
+  // the one spoken before it has settled, or has been retried for so long that it may never.
+  #startInOrder(kept) {
+    const held = new Set();
+    kept.sort(({recording: a}, {recording: b}) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
+    for (const {key, recording, send} of kept) {
+      const conversation = this.#conversation(recording);
+      if (this.#done.has(key) || held.has(conversation)) continue;
+      this.#start(key, send);
+      if (!(this.#waits.get(key)?.delayMs >= RETRY_MAX_MS)) held.add(conversation);
+    }
+  }
+
+  #conversation({intent, session, owner}) {
+    if (intent?.session ?? session) return intent?.session ?? session;
+    const route = this.#route();
+    return (owner === route.owner && route.session) || `unnamed:${owner}`;
   }
 
   #start(key, send) {
@@ -82,6 +105,7 @@ export class VoiceOutbox {
       else {
         this.#waits.delete(key);
         if (outcome === "done") this.#done.add(key);
+        this.pump();
       }
     }, () => {
       this.#busy.delete(key);
@@ -98,6 +122,7 @@ export class VoiceOutbox {
       this.pump();
     }, wait.delayMs);
     this.#waits.set(key, wait);
+    if (wait.delayMs === RETRY_MAX_MS) this.pump();
   }
 
   // Where a kept recording goes: its own conversation; one kept before its conversation had a
@@ -132,8 +157,8 @@ export class VoiceOutbox {
       this.#settled({id, session: destination, outcome: "gone"});
       return "done";
     }
-    const {turnId, session, pcm, persona, accountId, onset} = intent;
-    const outcome = await this.#post({id: turnId, session, pcm, persona, accountId, onset, signal});
+    const {turnId, session, pcm, persona, accountId, onset, captureMode} = intent;
+    const outcome = await this.#post({id: turnId, session, pcm, persona, accountId, onset, captureMode, signal});
     if (!current()) return "later";
     if (outcome === "retry") return "retry";
     this.#store.discard(id);
