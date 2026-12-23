@@ -148,13 +148,14 @@ def test_the_pin_does_not_wait_for_the_glow(phone: BrowserContext, origin: Origi
     assert not exposed
 
 
-def test_the_pin_fades_in_over_the_glow(phone: BrowserContext, origin: Origin) -> None:
-    film = _film(phone, origin, 390, check_takes=1_200)
+@pytest.mark.parametrize("slowdown", [1, 4, 6])
+def test_the_pin_fades_in_over_the_glow(phone: BrowserContext, origin: Origin, slowdown: int) -> None:
+    film = _film(phone, origin, 390, slowdown=slowdown, check_takes=1_200)
     lit = film.button[-1][1]
     glow = max(level for at, level in film.button if 0 <= at < film.pin)
     assert lit - glow > 50
     between = [level for at, level in film.button if at >= film.pin and glow + 5 < level < lit - 5]
-    assert between, film.button
+    assert len({round(level) for level in between}) >= 3, film.button
 
 
 def test_a_slow_account_check_adds_no_wait_of_its_own(phone: BrowserContext, origin: Origin) -> None:

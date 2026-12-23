@@ -49,9 +49,6 @@
     "overflow:auto;background:var(--ink-000,#0b0f0e);color:var(--text-hi,#e8edeb);" +
     "font:var(--t-body,.9375rem)/1.55 var(--font-body,system-ui,sans-serif);text-align:center}" +
     "[data-therapy-gate]::backdrop{background:transparent}" +
-    "@media (prefers-reduced-motion:no-preference){[data-over-glow]{animation:therapy-gate-in .2s ease-out}" +
-    "[data-over-glow]>*{animation:therapy-gate-in .3s ease-in-out .1s backwards}}" +
-    "@keyframes therapy-gate-in{from{opacity:0}}" +
     "[data-therapy-gate]>*{box-sizing:border-box;width:100%;max-width:22rem;margin-inline:auto}" +
     "[data-therapy-gate]>:first-child{margin-top:auto}[data-therapy-gate]>:last-child{margin-bottom:auto}" +
     "[data-therapy-gate] h1{margin-block:0 .25rem;font:400 2rem/1.2 var(--font-display,Georgia,serif);text-wrap:balance}" +
@@ -572,6 +569,21 @@
     }
   }
 
+  // The PIN can be typed from the start. The fade counts drawn frames, at most 60 ms each: on a busy
+  // phone a timed one was over before its first frame, and the PIN cut in.
+  function riseFromGlow(lock) {
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const fade = lock.animate({ opacity: [0, 1] }, { duration: 400, easing: "ease-in-out" });
+    fade.pause();
+    let last;
+    requestAnimationFrame(function step(now) {
+      if (last !== undefined) fade.currentTime += Math.min(now - last, 60);
+      last = now;
+      if (fade.currentTime < 400) requestAnimationFrame(step);
+      else fade.finish();
+    });
+  }
+
   // The PIN screen stays as a picture until the chat is behind it, then dissolves into it.
   function leavingPicture() {
     if (sheet?.id !== "therapy-lock") return null;
@@ -701,7 +713,8 @@
     if (document.getElementById("therapy-lock")) return;
     afterUnlock = null;
     const glow = document.querySelector(".launch[data-launch=pending]")?.getClientRects().length;
-    openSheet("therapy-lock", t("locked"), withCrisisButton(unlockChoices()), true).toggleAttribute("data-over-glow", Boolean(glow));
+    const lock = openSheet("therapy-lock", t("locked"), withCrisisButton(unlockChoices()), true);
+    if (glow) riseFromGlow(lock);
   }
 
   function confirmItIsYou(proceed) {
