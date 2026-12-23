@@ -311,12 +311,8 @@ _FAULT_TEXTS: dict[str, dict[str, tuple[str, str]]] = {
         ),
         "UNNAMED_OUTAGE": (_GAVE_UP, "connectionLost"),
         "renderTransport": (_GAVE_UP, "network-banner"),
-        "MICROPHONE_PROBLEMS": (
-            _PERSON, "microphoneBlocked microphoneBlockedHelp microphoneNotReady microphoneNotRecorded "
-            "microphoneNotRecorded microphoneStopped microphoneUnavailable microphoneUnavailableHelp",
-        ),
-        "MICROPHONE_STOPPED": (_PERSON, "microphoneStopped microphoneStoppedHelp"),
-        "renderMicrophoneNotice": (_PERSON, "tryAgainNow"),
+        "MICROPHONE_PROBLEMS": (_PERSON, "microphoneNoAudio microphoneNotReady microphoneNotRecorded"),
+        "renderMicrophoneNotice": (_PERSON, "microphoneMissing tryAgainNow"),
     },
     "ui/reconnect.js": {"schedule": (_GAVE_UP, "gaveUp:true")},
     "ui/answer-ownership.js": {
