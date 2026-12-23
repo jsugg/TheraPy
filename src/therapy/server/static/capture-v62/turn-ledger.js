@@ -234,10 +234,13 @@ function recoveredParts(row, first, end, atUs) {
   const {source} = row;
   const {floor, recoveredCap} = nativeExclusion(row);
   const low = Math.max(nativeReadEnd(source, row.rawPressOrdinal), floor);
+  const cutUs = row.interruptedUs ?? atUs;
   const high = Math.min(recoveredCap,
-    nativeReadEnd(source, row.rawReleaseOrdinal ?? nativeReadOrdinal(source, row.interruptedUs ?? atUs)));
+    nativeReadEnd(source, row.rawReleaseOrdinal ?? nativeReadOrdinal(source, Number.isFinite(cutUs) ? cutUs : Infinity)));
+  // A turn cut at a sample says no time: only what lies between its own samples is its own.
+  const inside = Number.isSafeInteger(row.pressSample) ? at => first < at && at < end : at => first <= at && at <= end;
   return source.frames.flatMap(frame => frame.recovered ?? []).flatMap(part => {
-    if (part.at < first || part.at > end) return [];
+    if (!inside(part.at)) return [];
     const start = Math.max(part.first, low), limit = Math.min(part.first+part.pcm.length, high);
     return start < limit ? [{at:part.at, first:start, pcm:part.pcm.subarray(start-part.first,limit-part.first)}] : [];
   });

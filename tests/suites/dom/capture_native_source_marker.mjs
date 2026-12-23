@@ -4531,6 +4531,32 @@ test('raw retention hole cancellation erases transferred PCM in the existing ret
   await relay.close();
 });
 
+for (const [where, lost] of [['before its onset',4],['after its onset',8],['at its end',14]]) {
+  test(`raw retention hole ${where} leaves no cut in a hands-free message`,async t=>{
+    const c=nativeRelay(t),relay=c.attach(1),pcm=rawSignal(24*160);
+    const onset=6*160,endpoint=14*160-(lost<14 ? 160 : 0);
+    for(let i=0;i<24;i++){
+      await relay.push(16000,pcm.subarray(i*160,(i+1)*160),i*10000);await c.advance(10);
+      if(i!==lost){
+        const chunk=relay.written[i];
+        await relay.render(Float32Array.from(plane(chunk,0)),Float32Array.from(plane(chunk,1)));
+      }
+      if(i===10){
+        c.send({type:'arm',id:'H',mode:'auto',owner:'o',session:'s',source:1,nativeUs:onset*62.5,
+          deliveredUs:c.timeOriginUs+110000,pressSample:onset});
+        c.send({type:'promote',id:'H'});c.send({type:'policy',id:'H',granted:true});
+      }
+      if(i===20)c.send({type:'release',id:'H',source:1,nativeUs:endpoint*62.5,releaseSample:endpoint});
+    }
+    await relay.eof();await relay.close();
+    const sent=c.effects.find(e=>['draft','publication'].includes(e.type));
+    assert.ok(sent);
+    const said=int16(pcm).slice(0,lost<14 ? 14*160 : endpoint);
+    assert.deepEqual(c.payload,said,'the message lost sound the page still had');
+    assert.deepEqual(sent.missingPcm??[],[]);
+  });
+}
+
 test('raw retention hole keeps its release boundary after downstream progress prunes the suffix cache',async t=>{
   const c=nativeRelay(t),relay=c.attach(1),pcm=rawSignal(12*160);
   c.send({type:'arm',id:'R',mode:'hold',owner:'o',session:'s',pressUs:c.timeOriginUs,
