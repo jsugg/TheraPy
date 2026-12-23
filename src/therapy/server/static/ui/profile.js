@@ -235,7 +235,7 @@
     });
   }
 
-  gate?.registerOnboardingStep(async ({ signal }) => {
+  gate?.registerOnboardingStep?.(async ({ signal }) => {
     const loading = load();
     // Once the answers are known, opening the app never waits for them again.
     if (window.AccountPrefs?.get(KNOWN_KEY) === "1") return;
@@ -252,7 +252,7 @@
   function row(id, group) {
     const value = id === "profile" ? profile?.name : profile && I18n.t(profile.celebrate ? "soundOn" : "soundOff");
     return {
-      id, label: I18n.t(LABELS[id]), ...(value ? { value } : {}), ...(group ? { group } : {}),
+      id, label: I18n.t(LABELS[id]), ...(value ? { value } : {}), ...(group === undefined ? {} : { group }),
     };
   }
 

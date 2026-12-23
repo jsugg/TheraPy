@@ -73,9 +73,14 @@ class Person:
 
 
 @pytest.fixture
-def person(phone: BrowserContext) -> Person:
+def person(phone: BrowserContext, origin: Origin) -> Person:
     known = Person()
     phone.route("**/api/profile", known.answer)
+    # The first installed page met somebody who had answered.
+    page = phone.new_page()
+    page.goto(origin.url + "manifest.webmanifest")
+    page.evaluate("localStorage.clear()")
+    page.close()
     return known
 
 

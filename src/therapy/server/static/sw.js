@@ -46,13 +46,8 @@ const SHELL = [
   "/avatars/nico/manifest.json", "/avatars/nico/portrait.webp", "/avatars/nico/portrait-sm.webp",
   "/avatars/nico/portrait-holiday.webp", "/avatars/nico/portrait-sm-holiday.webp",
 ];
-// Served only when accounts are enabled or when a companion has them; precached when
-// present (200) and skipped on 404.
-const OPTIONAL_SHELL = [
-  "/ui/account-gate.js", "/signin.html", "/ui/signin.js", "/ui/owner-accounts.js",
-  "/avatars/luna/portrait-birthday.webp", "/avatars/luna/portrait-sm-birthday.webp",
-  "/avatars/nico/portrait-birthday.webp", "/avatars/nico/portrait-sm-birthday.webp",
-];
+// Served only when accounts are enabled; precached when present (200) and skipped on 404.
+const OPTIONAL_SHELL = ["/ui/account-gate.js", "/signin.html", "/ui/signin.js", "/ui/owner-accounts.js"];
 const FETCH_TIMEOUT_MS = 8000;
 // Four downloads sharing a 512 kbit/s connection can take 33s for the largest script.
 const PRECACHE_CONCURRENCY = 4;

@@ -58,6 +58,13 @@ def _worn(page: Page) -> str:
     return str(page.locator("#avatar").get_attribute("src"))
 
 
+def test_every_shipped_portrait_is_there_on_the_first_offline_opening() -> None:
+    shell = (STATIC / "sw.js").read_text(encoding="utf-8").split("const SHELL = [", 1)[1].split("];", 1)[0]
+    shipped = ["/" + picture.relative_to(STATIC).as_posix() for picture in (STATIC / "avatars").glob("*/*.webp")]
+    assert shipped
+    assert [path for path in shipped if f'"{path}"' not in shell] == []
+
+
 def test_every_picture_of_every_companion_wears_the_hat(app: AppHarness) -> None:
     _birthday(app, timedelta(days=-3), timedelta(days=4))
     page = _reopen(app)

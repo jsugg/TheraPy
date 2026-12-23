@@ -93,6 +93,10 @@ DEFAULT_API: dict[str, dict[str, object]] = {
         "resumed": False,
     },
     "/api/timezone": {"timezone": "UTC", "suggested": None},
+    # Someone who has answered, so the questions of the first opening stay away.
+    "/api/profile": {
+        "name": "Ana", "birthday": "1990-05-17", "celebrate": True, "timezone": "UTC", "birthday_week": None,
+    },
     "/api/telemetry/client": {"accepted": 0},
 }
 
