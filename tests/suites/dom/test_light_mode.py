@@ -179,9 +179,15 @@ def test_going_back_to_dark_leaves_no_trace(app: AppHarness, name: str) -> None:
 # One step, so nothing the app does by itself lands between the two measurements.
 _MOVED = """() => {
   const layout = () => [...document.querySelectorAll('body *')].map((el) => {
-    const box = el.getBoundingClientRect();
+    // Blink's UA `details::details-content { content-visibility: hidden }` can report
+    // 0x0 on the first getBoundingClientRect() and its unlocked rect after a root
+    // style recalc even while the disclosure stays closed. Measure visibility and
+    // computed style unconditionally; measure rects when not locked inside a closed details.
+    const locked = Boolean(el.closest('details:not([open])') && !el.closest('summary') && !el.matches('details'));
+    const box = locked ? {x: 0, y: 0, width: 0, height: 0} : el.getBoundingClientRect();
     const style = getComputedStyle(el);
-    return [el.tagName + '#' + el.id + '.' + (el.getAttribute('class') || ''), box.x, box.y, box.width, box.height,
+    return [el.tagName + '#' + el.id + '.' + (el.getAttribute('class') || ''), el.checkVisibility(),
+      box.x, box.y, box.width, box.height,
       style.font, style.letterSpacing, style.padding, style.borderWidth, style.borderRadius, style.display,
       el.children.length ? '' : el.textContent].join(' ');
   });
@@ -190,7 +196,11 @@ _MOVED = """() => {
   const light = layout();
   const lit = document.documentElement.dataset.theme;
   Appearance.mode = 'dark';
-  return {lit, count: dark.length, moved: dark.filter((line, at) => line !== light[at]).slice(0, 5)};
+  return {
+    lit,
+    count: dark.length,
+    moved: dark.flatMap((line, at) => (line === light[at] ? [] : [{dark: line, light: light[at]}])).slice(0, 5),
+  };
 }"""
 WIDTHS = (320, 390, 414, 1280)
 

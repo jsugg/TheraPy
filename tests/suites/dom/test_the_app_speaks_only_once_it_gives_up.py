@@ -67,7 +67,9 @@ def test_an_attempt_begun_too_soon_is_not_the_last_one(app: AppHarness) -> None:
     def failing_for() -> float:
         return (app.page.evaluate(_CLOCK) - dropped) / 1000
 
-    while failing_for() < _repair_s(app) - 6:
+    # Leave enough room for one max backoff pause (5 s) plus 1 s clock stepping
+    # so the hanging attempt always begins before _repair_s and ends after it (STALL_MS = 15 s).
+    while failing_for() < _repair_s(app) - 8:
         app.let_attempts_run(1)
         assert not app.banner_visible, f"told after {failing_for()} s"
     app.repair_endpoint("/api/offer")
