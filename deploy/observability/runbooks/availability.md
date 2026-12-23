@@ -20,6 +20,7 @@ connecting while direct candidates may still work.
 - `time() - last_over_time(therapy_proactivity_scheduler_last_tick_unixtime_seconds[30d])`
 - `sum(increase(therapy_proactivity_ticks_total[5m])) by (outcome)`
 - `up{job="turn"}`
+- `httpcheck_status{http_status_class="2xx"}` per `probe_target` (collector probes of `/health` and `/ready`; 0 means the probe failed)
 - `last_over_time(therapy_voice_pipeline_active_ratio[30d])` and `last_over_time(therapy_voice_active_connections_ratio[30d])` per `instance`
 - Dashboard 5 (reliability).
 
