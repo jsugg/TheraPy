@@ -202,6 +202,22 @@ def test_ending_a_live_conversation_tells_the_server_the_person_ended_it(
     assert query["session"] == [SESSION]
 
 
+def test_ending_that_could_not_be_stored_says_so(
+    shell: str, app: AppHarness, backend: Backend
+) -> None:
+    del shell
+    _live(app, backend)
+    app.break_endpoint("/api/voice/disconnect", 500)
+
+    app.page.evaluate("() => document.dispatchEvent(new CustomEvent('therapy:session-end-live'))")
+
+    app.page.wait_for_function(
+        "() => document.querySelector('.toast.show')?.textContent.includes(I18n.t('requestFailed'))",
+        timeout=8_000,
+    )
+    assert WORDS in app.page.locator("#chat").inner_text()
+
+
 def test_a_new_conversation_names_the_one_it_was_asked_for_from(
     shell: str, app: AppHarness, backend: Backend
 ) -> None:
