@@ -297,6 +297,7 @@ def _said_by_the_app(conversation: _Conversation, *, offline: bool = False) -> l
 def _transcript_faults(conversation: _Conversation, phrases: list[str]) -> list[str]:
     faults: list[str] = []
     most = 0
+    before: list[tuple[str, str]] = []
     for frame in conversation.frames():
         if frame["at"] < conversation.failed_at * 1000:
             continue
@@ -310,6 +311,10 @@ def _transcript_faults(conversation: _Conversation, phrases: list[str]) -> list[
         if len(mine) < most:
             faults.append(f"{at:.1f} s: {most} messages became {len(mine)}")
         most = max(most, len(mine))
+        order = [(row["kind"], name) for row in frame["chat"] for name in _named(row["text"])]
+        if [row for row in before if row in order] != [row for row in order if row in before]:
+            faults.append(f"{at:.1f} s: {before} moved to {order}")
+        before = order
         if len(set(known)) != len(known):
             faults.append(f"{at:.1f} s: shown twice: {known}")
         if known != sorted(known, key=phrases.index) or ("before" in phrases and mine[:1] == ["..."]):
