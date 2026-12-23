@@ -120,9 +120,9 @@ class Voice:
     def released(self, count: int) -> list[str]:
         """The turns whose `end` went out, in order, once there are `count`."""
         self.app.page.wait_for_function(
-            """(count) => window.__rtc.peers.flatMap((peer) => peer.channels || [])
+            """(count) => new Set(window.__rtc.peers.flatMap((peer) => peer.channels || [])
                 .flatMap((channel) => channel.sent || []).map((raw) => JSON.parse(raw))
-                .filter((m) => m.type === "audio_turn" && m.phase === "end").length >= count""",
+                .filter((m) => m.type === "audio_turn" && m.phase === "end").map((m) => m.turn_id)).size >= count""",
             arg=count, timeout=WAIT_MS,
         )
         return list(dict.fromkeys(
