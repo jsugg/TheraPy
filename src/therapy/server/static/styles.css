@@ -2266,7 +2266,7 @@ html.sessions-open { overflow: hidden; }
   background: var(--accent-dim);
   color: var(--text-hi);
 }
-:root[data-theme="light"] .session-snippet mark { background: color-mix(in srgb, var(--accent) 22%, var(--ink-100)); }
+:root[data-theme="light"] .session-snippet mark { background: color-mix(in srgb, var(--accent) 40%, var(--ink-100)); }
 /* A straight bar inside the rounded card, not an inset shadow that bends round it. */
 .session-card.pinned::before {
   content: "";
