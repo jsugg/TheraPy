@@ -3780,6 +3780,7 @@ async def deliver_voice_turn(
     session_id: str, turn_id: str, request: Request, existing: bool = False,
     persona: str | None = None,
     client_session_epoch_id: str | None = None, onset_mono_ms: float | None = None,
+    capture_mode: str | None = None,
 ) -> dict[str, str]:
     """Accept a released voice message the page could not hand over on its channel.
 
@@ -3789,6 +3790,7 @@ async def deliver_voice_turn(
 
     `existing` is the live page's upload: it takes only a conversation already stored,
     since the first turn of a new one is stored by its pipeline with its persona.
+    `capture_mode` (`hands_free` or `manual`) says whether it may be a part of a message.
     """
     from therapy.memory.store import SessionDeletedError, VoiceIntakeCapacityError
     from therapy.voice.workers.dispatch_state import AccountId, SessionId
@@ -3818,7 +3820,9 @@ async def deliver_voice_turn(
             if existing and not store.has_session(session_id):
                 raise HTTPException(status_code=404, detail="Conversation not stored yet")
             record_capture_onset(store, session_id, turn_id, client_session_epoch_id, onset_mono_ms)
-            return store.accept_voice_intake(session_id, turn_id, pcm, _OUTBOX_RATE, persona=persona)
+            return store.accept_voice_intake(
+                session_id, turn_id, pcm, _OUTBOX_RATE, persona=persona, capture_mode=capture_mode,
+            )
 
     try:
         intake = await asyncio.to_thread(accept)

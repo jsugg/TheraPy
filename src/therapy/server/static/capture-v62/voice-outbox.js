@@ -4,6 +4,7 @@ const RETRY_FIRST_MS = 2_000;
 const RETRY_MAX_MS = 60_000;
 // How long a message kept before its conversation had a name waits for this page to name it.
 const NAME_WAIT_MS = 25_000;
+const OWNER_TOKEN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 
 // Voice messages the page kept instead of sending: one the owner released goes to its own
 // conversation by itself, retried until the server answers; anything else is let go. Those of
@@ -74,13 +75,21 @@ export class VoiceOutbox {
         });
       }
       const waitedFor = new Set();
-      for (const {key, message, ready, send} of kept.sort((a, b) => a.message.createdAt - b.message.createdAt)) {
-        const conversation = message.intent?.session ?? message.session ?? message.owner;
-        if (waitedFor.has(conversation)) continue;
+      for (const {key, message, ready, send} of kept.sort((a, b) => (a.message.createdAt ?? 0) - (b.message.createdAt ?? 0))) {
+        const conversation = this.#conversation(message);
+        if (this.#done.has(key) || waitedFor.has(conversation)) continue;
         if (ready) this.#start(key, send, message.createdAt + NAME_WAIT_MS);
-        if (!this.#done.has(key) && !this.#refused.has(key)) waitedFor.add(conversation);
+        if (!this.#refused.has(key) && !(this.#waits.get(key)?.delayMs >= RETRY_MAX_MS)) {
+          waitedFor.add(conversation);
+        }
       }
     });
+  }
+
+  #conversation({intent, session, owner}) {
+    if (intent?.session ?? session) return intent?.session ?? session;
+    const route = this.#route();
+    return (owner === route.owner && route.session) || `unnamed:${owner}`;
   }
 
   #start(key, send, namedBy) {
@@ -111,18 +120,20 @@ export class VoiceOutbox {
       this.pump();
     }, Math.min(wait.delayMs, atMostMs));
     this.#waits.set(key, wait);
+    if (wait.delayMs === RETRY_MAX_MS) this.pump();
   }
 
   // Where a kept recording goes: its own conversation; one kept before its conversation had a
   // name goes where this page names it, or, from an earlier page or once that wait is over,
-  // into a conversation of its own.
+  // into one named after its owner: a page gives each conversation a token of its own, so
+  // everything said in it stays together whichever page sends it.
   #destination(record) {
     if (record.intent?.session) return record.intent.session;
     if (record.session) return record.session;
     const route = this.#route();
     if (record.owner === route.owner && route.session) return route.session;
     if (record.owner === route.owner && Date.now() - record.createdAt < NAME_WAIT_MS) return null;
-    return this.#newSession();
+    return OWNER_TOKEN.test(record.owner) ? record.owner.replaceAll("-", "") : this.#newSession();
   }
 
   async #sendRecord(record, current, signal) {
@@ -145,8 +156,8 @@ export class VoiceOutbox {
       this.#settled({id, session: destination, outcome: "gone"});
       return "done";
     }
-    const {turnId, session, pcm, persona, accountId, onset} = intent;
-    const outcome = await this.#post({id: turnId, session, pcm, persona, accountId, onset, signal});
+    const {turnId, session, pcm, persona, accountId, onset, captureMode} = intent;
+    const outcome = await this.#post({id: turnId, session, pcm, persona, accountId, onset, captureMode, signal});
     if (!current()) return "later";
     if (outcome === "retry" || outcome === "refused") return outcome;
     this.#store.discard(id);
