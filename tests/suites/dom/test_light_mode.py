@@ -269,10 +269,10 @@ _PAINTED = """() => {
     }
   }
   const outlined = `input:not([type=file]):not([type=hidden]):not(.sessions-search input):not([type=time]), select, textarea,
-    .sessions-search, .dock .aux, .halo, .opt[aria-checked=true], .opt.danger.hard, .filter-chip[aria-pressed=true],
+    .sessions-search, .dock .aux, .halo, .opt[aria-checked=true], .opt.danger.hard, .filter-chip, .memory-tabs button,
     .network-banner, .banner-action, .danger-outline, .review-queue, .microphone-notice, #microphone-retry,
     .msg.user[data-queued], .msg.user[data-voice-unsent], .session-card:has(.session-active), .sessions-new,
-    .workspace-card button:not(.filter-chip), .claim-decide button, .memory-tabs [aria-selected=true], .breath-ring,
+    .workspace-card button:not(.filter-chip), .claim-decide button, .breath-ring,
     .graph-cluster circle:not(.graph-hit), [data-therapy-gate] :is(button:not(.is-quiet), input), #google, #submit`;
   for (const el of document.querySelectorAll(outlined)) {
     const style = getComputedStyle(el);

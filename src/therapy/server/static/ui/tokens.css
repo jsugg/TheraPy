@@ -148,14 +148,17 @@
   --warn: #875800;
   --danger: #B0222F;
   --offline: #363D3A;
-  --positive: #237A3D;
+  --positive: #36713A;
   --positive-ink: #FFFFFF;
 
   --user: #E2E5E0;
+  /* As in dark mode, what sits inside a surface is lighter than it, never a grey that looks switched off. */
+  --field: #FFFFFF;
+  --quiet-button: #F1F2EF;
   --border: rgb(24 29 27 / .14);
-  --shadow: 0 18px 45px rgb(24 29 27 / .12);
-  --edge-1: inset 0 0 0 1px rgb(24 29 27 / .05);
-  --edge-2: inset 0 0 0 1px rgb(24 29 27 / .09);
+  --shadow: 0 18px 45px rgb(24 29 27 / .1);
+  --edge-1: inset 0 0 0 1px rgb(24 29 27 / .07);
+  --edge-2: inset 0 0 0 1px rgb(24 29 27 / .11);
   --shade: .4;
   --scrim: .4;
 
@@ -168,6 +171,12 @@
   --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%233C4340' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
 
   color-scheme: light;
+}
+
+:root[data-theme="light"] :is(.sheet, .owner-accounts) {
+  --ink-100: #F1F2EF;
+  --ink-200: #FFFFFF;
+  --ink-300: #E7E9E5;
 }
 
 :root[data-theme="light"][data-persona="nico"] {

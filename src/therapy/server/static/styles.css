@@ -313,7 +313,7 @@ body {
 }
 /* Buttons step up one surface from the card they sit on. */
 .workspace-card button:not(.danger-outline):not(.filter-chip):not(.confirm):not(.icon-button) {
-  background: var(--ink-200);
+  background: var(--quiet-button, var(--ink-200));
   border-color: var(--ink-400);
 }
 .filter-row { display: flex; align-items: end; flex-wrap: wrap; gap: .75rem; margin: 1rem 0; }
@@ -329,6 +329,7 @@ body {
 }
 .filter-chips::-webkit-scrollbar { display: none; }
 .filter-chip { flex: 0 0 auto; min-height: 2.75rem; padding: .45rem .75rem; border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--text-hi); }
+:where(:root[data-theme="light"]) :is(.filter-chip, .memory-tabs button) { border-color: #7A817C; }
 /* Chosen reads as a raised, outlined chip: the page's one accent fill is its tab. */
 .filter-chip[aria-pressed="true"] { border-color: var(--text-hi); background: var(--ink-300); }
 .filter-row label { display: grid; gap: .3rem; min-width: 9rem; font-size: .84rem; }
@@ -344,7 +345,7 @@ body {
   padding: 0.6rem 0.8rem;
   border: 1px solid var(--field-edge);
   border-radius: 0.75rem;
-  background: var(--ink-200);
+  background: var(--field, var(--ink-200));
   color: var(--text-hi);
   font: inherit;
   font-size: max(16px, 1rem);
@@ -361,7 +362,7 @@ body {
   padding: 0 1rem;
   border: 1px solid var(--ink-400);
   border-radius: 999px;
-  background: var(--ink-200);
+  background: var(--quiet-button, var(--ink-200));
   color: var(--text-hi);
   font: inherit;
   cursor: pointer;
@@ -421,7 +422,7 @@ body {
    separate decisions rather than one either/or. */
 .claim-decide { gap: .5rem; margin-top: .1rem; }
 .claim-decide button { flex: 0 0 auto; padding-inline: 1rem; }
-.claim-decide button:not(.confirm) { background: var(--ink-200); border-color: var(--ink-400); }
+.claim-decide button:not(.confirm) { background: var(--quiet-button, var(--ink-200)); border-color: var(--ink-400); }
 button.confirm {
   border-color: transparent;
   background: var(--positive);
@@ -466,12 +467,15 @@ button.confirm:hover { border-color: var(--positive); }
   vector-effect: non-scaling-stroke;
   pointer-events: none;
 }
+:root[data-theme="light"] .graph-edge { stroke: #808582; }
 /* Accent budget: exactly one accent fill on this page — the active tab. Type
    stars take a neutral ground and borrow the status palette below, so colour
    here means "this needs you", not "this is a button". */
 .graph-cluster circle { fill: var(--ink-200); stroke: var(--muted); stroke-width: 1.5; cursor: pointer; }
+:where(:root[data-theme="light"]) .graph-cluster circle { fill: var(--ink-100); }
 /* Opaque on the band's own ground, so the edge into a star never strikes through its count. */
 .graph-cluster.status-proposed circle { fill: color-mix(in srgb, var(--warn) 26%, var(--bg)); stroke: var(--warn); }
+:root[data-theme="light"] .graph-cluster.status-proposed circle { fill: #F7E9C6; }
 /* Active reads as emphasis, not another fill. */
 .graph-cluster.active circle { stroke: var(--text-hi); stroke-width: 2.5; }
 .graph-cluster.active .graph-label { fill: var(--text-hi); }
@@ -509,6 +513,7 @@ button.confirm:hover { border-color: var(--positive); }
 }
 @keyframes constellation-drift { to { transform: rotate(360deg); } }
 .danger-zone { border-color: #b74d4d; }
+:root[data-theme="light"] .danger-zone { border-color: var(--danger); }
 .danger-zone-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
 .danger-zone-actions button { min-height: 44px; max-width: 100%; white-space: normal; }
 .channel-settings { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .65rem; border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent); padding: 1rem 0; }
@@ -568,7 +573,7 @@ button.confirm:hover { border-color: var(--positive); }
   padding: .5rem .8rem;
   border: 1px solid var(--field-edge);
   border-radius: .75rem;
-  background: var(--ink-200);
+  background: var(--field, var(--ink-200));
   color: var(--text-hi);
   font: inherit;
   font-size: max(16px, 1rem);
@@ -579,7 +584,7 @@ button.confirm:hover { border-color: var(--positive); }
 #crisis-country {
   appearance: none;
   padding-inline-end: 2.25rem;
-  background: var(--ink-200) var(--select-arrow) no-repeat right .8rem center / 1.125rem;
+  background: var(--field, var(--ink-200)) var(--select-arrow) no-repeat right .8rem center / 1.125rem;
 }
 #model-detail h2, #crisis-resources h2 { margin: .35rem 0 .75rem; font: 500 var(--t-title)/1.25 var(--font-display); }
 #crisis-resources .dialog-head h2 {
@@ -1866,6 +1871,7 @@ html[data-voice-cue] .halo::after { animation: voice-cue 0.8s ease-out 2; }
   background: color-mix(in srgb, var(--text-low) 70%, var(--ink-200));
 }
 :where(:root[data-theme="light"]) .wave-bar { background: color-mix(in srgb, var(--text-low) 74%, var(--ink-200)); }
+:where(:root[data-theme="light"] .msg.assistant) .wave-bar { background: color-mix(in srgb, var(--text-low) 67%, var(--ink-100)); }
 .wave-bar.played { background: var(--accent); }
 .wave-bars[data-scrubbing="true"] .wave-bar.played { background: var(--accent-glow); }
 .voice-duration {
@@ -2275,7 +2281,7 @@ html.sessions-open { overflow: hidden; }
 }
 .session-card:active { background: var(--ink-200); }
 /* On paper a grey card would recede behind its white neighbours. */
-:root[data-theme="light"] .session-card:has(.session-active) { background: color-mix(in srgb, var(--accent) 12%, var(--ink-100)); }
+:root[data-theme="light"] .session-card:has(.session-active) { background: var(--accent-soft); }
 .session-title {
   display: -webkit-box;
   overflow: hidden;
@@ -2335,7 +2341,7 @@ html.sessions-open { overflow: hidden; }
   padding: 0.4rem 0.65rem;
   border: 0;
   border-radius: 0.5rem;
-  background: var(--ink-200);
+  background: var(--field, var(--ink-200));
   color: var(--text-hi);
   font: var(--t-lead)/1.4 var(--font-display);
   box-shadow: inset 0 0 0 1px var(--field-edge);
@@ -2712,6 +2718,7 @@ html.sheet-open { overflow: hidden; }
   border-radius: 0 0.125rem 0.125rem 0;
   background: var(--warn);
 }
+:root[data-theme="light"] .toast { background: var(--ink-100); }
 .toast.show { opacity: 1; pointer-events: auto; transform: none; }
 /* The toast's text span shares the chat bubble's class name; undo the bubble. */
 .toast .msg {
@@ -3002,6 +3009,9 @@ html.focus-active {
     background:
       radial-gradient(circle at 50% 44%, var(--accent-soft) 0, var(--bg) 60%);
   }
+  :root[data-theme="light"] .focus-mode {
+    background: radial-gradient(circle at 50% 44%, var(--accent-soft) 0, var(--bg) 68%);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -3133,6 +3143,7 @@ html.focus-active {
   background: var(--ink-200);
   box-shadow: var(--edge-1);
 }
+:root[data-theme="light"] .push-panel { background: var(--ink-000); }
 .push-head { display: flex; align-items: center; justify-content: space-between; gap: .75rem; min-width: 0; }
 .push-head h4 { margin: 0; font-size: 1rem; font-weight: 600; }
 .push-panel .consequence { margin: 0; color: var(--text-mid); }
@@ -3211,7 +3222,7 @@ html[data-ios-time-overlay] .channel-settings .time-field::after {
   padding: 0.6rem 0.8rem;
   border: 1px solid var(--field-edge);
   border-radius: 0.75rem;
-  background: var(--ink-200);
+  background: var(--field, var(--ink-200));
   color: var(--text-hi);
   font: inherit;
   font-size: max(16px, 1rem);
@@ -3248,7 +3259,7 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
     padding: 0.6rem 0.8rem;
     border: 1px solid var(--field-edge);
     border-radius: 0.75rem;
-    background: var(--ink-200);
+    background: var(--field, var(--ink-200));
     color: var(--text-hi);
     font: inherit;
     font-size: max(16px, 1rem);
@@ -3551,6 +3562,7 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
   background: var(--ink-100);
   color: var(--text-mid);
 }
+:root[data-theme="light"] .channel-settings[data-cadence="daily"] .day-field::after { background: var(--ink-000); }
 @media (max-width: 380px) {
   .channel-settings[data-cadence="daily"] .day-field::after { padding-inline: .6rem; }
   .push-head { flex-direction: column; align-items: flex-start; gap: .375rem; }
