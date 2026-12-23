@@ -199,17 +199,20 @@ def test_ending_a_live_conversation_tells_the_server_the_person_ended_it(
 
 @pytest.mark.parametrize("width", [390, 1280])
 def test_new_conversation_then_leaving_shows_the_start_screen_on_return(
-    shell: str, app: AppHarness, backend: Backend, width: int
+    shell: str, app: AppHarness, backend: Backend, width: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(app_module, "_prewarm_done", True)
     app.page.set_viewport_size({"width": width, "height": 844})
     earlier = backend.store.create_session()
     backend.store.add_turn(earlier, "user", "text", "en", "An earlier conversation")
     assert backend.store.end_session(earlier, lease_g=backend.store.session_lease(earlier))
+    backend.store.add_turn(SESSION, "user", "text", "en", "And today again")
     _live(app, backend)
     app.api["/api/offer"] = {**app.api["/api/offer"], "session_id": "new", "resumed": False}
     with app.page.expect_request(re.compile(r"/api/offer\?.*new_session=1")) as offer:
         app.page.evaluate("() => document.dispatchEvent(new CustomEvent('therapy:session-new'))")
-    app_module.app.dependency_overrides[app_module.get_voice_gateway] = FakeVoiceGateway
+    gateway = FakeVoiceGateway()
+    app_module.app.dependency_overrides[app_module.get_voice_gateway] = lambda: gateway
     try:
         answer = backend.client.post(
             f"/api/offer?{urlsplit(offer.value.url).query}", json={"sdp": "v=0", "type": "offer"}
