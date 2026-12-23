@@ -332,6 +332,26 @@ def test_a_new_utterance_after_the_reply_is_a_new_bubble(app: AppHarness, backen
     assert _shown(app.page) == [WORDS[0], "Tell me more.", WORDS[1]]
 
 
+def test_words_too_faint_to_be_sure_of_are_told_on_the_microphone(app: AppHarness, backend: Backend) -> None:
+    """Reddening values: no ring around the microphone, nothing for a screen reader, or a bubble left behind."""
+    voice = _go_hands_free(app, backend)
+    _say(app, CLIPS[0])
+    [first] = voice.released(1)
+    voice.accept(first)
+    voice.recognize(first, WORDS[0])
+    voice.answer([first], "Tell me more.")
+    _say(app, CLIPS[1])
+    _, second = voice.released(2)
+    voice.accept(second)
+    app.receive({"type": "audio_turn_outcome", "turn_id": second, "session_id": SESSION,
+                 "status": "unheard", "revision": 2})
+    expect(app.page.locator("#voice-cue-status")).to_have_text("Voice message — I could not make out any words.")
+    assert app.page.evaluate("() => getComputedStyle(document.querySelector('.halo'), '::after').animationName") == (
+        "voice-cue"
+    )
+    assert _shown(app.page) == [WORDS[0], "Tell me more."]
+
+
 def test_a_reply_drawn_late_parts_the_utterances_it_sits_between(app: AppHarness, backend: Backend) -> None:
     """The first reply is stored before the second utterance but drawn after its words.
     Reddening value: the second utterance left in the bubble above a reply that never heard it."""

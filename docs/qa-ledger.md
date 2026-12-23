@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-23: A whisper after normal speech was thrown away
+
+The repair of "A sound in the room became the person's words" refused every hands-free recording 24 dB below the person's own latest ones. Somebody who spoke normally and then whispered or turned away lost those words, and nothing told them. The tests of that repair only had whispers from the first word and voices that faded step by step. In `test_sound_from_the_room_is_not_a_message.py` say two normal messages and then whisper: the words appear and are answered. When the recogniser is unsure of a faint recording nothing is answered and the microphone says so. In review, for every recording a rule refuses, ask who else could have made it and what they see.
+
 ## 2026-12-22: "Thanks" changed the language of the conversation
 
 A short message switched an ongoing conversation at once when its language label agreed with its words, and a typed message's label is read from the same words. The old test for short fragments left the label out, so it passed. `test_language_choice.py` now gives it, right and wrong, as the app does. In review, call the function under test with the arguments the app gives it.
