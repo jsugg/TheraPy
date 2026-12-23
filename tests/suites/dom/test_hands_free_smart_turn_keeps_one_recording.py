@@ -25,6 +25,9 @@ from tests.suites.dom.ramp_microphone import (
     wire_turn_order,
     wire_turns,
 )
+from tests.suites.dom.test_handsfree_silero_vad import (
+    _uploads,  # pyright: ignore[reportPrivateUsage]
+)
 from tests.suites.dom.worklet_capture import connect_worklet_ramp, open_worklet_ramp
 
 pytestmark = [pytest.mark.dom, pytest.mark.realtime_audio]
@@ -131,6 +134,7 @@ def _answer(answers: list[str | int | None], held: list[Route]):
 def _speak(app: AppHarness, answers: list[str | int | None], vad: str) -> tuple[dict[str, list[int]], _Seen]:
     held: list[Route] = []
     app.page.route("**/api/voice/turn-complete", _answer(answers, held))
+    uploaded = _uploads(app)
     if _WORKLET:
         open_worklet_ramp(app, device_rate=_RATE)
         connect_worklet_ramp(app)
@@ -148,15 +152,17 @@ def _speak(app: AppHarness, answers: list[str | int | None], vad: str) -> tuple[
     turns: dict[str, list[int]] = {}
     acked: set[str] = set()
     for _ in range(40):
-        turns = wire_turns(app)
+        sent = wire_turns(app)
+        spoken = cast("list[str]", p.evaluate("() => __settled.map(e => e.id)"))
+        turns = dict(sorted((sent | uploaded).items(), key=lambda turn: spoken.index(turn[0])))
         ended = {m["turn_id"] for m in app.sent_on_every_peer() if m.get("type") == "audio_turn" and m.get("phase") == "end"}
         for turn in wire_turn_order(app):
-            if turn in ended and turn not in acked:
+            if turn in ended and turn in sent and turn not in acked:
                 acked.add(turn)
                 app.receive({"type": "audio_turn_ack", "turn_id": turn, "status": "accepted",
                              "acceptance": "durable_audio", "session_id": "test-session"})
         if (
-            acked >= set(turns)
+            acked | uploaded.keys() >= turns.keys()
             and any(_at(pcm, _SAID[:_FIRST]) is not None for pcm in turns.values())
             and any(_at(pcm, _SAID[_FIRST + _RATE * _PAUSE_MS // 1000 :]) is not None for pcm in turns.values())
         ):
