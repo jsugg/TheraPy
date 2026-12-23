@@ -2120,7 +2120,9 @@ function syncReplyPlaying() {
 // the app is away. Asked once, as the call connects, a refused player left every reply silent.
 function playLiveReplies() {
   if (!botAudio.srcObject || !botAudio.paused || document.visibilityState !== "visible") return;
-  botAudio.play()?.catch(() => { /* the next touch asks again */ });
+  const started = botAudio.play();
+  window.Companion?.liveRepliesRestarting?.(started);
+  started?.catch(() => { /* the next touch asks again */ });
 }
 
 function duckReply(ducked) {

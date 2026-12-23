@@ -74,6 +74,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     shownPersona: null,
     avatarSm: portraitUrl(DEFAULT_MANIFEST.id, "small"),
     presence: "offline",
+    liveRestart: null,
     serverDriven: false, // the pipeline has pushed authoritative presence
     serverPresence: null, // last state it pushed (re-applied after a local mute)
     micOff: false, // local mic mute — client-owned, wins over server presence
@@ -140,6 +141,13 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     playMessage,
     stopPlayback,
     releasePlayback,
+    // Until `started` settles, the live player's start is no reply: it must not stop the message
+    // the same touch plays.
+    liveRepliesRestarting(started) {
+      state.liveRestart = started;
+      const settle = () => { if (state.liveRestart === started) state.liveRestart = null; };
+      started?.then(settle, settle);
+    },
     setConversationSwitching(switching, { targetSessionId = null } = {}) {
       state.conversationSwitching = Boolean(switching);
       state.switchTargetSessionId = state.conversationSwitching && typeof targetSessionId === "string"
@@ -2108,10 +2116,12 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       }
     };
     audio.addEventListener("playing", () => {
+      if (state.liveRestart) return;
       cancelIfAudibleDownlink();
       setPresence("speaking");
     });
     audio.addEventListener("play", () => {
+      if (state.liveRestart) return;
       cancelIfAudibleDownlink();
       setPresence("speaking");
     });
