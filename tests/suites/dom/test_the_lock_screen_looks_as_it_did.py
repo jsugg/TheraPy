@@ -1,10 +1,10 @@
-"""Keeping saved passwords away from the PIN changes nothing on the screen."""
+"""The lock screen looks as it did before the PIN was kept away from saved passwords."""
 
 import io
 
 import pytest
 from PIL import Image, ImageChops
-from playwright.sync_api import Browser
+from playwright.sync_api import Browser, expect
 
 from tests.suites.dom.every_browser import dom_browser as dom_browser
 from tests.suites.dom.every_browser import still_page
@@ -54,3 +54,29 @@ def test_the_pin_field_is_the_rounded_rectangle_it_was(dom_browser: Browser, wid
 def test_the_pin_is_not_spell_checked(dom_browser: Browser) -> None:
     page = still_page(dom_browser, 390, account=LOCKED)
     assert page.locator(FIELD).evaluate("el => el.spellcheck") is False
+
+
+@pytest.mark.parametrize("width", [320, 390, 414, 1280])
+def test_a_later_lock_appears_at_once(dom_browser: Browser, width: int) -> None:
+    """Only the opening glow fades into the PIN. A lock covers the chat in its first frame."""
+    page = still_page(dom_browser, width, account={**LOCKED, "locked": False})
+    page.wait_for_function("() => window.TherapyAccountGate?.settled")
+    expect(page.locator("#mic")).to_be_visible()
+    page.evaluate("""() => {
+      window.frames_ = [];
+      (function sample() {
+        const lock = document.querySelector("#therapy-lock[open]");
+        frames_.push({
+          lock: lock && [lock, ...lock.children].map(el => Number(getComputedStyle(el).opacity)),
+          chat: getComputedStyle(document.querySelector("#mic")).visibility === "visible",
+        });
+        requestAnimationFrame(sample);
+      })();
+      new BroadcastChannel("therapy-lock").postMessage("locked");
+    }""")
+    expect(page.locator(FIELD)).to_be_visible()
+    page.wait_for_timeout(600)
+    frames = [frame for frame in page.evaluate("frames_") if frame["lock"]]
+    assert frames
+    assert all(set(frame["lock"]) == {1} for frame in frames), f"the lock faded in: {frames[0]}"
+    assert not any(frame["chat"] for frame in frames), "the chat showed behind the lock"

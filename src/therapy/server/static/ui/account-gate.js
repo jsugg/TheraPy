@@ -49,8 +49,8 @@
     "overflow:auto;background:var(--ink-000,#0b0f0e);color:var(--text-hi,#e8edeb);" +
     "font:var(--t-body,.9375rem)/1.55 var(--font-body,system-ui,sans-serif);text-align:center}" +
     "[data-therapy-gate]::backdrop{background:transparent}" +
-    "@media (prefers-reduced-motion:no-preference){dialog[data-therapy-gate]{animation:therapy-gate-in .2s ease-out}" +
-    "dialog[data-therapy-gate]>*{animation:therapy-gate-in .3s ease-in-out .1s backwards}}" +
+    "@media (prefers-reduced-motion:no-preference){[data-over-glow]{animation:therapy-gate-in .2s ease-out}" +
+    "[data-over-glow]>*{animation:therapy-gate-in .3s ease-in-out .1s backwards}}" +
     "@keyframes therapy-gate-in{from{opacity:0}}" +
     "[data-therapy-gate]>*{box-sizing:border-box;width:100%;max-width:22rem;margin-inline:auto}" +
     "[data-therapy-gate]>:first-child{margin-top:auto}[data-therapy-gate]>:last-child{margin-bottom:auto}" +
@@ -700,7 +700,8 @@
     cancelOnboarding();
     if (document.getElementById("therapy-lock")) return;
     afterUnlock = null;
-    openSheet("therapy-lock", t("locked"), withCrisisButton(unlockChoices()), true);
+    const glow = document.querySelector(".launch[data-launch=pending]")?.getClientRects().length;
+    openSheet("therapy-lock", t("locked"), withCrisisButton(unlockChoices()), true).toggleAttribute("data-over-glow", Boolean(glow));
   }
 
   function confirmItIsYou(proceed) {
