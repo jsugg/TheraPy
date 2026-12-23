@@ -303,6 +303,8 @@ from therapy.inference_routing import (
     require_credential,
     require_route_current,
     resolve_chat_route,
+    resolve_llm,
+    voice_account_id,
 )
 from therapy.integrations.pipecat.dialogue_context import DialogueContext, DialogueRow
 from therapy.integrations.pipecat.headless import (
@@ -19419,23 +19421,51 @@ def _hosted_free_reply_service() -> type[OpenRouterLLMService]:
     return cast("type[OpenRouterLLMService]", found)
 
 
+#: What a provider's first conversation and first reply import: its service, and
+#: the resource packages its SDK's client resolves lazily.
+_REPLY_SERVICE_MODULES: Final[Mapping[str, tuple[str, ...]]] = {
+    "anthropic": (
+        "pipecat.services.anthropic.llm",
+        "anthropic.resources.beta.messages",
+        "therapy.dialogue.policy_completion",
+    ),
+    "openrouter": ("pipecat.services.openrouter.llm", "openai.resources.chat"),
+    "openai_compatible": ("pipecat.services.openai.llm", "openai.resources.chat"),
+    "ollama": ("pipecat.services.ollama.llm", "openai.resources.chat"),
+}
+
+
+def load_reply_service(provider: str) -> None:
+    """Import all of `provider`'s reply service. Seconds on a busy machine: never on the loop."""
+    if os.environ.get("THERAPY_TEST_MODE") == "1":
+        return
+    for name in ("httpcore", *_REPLY_SERVICE_MODULES.get(provider, ())):
+        __import__(name)
+    if provider == "anthropic":
+        _signed_thought_adapter()
+
+
+def _reply_provider() -> str:
+    """Who answers this server's own account, by the route its conversations resolve."""
+    try:
+        route = resolve_llm(voice_account_id(DEFAULT_ACCOUNT_ID), "chat")
+    except InferenceRouteUnavailable:
+        route = None
+    return route.provider if route else os.environ.get("THERAPY_LLM", "anthropic")
+
+
 def prewarm_reply_client() -> None:
     """Pay the reply client's once-per-process costs before anyone is waiting.
 
     Two of them used to land on the loop in the middle of a conversation: the
-    TLS context (`outbound_tls_context`) on every conversation, and on the first
-    reply the SDK's resource packages — the client resolves ``chat`` lazily, so
-    the first request imported every resource module on the loop, ~350 ms
-    (AC-12 hold census). Runs from the startup reply warm, in its worker thread.
+    TLS context (`outbound_tls_context`) on every conversation, and the provider's
+    packages on the first one. Imported there on an overloaded machine they froze
+    the loop for 15 s, and the worker was killed for it (2026-12-22). Runs from the
+    startup reply warm, in its worker thread.
     """
     if os.environ.get("THERAPY_TEST_MODE") == "1":
         return
-    if os.environ.get("THERAPY_LLM", "anthropic") not in {"ollama", "openrouter", "openai_compatible"} and not any(
-        policy.resolve_llm is not None for policy in extensions.worker_policies()
-    ):
-        return
-    # For its cost, not a name: the import statement is what the first reply paid.
-    __import__("openai.resources.chat")
+    load_reply_service(_reply_provider())
     outbound_tls_context()
 
 
@@ -23464,6 +23494,12 @@ async def run_bot(
                     for policy in extensions.worker_policies()
                 )
                 else {}
+            )
+            # Loaded at warm-up for this server's own account; another account's
+            # route can name another provider.
+            await asyncio.to_thread(
+                load_reply_service,
+                chat_route.provider if chat_route else os.environ.get("THERAPY_LLM", "anthropic"),
             )
             llm = make_llm_service(*llm_args, **llm_kwargs)
     except InferenceRouteUnavailable:

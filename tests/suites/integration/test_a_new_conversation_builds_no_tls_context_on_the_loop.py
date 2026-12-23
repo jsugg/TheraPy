@@ -12,19 +12,35 @@ along that have nothing to do with the conversation:
 
 Both are per-process work, so both belong to the startup reply warm, which runs
 in a worker thread before anyone is waiting.
+
+Field 2026-12-22: the warm-up loaded the OpenAI SDK alone, and the account's route
+named Anthropic. The first conversation imported that SDK on the loop, for 15 s on an
+overloaded machine, and the frozen worker was killed with the message inside it.
 """
 
 from __future__ import annotations
 
 import asyncio
 import builtins
+import os
 import ssl
+import subprocess
+import sys
 import threading
 from collections.abc import Callable
-from typing import Any
+from pathlib import Path
+from typing import Any, cast
 
 import pytest
+from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 
+from tests.suites.integration.test_a_failed_second_start_leaves_the_first_pipeline_its_session import (
+    _Connection,  # pyright: ignore[reportPrivateUsage]
+    _Runners,  # pyright: ignore[reportPrivateUsage]
+    _Transport,  # pyright: ignore[reportPrivateUsage]
+)
+from therapy import extensions
+from therapy.extensions import LLMRoute, WorkerPolicy
 from therapy.integrations.pipecat import pipeline
 from therapy.voice.workers import service
 
@@ -97,3 +113,94 @@ def test_the_startup_reply_warm_imports_the_reply_sdk_off_the_loop(
     assert loop_thread not in seen, (
         "the reply SDK's resources were imported on the event loop"
     )
+
+
+#: A fresh interpreter, as a worker is: warm it, then build the reply service and reach
+#: for what its first request reaches for, naming every module that loads there.
+_WARM_THEN_BUILD = """
+import sys
+from therapy import extensions
+from therapy.extensions import LLMRoute, WorkerPolicy
+from therapy.integrations.pipecat import pipeline
+from therapy.voice.workers import service
+
+warmed, answering = sys.argv[1:]
+route = LLMRoute(answering, "a-model", api_key="a-key") if warmed != answering else None
+if route is not None:
+    extensions._worker_policies = (WorkerPolicy(resolve_llm=lambda account_id, purpose: route),)
+service._warm_reply_client()
+loaded = set(sys.modules)
+client = pipeline.make_llm_service(route)._client
+client.beta.messages.create if answering == "anthropic" else client.chat.completions.create
+print(",".join(sorted(name for name in set(sys.modules) - loaded if name.split(".")[0] in
+    ("anthropic", "openai", "pipecat", "httpcore", "h11"))))
+"""
+
+
+@pytest.mark.parametrize(
+    ("configured", "answering"),
+    [
+        ("anthropic", "anthropic"),
+        ("openai_compatible", "openai_compatible"),
+        ("openrouter", "openrouter"),
+        ("ollama", "ollama"),
+        # The account's own route names another provider than the server's default.
+        ("ollama", "anthropic"),
+        ("anthropic", "openrouter"),
+    ],
+)
+def test_the_first_conversation_imports_nothing_of_the_provider_that_answers_it(
+    tmp_path: Path, configured: str, answering: str
+) -> None:
+    """Reddening value: any module of the provider's service loaded after the warm-up."""
+    environment = {
+        **{key: value for key, value in os.environ.items() if key != "THERAPY_TEST_MODE"},
+        "THERAPY_LLM": configured, "THERAPY_DATA_DIR": str(tmp_path),
+        "ANTHROPIC_API_KEY": "a-key", "OPENROUTER_API_KEY": "a-key", "OPENAI_API_KEY": "a-key",
+    }
+    built = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", _WARM_THEN_BUILD, configured, answering],
+        env=environment, capture_output=True, text=True, check=False, timeout=120,
+    )
+    assert built.returncode == 0, built.stderr[-3000:]
+    assert built.stdout.strip().splitlines()[-1:] in ([], [""]), (
+        f"the first conversation imported on the loop: {built.stdout.strip()[-1500:]}"
+    )
+
+
+def test_a_conversation_whose_account_names_another_provider_loads_it_beside_the_loop(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> None:
+    """The warm-up knows this server's own account; any other may be routed elsewhere.
+
+    Reddening value: the service built before its provider was loaded, or loaded on the loop.
+    """
+    del data_dir  # the fixture's isolation is its effect
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _Transport)
+    monkeypatch.setattr(pipeline, "WorkerRunner", _Runners())
+    route = LLMRoute("openai_compatible", "a-model", api_key="a-key")
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(resolve_llm=lambda _owner, _purpose: route),))
+    steps: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        pipeline, "load_reply_service", lambda provider: steps.append((provider, threading.get_ident()))
+    )
+
+    def build(*_args: object, **_kwargs: object) -> object:
+        steps.append(("built", threading.get_ident()))
+        raise RuntimeError("far enough")
+
+    monkeypatch.setattr(pipeline, "make_llm_service", build)
+
+    async def start() -> int:
+        with pytest.raises(RuntimeError, match="far enough"):
+            await asyncio.wait_for(
+                pipeline.run_bot(cast(SmallWebRTCConnection, _Connection("routed")), new_session=True), 30
+            )
+        await pipeline.drain_session_finalizers(30)
+        return threading.get_ident()
+
+    loop_thread = asyncio.run(start())
+
+    assert [name for name, _ in steps] == ["openai_compatible", "built"], steps
+    assert steps[0][1] != loop_thread, "the provider was imported on the event loop"
