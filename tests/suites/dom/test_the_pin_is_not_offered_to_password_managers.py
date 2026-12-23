@@ -58,9 +58,19 @@ def test_the_digits_are_never_shown(static_page: Page, width: int) -> None:
     field = static_page.locator("#therapy-lock-pin input")
     expect(field).to_be_visible()
     static_page.wait_for_function("() => !document.querySelector('#therapy-lock').getAnimations({subtree: true}).length")
+    static_page.evaluate("() => document.fonts.ready")
+    # Put the field in the same blurred state before both captures (openSheet
+    # focuses it with focusVisible: true) and flush a paint after each blur.
+    field.evaluate("el => el.blur()")
     pictures: list[Image.Image] = []
     for digits in ("1111", "8888"):
         field.fill(digits)
-        field.evaluate("el => el.blur()")
+        field.evaluate(
+            "el => { el.blur(); return new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); }"
+        )
         pictures.append(Image.open(BytesIO(field.screenshot(animations="disabled"))).convert("L"))
-    assert ImageChops.difference(pictures[0], pictures[1]).getbbox() is None, "two PINs look different on screen"
+    diff = ImageChops.difference(pictures[0], pictures[1])
+    assert diff.getbbox() is None, (
+        f"two PINs look different on screen: bbox={diff.getbbox()}, "
+        f"max_delta={diff.getextrema()[1]}, size={pictures[0].size}"
+    )
