@@ -454,6 +454,15 @@ def test_a_lost_connection_speaks_before_the_microphone(app: AppHarness) -> None
     expect(page.locator(RETRY)).to_be_hidden()
 
 
+@pytest.mark.parametrize("width", [320, 390, 414, 1280])
+def test_a_toast_stands_where_it_did_without_a_microphone_problem(app: AppHarness, width: int) -> None:
+    page = _phone(app, width)
+    page.evaluate("() => Toast.show({message: 'An update is ready.', duration: 60000})")
+    page.locator(".toast.show").wait_for(state="visible")
+    _settle(page)
+    assert page.locator(".toast").evaluate("el => innerHeight - el.getBoundingClientRect().bottom") == 108
+
+
 def test_a_toast_leaves_the_retry_free(app: AppHarness) -> None:
     page = _phone(app, 320)
     _fail(page, "microphone_unavailable")

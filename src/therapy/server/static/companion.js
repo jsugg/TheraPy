@@ -623,7 +623,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     const notice = byId("microphone-notice");
     if (!notice || typeof ResizeObserver !== "function") return;
     new ResizeObserver(() => {
-      root.style.setProperty("--microphone-notice-height", `${notice.offsetHeight}px`);
+      const height = notice.classList.contains("sr-only") ? 0 : notice.offsetHeight;
+      root.style.setProperty("--microphone-notice-height", `${height}px`);
     }).observe(notice);
   }
 
