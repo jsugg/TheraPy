@@ -272,6 +272,7 @@ from therapy.voice.offer_timing import OFFER_TRACE_HEADER, offer_trace, stamp_of
 from therapy.voice.ports import (
     EvictsAccounts,
     ForgetsSessions,
+    NamesPeerSessions,
     ReenablesAccounts,
     ReportsHosts,
     ReportsLanes,
@@ -2959,6 +2960,7 @@ async def offer(
     fresh session — test scripts need isolated sessions; real clients
     resume an interrupted one. `?session=<id>` continues that
     specific session (the history browser's explicit choice).
+    `&left=<id>` names the conversation a new one was asked for from: that ends it.
     `?client_id=<page>&seq=<attempt>` lets the gateway reject an older request
     from the same page when network completion order differs from start order.
     `&answer_shown=1` says the page acks each answer it proves it showed, so main
@@ -3058,6 +3060,9 @@ async def offer(
         new_session = request.query_params.get("new_session") == "1"
         explicit = request.query_params.get("session")
         if new_session and not explicit:
+            left = request.query_params.get("left")
+            if left and _store().has_session(left):
+                _record_ended_by_person(left)
             resolution = SessionResolution(None, False)
             state = session_state_message("", False, [])
         else:
@@ -3352,6 +3357,8 @@ async def disconnect_voice(
         ),
     ] = None,
     seq: Annotated[int | None, Query(ge=0)] = None,
+    ended: bool | None = None,
+    session: Annotated[str | None, Query(max_length=64)] = None,
 ) -> dict[str, bool]:
     """End only the caller's current peer, leaving the voice runtime reusable.
 
@@ -3368,6 +3375,10 @@ async def disconnect_voice(
     page carries `seq` too, how far its attempts had got, and ends that page's
     conversations only; a plain hang-up carries `client_id` alone, as a
     cross-check of the peer it names.
+
+    `ended=true` is the person ending the conversation (`session`, where the peer
+    has already gone), `ended=false` a hang-up for any other reason. A page from
+    before `ended` never says which, and coming back continued neither.
     """
     from therapy.observability.telemetry import record_metric
 
@@ -3388,6 +3399,16 @@ async def disconnect_voice(
         not turn_id or len(turn_id) > 256 for turn_id in pending_turn_ids
     ):
         raise HTTPException(status_code=422, detail="invalid pending_turn")
+    if not owner_left and ended is not False:
+        in_peer = (
+            gateway.session_of_peer(_gateway_account(), pc_id)
+            if pc_id and isinstance(gateway, NamesPeerSessions)
+            else None
+        )
+        if in_peer is not None:
+            _record_ended_by_person(in_peer)
+        elif session is not None and _store().has_session(session):
+            _record_ended_by_person(session)
 
     try:
         disconnected = await gateway.disconnect(
@@ -3492,7 +3513,7 @@ def resumable(x_therapy_tail: Annotated[str | None, Header()] = None) -> dict[st
         candidate = store.resume_candidate(resume_window_secs())
         result: dict[str, object] = {"session_id": candidate}
         if x_therapy_tail is not None:
-            active, previous = store.landing_sessions()
+            active, previous = store.landing_sessions(candidate)
             result["previous"] = previous
             result["landing"] = (
                 _session_read(store, active, tail=x_therapy_tail) if active is not None else None
@@ -3981,9 +4002,18 @@ async def finalize_session(session_id: str, response: Response) -> dict[str, str
             status_code=409,
             detail="Session is live — disconnect first",
         ) from exc
+    _record_ended_by_person(session_id)
     if status == "finalized":
         response.status_code = 200
     return {"session_id": session_id, "status": status}
+
+
+def _record_ended_by_person(session_id: str) -> None:
+    """Never a success the store does not hold: coming back would undo it."""
+    try:
+        _store().record_ended_by_person(session_id)
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=500, detail="Conversation was not ended") from exc
 
 
 def _ser_generation(account_id: str) -> str:
