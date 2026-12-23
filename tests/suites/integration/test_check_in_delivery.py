@@ -98,6 +98,18 @@ def _allow(service: ProactivityService, device: str = "phone") -> str:
     return service.subscribe(f"https://push.example/{device}", "p256dh", "auth")
 
 
+def _withdraw(service: ProactivityService, how: str) -> None:
+    """Take back a check-in about Sleep that is still to be sent."""
+    if how == "check_in":
+        _configure(service, topic="Sleep", enabled=False)
+    elif how == "skipped":
+        service.suppress_job(service.jobs()[0]["id"])
+    elif how == "boundary":
+        service.model.add_boundary("never_initiate", "sleep")
+    else:
+        service.suppress_topic("sleep")
+
+
 def _old_check_in(service: ProactivityService, due: datetime, topic: str) -> None:
     """The rows the previous version left for one check-in nobody was sent."""
     stamp = due.isoformat(timespec="microseconds")
@@ -264,14 +276,8 @@ def test_nobody_who_turned_it_off_is_notified(
     service.ensure_scheduled(DUE)
     if off == "device":
         service.unsubscribe(device)
-    elif off == "check_in":
-        _configure(service, topic="Sleep", enabled=False)
-    elif off == "skipped":
-        service.suppress_job(service.jobs()[0]["id"])
-    elif off == "boundary":
-        service.model.add_boundary("never_initiate", "sleep")
     else:
-        service.suppress_topic("sleep")
+        _withdraw(service, off)
 
     service.tick(now=DUE)
 
@@ -419,6 +425,50 @@ def test_a_restart_between_two_devices_repeats_neither(
         db.execute("UPDATE proactivity_jobs SET next_attempt_at = due_at")
     restarted.tick(now=DUE + timedelta(minutes=1))
     assert push.devices() == ["phone", "laptop"]
+
+
+def test_a_retry_that_meets_quiet_hours_repeats_no_device(
+    service: ProactivityService, push: _PushService
+) -> None:
+    evening = datetime(2026, 7, 15, 21, 58, tzinfo=UTC)
+    _configure(service, at="21:58", quiet=("22:00", "07:00"))
+    for device in ("phone", "laptop"):
+        _allow(service, device)
+    push.refusing = {"laptop": 503}
+    for minutes in range(10):
+        service.tick(now=evening + timedelta(minutes=minutes))
+    assert push.devices() == ["phone"]
+
+    push.refusing = {}
+    for minutes in range(10):
+        service.tick(now=evening + timedelta(hours=9, minutes=minutes))
+    assert push.devices() == ["phone", "laptop"]
+    [job] = service.jobs()
+    assert (job["state"], job["reach"]) == ("delivered", "sent")
+    assert datetime.fromisoformat(str(job["delivered_at"])) == evening
+
+
+@pytest.mark.parametrize("how", ["check_in", "skipped", "boundary", "muted"])
+def test_a_check_in_the_phone_has_stays_in_the_list_when_the_rest_is_called_off(
+    service: ProactivityService, push: _PushService, how: str
+) -> None:
+    _configure(service, topic="Sleep")
+    for device in ("phone", "laptop"):
+        _allow(service, device)
+    push.refusing = {"laptop": 503}
+    service.tick(now=DUE)
+
+    push.refusing = {}
+    _withdraw(service, how)
+    service.tick(now=DUE + timedelta(minutes=5))
+    assert push.devices() == ["phone"]
+    [job] = service.jobs()
+    assert (job["state"], job["reach"]) == ("suppressed", "sent")
+    assert datetime.fromisoformat(str(job["delivered_at"])) == DUE
+    assert [m["notified"] for m in service.in_app_messages()] == [True]
+    opened = service.mark_opened(job["id"])
+    assert opened is not None
+    assert opened["reach"] == "opened"
 
 
 def test_a_new_topic_does_not_cost_the_check_in_waiting_for_quiet_hours(

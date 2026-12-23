@@ -227,6 +227,13 @@ def _notified(result: object) -> bool:
     return isinstance(accepted, int) and accepted > 0
 
 
+def _outcome(result: Mapping[str, object]) -> str:
+    """The patch that stores a result: who already has the contact stays on record."""
+    return json.dumps(
+        {"error": None, "reason": None, **result}, ensure_ascii=False, sort_keys=True
+    )
+
+
 def _reach(job: OutreachJob) -> Literal["opened", "sent", "seen", "app_only"] | None:
     if _notified(job["result"]):
         return "opened" if job["opened_at"] else "sent"
@@ -969,14 +976,13 @@ class ProactivityService:
             with connection:
                 cursor = connection.execute(
                     """
-                    UPDATE proactivity_jobs SET state = 'suppressed', result_json = ?,
+                    UPDATE proactivity_jobs SET state = 'suppressed',
+                        result_json = json_patch(COALESCE(result_json, '{}'), ?),
                         next_attempt_at = NULL, updated_at = ?
                     WHERE id = ? AND state IN ('pending','retry')
                     """,
                     (
-                        json.dumps(
-                            {"reason": "skipped"}, ensure_ascii=False, sort_keys=True
-                        ),
+                        _outcome({"reason": "skipped"}),
                         _iso(current),
                         job_id,
                     ),
@@ -1039,17 +1045,14 @@ class ProactivityService:
                 ).fetchall()
                 connection.execute(
                     """
-                    UPDATE proactivity_jobs SET state = 'suppressed', result_json = ?,
+                    UPDATE proactivity_jobs SET state = 'suppressed',
+                        result_json = json_patch(COALESCE(result_json, '{}'), ?),
                         next_attempt_at = NULL, updated_at = ?
                     WHERE state IN ('pending','retry') AND topic IS NOT NULL
                       AND lower(topic) = lower(?)
                     """,
                     (
-                        json.dumps(
-                            {"reason": "topic_suppressed"},
-                            ensure_ascii=False,
-                            sort_keys=True,
-                        ),
+                        _outcome({"reason": "topic_suppressed"}),
                         _iso(current),
                         normalized,
                     ),
@@ -1602,7 +1605,7 @@ class ProactivityService:
         self,
         job_id: str,
         state: Literal["delivered", "suppressed"],
-        result: object,
+        result: Mapping[str, object],
         now: datetime,
     ) -> OutreachJob:
         with _proactivity_span("persist"):
@@ -1610,13 +1613,15 @@ class ProactivityService:
                 with connection:
                     connection.execute(
                         """
-                        UPDATE proactivity_jobs SET state = ?, result_json = ?,
-                            next_attempt_at = NULL, delivered_at = ?, updated_at = ?
+                        UPDATE proactivity_jobs SET state = ?,
+                            result_json = json_patch(COALESCE(result_json, '{}'), ?),
+                            next_attempt_at = NULL,
+                            delivered_at = COALESCE(delivered_at, ?), updated_at = ?
                         WHERE id = ?
                         """,
                         (
                             state,
-                            json.dumps(result, ensure_ascii=False, sort_keys=True),
+                            _outcome(result),
                             _iso(now) if state == "delivered" else None,
                             _iso(now),
                             job_id,
@@ -1628,12 +1633,7 @@ class ProactivityService:
         finished = self._job(row)
         _record_job(state, finished["channel"])
         if state == "suppressed":
-            reason = (
-                cast(dict[object, object], result).get("reason")
-                if isinstance(result, dict)
-                else None
-            )
-            _record_suppression(reason, finished["channel"])
+            _record_suppression(result.get("reason"), finished["channel"])
         _record_job("finalized", finished["channel"])
         return finished
 
@@ -1646,13 +1646,14 @@ class ProactivityService:
                     connection.execute(
                         """
                         UPDATE proactivity_jobs SET state = 'retry', attempt_count = 0,
-                            next_attempt_at = ?, result_json = ?, updated_at = ?
+                            next_attempt_at = ?, updated_at = ?,
+                            result_json = json_patch(COALESCE(result_json, '{}'), ?)
                         WHERE id = ?
                         """,
                         (
                             _iso(allowed_at),
-                            json.dumps({"reason": "quiet_hours"}),
                             _iso(now),
+                            _outcome({"reason": "quiet_hours"}),
                             job_id,
                         ),
                     )
