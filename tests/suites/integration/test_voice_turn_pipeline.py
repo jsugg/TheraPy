@@ -10092,7 +10092,8 @@ def test_a_reply_whose_service_never_answers_warm_fails_once_at_the_warm_up_hori
 
 
 async def _say_a_held_turn(
-    handler: _AppMessageHandler, transport: object, turn_id: str, pcm: bytes
+    handler: _AppMessageHandler, transport: object, turn_id: str, pcm: bytes,
+    *, capture_mode: str | None = None,
 ) -> None:
     """Send one held recording as the browser does: begin, half-second chunks, end."""
     await handler(
@@ -10103,6 +10104,7 @@ async def _say_a_held_turn(
             "seq": 0,
             "rate": 16_000,
             "turn_id": turn_id,
+            **({} if capture_mode is None else {"capture_mode": capture_mode}),
         },
         "test-client",
     )
@@ -24432,7 +24434,8 @@ def exercise_recognized_recovery_projection(monkeypatch: pytest.MonkeyPatch, tim
         assert request.messages == (
             *request.messages[:1], ("system", pipeline.resume_note()),
             ("user", typed), ("assistant", historical_reply),
-            _reply_cue(historical_reply), ("system", memory_note), ("user", words),
+            _reply_cue(historical_reply), ("system", memory_note),
+            ("system", pipeline.reply_language_reminder("en")), ("user", words),
         )
         intake = _intake(turn)
         assert intake is not None
@@ -24474,7 +24477,8 @@ def exercise_recognized_recovery_projection(monkeypatch: pytest.MonkeyPatch, tim
     header = recovered.messages[:1] if older else (recovered.messages[0], ("system", pipeline.resume_note()))
     assert recovered.messages == (
         *header, *tail, ("user", typed), ("assistant", historical_reply),
-        _reply_cue(historical_reply), ("system", memory_note), ("user", words),
+        _reply_cue(historical_reply), ("system", memory_note),
+        ("system", pipeline.reply_language_reminder("en")), ("user", words),
     ), (
         "recovery reconciled history outside its rebuilt tail"
         if capped else "recognized recovery target was not last at the provider"
@@ -24688,6 +24692,7 @@ def exercise_recognized_recovery_recording_ownership(monkeypatch: pytest.MonkeyP
     assert recovered.messages == (
         *header,
         *((("user", new_words), ("assistant", new_reply), _reply_cue(new_reply)) if not recovery_first else ()),
+        ("system", pipeline.reply_language_reminder("en")),
         ("user", old_words),
     )
     # The fresh recording can emit its system notes while recovery commits.
@@ -25126,7 +25131,8 @@ def exercise_unnamed_speech_identity(monkeypatch: pytest.MonkeyPatch, case: str)
             *persona, *speech_notes, ("user", words), ("assistant", _you_said(words)), *prior,
         )
         assert recognized.messages == (
-            *recovered_history, _reply_cue(_you_said(words), earlier_answer), ("user", recovered),
+            *recovered_history, _reply_cue(_you_said(words), earlier_answer),
+            ("system", pipeline.reply_language_reminder("en")), ("user", recovered),
         )
         assert following.messages == (
             *recovered_history, ("user", recovered), ("assistant", _you_said(recovered)),
@@ -25439,7 +25445,8 @@ def exercise_reconnect_courtesy_speech_ownership(monkeypatch: pytest.MonkeyPatch
         assert target == pipeline.ReplyTarget(answers_turn_id=owed)
         assert dispatched[0].boundary == ()
         assert dispatched[0].messages == (
-            *header, ("user", old_words), *(notes if case == "held-unnamed" else ()),
+            *header, ("system", pipeline.reply_language_reminder("en")), ("user", old_words),
+            *(notes if case == "held-unnamed" else ()),
         ), "reconnect courtesy answered from newly filed speech"
         ids = [generation]
         if case == "held-unnamed":
@@ -27956,6 +27963,65 @@ def test_a_posted_turn_is_answered_once_and_its_empty_close_mid_answer_changes_n
         {"type": "audio_turn_ack", "turn_id": turn, "status": "rejected", "reason": "empty"}
     ], acks
     assert not [c for c in metric_calls if c[0] == "therapy_turn_unanswered_total"]
+
+
+def test_a_posted_message_that_is_in_before_its_close_is_answered_at_once(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, broad_log: io.StringIO
+) -> None:
+    """A hold and a tap, `manual` both: the page closes the message's opening once its POST is
+    accepted, so the recording is often taken up before the close arrives. The reply then waited
+    2.5 s for that same recording.
+
+    Reddening value: the page gets the reply only after that wait, counted from the close."""
+    del data_dir
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    words_ready = asyncio.Event()
+    _simulate_stt_on_release(monkeypatch, "This one was in already.", blocked_until=words_ready)
+    peers = _HandOffPeers()
+    peers.install(monkeypatch)
+    session_id = MemoryStore().create_session()
+    turn = str(uuid.uuid4())
+
+    async def scenario() -> float:
+        gateway = peers.gateway()
+        try:
+            peer = await gateway.negotiate(
+                WebRTCOffer(sdp="posting-page", type="offer"),
+                SessionTarget(session_id=session_id, new_session=False),
+            )
+            await _promoted(gateway)
+            handler, transport = await peers.app_handler(peer.pc_id)
+            opening = {"type": "audio_turn", "turn_id": turn, "rate": 16_000}
+            await handler(
+                transport,
+                {**opening, "phase": "begin", "seq": 0, "session_id": session_id, "live": True,
+                 "capture_mode": "manual"},
+                "test-client",
+            )
+            MemoryStore().accept_voice_intake(session_id, turn, b"\x10\x27\xf0\xd8" * 8000, 16_000)
+            gateway.wake_intake(peer.pc_id)
+
+            def taken_up() -> bool:
+                intake = MemoryStore().voice_intake(turn, include_pcm=False)
+                return intake is not None and intake.claim_token is not None
+
+            await _until(taken_up, "its recording taken up", 10.0)
+            await handler(transport, {**opening, "phase": "end", "seq": 1, "posted": True}, "test-client")
+            closed_at = time.monotonic()
+            words_ready.set()
+            messages = peers.transports[peer.pc_id].output_processor.messages
+            await _until(lambda: any(_is_assistant_transcript(m) for m in messages), "the reply shown", 10.0)
+            return time.monotonic() - closed_at
+        finally:
+            await gateway.close()
+
+    with finalizing_runner(5.0) as scenario_runner:
+        try:
+            shown_after = scenario_runner.run(scenario())
+        except AssertionError as exc:
+            raise AssertionError(f"{exc}; trail={_event_trail(broad_log)}") from exc
+    print(f"[posted before its close] reply shown after {shown_after:.2f} s")
+    assert shown_after < pipeline.USER_FLOOR_HANDOFF_S - 1.0, (shown_after, _event_trail(broad_log))
 
 
 def test_recognized_recovery_writes_owed_observation_without_followup_or_export(

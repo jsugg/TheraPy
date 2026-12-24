@@ -11,7 +11,7 @@
   const stop = document.createElement("button");
 
   window.MemorySurface = Object.freeze({
-    init, select, setClaims, statement, clearTranslations, bindPushSettings,
+    init, select, setClaims, statement, clearTranslations, bindPushSettings, bindCheckIns, digestText,
     decorate, appendQuote, counts, approve, accountHeaders, defer, current,
   });
 
@@ -39,6 +39,16 @@
       translatingMemories: "Translating…", translatedMemories: "AI translation · Check the original before saving.",
       protectedMemories: "Protected items stay in their original language.",
       translationFailed: "Couldn’t translate. The originals are still here.",
+      checkInWaiting: "Just checking in to see how you are.",
+      checkInWaitingAbout: "Just checking in to see how you are. Want to talk about {topic}?",
+      greetingWaiting: "One observation is waiting for your take: {statement}",
+      digestWaiting: "Your written digest is ready, further down this page.",
+      waitedNoDevice: "No device has notifications on, so this waited for you here.",
+      waitedNotSent: "No notification was sent for this one. It waited for you here.",
+      checkInSeen: "Seen in the app",
+      checkInsKept_one: "{count} message stayed in the app and was not sent to any device.",
+      checkInsKept_other: "{count} messages stayed in the app and were not sent to any device.",
+      digestHeading: "Reflection digest", digestReading: "Suggested reading",
     },
     pt: {
       observationCount_one: "{count} observação", observationCount_other: "{count} observações",
@@ -63,6 +73,16 @@
       translatingMemories: "Traduzindo…", translatedMemories: "Tradução por IA · Confira o original antes de salvar.",
       protectedMemories: "Os itens protegidos ficam no idioma original.",
       translationFailed: "Não foi possível traduzir. Os originais continuam aqui.",
+      checkInWaiting: "Passando para saber como você está.",
+      checkInWaitingAbout: "Passando para saber como você está. Quer falar sobre {topic}?",
+      greetingWaiting: "Uma observação espera a sua opinião: {statement}",
+      digestWaiting: "Seu resumo escrito está pronto, mais abaixo nesta página.",
+      waitedNoDevice: "Nenhum aparelho está com as notificações ativadas, então esta mensagem esperou por você aqui.",
+      waitedNotSent: "Nenhuma notificação foi enviada desta vez. A mensagem esperou por você aqui.",
+      checkInSeen: "Visto no app",
+      checkInsKept_one: "{count} mensagem ficou só no app e não foi enviada a nenhum aparelho.",
+      checkInsKept_other: "{count} mensagens ficaram só no app e não foram enviadas a nenhum aparelho.",
+      digestHeading: "Resumo das reflexões", digestReading: "Sugestões de leitura",
     },
     es: {
       observationCount_one: "{count} observación", observationCount_other: "{count} observaciones",
@@ -79,7 +99,7 @@
       pushSettings: "Ajustes", pushSetupFailed: "No se pudieron activar las notificaciones. Inténtalo de nuevo.",
       pushPermissionGranted: "Tu navegador permite las notificaciones. Actívalas aquí para terminar la configuración.",
       pushPreparing: "Preparando", pushPreparingDetail: "Preparando este dispositivo para recibir notificaciones…",
-      pushDeviceUnavailable: "Este dispositivo aún no está listo para recibir notificaciones. Pulsa Comprobar de nuevo.",
+      pushDeviceUnavailable: "Este dispositivo aún no está listo para recibir notificaciones. Presiona Comprobar de nuevo.",
       pushServerUnavailable: "Las notificaciones no están disponibles en este servidor. Verás los mensajes de seguimiento al abrir la app.",
       translateMemories: "Traducir recuerdos", memoryOriginals: "Ver originales",
       translationCount_one: "¿Traducir {count} elemento?", translationCount_other: "¿Traducir {count} elementos?",
@@ -87,6 +107,16 @@
       translatingMemories: "Traduciendo…", translatedMemories: "Traducción por IA · Comprueba el original antes de guardar.",
       protectedMemories: "Los elementos protegidos se muestran en el idioma original.",
       translationFailed: "No se pudo traducir. Aún puedes ver los originales.",
+      checkInWaiting: "Paso a ver cómo estás.",
+      checkInWaitingAbout: "Paso a ver cómo estás. ¿Quieres hablar sobre {topic}?",
+      greetingWaiting: "Una observación espera tu opinión: {statement}",
+      digestWaiting: "Tu resumen escrito está listo, más abajo en esta página.",
+      waitedNoDevice: "Ningún dispositivo tiene activadas las notificaciones, así que este mensaje te esperó aquí.",
+      waitedNotSent: "Esta vez no se envió ninguna notificación. El mensaje te esperó aquí.",
+      checkInSeen: "Visto en la app",
+      checkInsKept_one: "{count} mensaje se quedó en la app y no se envió a ningún dispositivo.",
+      checkInsKept_other: "{count} mensajes se quedaron en la app y no se enviaron a ningún dispositivo.",
+      digestHeading: "Resumen de reflexiones", digestReading: "Lecturas sugeridas",
     },
   });
 
@@ -359,6 +389,71 @@
   });
   window.addEventListener("pagehide", clearTranslations);
 
+  function waitingText(message) {
+    if (message.channel === "check_in") {
+      return message.about
+        ? I18n.t("checkInWaitingAbout", { topic: message.about }) : I18n.t("checkInWaiting");
+    }
+    if (message.channel === "greeting") return I18n.t("greetingWaiting", { statement: message.statement });
+    if (message.channel === "digest") return I18n.t("digestWaiting");
+    return message.message;
+  }
+
+  // The server writes these two headings in English; its bullets never match them.
+  function digestText(content) {
+    const headings = { "Reflection digest": "digestHeading", "Suggested reading": "digestReading" };
+    return content.split("\n")
+      .map((line) => (Object.hasOwn(headings, line) ? I18n.t(headings[line]) : line)).join("\n");
+  }
+
+  function bindCheckIns(api) {
+    const root = document.getElementById("in-app-outreach");
+    const onScreen = new Set();
+    let observer = null;
+
+    // Loading a message proves nothing: another tab, a locked app or a hidden
+    // window can hold it. It is seen once its card is in view.
+    function reportSeen() {
+      if (document.visibilityState !== "visible"
+        || document.documentElement.classList.contains("therapy-covered")) return;
+      for (const id of onScreen) {
+        onScreen.delete(id);
+        api(`/api/proactivity/in-app/${encodeURIComponent(id)}/seen`, { method: "POST" })
+          .catch((error) => console.warn("[check-in seen report failed]", error));
+      }
+    }
+    document.addEventListener("visibilitychange", reportSeen);
+    document.addEventListener("therapy:uncovered", reportSeen);
+
+    function renderWaiting({ messages = [], devices = 0 }) {
+      observer?.disconnect();
+      onScreen.clear();
+      observer = new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+          onScreen[entry.isIntersecting ? "add" : "delete"](entry.target.dataset.messageId);
+        }
+        reportSeen();
+      }, { threshold: 0.5 });
+      root.replaceChildren(...messages.map((message) => {
+        const card = document.createElement("div");
+        card.className = "outreach-message";
+        card.dataset.messageId = message.id;
+        const text = document.createElement("p");
+        text.textContent = waitingText(message);
+        card.append(text);
+        if (!message.notified && message.channel !== "greeting") {
+          const note = document.createElement("p");
+          note.className = "outreach-note";
+          note.textContent = I18n.t(devices ? "waitedNotSent" : "waitedNoDevice");
+          card.append(note);
+        }
+        observer.observe(card);
+        return card;
+      }));
+    }
+    return { renderWaiting };
+  }
+
   function bindPushSettings(api) {
     const panel = document.getElementById("push-panel");
     const button = document.getElementById("push-subscribe");
@@ -418,6 +513,16 @@
       recheck.disabled = false;
     }
 
+    async function register(subscription) {
+      const { endpoint, keys } = subscription.toJSON();
+      const result = await api("/api/push/subscriptions", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ endpoint, p256dh: keys.p256dh, auth: keys.auth }),
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!result.subscription_id) throw new Error();
+    }
+
     async function renderPushState() {
       if (saving) return;
       const current = ++revision;
@@ -439,9 +544,15 @@
           try {
             if (!worker) worker = await window.AppUpdate.ensureRegistration();
             const subscription = await worker.pushManager.getSubscription();
+            // One left by another account, or from before all data was deleted,
+            // only works with the key it was made for.
+            const madeFor = subscription?.options?.applicationServerKey;
+            const foreign = madeFor && new Uint8Array(madeFor).join() !== applicationServerKey.join();
+            // The server may have lost this device, and "On" promises it has not.
+            if (subscription && !foreign) await register(subscription);
             if (revision !== current) return;
-            prepared = { registration: worker, applicationServerKey };
-            paint(browserProblem() || (subscription ? "on" : "off"));
+            prepared = { registration: worker, applicationServerKey, foreign: foreign && subscription };
+            paint(browserProblem() || (subscription && !foreign ? "on" : "off"));
           } catch {
             if (revision === current) paint(browserProblem() || "device");
           }
@@ -461,7 +572,7 @@
     button.addEventListener("click", async () => {
       if (saving || !prepared || state !== "off") return;
       if (browserProblem()) return renderPushState();
-      const { registration, applicationServerKey } = prepared;
+      const { registration, applicationServerKey, foreign } = prepared;
       const current = revision;
       saving = button.disabled = true;
       let subscription;
@@ -470,15 +581,10 @@
           ? "granted" : await Notification.requestPermission();
         if (current !== revision) return;
         if (permission !== "granted") return paint(permission === "denied" ? "blocked" : "off");
+        if (foreign) await foreign.unsubscribe();
         subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey });
         if (current !== revision) return;
-        const { endpoint, keys } = subscription.toJSON();
-        const result = await api("/api/push/subscriptions", {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ endpoint, p256dh: keys.p256dh, auth: keys.auth }),
-          signal: AbortSignal.timeout(10000),
-        });
-        if (!result.subscription_id) throw new Error();
+        await register(subscription);
         if (current === revision) paint("on");
       } catch {
         if (current !== revision) return;
@@ -570,6 +676,7 @@
   }
 
   function select(value, options = {}) {
+    init();
     const selected = tabs.find((tab) => tab.dataset.memoryTab === value);
     if (!selected) return false;
     for (const tab of tabs) {

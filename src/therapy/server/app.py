@@ -30,6 +30,7 @@ from contextlib import (
 )
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import UTC, date, datetime
 from functools import lru_cache, partial, wraps
 from hashlib import sha256
 from pathlib import Path
@@ -146,6 +147,7 @@ from therapy.dialogue.policy import (
     request_crisis_country,
     select_crisis_resources,
 )
+from therapy.dialogue.profile import birthday_week
 from therapy.dialogue.styles import CONVERSATION_STYLES
 from therapy.extensions import (
     ExtensionAsset,
@@ -224,6 +226,7 @@ from therapy.server.schemas import (
     MemoryTranslation,
     ObservationReview,
     ProactivityChannelPatch,
+    ProfilePatch,
     PushSubscriptionRequest,
     RenameSessionRequest,
     ResearchBlockCorrection,
@@ -262,6 +265,7 @@ from therapy.voice.contracts import (
     OfferOrderingToken,
     PageRef,
     SessionTarget,
+    VoiceFull,
     VoiceUnavailable,
     VoiceWarming,
     WebRTCIceCandidate,
@@ -272,6 +276,7 @@ from therapy.voice.offer_timing import OFFER_TRACE_HEADER, offer_trace, stamp_of
 from therapy.voice.ports import (
     EvictsAccounts,
     ForgetsSessions,
+    NamesPeerSessions,
     ReenablesAccounts,
     ReportsHosts,
     ReportsLanes,
@@ -2959,6 +2964,8 @@ async def offer(
     fresh session — test scripts need isolated sessions; real clients
     resume an interrupted one. `?session=<id>` continues that
     specific session (the history browser's explicit choice).
+    `&left=<id>` names the conversation a new one was asked for from: that ends it,
+    and coming back continues nothing the person said before asking.
     `?client_id=<page>&seq=<attempt>` lets the gateway reject an older request
     from the same page when network completion order differs from start order.
     `&answer_shown=1` says the page acks each answer it proves it showed, so main
@@ -3058,6 +3065,21 @@ async def offer(
         new_session = request.query_params.get("new_session") == "1"
         explicit = request.query_params.get("session")
         if new_session and not explicit:
+            left = request.query_params.get("left")
+            reader = getattr(request.app.state, "offer_snapshot_reader", None)
+
+            def _record_fresh_new() -> None:
+                store = _store()
+                _record_ended_by_person(
+                    left if left and store.has_session(left) else None,
+                    for_new=True,
+                    store=store,
+                )
+
+            if isinstance(reader, OfferSnapshotReader):
+                await reader.read(_record_fresh_new)
+            else:
+                await asyncio.to_thread(_record_fresh_new)
             resolution = SessionResolution(None, False)
             state = session_state_message("", False, [])
         else:
@@ -3129,7 +3151,11 @@ async def offer(
             record_metric("therapy_offers_total", 1, {"outcome": "unavailable"})
             raise HTTPException(
                 status_code=503,
-                detail={"reason": "warming", "message": str(exc)},
+                detail={
+                    "reason": "warming",
+                    "message": str(exc),
+                    **({"full": True} if isinstance(exc, VoiceFull) else {}),
+                },
                 headers={"Retry-After": "1"},
             ) from exc
         except VoiceUnavailable as exc:
@@ -3352,6 +3378,8 @@ async def disconnect_voice(
         ),
     ] = None,
     seq: Annotated[int | None, Query(ge=0)] = None,
+    ended: bool | None = None,
+    session: Annotated[str | None, Query(max_length=64)] = None,
 ) -> dict[str, bool]:
     """End only the caller's current peer, leaving the voice runtime reusable.
 
@@ -3368,6 +3396,10 @@ async def disconnect_voice(
     page carries `seq` too, how far its attempts had got, and ends that page's
     conversations only; a plain hang-up carries `client_id` alone, as a
     cross-check of the peer it names.
+
+    `ended=true` is the person ending the conversation (`session`, where the peer
+    has already gone), `ended=false` a hang-up for any other reason. A page from
+    before `ended` never says which, and coming back continued neither.
     """
     from therapy.observability.telemetry import record_metric
 
@@ -3388,6 +3420,21 @@ async def disconnect_voice(
         not turn_id or len(turn_id) > 256 for turn_id in pending_turn_ids
     ):
         raise HTTPException(status_code=422, detail="invalid pending_turn")
+    if not owner_left and ended is not False:
+        in_peer = (
+            gateway.session_of_peer(_gateway_account(), pc_id)
+            if pc_id and isinstance(gateway, NamesPeerSessions)
+            else None
+        )
+
+        def _record_disconnect_end() -> None:
+            store = _store()
+            target = in_peer
+            if target is None and session is not None and store.has_session(session):
+                target = session
+            _record_ended_by_person(target, store=store)
+
+        await asyncio.to_thread(_record_disconnect_end)
 
     try:
         disconnected = await gateway.disconnect(
@@ -3492,7 +3539,7 @@ def resumable(x_therapy_tail: Annotated[str | None, Header()] = None) -> dict[st
         candidate = store.resume_candidate(resume_window_secs())
         result: dict[str, object] = {"session_id": candidate}
         if x_therapy_tail is not None:
-            active, previous = store.landing_sessions()
+            active, previous = store.landing_sessions(candidate)
             result["previous"] = previous
             result["landing"] = (
                 _session_read(store, active, tail=x_therapy_tail) if active is not None else None
@@ -3586,6 +3633,8 @@ def _client_turns(turns: Sequence[RowDict]) -> list[dict[str, object]]:
             row["retry_user_turn_id"] = turn["retry_user_turn_id"]
         if turn.get("covered_by_reply"):
             row["covered_by_reply"] = turn["covered_by_reply"]
+        if turn.get("answers_turn_id"):
+            row["answers_turn_id"] = turn["answers_turn_id"]
         if type(position := turn.get("presentation_seq")) is int:
             row["presentation_seq"] = position
         row["has_audio"] = bool(turn.get("audio_path"))
@@ -3748,6 +3797,7 @@ async def deliver_voice_turn(
     session_id: str, turn_id: str, request: Request, existing: bool = False,
     persona: str | None = None,
     client_session_epoch_id: str | None = None, onset_mono_ms: float | None = None,
+    capture_mode: str | None = None,
 ) -> dict[str, str]:
     """Accept a released voice message the page could not hand over on its channel.
 
@@ -3757,6 +3807,7 @@ async def deliver_voice_turn(
 
     `existing` is the live page's upload: it takes only a conversation already stored,
     since the first turn of a new one is stored by its pipeline with its persona.
+    `capture_mode` (`hands_free` or `manual`) says whether it may be a part of a message.
     """
     from therapy.memory.store import SessionDeletedError, VoiceIntakeCapacityError
     from therapy.voice.workers.dispatch_state import AccountId, SessionId
@@ -3786,7 +3837,9 @@ async def deliver_voice_turn(
             if existing and not store.has_session(session_id):
                 raise HTTPException(status_code=404, detail="Conversation not stored yet")
             record_capture_onset(store, session_id, turn_id, client_session_epoch_id, onset_mono_ms)
-            return store.accept_voice_intake(session_id, turn_id, pcm, _OUTBOX_RATE, persona=persona)
+            return store.accept_voice_intake(
+                session_id, turn_id, pcm, _OUTBOX_RATE, persona=persona, capture_mode=capture_mode,
+            )
 
     try:
         intake = await asyncio.to_thread(accept)
@@ -3979,9 +4032,20 @@ async def finalize_session(session_id: str, response: Response) -> dict[str, str
             status_code=409,
             detail="Session is live — disconnect first",
         ) from exc
+    await asyncio.to_thread(_record_ended_by_person, session_id)
     if status == "finalized":
         response.status_code = 200
     return {"session_id": session_id, "status": status}
+
+
+def _record_ended_by_person(
+    session_id: str | None, *, for_new: bool = False, store: MemoryStore | None = None
+) -> None:
+    """Never a success the store does not hold: coming back would undo it."""
+    try:
+        (store or _store()).record_ended_by_person(session_id, for_new=for_new)
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=500, detail="Conversation was not ended") from exc
 
 
 def _ser_generation(account_id: str) -> str:
@@ -4826,7 +4890,18 @@ def in_app_outreach(consume: bool = True) -> dict[str, object]:
     job_id = service.queue_greeting()
     if job_id is not None:
         service.deliver(job_id)
-    return {"messages": service.in_app_messages(consume=consume)}
+    return {
+        "messages": service.in_app_messages(consume=consume),
+        "devices": service.device_count(),
+    }
+
+
+@app.post("/api/proactivity/in-app/{message_id}/seen")
+def mark_in_app_outreach_seen(message_id: str) -> dict[str, str]:
+    """Record that a waiting message was displayed to the person."""
+    if not proactivity_service().mark_seen(message_id):
+        raise HTTPException(status_code=404, detail="Message not found")
+    return {"seen": message_id}
 
 
 @app.get("/api/proactivity/digests")
@@ -6420,6 +6495,31 @@ def set_conversation_style(body: ConversationStylePut) -> dict[str, object]:
     return {**_preferences(store), **_supported(store, owner)}
 
 
+@app.get("/api/profile")
+def get_profile() -> dict[str, object]:
+    """What the person likes to be called, their birthday, and their next birthday week."""
+    store = _store()
+    profile, zone = store.get_profile(), store.person_zone()
+    return {
+        "name": profile.name,
+        "birthday": profile.birthday.isoformat() if profile.birthday else None,
+        "celebrate": profile.celebrate,
+        "timezone": zone.key,
+        "birthday_week": birthday_week(profile.birthday, zone, datetime.now(UTC))
+        if profile.birthday and profile.celebrate else None,
+    }
+
+
+@app.patch("/api/profile")
+def set_profile(body: ProfilePatch) -> dict[str, object]:
+    _store().set_profile(
+        name=body.name,
+        birthday=date.fromisoformat(body.birthday) if body.birthday else None,
+        celebrate=body.celebrate,
+    )
+    return get_profile()
+
+
 @app.get("/api/crisis-resources")
 def crisis_resources_config(request: Request) -> JSONResponse:
     override = crisis_country_code(request.cookies.get(_CRISIS_COUNTRY_OVERRIDE))
@@ -6503,6 +6603,10 @@ class _RevalidatedStaticFiles(StaticFiles):
             elif archived := await asyncio.to_thread(_shell_archive().lookup, public_path):
                 old_version, old_asset = archived
                 return _shell_asset_response(old_asset, old_version, scope)
+            elif asset := manifest.assets.get(canonical_path):
+                # A release no longer kept. "Not found" would break an installed app from it; this
+                # label makes its worker use the copy it holds.
+                return _shell_asset_response(asset, manifest.version, scope)
             raise HTTPException(status_code=404)
         if (asset := manifest.assets.get(public_path)) is None:
             raise HTTPException(status_code=404)

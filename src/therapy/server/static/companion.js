@@ -5,6 +5,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
 (() => {
   "use strict";
 
+  // The end of one reply's speech can be told after the next reply was named.
+  const NEXT_REPLY_NAMED_MS = 1000;
   const DEFAULT_MANIFEST = Object.freeze({
     id: "luna",
     name: "Luna",
@@ -36,9 +38,12 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
 
   const SAFE_ID = /^[a-z0-9_-]{1,64}$/i;
 
-  // A bubble that arrived this recently, before Luna started speaking, is the
-  // one she is about to speak.
-  const LIVE_BIND_WINDOW_MS = 4000;
+  // Until this long after it starts, a microphone is starting, not failing.
+  const MICROPHONE_START_MS = 2000;
+  // Once told, a problem stays long enough to be read.
+  const MICROPHONE_NOTICE_MS = 2000;
+  // A reopening that takes longer gives its button back.
+  const MICROPHONE_REOPEN_MS = 6000;
 
   // How long a companion's own description may take to arrive before I carry on
   // without it. Nothing here is worth blocking on: every one of these files has
@@ -49,6 +54,9 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   // Resolve retired ids in saved preferences and conversation history.
   const AVATAR_ALIASES = Object.freeze({ rowan: "nico", alder: "nico" });
   const SEASONAL_PORTRAITS_KEY = "seasonalPortraits";
+  const COMPANION_ANIMAL_KEY = "companionAnimal"; // index.html reads it too
+  // Any other pack keeps its own pictures.
+  const PACKS_WITH_DOGS = Object.freeze(["luna", "nico"]);
   const root = document.documentElement;
   const callbacks = {
     onHoldStart: null,
@@ -56,6 +64,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     onMicMode: null,
   };
 
+  let birthdayWeek = []; // [start, end) in ms, from the server
   const state = {
     initPromise: null,
     index: { default: DEFAULT_MANIFEST.id, avatars: [DEFAULT_MANIFEST.id] },
@@ -67,6 +76,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     shownPersona: null,
     avatarSm: portraitUrl(DEFAULT_MANIFEST.id, "small"),
     presence: "offline",
+    liveRestart: null,
     serverDriven: false, // the pipeline has pushed authoritative presence
     serverPresence: null, // last state it pushed (re-applied after a local mute)
     micOff: false, // local mic mute — client-owned, wins over server presence
@@ -85,9 +95,9 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     speechStartedAt: 0,
     speechBound: false, // a bubble already took this stretch of speech
     liveMsg: null, // the assistant bubble following the live speech
+    pausedLiveMsg: null, // the one that goes on when the speech does: still being written, or just named
     liveStartedAt: 0,
     liveDismissed: false, // the owner tapped it; stays off until the speech ends
-    liveCandidate: null, // a bubble that arrived before its speech began
     silencedStretch: null, // when the speech the owner silenced began
     transport: window.Transport?.state || "idle",
     transportCause: window.Transport?.cause || null,
@@ -95,6 +105,12 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     turn: window.Turn?.state || "idle",
     turnReason: null,
     microphoneNotice: null,
+    microphoneMissing: false,
+    microphoneStartedAt: -Infinity,
+    microphoneShown: null, // the problem the card above the mic is telling
+    microphoneShownAt: 0,
+    microphoneRetry: null, // the reopening the owner asked for from that card
+    micLevel: 0,
     thinkingTimer: null,
     thinkingRotations: 0,
   };
@@ -104,12 +120,14 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     setPresence,
     setServerPresence,
     setMicLevel,
-    setMicrophoneNotice(key, previous = state.microphoneNotice) {
+    setMicrophoneNotice(key, previous = state.microphoneNotice, { missing = false } = {}) {
       if (state.microphoneNotice !== previous) return;
       if (key === "no-audio" && (state.turn !== "failed" || state.turnReason !== "not_recorded")) return;
+      if (key === "starting" && state.microphoneNotice !== key) state.microphoneStartedAt = performance.now();
       state.microphoneNotice = key;
-      renderTransport();
-      renderTurn();
+      state.microphoneMissing = missing;
+      if (key === "not-ready") window.setTimeout(renderMicrophoneState, MICROPHONE_START_MS);
+      renderMicrophoneState();
     },
     avatarId: () => state.avatarId,
     pickedPersona,
@@ -118,6 +136,12 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     isHolidayWindow,
     seasonalPortraitsEnabled,
     setSeasonalPortraits,
+    companionAnimal,
+    setCompanionAnimal,
+    setBirthdayWeek(week) {
+      birthdayWeek = week;
+      refreshSeasonalPortraits();
+    },
     displayName: () => state.manifest.name,
     selectAvatar,
     decorateAssistant,
@@ -127,6 +151,13 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     playMessage,
     stopPlayback,
     releasePlayback,
+    // Until `started` settles, the live player's start is no reply: it must not stop the message
+    // the same touch plays.
+    liveRepliesRestarting(started) {
+      state.liveRestart = started;
+      const settle = () => { if (state.liveRestart === started) state.liveRestart = null; };
+      started?.then(settle, settle);
+    },
     setConversationSwitching(switching, { targetSessionId = null } = {}) {
       state.conversationSwitching = Boolean(switching);
       state.switchTargetSessionId = state.conversationSwitching && typeof targetSessionId === "string"
@@ -144,6 +175,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   defineCallback("onMicMode");
   defineCallback("onReplySilenced");
   window.Companion = api;
+  replaceStaticCats();
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", () => { init(); }, { once: true });
@@ -176,6 +208,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     setupPickerShell();
     setupMicMode();
     setupTransport();
+    setupMicrophoneNotice();
     setupMessageObservers();
     setupAudioPresence();
     setupSessionPlaybackListeners();
@@ -294,21 +327,53 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     return isHolidayWindow() && seasonalPortraitsEnabled();
   }
 
-  function standardPortraitUrl(id, variant) {
-    return avatarUrl(id, variant === "small" ? "portrait-sm.webp" : "portrait.webp");
+  function companionAnimal() {
+    return storageGet(COMPANION_ANIMAL_KEY) === "dogs" ? "dogs" : "cats";
   }
 
-  function portraitUrl(id, variant) {
-    if (!holidayPortraitsActive()) return standardPortraitUrl(id, variant);
-    return avatarUrl(
-      id,
-      variant === "small" ? "portrait-sm-holiday.webp" : "portrait-holiday.webp",
-    );
+  function birthdayPortraitsActive() {
+    const [start, end] = birthdayWeek;
+    return Date.now() >= start && Date.now() < end;
+  }
+
+  // The one place that decides which picture is worn: a birthday wins over the holidays.
+  function occasion() {
+    if (birthdayPortraitsActive()) return "-birthday";
+    return holidayPortraitsActive() ? "-holiday" : "";
+  }
+
+  function standardPortraitUrl(id, variant) {
+    return portraitUrl(id, variant, "");
+  }
+
+  function portraitUrl(id, variant, worn = occasion()) {
+    const size = variant === "small" ? "-sm" : "";
+    const animal = companionAnimal() === "dogs" && PACKS_WITH_DOGS.includes(id) ? "-dog" : "";
+    return avatarUrl(id, `portrait${size}${animal}${worn}.webp`);
   }
 
   function setSeasonalPortraits(enabled) {
     storageSet(SEASONAL_PORTRAITS_KEY, enabled ? "on" : "off");
     refreshSeasonalPortraits();
+  }
+
+  function setCompanionAnimal(animal) {
+    storageSet(COMPANION_ANIMAL_KEY, animal);
+    refreshSeasonalPortraits();
+  }
+
+  // index.html comes with cats, hidden from someone who chose dogs. An image shows its
+  // old picture until the new one has loaded, so the cats go before the dogs are asked for.
+  function replaceStaticCats() {
+    if (!root.dataset.awaitingDogs) return;
+    for (const id of ["avatar", "avatar-chip", "focus-avatar"]) {
+      byId(id)?.removeAttribute("srcset");
+      byId(id)?.removeAttribute("src");
+    }
+    queueMicrotask(() => {
+      updatePortrait();
+      delete root.dataset.awaitingDogs;
+    });
   }
 
   function refreshSeasonalPortraits() {
@@ -426,7 +491,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   function render() {
     applyPresence(resolvePresence());
     renderTransport();
-    renderTurn();
+    renderMicrophoneState();
   }
 
   function applyPresence(next) {
@@ -480,6 +545,13 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     for (const id of ["avatar-frame", "avatar-chip-frame"]) {
       byId(id)?.style.setProperty("--mic-level", normalized.toFixed(3));
     }
+    // A level that moves is a microphone being heard; a dead one leaves it still.
+    const heard = normalized > 0 && normalized !== state.micLevel;
+    state.micLevel = normalized;
+    if (heard && state.microphoneNotice === "not-ready" && (!state.microphoneShown
+      || performance.now() >= state.microphoneShownAt + MICROPHONE_NOTICE_MS)) {
+      api.setMicrophoneNotice(null);
+    }
   }
 
   // What each way of failing says, and what it offers. The remedies genuinely
@@ -520,8 +592,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   function renderTransport() {
     const failed = state.transport === "failed";
     const transportFailed = failed || state.transport === "offline";
-    const cause = transportFailed ? state.transportCause : state.microphoneNotice;
-    const outage = OUTAGES[cause] || (transportFailed ? UNNAMED_OUTAGE : null);
+    const cause = state.transportCause;
+    const outage = transportFailed ? OUTAGES[cause] || UNNAMED_OUTAGE : null;
     const banner = byId("network-banner");
     if (banner) {
       banner.hidden = !outage;
@@ -540,33 +612,117 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       if (action) action.hidden = !outage?.actions.includes(id);
     }
     const halo = byId("mic");
-    if (halo) halo.disabled = transportFailed;
+    // Still being repaired, the microphone still takes what is said: it is kept and sent.
+    if (halo) halo.disabled = transportFailed && !(failed && window.Transport?.facts.recovering);
   }
 
-  // What went wrong, in the owner's words rather than the pipeline's. A reason
-  // nobody can read is the same silence the turn machine exists to end.
-  const TURN_REASON_KEYS = Object.freeze({
-    transcription_unavailable: "turnNotHeard",
-    reply_unavailable: "turnNoReply",
-    audio_lost: "turnAudioLost",
+  // What happened to the microphone, and the button that goes with it.
+  const MICROPHONE_PROBLEMS = Object.freeze({
+    "not-ready": ["microphoneNotReady", "microphoneNotRecorded"],
+    "no-audio": ["microphoneNoAudio"],
+    microphone_unavailable: [OUTAGES.microphone_unavailable.copy],
+    microphone_denied: [OUTAGES.microphone_denied.copy],
   });
+  const MICROPHONE_ACTIONS = Object.freeze({ "no-audio": "sayItAgain", microphone_denied: "whereToAllow" });
 
-  function renderTurn() {
-    // A capture failure is told once, in the chat where the recording would have been.
-    const failed = state.turn === "failed"
-      && (state.turnReason !== "not_recorded" || state.microphoneNotice === "no-audio");
-    const status = byId("turn-status");
-    const microphoneCopy = state.microphoneNotice === "starting" ? bannerCopy("microphoneStarting")
-      : state.microphoneNotice === "not-ready" ? bannerCopy("microphoneNotReady") : "";
-    if (status) status.textContent = microphoneCopy || (failed ? turnFailureCopy(state.turnReason) : "");
-    const retry = byId("turn-retry");
-    if (retry) retry.hidden = Boolean(microphoneCopy) || !failed;
+  function renderMicrophoneState() {
+    renderMicrophoneNotice();
+    renderTurn();
   }
 
-  function turnFailureCopy(reason) {
-    const key = state.microphoneNotice === "no-audio" ? "microphoneNoAudio"
-      : TURN_REASON_KEYS[reason] || "turnNotDelivered";
-    return window.I18n?.t(key) || "Your message didn't reach me.";
+  function microphoneStarting() {
+    return state.microphoneNotice === "starting" || (state.microphoneNotice === "not-ready"
+      && performance.now() < state.microphoneStartedAt + MICROPHONE_START_MS);
+  }
+
+  function microphoneProblem() {
+    if (state.transport === "failed" || state.transport === "offline") return null;
+    if (microphoneStarting()) return state.microphoneRetry?.problem ?? null;
+    return state.microphoneNotice;
+  }
+
+  function renderMicrophoneNotice() {
+    const notice = byId("microphone-notice");
+    const text = byId("microphone-notice-text");
+    const retry = byId("microphone-retry");
+    if (!notice || !text || !retry) return;
+    const problem = microphoneProblem();
+    if (!problem && document.activeElement === retry) byId("mic")?.focus();
+    notice.classList.toggle("sr-only", !problem);
+    // A press on the mic is the retry of one that was not ready; a permission is given elsewhere.
+    retry.hidden = !problem || problem === "not-ready";
+    const busy = Boolean(state.microphoneRetry?.busy);
+    retry.setAttribute("aria-busy", String(busy));
+    retry.dataset.i18n = busy ? "microphoneStarting" : MICROPHONE_ACTIONS[problem] || "tryAgainNow";
+    retry.textContent = bannerCopy(retry.dataset.i18n);
+    // Rewriting the text would announce it again.
+    if (problem === state.microphoneShown) return;
+    state.microphoneShown = problem;
+    state.microphoneShownAt = performance.now();
+    if (problem) notice.dataset.cause = problem;
+    else delete notice.dataset.cause;
+    const lines = problem === "microphone_unavailable" && state.microphoneMissing
+      ? ["microphoneMissing"] : MICROPHONE_PROBLEMS[problem] || [];
+    text.replaceChildren(...lines.map((key, index) => {
+      const line = document.createElement(index ? "span" : "strong");
+      line.dataset.i18n = key;
+      line.textContent = bannerCopy(key);
+      return line;
+    }));
+  }
+
+  function setupMicrophoneNotice() {
+    byId("microphone-retry")?.addEventListener("click", () => { void retryMicrophone(); });
+    const notice = byId("microphone-notice");
+    if (!notice || typeof ResizeObserver !== "function") return;
+    new ResizeObserver(() => {
+      const height = notice.classList.contains("sr-only") ? 0 : notice.offsetHeight;
+      root.style.setProperty("--microphone-notice-height", `${height}px`);
+    }).observe(notice);
+  }
+
+  async function retryMicrophone() {
+    const problem = state.microphoneShown;
+    if (!problem || state.microphoneRetry?.busy) return;
+    if (problem === "microphone_denied") return byId("transport-permission-help")?.click();
+    const attempt = state.microphoneRetry = { problem, busy: true };
+    const late = window.setTimeout(() => {
+      attempt.busy = false;
+      renderMicrophoneState();
+    }, MICROPHONE_REOPEN_MS);
+    let reopened = false;
+    try {
+      const reopening = reopenMicrophone(problem);
+      renderMicrophoneState();
+      reopened = await reopening !== false;
+    } catch (error) {
+      console.warn("[microphone retry failed]", error);
+    }
+    window.clearTimeout(late);
+    if (state.microphoneRetry !== attempt) return;
+    state.microphoneRetry = null;
+    if (reopened) api.setMicrophoneNotice(null, problem);
+    else {
+      if (state.microphoneNotice === "starting") state.microphoneNotice = problem;
+      state.microphoneShown = null; // it failed again, which is news
+    }
+    renderMicrophoneState();
+  }
+
+  function reopenMicrophone(problem) {
+    if (typeof window.restartMicrophone === "function") return window.restartMicrophone();
+    // The microphone is open but the call refused it: hands-free takes it up again.
+    if (problem === "microphone_unavailable" && typeof micTrack !== "undefined"
+      && micTrack?.readyState === "live") return byId("hands-free")?.click();
+    return window.startVoiceInput?.();
+  }
+
+  // A turn that failed is told by its own message, once the app has done what it can for it.
+  function renderTurn() {
+    const status = byId("turn-status");
+    if (status) {
+      status.textContent = microphoneStarting() && !state.microphoneRetry ? bannerCopy("microphoneStarting") : "";
+    }
   }
 
   function bannerCopy(key) {
@@ -907,14 +1063,13 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
           transcript: msg.dataset.transcript || "",
         });
       } else if (live && msg.classList.contains("assistant") && msg.dataset.liveSpeaking === "true") {
-        attachLiveSpeaking(msg);
+        attachLiveSpeaking(msg, { announced: true });
       }
       if (msg.classList.contains("assistant")) {
         decorateAssistant(msg);
         if (live && msg.dataset.liveSpeaking !== "true") {
           if (!state.speaking || state.speechStartedAt !== state.silencedStretch) releaseLiveReply();
           setPresence(liveAudioPlaying() ? "speaking" : baseConnectedPresence());
-          noteLiveAssistant(msg);
         }
       } else if (live && msg.classList.contains("user")) {
         releaseLiveReply();
@@ -1031,30 +1186,32 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       state.speaking = false;
       state.speechBound = false;
       state.liveDismissed = false;
+      state.pausedLiveMsg = state.presence === "thinking"
+        || performance.now() - state.liveStartedAt < NEXT_REPLY_NAMED_MS ? state.liveMsg : null;
       endLiveSpeaking();
       return;
     }
     if (state.speaking) return;
     state.speaking = true;
+    state.liveMsg ??= state.pausedLiveMsg;
+    state.pausedLiveMsg = null;
     const existingLive = state.liveMsg?.isConnected ? state.liveMsg : null;
     state.speechStartedAt = existingLive ? state.liveStartedAt : performance.now();
     if (state.liveDismissed && state.silencedStretch !== null) {
       state.silencedStretch = state.speechStartedAt;
     }
-    if (state.silencedStretch === null) cancelQueuedPlayback({ anySession: true });
-    const candidate = state.liveCandidate;
-    state.liveCandidate = null;
-    if (existingLive) {
-      refreshLiveSpeaking(existingLive);
-    } else if (candidate && performance.now() - candidate.at <= LIVE_BIND_WINDOW_MS) {
-      bindLiveSpeaking(candidate.msg);
-    }
+    yieldToLiveSpeech();
+    if (existingLive) refreshLiveSpeaking(existingLive);
   }
 
-  function attachLiveSpeaking(msgEl) {
+  /* The server names the reply its voice is saying: `announced` when the reply's sound is ready,
+   * and again when it is the one being heard. Only that one follows the live speech. A reply that
+   * is merely drawn, from storage or as text, never does. */
+  function attachLiveSpeaking(msgEl, { announced = false } = {}) {
     if (!(msgEl instanceof HTMLElement) || !msgEl.classList.contains("assistant")) return;
     decorateAssistant(msgEl);
-    if (!msgEl.querySelector(".voice-wave, .message-playback") && window.VoiceWave) {
+    if (msgEl.dataset.liveSpeaking === "true"
+        && !msgEl.querySelector(".voice-wave, .message-playback") && window.VoiceWave) {
       const wrap = VoiceWave.create({
         peaks: null,
         durationMs: NaN,
@@ -1066,45 +1223,38 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       button.addEventListener("click", () => onPlayClick(button));
       msgEl.insertBefore(wrap, msgEl.querySelector(":scope > .voice-processing-notice"));
     }
-    if (!state.speaking || state.speechStartedAt !== state.silencedStretch) releaseLiveReply();
+    // Its sound waits behind the reply being heard.
+    if (announced && state.liveMsg !== msgEl
+        && (state.liveMsg?.isConnected || (state.speaking && state.speechBound))) return;
+    if (state.liveMsg !== msgEl || !state.speaking || state.speechStartedAt !== state.silencedStretch) releaseLiveReply();
     if (state.liveMsg !== msgEl) {
       endLiveSpeaking();
       state.liveDismissed = false;
       state.liveMsg = msgEl;
       state.liveStartedAt = state.speaking && !state.speechBound ? state.speechStartedAt : performance.now();
       state.speechBound = true;
-      if (state.silencedStretch === null) cancelQueuedPlayback({ anySession: true });
+      yieldToLiveSpeech();
     }
     refreshLiveSpeaking(msgEl);
   }
 
+  // One voice at a time: a stored message stops where it is for the reply that is being said.
+  function yieldToLiveSpeech() {
+    if (state.silencedStretch !== null) return;
+    cancelQueuedPlayback({ anySession: true });
+    const { playbackAudio: audio, playbackSelection: selection } = state;
+    if (!audio || audio.paused || audio.ended || byId("bot-audio")?.muted) return;
+    if (selection) selection.intendedToPlay = false;
+    audio.pause();
+    setPlayButton(state.activePlayButton, false);
+  }
+
   function cancelLiveSpeaking(msgEl) {
-    if (msgEl && state.liveCandidate?.msg === msgEl) state.liveCandidate = null;
+    if (msgEl && state.pausedLiveMsg === msgEl) state.pausedLiveMsg = null;
     if (!msgEl || state.liveMsg === msgEl) {
       state.speechBound = false;
       endLiveSpeaking();
     }
-  }
-
-  function noteLiveAssistant(msg) {
-    if (state.speaking) bindLiveSpeaking(msg);
-    else state.liveCandidate = { msg, at: performance.now() };
-  }
-
-  function bindLiveSpeaking(msg) {
-    const latest = [...document.querySelectorAll("#chat .msg.assistant")].pop();
-    if (state.liveDismissed || !msg.isConnected || msg !== latest) return;
-    if (state.liveMsg !== msg) {
-      endLiveSpeaking();
-      state.liveMsg = msg;
-      state.liveStartedAt = state.speechBound ? performance.now() : state.speechStartedAt;
-      state.speechBound = true;
-      if (state.playbackSelection?.awaitingLoad
-          && state.playbackSelection.button.closest(".msg") !== msg) {
-        cancelQueuedPlayback({ anySession: true });
-      }
-    }
-    refreshLiveSpeaking(msg);
   }
 
   function refreshLiveSpeaking(msg) {
@@ -1988,10 +2138,12 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       }
     };
     audio.addEventListener("playing", () => {
+      if (state.liveRestart) return;
       cancelIfAudibleDownlink();
       setPresence("speaking");
     });
     audio.addEventListener("play", () => {
+      if (state.liveRestart) return;
       cancelIfAudibleDownlink();
       setPresence("speaking");
     });

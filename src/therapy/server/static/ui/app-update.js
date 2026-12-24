@@ -60,12 +60,25 @@
     start, ensureRegistration, isAvailable, applyManualRefresh, registerGuard, recheck: offerUpdate,
   });
 
+  // The worker writes notifications with no page open and cannot read localStorage.
+  // It follows the device language, so only a different choice is kept for it.
+  function shareLanguage() {
+    const store = "therapy-app-language";
+    const device = String(navigator.language).toLowerCase().split(/[-_]/)[0];
+    const shared = I18n.locale() === device
+      ? window.caches?.delete(store)
+      : window.caches?.open(store).then((cache) => cache.put("/app-language", new Response(I18n.locale())));
+    shared?.catch(() => {});
+  }
+
   function start(options) {
     const worker = navigator.serviceWorker;
     if (config || !worker?.register) return;
     config = options;
     hadController = Boolean(worker.controller);
     pageShellVersion = document.querySelector('meta[name="therapy-shell-version"]')?.content || null;
+    shareLanguage();
+    document.addEventListener("therapy:ui-language", shareLanguage);
 
     worker.addEventListener?.("controllerchange", () => { void queryController(); });
     worker.addEventListener?.("message", (event) => {
@@ -392,7 +405,7 @@
     if (manual) notice?.cancel();
     if (!config.hasNetwork()) return failed();
     if (!ready()) return;
-    if (!manual && !canAutoReload(target)) return;
+    if (!manual && (window.TherapyAccountGate?.holdsUpdate?.() || !canAutoReload(target))) return;
 
     preflighting = true;
     let progress;
@@ -417,7 +430,8 @@
       if (!manual && !canAutoReload(target, true)) return;
       reloading = true;
       void config.flushTelemetry();
-      location.reload();
+      if (window.TherapyAccountGate?.reload) window.TherapyAccountGate.reload();
+      else location.reload();
     } finally {
       clearTimeout(timer);
       progress?.cancel();

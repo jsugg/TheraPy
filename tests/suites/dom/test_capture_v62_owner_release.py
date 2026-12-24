@@ -33,7 +33,7 @@ def _open_with_database(page: Page, name: str) -> None:
 
 def _held(page: Page, name: str) -> int:
     return page.evaluate(
-        "async name => (await navigator.locks.query()).held.filter(lock=>lock.name.includes(name)).length",
+        "async name => (await navigator.locks.query()).held.filter(lock=>lock.name.includes(name+':turn:')).length",
         name,
     )
 

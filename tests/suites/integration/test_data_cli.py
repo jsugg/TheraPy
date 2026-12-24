@@ -114,7 +114,7 @@ def _seed(data_dir: Path) -> tuple[str, int]:
     research.ingest("Journaling paper", "Doe 2025", "Journaling supports planning.")
 
     def _discard_push(
-        subscription: dict[str, object], payload: str, *, urgency: str = "normal"
+        subscription: dict[str, object], payload: str, *, urgency: str = "normal", ttl: int = 0
     ) -> None:
         del subscription, payload, urgency
 

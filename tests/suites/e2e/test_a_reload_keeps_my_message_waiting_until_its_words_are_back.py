@@ -1,14 +1,15 @@
-"""A reload never restarts the 30 s my message was promised when first shown.
+"""A reload keeps my message waiting until its words are back, and never calls it unanswered.
 
-C3 Part 3b (AC-5, AC-10; spec C2 R33.3; Sol review of `ae1acd1`, P2). AC-5's 30 s
-start when my message's pending state is first drawn, and a reload is not the owner
-asking again: the page's clock does not survive it, so the first render is kept on
-the wall clock with the recording it belongs to.
+C3 Part 3b (AC-5, AC-10; spec C2 R33.3; Sol review of `ae1acd1`, P2). A reload is no
+failure of a message the server holds: it comes back with its dots. That its wait still
+counts from the first render is pinned in the page's own suite
+(`test_a_retry_before_a_reload_is_the_wait_the_reload_keeps`,
+`test_a_reload_after_a_late_ack_keeps_my_messages_first_render_clock`).
 
 I record U in conversation A. Its durable acceptance is stored and its ACK is held
 (`hold_before_intake_ack`); the worker holding it is killed (SIGKILL through the
 container), so that ACK is lost, and my page can reach nobody (its offers and
-hang-ups fail, as with no network) until past 30 s. Then the page reloads: it
+hang-ups fail, as with no network) for more than 30 s. Then the page reloads: it
 restores U from its outbox, reconnects A, resends U and is told the server has had it
 all along, and my words come back recognised.
 
@@ -33,21 +34,14 @@ reload until both the read and the offer's answer are served (<= 60 s).
 **Observation window (G-17).** From the reload to U's words shown back, recognised
 (within the derived words guard), every change sampled as its task leaves it (an in-page
 MutationObserver installed ahead of the app on every load), on the wall clock.
-- `retryable_at_once_after_the_reload`: the first sample after the reload that
-  draws U at all draws it retryable, with a retry control, and not as a placeholder.
-  Reddening value: a placeholder ("sending…", "transcribing"), as when the restored
-  turn takes a fresh clock.
-- `no_placeholder_after_the_reload`: no sample after the reload shows a placeholder.
-  Reddening value: any such sample, as when the history's reconciliation takes the
-  reload's clock.
+- `waiting_at_once_after_the_reload`: the first sample after the reload that draws U
+  at all draws it as a placeholder. Reddening value: anything else.
+- `never_called_unanswered`: no sample after the reload shows U retryable or
+  undelivered. Reddening value: any such sample.
 - `recognition_not_rewritten_unheard`: no sample marks U unheard, and its words are
   shown (the positive witness of the window's end).
 
-**RED at `fe26980`:** the restored outbox entry takes `pendingSince ??=
-performance.now()` and history copies it, so U is drawn "sending…" then
-"transcribing" for ~30 s more after the reload. **Mutation (G-14):** hydration takes
-a fresh clock (`rehydrateAudioTurnOutbox`) -> `retryable_at_once_after_the_reload`
-RED.
+**Mutation (G-14):** the page tells a restored message by its age, at 30 s -> both RED.
 
 **Delayed-acceptance arm** (Sol review of `613a662`, #5). U is held before its durable
 acceptance (`hold_before_voice_intake`) until 15 s after its first render, then
@@ -58,12 +52,9 @@ both barriers reached for U; the ACK reached the page between 14 s and 19 s afte
 the first render; the reload came between 19 s and 28 s; no seam let go at its
 deadline. Window: U's state as the page draws it 31 s after the first render, then
 to U's words shown back within the derived guard.
-- `retryable_by_its_first_renders_deadline`: at 31 s U is drawn retryable, with a
-  retry control, and not as a placeholder. Reddening value: still "transcribing",
-  as at `613a662` (the first render went with the outbox record at the ACK, and the
-  server's acceptance age alone gave it until 45 s).
+- `still_waiting_at_31_s`: at 31 s U is a placeholder and not retryable.
+  Reddening value: retryable, or not drawn.
 - `recognition_not_rewritten_unheard`, as above.
-**Mutation (G-14):** the first render is deleted at the ACK -> RED.
 """
 
 from __future__ import annotations
@@ -89,7 +80,7 @@ from tests.suites.e2e.lifecycle_carriers import (
     wait_for_held,
     wait_until_accepted,
 )
-from tests.suites.e2e.test_a_dead_worker_never_leaves_my_message_pending_for_thirty_seconds import (
+from tests.suites.e2e.test_a_dead_workers_message_keeps_its_dots_until_its_words_are_back import (
     _WORDS_BACK_WITHIN_MS as _DERIVED_WORDS_BACK_WITHIN_MS,  # pyright: ignore[reportPrivateUsage]
 )
 from tests.suites.e2e.test_my_answer_survives_the_worker_under_my_conversation_being_killed import (
@@ -114,16 +105,16 @@ _WORKERS: Final = 2
 _HELD_WITHIN_S: Final = 60.0
 _ACK_SEAM: Final = "hold_before_intake_ack"
 _ACK_SEAM_DEADLINE_S: Final = 30.0
-#: AC-5's bound, from the first render.
-_PENDING_BOUND_MS: Final = 30_000
-#: The reload comes past the bound by enough that nothing the page arms survives it.
+#: When a waiting message used to be called unanswered, from the first render.
+_WAITING_AT_MS: Final = 30_000
+#: The reload comes past it.
 _RELOAD_AFTER_MS: Final = 32_000
 #: The page reconnects A, resends U and shows its words, after a real decode: the
 #: same wait as the dead-worker carrier's, and its sum of product terms (a decode's
 #: deferral, one decode at its hang bound, one page read), no liveness guess.
 _WORDS_BACK_WITHIN_MS: Final = _DERIVED_WORDS_BACK_WITHIN_MS
 _AC: Final = "C3-part3b"
-_CLAIM: Final = "a-reload-never-restarts-the-30-s-my-message-was-promised"
+_CLAIM: Final = "a-reload-keeps-my-message-waiting-until-its-words-are-back"
 _ACCEPTANCE_SEAM: Final = "hold_before_voice_intake"
 _DECODE_SEAM: Final = "hold_before_decode"
 #: Past the read at 31 s and the reconnect before it.
@@ -136,10 +127,10 @@ _ACCEPT_AFTER_MS: Final = 15_000
 _ACKED_WITHIN_MS: Final = (14_000, 19_000)
 _RELOAD_LATE_ACK_AFTER_MS: Final = 20_000
 _RELOADED_WITHIN_MS: Final = (19_000, 28_000)
-#: AC-5's bound, with 1 s for the page's own timer to fire and draw.
-_READ_AT_MS: Final = _PENDING_BOUND_MS + 1_000
+#: With 1 s for a timer of the page's own to fire and draw.
+_READ_AT_MS: Final = _WAITING_AT_MS + 1_000
 _CLAIM_LATE_ACK: Final = (
-    "a-reload-after-a-late-ack-keeps-the-30-s-my-message-was-promised"
+    "a-reload-after-a-late-ack-keeps-my-message-waiting"
 )
 
 #: In the page, ahead of the app, on every load: one sample per task that changed
@@ -287,7 +278,7 @@ def _void_unless_within(
         )
 
 
-def test_a_reload_never_restarts_the_thirty_seconds_my_message_was_promised(
+def test_a_reload_keeps_my_message_waiting_until_its_words_are_back(
     lifecycle_fault_pages: Callable[[], Page],
     lifecycle_fault_server: str,
     lifecycle_fault_server_log_path: Path,
@@ -299,7 +290,7 @@ def test_a_reload_never_restarts_the_thirty_seconds_my_message_was_promised(
         print_gate_assertion,
         _AC,
         _CLAIM,
-        start="the reload, past U's 30 s",
+        start="the reload, more than 30 s after U was first shown",
         end=f"U's words shown back after reload (<= {_WORDS_BACK_WITHIN_MS} ms)",
     )
 
@@ -388,7 +379,7 @@ def test_a_reload_never_restarts_the_thirty_seconds_my_message_was_promised(
             page,
             "(until) => Date.now() >= until",
             first_render + _RELOAD_AFTER_MS,
-            "the page's clock never passed the deadline",
+            "the page's clock never reached the reload",
             timeout_ms=_RELOAD_AFTER_MS + 10_000,
         )
         # The page is reachable again from the reload on: the silence lives in the page.
@@ -456,7 +447,7 @@ def test_a_reload_never_restarts_the_thirty_seconds_my_message_was_promised(
             pending={},
             explains={},
         )
-    if reloaded_at - first_render < _PENDING_BOUND_MS:
+    if reloaded_at - first_render < _WAITING_AT_MS:
         void_carrier(
             "the reload came inside U's 30 s",
             {"reloaded_after_ms": reloaded_at - first_render} | witness,
@@ -472,40 +463,31 @@ def test_a_reload_never_restarts_the_thirty_seconds_my_message_was_promised(
             explains={},
         )
     first_drawn = next((s for s in after if s["drawn"]), None)
-    placeholders = [
+    told = [
         {k: s[k] for k in ("wall", "placeholder", "retryable", "texts")}
         for s in after
-        if s["placeholder"]
+        if s["retryable"]
     ]
     unheard = [s for s in after if s["unheard"]]
     measured: dict[str, object] = {
         "reloaded_after_ms": reloaded_at - first_render,
         "first_drawn_after_reload": first_drawn,
-        "placeholders_after_reload": placeholders,
+        "called_unanswered": told,
         "unheard_samples": len(unheard),
         "samples": len(after),
         "last": after[-1] if after else None,
     }
     print("[c3-part3b] " + json.dumps(measured | witness, default=str))
 
-    at_once = (
-        first_drawn is not None
-        and not first_drawn["placeholder"]
-        and bool(first_drawn["retryable"])
-        and bool(first_drawn["retry"])
-    )
+    at_once = first_drawn is not None and bool(first_drawn["placeholder"])
     gate(
-        {"retryable_at_once_after_the_reload": at_once},
+        {"waiting_at_once_after_the_reload": at_once},
         measured=measured,
         witness=witness,
     )
-    assert at_once, f"U was not drawn retryable at once after the reload: {measured!r}"
-    gate(
-        {"no_placeholder_after_the_reload": not placeholders},
-        measured=measured,
-        witness=witness,
-    )
-    assert not placeholders, f"a placeholder for U came back: {placeholders!r}"
+    assert at_once, f"U did not come back with its dots: {measured!r}"
+    gate({"never_called_unanswered": not told}, measured=measured, witness=witness)
+    assert not told, f"U was called unanswered while it was being recovered: {told!r}"
     gate(
         {"recognition_not_rewritten_unheard": not unheard},
         measured=measured,
@@ -515,7 +497,7 @@ def test_a_reload_never_restarts_the_thirty_seconds_my_message_was_promised(
     cleanup.judge()
 
 
-def test_a_reload_after_a_late_ack_keeps_the_thirty_seconds_my_message_was_promised(
+def test_a_reload_after_a_late_ack_keeps_my_message_waiting(
     lifecycle_fault_pages: Callable[[], Page],
     lifecycle_fault_server: str,
     lifecycle_fault_server_log_path: Path,
@@ -626,7 +608,7 @@ def test_a_reload_after_a_late_ack_keeps_the_thirty_seconds_my_message_was_promi
         _wait_until_page_wall(
             page, first_render + _READ_AT_MS, "the page's clock never reached 31 s"
         )
-        at_deadline = cast("dict[str, Any]", page.evaluate(_STATE_NOW_JS))
+        at_31_s = cast("dict[str, Any]", page.evaluate(_STATE_NOW_JS))
         drive_seam(server, _DECODE_SEAM, "release", session_id=session)
         released_decode = True
         phrases = list(SPOKEN_PHRASES)
@@ -659,28 +641,17 @@ def test_a_reload_after_a_late_ack_keeps_the_thirty_seconds_my_message_was_promi
     measured: dict[str, object] = {
         "acked_after_ms": acked_at - first_render,
         "reloaded_after_ms": reloaded_at - first_render,
-        "at_deadline": at_deadline,
-        "read_after_ms": at_deadline["wall"] - first_render,
+        "at_31_s": at_31_s,
+        "read_after_ms": at_31_s["wall"] - first_render,
         "unheard_samples": len(unheard),
         "samples": len(after),
         "last": after[-1] if after else None,
     }
     print("[c3-part3b-late-ack] " + json.dumps(measured | witness, default=str))
 
-    by_its_deadline = (
-        bool(at_deadline["drawn"])
-        and not at_deadline["placeholder"]
-        and bool(at_deadline["retryable"])
-        and bool(at_deadline["retry"])
-    )
-    gate(
-        {"retryable_by_its_first_renders_deadline": by_its_deadline},
-        measured=measured,
-        witness=witness,
-    )
-    assert by_its_deadline, (
-        f"U was not retryable by 30 s from its first render: {measured!r}"
-    )
+    waiting = bool(at_31_s["placeholder"]) and not at_31_s["retryable"]
+    gate({"still_waiting_at_31_s": waiting}, measured=measured, witness=witness)
+    assert waiting, f"U did not keep its dots: {measured!r}"
     gate(
         {"recognition_not_rewritten_unheard": not unheard},
         measured=measured,

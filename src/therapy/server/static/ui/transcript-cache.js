@@ -3,7 +3,7 @@
   "use strict";
   const gate = window.TherapyAccountGate;
   const fields = new Set(["id", "session_id", "ts", "role", "modality", "language", "text",
-    "client_turn_id", "retry_user_turn_id", "covered_by_reply", "presentation_seq",
+    "client_turn_id", "retry_user_turn_id", "covered_by_reply", "answers_turn_id", "presentation_seq",
     "has_audio", "peaks", "audio_duration_ms", "safety_action"]);
   const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("therapy-view") : null;
   let recent = null;
@@ -26,16 +26,32 @@
     },
   };
 
+  const DEVICE_PREFERENCES = ["archivedSessions", "replyLanguage", "memoryNoteSeen"];
+
+  // Earlier versions kept these for the whole device. They stay until sign-out,
+  // so a device put back on such a version still finds them.
+  function adoptDevicePreferences() {
+    if (!gate?.accountId) return;
+    try {
+      for (const name of DEVICE_PREFERENCES) {
+        const value = localStorage.getItem(name);
+        const key = preference(name);
+        if (value !== null && localStorage.getItem(key) === null) localStorage.setItem(key, value);
+      }
+    } catch { /* Storage can be disabled or full. */ }
+  }
+
   function sweep(owner) {
     try {
       for (const key of Object.keys(localStorage)) {
-        if (key.startsWith("transcript:") || (gate && ["archivedSessions", "replyLanguage", "memoryNoteSeen"].includes(key))
-            || (owner && (key.startsWith("acct:" + owner + ":") || key === "avatar:" + owner
+        if (key.startsWith("transcript:")
+            || (owner && (DEVICE_PREFERENCES.includes(key) || key.startsWith("acct:" + owner + ":") || key === "avatar:" + owner
               || key.startsWith("memory.translateVisits:" + owner + ":")))) localStorage.removeItem(key);
       }
     } catch { /* Storage can be disabled. */ }
   }
   sweep();
+  adoptDevicePreferences();
 
   // One origin-wide slot bounds growth across accounts. A purge advances the
   // fence in the same transaction, so even a suspended tab cannot write back.
@@ -225,6 +241,7 @@
     account = gate?.accountId;
     shared = false;
     sweep();
+    adoptDevicePreferences();
   });
   document.addEventListener("therapy:signed-out", event => sweep(event.detail.accountId));
   start();

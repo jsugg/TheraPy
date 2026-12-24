@@ -15,7 +15,7 @@ from typing import Protocol, cast
 import pytest
 from playwright.sync_api import Page, Route, expect
 
-from tests.suites.dom.harness import ORIGIN
+from tests.suites.dom.harness import ORIGIN, registered_here
 from therapy.accounts.unlock import (
     b64url,
     b64url_decode,
@@ -149,7 +149,8 @@ class FakeServer:
             assert count >= 0
             return 201, {"passkeys": 1}
         if path == "/api/auth/unlock/passkey/options":
-            assert self.credential is not None
+            if self.credential is None:
+                return 409, {"detail": "no_passkey"}
             self.challenge = b64url(b"unlock-challenge-0123456789abcdef")
             return 200, {
                 "challenge": self.challenge,
@@ -305,11 +306,10 @@ def test_fingerprint_or_face_set_up_from_the_offer_then_unlocks(
     server.locked = True
     static_page.evaluate("() => window.__setHidden(true)")
     static_page.evaluate("() => window.__setHidden(false)")
-    expect(static_page.locator("#therapy-lock")).to_be_visible()
-    static_page.click("#therapy-lock-passkey")
 
+    _until(static_page, lambda: not server.locked)
     expect(static_page.locator("#therapy-lock")).to_have_count(0)
-    assert server.locked is False
+    expect(static_page.locator("#talk")).to_be_visible()
 
 
 def test_a_pin_set_long_after_the_sign_in_asks_for_a_fresh_sign_in_first(
@@ -597,6 +597,7 @@ def test_lock_screen_places_crisis_button_at_bottom_and_focuses_unlock(
         '<div id="crisis-fallback"><a href="https://findahelpline.com/">Find a helpline</a></div>'
         '</dialog><script src="/ui/account-gate.js"></script>'
     )
+    registered_here(static_page)
     _open(static_page, FakeServer(locked=True, passkeys=1), html)
 
     lock = static_page.locator("#therapy-lock")

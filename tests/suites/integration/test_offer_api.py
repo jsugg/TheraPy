@@ -16,6 +16,7 @@ from therapy.voice.contracts import (
     OfferOrderingToken,
     PageRef,
     SessionTarget,
+    VoiceFull,
     VoiceUnavailable,
     VoiceWarming,
     WebRTCAnswer,
@@ -148,7 +149,22 @@ def test_an_offer_no_worker_can_take_yet_gets_the_retryable_refusal(
     )
 
     assert response.status_code == 503
-    assert response.json()["detail"]["reason"] == "warming"
+    assert response.json()["detail"] == {"reason": "warming", "message": "no worker is warm"}
+    assert response.headers["Retry-After"] == "1"
+
+
+def test_an_offer_past_the_last_place_says_that_the_house_is_full(
+    gateway_client: tuple[HttpTestClient, FakeVoiceGateway],
+) -> None:
+    """Still `warming`, which every page out there retries, and `full` for one that knows it.
+    Mutation: leave `full` out -> RED."""
+    client, gateway = gateway_client
+    gateway.error = VoiceFull("every place is taken")
+
+    response = client.post("/api/offer?new_session=1", json={"sdp": "offer-sdp", "type": "offer"})
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == {"reason": "warming", "message": "every place is taken", "full": True}
     assert response.headers["Retry-After"] == "1"
 
 

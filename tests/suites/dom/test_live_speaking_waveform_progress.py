@@ -49,7 +49,7 @@ def test_waveform_advances_while_the_reply_is_spoken_then_resets(
 ) -> None:
     live_conversation(app)
     app.receive(REPLY)
-    app.receive({"type": "presence", "state": "speaking"})
+    app.hear_reply(17)
     app.receive(AUDIO)
     bubble = app.page.locator(".msg.assistant").last
 
@@ -73,12 +73,13 @@ def test_waveform_advances_while_the_reply_is_spoken_then_resets(
     assert bubble.locator(".play-button").get_attribute("data-resume-at") is None
 
 
-def test_speech_that_begins_before_the_bubble_arrives_still_binds_to_it(
+def test_speech_that_begins_before_its_reply_is_named_is_followed_from_its_start(
     app: AppHarness,
 ) -> None:
     live_conversation(app)
     app.receive({"type": "presence", "state": "speaking"})
     app.receive(REPLY)
+    app.hear_reply(17)
     app.receive({**AUDIO, "audio_duration_ms": None})
     bubble = app.page.locator(".msg.assistant").last
     app.page.wait_for_function(
@@ -97,7 +98,7 @@ def test_tapping_the_live_bubble_pauses_its_progress_without_playing_the_archive
 ) -> None:
     live_conversation(app)
     app.receive(REPLY)
-    app.receive({"type": "presence", "state": "speaking"})
+    app.hear_reply(17)
     app.receive(AUDIO)
     bubble = app.page.locator(".msg.assistant").last
     app.page.wait_for_function(
@@ -125,7 +126,7 @@ def test_tapping_the_live_bubble_pauses_its_progress_without_playing_the_archive
 def test_hanging_up_mid_speech_resets_the_bubble(app: AppHarness) -> None:
     live_conversation(app)
     app.receive(REPLY)
-    app.receive({"type": "presence", "state": "speaking"})
+    app.hear_reply(17)
     app.receive(AUDIO)
     bubble = app.page.locator(".msg.assistant").last
     app.page.wait_for_function(

@@ -22,7 +22,10 @@
     contentRank: new Map(),
     contentTimer: null,
     settledCount: null,
+    refusedByLock: false,
+    placed: null,
     docked: false,
+    tries: null,
   };
 
   window.Sessions = Object.freeze({
@@ -65,6 +68,9 @@
       state.ending.clear();
       syncOpening();
     });
+    document.addEventListener("therapy:uncovered", () => {
+      if (state.open && state.refusedByLock) void refresh();
+    });
     window.Transport?.subscribe((next, previous) => {
       if (next !== previous && state.open) syncOpening();
     });
@@ -91,6 +97,8 @@
     if (focusSearch || finePointer()) elements.search.focus();
     else elements.panel.focus();
     syncOpening();
+    showCurrent();
+    state.tries?.stop();
     await refresh();
   }
 
@@ -177,17 +185,51 @@
     if (!state.live?.opening || state.live.first || !liveHere(id)) return;
     // A refused send goes back to the outbox and no longer represents a stored turn.
     if (text) state.live.first = text.slice(0, 80);
-    if (state.open) {
-      renderBackground();
-      if (text) void refresh({ background: true });
-    }
+    if (state.open) renderBackground();
+    // Closed too: this stand-in row is lost on a reconnect, and an opening shows the last read.
+    if (text) void refresh({ background: true });
   }
 
   function renderBackground() {
-    if (elements.list.querySelector(".session-rename-input")) return;
-    const scrollTop = elements.list.scrollTop;
+    const { list } = elements;
+    if (list.querySelector(".session-rename-input")) return;
+    const scrollTop = list.scrollTop;
+    const reading = scrollTop > 0 ? [...list.querySelectorAll("[data-session-id]")]
+      .map(row => ({ id: row.dataset.sessionId, top: row.getBoundingClientRect().top }))
+      .filter(row => row.top >= list.getBoundingClientRect().top) : [];
     render();
-    elements.list.scrollTop = scrollTop;
+    list.scrollTop = scrollTop;
+    // Rows can appear or grow above the ones being read, so hold a row, not an offset.
+    for (const { id, top } of reading) {
+      const row = list.querySelector(`[data-session-id="${CSS.escape(id)}"]`);
+      if (!row) continue;
+      list.scrollTop += row.getBoundingClientRect().top - top;
+      break;
+    }
+  }
+
+  // The browser keeps the list's offset while the panel is hidden. Only a current
+  // conversation moves it from where the last visit ended.
+  function showCurrent() {
+    const { list } = elements;
+    state.placed = null;
+    if (elements.search.value.trim()) return;
+    const rows = [...list.querySelectorAll(".session-row")];
+    const active = rows.filter(row => row.querySelector(".session-active"));
+    // The docked list can fill before app.js, which owns openSessionId, has loaded.
+    const openId = typeof openSessionId === "string" ? openSessionId : null;
+    const onScreen = row => row.dataset.sessionId === openId;
+    const current = rows.find(row => row.dataset.opening)
+      || active.find(onScreen) || active[0] || rows.find(onScreen);
+    if (current) {
+      list.scrollTop = 0;
+      const view = list.getBoundingClientRect();
+      const { top, bottom } = current.getBoundingClientRect();
+      // Clear of the date heading, which sticks to the top of the list.
+      const heading = list.querySelector(".session-group").offsetHeight;
+      if (bottom > view.bottom) list.scrollTop = top - view.top - heading;
+    }
+    state.placed = list.scrollTop;
   }
 
   async function refresh({ background = false } = {}) {
@@ -196,9 +238,12 @@
     elements.list.setAttribute("aria-busy", "true");
     try {
       const response = await fetch("/api/sessions");
+      state.refusedByLock = response.status === 423;
+      if (state.refusedByLock) return; // Not an error: asked for again after the unlock.
       if (!response.ok) throw new Error(`Request failed (${response.status})`);
       const payload = await response.json();
       if (sequence !== state.refreshSequence) return;
+      state.tries?.stop();
       state.sessions = Array.isArray(payload.sessions) ? payload.sessions : [];
       for (const row of state.sessions) {
         if (row.ended_at != null) state.ending.delete(row.id);
@@ -210,13 +255,19 @@
       }
       state.archived = new Set([...state.archived].filter((id) => ids.has(id)));
       writeArchived();
-      if (background) renderBackground();
-      else render();
+      const unmoved = state.placed === elements.list.scrollTop;
+      renderBackground();
+      if (unmoved) showCurrent();
+      state.placed = null;
     } catch (error) {
       if (sequence !== state.refreshSequence) return;
       console.error("[session list refresh failed]", error);
-      if (background && state.sessions.length) return;
-      elements.list.replaceChildren(empty(String(error.message || error)));
+      state.tries ??= Reconnect.patience();
+      const told = state.tries.failed(() => {
+        if (state.open && sequence === state.refreshSequence) void refresh({ background });
+      });
+      if (!told || (background && state.sessions.length)) return;
+      elements.list.replaceChildren(empty(I18n.t("connectionFailed")));
     } finally {
       if (sequence === state.refreshSequence) elements.list.removeAttribute("aria-busy");
     }
@@ -918,6 +969,7 @@
       elements.scrim.hidden = true;
       elements.panel.hidden = false;
       elements.panel.setAttribute("aria-hidden", "false");
+      showCurrent();
       void refresh();
     } else {
       state.open = false;

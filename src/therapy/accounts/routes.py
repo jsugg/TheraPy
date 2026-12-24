@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
 from typing import Annotated, Final
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import anyio.to_thread
 from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, Request
@@ -32,6 +32,7 @@ from therapy.accounts.catalog import (
     InvitationUnusable,
     LegacyRootTaken,
     NotInvited,
+    PinMissing,
     ResetUnusable,
     SignedIn,
     catalog_for,
@@ -162,8 +163,10 @@ def _safe_return(value: str | None) -> str:
     return value
 
 
-def _failed(error: str) -> RedirectResponse:
-    response = RedirectResponse(f"{SIGN_IN_PAGE}#error={error}", status_code=302)
+def _failed(error: str, invitation: str | None = None) -> RedirectResponse:
+    """Back to the sign-in page, with the invitation while it can still be used."""
+    fragment = {"error": error} | ({"invite": invitation} if invitation else {})
+    response = RedirectResponse(f"{SIGN_IN_PAGE}#{urlencode(fragment)}", status_code=302)
     response.headers["cache-control"] = "no-store"
     response.delete_cookie(SIGN_IN_COOKIE, path="/", secure=True, httponly=True)
     return response
@@ -251,7 +254,9 @@ def transcript_cache(request: Request) -> JSONResponse:
 
 
 def _me_body(account: SignedIn, *, locked: bool) -> dict[str, object]:
-    pin_set, passkeys = catalog_for().unlock_methods(account.account_id)
+    catalog = catalog_for()
+    pin_set, _ = catalog.unlock_methods(account.account_id)
+    passkeys = [b64url(raw) for raw in catalog.passkey_ids(account.account_id)]
     return {
         "mode": "required",
         "signed_in": True,
@@ -260,7 +265,8 @@ def _me_body(account: SignedIn, *, locked: bool) -> dict[str, object]:
         "owner": account.is_owner,
         "locked": locked,
         "pin_set": pin_set,
-        "passkeys": passkeys,
+        "passkeys": len(passkeys),
+        "passkey_ids": passkeys,
         "recently_unlocked": account.recently_unlocked and not locked,
         "lock_after_seconds": lock_after_seconds(),
     }
@@ -346,9 +352,12 @@ def passkey_options(request: Request) -> dict[str, object]:
     return {
         "challenge": catalog.new_challenge(account.session_id, "register"),
         "rp_id": rp_id,
-        "user_id": b64url(account.account_id.encode()),
+        # An authenticator keeps one passkey per user handle and may sync it to other
+        # devices: a handle of its own keeps each device's registration apart.
+        "user_id": b64url(secrets.token_bytes(32)),
         "algorithms": list(ALGORITHMS),
-        "exclude": [b64url(raw) for raw in catalog.passkey_ids(account.account_id)],
+        # Read by pages opened before every device had its own registration.
+        "exclude": [],
     }
 
 
@@ -380,6 +389,24 @@ def register_passkey(body: PasskeyRegistration, request: Request) -> dict[str, i
         raise _rejected() from None
     except PermissionError:
         raise HTTPException(status_code=423, detail="locked") from None
+    return {"passkeys": catalog.unlock_methods(account.account_id)[1]}
+
+
+@router.delete("/passkeys/{credential_id}")
+def remove_passkey(credential_id: str) -> dict[str, int]:
+    """Turn fingerprint or face off for the device that registered ``credential_id``."""
+    account = _signed_in()
+    catalog = catalog_for()
+    try:
+        removed = catalog.remove_passkey(account.session_id, b64url_decode(credential_id))
+    except PinMissing:
+        raise HTTPException(status_code=409, detail="no_pin") from None
+    except PermissionError:
+        raise HTTPException(status_code=423, detail="locked") from None
+    except PasskeyRejected:
+        removed = False
+    if not removed:
+        raise HTTPException(status_code=404, detail="no_passkey")
     return {"passkeys": catalog.unlock_methods(account.account_id)[1]}
 
 
@@ -434,7 +461,7 @@ def google_start(
     """Begin a Google sign-in; a form post keeps the invitation out of every URL."""
     provider = oidc.google()
     if provider is None:
-        return _failed("not_configured")
+        return _failed("not_configured", invite)
     browser = secrets.token_urlsafe(32)
     nonce = secrets.token_urlsafe(24)
     verifier = oidc.new_verifier()
@@ -451,7 +478,7 @@ def google_start(
             provider, state=state, nonce=nonce, verifier=verifier
         )
     except Exception:
-        return _failed("provider_unreachable")
+        return _failed("provider_unreachable", invite)
     response = RedirectResponse(location, status_code=302)
     response.headers["cache-control"] = "no-store"
     response.set_cookie(
@@ -481,10 +508,10 @@ def google_callback(
     if transaction is None:
         return _failed("expired")
     if error is not None or not code:
-        return _failed("cancelled")
+        return _failed("cancelled", transaction.invitation)
     provider = oidc.google()
     if provider is None:
-        return _failed("not_configured")
+        return _failed("not_configured", transaction.invitation)
     try:
         identity = oidc.redeem(
             provider, code=code, verifier=transaction.verifier, nonce=transaction.nonce
@@ -496,7 +523,7 @@ def google_callback(
             invitation=transaction.invitation,
         )
     except oidc.SignInFailed:
-        return _failed("sign_in_failed")
+        return _failed("sign_in_failed", transaction.invitation)
     except NotInvited:
         return _failed("not_invited")
     except (AccountDisabled, ErasePending):

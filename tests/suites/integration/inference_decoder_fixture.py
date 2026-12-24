@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import os
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from therapy.inference.types import DecodedUtterance
+from therapy.perception.stt import TranscriptQuality, classify_whisper_quality
 
 
 class FileControlledDecoder:
@@ -309,17 +311,39 @@ def create_close_messages_decoder() -> CloseMessagesDecoder:
 
 HEARD_ANY_VOICE = "I wanted to tell you about my week"
 HEARD_LIVE = "and one more thing"
+#: What Whisper makes of a door or a cup, and how sure of it it is.
+HEARD_IN_THE_ROOM = "Thank you."
+#: Whisper's no-speech probability and average logprob for each part of two recordings of
+#: about 45 s: a made-up whisper it read almost without a mistake, and talk across a room.
+LONG_WHISPER = ((0.463, -0.283), (0.856, -0.259))
+LONG_ROOM_TALK = ((0.906, -0.728), (0.911, -0.49))
+
+
+@dataclass(frozen=True)
+class _Part:
+    no_speech_prob: float
+    avg_logprob: float
+    text: str = HEARD_ANY_VOICE
+
+
+def whisper_quality(parts: tuple[tuple[float, float], ...]) -> TranscriptQuality:
+    return classify_whisper_quality([_Part(*scores) for scores in parts])
 
 
 class AnyVoiceDecoder:
     """Words for any segment that is not digital silence, logged by length.
 
     While `<log>.slow-live` exists, the next decode takes that file's seconds and
-    is heard as `HEARD_LIVE`; the file is consumed.
+    is heard as `HEARD_LIVE`; the file is consumed. While `<log>.room-sound` exists,
+    every decode is `HEARD_IN_THE_ROOM` with no confidence in it, or refused whole
+    if the file says "refused". "whisper" and "room-talk" are the two long recordings.
     """
 
     def __call__(self, pcm: bytes, no_speech: float, language: str | None) -> DecodedUtterance:
         log = Path(os.environ["THERAPY_INFERENCE_FIXTURE_LOG_PATH"])
+        room_sound = log.with_suffix(".room-sound")
+        # Read before the log says this decode has begun: a test writes it for the next one.
+        sound = room_sound.read_text() if room_sound.exists() else None
         with log.open("a", encoding="utf-8") as stream:
             stream.write(f"{len(pcm)}\n")
         text = HEARD_ANY_VOICE if any(pcm) else ""
@@ -329,6 +353,17 @@ class AnyVoiceDecoder:
             slow.unlink()
             time.sleep(delay)
             text = HEARD_LIVE
+        if sound is not None:
+            if long := {"whisper": LONG_WHISPER, "room-talk": LONG_ROOM_TALK}.get(sound):
+                return DecodedUtterance(
+                    " ".join([HEARD_ANY_VOICE] * len(long)), language or "en", 0.99, len(long), 0, False,
+                    no_speech_threshold=no_speech, quality=whisper_quality(long),
+                )
+            refused = sound == "refused"
+            return DecodedUtterance(
+                "" if refused else HEARD_IN_THE_ROOM, language or "en", 0.99, 1, int(refused), refused,
+                no_speech_threshold=no_speech, quality="empty" if refused else "low",
+            )
         return DecodedUtterance(
             text, language or "en", 0.99, 1, int(not text), not text,
             no_speech_threshold=no_speech,

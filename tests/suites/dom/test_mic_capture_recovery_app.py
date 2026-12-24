@@ -13,6 +13,7 @@ from playwright.sync_api import Route
 from tests.suites.dom.harness import WORKLET_ONLY, AppHarness
 from tests.suites.dom.ledger_diag import install_ledger_diag
 from tests.suites.dom.ramp_microphone import (
+    ask_for_relay_clock,
     go_live,
     open_ramp_microphone,
     wait_for_phase,
@@ -23,6 +24,14 @@ from tests.suites.dom.sender_stability import (
     observe_native_microphone_clones,
     restore_hands_free_vad,
     silence_hands_free_vad,
+)
+from tests.suites.dom.test_capture_graph_failure_recovery import (
+    _Deliveries,  # pyright: ignore[reportPrivateUsage]
+    _spy_on_retained_drafts,  # pyright: ignore[reportPrivateUsage]
+)
+from tests.suites.dom.voice_capture_observer import (
+    report_hands_free_onset,
+    watch_source_anchor,
 )
 from tests.suites.dom.worklet_capture import connect_worklet_ramp, open_worklet_ramp
 
@@ -70,7 +79,7 @@ self.onmessage = event => {
 """
 
 
-def _open_with_held_native_drafts(app: AppHarness, *, sound: bool = True) -> None:
+def _open_with_held_native_drafts(app: AppHarness) -> _Deliveries:
     def route_with_held_drafts(route: Route) -> None:
         route.fulfill(
             content_type="application/javascript",
@@ -80,45 +89,41 @@ def _open_with_held_native_drafts(app: AppHarness, *, sound: bool = True) -> Non
     app.page.context.route("**/capture-v62/mic-capture-worker.js", route_with_held_drafts)
     app.reopen()
     observe_native_microphone_clones(app)
-    _open(app, sound=sound)
+    deliveries = _Deliveries(app)
+    _open(app)
+    return deliveries
 
 
-def _open(app: AppHarness, *, sound: bool = True) -> None:
-    app.page.evaluate("""async()=>{
-      const independent=new NativeCaptureClock.Provider();
-      const measured=await independent.ensure();await independent.dispose();
-      const width=measured.upperUs-measured.lowerUs;
-      const bounds={lowerUs:measured.lowerUs-(160000-width)/2,
-        upperUs:measured.upperUs+(160000-width)/2,widthUs:160000};
+def _open(app: AppHarness) -> None:
+    app.page.evaluate("""()=>{
       NativeCaptureClock.Provider.prototype.measure=function(){
         return new Promise((resolve,reject)=>{
-          window.__rejectParkedClock=()=>reject(Object.assign(new Error('capture_clock_uncertain'),bounds));
+          window.__rejectParkedClock=()=>reject(new Error('capture_clock_timeout'));
           this.abortController.signal.addEventListener('abort',
             ()=>reject(new Error('capture_clock_disposed')),{once:true});
         });
       };
     }""")
+    watch_source_anchor(app)
     app.start_conversation()
     app.open_channel()
     app.drive("connected")
     app.page.wait_for_function(
-        """()=>captureGraph?.kind==='mstp'
-      &&captureSource!==null&&typeof __rejectParkedClock==='function'""",
-        timeout=8000,
+        "()=>captureGraph?.kind==='mstp' && captureSource!==null", timeout=8000
     )
-    if sound:
-        # The fake device's opening zeros are past: a parked turn has sound to keep, since an
-        # all-zero one is not kept (lead ruling on R11).
-        app.page.wait_for_function("() => captureGraph.level > 0", timeout=8000)
+    ask_for_relay_clock(app)
+    app.page.wait_for_function("()=>typeof __rejectParkedClock==='function'", timeout=8000)
     _observe_parked_graph(app)
 
 
 def _observe_parked_graph(app: AppHarness) -> None:
+    _spy_on_retained_drafts(app)
     app.page.evaluate("""() => {
       const graph=window.__parkedGraph=captureGraph;
       window.__parkedResponse=[];
       window.__parkedStates=[];
       window.__parkedLevels=0;
+      window.__parkedSound=false;
       window.__parkedTerminated=false;
       window.__parkedEffects={};
       window.__parkedFailures=[];
@@ -136,6 +141,7 @@ def _observe_parked_graph(app: AppHarness) -> None:
       graph.worker.addEventListener('message',({data})=>{
         if(data.type==='effect' && data.effect.type==='level') {
           window.__parkedLevels++;
+          window.__parkedSound||=data.effect.level>0;
           window.__parkedLastRead=data.effect;
         }
         else if(data.type==='test-recovery-ready') window.__parkedResponse.push(data.id);
@@ -180,9 +186,9 @@ def _state(app: AppHarness) -> dict[str, object]:
         app.page.evaluate("""()=>({
       outbox:[...audioTurnOutbox.keys()],unresolved:unresolvedAudioTurnCount(),
       states:__parkedStates,drafts:__parkedGraph.ledger
-        ? captureRecoveryStore.items().map(({record})=>({id:record.id,session:record.session,
-          unconfirmed:record.effect.disposition!=='unsent-complete',
-          samples:record.effect.pcm?.length ?? 0}))
+        ? __retained.filter(({kept,type})=>kept && type==='draft').map((draft)=>({id:draft.id,
+          session:draft.session,unconfirmed:draft.disposition!=='unsent-complete',
+          samples:draft.pcm.length}))
         : [...unsentAudioTurnDrafts].map(([id,d])=>({
         id,session:d.record.session_id,unconfirmed:d.record.capture_unconfirmed,
         samples:d.record.pcm.length})),turn:Turn.state,
@@ -208,8 +214,21 @@ def _diagnosis(app: AppHarness, turn_id: str) -> dict[str, object]:
     return result
 
 
+def _wait_until_let_go(app: AppHarness, deliveries: _Deliveries, posted: list[str]) -> None:
+    """The outbox sends each released turn once and drops the rest; no card is drawn for any."""
+    app.page.wait_for_function("() => captureRecoveryStore.items().length === 0", timeout=5000)
+    app.page.wait_for_timeout(300)
+    assert [path.rsplit("/", 1)[-1] for path, _ in deliveries.posted] == posted, deliveries.posted
+    assert app.page.locator("[data-voice-unsent]").count() == 0
+
+
+def _wait_for_parked_sound(app: AppHarness) -> None:
+    """Push-to-talk opens the microphone at the press, and a turn of zeros alone is not kept."""
+    app.page.wait_for_function("() => window.__parkedLevels>=6 && window.__parkedSound", timeout=4000)
+
+
 def _reject_native_clock_and_wait_for_drafts(app: AppHarness, ids: list[str]) -> None:
-    app.page.wait_for_function("() => window.__parkedLevels>=6", timeout=4000)
+    _wait_for_parked_sound(app)
     app.page.evaluate("() => window.__rejectParkedClock()")
     app.page.wait_for_function("ids => ids.every(id=>window.__parkedResponse.includes(id))",
                                arg=ids, timeout=5000)
@@ -243,7 +262,7 @@ def _assert_native_draft_wire(app: AppHarness, turn_id: str) -> None:
 def test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture(
     app: AppHarness, ending: str
 ) -> None:
-    _open_with_held_native_drafts(app)
+    deliveries = _open_with_held_native_drafts(app)
     turn = _press_native(app)
     try:
         _reject_native_clock_and_wait_for_drafts(app, [turn])
@@ -278,13 +297,14 @@ def test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture(
                   type:'test-deliver-malformed-recovery',id,
                 })""", turn)
             app.page.wait_for_function("""id => window.__parkedTerminated && !nativeRows.has(id)""",
-                                       arg=turn, timeout=4000)
+                                       arg=turn, timeout=14_000 if ending == "timeout" else 4000)
             app.page.evaluate("() => window.__deliverParked()")
             state = _state(app)
             assert state["outbox"] == [], state
-            assert state["drafts"] == [], state
+            assert not any(d["samples"] for d in cast("list[dict[str, object]]", state["drafts"])), state
             assert state["unresolved"] == 0, state
             _assert_native_draft_wire(app, turn)
+            _wait_until_let_go(app, deliveries, [])
             return
         app.page.evaluate("() => window.__deliverParked()")
         app.page.wait_for_function("() => window.__parkedTerminated", timeout=3000)
@@ -296,21 +316,13 @@ def test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture(
             assert drafts[0]["session"] == "test-session", state
             assert drafts[0]["unconfirmed"] is True, state
             assert cast("int", drafts[0]["samples"]) > 0, state
+        if ending == "cancel":
+            assert drafts == [], state
         if ending == "cancel-after-reply":
             _end(app, cancelled=True)
-        if ending in {"cancel","cancel-after-reply"}:
-            assert _state(app)["drafts"] == [], state
-            assert app.page.evaluate("() => captureRecoveryStore.flush()")
         if ending == "lifecycle":
-            # Another conversation offers it to be opened, never sent from there.
-            kept = app.page.locator('[data-voice-unsent][data-voice-kept-for="test-session"]')
-            assert app.page.locator("[data-voice-unsent]").count() == 1
-            assert kept.locator("[data-voice-kept-open]").count() == 1
-            assert app.page.locator("[data-voice-unsent-send]").count() == 0
-            assert app.page.evaluate("() => captureRecoveryStore.flush()")
             app.page.evaluate("() => setOpenSession('test-session')")
-            assert app.page.locator("[data-voice-unsent]").count() == 1
-            assert kept.count() == 0
+        _wait_until_let_go(app, deliveries, [])
         assert _state(app)["outbox"] == [], state
         _assert_native_draft_wire(app, turn)
     finally:
@@ -323,10 +335,10 @@ def test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture(
 def test_stopping_and_current_turns_are_parked_in_original_order(
     app: AppHarness,
 ) -> None:
-    _open_with_held_native_drafts(app)
+    deliveries = _open_with_held_native_drafts(app)
     first = _press_native(app)
     try:
-        app.page.wait_for_function("() => window.__parkedLevels>=6", timeout=4000)
+        _wait_for_parked_sound(app)
         _end(app)
         app.page.evaluate("() => { window.__parkedLevels=0; }")
         second = _press_native(app)
@@ -340,6 +352,7 @@ def test_stopping_and_current_turns_are_parked_in_original_order(
         assert [d["id"] for d in drafts] == [first, second], state
         assert all(cast("int", d["samples"]) > 0 and d["unconfirmed"] for d in drafts), state
         assert not any(m.get("phase") == "chunk" for m in app.sent_on_every_peer())
+        _wait_until_let_go(app, deliveries, [first])
     finally:
         _end(app, cancelled=True)
         app.page.evaluate("() => window.__parkedGraph.close()")
@@ -348,7 +361,7 @@ def test_stopping_and_current_turns_are_parked_in_original_order(
 # Needs the track processor: `_open` parks the turn on a refused `NativeCaptureClock` measure, which only its graph leases.
 @pytest.mark.mstp
 def test_a_recovery_reply_cannot_finish_a_new_worklet_gesture(app: AppHarness) -> None:
-    _open_with_held_native_drafts(app)
+    deliveries = _open_with_held_native_drafts(app)
     first = _press_native(app)
     try:
         _reject_native_clock_and_wait_for_drafts(app, [first])
@@ -369,6 +382,7 @@ def test_a_recovery_reply_cannot_finish_a_new_worklet_gesture(app: AppHarness) -
         assert state["turn"] == "capturing", state
         assert live is True, state
         assert [d["id"] for d in cast("list[dict[str,object]]", state["drafts"])] == [first], state
+        _wait_until_let_go(app, deliveries, [])
     finally:
         _end(app, cancelled=True)
         app.page.evaluate("() => window.__parkedGraph.close()")
@@ -377,19 +391,16 @@ def test_a_recovery_reply_cannot_finish_a_new_worklet_gesture(app: AppHarness) -
 # Needs the track processor: `_open` parks the turn on a refused `NativeCaptureClock` measure, which only its graph leases.
 @pytest.mark.mstp
 def test_hands_free_recovery_excludes_idle_before_its_preroll_cap(app: AppHarness) -> None:
-    _open_with_held_native_drafts(app, sound=False)
+    deliveries = _open_with_held_native_drafts(app)
     silence_hands_free_vad(app)
     try:
         app.page.click("#hands-free")
         app.page.wait_for_function("() => !pushToTalk && window.__parkedLevels>=20", timeout=5000)
         app.page.evaluate("""() => {
-          window.__handsFreeAdmissionAt=performance.now();
-          const {source,readThroughUs:nativeUs}=window.__parkedLastRead;
+          window.__handsFreeAdmissionAt=performance.now()-100;
           window.__parkedLevels=0;
-          __parkedGraph.worker.dispatchEvent(new MessageEvent('message',{data:{
-            type:'effect',effect:{type:'detector',source,nativeUs,edge:'onset'},
-          }}));
         }""")
+        report_hands_free_onset(app)
         app.page.wait_for_function("""() => nativeRows.get(nativeGesture)?.policyAdmitted
           && nativeRows.get(nativeGesture)?.mode==='hands-free'""", timeout=3000)
         turn = cast("str", app.page.evaluate("() => nativeGesture"))
@@ -406,6 +417,7 @@ def test_hands_free_recovery_excludes_idle_before_its_preroll_cap(app: AppHarnes
         assert drafts[0]["id"] == turn, state
         assert 0 < cast("int", drafts[0]["samples"]) <= (elapsed + 400) * 16, state
         _assert_native_draft_wire(app, turn)
+        _wait_until_let_go(app, deliveries, [])
     finally:
         app.page.evaluate("() => window.__parkedGraph.close()")
 
@@ -413,10 +425,10 @@ def test_hands_free_recovery_excludes_idle_before_its_preroll_cap(app: AppHarnes
 # Needs the track processor: `_open` parks the turn on a refused `NativeCaptureClock` measure, which only its graph leases.
 @pytest.mark.mstp
 def test_an_empty_ended_source_cannot_discard_an_older_live_turn(app: AppHarness) -> None:
-    _open_with_held_native_drafts(app)
+    deliveries = _open_with_held_native_drafts(app)
     first = _press_native(app)
     try:
-        app.page.wait_for_function("() => window.__parkedLevels>=6", timeout=4000)
+        _wait_for_parked_sound(app)
         _end(app)
         app.page.evaluate("""()=>{
           const ended=micTrack.clone();ended.stop();
@@ -429,10 +441,12 @@ def test_an_empty_ended_source_cannot_discard_an_older_live_turn(app: AppHarness
         app.page.wait_for_function("() => window.__parkedTerminated", timeout=3000)
         state = _state(app)
         drafts = cast("list[dict[str, object]]", state["drafts"])
-        assert [d["id"] for d in drafts] == [first], state
+        # The live microphone stays under the released turn, so the second press records too.
+        assert [d["id"] for d in drafts] == [first, second], state
         assert cast("int", drafts[0]["samples"]) > 0, state
         assert state["outbox"] == [], state
         assert not any(m.get("phase") == "chunk" for m in app.sent_on_every_peer())
+        _wait_until_let_go(app, deliveries, [first])
     finally:
         _end(app, cancelled=True)
         app.page.evaluate("() => window.__parkedGraph.close()")
@@ -441,10 +455,10 @@ def test_an_empty_ended_source_cannot_discard_an_older_live_turn(app: AppHarness
 # Needs the track processor: `_open` parks the turn on a refused `NativeCaptureClock` measure, which only its graph leases.
 @pytest.mark.mstp
 def test_recovery_retires_sending_when_only_a_stopped_turn_is_parked(app: AppHarness) -> None:
-    _open_with_held_native_drafts(app)
+    deliveries = _open_with_held_native_drafts(app)
     turn = _press_native(app)
     try:
-        app.page.wait_for_function("() => window.__parkedLevels>=6", timeout=4000)
+        _wait_for_parked_sound(app)
         _end(app)
         assert _state(app)["turn"] == "sending"
         _reject_native_clock_and_wait_for_drafts(app, [turn])
@@ -457,6 +471,7 @@ def test_recovery_retires_sending_when_only_a_stopped_turn_is_parked(app: AppHar
         assert [d["id"] for d in drafts] == [turn], state
         assert cast("int", drafts[0]["samples"]) > 0, state
         _assert_native_draft_wire(app, turn)
+        _wait_until_let_go(app, deliveries, [turn])
     finally:
         _end(app, cancelled=True)
         app.page.evaluate("() => window.__parkedGraph.close()")
@@ -849,13 +864,20 @@ def test_an_empty_native_readable_ends_the_released_hold_without_deadline(app: A
       const post = worker.postMessage.bind(worker);
       const probe = window.__emptyReadable = {};
       worker.postMessage = (message, ...transfer) => {
-        if (message.type === 'attach' && message.readable) {
-          const readable = new ReadableStream({start(controller) {
-            probe.end = () => controller.close();
+        if (message.type === 'attach' && message.relayReadable) {
+          const relayReadable = new ReadableStream({start(controller) {
+            // A track that ends closes its stream and says so on the clone the graph reads.
+            probe.end = () => {
+              controller.close();
+              probe.clone.stop();
+              probe.clone.dispatchEvent(new Event('ended'));
+            };
           }});
           probe.source = message.source;
-          message.readable.cancel().catch(() => {});
-          return post({...message, readable}, [readable]);
+          message.relayReadable.cancel().catch(() => {});
+          const [transferred] = transfer;
+          return post({...message, relayReadable},
+            [relayReadable, ...transferred.filter(item => item !== message.relayReadable)]);
         }
         const result = post(message, ...transfer);
         if (message.type === 'release' && when === 'after-release') setTimeout(probe.end, 5);
@@ -867,6 +889,8 @@ def test_an_empty_native_readable_ends_the_released_hold_without_deadline(app: A
       });
       const track = micTrack.clone();
       if (track.readyState !== 'live') throw new Error('expected a live microphone clone');
+      const clone = track.clone.bind(track);
+      track.clone = () => probe.clone = clone();
       attachCaptureSource(new MediaStream([track]));
     }""", when)
     app.page.wait_for_function("() => !!__emptyReadable.end")
@@ -874,6 +898,8 @@ def test_an_empty_native_readable_ends_the_released_hold_without_deadline(app: A
     if when == "during-hold":
         app.page.evaluate("() => __emptyReadable.end()")
         app.page.wait_for_function("() => __emptyReadable.ended", timeout=3000)
+    # Held past a tap, which would say nothing.
+    app.page.wait_for_timeout(600)
     _end(app)
     app.page.wait_for_function("() => __emptyReadable.ended", timeout=3000)
     app.page.wait_for_function("""id => !nativeRows.has(id) && __endedSourceProbe.messages.some(

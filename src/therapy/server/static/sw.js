@@ -18,7 +18,7 @@ const SHELL = [
   "/ui/transport.js", "/ui/reconnect.js", "/ui/turn.js", "/ui/cues.js",
   "/ui/constellation.js",
   "/ui/voice-dock.js", "/ui/voice-wave.js",
-  "/ui/answer-ownership.js", "/ui/transcript-cache.js", "/ui/voice-storage.js",
+  "/ui/profile.js", "/ui/answer-ownership.js", "/ui/transcript-cache.js", "/ui/voice-storage.js",
   "/ui/crisis-contacts-bundle.js", "/ui/crisis-resources.js",
   "/app.js", "/companion.js", "/mic-capture-worklet.js", "/mic-capture-worker.js",
   "/mic-capture-boundaries.js", "/mic-capture-pcm.js", "/mic-capture-clock.js", "/manifest.webmanifest",
@@ -43,8 +43,12 @@ const SHELL = [
   "/avatars/index.json", "/avatars/luna/manifest.json",
   "/avatars/luna/portrait.webp", "/avatars/luna/portrait-sm.webp",
   "/avatars/luna/portrait-holiday.webp", "/avatars/luna/portrait-sm-holiday.webp",
+  "/avatars/luna/portrait-dog.webp", "/avatars/luna/portrait-sm-dog.webp",
+  "/avatars/luna/portrait-dog-holiday.webp", "/avatars/luna/portrait-sm-dog-holiday.webp",
   "/avatars/nico/manifest.json", "/avatars/nico/portrait.webp", "/avatars/nico/portrait-sm.webp",
   "/avatars/nico/portrait-holiday.webp", "/avatars/nico/portrait-sm-holiday.webp",
+  "/avatars/nico/portrait-dog.webp", "/avatars/nico/portrait-sm-dog.webp",
+  "/avatars/nico/portrait-dog-holiday.webp", "/avatars/nico/portrait-sm-dog-holiday.webp",
 ];
 // Served only when accounts are enabled; precached when present (200) and skipped on 404.
 const OPTIONAL_SHELL = ["/ui/account-gate.js", "/signin.html", "/ui/signin.js", "/ui/owner-accounts.js"];
@@ -439,6 +443,36 @@ async function displayExtensionPush(descriptor, payload) {
   }
 }
 
+const NOTIFICATION_TEXT = {
+  en: {
+    answer: "Your answer is ready.",
+    check_in: "Just checking in to see how you are.",
+    reflection: "A reflection is available whenever you want it.",
+  },
+  es: {
+    answer: "Tu respuesta está lista.",
+    check_in: "Paso a ver cómo estás.",
+    reflection: "Tienes una reflexión para ver cuando quieras.",
+  },
+  pt: {
+    answer: "Sua resposta está pronta.",
+    check_in: "Passando para saber como você está.",
+    reflection: "Há uma reflexão para você ver quando quiser.",
+  },
+};
+
+async function notificationText(kind) {
+  let language = "";
+  try {
+    const cache = await caches.open("therapy-app-language");
+    language = await (await cache.match("/app-language"))?.text() ?? "";
+  } catch {
+    // The device language below is the app's own default.
+  }
+  const base = (language || self.navigator?.language || "en").toLowerCase().split(/[-_]/)[0];
+  return (Object.hasOwn(NOTIFICATION_TEXT, base) ? NOTIFICATION_TEXT[base] : NOTIFICATION_TEXT.en)[kind];
+}
+
 // Push payloads intentionally carry no reflection text, only local navigation.
 self.addEventListener("push", (event) => {
   let payload = {};
@@ -455,18 +489,19 @@ self.addEventListener("push", (event) => {
   // notification silently, so the one push that says "your answer is here"
   // would land as an edit to a digest the owner had already ignored.
   const isAnswer = payload.type === "answer_available";
+  // Same reason for a check-in: today's must alert even over yesterday's.
+  const isCheckIn = payload.channel === "check_in";
   waitUntilWithTelemetry(event, (async () => {
     await postTelemetry({ name: "push_lifecycle", outcome: "received" })
       .catch(() => {});
     await self.registration.showNotification(title, {
-      body: isAnswer
-        ? "Your answer is ready."
-        : "A reflection is available whenever you want it.",
+      body: await notificationText(isAnswer ? "answer" : isCheckIn ? "check_in" : "reflection"),
       icon: "/icon-192.png",
       badge: "/notification-badge.png",
       data: { url: payload.url || "/#model", job_id: payload.job_id },
-      tag: isAnswer ? "therapy-answer-available" : "therapy-reflection-available",
-      renotify: isAnswer,
+      tag: isAnswer ? "therapy-answer-available"
+        : isCheckIn ? "therapy-check-in" : "therapy-reflection-available",
+      renotify: isAnswer || isCheckIn,
     });
     await postTelemetry({ name: "push_lifecycle", outcome: "shown" })
       .catch(() => {});

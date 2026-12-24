@@ -15,6 +15,7 @@ criterion it broke, so its marker-headed message is never read as a void.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Generator
 from typing import Final
 
@@ -52,6 +53,11 @@ class GateVoidPlugin:
     @property
     def voids(self) -> int:
         return len(self._signals)
+
+    @property
+    def signals(self) -> dict[str, dict[str, object]]:
+        """What each certified void reported, by node."""
+        return {node_id: json.loads(signal) for node_id, signal in self._signals.items()}
 
     # Outermost, so it reads the report after `skipping` has turned an xfail's
     # failure into a skip (N5).

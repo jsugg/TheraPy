@@ -89,50 +89,17 @@ def test_the_states_only_the_server_can_see_are_shown_when_it_reports_them(
         assert app.turn["state"] == state
 
 
-def test_a_turn_that_fails_offers_a_retry(app: AppHarness) -> None:
-    """A pin: a failed turn says so and offers a way out, not silence.
-
-    The owner spoke; the words are gone. Silence about it would leave them
-    waiting. A failure has to say that it failed, say what went wrong rather
-    than "something went wrong", and offer the action that gets out of it.
-    """
+def test_a_turn_the_server_failed_puts_nothing_in_the_dock(app: AppHarness) -> None:
+    """The recording is held, here or by the server, and is worked on again. If that is given up
+    on, the message itself says so, with the one button. The dock used to ask me to say it again."""
     _live(app, ramp=True)
-    _speak(app, ramp=True)
+    for reason in ("audio_lost", "transcription_unavailable", "reply_unavailable"):
+        _speak(app, ramp=True)
+        _report(app, "failed", reason=reason)
 
-    _report(app, "failed", reason="transcription_unavailable")
-
-    assert app.turn["state"] == "failed"
-    assert app.turn["reason"] == "transcription_unavailable"
-    assert app.page.locator("#turn-retry").is_visible(), (
-        "a turn that failed left the owner waiting with nothing to do"
-    )
-    # Look at it, not just the assertions: the reason sentence and the way out
-    # have to be on screen together, not merely present in the machine.
-    app.screenshot("turn-failed")
-
-
-def test_a_failed_turn_says_more_than_that_it_failed(app: AppHarness) -> None:
-    """The reason has to reach the screen, not just the machine.
-
-    Carrying a reason nobody renders is the same silence with extra steps, and
-    the two failures the owner can act on differently — the model is
-    unavailable, the audio never arrived — would still read identically.
-    """
-    _live(app, ramp=True)
-    _speak(app, ramp=True)
-
-    _report(app, "failed", reason="transcription_unavailable")
-
-    shown = app.page.locator("#turn-status").text_content() or ""
-    assert shown.strip(), "the turn failed without saying anything"
-    assert "something went wrong" not in shown.lower()
-    # And it has to be *this* reason's sentence, not the catch-all. A known
-    # reason that fell through to the generic copy would still pass the checks
-    # above while telling the owner nothing they could act on differently.
-    generic = app.page.evaluate("() => window.I18n.t('turnNotDelivered')")
-    assert shown.strip() != (generic or "").strip(), (
-        "a specific failure reason rendered the generic fallback sentence"
-    )
+        assert app.turn == {"state": "failed", "reason": reason}
+        assert app.page.locator("#turn-status").text_content() == ""
+        assert app.page.locator(".turn-banner button").count() == 0
 
 
 def test_a_server_that_never_reports_a_turn_still_ends_it(app: AppHarness) -> None:
@@ -184,28 +151,6 @@ def test_a_turn_state_meant_for_a_peer_that_is_gone_is_ignored(
     )
 
     assert app.turn["state"] == "sending", "a dead peer's turn state was applied"
-    assert not app.page.locator("#turn-retry").is_visible()
-
-
-def test_a_turn_that_recovers_stops_showing_its_failure(app: AppHarness) -> None:
-    """The inverse: terminal for the turn is not terminal for the conversation.
-
-    A retry that leaves the previous failure on screen tells the owner their
-    words are still lost while the reply to them is arriving, which is the same
-    class of lie as never reporting the failure at all.
-    """
-    _live(app, ramp=True)
-    _speak(app, ramp=True)
-    _report(app, "failed", reason="transcription_unavailable")
-    assert app.page.locator("#turn-retry").is_visible()
-
-    _speak(app, ramp=True)
-
-    assert app.turn["state"] == "sending"
-    assert app.turn["reason"] is None
-    assert not app.page.locator("#turn-retry").is_visible(), (
-        "the previous failure is still on screen while a new turn is in flight"
-    )
 
 
 def test_a_late_reply_does_not_finish_the_turn_i_am_still_speaking(

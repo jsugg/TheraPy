@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import math
+from copy import copy
 from typing import Any, Final, cast
 
 import pytest
@@ -34,6 +35,7 @@ from tests.suites.dom.harness import (
 )
 from tests.suites.dom.ledger_diag import install_ledger_diag
 from tests.suites.dom.ramp_microphone import (
+    CUT_SAMPLES,
     FRAME_SAMPLES,
     MARGIN_SAMPLES,
     RAMP_MICROPHONE,
@@ -45,6 +47,7 @@ from tests.suites.dom.ramp_microphone import (
     reconnect_mid_turn,
     route_stallable_worker,
     wait_for_phase,
+    whole_from,
     wire_turn_order,
     wire_turns,
 )
@@ -389,10 +392,13 @@ def _turn_one_whole_and_first(measured: dict[str, object]) -> tuple[int, int, st
     first2 = cast("int", turn2["first"])
     assert turn1["unbroken"] is True, f"turn 1 has a hole: {evidence}"
     assert turn2["unbroken"] is True, f"turn 2 has a hole: {evidence}"
-    assert last1 >= _release_floor(measured["turn1_run_report"], marks["release1"]), (
+    # A posted turn has no sealed cut. It holds the microphone's own samples up to its release.
+    floor = marks["release1"] - FRAME_SAMPLES if "posted" in turn1 else _release_floor(
+        measured["turn1_run_report"], marks["release1"])
+    assert last1 >= floor, (
         f"turn 1 lost words before its release: {evidence}"
     )
-    assert last1 <= marks["release1"] + MARGIN_SAMPLES + FRAME_SAMPLES, (
+    assert last1 <= marks["release1"] + CUT_SAMPLES, (
         f"turn 1 ran past its release by more than the margin: {evidence}"
     )
     # The ramp is 1-based. The first sample after a press at N is N + 1.
@@ -427,13 +433,47 @@ def _assert_contiguous_turns(measured: dict[str, object]) -> None:
 # mstp: measures the track processor's raw microphone samples across both turns.
 @pytest.mark.mstp
 def test_a_re_press_under_worker_lag_keeps_both_turns_whole(app: AppHarness) -> None:
-    """P1: the worker is busy for 600 ms across the release, then turn 2 begins."""
+    """P1: the worker is busy for 600 ms across the release, then turn 2 begins.
+
+    The microphone passes through that worker, so turn 2 may lack its proof. It is then posted.
+    """
     route_stallable_worker(app)
     simulate_default_audio_rate(app, RATE)
+    app.page.add_init_script(KEPT_SPY)
     open_ramp_microphone(app)
+    posts = VoiceTurnPosts(app)
     go_live(app)
     marks = _run_timeline(app, stall_ms=600)
-    _assert_pressed_turns(_two_turns(app, marks))
+    wait_for_phase(app, "end", 1)
+    # A first turn that was posted is empty on the channel, and the server says so. A second one
+    # posted after it is delivered whole without opening there.
+    first_posted = wire_turn_order(app)[0] not in wire_turns(app)
+    if first_posted:
+        _ack_first_native_turn(app, empty=True)
+        app.page.wait_for_function("""() => __kept.filter(effect => effect.type === 'draft').length === 2
+            || __rtc.channel().sent.map(raw => JSON.parse(raw)).filter(m => m.type === 'audio_turn' && m.phase === 'end')
+                .length === 2""", timeout=WAIT_MS)
+    drafts = kept_drafts(app)
+    if first_posted and len(drafts) == 2:
+        assert drafts[0]["id"] == wire_turn_order(app)[0], "the second message was finished before the first"
+        measured: dict[str, object] = {"marks": marks, "turn_ids": [draft["id"] for draft in drafts],
+                                       "end1_at": 0, "begin2_at": 1,
+                                       "turn1_run_report": app.page.evaluate("() => window.__firstRunReport ?? null")}
+    else:
+        measured = _two_turns(app, marks, acknowledged=first_posted)
+        drafts = kept_drafts(app)
+    app.page.wait_for_function("() => captureRecoveryStore.items().length === 0", timeout=WAIT_MS)
+    assert [url.rsplit("/", 1)[-1].split("?")[0] for url, _ in posts.posts] == [draft["id"] for draft in drafts], (
+        "the kept messages were not posted once each, in order"
+    )
+    for draft in drafts:
+        own = copy(posts)
+        own.posts = [post for post in posts.posts if draft["id"] in post[0]]
+        assert_kept_turn_delivered(app, own, draft)
+        first, last, unbroken = ramp_span(draft["pcm"])
+        turn = f"turn{cast('list[str]', measured['turn_ids']).index(draft['id']) + 1}"
+        measured[turn] = {"first": first, "last": last, "unbroken": unbroken, "posted": draft["reason"]}
+    _assert_pressed_turns(measured)
 
 
 # mstp: measures the track processor's raw microphone samples across both turns.
@@ -659,8 +699,10 @@ def test_a_press_just_after_a_cancel_sends_its_turn_whole(
     cancelled, pressed = order
     assert cancelled not in turns, f"the cancelled turn sent audio: {evidence}"
     assert (pressed, "end") in _wire_phases(app), evidence
-    assert unbroken, evidence
-    assert first <= marks["press2"] + 1, f"the turn lost words after its press: {evidence}"
+    # The cancel switched the microphone off, so the press hears it from the next frame on.
+    heard_from = marks["press2"] + 1 + FRAME_SAMPLES
+    assert first <= heard_from, f"the turn lost words after its press: {evidence}"
+    assert whole_from(turns[pressed], heard_from), f"the turn has a hole: {evidence}"
     clock = cast("list[dict[str, float]]", settled["clock"])
     width_samples = math.ceil(clock[-1]["widthUs"] * RATE / 1_000_000)
     first_frame_it_may_own = (
@@ -863,6 +905,7 @@ def test_a_superseded_reconnect_after_a_re_touch_keeps_the_stopping_turn_whole(
     app.page.evaluate(
         """() => {
             window.__previousMicTrack = micTrack;
+            Reconnect.stop(); // the owner asks: a retry of the app's own opens no idle microphone
             startConversation().catch(observeConnectionRejection);
         }"""
     )
@@ -1008,7 +1051,7 @@ def test_a_done_that_never_comes_does_not_hold_back_the_next_turn(
         assert (
             marks["release1"]
             <= span1[1]
-            <= marks["release1"] + MARGIN_SAMPLES + FRAME_SAMPLES
+            <= marks["release1"] + CUT_SAMPLES
         ), evidence
         assert span1[1] < span2[0] <= marks["press2"] + 1, evidence
         assert (
@@ -1301,14 +1344,15 @@ def test_a_failed_attempt_with_no_successor_releases_the_recorder_after_the_stop
     app.page.evaluate(
         """() => {
           window.__cancelledAt = performance.now();
-          window.__abandonedTrack = micTrack;
-          Reconnect.onAbandon();
+          window.__stalledTrack = micTrack;
+          Reconnect.onStalled();
+          Reconnect.stop();
         }"""
     )
     # Its cleanup, which gives the microphone up, runs as the attempt unwinds.
     app.page.wait_for_function(
         """() => connectionAttempt === null && micTrack === null
-            && window.__abandonedTrack.readyState === "ended" """, timeout=WAIT_MS
+            && window.__stalledTrack.readyState === "ended" """, timeout=WAIT_MS
     )
     during = app.page.evaluate(
         """native => ({
@@ -1364,7 +1408,7 @@ def test_a_failed_attempt_with_no_successor_releases_the_recorder_after_the_stop
 
 @pytest.mark.parametrize("kind", CAPTURE_KIND_PARAMS)
 @pytest.mark.parametrize("monitoring", [False, True], ids=["hold", "hands-free"])
-def test_abandoned_reconnect_preserves_deliberate_voice_input(
+def test_a_stalled_reconnect_preserves_deliberate_voice_input(
     app: AppHarness, kind: str, monitoring: bool,
 ) -> None:
     open_ramp_microphone(app, kind)
@@ -1385,7 +1429,7 @@ def test_abandoned_reconnect_preserves_deliberate_voice_input(
     try:
         assert app.page.evaluate("""async () => {
           const track = micTrack;
-          Reconnect.onAbandon();
+          Reconnect.onStalled();
           await window.__attempt;
           return !pc && !connectionAttempt && micTrack === track && track.readyState === "live"
             && captureGraph?.source?.track === track && (!pushToTalk || !!nativeGesture);

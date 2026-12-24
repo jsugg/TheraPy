@@ -285,6 +285,8 @@ let conversationOwnershipToken = crypto.randomUUID(); // stable across render-on
 // so it has no id to reconnect by, and without this a dropped channel reaches
 // for `resumableSessionId` and hands them back the one they just left.
 let freshConversationWanted = false;
+// The conversation "New conversation" was asked for from, until an offer has said so.
+let conversationLeftForNew = null;
 let pushToTalk = true; // transient halo gestures gate the mic; hands-free leaves it open
 let voiceInputRequested = false;
 let connectionAttempt = null;
@@ -324,6 +326,7 @@ function sendReplyLanguage() {
   channel.send(JSON.stringify({
     type: "reply_language",
     language: langSelect.value || null,
+    app_language: I18n.locale(),
   }));
 }
 
@@ -386,6 +389,8 @@ async function mostRecentOpenConversation() {
 
 // Resuming must not look like starting fresh — label the button by what
 // connecting will actually do (the server decides via the resume window).
+const arrivalPatience = Reconnect.patience();
+
 async function refreshConnectLabel({ autoResume = false } = {}) {
   const switchSequence = conversationSwitchSequence;
   try {
@@ -401,7 +406,8 @@ async function refreshConnectLabel({ autoResume = false } = {}) {
       // An older server only knows the resume label. It still needs the list fallback.
       const landing = state.landing;
       const sessionId = landing === undefined ? resumableSessionId ?? await mostRecentOpenConversation()
-        : landing?.session?.ended_at === null ? landing.session.id : null;
+        : landing?.session?.ended_at === null || landing?.session?.id === resumableSessionId
+          ? landing?.session?.id ?? null : null;
       if (switchSequence !== conversationSwitchSequence || openSessionId !== null
           || freshConversationWanted || connectionAttempt) return;
       if (sessionId && !window.Sessions?.isEnding(sessionId)) {
@@ -416,7 +422,13 @@ async function refreshConnectLabel({ autoResume = false } = {}) {
     if (error?.reported || error?.name === "AbortError") return;
     console.error("[resumable session probe failed]", error);
     telemetry.enqueue({ name: "signaling_state", outcome: "error" });
-    if (navigator.onLine) {
+    // Only a label waits on it. Opening the app waits on it for the conversation to land in.
+    if (!autoResume) return;
+    const untouched = () => switchSequence === conversationSwitchSequence && openSessionId === null
+      && !freshConversationWanted && !connectionAttempt && !pc;
+    if (!untouched()) return;
+    const told = arrivalPatience.failed(() => { if (untouched()) void refreshConnectLabel({ autoResume }); });
+    if (told && navigator.onLine) {
       const message = I18n.t("connectionFailed");
       setStatus(message, "mic-off");
       Toast.show({
@@ -903,6 +915,16 @@ function handleReplySpeaking(msg) {
     if (removed) rederiveLanguageDividers();
     return;
   }
+  if (msg.phase === "sounding") {
+    const bubble = (turnId && sessionId && messageForTurn(sessionId, msg.id))
+      || [...chat.querySelectorAll(".msg.assistant")].find((el) => (
+        el.dataset.liveExecutionId === executionId
+        || (streamId && el.dataset.streamId === streamId)
+        || (turnId && el.dataset.liveTurnId === turnId)
+      ));
+    if (bubble) window.Companion?.attachLiveSpeaking?.(bubble);
+    return;
+  }
   if (msg.phase !== "start") return;
 
   if (turnId && sessionId) {
@@ -941,7 +963,7 @@ function handleReplySpeaking(msg) {
   if (label) div.dataset.language = label;
   chat.appendChild(div);
   positionByPresentationSeq(div, msg.presentation_seq);
-  window.Companion?.attachLiveSpeaking?.(div);
+  window.Companion?.attachLiveSpeaking?.(div, { announced: true });
   markVoiceReplyShown(div, msg.reply_to_voice_turn_ids);
   if (chatFollowsEnd) scrollChatToEnd();
 }
@@ -1432,12 +1454,42 @@ function renderHistoryOnce(
 
 // Opening a conversation is reading it. No peer, no microphone, no presence
 // change — connecting is what saying something does, and only then.
-async function readConversation(sessionId, {landing = null} = {}) {
+// The read of the conversation being opened, made again by the page itself while no server
+// answers it. Its skeleton stands meanwhile, and once told the retry row does.
+let transcriptPatience = null;
+
+function keepReadingConversation(sessionId, sequence, error, again) {
+  if (!Reconnect.mayPass(error)) return false;
+  if (transcriptPatience?.sessionId !== sessionId) {
+    transcriptPatience?.tries.stop();
+    transcriptPatience = { sessionId, tries: Reconnect.patience() };
+  }
+  const told = transcriptPatience.tries.failed(() => {
+    if (sequence === conversationReadSequence && !peerConnectionId) again();
+  });
+  if (told) {
+    showTranscriptRetry(() => {
+      transcriptPatience = null;
+      void readConversation(sessionId);
+    });
+  }
+  return true;
+}
+
+function transcriptWasRead() {
+  transcriptPatience?.tries.stop();
+  transcriptPatience = null;
+  chat.querySelector(".transcript-retry")?.remove();
+}
+
+async function readConversation(sessionId, {landing = null, again = false} = {}) {
   if (typeof sessionId !== "string" || !sessionId) return;
   const sequence = ++conversationReadSequence;
   const place = sessionId === openSessionId ? readingPlace() : null;
-  resetTranscript();
-  showTranscriptSkeleton();
+  if (!again) {
+    resetTranscript();
+    showTranscriptSkeleton();
+  }
   try {
     const detail = landing ?? await readSessionTail(sessionId, place);
     // Superseded by a later read, or by a connection that now owns the
@@ -1453,15 +1505,19 @@ async function readConversation(sessionId, {landing = null} = {}) {
       return;
     }
     console.info(`[history] read ${sessionId} turns=${(detail.turns || []).length}`);
+    transcriptWasRead();
     clearTranscriptSkeleton();
     setOpenSession(sessionId);
     setSessionTitle(detail.session?.title || "");
     const persona = detail.session?.persona || null;
     rememberReadTranscript(sessionId, detail);
     startHistoryPaging(sessionId, detail);
+    // What still waits was drawn first and is newer than what is read.
+    const waiting = [...chat.querySelectorAll(":scope > .msg")];
     for (const turn of detail.turns || []) {
       addMessage(turn.role, turn.text, turn.language, turn, persona);
     }
+    chat.append(...waiting.filter((row) => row.isConnected && !row.dataset.turnId));
     drawQueuedMessagesForOpenSession();
     reconcileDurableVoiceIntakeHistory(detail.voice_intakes || []);
     returnToReadingPlace(place);
@@ -1472,6 +1528,9 @@ async function readConversation(sessionId, {landing = null} = {}) {
       return;
     }
     console.error("[conversation read failed]", error);
+    if (keepReadingConversation(sessionId, sequence, error, () => {
+      void readConversation(sessionId, { again: true });
+    })) return;
     showTranscriptRetry(() => { void readConversation(sessionId); });
   }
 }
@@ -1510,7 +1569,10 @@ function setWorkspaceVisible(open, visit = true) {
   }
   chat.hidden = open;
   $("composer").hidden = open;
-  if (open) loadWorkspace(visit).catch((err) => setStatus(`error: ${err.message}`));
+  if (open) {
+    workspaceTries.stop();
+    void loadWorkspace(visit);
+  }
 }
 
 let pauseSilencesReply = false;
@@ -1694,6 +1756,7 @@ async function iceServers(signal) {
       return servers;
     } catch (error) {
       if (signal.aborted) break;
+      Reconnect.progress();
       lastError = error;
       console.warn(`[ICE relay configuration attempt ${attempt + 1} failed]`, error);
     }
@@ -1924,14 +1987,11 @@ function stopStatsSampling(connection, finalSample) {
 
 /* Move an attempt to its next stage, and remember when.
  *
- * The stage alone answers "where did it stop" and nothing else. When a recovery
- * budget expires it is the wrong question: the attempt stopped at whichever
- * stage it happened to be in, and what decides whether the budget was spent
- * reasonably is how long each of the earlier ones took. Measured on a loaded
- * host, an abandoned attempt had spent about ten of its twelve seconds before
- * the offer was even posted — visible only because the server had timed the
- * offer from its own side. Nothing in the app said so. */
+ * The stage alone answers "where did it stop" and nothing else; how long each of
+ * the earlier ones took says why. A new stage is also the attempt getting
+ * somewhere, which is what keeps it from being replaced. */
 function enterStage(attempt, stage) {
+  Reconnect.progress();
   attempt.stage = stage;
   markStage(attempt, stage);
 }
@@ -1988,7 +2048,7 @@ function disconnectConversation(
     releaseVoiceCaptureForEndedConversation({ releaseStandby });
   }
   if (peerId && notifyServer) {
-    const query = new URLSearchParams({ pc_id: peerId, client_id: offerClientId });
+    const query = new URLSearchParams({ pc_id: peerId, client_id: offerClientId, ended: false });
     for (const turnId of unacknowledgedCompletedTurnIds()) {
       query.append("pending_turn", turnId);
     }
@@ -2428,71 +2488,40 @@ const pendingDurableAudioTurns = new Map();
 // copy restored later is a second copy, whatever the transcript shows by then.
 const serverHeldAudioTurns = new Set();
 // The first render's wall clock of each turn the server accepted and nobody has
-// seen resolved yet, kept with the outbox once the recording is let go: its 30 s
-// promise outlives the PCM (AC-5), a reload included (Sol review of 613a662, #5).
+// seen resolved yet, kept with the outbox once the recording is let go: how long its
+// owner has waited outlives the PCM, a reload included (Sol review of 613a662, #5).
 const acceptedAudioTurnFirstRenders = new Map();
-// The turn machine is intentionally presentation-only and has no turn id. Keep
-// the id for its retryable audio failure so late proof cannot reset a newer turn.
-let failedAudioTurnId = null;
-// Longer than the reconnect budget the flush kicks, so the failure copy only
-// appears once recovery has genuinely lost, not while it is still trying.
+// When a message still without a connection says so in its words (Debug notices).
 const AUDIO_TURN_DELIVERY_BUDGET_MS = 15000;
 /* How long a sent turn waits for the server to confirm it, before going again.
  *
- * This used to alias the delivery budget above, on the grounds that reusing a
- * number adds no new SLA. It does not answer the same question, though. The
- * delivery budget is sized against the reconnect it kicks, so it must be long
- * enough for recovery to lose honestly; this one runs on an open channel that has
- * already carried the turn, and its only job is to notice silence early enough
- * that the retries it governs still fit somewhere.
- *
- * It is squeezed from both sides. Above it sits the resolution budget below: the
- * last automatic attempt lands at RESENDS * this, and that attempt's own deadline
- * expires at (RESENDS + 1) * this, which is when the schedule gives up and says
- * so — that has to happen inside AC-5's promise, with room for the settlement to
- * paint. Below it sits the server's own no-progress backstop
- * (`_TURN_NO_PROGRESS_S`, 8s): the server speaks for a turn nothing is happening
- * to, and it should get to do that before the phone spends the recording again.
- *
- * 10s with one resend puts the attempts at 0s and 10s and the giving-up at 20s,
- * which satisfies both. Aliasing this to the delivery budget put the giving-up at
- * 45s, so the resolution budget preempted the whole schedule and the second
- * resend and the bound below were both unreachable — the constants described
- * retries that could not happen.
- *
- * When changing either number, keep (RESENDS + 1) * this under
- * AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS and this above the server's backstop.
+ * It runs on an open channel that has already carried the turn. Below it sits the
+ * server's own no-progress backstop (`_TURN_NO_PROGRESS_S`, 8s): the server speaks
+ * for a turn nothing is happening to, and it should get to do that before the phone
+ * spends the recording again. After the first, each wait is AUDIO_TURN_RETRY_MS.
  */
 const AUDIO_TURN_ACK_DEADLINE_MS = 10000;
-const AUDIO_TURN_MAX_ACK_RESENDS_PER_CHANNEL = 1;
-/* The outermost bound on a pending bubble, and the one AC-5 is about.
+const AUDIO_TURN_RETRY_MS = 20000;
+/* How long a message waits on its channel before the app takes another way with it:
+ * sends it again, or with no channel keeps it. Armed by the
+ * thing that draws the waiting bubble, `ensurePendingAudioTurnBubble`, so no
+ * delivery path can leave one waiting with nothing behind it.
  *
- * Every other timer here is about a particular way delivery can go wrong, and
- * each of them can be missed: a rehydrated turn has no channel to time out on, a
- * resend budget can run out with nothing left to try, a connection can simply
- * never be asked for because the page just loaded and nobody pressed anything.
- * A bubble that says "sending…" while none of those timers is running is a
- * promise with nothing behind it, and it stays on screen until the tab closes.
- *
- * So the promise gets its own deadline, armed by the thing that makes it —
- * `ensurePendingAudioTurnBubble` — rather than by any one delivery path. Whatever
- * the app failed to do for this turn, by the time this fires it says so. 25s
- * leaves the settlement and its repaint inside AC-5's self-owned 30s.
+ * What the owner reads meanwhile is dots. Words and a button come only when the app
+ * gives up on it (`Reconnect.gaveUp`); while the connection itself is being repaired
+ * they are the banner's to say, never the message's.
  */
 const AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS = 25000;
 const VOICE_PROCESSING_NOTICE_MS = 6000;
-// Leaves one second for the retryable repaint inside AC-5's 30-second bound.
 const DURABLE_VOICE_STATUS_TIMEOUT_MS = 4000;
-const DURABLE_VOICE_ACCEPTANCE_DEADLINE_MS = 30000;
-const DURABLE_VOICE_RECOVERY_HORIZON_MS = 120000;
 const DURABLE_VOICE_RECONCILE_INTERVAL_MS = 2000;
+const DURABLE_VOICE_RECONCILE_MAX_MS = 15000;
 
-/* AC-5's clock is the turn's, not any one path's (spec C2 R33.3).
+/* A message's clock is the turn's, not any one path's (spec C2 R33.3).
  *
  * It starts when the turn's pending state is first drawn, and nothing that happens
  * to the turn afterwards starts it again: not its acceptance, not a reconnect that
- * resends it, not the server's recovery of it, not a repaint on coming back. Each
- * deadline above is measured from that one instant, so the budgets never add up.
+ * resends it, not the server's recovery of it, not a repaint on coming back.
  * Only the owner asking again starts a new one: a retry is a new promise.
  */
 function pendingAgeMs(pendingSince) {
@@ -3080,7 +3109,7 @@ function showAudioTurnCaptureFailedNotice(key = "voiceCaptureFailed") {
 }
 
 function ensureAudioTurnAdmissionNotice() {
-  if (audioTurnOutboxHydrationState === "failed") {
+  if (audioTurnOutboxHydrationState === "failed" && audioTurnStorageTold) {
     audioTurnStorageFullBubble?.remove();
     audioTurnStorageFullBubble = null;
     showAudioTurnRecoveryUnavailableNotice();
@@ -3226,7 +3255,6 @@ function sendUnsentAudioTurnDraft(turnId) {
     resolutionTimer: null,
     undelivered: false,
     ackChannel: null,
-    ackResends: 0,
     // Sent now, so the outbox's own age bound runs from now: what it holds is a
     // turn awaiting delivery, and it has been awaiting it since this moment.
     createdAt: Date.now(),
@@ -3292,7 +3320,6 @@ function queueManualAudioTurn(record, attempt, { protectedDraft = false } = {}) 
     resolutionTimer: null,
     undelivered: false,
     ackChannel: null,
-    ackResends: 0,
     createdAt: attempt.created_at,
     createdOrder: attempt.created_order,
     manualReplay: true,
@@ -3440,11 +3467,9 @@ function applyKeptAudioTurnFirstRenders() {
     if (!pending || pending.status || pending.pendingSince == null) continue;
     if (kept >= pending.pendingSince) continue;
     pending.pendingSince = kept;
-    if (pending.statusTimer === null && pending.deadlineTimer === null) continue;
+    if (pending.statusTimer === null) continue;
     clearTimeout(pending.statusTimer);
-    clearTimeout(pending.deadlineTimer);
     pending.statusTimer = null;
-    pending.deadlineTimer = null;
     scheduleDurableVoiceResolution(turnId, pending);
   }
 }
@@ -3587,7 +3612,6 @@ async function rehydrateAudioTurnOutbox() {
       resolutionTimer: null,
       undelivered: false,
       ackChannel: null,
-      ackResends: 0,
       createdAt: record.created_at,
       createdOrder: record.created_order,
       pendingSince: pendingSinceFromWall(record.pending_since),
@@ -3607,6 +3631,9 @@ async function rehydrateAudioTurnOutbox() {
 }
 
 let audioTurnOutboxHydrationState = "pending";
+// A device store that did not open is opened again; its owner is told once that keeps failing.
+const audioTurnStoragePatience = Reconnect.patience(Reconnect.MESSAGE_DELAYS_MS);
+let audioTurnStorageTold = false;
 let audioTurnOutboxHydration = hydrateAudioTurnOutbox();
 
 VoiceStorage.attach({
@@ -3623,11 +3650,19 @@ function hydrateAudioTurnOutbox() {
   return rehydrateAudioTurnOutbox().then(
     () => {
       audioTurnOutboxHydrationState = "ready";
+      audioTurnStoragePatience.stop();
+      audioTurnStorageTold = false;
       return true;
     },
     (error) => {
       audioTurnOutboxHydrationState = "failed";
       warnAudioTurnStorage(error);
+      if (audioTurnStoragePatience.failed(() => {
+        void openScopedAudioTurnStorage(adoptLateAudioTurnStorage).then(adoptLateAudioTurnStorage);
+      })) {
+        audioTurnStorageTold = true;
+        ensureAudioTurnAdmissionNotice();
+      }
       return false;
     },
   );
@@ -5067,7 +5102,6 @@ async function startAudioTurnCapture(mode, policyLease = micInputPolicyLease) {
     resolutionTimer: null,
     undelivered: false,
     ackChannel: null,
-    ackResends: 0,
     createdAt: Date.now(),
     createdOrder: performance.timeOrigin + performance.now(),
   });
@@ -5330,14 +5364,6 @@ function holdPendingAudioTurn(turnId, needsConnection, { persist = true } = {}) 
       audioTurnOutbox.get(turnId) !== entry
       || !queuedAudioTurns.some((message) => message.turn_id === turnId)
     ) return;
-    // The reconnect this flush kicked tears the old peer down, and that
-    // teardown resets the turn machine — but the queue still holds the turn,
-    // so it is still in flight, and saying so is what lets the failure land.
-    Turn.send();
-    Turn.report(Turn.STATES.FAILED, "not_delivered");
-    // Only now, when delivery has genuinely stalled past its budget, does the
-    // bubble drop the reassuring "sending…" for the honest "waiting for the
-    // connection" — the one state AC-1 forbids for a press that just beat warm.
     if (entry.pendingBubble?.isConnected) {
       entry.pendingBubble.textContent = I18n.t("voiceMessageWaiting");
     }
@@ -5356,40 +5382,78 @@ function ensurePendingAudioTurnBubble(entry) {
     return;
   }
   startPendingClock(entry);
-  // A promise already past its budget, as a turn restored after a reload can be,
-  // is not made again: the turn is drawn as the retryable note it settled into.
-  if (pendingAgeMs(entry.pendingSince) >= AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS) {
-    settleUndeliveredAudioTurn(entry.turnId);
-    return;
-  }
-  // The turn is captured and buffered; a connection is open or on its way (the
-  // flush kicks one), so it is being sent, not stranded. Say exactly that. The
-  // alarming "waiting for the connection" wording is reserved for a delivery
-  // that has genuinely stalled past its budget (see the deliveryTimer below) —
-  // a press that merely landed before the connection warmed is not that.
   const bubble = addMessage("user", I18n.t("voiceMessageSending"), null);
   bubble.dataset.voicePending = "true";
   entry.pendingBubble = bubble;
-  armAudioTurnResolutionBudget(entry);
+  armAudioTurnRetry(entry);
 }
 
-/* The promise this bubble makes, given a deadline it cannot outlive.
- *
- * Armed from the one place a pending bubble is made, so no delivery path can
- * forget it and no new one can be added without it. Idempotent, because the
- * callers above re-render bubbles freely and a re-render is not a fresh promise:
- * the budget runs from when the turn started waiting (`pendingSince`), not from
- * when the transcript last repainted or a channel last opened.
+/* A waiting message is looked at again AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS
+ * after it was first drawn, and every AUDIO_TURN_RETRY_MS after that. Idempotent,
+ * because the callers above re-render bubbles freely.
  */
-function armAudioTurnResolutionBudget(entry) {
+function armAudioTurnRetry(
+  entry, wait = Math.max(0, AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS - pendingAgeMs(entry.pendingSince)),
+) {
   if (entry.resolutionTimer !== null) return;
-  const remaining = AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS
-    - pendingAgeMs(entry.pendingSince);
-  entry.resolutionTimer = setTimeout(() => {
+  const look = () => {
     entry.resolutionTimer = null;
     if (audioTurnOutbox.get(entry.turnId) !== entry) return;
-    settleUndeliveredAudioTurn(entry.turnId);
-  }, Math.max(0, remaining));
+    // Sent and inside its ack deadline: that deadline is the one looking.
+    if (entry.ackTimer !== null) entry.resolutionTimer = setTimeout(look, AUDIO_TURN_RETRY_MS);
+    else tryAudioTurnAgain(entry);
+  };
+  entry.resolutionTimer = setTimeout(look, wait);
+}
+
+/* Everything the app can do for a message nobody confirmed, one thing at a time. On an
+ * open channel it goes again; a connection silent about it
+ * twice is replaced, soon and once more when the server had the time to repair itself. When
+ * that one is silent too, or the server still refuses it by then, nothing is left and the
+ * owner is told; of a connection being repaired the banner speaks. A message told of is
+ * still tried, less often. */
+function tryAudioTurnAgain(entry) {
+  const told = entry.undelivered;
+  if (told && entry.resolutionTimer !== null) return;
+  if (!told && !Reconnect.recovering) {
+    const silent = isActiveChannel() && entry.triedOn === channel && !entry.refused;
+    const connectedAt = performance.now() - (Date.now() - peerConnectedAt.get(pc));
+    if (Reconnect.gaveUp((silent ? connectedAt : entry.triedAt) - entry.pendingSince)) {
+      settleUndeliveredAudioTurn(entry.turnId);
+      return;
+    }
+    if (silent
+        && (!(connectedAt > entry.pendingSince) || Reconnect.gaveUp(pendingAgeMs(entry.pendingSince)))) {
+      armAudioTurnRetry(entry, AUDIO_TURN_RETRY_MS);
+      replaceConnection();
+      return;
+    }
+  }
+  entry.tries = (entry.tries ?? 0) + 1;
+  entry.triedOn = channel;
+  entry.triedAt = performance.now();
+  entry.refused = false;
+  armAudioTurnRetry(entry, told
+    ? Reconnect.delayAfter(entry.tries, Reconnect.TOLD_DELAYS_MS) : AUDIO_TURN_RETRY_MS);
+  sendAudioTurnAgain(entry);
+}
+
+function sendAudioTurnAgain(entry) {
+  const { turnId } = entry;
+  if (isActiveChannel() && !queuedAudioTurns.some((message) => message.turn_id === turnId)) {
+    queuedAudioTurns.push(...entry.messages);
+    flushQueuedAudioTurns();
+  }
+}
+
+// The server would not have this one now: it is starting, its storage is busy, or only a
+// part arrived. The page holds all of it, so it goes again by itself, soon and then less often.
+function sendAudioTurnLater(turnId) {
+  const entry = audioTurnOutbox.get(turnId);
+  if (!entry || entry.undelivered) return;
+  entry.refused = true;
+  clearAudioTurnResolutionBudget(entry);
+  armAudioTurnRetry(entry, Reconnect.delayAfter(entry.tries ?? 0, Reconnect.MESSAGE_DELAYS_MS));
 }
 
 function clearAudioTurnResolutionBudget(entry) {
@@ -5404,9 +5468,8 @@ function clearAudioTurnResolutionBudget(entry) {
  * recording and nothing about it needs redoing. The audio stays in the outbox
  * and stays persisted, so the next channel to open carries it like any other
  * unacked turn, and the owner can ask for that channel now with the button in
- * the bubble. That is the "retryable" half of AC-5's retryable error, and it is
- * the reason this is a different settlement from `settleRejectedAudioTurn`
- * rather than a call into it.
+ * the bubble. That is the reason this is a different settlement from
+ * `settleRejectedAudioTurn` rather than a call into it.
  *
  * Two notes, because there are two truths to tell. A turn the server never
  * received did not reach me; one it received and never acknowledged did, and
@@ -5420,17 +5483,14 @@ function settleUndeliveredAudioTurn(turnId) {
   entry.undelivered = true;
   entry.pendingBubble?.remove();
   entry.pendingBubble = drawUndeliveredAudioTurn(entry);
-  // The dock's own failure state carries the halo and the retry the owner
-  // reaches for without reading; the bubble carries which message it was about.
-  const previousTurnState = Turn.state;
-  Turn.report(Turn.STATES.FAILED, entry.received ? "reply_unavailable" : "not_delivered");
-  if (previousTurnState !== Turn.STATES.FAILED && Turn.state === Turn.STATES.FAILED) {
-    failedAudioTurnId = turnId;
-  }
+  entry.tries = 0;
+  armAudioTurnRetry(entry, Reconnect.delayAfter(0, Reconnect.TOLD_DELAYS_MS));
+  // The bubble says it and carries the one button; the dock stops waiting.
+  const { SENDING, RECEIVED, TRANSCRIBING, ANSWERING } = Turn.STATES;
+  if ([SENDING, RECEIVED, TRANSCRIBING, ANSWERING].includes(Turn.state)) Turn.reset();
   // `failed` is the terminal outcome the boundary already accepts for this
-  // event; whether the server had heard the turn is carried by the turn
-  // machine's reason and the bubble's own copy, and inventing a field for it
-  // here would be refused at the schema.
+  // event; inventing a field for whether the server had heard the turn would be
+  // refused at the schema.
   telemetry.enqueue({ name: "audio_turn_undelivered", outcome: "failed" });
 }
 
@@ -5493,14 +5553,20 @@ async function discardUndeliveredAudioTurn(turnId) {
 function retryUndeliveredAudioTurn(turnId) {
   const entry = audioTurnOutbox.get(turnId);
   if (!entry) return;
-  entry.undelivered = false;
-  entry.pendingBubble?.remove();
-  entry.pendingBubble = null;
+  waitForAudioTurnAgain(entry);
   entry.pendingSince = null;
   entry.pendingSinceWallMs = null;
-  clearAudioTurnFailure(turnId);
   // Persisted again: the retry is a new promise, which a reload must keep.
   holdPendingAudioTurn(turnId, true);
+}
+
+// Back to dots: the turn is on its way again.
+function waitForAudioTurnAgain(entry) {
+  entry.undelivered = false;
+  entry.tries = 0;
+  entry.triedOn = null;
+  entry.pendingBubble?.remove();
+  entry.pendingBubble = null;
 }
 
 // The server has this turn whole. Stop the countdown that would send it all
@@ -5512,7 +5578,7 @@ function noteAudioTurnReceived(turnId) {
   if (!entry) return;
   clearAudioTurnAckDeadline(entry);
   entry.received = true;
-  if (entry.pendingBubble?.isConnected) {
+  if (entry.pendingBubble?.isConnected && !entry.undelivered) {
     entry.pendingBubble.textContent = I18n.t("voiceMessageHeard");
   }
 }
@@ -5596,15 +5662,6 @@ function persistCompletedAudioTurnRecovery(record) {
   ));
 }
 
-function clearAudioTurnFailure(turnId) {
-  if (failedAudioTurnId !== turnId) return;
-  failedAudioTurnId = null;
-  if (
-    Turn.state === Turn.STATES.FAILED
-    && (Turn.reason === "not_delivered" || Turn.reason === "reply_unavailable")
-  ) Turn.reset();
-}
-
 function retireIneligibleAudioTurns() {
   const candidates = [...audioTurnOutbox.values()].filter((entry) => (
     !entry.manualReplay && entry.messages.at(-1)?.phase === "end"
@@ -5649,7 +5706,6 @@ function discardAudioTurn(
   removeQueuedAudioTurn(turnId);
   if (persist) deletePersistedAudioTurn(turnId, firstRender);
   clearAudioTurnStorageFullNotice();
-  clearAudioTurnFailure(turnId);
 }
 
 // Only durable acceptance settles the owner-visible promise and releases PCM.
@@ -5672,48 +5728,28 @@ function settleDurablyAcceptedAudioTurn(turnId, sessionId) {
       && entry.ownershipToken === conversationOwnershipToken
     ) setOpenSession(sessionId);
     const bubble = entry.pendingBubble;
-    // The promise this turn made when it was first drawn, not a fresh one: the
-    // server holding it now does not give its owner another thirty seconds.
     const pending = {
       bubble,
-      sessionId: sessionId || null,
+      sessionId: sessionId || openSessionId,
       statusTimer: null,
-      deadlineTimer: null,
       pendingSince: entry.pendingSince ?? performance.now(),
     };
     if (bubble) {
       delete bubble.dataset.voiceUndelivered;
       delete bubble.dataset.voiceUnheard;
-      if (!durableVoiceDeadlinePassed(pending)) {
-        bubble.textContent = I18n.t("voiceMessageTranscribing");
-        bubble.dataset.voicePending = "true";
-        bubble.dataset.voiceTranscribing = "true";
-      }
+      bubble.textContent = I18n.t("voiceMessageTranscribing");
+      bubble.dataset.voicePending = "true";
+      bubble.dataset.voiceTranscribing = "true";
     }
     pendingDurableAudioTurns.set(turnId, pending);
     scheduleDurableVoiceResolution(turnId, pending);
     entry.pendingBubble = null;
   }
-  // Released, its recording; kept, the instant its promise began (AC-5).
+  // Released, its recording; kept, the instant its owner began to wait.
   discardAudioTurn(turnId, { preservePendingBubble: true, keepFirstRender: true });
 }
 
 
-function durableVoiceDeadlinePassed(pending) {
-  return pendingAgeMs(pending.pendingSince) >= DURABLE_VOICE_ACCEPTANCE_DEADLINE_MS;
-}
-
-// The horizon bounds a search the server has stopped vouching for, not the age
-// of a turn it still reports working on: each such status reply restarts it, and
-// history that says so (a return, however late) is owed one read of its own.
-function durableVoiceRecoveryOver(pending) {
-  if (pending.pendingSince == null) return true;
-  if (pending.statusReadOwed) return false;
-  const vouchedSince = Math.max(pending.pendingSince, pending.processingReportedAt ?? -Infinity);
-  return pendingAgeMs(vouchedSince) >= DURABLE_VOICE_RECOVERY_HORIZON_MS;
-}
-
-// Retryable ends the placeholder's promise, not the search for accepted words.
 // The open session and each read's view generation fence it (the pending map
 // only against a replaced entry): leaving pauses it, reopening resumes it.
 function scheduleDurableVoiceReconciliation(turnId, pending) {
@@ -5721,31 +5757,35 @@ function scheduleDurableVoiceReconciliation(turnId, pending) {
     pendingDurableAudioTurns.get(turnId) !== pending
     || pending.status || pending.statusReading || pending.statusTimer !== null
     || !pending.sessionId || pending.sessionId !== openSessionId
-    || durableVoiceRecoveryOver(pending)
   ) return;
   pending.statusTimer = setTimeout(() => {
     pending.statusTimer = null;
     if (
       pendingDurableAudioTurns.get(turnId) !== pending || pending.status
       || pending.sessionId !== openSessionId
-      || durableVoiceRecoveryOver(pending)
     ) return;
     void refreshDurableVoiceStatus(turnId);
-  }, DURABLE_VOICE_RECONCILE_INTERVAL_MS);
+  }, Math.min(DURABLE_VOICE_RECONCILE_MAX_MS, DURABLE_VOICE_RECONCILE_INTERVAL_MS * 2 ** (pending.misses ?? 0)));
 }
 
 /* Asks the server where an accepted turn stands, and shows what it says.
  *
- * While it asks, the bubble says the turn is still being worked on, but only
- * inside the turn's promise or when the owner asked (`requested`, the retry): a
- * status check of its own accord after the deadline (a return to the app, a
- * reconnect's history) never takes back the retryable state that ended it.
+ * While it asks, the bubble says the turn is still being worked on, unless its owner
+ * was already told otherwise: only their own retry (`requested`), or the server saying
+ * that it is working on it, takes that back.
  */
 async function refreshDurableVoiceStatus(turnId, { requested = false } = {}) {
   const pending = pendingDurableAudioTurns.get(turnId);
   if (!pending || pending.status || pending.statusReading) return;
-  if (!pending?.sessionId) {
-    markDurableVoiceRetryable(turnId);
+  if (pending.bubble?.isConnected) pending.sessionId ??= openSessionId;
+  if (!pending.sessionId) {
+    // Nothing says yet which conversation it opened, so there is nobody to ask.
+    pending.readAt = performance.now();
+    noteDurableVoiceMiss(turnId, pending);
+    pending.statusTimer = setTimeout(() => {
+      pending.statusTimer = null;
+      void refreshDurableVoiceStatus(turnId);
+    }, DURABLE_VOICE_RECONCILE_MAX_MS);
     return;
   }
   const requestedSessionId = pending.sessionId;
@@ -5753,13 +5793,17 @@ async function refreshDurableVoiceStatus(turnId, { requested = false } = {}) {
   // Recovery can read the status before the notice is drawn.
   durableVoiceStatusReads.add(turnId);
   pending.statusReading = true;
-  pending.statusReadOwed = false;
+  pending.readAt = performance.now();
+  if (requested) {
+    pending.misses = 0;
+    pending.toldAt = null;
+    pending.processingReportedAt = pending.readAt;
+  }
   clearTimeout(pending.statusTimer);
   pending.statusTimer = null;
   if (
     pending.bubble?.isConnected
-    && (requested || (!voiceReplyShown(turnId)
-      && !pending.bubble.dataset.voiceRetryable && !durableVoiceDeadlinePassed(pending)))
+    && (requested || (!voiceReplyShown(turnId) && !pending.bubble.dataset.voiceRetryable))
   ) {
     pending.bubble.textContent = I18n.t("voiceMessageStillProcessing");
     delete pending.bubble.dataset.voiceRetryable;
@@ -5777,10 +5821,7 @@ async function refreshDurableVoiceStatus(turnId, { requested = false } = {}) {
   });
   try {
     const detail = await Promise.race([
-      readConversationChanges(pending.sessionId, {
-        signal: controller.signal,
-        intakes: [turnId],
-      }),
+      readConversationChanges(pending.sessionId, { signal: controller.signal, intakes: [turnId] }),
       timeout,
     ]);
     if (
@@ -5804,17 +5845,16 @@ async function refreshDurableVoiceStatus(turnId, { requested = false } = {}) {
       (turn) => !inProgress || turn?.role !== "assistant" || spokenTurnAudio(turn),
     ));
     reconcileDurableVoiceIntakeHistory(detail.voice_intakes || []);
-    // Still being worked on inside its budget: its answer is still coming.
-    if (pendingDurableAudioTurns.has(turnId)
-      && (!processing || pendingAgeMs(pending.pendingSince) >= AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS)
-    ) markDurableVoiceRetryable(turnId);
+    // Still being worked on: its answer is still coming, however long it takes.
+    if (processing) waitForDurableVoiceAgain(turnId, pending);
+    else if (pendingDurableAudioTurns.get(turnId) === pending) noteDurableVoiceMiss(turnId, pending);
   } catch (_) {
     if (
       conversationViewGeneration === requestedViewGeneration
       && openSessionId === requestedOpenSessionId
       && openSessionId === requestedSessionId
       && pendingDurableAudioTurns.get(turnId) === pending
-    ) markDurableVoiceRetryable(turnId);
+    ) noteDurableVoiceMiss(turnId, pending);
   } finally {
     clearTimeout(timeoutId);
     pending.statusReading = false;
@@ -5873,6 +5913,7 @@ function watchDurableVoiceReply(turnId, sessionId, pendingSince) {
   if (!notice) {
     notice = { sessionId, pendingSince, timer: null, shown: false, node: null };
     durableVoiceNotices.set(turnId, notice);
+    readForReplyWithoutChannel(turnId, sessionId, notice);
   }
   notice.pendingSince = pendingSince;
   if (notice.shown) return;
@@ -5909,42 +5950,32 @@ function durableVoiceHeldSince(acceptedAt, serverAgeMs) {
   return heldFor == null ? null : performance.now() - heldFor;
 }
 
-/* The two deadlines of an accepted turn, from its own clock (`pendingSince`).
+/* When an accepted turn is first asked after, from its own clock (`pendingSince`).
  *
  * A turn this page drew carries its first render's instant, a reload's restored
  * turn included. History also says how long the server has held it, and the turn
  * keeps the EARLIER of the two, taken once and kept; one this page never drew (a
- * reload's server-held turn, another device's) has only the server's. Past the
- * deadline already, it is drawn retryable at once, never as a placeholder.
+ * reload's server-held turn, another device's) has only the server's.
  */
 function scheduleDurableVoiceResolution(
   turnId, pending, acceptedAt = null, serverAgeMs = null,
 ) {
-  if (pending.statusTimer !== null || pending.deadlineTimer !== null || pending.status) {
-    return;
-  }
+  if (pending.statusTimer !== null || pending.status) return;
   const heldSince = durableVoiceHeldSince(acceptedAt, serverAgeMs);
   if (pending.pendingSince == null) {
     pending.pendingSince = heldSince ?? performance.now();
   } else if (heldSince != null) {
     pending.pendingSince = Math.min(pending.pendingSince, heldSince);
   }
-  if (durableVoiceDeadlinePassed(pending)) {
-    markDurableVoiceRetryable(turnId);
-    return;
-  }
   const elapsed = pendingAgeMs(pending.pendingSince);
   watchDurableVoiceReply(turnId, pending.sessionId, pending.pendingSince);
+  // The read under way arranges the next one when it ends.
+  if (pending.statusReading) return;
   const delay = Math.max(0, AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS - elapsed);
-  const deadlineDelay = Math.max(0, DURABLE_VOICE_ACCEPTANCE_DEADLINE_MS - elapsed);
   pending.statusTimer = setTimeout(() => {
     pending.statusTimer = null;
     void refreshDurableVoiceStatus(turnId);
   }, delay);
-  pending.deadlineTimer = setTimeout(() => {
-    pending.deadlineTimer = null;
-    markDurableVoiceRetryable(turnId);
-  }, deadlineDelay);
 }
 
 
@@ -5962,7 +5993,6 @@ function settleDurableAudioOutcome(turnId, sessionId, status) {
     }
     if (pending) {
       clearTimeout(pending.statusTimer);
-      clearTimeout(pending.deadlineTimer);
       pending.bubble?.remove();
       pendingDurableAudioTurns.delete(turnId);
     }
@@ -5985,9 +6015,7 @@ function settleDurableAudioOutcome(turnId, sessionId, status) {
   }
   if (pending) {
     clearTimeout(pending.statusTimer);
-    clearTimeout(pending.deadlineTimer);
     pending.status = status;
-    clearAudioTurnFailure(turnId);
     return;
   }
   if (entry) {
@@ -5998,7 +6026,7 @@ function settleDurableAudioOutcome(turnId, sessionId, status) {
     if (bubble) {
       pendingDurableAudioTurns.set(turnId, {
         bubble, sessionId: sessionId || null,
-        statusTimer: null, deadlineTimer: null, status,
+        statusTimer: null, status,
       });
     }
   }
@@ -6017,10 +6045,14 @@ function settleDurableAudioOutcome(turnId, sessionId, status) {
 const AUDIO_TURN_REFUSAL_NOTES = {
   too_long: "voiceMessageTooLong",
   unsupported_rate: "voiceMessageUnsupportedRate",
-  incomplete: "voiceMessageIncomplete",
 };
 
 function settleRejectedAudioTurn(turnId, reason) {
+  if (reason === "incomplete" && audioTurnOutbox.has(turnId)) {
+    noteAudioTurnReceived(turnId);
+    sendAudioTurnLater(turnId);
+    return;
+  }
   const entry = audioTurnOutbox.get(turnId);
   settleAudioTurnAcknowledgementWaiter(entry, true);
   if (entry?.pendingBubble?.isConnected) {
@@ -6041,7 +6073,6 @@ function armAudioTurnAckDeadline(turnId, sentChannel) {
   if (entry.ackChannel !== sentChannel) {
     clearAudioTurnAckDeadline(entry);
     entry.ackChannel = sentChannel;
-    entry.ackResends = 0;
   }
   clearAudioTurnAckDeadline(entry);
   const timer = setTimeout(() => {
@@ -6053,18 +6084,9 @@ function armAudioTurnAckDeadline(turnId, sentChannel) {
       || channel !== sentChannel
       || sentChannel.readyState !== "open"
     ) return;
-    if (entry.ackResends >= AUDIO_TURN_MAX_ACK_RESENDS_PER_CHANNEL) {
-      // Out of resends on a channel that is still open: sending it again
-      // is not a plan. This used to return here and leave the bubble promising
-      // over a connection that was demonstrably not going to answer for it.
-      settleUndeliveredAudioTurn(turnId);
-      return;
-    }
-    entry.ackResends += 1;
     telemetry.enqueue({ name: "audio_turn_undelivered", outcome: "timeout" });
-    for (const message of entry.messages) queuedAudioTurns.push(message);
-    flushQueuedAudioTurns();
-  }, AUDIO_TURN_ACK_DEADLINE_MS);
+    tryAudioTurnAgain(entry);
+  }, entry.tries ? AUDIO_TURN_RETRY_MS : AUDIO_TURN_ACK_DEADLINE_MS);
   entry.ackTimer = timer;
 }
 
@@ -6093,32 +6115,19 @@ function requeueOutboxForNewChannel() {
   retireIneligibleAudioTurns();
   queuedAudioTurns.length = 0;
   for (const entry of audioTurnOutbox.values()) {
+    // A channel is exactly what a turn that had given up was missing.
+    if (entry.undelivered) waitForAudioTurnAgain(entry);
     clearAudioTurnTimers(entry);
     entry.ackChannel = null;
-    entry.ackResends = 0;
     // Whoever had this turn had it over a connection that is gone. The bubble
     // goes back to saying the message is on its way, because it is — a new
     // channel just opened and the turn is being resent over it.
     entry.received = false;
-    // Every turn goes again, one that had given up included: a channel is exactly
-    // what it was missing. Its bubble keeps the promise it made when first drawn
-    // (R33): inside that promise it goes back to waiting, for what is left of the
-    // budget; past it, the retryable note stays, since a reconnect is not the
-    // owner asking again, and the turn's words replace it if they come.
-    const promised = pendingAgeMs(entry.pendingSince)
-      < AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS;
-    if (entry.undelivered && promised) {
-      entry.undelivered = false;
-      entry.pendingBubble?.remove();
-      entry.pendingBubble = null;
-    }
     ensurePendingAudioTurnBubble(entry);
-    if (!entry.undelivered) {
-      if (entry.pendingBubble?.isConnected) {
-        entry.pendingBubble.textContent = I18n.t("voiceMessageSending");
-      }
-      armAudioTurnResolutionBudget(entry);
+    if (entry.pendingBubble?.isConnected) {
+      entry.pendingBubble.textContent = I18n.t("voiceMessageSending");
     }
+    armAudioTurnRetry(entry);
     for (const message of entry.messages) queuedAudioTurns.push(message);
   }
 }
@@ -6188,7 +6197,7 @@ function flushQueuedAudioTurns() {
   }
 }
 
-function disconnectVoice() {
+function disconnectVoice({ ended = false } = {}) {
   cancelVoiceMicrophoneRequest();
   cancelConnectionAttempt();
   const peerId = peerConnectionId;
@@ -6199,12 +6208,14 @@ function disconnectVoice() {
   if (disconnectAttempt?.peerId === peerId) return disconnectAttempt.promise;
   if (pc) intentionalConnections.add(pc);
   freezeCaptureForHangUp();
+  const endedSessionId = openSessionId;
   const attempt = { peerId, promise: null };
   // A turn still stopping is a completed message whose `end` is not queued yet:
   // the hang-up waits for it, so it is on the wire and named before the server
   // retires the peer.
   attempt.promise = whenStopsAnswered().then(() => {
-    const query = new URLSearchParams({ pc_id: peerId, client_id: offerClientId });
+    const query = new URLSearchParams({ pc_id: peerId, client_id: offerClientId, ended });
+    if (ended && endedSessionId) query.set("session", endedSessionId);
     for (const turnId of unacknowledgedCompletedTurnIds()) {
       query.append("pending_turn", turnId);
     }
@@ -6315,23 +6326,6 @@ function notifyOwnerLeftServer(ownerPeer, pendingTurnIds = []) {
     method: "POST",
     keepalive: true,
   }).catch(() => {});
-  // Client-seen record of the owner-left attempt, to the test-hop probe server
-  // (:9099, adb-reversed, lives only in the e2e harness). Lets the next T2 run
-  // say from the CLIENT whether the signal was emitted.
-  try {
-    void fetch("http://localhost:9099/", {
-      method: "POST",
-      keepalive: true,
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        name: "owner_left_client",
-        phase: "owner-left",
-        pc: ownerPeer,
-      }),
-    }).catch(() => {});
-  } catch (_) {
-    /* best-effort probe */
-  }
 }
 
 function disconnectConversationForHiddenPage() {
@@ -6406,7 +6400,7 @@ function cleanupConnectionAttempt(connection, dataChannel, answeredPeerId) {
   }
   if (ownsPeerId) {
     setPeerConnection(null);
-    const query = new URLSearchParams({ pc_id: answeredPeerId, client_id: offerClientId });
+    const query = new URLSearchParams({ pc_id: answeredPeerId, client_id: offerClientId, ended: false });
     void fetch(`/api/voice/disconnect?${query}`, {
       method: "POST",
     }).catch(() => {});
@@ -6592,6 +6586,9 @@ function waitForIceGathering(connection, signal) {
 // screen. Saying so while the wait runs is the transport's job; ending it is
 // this one's.
 const OFFER_BUDGET_MS = 10000;
+// The server answers an offer or refuses it within ten seconds (`_ANSWER_WITHIN_S`);
+// the rest is for its word to arrive, so an answer given late is not thrown away.
+const OFFER_ANSWER_BUDGET_MS = 12000;
 const CANDIDATE_POST_CONCURRENCY = 2;
 const CANDIDATE_POST_QUEUE_LIMIT = 32;
 const CANDIDATE_POST_TIMEOUT_MS = 5000;
@@ -6602,17 +6599,14 @@ const DISCONNECT_POST_TIMEOUT_MS = CANDIDATE_POST_TIMEOUT_MS;
 
 // How long a peer that has gone quiet is left alone before it is replaced.
 // Long enough for the things that heal by themselves — a Wi-Fi roam, an ICE
-// consent refresh — and short enough that a real drop is still repaired inside
-// the recovery's own twelve-second budget rather than outliving it.
+// consent refresh — and short enough that a real drop is repaired within seconds.
 const QUIET_PEER_GRACE_MS = 3000;
 
 // How long a data channel may stay closed on a peer that has connected before
 // that peer is the dead shape of 2026-07-24, one that connected and never
 // carried, and a waiting message starts a recovery. A live channel opens tens
 // of milliseconds after its peer (about 50 ms on the production host, 2026-11-24), so this is
-// far past progress. Short enough that the recovery, its first slot and its
-// Reconnect.BUDGET_MS, settles within half a second of the moment
-// AUDIO_TURN_DELIVERY_BUDGET_MS reports a turn held at the connect as undelivered.
+// far past progress.
 const CHANNEL_OPEN_GRACE_MS = 3000;
 const peerConnectedAt = new WeakMap();
 
@@ -6621,9 +6615,6 @@ const peerConnectedAt = new WeakMap();
 // would tear down the peer about to carry, and for a conversation nothing has
 // named yet it would open a second one.
 function connectUnlessChannelIsOpening() {
-  // A message is the owner asking again, as the retry button is: a recovery
-  // that was given up on starts over.
-  if (Reconnect.abandoned) Reconnect.stop();
   const opening = channel;
   if (opening?.readyState === "connecting") {
     const state = pc?.connectionState;
@@ -6639,8 +6630,7 @@ function connectUnlessChannelIsOpening() {
 }
 
 // The grace ran out on a channel still closed. Replacing its peer is a recovery
-// like any other: scheduled, inside the budget, and settled as failed when the
-// replacement does not carry either. A recovery already running owns that.
+// like any other. One already running owns that.
 function recoverUnopenedChannel(opening) {
   if (channel !== opening || opening.readyState !== "connecting") return;
   // The owner is leaving this conversation and its hang-up is on its way.
@@ -6906,7 +6896,7 @@ async function postOffer(url, description, attempt, deadline) {
   const orderedUrl = `${url}${url.includes("?") ? "&" : "?"}${order}`;
   requireCurrentConnectionAttempt(attempt);
   const started = performance.now();
-  const requestDeadline = Math.min(deadline, started + OFFER_BUDGET_MS);
+  const requestDeadline = Math.min(deadline, started + OFFER_ANSWER_BUDGET_MS);
   if (started >= requestDeadline) throw new Error("Offer timed out");
 
   const signal = attempt.controller.signal;
@@ -6959,7 +6949,7 @@ function offerRetryDelay(response, reason) {
   const asked = Number.isFinite(seconds)
     ? seconds * 1000
     : Date.parse(retryAfter) - Date.now();
-  const minimum = reason === "warming" ? WARMING_RETRY_MS : OFFER_RETRY_FALLBACK_MS;
+  const minimum = ["warming", "full"].includes(reason) ? WARMING_RETRY_MS : OFFER_RETRY_FALLBACK_MS;
   return Math.max(minimum, asked || 0) + Math.random() * OFFER_RETRY_JITTER_MS;
 }
 
@@ -6967,7 +6957,8 @@ async function offerRetryReason(response) {
   if (response.status === 429) return "rate_limited";
   if (response.status !== 503) return null;
   try {
-    const reason = (await response.json())?.detail?.reason;
+    const { reason, full } = (await response.json())?.detail ?? {};
+    if (full === true) return "full";
     return reason === "warming" || reason === "busy" ? reason : null;
   } catch {
     return null;
@@ -6990,13 +6981,18 @@ function waitForOfferRetry(delay, signal) {
 }
 
 async function postOfferUntilTheServerIsUp(url, description, attempt, onAttempt) {
-  const deadline = performance.now() + OFFER_RETRY_PATIENCE_MS;
+  let deadline = performance.now() + OFFER_RETRY_PATIENCE_MS;
   let announced = false;
+  const opened = openSessionId;
   for (;;) {
     onAttempt();
     const { response, answer, reason } = await postOffer(url, description, attempt, deadline);
     if (response.ok) return answer;
     if (reason === null) throw new Error(`Offer failed (${response.status})`);
+    // The server is there. Starting or busy, it may still take this offer; with every place
+    // taken it answers what is posted to it, and the wait for a place has no end.
+    if (reason === "full") deadline = performance.now() + OFFER_RETRY_PATIENCE_MS;
+    Reconnect.progress();
     const delay = offerRetryDelay(response, reason);
     const failure = reason === "warming"
       ? "Offer failed (the server is still starting)"
@@ -7011,6 +7007,8 @@ async function postOfferUntilTheServerIsUp(url, description, attempt, onAttempt)
     await waitForOfferRetry(delay, attempt.controller.signal);
     requireCurrentConnectionAttempt(attempt);
     if (performance.now() >= deadline) throw new Error(failure);
+    // A message posted while this waited may have opened a conversation: the next one belongs in it.
+    if (openSessionId && openSessionId !== opened) url = `/api/offer?session=${encodeURIComponent(openSessionId)}`;
   }
 }
 
@@ -7143,6 +7141,7 @@ async function connect(
       if (channelOpened) return;
       if (pc !== connection || channel !== dataChannel) return;
       channelOpened = true;
+      Reconnect.progress();
       telemetry.enqueue({
         name: "data_channel_state",
         outcome: "connected",
@@ -7150,6 +7149,8 @@ async function connect(
           ? undefined : Math.min(600000, performance.now() - offerPostedAt),
       });
       sampleTransportProbe(connection, dataChannel, "healthy");
+      // Nothing is being said on it yet, whatever its sound element reports.
+      window.Companion?.setServerPresence?.("listening");
       Transport.observe({ channel: dataChannel.readyState });
       dataChannel.send(JSON.stringify({
         type: "client_ready",
@@ -7289,12 +7290,8 @@ async function connect(
           settleRejectedAudioTurn(msg.turn_id, msg.reason);
         } else if (msg.status === "retryable") {
           noteAudioTurnReceived(msg.turn_id);
-          settleUndeliveredAudioTurn(msg.turn_id);
-          if (msg.reason === "storage_full") {
-            showAudioTurnStorageFullNotice();
-          } else {
-            showAudioTurnRecoveryUnavailableNotice();
-          }
+          if (msg.reason === "conversation_deleted") settleUndeliveredAudioTurn(msg.turn_id);
+          else sendAudioTurnLater(msg.turn_id);
         }
       }
       if (msg.type === "audio_turn_outcome") applyVoiceIntakeOutcome(msg);
@@ -7329,11 +7326,6 @@ async function connect(
           }
           void startConversation().catch(observeConnectionRejection);
         });
-        // Scheduling marks the transport recovering, which reads as a quiet
-        // retry. This close is the one failure pinned as an outage the owner
-        // sees at once — nothing they say can arrive — so the repair is
-        // arranged and the banner still tells the truth.
-        Transport.observe({ recovering: false });
       }
     };
 
@@ -7359,6 +7351,7 @@ async function connect(
         name: "ice_state",
         outcome: connectionOutcome(connection.iceConnectionState),
       });
+      if (connection === pc) Reconnect.progress();
     };
     connection.onconnectionstatechange = () => {
       const state = connection.connectionState;
@@ -7379,6 +7372,8 @@ async function connect(
           ) {
             connectUnlessChannelIsOpening();
           }
+          // With nothing waiting on it, it is given an attempt's whole silence.
+          else setTimeout(() => recoverUnopenedChannel(dataChannel), Reconnect.STALL_MS);
         }
         startStatsSampling(connection);
         void telemetry.flush();
@@ -7396,6 +7391,7 @@ async function connect(
         telemetry.enqueue({ name: "disconnect", outcome: "error" });
       }
       if (connection !== pc) return;
+      Reconnect.progress();
       // Listening is a promise about the channel, not the peer: a connected
       // peer whose channel never opened can hear nothing, and saying so wore
       // a solid ring over a dead conversation for four field minutes.
@@ -7413,7 +7409,7 @@ async function connect(
       const startOver = () => {
         // A live attempt owns the wire; racing it supersedes a peer that may
         // be about to carry (gate m36). If it truly died, its own failure
-        // path retries within the budget that remains.
+        // path retries.
         if (connectionAttempt) {
           console.info("[recovery] skipped replacement: an attempt is in flight");
           return;
@@ -7427,8 +7423,7 @@ async function connect(
       // again and tears down the answer it was speaking, so a second of silence
       // on the wire was costing a whole reply. So the teardown waits a moment,
       // and only the teardown: the recovery is armed at the drop as it always
-      // was, and the owner is still told inside the same budget rather than
-      // three seconds later.
+      // was.
       const rebuildUnlessItComesBack = () => {
         const quietFor = Date.now() - quietSince;
         if (
@@ -7454,6 +7449,15 @@ async function connect(
         clearTimeout(quietPeerGrace);
         quietPeerGrace = null;
       };
+      if (["failed", "disconnected", "closed"].includes(state)) {
+        if (state !== "disconnected") forgetTheGrace();
+        if (state === "disconnected" && quietSince === 0) quietSince = Date.now();
+        // Arranged before the drop is published: published alone it reads, and is
+        // announced, as a failure nobody is repairing.
+        Reconnect.schedule(
+          state === "disconnected" ? rebuildUnlessItComesBack : startOver,
+        );
+      }
       // Publish the peer and channel atomically before ending recovery.
       // `Reconnect.stop()` clears `recovering`; doing that against stale
       // disconnected facts transiently announces FAILED on a live peer.
@@ -7461,12 +7465,6 @@ async function connect(
       if (state === "connected" && dataChannel.readyState === "open") {
         forgetTheGrace();
         Reconnect.stop();
-      } else if (["failed", "disconnected", "closed"].includes(state)) {
-        if (state !== "disconnected") forgetTheGrace();
-        if (state === "disconnected" && quietSince === 0) quietSince = Date.now();
-        Reconnect.schedule(
-          state === "disconnected" ? rebuildUnlessItComesBack : startOver,
-        );
       }
       if (state === "connected") quietSince = 0;
     };
@@ -7485,7 +7483,10 @@ async function connect(
     if (opts.sessionId) {
       offerQuery.set("session", opts.sessionId);
     } else {
-      if (opts.newSession) offerQuery.set("new_session", "1");
+      if (opts.newSession) {
+        offerQuery.set("new_session", "1");
+        if (conversationLeftForNew) offerQuery.set("left", conversationLeftForNew);
+      }
       // A conversation this offer opens is had with the owner's pick; one it
       // resumes keeps its own, whatever is sent.
       const persona = window.Companion?.pickedPersona?.();
@@ -7503,6 +7504,7 @@ async function connect(
     );
     requireCurrentConnectionAttempt(attempt);
     answeredPeerId = answer.pc_id;
+    if (opts.newSession) conversationLeftForNew = null;
     setPeerConnection(answer.pc_id);
     if (opts.sessionId && answer.session_id !== opts.sessionId) {
       rehomeQueuedMessages(opts.sessionId, answer.session_id || null, answer.pc_id);
@@ -7518,11 +7520,6 @@ async function connect(
     renderOfferTranscript(answer, transcript);
     enterStage(attempt, "remote_description");
     await connection.setRemoteDescription(answer);
-    // The answer is the recovery's first real progress: the refusal stage is
-    // behind it and the ends are negotiating a live peer. Restart the recovery
-    // clock here so its alarm cannot execute this connect (gate m36).
-    Reconnect.progress();
-
     // Flush candidates BEFORE the post-answer abort guard, not after it. The
     // answer is proof the server holds this peer, so wired candidates must be
     // posted even if the attempt is superseded a moment later: the server keeps
@@ -7819,8 +7816,10 @@ function flushQueuedMessages() {
 
 // Trying again is only honest where it can work. A refused permission lives in
 // browser chrome we cannot reach, and a device that is gone does not come back
-// on a timer — retrying either is theatre the owner waits through.
+// on a timer — retrying either is theatre the owner waits through. An offline
+// phone waits for its network (`Reconnect` holds the retry until then).
 const RETRYABLE_CAUSES = new Set([
+  Transport.CAUSES.DEVICE_OFFLINE,
   Transport.CAUSES.SERVER_UNREACHABLE,
   Transport.CAUSES.CALLS_BLOCKED,
 ]);
@@ -8133,6 +8132,7 @@ function startConversation(opts = {}, conversationIntent = null) {
     promise: null,
   };
   connectionAttempt = attempt;
+  Reconnect.started();
   // Immediate feedback: the button yields to the status line right away;
   // it only comes back if the connection attempt fails.
   $("connect").hidden = true;
@@ -8220,6 +8220,11 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       label: `${I18n.t("appLanguage")} · ${I18n.locale().toUpperCase()}`,
       description: I18n.t("appLanguageDesc"),
     },
+    {
+      id: "appearance",
+      label: I18n.t("appearance"),
+      value: I18n.t(window.Appearance.mode === "light" ? "appearanceLight" : "appearanceDark"),
+    },
     ...window.ConversationSettings.rows(I18n.t("menuGroupConversation")),
     { id: "crisis", label: I18n.t("crisisResources") },
     {
@@ -8227,11 +8232,18 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       label: I18n.t("recordingSound"),
       description: I18n.t("recordingSoundDesc"),
     },
+    {
+      id: "companion-animal",
+      label: I18n.t("companionAnimal"),
+      value: I18n.t(window.Companion?.companionAnimal?.() === "dogs" ? "companionDogs" : "companionCats"),
+    },
     ...(window.Companion?.isHolidayWindow?.() ? [{
       id: "seasonal-portraits",
       label: I18n.t("seasonalPortraits"),
       value: I18n.t(window.Companion.seasonalPortraitsEnabled() ? "soundOn" : "soundOff"),
     }] : []),
+    window.TherapyProfile.row("birthday-celebration"),
+    window.TherapyProfile.row("profile"),
   ];
   if (window.AppUpdate?.isAvailable()) {
     options.unshift({
@@ -8278,9 +8290,18 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
   if (choice === "crisis") { await launch("crisis", () => openCrisisResources()); return; }
   if (choice === "language") { await launch("language", openLanguageSheet, { isSubSheet: true }); return; }
   if (choice === "interface") { await launch("interface", openInterfaceLanguageSheet, { isSubSheet: true }); return; }
+  if (choice === "appearance") { await launch("appearance", openAppearanceSheet, { isSubSheet: true }); return; }
   if (choice === "sound") { await launch("sound", openRecordingSoundSheet, { isSubSheet: true }); return; }
+  if (choice === "companion-animal") {
+    await launch("companion-animal", openCompanionAnimalSheet, { isSubSheet: true });
+    return;
+  }
   if (choice === "seasonal-portraits") {
     await launch("seasonal-portraits", openSeasonalPortraitsSheet, { isSubSheet: true });
+    return;
+  }
+  if (window.TherapyProfile.isControl(choice)) {
+    await launch(choice, () => window.TherapyProfile.choose(choice), { isSubSheet: choice !== "profile" });
     return;
   }
   if (window.ConversationSettings.isControl?.(choice)) {
@@ -8366,6 +8387,21 @@ async function openRecordingSoundSheet() {
   return outcome;
 }
 
+async function openCompanionAnimalSheet() {
+  if (!window.Companion?.setCompanionAnimal) return "cancel";
+  const animal = window.Companion.companionAnimal();
+  const { choice, outcome } = await openMoreSubSheet({
+    title: I18n.t("companionAnimal"),
+    options: [
+      { id: "cats", label: I18n.t("companionCats"), selected: animal === "cats" },
+      { id: "dogs", label: I18n.t("companionDogs"), selected: animal === "dogs" },
+    ],
+    cancelLabel: I18n.t("cancel"),
+  });
+  if (outcome === "selected" && choice !== null) window.Companion.setCompanionAnimal(choice);
+  return outcome;
+}
+
 async function openSeasonalPortraitsSheet() {
   if (!window.Companion?.setSeasonalPortraits) return "cancel";
   const on = window.Companion.seasonalPortraitsEnabled();
@@ -8430,6 +8466,20 @@ async function openInterfaceLanguageSheet() {
   return outcome;
 }
 
+async function openAppearanceSheet() {
+  const current = window.Appearance.mode;
+  const { choice, outcome } = await openMoreSubSheet({
+    title: I18n.t("appearance"),
+    options: [
+      { id: "light", label: I18n.t("appearanceLight"), selected: current === "light" },
+      { id: "dark", label: I18n.t("appearanceDark"), selected: current === "dark" },
+    ],
+    cancelLabel: I18n.t("cancel"),
+  });
+  if (outcome === "selected" && choice !== null) window.Appearance.mode = choice;
+  return outcome;
+}
+
 async function endConversation() {
   const sequence = ++conversationSwitchSequence;
   window.Companion?.setConversationSwitching?.(true);
@@ -8440,7 +8490,7 @@ async function endConversation() {
   revokeConversationIntent();
   try {
     if (peerConnectionId) {
-      await disconnectVoice();
+      await disconnectVoice({ ended: true });
     } else if (resumableSessionId) {
       await api(`/api/sessions/${encodeURIComponent(resumableSessionId)}/finalize`, {
         method: "POST",
@@ -8473,13 +8523,13 @@ async function endConversation() {
 // Hang the live peer up, and treat a voice runtime that is away as hung up.
 // It answers 503 for the seconds after a restart and for every rebuild the
 // watchdog does, and in every one of them the peer this is ending went with it
-// — so there is nothing left to end and nothing the owner could act on. Any
-// other refusal is still a refusal and still stops whatever asked for this.
+// — so there is nothing left to end and nothing the owner could act on. So is a server
+// nobody reaches: it lets the peer go by itself. Any other refusal is still a refusal and still stops whatever asked for this.
 async function hangUpTheLivePeer() {
   try {
     await disconnectVoice();
   } catch (error) {
-    if (error.status !== 503) throw error;
+    if (!Reconnect.mayPass(error)) throw error;
   }
 }
 
@@ -8522,6 +8572,7 @@ document.addEventListener("therapy:session-open", (event) => {
   setHistoryVisible(false);
   void runConversationSwitch(() => {
     resumableSessionId = null;
+    conversationLeftForNew = null;
     return readConversation(sessionId);
   }, { targetSessionId: sessionId });
 });
@@ -8530,6 +8581,7 @@ document.addEventListener("therapy:persona-picked", () => {
   void switchConversation({ newSession: true });
 });
 document.addEventListener("therapy:session-new", () => {
+  conversationLeftForNew = openSessionId ?? conversationLeftForNew;
   void switchConversation({ newSession: true });
 });
 document.addEventListener("therapy:session-end-live", () => { void endConversation(); });
@@ -8902,7 +8954,7 @@ function drawGraph(payload) {
     activeType: $("graph-type").value,
     onClearType: () => {
       setTypeFilter("");
-      loadWorkspace().catch((err) => setStatus(`error: ${err.message}`));
+      void loadWorkspace();
     },
     onSelect: (node) => {
       // Scoped to the list: an expanded review queue holds a second copy of
@@ -9194,25 +9246,22 @@ function channelLabel(channel) {
   return I18n.t(`channel_${channel}`);
 }
 
-// The ledger of contacts that actually went out, which the server keeps and the
-// page had been ignoring. Delivered only — an undelivered job is not history —
-// newest first, under the same date headers every other dated list uses. Each
-// carries an honest opened/sent marker: "opened" only where a real signal (a
-// notification tap pinging the server) proves it, "sent" everywhere else. Never
-// a guessed "seen", which would be a lie on the one screen that must not tell one.
+// What reached the person, as the server can prove it: a push service accepted it,
+// the notification was tapped, or its card was on screen. The rest only waited in
+// the app; it is counted below the list and never called sent.
+const REACH_LABELS = { opened: "checkInOpened", sent: "checkInSent", seen: "checkInSeen" };
+
 function renderPastCheckIns(jobs) {
   const root = $("past-check-ins"); root.replaceChildren();
+  const reachedAt = (job) => (job.reach === "seen" ? job.opened_at : job.delivered_at);
   const sent = jobs
-    .filter((job) => job.state === "delivered" && job.delivered_at)
-    .sort((a, b) => Date.parse(b.delivered_at) - Date.parse(a.delivered_at));
-  if (!sent.length) {
-    root.appendChild(textElement("p", I18n.t("noPastCheckIns")));
-    return;
-  }
+    .filter((job) => Object.hasOwn(REACH_LABELS, job.reach))
+    .sort((a, b) => Date.parse(reachedAt(b)) - Date.parse(reachedAt(a)));
+  if (!sent.length) root.appendChild(textElement("p", I18n.t("noPastCheckIns")));
   let previous = "";
   let group = null;
   for (const job of sent) {
-    const key = window.DateGroups.group(job.delivered_at);
+    const key = window.DateGroups.group(reachedAt(job));
     if (key !== previous) {
       previous = key;
       group = document.createElement("section"); group.className = "check-in-group";
@@ -9222,19 +9271,16 @@ function renderPastCheckIns(jobs) {
     const label = channelLabel(job.channel);
     const entry = textElement(
       "div",
-      job.topic ? I18n.t("checkInAbout", { channel: label, topic: job.topic }) : label,
+      job.about ? I18n.t("checkInAbout", { channel: label, topic: job.about }) : label,
       "check-in-entry",
     );
-    const opened = Boolean(job.opened_at);
-    const status = textElement(
-      "span",
-      I18n.t(opened ? "checkInOpened" : "checkInSent"),
-      "check-in-status",
-    );
-    status.dataset.opened = String(opened);
+    const status = textElement("span", I18n.t(REACH_LABELS[job.reach]), "check-in-status");
+    status.dataset.opened = String(job.reach === "opened");
     entry.appendChild(status);
     group.appendChild(entry);
   }
+  const kept = jobs.filter((job) => job.reach === "app_only").length;
+  if (kept) root.appendChild(textElement("p", I18n.plural("checkInsKept", kept), "check-ins-kept"));
 }
 
 // The next scheduled contact, said in words with the two controls the section
@@ -9256,8 +9302,8 @@ function renderUpcoming(jobs) {
     ? I18n.t("upcomingWhen", { day: I18n.t(when.weekday), part: I18n.t(when.daypart) })
     : I18n.t("upcomingSoon");
   const label = channelLabel(next.channel);
-  const detail = next.topic
-    ? I18n.t("checkInAbout", { channel: label, topic: next.topic })
+  const detail = next.about
+    ? I18n.t("checkInAbout", { channel: label, topic: next.about })
     : label;
   root.appendChild(textElement("p", `${phrase} — ${detail}`, "upcoming-when"));
 
@@ -9282,6 +9328,7 @@ function renderUpcoming(jobs) {
 }
 
 const { renderPushState } = MemorySurface.bindPushSettings(api);
+const { renderWaiting } = MemorySurface.bindCheckIns(api);
 
 // Cadence is one control with three states, not an on/off switch beside a
 // frequency: a disabled channel has no rhythm, so "off" belongs on the same axis
@@ -9364,7 +9411,7 @@ function renderProactivity(channels) {
 async function loadProactivity() {
   const [settings, outreach, digests, ledger] = await Promise.all([
     api("/api/proactivity"),
-    api("/api/proactivity/in-app?consume=true"),
+    api("/api/proactivity/in-app?consume=false"),
     api("/api/proactivity/digests"),
     api("/api/proactivity/jobs"),
     renderPushState(),
@@ -9372,15 +9419,12 @@ async function loadProactivity() {
   renderProactivity(settings.channels || []);
   renderUpcoming(ledger.jobs || []);
   renderPastCheckIns(ledger.jobs || []);
-  const messages = $("in-app-outreach"); messages.replaceChildren();
-  for (const message of outreach.messages || []) {
-    messages.appendChild(textElement("p", message.message, "outreach-message"));
-  }
+  renderWaiting(outreach);
   const digestRoot = $("digest-list"); digestRoot.replaceChildren();
   for (const digest of digests.digests || []) {
     const article = document.createElement("article"); article.className = "model-item";
     article.append(textElement("strong", `${digest.period_start} – ${digest.period_end}`));
-    const content = textElement("pre", digest.content); article.appendChild(content);
+    const content = textElement("pre", MemorySurface.digestText(digest.content)); article.appendChild(content);
     digestRoot.appendChild(article);
   }
 }
@@ -9465,7 +9509,7 @@ function setTypeFilter(type) {
     chip.setAttribute("aria-label", I18n.t("clearTypeFilter"));
     chip.addEventListener("click", () => {
       setTypeFilter("");
-      loadWorkspace().catch((err) => setStatus(`error: ${err.message}`));
+      void loadWorkspace();
     });
     active.appendChild(chip);
   }
@@ -9529,7 +9573,10 @@ document.addEventListener("therapy:account-changed", () => {
   $("review-queue-wrap").hidden = true;
 });
 
-async function loadWorkspace(opening = false) {
+const workspaceTries = Reconnect.patience();
+
+// `shown`: what is on screen already, when only what follows it could not be read.
+async function loadWorkspace(opening = false, shown = null) {
   const params = new URLSearchParams();
   const type = $("graph-type").value;
   if (NODE_TYPES.includes(type)) params.set("node_type", type);
@@ -9544,18 +9591,21 @@ async function loadWorkspace(opening = false) {
   // ready" rather than three.
   const rebuilding = [$("model-nodes"), $("model-edges")];
   const load = ++latestWorkspaceLoad;
-  MemorySurface.clearTranslations();
+  if (!shown) MemorySurface.clearTranslations();
   workspaceLoadsInFlight += 1;
   for (const list of rebuilding) list.setAttribute("aria-busy", "true");
   try {
-    const payload = await api(`/api/graph?${params}`, { headers: MemorySurface.accountHeaders() });
-    if (load !== latestWorkspaceLoad) return;
-    graphPayload = payload;
-    MemorySurface.setClaims(payload, api, drawGraph, claimRelationship, opening === true);
-    renderMemoryStat(graphPayload);
-    renderGraphList(graphPayload); drawGraph(graphPayload);
-    renderInsights(graphPayload.pending_insights || []);
-    renderBoundaries(graphPayload.boundaries || []);
+    if (!shown) {
+      const payload = await api(`/api/graph?${params}`, { headers: MemorySurface.accountHeaders() });
+      if (load !== latestWorkspaceLoad) return;
+      graphPayload = payload;
+      MemorySurface.setClaims(payload, api, drawGraph, claimRelationship, opening === true);
+      renderMemoryStat(graphPayload);
+      renderGraphList(graphPayload); drawGraph(graphPayload);
+      renderInsights(graphPayload.pending_insights || []);
+      renderBoundaries(graphPayload.boundaries || []);
+      shown = payload;
+    }
     const [, , sessions] = await Promise.all([
       loadResearchDocuments(), loadProactivity(), api("/api/sessions"),
     ]);
@@ -9563,6 +9613,14 @@ async function loadWorkspace(opening = false) {
     // and the counts are drawn from `graphPayload`, which that newer load owns.
     if (load !== latestWorkspaceLoad) return;
     renderStoredCounts(graphPayload, (sessions.sessions || []).length);
+    if (workspaceTries.stop()) setStatus("");
+  } catch (error) {
+    if (load !== latestWorkspaceLoad || workspace.hidden) return;
+    console.error("[memory page read failed]", error);
+    const told = !Reconnect.mayPass(error) || workspaceTries.failed(() => {
+      if (load === latestWorkspaceLoad && !workspace.hidden) void loadWorkspace(opening, shown);
+    });
+    if (told) setStatus(`error: ${error.message}`);
   } finally {
     // Even when the load failed. A list left permanently busy is a list
     // nothing will ever read again, which is a worse outage than a stale one.
@@ -9592,7 +9650,7 @@ $("model-graph").addEventListener("click", (event) => {
   const cluster = event.target.closest?.(".graph-cluster");
   if (!cluster || cluster.classList.contains("active")) return;
   setTypeFilter(cluster.dataset.type);
-  loadWorkspace().catch((err) => setStatus(`error: ${err.message}`));
+  void loadWorkspace();
 });
 
 // The claim list's sticky date headers have to park below the sticky
@@ -9622,10 +9680,11 @@ $("model-graph").addEventListener("click", (event) => {
 // permanent chrome.
 (() => {
   const note = $("memory-note");
-  const seen = (() => {
-    try { return window.AccountPrefs.get("memoryNoteSeen") === "1"; } catch { return false; }
-  })();
-  note.hidden = seen;
+  const sync = () => {
+    try { note.hidden = window.AccountPrefs.get("memoryNoteSeen") === "1"; } catch { note.hidden = false; }
+  };
+  sync();
+  document.addEventListener("therapy:account-changed", sync);
   $("memory-note-dismiss").addEventListener("click", () => {
     note.hidden = true;
     try { window.AccountPrefs.set("memoryNoteSeen", "1"); } catch { /* no-op */ }
@@ -9657,7 +9716,7 @@ function buildFilterChips(rootId, values, selectId, allKey, keys) {
       for (const sibling of root.children) {
         sibling.setAttribute("aria-pressed", String(sibling === chip));
       }
-      loadWorkspace().catch((err) => setStatus(`error: ${err.message}`));
+      void loadWorkspace();
     });
     root.appendChild(chip);
   }
@@ -9672,7 +9731,7 @@ document.addEventListener("therapy:ui-language", () => {
   if (count !== undefined) renderStoredCounts(graphPayload, Number(count));
 });
 $("graph-filters").addEventListener("submit", (event) => {
-  event.preventDefault(); loadWorkspace().catch((err) => setStatus(`error: ${err.message}`));
+  event.preventDefault(); void loadWorkspace();
 });
 $("boundary-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -10179,25 +10238,30 @@ Transport.subscribe((state, previous, cause) => {
   // app had stopped.
   setStatus(I18n.t("connectionFailed"), "mic-off");
   $("connect").hidden = false;
-  // We promised a transcript and it never came; say so where it was promised.
-  if (chat.querySelector(".transcript-loading")) {
-    showTranscriptRetry(() => {
-      void startConversation().catch(observeConnectionRejection);
-    });
+  // The banner speaks for every message waiting on the connection.
+  for (const entry of audioTurnOutbox.values()) {
+    if (!entry.undelivered) continue;
+    waitForAudioTurnAgain(entry);
+    ensurePendingAudioTurnBubble(entry);
+  }
+  for (const [turnId, pending] of pendingDurableAudioTurns) {
+    if (pending.toldAt != null) waitForDurableVoiceAgain(turnId, pending);
   }
   void refreshConnectLabel();
 });
 
-// The budget ran out with an attempt still in flight, so nobody is on the stack
-// to notice. Cancelling it is what turns "still trying" into a settled failure.
-Reconnect.onAbandon = () => {
+// A connection nothing has moved on for a while: a peer that never connected, one that
+// connected and never carried, or one silent about a message. It has failed, and the next
+// one follows.
+function replaceConnection() {
   if (pc?.connectionState === "connected" && channel?.readyState !== "open") {
     sampleTransportProbe(pc, channel, "failed");
   }
+  const attempt = connectionAttempt;
   cancelConnectionAttempt();
-  // The peer the budget gave up on keeps emitting states for as long as the
-  // page lives; marked intentional, none of them can overwrite the settled
-  // failure with a spinner, and closed, it stops burning the radio.
+  // The peer keeps emitting states for as long as the page lives; marked
+  // intentional, none of them speaks for the attempt that follows, and closed,
+  // it stops burning the radio.
   if (pc) {
     intentionalConnections.add(pc);
     try {
@@ -10206,8 +10270,15 @@ Reconnect.onAbandon = () => {
       /* already closed */
     }
   }
+  // Arranged before the drop is published, which would read as a failure nobody is repairing.
+  Reconnect.schedule(() => {
+    if (connectionAttempt) return;
+    void startConversation(attempt?.options, attempt?.conversationIntent)
+      .catch(observeConnectionRejection);
+  });
   Transport.observe({ peer: "failed" });
-};
+}
+Reconnect.onStalled = replaceConnection;
 
 $("transport-retry")?.addEventListener("click", () => {
   if ($("network-banner")?.dataset.cause === "microphone_unavailable") {
@@ -10228,13 +10299,6 @@ $("transport-permission-help")?.addEventListener("click", () => {
 // Calls are blocked, typing is not. Opening the composer is the whole remedy.
 $("transport-text-only")?.addEventListener("click", () => {
   VoiceDock.startTyping();
-});
-
-// The audio is gone and cannot be replayed, so the only thing that can retry a
-// lost turn is the owner. This clears the failure and hands the halo back.
-$("turn-retry")?.addEventListener("click", () => {
-  Turn.reset();
-  $("mic")?.focus();
 });
 
 // Only a press-and-hold fallback suppresses endpointing; the dock closes the
@@ -10699,6 +10763,17 @@ window.addEventListener("hashchange", openConversationNamedInTheHash);
 void refreshConnectLabel({ autoResume: true });
 openConversationNamedInTheHash();
 if (location.hash === "#model") setWorkspaceVisible(true, false);
+
+// A tapped check-in opens its card. The hash is spent at once: a second tap on
+// the same address would not fire another hashchange.
+function openCheckInsNamedInTheHash() {
+  if (location.hash !== "#check-ins") return;
+  history.replaceState(history.state, "", location.href.split("#")[0]);
+  setWorkspaceVisible(true, false);
+  MemorySurface.select("outreach", { focus: false });
+}
+window.addEventListener("hashchange", openCheckInsNamedInTheHash);
+openCheckInsNamedInTheHash();
 
 // AC-1: resolve the static TURN config at boot, not inside the budgeted connect
 // segment, so co-loaded warm pipelines can't inflate create -> negotiate.

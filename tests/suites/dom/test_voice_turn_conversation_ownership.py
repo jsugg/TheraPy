@@ -210,6 +210,7 @@ def test_a_turn_recorded_before_the_greeting_is_resent_to_that_conversation(
     open_ramp_microphone(app)
     app.hang("/api/offer")
     app.begin_conversation()
+    app.page.evaluate("() => { void startVoiceInput(); }")
     app.page.wait_for_function(
         """() => captureGraph?.kind === "mstp" && captureSource !== null""",
         timeout=8_000,

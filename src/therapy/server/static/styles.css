@@ -313,7 +313,7 @@ body {
 }
 /* Buttons step up one surface from the card they sit on. */
 .workspace-card button:not(.danger-outline):not(.filter-chip):not(.confirm):not(.icon-button) {
-  background: var(--ink-200);
+  background: var(--quiet-button, var(--ink-200));
   border-color: var(--ink-400);
 }
 .filter-row { display: flex; align-items: end; flex-wrap: wrap; gap: .75rem; margin: 1rem 0; }
@@ -329,6 +329,7 @@ body {
 }
 .filter-chips::-webkit-scrollbar { display: none; }
 .filter-chip { flex: 0 0 auto; min-height: 2.75rem; padding: .45rem .75rem; border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--text-hi); }
+:where(:root[data-theme="light"]) :is(.filter-chip, .memory-tabs button) { border-color: #7A817C; }
 /* Chosen reads as a raised, outlined chip: the page's one accent fill is its tab. */
 .filter-chip[aria-pressed="true"] { border-color: var(--text-hi); background: var(--ink-300); }
 .filter-row label { display: grid; gap: .3rem; min-width: 9rem; font-size: .84rem; }
@@ -344,12 +345,11 @@ body {
   padding: 0.6rem 0.8rem;
   border: 1px solid var(--field-edge);
   border-radius: 0.75rem;
-  background: var(--ink-200);
+  background: var(--field, var(--ink-200));
   color: var(--text-hi);
   font: inherit;
   font-size: max(16px, 1rem);
   box-shadow: none;
-  color-scheme: dark;
 }
 .workspace textarea { min-height: 5.5rem; resize: vertical; }
 .claim-inline-editor { display: grid; gap: 0.75rem; }
@@ -362,7 +362,7 @@ body {
   padding: 0 1rem;
   border: 1px solid var(--ink-400);
   border-radius: 999px;
-  background: var(--ink-200);
+  background: var(--quiet-button, var(--ink-200));
   color: var(--text-hi);
   font: inherit;
   cursor: pointer;
@@ -422,7 +422,7 @@ body {
    separate decisions rather than one either/or. */
 .claim-decide { gap: .5rem; margin-top: .1rem; }
 .claim-decide button { flex: 0 0 auto; padding-inline: 1rem; }
-.claim-decide button:not(.confirm) { background: var(--ink-200); border-color: var(--ink-400); }
+.claim-decide button:not(.confirm) { background: var(--quiet-button, var(--ink-200)); border-color: var(--ink-400); }
 button.confirm {
   border-color: transparent;
   background: var(--positive);
@@ -457,6 +457,7 @@ button.confirm:hover { border-color: var(--positive); }
   border-radius: 0.75rem;
 }
 .graph-mark { cursor: pointer; }
+:root[data-theme="light"] .graph-mark image { filter: url("#light-mark"); }
 /* Lines are decoration. They radiate from the centre, so leaving them hit-
    testable puts an invisible wall over the centre mark — the only way back
    out of a drilled-in type. */
@@ -466,10 +467,12 @@ button.confirm:hover { border-color: var(--positive); }
   vector-effect: non-scaling-stroke;
   pointer-events: none;
 }
+:root[data-theme="light"] .graph-edge { stroke: #808582; }
 /* Accent budget: exactly one accent fill on this page — the active tab. Type
    stars take a neutral ground and borrow the status palette below, so colour
    here means "this needs you", not "this is a button". */
 .graph-cluster circle { fill: var(--ink-200); stroke: var(--muted); stroke-width: 1.5; cursor: pointer; }
+:where(:root[data-theme="light"]) .graph-cluster circle { fill: var(--ink-100); }
 /* Opaque on the band's own ground, so the edge into a star never strikes through its count. */
 .graph-cluster.status-proposed circle { fill: color-mix(in srgb, var(--warn) 26%, var(--bg)); stroke: var(--warn); }
 /* Active reads as emphasis, not another fill. */
@@ -493,6 +496,7 @@ button.confirm:hover { border-color: var(--positive); }
 .graph-node circle { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 2; cursor: pointer; }
 .graph-node.status-confirmed circle { fill: var(--accent); stroke: var(--accent-glow); }
 .graph-node.status-proposed circle { fill: color-mix(in srgb, var(--warn) 26%, var(--bg)); stroke: var(--warn); }
+:root[data-theme="light"] :is(.graph-cluster, .graph-node).status-proposed circle { fill: #F7E9C6; }
 .graph-node.status-rejected circle { fill: color-mix(in srgb, var(--muted) 22%, var(--bg)); stroke: var(--muted); }
 .graph-node.status-needs_revalidation circle { fill: color-mix(in srgb, var(--danger) 25%, var(--bg)); stroke: var(--danger); }
 .constellation-orbit {
@@ -509,6 +513,7 @@ button.confirm:hover { border-color: var(--positive); }
 }
 @keyframes constellation-drift { to { transform: rotate(360deg); } }
 .danger-zone { border-color: #b74d4d; }
+:root[data-theme="light"] .danger-zone { border-color: var(--danger); }
 .danger-zone-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
 .danger-zone-actions button { min-height: 44px; max-width: 100%; white-space: normal; }
 .channel-settings { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .65rem; border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent); padding: 1rem 0; }
@@ -527,7 +532,9 @@ button.confirm:hover { border-color: var(--positive); }
 .channel-settings > .cadence-field + label { grid-column: 1 / -1; }
 .channel-settings .cadence-field .filter-chips { flex-wrap: wrap; overflow-x: visible; mask-image: none; }
 .channel-settings button { align-self: end; min-width: 0; }
-.outreach-message { background: var(--accent-soft); border-left: .25rem solid var(--accent); padding: .75rem; }
+.outreach-message { background: var(--accent-soft); border-left: .25rem solid var(--accent); padding: .75rem; margin-bottom: .75rem; overflow-wrap: anywhere; }
+.outreach-message p { margin: 0; }
+.outreach-message .outreach-note { margin-top: .35rem; font-size: .85rem; }
 #digest-list pre { white-space: pre-wrap; font: inherit; overflow-x: auto; }
 #model-detail, #crisis-resources {
   width: min(42rem, calc(100% - 2rem)); max-height: 85vh; overflow: auto;
@@ -535,7 +542,7 @@ button.confirm:hover { border-color: var(--positive); }
   background: var(--card); color: var(--ink);
   box-shadow: var(--edge-2), var(--shadow);
 }
-#model-detail::backdrop, #crisis-resources::backdrop { background: rgb(0 0 0 / .55); }
+#model-detail::backdrop, #crisis-resources::backdrop { background: rgb(0 0 0 / var(--scrim, .55)); }
 #model-detail dl { display: grid; grid-template-columns: max-content 1fr; gap: .3rem .8rem; }
 #model-detail dt { font-weight: 700; }
 #model-detail dd { margin: 0; overflow-wrap: anywhere; }
@@ -566,11 +573,10 @@ button.confirm:hover { border-color: var(--positive); }
   padding: .5rem .8rem;
   border: 1px solid var(--field-edge);
   border-radius: .75rem;
-  background: var(--ink-200);
+  background: var(--field, var(--ink-200));
   color: var(--text-hi);
   font: inherit;
   font-size: max(16px, 1rem);
-  color-scheme: dark;
 }
 #crisis-country:disabled { opacity: .6; }
 /* The app's chevron, clear of the border, instead of the browser's arrow. */
@@ -578,7 +584,7 @@ button.confirm:hover { border-color: var(--positive); }
 #crisis-country {
   appearance: none;
   padding-inline-end: 2.25rem;
-  background: var(--ink-200) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23A7B4B1' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right .8rem center / 1.125rem;
+  background: var(--field, var(--ink-200)) var(--select-arrow) no-repeat right .8rem center / 1.125rem;
 }
 #model-detail h2, #crisis-resources h2 { margin: .35rem 0 .75rem; font: 500 var(--t-title)/1.25 var(--font-display); }
 #crisis-resources .dialog-head h2 {
@@ -689,6 +695,12 @@ button.confirm:hover { border-color: var(--positive); }
     opacity var(--dur) var(--ease);
 }
 
+/* A short laptop window keeps the ring, the line under it and the talk hint whole. */
+@media (pointer: fine) and (max-height: 32rem) {
+  .companion-portrait { padding-top: 1rem; }
+  .avatar-frame { width: min(clamp(180px, 56vw, 220px), calc(100dvh - 17.5rem)); }
+}
+
 .avatar-frame::before {
   content: none;
 }
@@ -754,6 +766,8 @@ html.conversation-active .avatar-chip-frame > .breath-ring { display: block; }
   background: var(--accent-soft);
   box-shadow: var(--shadow);
 }
+
+html[data-awaiting-dogs] :is(#avatar, #avatar-chip, #focus-avatar) { visibility: hidden; }
 
 #avatar-tagline {
   /* Clear of the breathing ring, which draws 0.75rem outside the portrait. */
@@ -986,6 +1000,7 @@ html:not([data-voice-debug="true"]) .voice-status-text {
   border: 0;
 }
 html:not([data-voice-debug="true"]) #chat .msg[data-voice-diagnostic] { display: none; }
+#chat .msg[data-voice-continues] { display: none; }
 .voice-status-dots {
   display: inline-flex;
   align-items: center;
@@ -1473,6 +1488,7 @@ button.primary {
 }
 
 button.toggle[aria-pressed="false"] { opacity: 0.44; }
+:root[data-theme="light"] button.toggle[aria-pressed="false"] { opacity: 0.52; }
 #send { background: var(--accent); color: #fff; }
 
 .send-button {
@@ -1504,6 +1520,7 @@ button.toggle[aria-pressed="false"] { opacity: 0.44; }
 .check-in-entry { padding: 0.35rem 0; border-top: 1px solid var(--border); }
 .check-in-status { margin-left: 0.4rem; color: var(--muted); font-size: 0.8rem; white-space: nowrap; }
 .check-in-status::before { content: "· "; }
+.check-ins-kept { margin: 0.75rem 0 0; color: var(--text-low); font-size: 0.85rem; }
 
 .upcoming-when { margin: 0 0 0.6rem; }
 .upcoming-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
@@ -1536,7 +1553,8 @@ button.toggle[aria-pressed="false"] { opacity: 0.44; }
   color: var(--ink);
 }
 
-input[type="text"] {
+/* The PIN is one too, and its sheet has its own look. */
+input[type="text"]:where(:not(.pin-digits)) {
   flex: 1;
   min-width: 0;
   min-height: 2.75rem;
@@ -1550,6 +1568,7 @@ input[type="text"] {
 }
 
 input::placeholder { color: var(--muted); }
+:root[data-theme="light"] input::placeholder { color: var(--text-low); }
 
 .hold-button {
   flex: 1;
@@ -1588,6 +1607,8 @@ input::placeholder { color: var(--muted); }
 /* Voice-first dock: three targets at rest, one row, no visible mode labels. */
 .dock {
   --dock-button-size: 2.875rem;
+  /* The drawing, line included, covers twice the area it did at 1.5rem. */
+  --dock-aux-icon: 2.15625rem;
   --dock-halo-size: 4.5rem;
   padding: 0.625rem max(1.125rem, var(--safe-r)) calc(0.75rem + var(--safe-b))
     max(1.125rem, var(--safe-l));
@@ -1615,11 +1636,47 @@ input::placeholder { color: var(--muted); }
   border-radius: 0.875rem;
   background: transparent;
   color: var(--text-mid);
-  box-shadow: var(--edge-2);
+  box-shadow: inset 0 0 0 1px var(--text-low);
+}
+/* At large text the symbol is bigger than its button, which stops growing: the margin keeps it centred. */
+.dock .aux > .icon {
+  width: var(--dock-aux-icon);
+  height: var(--dock-aux-icon);
+  margin: -1rem;
 }
 .dock .aux[aria-pressed="true"] {
   color: var(--accent-glow);
-  box-shadow: inset 0 0 0 1px var(--accent-dim);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+/* A microphone problem, told right above the mic: the banner's look, bigger. */
+.microphone-notice:not(.sr-only) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: min(0.75rem, 14px);
+  max-width: 40rem;
+  margin: 0 auto min(0.875rem, 16px);
+  padding: min(0.75rem, 14px) min(0.875rem, 16px);
+  border: 1px solid var(--accent-dim);
+  border-radius: min(0.8rem, 20px);
+  background: var(--ink-100);
+  color: var(--text-hi);
+  text-align: center;
+  font-size: min(1.125rem, 34px);
+}
+.microphone-notice > p { flex: 1 1 100%; min-width: 0; margin: 0; overflow-wrap: anywhere; line-height: 1.25; }
+.microphone-notice strong { display: block; font-weight: inherit; }
+.microphone-notice span { display: block; margin-top: 0.125rem; font-size: 1rem; line-height: 1.4; }
+.dock.typing .microphone-notice span { display: none; }
+@media (max-height: 22rem) { .microphone-notice span { display: none; } }
+#microphone-retry { min-height: 3.25rem; padding-inline: min(1.375rem, 26px); line-height: 1.25; }
+/* On a short screen, or over the keyboard, large text must leave the header and the last message. */
+@media (max-height: 700px) {
+  .microphone-notice:not(.sr-only) { font-size: min(1.125rem, 26px); }
+  .microphone-notice span { font-size: min(1rem, 22px); }
+  #microphone-retry { min-height: min(3.25rem, 64px); }
 }
 
 .halo {
@@ -1644,6 +1701,7 @@ input::placeholder { color: var(--muted); }
   -webkit-user-select: none;
   -webkit-touch-callout: none;
 }
+:where(:root[data-theme="light"]) .halo { background: var(--accent-soft); }
 .halo::before {
   content: "";
   position: absolute;
@@ -1782,6 +1840,7 @@ html[data-voice-cue] .halo::after { animation: voice-cue 0.8s ease-out 2; }
   background: var(--ink-300);
   box-shadow: var(--edge-2);
 }
+:root[data-theme="light"] .msg.user .voice-wave .play-button { background: var(--ink-100); }
 .wave-bars {
   --wave-gap: 2px;
   display: flex;
@@ -1819,6 +1878,8 @@ html[data-voice-cue] .halo::after { animation: voice-cue 0.8s ease-out 2; }
   /* 3:1 on either bubble: the bars are the seek control, not decoration. */
   background: color-mix(in srgb, var(--text-low) 70%, var(--ink-200));
 }
+:where(:root[data-theme="light"]) .wave-bar { background: color-mix(in srgb, var(--text-low) 74%, var(--ink-200)); }
+:where(:root[data-theme="light"] .msg.assistant) .wave-bar { background: color-mix(in srgb, var(--text-low) 67%, var(--ink-100)); }
 .wave-bar.played { background: var(--accent); }
 .wave-bars[data-scrubbing="true"] .wave-bar.played { background: var(--accent-glow); }
 .voice-duration {
@@ -1905,7 +1966,7 @@ html.sessions-open { overflow: hidden; }
   position: fixed;
   inset: 0;
   z-index: 900;
-  background: rgb(0 0 0 / 0.56);
+  background: rgb(0 0 0 / var(--scrim, 0.56));
   opacity: 0;
   transition: opacity var(--dur) var(--ease);
 }
@@ -1920,7 +1981,7 @@ html.sessions-open { overflow: hidden; }
   padding-top: var(--safe-t);
   border-right: 1px solid var(--ink-300);
   background: var(--ink-000);
-  box-shadow: 0.125rem 0 1.875rem rgb(0 0 0 / 0.52);
+  box-shadow: 0.125rem 0 1.875rem rgb(0 0 0 / calc(0.52 * var(--shade)));
   transform: translateX(-102%);
   transition: transform var(--dur) var(--ease);
 }
@@ -2211,6 +2272,7 @@ html.sessions-open { overflow: hidden; }
   background: var(--accent-dim);
   color: var(--text-hi);
 }
+:root[data-theme="light"] .session-snippet mark { background: color-mix(in srgb, var(--accent) 40%, var(--ink-100)); }
 /* A straight bar inside the rounded card, not an inset shadow that bends round it. */
 .session-card.pinned::before {
   content: "";
@@ -2226,6 +2288,8 @@ html.sessions-open { overflow: hidden; }
   box-shadow: inset 0 0 0 1px var(--accent-dim);
 }
 .session-card:active { background: var(--ink-200); }
+/* On paper a grey card would recede behind its white neighbours. */
+:root[data-theme="light"] .session-card:has(.session-active) { background: var(--accent-soft); }
 .session-title {
   display: -webkit-box;
   overflow: hidden;
@@ -2285,7 +2349,7 @@ html.sessions-open { overflow: hidden; }
   padding: 0.4rem 0.65rem;
   border: 0;
   border-radius: 0.5rem;
-  background: var(--ink-200);
+  background: var(--field, var(--ink-200));
   color: var(--text-hi);
   font: var(--t-lead)/1.4 var(--font-display);
   box-shadow: inset 0 0 0 1px var(--field-edge);
@@ -2414,7 +2478,7 @@ html.sheet-open { overflow: hidden; }
   position: fixed;
   inset: 0;
   z-index: 1000;
-  background: rgb(0 0 0 / 0.55);
+  background: rgb(0 0 0 / var(--scrim, 0.55));
   opacity: 0;
   pointer-events: none;
   transition: opacity var(--dur) var(--ease);
@@ -2436,7 +2500,7 @@ html.sheet-open { overflow: hidden; }
   border-radius: 1.375rem 1.375rem 0 0;
   background: var(--ink-100);
   color: var(--text-hi);
-  box-shadow: 0 -0.75rem 2.5rem rgb(0 0 0 / 0.55);
+  box-shadow: 0 -0.75rem 2.5rem rgb(0 0 0 / calc(0.55 * var(--shade)));
   transform: translateY(102%);
   transition: transform var(--dur) var(--ease);
   touch-action: pan-y;
@@ -2627,13 +2691,14 @@ html.sheet-open { overflow: hidden; }
     box-shadow: inset 0 0 0 1px var(--accent);
   }
   .msg.user .voice-wave .play-button:hover:not(:disabled) { background: var(--ink-400); }
+  :root[data-theme="light"] .msg.user .voice-wave .play-button:hover:not(:disabled) { background: var(--ink-000); }
 }
 
 .toast {
   position: fixed;
   right: max(1rem, var(--safe-r));
-  /* Above the dock (95px tall), so a "try again" never covers the mic. */
-  bottom: calc(var(--safe-b) + 6.75rem);
+  /* Above the dock (95px tall) and its microphone notice, so it covers neither. */
+  bottom: calc(var(--safe-b) + 6.75rem + var(--microphone-notice-height, 0px));
   left: max(1rem, var(--safe-l));
   z-index: 1100;
   display: flex;
@@ -2645,7 +2710,7 @@ html.sheet-open { overflow: hidden; }
   padding: 0.8125rem 0.9375rem;
   border-radius: 0.875rem;
   background: var(--ink-300);
-  box-shadow: var(--edge-2), 0 0.625rem 1.875rem rgb(0 0 0 / 0.5);
+  box-shadow: var(--edge-2), 0 0.625rem 1.875rem rgb(0 0 0 / calc(0.5 * var(--shade)));
   opacity: 0;
   pointer-events: none;
   transform: translateY(140%);
@@ -2661,6 +2726,7 @@ html.sheet-open { overflow: hidden; }
   border-radius: 0 0.125rem 0.125rem 0;
   background: var(--warn);
 }
+:root[data-theme="light"] .toast { background: var(--ink-100); }
 .toast.show { opacity: 1; pointer-events: auto; transform: none; }
 /* The toast's text span shares the chat bubble's class name; undo the bubble. */
 .toast .msg {
@@ -2742,6 +2808,11 @@ html.sheet-open { overflow: hidden; }
     --dock-halo-size: clamp(44px, 4.5rem, 88px);
     padding-left: max(min(1.125rem, 22px), var(--safe-l));
     padding-right: max(min(1.125rem, 22px), var(--safe-r));
+  }
+
+  /* Above 185% text the symbol would cross the outline: only there the button grows around it. */
+  .dock .aux {
+    --dock-button-size: max(clamp(44px, 2.875rem, 60px), min(5rem - 88px, 2.25rem, 50vw - 78px));
   }
 
   .dock #controls { gap: min(0.875rem, 16px); }
@@ -2950,6 +3021,9 @@ html.focus-active {
     background:
       radial-gradient(circle at 50% 44%, var(--accent-soft) 0, var(--bg) 60%);
   }
+  :root[data-theme="light"] .focus-mode {
+    background: radial-gradient(circle at 50% 44%, var(--accent-soft) 0, var(--bg) 68%);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2971,50 +3045,16 @@ html.focus-active {
     place-items: center;
     overflow: hidden;
     pointer-events: none;
-    /* The maskable icon's own ground, at the size the OS splash drew it. */
-    background:
-      radial-gradient(circle 77px at calc(50% - 2px) calc(50% - 3px),
-        #2C3E39, #22312D 28%, #172120 58%, #0F1513 84%, var(--ink-000));
     animation: launch-out .72s ease-in-out forwards;
   }
-  .launch-light { position: absolute; animation: none; opacity: .08; }
-  .launch::before { animation: launch-light .72s ease-out both; }
+  .launch-light { position: absolute; opacity: .08; }
   /* A script failure must still let the splash clear. */
   .launch[data-launch="pending"] { animation: launch-fallback .24s ease-out 12s forwards; }
   /* Block taps through the splash before the account script installs its cover. */
   .launch[data-launch="pending"] ~ .app-shell { animation: launch-cover 12s step-end; }
-  .launch[data-launch]::before { animation: launch-glow 4s ease-in-out 3; }
   .therapy-covered .launch[data-launch="pending"] { animation: none; }
-  .therapy-covered .launch[data-launch="pending"]::before { animation-iteration-count: infinite; }
-  @media (prefers-reduced-motion: no-preference) {
-    .therapy-covered .launch.launch-pulse::before {
-      animation: none;
-      opacity: calc(.38 + .62 * var(--first-pulse, 0));
-      transform: scale(calc(.65 + .65 * var(--first-pulse, 0)));
-    }
-  }
-  /* The initial pulse may have run behind the system splash. */
-  .launch[data-launch="ready"]::before {
-    animation: launch-glow 4s ease-in-out 3, launch-bloom .45s ease-in-out forwards;
-  }
-}
-/* Grain dithers the dark gradient, which otherwise bands into rings. */
-.launch::before {
-  opacity: .55;
-  content: "";
-  position: absolute;
-  z-index: -1;
-  left: 50%;
-  top: 50%;
-  width: 600px;
-  height: 600px;
-  translate: -50% -50%;
-  background:
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 .12 0 0 0 -.02'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E"),
-    radial-gradient(circle 78px at 58% 41%, rgb(222 154 89 / .24), transparent),
-    radial-gradient(circle 162px, rgb(113 185 162 / .48), transparent),
-    radial-gradient(closest-side, rgb(44 62 57 / .5), rgb(23 33 32 / .3) 45%, transparent);
-  mask-image: radial-gradient(closest-side, #000 55%, transparent);
+  .launch:not([data-launch])::before { animation-iteration-count: 8; }
+  .launch[data-launch="ready"]::before { animation: launch-glow 4s ease-in-out 8, launch-bloom .45s ease-in-out forwards; }
 }
 .launch-mark { grid-area: 1 / 1; width: 120px; height: 120px; overflow: visible; }
 .launch-name {
@@ -3032,15 +3072,6 @@ html.focus-active {
 @keyframes launch-fallback { to { opacity: 0; visibility: hidden; } }
 @keyframes launch-cover { from { visibility: hidden; } to { visibility: visible; } }
 @keyframes launch-bloom { to { filter: brightness(1.35); } }
-@keyframes launch-light {
-  from { opacity: .55; transform: scale(.72); }
-  to { opacity: .98; transform: scale(1.18); }
-}
-@keyframes launch-glow {
-  0%, 100% { opacity: .55; transform: scale(.72); }
-  16% { opacity: .92; transform: scale(1.06); }
-  50% { opacity: .98; transform: scale(1.18); }
-}
 @media (prefers-reduced-motion: reduce) {
   .launch::before, .launch[data-launch]::before { animation: none; }
 }
@@ -3060,9 +3091,9 @@ html.focus-active {
   border-radius: 1.375rem 1.375rem 0 0;
   background: var(--ink-100);
   color: var(--text-hi);
-  box-shadow: 0 -0.75rem 2.5rem rgb(0 0 0 / 0.55);
+  box-shadow: 0 -0.75rem 2.5rem rgb(0 0 0 / calc(0.55 * var(--shade)));
 }
-.owner-accounts::backdrop { background: rgb(0 0 0 / 0.55); }
+.owner-accounts::backdrop { background: rgb(0 0 0 / var(--scrim, 0.55)); }
 @media (min-width: 40rem) {
   .owner-accounts { margin: auto; border-radius: 1.375rem; box-shadow: var(--edge-2), var(--shadow); }
 }
@@ -3114,6 +3145,38 @@ html.focus-active {
 .owner-action { flex: none; max-width: 100%; background: var(--ink-100); color: var(--text-hi); }
 .owner-accounts button:disabled { opacity: 0.6; cursor: progress; }
 
+/* Name and birthday (ui/profile.js): the first opening and the Profile section. */
+#profile-ask > p { text-wrap: balance; }
+dialog .profile-form { display: grid; gap: 1.25rem; margin: 0; text-align: start; }
+#profile-dialog .profile-form { margin-top: 0.75rem; }
+.profile-form label { display: grid; gap: 0.375rem; min-width: 0; color: var(--text-mid); font-size: var(--t-body); text-align: start; }
+.profile-form fieldset { display: flex; flex-wrap: wrap; gap: 0.5rem; min-width: 0; margin: 0; padding: 0; border: 0; }
+.profile-form legend { margin-bottom: 0.5rem; padding: 0; color: var(--text-mid); font-size: var(--t-body); }
+.profile-form fieldset label { flex: 1 1 3.25rem; font-size: var(--t-meta); }
+.profile-form fieldset label:has(> select) { flex: 3 1 7.5rem; }
+.profile-form fieldset label:last-child { flex: 2 1 4.25rem; }
+.profile-form :is(input, select) {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 3rem;
+  padding: 0.62rem 0.75rem;
+  border: 1px solid var(--field-edge);
+  border-radius: 0.75rem;
+  background: var(--ink-200);
+  color: var(--text-hi);
+  font: inherit;
+  font-size: max(16px, 1rem);
+  letter-spacing: normal;
+  text-align: start;
+  box-shadow: none;
+}
+.profile-form select { padding-inline: 0.5rem; }
+.profile-form :is(input, select):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.profile-form [aria-invalid="true"] { border-color: var(--warn); }
+.profile-form .profile-message { margin: 0; color: var(--warn); font-size: var(--t-body); }
+.profile-form .profile-message:empty { display: none; }
+
 /* Push leads the check-ins card: its state in a pill, its one action under it. */
 .push-panel {
   display: grid;
@@ -3124,6 +3187,7 @@ html.focus-active {
   background: var(--ink-200);
   box-shadow: var(--edge-1);
 }
+:root[data-theme="light"] .push-panel { background: var(--ink-000); }
 .push-head { display: flex; align-items: center; justify-content: space-between; gap: .75rem; min-width: 0; }
 .push-head h4 { margin: 0; font-size: 1rem; font-weight: 600; }
 .push-panel .consequence { margin: 0; color: var(--text-mid); }
@@ -3202,7 +3266,7 @@ html[data-ios-time-overlay] .channel-settings .time-field::after {
   padding: 0.6rem 0.8rem;
   border: 1px solid var(--field-edge);
   border-radius: 0.75rem;
-  background: var(--ink-200);
+  background: var(--field, var(--ink-200));
   color: var(--text-hi);
   font: inherit;
   font-size: max(16px, 1rem);
@@ -3239,7 +3303,7 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
     padding: 0.6rem 0.8rem;
     border: 1px solid var(--field-edge);
     border-radius: 0.75rem;
-    background: var(--ink-200);
+    background: var(--field, var(--ink-200));
     color: var(--text-hi);
     font: inherit;
     font-size: max(16px, 1rem);
@@ -3328,7 +3392,7 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 .sheet .opt .ov.badge[data-badge="positive"] { background: var(--positive); color: var(--positive-ink); }
 .sheet .opt .ov.badge[data-badge="warn"] { background: color-mix(in srgb, var(--warn) 22%, var(--ink-200)); }
 /* With the value on the title's line, a description takes the row's full width. */
-.sheet .opt:not(:has(.check)) .od { grid-column: 1 / -1; }
+.sheet .opt:not(.persona, :has(.check)) .od { grid-column: 1 / -1; }
 
 .channel-title { display: flex; align-items: center; gap: .5rem; min-width: 0; }
 .channel-settings:not([data-cadence="off"]) .channel-state { background: color-mix(in srgb, var(--accent) 22%, var(--ink-200)); color: var(--text-hi); }
@@ -3530,6 +3594,10 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 .channel-settings:not([data-cadence="off"]) .channel-state { box-shadow: none; background: var(--accent); color: var(--accent-ink); }
 .channel-settings[data-cadence="off"] .channel-state { padding-inline: 0; background: transparent; color: var(--text-low); font-weight: 500; }
 .channel-settings .cadence-field .filter-chip[data-cadence="off"][aria-pressed="true"] { border-color: transparent; background: var(--ink-400); }
+:root[data-theme="light"] .channel-settings .cadence-field .filter-chip[data-cadence="off"][aria-pressed="true"] {
+  border-color: var(--ink-400);
+  background: var(--ink-300);
+}
 
 /* Every day sits in a read-only field the size of the time beside it. */
 .channel-settings[data-cadence="daily"] .day-field::after {
@@ -3538,6 +3606,7 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
   background: var(--ink-100);
   color: var(--text-mid);
 }
+:root[data-theme="light"] .channel-settings[data-cadence="daily"] .day-field::after { background: var(--ink-000); }
 @media (max-width: 380px) {
   .channel-settings[data-cadence="daily"] .day-field::after { padding-inline: .6rem; }
   .push-head { flex-direction: column; align-items: flex-start; gap: .375rem; }

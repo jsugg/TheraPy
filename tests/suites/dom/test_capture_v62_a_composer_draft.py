@@ -29,6 +29,7 @@ from tests.suites.dom.ledger_diag import (
     poll_render,
 )
 from tests.suites.dom.ramp_microphone import (
+    CUT_SAMPLES,
     RAMP_MICROPHONE,
     RATE,
     decode_speech_band,
@@ -333,6 +334,10 @@ def _boundary(pcm: list[int], opened_at: int, through: int) -> dict[str, object]
     }
 
 
+# The native ledger names every draft's end; the worklet's names only a fault.
+_CUT_REASON = {"mstp": "source_ended", "worklet": None}
+
+
 def test_a_composer_draft_holds_what_was_said_through_the_click(
     composer_pcm_app: AppHarness,
 ) -> None:
@@ -359,13 +364,13 @@ def test_a_composer_draft_holds_what_was_said_through_the_click(
         assert frame_end["proved"], frame_end
         assert frame_end["actual"] == frame_end["expected"], frame_end
     else:
-        assert cast("int", evidence["after_click"]) <= _TAIL_SAMPLES, (
-            "the draft ran more than 100 ms past the click",
+        assert cast("int", evidence["after_click"]) <= CUT_SAMPLES, (
+            "the draft ran past the frame 100 ms after the click",
             evidence,
         )
     assert evidence["after_unbroken"], evidence
     assert draft["disposition"] == "unsent-partial", evidence
-    assert draft["reason"] is None, evidence
+    assert draft["reason"] == _CUT_REASON[_kind(app)], evidence
     assert not wire_turns(app), "the drafted turn was sent"
     assert _wire(app) == {turn_id: {"begin": 1, "chunk": 0, "end": 1}}
 
@@ -614,7 +619,7 @@ def test_a_composer_draft_during_a_hands_free_turn_is_cut_there(
 ) -> None:
     """A hands-free turn's bounds come from the voice meter: the worklet cuts it at once, short of
     the click by at most the batch not yet received; the processor, whose hands-free turn has no
-    sample index, takes the release-style cut. Neither runs more than 100 ms past the click."""
+    sample index, takes the release-style cut, at the end of the frame 100 ms past the click."""
     app = hands_free_app
     observe_ledger_reasons(app)
     app.page.locator("#hands-free").click()
@@ -647,10 +652,15 @@ def test_a_composer_draft_during_a_hands_free_turn_is_cut_there(
         assert frame_end["proved"], frame_end
         assert frame_end["actual"] == frame_end["expected"], frame_end
     else:
-        assert cast("int", evidence["after_click"]) <= _TAIL_SAMPLES, evidence
+        assert cast("int", evidence["after_click"]) <= CUT_SAMPLES, evidence
     assert evidence["after_unbroken"], evidence
     assert draft["disposition"] == "unsent-partial", evidence
-    assert draft["reason"] is None, evidence
+    reasons = {_CUT_REASON[_kind(app)]}
+    if _kind(app) == "mstp":
+        # The composer closes the microphone at the cut, perhaps before its count of lost frames
+        # arrives. The ledger then calls the uncounted end a drop.
+        reasons.add("producer_drop")
+    assert draft["reason"] in reasons, evidence
     app.page.wait_for_function(
         "() => window.__rampMic.indexNow() >= 16_000 + 32_000", timeout=8_000
     )
@@ -687,24 +697,26 @@ _STALL = {
 def test_a_composer_draft_whose_audio_stops_arriving_still_ends(
     composer_pcm_app: AppHarness,
 ) -> None:
-    """The cut waits for what was said through the click; if it never arrives, the idle drain
-    ends the draft with what had arrived."""
+    """The cut waits for what was said through the click; if it never arrives, the draft ends with
+    what had arrived: at the worklet source's end, or at the native release deadline (11 s)."""
     app = composer_pcm_app
     turn_id = _tap_and_speak(app)
     kind = _kind(app)
     opened_at = cast(
         "int",
         app.page.evaluate(
-            f"""() => {{
+            f"""async () => {{
                 const at = window.__rampMic.indexNow();
-                void {_STALL[kind]};
+                await {_STALL[kind]};
+                // A frame already on its way would prove the cut at once.
+                await new Promise((resolve) => setTimeout(resolve, 100));
                 document.getElementById("text-toggle").click();
                 return at;
             }}"""
         ),
     )
     try:
-        app.page.wait_for_function(f"() => ({DRAFTS_CUT})().length > 0", timeout=8_000)
+        app.page.wait_for_function(f"() => ({DRAFTS_CUT})().length > 0", timeout=14_000)
     except PlaywrightError:
         pass  # the assertions below name what was left
     state = cast(
@@ -727,7 +739,7 @@ def test_a_composer_draft_whose_audio_stops_arriving_still_ends(
     evidence |= _boundary(cast("list[int]", draft["pcm"]), opened_at, through)
     print(f"STALLED_BOUNDARY {json.dumps(evidence)}", flush=True)
     assert draft["id"] == turn_id
-    assert draft["reason"] == ("source_ended" if kind == "worklet" else "idle-timeout"), evidence
+    assert draft["reason"] == ("source_ended" if kind == "worklet" else "deadline"), evidence
     assert draft["disposition"] == "unsent-partial", evidence
     assert cast("dict[str, object]", evidence["located"])["mismatch"] is None, (
         "the draft lost audio that had arrived",
@@ -841,7 +853,7 @@ def test_a_press_soon_after_a_composer_draft(composer_pcm_app: AppHarness, gap_m
         assert frame_end["proved"], frame_end
         assert frame_end["actual"] == frame_end["expected"], frame_end
     else:
-        assert draft_ramp[-1] <= opened_at + _TAIL_SAMPLES, evidence
+        assert draft_ramp[-1] <= opened_at + CUT_SAMPLES, evidence
     assert (
         locate_with_whole_buffer_inserts(
             draft_pcm, [-index for index in range(1, opened_at + 1)]

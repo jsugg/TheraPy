@@ -29,8 +29,7 @@ _STATE: Final = """() => {
   };
   const mic = document.getElementById("mic").getBoundingClientRect();
   const hit = document.elementFromPoint(mic.left + mic.width / 2, mic.top + mic.height / 2);
-  const timings = document.getAnimations()
-    .filter((a) => String(a.animationName).startsWith("launch"))
+  const timings = launch.getAnimations()
     .map((a) => ({ name: a.animationName, ...a.effect.getComputedTiming() }));
   return {
     display: style.display,
@@ -41,6 +40,7 @@ _STATE: Final = """() => {
     viewport: [innerWidth, innerHeight],
     micReached: Boolean(hit && hit.closest("#mic")),
     timings,
+    glow: launch.getAnimations({ subtree: true }).map((a) => a.animationName).filter((name) => name === "launch-glow"),
   };
 }"""
 
@@ -112,6 +112,7 @@ def test_an_installed_launch_shows_the_mark_then_hands_over(
     assert start["micReached"], "the splash took the tap meant for the microphone"
     assert "launch-out" in {t["name"] for t in start["timings"]}, start["timings"]
     assert max(t["endTime"] for t in start["timings"]) <= 800, start["timings"]
+    assert start["glow"] == ["launch-glow"], "the glow started again as the splash left"
 
     app.page.evaluate(_FINISH)
     end = _state(app)

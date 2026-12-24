@@ -39,12 +39,13 @@ from contextlib import (
 )
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
 from io import BufferedReader, BytesIO
 from pathlib import Path
 from time import time as _display_wall_time
 from typing import Final, Literal, NamedTuple, ParamSpec, TypeVar, cast
+from zoneinfo import ZoneInfo
 
 from therapy import write_fence
 from therapy.accounts.catalog import deployment_root
@@ -58,6 +59,14 @@ from therapy.database import (
 )
 from therapy.dialogue.dispatch import unavailable_reply
 from therapy.dialogue.persona import persona_for
+from therapy.dialogue.profile import (
+    Profile,
+    Standing,
+    is_birthday,
+    names_birthdays,
+    person_note,
+    wishes_happy_birthday,
+)
 from therapy.dialogue.reply_framing import answer_body
 from therapy.dialogue.styles import (
     CONVERSATION_STYLES,
@@ -207,6 +216,20 @@ class RecoveryPlacement:
 _recovery_filter: ContextVar[tuple[str, tuple[str, ...]] | None] = ContextVar("recovery_filter", default=None)
 
 
+#: The session a recovery job finishes and the lease it started under.
+_recovery_lease: ContextVar[tuple[str, int] | None] = ContextVar("recovery_lease", default=None)
+
+
+@contextmanager
+def recovering_under_lease(session_id: str, lease_g: int) -> Generator[None]:
+    """A recovery job claims nothing once a live conversation has taken its session."""
+    token = _recovery_lease.set((session_id, lease_g))
+    try:
+        yield
+    finally:
+        _recovery_lease.reset(token)
+
+
 @contextmanager
 def place_fenced_voice_work(session_id: str, epochs: tuple[str, ...] | None) -> Generator[None]:
     """An assigned headless job beside a live peer may take only its named fences."""
@@ -313,6 +336,7 @@ class VoiceIntakeRecord:
     assistant_turn_id: int | None
     revision: int
     generation: str | None = None
+    hands_free: bool = False
 
     def emotion_recording(self) -> EmotionRecording | None:
         if self.generation is None or self.claim_token is None:
@@ -413,6 +437,12 @@ class AnswerMemberWriteError(sqlite3.IntegrityError):
 
 #: Default short TTL for an `active_reply_streams` lease (renewed on progress).
 ACTIVE_REPLY_STREAM_LEASE_S: Final[float] = 15.0
+#: How long a reply that may wish a happy birthday keeps the others from it, unless it ends first.
+_BIRTHDAY_OFFER_S: Final = 180.0
+#: How long after a reply the safety rules decided the birthday stays unsaid.
+_BIRTHDAY_HOLD_S: Final = 1800.0
+#: The birthday never makes a reply wait longer than this for the database.
+_BIRTHDAY_WAIT_MS: Final = 250
 #: Retention window for delivered `assistant_commit_outbox` rows before opportunistic pruning.
 ASSISTANT_COMMIT_OUTBOX_RETENTION_S: Final[float] = 7 * 24 * 3600.0
 
@@ -697,7 +727,8 @@ _SESSION_TURNS_BY_INSERTION = _SESSION_TURNS_PROJECTION + "ORDER BY id ASC"
 _SESSION_PRESENTATION_WITH_RETRY = """
     SELECT turns.id, turns.session_id, turns.ts, turns.role, turns.modality,
            turns.language, turns.text, turns.audio_path, turns.peaks, turns.client_turn_id,
-           turns.presentation_seq, retryable.id AS retry_user_turn_id, turns.covered_by_reply
+           turns.presentation_seq, retryable.id AS retry_user_turn_id, turns.covered_by_reply,
+           turns.answers_turn_id
     FROM turns LEFT JOIN turns AS retryable
       ON retryable.session_id = ? AND retryable.reconnect_failure_turn = turns.id
     WHERE turns.session_id = ?
@@ -760,6 +791,18 @@ _RESUME_MEMBERSHIP = f"""(
     OR EXISTS (
         SELECT 1 FROM voice_intake
         WHERE voice_intake.session_id = sessions.id AND {_VIABLE_VOICE_INTAKE_PREDICATE}
+    )
+)"""
+#: The person said something in it after they last asked for a new conversation.
+_SPOKEN_IN_SINCE = f"""(
+    EXISTS (
+        SELECT 1 FROM turns
+        WHERE turns.session_id = sessions.id AND role = 'user' AND ts > :last_new
+    )
+    OR EXISTS (
+        SELECT 1 FROM voice_intake
+        WHERE voice_intake.session_id = sessions.id AND created_at > :last_new
+          AND {_VIABLE_VOICE_INTAKE_PREDICATE}
     )
 )"""
 #: Accepted voice work the intake scheduler takes up, every unfinished state: a
@@ -905,10 +948,19 @@ def _placement_epoch(alias: str) -> str:
     """
 
 
-def _within_recovery_job(alias: str, *, include_reply: bool = False) -> tuple[str, tuple[str, ...]]:
+def _within_recovery_job(
+    alias: str, *, include_reply: bool = False,
+) -> tuple[str, tuple[str | int, ...]]:
     scope = _recovery_filter.get()
     if scope is None:
-        return "1", ()
+        lease = _recovery_lease.get()
+        if lease is None:
+            return "1", ()
+        return (
+            f"{alias}.session_id = ? AND EXISTS (SELECT 1 FROM sessions"
+            f" WHERE sessions.id = {alias}.session_id AND sessions.lease_g <= ?)",
+            lease,
+        )
     session_id, epochs = scope
     encoded = json.dumps(epochs)
     own = f"""
@@ -1226,13 +1278,40 @@ def _none_of(column: str, turn_ids: Collection[str]) -> tuple[str, tuple[str, ..
     return f"{column} NOT IN ({', '.join('?' for _ in excluded)})", excluded
 
 
+def _hands_free(alias: str) -> str:
+    """SQL: `alias`'s recording was captured hands-free, as its page said."""
+    return f"""
+        CASE WHEN json_valid({alias}.stream_provenance)
+             THEN json_extract({alias}.stream_provenance, '$.capture_mode') = 'hands_free'
+             ELSE 0 END
+    """
+
+
+def _same_message(earlier: str, later: str) -> str:
+    """SQL: two recordings of one session are parts of one hands-free message: nothing
+    typed or answered stands between them."""
+    return f"""
+        ({_hands_free(earlier)}) AND ({_hands_free(later)}) AND NOT EXISTS (
+            SELECT 1 FROM turns AS between_them
+            WHERE between_them.session_id = {earlier}.session_id
+              AND between_them.presentation_seq > {earlier}.presentation_seq
+              AND between_them.presentation_seq < {later}.presentation_seq
+              AND NOT EXISTS (
+                  SELECT 1 FROM voice_intake AS spoken
+                  WHERE spoken.client_turn_id = between_them.client_turn_id
+              )
+        )
+    """
+
+
 def _behind_own_claims(
-    claims: Mapping[str, str] | None, *, claimant: str, now: float
+    claims: Mapping[str, str] | None, *, claimant: str, now: float, same_message: bool = False,
 ) -> tuple[str, tuple[object, ...]]:
     """A SQL condition that `earlier` is a recognized, unanswered turn still held, under
     a live lease, by one of `claims` (turn to claim) that `claimant` made: the open
     request of the claimant asking, which a recording behind it may join. Never true
-    when none of `claims` is `claimant`'s."""
+    when none of `claims` is `claimant`'s. With `same_message`, only the parts of one
+    hands-free message join."""
     own = [(turn_id, token) for turn_id, token in (claims or {}).items() if token.startswith(f"{claimant}:")]
     if not own:
         return "0", ()
@@ -1242,7 +1321,8 @@ def _behind_own_claims(
     return (
         "earlier.state = 'transcribed' AND earlier.assistant_turn_id IS NULL"
         f" AND {_voice_claim_until('earlier.')} > ?"
-        f" AND NOT ({_active_stream_covers_intake('earlier')}) AND ({pairs})",
+        f" AND NOT ({_active_stream_covers_intake('earlier')}) AND ({pairs})"
+        + (f" AND ({_same_message('earlier', 'candidate')})" if same_message else ""),
         (now, *(value for item in own for value in item)),
     )
 
@@ -1393,6 +1473,62 @@ def _row_dict(row: sqlite3.Row) -> RowDict:
 def resume_window_secs() -> float:
     """How long after its last activity a session is still resumable."""
     return float(os.environ.get("THERAPY_RESUME_WINDOW_SECS", "900"))
+
+
+#: `account_preferences` row saying who closed each recent conversation:
+#: `{session id: ["person" | "server", when]}`. Only a closing it names as the
+#: server's is resumed, so one it does not know stays closed. Beside them, when the
+#: person last ended a conversation and last asked for a new one: neither leaves
+#: anything closed before it to come back to.
+_CLOSINGS_KEY: Final = "conversation_closings"
+_LAST_END: Final = "last_end"
+_LAST_NEW: Final = "last_new"
+_CLOSINGS_KEPT_S: Final = 24 * 3600.0
+
+
+def _read_closings(connection: sqlite3.Connection) -> dict[str, tuple[str, str]]:
+    row = connection.execute(
+        "SELECT value FROM account_preferences WHERE key = ?", (_CLOSINGS_KEY,)
+    ).fetchone()
+    if row is None:
+        return {}
+    try:
+        stored = cast(dict[str, list[str]], json.loads(row[0]))
+        return {session: (by, at) for session, (by, at) in stored.items()}
+    except (AttributeError, TypeError, ValueError):
+        return {}
+
+
+def _write_closing_tx(
+    connection: sqlite3.Connection,
+    session_id: str,
+    by: Literal["person", "server"] | None,
+    at: str,
+) -> None:
+    """Record who closed a session, or with None that it is a conversation again."""
+    closings = _read_closings(connection)
+    if by is None and session_id not in closings:
+        return
+    closings.pop(session_id, None)
+    kept_s = max(_CLOSINGS_KEPT_S, resume_window_secs())
+    oldest = (datetime.fromisoformat(at) - timedelta(seconds=kept_s)).isoformat(
+        timespec="microseconds"
+    )
+    closings = {
+        key: value
+        for key, value in closings.items()
+        if value[1] >= oldest or key in {_LAST_END, _LAST_NEW}
+    }
+    if by is not None:
+        closings[session_id] = (by, at)
+    connection.execute(
+        """
+        INSERT INTO account_preferences (key, value, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value, updated_at = excluded.updated_at
+        """,
+        (_CLOSINGS_KEY, json.dumps(closings), at),
+    )
 
 
 #: Long enough to carry a thought, short enough for one line in the history
@@ -2614,6 +2750,7 @@ class MemoryStore:
         persona: str | None = None,
         lease_g: int = 0,
         capture_generation: bool = False,
+        capture_mode: str | None = None,
     ) -> VoiceIntakeRecord:
         """Atomically materialize a session and accept its raw PCM work item.
 
@@ -2621,7 +2758,8 @@ class MemoryStore:
         matches. Its original session remains immutable across reconnects.
         Conflicting audio is rejected rather than silently acknowledged under
         one dedupe key. A session this creates carries `lease_g`, as
-        `ensure_session` records it.
+        `ensure_session` records it. `capture_mode` is kept with the recording: which
+        ones are parts of one message is not in the audio.
 
         Raises:
             ValueError: If identifiers or PCM metadata are invalid or conflict.
@@ -2696,9 +2834,9 @@ class MemoryStore:
                             sample_rate, sample_count, sha256, state, attempts,
                             created_at, updated_at, outcome, claim_token,
                             claim_expires_at, assistant_turn_id, revision,
-                            presentation_seq, recovery_admit_until
+                            presentation_seq, recovery_admit_until, stream_provenance
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending_transcription',
-                                  0, ?, ?, NULL, NULL, NULL, NULL, 1, ?, ?)
+                                  0, ?, ?, NULL, NULL, NULL, NULL, 1, ?, ?, ?)
                         """,
                         (
                             client_turn_id,
@@ -2712,6 +2850,8 @@ class MemoryStore:
                             now,
                             position,
                             admitted_at + _recovery_placement_s(),
+                            json.dumps({"capture_mode": capture_mode})
+                            if capture_mode in ("manual", "hands_free") else None,
                         ),
                     )
                     _pause_ordinal_placement(connection, admitted_at, turn=client_turn_id)
@@ -2736,13 +2876,15 @@ class MemoryStore:
     ) -> bool:
         """Keep a streamed turn's capture records and marks (JSON) on its intake row.
 
-        Only on the row this turn's own session and audio stored, and only once.
+        Only on the row this turn's own session and audio stored, and only once. The
+        capture mode the row was accepted with stays.
         """
         with self._connect() as connection, connection:
             cursor = connection.execute(
-                "UPDATE voice_intake SET stream_provenance = ? WHERE client_turn_id = ?"
-                " AND session_id = ? AND sha256 = ? AND stream_provenance IS NULL",
-                (provenance, client_turn_id, session_id, sha256),
+                "UPDATE voice_intake SET stream_provenance = CASE WHEN stream_provenance IS NULL"
+                " THEN ? ELSE json_patch(?, stream_provenance) END WHERE client_turn_id = ?"
+                " AND session_id = ? AND sha256 = ? AND json_type(stream_provenance, '$.version') IS NULL",
+                (provenance, provenance, client_turn_id, session_id, sha256),
             )
         return cursor.rowcount > 0
 
@@ -2766,7 +2908,7 @@ class MemoryStore:
             client_turn_id, session_id, session_ordinal, NULL AS pcm,
             sample_rate, sample_count, sha256, state, attempts, created_at,
             synthesis_attempts, updated_at, outcome, claim_token, claim_expires_at,
-            assistant_turn_id, revision
+            assistant_turn_id, revision, stream_provenance
         """
         )
         with self._connect() as connection:
@@ -2788,13 +2930,15 @@ class MemoryStore:
         excluding: Collection[str] = (),
         capture_generation: bool = False,
         allow_behind_claims: Mapping[str, str] | None = None,
+        same_message: bool = False,
     ) -> list[VoiceIntakeRecord]:
         """Fence and return pending rows for one session in ordinal order; none of the
         turns `excluding` names (the claimant still holds work under an older claim of
         it), which then holds back what follows it in the session. A recognized turn
         still unanswered under a live claim `allow_behind_claims` names for it (turn to
         claim: the caller's open request holds it) holds nothing back: what follows
-        joins that request's reply."""
+        joins that request's reply. With `same_message`, only a further part of its
+        hands-free message does."""
         if not claimant:
             raise ValueError("claimant must not be empty")
         if not 1 <= limit <= 1000:
@@ -2824,7 +2968,7 @@ class MemoryStore:
                 within, within_ids = _within_departure("candidate.client_turn_id", departure)
                 permitted, epochs = _within_recovery_job("candidate")
                 behind, behind_params = _behind_own_claims(
-                    allow_behind_claims, claimant=claimant, now=now
+                    allow_behind_claims, claimant=claimant, now=now, same_message=same_message,
                 )
                 rows = connection.execute(
                     f"""
@@ -2891,6 +3035,66 @@ class MemoryStore:
                     claimed.append(_voice_intake_record(claimed_row, generation))
                     claimed_bytes += byte_count
         return claimed
+
+    def hands_free_message_goes_on(
+        self,
+        session_id: str,
+        turn_ids: Collection[str],
+        *,
+        claimant: str,
+        pause_s: float,
+    ) -> bool:
+        """Whether more of the hands-free message `turn_ids` are parts of is still to be
+        answered with them by `claimant`: its next part is stored, or the newest of them
+        was stored less than `pause_s` ago and nothing after it. False for any other
+        recording, and once `claimant` may claim no more here."""
+        departure = current_departure_claim()
+        within, within_ids = _within_departure("candidate.client_turn_id", departure)
+        permitted, epochs = _within_recovery_job("candidate")
+        with self._connect() as connection:
+            newest = connection.execute(
+                f"""
+                SELECT session_ordinal, created_at FROM voice_intake AS newest
+                WHERE newest.session_id = ? AND ({_hands_free("newest")})
+                  AND newest.client_turn_id IN (SELECT value FROM json_each(?))
+                ORDER BY newest.session_ordinal DESC LIMIT 1
+                """,  # noqa: S608 - fixed predicate, values bound
+                (session_id, json.dumps(tuple(turn_ids))),
+            ).fetchone()
+            if newest is None:
+                return False
+            following = connection.execute(
+                f"""
+                SELECT candidate.claim_token,
+                       ({within}) AND ({permitted}) AS claimable,
+                       ({_same_message("newest", "candidate")}) AS same_message
+                FROM voice_intake AS candidate
+                JOIN voice_intake AS newest
+                  ON newest.session_id = candidate.session_id AND newest.session_ordinal = ?
+                WHERE candidate.session_id = ? AND candidate.session_ordinal > ?
+                  AND ({_ordinal_blocker("candidate.")})
+                ORDER BY candidate.session_ordinal LIMIT 1
+                """,  # noqa: S608 - fixed predicates, values bound
+                (
+                    *within_ids, *epochs, newest["session_ordinal"], session_id,
+                    newest["session_ordinal"],
+                ),
+            ).fetchone()
+            if following is not None:
+                claim = cast(str | None, following["claim_token"])
+                return bool(following["same_message"]) and (
+                    bool(following["claimable"]) if claim is None else claim.startswith(f"{claimant}:")
+                )
+            stored_at = datetime.fromisoformat(cast(str, newest["created_at"])).timestamp()
+            if time.time() - stored_at >= pause_s:
+                return False
+            return connection.execute(
+                f"""
+                SELECT 1 FROM voice_intake AS candidate
+                WHERE candidate.session_id = ? AND candidate.session_ordinal = ? AND ({permitted})
+                """,  # noqa: S608 - fixed predicate, values bound
+                (session_id, newest["session_ordinal"], *epochs),
+            ).fetchone() is not None
 
     def claim_voice_intake(
         self,
@@ -3318,9 +3522,12 @@ class MemoryStore:
         claimant: str,
         lease_seconds: float | None = None,
         excluding: Collection[str] = (),
+        allow_behind_claims: Mapping[str, str] | None = None,
+        same_message: bool = False,
     ) -> list[VoiceIntakeRecord]:
         """Claim canonical recognition whose reply text has not been committed; none of
-        the turns `excluding` names (as `claim_pending_voice_intakes`)."""
+        the turns `excluding` names, and behind which claims (as
+        `claim_pending_voice_intakes`)."""
         if not claimant:
             raise ValueError("claimant must not be empty")
         lease_seconds = _claim_lease(lease_seconds)
@@ -3343,6 +3550,9 @@ class MemoryStore:
                 )
                 within, within_ids = _within_departure("candidate.client_turn_id", departure)
                 permitted, epochs = _within_recovery_job("candidate")
+                behind, behind_params = _behind_own_claims(
+                    allow_behind_claims, claimant=claimant, now=now, same_message=same_message,
+                )
                 row = connection.execute(
                     f"""
                     SELECT client_turn_id
@@ -3363,11 +3573,15 @@ class MemoryStore:
                           WHERE earlier.session_id = candidate.session_id
                             AND earlier.session_ordinal < candidate.session_ordinal
                             AND ({_ordinal_blocker("earlier.")})
+                            AND NOT COALESCE(({behind}), 0)
                       )
                     ORDER BY candidate.session_ordinal ASC
                     LIMIT 1
                     """,  # noqa: S608 - placeholders match the excluded turn ids
-                    (session_id, now, now, *held_back_ids, *within_ids, *epochs),
+                    (
+                        session_id, now, now, *held_back_ids, *within_ids, *epochs,
+                        *behind_params,
+                    ),
                 ).fetchone()
                 if row is None:
                     claimed_result: list[VoiceIntakeRecord] = []
@@ -3416,7 +3630,8 @@ class MemoryStore:
                                        sample_rate, sample_count, sha256, state, attempts,
                                        synthesis_attempts,
                                        created_at, updated_at, outcome, claim_token,
-                                       claim_expires_at, assistant_turn_id, revision
+                                       claim_expires_at, assistant_turn_id, revision,
+                                       stream_provenance
                                 FROM voice_intake WHERE client_turn_id = ?
                                 """,
                                 (turn_id,),
@@ -4390,7 +4605,7 @@ class MemoryStore:
                        NULL AS pcm, sample_rate, sample_count, sha256, state,
                        attempts, synthesis_attempts, created_at, updated_at,
                        outcome, claim_token, claim_expires_at,
-                       assistant_turn_id, revision, length(pcm) AS retained_bytes
+                       assistant_turn_id, revision, stream_provenance, length(pcm) AS retained_bytes
                 FROM voice_intake
                 WHERE session_id = ? {changed}
                 ORDER BY session_ordinal {order}
@@ -4485,6 +4700,83 @@ class MemoryStore:
             ).fetchone()
         return row is not None and row["value"] == "on"
 
+    def get_profile(self) -> Profile:
+        with self._connect() as connection:
+            values = {
+                str(row["key"]): str(row["value"])
+                for row in connection.execute(
+                    "SELECT key, value FROM account_preferences"
+                    " WHERE key IN ('preferred_name', 'birthday', 'birthday_celebration')"
+                )
+            }
+        birthday = values.get("birthday")
+        return Profile(
+            name=values.get("preferred_name"),
+            birthday=date.fromisoformat(birthday) if birthday else None,
+            celebrate=values.get("birthday_celebration") != "off",
+        )
+
+    def set_profile(
+        self, *, name: str | None = None, birthday: date | None = None, celebrate: bool | None = None,
+    ) -> None:
+        """Save the answers given; the others keep what they had."""
+        self._save_preferences({
+            "preferred_name": name,
+            "birthday": birthday.isoformat() if birthday else None,
+            "birthday_celebration": None if celebrate is None else "on" if celebrate else "off",
+        })
+
+    def person_zone(self) -> ZoneInfo:
+        """The clock the person's days follow, as reported by their browser or set by them."""
+        with self._connect() as connection:
+            return _person_zone_tx(connection)
+
+    def person_note(self, turn_id: int | None, *, withheld: bool = False) -> str:
+        """What the reply to `turn_id` is told about the person.
+
+        On their birthday one reply at a time may wish them a happy one, until a stored
+        reply has said it. `withheld`: the safety rules decide this reply, so it and
+        the ones of the next minutes hear nothing of the day.
+        """
+        profile = self.get_profile()
+        today = datetime.now(self.person_zone()).date()
+        standing: Standing = "held"
+        if profile.celebrate and profile.birthday is not None and is_birthday(profile.birthday, today):
+            with suppress(sqlite3.Error):
+                standing = self._birthday_standing(turn_id, today, withheld=withheld)
+        return person_note(profile, today, standing)
+
+    def _birthday_standing(self, turn_id: int | None, today: date, *, withheld: bool) -> Standing:
+        now = datetime.now(UTC).timestamp()
+        with (
+            self._connect() as connection,
+            sqlite_busy_timeout(connection, _BIRTHDAY_WAIT_MS),
+            _voice_write(connection, enforce_process=False),
+        ):
+            saved = {
+                str(row["key"]): str(row["value"])
+                for row in connection.execute(
+                    "SELECT key, value FROM account_preferences"
+                    " WHERE key IN ('birthday_wished', 'birthday_offer')"
+                )
+            }
+            if saved.get("birthday_wished") == today.isoformat():
+                return "held" if withheld else "said"
+            if _table_present(connection, "boundaries") and any(
+                names_birthdays(str(row["value"]))
+                for row in connection.execute("SELECT value FROM boundaries WHERE kind = 'never_initiate'")
+            ):
+                return "held"
+            offered, until = (saved.get("birthday_offer") or " 0").split(" ")
+            if not withheld and float(until) > now and offered != str(turn_id) and (
+                not offered or not _turn_settled(connection, int(offered))
+            ):
+                return "held"
+            holder = "" if withheld or turn_id is None else turn_id
+            until = now + (_BIRTHDAY_HOLD_S if withheld else _BIRTHDAY_OFFER_S)
+            _save_preferences_tx(connection, {"birthday_offer": f"{holder} {until}"})
+        return "held" if withheld else "say"
+
     def set_accessibility_preferences(
         self, *, voice_timing: VoiceTiming | None = None, voice_speed: float | None = None,
         reading_comfort: ReadingComfort | None = None, memory_search: MemorySearchSetting | None = None,
@@ -4497,16 +4789,11 @@ class MemoryStore:
         }
         if voice_speed is not None and voice_speed not in (0.85, 1.0, 1.15):
             raise ValueError("unsupported voice speed")
-        now = _utc_now()
+        self._save_preferences(values)
+
+    def _save_preferences(self, values: Mapping[str, object]) -> None:
         with self._connect() as connection, connection:
-            connection.executemany(
-                """
-                INSERT INTO account_preferences (key, value, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-                """,
-                [(key, str(value), now) for key, value in values.items() if value is not None],
-            )
+            _save_preferences_tx(connection, values)
 
     def session_persona(self, session_id: str) -> str:
         """The persona this session was opened under, resolved to a real id.
@@ -4604,7 +4891,7 @@ class MemoryStore:
             lease_g: The lease the finalizer read when it started. Given, the
                 write lands only while the session still carries it: a start
                 that committed since has revoked it (C2 LD20). None for a
-                caller that is not a finalizer.
+                caller that is not a finalizer, whose closing is the person's.
 
         Returns:
             Whether the session was written.
@@ -4619,6 +4906,11 @@ class MemoryStore:
                 ):
                     effective_summary = None
                     suppressed = True
+                now = _utc_now()
+                was_open = connection.execute(
+                    "SELECT 1 FROM sessions WHERE id = ? AND ended_at IS NULL",
+                    (session_id,),
+                ).fetchone() is not None
                 cursor = connection.execute(
                     """
                     UPDATE sessions
@@ -4626,13 +4918,38 @@ class MemoryStore:
                         summary = COALESCE(?, summary)
                     WHERE id = ? AND (? IS NULL OR lease_g = ?)
                     """,
-                    (_utc_now(), effective_summary, session_id, lease_g, lease_g),
+                    (now, effective_summary, session_id, lease_g, lease_g),
                 )
+                if cursor.rowcount > 0:
+                    if lease_g is None:
+                        _write_closing_tx(connection, session_id, "person", now)
+                        _write_closing_tx(connection, _LAST_END, "person", now)
+                    elif was_open and _read_closings(connection).get(
+                        session_id, ("", "")
+                    )[0] != "person":
+                        _write_closing_tx(connection, session_id, "server", now)
                 if cursor.rowcount > 0 and suppressed:
                     record_session_artifact_state_tx(
                         connection, session_id, "summary", "suppressed"
                     )
         return cursor.rowcount > 0
+
+    def record_ended_by_person(
+        self, session_id: str | None, *, for_new: bool = False
+    ) -> None:
+        """The person ended this conversation, or left it for a new one: only they continue it.
+
+        None for one with nothing said in it, or a new one asked for from no other.
+        """
+        now = _utc_now()
+        with self._connect() as connection:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if session_id is not None:
+                    _write_closing_tx(connection, session_id, "person", now)
+                _write_closing_tx(
+                    connection, _LAST_NEW if for_new else _LAST_END, "person", now
+                )
 
     def sessions_needing_artifact_retry(
         self,
@@ -4863,18 +5180,15 @@ class MemoryStore:
             ).fetchall()
         return [str(row[0]) for row in rows]
 
-    def landing_sessions(self) -> tuple[str | None, list[str]]:
-        """Newest open conversation and the two most recent others with content."""
+    def landing_sessions(
+        self, resumable: str | None = None
+    ) -> tuple[str | None, list[str]]:
+        """The conversation to arrive in and the two most recent others with content.
+
+        `resumable`, else the newest open one the person did not end.
+        """
         with self._connect() as connection:
-            active = connection.execute(
-                """
-                SELECT id FROM sessions
-                WHERE ended_at IS NULL AND resume_eligible = 1
-                  AND id NOT IN (SELECT id FROM session_deletions)
-                ORDER BY started_at DESC, rowid DESC LIMIT 1
-                """
-            ).fetchone()
-            current = str(active["id"]) if active is not None else None
+            current = resumable or self._newest_open(connection)
             previous = connection.execute(
                 """
                 SELECT id FROM sessions
@@ -4886,15 +5200,48 @@ class MemoryStore:
             ).fetchall()
         return current, [str(row["id"]) for row in previous]
 
+    @staticmethod
+    def _newest_open(connection: sqlite3.Connection) -> str | None:
+        closings = _read_closings(connection)
+        ended = [session for session, (by, _) in closings.items() if by == "person"]
+        _, last_new = closings.get(_LAST_NEW, ("", None))
+        row = connection.execute(
+            f"""
+            SELECT id FROM sessions
+            WHERE ended_at IS NULL AND resume_eligible = 1
+              AND id NOT IN (SELECT id FROM session_deletions)
+              AND id NOT IN (SELECT value FROM json_each(:ended))
+              AND (:last_new IS NULL OR {_SPOKEN_IN_SINCE})
+            ORDER BY started_at DESC, rowid DESC LIMIT 1
+            """,  # noqa: S608 - fixed module-level SQL predicate
+            {"ended": json.dumps(ended), "last_new": last_new},
+        ).fetchone()
+        return None if row is None else str(row["id"])
+
+    def usual_user_language(self) -> str | None:
+        """The language most of the user's recent messages were in."""
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT language FROM (
+                    SELECT id, language FROM turns
+                    WHERE role = 'user' AND language IN ('en', 'es', 'pt')
+                    ORDER BY id DESC LIMIT 20
+                )
+                GROUP BY language ORDER BY COUNT(*) DESC, MAX(id) DESC LIMIT 1
+                """
+            ).fetchone()
+        return None if row is None else str(row["language"])
+
     def resume_candidate(
         self, window_secs: float, now: datetime | None = None
     ) -> str | None:
-        """Return the newest recent, unfinalized session with something said in it.
+        """Return the recent session with something said in it that coming back continues.
 
         This backs reconnect-resume: a dropped WebRTC connection should not
-        split one conversation into two sessions. Finalized sessions are
-        deliberately excluded so launch never reopens a conversation the user
-        ended.
+        split one conversation into two sessions, whether or not the server has
+        closed it since. One the person ended is deliberately excluded, so launch
+        never reopens it.
 
         A connectivity probe, a `netcheck` run, or a connect that dropped
         before the user said anything creates an empty session; offering it as
@@ -4909,21 +5256,7 @@ class MemoryStore:
         if now is None:
             now = datetime.now(UTC)
 
-        with self._connect() as connection, (nullcontext() if connection.in_transaction else self.read_snapshot()):
-            session = connection.execute(
-                """
-                SELECT id
-                FROM sessions
-                WHERE ended_at IS NULL AND resume_eligible = 1
-                  AND id NOT IN (SELECT id FROM session_deletions)
-                ORDER BY started_at DESC, rowid DESC
-                LIMIT 1
-                """
-            ).fetchone()
-            if session is None:
-                return None
-
-            session_id = str(session["id"])
+        def last_activity(session_id: str) -> datetime | None:
             turn = connection.execute(
                 """
                 SELECT ts
@@ -4945,11 +5278,42 @@ class MemoryStore:
                 (session_id,),
             ).fetchone()
             stamps = [str(row[0]) for row in (turn, intake) if row is not None]
-            if not stamps:
-                return None
+            return max(map(datetime.fromisoformat, stamps), default=None)
 
-        last_activity = max(datetime.fromisoformat(stamp) for stamp in stamps)
-        if (now - last_activity).total_seconds() <= window_secs:
+        with self._connect() as connection, (nullcontext() if connection.in_transaction else self.read_snapshot()):
+            newest_open = self._newest_open(connection)
+            candidates = [] if newest_open is None else [newest_open]
+            closings = _read_closings(connection)
+            _, last_end = closings.get(_LAST_END, ("", ""))
+            _, last_new = closings.get(_LAST_NEW, ("", None))
+            for session_id, (by, at) in closings.items():
+                if (
+                    by == "server"
+                    and at > last_end
+                    and (now - datetime.fromisoformat(at)).total_seconds() <= window_secs
+                    # Reopened since by a version that keeps no record: not this closing.
+                    and connection.execute(
+                        f"""
+                        SELECT 1 FROM sessions
+                        WHERE id = :id AND ended_at = :at AND resume_eligible = 1
+                          AND id NOT IN (SELECT id FROM session_deletions)
+                          AND (:last_new IS NULL OR {_SPOKEN_IN_SINCE})
+                        """,  # noqa: S608 - fixed module-level SQL predicate
+                        {"id": session_id, "at": at, "last_new": last_new},
+                    ).fetchone()
+                    is not None
+                ):
+                    candidates.append(session_id)
+            active = [
+                (activity, session_id)
+                for session_id in candidates
+                if (activity := last_activity(session_id)) is not None
+            ]
+
+        if not active:
+            return None
+        latest, session_id = max(active)
+        if (now - latest).total_seconds() <= window_secs:
             return session_id
         return None
 
@@ -5160,6 +5524,7 @@ class MemoryStore:
                     """,
                     (session_id,),
                 )
+                _write_closing_tx(connection, session_id, None, _utc_now())
 
     @_traced_storage("memory", "commit_session_lease")
     def commit_session_lease(self, session_id: str, lease_g: int) -> bool:
@@ -5189,6 +5554,8 @@ class MemoryStore:
                     """,
                     (lease_g, session_id, lease_g),
                 )
+                if cursor.rowcount > 0:
+                    _write_closing_tx(connection, session_id, None, _utc_now())
         return cursor.rowcount > 0
 
     def session_lease(self, session_id: str) -> int:
@@ -5562,6 +5929,7 @@ class MemoryStore:
                     )
                 if role == "assistant":
                     _queue_answer_display(connection, session_id, turn_id)
+                    _record_birthday_wish(connection, text)
 
                 # Named from the opening line, in the same transaction that
                 # records it. A session is therefore never title-less between
@@ -8883,6 +9251,46 @@ class MemoryStore:
         shutil.rmtree(self._audio_dir, ignore_errors=True)
 
 
+def _save_preferences_tx(connection: sqlite3.Connection, values: Mapping[str, object]) -> None:
+    now = _utc_now()
+    connection.executemany(
+        """
+        INSERT INTO account_preferences (key, value, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        """,
+        [(key, str(value), now) for key, value in values.items() if value is not None],
+    )
+
+
+def _person_zone_tx(connection: sqlite3.Connection) -> ZoneInfo:
+    row = connection.execute(
+        "SELECT timezone FROM proactivity_settings WHERE channel = 'check_in'"
+    ).fetchone() if _table_present(connection, "proactivity_settings") else None
+    return ZoneInfo(str(row["timezone"]) if row is not None else "UTC")
+
+
+def _turn_settled(connection: sqlite3.Connection, turn_id: int) -> bool:
+    """Whether the reply to a user turn is stored, given up on, or gone with its conversation."""
+    return connection.execute(
+        """
+        SELECT 1 FROM turns WHERE id = ? AND covered_by_reply IS NULL AND reconnect_failure_turn IS NULL
+          AND NOT EXISTS (SELECT 1 FROM turns AS answer WHERE answer.answers_turn_id = turns.id)
+        """,
+        (turn_id,),
+    ).fetchone() is None
+
+
+def _record_birthday_wish(connection: sqlite3.Connection, text: str) -> None:
+    """Remember, with the reply that says it, that this birthday has been wished."""
+    if not wishes_happy_birthday(text):
+        return
+    row = connection.execute("SELECT value FROM account_preferences WHERE key = 'birthday'").fetchone()
+    today = datetime.now(_person_zone_tx(connection)).date()
+    if row is not None and is_birthday(date.fromisoformat(row["value"]), today):
+        _save_preferences_tx(connection, {"birthday_wished": today.isoformat()})
+
+
 def _record_pending_delete_modes(connection: sqlite3.Connection) -> None:
     columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({PENDING_SER_DELETES})")}
     if "mode" not in columns:
@@ -9604,7 +10012,16 @@ def _voice_intake_record(
         assistant_turn_id=cast(int | None, row["assistant_turn_id"]),
         revision=cast(int, row["revision"]),
         generation=generation,
+        hands_free=_captured_hands_free(cast(str | None, row["stream_provenance"])),
     )
+
+
+def _captured_hands_free(provenance: str | None) -> bool:
+    try:
+        record: object = json.loads(provenance or "null")
+    except ValueError:
+        return False
+    return isinstance(record, dict) and cast("dict[str, object]", record).get("capture_mode") == "hands_free"
 
 
 def _claimant_of(claim_token: str) -> str:
@@ -9956,6 +10373,7 @@ def _record_reconnect_failure(
 ) -> tuple[int, str] | None:
     """Insert a visible settlement separately from the canonical answer relation."""
     text = {
+        "es": "No se pudo procesar tu pregunta.",
         "pt": "Sua pergunta não pôde ser processada.",
         "ru": "Не удалось обработать ваш вопрос.",
     }.get(language, "Your question couldn't be processed.")
@@ -10294,6 +10712,7 @@ def _answer_user_turn(
     ).fetchone()
     if inserted is None:
         raise RuntimeError("SQLite did not return the answer's id")
+    _record_birthday_wish(connection, answer.text)
     answer_id = cast(int, inserted["id"])
     _queue_answer_display(
         connection,

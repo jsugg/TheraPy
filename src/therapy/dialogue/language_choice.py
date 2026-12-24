@@ -8,7 +8,10 @@ and lives here as server-authoritative state.
   phrase — word-level majority via lingua (restricted to es/en/pt), because
   Whisper labels whole utterances only, which is too coarse for
   code-switched phrases. Near-even mixes and empty/undetectable phrases
-  keep the language currently in use — no ping-ponging.
+  keep the language currently in use — no ping-ponging. Before any phrase,
+  that is the language of recent conversations, else the app's. An opening too
+  short for the detector to name leaves the choice to the model, which reads the
+  words itself; a companion's name on its own follows the person.
 - **Pinned (es/en/pt):** replies (text and TTS voice) always come back in
   the pinned language. The pin constrains replies only: STT keeps
   auto-detecting for transcripts and the timeline, and the auto choice
@@ -20,8 +23,9 @@ from dataclasses import dataclass
 
 from lingua import Language, LanguageDetector, LanguageDetectorBuilder
 
-from therapy.dialogue.policy import language_pin_note
-from therapy.perception.stt import DEFAULT_LANGUAGE, SUPPORTED_LANGUAGES
+from therapy.dialogue.persona import persona_names
+from therapy.dialogue.policy import follow_words_note, language_pin_note
+from therapy.perception.stt import DEFAULT_LANGUAGE, SUPPORTED_LANGUAGES, is_supported
 
 _LINGUA_TO_CODE = {
     Language.ENGLISH: "en",
@@ -86,8 +90,21 @@ def utterance_language(text: str) -> tuple[str | None, float]:
     return _LINGUA_TO_CODE.get(best.language), best.value
 
 
+_WEAK_CONFIDENCE = 0.70
+
+def _without_names(text: str) -> str:
+    """`text` without the companions' names: "Luna" alone reads as Spanish."""
+    return re.sub(rf"\b(?:{'|'.join(persona_names())})\b", "", text, flags=re.IGNORECASE)
+
+
+def names_its_language(text: str) -> bool:
+    """Whether the words are enough for the detector to tell which language they are in."""
+    return utterance_language(_without_names(text))[1] >= _WEAK_CONFIDENCE
+
+
 def dominant_language(text: str, current: str) -> str:
     """Dominant language; ties, shared acknowledgements and uncertainty keep `current`."""
+    text = _without_names(text)
     words = re.findall(r"[^\W\d_]+", text.casefold())
     if len(words) == 1 and words[0] in {"ok", "okay"}:
         return current
@@ -107,7 +124,7 @@ def dominant_language(text: str, current: str) -> str:
         if english > iberian:
             return "en"
     confidences = _detector_instance().compute_language_confidence_values(text)
-    if not confidences or (len(words) == 1 and confidences[0].value < 0.70):
+    if not confidences or (len(words) == 1 and confidences[0].value < _WEAK_CONFIDENCE):
         return current
     if english and iberian:
         return next(
@@ -139,11 +156,26 @@ class ReplyLanguage:
         self._auto = initial
         self._pin: str | None = None
         self._established = established
+        self._known: str | None = None
         self._last_reply: str | None = None
+        self._unsure = False
+
+    def note_known_language(self, language: str | None) -> None:
+        """What the person is known to use, for a conversation whose words do not say.
+
+        English is everyone's default, so it never displaces another language.
+        """
+        if language is None or not is_supported(language) or self._established:
+            return
+        if self._known in (None, DEFAULT_LANGUAGE):
+            self._auto = self._known = language
 
     def note_reply(self, language: str) -> None:
         """Record the language the last reply actually came back in."""
         self._last_reply = language
+        if self.unsure and is_supported(language):
+            # The model read the words the detector could not: the conversation is in this language.
+            self._auto, self._established, self._unsure = language, True, False
 
     def drifted(self, expected: str) -> bool:
         """Whether the last reply came back in a language other than `expected`."""
@@ -157,6 +189,16 @@ class ReplyLanguage:
     @property
     def pinned(self) -> str | None:
         return self._pin
+
+    @property
+    def unsure(self) -> bool:
+        """Whether an opening message says too little for the detector to name its language."""
+        return self._unsure and self._pin is None
+
+    @property
+    def follow_words(self) -> str:
+        """The note that leaves the reply language to the model, which reads the words itself."""
+        return follow_words_note(self._known)
 
     @property
     def baseline(self) -> ReplyLanguageBaseline:
@@ -184,14 +226,17 @@ class ReplyLanguage:
         self._pin = code
         return self.language
 
-    # A quoted foreign fragment ("what I said was 'muriendo de sueño'") or a
-    # VAD-clipped shard must not flip the conversation language. Phrases
-    # shorter than this keep the current language — deliberate switches are
-    # full sentences (both normative examples are 6+ words).
+    # A quoted foreign fragment ("what I said was 'muriendo de sueño'"), a
+    # courtesy ("Thanks.") or a VAD-clipped shard must not flip the conversation
+    # language. Phrases shorter than this keep the current language — deliberate
+    # switches are full sentences (both normative examples are 6+ words).
     MIN_WORDS_TO_SWITCH = 4
 
-    def note_phrase(self, text: str) -> str:
+    def note_phrase(self, text: str, heard: str | None = None) -> str:
         """Track a user phrase; returns the reply language for this turn.
+
+        `heard` is the language the recogniser, or a typed message's label, gave it: it helps
+        with an unclear opening, never in an established conversation.
 
         The auto choice updates even while pinned, so unpinning resumes
         from the user's actual current language, not a stale one.
@@ -201,19 +246,31 @@ class ReplyLanguage:
         cold-start default must yield to the first detectable phrase, or
         the greeting gets answered in English (field test 2026-07-10).
         """
-        return self.recompute_coalesced_turn(self.baseline, text)
+        return self.recompute_coalesced_turn(self.baseline, text, heard)
 
-    def recompute_coalesced_turn(self, base: ReplyLanguageBaseline, text: str) -> str:
+    def recompute_coalesced_turn(
+        self, base: ReplyLanguageBaseline, text: str, heard: str | None = None
+    ) -> str:
         """Read the complete utterance using the state before its first fragment."""
         auto, established = base.auto, base.established
-        counts = word_language_counts(text)
-        total = sum(counts.values())
-        if total and (not established or total >= self.MIN_WORDS_TO_SWITCH):
+        total = sum(word_language_counts(_without_names(text)).values())
+        clear = bool(total) and names_its_language(text)
+        unsure = not established and not clear
+        if self._known and text.strip() and not re.search(r"[^\W\d_]", _without_names(text)):
+            unsure = False
+        if total:
             detected = dominant_language(text, current="")
-            if detected:
+            short = total < self.MIN_WORDS_TO_SWITCH
+            if unsure and short:
+                # The detector mixes up short Spanish and Portuguese, seldom English with either.
+                if heard is not None and is_supported(heard):
+                    detected = heard
+                elif not detected or DEFAULT_LANGUAGE not in (detected, self._known):
+                    detected = self._known or detected
+            if detected and (not established or not short):
                 auto, established = detected, True
         previous = self._auto
-        self._auto, self._established = auto, established
+        self._auto, self._established, self._unsure = auto, established and not unsure, unsure
         if auto != previous:
             self._transition("changed")
         return self.language
@@ -292,6 +349,25 @@ def preload_language_models() -> None:
     """
     _detector_instance()
     _label_detector_instance()
+
+
+def supported_language(text: str) -> str | None:
+    """The es/en/pt language of words a recogniser tagged as one TheraPy does not speak.
+
+    None when the words are in that other language. A short "Oi, Luna. Bom dia!" comes
+    back tagged Italian; its words are still Portuguese.
+    """
+    if label_language(_without_names(text), "") not in ("", *SUPPORTED_LANGUAGES):
+        return None
+    if len(re.findall(r"[^\W\d_]+", _without_names(text))) < ReplyLanguage.MIN_WORDS_TO_SWITCH:
+        # Too short to tell another language from es/en/pt: the tag alone is not believed.
+        return dominant_language(text, "") or None
+    confidences = _label_detector_instance().compute_language_confidence_values(_without_names(text))
+    # Dutch, Polish or Swedish, which the detector does not know, stay under this.
+    if not confidences or confidences[0].value < 0.40:
+        return None
+    best = _LABEL_TO_CODE.get(confidences[0].language)
+    return dominant_language(text, best) if best is not None and is_supported(best) else None
 
 
 def label_language(text: str, fallback: str, min_confidence: float = 0.70) -> str:

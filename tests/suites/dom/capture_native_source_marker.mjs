@@ -4531,6 +4531,196 @@ test('raw retention hole cancellation erases transferred PCM in the existing ret
   await relay.close();
 });
 
+for (const [when, lost] of [['before the worker was busy',20],['while the worker was busy',45]]) {
+  test(`a block lost ${when} across the release leaves no cut and no early end`,async t=>{
+    const c=nativeRelay(t),relay=c.attach(1),pcm=rawSignal(140*160),waiting=[];
+    let next=0,frames=0;
+    const render=async()=>{
+      if(next===lost&&relay.written[next])next++;
+      const chunk=relay.written[next];
+      if(chunk)next++;
+      await relay.render(chunk ? Float32Array.from(plane(chunk,0)) : zeros(160),
+        chunk ? Float32Array.from(plane(chunk,1)) : zeros(160));
+      frames+=160;
+    };
+    const at=id=>({...mark(id,Math.floor(frames/128)*128),sourceEpoch:relay.sourceEpoch});
+    for(let i=0;i<140;i++){
+      const read=()=>relay.push(16000,pcm.subarray(i*160,(i+1)*160),i*10000);
+      if(i>=40&&i<100)waiting.push(read);
+      else {
+        for(const late of waiting.splice(0))await late();
+        await read();
+      }
+      await c.advance(10);await render();
+      const atUs=c.timeOriginUs+(i+1)*10000+1;
+      if(i===10){
+        c.send({type:'arm',id:'R',mode:'hold',owner:'o',session:'s',pressUs:atUs,deliveredUs:atUs,frameMapping:at('arm')});
+        c.send({type:'promote',id:'R'});c.send({type:'policy',id:'R',granted:true});
+      }
+      if(i===70){
+        const release={type:'release',id:'R',atUs,frameMapping:at('release')};
+        waiting.unshift(()=>c.send(release));
+      }
+    }
+    await relay.eof();
+    for(let i=0;i<20;i++)await render();
+    await relay.close();
+    const said=int16(pcm),first=said.findIndex((_,i)=>c.payload.slice(0,8).every((v,k)=>v===said[i+k]));
+    assert.ok(first>=0&&first<=11*160);
+    assert.deepEqual(c.payload,said.slice(first,first+c.payload.length),'the message lost sound the page still had');
+    assert.ok(first+c.payload.length>=71*160,'the message ends before its release');
+    assert.deepEqual(outcome(c,'draft')?.missingPcm,[]);
+  });
+}
+
+for (const lost of [null,20]) {
+  test(`a press while the worker is still busy takes nothing said before it${lost===null ? '' : ' from a kept message'}`,async t=>{
+    const c=nativeRelay(t),relay=c.attach(1),pcm=rawSignal(260*160),asked=[],waiting=[],published=new Set();
+    let next=0,frames=0;
+    const render=async()=>{
+      if(next===lost&&relay.written[next])next++;
+      const chunk=relay.written[next];
+      if(chunk)next++;
+      await relay.render(chunk ? Float32Array.from(plane(chunk,0)) : zeros(160),
+        chunk ? Float32Array.from(plane(chunk,1)) : zeros(160));
+      frames+=160;
+    };
+    const at=id=>({...mark(id,Math.floor(frames/128)*128),sourceEpoch:relay.sourceEpoch});
+    const gestures=new Map([[10,['arm','A']],[70,['release','A']],[95,['arm','B']],[165,['release','B']]]);
+    for(let i=0;i<260;i++){
+      const read=()=>relay.push(16000,pcm.subarray(i*160,(i+1)*160),i*10000);
+      if(i>=40&&i<100)waiting.push(read);
+      else {
+        for(const late of [...asked.splice(0),...waiting.splice(0)])await late();
+        await read();
+      }
+      await c.advance(10);await render();
+      for(const effect of c.effects)if(effect.type==='publication'&&!published.has(effect.id)){
+        published.add(effect.id);c.send({type:'published',id:effect.id,revision:effect.revision});
+      }
+      if(!gestures.has(i))continue;
+      const [type,id]=gestures.get(i),atUs=c.timeOriginUs+(i+1)*10000+1,frameMapping=at(type+id);
+      const send=()=>{
+        if(type==='release')return c.send({type,id,atUs,frameMapping});
+        c.send({type,id,mode:'hold',owner:'o',session:'s',pressUs:atUs,deliveredUs:atUs,frameMapping});
+        c.send({type:'promote',id});c.send({type:'policy',id,granted:true});
+      };
+      if(i>=40&&i<100)asked.push(send);
+      else send();
+    }
+    await relay.eof();
+    for(let i=0;i<20;i++)await render();
+    await relay.close();
+    const first=c.effects.find(effect=>effect.id==='A'&&['draft','publication'].includes(effect.type));
+    const said=int16(pcm),payload=c.payload.slice(0,first.pcm.length);
+    const from=said.findIndex((_,i)=>payload.slice(0,8).every((v,k)=>v===said[i+k]));
+    assert.deepEqual(payload,said.slice(from,from+payload.length));
+    assert.ok(from+payload.length>=71*160,`the first message ends ${71*160-from-payload.length} samples before its release`);
+  });
+}
+
+for (const [where, lost] of [['before its press',7],['after its press',12]]) {
+  test(`raw retention hole ${where} leaves no cut in a held message of an audio thread that is behind`,async t=>{
+    const c=nativeRelay(t),relay=c.attach(1),pcm=rawSignal(30*160);
+    let played=0;
+    const play=async upTo=>{
+      for(;played<upTo;played++)if(played!==lost){
+        const chunk=relay.written[played];
+        await relay.render(Float32Array.from(plane(chunk,0)),Float32Array.from(plane(chunk,1)));
+      }
+    };
+    const at=id=>({...mark(id,Math.floor((played-(lost<played ? 1 : 0))*160/128)*128),sourceEpoch:relay.sourceEpoch});
+    for(let i=0;i<30;i++){
+      await relay.push(16000,pcm.subarray(i*160,(i+1)*160),i*10000);await c.advance(10);
+      await play(Math.max(0,i-2));
+      const atUs=c.timeOriginUs+(i+1)*10000+1;
+      if(i===8){
+        c.send({type:'arm',id:'R',mode:'hold',owner:'o',session:'s',pressUs:atUs,deliveredUs:atUs,frameMapping:at('arm')});
+        c.send({type:'promote',id:'R'});c.send({type:'policy',id:'R',granted:true});
+      }
+      if(i===18)c.send({type:'release',id:'R',atUs,frameMapping:at('release')});
+    }
+    await relay.eof();await play(30);await relay.close();
+    const said=int16(pcm),first=said.findIndex((_,i)=>c.payload.slice(0,8).every((v,k)=>v===said[i+k]));
+    assert.ok(first>=0&&first<9*160,'the message starts before its press here');
+    assert.deepEqual(c.payload,said.slice(first,first+c.payload.length),'the message lost sound the page still had');
+    assert.deepEqual(outcome(c,'draft')?.missingPcm,[]);
+  });
+}
+
+for (const [what, sounding, told, unread] of [['silence',null,'no sound',0],['a sound',18,'a kept recording',0],
+  ['silence but for 14 ms never read',null,'no sound',14],['silence but for 25 ms never read',null,'no verdict',25]]) {
+  test(`hiding with ${what} the audio thread had not played yet gives ${told}`,async t=>{
+    const c=nativeRelay(t),relay=c.attach(1);
+    for(let i=0;i<(unread ? 20 : 30);i++){
+      const pcm=new Float32Array(160);
+      if(i===sounding)pcm.fill(0.25);
+      await relay.push(16000,pcm,i*10000);await c.advance(10);
+      if(i<16){const chunk=relay.written[i];await relay.render(Float32Array.from(plane(chunk,0)),Float32Array.from(plane(chunk,1)));}
+      if(i===3){
+        const atUs=c.timeOriginUs+40001;
+        c.send({type:'arm',id:'R',mode:'hold',owner:'o',session:'s',pressUs:atUs,deliveredUs:atUs,
+          frameMapping:{...mark('arm',640),sourceEpoch:relay.sourceEpoch}});
+        c.send({type:'promote',id:'R'});c.send({type:'policy',id:'R',granted:true});
+      }
+      if(i===19)c.send({type:'interrupt',atUs:c.timeOriginUs+200001+unread*1000,
+        frameMapping:{...mark('hide',2432),sourceEpoch:relay.sourceEpoch}});
+    }
+    await relay.close();
+    const outcomes=c.effects.filter(e=>['not-recorded','draft','publication'].includes(e.type));
+    assert.deepEqual(outcomes.map(e=>[e.type,e.reason]),
+      [told==='no verdict' ? ['not-recorded','unproved_capture'] : sounding===null ? ['not-recorded','no_sound'] : ['draft','source_ended']]);
+    assert.equal(c.payload.some(x=>x!==0),sounding!==null);
+  });
+}
+
+test('closing an empty native relay after rendered silence passes release gives unproved_capture',async t=>{
+  const c=nativeRelay(t),relay=c.attach(1);
+  const zero=new Float32Array(160);
+  for(let i=0;i<16;i++){
+    await relay.render(zero,zero);await c.advance(10);
+    if(i===3){
+      const atUs=c.timeOriginUs+40001;
+      c.send({type:'arm',id:'R',mode:'hold',owner:'o',session:'s',pressUs:atUs,deliveredUs:atUs,
+        frameMapping:{...mark('arm',640),sourceEpoch:relay.sourceEpoch}});
+      c.send({type:'promote',id:'R'});c.send({type:'policy',id:'R',granted:true});
+    }
+    if(i===8){
+      c.send({type:'release',id:'R',atUs:c.timeOriginUs+90001,
+        frameMapping:{...mark('release',1280),sourceEpoch:relay.sourceEpoch}});
+    }
+  }
+  await relay.eof();await relay.close();
+  const outcomes=c.effects.filter(e=>['not-recorded','draft','publication'].includes(e.type));
+  assert.deepEqual(outcomes.map(e=>[e.type,e.reason]),[['not-recorded','unproved_capture']]);
+});
+
+for (const [where, lost] of [['before its onset',4],['after its onset',8],['at its end',14]]) {
+  test(`raw retention hole ${where} leaves no cut in a hands-free message`,async t=>{
+    const c=nativeRelay(t),relay=c.attach(1),pcm=rawSignal(24*160);
+    const onset=6*160,endpoint=14*160-(lost<14 ? 160 : 0);
+    for(let i=0;i<24;i++){
+      await relay.push(16000,pcm.subarray(i*160,(i+1)*160),i*10000);await c.advance(10);
+      if(i!==lost){
+        const chunk=relay.written[i];
+        await relay.render(Float32Array.from(plane(chunk,0)),Float32Array.from(plane(chunk,1)));
+      }
+      if(i===10){
+        c.send({type:'arm',id:'H',mode:'auto',owner:'o',session:'s',source:1,nativeUs:onset*62.5,
+          deliveredUs:c.timeOriginUs+110000,pressSample:onset});
+        c.send({type:'promote',id:'H'});c.send({type:'policy',id:'H',granted:true});
+      }
+      if(i===20)c.send({type:'release',id:'H',source:1,nativeUs:endpoint*62.5,releaseSample:endpoint});
+    }
+    await relay.eof();await relay.close();
+    const sent=c.effects.find(e=>['draft','publication'].includes(e.type));
+    assert.ok(sent);
+    const said=int16(pcm).slice(0,lost<14 ? 14*160 : endpoint);
+    assert.deepEqual(c.payload,said,'the message lost sound the page still had');
+    assert.deepEqual(sent.missingPcm??[],[]);
+  });
+}
+
 test('raw retention hole keeps its release boundary after downstream progress prunes the suffix cache',async t=>{
   const c=nativeRelay(t),relay=c.attach(1),pcm=rawSignal(12*160);
   c.send({type:'arm',id:'R',mode:'hold',owner:'o',session:'s',pressUs:c.timeOriginUs,

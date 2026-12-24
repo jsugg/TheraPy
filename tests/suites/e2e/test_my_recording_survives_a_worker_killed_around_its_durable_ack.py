@@ -78,7 +78,7 @@ from tests.suites.e2e.lifecycle_carriers import (
     wait_for_stored_answers,
     wait_until_accepted,
 )
-from tests.suites.e2e.test_a_dead_worker_never_leaves_my_message_pending_for_thirty_seconds import (
+from tests.suites.e2e.test_a_dead_workers_message_keeps_its_dots_until_its_words_are_back import (
     _RETURN_HISTORY_JS,  # pyright: ignore[reportPrivateUsage]
 )
 from tests.suites.e2e.test_my_answer_survives_the_worker_under_my_conversation_being_killed import (

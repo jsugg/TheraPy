@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import itertools
 import json
 import os
 import re
@@ -17,7 +19,8 @@ import coverage
 import pytest
 import yaml
 
-from tests.scripts import ci_shard_tests
+from tests.scripts import ci_shard_tests, fetch_test_models
+from tests.suites.dom import known_failures
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -1115,11 +1118,382 @@ def test_disk_monitor_samples_periodically_and_tracks_pytest_basetemp(
     assert str(pytest_of) in out
 
 
-def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() -> None:
+def _ci_workflow() -> dict[str, object]:
     workflow_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    workflow = cast(dict[str, object], yaml.safe_load(workflow_text))
-    jobs = cast(dict[str, dict[str, object]], workflow["jobs"])
-    assert {"static", "test", "quality"} <= set(jobs)
+    return cast(dict[str, object], yaml.safe_load(workflow_text))
+
+
+def _ci_steps(job: str) -> list[dict[str, object]]:
+    jobs = cast(dict[str, dict[str, object]], _ci_workflow()["jobs"])
+    return cast(list[dict[str, object]], jobs[job]["steps"])
+
+
+def test_a_push_reuses_only_a_pass_of_the_same_tree_from_this_repository(tmp_path: Path) -> None:
+    """Run the workflow's own lookup and decision scripts against artifact listings."""
+    static_steps = _ci_steps("static")
+    lookup = next(step for step in static_steps if step.get("id") == "passed")
+    changes = next(step for step in static_steps if step.get("id") == "changes")
+    assert lookup.get("if") == "github.event_name == 'push'"
+    assert static_steps.index(lookup) < static_steps.index(changes)
+    assert (
+        cast(dict[str, object], changes["env"])["PASSED_RUN_ID"]
+        == "${{ steps.passed.outputs.run_id }}"
+    )
+    tree = subprocess.run(
+        ["git", "rev-parse", "HEAD^{tree}"],
+        cwd=REPO_ROOT, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+
+    shims = tmp_path / "bin"
+    shims.mkdir()
+    (shims / "gh").write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$*" > "$GH_CALL"\ncat "$GH_ANSWER"\nexit "$GH_EXIT"\n',
+        encoding="utf-8",
+    )
+    (shims / "uv").write_text(f'#!/bin/sh\nshift 3\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+    for shim in shims.iterdir():
+        shim.chmod(0o755)
+
+    def decide(answer: str, gh_exit: int = 0) -> tuple[str, str]:
+        """Return (run_id, run_tests) for a push whose diff changes code."""
+        answer_file, call_file = tmp_path / "answer.json", tmp_path / "call.txt"
+        answer_file.write_text(answer, encoding="utf-8")
+        outputs: dict[str, str] = {}
+        for step, extra in ((lookup, {}), (changes, {"EVENT_NAME": "push", "PUSH_BEFORE_SHA": ""})):
+            output_file = tmp_path / "github-output"
+            output_file.write_text("", encoding="utf-8")
+            subprocess.run(
+                ["bash", "-e", "-c", str(step["run"])],
+                cwd=REPO_ROOT,
+                env={
+                    **os.environ,
+                    **extra,
+                    "PATH": f"{shims}{os.pathsep}{os.environ['PATH']}",
+                    "GH_ANSWER": str(answer_file),
+                    "GH_CALL": str(call_file),
+                    "GH_EXIT": str(gh_exit),
+                    "GITHUB_REPOSITORY": "owner/name",
+                    "GITHUB_OUTPUT": str(output_file),
+                    "PASSED_RUN_ID": outputs.get("run_id", ""),
+                },
+                capture_output=True, text=True, check=True,
+            )
+            for line in output_file.read_text(encoding="utf-8").splitlines():
+                key, _, value = line.partition("=")
+                outputs[key] = value
+        assert f"repos/owner/name/actions/artifacts?name=ci-passed-{tree}&" in call_file.read_text(
+            encoding="utf-8",
+        )
+        return outputs["run_id"], outputs["run_tests"]
+
+    def listing(**changed: object) -> str:
+        run: dict[str, object] = {"id": 42, "repository_id": 7, "head_repository_id": 7}
+        entry: dict[str, object] = {
+            "name": f"ci-passed-{tree}", "expired": False, "workflow_run": run,
+        }
+        run.update({key: value for key, value in changed.items() if key in run})
+        entry.update({key: value for key, value in changed.items() if key in entry})
+        return json.dumps({"total_count": 1, "artifacts": [entry]})
+
+    assert decide(listing()) == ("42", "false")
+    for refused in (
+        listing(expired=True),
+        listing(head_repository_id=8),
+        listing(head_repository_id=None),
+        listing(name="ci-passed-" + "0" * 40),
+        listing(workflow_run=None),
+        json.dumps({"total_count": 0, "artifacts": []}),
+        json.dumps({"message": "Not Found"}),
+        "",
+    ):
+        assert decide(refused) == ("", "true"), refused
+    assert decide(json.dumps({"message": "Server Error"}), gh_exit=1) == ("", "true")
+
+
+def test_quality_records_the_tree_only_after_every_check_passed() -> None:
+    quality_steps = _ci_steps("quality")
+    name_step, record_step = quality_steps[-2:]
+    assert name_step["id"] == "tree"
+    assert "git rev-parse 'HEAD^{tree}'" in str(name_step["run"])
+    record = cast(dict[str, object], record_step["with"])
+    assert record["name"] == "ci-passed-${{ steps.tree.outputs.sha }}"
+    assert record["path"] == ".local/ci-timings/node-timings.json"
+    for step in (name_step, record_step):
+        assert step["if"] == "needs.static.outputs.run_tests == 'true'"
+        assert "continue-on-error" not in step
+
+    # On main the reused run's timings replace the ones main would have measured.
+    static_steps = _ci_steps("static")
+    fetch, save = (
+        next(step for step in static_steps if str(step.get("name")) == name)
+        for name in ("Fetch the timings of the passing run", "Save the timings of the passing run")
+    )
+    for step in (fetch, save):
+        assert step["if"] == "steps.passed.outputs.run_id != ''"
+    assert cast(dict[str, object], fetch["with"])["run-id"] == "${{ steps.passed.outputs.run_id }}"
+    assert cast(dict[str, object], save["with"])["path"] == record["path"]
+
+
+def test_every_shard_starts_with_the_models_and_downloads_none() -> None:
+    env = cast(dict[str, object], _ci_workflow()["env"])
+    cached = str(env["TEST_MODELS"]).split()
+    assert cached == [
+        "~/.cache/huggingface/hub",
+        "~/.cache/pipecat/kokoro-onnx",
+        "~/.cache/therapy/test-embeddings",
+        "~/nltk_data",
+    ]
+    static_steps = _ci_steps("static")
+    look, fetch, save = (
+        next(step for step in static_steps if step.get("name") == name)
+        for name in ("Look for the test models", "Fetch the test models", "Save the test models")
+    )
+    key = {
+        "path": "${{ env.TEST_MODELS }}",
+        "key": "test-models-${{ hashFiles('tests/scripts/fetch_test_models.py') }}",
+    }
+    # Main looks too: a pull request finds only the models kept there or by its own runs.
+    assert "if" not in look
+    assert look["with"] == {**key, "lookup-only": True}
+    for job in ("test", "dom"):
+        steps = _ci_steps(job)
+        restored = next(i for i, step in enumerate(steps) if step.get("name") == "Restore the test models")
+        run = next(i for i, step in enumerate(steps) if "ci_shard_tests.py run" in str(step.get("run")))
+        assert restored < run
+        assert steps[restored]["with"] == {**key, "fail-on-cache-miss": True}
+        # The hub otherwise asks its server for a newer model at every load.
+        assert cast(dict[str, object], steps[run]["env"])["HF_HUB_OFFLINE"] == "1"
+    assert save["with"] == key
+    for step in (fetch, save):
+        assert step["if"] == "steps.models.outputs.cache-hit != 'true'"
+    assert "tests/scripts/fetch_test_models.py" in str(fetch["run"])
+    # Without this setting the tests refuse every connection off the host.
+    workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "THERAPY_TESTS_ALLOW_NETWORK" not in workflow
+
+
+def test_a_model_takes_its_name_only_whole(tmp_path: Path) -> None:
+    served = tmp_path / "served"
+    served.write_bytes(b"weights")
+    whole = hashlib.sha256(b"weights").hexdigest()
+    model = tmp_path / "cache" / "model.onnx"
+
+    served.write_bytes(b"weig")
+    with pytest.raises(ValueError, match="expected " + whole):
+        fetch_test_models.fetch(served.as_uri(), whole, model)
+    assert list(model.parent.iterdir()) == []
+
+    served.write_bytes(b"weights")
+    fetch_test_models.fetch(served.as_uri(), whole, model)
+    assert {path.name: path.read_bytes() for path in model.parent.iterdir()} == {"model.onnx": b"weights"}
+
+
+def test_ci_runs_every_browser_test_one_at_a_time() -> None:
+    workflow = _ci_workflow()
+    makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
+    parallel = re.search(r'tests/suites/dom -m "(dom and [^"$]+)" -n 4 --dist loadfile', makefile)
+    realtime = re.search(r"^REALTIME_AUDIO_MARKERS := (.+)$", makefile, re.M)
+    assert parallel is not None
+    assert realtime is not None
+    markers = cast(dict[str, object], workflow["env"])["DOM_MARKERS"]
+    assert markers == parallel.group(1).replace(" and not realtime_audio", "")
+    assert markers == realtime.group(1).replace(" and realtime_audio", "")
+
+    dom_job = cast(dict[str, dict[str, object]], workflow["jobs"])["dom"]
+    assert dom_job["needs"] == ["static"]
+    assert dom_job["if"] == "needs.static.outputs.run_tests == 'true'"
+    strategy = cast(dict[str, object], dom_job["strategy"])
+    assert strategy["fail-fast"] is False
+    matrix = cast(dict[str, list[int]], strategy["matrix"])
+    shards = matrix["shard"]
+    assert matrix == {"shard": list(range(1, len(shards) + 1))}
+
+    for job, command in (("static", "plan-all"), ("quality", "aggregate")):
+        script = next(
+            str(step["run"]) for step in _ci_steps(job)
+            if f"ci_shard_tests.py {command}" in str(step.get("run")) and "suites/dom" in str(step["run"])
+        )
+        assert f"--shards {len(shards)} " in script
+        assert '-- tests/suites/dom -m "${DOM_MARKERS}"' in script
+        assert ".local/ci-plan/dom" in script
+
+    # The tests skip an engine that is not installed, so all three have to be.
+    scripts = [str(step.get("run", "")) for step in _ci_steps("dom")]
+    assert any("playwright install --with-deps chromium firefox webkit" in script for script in scripts)
+    run_step = next(step for step in _ci_steps("dom") if "ci_shard_tests.py run" in str(step.get("run")))
+    run_env = cast(dict[str, object], run_step["env"])
+    assert run_env["MANIFEST"] == ".local/ci-plan/dom/manifest-${{ matrix.shard }}.json"
+    run_script = str(run_step["run"])
+    for argument in ('-m "${DOM_MARKERS}"', '--manifest-files "${MANIFEST}"', '--ci-shard-file="${MANIFEST}"'):
+        assert argument in run_script
+    assert not re.search(r"(^|\s)(-n|--numprocesses)\b", run_script)
+    report = ".local/ci-shards/shard-report-${{ matrix.shard }}.json"
+    assert f"--rerun-voided {report} " in run_script
+    assert f"--ci-shard-report={report} " in run_script
+    assert run_script.index("prlimit --pid $$ --rtprio=99") < run_script.index("ci_shard_tests.py run")
+
+
+def test_every_known_browser_failure_names_a_test_and_a_reason() -> None:
+    for nodeid, reason in known_failures.KNOWN_FAILURES.items():
+        file, _, name = nodeid.partition("::")
+        source = (REPO_ROOT / "tests" / "suites" / "dom" / file).read_text(encoding="utf-8")
+        assert f"def {name.partition('[')[0]}(" in source, nodeid
+        assert reason.endswith("."), nodeid
+
+
+def test_a_known_failure_that_passes_and_a_new_failure_both_fail(tmp_path: Path) -> None:
+    (tmp_path / "conftest.py").write_text(
+        "from tests.suites.dom.known_failures import expect_known_failures\n"
+        "KNOWN = {f'test_lane.py::test_known[{n}]': 'It fails.' for n in (0, 1)}\n"
+        "def pytest_collection_modifyitems(items): expect_known_failures(items, KNOWN)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_lane.py").write_text(
+        "import pytest\n"
+        "@pytest.mark.parametrize('fixed', [0, 1])\n"
+        "def test_known(fixed): assert fixed\n"
+        "def test_new(): assert False\n",
+        encoding="utf-8",
+    )
+    report = tmp_path / "report.json"
+    subprocess.run(
+        [sys.executable, "-m", "pytest", str(tmp_path / "test_lane.py"), "-q", "-p", "no:cacheprovider",
+         "-p", "tests.utils.ci_shard_plugin", f"--ci-shard-report={report}", f"--rootdir={tmp_path}"],
+        cwd=REPO_ROOT,
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    payload = cast(dict[str, dict[str, dict[str, object]]], json.loads(report.read_text(encoding="utf-8")))
+    nodes = payload["node_outcomes"]
+    assert {nodeid: node["outcome"] for nodeid, node in nodes.items()} == {
+        "test_lane.py::test_known[0]": "xfailed",
+        "test_lane.py::test_known[1]": "failed",
+        "test_lane.py::test_new": "failed",
+    }
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "exit_code", "reruns"),
+    [
+        (["void"], "pass", 0, 1),
+        (["void"], "void", 98, 1),
+        (["void"], "red", 1, 1),
+        # A red beside a void is not run again, and too many voids are the machine's.
+        (["void", "red"], "pass", 1, 0),
+        (["void", "void"], "pass", 98, 0),
+    ],
+    ids=["passes-again", "void-again", "red-again", "red-beside-it", "unfit-machine"],
+)
+def test_a_void_test_runs_once_more_by_itself(
+    tmp_path: Path, first: list[str], second: str, exit_code: int, reruns: int,
+) -> None:
+    (tmp_path / "test_sound.py").write_text(
+        "from pathlib import Path\n"
+        "import pytest\n"
+        "from tests.utils.gate_void import declare_void\n"
+        "RUNS = Path(__file__).with_name('runs')\n"
+        f"FIRST, SECOND = {first!r}, {second!r}\n"
+        "@pytest.mark.realtime_audio\n"
+        "@pytest.mark.parametrize('n', range(20))\n"
+        "def test_sound(n):\n"
+        "    with RUNS.open('a') as runs: print(n, file=runs)\n"
+        "    again = RUNS.read_text().split().count(str(n)) > 1\n"
+        "    does = SECOND if again else dict(enumerate(FIRST)).get(n, 'pass')\n"
+        "    if does == 'void':\n"
+        "        declare_void('stimulus', 'the test microphone lost a block', {'lostMs': 60},\n"
+        "                     pending={}, explains={}, record_dir=RUNS.parent)\n"
+        "    assert does == 'pass'\n",
+        encoding="utf-8",
+    )
+    nodeids = [f"test_sound.py::test_sound[{n}]" for n in range(20)]
+    manifest, artifacts = tmp_path / "manifest-1.json", tmp_path / "artifacts"
+    manifest.write_text(json.dumps({"shard_index": 1, "shard_count": 1, "nodeids": nodeids}), encoding="utf-8")
+    report, summary = artifacts / "shard-report-1.json", tmp_path / "summary.md"
+    res = subprocess.run(
+        [
+            sys.executable, "tests/scripts/ci_shard_tests.py", "run", "--rerun-voided", str(report), "--",
+            sys.executable, "-m", "pytest", str(tmp_path / "test_sound.py"), f"--rootdir={tmp_path}",
+            "-p", "tests.conftest", "-p", "no:cacheprovider", "-q",
+            f"--ci-shard-file={manifest}", f"--ci-shard-report={report}",
+        ],
+        cwd=REPO_ROOT,
+        env={**os.environ, "PYTHONPATH": f"{REPO_ROOT}:{REPO_ROOT / 'src'}", "GITHUB_STEP_SUMMARY": str(summary)},
+        capture_output=True, text=True, check=False,
+    )
+    assert res.returncode == exit_code, res.stdout + res.stderr
+    ran = (tmp_path / "runs").read_text(encoding="utf-8").split()
+    assert ran[20:] == ["0"] * reruns, "only the void test runs again, once"
+    if "red" not in first:
+        said = summary.read_text(encoding="utf-8")
+        assert f"{len(first)} of 20 sound tests void" in said
+        assert '`test_sound.py::test_sound[0]`: `{"lostMs": 60}`' in said
+    outcome = json.loads(report.read_text(encoding="utf-8"))
+    passed = exit_code == 0
+    assert outcome["void"] == (0 if passed else first.count("void"))
+    assert (outcome["exitstatus"] == 0) is passed
+    assert outcome["node_outcomes"][nodeids[0]]["outcome"] == ("passed" if passed else "failed")
+
+
+def test_a_browser_shard_reports_its_whole_manifest_and_keeps_other_timings(tmp_path: Path) -> None:
+    sample = tmp_path / "test_browser.py"
+    sample.write_text(
+        "import pytest\n"
+        "@pytest.mark.parametrize('n', range(4))\n"
+        "def test_n(n):\n"
+        "    assert n < 4\n",
+        encoding="utf-8",
+    )
+    nodeids = ci_shard_tests.collect_nodeids([str(sample)], cwd=REPO_ROOT)
+    artifacts = tmp_path / "artifacts"
+
+    def run_shard(names: list[str]) -> None:
+        shutil.rmtree(artifacts, ignore_errors=True)
+        artifacts.mkdir()
+        manifest = tmp_path / "manifest-1.json"
+        manifest.write_text(
+            json.dumps({"shard_index": 1, "shard_count": 1, "nodeids": names}), encoding="utf-8",
+        )
+        res = subprocess.run(
+            [
+                sys.executable, "-m", "pytest", str(sample),
+                "-p", "tests.utils.ci_shard_plugin",
+                f"--ci-shard-file={manifest}",
+                f"--ci-shard-report={artifacts / 'shard-report-1.json'}",
+                "-p", "no:cacheprovider", "-q",
+            ],
+            cwd=REPO_ROOT,
+            env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")},
+            capture_output=True, text=True, check=False,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+
+    def aggregate() -> dict[str, object]:
+        return ci_shard_tests.verify_and_aggregate(
+            expected_nodeids=nodeids,
+            shard_count=1,
+            artifacts_dir=artifacts,
+            cov_min=0.0,
+            cov_xml=tmp_path / "unused.xml",
+            measures_coverage=False,
+            write_timings_path=timings,
+        )
+
+    timings = tmp_path / "timings.json"
+    timings.write_text('{"tests/other.py::test_kept": 3.0}', encoding="utf-8")
+    run_shard(nodeids)
+    assert aggregate()["executed"] == len(nodeids) == 4
+    assert set(ci_shard_tests.load_timings(timings)) == {*nodeids, "tests/other.py::test_kept"}
+
+    run_shard(nodeids[:-1])
+    with pytest.raises(RuntimeError, match="missing from shard union"):
+        aggregate()
+
+
+def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() -> None:
+    jobs = cast(dict[str, dict[str, object]], _ci_workflow()["jobs"])
+    assert {"static", "test", "dom", "quality"} <= set(jobs)
 
     # All third-party actions must be pinned to 40-hex commit SHAs.
     sha_pin = re.compile(r"^[^@]+@[0-9a-f]{40}$")
@@ -1151,6 +1525,7 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
     plan_all_step = next(
         step for step in static_steps
         if "ci_shard_tests.py plan-all" in str(step.get("run", ""))
+        and "tests/suites/unit" in str(step["run"])
     )
     assert plan_all_step.get("if") == "steps.changes.outputs.run_tests == 'true'"
     assert "--shards 8" in str(plan_all_step["run"])
@@ -1215,7 +1590,7 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
 
     quality_job = jobs["quality"]
     assert quality_job["name"] == "Lint, types, and tests"
-    assert set(cast(list[str], quality_job["needs"])) == {"static", "test"}
+    assert set(cast(list[str], quality_job["needs"])) == {"static", "test", "dom"}
     # Never let a failed upstream job skip the required combined check.
     assert quality_job.get("if") == "always()"
     quality_steps = cast(list[dict[str, object]], quality_job["steps"])
@@ -1223,37 +1598,33 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
     first_env = cast(dict[str, object], first_step["env"])
     assert first_env["STATIC_RESULT"] == "${{ needs.static.result }}"
     assert first_env["TEST_RESULT"] == "${{ needs.test.result }}"
+    assert first_env["DOM_RESULT"] == "${{ needs.dom.result }}"
     assert first_env["RUN_TESTS"] == "${{ needs.static.outputs.run_tests }}"
 
-    # Execute the actual gate shell script across all 48 (static, test, run_tests) combinations.
+    # Execute the actual gate shell script across every (static, test, dom, run_tests) combination.
     gate_script = str(first_step["run"])
     statuses = ("success", "failure", "cancelled", "skipped")
-    for static_res in statuses:
-        for test_res in statuses:
-            for run_tests in ("true", "false", ""):
-                proc = subprocess.run(
-                    ["bash", "-euo", "pipefail", "-c", gate_script],
-                    env={
-                        **os.environ,
-                        "STATIC_RESULT": static_res,
-                        "TEST_RESULT": test_res,
-                        "RUN_TESTS": run_tests,
-                    },
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                allowed = (
-                    static_res == "success"
-                    and (
-                        (run_tests == "true" and test_res == "success")
-                        or (run_tests == "false" and test_res == "skipped")
-                    )
-                )
-                if allowed:
-                    assert proc.returncode == 0, (static_res, test_res, run_tests, proc.stdout, proc.stderr)
-                else:
-                    assert proc.returncode != 0, (static_res, test_res, run_tests, proc.stdout, proc.stderr)
+    for static_res, test_res, dom_res, run_tests in itertools.product(
+        statuses, statuses, statuses, ("true", "false", ""),
+    ):
+        proc = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", gate_script],
+            env={
+                **os.environ,
+                "STATIC_RESULT": static_res,
+                "TEST_RESULT": test_res,
+                "DOM_RESULT": dom_res,
+                "RUN_TESTS": run_tests,
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        required = {"true": "success", "false": "skipped"}.get(run_tests)
+        allowed = static_res == "success" and test_res == dom_res == required
+        assert (proc.returncode == 0) is allowed, (
+            static_res, test_res, dom_res, run_tests, proc.stdout, proc.stderr,
+        )
 
     for step in quality_steps[1:]:
         assert step.get("if") == "needs.static.outputs.run_tests == 'true'", (

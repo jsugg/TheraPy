@@ -105,6 +105,9 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
       input({type: "arm", id, mode: "auto", nativeUs, source, deliveredUs: nowUs(), pressSample: index,
         nativeOnsetBounds});
       promote("hands-free");
+    } else if (edge === "endpoint" && !contact && gesture?.mode === "tap" && index !== undefined) {
+      // The recorder ends only a hands-free turn at a sample. A tapped one ends now, as at a second tap.
+      endGesture("release", nowUs());
     } else if (edge === "endpoint" && !contact && ["tap", "hands-free"].includes(gesture?.mode)) {
       const {id} = gesture;
       gesture = null;
@@ -216,7 +219,8 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
   listen(mic, "blur", event => {
     if (contact?.kind !== "key") return;
     clearContact();
-    endGesture(gesture?.mode ? "draft" : "cancel", occurrence(event));
+    // The window took the focus, so the key's release never comes: what was said is sent, as with the mouse.
+    endGesture(gesture?.mode ? "release" : "cancel", occurrence(event));
   });
   listen(handsFreeButton, "click", event => {
     clearContact();
@@ -227,7 +231,8 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
   });
   listen(doc.getElementById("text-toggle"), "click", event => startTyping({atUs: occurrence(event)}));
   listen(doc.getElementById("send"), "click", submitText);
-  listen(text, "keydown", event => { if (event.key === "Enter") submitText(); });
+  // Shift+Enter means a new line on a computer, and Enter can still be finishing an accent.
+  listen(text, "keydown", event => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) submitText(); });
   listen(text, "blur", () => {
     setTimeout(() => {
       if (events.signal.aborted) return;

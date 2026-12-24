@@ -29,7 +29,7 @@ def account_client(dom_browser: Browser, rollout_origin: Origin) -> Iterator[tup
     origin.root = STATIC
     url = origin.url.replace("127.0.0.1", "localhost")
     html = (STATIC / "index.html").read_text().replace(
-        "<script", '<script src="/ui/account-gate.js"></script><script', 1,
+        "<script src=", '<script src="/ui/account-gate.js"></script><script src=', 1,
     )
     if getenv("THERAPY_DOM_CAPTURE_V61"):
         for name in ("i18n", "turn"):

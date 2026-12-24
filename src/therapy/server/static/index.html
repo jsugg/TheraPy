@@ -4,6 +4,25 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0B0F0E">
+  <script>
+    /* Inline, so the first frame has the chosen colours and waits for no file. */
+    (() => {
+      const root = document.documentElement;
+      const apply = (mode) => {
+        if (mode === "light") root.dataset.theme = "light";
+        else delete root.dataset.theme;
+        document.querySelector("meta[name=theme-color]").content = mode === "light" ? "#EDEFEB" : "#0B0F0E";
+      };
+      window.Appearance = {
+        get mode() { return root.dataset.theme || "dark"; },
+        set mode(mode) {
+          apply(mode);
+          try { localStorage.setItem("appearance", mode); } catch { /* Kept for this session. */ }
+        },
+      };
+      try { if (localStorage.getItem("appearance") === "light") apply("light"); } catch { /* Dark. */ }
+    })();
+  </script>
   <meta name="therapy-shell-version" content="therapy-shell-v109">
   <title>TheraPy</title>
   <link rel="manifest" href="/manifest.webmanifest">
@@ -14,14 +33,52 @@
   <style>
     /* Paint the installed mark even on a first visit with no cached styles. */
     .launch, .app-shell { display: none; }
+    /* As in styles.css. Changing it when that arrives would restart the glow. */
+    body { display: flex; flex-direction: column; }
+    .launch {
+      /* The maskable icon's own ground, at the size the OS splash drew it. */
+      background:
+        radial-gradient(circle 77px at calc(50% - 2px) calc(50% - 3px),
+          #2C3E39, #22312D 28%, #172120 58%, #0F1513 84%, #0B0F0E);
+    }
+    /* Grain dithers the dark gradient, which otherwise bands into rings. */
+    .launch::before {
+      content: "";
+      opacity: .55;
+      /* One animation until the page is ready: a second on these properties, or new timing, makes it stutter. */
+      animation: launch-glow 4s ease-in-out infinite;
+      position: absolute;
+      z-index: -1;
+      left: 50%;
+      top: 50%;
+      width: 600px;
+      height: 600px;
+      translate: -50% -50%;
+      background:
+        url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 .12 0 0 0 -.02'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E"),
+        radial-gradient(circle 78px at 58% 41%, rgb(222 154 89 / .24), transparent),
+        radial-gradient(circle 162px, rgb(113 185 162 / .48), transparent),
+        radial-gradient(closest-side, var(--launch-haze, rgb(44 62 57 / .5), rgb(23 33 32 / .3) 45%), transparent);
+      mask-image: radial-gradient(closest-side, #000 55%, transparent);
+    }
+    /* The still picture the OS drew, over the glow and fading into it. Its own layer: a second
+       animation on the glow would restart it. */
+    .launch::after {
+      content: "";
+      position: absolute;
+      z-index: -1;
+      inset: 0;
+      background: inherit;
+      animation: launch-still .8s ease-in-out both;
+    }
+    .launch-name { animation: launch-still .8s ease-in-out reverse both; }
     @media (display-mode: standalone), (display-mode: fullscreen), (display-mode: minimal-ui) {
       .launch {
         position: fixed; inset: 0; z-index: 2000; display: grid; place-items: center;
-        overflow: hidden; background: #0b0f0e; pointer-events: none;
+        overflow: hidden; pointer-events: none;
       }
       .launch-light {
-        position: absolute; width: 340px; height: 340px; max-width: none;
-        animation: first-light 1.6s ease-in-out infinite alternate;
+        position: absolute; z-index: -1; width: 340px; height: 340px; max-width: none; opacity: .08;
       }
       .launch-mark { grid-area: 1 / 1; width: 120px; height: 120px; position: relative; }
       .launch-name {
@@ -29,11 +86,26 @@
         font: 1.875rem/1 Georgia, serif; color: #ede9df; letter-spacing: .02em;
       }
     }
-    @keyframes first-light {
-      0% { opacity: .35; transform: scale(.72); }
-      45%, 100% { opacity: .9; transform: scale(1.15); }
+    :root[data-theme="light"] .launch {
+      --launch-haze: rgb(160 202 189 / .5), rgb(198 222 214 / .3) 45%;
+      background:
+        radial-gradient(circle 77px at calc(50% - 2px) calc(50% - 3px),
+          #D3E5DF, #DDEAE5 28%, #E7EEEA 58%, #EBEEEA 84%, #EDEFEB);
     }
-    @media (prefers-reduced-motion: reduce) { .launch-light { animation: none; } }
+    :root[data-theme="light"] .launch-name { color: #181D1B; }
+    :root[data-theme="light"] #launch-moonlight stop { stop-color: #6FA899; }
+    :root[data-theme="light"] #launch-moonlight stop:nth-child(2) { stop-color: #4C8778; }
+    :root[data-theme="light"] #launch-moonlight stop:nth-child(3) { stop-color: #2F6256; }
+    :root[data-theme="light"] .launch-mark [fill="#F3E2C2"] { fill: #B06A38; }
+    @keyframes launch-glow {
+      0%, 100% { opacity: .42; transform: scale(.65); animation-timing-function: ease; }
+      50% { opacity: 1; transform: scale(1.3); }
+    }
+    @keyframes launch-still { to { opacity: 0; } }
+    @media (prefers-reduced-motion: reduce) {
+      .launch::before, .launch-name { animation: none; }
+      .launch::after { display: none; }
+    }
   </style>
   <link rel="preload" href="/ui/fonts/inter-latin.woff2" as="font"
         type="font/woff2" crossorigin>
@@ -110,6 +182,10 @@
   <!-- Inlined so currentColor resolves against each labelled button. -->
   <svg width="0" height="0" aria-hidden="true" focusable="false"
        style="position:absolute">
+    <!-- The memory map's mark is drawn on the dark ground. WebKit applies no CSS filter function to it. -->
+    <filter id="light-mark" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB">
+      <feColorMatrix values="0 0 0 0 .114 0 0 0 0 .314 0 0 0 0 .278 0 3 0 0 -.28"/>
+    </filter>
     <symbol id="i-threads" viewBox="0 0 24 24" fill="none" stroke="currentColor"
             stroke-width="1.6" stroke-linecap="round">
       <circle cx="5" cy="7" r="1.3"/><line x1="9" y1="7" x2="19" y2="7"/>
@@ -139,13 +215,14 @@
       <rect x="9" y="3" width="6" height="11" rx="3"/>
       <path d="M6 11a6 6 0 0012 0"/><line x1="12" y1="17" x2="12" y2="21"/>
     </symbol>
+    <!-- The dock draws these two 1.4375 times larger, so the line stays at 1.6px. -->
     <symbol id="i-aa" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-            stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            stroke-width="1.113" stroke-linecap="round" stroke-linejoin="round">
       <rect x="2.5" y="6" width="19" height="12" rx="2"/>
       <path d="M6 10h.01M9 10h.01M12 10h.01M15 10h.01M18 10h.01M8 14h8"/>
     </symbol>
     <symbol id="i-loop" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-            stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            stroke-width="1.113" stroke-linecap="round" stroke-linejoin="round">
       <path d="M17 8a4 4 0 010 8c-2.5 0-4-2-5-4s-2.5-4-5-4a4 4 0 000 8c2.5 0
                4-2 5-4s2.5-4 5-4z"/>
     </symbol>
@@ -205,6 +282,11 @@
     </symbol>
   </svg>
 
+  <script>
+    try {
+      if (localStorage.getItem("companionAnimal") === "dogs") document.documentElement.dataset.awaitingDogs = "true";
+    } catch { /* Storage can be unavailable. */ }
+  </script>
   <link rel="stylesheet" href="/ui/tokens.css">
   <link rel="stylesheet" href="/styles.css">
   <div class="app-shell">
@@ -261,8 +343,6 @@
     </div>
     <div class="turn-banner" role="status">
       <span id="turn-status"></span>
-      <button id="turn-retry" class="banner-action" type="button"
-              data-i18n="sayItAgain" hidden>Say it again</button>
     </div>
 
     <div class="content-shell">
@@ -329,6 +409,7 @@
         <section id="memory-panel-outreach" class="memory-panel" role="tabpanel"
                  aria-labelledby="memory-tab-outreach" data-memory-panel="outreach" hidden>
           <p id="check-ins-intro" class="panel-intro" data-i18n="checkInsIntro">Sometimes the companion reaches out first. You decide when, and how often.</p>
+          <div id="in-app-outreach" aria-live="polite"></div>
           <section class="workspace-card" aria-labelledby="proactivity-heading">
             <h3 id="proactivity-heading" data-i18n="proactiveReflections">Proactive reflections</h3>
             <p data-i18n="proactivityPrivacy">Each channel stays off until you turn it on. Times use your saved timezone.</p>
@@ -345,7 +426,6 @@
               </div>
             </div>
             <div id="proactivity-channels"></div>
-            <div id="in-app-outreach" aria-live="polite"></div>
             <div id="digest-list"></div>
           </section>
           <section class="workspace-card" aria-labelledby="upcoming-check-in-heading">
@@ -435,6 +515,10 @@
       <button id="connect" class="sr-only" type="button" hidden data-i18n="startConversationLabel">Start conversation</button>
       <div id="recording-cue" class="recording-cue" aria-hidden="true" hidden>
         <span class="rec-dot"></span>
+      </div>
+      <div id="microphone-notice" class="microphone-notice sr-only">
+        <p id="microphone-notice-text" role="alert"></p>
+        <button id="microphone-retry" class="banner-action" type="button" data-i18n="tryAgainNow" hidden>Try again</button>
       </div>
       <div id="controls" class="dock-row">
         <button id="text-toggle" class="aux" type="button" data-i18n-aria="typeMessage"
@@ -569,6 +653,7 @@
   <script src="/ui/voice-wave.js"></script>
   <script src="/ui/cues.js"></script>
   <script src="/companion.js"></script>
+  <script src="/ui/profile.js"></script>
   <script src="/ui/answer-ownership.js"></script>
   <script type="module" src="/capture-v62/bootstrap.js"></script>
 </body>

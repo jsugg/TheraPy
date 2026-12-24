@@ -20,9 +20,10 @@ def test_no_audio_copy_stays_with_its_failed_voice_turn(app: AppHarness) -> None
         Turn.report(Turn.STATES.FAILED, "not_recorded");
         Companion.setMicrophoneNotice("no-audio");
     }""")
-    expect(status).to_have_text(page.evaluate("() => I18n.t('microphoneNoAudio')"))
-    expect(status).to_be_visible()
-    expect(page.locator("#turn-retry")).to_be_visible()
+    notice = page.locator("#microphone-notice-text")
+    expect(notice).to_contain_text(page.evaluate("() => I18n.t('microphoneNoAudio')"))
+    expect(page.locator("#microphone-retry")).to_be_visible()
+    expect(status).to_be_empty()
 
     page.evaluate("""() => {
         Turn.capture();
@@ -33,3 +34,5 @@ def test_no_audio_copy_stays_with_its_failed_voice_turn(app: AppHarness) -> None
     # Without the no-audio copy, the chat notice alone tells a capture failure.
     expect(status).to_be_empty()
     expect(page.locator("#turn-retry")).to_be_hidden()
+    expect(notice).to_be_empty()
+    expect(page.locator("#microphone-retry")).to_be_hidden()

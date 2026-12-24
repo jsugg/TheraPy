@@ -69,7 +69,7 @@ def serve_ranged(route: Route, body: bytes) -> None:
     )
 
 
-def live_conversation(app: AppHarness) -> None:
+def live_conversation(app: AppHarness, presence: str | None = "listening") -> None:
     app.start_conversation()
     app.open_channel()
     app.drive("connected")
@@ -87,7 +87,8 @@ def live_conversation(app: AppHarness) -> None:
     app.page.wait_for_function(
         "() => { const a = document.getElementById('bot-audio'); return !a.paused && !a.muted; }"
     )
-    app.receive({"type": "presence", "state": "listening"})
+    if presence is not None:
+        app.receive({"type": "presence", "state": presence})
 
 
 def bubble(app: AppHarness, id_: int) -> Locator:
@@ -120,7 +121,7 @@ def expect_cut_off(item: Locator) -> float:
 
 def speak(app: AppHarness, id_: int) -> Locator:
     app.receive(reply(id_))
-    app.receive({"type": "presence", "state": "speaking"})
+    app.hear_reply(id_)
     app.receive(attach(id_))
     item = bubble(app, id_)
     app.page.wait_for_function(
@@ -398,7 +399,7 @@ def test_a_cut_off_shorter_than_a_percent_still_reads_as_progress(
     up as soon as Luna starts, so the value must not round down to 0 either."""
     live_conversation(app)
     app.receive(reply(33))
-    app.receive({"type": "presence", "state": "speaking"})
+    app.hear_reply(33)
     app.receive({**attach(33), "audio_duration_ms": 3_600_000})
     item = bubble(app, 33)
     app.page.wait_for_function(

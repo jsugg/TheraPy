@@ -1,9 +1,11 @@
-"""A released v62 voice turn whose channel never opens resolves within the spec's 30 s: the page
-posts it to the server by itself and its pending bubble settles. Its deadline is the capture
+"""A released v62 voice turn whose channel never opens is with the server within the spec's 30 s: the
+page posts it by itself, and its waiting bubble becomes its words. Its deadline is the capture
 worker's, which runs on real time, so this runs on a running clock; a frozen page clock would
 misplace it."""
 
 from __future__ import annotations
+
+from urllib.parse import urlsplit
 
 import pytest
 from playwright.sync_api import Request, Route
@@ -18,8 +20,6 @@ from tests.suites.dom.test_a_message_finished_as_its_channel_opens_stays_in_its_
 
 pytestmark = pytest.mark.dom
 
-# voice-messaging-spec.md: a pending message "resolves to final content or an explicit, retryable
-# error within 30s".
 _BOUND_MS = 30_000
 
 
@@ -65,8 +65,21 @@ def test_a_released_turn_on_a_channel_that_never_opens_resolves_within_its_bound
     assert resolved_ms <= _BOUND_MS, f"resolved {resolved_ms:.0f} ms after the release"
     assert len(posted) == 1, posted
     url, size = posted[0]
-    assert url.endswith(f"/voice-turns/{turn_id}"), url
+    assert urlsplit(url).path.endswith(f"/voice-turns/{turn_id}"), url
     assert size > 0, "the post carried no audio"
+
+    session_id = app.page.evaluate("() => openSessionId")
+    app.api[f"/api/sessions/{session_id}"] = {
+        "session": {"id": session_id, "title": None, "ended_at": None},
+        "turns": [{
+            "id": 5, "session_id": session_id, "client_turn_id": turn_id, "role": "user", "text": "I am here.",
+            "language": "en", "modality": "voice", "has_audio": True,
+        }],
+        "voice_intakes": [{
+            "turn_id": turn_id, "session_id": session_id, "ordinal": 1, "revision": 2, "status": "processing",
+        }],
+    }
     app.page.wait_for_function(
-        "() => !document.querySelector('[data-voice-pending]')", timeout=8000
+        "() => !document.querySelector('[data-voice-pending]')", timeout=20_000
     )
+    assert app.page.locator("#chat .msg.user", has_text="I am here.").count() == 1

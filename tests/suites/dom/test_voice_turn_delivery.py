@@ -23,8 +23,13 @@ import pytest
 
 from tests.suites.dom.harness import AppHarness
 from tests.suites.dom.ramp_microphone import open_ramp_microphone, play
+from tests.suites.dom.test_capture_graph_failure_recovery import (
+    _retained_drafts,  # pyright: ignore[reportPrivateUsage]
+    _spy_on_retained_drafts,  # pyright: ignore[reportPrivateUsage]
+)
+from tests.suites.dom.voice_capture_observer import wait_until_heard
 
-pytestmark = pytest.mark.dom
+pytestmark = [pytest.mark.dom, pytest.mark.usefixtures("speaking_microphone")]
 
 PENDING_BUBBLES = ".msg.user[data-voice-pending]:not([data-voice-transcribing])"
 
@@ -77,6 +82,7 @@ def _hold_a_turn_into_the_void(app: AppHarness) -> None:
     """Hold, speak, lift — against a channel that never opened."""
     _press(app)
     _wait_queued_phase(app, "begin")
+    wait_until_heard(app)
     app.page.wait_for_timeout(300)  # the message the owner is entrusting to us
     _lift(app)
     _wait_queued_phase(app, "end")
@@ -152,28 +158,29 @@ def test_a_held_turn_rides_a_peer_that_is_still_connecting(app: AppHarness) -> N
 
 
 @pytest.mark.fake_clock
-def test_an_undelivered_turn_is_reported_within_a_bounded_time(
+def test_a_turn_no_channel_takes_waits_in_dots_until_the_outage_is_told(
     app: AppHarness,
 ) -> None:
-    """A turn that never reached the wire ends as a named failure, not limbo.
+    """A turn that never reached the wire is not limbo, and not a failure of its own either.
 
-    The turn machine sat in "sending" for four minutes in the field. Sending is
-    a promise with a horizon: when the queue has not drained after the client's
-    own recovery budget, the turn fails as undelivered and the retry affordance
-    appears where the failure is explained.
+    The turn machine sat in "sending" for four minutes in the field, with no word.
+    The app keeps trying meanwhile; the message shows its dots, nothing beside it
+    asks me to say it again, and what is wrong is told once, by the banner.
     """
     _connected_without_a_channel(app)
 
     _hold_a_turn_into_the_void(app)
 
-    for _ in range(25):
-        app.fast_forward(1)
-    app.page.wait_for_function("() => window.Turn.state === 'failed'", timeout=4000)
-    turn = app.turn
-    assert turn == {"state": "failed", "reason": "not_delivered"}
-    assert app.page.evaluate(
-        "() => document.getElementById('turn-status').textContent",
-    ), "the failure has no copy where the owner is looking"
+    app.let_attempts_run(60)
+    assert _pending_bubbles(app) >= 1, "the waiting message lost its place on screen"
+    assert not app.banner_visible, "a minute of trying was told as an outage"
+    assert app.page.evaluate("() => document.getElementById('turn-status').textContent") == ""
+
+    app.exhaust_recovery()
+
+    assert app.banner_visible, "nobody ever said what was wrong"
+    assert _pending_bubbles(app) >= 1
+    assert app.page.evaluate("() => document.getElementById('turn-status').textContent") == ""
 
 
 @pytest.mark.fake_clock
@@ -274,6 +281,7 @@ def test_the_native_recorder_keeps_the_next_turn_after_reconnect(
     _hold_a_turn_into_the_void(app)
     assert app.page.evaluate("() => captureGraph?.kind") == "mstp"
     app.page.evaluate("() => { window.__retiringSource = captureSource; }")
+    _spy_on_retained_drafts(app)
     app.page.wait_for_function("() => window.__rtc.peers.length >= 2", timeout=4000)
     app.await_connection_attempt()
     app.drive("connected")
@@ -299,6 +307,8 @@ def test_the_native_recorder_keeps_the_next_turn_after_reconnect(
         "() => !!captureSource && captureSource !== window.__retiringSource",
         timeout=8000,
     )
+    # A press within some 30 ms of the swap finds a block with no sound and is posted later.
+    app.page.wait_for_timeout(300)
     _press(app)
     _wait_queued_phase(app, "begin")
     second_producer = app.page.evaluate("() => captureGraph?.kind")
@@ -316,5 +326,5 @@ def test_the_native_recorder_keeps_the_next_turn_after_reconnect(
         and m.get("phase") == "chunk"
         and m.get("pcm")
         for m in app.sent()
-    )
+    ), [(draft["id"], draft["disposition"], draft["reason"]) for draft in _retained_drafts(app)]
     assert second_producer == "mstp", f"the next turn used {second_producer}"

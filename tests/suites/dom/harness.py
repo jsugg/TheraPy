@@ -28,8 +28,9 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from playwright.sync_api import BrowserContext, Page, Route
 from playwright.sync_api import Error as PlaywrightError
-from playwright.sync_api import Page, Route
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 HERE = Path(__file__).resolve().parent
 
@@ -58,6 +59,31 @@ LANE_CAPTURE_KIND = "worklet" if os.getenv("THERAPY_DOM_CAPTURE_WORKLET") else "
 WORKLET_ONLY = pytest.mark.skipif(
     LANE_CAPTURE_KIND != "worklet", reason="requires the render worklet pin (THERAPY_DOM_CAPTURE_WORKLET=1)"
 )
+
+
+# A few turns of the page's real event loop: a message channel is not one of the
+# timers a fake clock holds.
+_REAL_TURNS = """async () => {
+    for (let turn = 0; turn < 4; turn += 1) {
+        await new Promise((resolve) => {
+            const { port1, port2 } = new MessageChannel();
+            port1.onmessage = () => { port1.close(); resolve(); };
+            port2.postMessage(0);
+        });
+    }
+}"""
+_RECOVERY = """() => ({
+    state: Transport.state, facts: Transport.facts, attempts: Reconnect.attempts,
+    recovering: Reconnect.recovering, attempt: connectionAttempt?.stage ?? null,
+})"""
+
+
+def registered_here(target: Page | BrowserContext, account_id: str = "") -> None:
+    """A device that already unlocks with its own fingerprint or face registration."""
+    target.add_init_script(
+        "try { localStorage.setItem('therapy.lock.device.' + "
+        + json.dumps(account_id) + ", 'cmVnaXN0ZXJlZC1oZXJl'); } catch (_) { /* no storage here */ }"
+    )
 
 
 def as_replayed(messages: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -92,6 +118,10 @@ DEFAULT_API: dict[str, dict[str, object]] = {
         "resumed": False,
     },
     "/api/timezone": {"timezone": "UTC", "suggested": None},
+    # Someone who has answered, so the questions of the first opening stay away.
+    "/api/profile": {
+        "name": "Ana", "birthday": "1990-05-17", "celebrate": True, "timezone": "UTC", "birthday_week": None,
+    },
     "/api/telemetry/client": {"accepted": 0},
 }
 
@@ -758,27 +788,50 @@ class AppHarness:
         self.allow_microphone()
         self.go_offline(False)
 
-    def exhaust_recovery(self) -> None:
-        """Let the client make every attempt it is going to, and settle on failing.
+    def let_attempts_run(self, seconds: float) -> None:
+        """Let `seconds` of trying pass, a second at a time.
 
-        Stepped rather than jumped, and that is load-bearing: one leap past the
-        whole budget fires the deadline that ends the recovery without ever
-        running the retries scheduled inside it, so the app under test never
-        retries at all and the assertions pass on an app that did nothing.
-        Advancing a second at a time keeps the schedule in order.
-
-        The budget is read back from the client rather than restated here, so
-        changing the policy stays a one-line change in one place.
+        Stepped rather than jumped, and that is load-bearing: one leap fires a
+        pause's end and the deadline of the attempt it starts together, so the app
+        under test never tries at all. Between steps an attempt gets real time for
+        what is not a timer: its offer, its peer.
         """
-        budget = self.page.evaluate("() => window.Reconnect.BUDGET_MS") / 1000
-        for _ in range(int(budget) + 1):
+        for _ in range(int(seconds)):
             self.fast_forward(1)
-        self.page.wait_for_function(
-            "() => window.Transport.state === 'failed'",
-            timeout=8000,
-        )
+            self.page.evaluate(_REAL_TURNS)
 
-    def start_conversation(self) -> None:
+    def exhaust_recovery(self) -> None:
+        """Let every attempt fail until the app speaks of the outage.
+
+        It goes on trying after that; what this reaches is the banner.
+        """
+        repair = self.page.evaluate("() => window.Reconnect.SERVER_REPAIR_MS") / 1000
+        for _ in range(2 * int(repair)):
+            if self.transport == "failed":
+                return
+            self.let_attempts_run(1)
+        raise AssertionError(f"the outage was never told: {self.page.evaluate(_RECOVERY)}")
+
+    def let_the_tries_run_out(self, *, within: int = 400) -> int:
+        """Let a waiting voice message's tries fail until its owner is told; the seconds it took.
+
+        A connection the app makes for it comes up, and is as silent about it as the last.
+        """
+        peers = self.page.evaluate("() => window.__rtc.peers.length")
+        for passed in range(within):
+            if self.page.locator(
+                "#chat [data-voice-retryable] button, #chat [data-voice-undelivered] button"
+            ).count():
+                return passed
+            self.let_attempts_run(1)
+            if self.page.evaluate("() => window.__rtc.peers.length") > peers:
+                self.await_connection_attempt()
+                self.open_channel()
+                self.drive("connected")
+                peers = self.page.evaluate("() => window.__rtc.peers.length")
+        raise AssertionError(f"nobody was told in {within} s: {self.page.locator('#chat').inner_text()}")
+
+    def start_conversation(self, *, microphone_delivers: bool = True) -> None:
         """Take the client from idle to a live conversation, and wait for it.
 
         Returning before `connect()` resolves would leave the peer half-built,
@@ -790,6 +843,16 @@ class AppHarness:
         self.page.wait_for_function(
             "() => document.getElementById('controls').hidden === false",
         )
+        # A press before the microphone's first sound waits for it and owns nothing said meanwhile,
+        # so a test that presses next would pass or fail by the speed of the machine. A test that
+        # starves the microphone goes on without it.
+        if not microphone_delivers:
+            return
+        with suppress(PlaywrightTimeoutError):
+            self.page.wait_for_function(
+                "() => typeof voiceCaptureWasLive === 'undefined' || voiceCaptureWasLive || !micTrack",
+                timeout=2_000,
+            )
 
     def begin_conversation(self) -> None:
         """Start connecting and return, without waiting for it to succeed.
@@ -939,6 +1002,14 @@ class AppHarness:
             attempts=_RECOVERY_ATTEMPTS if after_a_deliberate_crash else _OPEN_ATTEMPTS,
         )
 
+    def hear_reply(self, turn_id: int, session_id: str = "test-session") -> None:
+        """The server names the reply its voice is saying, and says that it speaks."""
+        self.receive({
+            "type": "reply_speaking", "phase": "sounding", "session_id": session_id,
+            "id": turn_id, "execution_id": f"reply-{turn_id}",
+        })
+        self.receive({"type": "presence", "state": "speaking"})
+
     def receive(self, message: dict[str, object]) -> None:
         """Say something to the client as the server would."""
         self.page.evaluate("(message) => window.__rtc.deliver(message)", message)
@@ -1040,6 +1111,19 @@ class AppHarness:
                     cause: banner.dataset.cause || "",
                     text: document.getElementById("network-banner-text").textContent,
                 };
+            }""",
+        )
+
+    @property
+    def microphone_notice(self) -> dict[str, str] | None:
+        """What the card above the mic says, or `None` while the microphone is fine."""
+        return self.page.evaluate(
+            """() => {
+                const cause = document.getElementById("microphone-notice").dataset.cause;
+                return cause ? {
+                    cause,
+                    text: document.getElementById("microphone-notice-text").textContent,
+                } : null;
             }""",
         )
 

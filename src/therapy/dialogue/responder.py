@@ -34,6 +34,7 @@ from therapy.dialogue.llm_transport import (
 )
 from therapy.dialogue.policy import (
     build_system_prompt,
+    follow_words_note,
     plain_text_reply_note,
     reply_language_reminder,
 )
@@ -123,13 +124,19 @@ def system_text(
         style_user_set=dispatch.context.style_user_set if dispatch else False,
         override=dispatch.override if dispatch else None,
     )
+    if about_person := context.get("about_person"):
+        prompt += "\n\n" + about_person
     if language is not None and (guidance := recent_reply_note(history, language)):
         prompt += "\n\n" + guidance[1]
     if note:
         prompt = f"{prompt}\n\n{note}"
     if language is not None:
+        reminder = (
+            follow_words_note(context["follow_words"]) if "follow_words" in context
+            else reply_language_reminder(language)
+        )
         prompt = (
-            f"{prompt}\n\n{reply_language_reminder(language)}\n"
+            f"{prompt}\n\n{reminder}\n"
             f"{plain_text_reply_note(language)}"
         )
     return prompt

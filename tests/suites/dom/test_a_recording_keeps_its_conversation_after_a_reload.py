@@ -41,7 +41,7 @@ from tests.suites.dom.voice_capture_observer import (
 )
 from therapy.voice.protocol import session_state_message
 
-pytestmark = pytest.mark.dom
+pytestmark = [pytest.mark.dom, pytest.mark.usefixtures("speaking_microphone")]
 
 LAST_NIGHT = "f" * 32
 LAST_NIGHT_TITLE = "Last night"

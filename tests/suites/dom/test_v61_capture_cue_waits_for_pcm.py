@@ -168,10 +168,10 @@ def test_an_attached_hold_without_pcm_times_out_and_can_retry(app: AppHarness) -
     _hold_with_attached_producer(app)
     page = app.page
     expect(page.locator("#turn-status")).to_have_text("Starting microphone…")
-    expect(page.locator("#turn-status")).to_have_text(
+    expect(page.locator("#microphone-notice-text")).to_contain_text(
         "The microphone isn’t sending audio.", timeout=8_000
     )
-    expect(page.locator("#turn-status")).to_be_visible()
+    expect(page.locator("#microphone-retry")).to_be_visible()
     expect(page.locator("#recording-cue")).to_be_hidden()
     expect(page.locator("#mic")).to_have_attribute("aria-pressed", "false")
     assert app.turn == {"state": "failed", "reason": "not_recorded"}

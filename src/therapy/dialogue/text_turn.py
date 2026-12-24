@@ -28,10 +28,15 @@ from therapy.dialogue.dispatch import (
     admit_provider,
     qualified_reply_outcome,
     resolve_reply_dispatch,
+    safety_takes_over,
     unavailable_reply,
 )
 from therapy.dialogue.handoff import run_with_handoff_guard
-from therapy.dialogue.language_choice import dominant_language, label_language
+from therapy.dialogue.language_choice import (
+    dominant_language,
+    label_language,
+    names_its_language,
+)
 from therapy.dialogue.llm_transport import llm_request_scope
 from therapy.dialogue.policy import request_crisis_country
 from therapy.dialogue.publication import reserve_display
@@ -367,9 +372,13 @@ class TextTurnService:
         generation = await run_in_thread(
             WorkloadClass.REALTIME, self.store.transcript_generation
         )
+        follow_words: tuple[str | None] | None = None
         if language is None:
-            fallback = clamp_language(label_language(text, DEFAULT_LANGUAGE), DEFAULT_LANGUAGE)
+            known = await run_in_thread(WorkloadClass.REALTIME, self.store.usual_user_language)
+            fallback = clamp_language(label_language(text, ""), known or DEFAULT_LANGUAGE)
             language = dominant_language(text, fallback)
+            if not names_its_language(text):
+                follow_words = (known,)
         accept_future = asyncio.ensure_future(
             run_in_thread(
                 WorkloadClass.REALTIME,
@@ -584,6 +593,7 @@ class TextTurnService:
                         allow_pending_voice=allow_pending_voice,
                         allow_active_streams=allow_active_streams,
                         typed_pseq=typed_pseq,
+                        follow_words=follow_words,
                     )
                 except _ProviderAttemptFailed:
                     continue
@@ -865,6 +875,7 @@ class TextTurnService:
         allow_active_streams: bool = False,
         typed_pseq: int | None = None,
         track_display: bool = True,
+        follow_words: tuple[str | None] | None = None,
     ) -> tuple[VoiceReplyWriteResult, bool]:
         dispatched = False
         committed = False
@@ -1084,6 +1095,13 @@ class TextTurnService:
                         used_context = context
                     return used_context
 
+                async def _about_person(*, withheld: bool) -> str:
+                    with suppress(OSError, sqlite3.Error):
+                        return await run_in_thread(
+                            WorkloadClass.REALTIME, self.store.person_note, turn_id, withheld=withheld,
+                        )
+                    return ""
+
                 dispatch = await resolve()
                 async def generate(effective: ReplyDispatch | None) -> str:
                     nonlocal dispatched, used_context
@@ -1108,6 +1126,7 @@ class TextTurnService:
                         effective.context.style if effective is not None
                         else await run_in_thread(WorkloadClass.REALTIME, self.store.get_conversation_style)
                     )
+                    about_person = await _about_person(withheld=safety_takes_over(effective))
                     active_context = await _current_context()
 
                     def _invoke(handoff_rev: tuple[str, int, int]):
@@ -1119,8 +1138,13 @@ class TextTurnService:
                         if loop.time() >= deadline:
                             raise TimeoutError("Admitted reply deadline elapsed before dispatch")
                         dispatched = True
+                        asked: TurnContext = used_context
+                        if follow_words is not None:
+                            asked = {**asked, "follow_words": follow_words[0]}
+                        if about_person:
+                            asked = {**asked, "about_person": about_person}
                         return responder.respond(
-                            text, used_context, history=history, language=language,
+                            text, asked, history=history, language=language,
                             persona=persona, style=style,
                         )
 
@@ -1145,6 +1169,8 @@ class TextTurnService:
                 else:
                     outcome = await qualified_reply_outcome(dispatch, generate, resolve, deadline=deadline)
                     reply, safety_action = outcome.text, outcome.safety_action
+                    if safety_action:
+                        await _about_person(withheld=True)
                 if not reply.strip():
                     raise ValueError("Provider returned an empty HTTP reply")
             except Exception as error:
@@ -1155,10 +1181,12 @@ class TextTurnService:
                     outcome="retry", session_id=session_id, error_type=type(error).__name__,
                 )
                 raise _ProviderAttemptFailed from error
+            wrote = language if follow_words is None else clamp_language(label_language(reply, language), language)
+
             def _commit() -> VoiceReplyWriteResult:
                 with track_display_delivery(track_display):
                     return self.store.commit_answer(
-                        session_id, turn_id, "text", language, reply,
+                        session_id, turn_id, "text", wrote, reply,
                         reconnect_token=attempt, expected_generation=generation,
                         reap_queue_display=_answer_reap_hosted,
                     )

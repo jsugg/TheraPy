@@ -14,7 +14,9 @@ from tests.suites.dom.harness import AppHarness
 from tests.suites.dom.ramp_microphone import (
     RAMP_IN_THE_CAPTURE_CONTEXT,
     RAMP_MICROPHONE,
+    decode_speech_band,
     play,
+    speak_in_band,
     wait_for_phase,
     wire_turns,
 )
@@ -301,7 +303,7 @@ def test_a_press_ended_while_the_microphone_starts_leaves_no_turn(
 
     expect(app.page.get_by_text("Starting microphone…", exact=True)).to_be_hidden()
     if end == "release":
-        expect(app.page.get_by_text("The microphone wasn't ready.", exact=False)).to_be_visible()
+        expect(app.page.get_by_text("The microphone didn't start.", exact=False)).to_be_visible()
     app.page.evaluate("() => window.__grantMicrophone()")
     app.page.wait_for_function("() => !!captureSource", timeout=8_000)
     assert app.page.evaluate("() => window.__coldLedgerInput") == []
@@ -316,6 +318,7 @@ def test_hands_free_owns_only_audio_delivered_after_the_microphone_starts(app: A
     _open_chat(app)
     app.page.evaluate(RAMP_MICROPHONE)
     app.page.evaluate(RAMP_IN_THE_CAPTURE_CONTEXT)
+    speak_in_band(app)
     app.page.evaluate("""() => {
         const getUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
         navigator.mediaDevices.getUserMedia = async (...args) => {
@@ -339,11 +342,20 @@ def test_hands_free_owns_only_audio_delivered_after_the_microphone_starts(app: A
                 entry => entry.detail.outcome === "success")""",
         timeout=8_000,
     )
-    play(app, 8_000, 0)
+    # The detector hears the room before the first words.
+    app.page.evaluate("""() => {
+        window.__roomLevels = 0;
+        captureGraph.worker.addEventListener("message", ({data}) => {
+            if (data.type === "effect" && data.effect.type === "level") window.__roomLevels++;
+        });
+    }""")
+    app.page.wait_for_function("() => window.__roomLevels >= 20", timeout=8_000)
+    play(app, 8_000, 6_000)
     _wait_for_audio(app)
-    (samples,) = wire_turns(app).values()
+    (heard,) = wire_turns(app).values()
+    samples = decode_speech_band(heard)
     assert all(sample > -15_000 for sample in samples)
-    assert locate_with_whole_buffer_inserts(samples, [-n for n in range(1, 8_001)])["mismatch"] is None
+    assert locate_with_whole_buffer_inserts(samples, [-n for n in range(6_001, 14_001)])["mismatch"] is None
     assert len(app.offers) == 1
 
 

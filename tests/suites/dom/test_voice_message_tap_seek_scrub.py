@@ -547,7 +547,7 @@ def test_tap_live_assistant_waveform_silences_downlink_and_plays_archive_from_ta
         "language": "en",
     }
     app.receive(reply)
-    app.receive({"type": "presence", "state": "speaking"})
+    app.hear_reply(77)
     app.receive({
         **reply,
         "type": "transcript_audio",
@@ -1147,8 +1147,12 @@ def test_native_bot_audio_playing_cancels_queued_seek_even_when_server_presence_
     wav = _make_wav(20.0)
     held: list[Route] = []
     page.route("**/api/sessions/test-session/turns/971/audio", lambda r: held.append(r))
-    # Pause bot-audio first while server presence is latched to listening.
-    page.evaluate("() => { const b = document.getElementById('bot-audio'); b.pause(); }")
+    # No downlink yet, as before a peer's track arrives, while server presence is latched to listening.
+    page.evaluate("""() => {
+      const b = document.getElementById('bot-audio');
+      window.__downlink = b.srcObject;
+      b.srcObject = null;
+    }""")
     app.receive({"type": "presence", "state": "listening"})
 
     reply: dict[str, object] = {
@@ -1170,7 +1174,11 @@ def test_native_bot_audio_playing_cancels_queued_seek_even_when_server_presence_
     page.wait_for_timeout(150)
 
     # Start bot-audio natively WITHOUT sending presence: speaking.
-    page.evaluate("async () => { await document.getElementById('bot-audio').play(); }")
+    page.evaluate("""async () => {
+      const b = document.getElementById('bot-audio');
+      b.srcObject = window.__downlink;
+      await b.play();
+    }""")
     page.wait_for_timeout(100)
     for route in held:
         try:
@@ -1268,7 +1276,7 @@ def test_second_tap_during_stalled_seek_applies_latest_target_and_invalid_wav_re
         }""",
         timeout=8_000,
     )
-    # Playback is now settled (not stuck as pending), so switching away & back keeps playing.
+    # Opening another conversation releases the clip.
     other_sid = "seek-second-tap-other"
     app.api[f"/api/sessions/{other_sid}"] = {"session": {"id": other_sid, "title": "Other"}, "turns": []}
     page.evaluate(
@@ -1276,7 +1284,7 @@ def test_second_tap_during_stalled_seek_applies_latest_target_and_invalid_wav_re
         other_sid,
     )
     expect(page.locator("#chat .msg")).to_have_count(0)
-    assert _audio_state(page).get("paused") is False
+    assert _audio_state(page).get("paused") is True
 
     # Switch back and tap 90% on invalid WAV -> must restore waveform to 0%, not stay at 90%.
     page.evaluate(

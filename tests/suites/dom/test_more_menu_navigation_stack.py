@@ -386,6 +386,7 @@ def test_dialogs_and_workspaces_from_more_show_back_while_direct_opens_do_not(
     expect(page.locator(".sheet.show")).to_have_count(0)
 
     # Direct open of extension dialog outside More does NOT show Back
+    page.wait_for_function("() => !window.TherapyMore.openedFromMore()")
     page.evaluate("() => window.__openExtDialog(false)")
     expect(ext).to_be_visible()
     assert page.evaluate("() => window.__extOpenedFromMoreLog.at(-1)") is False

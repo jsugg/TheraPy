@@ -34,7 +34,7 @@ from typing import Final, Protocol
 import numpy as np
 
 from therapy.inference.types import DecodedUtterance
-from therapy.perception.stt import is_supported, joined_transcript_quality
+from therapy.perception.stt import is_supported, quality_of_parts
 from therapy.voice.fence import DEFAULT_ACCOUNT_ID, own_session
 from therapy.voice.stream_wire import PcmFrame, SpanMark, TurnAudioStream, TurnEnded
 
@@ -240,7 +240,7 @@ def _joined(decoded: list[DecodedUtterance]) -> DecodedUtterance | None:
         language_probability=probability,
         segments=sum(d.segments for d in decoded),
         implausible=sum(d.implausible for d in decoded),
-        quality=joined_transcript_quality([d.quality for d in decoded if d.text.strip()]),
+        quality=quality_of_parts([d.quality for d in decoded if d.text.strip()]),
     )
 
 

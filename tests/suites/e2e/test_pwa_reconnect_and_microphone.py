@@ -223,8 +223,8 @@ def test_overlapping_connects_supersede_safely_and_surface_failures(
           await startConversation({ sessionId: "microphone-failure" });
           const microphoneFailure = {
             ready: await startVoiceInput(),
-            cause: document.getElementById("network-banner").dataset.cause,
-            banner: document.getElementById("network-banner-text").textContent,
+            cause: document.getElementById("microphone-notice").dataset.cause,
+            notice: document.querySelector("#microphone-notice strong").textContent,
           };
           navigator.mediaDevices.getUserMedia = getUserMedia;
           while (telemetry.size && await telemetry.flush() === 204) {}
@@ -280,7 +280,7 @@ def test_overlapping_connects_supersede_safely_and_surface_failures(
     assert result["microphoneFailure"] == {
         "ready": False,
         "cause": "microphone_denied",
-        "banner": "I can't hear you until the microphone is allowed.",
+        "notice": "I can't hear you until the microphone is allowed.",
     }
     assert result["offerFailure"] == {
         "name": "ConnectionAttemptError",
@@ -328,8 +328,8 @@ def test_a_granted_microphone_never_reads_as_denied(
             await startConversation({ sessionId: session });
             if (await startVoiceInput()) return null;
             return {
-              cause: document.getElementById("network-banner").dataset.cause,
-              banner: document.getElementById("network-banner-text").textContent,
+              cause: document.getElementById("microphone-notice").dataset.cause,
+              notice: document.querySelector("#microphone-notice strong").textContent,
             };
           };
           const granted = await attempt("granted", "granted-mic");
@@ -341,12 +341,12 @@ def test_a_granted_microphone_never_reads_as_denied(
     # Granted: not the owner's refusal, so not the "allow it" sentence.
     assert result["granted"] == {
         "cause": "microphone_unavailable",
-        "banner": "Something else is using the microphone right now.",
+        "notice": "Something else is using the microphone right now.",
     }
     # Denied: a real "no" still reads as one, with the remedy that fits it.
     assert result["denied"] == {
         "cause": "microphone_denied",
-        "banner": "I can't hear you until the microphone is allowed.",
+        "notice": "I can't hear you until the microphone is allowed.",
     }
 
 
@@ -451,7 +451,8 @@ def test_a_reconnect_while_backgrounded_waits_and_does_not_blame_the_mic(
               await wait(5);
             }
           };
-          const bannerShown = () => !document.getElementById("network-banner").hidden;
+          const bannerShown = () => !document.getElementById("network-banner").hidden
+            || !document.getElementById("microphone-retry").hidden;
 
           // The retry timer firing while the owner is in another app.
           const connecting = startConversation({ sessionId: "resume" });
@@ -460,7 +461,7 @@ def test_a_reconnect_while_backgrounded_waits_and_does_not_blame_the_mic(
           const whileHidden = {
             gumCalls: window.__gumCalls.length,
             banner: bannerShown(),
-            cause: document.getElementById("network-banner").dataset.cause ?? null,
+            cause: document.getElementById("microphone-notice").dataset.cause ?? null,
           };
 
           // Coming back to the foreground.

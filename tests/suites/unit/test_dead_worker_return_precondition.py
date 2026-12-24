@@ -5,7 +5,7 @@ from typing import Final
 import pytest
 
 from tests.suites.e2e import (
-    test_a_dead_worker_never_leaves_my_message_pending_for_thirty_seconds as carrier,
+    test_a_dead_workers_message_keeps_its_dots_until_its_words_are_back as carrier,
 )
 from tests.utils import gate_void
 

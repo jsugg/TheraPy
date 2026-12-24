@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 from datetime import UTC, datetime, timedelta
 from typing import cast
@@ -17,7 +18,7 @@ from typing import cast
 import pytest
 from playwright.sync_api import Page, Route, expect
 
-from tests.suites.dom.harness import HERE, ORIGIN, AppHarness
+from tests.suites.dom.harness import HERE, ORIGIN, AppHarness, registered_here
 from tests.utils.type_contracts import CdpCommands
 
 pytestmark = pytest.mark.dom
@@ -35,6 +36,8 @@ STATIC = HERE.parents[2] / "src" / "therapy" / "server" / "static"
 
 def _gate(page: Page, me: dict[str, object], width: int, status: int = 200) -> None:
     page.set_viewport_size({"width": width, "height": 800})
+    if me.get("passkeys"):
+        registered_here(page)
 
     def auth(route: Route) -> None:
         route.fulfill(
@@ -178,11 +181,16 @@ def test_a_toast_is_one_flat_line_that_leaves_the_mic_free(
     assert not found["overlap"], "the toast covers the mic"
 
 
+def _open_voice_timing(page: Page) -> None:
+    page.click("#more")
+    page.locator('.sheet.show .opt[data-id="voice"]').click()
+    page.locator('.sheet.show .opt[data-id="patient"]').wait_for(state="visible")
+
+
 def test_a_choice_sheet_marks_and_focuses_the_current_choice(app: AppHarness) -> None:
     page = app.page
     page.set_viewport_size({"width": 360, "height": 800})
-    page.evaluate("() => { openVoiceTimingSheet(); }")
-    page.locator(".sheet.show").wait_for(state="visible")
+    _open_voice_timing(page)
     found = page.evaluate(
         """() => {
           const checked = document.querySelector('.sheet .opt[aria-checked="true"]');
@@ -204,8 +212,7 @@ def test_a_choice_sheet_marks_and_focuses_the_current_choice(app: AppHarness) ->
 def test_a_desktop_sheet_is_a_card_over_the_conversation(app: AppHarness) -> None:
     page = app.page
     page.set_viewport_size({"width": 1280, "height": 800})
-    page.evaluate("() => { openVoiceTimingSheet(); }")
-    page.locator(".sheet.show").wait_for(state="visible")
+    _open_voice_timing(page)
     page.wait_for_timeout(600)
     found = page.evaluate(
         """() => {
@@ -481,8 +488,7 @@ def test_banners_and_search_use_defined_tokens(
 
 def test_sheet_descriptions_meet_aa_on_their_option(app: AppHarness) -> None:
     page = app.page
-    page.evaluate("() => { openVoiceTimingSheet(); }")
-    page.locator(".sheet.show").wait_for(state="visible")
+    _open_voice_timing(page)
     ratios = page.evaluate(
         _CONTRAST.replace("el.closest('.msg')", "el.closest('.opt')"), ".sheet .opt .od"
     )
@@ -808,8 +814,7 @@ def test_sign_in_sets_body_type_and_a_divided_or(static_page: Page) -> None:
 
 def test_the_current_choice_is_marked_without_focus(app: AppHarness) -> None:
     page = app.page
-    page.evaluate("() => { openVoiceTimingSheet(); }")
-    page.locator(".sheet.show").wait_for(state="visible")
+    _open_voice_timing(page)
     fills = page.evaluate(
         """() => { document.activeElement.blur();
           return [...document.querySelectorAll('.sheet .opt:not(.ghost)')].map((o) =>
@@ -1426,8 +1431,7 @@ def test_a_disabled_mic_does_not_look_ready(app: AppHarness) -> None:
         "() => getComputedStyle(document.getElementById('mic')).boxShadow"
     )
     app.start_conversation()
-    app.drive("failed")
-    app.exhaust_recovery()
+    app.go_offline()
     assert app.mic_disabled
     app.page.wait_for_timeout(600)
     off = app.page.evaluate(
@@ -1710,9 +1714,8 @@ def test_the_memory_count_asks_for_what_the_button_asks_for(app: AppHarness) -> 
 def test_voice_timing_names_the_mic_not_the_halo(app: AppHarness, locale: str) -> None:
     page = app.page
     page.evaluate(f"window.I18n.setLocale('{locale}')")
-    page.evaluate("() => { openVoiceTimingSheet(); }")
+    _open_voice_timing(page)
     sheet = page.locator(".sheet.show")
-    sheet.wait_for(state="visible")
     assert "halo" not in sheet.inner_text().lower()
 
 
@@ -2250,7 +2253,7 @@ def test_a_chosen_filter_is_not_a_second_accent_fill(app: AppHarness) -> None:
     ("locale", "talk"),
     [
         ("en", "Press or hold to talk"),
-        ("es", "Pulsa o mantén pulsado para hablar"),
+        ("es", "Presiona o mantén presionado para hablar"),
         ("pt", "Pressione ou mantenha pressionado para falar"),
     ],
 )
@@ -2265,6 +2268,30 @@ def test_the_talk_hint_names_no_single_device(
         assert hint == "Just speak to talk; use the close button to leave focus", hint
     for touch_word in ("tap", "toca", "toque"):
         assert touch_word not in hint.lower(), hint
+
+
+def test_the_spanish_vibration_setting_says_presionar(app: AppHarness) -> None:
+    app.page.evaluate("window.I18n.setLocale('es')")
+    assert app.page.evaluate("() => I18n.t('recordingHapticDesc')") == (
+        "Una vibración breve al presionar y al soltar para hablar. Desactivada por defecto."
+    )
+
+
+@pytest.mark.parametrize(
+    ("key", "text"),
+    [
+        ("voicePressStillHeld", "Aún se está terminando tu última grabación. Presiona de nuevo en un momento."),
+        (
+            "pushDeviceUnavailable",
+            "Este dispositivo aún no está listo para recibir notificaciones. Presiona Comprobar de nuevo.",
+        ),
+    ],
+)
+def test_the_spanish_notices_say_presiona(app: AppHarness, key: str, text: str) -> None:
+    if key == "voicePressStillHeld" and os.getenv("THERAPY_DOM_CAPTURE_V61"):
+        pytest.skip("the older client has no such notice")
+    app.page.evaluate("window.I18n.setLocale('es')")
+    assert app.page.evaluate("key => I18n.t(key)", key) == text
 
 
 def test_the_desktop_menu_fits_without_scrolling(app: AppHarness) -> None:

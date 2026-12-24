@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from os import getenv
 from pathlib import Path
@@ -42,7 +43,6 @@ from tests.suites.dom.test_a_turn_costs_the_page_only_what_changed import (
 from tests.suites.dom.test_mobile_settings_and_crisis import (
     dom_browser as dom_browser,
 )
-from tests.utils.type_contracts import HttpTestClient
 from therapy.integrations.pipecat.pipeline import (
     _OrderedAnswerDisplay,  # pyright: ignore[reportPrivateUsage]
 )
@@ -122,8 +122,9 @@ def _expected_pcts(pcm: bytes) -> list[float]:
 
 
 @pytest.fixture
-def backend(client: HttpTestClient, data_dir: Path) -> Backend:
-    return new_backend(client, data_dir)
+def backend(data_dir: Path, clean_app_singletons: None) -> Iterator[Backend]:
+    with new_backend(data_dir) as served:
+        yield served
 
 
 def _seed_three_user_turns_and_reply(
@@ -754,7 +755,9 @@ def test_live_speaking_pause_disconnect_reload_and_scrolled_up_invariants(
 
     # 3. Scrolled-up reader is NOT pulled to the bottom when reply_speaking arrives.
     app.page.evaluate(
-        """() => {
+        """async () => {
+          // The conversation just drawn scrolls to its end on its next frame.
+          await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
           for (let i = 0; i < 24; i += 1) {
             addMessage(i % 2 === 0 ? 'user' : 'assistant', `Earlier message ${i} ` + 'word '.repeat(12), 'en');
           }

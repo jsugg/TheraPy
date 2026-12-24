@@ -41,13 +41,16 @@
   const COVERED = "therapy-covered";
   const coverStyle = document.createElement("style");
   coverStyle.textContent =
-    "html." + COVERED + " body > :not(.launch[data-launch=pending]):not([data-therapy-gate]):not([data-therapy-onboarding]):not(#crisis-resources[open]){visibility:hidden!important}" +
+    ":where([data-theme=light]){--ink-000:#edefeb;--ink-100:#ffffff;--ink-300:#d6d9d3;--field-edge:#6b716d;" +
+    "--text-hi:#181d1b;--text-mid:#3c4340;--warn:#875800;--accent:#2a6b5f;--accent-ink:#ffffff;--accent-glow:#1d5047}" +
+    "html." + COVERED + " body > :not(.launch):not([data-therapy-gate]):not([data-therapy-onboarding]):not(#crisis-resources[open]){visibility:hidden!important}" +
     "[data-therapy-gate]{position:fixed;inset:0;z-index:2147483647;box-sizing:border-box;display:flex;" +
     "flex-direction:column;gap:1rem;width:100%;height:100%;max-width:none;max-height:none;margin:0;border:0;" +
     "padding:calc(1.5rem + env(safe-area-inset-top,0px)) max(1.5rem,env(safe-area-inset-right,0px))" +
     " calc(1.5rem + env(safe-area-inset-bottom,0px)) max(1.5rem,env(safe-area-inset-left,0px));" +
     "overflow:auto;background:var(--ink-000,#0b0f0e);color:var(--text-hi,#e8edeb);" +
     "font:var(--t-body,.9375rem)/1.55 var(--font-body,system-ui,sans-serif);text-align:center}" +
+    "[data-therapy-gate]::backdrop{background:transparent}" +
     "[data-therapy-gate]>*{box-sizing:border-box;width:100%;max-width:22rem;margin-inline:auto}" +
     "[data-therapy-gate]>:first-child{margin-top:auto}[data-therapy-gate]>:last-child{margin-bottom:auto}" +
     "[data-therapy-gate] h1{margin-block:0 .25rem;font:400 2rem/1.2 var(--font-display,Georgia,serif);text-wrap:balance}" +
@@ -59,6 +62,7 @@
     "border:1px solid var(--field-edge,#64716e);border-radius:.75rem;background:var(--ink-100,#141b19);" +
     "color:var(--text-hi,#e8edeb);font:inherit;font-size:max(16px,1.125rem);letter-spacing:.3em;text-align:center}" +
     "[data-therapy-gate] input:focus-visible{outline:2px solid var(--accent,#7fb8ae);outline-offset:1px}" +
+    "[data-theme=light] [data-therapy-gate] input{border-color:var(--field-edge)}" +
     "[data-therapy-gate] input[aria-invalid=true]{border-color:var(--warn,#d9a441)}" +
     "[data-therapy-gate] input[aria-invalid=true]:focus-visible{outline-color:var(--warn,#d9a441)}" +
     "[data-therapy-gate] button{box-sizing:border-box;width:100%;min-height:3rem;margin:0 auto;padding:.8rem 1rem;" +
@@ -81,12 +85,18 @@
     "#therapy-lock-message:empty{display:none}" +
     "[data-therapy-gate]:not(:has(> #therapy-lock-crisis))>:has(+ #therapy-lock-message:empty){margin-bottom:auto}" +
     "[data-therapy-gate] #therapy-lock-crisis{margin-top:auto;margin-bottom:0;width:fit-content;padding-inline:1.25rem}";
+  coverStyle.textContent = coverStyle.textContent.replaceAll("[data-therapy-gate]", ":is([data-therapy-gate],[data-gate-leaving])") +
+    "[data-gate-leaving]{pointer-events:none}.pin-digits{-webkit-text-security:disc}";
   (document.head || document.documentElement).append(coverStyle);
+  // A phone's own keyboard sends keys too, but nobody moves through the page with it.
+  let byKeyboard = false;
+  document.addEventListener("keydown", () => { byKeyboard = matchMedia("(pointer: fine)").matches; }, true);
+  document.addEventListener("pointerdown", () => { byKeyboard = false; }, true);
   // A tap must not leave a ring on a button the sheet focused for itself.
   const focusFirst = (root) => {
     const first = root.querySelector("button, input, a[href]");
     if (first === document.activeElement) first.blur();
-    first?.focus({ focusVisible: first instanceof HTMLInputElement });
+    first?.focus({ focusVisible: byKeyboard || first instanceof HTMLInputElement });
   };
   const setCovered = (covered) => {
     const classes = document.documentElement.classList;
@@ -127,6 +137,18 @@
       set_pin: "Set PIN",
       not_same: "The two PINs are not the same.",
       later: "Not now",
+      device_title: "Use your fingerprint or face on this device?",
+      device_body:
+        "TheraPy will ask for it when you open the app or come back to it after a few minutes. Your PIN keeps working.",
+      here_title: "Choose how to unlock on this device",
+      here_body:
+        "TheraPy locks when you open it or come back to it after a few minutes. Without a choice here, you sign in again each time.",
+      here_title_pin: "Set a PIN to unlock here",
+      here_body_pin:
+        "TheraPy locks when you open it or come back to it after a few minutes. Without a PIN, you sign in again each time.",
+      nothing_here: "Nothing is set up on this device to unlock it. Sign in again to continue.",
+      pin_first_title: "Set a PIN first",
+      pin_first_body: "Without a fingerprint, a face or a PIN, you would have to sign in again each time TheraPy locks.",
       confirm_title: "Confirm it is you",
       confirm_body: "Your data leaves or changes for good. Unlock or sign in again first.",
       cancel: "Cancel",
@@ -159,6 +181,18 @@
       set_pin: "Guardar PIN",
       not_same: "Los dos PIN no coinciden.",
       later: "Ahora no",
+      device_title: "¿Usar tu huella o tu cara en este dispositivo?",
+      device_body:
+        "TheraPy te la pedirá al abrir la app o al volver a ella tras unos minutos. Tu PIN seguirá funcionando.",
+      here_title: "Elige cómo desbloquear en este dispositivo",
+      here_body:
+        "TheraPy se bloquea al abrirla o al volver a ella tras unos minutos. Si no eliges nada aquí, tendrás que iniciar sesión cada vez.",
+      here_title_pin: "Crea un PIN para desbloquear aquí",
+      here_body_pin:
+        "TheraPy se bloquea al abrirla o al volver a ella tras unos minutos. Sin un PIN, tendrás que iniciar sesión cada vez.",
+      nothing_here: "En este dispositivo no hay nada configurado para desbloquearla. Vuelve a iniciar sesión para continuar.",
+      pin_first_title: "Crea antes un PIN",
+      pin_first_body: "Sin huella, cara ni PIN, tendrías que iniciar sesión cada vez que TheraPy se bloquee.",
       confirm_title: "Confirma que eres tú",
       confirm_body: "Tus datos salen o cambian para siempre. Desbloquea o vuelve a iniciar sesión antes.",
       cancel: "Cancelar",
@@ -191,6 +225,18 @@
       set_pin: "Salvar PIN",
       not_same: "Os dois PINs não são iguais.",
       later: "Agora não",
+      device_title: "Usar sua digital ou seu rosto neste dispositivo?",
+      device_body:
+        "O TheraPy vai pedir isso ao abrir o app ou ao voltar a ele depois de alguns minutos. Seu PIN continua funcionando.",
+      here_title: "Escolha como desbloquear neste dispositivo",
+      here_body:
+        "O TheraPy bloqueia ao abrir o app ou ao voltar a ele depois de alguns minutos. Sem uma escolha aqui, você entra de novo a cada vez.",
+      here_title_pin: "Crie um PIN para desbloquear aqui",
+      here_body_pin:
+        "O TheraPy bloqueia ao abrir o app ou ao voltar a ele depois de alguns minutos. Sem um PIN, você entra de novo a cada vez.",
+      nothing_here: "Neste dispositivo não há nada configurado para desbloquear. Entre de novo para continuar.",
+      pin_first_title: "Crie um PIN antes",
+      pin_first_body: "Sem digital, rosto ou PIN, você teria que entrar de novo sempre que o TheraPy bloqueasse.",
       confirm_title: "Confirme que é você",
       confirm_body: "Seus dados saem ou mudam para sempre. Desbloqueie ou entre de novo antes.",
       cancel: "Cancelar",
@@ -225,7 +271,21 @@
   let usedSince = false;
   let lastUseReport = 0;
   let lockEpoch = 0;
+  let lockedElsewhere = false;
   let accountTransition = null;
+  // The PIN or a sign-in opened the app just now: the moment to offer this device its own unlock.
+  let proved = false;
+  try {
+    proved = sessionStorage.getItem("therapy.signed.in") === "1";
+    sessionStorage.removeItem("therapy.signed.in");
+  } catch (_) { /* no storage */ }
+  const freshSignIn = proved;
+  let asking = null;
+  let asked = false;
+  let registering = false;
+  let reader = false;
+  const readerKnown = Promise.resolve(window.PublicKeyCredential?.isUserVerifyingPlatformAuthenticatorAvailable?.())
+    .then((available) => { reader = available === true; }, () => {});
   const onboardingSteps = new Set();
   const beforeSignOut = new Set();
   let onboardingActive;
@@ -316,44 +376,45 @@
     }, extra || {}));
   }
 
+  // Each device keeps the id of its own registration, or OFF once its owner said no to one.
+  const OFF = "off";
+  const deviceKey = () => "therapy.lock.device." + (gate.accountId ?? "");
+
+  function deviceChoice() {
+    let kept = null;
+    try { kept = localStorage.getItem(deviceKey()); } catch (_) { /* no storage */ }
+    return kept === OFF || state?.passkey_ids?.includes(kept) !== false ? kept : null;
+  }
+
+  function remember(value) {
+    try { localStorage.setItem(deviceKey(), value); } catch (_) { /* no storage */ }
+  }
+
+  function ownPasskey() {
+    const kept = deviceChoice();
+    return window.PublicKeyCredential && kept !== OFF ? kept : null;
+  }
+
+  // Nothing here uses the passkey any more, so the device may drop it from its list.
+  function discardPasskey(id) {
+    window.PublicKeyCredential?.signalUnknownCredential?.({ rpId: location.hostname, credentialId: id }).catch(() => {});
+  }
+
   const hasLock = (account = state) => Boolean(account && (account.pin_set || account.passkeys > 0));
   const installedLaunch = location.search === "?launch=installed" || navigator.standalone ||
     matchMedia("(display-mode: standalone), (display-mode: minimal-ui), (display-mode: fullscreen)").matches;
+  // Once unlocked, an installed app stays in the chat. An update waits for Refresh or the next opening.
+  gate.holdsUpdate = () => installedLaunch && hasLock();
+  // The app's own reload is not a new window, so there the server's grace period decides. Its mark
+  // is spent on arrival and lives in this window's history, which a new window does not have.
+  const { ownReload, ...historyEntry } = history.state ?? {};
+  if (ownReload) history.replaceState(Object.keys(historyEntry).length ? historyEntry : null, "");
+  const sameWindow = ownReload && performance.getEntriesByType("navigation")[0]?.type === "reload";
+  gate.reload = () => {
+    history.replaceState({ ...history.state, ownReload: true }, "");
+    location.reload();
+  };
 
-  // The first CSS animation can run behind the system splash. Count visible frames
-  // in parallel with authentication, before a modal can cover the entire window.
-  function firstPulse() {
-    const launch = document.querySelector(".launch[data-launch=pending]");
-    const reduced = matchMedia("(prefers-reduced-motion: reduce)");
-    if (!launch || !launch.getClientRects().length || reduced.matches) return;
-    return new Promise(resolve => {
-      launch.classList.add("launch-pulse");
-      let elapsed = 0;
-      let last;
-      function reset() {
-        elapsed = 0;
-        last = undefined;
-      }
-      function frame(now) {
-        if (reduced.matches || launch.dataset.launch !== "pending" || elapsed >= 1200) {
-          document.removeEventListener("visibilitychange", reset);
-          launch.classList.remove("launch-pulse");
-          launch.style.removeProperty("--first-pulse");
-          resolve();
-          return;
-        }
-        if (document.visibilityState === "visible") {
-          if (last !== undefined) elapsed += Math.min(now - last, 80);
-          last = now;
-          const phase = Math.min(elapsed / 1200, 1);
-          launch.style.setProperty("--first-pulse", String(Math.sin(Math.PI * phase) ** 2));
-        }
-        requestAnimationFrame(frame);
-      }
-      document.addEventListener("visibilitychange", reset);
-      requestAnimationFrame(frame);
-    });
-  }
   let resolveStartup;
   let startup = installedLaunch && new Promise(resolve => { resolveStartup = resolve; });
 
@@ -401,6 +462,11 @@
     if (message) message.textContent = text;
   }
 
+  function sayFailed() {
+    if (document.getElementById("therapy-lock-message")) return say(t("failed"));
+    window.Toast?.show({ message: t("failed"), duration: 6000, noticeKey: "request-failed" });
+  }
+
   let pendingDiscard = null;
 
   function askToDiscard() {
@@ -422,6 +488,7 @@
     pendingDiscard = null;
     const back = focusReturn;
     focusReturn = null;
+    asking?.controller.abort();
     sheet?.close?.();
     if (sheet) sheet.remove();
     sheet = null;
@@ -431,7 +498,7 @@
     if (back instanceof HTMLElement && back.isConnected) back.focus();
   }
 
-  function openSheet(id, title, children, required = false) {
+  function openSheet(id, title, children, required = false, dismiss = closeSheet) {
     if (required) finishLaunch();
     const crisis = document.getElementById("crisis-resources");
     const keepCrisis = required && crisis?.matches(":modal");
@@ -463,7 +530,8 @@
       id, role: "dialog", "aria-modal": "true", "aria-labelledby": id + "-title",
       "data-therapy-gate": "",
     }, content);
-    document.body.append(sheet);
+    // Under the PIN screen's picture, which dissolves into whatever comes next.
+    document.body.insertBefore(sheet, document.querySelector("[data-gate-leaving]"));
     if (required) {
       sheet.addEventListener("cancel", (event) => event.preventDefault());
       sheet.showModal();
@@ -480,7 +548,7 @@
         if (event.key !== "Escape") return;
         event.preventDefault();
         afterUnlock = null;
-        closeSheet();
+        dismiss();
       });
     }
     return sheet;
@@ -521,6 +589,8 @@
     return [...children, opener];
   }
 
+  gate.crisisButton = () => withCrisisButton([])[0];
+
   function afterCrisis(show) {
     const epoch = lockEpoch;
     const attempt = () => {
@@ -543,7 +613,10 @@
     return element("label", {}, [
       label,
       element("input", {
-        name, type: "password", inputmode: "numeric", autocomplete: "off",
+        // A password field makes the browser offer saved passwords and ask to save the PIN,
+        // whatever autocomplete says. The digits are hidden by text-security instead.
+        name, type: "text", class: "pin-digits", inputmode: "numeric", autocomplete: "off",
+        spellcheck: "false",
         pattern: "[0-9]*", maxlength: "12",
       }),
     ]);
@@ -584,15 +657,57 @@
     }
   }
 
+  // The PIN can be typed from the start. The fade counts drawn frames, at most 60 ms each: on a busy
+  // phone a timed one was over before its first frame, and the PIN cut in.
+  function riseFromGlow(lock) {
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const fade = lock.animate({ opacity: [0, 1] }, { duration: 400, easing: "ease-in-out" });
+    fade.pause();
+    let last;
+    requestAnimationFrame(function step(now) {
+      if (last !== undefined) fade.currentTime += Math.min(now - last, 60);
+      last = now;
+      if (fade.currentTime < 400) requestAnimationFrame(step);
+      else fade.finish();
+    });
+  }
+
+  // The PIN screen stays as a picture until the chat is behind it, then dissolves into it.
+  function leavingPicture() {
+    if (sheet?.id !== "therapy-lock") return null;
+    const picture = element("div", { "data-gate-leaving": "", "aria-hidden": "true" }, [...sheet.cloneNode(true).childNodes]);
+    picture.inert = true;
+    document.body.append(picture);
+    return picture;
+  }
+
+  function dissolve(picture) {
+    const duration = matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 400;
+    const remove = () => picture.remove();
+    picture.animate({ opacity: [1, 0] }, { duration, easing: "ease-in-out", fill: "forwards" }).finished.then(remove, remove);
+  }
+
   async function unlocked() {
+    // An answer to a request sent before the unlock must not lock the app again.
+    lockEpoch += 1;
     state = Object.assign({}, state, { locked: false });
     usedSince = false;
     lastUseReport = Date.now();
     const next = afterUnlock;
     afterUnlock = null;
+    const picture = leavingPicture();
     closeSheet();
     const epoch = lockEpoch;
-    await apply(state);
+    const leave = () => dissolve(picture);
+    if (picture) document.addEventListener("therapy:uncovered", leave, { once: true });
+    try {
+      await apply(state);
+    } finally {
+      if (document.documentElement.classList.contains(COVERED)) {
+        document.removeEventListener("therapy:uncovered", leave);
+        picture?.remove();
+      }
+    }
     if (epoch === lockEpoch && state && !state.locked && !onboardingActive) next?.();
   }
 
@@ -623,7 +738,10 @@
     try {
       const response = await api("POST", "/api/auth/unlock/pin", { pin: input.value });
       input.value = "";
-      if (response.ok) return unlocked();
+      if (response.ok) {
+        proved = sheet?.id === "therapy-lock";
+        return unlocked();
+      }
       if (response.status === 401) return signIn();
       markField(input, true);
       if (response.status === 429) {
@@ -637,14 +755,26 @@
     }
   }
 
-  async function unlockWithPasskey() {
+  async function unlockWithPasskey(tapped) {
+    // A tap while the challenge is on its way joins that request; one on a request left open replaces it.
+    if (asking && !asking.open) return void (asking.tapped ||= tapped);
+    asking?.controller.abort();
+    const own = asking = { tapped, open: false, controller: new AbortController() };
+    const { signal } = own.controller;
     try {
-      const options = await (await api("POST", "/api/auth/unlock/passkey/options")).json();
+      const id = ownPasskey();
+      const challenged = await api("POST", "/api/auth/unlock/passkey/options");
+      if (challenged.status === 401) return signIn();
+      const options = await challenged.json();
+      if (!options.allow.includes(id)) throw new Error("not registered");
+      own.open = true;
       const assertion = await navigator.credentials.get({
+        signal,
         publicKey: {
           challenge: decode(options.challenge),
           rpId: options.rp_id,
-          allowCredentials: options.allow.map((id) => ({ type: "public-key", id: decode(id) })),
+          // Only the reader of this device: any other transport brings up the "use another phone" sheet.
+          allowCredentials: [{ type: "public-key", id: decode(id), transports: ["internal"] }],
           userVerification: "required",
           timeout: 60000,
         },
@@ -655,18 +785,32 @@
         authenticator_data: encode(assertion.response.authenticatorData),
         signature: encode(assertion.response.signature),
       });
+      if (signal.aborted) return;
       if (response.ok) return unlocked();
       if (response.status === 401) return signIn();
     } catch (_) {
       /* cancelled or unavailable: the PIN and a fresh sign-in remain */
+    } finally {
+      if (asking === own) asking = null;
     }
-    say(t("failed"));
+    if (own.tapped && !signal.aborted) say(t("failed"));
+  }
+
+  // The lock asks for the fingerprint or face by itself, once each time it appears. Every browser
+  // refuses a page without focus, and with the same error as a cancelled request.
+  function askByItself() {
+    if (asked || !ownPasskey() || document.visibilityState !== "visible" || !document.getElementById("therapy-lock")) return;
+    const crisis = document.querySelector("#crisis-resources:modal");
+    if (crisis) return crisis.addEventListener("close", askByItself, { once: true });
+    if (!document.hasFocus()) return window.addEventListener("focus", askByItself, { once: true });
+    asked = true;
+    void unlockWithPasskey(false);
   }
 
   function unlockChoices() {
     const children = [];
-    if (state.passkeys > 0 && window.PublicKeyCredential) {
-      children.push(button("therapy-lock-passkey", t("passkey"), unlockWithPasskey, "is-primary"));
+    if (ownPasskey()) {
+      children.push(button("therapy-lock-passkey", t("passkey"), () => unlockWithPasskey(true), "is-primary"));
     }
     if (state.pin_set) {
       const form = element("form", { id: "therapy-lock-pin" }, [
@@ -683,10 +827,27 @@
   function showLock() {
     stopHeartbeat();
     cover();
+    document.querySelector("[data-gate-leaving]")?.remove();
     cancelOnboarding();
-    if (document.getElementById("therapy-lock")) return;
-    afterUnlock = null;
-    openSheet("therapy-lock", t("locked"), withCrisisButton(unlockChoices()), true);
+    proved = false;
+    if (!document.getElementById("therapy-lock")) {
+      afterUnlock = null;
+      asked = false;
+      const glow = document.querySelector(".launch[data-launch=pending]")?.getClientRects().length;
+      const lock = openSheet("therapy-lock", t("locked"), withCrisisButton(ownPasskey() || state.pin_set ? unlockChoices() : [
+        element("p", { text: t("nothing_here") }),
+        button("therapy-lock-signin", t("sign_in_again"), () => location.assign(signInUrl()), "is-primary"),
+      ]), true);
+      if (glow) riseFromGlow(lock);
+    }
+    askByItself();
+  }
+
+  function lockedByServer() {
+    if (!state || state.locked) return;
+    lockEpoch += 1;
+    state = Object.assign({}, state, { locked: true });
+    showLock();
   }
 
   function confirmItIsYou(proceed) {
@@ -748,20 +909,28 @@
       if (app) {
         if (response.status === 401) signIn();
         // The server locked on its own clock before a heartbeat told this tab.
-        else if (state && !state.locked) {
-          lockEpoch += 1;
-          state = Object.assign({}, state, { locked: true });
-          showLock();
-        }
+        else lockedByServer();
       }
     }
     return response;
   };
 
+  // A signed-out, locked or no longer recent sign-in takes over the screen; `again` follows its unlock.
+  function interrupted(response, again) {
+    if (response.status === 401) signIn();
+    else if (response.status === 423) lockedByServer();
+    else if (response.status === 403) confirmItIsYou(again);
+    else return false;
+    return true;
+  }
+
+  // Resolves with whether the person is still where they started, with no other sheet to answer.
   async function registerPasskey() {
+    if (registering) return false;
+    registering = true;
     try {
       const offered = await api("POST", "/api/auth/passkeys/options");
-      if (offered.status === 403) return confirmItIsYou(registerPasskey);
+      if (interrupted(offered, registerPasskey)) return false;
       const options = await offered.json();
       const credential = await navigator.credentials.create({
         publicKey: {
@@ -769,7 +938,6 @@
           rp: { id: options.rp_id, name: "TheraPy" },
           user: { id: decode(options.user_id), name: "TheraPy", displayName: "TheraPy" },
           pubKeyCredParams: options.algorithms.map((alg) => ({ type: "public-key", alg })),
-          excludeCredentials: options.exclude.map((id) => ({ type: "public-key", id: decode(id) })),
           authenticatorSelection: {
             authenticatorAttachment: "platform",
             userVerification: "required",
@@ -779,28 +947,80 @@
           timeout: 60000,
         },
       });
+      const id = encode(credential.rawId);
       const reply = credential.response;
       const response = await api("POST", "/api/auth/passkeys", {
-        credential_id: encode(credential.rawId),
+        credential_id: id,
         client_data_json: encode(reply.clientDataJSON),
         authenticator_data: encode(reply.getAuthenticatorData()),
         public_key: encode(reply.getPublicKey()),
         algorithm: reply.getPublicKeyAlgorithm(),
       });
-      if (response.status === 403) return confirmItIsYou(registerPasskey);
       if (response.ok) {
-        state = Object.assign({}, state, { passkeys: (await response.json()).passkeys });
+        const { passkeys } = await response.json();
+        state = Object.assign({}, state, { passkeys, passkey_ids: [...(state.passkey_ids ?? []), id] });
+        remember(id);
+        tabs?.postMessage("locks-changed");
         closeSheet();
         startHeartbeat();
-        return;
+        return !state.locked;
       }
+      discardPasskey(id);
+      if (interrupted(response, registerPasskey)) return false;
     } catch (_) {
-      /* cancelled or unavailable: a PIN can still be set */
+      /* cancelled or unavailable: the PIN remains */
+    } finally {
+      registering = false;
     }
-    say(t("failed"));
+    sayFailed();
+    return !state?.locked;
   }
 
-  async function setPin(event) {
+  async function removePasskey() {
+    const id = ownPasskey();
+    try {
+      const response = await api("DELETE", "/api/auth/passkeys/" + id);
+      if (interrupted(response, removePasskey)) return false;
+      if (response.status === 409) return askForPinFirst(removePasskey);
+      if (response.ok || response.status === 404) {
+        remember(OFF);
+        const passkey_ids = (state.passkey_ids ?? []).filter((kept) => kept !== id);
+        state = Object.assign({}, state, { passkeys: passkey_ids.length, passkey_ids });
+        discardPasskey(id);
+        tabs?.postMessage("locks-changed");
+        return !state.locked;
+      }
+    } catch (_) {
+      /* offline: it stays on */
+    }
+    sayFailed();
+    return !state?.locked;
+  }
+
+  // Whether this device unlocks with its fingerprint or face, or null where it cannot.
+  gate.deviceUnlock = () => gate.signedIn && (reader || ownPasskey()) ? Boolean(ownPasskey()) : null;
+  gate.setDeviceUnlock = (on) => on ? registerPasskey() : removePasskey();
+
+  function askForPinFirst(proceed) {
+    afterCrisis(() => openSheet("therapy-pin-first", t("pin_first_title"), withCrisisButton([
+      element("p", { text: t("pin_first_body") }),
+      pinForm("therapy-pin-first-form", true, proceed),
+      button("therapy-pin-first-cancel", t("cancel"), closeSheet, "is-quiet"),
+    ])));
+    return false;
+  }
+
+  function pinForm(id, primary, done) {
+    const form = element("form", { id }, [
+      pinInput("pin", t("new_pin")),
+      pinInput("again", t("again")),
+      element("button", { type: "submit", text: t("set_pin"), class: primary ? "is-primary" : "" }),
+    ]);
+    form.addEventListener("submit", (event) => setPin(event, done));
+    return form;
+  }
+
+  async function setPin(event, done) {
     event.preventDefault();
     const form = event.target.closest("form");
     const pin = form.elements.pin.value;
@@ -812,43 +1032,52 @@
     if (submit?.disabled) return;
     if (submit) submit.disabled = true;
     try {
-      await savePin(pin, form.elements.pin);
+      await savePin(pin, form.elements.pin, done);
     } finally {
       if (submit?.isConnected) submit.disabled = false;
     }
   }
 
-  async function savePin(pin, field) {
+  async function savePin(pin, field, done) {
     const response = await api("PUT", "/api/auth/pin", { pin });
-    if (response.status === 403) return confirmItIsYou(() => savePin(pin, field));
+    if (response.status === 403) return confirmItIsYou(() => savePin(pin, field, done));
     if (response.status === 422 && field?.isConnected) markField(field, true);
     if (!response.ok) return say(t(response.status === 422 ? "new_pin" : "failed"));
     state = Object.assign({}, state, { pin_set: true });
+    tabs?.postMessage("locks-changed");
     closeSheet();
     startHeartbeat();
+    done?.();
   }
 
+  // An account without a lock is offered one. After a PIN or a sign-in, so is a device that has
+  // no unlock of its own although the account is locked already.
   async function showOffer() {
-    const later = Number(localStorage.getItem(OFFER_LATER_KEY) || 0);
-    if (Date.now() - later < OFFER_LATER_MS) return;
-    const platform = window.PublicKeyCredential &&
-      PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable &&
-      await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable().catch(() => false);
-    const children = [element("p", { text: t(platform ? "offer_body" : "offer_body_pin") })];
-    if (platform) children.push(button("therapy-lock-offer-passkey", t("offer_passkey"), registerPasskey, "is-primary"));
-    const form = element("form", { id: "therapy-lock-offer-pin" }, [
-      pinInput("pin", t("new_pin")),
-      pinInput("again", t("again")),
-      element("button", { type: "submit", text: t("set_pin"), class: platform ? "" : "is-primary" }),
-    ]);
-    form.addEventListener("submit", setPin);
-    children.push(form);
-    children.push(button("therapy-lock-offer-later", t("later"), () => {
-      localStorage.setItem(OFFER_LATER_KEY, String(Date.now()));
+    const first = !hasLock();
+    proved = false;
+    await readerKnown;
+    if (!first && (deviceChoice() !== null || (state.pin_set && !reader))) return;
+    const laterKey = first ? OFFER_LATER_KEY : OFFER_LATER_KEY + ".here";
+    if (Date.now() - Number(localStorage.getItem(laterKey) || 0) < OFFER_LATER_MS) return;
+    const [title, body] = first ? ["offer_title", reader ? "offer_body" : "offer_body_pin"]
+      : state.pin_set ? ["device_title", "device_body"]
+        : reader ? ["here_title", "here_body"] : ["here_title_pin", "here_body_pin"];
+    const later = () => {
+      // Without a reader there is no menu entry to change one's mind with, so that offer returns.
+      if (first || !reader) localStorage.setItem(laterKey, String(Date.now()));
+      else remember(OFF);
       closeSheet();
-    }, "is-quiet"));
+    };
+    const children = [element("p", { text: t(body) })];
+    if (reader) children.push(button("therapy-lock-offer-passkey", t("offer_passkey"), registerPasskey, "is-primary"));
+    if (!state.pin_set) children.push(pinForm("therapy-lock-offer-pin", !reader));
+    children.push(button("therapy-lock-offer-later", t("later"), later, "is-quiet"));
     afterCrisis(() => {
-      if (!hasLock()) openSheet("therapy-lock-offer", t("offer_title"), children);
+      if (first) {
+        if (!hasLock()) openSheet("therapy-lock-offer", t(title), children);
+      } else if (!sheet && !document.querySelector("dialog:modal")) {
+        openSheet("therapy-device-offer", t(title), withCrisisButton(children), false, later);
+      }
     });
   }
 
@@ -871,7 +1100,7 @@
       const wasCovered = document.documentElement.classList.contains(COVERED);
       reveal();
       startHeartbeat();
-      if (wasCovered && !hasLock() && !document.documentElement.classList.contains(COVERED)) await showOffer();
+      if (wasCovered && (proved || !hasLock()) && !document.documentElement.classList.contains(COVERED)) await showOffer();
     } catch {
       if (lockEpoch === epoch && !state.locked) showUnreachable();
     }
@@ -879,7 +1108,6 @@
 
   const domReady = () => document.readyState !== "loading" ? Promise.resolve() :
     new Promise((resolve) => document.addEventListener("DOMContentLoaded", resolve, { once: true }));
-  const launchPulse = installedLaunch && domReady().then(firstPulse);
 
   async function report(visible, returning) {
     if (!hasLock()) return;
@@ -941,6 +1169,8 @@
 
   document.addEventListener("visibilitychange", () => {
     const visible = document.visibilityState === "visible";
+    // Coming back to the lock screen counts as a new one, unless its own request sent the page away.
+    if (!visible && !asking) asked = false;
     if (visible && !hasLock() && state && !state.locked && document.documentElement.classList.contains(COVERED)) {
       void apply(state);
       return;
@@ -948,10 +1178,24 @@
     void report(visible, visible);
   });
 
+  // Another window of this browser set a lock up or took one away.
+  async function refresh() {
+    const epoch = lockEpoch;
+    const response = await api("GET", "/api/auth/me").catch(() => null);
+    if (!response?.ok) return;
+    const body = await response.json();
+    if (state && epoch === lockEpoch) await apply(body);
+  }
+
   if (tabs) {
     tabs.addEventListener("message", (event) => {
       if (event.data === "signed-out") return signIn();
-      if (event.data !== "locked" || !state) return;
+      if (event.data === "locks-changed") return void refresh();
+      if (event.data !== "locked") return;
+      if (!state) {
+        lockedElsewhere = true;
+        return;
+      }
       lockEpoch += 1;
       state = Object.assign({}, state, { locked: true });
       showLock();
@@ -980,8 +1224,9 @@
       return uncover();
     }
     if (!body || body.mode !== "required" || !body.signed_in) return showUnreachable();
-    // A new installed window must not inherit the previous window's grace period.
-    if (installedLaunch && hasLock(body) && !body.locked) {
+    // A new installed window must not inherit the previous window's grace period. A sign-in made in
+    // this window has just proved more, and may be the only way in on this device.
+    if (installedLaunch && !sameWindow && !freshSignIn && hasLock(body) && !body.locked) {
       try {
         const locked = await api("POST", "/api/auth/lock");
         if (locked.status === 401) return signIn();
@@ -995,11 +1240,13 @@
     }
     if (typeof body.owner_generation === "string") gate.ownerGeneration = body.owner_generation;
     if (typeof body.account_id === "string" && body.account_id && !confirmAccount(body.account_id)) return;
-    if (launchPulse) {
+    if (installedLaunch) {
       if (!body.locked) allowPrivateRequests();
-      await launchPulse;
+      // The PIN shows as soon as it can: the glow never holds it back.
+      await domReady();
       if (accountTransition || epoch !== lockEpoch) return;
     }
+    if (lockedElsewhere) body.locked = true;
     gate.signedIn = true;
     gate.owner = body.owner === true;
     if (gate.owner) {
