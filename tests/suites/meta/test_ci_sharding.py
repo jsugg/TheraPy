@@ -2093,6 +2093,7 @@ def test_the_apt_resilience_settings_are_written_whole(tmp_path: Path) -> None:
         'Acquire::http::Timeout "20";\n'
         'Acquire::https::Timeout "20";\n'
         'Acquire::ForceIPv4 "true";\n'
+        'DPkg::Lock::Timeout "30";\n'
     )
     assert ci_apt.FALLBACK_MIRRORS == (
         "https://mirrors.edge.kernel.org/ubuntu/",
@@ -2201,8 +2202,47 @@ def test_recovery_clears_partial_lists_and_finishes_interrupted_installs(
     monkeypatch.setattr(ci_apt.subprocess, "run", record)
     ci_apt.recover_apt()
     flat = [" ".join(call) for call in calls]
-    assert any("/var/lib/apt/lists/partial/" in call for call in flat)
-    assert "sudo dpkg --configure -a" in flat
+    kill_idx = next(i for i, call in enumerate(flat) if "pkill" in call and "apt-get" in call)
+    assert any("pkill" in call and "dpkg" in call for call in flat)
+    partial_idx = next(i for i, call in enumerate(flat) if "/var/lib/apt/lists/partial/" in call)
+    assert any("/var/cache/apt/archives/partial/" in call for call in flat)
+    dpkg_idx = flat.index("sudo dpkg --configure -a")
+    assert kill_idx < partial_idx < dpkg_idx
+
+
+def test_stalled_root_child_kill_handles_permission_error_via_sudo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    killed: list[list[str]] = []
+
+    class _FakeProcess:
+        pid = 424242
+
+        def wait(self, timeout: int | None = None) -> int:
+            if timeout is not None:
+                raise subprocess.TimeoutExpired(["sudo", "apt-get"], timeout)
+            return -9
+
+    def fake_popen(*_args: object, **_kwargs: object) -> _FakeProcess:
+        return _FakeProcess()
+
+    def deny_killpg(_pid: int, _sig: int) -> None:
+        raise PermissionError
+
+    def record_run(
+        cmd: Sequence[str], **_kwargs: object,
+    ) -> subprocess.CompletedProcess[str]:
+        killed.append(list(cmd))
+        return subprocess.CompletedProcess(list(cmd), 0)
+
+    monkeypatch.setattr(ci_apt.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(ci_apt.os, "killpg", deny_killpg)
+    monkeypatch.setattr(ci_apt.os, "geteuid", lambda: 1001)
+    monkeypatch.setattr(ci_apt.subprocess, "run", record_run)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        ci_apt.run_attempt(["sudo", "apt-get", "update"], timeout_s=1)
+    assert ["sudo", "-n", "kill", "-KILL", "-424242"] in killed
 
 
 def test_the_run_command_hands_what_follows_the_dashes_to_the_failover(

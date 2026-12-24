@@ -18,6 +18,7 @@ APT_RESILIENCE_CONF = (
     'Acquire::http::Timeout "20";\n'
     'Acquire::https::Timeout "20";\n'
     'Acquire::ForceIPv4 "true";\n'
+    'DPkg::Lock::Timeout "30";\n'
 )
 FALLBACK_MIRRORS = (
     "https://mirrors.edge.kernel.org/ubuntu/",
@@ -90,8 +91,18 @@ def write_apt_resilience_conf(path: Path = APT_CONF_PATH) -> None:
 
 
 def recover_apt() -> None:
-    """Drop half-downloaded lists and finish any interrupted package configuration."""
-    subprocess.run(["sudo", "bash", "-c", "rm -rf /var/lib/apt/lists/partial/*"], check=False)
+    """Stop stray apt/dpkg processes, drop partial files, and finish interrupted installs."""
+    for name in ("apt-get", "apt", "dpkg"):
+        subprocess.run(["sudo", "pkill", "-KILL", "-x", name], check=False)
+    subprocess.run(
+        [
+            "sudo",
+            "bash",
+            "-c",
+            "rm -rf /var/lib/apt/lists/partial/* /var/cache/apt/archives/partial/*",
+        ],
+        check=False,
+    )
     subprocess.run(["sudo", "dpkg", "--configure", "-a"], check=False)
 
 
@@ -114,8 +125,15 @@ def run_attempt(command: Sequence[str], timeout_s: int) -> int:
     except subprocess.TimeoutExpired:
         try:
             os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
+        if os.geteuid() != 0:
+            subprocess.run(
+                ["sudo", "-n", "kill", "-KILL", f"-{process.pid}"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
         process.wait()
         raise
 
