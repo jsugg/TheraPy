@@ -259,13 +259,13 @@ def test_a_press_before_the_microphone_opens_ends_its_opening(v62_app: AppHarnes
     _every_begin_ended(v62_app)
 
 
-def test_opening_the_composer_mid_tap_ends_its_opening(v62_app: AppHarness) -> None:
-    """Typing while still speaking cuts the words as a draft and ends their opening.
-
-    The owner is still speaking when the composer opens, so no silence ends the tap for it.
-    """
+def test_opening_the_composer_mid_hold_ends_its_opening(v62_app: AppHarness) -> None:
+    """Typing while still speaking cuts the words as a draft and ends their opening."""
     _live(v62_app)
-    v62_app.page.locator("#mic").click()
+    v62_app.page.evaluate(
+        """() => document.getElementById("mic").dispatchEvent(new PointerEvent("pointerdown", {
+            pointerId: 1, isPrimary: true, button: 0, buttons: 1, clientY: 200, bubbles: true}))"""
+    )
     v62_app.page.wait_for_function(_HELD, timeout=8_000)
     v62_app.page.evaluate("() => { void window.__rampMic.play(80_000, 0); }")
     v62_app.page.wait_for_function("() => window.__rampMic.indexNow() >= 8_000", timeout=8_000)

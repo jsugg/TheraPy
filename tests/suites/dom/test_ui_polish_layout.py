@@ -553,7 +553,7 @@ def test_the_landing_says_how_to_start_and_the_bar_holds_still(app: AppHarness) 
     page.set_viewport_size({"width": 360, "height": 800})
     hint = page.locator("#talk-hint")
     expect(hint).to_be_visible()
-    expect(hint).to_have_text("Press or hold to talk")
+    expect(hint).to_have_text("Hold to talk")
     near = page.evaluate(
         """() => { const h = document.getElementById('talk-hint').getBoundingClientRect();
           const mic = document.getElementById('mic').getBoundingClientRect();
@@ -2255,9 +2255,9 @@ def test_a_chosen_filter_is_not_a_second_accent_fill(app: AppHarness) -> None:
 @pytest.mark.parametrize(
     ("locale", "talk"),
     [
-        ("en", "Press or hold to talk"),
-        ("es", "Presiona o mantén presionado para hablar"),
-        ("pt", "Pressione ou mantenha pressionado para falar"),
+        ("en", "Hold to talk"),
+        ("es", "Mantén presionado para hablar"),
+        ("pt", "Mantenha pressionado para falar"),
     ],
 )
 def test_the_talk_hint_names_no_single_device(

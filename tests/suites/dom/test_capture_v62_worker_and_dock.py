@@ -448,10 +448,10 @@ def test_worker_checkpoints_an_incomplete_turn_without_waiting_for_its_release(
     }
 
 
-def test_opening_text_composer_preserves_latched_tap_recording_as_draft(
+def test_opening_text_composer_preserves_held_recording_as_draft(
     static_page: Page,
 ) -> None:
-    """Clicking #text-toggle during a latched tap ends it as a draft without freezing the session.
+    """Clicking #text-toggle during a held press ends it as a draft without freezing the session.
 
     The dock stamps the click from the page clock, so the press, the audio and the frame barrier
     are placed on that clock too: the click always falls after the press, whatever the host's speed.
@@ -462,8 +462,7 @@ def test_opening_text_composer_preserves_latched_tap_recording_as_draft(
       const sample = ms => Math.round(ms * 16);
       const pressMs = Math.ceil(performance.now());
       sendPointer('pointerdown', 1, pressMs);
-      sendPointer('pointerup', 1, pressMs + 50);
-      holds.shift();
+      holds.shift()();
       policy(true);
       let readTo = sample(pressMs + 200);
       read(0, readTo, 16000, () => -1 / 32768);
@@ -527,8 +526,7 @@ def test_a_composer_draft_keeps_everything_the_clock_cannot_place_after_the_clic
       // Pressed 300 ms ago, so the click comes more than the clock's width after the press.
       const pressMs = Math.ceil(performance.now()) - 300;
       sendPointer('pointerdown', 1, pressMs);
-      sendPointer('pointerup', 1, pressMs + 50);
-      holds.shift();
+      holds.shift()();
       policy(true);
       let readTo = sample(pressMs + 500);
       read(0, readTo, 16000, () => -1 / 32768);

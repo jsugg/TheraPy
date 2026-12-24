@@ -268,8 +268,12 @@ def _gesture(app: AppHarness) -> str:
     return cast("str", app.page.evaluate("() => nativeGesture ?? externalNativeId"))
 
 
-def _tap_and_speak(app: AppHarness, samples: int = 80_000) -> str:
-    app.page.locator("#mic").click()
+def _hold_and_speak(app: AppHarness, samples: int = 80_000) -> str:
+    app.page.evaluate(
+        """() => document.getElementById("mic").dispatchEvent(new PointerEvent("pointerdown", {
+            pointerId: 1, isPrimary: true, button: 0, buttons: 1, clientY: 200, bubbles: true,
+        }))"""
+    )
     app.page.wait_for_function(_HELD, timeout=8_000)
     turn_id = _gesture(app)
     app.page.evaluate(f"() => {{ void window.__rampMic.play({samples}, 0); }}")
@@ -344,7 +348,7 @@ def test_a_composer_draft_holds_what_was_said_through_the_click(
     """Everything through the click is in the draft, within the producer's tail bound."""
     app = composer_pcm_app
     poll_render(app, "__clickDiag", 8_000)
-    turn_id = _tap_and_speak(app)
+    turn_id = _hold_and_speak(app)
     opened_at = _open_composer(app)
     draft = _one_draft(app)
     print(f"CUT_DIAG {json.dumps(ledger_diag(app))}", flush=True)
@@ -380,7 +384,7 @@ def test_a_composer_then_a_hide_in_one_task_ends_the_opening_before_teardown(
 ) -> None:
     """The composer's own click closes the opening while the channel can still carry its `end`."""
     app = v62_app
-    turn_id = _tap_and_speak(app)
+    turn_id = _hold_and_speak(app)
     result = cast(
         "dict[str, object]",
         app.page.evaluate(
@@ -421,7 +425,7 @@ def test_after_a_composer_draft_the_next_press_is_a_normal_turn(
     composer_pcm_app: AppHarness,
 ) -> None:
     app = composer_pcm_app
-    _tap_and_speak(app)
+    _hold_and_speak(app)
     _open_composer(app)
     drafted = _one_draft(app)
     left = cast(
@@ -439,7 +443,7 @@ def test_after_a_composer_draft_the_next_press_is_a_normal_turn(
     # The server's answer to the draft's empty `end`, which frees the channel for the next turn.
     _ack_empty(app, drafted["id"])
 
-    app.page.locator("#mic").click()
+    app.page.evaluate(_HOLD_DOWN, 2)
     app.page.wait_for_function(_HELD, timeout=8_000)
     assert app.turn["state"] == "capturing"
     app.page.evaluate(
@@ -448,7 +452,7 @@ def test_after_a_composer_draft_the_next_press_is_a_normal_turn(
     app.page.wait_for_function(
         "() => window.__rampMic.indexNow() >= 8_000", timeout=8_000
     )
-    app.page.locator("#mic").click()
+    app.page.evaluate(_HOLD_UP, 2)
     try:
         app.page.wait_for_function(
             """() => (window.__rtc.channel()?.sent || []).map(JSON.parse)
@@ -475,47 +479,28 @@ def test_after_a_composer_draft_the_next_press_is_a_normal_turn(
 def test_a_composer_draft_during_a_rebuild_is_cut_once(
     v62_app: AppHarness, replayed: bool
 ) -> None:
-    """A tap pressed while the graph rebuilds, then the composer: one outcome, no recording left."""
+    """A hold pressed while the graph rebuilds, then the composer: one outcome, no recording left."""
     app = v62_app
-    pending = cast(
-        "dict[str, object] | None",
-        app.page.evaluate(
-            """(replayed) => {
-                // Each press replayed into a graph, with the row id it got there.
-                const arms = [];
-                const arm = window.armExternalNativeGesture;
-                window.armExternalNativeGesture = (atUs, again) => {
-                    const ok = arm(atUs, again);
-                    arms.push({atUs, replayed: again === true, id: ok ? externalNativeId : null});
-                    return ok;
-                };
-                handleCaptureGraphFailure(captureGraph, "clock_domain");
-                const mic = document.getElementById("mic");
-                let pressUs = null;
-                for (const type of ["pointerdown", "pointerup"]) {
-                    const event = new PointerEvent(type, {pointerId: 1, isPrimary: true,
-                        button: 0, buttons: type === "pointerdown" ? 1 : 0, clientY: 200,
-                        bubbles: true});
-                    if (type === "pointerdown") {
-                        pressUs = performance.timeOrigin * 1000 + event.timeStamp * 1000;
-                    }
-                    mic.dispatchEvent(event);
-                }
-                void window.__rampMic.play(80_000, 0);
-                if (replayed) return null;
-                // The composer in the press's own task: held for the rebuild (mstp), replayed into
-                // a standby promoted by the press and still open there (worklet), or handed with
-                // its row to the graph's dock (b1af62b3): this tap's row, by its press time.
-                const handed = arms.find((a) => a.replayed && a.atUs === pressUs && a.id);
-                const row = handed && nativeRows.get(handed.id);
-                const press = {held: pendingLedgerPress?.mode ?? null, replayed: externalNativeId,
-                    handedOff: row && !row.ended ? handed.id : null};
-                document.getElementById("text-toggle").click();
-                return press;
-            }""",
-            replayed,
-        ),
+    app.page.evaluate(
+        """() => {
+            // Each press replayed into a graph, with the row id it got there.
+            window.__rebuildArms = [];
+            const arm = window.armExternalNativeGesture;
+            window.armExternalNativeGesture = (atUs, again) => {
+                const ok = arm(atUs, again);
+                window.__rebuildArms.push({atUs, replayed: again === true, id: ok ? externalNativeId : null});
+                return ok;
+            };
+            handleCaptureGraphFailure(captureGraph, "clock_domain");
+            const mic = document.getElementById("mic");
+            const event = new PointerEvent("pointerdown", {pointerId: 1, isPrimary: true,
+                button: 0, buttons: 1, clientY: 200, bubbles: true});
+            window.__rebuildPressUs = performance.timeOrigin * 1000 + event.timeStamp * 1000;
+            mic.dispatchEvent(event);
+            void window.__rampMic.play(80_000, 0);
+        }"""
     )
+    pending: dict[str, object] | None = None
     if replayed:
         app.page.wait_for_function(_HELD, timeout=8_000)
         start = cast("int", app.page.evaluate("() => window.__rampMic.indexNow()"))
@@ -524,9 +509,27 @@ def test_a_composer_draft_during_a_rebuild_is_cut_once(
         )
         app.page.evaluate('() => document.getElementById("text-toggle").click()')
     else:
-        assert pending is not None
+        app.page.wait_for_function(
+            """() => pendingLedgerPress?.mode === 'hold'
+                || externalNativeId !== null
+                || [...nativeRows.values()].some(row => row.promoted && !row.ended)""",
+            timeout=8_000,
+        )
+        pending = cast(
+            "dict[str, object]",
+            app.page.evaluate(
+                """() => {
+                    const handed = window.__rebuildArms.find((a) => a.replayed && a.atUs === window.__rebuildPressUs && a.id);
+                    const row = handed && nativeRows.get(handed.id);
+                    const press = {held: pendingLedgerPress?.mode ?? null, replayed: externalNativeId,
+                        handedOff: row && !row.ended ? handed.id : null};
+                    document.getElementById("text-toggle").click();
+                    return press;
+                }"""
+            ),
+        )
         assert (
-            pending["held"] == "tap"
+            pending["held"] == "hold"
             or pending["replayed"] is not None
             or pending["handedOff"] is not None
         ), pending
@@ -700,7 +703,7 @@ def test_a_composer_draft_whose_audio_stops_arriving_still_ends(
     """The cut waits for what was said through the click; if it never arrives, the draft ends with
     what had arrived: at the worklet source's end, or at the native release deadline (11 s)."""
     app = composer_pcm_app
-    turn_id = _tap_and_speak(app)
+    turn_id = _hold_and_speak(app)
     kind = _kind(app)
     opened_at = cast(
         "int",
@@ -758,7 +761,7 @@ def test_a_press_soon_after_a_composer_draft(composer_pcm_app: AppHarness, gap_m
     turn is sent whole."""
     app = composer_pcm_app
     poll_render(app, "__clickDiag", 8_000)
-    first = _tap_and_speak(app)
+    first = _hold_and_speak(app)
     opened_at = cast(
         "int",
         app.page.evaluate(
@@ -769,11 +772,8 @@ def test_a_press_soon_after_a_composer_draft(composer_pcm_app: AppHarness, gap_m
                 CLOSE
                 setTimeout(() => {
                     const mic = document.getElementById("mic");
-                    for (const type of ["pointerdown", "pointerup"]) {
-                        mic.dispatchEvent(new PointerEvent(type, {pointerId: 2, isPrimary: true,
-                            button: 0, buttons: type === "pointerdown" ? 1 : 0, clientY: 200,
-                            bubbles: true}));
-                    }
+                    mic.dispatchEvent(new PointerEvent("pointerdown", {pointerId: 2, isPrimary: true,
+                        button: 0, buttons: 1, clientY: 200, bubbles: true}));
                 }, gap);
                 return at;
             }""".replace("MARK", MARK).replace("CLOSE", CLOSE.replace("NAME", "__clickDiag")),
@@ -805,11 +805,8 @@ def test_a_press_soon_after_a_composer_draft(composer_pcm_app: AppHarness, gap_m
                 MARK
                 const at = window.__rampMic.indexNow();
                 const mic = document.getElementById("mic");
-                for (const type of ["pointerdown", "pointerup"]) {
-                    mic.dispatchEvent(new PointerEvent(type, {pointerId: 3, isPrimary: true,
-                        button: 0, buttons: type === "pointerdown" ? 1 : 0, clientY: 200,
-                        bubbles: true}));
-                }
+                mic.dispatchEvent(new PointerEvent("pointerup", {pointerId: 2, isPrimary: true,
+                    button: 0, buttons: 0, clientY: 200, bubbles: true}));
                 CLOSE
                 return at;
             }""".replace("MARK", MARK).replace("CLOSE", CLOSE.replace("NAME", "__releaseDiag"))
@@ -889,12 +886,14 @@ _SWITCH_RAMP = """(samples, base) => {
   window.__composerRamps.push(next);
 }"""
 
-_PRESS_MIC = """(pointerId) => {
-  const mic = document.getElementById("mic");
-  for (const type of ["pointerdown", "pointerup"]) {
-    mic.dispatchEvent(new PointerEvent(type, {pointerId, isPrimary: true,
-      button: 0, buttons: type === "pointerdown" ? 1 : 0, clientY: 200, bubbles: true}));
-  }
+_HOLD_DOWN = """(pointerId) => {
+  document.getElementById("mic").dispatchEvent(new PointerEvent("pointerdown", {pointerId,
+    isPrimary: true, button: 0, buttons: 1, clientY: 200, bubbles: true}));
+}"""
+
+_HOLD_UP = """(pointerId) => {
+  document.getElementById("mic").dispatchEvent(new PointerEvent("pointerup", {pointerId,
+    isPrimary: true, button: 0, buttons: 0, clientY: 200, bubbles: true}));
 }"""
 
 
@@ -905,9 +904,9 @@ def _device_click(app: AppHarness, *, marker: bool, gap: int | None) -> int:
           const click = Math.round(context.currentTime * context.sampleRate);
           if (marker) (SWITCH_RAMP)(4800, 21);
           document.getElementById("text-toggle").click();
-          if (gap !== null) setTimeout(() => (PRESS_MIC)(2), gap);
+          if (gap !== null) setTimeout(() => (HOLD_DOWN)(2), gap);
           return click;
-        }""".replace("SWITCH_RAMP", _SWITCH_RAMP).replace("PRESS_MIC", _PRESS_MIC),
+        }""".replace("SWITCH_RAMP", _SWITCH_RAMP).replace("HOLD_DOWN", _HOLD_DOWN),
         {"marker": marker, "gap": gap},
     ))
 
@@ -1001,7 +1000,7 @@ def test_a_composer_draft_holds_the_scheduled_device_rate_audio(
         app.page.wait_for_function("() => window.__rampMic.indexNow() >= 9_600", timeout=8_000)
         app.page.wait_for_function(f"(id) => ({_WIRE})()[id]?.begin === 1", arg=turn_id, timeout=8_000)
     else:
-        turn_id = _tap_and_speak(app)
+        turn_id = _hold_and_speak(app)
     click = _device_click(app, marker=gap is None, gap=gap)
     second = None
     successor_at = None
@@ -1049,18 +1048,18 @@ def test_a_composer_draft_holds_the_scheduled_device_rate_audio(
           rows: nativeRows.size, pressed: document.getElementById("mic").getAttribute("aria-pressed")})""")
         assert left == {"turn": "idle", "gesture": None, "rows": 0, "pressed": "false"}, left
         _ack_empty(app, turn_id)
-        app.page.locator("#mic").click()
+        app.page.evaluate(_HOLD_DOWN, 2)
         app.page.wait_for_function(_HELD, timeout=8_000)
         assert app.turn["state"] == "capturing"
         second = _gesture(app)
         app.page.evaluate(f"({_SWITCH_RAMP})(16_000, 39)")
         app.page.wait_for_function("() => window.__rampMic.indexNow() >= 8_000", timeout=8_000)
-        app.page.locator("#mic").click()
+        app.page.evaluate(_HOLD_UP, 2)
     else:
         assert successor_at is not None
         app.page.wait_for_function("(at) => window.__rampMic.indexNow() >= at",
                                    arg=successor_at + 8_000, timeout=8_000)
-        app.page.evaluate(_PRESS_MIC, 3)
+        app.page.evaluate(_HOLD_UP, 2)
     _wait_device_wire(app)
     sent = wire_turns(app)
     if shape == "hands-free":
