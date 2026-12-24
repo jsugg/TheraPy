@@ -146,6 +146,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     selectAvatar,
     decorateAssistant,
     attachLiveSpeaking,
+    hasActiveLiveSpeaking,
     cancelLiveSpeaking,
     addPlayButton,
     playMessage,
@@ -1204,6 +1205,10 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     if (existingLive) refreshLiveSpeaking(existingLive);
   }
 
+  function hasActiveLiveSpeaking() {
+    return Boolean(state.liveMsg?.isConnected || (state.speaking && state.speechBound));
+  }
+
   /* The server names the reply its voice is saying: `announced` when the reply's sound is ready,
    * and again when it is the one being heard. Only that one follows the live speech. A reply that
    * is merely drawn, from storage or as text, never does. */
@@ -1224,8 +1229,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       msgEl.insertBefore(wrap, msgEl.querySelector(":scope > .voice-processing-notice"));
     }
     // Its sound waits behind the reply being heard.
-    if (announced && state.liveMsg !== msgEl
-        && (state.liveMsg?.isConnected || (state.speaking && state.speechBound))) return;
+    if (announced && state.liveMsg !== msgEl && hasActiveLiveSpeaking()) return;
     if (state.liveMsg !== msgEl || !state.speaking || state.speechStartedAt !== state.silencedStretch) releaseLiveReply();
     if (state.liveMsg !== msgEl) {
       endLiveSpeaking();

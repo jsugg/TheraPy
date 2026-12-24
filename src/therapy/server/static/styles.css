@@ -3425,10 +3425,11 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 .sheet .opt-group .opt::after {
   content: "";
   position: absolute;
-  top: .875rem;
+  top: 50%;
   right: .875rem;
   width: 1rem;
   height: 1rem;
+  transform: translateY(-50%);
   background: var(--text-low);
   mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 6 6 6-6 6'/%3E%3C/svg%3E") center / contain no-repeat;
 }
@@ -3448,9 +3449,6 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 @media (max-width: 380px) {
   .push-panel { padding: .75rem; }
   .workspace-card .push-panel #push-subscribe { padding-inline: .75rem; font-size: .9375rem; }
-}
-@media (min-width: 60rem) {
-  .sheet .opt-group .opt::after { top: .8125rem; }
 }
 
 /* Cancel's fade says "more below" only when there is more below. */

@@ -2,6 +2,22 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-24: More sheet chevrons sat near the top on wrapped and two-line rows
+
+`.sheet .opt-group .opt::after` pinned the `>` chevron to a fixed `top: .875rem` (`.8125rem` on desktop), so rows whose title wrapped to two lines (`Comemoração de aniversário`) or carried a subtitle (`Convites e contas`, `Recursos de crise`) showed the chevron floating near the upper-right corner instead of vertically centered in the row. No layout test checked chevron vertical centering. `test_more_sheet_chevrons_are_vertically_centered_on_every_row` opens the Portuguese More sheet across 320, 360, 390, 414, and 1280 px and asserts every visible `::after` chevron sits within 1.5 px of its row's vertical midpoint. In review, check wrapped Portuguese/Spanish rows and rows with descriptions for icon alignment across phone and desktop widths.
+
+## 2026-12-24: Birthday day and year fields accepted keypad punctuation
+
+On Android's numeric keypad (`inputmode="numeric"`), the `.`, `-`, and `,` keys typed straight into Day (`.1`) and Year (`.9,5`) because `ui/profile.js` used plain `type="text"` without stripping non-digits. Every profile test filled pure digit strings. `test_birthday_day_and_year_reject_non_digit_punctuation` types `.1`, `.9,5`, and mixed pasted text into both shells and asserts only digits survive. In review, test numeric fields with every key Android and iOS numeric keypads actually show (`.`, `,`, `-`), plus pasted text.
+
+## 2026-12-24: A queued reply drew an unplayable flat placeholder below the reply being heard
+
+When a second reply's `reply_speaking` (`phase="start"`) arrived while an earlier reply was still being heard, `handleReplySpeaking` drew a transient live-speaking bubble (`play`, flat uniform bars, `--:--`, no audio URL) while `attachLiveSpeaking(..., { announced: true })` declined to mark it live. Worse, an unarchived earlier live-speaking bubble was cleared on that queued `start`. The tests only queued a second reply after its canonical transcript had already landed or after `presence: listening`. `test_queued_reply_speaking_does_not_draw_dead_placeholder_while_earlier_reply_plays` sends a queued `start` ahead of `sounding` and canonical `transcript` while an earlier reply (both canonical and unarchived) is playing, in Chromium and WebKit, and checks both shells defer rendering until `sounding` or canonical `transcript` arrives. In review, test back-to-back replies where the second starts synthesizing before the first finishes playing.
+
+## 2026-12-24: A manual recording held longer than five seconds lost the floor and split replies
+
+With HTTP voice upload (`voice_turn_upload_v1`), a manual push-to-talk or tap recording sends `audio_turn(begin)` on press and no intermediate data-channel chunks until release. Because only hands-free sent `user_speaking` heartbeats, `UserFloorLease` lapsed after `USER_FLOOR_TTL_S` (5 s), releasing the earlier reply mid-recording and interleaving two separate replies; `audio_turn(end, posted=True)` also skipped `floor_hold.go_on()` because `raw_pcm` was empty. The floor tests sent either hands-free `user_speaking` heartbeats or data-channel PCM chunks. `test_manual_ptt_hold_renews_user_speaking_floor_with_manual_capture_mode` holds the mic past one heartbeat interval and verifies `user_speaking` onset, heartbeat, and endpoint with `capture_mode: "manual"`; `test_a_manual_http_posted_second_turn_keeps_the_floor_past_ttl_and_coalesces` holds past `USER_FLOOR_TTL_S`, uploads via `accept_voice_intake` + `posted: True`, and verifies one coalesced reply and preserved `capture_mode: "manual"`. In review, exercise every floor-hold path on manual push-to-talk with HTTP upload enabled, not only hands-free or data-channel chunks.
+
 ## 2026-12-23: A tapped message went on recording for eleven seconds
 
 A message started with one tap ends by itself after a pause. The button went back to idle, but the recorder took no end for it and stopped only at its safety limit: 3.4 s of speech became a 15 s message, the sound after the end was sent too, and the reply waited for it. The tests ended every tapped message with a second tap. `test_a_tapped_message_ends_when_the_person_stops_talking.py` lets it end by itself on both recorders and compares its length and content with what the button showed. In review, let each way of ending a message run to its end, and compare the length of the recording with the time the button showed it.

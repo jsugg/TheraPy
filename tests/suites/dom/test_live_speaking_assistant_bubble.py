@@ -799,3 +799,170 @@ def test_live_speaking_pause_disconnect_reload_and_scrolled_up_invariants(
     )
     expect(app.page.locator("#chat .msg.assistant")).to_have_count(1)
     expect(app.page.locator("#chat .msg.assistant[data-live-speaking='true']")).to_have_count(0)
+
+
+def test_queued_reply_speaking_does_not_draw_dead_placeholder_while_earlier_reply_plays(
+    app: AppHarness, backend: Backend
+) -> None:
+    """Field 2026-12-23: while reply 1 is actively live-speaking, reply 2's
+    `reply_speaking` (phase='start') arrives ahead of its `sounding` and canonical
+    `transcript`. The page must NOT render a dead unplayable `play / flat bars / --:--`
+    placeholder beneath reply 1, nor wipe an unarchived live-speaking reply 1.
+
+    Mutations: draw transient bubble on queued `start` -> RED (2nd bubble appears with
+    Play button and `--:--`); call `clearTransientLiveSpeaking()` on queued `start` ->
+    RED (unarchived reply 1 vanishes while still being heard).
+    """
+    open_conversation(app, backend)
+    app.drive("connected")
+    pc_id = cast(str, app.page.evaluate("() => peerConnectionId"))
+    generation = backend.store.transcript_generation()
+    peaks = _peaks_from_pcm(ASSISTANT_PCM)
+
+    # Path A: Reply 1 is canonical and actively live-speaking; Reply 2 starts queued.
+    app.receive(
+        {
+            "type": "transcript",
+            "role": "assistant",
+            "id": 76,
+            "session_id": SESSION,
+            "owner_generation": generation,
+            "language": "pt",
+            "text": "Claro, agora em portugues.",
+            "has_audio": True,
+            "audio_duration_ms": 11000,
+            "peaks": peaks,
+        }
+    )
+    app.receive(
+        {
+            "type": "reply_speaking",
+            "phase": "sounding",
+            "session_id": SESSION,
+            "owner_generation": generation,
+            "pc_id": pc_id,
+            "execution_id": "reply-76",
+            "id": 76,
+        }
+    )
+    app.receive({"type": "presence", "state": "speaking"})
+    first = app.page.locator("#chat .msg.assistant").first
+    expect(first.locator(".voice-wave")).to_have_attribute("data-live", "true")
+    expect(first.locator(".play-button")).to_have_attribute("aria-label", "Pause message audio")
+
+    # Queued Reply 2 announces `start` while Reply 1 is still being heard.
+    app.receive(
+        {
+            "type": "reply_speaking",
+            "phase": "start",
+            "session_id": SESSION,
+            "owner_generation": generation,
+            "pc_id": pc_id,
+            "execution_id": "reply-78",
+            "id": 78,
+            "language": "pt",
+        }
+    )
+    expect(app.page.locator("#chat .msg.assistant")).to_have_count(1)
+    expect(first.locator(".voice-wave")).to_have_attribute("data-live", "true")
+
+    # When Reply 2 actually reaches the speaker (`sounding`), it appears live-speaking
+    # with pause icon and Reply 1 cleanly returns to idle.
+    app.receive(
+        {
+            "type": "reply_speaking",
+            "phase": "sounding",
+            "session_id": SESSION,
+            "owner_generation": generation,
+            "pc_id": pc_id,
+            "execution_id": "reply-78",
+            "id": 78,
+        }
+    )
+    expect(app.page.locator("#chat .msg.assistant")).to_have_count(2)
+    second = app.page.locator("#chat .msg.assistant").nth(1)
+    expect(first.locator(".voice-wave")).not_to_have_attribute("data-live", "true")
+    expect(second.locator(".voice-wave")).to_have_attribute("data-live", "true")
+    expect(second.locator(".play-button")).to_have_attribute("aria-label", "Pause message audio")
+    app.page.evaluate(
+        "() => { window.__queuedSecond = document.querySelectorAll('#chat .msg.assistant')[1]; }"
+    )
+
+    # Path C: While Reply 2 is STILL unarchived (`data-live-speaking='true'`), Reply 3
+    # announces `start`: Reply 2 must NOT be removed, and Reply 3 must NOT draw a ghost.
+    app.receive(
+        {
+            "type": "reply_speaking",
+            "phase": "start",
+            "session_id": SESSION,
+            "owner_generation": generation,
+            "pc_id": pc_id,
+            "execution_id": "reply-80",
+            "id": 80,
+            "language": "pt",
+        }
+    )
+    expect(app.page.locator("#chat .msg.assistant")).to_have_count(2)
+    expect(second.locator(".voice-wave")).to_have_attribute("data-live", "true")
+
+    # Canonical transcript for Reply 2 upgrades its live-speaking bubble in place.
+    app.receive(
+        {
+            "type": "transcript",
+            "role": "assistant",
+            "id": 78,
+            "session_id": SESSION,
+            "owner_generation": generation,
+            "language": "pt",
+            "text": "Ontem foi dia de teste.",
+            "has_audio": True,
+            "audio_duration_ms": 37000,
+            "peaks": peaks,
+        }
+    )
+    expect(app.page.locator("#chat .msg.assistant")).to_have_count(2)
+    assert app.page.evaluate(
+        "() => document.querySelectorAll('#chat .msg.assistant')[1] === window.__queuedSecond"
+    )
+    expect(second.locator(".voice-duration")).to_have_text("0:37")
+    expect(second.locator(".voice-transcript summary")).to_be_visible()
+
+    # Path B: Canonical transcript for queued Reply 3 arrives BEFORE `sounding`:
+    # renders once with real duration (never `--:--`), not marked live until `sounding`.
+    app.receive(
+        {
+            "type": "transcript",
+            "role": "assistant",
+            "id": 80,
+            "session_id": SESSION,
+            "owner_generation": generation,
+            "language": "pt",
+            "text": "Puxa, que dia.",
+            "has_audio": True,
+            "audio_duration_ms": 18000,
+            "peaks": peaks,
+        }
+    )
+    expect(app.page.locator("#chat .msg.assistant")).to_have_count(3)
+    third = app.page.locator("#chat .msg.assistant").nth(2)
+    expect(third.locator(".voice-duration")).to_have_text("0:18")
+    expect(third.locator(".voice-wave")).not_to_have_attribute("data-live", "true")
+    expect(second.locator(".voice-wave")).to_have_attribute("data-live", "true")
+
+    # `sounding` for Reply 3 marks the existing canonical bubble live with zero duplicates.
+    app.receive(
+        {
+            "type": "reply_speaking",
+            "phase": "sounding",
+            "session_id": SESSION,
+            "owner_generation": generation,
+            "pc_id": pc_id,
+            "execution_id": "reply-80",
+            "id": 80,
+        }
+    )
+    expect(app.page.locator("#chat .msg.assistant")).to_have_count(3)
+    expect(third.locator(".voice-wave")).to_have_attribute("data-live", "true")
+    expect(second.locator(".voice-wave")).not_to_have_attribute("data-live", "true")
+    for width in WIDTHS:
+        _assert_all_bubbles_contained(app.page, width)

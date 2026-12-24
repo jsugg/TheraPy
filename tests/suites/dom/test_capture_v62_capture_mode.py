@@ -459,3 +459,59 @@ def test_capture_v62_page_shell_sends_capture_mode_for_ptt_and_hands_free(
     assert hf_begin.get("capture_mode") == "hands_free", hf_begin
     assert pipeline.reply_streams_for("ptt", hf_begin.get("capture_mode")) is False
     assert pipeline.reply_streams_for("on", hf_begin.get("capture_mode")) is True
+
+
+@pytest.mark.parametrize("dom_browser", ["chromium"], indirect=True)
+def test_manual_ptt_hold_renews_user_speaking_floor_with_manual_capture_mode(
+    app: AppHarness,
+) -> None:
+    """Field 2026-12-24: a manual PTT recording longer than USER_FLOOR_TTL_S (5 s) over
+    HTTP upload (`voice_turn_upload_v1`) sends no intermediate data-channel chunks, so
+    without `user_speaking` heartbeats the server's floor lease lapsed at 5 s and split
+    replies out of order. Manual hold must renew `user_speaking` with
+    `capture_mode: 'manual'` and release it on pointerup.
+    """
+    open_ramp_microphone(app, "worklet")
+    go_live(app, "worklet")
+    app.receive({
+        "type": "session",
+        "session_id": "test-session",
+        "turns": [],
+        "resumed": False,
+        "voice_intakes": [],
+        "capabilities": ["voice_turn_upload_v1"],
+    })
+    box = app.page.locator("#mic").bounding_box()
+    assert box is not None
+    cx, cy = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    app.page.mouse.move(cx, cy)
+    app.page.mouse.down()
+    app.page.wait_for_function(
+        "() => window.__rtc.channel().sent.some((raw) => JSON.parse(raw).phase === 'begin')",
+        timeout=8_000,
+    )
+    # Hold past one heartbeat interval (2000 ms) so renewal is observed on the wire.
+    app.page.wait_for_timeout(2500)
+    app.page.mouse.up()
+    app.page.wait_for_function(
+        "() => window.__rtc.channel().sent.some((raw) => {"
+        "  const m = JSON.parse(raw);"
+        "  return m.type === 'user_speaking' && m.active === false;"
+        "})",
+        timeout=5_000,
+    )
+    sent = cast(
+        list[dict[str, Any]],
+        app.page.evaluate("() => window.__rtc.channel().sent.map((raw) => JSON.parse(raw))"),
+    )
+    begin = next(m for m in sent if m.get("type") == "audio_turn" and m.get("phase") == "begin")
+    turn_id = begin["turn_id"]
+    speaking = [m for m in sent if m.get("type") == "user_speaking" and m.get("turn_id") == turn_id]
+    assert begin.get("capture_mode") == "manual", begin
+    assert speaking, f"no user_speaking floor messages sent for manual hold: {sent}"
+    assert speaking[0]["active"] is True
+    assert speaking[0]["reason"] == "onset"
+    assert speaking[0].get("capture_mode") == "manual"
+    assert any(m["active"] is True and m["reason"] == "heartbeat" and m.get("capture_mode") == "manual" for m in speaking), speaking
+    assert speaking[-1]["active"] is False
+    assert speaking[-1]["reason"] == "endpoint"

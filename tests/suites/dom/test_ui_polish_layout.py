@@ -3010,3 +3010,48 @@ def test_show_passwords_reads_as_a_control_beside_its_fields(static_page: Page) 
     assert ring[1] == "rgb(182, 224, 216)", (
         f"Show passwords takes the browser's ring, not the app's: {ring}"
     )
+
+
+@pytest.mark.parametrize("width", [320, 360, 390, 414, 1280])
+def test_more_sheet_chevrons_are_vertically_centered_on_every_row(
+    app: AppHarness, width: int,
+) -> None:
+    """Field 2026-12-24: rows in the More sheet whose title wraps to 2 lines (e.g.
+    `Comemoracao de aniversario`) or that carry a description (`Convites e contas`,
+    `Recursos de crise`) pinned the `>` chevron near the top (`top: .875rem`) instead
+    of vertically centering it in the row.
+    """
+    page = app.page
+    page.evaluate("() => { I18n.setLocale('pt'); }")
+    page.set_viewport_size({"width": width, "height": 844})
+    page.click("#more")
+    page.locator(".sheet.show .opt-group .opt").first.wait_for(state="visible")
+    off_center = page.evaluate(
+        """() => {
+          const issues = [];
+          for (const row of document.querySelectorAll('.sheet.show .opt-group .opt')) {
+            const after = getComputedStyle(row, '::after');
+            if (after.display === 'none' || after.content === 'none') continue;
+            const rect = row.getBoundingClientRect();
+            const top = parseFloat(after.top);
+            const height = parseFloat(after.height);
+            let translateY = 0;
+            if (after.transform && after.transform !== 'none') {
+              const m = new DOMMatrixReadOnly(after.transform);
+              translateY = m.m42;
+            }
+            const center = top + translateY + height / 2;
+            const expected = rect.height / 2;
+            if (Math.abs(center - expected) > 1.5) {
+              issues.push({
+                id: row.dataset.id,
+                rowHeight: Math.round(rect.height * 10) / 10,
+                center: Math.round(center * 10) / 10,
+                expected: Math.round(expected * 10) / 10,
+              });
+            }
+          }
+          return issues;
+        }"""
+    )
+    assert off_center == [], f"at {width}px, off-center More chevrons: {off_center}"
