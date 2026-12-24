@@ -865,7 +865,63 @@ function findLiveSpeakingBubble(turn) {
   return null;
 }
 
+const pendingLiveSpeaking = new Map();
+
+function matchesPendingLiveSpeaking(entry, { executionId = null, streamId = null, turnId = null, sessionId = null } = {}) {
+  if (!entry) return false;
+  if (sessionId && entry.session_id && entry.session_id !== sessionId) return false;
+  if (executionId && entry.execution_id === executionId) return true;
+  if (streamId && entry.stream_id === streamId) return true;
+  const entryTurnId = Number.isSafeInteger(entry.id) ? String(entry.id) : null;
+  if (turnId && entryTurnId === turnId) return true;
+  return false;
+}
+
+function dropPendingLiveSpeaking(criteria) {
+  for (const [key, entry] of pendingLiveSpeaking.entries()) {
+    if (matchesPendingLiveSpeaking(entry, criteria)) pendingLiveSpeaking.delete(key);
+  }
+}
+
+function takePendingLiveSpeaking(criteria) {
+  for (const [key, entry] of pendingLiveSpeaking.entries()) {
+    if (matchesPendingLiveSpeaking(entry, criteria)) {
+      pendingLiveSpeaking.delete(key);
+      return entry;
+    }
+  }
+  return null;
+}
+
+function renderLiveSpeakingBubble(msg, { announced }) {
+  const executionId = typeof msg.execution_id === "string" && msg.execution_id ? msg.execution_id : null;
+  if (!executionId) return null;
+  const sessionId = typeof msg.session_id === "string" && msg.session_id ? msg.session_id : null;
+  const streamId = typeof msg.stream_id === "string" && msg.stream_id ? msg.stream_id : null;
+  const turnId = Number.isSafeInteger(msg.id) ? String(msg.id) : null;
+  appendLanguageDivider(msg.language);
+  const div = document.createElement("div");
+  div.className = "msg assistant";
+  div.dataset.liveSpeaking = "true";
+  div.dataset.liveExecutionId = executionId;
+  if (sessionId) div.dataset.liveSessionId = sessionId;
+  if (turnId) div.dataset.liveTurnId = turnId;
+  if (streamId) div.dataset.streamId = streamId;
+  if (Number.isSafeInteger(msg.presentation_seq)) {
+    div.dataset.presentationSeq = String(msg.presentation_seq);
+  }
+  const label = languageLabel(msg.language);
+  if (label) div.dataset.language = label;
+  chat.appendChild(div);
+  positionByPresentationSeq(div, msg.presentation_seq);
+  window.Companion?.attachLiveSpeaking?.(div, { announced });
+  markVoiceReplyShown(div, msg.reply_to_voice_turn_ids);
+  if (chatFollowsEnd) scrollChatToEnd();
+  return div;
+}
+
 function clearTransientLiveSpeaking() {
+  pendingLiveSpeaking.clear();
   const bubbles = [...chat.querySelectorAll('.msg.assistant[data-live-speaking="true"]')];
   if (!bubbles.length) return;
   for (const bubble of bubbles) {
@@ -899,6 +955,7 @@ function handleReplySpeaking(msg) {
 
   if (msg.phase === "end") {
     if (msg.discarded !== true) return;
+    dropPendingLiveSpeaking({ executionId, streamId, turnId, sessionId });
     let removed = false;
     for (const el of [...chat.querySelectorAll('.msg.assistant[data-live-speaking="true"]')]) {
       if (sessionId && el.dataset.liveSessionId && el.dataset.liveSessionId !== sessionId) continue;
@@ -922,7 +979,13 @@ function handleReplySpeaking(msg) {
         || (streamId && el.dataset.streamId === streamId)
         || (turnId && el.dataset.liveTurnId === turnId)
       ));
-    if (bubble) window.Companion?.attachLiveSpeaking?.(bubble);
+    if (bubble) {
+      dropPendingLiveSpeaking({ executionId, streamId, turnId, sessionId });
+      window.Companion?.attachLiveSpeaking?.(bubble);
+      return;
+    }
+    const queued = takePendingLiveSpeaking({ executionId, streamId, turnId, sessionId });
+    if (queued) renderLiveSpeakingBubble(queued, { announced: false });
     return;
   }
   if (msg.phase !== "start") return;
@@ -932,6 +995,7 @@ function handleReplySpeaking(msg) {
       (message) => message.dataset.turnId === turnId && message.dataset.sessionId === sessionId,
     );
     if (existingCanonical) {
+      dropPendingLiveSpeaking({ executionId, streamId, turnId, sessionId });
       markVoiceReplyShown(existingCanonical, msg.reply_to_voice_turn_ids);
       return;
     }
@@ -946,26 +1010,15 @@ function handleReplySpeaking(msg) {
       return;
     }
   }
-  clearTransientLiveSpeaking();
-
-  appendLanguageDivider(msg.language);
-  const div = document.createElement("div");
-  div.className = "msg assistant";
-  div.dataset.liveSpeaking = "true";
-  div.dataset.liveExecutionId = executionId;
-  if (sessionId) div.dataset.liveSessionId = sessionId;
-  if (turnId) div.dataset.liveTurnId = turnId;
-  if (streamId) div.dataset.streamId = streamId;
-  if (Number.isSafeInteger(msg.presentation_seq)) {
-    div.dataset.presentationSeq = String(msg.presentation_seq);
+  // A reply whose audio is queued behind one currently being heard waits until
+  // `sounding` or its canonical transcript arrives instead of drawing an
+  // unplayable flat placeholder beneath the active reply.
+  if (window.Companion?.hasActiveLiveSpeaking?.()) {
+    pendingLiveSpeaking.set(executionId, msg);
+    return;
   }
-  const label = languageLabel(msg.language);
-  if (label) div.dataset.language = label;
-  chat.appendChild(div);
-  positionByPresentationSeq(div, msg.presentation_seq);
-  window.Companion?.attachLiveSpeaking?.(div, { announced: true });
-  markVoiceReplyShown(div, msg.reply_to_voice_turn_ids);
-  if (chatFollowsEnd) scrollChatToEnd();
+  clearTransientLiveSpeaking();
+  renderLiveSpeakingBubble(msg, { announced: true });
 }
 
 if (typeof Transport !== "undefined" && typeof Transport.subscribe === "function") {
@@ -1001,6 +1054,11 @@ function upgradePersistedMessage(role, text, turn) {
     positionByPresentationSeq(existing, turn.presentation_seq);
   }
   if (role === "assistant") {
+    dropPendingLiveSpeaking({
+      streamId: typeof turn.stream_id === "string" && turn.stream_id ? turn.stream_id : null,
+      turnId,
+      sessionId,
+    });
     if (turn.safety_action === true) existing.dataset.safetyAction = "1";
     markVoiceReplyShown(existing, turn.reply_to_voice_turn_ids);
   }
@@ -1075,7 +1133,14 @@ function addMessage(role, text, language, turn = null, persona = null, { scroll 
       rederiveLanguageDividers();
     }
   }
-  if (role === "assistant") markVoiceReplyShown(div, turn?.reply_to_voice_turn_ids);
+  if (role === "assistant") {
+    dropPendingLiveSpeaking({
+      streamId: typeof turn?.stream_id === "string" && turn.stream_id ? turn.stream_id : null,
+      turnId: turn?.id != null ? String(turn.id) : null,
+      sessionId: typeof turn?.session_id === "string" && turn.session_id ? turn.session_id : null,
+    });
+    markVoiceReplyShown(div, turn?.reply_to_voice_turn_ids);
+  }
   else if (role === "user" && div.dataset.clientTurnId) {
     drawDurableVoiceNotice(div.dataset.clientTurnId, div);
   }

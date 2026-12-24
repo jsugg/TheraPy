@@ -27627,7 +27627,11 @@ async def run_bot(
                 # An opening still being reserved is called off, never voiced over them.
                 called_off = taken and bot_text_relay.cancel_pending_reservation()
                 if taken:
-                    _remember_capture_mode(speaking_turn, "hands_free")
+                    speaking_mode = message.get("capture_mode")
+                    _remember_capture_mode(
+                        speaking_turn,
+                        "manual" if speaking_mode == "manual" else "hands_free",
+                    )
                 _count_app_message("user_speaking", "accepted" if taken else "duplicate")
                 # A reply still being written waits for them instead (`_keep_the_floor`).
                 if (
@@ -27818,7 +27822,7 @@ async def run_bot(
                     )
                     if user_floor.release(
                         client_turn_id, None, "endpoint" if arrived else "cancelled"
-                    ) and raw_pcm:
+                    ) and arrived:
                         floor_hold.go_on()
                     _watch_the_floor()
                 if not raw_pcm:

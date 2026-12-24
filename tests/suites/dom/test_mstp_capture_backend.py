@@ -1094,7 +1094,7 @@ def test_a_clock_failure_keeps_the_released_recording_and_recovers_next_capture(
     _assert_whole_ramp(pcm, 0, 4_000)
     _assert_sent_by_the_outbox(app, deliveries, draft, pcm)
     assert app.turn["state"] == "idle", app.turn
-    prior = [message for message in app.sent() if message.get("turn_id") == turn_id]
+    prior = [message for message in app.sent() if message.get("type") == "audio_turn" and message.get("turn_id") == turn_id]
     assert [(message["phase"], message["seq"]) for message in prior] == [("begin", 0), ("end", 1)], prior
     assert all("pcm" not in message for message in prior), prior
     app.receive({"type": "audio_turn_ack", "status": "rejected", "reason": "empty", "turn_id": turn_id})
