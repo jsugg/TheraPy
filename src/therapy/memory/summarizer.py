@@ -16,6 +16,7 @@ import httpx
 
 from therapy import extensions, llm_defaults
 from therapy.dialogue.dispatch import ProviderNotAdmitted
+from therapy.dialogue.reply_framing import answer_body
 from therapy.extensions import (
     InferenceRouteUnavailable,
     LLMRoute,
@@ -103,7 +104,7 @@ def dominant_turn_language(turns: Sequence[Mapping[str, object]]) -> str:
 
 def clean_title(raw: str) -> str | None:
     """First line of LLM output, dequoted and capped; None if unusable."""
-    stripped = raw.strip()
+    stripped = answer_body(raw).strip()
     if not stripped:
         return None
     line = stripped.splitlines()[0].strip().strip("\"'“”«»").rstrip(".!…").strip()
@@ -240,18 +241,20 @@ async def complete(
     async with attention.my_turn_at_the_machine(operation.value):
         if before_dispatch is not None:
             await asyncio.to_thread(before_dispatch)
-        return await _dispatch(
-            system,
-            user,
-            provider=provider,
-            model=model,
-            base_url=base_url,
-            max_tokens=max_tokens,
-            operation=operation,
-            session_id=session_id,
-            turn_id=turn_id,
-            account_id=account_id,
-            before_dispatch=before_dispatch,
+        return answer_body(
+            await _dispatch(
+                system,
+                user,
+                provider=provider,
+                model=model,
+                base_url=base_url,
+                max_tokens=max_tokens,
+                operation=operation,
+                session_id=session_id,
+                turn_id=turn_id,
+                account_id=account_id,
+                before_dispatch=before_dispatch,
+            )
         )
 
 

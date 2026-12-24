@@ -183,7 +183,7 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
   function setHandsFree(enabled) {
     if (enabled === handsFree) return;
     handsFree = enabled;
-    if (!enabled && gesture && !gesture.mode) {
+    if (!enabled && gesture && (!gesture.mode || gesture.mode === "hands-free")) {
       clearContact();
       endGesture("cancel", nowUs());
     }

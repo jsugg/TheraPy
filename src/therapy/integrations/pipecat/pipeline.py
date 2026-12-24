@@ -27502,6 +27502,7 @@ async def run_bot(
         """When a turn's `begin`, first chunk and `end` reach the server, with their PCM bytes,
         so a field session shows how fast the client's channel carried it."""
         turn_ref, seq = message.get("turn_id"), message.get("seq")
+        raw_mode = message.get("capture_mode")
         if operation == "end" and message.get("posted") is True:
             operation = "posted_end"
         emit_event(
@@ -27512,6 +27513,7 @@ async def run_bot(
             turn_id=turn_ref if isinstance(turn_ref, str) else None,
             held_bytes=pcm_bytes,
             count=seq if type(seq) is int else None,
+            capture_mode=raw_mode if isinstance(raw_mode, str) else None,
         )
 
     async def _dispatch_app_message(message_value: object) -> None:

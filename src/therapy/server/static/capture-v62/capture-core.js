@@ -134,6 +134,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
   const TURN_CHECK_LIMIT = 8;
   const ledger = new TurnLedger();
   const readers = new Map();
+  const meters = new Map();
   const nativeFrames = new Map();
   const relays = new Map();
   const displayLevels = new Map();
@@ -150,6 +151,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
   let smartTurn = false;
   let turnCheckId = 0;
   const handsFreeIds = new Set();
+  const tapIds = new Set();
   const turnChecks = new Map();
   let replyPlaying = false;
   let handsFree = false;
@@ -241,6 +243,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
           checkpoints.delete(id);
           armedIds.delete(id);
           handsFreeIds.delete(id);
+          tapIds.delete(id);
         }
       }
       postEffect(effect);
@@ -302,6 +305,11 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
   function handsFreeTurn(source) {
     for (const id of handsFreeIds) if (ledger.sourceForTurn(id) === source) return id;
     return null;
+  }
+
+  function hasTap(source) {
+    for (const id of tapIds) if (ledger.sourceForTurn(id) === source) return true;
+    return false;
   }
 
   function sendLevel(source, level, readThroughUs) {
@@ -607,10 +615,17 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       listen(channel, readThroughUs, rate);
       armStall(readThroughUs);
     };
-    return {read, close: () => {
+    const reset = () => {
       clearTimeout(idle);
+      idle = null;
+      lastVoiceUs = null;
       dropHold();
+      checks = 0;
       endCandidate();
+      if (heard) heard.floor = heard.total;
+    };
+    return {read, reset, stopNeural, close: () => {
+      reset();
       neural = null;
     }};
   }
@@ -618,6 +633,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
   async function readSource(source, reader, metadata) {
     displayLevels.set(source, {pending: false, latest: null});
     const meter = meterSource(source, metadata.nativeFrames);
+    meters.set(source, meter);
     let firstPcm = true;
     const relay = metadata.relay;
     const adapter = metadata.nativeFrames ? new NativeFrameAssembler({frameEpoch:metadata.frameEpoch,
@@ -735,6 +751,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         }
       }
       meter.close();
+      if (meters.get(source) === meter) meters.delete(source);
       nativeFrames.delete(source);
       if (readers.get(source) === reader) readers.delete(source);
       displayLevels.delete(source);
@@ -1298,6 +1315,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
   function readRender(source, port, rate) {
     displayLevels.set(source, {pending: false, latest: null});
     const meter = meterSource(source, true);
+    meters.set(source, meter);
     let sequence = 0;
     let firstPcm = true;
     port.onmessage = ({data}) => {
@@ -1352,6 +1370,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
     if (!(port instanceof MessagePort)) return;
     readers.delete(source);
     port.meter?.close();
+    if (meters.get(source) === port.meter) meters.delete(source);
     port.close();
     displayLevels.delete(source);
     advance({type: "eof", source, dropped, frameEpoch: end.frameEpoch, processedThrough: end.processedThrough});
@@ -1371,6 +1390,12 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         if (typeof event.smartTurn === "boolean") smartTurn = event.smartTurn;
         if (typeof event.replyPlaying === "boolean") replyPlaying = event.replyPlaying;
         if (typeof event.handsFree === "boolean") handsFree = event.handsFree;
+        if (wasHandsFree !== handsFree) {
+          for (const [source, meter] of meters) {
+            if (!hasTap(source)) meter.reset();
+            if (!handsFree) meter.stopNeural();
+          }
+        }
         if (handsFree && !wasHandsFree) vadFailed = false;
         if (handsFree) startVad();
         return;
@@ -1486,8 +1511,15 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       if (event.type === "fault" && event.reason === "clock_unavailable") {
         relays.get(event.source)?.finishClockWait?.("rejected");
       }
+      const cancelledHandsFreeSource = event.type === "cancel" && handsFreeIds.has(event.id)
+        ? ledger.sourceForTurn(event.id) : null;
       if (event.type === "promote" && event.mode === "hands-free") handsFreeIds.add(event.id);
       else if (["promote", "release", "cancel", "draft"].includes(event.type)) handsFreeIds.delete(event.id);
+      if (event.type === "promote" && event.mode === "tap") tapIds.add(event.id);
+      else if (["promote", "release", "cancel", "draft"].includes(event.type)) tapIds.delete(event.id);
+      if (cancelledHandsFreeSource !== null && !hasTap(cancelledHandsFreeSource)) {
+        meters.get(cancelledHandsFreeSource)?.reset();
+      }
       advance(event);
       if (event.type === "release" || event.type === "draft") deadline(event.id, true);
       if (event.type === "interrupt") for (const id of armedIds) deadline(id);
