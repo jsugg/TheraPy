@@ -12942,7 +12942,10 @@ function applyGraphEffect(graph, effect) {
       const row = nativeRows.get(id);
       row?.micReady?.();
       nativeRows.delete(id);
-      if (nativeGesture === id) nativeGesture = null;
+      if (nativeGesture === id) {
+        nativeGesture = null;
+        if (Turn.state === Turn.STATES.CAPTURING) Turn.reset();
+      }
       if (externalNativeId === id) externalNativeId = null;
     }
     if (graph === captureGraph) {
