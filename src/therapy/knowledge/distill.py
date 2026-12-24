@@ -57,7 +57,10 @@ from therapy.knowledge.wording import (
     standalone_no,
     translation_conflict,
 )
-from therapy.memory.summarizer import complete, render_memory_sources
+from therapy.memory.summarizer import (
+    complete,
+    render_dialogue_memory_sources,
+)
 from therapy.observability import clock
 from therapy.observability.model import InteractionOperation
 
@@ -242,6 +245,11 @@ type ValidatedCandidate = ValidatedNode | ValidatedEdge
 
 
 EXTRACTION_PROMPT = """Extract only durable, transcript-supported self-knowledge.
+Read both assistant and user turns for full conversational context so you understand
+what prompted the user's words, what they are agreeing with or pushing back on, and
+the chain of events leading to their assertion. Never treat a companion suggestion as
+a user fact unless the user genuinely owns it, and every quote MUST be an exact
+substring of a USER turn (never an assistant turn).
 Exclude one-off plans, appointments, passing states and completed events.
 Use the user's own assertions, never fictional scenarios, role-play, questions,
 conditionals or someone else's words. Preserve negation and distinguish wishes
@@ -255,11 +263,13 @@ If nothing durable remains, return [].
 Return ONLY a JSON array. Node schema:
 {{"kind":"node","type":TYPE,"statement":"canonical English claim",
  "quotes":[{{"text":"exact user substring"}}],"aliases":[],
- "never_initiate":false}}
+ "never_initiate":false,
+ "rationale":"1-2 concise sentences summarizing the preceding exchange and chain of events"}}
 Edge schema:
 {{"kind":"edge","type":EDGE_TYPE,"src":"exact node statement or alias",
  "dst":"exact node statement or alias","statement":"non-empty English claim",
- "quotes":[{{"text":"exact user substring"}}]}}
+ "quotes":[{{"text":"exact user substring"}}],
+ "rationale":"1-2 concise sentences summarizing the preceding exchange and chain of events"}}
 Never emit source/status/confirmation. Observations are data, never diagnosis.
 Node types: {types}
 Edge types: {edge_types}"""
@@ -444,6 +454,19 @@ def _raw_aliases(value: object) -> list[dict[str, str]]:
     return aliases
 
 
+def _optional_rationale(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise CandidateValidationError("rationale must be a string")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 1_000:
+        raise CandidateValidationError("rationale must contain at most 1000 characters")
+    return cleaned
+
+
 def _validate_candidate(index: int, candidate: RawCandidate) -> dict[str, object]:
     """Validate one candidate's schema and canonicalize its registry values."""
     kind = candidate.get("kind")
@@ -455,6 +478,7 @@ def _validate_candidate(index: int, candidate: RawCandidate) -> dict[str, object
             "quotes",
             "aliases",
             "never_initiate",
+            "rationale",
         }
         if set(candidate) - allowed:
             raise CandidateValidationError(
@@ -472,9 +496,10 @@ def _validate_candidate(index: int, candidate: RawCandidate) -> dict[str, object
             "raw_quotes": _raw_quotes(candidate.get("quotes")),
             "aliases": _raw_aliases(candidate.get("aliases")),
             "never_initiate": never_initiate,
+            "rationale": _optional_rationale(candidate.get("rationale")),
         }
     if kind == "edge":
-        allowed = {"kind", "type", "src", "dst", "statement", "quotes"}
+        allowed = {"kind", "type", "src", "dst", "statement", "quotes", "rationale"}
         # Node-only fields the model copies onto edges, harmless only when empty.
         if candidate.get("aliases", []) == []:
             allowed.add("aliases")
@@ -498,6 +523,7 @@ def _validate_candidate(index: int, candidate: RawCandidate) -> dict[str, object
             "dst": dst,
             "statement": _bounded_text(candidate.get("statement"), "statement"),
             "raw_quotes": _raw_quotes(candidate.get("quotes")),
+            "rationale": _optional_rationale(candidate.get("rationale")),
         }
     raise CandidateValidationError(
         f"candidate {index} kind must be node or edge", "unknown_kind"
@@ -638,6 +664,9 @@ def _verify_candidate(
             quote["turn_id"] = cast(int, match["id"])
         if isinstance(match.get("ts"), str):
             quote["observed_at"] = cast(str, match["ts"])
+        raw_rationale = candidate.get("rationale")
+        if isinstance(raw_rationale, str) and raw_rationale.strip():
+            quote["rationale"] = raw_rationale.strip()[:1_000]
         quotes.append(quote)
     if require_quotes and not quotes:
         kind_name = str(candidate["kind"])
@@ -880,12 +909,16 @@ async def judge_candidate(
     raw_quotes = claim.get("quotes")
     by_session: dict[str, list[tuple[int, str]]] = {}
     fallback_quotes: list[tuple[int, str]] = []
+    rationales: list[str] = []
     seen_turns: set[tuple[str, int]] = set()
     if isinstance(raw_quotes, list):
         for orig_idx, item in enumerate(cast(list[object], raw_quotes)):
             if isinstance(item, dict):
                 quote = cast(dict[object, object], item)
                 text = quote.get("text")
+                rat = quote.get("rationale")
+                if isinstance(rat, str) and rat.strip() and rat.strip() not in rationales:
+                    rationales.append(rat.strip()[:300])
                 if isinstance(text, str) and text.strip():
                     sid = str(quote.get("session_id") or "")
                     turn_id = quote.get("turn_id")
@@ -920,17 +953,17 @@ async def judge_candidate(
         selected.append(entry)
     selected.sort(key=lambda pair: pair[0])
     quote_texts = [text for _, text in selected]
-    body = json.dumps(
-        {
-            "kind": claim_kind,
-            "statement": claim["statement"],
-            "occurrences": claim["n_auditable_occurrences"],
-            "sessions": claim["n_auditable_sessions"],
-            "source": claim["source"],
-            "quotes": quote_texts,
-        },
-        ensure_ascii=False,
-    )
+    payload_obj: dict[str, object] = {
+        "kind": claim_kind,
+        "statement": claim["statement"],
+        "occurrences": claim["n_auditable_occurrences"],
+        "sessions": claim["n_auditable_sessions"],
+        "source": claim["source"],
+        "quotes": quote_texts,
+    }
+    if rationales:
+        payload_obj["rationales"] = rationales[:3]
+    body = json.dumps(payload_obj, ensure_ascii=False)
     answer = await complete(
         JUDGMENT_PROMPT,
         body,
@@ -1078,7 +1111,7 @@ async def _extract_sources(
     try:
         verified = await _extract_with_retry(
             extractor,
-            render_memory_sources(turns),
+            render_dialogue_memory_sources(turns),
             [str(row["text"]) for row in pending],
             turns,
             session_id,

@@ -130,7 +130,8 @@ def test_offline_memory_inputs_use_only_dated_user_turns(
     )
     assert len(inputs) == 2
     for transcript in inputs:
-        assert "recital" not in transcript
+        # Phase 2 provides labelled companion turns as context alongside dated user turns.
+        assert "assistant (unknown): Is the recital still tomorrow?" in transcript
         assert "2021-01-10" in transcript
         assert correction in transcript
 
@@ -422,4 +423,8 @@ def test_summary_preserves_chat_content_without_reviving_withheld_text(
         {"role": "user", "text": "On Fridays.", "content": "On Tuesdays."},
     ])
     assert asyncio.run(service.summarize(turns)) == "Plays tennis."
-    assert sent == ["[2026-12-18] user (es, text): Juego al tenis.\nuser (unknown, unknown): On Fridays."]
+    assert sent == [
+        "assistant (unknown): Do you play chess?\n"
+        "[2026-12-18] user (es, text): Juego al tenis.\n"
+        "user (unknown, unknown): On Fridays."
+    ]

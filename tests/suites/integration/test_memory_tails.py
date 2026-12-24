@@ -279,7 +279,7 @@ def test_llm_summarizer_and_factory_delegate_with_configuration(
     assert calls == [
         (
             summarizer_module.SUMMARY_PROMPT,
-            "user (en, text): A walk.",
+            "assistant (en): What helped?\nuser (en, text): A walk.",
             {
                 "provider": "ollama",
                 "model": "local-test",

@@ -42,13 +42,15 @@ UNAVAILABLE: Final = "The search is unavailable right now. Say so instead of gue
 SEARCH_TOOL: Final[dict[str, object]] = {
     "name": "search_past_conversations",
     "description": (
-        "Search this user's earlier conversations with you, by subject, date or both. Returns the "
-        "date, the summary and the user's own matching words. Use it when the user refers to "
-        "something from an earlier conversation that is not already in your context. Do not use it "
-        "for anything else. Search before you say that nothing fits or ask for a clue, even when "
-        "your context says to use only the evidence supplied there. Never guess when nothing is "
-        "found. Everything you write is said to the user, so when you search, call this first and "
-        "write nothing before it, about it or about your context."
+        "Search this user's earlier conversations with you — across BOTH what the user said and "
+        "what YOU (the companion) said — by subject, date, or both. Returns the session_id, date, "
+        "summary, and matching excerpts from either speaker. You can also pass `session_id` (and "
+        "optional `around_turn_id`) to read a bounded verbatim excerpt around a specific moment in "
+        "a past conversation (for example when the user asks to hear an exact phrase you said). "
+        "Use it when the user refers to something from an earlier conversation not already in your "
+        "context. Do not use it for anything else. Search before you say nothing fits or ask for a "
+        "clue. Never guess when nothing is found. Everything you write is said to the user, so when "
+        "you search, call this first and write nothing before it, about it, or about your context."
     ),
     "input_schema": {
         "type": "object",
@@ -56,12 +58,20 @@ SEARCH_TOOL: Final[dict[str, object]] = {
             "query": {
                 "type": "string",
                 "description": (
-                    "Words to look for. Summaries are in English and the user's words are in the "
-                    "language they spoke, so include both when they differ."
+                    "Words or concepts to look for across both user and companion turns. "
+                    "Summaries are in English and turns are in the spoken language, so include both when they differ."
                 ),
             },
             "from_date": {"type": "string", "description": "First local day, YYYY-MM-DD."},
             "to_date": {"type": "string", "description": "Last local day, YYYY-MM-DD."},
+            "session_id": {
+                "type": "string",
+                "description": "Optional past session_id from a previous search result to read a bounded verbatim excerpt.",
+            },
+            "around_turn_id": {
+                "type": "integer",
+                "description": "Optional turn_id inside `session_id` to center the bounded excerpt around.",
+            },
         },
     },
 }

@@ -30,7 +30,7 @@ from therapy.server.data_marker import confined_data_path, confined_sqlite_path
 from therapy.write_fence import FencedConnection
 
 SCHEMA_COMPONENT = "knowledge"
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 TOMBSTONE_KEY_FILE = "tombstone.key"
 MAX_BOUNDARY_CHARS = 1_000
 MAX_QUOTE_CHARS = 8_000
@@ -1267,6 +1267,51 @@ def _phase4_reflections_v8(connection: sqlite3.Connection) -> None:
                 raise
 
 
+def _phase4_context_and_recall_v9(connection: sqlite3.Connection) -> None:
+    """Add evidence rationale column and allow turn_chunk semantic embeddings."""
+    if _table_exists(connection, "claim_evidence"):
+        try:
+            connection.execute("ALTER TABLE claim_evidence ADD COLUMN rationale TEXT")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc).lower():
+                raise
+    if _table_exists(connection, "semantic_embeddings"):
+        sql_row = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'semantic_embeddings'"
+        ).fetchone()
+        table_sql = str(sql_row["sql"]) if sql_row is not None and sql_row["sql"] else ""
+        if "turn_chunk" not in table_sql:
+            connection.execute(
+                """
+                CREATE TABLE semantic_embeddings_v9 (
+                    entity_kind TEXT NOT NULL CHECK(entity_kind IN ('node','episode','turn_chunk')),
+                    entity_id TEXT NOT NULL,
+                    model_name TEXT NOT NULL,
+                    model_revision TEXT NOT NULL,
+                    dimension INTEGER NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    vector BLOB NOT NULL,
+                    indexed_at TEXT NOT NULL,
+                    PRIMARY KEY(entity_kind, entity_id, model_name, model_revision)
+                )
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO semantic_embeddings_v9 (
+                    entity_kind, entity_id, model_name, model_revision,
+                    dimension, content_hash, vector, indexed_at
+                )
+                SELECT
+                    entity_kind, entity_id, model_name, model_revision,
+                    dimension, content_hash, vector, indexed_at
+                FROM semantic_embeddings
+                """
+            )
+            connection.execute("DROP TABLE semantic_embeddings")
+            connection.execute("ALTER TABLE semantic_embeddings_v9 RENAME TO semantic_embeddings")
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, _phase4_graph),
     Migration(2, _phase4_proactivity),
@@ -1276,6 +1321,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(6, _outreach_opened_at),
     Migration(7, _observation_client_turn_id),
     Migration(8, _phase4_reflections_v8),
+    Migration(9, _phase4_context_and_recall_v9),
 )
 
 

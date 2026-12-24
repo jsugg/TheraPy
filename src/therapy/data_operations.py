@@ -84,7 +84,7 @@ _RECOVERY_APPLY_CALLERS: dict[tuple[str | None, str, str], str] = {
 _OWNER_COLUMNS = {
     'answer_display_outbox': frozenset('answer_id session_id deadline token publisher_owner publisher_expires state'.split()),
     'boundaries': frozenset('id kind value created_at'.split()),
-    'claim_evidence': frozenset('id claim_kind claim_id source_type source_session_id source_turn_id observed_at language quote_text source_state source_deleted_at source_marker extractor_version validation_event_id evidence_key'.split()),
+    'claim_evidence': frozenset('id claim_kind claim_id source_type source_session_id source_turn_id observed_at language quote_text rationale source_state source_deleted_at source_marker extractor_version validation_event_id evidence_key'.split()),
     'digests': frozenset('id job_id period_start period_end content state created_at read_at insight_ids_json'.split()),
     'distillation_runs': frozenset('id session_id extractor_version state attempt_count started_at finished_at error result_json'.split()),
     'edges': frozenset('id src dst type statement statement_key status source user_edited first_seen last_seen n_occurrences n_sessions n_auditable_occurrences n_auditable_sessions revalidation_due_at superseded_by'.split()),
@@ -1636,7 +1636,7 @@ class DataOperations:
                 if names:
                     known = None if "schema_migrations" not in names else writer.execute("SELECT version FROM schema_migrations WHERE component='knowledge'").fetchone()
                     required = {**_OWNER_COLUMNS, **{name: columns for name, columns in _OPTIONAL_OWNER_COLUMNS.items() if name in names}}
-                    valid = known is not None and known[0] == 8 and _OWNER_COLUMNS.keys() <= names
+                    valid = known is not None and known[0] == 9 and _OWNER_COLUMNS.keys() <= names
                     for table, columns in required.items():
                         actual = {item[1] for item in writer.execute(f"PRAGMA table_info({table})")}
                         valid = valid and columns.issubset(actual)

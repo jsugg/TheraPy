@@ -2027,6 +2027,14 @@ class InsightService:
         if ev_langs:
             language = max(set(ev_langs), key=ev_langs.count)
         rel_edge_type, rel_claim_id, rel_ev = self._related_claim_for(connection, kind, claim_id)
+        rationale = next(
+            (
+                str(e["rationale"]).strip()
+                for e in evidence
+                if isinstance(e.get("rationale"), str) and str(e["rationale"]).strip()
+            ),
+            None,
+        )
         return build_deterministic_reflection(
             claim_kind=kind,
             claim_id=claim_id,
@@ -2037,6 +2045,7 @@ class InsightService:
             related_edge_type=rel_edge_type,
             related_claim_id=rel_claim_id,
             related_evidence=rel_ev,
+            rationale=rationale,
         )
 
     def ensure_reflection_payloads(self) -> int:

@@ -119,6 +119,7 @@ class ReplyPolicyOverride:
     requires_draft_qualification: bool = field(default=True, kw_only=True)
     egress_gate_mode: EgressGateMode = field(default="whole", kw_only=True)
     allow_speculative_tts: bool = field(default=False, kw_only=True)
+    allow_memory_search: bool = field(default=False, kw_only=True)
 
 
 type InferencePurpose = Literal["chat", "background"]
