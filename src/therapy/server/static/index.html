@@ -11,7 +11,7 @@
       const apply = (mode) => {
         if (mode === "light") root.dataset.theme = "light";
         else delete root.dataset.theme;
-        document.querySelector("meta[name=theme-color]").content = mode === "light" ? "#EDEFEB" : "#0B0F0E";
+        document.querySelector("meta[name=theme-color]").content = mode === "light" ? "#EFECE6" : "#0B0F0E";
       };
       window.Appearance = {
         get mode() { return root.dataset.theme || "dark"; },
@@ -90,7 +90,7 @@
       --launch-haze: rgb(160 202 189 / .5), rgb(198 222 214 / .3) 45%;
       background:
         radial-gradient(circle 77px at calc(50% - 2px) calc(50% - 3px),
-          #D3E5DF, #DDEAE5 28%, #E7EEEA 58%, #EBEEEA 84%, #EDEFEB);
+          #D8E7E1, #E2ECE6 28%, #EAECE7 58%, #EEECE6 84%, #EFECE6);
     }
     :root[data-theme="light"] .launch-name { color: #181D1B; }
     :root[data-theme="light"] #launch-moonlight stop { stop-color: #6FA899; }

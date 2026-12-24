@@ -41,7 +41,7 @@
   const COVERED = "therapy-covered";
   const coverStyle = document.createElement("style");
   coverStyle.textContent =
-    ":where([data-theme=light]){--ink-000:#edefeb;--ink-100:#ffffff;--ink-300:#d6d9d3;--field-edge:#6b716d;" +
+    ":where([data-theme=light]){--ink-000:#efece6;--ink-100:#faf8f5;--ink-300:#d8d4cb;--field-edge:#6b6b65;" +
     "--text-hi:#181d1b;--text-mid:#3c4340;--warn:#875800;--accent:#2a6b5f;--accent-ink:#ffffff;--accent-glow:#1d5047}" +
     "html." + COVERED + " body > :not(.launch):not([data-therapy-gate]):not([data-therapy-onboarding]):not(#crisis-resources[open]){visibility:hidden!important}" +
     "[data-therapy-gate]{position:fixed;inset:0;z-index:2147483647;box-sizing:border-box;display:flex;" +
