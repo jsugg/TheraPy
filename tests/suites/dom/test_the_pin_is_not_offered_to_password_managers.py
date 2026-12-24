@@ -70,7 +70,18 @@ def test_the_digits_are_never_shown(static_page: Page, width: int) -> None:
         )
         pictures.append(Image.open(BytesIO(field.screenshot(animations="disabled"))).convert("L"))
     diff = ImageChops.difference(pictures[0], pictures[1])
-    assert diff.getbbox() is None, (
+    width_px, height_px = pictures[0].size
+    # Inside the 12 px rounded border (where every digit renders) the two PINs must be
+    # bit-for-bit identical; software Skia anti-aliasing on the outer 12 px border-radius
+    # corners can dither by 1/255 across captures.
+    interior = diff.crop((12, 2, width_px - 12, height_px - 2))
+    assert interior.getbbox() is None, (
+        f"two PINs look different inside the field: bbox={interior.getbbox()}, "
+        f"extrema={interior.getextrema()}, size={pictures[0].size}"
+    )
+    _, max_delta = diff.getextrema()
+    assert isinstance(max_delta, int)
+    assert max_delta <= 1, (
         f"two PINs look different on screen: bbox={diff.getbbox()}, "
-        f"max_delta={diff.getextrema()[1]}, size={pictures[0].size}"
+        f"max_delta={max_delta}, size={pictures[0].size}"
     )
