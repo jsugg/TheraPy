@@ -676,7 +676,10 @@ class ContextAssembler:
                         node for node in graph[key] if not cue.contradicts(node["statement"])
                         and not cue.stale_statement(node["statement"], node["last_seen"])
                     ]
-                note = self._render(graph, [], None)
+                from therapy.knowledge.crisis import active_account_id
+
+                open_crisis_note = self._crisis_guidance_note(topic, active_account_id())
+                note = self._render(graph, [], None, crisis=open_crisis_note)
                 if trace is not None:
                     trace.selected(graph, [], note)
                     if open_gen_changed:
@@ -749,9 +752,18 @@ class ContextAssembler:
             for edge in graph["walk_edges"]:
                 adjacent_claim_ids.add(("edge", edge["id"]))
             with _context_stage("insight"):
+                from therapy.knowledge.crisis import (
+                    active_account_id,
+                    reflections_on_hold,
+                )
+
+                cur_account_id = active_account_id()
+                on_crisis_hold = reflections_on_hold(
+                    self.model, self.store, account_id=cur_account_id
+                )
                 insight = (
                     None
-                    if resolution is not None or cue.personal_overview or cue.previous_session or cue.offered is not None
+                    if on_crisis_hold or resolution is not None or cue.personal_overview or cue.previous_session or cue.offered is not None
                     or any(boundary_matches(subject, topic) for _, subject, _ in cue.corrections)
                     else self.insights.next_for_topic(
                         topic,
@@ -1026,9 +1038,10 @@ class ContextAssembler:
                 rank = "most recent" if episodes[0]["session_id"] == next(iter(allowed_sessions)) else "second most recent"
                 period += f" The single supplied summary is from the {rank} conversation."
             discussion_note = self.insights.discussion_context(session_id)
+            crisis_note = self._crisis_guidance_note(topic, cur_account_id)
             note = self._render(
                 graph, episodes, insight, research, resolution, followup=cue.offered is not None,
-                period=period, discussion=discussion_note,
+                period=period, discussion=discussion_note, crisis=crisis_note,
             )
             if trace is not None:
                 trace.selected(graph, episodes, note)
@@ -1998,6 +2011,38 @@ class ContextAssembler:
             clipped = clipped[:boundary]
         return clipped.rstrip()
 
+    def _crisis_guidance_note(self, topic: str, account_id: str) -> str | None:
+        """Surface post-crisis next-day presence and relevant learned crisis triggers carefully."""
+        from therapy.knowledge.crisis import (
+            build_post_crisis_context,
+            latest_confirmed_crisis,
+        )
+
+        parts: list[str] = []
+        latest = latest_confirmed_crisis(self.model, account_id=account_id)
+        if latest is not None:
+            parts.append(build_post_crisis_context(latest))
+        raw_sensitive = self.model.crisis_sensitive_nodes()
+        if raw_sensitive:
+            blocked = [
+                *self.model.never_store_topics(),
+                *(p for p in self.model.never_initiate_topics() if not boundary_matches(p, topic)),
+            ]
+            sensitive = [
+                node["statement"]
+                for node in raw_sensitive
+                if not any(boundary_matches(p, node["statement"]) for p in blocked)
+            ][:3]
+            if sensitive:
+                lines = "\n".join(f"- {stmt}" for stmt in sensitive)
+                parts.append(
+                    "# Sensitive triggers and what helps (handle gently)\n"
+                    "Use this knowledge carefully to avoid inadvertently triggering the person and to "
+                    "offer paced, compassionate support when they are grounded:\n"
+                    + lines
+                )
+        return "\n\n".join(parts) if parts else None
+
     def _render(
         self,
         graph: GraphContext,
@@ -2009,6 +2054,7 @@ class ContextAssembler:
         followup: bool = False,
         period: str = "",
         discussion: str | None = None,
+        crisis: str | None = None,
     ) -> str | None:
         graph_note = render_context(graph)
         episode_block = (
@@ -2067,12 +2113,15 @@ class ContextAssembler:
                 "Do not substitute a different conversation."
             ))
         discussion_block = discussion or ""
+        crisis_block = crisis or ""
         if not any(
-            (graph_note, episode_block, research_block, insight_block, resolution_block, discussion_block, followup_block)
+            (graph_note, episode_block, research_block, insight_block, resolution_block, discussion_block, crisis_block, followup_block)
         ):
             return None
 
         ordered_sections: list[tuple[str, str]] = []
+        if crisis_block:
+            ordered_sections.append(("graph", crisis_block))
         if graph_note:
             ordered_sections.append(("graph", graph_note))
         if episode_block:

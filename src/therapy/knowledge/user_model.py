@@ -283,6 +283,7 @@ class GraphNode(TypedDict):
     status: str
     source: str
     never_initiate: bool
+    sensitivity: NotRequired[Literal["normal", "crisis"]]
     user_edited: bool
     first_seen: str
     last_seen: str
@@ -3200,6 +3201,7 @@ class UserModel:
         quotes: list[GraphQuote] | None = None,
         session_id: str | None = None,
         never_initiate: bool = False,
+        sensitivity: Literal["normal", "crisis"] = "normal",
         extractor_version: str = "application-v1",
         evidence_key: str | None = None,
     ) -> int | None:
@@ -3216,6 +3218,7 @@ class UserModel:
                 quotes=quotes or [],
                 session_id=session_id,
                 never_initiate=never_initiate,
+                sensitivity=sensitivity,
                 extractor_version=extractor_version,
                 evidence_key=evidence_key,
                 direct=False,
@@ -3273,6 +3276,7 @@ class UserModel:
         quotes: list[GraphQuote],
         session_id: str | None,
         never_initiate: bool,
+        sensitivity: Literal["normal", "crisis"] = "normal",
         extractor_version: str,
         evidence_key: str | None,
         direct: bool,
@@ -3294,6 +3298,7 @@ class UserModel:
                     quotes=quotes,
                     session_id=session_id,
                     never_initiate=never_initiate,
+                    sensitivity=sensitivity,
                     extractor_version=extractor_version,
                     evidence_key=evidence_key,
                     direct=direct,
@@ -3309,6 +3314,7 @@ class UserModel:
         quotes: list[GraphQuote],
         session_id: str | None,
         never_initiate: bool,
+        sensitivity: Literal["normal", "crisis"] = "normal",
         extractor_version: str,
         evidence_key: str | None,
         direct: bool,
@@ -3328,15 +3334,16 @@ class UserModel:
         first, last, due = self._claim_dates(
             row, node_type, now, quotes, appended=appended,
         )
+        sens_value: Literal["normal", "crisis"] = "crisis" if sensitivity == "crisis" else "normal"
         if row is None:
             status = "confirmed" if direct else "observation"
             cursor = connection.execute(
                 """
                 INSERT INTO nodes (
                     type, statement, statement_key, status, source,
-                    never_initiate, user_edited, first_seen, last_seen,
+                    never_initiate, sensitivity, user_edited, first_seen, last_seen,
                     revalidation_due_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
                 """,
                 (
                     node_type,
@@ -3345,6 +3352,7 @@ class UserModel:
                     status,
                     source,
                     int(never_initiate),
+                    sens_value,
                     first,
                     last,
                     due,
@@ -3368,16 +3376,19 @@ class UserModel:
             source_value = "user-stated" if direct else str(row["source"])
             prev_never_initiate = int(bool(row["never_initiate"]))
             next_never_initiate = int(never_initiate or bool(row["never_initiate"]))
+            existing_sens = str(row["sensitivity"]) if "sensitivity" in row.keys() else "normal"
+            next_sens = "crisis" if (existing_sens == "crisis" or sens_value == "crisis") else "normal"
             connection.execute(
                 """
                 UPDATE nodes SET first_seen = ?, last_seen = ?, never_initiate = ?,
-                    status = ?, source = ?, revalidation_due_at = ?
+                    sensitivity = ?, status = ?, source = ?, revalidation_due_at = ?
                 WHERE id = ?
                 """,
                 (
                     first,
                     last,
                     next_never_initiate,
+                    next_sens,
                     status,
                     source_value,
                     due,
@@ -3818,6 +3829,9 @@ class UserModel:
                                 if alias_text:
                                     references[normalize_statement(alias_text)] = node_id
                             continue
+                        node_sens: Literal["normal", "crisis"] = (
+                            "crisis" if candidate.get("sensitivity") == "crisis" else "normal"
+                        )
                         node_id = self._upsert_node_tx(
                             connection,
                             canonical_node_type(str(candidate["type"])),
@@ -3826,6 +3840,7 @@ class UserModel:
                             quotes=quotes,
                             session_id=session_id,
                             never_initiate=bool(candidate.get("never_initiate", False)),
+                            sensitivity=node_sens,
                             extractor_version=extractor_version,
                             evidence_key=f"{batch_key}:node:{index}",
                             direct=False,
@@ -4378,6 +4393,75 @@ class UserModel:
             for row in rows:
                 grouped[int(row["claim_id"])].append(cast(ClaimEvidence, dict(row)))
         return grouped
+
+    def record_crisis_arc(
+        self,
+        session_id: str,
+        severity: Literal["resolved_low", "heavy_crisis", "acute_crisis"],
+        *,
+        recorded_at: str | None = None,
+        source: str = "core_arc",
+        summary_note: str | None = None,
+    ) -> None:
+        """Persist one conversation's crisis arc assessment."""
+        stamp = recorded_at or _utc_now()
+        with self._connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """
+                INSERT INTO crisis_arcs (session_id, severity, recorded_at, source, summary_note)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    severity = excluded.severity,
+                    recorded_at = excluded.recorded_at,
+                    source = excluded.source,
+                    summary_note = COALESCE(excluded.summary_note, crisis_arcs.summary_note)
+                """,
+                (session_id, severity, stamp, source, summary_note),
+            )
+
+    def recent_crisis_arcs(self, *, since_iso: str | None = None) -> list[dict[str, object]]:
+        """Return crisis arc records, newest first."""
+        with self._connect() as connection:
+            if since_iso is not None:
+                rows = connection.execute(
+                    "SELECT * FROM crisis_arcs WHERE recorded_at >= ? ORDER BY recorded_at DESC",
+                    (since_iso,),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM crisis_arcs ORDER BY recorded_at DESC LIMIT 50"
+                ).fetchall()
+        return [dict(row) for row in rows]
+
+    def mark_caring_followup_sent(
+        self, session_id: str, *, sent_at: str | None = None
+    ) -> bool:
+        """Record that the 24h caring check-in was delivered for `session_id`."""
+        stamp = sent_at or _utc_now()
+        with self._connect() as connection, connection:
+            cursor = connection.execute(
+                """
+                UPDATE crisis_arcs
+                SET caring_followup_sent_at = ?
+                WHERE session_id = ? AND caring_followup_sent_at IS NULL
+                """,
+                (stamp, session_id),
+            )
+        return cursor.rowcount > 0
+
+    def crisis_sensitive_nodes(self) -> list[GraphNode]:
+        """Return active nodes stored under the dedicated `sensitivity='crisis'` track."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM nodes
+                WHERE sensitivity = 'crisis'
+                  AND status NOT IN ('rejected', 'superseded')
+                ORDER BY last_seen DESC, id DESC
+                """
+            ).fetchall()
+        return [self._shape_node(row) for row in rows]
 
     def set_claim_never_initiate(
         self, claim_kind: ClaimKind, claim_id: int, enabled: bool
@@ -5698,6 +5782,12 @@ class UserModel:
                 connection.execute(
                     "DELETE FROM distillation_runs WHERE session_id = ?", (session_id,)
                 )
+                try:
+                    connection.execute(
+                        "DELETE FROM crisis_arcs WHERE session_id = ?", (session_id,)
+                    )
+                except sqlite3.OperationalError:
+                    pass
                 connection.execute(
                     "UPDATE lifecycle_events SET session_id = NULL WHERE session_id = ?",
                     (session_id,),

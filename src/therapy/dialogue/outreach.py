@@ -935,6 +935,86 @@ class ProactivityService:
                 connection, CHECK_IN, due_at or slot, key, settings["topic"], {"period": period}
             )
 
+    def deliver_caring_followup_if_due(
+        self,
+        *,
+        now: datetime | None = None,
+        language: str = "en",
+        account_id: str = "local",
+    ) -> str | None:
+        """Send one vetted 24h caring check-in if a person has not returned after a crisis."""
+        from therapy.knowledge.crisis import (
+            CRISIS_HOLD_HOURS,
+            caring_followup_copy,
+            latest_confirmed_crisis,
+        )
+        from therapy.memory.store import MemoryStore
+
+        current = (now or _utc_now()).astimezone(UTC)
+        latest = latest_confirmed_crisis(self.model, account_id=account_id, now=current)
+        if latest is None:
+            return None
+        crisis_sid = str(latest.get("session_id") or "")
+        if not crisis_sid or latest.get("caring_followup_sent_at"):
+            return None
+        recorded = _parse_datetime(str(latest.get("recorded_at") or ""))
+        if current - recorded < timedelta(hours=CRISIS_HOLD_HOURS):
+            return None
+        # Only send if the person has NOT returned since the crisis conversation.
+        store = MemoryStore(self.data_dir)
+        with store._connect() as db:  # pyright: ignore[reportPrivateUsage]
+            later_visit = db.execute(
+                """
+                SELECT 1 FROM sessions s
+                WHERE s.id != ?
+                  AND s.id NOT IN (SELECT id FROM session_deletions)
+                  AND s.started_at > ?
+                  AND EXISTS (SELECT 1 FROM turns t WHERE t.session_id = s.id AND t.role = 'user')
+                LIMIT 1
+                """,
+                (crisis_sid, str(latest.get("recorded_at") or "")),
+            ).fetchone()
+        if later_visit is not None:
+            return None
+        if not self.model.mark_caring_followup_sent(crisis_sid, sent_at=_iso(current)):
+            return None
+        message = caring_followup_copy(language)
+        msg_id = uuid4().hex
+        job_id = uuid4().hex
+        stamp = _iso(current)
+        with self._connect() as connection, connection:
+            connection.execute(
+                """
+                INSERT INTO proactivity_jobs (
+                    id, channel, due_at, idempotency_key, topic, payload_json,
+                    state, attempt_count, result_json, created_at, updated_at, delivered_at
+                ) VALUES (?, 'check_in', ?, ?, NULL, '{"caring_followup":true}',
+                          'delivered', 1, '{"in_app":1}', ?, ?, ?)
+                """,
+                (job_id, stamp, f"caring-followup:{crisis_sid}", stamp, stamp, stamp),
+            )
+            connection.execute(
+                """
+                INSERT INTO in_app_messages (
+                    id, job_id, channel, message, state, created_at
+                ) VALUES (?, ?, 'check_in', ?, 'queued', ?)
+                """,
+                (msg_id, job_id, message, stamp),
+            )
+        # Respect opt-in push promise: push ONLY if the person turned push on!
+        if self.channel_settings(PUSH)["enabled"] and self._subscriptions():
+            self._deliver_to_devices(
+                json.dumps(
+                    {
+                        "type": "reflection_available",
+                        "title": "TheraPy",
+                        "body": "A message is waiting whenever you want it.",
+                    }
+                ),
+                urgency="normal",
+            )
+        return msg_id
+
     def queue_greeting(self, now: datetime | None = None) -> str | None:
         """Queue at most one opted-in in-app reflection per local day."""
         if not self._delivery_enabled:
@@ -1547,6 +1627,13 @@ class ProactivityService:
                 self._send_check_in(job, now, reached)
             return {"in_app": 1, "push_subscriptions": len(reached), "devices": reached}
 
+        from therapy.knowledge.crisis import active_account_id, reflections_on_hold
+        from therapy.memory.store import MemoryStore
+
+        if reflections_on_hold(
+            self.model, MemoryStore(self.data_dir), account_id=active_account_id(), now=now
+        ):
+            return {"suppressed": "crisis_hold"}
         insight_service = InsightService(self.model)
         insight_service.sync_proposals()
         insight_service.ensure_reflection_payloads()
