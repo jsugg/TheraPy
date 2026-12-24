@@ -2022,23 +2022,25 @@ class ContextAssembler:
         latest = latest_confirmed_crisis(self.model, account_id=account_id)
         if latest is not None:
             parts.append(build_post_crisis_context(latest))
-        blocked = [
-            *self.model.never_store_topics(),
-            *(p for p in self.model.never_initiate_topics() if not boundary_matches(p, topic)),
-        ]
-        sensitive = [
-            node["statement"]
-            for node in self.model.crisis_sensitive_nodes()
-            if not any(boundary_matches(p, node["statement"]) for p in blocked)
-        ][:3]
-        if sensitive:
-            lines = "\n".join(f"- {stmt}" for stmt in sensitive)
-            parts.append(
-                "# Sensitive triggers and what helps (handle gently)\n"
-                "Use this knowledge carefully to avoid inadvertently triggering the person and to "
-                "offer paced, compassionate support when they are grounded:\n"
-                + lines
-            )
+        raw_sensitive = self.model.crisis_sensitive_nodes()
+        if raw_sensitive:
+            blocked = [
+                *self.model.never_store_topics(),
+                *(p for p in self.model.never_initiate_topics() if not boundary_matches(p, topic)),
+            ]
+            sensitive = [
+                node["statement"]
+                for node in raw_sensitive
+                if not any(boundary_matches(p, node["statement"]) for p in blocked)
+            ][:3]
+            if sensitive:
+                lines = "\n".join(f"- {stmt}" for stmt in sensitive)
+                parts.append(
+                    "# Sensitive triggers and what helps (handle gently)\n"
+                    "Use this knowledge carefully to avoid inadvertently triggering the person and to "
+                    "offer paced, compassionate support when they are grounded:\n"
+                    + lines
+                )
         return "\n\n".join(parts) if parts else None
 
     def _render(
