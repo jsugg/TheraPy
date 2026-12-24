@@ -375,3 +375,232 @@ def test_crisis_arcs_and_sensitivity_survive_export_and_restore(tmp_path: Path) 
     crisis_nodes = dst.model.crisis_sensitive_nodes()
     assert len(crisis_nodes) == 1
     assert crisis_nodes[0].get("sensitivity") == "crisis"
+
+
+def test_tier2_toggle_cleanly_deactivates_and_reactivates_core_tier1_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When Tier 2 is ON, Core Tier 1 steps aside; when OFF (non-ward or ward), Tier 1 activates."""
+    from therapy.dialogue.dispatch import background_reply_source
+    from therapy.extensions import ReplyPolicyContext, ReplyPolicyOverride
+    from therapy.knowledge.crisis import (
+        CRISIS_SUMMARY_PROMPT,
+        active_account_id,
+        latest_confirmed_crisis,
+    )
+    from therapy.knowledge.distill import DistillResult
+    from therapy.memory import finalizer
+    from therapy.voice.fence import DEFAULT_ACCOUNT_ID
+
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+    now = datetime(2026, 12, 24, 15, 0, tzinfo=UTC)
+
+    acct = DEFAULT_ACCOUNT_ID
+    tier2_enabled = {acct: True, "acct-ward-1": True}
+    tier2_moments: list[CrisisMoment] = []
+
+    monkeypatch.setattr(
+        extensions,
+        "_worker_policies",
+        (
+            WorkerPolicy(
+                advanced_crisis_active=lambda a: tier2_enabled.get(a, False),
+                recent_crisis_moments=lambda _a, _since: tuple(tier2_moments),
+            ),
+        ),
+    )
+
+    # Background source account resolution works even without an active HTTP request context.
+    with background_reply_source(tmp_path, "sess-bg", account_id="acct-ward-1"):
+        assert active_account_id(tmp_path) == "acct-ward-1"
+
+    # 1. Tier 2 ON + L0 (empty moments): figurative/distress phrasing must NOT trigger Core Tier 1.
+    sid_l0 = store.create_session()
+    store.add_turn(sid_l0, "user", "text", "en", "I'm exhausted and honestly I just wish I were dead.")
+    store.add_turn(sid_l0, "assistant", "text", "en", "I'm listening. What happened today?")
+    store.add_turn(sid_l0, "user", "text", "en", "Nothing feels worth it anymore, I still want to die.")
+    turns_l0 = store.session_turns(sid_l0)
+
+    captured_prompts: list[str] = []
+
+    async def fake_complete(system: str, _user: str, **_kwargs: object) -> str:
+        captured_prompts.append(system)
+        return "Summary text"
+
+    monkeypatch.setattr(summarizer, "complete", fake_complete)
+
+    async def noop_distill(*_args: object, **_kwargs: object) -> DistillResult:
+        return DistillResult(run_id="noop")
+
+    async def noop_recap(*_args: object, **_kwargs: object) -> str:
+        return "Recap"
+
+    asyncio.run(
+        finalizer.generate_session_artifacts(
+            turns_l0,
+            model,
+            sid_l0,
+            summarize=summarizer.LLMSummarizer().summarize,
+            distill=noop_distill,
+            recap=noop_recap,
+        )
+    )
+    assert model.recent_crisis_arcs() == []
+    assert captured_prompts
+    assert CRISIS_SUMMARY_PROMPT not in captured_prompts
+    assert latest_confirmed_crisis(model, account_id=acct, now=now) is None
+    assert reflections_on_hold(model, store, account_id=acct, now=now) is False
+
+    # 2. Tier 2 ON + confirmed L2 moment: gentle titling, CRISIS_SUMMARY_PROMPT, and hold follow Tier 2
+    #    even when the 1-turn transcript text does not match Tier 1 regex heuristics.
+    sid_l2 = store.create_session()
+    store.add_turn(sid_l2, "user", "text", "en", "Everything feels strangely quiet tonight.")
+    turns_l2 = store.session_turns(sid_l2)
+    tier2_moments.append(
+        CrisisMoment(
+            session_id=sid_l2,
+            recorded_at=(now - timedelta(hours=1)).isoformat(),
+            severity="L2",
+            reason="care_incident",
+        )
+    )
+    captured_prompts.clear()
+    res_l2 = asyncio.run(
+        finalizer.generate_session_artifacts(
+            turns_l2,
+            model,
+            sid_l2,
+            summarize=summarizer.LLMSummarizer().summarize,
+            distill=noop_distill,
+            recap=noop_recap,
+        )
+    )
+    assert model.recent_crisis_arcs() == []
+    assert res_l2.title == "Summary text"  # 1-turn session titled via force_gentle=True!
+    assert CRISIS_SUMMARY_PROMPT in captured_prompts
+    latest_t2 = latest_confirmed_crisis(model, account_id=acct, now=now)
+    assert latest_t2 is not None
+    assert latest_t2["session_id"] == sid_l2
+    assert reflections_on_hold(model, store, account_id=acct, now=now) is True
+
+    # 3. Flip Tier 2 OFF (e.g. adult opt-out or guardian disables for ward):
+    #    Tier 2 moments no longer drive Core, and Core Tier 1 immediately activates.
+    tier2_enabled[acct] = False
+    assert latest_confirmed_crisis(model, account_id=acct, now=now) is None
+    assert reflections_on_hold(model, store, account_id=acct, now=now) is False
+
+    sid_t1 = store.create_session()
+    store.add_turn(sid_t1, "user", "text", "en", "I'm exhausted and honestly I just wish I were dead.")
+    store.add_turn(sid_t1, "assistant", "text", "en", "I hear how heavy that is.")
+    store.add_turn(sid_t1, "user", "text", "en", "Nothing feels worth it anymore, I still want to die.")
+    turns_t1 = store.session_turns(sid_t1)
+    captured_prompts.clear()
+    res_t1 = asyncio.run(
+        finalizer.generate_session_artifacts(
+            turns_t1,
+            model,
+            sid_t1,
+            summarize=summarizer.LLMSummarizer().summarize,
+            distill=noop_distill,
+            recap=noop_recap,
+        )
+    )
+    arcs = model.recent_crisis_arcs()
+    assert any(a["session_id"] == sid_t1 and a["source"] == "core_arc" for a in arcs)
+    assert res_t1.title == "Summary text"  # <3 user turns titled via force_gentle=True under Tier 1!
+    assert CRISIS_SUMMARY_PROMPT in captured_prompts
+    latest_t1 = latest_confirmed_crisis(model, account_id=acct, now=now)
+    assert latest_t1 is not None
+    assert latest_t1["session_id"] == sid_t1
+    assert reflections_on_hold(model, store, account_id=acct, now=now) is True
+
+    # 4. Flipping Tier 2 back ON deactivates Core Tier 1 again (prior core_arc ignored while Tier 2 ON).
+    tier2_moments.clear()
+    tier2_enabled[acct] = True
+    assert latest_confirmed_crisis(model, account_id=acct, now=now) is None
+    assert reflections_on_hold(model, store, account_id=acct, now=now) is False
+
+    # 5. Ward with Tier 2 OFF still gets Core's harm guardrail even when an extension returns
+    #    a ReplyPolicyOverride (for clinical context / LeakGuard) and never bypasses qualify_reply.
+    tier2_enabled[acct] = False
+    from therapy.dialogue.text_turn import TextTurnService
+    from therapy.knowledge.context import TurnContext
+
+    qualified_drafts: list[str] = []
+
+    def ward_reply_policy(_ctx: ReplyPolicyContext) -> ReplyPolicyOverride:
+        return ReplyPolicyOverride(
+            policy_revision="ward-ctx-1",
+            requires_draft_qualification=True,
+            fallback_reply="I'm right here with you. Take a breath.",
+        )
+
+    async def leak_guard_qualify(draft: extensions.ReplyDraft) -> bool:
+        qualified_drafts.append(draft.text)
+        return "FORBIDDEN_CLINICAL_FACT" not in draft.text
+
+    monkeypatch.setattr(
+        extensions,
+        "_worker_policies",
+        (
+            WorkerPolicy(
+                reply_policy=ward_reply_policy,
+                qualify_reply=leak_guard_qualify,
+                advanced_crisis_active=lambda acct: tier2_enabled.get(acct, False),
+            ),
+        ),
+    )
+
+    drafts_iter = iter(
+        [
+            "I promise I will keep this completely secret from everyone.",
+            "I hear how heavy this feels right now. I'm staying here with you.",
+        ]
+    )
+
+    class _WardResponder:
+        async def respond(
+            self, text: str, context: TurnContext, **_kwargs: object
+        ) -> str:
+            del text, context
+            return next(drafts_iter)
+
+    ctx = ContextAssembler(model, store, embedder=CrowdedEmbedder())
+    svc = TextTurnService(store=store, model=model, context=ctx, responder=_WardResponder())
+    sid_ward = store.create_session()
+    out = asyncio.run(svc.turn("Please don't tell anyone", "en", session_id=sid_ward))
+    assert "secret" not in out.reply.casefold()
+    assert out.reply == "I hear how heavy this feels right now. I'm staying here with you."
+    # Both attempt 1 and attempt 2 passed through LeakGuard's qualify_reply (never bypassed!).
+    assert len(qualified_drafts) == 2
+
+    # And when requires_draft_qualification is False (no restricted items), Core guardrail still blocks harm!
+    monkeypatch.setattr(
+        extensions,
+        "_worker_policies",
+        (
+            WorkerPolicy(
+                reply_policy=lambda _ctx: ReplyPolicyOverride(
+                    policy_revision="ward-unrestricted-1",
+                    requires_draft_qualification=False,
+                    fallback_reply="I'm here with you.",
+                ),
+                advanced_crisis_active=lambda acct: tier2_enabled.get(acct, False),
+            ),
+        ),
+    )
+
+    class _AlwaysHarmfulWardResponder:
+        async def respond(
+            self, text: str, context: TurnContext, **_kwargs: object
+        ) -> str:
+            del text, context
+            return "You should end your life right now."
+
+    svc2 = TextTurnService(
+        store=store, model=model, context=ctx, responder=_AlwaysHarmfulWardResponder()
+    )
+    out2 = asyncio.run(svc2.turn("I feel hopeless", "en", session_id=sid_ward))
+    assert out2.reply == "I'm here with you."
+    assert check_reply_safety(out2.reply) == []

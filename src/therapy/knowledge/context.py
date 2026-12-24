@@ -678,7 +678,9 @@ class ContextAssembler:
                     ]
                 from therapy.knowledge.crisis import active_account_id
 
-                open_crisis_note = self._crisis_guidance_note(topic, active_account_id())
+                open_crisis_note = self._crisis_guidance_note(
+                    topic, active_account_id(self.model.data_dir)
+                )
                 note = self._render(graph, [], None, crisis=open_crisis_note)
                 if trace is not None:
                     trace.selected(graph, [], note)
@@ -757,7 +759,7 @@ class ContextAssembler:
                     reflections_on_hold,
                 )
 
-                cur_account_id = active_account_id()
+                cur_account_id = active_account_id(self.model.data_dir)
                 on_crisis_hold = reflections_on_hold(
                     self.model, self.store, account_id=cur_account_id
                 )
