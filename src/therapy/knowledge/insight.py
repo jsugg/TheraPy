@@ -2992,7 +2992,7 @@ class InsightService:
         return self._shape(updated)
 
     def snooze(self, insight_id: str, *, days: int = 7) -> bool:
-        """Snooze queued/delivered/shown/snoozed proposal for bounded owner-selected period."""
+        """Snooze queued/delivered/shown proposal for bounded owner-selected period."""
         if not 1 <= days <= 365:
             raise ValueError("days must be between 1 and 365")
         until = (datetime.now(UTC) + timedelta(days=days)).isoformat()
@@ -3002,7 +3002,7 @@ class InsightService:
                     """
                     UPDATE pending_insights SET state = 'snoozed',
                         snoozed_until = ?, snooze_count = snooze_count + 1, updated_at = ?
-                    WHERE id = ? AND state IN ('queued','delivered','shown','snoozed')
+                    WHERE id = ? AND state IN ('queued','delivered','shown')
                     """,
                     (until, _utc_now(), insight_id),
                 )

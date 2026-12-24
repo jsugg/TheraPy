@@ -878,11 +878,11 @@ async def judge_candidate(
 ) -> bool:
     """Default longitudinal judgment step after mechanical eligibility."""
     raw_quotes = claim.get("quotes")
-    by_session: dict[str, list[str]] = {}
-    fallback_quotes: list[str] = []
+    by_session: dict[str, list[tuple[int, str]]] = {}
+    fallback_quotes: list[tuple[int, str]] = []
     seen_turns: set[tuple[str, int]] = set()
     if isinstance(raw_quotes, list):
-        for item in cast(list[object], raw_quotes):
+        for orig_idx, item in enumerate(cast(list[object], raw_quotes)):
             if isinstance(item, dict):
                 quote = cast(dict[object, object], item)
                 text = quote.get("text")
@@ -896,27 +896,30 @@ async def judge_candidate(
                         seen_turns.add(source)
                     cleaned = text.strip()[:300]
                     if sid:
-                        by_session.setdefault(sid, []).append(cleaned)
+                        by_session.setdefault(sid, []).append((orig_idx, cleaned))
                     else:
-                        fallback_quotes.append(cleaned)
+                        fallback_quotes.append((orig_idx, cleaned))
             elif isinstance(item, str) and item.strip():
-                fallback_quotes.append(item.strip()[:300])
-    # Sample at least one quote per contributing session before taking extras.
-    quote_texts: list[str] = []
+                fallback_quotes.append((orig_idx, item.strip()[:300]))
+    # Sample at least one quote per contributing session before taking extras,
+    # then restore chronological input order.
+    selected: list[tuple[int, str]] = []
     max_judge_quotes = 6
     session_queues = [list(items) for items in by_session.values()]
-    while session_queues and len(quote_texts) < max_judge_quotes:
-        next_round: list[list[str]] = []
+    while session_queues and len(selected) < max_judge_quotes:
+        next_round: list[list[tuple[int, str]]] = []
         for queue in session_queues:
-            if queue and len(quote_texts) < max_judge_quotes:
-                quote_texts.append(queue.pop(0))
+            if queue and len(selected) < max_judge_quotes:
+                selected.append(queue.pop(0))
             if queue:
                 next_round.append(queue)
         session_queues = next_round
-    for item in fallback_quotes:
-        if len(quote_texts) >= max_judge_quotes:
+    for entry in fallback_quotes:
+        if len(selected) >= max_judge_quotes:
             break
-        quote_texts.append(item)
+        selected.append(entry)
+    selected.sort(key=lambda pair: pair[0])
+    quote_texts = [text for _, text in selected]
     body = json.dumps(
         {
             "kind": claim_kind,

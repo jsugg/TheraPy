@@ -3738,7 +3738,12 @@ def _session_read(
     turns = _client_turns(stored_turns)
     account = current_account.get()
     safety_turns = safety_action_turns(account.account_id if account else DEFAULT_ACCOUNT_ID, session_id)
-    attached_reflections = _insights().attached_for_session(session_id)
+    attached_reflections: Mapping[int, Mapping[str, object]] = {}
+    if any(item["role"] == "assistant" and isinstance(item["id"], int) for item in turns):
+        from therapy.control_format import ControlFormatError
+
+        with suppress(ControlFormatError):
+            attached_reflections = _insights().attached_for_session(session_id)
     for item in turns:
         if item["role"] == "assistant" and isinstance(turn_id := item["id"], int):
             if turn_id in safety_turns:
@@ -4480,9 +4485,14 @@ def delete_edge(edge_id: int, body: GraphVersion | None = None) -> dict[str, obj
 
 @app.get("/api/graph/boundaries", dependencies=[Depends(_memory_account)])
 def boundaries() -> dict[str, object]:
-    """Return the editable `never_store` / `never_initiate` boundaries and muted themes."""
-    model = _model()
-    return {"boundaries": model.boundaries(), "muted_themes": model.muted_themes()}
+    """Return the editable `never_store` / `never_initiate` boundaries."""
+    return {"boundaries": _model().boundaries()}
+
+
+@app.get("/api/graph/never-initiate", dependencies=[Depends(_memory_account)])
+def muted_themes() -> dict[str, object]:
+    """Return per-theme 'Never bring this up again' muted reflection topics."""
+    return {"muted_themes": _model().muted_themes()}
 
 
 @app.delete(

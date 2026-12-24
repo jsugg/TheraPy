@@ -10526,6 +10526,7 @@ function renderInsights(insights) {
       item.append(label);
     }
     const controls = MemorySurface.renderReflectionControls(insight, reflectionActionHandlers({
+      claim,
       onDone: async () => { await loadWorkspace(); },
     }));
     item.appendChild(controls); root.appendChild(item);

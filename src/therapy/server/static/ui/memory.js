@@ -471,7 +471,7 @@
 
   function renderReflectionControls(reflection, options = {}) {
     const {
-      api, onDone, onDiscuss, onConfirmOpenMemory, confirmDialog,
+      api, claim, onDone, onDiscuss, onConfirmOpenMemory, confirmDialog,
     } = options;
     const bar = document.createElement("div");
     bar.className = "item-actions reflection-controls";
@@ -511,9 +511,33 @@
         await onDone?.("snooze", reflection);
       }),
       makeBtn("reflectionMakesSense", "confirm", async () => {
+        if (claim && !await approve(claim)) {
+          bar.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+          return;
+        }
+        if (!bar.isConnected) return;
         const headers = { ...accountHeaders(), "Content-Type": "application/json" };
-        const version = reflection.statement_snapshot
-          ? { expected_statement: reflection.statement_snapshot } : {};
+        const version = {};
+        if (reflection.statement_snapshot) version.expected_statement = reflection.statement_snapshot;
+        if (claim?.last_seen) version.expected_last_seen = claim.last_seen;
+        if (claim && (view?.show || view?.failed)) {
+          defer({
+            message: I18n.t("changePending"),
+            undoLabel: I18n.t("undo"),
+            duration: 5000,
+            onUndo: () => {
+              bar.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+            },
+            onExpire: async () => {
+              await api(`/api/insights/${encodeURIComponent(reflection.id)}/confirm`, {
+                method: "POST", headers, body: JSON.stringify(version),
+              });
+              await onDone?.("confirm", reflection);
+            },
+            onError: Toast.reportFailure,
+          });
+          return;
+        }
         await api(`/api/insights/${encodeURIComponent(reflection.id)}/confirm`, {
           method: "POST", headers, body: JSON.stringify(version),
         });

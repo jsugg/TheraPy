@@ -540,7 +540,14 @@ def test_review_translated_reflection_checks_original_before_save(app: AppHarnes
     page.evaluate("() => {window.TherapyAccountGate = {settled:true,accountId:'owner-7'}; I18n.setLocale('pt')}")
     _stub(app, nodes=[_claim(7, statement=_ORIGINAL)])
     app.api["/api/graph"]["pending_insights"] = [
-        {"id": "i1", "state": "queued", "claim_kind": "node", "claim_id": 7, "statement_snapshot": _ORIGINAL},
+        {
+            "id": "i1",
+            "state": "shown",
+            "delivered_at": "2026-12-23T10:00:00+00:00",
+            "claim_kind": "node",
+            "claim_id": 7,
+            "statement_snapshot": _ORIGINAL,
+        },
     ]
     app.api[_TRANSLATE] = _result("Eu restauro relógios.")
     path = "/api/insights/i1/confirm"
@@ -549,10 +556,11 @@ def test_review_translated_reflection_checks_original_before_save(app: AppHarnes
     page.on("request", lambda req: sent.append(req) if req.url.endswith(path) else None)
     page.evaluate("() => setWorkspaceVisible(true)")
     _request(app)
+    page.locator("#memory-tab-outreach").click()
     item = page.locator("#pending-insights article")
-    expect(item.locator("strong")).to_have_text("Eu restauro relógios.")
+    expect(item.locator(".reflection-text")).to_have_text("Eu restauro relógios.")
     expect(item.locator(".claim-translation")).to_be_visible()
-    item.locator(".item-actions button").first.click()
+    item.locator('.item-actions button[data-reflection-action="confirm"]').click()
     expect(page.locator(".sheet.show")).to_contain_text(_ORIGINAL)
     expect(page.locator(".sheet.show .sub")).to_contain_text("Eu restauro relógios.")
     page.locator('.sheet.show .opt[data-id="confirm"]').click()
@@ -565,7 +573,7 @@ def test_review_translated_reflection_checks_original_before_save(app: AppHarnes
         return
     if change == "language":
         page.evaluate("() => I18n.setLocale('es')")
-        expect(item.locator("strong")).to_have_text(_ORIGINAL)
+        expect(item.locator(".reflection-text")).to_have_text(_ORIGINAL)
     else:
         page.evaluate("() => document.dispatchEvent(new Event('therapy:account-changed'))")
         expect(item).to_have_count(0)

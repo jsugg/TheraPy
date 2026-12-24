@@ -74,11 +74,11 @@ def _confirm_next(client: HttpTestClient, topic: str) -> dict[str, object]:
     reflected = _agent_turn(client, topic)
     insight = reflected["insight"]
     insight_object = _json_object(insight)
-    confirmed = _agent_turn(client, "yes", session_id=str(reflected["session_id"]))
-    resolution = confirmed["resolution"]
-    resolution_object = _json_object(resolution)
-    assert resolution_object["state"] == "confirmed"
-    assert "confirmed" in str(confirmed["reply"])
+    # Spoken "yes" alone does not auto-confirm a reflection; confirmation is explicit.
+    ambiguous = _agent_turn(client, "yes", session_id=str(reflected["session_id"]))
+    assert ambiguous["resolution"] is None
+    confirm_resp = client.post(f"/api/insights/{insight_object['insight_id']}/confirm")
+    assert confirm_resp.status_code == 200, confirm_resp.text
     return insight_object
 
 

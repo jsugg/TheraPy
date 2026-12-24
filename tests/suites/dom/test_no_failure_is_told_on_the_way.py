@@ -247,7 +247,6 @@ _CLIENTS: dict[str, tuple[str, str]] = {
     "endConversation": (_OWN, "requestFailed"),
     "deferClaimMutation": (_OWN, "forgetFailed reportFailure"),
     "expandClaim": (_OWN, "requestFailed"),
-    "renderInsights": (_OWN, "reportFailure"),
     "renderBoundaries": (_OWN, "removeBoundaryDesc reportFailure"),
     "reportResearchEditFailure": (_OWN, "reportFailure researchEditBoundary researchEditFailed"),
     "openResearchEditor": (_OWN, "reportResearchEditFailure reportResearchEditFailure"),
@@ -346,6 +345,8 @@ _FAULT_TEXTS: dict[str, dict[str, tuple[str, str]]] = {
         "PUSH_STATE_KEYS": (
             _NO_FAULT, "pushStateBlocked pushStateUnavailable pushStateUnavailable pushStateUnavailable",
         ),
+        "makeBtn": (_OWN, "reportFailure"),
+        "renderReflectionControls": (_OWN, "reportFailure"),
         "bindPushSettings": (
             _OWN, "pushBlocked pushBlockedConsequence pushStateUnavailable pushStateUnavailable "
             "pushUnavailable pushUnsupportedConsequence requestFailed",

@@ -314,7 +314,7 @@ def test_four_controls_endpoints_discuss_never_raise_limits_and_greeting_marks_s
         # Queued in-app greeting row for this reflection is cleaned up.
         assert outreach.in_app_messages(consume=False) == []
 
-        bounds = cast(dict[str, object], client.get("/api/graph/boundaries").json())
+        bounds = cast(dict[str, object], client.get("/api/graph/never-initiate").json())
         muted = cast(list[dict[str, object]], bounds["muted_themes"])
         assert len(muted) == 1
         assert muted[0]["claim_id"] == node_id
