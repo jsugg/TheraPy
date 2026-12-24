@@ -1288,19 +1288,21 @@ class DataSovereignty:
                 )
             raw_table_mapping = cast(dict[object, object], raw_tables)
             archived_names = set(raw_table_mapping)
-            archive_tables = (
+            base_table_sets = (
                 (set(_V1_TABLES),) if version == 1
                 else (
                     {*_INTAKE_ARCHIVE_TABLES, EMOTION_READINGS},
                     {*_DELETION_ARCHIVE_TABLES, EMOTION_READINGS},
-                    {*TABLES, EMOTION_READINGS},
                 ) if version == READINGS_EXPORT_VERSION
                 else (
                     set(_OUTBOX_ARCHIVE_TABLES),
                     set(_INTAKE_ARCHIVE_TABLES),
                     set(_DELETION_ARCHIVE_TABLES),
-                    set(TABLES),
                 )
+            )
+            archive_tables = (
+                *base_table_sets,
+                *({*table_set, "crisis_arcs"} for table_set in base_table_sets),
             )
             if archived_names not in archive_tables:
                 raise _SnapshotRejection(
