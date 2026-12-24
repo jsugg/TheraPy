@@ -7085,6 +7085,7 @@ class PersistedVoiceTurn:
     emotion_recording: EmotionRecording | None = None
     emotion_anchor: EmotionAnchor | None = None
     presentation_seq: int | None = None
+    reflection: dict[str, object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -14554,6 +14555,8 @@ class BotTextRelay(FrameProcessor):
         }
         if stream.safety_action:
             message["safety_action"] = True
+        if persisted.reflection is not None:
+            message["reflection"] = persisted.reflection
         if stream.stream is not None and stream.stream.stream_id:
             message["stream_id"] = stream.stream.stream_id
         if persisted.reply_to_voice_turn_ids:
@@ -15110,6 +15113,8 @@ class BotTextRelay(FrameProcessor):
                     message["retry_user_turn_id"] = persisted.retry_user_turn_id
                 if persisted.reply_to_voice_turn_ids:
                     message["reply_to_voice_turn_ids"] = list(persisted.reply_to_voice_turn_ids)
+                if persisted.reflection is not None:
+                    message["reflection"] = persisted.reflection
                 self._answer_handed_on()
             intake_deadline_turn = frame.metadata.get("therapy.intake_deadline_turn_id")
             if isinstance(intake_deadline_turn, str):
@@ -22281,7 +22286,7 @@ async def run_bot(
 
     def _settle_pending_insight(
         explicit: int | None, boundary_ids: Sequence[str], turn_id: int, canonical_text: str
-    ) -> None:
+    ) -> dict[str, object] | None:
         """The insight or resolution the reply's recall offered is settled by the reply
         that won its turn. Under `session_write_lock`, on a store thread."""
         pending_insight_entry = (
@@ -22295,7 +22300,7 @@ async def run_bot(
             pending_insight_entry = pending_opening_insight.pop()
         active_assembler = assembler_ref()
         if pending_insight_entry is None or active_assembler is None:
-            return
+            return None
         recall_gen, pending_insight, pending_resolution = pending_insight_entry
         if pending_resolution is not None:
             res_state = pending_resolution["state"]
@@ -22313,17 +22318,32 @@ async def run_bot(
                 pending_insight,
                 embedder=active_assembler.embedder,
             ):
-                active_assembler.insights.commit_delivery(
+                if active_assembler.insights.commit_delivery(
                     pending_insight["insight_id"],
                     pending_insight["delivery_token"],
                     session_id,
                     require_stored_session=True,
                     expected_generation=recall_gen,
                     delivery_turn_id=turn_id,
-                )
+                ):
+                    attached = active_assembler.insights.get_for_turn(session_id, turn_id)
+                    if attached is not None:
+                        return {
+                            "id": attached["id"],
+                            "claim_kind": attached["claim_kind"],
+                            "claim_id": attached["claim_id"],
+                            "state": attached["state"],
+                            "statement_snapshot": attached["statement_snapshot"],
+                            "rendered_text": attached.get("rendered_text") or attached["statement_snapshot"],
+                            "quotes": attached.get("quotes") or [],
+                            "snoozed_until": attached.get("snoozed_until"),
+                            "delivered_at": attached.get("delivered_at"),
+                            "priority_kind": attached.get("priority_kind", "struggle"),
+                        }
             elif pending_insight["insight_id"].startswith("__unsynced__:"):
                 with expected_insight_generation(recall_gen):
                     active_assembler.insights.sync_proposals()
+        return None
 
     def _stream_target(start: LLMFullResponseStartFrame | None) -> ReplyStreamTarget | None:
         """What a reply may stream as: the recordings its own request claimed, under one
@@ -22387,8 +22407,9 @@ async def run_bot(
         boundary_ids = promoted.client_turn_ids
         if promoted.inserted and boundary_ids:
             _note_reply_committed(boundary_ids, turn_id)
+        attached_reflection: dict[str, object] | None = None
         if promoted.inserted:
-            _settle_pending_insight(
+            attached_reflection = _settle_pending_insight(
                 promoted.answers_turn_id, boundary_ids, turn_id, promoted.text
             )
         replies_in_context.on_its_way(turn_id)
@@ -22444,6 +22465,7 @@ async def run_bot(
             client_turn_id=boundary_ids[0] if len(boundary_ids) == 1 else None,
             reply_to_voice_turn_ids=boundary_ids,
             presentation_seq=promoted.presentation_seq,
+            reflection=attached_reflection,
         )
 
     def _credit_streamed_barge_in(
@@ -22705,8 +22727,9 @@ async def run_bot(
                 canonical_text = write.text
                 canonical_language = write.language
                 resolved_modality = write.modality
+            attached_reflection: dict[str, object] | None = None
             if write is None or (write.inserted and write.verdict == "won"):
-                _settle_pending_insight(explicit, boundary_ids, turn_id, canonical_text)
+                attached_reflection = _settle_pending_insight(explicit, boundary_ids, turn_id, canonical_text)
             if revoicing and replies_in_context.holds(turn_id):
                 # Its words are already in the context: voiced again, they add none.
                 canonical_replies_in_context.add(turn_id)
@@ -22774,6 +22797,7 @@ async def run_bot(
                 else None
             ),
             synthesis_id=synthesis_id,
+            reflection=attached_reflection,
         )
 
     def record_assistant_audio(

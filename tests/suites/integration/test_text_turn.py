@@ -795,8 +795,8 @@ def test_http_recall_stays_read_only_across_timeout_cancel_and_restore(
         responder=_RestoreOnConfirmResponder(),
     )
     with pytest.raises(StaleTranscriptGenerationError):
-        asyncio.run(service3_confirm.turn("Yes", "en", session_id=session3))
+        asyncio.run(service3_confirm.turn("Not now", "en", session_id=session3))
     reopened_node = data3.model.get_node(claim3)
     assert reopened_node is not None
     assert reopened_node["status"] == "proposed"
-    assert insights3.list()[0]["state"] == "delivered"
+    assert insights3.list()[0]["state"] == "shown"

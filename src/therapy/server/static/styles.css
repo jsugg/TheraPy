@@ -1293,6 +1293,65 @@ html[data-voice-debug="true"] .voice-status-dots { display: none; }
 }
 .filter-chip.active-type .icon { width: 0.85rem; height: 0.85rem; }
 
+.chat-reflection-strip {
+  margin: 0.35rem 0 0.75rem;
+  max-width: 100%;
+}
+
+.reflection-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-top: 0.6rem;
+  max-width: 100%;
+}
+
+.reflection-btn {
+  min-height: 44px;
+  padding: 0.45rem 0.8rem;
+  border-radius: 999px;
+  border: 1px solid var(--field-edge);
+  background: var(--ink-200);
+  color: var(--text-hi);
+  font-size: 0.88rem;
+  line-height: 1.25;
+  white-space: normal;
+  text-align: left;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.reflection-btn.confirm {
+  background: var(--positive);
+  color: var(--positive-ink);
+  border-color: transparent;
+}
+
+.reflection-btn.danger {
+  background: transparent;
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+.reflection-text {
+  margin: 0.35rem 0;
+  color: var(--text-hi);
+  white-space: pre-line;
+  line-height: 1.5;
+}
+
+.reflection-status {
+  margin: 0 0 0.25rem;
+  color: var(--text-mid);
+  font-size: 0.82rem;
+}
+
+.muted-themes-heading {
+  margin: 0.85rem 0 0.35rem;
+  color: var(--text-mid);
+  font-size: 0.88rem;
+}
+
 .lang-divider {
   align-self: center;
   margin: 0.55rem 0 0.35rem;

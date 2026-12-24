@@ -556,7 +556,7 @@ def test_r3_consent_polarity_paraphrase_and_intervening_turn_contracts(
         return state, node["status"]
 
     actual = asyncio.run(run())
-    assert actual == (("delivered", "confirmed") if surfaced else ("queued", "proposed"))
+    assert actual == (("shown", "proposed") if surfaced else ("queued", "proposed"))
 
 
 def test_r3_stale_consent_dismissal_sync_purge_and_private_topics(
@@ -1522,12 +1522,13 @@ def test_r6_legacy_adjacency_handoff_private_location_and_forced_import(
         if intervening:
             store_l.add_turn(sid_l, "user", "text", "en", "Can we change the subject?")
             # Pre-persistence check must also reject intervening user turn.
-            assert svc_l.resolve_conversational(sid_l, "Yes") is None
-        store_l.add_turn(sid_l, "user", "text", "en", "Yes")
-        svc_l.resolve_conversational(sid_l, "Yes")
+            assert svc_l.resolve_conversational(sid_l, "Not now") is None
+        store_l.add_turn(sid_l, "user", "text", "en", "Not now")
+        svc_l.resolve_conversational(sid_l, "Not now")
         node_l = model_l.get_node(claim_l)
         assert node_l is not None
-        assert node_l["status"] == ("proposed" if intervening else "confirmed")
+        assert node_l["status"] == "proposed"
+        assert svc_l.list()[0]["state"] == ("shown" if intervening else "snoozed")
 
     # 2. Direct HTTP dispatch drops recalled memory when owner purges during get_conversation_style().
     dd = tmp_path / "direct_style_purge"
@@ -4245,7 +4246,7 @@ def test_r16_approval_token_stale_html_regions_roles_and_cleanup_contracts(
                 return state, str(node_after["status"])
 
             actual = asyncio.run(_run_role())
-            expected = ("queued", "proposed") if swapped else ("delivered", "confirmed")
+            expected = ("queued", "proposed") if swapped else ("shown", "proposed")
             assert actual == expected, (idx, lang, swapped, actual)
 
     # 7. Background cancellation cleanup retries past transient SQLite lock contention.
@@ -4585,7 +4586,7 @@ def test_r17_restore_v3_html_form_hidden_roles_edited_token_and_admission_retry(
                 return state, str(node_after["status"])
 
             actual = asyncio.run(_run_role())
-            expected = ("queued", "proposed") if swapped else ("delivered", "confirmed")
+            expected = ("queued", "proposed") if swapped else ("shown", "proposed")
             assert actual == expected, (idx, lang, swapped, actual)
 
     # 5, 6, 8, 9. R15 totals-only claim deletion rejected; edited statement invalidates
@@ -4927,7 +4928,7 @@ def test_r18_backup_roundtrip_placeholders_multiword_names_v5_ocr_shutdown_and_t
                     return st, str(node_after["status"])
 
                 actual = asyncio.run(_run_full())
-                expected = ("queued", "proposed") if swapped else ("delivered", "confirmed")
+                expected = ("queued", "proposed") if swapped else ("shown", "proposed")
                 assert actual == expected, (lang, framed, swapped, actual)
 
     # 4. P2 #4: Offline v5 PNG OCR cache stays readable without 503; v1 incomplete still returns 503.
@@ -5469,7 +5470,7 @@ def test_r19_inherited_heading_html_visibility_refresh_multipart_names_shutdown_
                 return st, str(node_after["status"])
 
             actual = asyncio.run(_run_mp())
-            expected = ("delivered", "confirmed") if aligned else ("queued", "proposed")
+            expected = ("shown", "proposed") if aligned else ("queued", "proposed")
             assert actual == expected, (idx, lang, aligned, actual)
 
     # 5. P2 #5 + no-fallback mutation guard:
@@ -6069,7 +6070,7 @@ def test_r20_html_visibility_stable_anchors_legacy_restore_apostrophes_and_provi
                 return st, str(node_after["status"])
 
             actual = asyncio.run(_run_typo())
-            expected = ("delivered", "confirmed") if aligned else ("queued", "proposed")
+            expected = ("shown", "proposed") if aligned else ("queued", "proposed")
             assert actual == expected, (lang, aligned, actual)
 
     # 5. P2 #7: Provider error + SQLite lock exceeding release timeout retries release
@@ -6483,7 +6484,7 @@ def test_r21_css_cascade_rcdata_anchor_uniqueness_unicode_names_and_cancel_relea
                 return st, str(node_after["status"])
 
             actual_u = asyncio.run(_run_uni())
-            expected_u = ("delivered", "confirmed") if aligned_u else ("queued", "proposed")
+            expected_u = ("shown", "proposed") if aligned_u else ("queued", "proposed")
             assert actual_u == expected_u, (idx_u, lang_u, aligned_u, actual_u)
 
     # 5. P2 #6: Cancelling while ordinary lease release is blocked on SQLite still
@@ -6930,7 +6931,7 @@ def test_r22_single_parse_css_cascade_three_gen_anchors_unicode_names_and_handof
                 node = owner.model.get_node(node_id)
                 assert node is not None
                 assert (queue.list()[0]["state"], node["status"]) == (
-                    ("confirmed", "confirmed") if aligned else ("queued", "proposed")
+                    ("shown", "proposed") if aligned else ("queued", "proposed")
                 ), reply_text
 
     exiting = Event()
@@ -7361,6 +7362,8 @@ def test_r24_layered_responsive_erasure_document_tokens_alignment_and_accented_n
         def surfaced(*_args: object, **_kwargs: object) -> bool:
             return True
 
+        snooze_cmd = {"en": "Not now", "es": "Ahora no", "pt": "Agora não"}.get(language, "Not now")
+
         async def talk() -> None:
             if receipt:
                 # An R23 build accepted these replies and recorded a delivery receipt.
@@ -7368,7 +7371,7 @@ def test_r24_layered_responsive_erasure_document_tokens_alignment_and_accented_n
                     await service.turn(topic, language, session_id=session)
             else:
                 await service.turn(topic, language, session_id=session)
-            await service.turn(yes, language, session_id=session)
+            await service.turn(snooze_cmd, language, session_id=session)
 
         asyncio.run(talk())
         node = person.model.get_node(node_id)
@@ -7382,16 +7385,15 @@ def test_r24_layered_responsive_erasure_document_tokens_alignment_and_accented_n
             reversed_reply = f"{frame}{pattern.format(two, one)}. {question}"
             base = tmp_path / f"names-{index}-{pair_index}"
             assert conversation(base / "aligned", claim, topic, aligned, language, yes, receipt=False) == (
-                "confirmed", "confirmed"
+                "snoozed", "proposed"
             )
             assert conversation(base / "reversed", claim, topic, reversed_reply, language, yes, receipt=False) == (
                 "queued", "proposed"
             )
             outstanding = conversation(base / "receipt", claim, topic, reversed_reply, language, yes, receipt=True)
-            assert outstanding[1] == "proposed", outstanding
-            assert outstanding[0] != "confirmed", outstanding
+            assert outstanding == ("shown", "proposed"), outstanding
             assert conversation(base / "receipt-aligned", claim, topic, aligned, language, yes, receipt=True) == (
-                "confirmed", "confirmed"
+                "snoozed", "proposed"
             )
 
 
@@ -7990,13 +7992,15 @@ def test_r25_accent_distinguished_people_never_confirm_each_other(tmp_path: Path
         def surfaced(*_args: object, **_kwargs: object) -> bool:
             return True
 
+        snooze_cmd = {"en": "Not now", "es": "Ahora no", "pt": "Agora não"}.get(language, "Not now")
+
         async def talk() -> None:
             if receipt:
                 with patch.object(text_turn, "reflection_surfaced_in_reply", surfaced):
                     await service.turn(topic, language, session_id=session)
             else:
                 await service.turn(topic, language, session_id=session)
-            await service.turn(yes, language, session_id=session)
+            await service.turn(snooze_cmd, language, session_id=session)
 
         asyncio.run(talk())
         node = person.model.get_node(node_id)
@@ -8010,16 +8014,15 @@ def test_r25_accent_distinguished_people_never_confirm_each_other(tmp_path: Path
             reversed_reply = f"{frame}{pattern.format(two, one)}. {question}"
             base = tmp_path / f"r25-names-{index}-{pair_index}"
             assert conversation(base / "aligned", claim, topic, aligned, language, yes, receipt=False) == (
-                "confirmed", "confirmed"
+                "snoozed", "proposed"
             ), (language, one)
             assert conversation(base / "reversed", claim, topic, reversed_reply, language, yes, receipt=False) == (
                 "queued", "proposed"
             ), (language, one)
             outstanding = conversation(base / "receipt", claim, topic, reversed_reply, language, yes, receipt=True)
-            assert outstanding[1] == "proposed", (language, one, outstanding)
-            assert outstanding[0] != "confirmed", (language, one, outstanding)
+            assert outstanding == ("shown", "proposed"), (language, one, outstanding)
             assert conversation(base / "receipt-aligned", claim, topic, aligned, language, yes, receipt=True) == (
-                "confirmed", "confirmed"
+                "snoozed", "proposed"
             ), (language, one)
 
 

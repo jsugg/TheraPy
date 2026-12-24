@@ -1371,22 +1371,25 @@ def test_a_pending_reflection_confirms_in_the_affirmative_colour(
         {
             "id": "i1",
             "statement_snapshot": "You have been sleeping badly this week.",
+            "rendered_text": 'Last week you said "I barely slept."',
             "claim_kind": "node",
-            "state": "queued",
+            "state": "shown",
+            "delivered_at": "2026-12-23T10:00:00+00:00",
         }
     ]
     app.api["/api/graph"] = graph
     page = app.page
     page.set_viewport_size({"width": 360, "height": 800})
     page.evaluate("() => setWorkspaceVisible(true)")
-    page.wait_for_selector("#pending-insights .item-actions button")
+    page.locator("#memory-tab-outreach").click()
+    page.wait_for_selector("#pending-insights .item-actions button.confirm")
     found = page.evaluate(
-        """() => { const b = document.querySelector('#pending-insights .item-actions button');
+        """() => { const b = document.querySelector('#pending-insights .item-actions button.confirm');
           const card = b.closest('.model-item').getBoundingClientRect();
           return [getComputedStyle(b).backgroundColor, b.getBoundingClientRect().width, card.width]; }"""
     )
     assert found[0] == "rgb(95, 178, 131)", f"Confirm spends the accent: {found}"
-    assert found[1] < found[2] * 0.6, f"Confirm stretches across its card: {found}"
+    assert found[1] < found[2] * 0.85, f"Confirm stretches across its card: {found}"
 
 
 def test_an_empty_lock_message_leaves_the_screen_centred(static_page: Page) -> None:

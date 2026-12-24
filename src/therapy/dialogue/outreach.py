@@ -1130,15 +1130,23 @@ class ProactivityService:
         job: OutreachJob,
         now: datetime,
         readings: list[ReadingSuggestion],
-    ) -> tuple[dict[str, str], list[ReadingSuggestion]]:
+    ) -> tuple[dict[str, str], list[ReadingSuggestion], set[str]]:
         """Read permissions and content from the same snapshot as the local write or push admission."""
+        from therapy.knowledge.reflection_writer import (
+            ReflectionPayload,
+            is_positive_reflection,
+            render_reflection,
+        )
+
         blocked = self._authorized_topic(connection, job, now)
         if blocked is None:
-            return {}, []
+            return {}, [], set()
         topic = job["topic"]
         rows = connection.execute(
             """
-            SELECT p.id, p.statement_snapshot, src.statement AS src, dst.statement AS dst
+            SELECT p.id, p.statement_snapshot, p.note_payload_json, p.claim_kind,
+                   n.type AS node_type, e.type AS edge_type,
+                   src.statement AS src, dst.statement AS dst
             FROM pending_insights p
             LEFT JOIN nodes n ON p.claim_kind = 'node' AND n.id = p.claim_id
             LEFT JOIN edges e ON p.claim_kind = 'edge' AND e.id = p.claim_id
@@ -1162,14 +1170,48 @@ class ProactivityService:
             ORDER BY p.proposed_at, p.id
             """,
             {"now": _iso(now)},
-        )
+        ).fetchall()
+
+        def _row_priority(row: sqlite3.Row) -> int:
+            raw_payload = row["note_payload_json"]
+            if isinstance(raw_payload, str) and raw_payload.strip():
+                try:
+                    loaded = cast(object, json.loads(raw_payload))
+                    if isinstance(loaded, dict) and cast(dict[str, object], loaded).get("priority_kind") == "positive":
+                        return 0
+                except json.JSONDecodeError:
+                    pass
+            if row["claim_kind"] == "node" and is_positive_reflection(str(row["node_type"] or "")):
+                return 0
+            if row["claim_kind"] == "edge" and is_positive_reflection("", str(row["edge_type"] or "")):
+                return 0
+            return 1
+
+        ordered_rows = sorted(rows, key=_row_priority)
         statements: dict[str, str] = {}
-        for row in rows:
-            if any(_matches(text, blocked) for text in row[1:] if text):
+        rendered_ids: set[str] = set()
+        for row in ordered_rows:
+            check_texts = [row["statement_snapshot"], row["src"], row["dst"]]
+            if any(_matches(str(text), blocked) for text in check_texts if text):
                 continue
-            if topic and not boundary_matches(topic, row["statement_snapshot"]):
+            if topic and not boundary_matches(topic, str(row["statement_snapshot"])):
                 continue
-            statements[row["id"]] = row["statement_snapshot"]
+            raw_payload = row["note_payload_json"]
+            rendered: str | None = None
+            if isinstance(raw_payload, str) and raw_payload.strip():
+                try:
+                    loaded = json.loads(raw_payload)
+                    if isinstance(loaded, dict):
+                        rendered = render_reflection(cast(ReflectionPayload, loaded), now=now)
+                except json.JSONDecodeError:
+                    rendered = None
+            if rendered:
+                if _matches(rendered, blocked):
+                    continue
+                statements[str(row["id"])] = rendered
+                rendered_ids.add(str(row["id"]))
+            else:
+                statements[str(row["id"])] = str(row["statement_snapshot"])
             if topic or len(statements) == 5:
                 break
         current = (
@@ -1189,7 +1231,7 @@ class ProactivityService:
             if readings and not topic
             else []
         )
-        return statements, current
+        return statements, current, rendered_ids
 
     def _subscriptions(self) -> list[tuple[str, dict[str, object]]]:
         with self._connect() as connection:
@@ -1293,11 +1335,32 @@ class ProactivityService:
                     or _quiet(settings, now)[0]
                 ):
                     return False
-                statements, current = self._live_content(
+                statements, current, _ = self._live_content(
                     connection, job, now, readings or []
                 )
                 if digest is not None:
-                    return bool(current or statements.items() & digest.items())
+                    if current or statements.items() & digest.items():
+                        return True
+                    # A digest that just marked its reflections `shown` still passes if
+                    # any of those reflections remain live (not deleted/muted/rejected).
+                    for insight_id in digest:
+                        row = connection.execute(
+                            """
+                            SELECT p.claim_kind, p.claim_id, n.status AS n_status, n.never_initiate AS n_ni,
+                                   e.status AS e_status
+                            FROM pending_insights p
+                            LEFT JOIN nodes n ON p.claim_kind = 'node' AND n.id = p.claim_id
+                            LEFT JOIN edges e ON p.claim_kind = 'edge' AND e.id = p.claim_id
+                            WHERE p.id = ? AND p.state = 'shown'
+                            """,
+                            (insight_id,),
+                        ).fetchone()
+                        if row is not None and (
+                            (row["claim_kind"] == "node" and row["n_status"] == "proposed" and not row["n_ni"])
+                            or (row["claim_kind"] == "edge" and row["e_status"] == "proposed")
+                        ):
+                            return True
+                    return False
                 return bool(statements)
 
         return self._deliver_to_devices(digest_payload(job["id"]), admitted=admitted)
@@ -1407,15 +1470,19 @@ class ProactivityService:
 
     @staticmethod
     def _local_message(
-        connection: sqlite3.Connection, job: OutreachJob, message: str
+        connection: sqlite3.Connection,
+        job: OutreachJob,
+        message: str,
+        *,
+        insight_id: str | None = None,
     ) -> None:
         connection.execute(
             """
             INSERT OR IGNORE INTO in_app_messages (
-                id, job_id, channel, message, state, created_at
-            ) VALUES (?, ?, ?, ?, 'queued', ?)
+                id, job_id, channel, message, state, created_at, insight_id
+            ) VALUES (?, ?, ?, ?, 'queued', ?, ?)
             """,
-            (uuid4().hex, job["id"], job["channel"], message, _iso(_utc_now())),
+            (uuid4().hex, job["id"], job["channel"], message, _iso(_utc_now()), insight_id),
         )
 
     @staticmethod
@@ -1425,6 +1492,8 @@ class ProactivityService:
         statements: list[str],
         now: datetime,
         readings: list[ReadingSuggestion],
+        *,
+        insight_ids: tuple[str, ...] | list[str] = (),
     ) -> None:
         period_end = now.date()
         period = str(job["payload"].get("period", ""))
@@ -1441,8 +1510,8 @@ class ProactivityService:
         connection.execute(
             """
             INSERT OR IGNORE INTO digests (
-                id, job_id, period_start, period_end, content, state, created_at
-            ) VALUES (?, ?, ?, ?, ?, 'unread', ?)
+                id, job_id, period_start, period_end, content, state, created_at, insight_ids_json
+            ) VALUES (?, ?, ?, ?, ?, 'unread', ?, ?)
             """,
             (
                 uuid4().hex,
@@ -1451,6 +1520,7 @@ class ProactivityService:
                 period_end.isoformat(),
                 content,
                 _iso(now),
+                json.dumps(list(insight_ids), separators=(",", ":")) if insight_ids else None,
             ),
         )
 
@@ -1477,7 +1547,9 @@ class ProactivityService:
                 self._send_check_in(job, now, reached)
             return {"in_app": 1, "push_subscriptions": len(reached), "devices": reached}
 
-        InsightService(self.model).sync_proposals()
+        insight_service = InsightService(self.model)
+        insight_service.sync_proposals()
+        insight_service.ensure_reflection_payloads()
         if job["channel"] == PUSH:
             sent = self._send_push(job, now)
             return (
@@ -1503,18 +1575,55 @@ class ProactivityService:
                 )
         with self._connect() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
-            statements, readings = self._live_content(connection, job, now, readings)
+            statements, readings, rendered_ids = self._live_content(connection, job, now, readings)
             if not statements and not readings:
                 return {"suppressed": "nothing_due"}
             if job["channel"] == GREETING:
+                first_id, first_text = next(iter(statements.items()))
+                is_rendered = first_id in rendered_ids
                 self._local_message(
                     connection,
                     job,
-                    f"{_GREETING_LEAD}{next(iter(statements.values()))}",
+                    first_text if is_rendered else f"{_GREETING_LEAD}{first_text}",
+                    insight_id=first_id,
                 )
+                if is_rendered:
+                    stamp = _iso(now)
+                    connection.execute(
+                        """
+                        UPDATE pending_insights
+                        SET state = 'shown',
+                            delivered_at = COALESCE(delivered_at, ?),
+                            snoozed_until = NULL,
+                            updated_at = ?
+                        WHERE id = ? AND state IN ('queued', 'delivered', 'snoozed')
+                        """,
+                        (stamp, stamp, first_id),
+                    )
                 return {"in_app": 1}
 
-            self._digest(connection, job, list(statements.values()), now, readings)
+            self._digest(
+                connection,
+                job,
+                list(statements.values()),
+                now,
+                readings,
+                insight_ids=list(statements.keys()),
+            )
+            shown_ids = [iid for iid in statements if iid in rendered_ids]
+            if shown_ids:
+                stamp = _iso(now)
+                connection.executemany(
+                    """
+                    UPDATE pending_insights
+                    SET state = 'shown',
+                        delivered_at = COALESCE(delivered_at, ?),
+                        snoozed_until = NULL,
+                        updated_at = ?
+                    WHERE id = ? AND state IN ('queued', 'delivered', 'snoozed')
+                    """,
+                    [(stamp, stamp, iid) for iid in shown_ids],
+                )
             self._local_message(
                 connection,
                 job,
@@ -1784,12 +1893,21 @@ class ProactivityService:
         `consume` serves pages opened before `mark_seen` existed. They ask for it
         while the messages may still be off screen, so it never counts as an open.
         """
+        from therapy.knowledge.reflection_writer import (
+            ReflectionPayload,
+            render_reflection,
+        )
+
+        now_dt = _utc_now()
         with self._connect() as connection:
             with connection:
                 rows = connection.execute(
                     """
-                    SELECT m.*, j.topic, j.result_json
-                    FROM in_app_messages m JOIN proactivity_jobs j ON j.id = m.job_id
+                    SELECT m.*, j.topic, j.result_json,
+                           p.claim_kind, p.claim_id, p.note_payload_json, p.state AS insight_state
+                    FROM in_app_messages m
+                    JOIN proactivity_jobs j ON j.id = m.job_id
+                    LEFT JOIN pending_insights p ON p.id = m.insight_id
                     ORDER BY m.created_at, m.rowid
                     """
                 ).fetchall()
@@ -1798,7 +1916,22 @@ class ProactivityService:
                     item = dict(row)
                     about = _about(item.pop("topic"))
                     result = item.pop("result_json")
+                    raw_payload = item.pop("note_payload_json", None)
+                    claim_kind = item.pop("claim_kind", None)
+                    claim_id = item.pop("claim_id", None)
+                    insight_state = item.pop("insight_state", None)
                     text = str(item["message"])
+                    quotes: list[str] = []
+                    if isinstance(raw_payload, str) and raw_payload.strip():
+                        try:
+                            loaded = json.loads(raw_payload)
+                            if isinstance(loaded, dict):
+                                payload = cast(ReflectionPayload, loaded)
+                                text = render_reflection(payload, now=now_dt)
+                                item["message"] = text
+                                quotes = [str(q["text"]) for q in payload.get("quotes", []) if q.get("text")]
+                        except json.JSONDecodeError:
+                            pass
                     item["about"] = about
                     item["notified"] = _notified(json.loads(result) if result else None)
                     item["statement"] = (
@@ -1806,6 +1939,12 @@ class ProactivityService:
                         if item["channel"] == GREETING
                         else None
                     )
+                    if item.get("insight_id"):
+                        item["rendered_text"] = text
+                        item["claim_kind"] = claim_kind
+                        item["claim_id"] = claim_id
+                        item["quotes"] = quotes
+                        item["insight_state"] = insight_state
                     key = (str(item["channel"]), (about or "").casefold())
                     newest.pop(key, None)
                     newest[key] = item

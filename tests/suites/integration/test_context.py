@@ -245,10 +245,16 @@ def test_semantic_adjacency_delivers_insight_then_confirmation_refreshes_graph(
     assert proposed["insight"] is not None
     proposed_note = proposed["note"]
     assert proposed_note is not None
-    assert "Does that feel accurate" in proposed_note
+    assert "Skips lunch when work is busy." in proposed_note
 
-    confirmed = assembler.assemble("Sim", "current")
-    assert confirmed["insight"] is None
+    # Spoken/typed "Sim" does not auto-confirm; explicit button/API confirm refreshes graph.
+    untouched = assembler.assemble("Sim", "current")
+    assert untouched["insight"] is None
+    assert untouched["resolution"] is None
+    node = model.get_node(node_id)
+    assert node is not None
+    assert node["status"] == "proposed"
+    assert assembler.insights.resolve(proposed["insight"]["insight_id"], "confirmed") is not None
     node = model.get_node(node_id)
     assert node is not None
     assert node["status"] == "confirmed"
@@ -457,11 +463,11 @@ def test_budget_clipping_preserves_insight_resolution_and_never_initiate_notice(
     note1 = turn1["note"]
     assert note1 is not None
     assert len(note1) <= 160 * 4
-    assert "# Adjacent reflection to raise once" in note1
+    assert "# Adjacent reflection to weave naturally once" in note1
     assert "Skips lunch when work is busy." in note1
     assert "Never initiate protected topics" in note1
 
-    turn2 = assembler.assemble("Sim", "budget-session")
+    turn2 = assembler.assemble("Agora não", "budget-session")
     assert turn2["resolution"] is not None
     note2 = turn2["note"]
     assert note2 is not None

@@ -40,11 +40,11 @@ def test_a_deleted_delivery_is_not_repeated_and_can_still_be_resolved_in_the_inb
     assert store.delete_session(deleted)
 
     [after] = service.list()
-    assert after["state"] == "delivered"
+    assert after["state"] == "shown"
     assert after["delivery_session_id"] is None
     assert after["delivery_token"] == before["delivery_token"]
     assert after["delivered_at"] == before["delivered_at"]
-    assert service.resolve_conversational(deleted, "yes") is None
+    assert service.resolve_conversational(deleted, "not now") is None
     assert service.next_for_topic("lunch", surviving) is None
     claim = model.get_node(claim_id)
     assert claim is not None
@@ -52,10 +52,10 @@ def test_a_deleted_delivery_is_not_repeated_and_can_still_be_resolved_in_the_inb
     assert claim["n_auditable_sessions"] == 1
     if action == "confirm":
         assert service.resolve(after["id"], "confirmed") is None
-        expected = "delivered"
+        expected = "shown"
     elif action == "reject":
         assert service.resolve(after["id"], "rejected") is None
-        expected = "delivered"
+        expected = "shown"
     elif action == "snooze":
         assert service.snooze(after["id"])
         expected = "snoozed"

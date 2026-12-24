@@ -13,6 +13,7 @@
   window.MemorySurface = Object.freeze({
     init, select, setClaims, statement, clearTranslations, bindPushSettings, bindCheckIns, digestText,
     decorate, appendQuote, counts, approve, accountHeaders, defer, current,
+    renderReflectionControls, formatReflectionStatus,
   });
 
   I18n.extend({
@@ -49,6 +50,21 @@
       checkInsKept_one: "{count} message stayed in the app and was not sent to any device.",
       checkInsKept_other: "{count} messages stayed in the app and were not sent to any device.",
       digestHeading: "Reflection digest", digestReading: "Suggested reading",
+      reflectionNotNow: "Not now",
+      reflectionMakesSense: "Yeah, makes sense",
+      reflectionDiscuss: "Not sure, let's talk about it",
+      reflectionNeverRaise: "Never bring this up again",
+      neverRaiseTitle: "Never bring this up again?",
+      neverRaiseDesc: "This goes on your list of topics the companion never raises first. You can still bring it up yourself, and you can take it off the list in Limits any time.",
+      neverRaiseConfirm: "Never bring this up",
+      reflectionSnoozedToast: "Okay. It'll be under Reflections whenever you want it.",
+      reflectionConfirmedToast: "Good to know. I'll keep it in mind.",
+      reflectionSeeHowNoted: "See how I noted it",
+      reflectionSnoozedUntil: "Snoozed until {date}",
+      reflectionOfferedWhen: "Offered {when}",
+      reflectionOffered: "Offered",
+      mutedThemeEntry: "Never raise first: {quotes}",
+      mutedThemesHeading: "Muted reflection topics",
     },
     pt: {
       observationCount_one: "{count} observação", observationCount_other: "{count} observações",
@@ -83,6 +99,21 @@
       checkInsKept_one: "{count} mensagem ficou só no app e não foi enviada a nenhum aparelho.",
       checkInsKept_other: "{count} mensagens ficaram só no app e não foram enviadas a nenhum aparelho.",
       digestHeading: "Resumo das reflexões", digestReading: "Sugestões de leitura",
+      reflectionNotNow: "Agora não",
+      reflectionMakesSense: "Sim, faz sentido",
+      reflectionDiscuss: "Não tenho certeza, vamos conversar",
+      reflectionNeverRaise: "Nunca mais toque nesse assunto",
+      neverRaiseTitle: "Nunca mais tocar nesse assunto?",
+      neverRaiseDesc: "Este tema entra na sua lista de tópicos que o companheiro nunca puxa primeiro. Você ainda pode trazê-lo quando quiser e remover da lista em Limites a qualquer momento.",
+      neverRaiseConfirm: "Nunca mais tocar nisso",
+      reflectionSnoozedToast: "Tudo bem. Vai ficar em Reflexões quando você quiser.",
+      reflectionConfirmedToast: "Bom saber. Vou manter isso em mente.",
+      reflectionSeeHowNoted: "Ver como anotei",
+      reflectionSnoozedUntil: "Adiado até {date}",
+      reflectionOfferedWhen: "Mostrada {when}",
+      reflectionOffered: "Mostrada",
+      mutedThemeEntry: "Nunca puxar primeiro: {quotes}",
+      mutedThemesHeading: "Temas silenciados",
     },
     es: {
       observationCount_one: "{count} observación", observationCount_other: "{count} observaciones",
@@ -117,6 +148,21 @@
       checkInsKept_one: "{count} mensaje se quedó en la app y no se envió a ningún dispositivo.",
       checkInsKept_other: "{count} mensajes se quedaron en la app y no se enviaron a ningún dispositivo.",
       digestHeading: "Resumen de reflexiones", digestReading: "Lecturas sugeridas",
+      reflectionNotNow: "Ahora no",
+      reflectionMakesSense: "Sí, tiene sentido",
+      reflectionDiscuss: "No estoy seguro, hablemos de esto",
+      reflectionNeverRaise: "No vuelvas a sacar este tema",
+      neverRaiseTitle: "¿No volver a sacar este tema?",
+      neverRaiseDesc: "Este tema se agrega a tu lista de temas que tu acompañante nunca saca primero. Aún puedes mencionarlo tú y quitarlo de Límites en cualquier momento.",
+      neverRaiseConfirm: "No volver a sacarlo",
+      reflectionSnoozedToast: "De acuerdo. Quedará en Reflexiones cuando quieras verlo.",
+      reflectionConfirmedToast: "Gracias por decírmelo. Lo tendré en cuenta.",
+      reflectionSeeHowNoted: "Ver cómo lo anoté",
+      reflectionSnoozedUntil: "Pospuesto hasta {date}",
+      reflectionOfferedWhen: "Mostrada {when}",
+      reflectionOffered: "Mostrada",
+      mutedThemeEntry: "No sacar primero: {quotes}",
+      mutedThemesHeading: "Temas silenciados",
     },
   });
 
@@ -406,7 +452,148 @@
       .map((line) => (Object.hasOwn(headings, line) ? I18n.t(headings[line]) : line)).join("\n");
   }
 
-  function bindCheckIns(api) {
+  function formatReflectionStatus(insight) {
+    if (insight?.state === "snoozed" && insight.snoozed_until) {
+      const parsed = new Date(insight.snoozed_until);
+      if (!Number.isNaN(parsed.getTime())) {
+        const formatted = new Intl.DateTimeFormat(I18n.locale(), {
+          weekday: "long", day: "numeric", month: "long",
+        }).format(parsed);
+        return I18n.t("reflectionSnoozedUntil", { date: formatted });
+      }
+    }
+    if (insight?.delivered_at) {
+      const when = window.DateGroups?.group?.(insight.delivered_at);
+      if (when) return I18n.t("reflectionOfferedWhen", { when });
+    }
+    return I18n.t("reflectionOffered");
+  }
+
+  function renderReflectionControls(reflection, options = {}) {
+    const {
+      api, claim, onDone, onDiscuss, onConfirmOpenMemory, confirmDialog,
+    } = options;
+    const bar = document.createElement("div");
+    bar.className = "item-actions reflection-controls";
+    bar.dataset.reflectionId = String(reflection.id);
+    const quotes = Array.isArray(reflection.quotes) && reflection.quotes.length
+      ? reflection.quotes.map((q) => `"${q}"`).join(" · ")
+      : String(reflection.statement_snapshot || "");
+
+    const makeBtn = (labelKey, actionName, handler, extraClass = "") => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `reflection-btn${extraClass ? ` ${extraClass}` : ""}`;
+      btn.dataset.reflectionAction = actionName;
+      btn.dataset.i18n = labelKey;
+      btn.textContent = I18n.t(labelKey);
+      btn.addEventListener("click", async () => {
+        if (btn.disabled) return;
+        const buttons = [...bar.querySelectorAll("button")];
+        buttons.forEach((b) => { b.disabled = true; });
+        try {
+          await handler();
+        } catch (error) {
+          buttons.forEach((b) => { b.disabled = false; });
+          Toast?.reportFailure?.(error);
+        }
+      });
+      return btn;
+    };
+
+    bar.append(
+      makeBtn("reflectionNotNow", "snooze", async () => {
+        const headers = { ...accountHeaders(), "Content-Type": "application/json" };
+        await api(`/api/insights/${encodeURIComponent(reflection.id)}/snooze`, {
+          method: "POST", headers, body: JSON.stringify({ days: 7 }),
+        });
+        Toast?.show?.({ message: I18n.t("reflectionSnoozedToast"), duration: 5000 });
+        await onDone?.("snooze", reflection);
+      }),
+      makeBtn("reflectionMakesSense", "confirm", async () => {
+        if (claim && !await approve(claim)) {
+          bar.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+          return;
+        }
+        if (!bar.isConnected) return;
+        const headers = { ...accountHeaders(), "Content-Type": "application/json" };
+        const version = {};
+        if (reflection.statement_snapshot) version.expected_statement = reflection.statement_snapshot;
+        if (claim?.last_seen) version.expected_last_seen = claim.last_seen;
+        if (claim && (view?.show || view?.failed)) {
+          defer({
+            message: I18n.t("changePending"),
+            undoLabel: I18n.t("undo"),
+            duration: 5000,
+            onUndo: () => {
+              bar.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+            },
+            onExpire: async () => {
+              await api(`/api/insights/${encodeURIComponent(reflection.id)}/confirm`, {
+                method: "POST", headers, body: JSON.stringify(version),
+              });
+              await onDone?.("confirm", reflection);
+            },
+            onError: Toast.reportFailure,
+          });
+          return;
+        }
+        await api(`/api/insights/${encodeURIComponent(reflection.id)}/confirm`, {
+          method: "POST", headers, body: JSON.stringify(version),
+        });
+        Toast?.show?.({
+          message: I18n.t("reflectionConfirmedToast"),
+          undoLabel: onConfirmOpenMemory ? I18n.t("reflectionSeeHowNoted") : undefined,
+          onUndo: onConfirmOpenMemory ? () => onConfirmOpenMemory(reflection) : undefined,
+          duration: 6000,
+        });
+        await onDone?.("confirm", reflection);
+      }, "confirm"),
+      makeBtn("reflectionDiscuss", "discuss", async () => {
+        const headers = accountHeaders();
+        const result = await api(`/api/insights/${encodeURIComponent(reflection.id)}/discuss`, {
+          method: "POST", headers,
+        });
+        if (onDiscuss) {
+          await onDiscuss(result);
+        } else if (result?.session_id) {
+          document.dispatchEvent(new CustomEvent("therapy:session-open", {
+            detail: { sessionId: result.session_id },
+          }));
+        }
+        await onDone?.("discuss", reflection);
+      }),
+      makeBtn("reflectionNeverRaise", "never-raise", async () => {
+        const desc = quotes
+          ? `${quotes}\n\n${I18n.t("neverRaiseDesc")}`
+          : I18n.t("neverRaiseDesc");
+        let ok = false;
+        if (confirmDialog) {
+          ok = await confirmDialog(I18n.t("neverRaiseTitle"), desc, I18n.t("neverRaiseConfirm"));
+        } else if (window.Sheet?.open) {
+          const picked = await window.Sheet.open({
+            title: I18n.t("neverRaiseTitle"),
+            subtitle: desc,
+            options: [{ id: "confirm", label: I18n.t("neverRaiseConfirm"), tone: "danger" }],
+            cancelLabel: I18n.t("cancel"),
+          });
+          ok = picked === "confirm";
+        }
+        if (!ok) {
+          bar.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+          return;
+        }
+        const headers = accountHeaders();
+        await api(`/api/insights/${encodeURIComponent(reflection.id)}/never-raise`, {
+          method: "POST", headers,
+        });
+        await onDone?.("never-raise", reflection);
+      }, "danger"),
+    );
+    return bar;
+  }
+
+  function bindCheckIns(api, reflectionHandlers = {}) {
     const root = document.getElementById("in-app-outreach");
     const onScreen = new Set();
     let observer = null;
@@ -439,8 +626,18 @@
         card.className = "outreach-message";
         card.dataset.messageId = message.id;
         const text = document.createElement("p");
-        text.textContent = waitingText(message);
+        text.className = "reflection-text";
+        text.textContent = message.rendered_text || waitingText(message);
         card.append(text);
+        if (message.insight_id && message.insight_state !== "confirmed" && message.insight_state !== "dismissed") {
+          card.append(renderReflectionControls({
+            id: message.insight_id,
+            claim_kind: message.claim_kind,
+            claim_id: message.claim_id,
+            statement_snapshot: message.statement || "",
+            quotes: message.quotes || [],
+          }, { api, ...reflectionHandlers }));
+        }
         if (!message.notified && message.channel !== "greeting") {
           const note = document.createElement("p");
           note.className = "outreach-note";
