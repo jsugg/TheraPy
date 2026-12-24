@@ -311,6 +311,7 @@ HTTP_ROUTE_MANIFEST: list[RoutePolicy] = [
     RoutePolicy(
         "DELETE", "/api/graph/boundaries", "remove_boundary", mutation_audit=True
     ),
+    RoutePolicy("GET", "/api/graph/never-initiate", "muted_themes"),
     RoutePolicy(
         "DELETE",
         "/api/graph/never-initiate/{claim_kind}/{claim_id}",

@@ -1384,6 +1384,13 @@ def reflection_surfaced_in_reply(
     cleaned_reflection = _canonical_identity_text(reflection)
     if cleaned_reflection and cleaned_reply.rstrip().endswith(cleaned_reflection):
         return True
+    stmt_for_legacy = str(insight.get("statement_snapshot") or "").strip() or _reflection_statement(reflection)
+    if stmt_for_legacy and re.search(
+        rf"i have noticed this across \d+ conversations:\s*{re.escape(stmt_for_legacy)}\s+does that feel accurate to you\?\s*$",
+        cleaned_reply.strip(),
+        re.IGNORECASE,
+    ):
+        return True
     # Unified single-turn grounded reflections (Phase 1): detect when the companion
     # wove at least one of the reflection's grounded quotes or core theme into its reply.
     grounded_quotes = insight.get("quotes")
