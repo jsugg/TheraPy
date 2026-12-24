@@ -11,7 +11,7 @@ from typing import Any, cast
 
 import pytest
 from PIL import Image
-from playwright.sync_api import BrowserContext, Page, expect
+from playwright.sync_api import BrowserContext, FloatRect, Page, expect
 
 from tests.suites.dom.app_screens import API, SCREENS, show
 from tests.suites.dom.conftest import STATIC
@@ -24,7 +24,7 @@ from tests.utils.type_contracts import CdpCommands
 
 pytestmark = pytest.mark.dom
 
-LIGHT_GROUND = "#EDEFEB"
+LIGHT_GROUND = "#EFECE6"
 DARK_GROUND = "#0B0F0E"
 COPY = {
     "en": ("Appearance", "Light", "Dark"),
@@ -554,3 +554,158 @@ def test_the_pages_name_the_light_ground_the_tokens_define() -> None:
 def test_the_manifest_still_draws_the_dark_launch() -> None:
     manifest = json.loads((STATIC / "manifest.webmanifest").read_text())
     assert (manifest["background_color"], manifest["theme_color"]) == (DARK_GROUND, DARK_GROUND)
+
+
+def test_every_portrait_asset_is_transparent_for_theme_adaptive_backdrops() -> None:
+    portraits = sorted((STATIC / "avatars").glob("*/*.webp"))
+    assert len(portraits) == 16
+    for path in portraits:
+        with Image.open(path) as image:
+            assert image.mode == "RGBA", f"{path.name} has mode {image.mode}, expected RGBA"
+            alpha = image.getchannel("A")
+            w, h = image.size
+            for corner in ((0, 0), (w - 1, 0), (w // 8, 2), (w - 1 - w // 8, 2)):
+                assert cast(int, alpha.getpixel(corner)) <= 10, (path.name, corner)
+            hist = alpha.histogram()
+            total = w * h
+            transparent_share = sum(hist[:16]) / total
+            opaque_share = sum(hist[245:]) / total
+            assert transparent_share >= 0.45, (path.name, transparent_share)
+            assert opaque_share >= 0.30, (path.name, opaque_share)
+
+
+def _sample_portrait_rim(picture: Image.Image, box: FloatRect) -> Colour:
+    """Sample upper outer ring pixels inside a circular portrait (just inside top arc)."""
+    cx = box["x"] + box["width"] / 2
+    cy = box["y"] + box["height"] / 2
+    r = min(box["width"], box["height"]) / 2
+    # Sample at roughly 10:30 and 1:30 along radius 0.78 (outside ears/head, inside the circle).
+    points = [
+        (cx - r * 0.54, cy - r * 0.56),
+        (cx + r * 0.54, cy - r * 0.56),
+        (cx - r * 0.62, cy - r * 0.44),
+        (cx + r * 0.62, cy - r * 0.44),
+    ]
+    samples = [
+        cast(Colour, picture.getpixel((round(x), round(y))))
+        for x, y in points
+        if 0 <= round(x) < picture.width and 0 <= round(y) < picture.height
+    ]
+    assert samples
+    return sorted(samples, key=_luminance)[len(samples) // 2]
+
+
+@pytest.mark.parametrize("animal", ["cats", "dogs"])
+def test_portraits_harmonise_with_warm_paper_in_light_mode_and_twilight_in_dark_mode(
+    app: AppHarness, animal: str,
+) -> None:
+    page = _in_light(app)
+    page.evaluate(
+        "animal => { localStorage.setItem('companionAnimal', animal); }",
+        animal,
+    )
+    app.reopen()
+    page = app.page
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.evaluate("() => Companion.init()")
+    page.wait_for_load_state("networkidle")
+    page.add_style_tag(content=_STILL)
+
+    # Warm Paper surface tokens on Light Mode.
+    tokens = page.evaluate(
+        """() => {
+          const s = getComputedStyle(document.documentElement);
+          return {
+            ground: s.getPropertyValue('--ink-000').trim().toUpperCase(),
+            card: s.getPropertyValue('--ink-100').trim().toUpperCase(),
+            user: s.getPropertyValue('--user').trim().toUpperCase(),
+          };
+        }"""
+    )
+    assert tokens == {"ground": "#EFECE6", "card": "#FAF8F5", "user": "#E3DFD6"}
+
+    # Check both Luna and Nico hero portraits in Light Mode (warm eucalyptus vs terracotta linen).
+    rims: dict[str, Colour] = {}
+    for persona in ("luna", "nico"):
+        page.evaluate("p => Companion.selectAvatar(p)", persona)
+        page.wait_for_function("p => document.documentElement.dataset.persona === p", arg=persona)
+        page.wait_for_function("() => document.getElementById('avatar')?.complete")
+        page.wait_for_timeout(150)
+        box = page.locator("#avatar").bounding_box()
+        assert box is not None
+        shot = Image.open(BytesIO(page.screenshot(animations="disabled"))).convert("RGB")
+        rim = _sample_portrait_rim(shot, box)
+        rims[persona] = rim
+        assert _luminance(rim) > 0.60, (animal, persona, rim)
+    # Nico sits on warm terracotta linen (R > B); Luna sits on warm eucalyptus (G > B).
+    assert rims["nico"][0] > rims["nico"][2] + 8, rims["nico"]
+    assert rims["luna"][1] > rims["luna"][2], rims["luna"]
+
+    # Companion picker renders BOTH Luna and Nico simultaneously with their own persona studio tints.
+    expect(page.locator("#avatar-pick")).to_be_enabled()
+    page.locator("#avatar-pick").click()
+    expect(page.locator(".sheet.show .opt.persona img")).to_have_count(2)
+    page.wait_for_timeout(150)
+    picker_shot = Image.open(BytesIO(page.screenshot(animations="disabled"))).convert("RGB")
+    picker_rims: dict[str, Colour] = {}
+    for idx, persona in enumerate(("luna", "nico")):
+        pbox = page.locator(".sheet.show .opt.persona img").nth(idx).bounding_box()
+        assert pbox is not None
+        prim = _sample_portrait_rim(picker_shot, pbox)
+        picker_rims[persona] = prim
+        assert _luminance(prim) > 0.55, ("picker", animal, persona, prim)
+    assert picker_rims["nico"][0] > picker_rims["nico"][2] + 8, picker_rims["nico"]
+    assert picker_rims["luna"][1] > picker_rims["luna"][2], picker_rims["luna"]
+    page.keyboard.press("Escape")
+
+    # Focus mode (#focus-avatar) also renders with warm light medallion.
+    page.locator("#avatar-frame").click()
+    expect(page.locator("#focus-mode")).to_be_visible()
+    page.wait_for_timeout(150)
+    fbox = page.locator("#focus-avatar").bounding_box()
+    assert fbox is not None
+    fshot = Image.open(BytesIO(page.screenshot(animations="disabled"))).convert("RGB")
+    assert _luminance(_sample_portrait_rim(fshot, fbox)) > 0.60, ("focus", animal)
+    page.locator("#focus-exit").click()
+    expect(page.locator("#focus-mode")).to_be_hidden()
+
+    # Assistant bubble chips (.assistant-chip) keep each speaker's own warm studio tint simultaneously.
+    page.evaluate(
+        """() => {
+          const chat = document.getElementById('chat');
+          chat.replaceChildren();
+          const luna = document.createElement('div');
+          luna.className = 'msg assistant';
+          luna.dataset.persona = 'luna';
+          luna.textContent = 'Warm paper reply from Luna.';
+          const divider = document.createElement('div');
+          divider.className = 'msg user';
+          divider.textContent = 'Hello!';
+          const nico = document.createElement('div');
+          nico.className = 'msg assistant';
+          nico.dataset.persona = 'nico';
+          nico.textContent = 'Warm paper reply from Nico.';
+          chat.append(luna, divider, nico);
+        }"""
+    )
+    page.wait_for_function(
+        "() => document.querySelectorAll('#chat .assistant-chip img').length === 2",
+        timeout=5000,
+    )
+    page.wait_for_timeout(150)
+    cshot = Image.open(BytesIO(page.screenshot(animations="disabled"))).convert("RGB")
+    for idx, persona in enumerate(("luna", "nico")):
+        cbox = page.locator("#chat .assistant-chip").nth(idx).bounding_box()
+        assert cbox is not None
+        assert _luminance(_sample_portrait_rim(cshot, cbox)) > 0.55, ("chat-chip", animal, persona)
+
+    # Clear synthetic chat back to home hero, then verify Dark Mode preserves twilight depth.
+    page.evaluate("() => { document.getElementById('chat').replaceChildren(); }")
+    page.evaluate("() => { Appearance.mode = 'dark'; }")
+    page.wait_for_timeout(150)
+    dark_box = page.locator("#avatar").bounding_box()
+    assert dark_box is not None
+    dark_shot = Image.open(BytesIO(page.screenshot(animations="disabled"))).convert("RGB")
+    dark_rim = _sample_portrait_rim(dark_shot, dark_box)
+    assert _luminance(dark_rim) < 0.08, (animal, dark_rim)
+    assert page.locator("#avatar").evaluate("el => getComputedStyle(el).filter") == "none"

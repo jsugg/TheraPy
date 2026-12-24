@@ -329,7 +329,7 @@ body {
 }
 .filter-chips::-webkit-scrollbar { display: none; }
 .filter-chip { flex: 0 0 auto; min-height: 2.75rem; padding: .45rem .75rem; border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--text-hi); }
-:where(:root[data-theme="light"]) :is(.filter-chip, .memory-tabs button) { border-color: #7A817C; }
+:where(:root[data-theme="light"]) :is(.filter-chip, .memory-tabs button) { border-color: #777670; }
 /* Chosen reads as a raised, outlined chip: the page's one accent fill is its tab. */
 .filter-chip[aria-pressed="true"] { border-color: var(--text-hi); background: var(--ink-300); }
 .filter-row label { display: grid; gap: .3rem; min-width: 9rem; font-size: .84rem; }
@@ -467,7 +467,7 @@ button.confirm:hover { border-color: var(--positive); }
   vector-effect: non-scaling-stroke;
   pointer-events: none;
 }
-:root[data-theme="light"] .graph-edge { stroke: #808582; }
+:root[data-theme="light"] .graph-edge { stroke: #7E7C76; }
 /* Accent budget: exactly one accent fill on this page — the active tab. Type
    stars take a neutral ground and borrow the status palette below, so colour
    here means "this needs you", not "this is a button". */
@@ -691,6 +691,7 @@ button.confirm:hover { border-color: var(--positive); }
   width: clamp(180px, 56vw, 220px);
   aspect-ratio: 1;
   border-radius: 50%;
+  background: var(--portrait-bg);
   transition: width var(--dur) var(--ease), transform var(--dur) var(--ease),
     opacity var(--dur) var(--ease);
 }
@@ -719,6 +720,7 @@ button.confirm:hover { border-color: var(--positive); }
   --ring-inset: -0.25rem;
   place-items: center;
   border-radius: 50%;
+  background: var(--portrait-chip-bg);
   transition: width var(--dur) var(--ease), height var(--dur) var(--ease);
 }
 .avatar-chip-frame > .breath-ring { display: none; }
@@ -731,6 +733,8 @@ button.confirm:hover { border-color: var(--positive); }
   height: 100%;
   border-radius: 50%;
   object-fit: cover;
+  background: transparent;
+  filter: var(--portrait-filter);
 }
 
 /* Collapsed, the portrait leaves the tab order and the accessibility tree too,
@@ -763,8 +767,28 @@ html.conversation-active .avatar-chip-frame > .breath-ring { display: block; }
   height: 100%;
   border-radius: 50%;
   object-fit: cover;
-  background: var(--accent-soft);
+  background: transparent;
+  filter: var(--portrait-filter);
   box-shadow: var(--shadow);
+}
+
+:root[data-theme="light"] .companion-portrait {
+  background: radial-gradient(circle at 50% 44%, color-mix(in srgb, var(--accent-soft) 72%, transparent) 0%, transparent 64%);
+}
+
+:root[data-theme="light"] :is(.avatar-frame, #focus-avatar-frame) {
+  box-shadow:
+    inset 0 1px 1.5px rgb(255 255 255 / 0.72),
+    0 0 0 1px color-mix(in srgb, var(--accent) 22%, rgb(24 29 27 / 0.08)),
+    0 12px 28px color-mix(in srgb, var(--accent) 12%, rgb(24 29 27 / 0.06));
+}
+
+:root[data-theme="light"] :is(#avatar, #focus-avatar) {
+  box-shadow: none;
+}
+
+:root[data-theme="light"] :is(.avatar-chip-frame, .persona-chip > img) {
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 24%, rgb(24 29 27 / 0.08));
 }
 
 html[data-awaiting-dogs] :is(#avatar, #avatar-chip, #focus-avatar) { visibility: hidden; }
@@ -1292,7 +1316,20 @@ html[data-voice-debug="true"] .voice-status-dots { display: none; }
   overflow: hidden;
   border: 1px solid var(--ink-400);
   border-radius: 50%;
-  background: var(--card);
+  background: var(--portrait-chip-bg);
+}
+
+.assistant-chip:has(> img[src*="/avatars/luna/"]) { background: var(--portrait-chip-bg-luna); }
+.assistant-chip:has(> img[src*="/avatars/nico/"]) { background: var(--portrait-chip-bg-nico); }
+
+:root[data-theme="light"] .assistant-chip {
+  border-color: color-mix(in srgb, var(--accent) 26%, rgb(24 29 27 / 0.10));
+}
+:root[data-theme="light"] .assistant-chip:has(> img[src*="/avatars/luna/"]) {
+  border-color: color-mix(in srgb, #2A6B5F 26%, rgb(24 29 27 / 0.10));
+}
+:root[data-theme="light"] .assistant-chip:has(> img[src*="/avatars/nico/"]) {
+  border-color: color-mix(in srgb, #94482A 26%, rgb(24 29 27 / 0.10));
 }
 
 .assistant-chip img {
@@ -1300,6 +1337,7 @@ html[data-voice-debug="true"] .voice-status-dots { display: none; }
   width: 100%;
   height: 100%;
   object-fit: cover;
+  filter: var(--portrait-filter);
 }
 
 .assistant-name {
@@ -1950,6 +1988,8 @@ html[data-voice-cue] .halo::after { animation: voice-cue 0.8s ease-out 2; }
   height: 1.75rem;
   border-radius: 50%;
   object-fit: cover;
+  background: var(--portrait-chip-bg);
+  filter: var(--portrait-filter);
 }
 .persona-chip #avatar-name {
   overflow: hidden;
@@ -2638,7 +2678,19 @@ html.sheet-open { overflow: hidden; }
   height: 2.75rem;
   border-radius: 50%;
   object-fit: cover;
-  background: var(--ink-300);
+  background: var(--portrait-bg);
+  filter: var(--portrait-picker-filter);
+}
+.sheet .opt.persona img[src*="/avatars/luna/"] { background: var(--portrait-bg-luna); }
+.sheet .opt.persona img[src*="/avatars/nico/"] { background: var(--portrait-bg-nico); }
+:root[data-theme="light"] .sheet .opt.persona img {
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 22%, rgb(24 29 27 / 0.08));
+}
+:root[data-theme="light"] .sheet .opt.persona img[src*="/avatars/luna/"] {
+  box-shadow: 0 0 0 1px color-mix(in srgb, #2A6B5F 24%, rgb(24 29 27 / 0.08));
+}
+:root[data-theme="light"] .sheet .opt.persona img[src*="/avatars/nico/"] {
+  box-shadow: 0 0 0 1px color-mix(in srgb, #94482A 24%, rgb(24 29 27 / 0.08));
 }
 /* The current choice is marked by its own fill, not only by focus. */
 .sheet .opt[aria-checked="true"] {
@@ -2951,6 +3003,7 @@ html.focus-active {
   width: clamp(12.5rem, 68vmin, 22rem);
   aspect-ratio: 1;
   border-radius: 50%;
+  background: var(--portrait-bg);
 }
 
 #focus-avatar-frame::before {
@@ -2994,7 +3047,8 @@ html.focus-active {
   height: 100%;
   border-radius: 50%;
   object-fit: cover;
-  background: var(--accent-soft);
+  background: transparent;
+  filter: var(--portrait-filter);
   box-shadow: var(--shadow);
 }
 
