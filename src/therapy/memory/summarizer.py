@@ -77,9 +77,11 @@ def summary_max_tokens(provider: str | None = None) -> int:
 
 
 TITLE_PROMPT = """Give this session a very short title: three to six words naming its
-main topic. Write the title in {language}. Output only the title itself —
-no quotes, no colon or subtitle, no trailing punctuation, no explanation.
-Keep it within 48 characters."""
+main topic. Write the title in {language}. If the conversation includes acute distress,
+self-harm thoughts, or harsh self-criticism, gently rephrase it into calm, respectful,
+recognizable wording (for example "A heavy evening") rather than repeating graphic or
+painful words verbatim. Output only the title itself — no quotes, no colon or subtitle,
+no trailing punctuation, no explanation. Keep it within 48 characters."""
 
 _TITLE_LANGUAGES = {"en": "English", "es": "Spanish", "pt": "Portuguese"}
 _DEFAULT_MAX_TOKENS = 500
@@ -125,7 +127,9 @@ def user_turns(
     return [turn for turn in turns if turn.get("role") == "user"]
 
 
-async def entitle(turns: Sequence[Mapping[str, object]]) -> str | None:
+async def entitle(
+    turns: Sequence[Mapping[str, object]], *, force_gentle: bool = False
+) -> str | None:
     """A short topic title in the session's dominant language.
 
     **The titler never sees an assistant turn.** A session was observed titled
@@ -135,8 +139,13 @@ async def entitle(turns: Sequence[Mapping[str, object]]) -> str | None:
     unlikely: titles exist to help a person find their own thoughts again, so
     only their own words are eligible input.
     """
+    from therapy.knowledge.crisis import is_sensitive_opening
+
     spoken = user_turns(turns)
-    if len(spoken) < TITLE_UPGRADE_MIN_USER_TURNS:
+    if not spoken:
+        return None
+    sensitive = any(is_sensitive_opening(str(t.get("text") or "")) for t in spoken)
+    if len(spoken) < TITLE_UPGRADE_MIN_USER_TURNS and not force_gentle and not sensitive:
         return None
     language = dominant_turn_language(spoken)
     raw = await complete(
@@ -746,8 +755,19 @@ class LLMSummarizer:
         sources = render_dialogue_memory_sources(eligible)
         if not sources:
             return ""
+        from therapy.knowledge.crisis import (
+            CRISIS_SUMMARY_PROMPT,
+            assess_conversation_arc,
+        )
+
+        arc = assess_conversation_arc(eligible)
+        prompt = (
+            CRISIS_SUMMARY_PROMPT
+            if arc in {"heavy_crisis", "acute_crisis"}
+            else SUMMARY_PROMPT
+        )
         return await complete(
-            SUMMARY_PROMPT,
+            prompt,
             sources,
             provider=self._provider,
             model=self._model,

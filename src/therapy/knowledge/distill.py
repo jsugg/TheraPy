@@ -224,6 +224,7 @@ class ValidatedNode(TypedDict):
     quotes: list[GraphQuote]
     aliases: list[dict[str, str]]
     never_initiate: bool
+    sensitivity: NotRequired[Literal["normal", "crisis"]]
     resolved_target_id: NotRequired[int]
     resolved_target_statement: NotRequired[str]
     opposite_target_ids: NotRequired[list[int]]
@@ -479,6 +480,7 @@ def _validate_candidate(index: int, candidate: RawCandidate) -> dict[str, object
             "aliases",
             "never_initiate",
             "rationale",
+            "sensitivity",
         }
         if set(candidate) - allowed:
             raise CandidateValidationError(
@@ -488,6 +490,9 @@ def _validate_candidate(index: int, candidate: RawCandidate) -> dict[str, object
         never_initiate = candidate.get("never_initiate", False)
         if not isinstance(never_initiate, bool):
             raise CandidateValidationError("never_initiate must be boolean")
+        raw_sens = candidate.get("sensitivity", "normal")
+        if raw_sens not in {"normal", "crisis"}:
+            raise CandidateValidationError("sensitivity must be 'normal' or 'crisis'")
         node_type = _registry_type(candidate, canonical_node_type)
         return {
             "kind": "node",
@@ -496,6 +501,7 @@ def _validate_candidate(index: int, candidate: RawCandidate) -> dict[str, object
             "raw_quotes": _raw_quotes(candidate.get("quotes")),
             "aliases": _raw_aliases(candidate.get("aliases")),
             "never_initiate": never_initiate,
+            "sensitivity": raw_sens,
             "rationale": _optional_rationale(candidate.get("rationale")),
         }
     if kind == "edge":
@@ -689,6 +695,7 @@ def _verify_candidate(
             "quotes": quotes,
             "aliases": aliases,
             "never_initiate": bool(candidate["never_initiate"]),
+            "sensitivity": "crisis" if candidate.get("sensitivity") == "crisis" else "normal",
         }
     return {
         "kind": "edge",
@@ -1037,7 +1044,10 @@ async def graduate(
         model.observation_claims_with_evidence()
     ):
         claim_id = int(claim["id"])
-        if claim_kind == "node" and str(claim.get("type", "")) in NON_REFLECTION_NODE_TYPES:
+        if claim_kind == "node" and (
+            str(claim.get("type", "")) in NON_REFLECTION_NODE_TYPES
+            or claim.get("sensitivity") == "crisis"
+        ):
             continue
         if claim["status"] != "observation" or not model.is_eligible(claim):
             continue

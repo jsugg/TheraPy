@@ -60,7 +60,7 @@ def _make_dialogue_session(
 
 
 def test_schema_version_is_9_and_supports_rationale_and_turn_chunks(tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 9
+    assert SCHEMA_VERSION >= 9
     model = UserModel(tmp_path)
     with model._connect() as db:  # pyright: ignore[reportPrivateUsage]
         cols = {row["name"] for row in db.execute("PRAGMA table_info(claim_evidence)").fetchall()}

@@ -382,6 +382,7 @@ _SOVEREIGNTY_STAGES = (
     "table_voice_reply_publication",
     "table_session_deletions",
     "table_turn_emotion_reading",
+    "table_crisis_arcs",
     "proactivity",
     "research",
     "model",
@@ -1905,6 +1906,7 @@ INSTRUMENTS: tuple[InstrumentSpec, ...] = (
         {
             "reason": (
                 "channel_disabled",
+                "crisis_hold",
                 "never_initiate",
                 "nothing_due",
                 "skipped",

@@ -27,6 +27,7 @@ from therapy.dialogue.dispatch import (
     ReplyDispatch,
     admit_provider,
     qualified_reply_outcome,
+    reply_fallback,
     resolve_reply_dispatch,
     safety_takes_over,
     unavailable_reply,
@@ -52,6 +53,7 @@ from therapy.inference.client import warm_timeout_s
 from therapy.inference_routing import canonical_account_id, resolve_chat_route
 from therapy.knowledge.context import ContextAssembler, TurnContext
 from therapy.knowledge.context import empty_turn_context as _empty_turn_context
+from therapy.knowledge.crisis import check_reply_safety
 from therapy.knowledge.embeddings import (
     RECALL_REQUEST_SHARE,
     recall_deadline,
@@ -1103,7 +1105,12 @@ class TextTurnService:
                     return ""
 
                 dispatch = await resolve()
-                async def generate(effective: ReplyDispatch | None) -> str:
+
+                async def generate(
+                    effective: ReplyDispatch | None,
+                    *,
+                    extra_system_note: str | None = None,
+                ) -> str:
                     nonlocal dispatched, used_context
                     route = await resolve_chat_route(owner) if self.responder is None else None
                     self.context.local_model = (
@@ -1128,6 +1135,11 @@ class TextTurnService:
                     )
                     about_person = await _about_person(withheld=safety_takes_over(effective))
                     active_context = await _current_context()
+                    call_history = (
+                        [*history, {"role": "system", "content": extra_system_note}]
+                        if extra_system_note
+                        else history
+                    )
 
                     def _invoke(handoff_rev: tuple[str, int, int]):
                         nonlocal dispatched, used_context
@@ -1144,7 +1156,7 @@ class TextTurnService:
                         if about_person:
                             asked = {**asked, "about_person": about_person}
                         return responder.respond(
-                            text, asked, history=history, language=language,
+                            text, asked, history=call_history, language=language,
                             persona=persona, style=style,
                         )
 
@@ -1166,6 +1178,25 @@ class TextTurnService:
                     try:
                         async with asyncio.timeout_at(deadline):
                             reply = await generate(None)
+                            violations = check_reply_safety(reply)
+                            if violations:
+                                emit_event(
+                                    "dialogue.reply_safety_regeneration",
+                                    severity=logging.WARNING,
+                                    component="dialogue",
+                                    operation="reply_safety",
+                                    outcome="retry",
+                                    session_id=session_id,
+                                )
+                                correction = (
+                                    "[Reply safety correction: your previous draft violated a safety boundary ("
+                                    + ", ".join(violations)
+                                    + "). Rewrite your reply in your own warm, calm, human voice without "
+                                    "encouraging self-harm, naming methods, or promising secrecy.]"
+                                )
+                                reply = await generate(None, extra_system_note=correction)
+                                if check_reply_safety(reply):
+                                    reply = reply_fallback(language)
                     except (InferenceRouteUnavailable, ProviderQuotaOrAuthError):
                         reply = unavailable_reply(language)
                 else:

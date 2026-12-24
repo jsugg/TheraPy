@@ -319,6 +319,11 @@ async def generate_session_artifacts(
         )
 
     has_user_turns = any(turn.get("role") == "user" for turn in turns)
+    from therapy.knowledge.crisis import assess_conversation_arc
+
+    crisis_arc = assess_conversation_arc(turns)
+    if crisis_arc != "none":
+        model.record_crisis_arc(session_id, crisis_arc, source="core_arc")
 
     def live_eligible_turns() -> list[Mapping[str, object]]:
         patterns = model.never_store_topics()
@@ -462,6 +467,8 @@ async def generate_session_artifacts(
                     turn.get("role") == "user" for turn in stage_turns
                 ):
                     return stage_suppressed
+                if title is entitle and crisis_arc != "none":
+                    return await entitle(stage_turns, force_gentle=True)
                 return await title(stage_turns)
 
             try:

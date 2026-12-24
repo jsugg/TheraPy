@@ -165,6 +165,7 @@ _V1_TABLES: Final[tuple[str, ...]] = (
     "nodes",
     "edges",
     "claim_evidence",
+    "crisis_arcs",
     "lifecycle_events",
     "node_aliases",
     "observation_inbox",

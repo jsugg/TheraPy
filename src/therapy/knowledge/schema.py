@@ -30,7 +30,7 @@ from therapy.server.data_marker import confined_data_path, confined_sqlite_path
 from therapy.write_fence import FencedConnection
 
 SCHEMA_COMPONENT = "knowledge"
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 TOMBSTONE_KEY_FILE = "tombstone.key"
 MAX_BOUNDARY_CHARS = 1_000
 MAX_QUOTE_CHARS = 8_000
@@ -1312,6 +1312,31 @@ def _phase4_context_and_recall_v9(connection: sqlite3.Connection) -> None:
             connection.execute("ALTER TABLE semantic_embeddings_v9 RENAME TO semantic_embeddings")
 
 
+def _phase4_crisis_track_v10(connection: sqlite3.Connection) -> None:
+    """Add node sensitivity label and crisis_arcs table for crisis-aware memory and holds."""
+    if _table_exists(connection, "nodes"):
+        try:
+            connection.execute(
+                "ALTER TABLE nodes ADD COLUMN sensitivity TEXT NOT NULL DEFAULT 'normal' "
+                "CHECK(sensitivity IN ('normal','crisis'))"
+            )
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc).lower():
+                raise
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS crisis_arcs (
+            session_id TEXT PRIMARY KEY,
+            severity TEXT NOT NULL CHECK(severity IN ('resolved_low','heavy_crisis','acute_crisis')),
+            recorded_at TEXT NOT NULL,
+            source TEXT NOT NULL,
+            summary_note TEXT,
+            caring_followup_sent_at TEXT
+        )
+        """
+    )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, _phase4_graph),
     Migration(2, _phase4_proactivity),
@@ -1322,6 +1347,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(7, _observation_client_turn_id),
     Migration(8, _phase4_reflections_v8),
     Migration(9, _phase4_context_and_recall_v9),
+    Migration(10, _phase4_crisis_track_v10),
 )
 
 

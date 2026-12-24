@@ -104,6 +104,14 @@ class ReplyPolicyContext:
 
 
 @dataclass(frozen=True, slots=True)
+class CrisisMoment:
+    session_id: str
+    recorded_at: str
+    severity: str
+    reason: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class ReplyPolicyOverride:
     external_contact_clause: str | None = None
     extra_prompt_sections: tuple[str, ...] = ()
@@ -326,6 +334,9 @@ class WorkerPolicy:
         Callable[[ReplyDraft], Awaitable[bool | ReplyQualification] | bool | ReplyQualification]
         | None
     ) = field(default=None, kw_only=True)
+    recent_crisis_moments: Callable[[str, str], tuple[CrisisMoment, ...]] | None = field(
+        default=None, kw_only=True
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -461,6 +472,14 @@ def safety_action_turns(account_id: str, session_id: str) -> frozenset[int]:
         for extension in get_extensions() if extension.turn_safety_actions is not None
         for turn_id in extension.turn_safety_actions(account_id, session_id)
     )
+
+
+def recent_crisis_moments(account_id: str, since_iso: str) -> tuple[CrisisMoment, ...]:
+    moments: list[CrisisMoment] = []
+    for policy in _worker_policies:
+        if policy.recent_crisis_moments is not None:
+            moments.extend(policy.recent_crisis_moments(account_id, since_iso))
+    return tuple(moments)
 
 
 def load_worker_policy_extensions() -> tuple[WorkerPolicy, ...]:
