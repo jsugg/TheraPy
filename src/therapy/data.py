@@ -165,7 +165,6 @@ _V1_TABLES: Final[tuple[str, ...]] = (
     "nodes",
     "edges",
     "claim_evidence",
-    "crisis_arcs",
     "lifecycle_events",
     "node_aliases",
     "observation_inbox",
@@ -189,7 +188,8 @@ _OUTBOX_ARCHIVE_TABLES: Final = (*_V1_TABLES, "answer_display_outbox")
 _INTAKE_ARCHIVE_TABLES: Final = (
     *_OUTBOX_ARCHIVE_TABLES, "voice_intake", "voice_reply_publication",
 )
-TABLES: Final = (*_INTAKE_ARCHIVE_TABLES, "session_deletions")
+_DELETION_ARCHIVE_TABLES: Final = (*_INTAKE_ARCHIVE_TABLES, "session_deletions")
+TABLES: Final = (*_DELETION_ARCHIVE_TABLES, "crisis_arcs")
 
 #: Derived columns and fences, rather than records of the owner's data: never
 #: exported, so an older build still takes a newer snapshot, and refused on
@@ -1291,10 +1291,15 @@ class DataSovereignty:
             archive_tables = (
                 (set(_V1_TABLES),) if version == 1
                 else (
-                    {*_INTAKE_ARCHIVE_TABLES, EMOTION_READINGS}, {*TABLES, EMOTION_READINGS},
+                    {*_INTAKE_ARCHIVE_TABLES, EMOTION_READINGS},
+                    {*_DELETION_ARCHIVE_TABLES, EMOTION_READINGS},
+                    {*TABLES, EMOTION_READINGS},
                 ) if version == READINGS_EXPORT_VERSION
                 else (
-                    set(_OUTBOX_ARCHIVE_TABLES), set(_INTAKE_ARCHIVE_TABLES), set(TABLES),
+                    set(_OUTBOX_ARCHIVE_TABLES),
+                    set(_INTAKE_ARCHIVE_TABLES),
+                    set(_DELETION_ARCHIVE_TABLES),
+                    set(TABLES),
                 )
             )
             if archived_names not in archive_tables:
