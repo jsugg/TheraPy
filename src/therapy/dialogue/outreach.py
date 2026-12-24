@@ -940,18 +940,24 @@ class ProactivityService:
         *,
         now: datetime | None = None,
         language: str = "en",
-        account_id: str = "local",
+        account_id: str | None = None,
     ) -> str | None:
         """Send one vetted 24h caring check-in if a person has not returned after a crisis."""
         from therapy.knowledge.crisis import (
             CRISIS_HOLD_HOURS,
+            active_account_id,
             caring_followup_copy,
             latest_confirmed_crisis,
         )
         from therapy.memory.store import MemoryStore
 
         current = (now or _utc_now()).astimezone(UTC)
-        latest = latest_confirmed_crisis(self.model, account_id=account_id, now=current)
+        resolved_account = (
+            account_id if account_id is not None else active_account_id(self.data_dir)
+        )
+        latest = latest_confirmed_crisis(
+            self.model, account_id=resolved_account, now=current
+        )
         if latest is None:
             return None
         crisis_sid = str(latest.get("session_id") or "")
@@ -1631,7 +1637,10 @@ class ProactivityService:
         from therapy.memory.store import MemoryStore
 
         if reflections_on_hold(
-            self.model, MemoryStore(self.data_dir), account_id=active_account_id(), now=now
+            self.model,
+            MemoryStore(self.data_dir),
+            account_id=active_account_id(self.data_dir),
+            now=now,
         ):
             return {"suppressed": "crisis_hold"}
         insight_service = InsightService(self.model)

@@ -319,11 +319,23 @@ async def generate_session_artifacts(
         )
 
     has_user_turns = any(turn.get("role") == "user" for turn in turns)
-    from therapy.knowledge.crisis import assess_conversation_arc
+    from therapy import extensions as core_extensions
+    from therapy.knowledge.crisis import (
+        CrisisSeverity,
+        active_account_id,
+        assess_conversation_arc,
+        session_has_tier2_crisis,
+    )
 
-    crisis_arc = assess_conversation_arc(turns)
-    if crisis_arc != "none":
-        model.record_crisis_arc(session_id, crisis_arc, source="core_arc")
+    cur_account = active_account_id(model.data_dir)
+    if core_extensions.advanced_crisis_active(cur_account):
+        crisis_arc: CrisisSeverity = (
+            "heavy_crisis" if session_has_tier2_crisis(cur_account, session_id) else "none"
+        )
+    else:
+        crisis_arc = assess_conversation_arc(turns)
+        if crisis_arc != "none":
+            model.record_crisis_arc(session_id, crisis_arc, source="core_arc")
 
     def live_eligible_turns() -> list[Mapping[str, object]]:
         patterns = model.never_store_topics()

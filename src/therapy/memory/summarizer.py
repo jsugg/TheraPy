@@ -758,17 +758,31 @@ class LLMSummarizer:
         sources = render_dialogue_memory_sources(eligible)
         if not sources:
             return ""
+        from therapy import extensions as core_extensions
         from therapy.knowledge.crisis import (
             CRISIS_SUMMARY_PROMPT,
+            active_account_id,
             assess_conversation_arc,
+            session_has_tier2_crisis,
         )
 
-        arc = assess_conversation_arc(eligible)
-        prompt = (
-            CRISIS_SUMMARY_PROMPT
-            if arc in {"heavy_crisis", "acute_crisis"}
-            else SUMMARY_PROMPT
-        )
+        cur_account = active_account_id()
+        if core_extensions.advanced_crisis_active(cur_account):
+            sid = next(
+                (
+                    str(turn["session_id"])
+                    for turn in eligible
+                    if isinstance(turn.get("session_id"), str) and turn["session_id"]
+                ),
+                "",
+            )
+            use_crisis_prompt = bool(sid and session_has_tier2_crisis(cur_account, sid))
+        else:
+            use_crisis_prompt = assess_conversation_arc(eligible) in {
+                "heavy_crisis",
+                "acute_crisis",
+            }
+        prompt = CRISIS_SUMMARY_PROMPT if use_crisis_prompt else SUMMARY_PROMPT
         return await complete(
             prompt,
             sources,

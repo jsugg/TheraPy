@@ -337,6 +337,9 @@ class WorkerPolicy:
     recent_crisis_moments: Callable[[str, str], tuple[CrisisMoment, ...]] | None = field(
         default=None, kw_only=True
     )
+    advanced_crisis_active: Callable[[str], bool] | None = field(
+        default=None, kw_only=True
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -480,6 +483,20 @@ def recent_crisis_moments(account_id: str, since_iso: str) -> tuple[CrisisMoment
         if policy.recent_crisis_moments is not None:
             moments.extend(policy.recent_crisis_moments(account_id, since_iso))
     return tuple(moments)
+
+
+def has_advanced_crisis_hook() -> bool:
+    """Return True when any installed extension implements `advanced_crisis_active`."""
+    return any(policy.advanced_crisis_active is not None for policy in _worker_policies)
+
+
+def advanced_crisis_active(account_id: str) -> bool:
+    """Return True when an extension owns Tier 2 crisis detection for `account_id`."""
+    return any(
+        policy.advanced_crisis_active(account_id)
+        for policy in _worker_policies
+        if policy.advanced_crisis_active is not None
+    )
 
 
 def load_worker_policy_extensions() -> tuple[WorkerPolicy, ...]:

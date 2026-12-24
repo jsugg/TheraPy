@@ -17,9 +17,14 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from therapy.extensions import recent_crisis_moments
+from therapy.extensions import (
+    advanced_crisis_active,
+    has_advanced_crisis_hook,
+    recent_crisis_moments,
+)
 
 if TYPE_CHECKING:
     from therapy.knowledge.user_model import UserModel
@@ -221,47 +226,77 @@ def _parse_ts(stamp: str | None) -> datetime | None:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
-def active_account_id() -> str:
-    """Return the signed-in account id or the default local account id."""
-    from therapy.accounts.scope import current_account
+def active_account_id(data_dir: Path | None = None) -> str:
+    """Return the active canonical account id across requests, workers, and background jobs."""
+    from therapy.dialogue.dispatch import resolve_background_account_id
+    from therapy.lifecycle import account_for_root
     from therapy.voice.fence import DEFAULT_ACCOUNT_ID
 
-    signed_in = current_account.get()
-    return signed_in.account_id if signed_in is not None else DEFAULT_ACCOUNT_ID
+    if data_dir is not None:
+        resolved = account_for_root(data_dir)
+        if resolved != DEFAULT_ACCOUNT_ID:
+            return resolved
+    return resolve_background_account_id(None)
+
+
+_TIER2_CRISIS_SEVERITIES = frozenset({"L1", "L2", "CRISIS", "HEAVY_CRISIS", "ACUTE_CRISIS"})
+
+
+def session_has_tier2_crisis(
+    account_id: str, session_id: str, *, now: datetime | None = None
+) -> bool:
+    """Return True when an active Tier 2 extension recorded a crisis in `session_id`."""
+    current = (now or datetime.now(UTC)).astimezone(UTC)
+    since = (current - timedelta(days=30)).isoformat()
+    return any(
+        moment.session_id == session_id
+        and str(moment.severity or "").upper() in _TIER2_CRISIS_SEVERITIES
+        for moment in recent_crisis_moments(account_id, since)
+    )
 
 
 def latest_confirmed_crisis(
     model: UserModel, *, account_id: str, now: datetime | None = None
 ) -> dict[str, object] | None:
-    """Return the most recent confirmed heavy/acute crisis across Core arcs and Care extension."""
+    """Return the most recent confirmed crisis from the active tier for `account_id`.
+
+    When a Tier 2 extension (`advanced_crisis_active`) owns crisis handling for the
+    account, only Tier 2 moments are consulted so Core's Tier 1 heuristic never overrides
+    an L0 decision. When Tier 2 is inactive (OSS or opted-out accounts), Core Tier 1 arcs
+    are authoritative.
+    """
     current = (now or datetime.now(UTC)).astimezone(UTC)
     since = (current - timedelta(days=30)).isoformat()
     candidates: list[tuple[datetime, dict[str, object]]] = []
-    for arc in model.recent_crisis_arcs(since_iso=since):
-        sev = str(arc.get("severity") or "")
-        if sev not in {"heavy_crisis", "acute_crisis"}:
-            continue
-        dt = _parse_ts(str(arc.get("recorded_at") or ""))
-        if dt is not None:
-            candidates.append((dt, dict(arc)))
-    for moment in recent_crisis_moments(account_id, since):
-        sev = str(moment.severity or "")
-        if sev.upper() not in {"L1", "L2", "HEAVY_CRISIS", "ACUTE_CRISIS"}:
-            continue
-        dt = _parse_ts(moment.recorded_at)
-        if dt is not None:
-            candidates.append(
-                (
-                    dt,
-                    {
-                        "session_id": moment.session_id,
-                        "severity": sev,
-                        "recorded_at": moment.recorded_at,
-                        "source": "care_hook",
-                        "summary_note": moment.reason,
-                    },
+    tier2 = advanced_crisis_active(account_id)
+    has_hook = has_advanced_crisis_hook()
+    if not tier2:
+        for arc in model.recent_crisis_arcs(since_iso=since):
+            sev = str(arc.get("severity") or "")
+            if sev not in {"heavy_crisis", "acute_crisis"}:
+                continue
+            dt = _parse_ts(str(arc.get("recorded_at") or ""))
+            if dt is not None:
+                candidates.append((dt, dict(arc)))
+    if tier2 or not has_hook:
+        for moment in recent_crisis_moments(account_id, since):
+            sev = str(moment.severity or "")
+            if sev.upper() not in _TIER2_CRISIS_SEVERITIES:
+                continue
+            dt = _parse_ts(moment.recorded_at)
+            if dt is not None:
+                candidates.append(
+                    (
+                        dt,
+                        {
+                            "session_id": moment.session_id,
+                            "severity": sev,
+                            "recorded_at": moment.recorded_at,
+                            "source": "extension_hook",
+                            "summary_note": moment.reason,
+                        },
+                    )
                 )
-            )
     if not candidates:
         return None
     candidates.sort(key=lambda item: item[0], reverse=True)
@@ -286,12 +321,23 @@ def reflections_on_hold(
     if current - crisis_dt < timedelta(hours=CRISIS_HOLD_HOURS):
         return True
     crisis_sid = str(latest.get("session_id") or "")
+    since_crisis = (crisis_dt - timedelta(minutes=1)).isoformat()
     # Check whether at least one later non-crisis conversation with user turns has finished.
-    crisis_sids = {
-        str(arc["session_id"])
-        for arc in model.recent_crisis_arcs(since_iso=(crisis_dt - timedelta(minutes=1)).isoformat())
-        if str(arc.get("severity") or "") in {"heavy_crisis", "acute_crisis"}
-    }
+    tier2 = advanced_crisis_active(account_id)
+    has_hook = has_advanced_crisis_hook()
+    crisis_sids: set[str] = set()
+    if tier2 or not has_hook:
+        crisis_sids.update(
+            moment.session_id
+            for moment in recent_crisis_moments(account_id, since_crisis)
+            if str(moment.severity or "").upper() in _TIER2_CRISIS_SEVERITIES
+        )
+    if not tier2:
+        crisis_sids.update(
+            str(arc["session_id"])
+            for arc in model.recent_crisis_arcs(since_iso=since_crisis)
+            if str(arc.get("severity") or "") in {"heavy_crisis", "acute_crisis"}
+        )
     if crisis_sid:
         crisis_sids.add(crisis_sid)
     with store._connect() as db:  # pyright: ignore[reportPrivateUsage]
@@ -349,4 +395,5 @@ __all__ = [
     "latest_confirmed_crisis",
     "neutral_provisional_title",
     "reflections_on_hold",
+    "session_has_tier2_crisis",
 ]

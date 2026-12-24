@@ -645,6 +645,13 @@ async def qualified_reply_outcome(
                         turn_required_qualification = True
                 else:
                     result = ReplyQualification(bool(draft.strip()))
+                if result.approved and not extensions.advanced_crisis_active(
+                    dispatch.context.account_id
+                ):
+                    from therapy.knowledge.crisis import check_reply_safety
+
+                    if check_reply_safety(draft):
+                        result = ReplyQualification(False, safety_action=result.safety_action)
                 can_publish = result.approved or bool(result.replacement and result.replacement.strip())
                 if can_publish:
                     refreshed = await _fetch_refresh(attempt)
@@ -776,7 +783,10 @@ def background_reply_source(
     data_dir: Path, session_id: str | None, *, account_id: str | None = None,
 ) -> Generator[None]:
     if not any(
-        hook.background_capture_policy is not None or hook.resolve_llm is not None
+        hook.background_capture_policy is not None
+        or hook.resolve_llm is not None
+        or hook.advanced_crisis_active is not None
+        or hook.recent_crisis_moments is not None
         for hook in extensions.worker_policies()
     ):
         yield
