@@ -79,6 +79,18 @@ def test_physical_tap_queued_during_a_cold_rebuild_keeps_prior_release_behavior(
     expect(page.get_by_text("The microphone didn't start.", exact=False)).to_be_visible()
 
 
+def test_a_start_that_times_out_after_the_release_is_told_above_the_mic(app: AppHarness) -> None:
+    page = _prepare(app)
+    assert _explicit_start(page)
+    expect(page.locator("#mic")).to_have_attribute("aria-pressed", "false")
+    expect(page.locator("#microphone-notice-text")).to_have_text("The microphone isn’t sending audio.", timeout=8_000)
+    expect(page.locator("#microphone-retry")).to_have_text("Say it again")
+    expect(page.locator("[data-voice-capture-failed]")).to_have_count(0)
+    page.wait_for_timeout(1_000)
+    expect(page.locator("#microphone-retry")).to_be_visible()
+    _assert_empty(app)
+
+
 def test_cancelling_a_cold_explicit_tap_clears_rejected_physical_tap(app: AppHarness) -> None:
     page = _prepare(app)
     assert _explicit_start(page)

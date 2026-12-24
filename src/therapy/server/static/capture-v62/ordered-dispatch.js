@@ -9,6 +9,9 @@ const MAX_AUTO_REPLAYS = 8;
 const REPLAY_AGE_MS = 24 * 60 * 60 * 1000;
 // A channel whose send buffer has not shrunk for this long is stalled, not slow.
 const DRAIN_STALL_MS = 10_000;
+// A post says nothing of how far it is: it is slow, not stuck, for as long as the slowest
+// phone measured (21 KB/s) would take.
+const SLOWEST_POST_BYTES_PER_MS = 20;
 
 function validIntent(intent) {
   return typeof intent?.id === "string" && typeof intent.owner === "string"
@@ -51,7 +54,7 @@ function frame(row, phase, seq, pcm = null) {
 
 function record({id, owner, session, ordinal, onset, captureMode, live = false}) {
   return {id, owner, session: session ?? null, ordinal, onset, captureMode: validCaptureMode(captureMode), live,
-    intent: null, attempts: new Map(), attempted: false, replay: false, settled: false, finished: false};
+    intent: null, attempts: new Map(), attempted: false, replay: false, settled: false, finished: false, passed: false};
 }
 
 export class OrderedDispatch {
@@ -104,6 +107,7 @@ export class OrderedDispatch {
       row.intent = {...intent, pcm: intent.pcm.slice()};
       row.attempted = intent.attempted !== false;
       row.failed = intent.failed === true;
+      row.passed = intent.passed === true;
       row.recovered = true;
       row.replay = row.attempted && !intent.explicit && !intent.manualOnly;
       this.#rows.set(row.id, row);
@@ -277,7 +281,7 @@ export class OrderedDispatch {
     if (!row?.intent || (!manual && (row.intent.manualOnly || row.failed))
       || (!this.#automatic && !row.intent.explicit && !manual)
       || this.#slot?.row === row && this.#slot.phase === "pcm"
-      || !manual && (row.posting || this.draining(id))) return false;
+      || !manual && this.draining(id)) return false;
     // Send again while the post hangs: the channel carries it instead.
     this.#abortPost(row);
     if (manual && row.failed) {
@@ -307,19 +311,34 @@ export class OrderedDispatch {
     return true;
   }
 
+  // Nobody confirmed it in its time: it is sent again, and what was said after it no longer
+  // waits for it on this channel.
+  letOthersPass(id) {
+    const row = this.#rows.get(id);
+    if (!row?.intent || row.failed) return false;
+    row.passed = true;
+    this.#stopHolding(row);
+    this.pump();
+    return true;
+  }
+
+  #stopHolding(row) {
+    // A post still in flight keeps no hold on the channel past its turn's deadline.
+    if (row.posting) this.closeOpening(row.id);
+    const slot = this.#slot;
+    if (slot?.phase === "awaiting-empty" && slot.waitedFor === row.id) {
+      this.#expiredClosures.set(slot.row.id, slot.lease);
+      this.#slot = null;
+    }
+  }
+
   expire(id) {
     const row = this.#rows.get(id);
     if (!row?.intent || row.failed) return false;
     row.failed = true;
     row.replay = false;
     row.manualRequested = false;
-    // A post still in flight keeps no hold on the channel past its turn's deadline.
-    if (row.posting) this.closeOpening(id);
-    const slot = this.#slot;
-    if (slot?.phase === "awaiting-empty" && slot.waitedFor === id) {
-      this.#expiredClosures.set(slot.row.id, slot.lease);
-      this.#slot = null;
-    }
+    this.#stopHolding(row);
     this.#onState({type: "publication-failed", id, session: row.session, memoryOnly: row.intent.memoryOnly});
     this.pump();
     return true;
@@ -338,6 +357,17 @@ export class OrderedDispatch {
     const row = this.#rows.get(id);
     const active = this.#slot?.row;
     return Boolean(row && (this.#hasPrior(row) || active?.ordinal < row.ordinal));
+  }
+
+  // Kept unpublished, a released turn goes out by another way: what was said after it still
+  // waits for it here.
+  handOver(id) {
+    const row = this.#rows.get(id);
+    if (!row || row.intent) return false;
+    row.live = false;
+    row.handedOver = true;
+    this.pump();
+    return true;
   }
 
   // This path is for a ledger disposition with positively no published PCM.
@@ -366,7 +396,8 @@ export class OrderedDispatch {
     if (row?.legacy) return false;
     if (!row) return false;
     const ended = row.attempts.get(lease)?.ended;
-    if (ended && reply.status === "rejected" && lease === this.#peer?.lease
+    // Only a part arrived: the page has all of it and sends it again.
+    if (ended && reply.status === "rejected" && reply.reason !== "incomplete" && lease === this.#peer?.lease
       && (!reply.session_id || reply.session_id === row.session)
       && ![...row.attempts].some(([otherLease, attempt]) => otherLease !== lease && attempt.ended)) {
       this.#settle(row, "rejected", reply.reason, reply.quiet === true);
@@ -389,11 +420,15 @@ export class OrderedDispatch {
     return true;
   }
 
-  // Its `end` is still in the open channel's send buffer and that buffer is still shrinking: no
-  // answer is owed yet.
+  // Its `end` is still in the open channel's send buffer and that buffer is still shrinking, or
+  // its post is still going out: no answer is owed yet.
   draining(id) {
     const peer = this.#peer;
-    const attempt = this.#rows.get(id)?.attempts.get(peer?.lease);
+    const row = this.#rows.get(id);
+    if (row?.posting) {
+      return this.#now() - row.postedAt < DRAIN_STALL_MS + row.intent.pcm.byteLength / SLOWEST_POST_BYTES_PER_MS;
+    }
+    const attempt = row?.attempts.get(peer?.lease);
     if (!attempt?.ended || peer.channel.readyState !== "open") return false;
     const buffered = peer.channel.bufferedAmount || 0;
     if (buffered <= this.#queued - attempt.queued) return false;
@@ -428,7 +463,7 @@ export class OrderedDispatch {
   }
 
   #hasPrior(row) {
-    return [...this.#rows.values()].some(prior => prior.ordinal < row.ordinal && !prior.failed
+    return [...this.#rows.values()].some(prior => prior.ordinal < row.ordinal && !prior.failed && !prior.passed
       && !(row.legacy && prior.legacy)
       && (prior.session === row.session || prior.session === null && prior.owner === row.owner));
   }
@@ -506,6 +541,7 @@ export class OrderedDispatch {
     const {row} = slot;
     this.#attempt(row, pinned);
     row.posting = true;
+    row.postedAt = this.#now();
     this.#onState({type: "completed-end", id: row.id, session: row.session, lease: slot.lease, posted: true});
     const {id, session, pcm, persona, accountId} = row.intent;
     const abort = new AbortController();
@@ -577,7 +613,7 @@ export class OrderedDispatch {
         continue;
       }
       if (slot) {
-        if (slot.row.settled || replay && replay !== slot.row) {
+        if (slot.row.settled || slot.row.handedOver || replay && replay !== slot.row && !replay.passed) {
           if (this.#send(frame(slot.row, "end", 1), slot.lease)) {
             slot.phase = "awaiting-empty";
             slot.waitedFor = replay?.id;
@@ -591,7 +627,7 @@ export class OrderedDispatch {
         if (!this.#open(replay)) return;
         continue;
       }
-      const next = rows.find(row => !row.intent && this.#eligible(row)
+      const next = rows.find(row => !row.intent && !row.handedOver && this.#eligible(row)
         && (!row.legacy || !row.attempts.size));
       if (this.#automatic && next?.live) this.#open(next);
       return;

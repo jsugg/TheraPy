@@ -45,7 +45,6 @@ def _why_the_retry_never_carried(
             },
             transport: window.Transport.state,
             recovering: window.Reconnect.recovering,
-            abandoned: window.Reconnect.abandoned,
             // The `microphone` stage is two awaits, and they fail differently:
             // a page the browser calls hidden never reaches the device at all,
             // while a device that never answers has already been asked.
@@ -60,7 +59,7 @@ def _why_the_retry_never_carried(
         "the owner asked again and the connection never carried: peers "
         f"{before} -> {state['peers']}, connectionAttempt {state['attempt']}, "
         f"transport {state['transport']}, recovering {state['recovering']}, "
-        f"abandoned {state['abandoned']}, visibility {state['visibility']}, "
+        f"visibility {state['visibility']}, "
         f"micAsks {state['micAsks']}, console {console[-12:]}"
     )
 
@@ -68,7 +67,7 @@ def _why_the_retry_never_carried(
 def _owner_retries_and_it_carries(app: AppHarness) -> None:
     """The way back from a settled failure: the owner asks, and it carries.
 
-    An abandoned peer is closed and its late states are nobody's news, so
+    A peer given up on is closed and its late states are nobody's news, so
     recovery is a fresh connection — and only one that actually carries (peer
     connected AND channel open) clears the outage. Driving the dead peer to
     "connected" is exactly the half-open lie the transport no longer believes.
@@ -126,21 +125,19 @@ def test_the_offline_banner_clears_when_the_connection_carries_again(
 
 
 @pytest.mark.fake_clock
-def test_the_microphone_is_re_enabled_when_the_connection_carries_again(
+def test_the_microphone_takes_what_is_said_all_through_the_outage(
     app: AppHarness,
 ) -> None:
-    """A pin: a carrying connection re-enables the mic that the drop disabled."""
+    """The app never stops repairing, so what is said meanwhile is kept and sent."""
     app.start_conversation()
     app.drive("failed")
+    assert not app.mic_disabled, "a drop the app is repairing took the microphone away"
     app.exhaust_recovery()
-    assert app.mic_disabled, "a peer that stayed failed should disable the halo"
+    assert not app.mic_disabled, "telling the outage took the microphone away"
 
     _owner_retries_and_it_carries(app)
 
-    assert not app.mic_disabled, (
-        "the connection is carrying again; the owner still cannot talk without "
-        "reloading the page"
-    )
+    assert not app.mic_disabled
 
 
 @pytest.mark.fake_clock
@@ -158,7 +155,6 @@ def test_the_banner_survives_a_disconnect_that_does_not_recover(
     app.drive("failed")
 
     assert app.banner_visible, "the peer never reconnected; the banner must stand"
-    assert app.mic_disabled
 
 
 def test_the_microphone_stays_disabled_while_genuinely_offline(app: AppHarness) -> None:

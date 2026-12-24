@@ -213,7 +213,7 @@ def test_buffered_paced_reply_emits_reply_speaking_at_first_pcm_before_transcrip
         await worker.queue_frames([start, LLMTextFrame(text=reply_text), end])
         await asyncio.wait_for(voice.first_pcm_sent.wait(), timeout=3.0)
         await _until(
-            lambda: bool(heard.messages("reply_speaking")),
+            lambda: len(heard.messages("reply_speaking")) == 2,
             "reply_speaking start emitted before TTSStoppedFrame",
         )
         mid_flight_speaking.extend(heard.messages("reply_speaking"))
@@ -233,7 +233,7 @@ def test_buffered_paced_reply_emits_reply_speaking_at_first_pcm_before_transcrip
     assert mid_flight_transcripts == [], (
         "canonical transcript must still be held while TTS is mid-flight"
     )
-    assert len(mid_flight_speaking) == 1, mid_flight_speaking
+    assert [message["phase"] for message in mid_flight_speaking] == ["start", "sounding"], mid_flight_speaking
     start_msg = mid_flight_speaking[0]
     assert start_msg["type"] == "reply_speaking"
     assert start_msg["phase"] == "start"
@@ -257,7 +257,7 @@ def test_buffered_paced_reply_emits_reply_speaking_at_first_pcm_before_transcrip
 
     # Emitted only once across multiple PCM chunks, and never discarded on clean finish.
     all_speaking = heard.messages("reply_speaking")
-    assert len(all_speaking) == 1, all_speaking
+    assert all_speaking == mid_flight_speaking
 
     transcripts = heard.messages("transcript")
     assert len(transcripts) == 1
@@ -330,7 +330,7 @@ def test_streamed_reply_emits_reply_speaking_at_first_s1_pcm_and_links_by_stream
     assert "text" not in start_msg
     assert S1.strip() not in json.dumps(start_msg)
 
-    assert len(rig.heard.messages("reply_speaking")) == 1
+    assert [message["phase"] for message in rig.heard.messages("reply_speaking")] == ["start", "sounding"]
     transcripts = rig.heard.messages("transcript")
     assert len(transcripts) == 1
     final_msg = transcripts[0]
@@ -376,8 +376,7 @@ def test_streamed_reply_barge_in_commits_truncated_transcript_with_matching_stre
     asyncio.run(_run_pipeline([rig.relay, rig.voice, archiver, display, output], drive))
 
     speaking = rig.heard.messages("reply_speaking")
-    assert len(speaking) == 1
-    assert speaking[0]["phase"] == "start"
+    assert [message["phase"] for message in speaking] == ["start", "sounding"]
     transcripts = rig.heard.messages("transcript")
     assert len(transcripts) == 1
     assert transcripts[0]["stream_id"] == speaking[0]["stream_id"]
@@ -428,8 +427,109 @@ def test_aborted_uncommitted_streamed_reply_emits_discarded_reply_speaking_end(
     asyncio.run(_run_pipeline([rig.relay, rig.voice, archiver, display, output], drive))
 
     speaking = rig.heard.messages("reply_speaking")
-    assert [m["phase"] for m in speaking] == ["start", "end"]
-    assert speaking[1]["discarded"] is True
-    assert speaking[1]["execution_id"] == speaking[0]["execution_id"]
-    assert speaking[1]["stream_id"] == speaking[0]["stream_id"]
+    assert [m["phase"] for m in speaking] == ["start", "sounding", "end"]
+    assert speaking[-1]["discarded"] is True
+    assert speaking[-1]["execution_id"] == speaking[0]["execution_id"]
+    assert speaking[-1]["stream_id"] == speaking[0]["stream_id"]
     assert rig.heard.messages("transcript") == []
+
+
+class _InstantVoice(FrameProcessor):
+    """Has a whole reply's sound ready at once, as a fast voice does."""
+
+    def __init__(self) -> None:
+        pipeline._initialize_frame_processor(self)  # pyright: ignore[reportPrivateUsage]
+        self._text = ""
+        self._said = 0
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        if direction == DOWN and isinstance(frame, LLMTextFrame):
+            self._text += frame.text
+        elif direction == DOWN and isinstance(frame, LLMFullResponseEndFrame) and self._text:
+            self._said += 1
+            context = f"instant-{self._said}"
+            await self.push_frame(TTSStartedFrame(context_id=context), direction)
+            await self.push_frame(
+                TTSAudioRawFrame(audio=_pcm_for(self._text), sample_rate=_RATE, num_channels=1, context_id=context),
+                direction,
+            )
+            await self.push_frame(TTSStoppedFrame(context_id=context), direction)
+            self._text = ""
+        await self.push_frame(frame, direction)
+
+
+class _OutputThatPlays(_Output):
+    """Voices wait for each other and take their time, as a call's output does."""
+
+    PLAYS_S = 0.4
+
+    def __init__(self, heard: _Heard) -> None:
+        super().__init__(heard)
+        self._playing: asyncio.Queue[Frame] = asyncio.Queue()
+        self._player: asyncio.Task[None] | None = None
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        if not isinstance(frame, (TTSStartedFrame, TTSAudioRawFrame, TTSStoppedFrame)):
+            await super().process_frame(frame, direction)
+            return
+        await FrameProcessor.process_frame(self, frame, direction)
+        if self._player is None:
+            self._player = asyncio.create_task(self._play())
+        self._playing.put_nowait(frame)
+
+    async def _play(self) -> None:
+        while True:
+            frame = await self._playing.get()
+            if isinstance(frame, TTSAudioRawFrame):
+                await asyncio.sleep(self.PLAYS_S)
+            await self.push_frame(frame, DOWN)
+
+    async def cleanup(self) -> None:
+        if self._player is not None:
+            self._player.cancel()
+        await super().cleanup()
+
+
+def test_a_reply_that_waits_for_the_one_before_it_is_named_when_it_is_heard() -> None:
+    """Two replies are voiced at once and played one after the other. The client marks the one
+    that is named as sounding, so the second is named only when the output reaches it.
+
+    Mutation: name a reply as soon as its sound is ready -> RED, before the first has played."""
+    turn_ids: list[int] = []
+
+    def record(
+        text: str, _recovery: object, _generation: int | None, _covered: tuple[int, ...], _safety: bool,
+    ) -> pipeline.PersistedVoiceTurn:
+        turn_ids.append(len(turn_ids) + 1)
+        return pipeline.PersistedVoiceTurn(
+            id=turn_ids[-1], session_id="session", expects_audio=True, text=text, language="en",
+            audio_claim=None, synthesis_id=f"reply-{turn_ids[-1]}", client_turn_id=None,
+        )
+
+    relay = pipeline.BotTextRelay(
+        get_language=lambda: "en", recorder=record, may_stream=lambda: False, pc_id="pc",
+    )
+    def persist(_turn_id: int, _claim: str | None, _pcm: bytes, _rate: int) -> bool:
+        return True
+
+    archiver = pipeline.AssistantVoiceArchiver(persist=persist, text_hold_s=20.0)
+    heard = _Heard()
+    output = _OutputThatPlays(heard)
+    archiver.bind_live_playout(output, lambda: "generation")
+    before_the_first_ended: list[tuple[object, object]] = []
+
+    def named() -> list[tuple[object, object]]:
+        return [(message["phase"], message["id"]) for message in heard.messages("reply_speaking")]
+
+    async def drive(worker: PipelineWorker) -> None:
+        for words in ("The first reply.", "The second reply."):
+            await worker.queue_frames([LLMFullResponseStartFrame(), LLMTextFrame(text=words), LLMFullResponseEndFrame()])
+        await _until(lambda: ("start", 2) in named(), "the second reply's sound ready")
+        before_the_first_ended.extend(named())
+        await _until(lambda: ("sounding", 2) in named(), "the second reply reached")
+
+    asyncio.run(_run_pipeline([relay, _InstantVoice(), archiver, output], drive))
+
+    assert ("sounding", 2) not in before_the_first_ended
+    assert [turn_id for phase, turn_id in named() if phase == "sounding"] == [1, 2]

@@ -719,11 +719,12 @@ def route_stallable_worker(app: AppHarness) -> None:
 
 
 def reconnect_mid_turn(app: AppHarness) -> None:
-    """Replace the carrying peer, and with it the microphone, mid-turn."""
+    """Replace the carrying peer, and with it the microphone, mid-turn, as the owner's own
+    "try again" does: a retry of the app's own keeps the microphone somebody is speaking into."""
     before = app.page.evaluate("() => window.__rtc.peers.length")
     app.close_channel()
     app.page.evaluate(
-        "() => { startConversation().catch(observeConnectionRejection); }"
+        "() => { cancelConnectionAttempt(); Reconnect.stop(); startConversation().catch(observeConnectionRejection); }"
     )
     app.page.wait_for_function(
         "(count) => window.__rtc.peers.length > count", arg=before, timeout=WAIT_MS

@@ -2,13 +2,75 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-23: A tapped message went on recording for eleven seconds
+
+A message started with one tap ends by itself after a pause. The button went back to idle, but the recorder took no end for it and stopped only at its safety limit: 3.4 s of speech became a 15 s message, the sound after the end was sent too, and the reply waited for it. The tests ended every tapped message with a second tap. `test_a_tapped_message_ends_when_the_person_stops_talking.py` lets it end by itself on both recorders and compares its length and content with what the button showed. In review, let each way of ending a message run to its end, and compare the length of the recording with the time the button showed it.
+
+## 2026-12-23: Most replies started two seconds late
+
+A message sent as an upload is often taken up before its closing note arrives. The server then waited 2.5 s for that same recording. Every test sent the close first or did not time the reply. `test_a_posted_message_that_is_in_before_its_close_is_answered_at_once` sends it last and times the reply. In review, measure from letting go to the first sound of the reply over many messages, not only the first one, which goes over the channel.
+## 2026-12-22: Screens changed in ways nobody asked for
+
+Three requested changes brought others with them. The PIN became a text field and took the composer's look, the bigger dock symbols got a thicker line and stopped growing with large text, the microphone warning got new words and colours, and every lock faded in. The tests checked that the request was met, not that the rest stayed. `test_the_lock_screen_looks_as_it_did.py` and `test_the_dock_symbols_are_only_bigger.py` measure the former look in three browsers and at large text, and the warning is compared with the banner it came from. In review, put before and after side by side at every width and text size, and name the request behind each difference.
+## 2026-12-22: Two replies were marked as playing at the same time
+
+Two messages waited out a lost connection and each was answered. Both replies showed the pause sign and moved, and later one stood at its end with the sign still on. The page took every reply it drew for the one the call was saying, whenever the call's sound element was open; an open call plays silence, so an old reply also "played" on every reopening. With two replies said one after the other, the mark jumped to the second while the first was heard, and playing a stored message as a new reply began let two voices sound together. The tests marked a reply by hand and never listened. The server now names the reply its output has reached, and only that one is marked. `test_one_reply_at_a_time_is_heard_after_an_outage.py` compares the marks with the sound itself every 100 ms, on a real call. In review, for every sign that says something is happening, ask what proves it; an element that is "playing" proves nothing about sound.
+
+## 2026-12-23: A new voice message stood above the older ones while it waited
+
+With every conversation place taken, somebody who came back and spoke saw their message jump to the top for 14 s. Once the server had it, the page read the whole conversation again and drew the older messages after the waiting one. Leaving a conversation and returning while a message waits did the same, and older typed messages pushed it up a second time, because they have no place in the server's list of recordings and were taken for later ones. The order tests began with an empty conversation. `test_a_person_who_gave_the_place_back_returns_to_a_full_house_in_the_same_conversation` and `test_my_waiting_message_stays_below_the_older_ones_when_i_come_back_to_it` begin with older ones, spoken and typed. In review, look at each state that waits in a conversation that already has messages, and after leaving it and coming back.
+
+## 2026-12-23: The outage banner came up before the first new attempt
+
+A replaced voice process closes the data channel. The handler for that close ended the recovery on purpose, so that the banner showed at once: a decision of 25 July, with a test that required it. The quiet recovery of 9 and 10 December covered only a hidden or locked page, and the exception stayed for everybody else. Opening another conversation, starting a new one or pressing connect during a repair also showed the failure for a moment, because each ends the old repair before it starts the next. The transport now has one gate: it fails when `Reconnect` has given up or only the person can put it right, whatever a handler reports. `test_a_failure_is_told_only_from_these_places_and_the_banner_only_at_the_end` walks every combination of facts and lists every place in both clients that shows an error text, with the reason it may; a new place fails it. In review, when a rule replaces an older one, search the code and the tests for the exceptions to the old one and remove them.
+
+The list also found the conversation list, which showed "Request failed (503)", the memory page, which read an error aloud and stayed empty, and "That memory was not forgotten" for a memory that was: only the list after it could not be read. `test_no_failure_is_told_on_the_way.py` holds each.
+
+## 2026-12-23: Error texts for faults the app can repair
+
+A failed model request, a recording the server gave up on, a page that did not load, a busy server and a full house each put an error text or "Try again" on screen at the first failure, and some asked the person to say it again although the recording was stored. The tests checked that the text appeared. The owner's rule: no error text while the app can recover. `test_a_fault_the_app_can_repair_is_not_told.py` breaks each request and checks that nothing is said, that the app does by itself what the button does, and that somebody who waits for minutes is told. `test_a_full_house_is_not_an_outage.py` holds every place. The outage test also lets the model, the recogniser and the voice fail for 5 and 45 s. Reading every frame of it found two faults nobody had reported: a message heard at the second try stood there twice, and a reply written after its words never reached a page without a channel. In review, for every error text, ask what the app could have done instead; count the requests as well as the texts, because a page that waits in silence can still ask without a pause.
+
+The first version told after 8 failed tries and 150 s. That is a number, not giving up: a message on a silent connection was told of although a new connection had never been tried, and nothing was tried after the text. `test_the_app_speaks_only_once_it_gives_up.py` counts what was tried before the text, and lets each fault end after it. In review, for every text that says something failed, list the ways that are left at that moment; there must be none.
+## 2026-12-22: The Push option decided which check-ins arrived
+
+Whoever has check-ins on gets each one on every device that allows notifications. The Push option only sets when a reflection is announced. A guard shared by both applied its topic and quiet hours to check-ins, and `test_check_in_delivery.py` asserted that as intended. It now runs every state of the option with two devices and counts what each one received, also when one of them fails first. A retry that ran into quiet hours forgot who already had the check-in, so it sent it to the phone twice; every way a retry can end is now tried after one device has it. A check-in also went out at the priority of a digest and was kept for an hour, so a sleeping phone could get it late and one in flight mode not at all; the same file reads both values.
+
+One check-in a day was counted by calendar date, and a new time zone looked like a new choice of time. A flight could bring a second one or none. The same file now lives through days of travel, the date line, both daylight saving nights and random routes, and reads the times at which the phone got something: never less than 12 hours apart, never a day left out. `test_push_registration.py` covers a device the server no longer knows, which still read "On".
+
+In review, ask of every guard whose option it is, and move the person as well as the clock.
+## 2026-12-23: A whisper after normal speech was thrown away
+
+The repair of "A sound in the room became the person's words" refused every hands-free recording 24 dB below the person's own latest ones. Somebody who spoke normally and then whispered or turned away lost those words, and nothing told them. The tests of that repair only had whispers from the first word and voices that faded step by step. In `test_sound_from_the_room_is_not_a_message.py` say two normal messages and then whisper: the words appear and are answered. When the recogniser is unsure of a faint recording nothing is answered and the microphone says so. The first version of this refused a whole message for one doubtful part, and eight of twelve quiet messages of 31 to 54 seconds were lost, because every recording measured before was shorter than 15 seconds. It is refused only if every part is doubtful, and the tests now include messages of 40 seconds. In review, for every recording a rule refuses, ask who else could have made it and what they see.
+
+## 2026-12-22: Fingerprint and face were kept per account, not per device
+
+With Face ID set up on the phone, a computer showed "Unlock with fingerprint or face" although nothing was registered there. Whoever chose a PIN was never offered the reader again, and no menu entry could turn it on or off. In the installed app, signing in again led straight back to the lock, so an account without a PIN never got in on a second device. Every test used one browser as the whole account. In `test_device_unlock.py` a phone and a computer are two browser contexts on one account against the real server: each registers, asks, turns off and changes its mind alone. Repeat with no reader, a refused request, a registration deleted on the device or lost from the page, a second window, an unfocused page, and the keyboard alone. In review, open the account on a device that has never seen it, and count what still works there after every "off", "not now" and deletion.
+
+Synced passkeys reach the other devices of the same person, and an authenticator keeps one per user handle. Registering an existing one fails with the same error as a cancelled request in an installed iPhone app. Each device therefore registers under a handle of its own, and no error is read as "already set up".
+## Coming back after the server closed the conversation
+
+| Defect | Regression check | Review check |
+| --- | --- | --- |
+| Coming back within the resume window showed an empty start screen, and what the person said started a new conversation. The server closes a conversation 5 s after the page left, and a closed one was taken for one the person had ended. | Leave a conversation, let the server close it, and return by a second reload and by a new page, on phone and laptop widths. Require the conversation on screen, the next offer naming it, and a model request holding the earlier turns. Wait the real 5 s once. End it, or start a new one, and require that it stays closed. | When a change gives a stored state a new meaning, list everyone who writes that state. Reload twice with more than 5 s between, not once. |
+
 ## 2026-12-22: "Thanks" changed the language of the conversation
+## 2026-12-23: An installed app opened with no styles after a deploy
+
+An installed app opens the page it stored and asked the server for that page's files by release. The server keeps ten past releases, and ten went out in four days. An app last opened before them got "not found" for every file: a bare page with a broken portrait, on the owner's phone and three times earlier that week in the request counts. Every deploy check loaded a fresh page, and every update test moved one release ahead with both releases held by the server. `test_installed_app_outlives_its_release.py` installs from one release, drops it from the server and opens the app in a real browser: styles applied, portrait shown, nothing answered "not found", once with the worker as shipped and once with the worker phones already hold. `test_a_release_the_server_dropped_gets_the_current_file` pins the server's answer.
+
+In review, open the change from an app installed several releases ago, not only from a fresh page, and ask of anything kept by count how long that count lasts at the pace we ship.
+
+## 2026-12-22: The Push option decided which check-ins arrived
 
 A short message switched an ongoing conversation at once when its language label agreed with its words, and a typed message's label is read from the same words. The old test for short fragments left the label out, so it passed. `test_language_choice.py` now gives it, right and wrong, as the app does. In review, call the function under test with the arguments the app gives it.
 
 ## 2026-12-22: The second of two replies repeated the first
 
 Two recordings waited out a lost connection and were answered one after the other. A reply joins the model's context only as it is spoken, so the second request did not contain the first reply. In `test_the_next_message_knows_the_reply_before_it.py` hold the first voice back and read the whole second and third request. In review, for every reply, ask what the request made before it is heard will contain.
+
+## 2026-12-22: An outage was told after one failed try, and an answered message was called unanswered
+
+The voice process froze while it imported the reply provider's package on its event loop, and was replaced. The app's next attempt was being answered when the app's own twelve-second clock threw it away and showed the outage banner with "Try again"; nothing was tried after that. The message, held by the server and about to be answered, was called unanswered by a thirty-second clock on the page, with a second "Try again". The tests pinned both clocks, so they passed. They measured when the app speaks and never whether it was right to. `test_an_outage_is_repaired_quietly_and_loses_nothing.py` kills and freezes the voice process and takes the real server away for 10, 30 and 90 s while a person speaks, and reads every text of every frame. `test_a_waiting_voice_message_keeps_its_dots_until_the_app_gives_up.py` and `test_offline_recovery.py` hold the rule in `Reconnect`: tell when the app gives up, keep trying, one button. `test_a_new_conversation_builds_no_tls_context_on_the_loop.py` checks that a warm worker imports nothing of the provider that will answer. In review, for every text that says something failed, ask who said so: a clock on the page does not know. Speak twice during the outage as well as once; two kept messages used to be sent at the same time and arrive in either order.
 
 ## 2026-12-22: A long hands-free message never appeared
 
@@ -50,7 +112,7 @@ A press made before the microphone was open again waited for it and was discarde
 
 ## 2026-12-22 — The browser offered saved passwords for the PIN
 
-The PIN was typed into a password field. Chrome on Android covered the lock screen with "Use saved password?" and asked to save the PIN after every unlock; `autocomplete="off"` does not stop it. `test_the_pin_is_not_offered_to_password_managers.py` allows no password field on the lock screen and checks that the digits stay hidden. In review, unlock on an Android phone that has saved passwords. The first fix also took the password field from iPhones, where Face ID fills in a saved PIN through it, so the PIN had to be typed again; `test_an_iphone_can_still_fill_in_a_saved_pin_with_face_id` keeps it there.
+The PIN was typed into a password field. Chrome on Android covered the lock screen with "Use saved password?" and asked to save the PIN after every unlock; `autocomplete="off"` does not stop it. `test_the_pin_is_not_offered_to_password_managers.py` allows no password field on the lock screen and checks that the digits stay hidden. In review, unlock on an Android phone that has saved passwords. An exception for iPhones then let iOS fill in a saved PIN after Face ID, which was taken for the app's own Face ID while the app had none. No device has a password field now, and the test reads the lock and the first offer in three browsers.
 
 ## 2026-12-22 — The microphone stayed dead after leaving the app on an iPhone
 

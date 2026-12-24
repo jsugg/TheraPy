@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {setImmediate as tick} from "node:timers/promises";
+import {setImmediate as tick, setTimeout as wait} from "node:timers/promises";
 import test from "node:test";
 
 import {RecoveryStore} from "../../../src/therapy/server/static/capture-v62/recovery-store.js";
@@ -115,4 +115,170 @@ test("suspending the outbox aborts an in-flight upload and keeps its publication
   } finally {
     outbox.close();
   }
+});
+
+function kept(post, messages) {
+  const listeners = new Set();
+  const records = messages.map(({id, session = "conversation-a", createdAt}) => ({
+    record: {...draft({id}), session, createdAt, ids: [id], effect: draft({id})}, durable: true,
+  }));
+  const store = {
+    storageState: "durable",
+    subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener); },
+    items: () => records,
+    prepareDelivery: async (id, session) => ({...draft({id}), session, turnId: id}),
+    discard: id => {
+      records.splice(records.findIndex(({record}) => record.id === id), 1);
+      for (const listener of listeners) listener();
+    },
+  };
+  return new VoiceOutbox({store, route: () => ({}), accountId: () => "acct_a", post});
+}
+
+test("two messages kept through an outage arrive in the order they were spoken", async () => {
+  // Uploaded together, the shorter second one overtook the first and was answered before it.
+  let away = true;
+  const arrived = [];
+  let uploading = 0;
+  const outbox = kept(async ({id}) => {
+    if (away) return "retry";
+    assert.equal(++uploading, 1, "two messages of one conversation were on their way at once");
+    for (let turn = 0; turn < (id === "first" ? 5 : 1); turn++) await tick();
+    uploading--;
+    arrived.push(id);
+    return "accepted";
+  }, [{id: "second", createdAt: 2}, {id: "first", createdAt: 1}]);
+  try {
+    await tick();
+    away = false;
+    outbox.retryNow();
+    for (let turn = 0; turn < 20; turn++) await tick();
+    assert.deepEqual(arrived, ["first", "second"]);
+  } finally {
+    outbox.close();
+  }
+});
+
+test("a message the server will not have now holds up neither the next one nor another conversation", async () => {
+  const arrived = [];
+  const outbox = kept(async ({id}) => {
+    if (id === "refused") return "refused";
+    if (id === "unreached") return "retry";
+    arrived.push(id);
+    return "accepted";
+  }, [
+    {id: "refused", createdAt: 1}, {id: "after", createdAt: 2},
+    {id: "unreached", session: "conversation-b", createdAt: 1}, {id: "behind", session: "conversation-b", createdAt: 2},
+    {id: "elsewhere", session: "conversation-c", createdAt: 3},
+  ]);
+  try {
+    for (let turn = 0; turn < 10; turn++) await tick();
+    assert.deepEqual(arrived.sort(), ["after", "elsewhere"]);
+  } finally {
+    outbox.close();
+  }
+});
+
+const part = (id, createdAt, extra = {}) => ({...draft({id}), createdAt, captureMode: "hands_free", ...extra});
+
+function orderedOutbox({records = [], published = [], route, post}) {
+  const keptRecords = new Map(records.map(record => [record.id, {record: {...record, effect: record}, durable: true}]));
+  const settled = new Set();
+  return new VoiceOutbox({
+    accountId: () => "acct_a",
+    store: {
+      storageState: "durable", subscribe: () => () => {}, items: () => [...keptRecords.values()],
+      prepareDelivery: async (id, session) => ({...keptRecords.get(id).record, session, turnId: id}),
+      discard: id => keptRecords.delete(id),
+    },
+    publications: async () => published.filter(({id}) => !settled.has(id))
+      .map(row => ({...row, settle: async () => { settled.add(row.id); }})),
+    route,
+    post,
+  });
+}
+
+test("one conversation's kept recordings are posted in the order they were spoken, one after another", async () => {
+  const arrived = [];
+  let sending = 0;
+  const delays = {first: 30, second: 1, third: 15};
+  const outbox = orderedOutbox({
+    records: [part("third", 3), part("first", 1)],
+    published: [part("second", 2)],
+    post: async ({id, captureMode}) => {
+      sending += 1;
+      assert.equal(sending, 1, `${id} was sent beside another`);
+      await wait(delays[id]);
+      sending -= 1;
+      arrived.push([id, captureMode]);
+      return "accepted";
+    },
+  });
+  try {
+    await wait(120);
+    assert.deepEqual(arrived, [["first", "hands_free"], ["second", "hands_free"], ["third", "hands_free"]]);
+  } finally {
+    outbox.close();
+  }
+});
+
+test("a recording waiting to be retried holds back its own conversation only", async () => {
+  const tried = [];
+  const outbox = orderedOutbox({
+    records: [part("first", 1), part("second", 2), part("elsewhere", 3, {session: "conversation-b"})],
+    post: async ({id}) => {
+      tried.push(id);
+      return id === "first" ? "retry" : "accepted";
+    },
+  });
+  try {
+    await wait(30);
+    assert.deepEqual(tried.sort(), ["elsewhere", "first"]);
+  } finally {
+    outbox.close();
+  }
+});
+
+test("a recording the server keeps refusing for now does not hold back the rest for good", async t => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  const tried = [];
+  const outbox = orderedOutbox({
+    records: [part("first", 1), part("second", 2)],
+    post: async ({id}) => {
+      tried.push(id);
+      return id === "first" ? "retry" : "accepted";
+    },
+  });
+  try {
+    for (let second = 0; second < 130 && !tried.includes("second"); second++) {
+      for (let turn = 0; turn < 10; turn++) await tick();
+      t.mock.timers.tick(1_000);
+    }
+    assert.ok(tried.includes("second"), "the second recording was never sent");
+    assert.ok(tried.filter(id => id === "first").length > 3);
+  } finally {
+    outbox.close();
+  }
+});
+
+test("parts of a conversation that never got a name go to one conversation, whichever page sends them", async () => {
+  const owner = "0b9f6c1e-6d0f-4c55-9a53-0f3f4a1c7d21";
+  const other = "5e0d3f52-2f0b-4b0e-8a1e-3a5b7c9d1e2f";
+  const unnamed = (id, createdAt, by) => part(id, createdAt, {owner: by, session: null});
+  const went = {};
+  const page = async records => {
+    const outbox = orderedOutbox({
+      records, route: () => ({owner: "a-later-page", session: "on-screen"}),
+      post: async ({id, session}) => { went[id] = session; return "accepted"; },
+    });
+    await wait(30);
+    outbox.close();
+  };
+  await page([unnamed("first", 1, owner)]);
+  await page([unnamed("second", 2, owner), unnamed("third", 3, owner), unnamed("elsewhere", 4, other)]);
+
+  assert.match(went.first, /^[0-9a-f]{32}$/);
+  assert.deepEqual([went.second, went.third], [went.first, went.first]);
+  assert.match(went.elsewhere, /^[0-9a-f]{32}$/);
+  assert.notEqual(went.elsewhere, went.first);
 });

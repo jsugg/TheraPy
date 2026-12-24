@@ -68,25 +68,15 @@ def test_six_second_notice_never_advances_failure(
     assert (
         app.page.locator(".msg", has_text=VOICE_MESSAGE_STILL_PROCESSING).count() == 1
     )
-    app.fast_forward(18.7)
-    assert app.page.locator('[data-voice-retryable="true"]').count() == 0
-    app.fast_forward(0.3)
-    if status in {"failed", "audio_failed"}:
-        app.page.wait_for_function(
-            'id => Boolean(document.querySelector(`[data-voice-recovery="${CSS.escape(id)}"]`))',
-            arg=turn,
-        )
-        recovery = app.page.locator(f'[data-voice-recovery="{turn}"]')
-        assert recovery.count() == 1
-        assert recovery.get_by_role("button", name=retry_label, exact=True).is_enabled()
-    else:
-        app.page.wait_for_function(
-            "() => Boolean(document.querySelector('[data-voice-retryable=true]'))",
-        )
-        error = app.page.locator(".msg", has_text=VOICE_MESSAGE_NOT_ANSWERED)
-        assert error.count() == 1
-        assert error.get_attribute("data-voice-retryable") == "true"
-    assert len(reads) == 2
+    app.fast_forward(17)
+    assert len(reads) == 1
+    app.fast_forward(2)
+    # The second look finds it unfinished, failed or unanswered: the page goes on by itself.
+    app.let_attempts_run(60)
+    assert len(reads) >= 2
+    assert app.page.get_by_role("button", name=retry_label, exact=True).count() == 0
+    waiting = app.page.locator(".msg", has_text=VOICE_MESSAGE_STILL_PROCESSING)
+    assert waiting.count() == (0 if status == "audio_failed" else 1)
 
 
 @pytest.mark.parametrize("producer", CAPTURE_KINDS)
@@ -213,8 +203,8 @@ def test_late_outbox_restoration_rebases_all_voice_timers(
     # adoption hands it to the clock rebasing code.
     app.page.evaluate(
         """id => {
-        // Keep the status read outstanding past the independent 30 s deadline.
-        const sleep = window.setTimeout;
+        // Keep the first status read outstanding through the checks below.
+        const sleep = window.__unstretched = window.setTimeout;
         window.setTimeout = (callback, delay, ...args) =>
             sleep(callback, delay === DURABLE_VOICE_STATUS_TIMEOUT_MS ? 10000 : delay, ...args);
         acceptedAudioTurnFirstRenders.set(id, Date.now() - 8000);
@@ -235,11 +225,10 @@ def test_late_outbox_restoration_rebases_all_voice_timers(
     assert recheck.value.method == "GET"
     assert reads == ["GET", "GET"]
     assert app.page.locator('[data-voice-retryable="true"]').count() == 0
-    app.fast_forward(4.6)
-    assert app.page.locator('[data-voice-retryable="true"]').count() == 0
-    app.fast_forward(0.4)
-    app.page.get_by_text(VOICE_MESSAGE_NOT_ANSWERED, exact=False).wait_for(timeout=3000)
-    assert app.page.locator('[data-voice-retryable="true"]').count() == 1
+    # Nobody answers: told a patience after it was first drawn, those eight seconds included.
+    app.page.evaluate("() => { window.setTimeout = window.__unstretched; }")
+    assert 150 <= app.let_the_tries_run_out(within=230) <= 210
+    assert app.page.get_by_text(VOICE_MESSAGE_NOT_ANSWERED, exact=False).count() == 1
 
 
 @pytest.mark.parametrize("producer", CAPTURE_KINDS)

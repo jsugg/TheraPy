@@ -280,3 +280,54 @@ def test_what_is_said_across_a_reconnect_reaches_the_turn_whole(
     else:
         assert_whole_ramp(sent, 0, 24_000)
     assert len(turns) == 1, spans
+
+
+@pytest.mark.parametrize("kind", CAPTURE_KIND_PARAMS)
+def test_what_is_said_through_an_outage_is_whole_and_one_microphone_records_it(
+    app: AppHarness, kind: str
+) -> None:
+    """The app goes on trying while I speak, and every try used to stop the microphone and ask
+    for it again: a phone's indicator blinking for as long as the server is away, and a new
+    source under a recording each time. Mutation: let a retry stop the microphone -> RED."""
+    use_capture_kind(app, kind)
+    app.page.add_init_script(RAMP_MICROPHONE)
+    if kind == "worklet":
+        simulate_default_audio_rate(app, RATE)
+    app.reopen()
+    app.start_conversation()
+    app.open_channel()
+    app.drive("connected")
+    asked = app.page.evaluate("() => window.__rampMic.requests")
+
+    _begin_hold(app)
+    app.page.wait_for_function(
+        "() => nativeRows.get(nativeGesture ?? externalNativeId)?.promoted === true", timeout=8_000,
+    )
+    app.page.evaluate("() => { void window.__rampMic.play(32_000, 0); }")
+    app.break_endpoint("/api/offer")
+    app.drive("failed")
+    for tries in range(1, 5):
+        app.page.wait_for_function("(n) => Reconnect.attempts >= n && connectionAttempt === null", arg=tries, timeout=8_000)
+        app.page.evaluate("() => Reconnect.now()")
+    assert app.page.evaluate("() => window.__rampMic.indexNow()") < 32_000, "the tries outlasted the speech"
+    app.page.wait_for_function("() => window.__rampMic.indexNow() >= 32_000 + 1_600", timeout=8_000)
+    _end_hold(app)
+    app.page.wait_for_function("() => connectionAttempt === null", timeout=8_000)
+    peers = app.page.evaluate("() => window.__rtc.peers.length")
+    app.repair_endpoint("/api/offer")
+    app.page.evaluate("() => Reconnect.now()")
+    app.page.wait_for_function("(n) => window.__rtc.peers.length > n", arg=peers, timeout=8_000)
+    app.await_connection_attempt()
+    app.drive("connected")
+    app.open_channel()
+
+    wait_for_phase(app, "end")
+    turns = list(wire_turns(app).values())
+    assert len(turns) == 1, [ramp_span(turn) for turn in turns]
+    if kind == "worklet":
+        located = locate_with_whole_buffer_inserts(turns[0], [-(index + 1) for index in range(32_000)])
+        assert located["mismatch"] is None, json.dumps(located)
+    else:
+        assert_whole_ramp(turns[0], 0, 32_000)
+    again = app.page.evaluate("() => window.__rampMic.requests") - asked
+    assert again <= 1, f"the microphone was asked for {again} more times during one outage"

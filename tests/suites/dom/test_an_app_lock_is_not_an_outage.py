@@ -75,10 +75,7 @@ def _set_hidden(app: AppHarness, hidden: bool) -> None:
 
 
 def _sit_on_the_lock_screen(app: AppHarness) -> None:
-    budget = app.page.evaluate("() => window.Reconnect.BUDGET_MS") / 1000
-    for _ in range(int(budget) + 3):
-        app.fast_forward(1)
-        app.page.wait_for_timeout(50)
+    app.let_attempts_run(app.page.evaluate("() => window.Reconnect.SERVER_REPAIR_MS") / 1000 + 30)
     app.page.wait_for_timeout(300)
 
 

@@ -27,7 +27,6 @@ pytestmark = pytest.mark.dom
 # The recovery policy, read back from the module rather than restated here, so
 # changing it stays a one-line change in one place.
 DELAYS = "() => window.Reconnect.DELAYS_MS"
-BUDGET = "() => window.Reconnect.BUDGET_MS / 1000"
 
 Failure = Callable[[AppHarness], None]
 
@@ -171,23 +170,144 @@ def test_the_wait_before_each_retry_grows(app: AppHarness) -> None:
 
 
 @pytest.mark.fake_clock
-def test_retrying_stops_instead_of_going_on_forever(app: AppHarness) -> None:
-    """The bound, and the inverse of retrying at all.
+def test_retrying_goes_on_behind_the_banner_and_never_hammers(app: AppHarness) -> None:
+    """Told is not given up: the server is asked again for as long as I can see the app.
 
-    Trying forever is its own failure: the app never says anything, the owner
-    never learns why, and a phone in a pocket keeps building peer connections
-    against a network that is not there.
+    A phone in a pocket tries nothing (`test_a_locked_phone_...`), and a server
+    that is down is asked every few seconds, not every half second. Mutations:
+    stop retrying once the outage is told -> RED, no attempts; let the pause stay
+    at its first length -> RED, too many.
     """
     _live(app)
+    app.break_endpoint("/api/offer")
 
     app.drive("failed")
     app.exhaust_recovery()
-    settled = _attempts(app)
+    told = _attempts(app)
+    app.let_attempts_run(120)
+    more = _attempts(app) - told
 
-    app.fast_forward(app.page.evaluate(BUDGET) * 4)
+    assert app.banner_visible, "nothing carries yet; the banner must stand"
+    assert more >= 20, f"{more} attempts in two minutes: the app gave up quietly"
+    assert more <= 40, f"{more} attempts in two minutes hammer a server that is down"
 
-    assert _attempts(app) == settled, "the app is still retrying after it gave up"
-    assert app.banner_visible, "the app gave up without saying so"
+
+@pytest.mark.fake_clock
+def test_a_server_that_is_restarting_is_not_told_as_an_outage(app: AppHarness) -> None:
+    """The owner, 2026-12-23: "only when there's nothing else we can do, when we give up".
+
+    Three minutes of failed attempts are a server restarting, and say nothing. Mutation: tell
+    at the first failed attempt, or after so many -> RED.
+    """
+    _live(app)
+    app.break_endpoint("/api/offer")
+
+    app.drive("failed")
+    app.let_attempts_run(180)
+    assert not app.banner_visible, "a server still inside a restart was told as an outage"
+    assert app.page.evaluate("() => Reconnect.attempts") > 30
+    assert app.presence == "reconnecting", "nothing small said that it is reconnecting"
+
+    app.exhaust_recovery()
+    assert app.banner_visible
+
+
+@pytest.mark.fake_clock
+def test_the_banner_leaves_by_itself_once_a_retry_carries(app: AppHarness) -> None:
+    """Nobody has to press anything for the outage to be over."""
+    _live(app)
+    app.break_endpoint("/api/offer")
+    app.drive("failed")
+    app.exhaust_recovery()
+    tried = _attempts(app)
+
+    app.repair_endpoint("/api/offer")
+    app.let_attempts_run(6)
+    assert _attempts(app) > tried, "the server was back and nothing reached for it within seconds"
+    app.await_connection_attempt()
+    app.open_channel()
+    app.drive("connected")
+
+    assert app.transport == "connected"
+    assert not app.banner_visible, "the outage was over and the banner stayed"
+
+
+@pytest.mark.fake_clock
+def test_an_attempt_that_is_getting_somewhere_is_never_thrown_away(app: AppHarness) -> None:
+    """Field 2026-12-22: the recovery's own clock ran out on an attempt being answered.
+
+    Each stage here takes ten seconds, inside what the server allows it. Mutation:
+    bound the recovery rather than the silence of an attempt -> RED, a second peer.
+    """
+    _live(app)
+    app.hang("/api/offer")
+    app.drive("failed")
+    app.let_attempts_run(1)
+    assert _retry_lands(app, 1)
+    app.let_attempts_run(10)
+    app.answer_held("/api/offer", {**app.api["/api/offer"], "pc_id": "slow-peer"})
+    app.await_connection_attempt()
+    building = _attempts(app)
+    for state in ("connecting", "connected"):
+        app.let_attempts_run(10)
+        app.drive(state)
+    app.let_attempts_run(10)
+    app.open_channel()
+
+    assert _attempts(app) == building == 2, "an attempt that was getting somewhere was replaced"
+    assert app.transport == "connected"
+    assert not app.banner_visible
+
+
+@pytest.mark.fake_clock
+def test_an_attempt_asked_for_meanwhile_is_not_replaced_when_the_pause_ends(app: AppHarness) -> None:
+    """I type between two tries and the app reaches out for it. The pause it interrupted is
+    over with it. Mutation: let that pause run on -> RED, the peer being built is replaced."""
+    _live(app)
+    app.break_endpoint("/api/offer")
+    app.drive("failed")
+    app.let_attempts_run(30)
+    app.repair_endpoint("/api/offer")
+    _wait_until_scheduled(app, 6)
+    tried = _attempts(app)
+    app.page.evaluate(
+        "() => document.dispatchEvent(new CustomEvent('therapy:text-submit', {detail: {text: 'Are you there?'}}))"
+    )
+    assert _retry_lands(app, tried), "nothing reached out for the message"
+    app.await_connection_attempt()
+
+    app.let_attempts_run(8)
+
+    assert _attempts(app) == tried + 1, "the peer being built was replaced"
+
+
+@pytest.mark.fake_clock
+@pytest.mark.parametrize("sign", ["network", "microphone", "open-microphone"])
+def test_a_sign_that_it_may_work_now_is_acted_on_at_once(app: AppHarness, sign: str) -> None:
+    """The network back, or a press on the microphone, open or not yet, does not wait out the pause."""
+    _live(app)
+    if sign == "open-microphone":
+        app.page.evaluate("() => { void startVoiceInput(); }")
+        app.page.wait_for_function("() => micTrack?.readyState === 'live'")
+    app.break_endpoint("/api/offer")
+    app.drive("failed")
+    app.let_attempts_run(30)
+    app.repair_endpoint("/api/offer")
+    if sign == "network":
+        app.go_offline()
+        app.let_attempts_run(30)
+        tried = _attempts(app)
+        app.go_offline(False)
+    else:
+        _wait_until_scheduled(app, 6)
+        tried = _attempts(app)
+        app.page.evaluate(
+            "() => { void startVoiceInput(); }" if sign == "microphone"
+            else "() => document.dispatchEvent(new CustomEvent('therapy:voice-start', {detail: {mode: 'tap'}}))"
+        )
+    app.fast_forward(0.001)
+
+    assert _retry_lands(app, tried), f"{sign}: nothing was tried until the pause was over"
 
 
 @pytest.mark.fake_clock
@@ -209,7 +329,7 @@ def test_a_connection_that_comes_back_is_never_announced(app: AppHarness) -> Non
     assert app.transport == "connected"
     assert not app.banner_visible, "a connection that came back apologised for leaving"
 
-    app.fast_forward(app.page.evaluate(BUDGET) * 2)
+    app.let_attempts_run(40)
 
     assert app.transport == "connected", "a recovered connection was retried out of"
     assert not app.banner_visible
@@ -275,7 +395,9 @@ def test_a_denied_microphone_is_told_how_to_allow_it(app: AppHarness) -> None:
 
     assert notice is not None
     assert notice["cause"] == "microphone_denied"
-    assert "settings" in notice["text"], (
+    help_button = app.page.locator("#microphone-retry")
+    assert help_button.is_visible()
+    assert help_button.inner_text() == "Where to allow it", (
         f"nothing said where the microphone permission lives: {notice}"
     )
 

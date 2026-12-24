@@ -55,10 +55,10 @@ _HOUSEKEEPING_MAY_QUEUE_S = 300.0
 #: the voice path, and the two before it both had no way back to false and both
 #: ended up stopping part of the app for the life of the process. A connection
 #: is the case where nothing arrives to clear the note — it fails, the owner
-#: walks away, and the tidying still has to happen eventually. The client gives
-#: up on its own around thirty seconds (two ten-second offers, then a
-#: twelve-second recovery), so anything still marked as coming up well past that
-#: is not a conversation anybody is still waiting for.
+#: walks away, and the tidying still has to happen eventually. The client replaces
+#: an attempt nothing has moved for fifteen seconds and marks the next one, so
+#: anything still marked as coming up well past that is not a conversation anybody
+#: is still waiting for.
 _CONNECTING_MAY_TAKE_S = 45.0
 
 #: How long the machine is left alone after a conversation ends. The gate can
@@ -67,9 +67,8 @@ _CONNECTING_MAY_TAKE_S = 45.0
 #: conversation a second later, into a machine already spoken for. Nothing is
 #: waiting on a summary and this app is used a few minutes a day, so the cost of
 #: waiting is nil; the cost of not waiting was a conversation that could not be
-#: opened at all. Comfortably longer than the client's own twelve-second
-#: recovery budget, because a connection that spends that budget inside the
-#: contention has already given up by the time the machine comes back.
+#: opened at all. Longer than the fifteen seconds the client gives an attempt
+#: nothing moves, so one that met the contention has been tried again by then.
 _SETTLE_AFTER_A_CONVERSATION_S = 30.0
 
 #: How quiet an open conversation must go before housekeeping will start into

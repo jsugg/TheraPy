@@ -13,6 +13,7 @@ endpoints, the merged recording included; the page plays what the server returns
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Final, cast
@@ -30,7 +31,6 @@ from tests.suites.dom.test_a_turn_costs_the_page_only_what_changed import (
     new_backend,
     open_conversation,
 )
-from tests.utils.type_contracts import HttpTestClient
 from therapy.integrations.pipecat.pipeline import (
     _OrderedAnswerDisplay,  # pyright: ignore[reportPrivateUsage]
 )
@@ -53,8 +53,9 @@ def _pcm(frequency: int, seconds: float) -> bytes:
 
 
 @pytest.fixture
-def backend(client: HttpTestClient, data_dir: Path) -> Backend:
-    return new_backend(client, data_dir)
+def backend(data_dir: Path, clean_app_singletons: None) -> Iterator[Backend]:
+    with new_backend(data_dir) as served:
+        yield served
 
 
 def _coalesce(store: MemoryStore, prefix: str = "coalesced") -> tuple[list[str], list[int], int]:

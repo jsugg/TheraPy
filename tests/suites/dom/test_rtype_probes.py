@@ -160,7 +160,7 @@ def test_hands_free_attachment_failure_reports_microphone_error(app: AppHarness,
         senderTrack: window.__rtc.latest().getSenders()[0].track?.readyState ?? null,
     })""")
     assert observed == {
-        "handsFree": "false", "cue": "", "problem": "microphoneUnavailable", "senderTrack": None,
+        "handsFree": "false", "cue": "", "problem": "outageMicrophoneUnavailable", "senderTrack": None,
     }
     expect(app.page.locator("#microphone-retry")).to_be_visible()
     assert app.transport == "connected"

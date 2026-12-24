@@ -280,7 +280,7 @@ def test_overlapping_connects_supersede_safely_and_surface_failures(
     assert result["microphoneFailure"] == {
         "ready": False,
         "cause": "microphone_denied",
-        "notice": "The microphone is blocked.",
+        "notice": "I can't hear you until the microphone is allowed.",
     }
     assert result["offerFailure"] == {
         "name": "ConnectionAttemptError",
@@ -341,12 +341,12 @@ def test_a_granted_microphone_never_reads_as_denied(
     # Granted: not the owner's refusal, so not the "allow it" sentence.
     assert result["granted"] == {
         "cause": "microphone_unavailable",
-        "notice": "The microphone isn't available.",
+        "notice": "Something else is using the microphone right now.",
     }
     # Denied: a real "no" still reads as one, with the remedy that fits it.
     assert result["denied"] == {
         "cause": "microphone_denied",
-        "notice": "The microphone is blocked.",
+        "notice": "I can't hear you until the microphone is allowed.",
     }
 
 

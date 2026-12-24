@@ -24,6 +24,7 @@
       return;
     }
     timezone = next;
+    document.dispatchEvent(new Event("therapy:timezone"));
   }
 
   function usable(zone) {

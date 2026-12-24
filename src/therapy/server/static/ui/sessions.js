@@ -22,8 +22,10 @@
     contentRank: new Map(),
     contentTimer: null,
     settledCount: null,
+    refusedByLock: false,
     placed: null,
     docked: false,
+    tries: null,
   };
 
   window.Sessions = Object.freeze({
@@ -66,6 +68,9 @@
       state.ending.clear();
       syncOpening();
     });
+    document.addEventListener("therapy:uncovered", () => {
+      if (state.open && state.refusedByLock) void refresh();
+    });
     window.Transport?.subscribe((next, previous) => {
       if (next !== previous && state.open) syncOpening();
     });
@@ -93,6 +98,7 @@
     else elements.panel.focus();
     syncOpening();
     showCurrent();
+    state.tries?.stop();
     await refresh();
   }
 
@@ -202,13 +208,12 @@
     }
   }
 
-  // The browser keeps the list's offset while the panel is hidden, so an opening
-  // would otherwise start wherever the last visit ended.
+  // The browser keeps the list's offset while the panel is hidden. Only a current
+  // conversation moves it from where the last visit ended.
   function showCurrent() {
     const { list } = elements;
     state.placed = null;
     if (elements.search.value.trim()) return;
-    list.scrollTop = 0;
     const rows = [...list.querySelectorAll(".session-row")];
     const active = rows.filter(row => row.querySelector(".session-active"));
     // The docked list can fill before app.js, which owns openSessionId, has loaded.
@@ -217,6 +222,7 @@
     const current = rows.find(row => row.dataset.opening)
       || active.find(onScreen) || active[0] || rows.find(onScreen);
     if (current) {
+      list.scrollTop = 0;
       const view = list.getBoundingClientRect();
       const { top, bottom } = current.getBoundingClientRect();
       // Clear of the date heading, which sticks to the top of the list.
@@ -232,9 +238,12 @@
     elements.list.setAttribute("aria-busy", "true");
     try {
       const response = await fetch("/api/sessions");
+      state.refusedByLock = response.status === 423;
+      if (state.refusedByLock) return; // Not an error: asked for again after the unlock.
       if (!response.ok) throw new Error(`Request failed (${response.status})`);
       const payload = await response.json();
       if (sequence !== state.refreshSequence) return;
+      state.tries?.stop();
       state.sessions = Array.isArray(payload.sessions) ? payload.sessions : [];
       for (const row of state.sessions) {
         if (row.ended_at != null) state.ending.delete(row.id);
@@ -253,8 +262,12 @@
     } catch (error) {
       if (sequence !== state.refreshSequence) return;
       console.error("[session list refresh failed]", error);
-      if (background && state.sessions.length) return;
-      elements.list.replaceChildren(empty(String(error.message || error)));
+      state.tries ??= Reconnect.patience();
+      const told = state.tries.failed(() => {
+        if (state.open && sequence === state.refreshSequence) void refresh({ background });
+      });
+      if (!told || (background && state.sessions.length)) return;
+      elements.list.replaceChildren(empty(I18n.t("connectionFailed")));
     } finally {
       if (sequence === state.refreshSequence) elements.list.removeAttribute("aria-busy");
     }

@@ -24,12 +24,6 @@ from tests.suites.dom.harness import AppHarness
 
 pytestmark = pytest.mark.dom
 
-# How long a drop stays the app's problem before it becomes the owner's. Read
-# back from the client rather than restated here, so moving it stays a one-line
-# change in one place.
-BUDGET = "() => window.Reconnect.BUDGET_MS / 1000"
-
-
 def _live(app: AppHarness) -> None:
     """Take the client all the way to a conversation that is actually carrying."""
     app.start_conversation()
@@ -78,7 +72,7 @@ def test_every_transport_state_has_exactly_one_visible_representation(
     app.screenshot("transport-degraded")
 
     app.drive("failed")
-    app.exhaust_recovery()  # failing is where the app stops trying, not where it starts
+    app.exhaust_recovery()  # failing is where the app speaks, not where it starts trying
     seen["failed"] = app.rendering
     app.screenshot("transport-failed")
 
@@ -152,20 +146,21 @@ def test_a_live_peer_with_a_dead_channel_is_not_a_healthy_connection(
 
     Audio and messages ride different paths. The channel can close while the
     peer stays `connected`, which is the shape of the outage where the owner
-    keeps talking and is never answered — and before the fix the recovery branch
-    cleared the banner on peer state alone, so the page insisted all was fine.
+    keeps talking and is never answered. It shows as reconnecting, and no more:
+    the app is already rebuilding it.
     """
     _live(app)
     app.close_channel()
-    assert app.banner_visible, "a dead channel should already be an outage"
+    assert app.presence == "reconnecting", "a dead channel should already be a drop"
 
     app.drive("connected")
 
-    assert app.banner_visible, (
+    assert app.presence == "reconnecting", (
         "the data channel is closed; nothing the owner types or says can arrive, "
         "and the page took the peer's word for it"
     )
-    assert app.transport != "connected"
+    assert app.transport == "degraded"
+    assert not app.banner_visible, "a drop the app is repairing was told at once"
 
 
 @pytest.mark.fake_clock
@@ -179,21 +174,15 @@ def test_a_brief_drop_is_not_announced_as_an_outage(app: AppHarness) -> None:
     _live(app)
 
     app.drive("disconnected")
-    app.fast_forward(app.page.evaluate(BUDGET) - 1)
+    app.let_attempts_run(60)
 
     assert app.transport == "degraded"
     assert not app.banner_visible, (
         "a drop the app was still recovering from was announced"
     )
 
-    # The quiet-peer grace fires inside that window and its replacement's
-    # answer restarts the recovery clock: the budget bounds one recovery
-    # epoch, not the whole wait since the first drop (gate m36 — a spent
-    # budget must not execute the connect it waited for). Cross the second
-    # epoch too before expecting the announcement.
-    app.fast_forward(2 * app.page.evaluate(BUDGET))
+    app.exhaust_recovery()
 
-    assert app.transport == "failed"
     assert app.banner_visible, "a drop that outlasted the recovery was never announced"
 
 

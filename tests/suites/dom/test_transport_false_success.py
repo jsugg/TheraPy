@@ -10,9 +10,9 @@ for four minutes, and the failure banner appeared only after backgrounding tore
 the zombie peer down.
 
 The invariant these tests pin: *carrying* means peer connected AND channel
-open. Anything less never reads as listening, never cancels the recovery, and
-— once the recovery's budget is spent — settles as the failure it is. A
-settled failure is also not overwritten by whatever states the dead peer still
+open. Anything less never reads as listening and never ends the recovery: the
+half-open peer is replaced, and once enough of them have failed the outage is
+told. What is told is also not overwritten by whatever states a dead peer still
 emits afterwards.
 """
 
@@ -36,13 +36,6 @@ def _retry_builds_a_second_peer(app: AppHarness) -> None:
     )
 
 
-def _spend_the_recovery_budget(app: AppHarness) -> None:
-    """Step past the reconnect deadline, a second at a time, in order."""
-    budget = app.page.evaluate("() => window.Reconnect.BUDGET_MS") // 1000
-    for _ in range(budget + 1):
-        app.fast_forward(1)
-
-
 def test_a_peer_without_its_channel_never_reads_as_connected(
     app: AppHarness,
 ) -> None:
@@ -61,53 +54,71 @@ def test_a_peer_without_its_channel_never_reads_as_connected(
 
 
 @pytest.mark.fake_clock
-def test_a_retry_whose_channel_never_opens_settles_as_failed(
+def test_a_first_connection_whose_channel_never_opens_is_replaced_without_being_asked(
+    app: AppHarness,
+) -> None:
+    """Nobody has said anything yet, so no message is there to notice it. RED on the old code:
+    one peer, "connecting" for ever."""
+    app.start_conversation()
+    app.drive("connected")
+    app.let_attempts_run(12)
+    assert app.page.evaluate("() => window.__rtc.peers.length") == 1, "it was not given its time"
+
+    app.let_attempts_run(6)
+
+    assert app.page.evaluate("() => window.__rtc.peers.length") == 2, "a dead first connection was kept"
+    assert not app.banner_visible
+
+
+@pytest.mark.fake_clock
+def test_a_retry_whose_channel_never_opens_is_replaced_and_in_the_end_told(
     app: AppHarness,
 ) -> None:
     """The field sequence: the retry's half-open peer must not end the recovery.
 
-    Peer-level "connected" stopped the reconnect budget, so nothing was left
-    to notice that the channel never followed. With the budget allowed to run,
-    the recovery ends the way it really went: failed, named as the network
-    blocking calls, banner up, halo down.
+    Peer-level "connected" ended it, so nothing was left to notice that the channel
+    never followed. It is an attempt nothing moves any more: replaced, and once
+    enough of them have gone the same way, told as the network blocking calls.
     """
     _retry_builds_a_second_peer(app)
 
     app.drive("connected")  # the peer transport comes up; the channel never does
-    _spend_the_recovery_budget(app)
+    app.let_attempts_run(app.page.evaluate("() => Reconnect.STALL_MS") / 1000 + 6)
 
-    app.page.wait_for_function(
-        "() => window.Transport.state === 'failed'",
-        timeout=4000,
-    )
+    assert app.page.evaluate("() => window.__rtc.peers.length") > 2, "the half-open peer was kept"
+    assert not app.banner_visible, "one attempt that failed was already told"
+
+    app.exhaust_recovery()
+
     assert app.transport_cause == "calls_blocked"
-    assert app.banner_visible, "the settled failure was never announced"
-    assert app.mic_disabled, "a halo that can deliver nothing stayed enabled"
+    assert app.banner_visible, "the failure was never told"
 
 
 @pytest.mark.fake_clock
-def test_a_settled_failure_survives_the_dead_peers_late_states(
+def test_a_told_failure_holds_through_the_attempts_that_follow_it(
     app: AppHarness,
 ) -> None:
-    """A dead peer keeps talking; none of it may resurrect the spinner.
+    """Peers keep coming and going behind the banner; none of it may make it blink.
 
-    Once the recovery has been given up on, the failure is said and it stays
-    said. The peer the budget abandoned still emits state changes, and before
-    the fix a late "connecting" flipped the transport back to CONNECTING —
-    which hides the banner and shows a spinner nothing is behind.
+    Only a connection that carries takes the banner away. A peer an attempt has
+    just built, or one that says "connecting", has carried nothing yet.
     """
     _retry_builds_a_second_peer(app)
-    _spend_the_recovery_budget(app)
-    app.page.wait_for_function(
-        "() => window.Transport.state === 'failed'",
-        timeout=4000,
+    app.exhaust_recovery()
+    app.page.evaluate(
+        """() => {
+            window.__told = [];
+            Transport.subscribe((state) => window.__told.push(state));
+        }"""
+    )
+
+    app.drive("connecting")
+    app.let_attempts_run(40)
+
+    assert app.page.evaluate("() => window.__told") == ["failed"], (
+        "an attempt behind the banner made it blink"
     )
     assert app.banner_visible
-
-    app.drive("connecting")  # the abandoned peer's spasm
-
-    assert app.transport == "failed", "a dead peer's spasm reopened the recovery"
-    assert app.banner_visible, "the announced failure was withdrawn by a zombie"
 
 
 @pytest.mark.fake_clock
@@ -117,8 +128,8 @@ def test_a_channel_opening_ends_the_recovery_and_reads_connected(
     """The inverse: a retry that truly carries recovers, once, quietly.
 
     Peer connected and channel open is the one condition that ends a recovery.
-    It reads CONNECTED, the banner stays away, and the budget's alarm — now
-    disarmed by success — never fires a failure at a working conversation.
+    It reads CONNECTED, the banner stays away, and the watch on the attempt, now
+    disarmed by success, never fires a failure at a working conversation.
     """
     _retry_builds_a_second_peer(app)
 
@@ -128,9 +139,8 @@ def test_a_channel_opening_ends_the_recovery_and_reads_connected(
     assert app.transport == "connected"
     assert not app.banner_visible
 
-    _spend_the_recovery_budget(app)
-    _spend_the_recovery_budget(app)
-    assert app.transport == "connected", "success did not disarm the deadline"
+    app.let_attempts_run(40)
+    assert app.transport == "connected", "success did not disarm the watch"
     assert not app.banner_visible
     assert not app.mic_disabled
 

@@ -110,6 +110,7 @@ def _reconnect(app: AppHarness) -> dict[str, int]:
     assert app.page.evaluate('() => [...nativeRows.values()].filter(row => row.released).length') == 1
     app.close_channel()
     app.page.evaluate("""() => { window.__previousMicTrack=micTrack;
+      cancelConnectionAttempt(); Reconnect.stop(); // the owner asks: a retry of the app's own opens no idle microphone
       startConversation().catch(observeConnectionRejection); }""")
     app.page.wait_for_function('() => micTrack !== null && micTrack !== __previousMicTrack', timeout=WAIT_MS)
     app.hung.discard('/api/offer')

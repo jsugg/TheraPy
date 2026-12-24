@@ -75,3 +75,18 @@ def test_update_helper_is_served_while_account_gate_follows_auth_mode(
     monkeypatch.setattr(app_mod, "_account_files_served", True)
     assert client.get("/ui/app-update.js").status_code == 200
     assert client.get("/ui/account-gate.js").status_code == 200
+
+
+def test_a_release_the_server_dropped_gets_the_current_file(client: HttpTestClient) -> None:
+    """An installed app older than the kept releases asks for its own files. "Not found" left it unstyled.
+
+    The current file, labelled current, makes its worker use the copy it holds.
+    """
+    current = client.get("/sw.js").headers["X-Therapy-Shell-Manifest"]
+    dropped = "0" * 64
+    for path in ("/styles.css", "/ui/tokens.css", "/app.js", "/avatars/luna/portrait-sm.webp"):
+        answer = client.get(f"/_shell/{dropped}{path}")
+        assert answer.status_code == 200, path
+        assert answer.headers["X-Therapy-Shell-Manifest"] == current
+        assert answer.content == client.get(path).content
+    assert client.get(f"/_shell/{dropped}/no-such-file.js").status_code == 404

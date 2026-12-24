@@ -26,6 +26,16 @@ MARKS = """
     marks.pin = now();
     marks.behind = getComputedStyle(document.querySelector('.launch')).visibility;
   }).observe(document, {subtree: true, childList: true, attributes: true});
+  // A phone still loading the chat: every frame after the PIN opens takes this long.
+  new MutationObserver((_, watch) => {
+    if (!window.busyFrames || !document.querySelector('#therapy-lock[open]')) return;
+    watch.disconnect();
+    let left = 10;
+    requestAnimationFrame(function load() {
+      for (const until = performance.now() + busyFrames; performance.now() < until;);
+      if (left -= 1) requestAnimationFrame(load);
+    });
+  }).observe(document, {subtree: true, childList: true, attributes: true});
   (function sample() {
     const mic = document.querySelector('#mic');
     if (mic?.getClientRects().length && getComputedStyle(mic).visibility === 'visible') marks.exposed = true;
@@ -57,12 +67,12 @@ class Film:
 
 def _film(
     phone: BrowserContext, origin: Origin, width: int, *,
-    slowdown: int = 1, reduced: bool = False, check_takes: int,
+    slowdown: int = 1, reduced: bool = False, check_takes: int, busy_frames: int = 0,
 ) -> Film:
     page = phone.new_page()
     page.set_viewport_size({"width": width, "height": 800})
     page.emulate_media(reduced_motion="reduce" if reduced else "no-preference")
-    page.add_init_script(MARKS)
+    page.add_init_script(f"window.busyFrames = {busy_frames};" + MARKS)
     session = phone.new_cdp_session(page)
     cdp = cast(CdpCommands, session)
     shots: list[tuple[float, bytes]] = []
@@ -80,11 +90,14 @@ def _film(
     page.route("**/api/auth/me", lambda route: held.append(route))
     page.goto(origin.url + "?launch=installed", wait_until="commit")
     page.wait_for_timeout(check_takes)
+    while not held:
+        page.wait_for_timeout(50)
     origin.locked = True
     answered = time.time() * 1000
     held[0].fulfill(json=origin.api("GET", "/api/auth/me"))
     button = page.locator("#therapy-lock-pin button")
     expect(button).to_be_visible(timeout=15000)
+    page.wait_for_function("() => !document.querySelector('#therapy-lock').getAnimations({subtree: true}).length")
     page.wait_for_timeout(700)
     cdp.send("Page.stopScreencast")
     box = button.bounding_box()
@@ -148,13 +161,35 @@ def test_the_pin_does_not_wait_for_the_glow(phone: BrowserContext, origin: Origi
     assert not exposed
 
 
-def test_the_pin_fades_in_over_the_glow(phone: BrowserContext, origin: Origin) -> None:
-    film = _film(phone, origin, 390, check_takes=1_200)
+@pytest.mark.parametrize(("slowdown", "busy_frames"), [(1, 0), (4, 0), (6, 0), (1, 250), (4, 250)])
+def test_the_pin_fades_in_over_the_glow(phone: BrowserContext, origin: Origin, slowdown: int, busy_frames: int) -> None:
+    film = _film(phone, origin, 390, slowdown=slowdown, check_takes=1_200, busy_frames=busy_frames)
     lit = film.button[-1][1]
     glow = max(level for at, level in film.button if 0 <= at < film.pin)
     assert lit - glow > 50
     between = [level for at, level in film.button if at >= film.pin and glow + 5 < level < lit - 5]
-    assert between, film.button
+    assert len({round(level) for level in between}) >= 3, film.button
+
+
+def test_a_phone_too_busy_to_draw_still_steps_through_the_fade(phone: BrowserContext, origin: Origin) -> None:
+    """The film cannot always show it: a desktop finishes a timed fade while the page is busy."""
+    origin.locked = True
+    page = phone.new_page()
+    page.add_init_script("window.busyFrames = 250;" + MARKS + """
+      window.steps = [];
+      (function step() {
+        const button = document.querySelector('#therapy-lock[open] button');
+        let seen = 1;
+        for (let el = button; el; el = el.parentElement) seen *= Number(getComputedStyle(el).opacity);
+        if (button) steps.push(seen);
+        requestAnimationFrame(step);
+      })();
+    """)
+    page.goto(origin.url + "?launch=installed", wait_until="commit")
+    page.wait_for_function("steps.at(-1) === 1", timeout=15000)
+    steps = page.evaluate("steps")
+    assert all(after >= before for before, after in pairwise(steps)), steps
+    assert len([level for level in steps if 0.02 < level < 0.98]) >= 4, steps
 
 
 def test_a_slow_account_check_adds_no_wait_of_its_own(phone: BrowserContext, origin: Origin) -> None:

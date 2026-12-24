@@ -389,6 +389,8 @@ HTTP_ROUTE_MANIFEST: list[RoutePolicy] = [
     RoutePolicy(
         "PUT", "/api/preferences/conversation-style", "set_conversation_style"
     ),
+    RoutePolicy("GET", "/api/profile", "get_profile"),
+    RoutePolicy("PATCH", "/api/profile", "set_profile"),
     RoutePolicy("GET", "/", "index", broad_traced=False),
     *ACCOUNT_ROUTE_MANIFEST,
 ]

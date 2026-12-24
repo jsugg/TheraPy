@@ -36,6 +36,9 @@
     CALLS_BLOCKED: "calls_blocked",
   });
 
+  // What no attempt of ours can put right. Anything else is told once the app gives up.
+  const ONLY_THE_PERSON_CAN_FIX = new Set([CAUSES.MICROPHONE_DENIED, CAUSES.MICROPHONE_UNAVAILABLE]);
+
   // How long connecting waits before marking as slow.
   const SLOW_MS = 3000;
 
@@ -55,6 +58,9 @@
     channel: null,
     online: navigator.onLine !== false,
     recovering: false,
+    // Nothing is left that was not tried (Reconnect.gaveUp): the outage is told
+    // while the attempts go on, until one carries.
+    gaveUp: false,
     cause: null,
     // Whether this peer ever carried anything. A peer that fails having never
     // connected is a network that will not let calls through; one that fails
@@ -73,8 +79,9 @@
    * bookkeeping around this. */
   function derive() {
     if (!facts.online) return STATES.OFFLINE;
+    const trying = facts.gaveUp ? STATES.FAILED : STATES.DEGRADED;
     if (facts.peer === null) {
-      return facts.recovering ? STATES.DEGRADED : STATES.IDLE;
+      return facts.recovering ? trying : STATES.IDLE;
     }
     const reached = FROM_PEER[facts.peer] || STATES.FAILED;
     // Carrying means the peer is connected AND its channel is open. Audio and
@@ -97,13 +104,11 @@
     // still trying — including a peer a retry has only just built, which would
     // otherwise read `connecting` and lose the difference between starting for
     // the first time and coming back.
-    if (facts.recovering) return STATES.DEGRADED;
-    // Nothing is trying any more, so everything short of carrying has settled
-    // into a failure — a merely `disconnected` peer included, because what
-    // separates that from a failed one is whether anybody is coming back for
-    // it. An attempt still on its way up is the exception: it has not dropped
-    // anything yet.
-    return reached === STATES.CONNECTING ? reached : STATES.FAILED;
+    if (facts.recovering) return trying;
+    if (reached === STATES.CONNECTING) return reached;
+    // Dropped, and nobody repairs it at this moment: the repair is being handed over, or its
+    // handler forgot it. Neither is the end of trying, so neither is a failure to tell.
+    return ONLY_THE_PERSON_CAN_FIX.has(facts.cause) ? STATES.FAILED : trying;
   }
 
   function causeOf(next) {
@@ -164,6 +169,7 @@
     if ("channel" in next) facts.channel = next.channel;
     if ("online" in next) facts.online = next.online !== false;
     if ("recovering" in next) facts.recovering = next.recovering === true;
+    if ("gaveUp" in next) facts.gaveUp = next.gaveUp === true;
     if ("cause" in next) facts.cause = next.cause || null;
     if (derive() === STATES.CONNECTED) {
       facts.carried = true;

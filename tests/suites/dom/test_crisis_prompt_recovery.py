@@ -341,6 +341,8 @@ def test_crisis_menu_opens_inline_guidance_offline_and_recovers_after_navigation
         page.context.set_offline(False)
 
     page.unroute(module)
+    # Closing the menu steps back in the history. A reload before that has ended is aborted.
+    page.wait_for_function("() => !history.state?.__therapyMoreNav")
     page.reload()
     wait_for_client(page)
     assert page.evaluate("typeof window.CrisisResources") == "object"

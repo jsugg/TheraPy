@@ -115,6 +115,8 @@ class TurnContext(TypedDict):
     research: str
     #: Set when the message is too short to name its language: what the person usually uses, if known.
     follow_words: NotRequired[str | None]
+    #: What the person likes to be called and their age, when they gave them.
+    about_person: NotRequired[str]
 
 
 def empty_turn_context() -> TurnContext:

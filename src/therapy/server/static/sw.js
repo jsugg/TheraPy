@@ -18,7 +18,7 @@ const SHELL = [
   "/ui/transport.js", "/ui/reconnect.js", "/ui/turn.js", "/ui/cues.js",
   "/ui/constellation.js",
   "/ui/voice-dock.js", "/ui/voice-wave.js",
-  "/ui/answer-ownership.js", "/ui/transcript-cache.js", "/ui/voice-storage.js",
+  "/ui/profile.js", "/ui/answer-ownership.js", "/ui/transcript-cache.js", "/ui/voice-storage.js",
   "/ui/crisis-contacts-bundle.js", "/ui/crisis-resources.js",
   "/app.js", "/companion.js", "/mic-capture-worklet.js", "/mic-capture-worker.js",
   "/mic-capture-boundaries.js", "/mic-capture-pcm.js", "/mic-capture-clock.js", "/manifest.webmanifest",
@@ -43,8 +43,12 @@ const SHELL = [
   "/avatars/index.json", "/avatars/luna/manifest.json",
   "/avatars/luna/portrait.webp", "/avatars/luna/portrait-sm.webp",
   "/avatars/luna/portrait-holiday.webp", "/avatars/luna/portrait-sm-holiday.webp",
+  "/avatars/luna/portrait-dog.webp", "/avatars/luna/portrait-sm-dog.webp",
+  "/avatars/luna/portrait-dog-holiday.webp", "/avatars/luna/portrait-sm-dog-holiday.webp",
   "/avatars/nico/manifest.json", "/avatars/nico/portrait.webp", "/avatars/nico/portrait-sm.webp",
   "/avatars/nico/portrait-holiday.webp", "/avatars/nico/portrait-sm-holiday.webp",
+  "/avatars/nico/portrait-dog.webp", "/avatars/nico/portrait-sm-dog.webp",
+  "/avatars/nico/portrait-dog-holiday.webp", "/avatars/nico/portrait-sm-dog-holiday.webp",
 ];
 // Served only when accounts are enabled; precached when present (200) and skipped on 404.
 const OPTIONAL_SHELL = ["/ui/account-gate.js", "/signin.html", "/ui/signin.js", "/ui/owner-accounts.js"];

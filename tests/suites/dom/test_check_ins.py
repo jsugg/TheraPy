@@ -123,6 +123,7 @@ def stub_check_ins(
     app.api["/api/research"] = {"documents": []}
     app.api["/api/sessions"] = {"sessions": []}
     app.api["/api/push/public-key"] = {"public_key": "B" + "A" * 86}
+    app.api["/api/push/subscriptions"] = {"subscription_id": "registered"}
     app.api["/api/proactivity"] = {
         "channels": channels if channels is not None else [_channel()],
     }
@@ -240,7 +241,9 @@ def _fake_push_subscription(app: AppHarness, *, subscribed: bool) -> None:
                 active: { state: "activated" },
                 pushManager: {
                     getSubscription: async () =>
-                        subscribed ? { endpoint: "https://example.test/x" } : null,
+                        subscribed ? { toJSON: () => ({
+                            endpoint: "https://example.test/x", keys: { p256dh: "x", auth: "y" },
+                        }) } : null,
                 },
             });
         }""",
@@ -331,8 +334,10 @@ def test_turn_off_deletes_the_subscription_and_says_push_is_off(
     app.page.evaluate(
         """(endpoint) => {
             window.__subscribed = true;
-            const subscription = { endpoint, unsubscribe: async () => {
-                window.__subscribed = false; return true; } };
+            const subscription = {
+                endpoint, toJSON: () => ({ endpoint, keys: { p256dh: "x", auth: "y" } }),
+                unsubscribe: async () => { window.__subscribed = false; return true; },
+            };
             navigator.serviceWorker.getRegistration = async () => ({
                 active: { state: "activated" },
                 pushManager: { getSubscription: async () => (window.__subscribed ? subscription : null) },

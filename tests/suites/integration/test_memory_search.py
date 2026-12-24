@@ -439,9 +439,11 @@ def _spoken(frames: list[Frame]) -> str:
     return "".join(frame.text for frame in frames if isinstance(frame, LLMTextFrame))
 
 
-@pytest.mark.parametrize(("failures", "ending"), [(1, " É Aurora."), (2, " Perdi as palavras.")])
-def test_a_provider_error_after_a_search_is_retried_then_admitted(
-    monkeypatch: pytest.MonkeyPatch, failures: int, ending: str
+@pytest.mark.parametrize(("failures", "status", "ending"), [
+    (1, 529, " É Aurora."), (2, 529, " É Aurora."), (2, 400, " Perdi as palavras."),
+])
+def test_a_provider_error_after_a_search_is_retried_and_admitted_only_when_it_stands(
+    monkeypatch: pytest.MonkeyPatch, failures: int, status: int, ending: str
 ) -> None:
     _wire(monkeypatch, lambda n: (
         [{"type": "text", "text": OPENING}, _asks("Aurora")] if n == 1
@@ -455,7 +457,7 @@ def test_a_provider_error_after_a_search_is_retried_then_admitted(
         nonlocal calls
         calls += 1
         if 1 < calls <= 1 + failures:
-            return httpx.Response(529, request=request, json={
+            return httpx.Response(status, request=request, json={
                 "type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"},
             })
         return await answer(transport, request)
@@ -470,7 +472,7 @@ def test_a_provider_error_after_a_search_is_retried_then_admitted(
     ))
     assert _spoken(frames) == OPENING + ending
     assert not any(isinstance(frame, ErrorFrame) for frame in frames)
-    assert len(waits) == 2 if failures == 2 else len(waits) >= 1
+    assert len(waits) == 2 if status == 400 else len(waits) >= 1
 
 
 @pytest.mark.parametrize("cut", ["thinking", "first words"])

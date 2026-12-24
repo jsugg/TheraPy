@@ -28,7 +28,7 @@ from tests.suites.integration.test_streaming_reply_pipeline import (
     _real_voice,
 )
 from therapy import extensions
-from therapy.dialogue import responder
+from therapy.dialogue import policy_completion, responder
 from therapy.dialogue.egress_gate import (
     EgressEvent,
     EgressHoldbackGate,
@@ -308,6 +308,8 @@ def _run_reply(
         monkeypatch.setattr(pipeline.BotTextRelay, "_voice_gated_segment", segment)
     if outcome == "tail_timeout":
         monkeypatch.setattr(pipeline, "_TAIL_REGEN_TIMEOUT_S", 0.1)
+    if outcome == "tail_regen_error":
+        monkeypatch.setattr(policy_completion, "ASK_AGAIN_FOR_S", 0.0)
     if outcome == "stream_deadline":
         monkeypatch.setattr(pipeline, "FOREGROUND_REPLY_NO_PROGRESS_S", 0.5)
     if outcome == "retry_held":

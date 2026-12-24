@@ -27,10 +27,10 @@ import pytest
 
 from tests.suites.e2e import lifecycle_carriers
 from tests.suites.e2e import (
-    test_a_dead_worker_never_leaves_my_message_pending_for_thirty_seconds as carrier,
+    test_a_dead_workers_message_keeps_its_dots_until_its_words_are_back as carrier,
 )
 from tests.suites.e2e import (
-    test_a_reload_never_restarts_the_thirty_seconds_my_message_was_promised as reload_carrier,
+    test_a_reload_keeps_my_message_waiting_until_its_words_are_back as reload_carrier,
 )
 from tests.suites.e2e.lifecycle_carriers import (
     CleanupReleases,
@@ -658,7 +658,7 @@ def test_the_carrier_judges_its_seams_on_what_it_observed_not_on_its_cleanup() -
 #: Addendum 1 item 9. Carriers whose seam-expiry judgement ends where their cleanup
 #: release is sent (AC-5's pattern), with the offset each slice starts at.
 _CUT_BEFORE_CLEANUP: Final = {
-    "test_a_dead_worker_never_leaves_my_message_pending_for_thirty_seconds.py": "start_offset",
+    "test_a_dead_workers_message_keeps_its_dots_until_its_words_are_back.py": "start_offset",
     "test_a_returning_replacement_that_fails_does_not_lose_my_answer.py": "start_offset",
     "test_a_connected_replacement_that_fails_to_start_leaves_my_conversation_live.py": "arm_offset",
     "test_a_worker_killed_during_connection_setup_does_not_take_my_live_conversation.py": "start_offset",
@@ -681,7 +681,7 @@ _JUDGED_PAST_A_RELEASE: Final = {
     ),
     "test_my_written_answer_reaches_me_whole_after_its_worker_dies_storing_it.py": _RELEASED_IN_THE_TRY,
     "test_my_accepted_messages_are_answered_after_their_worker_dies_with_me_away.py": _RELEASED_IN_THE_TRY,
-    "test_a_reload_never_restarts_the_thirty_seconds_my_message_was_promised.py": _RELEASED_IN_THE_TRY,
+    "test_a_reload_keeps_my_message_waiting_until_its_words_are_back.py": _RELEASED_IN_THE_TRY,
     "test_my_new_conversation_survives_its_worker_dying_before_my_first_message.py": _A_STEP_OF_THE_STIMULUS,
     "test_my_recording_survives_a_worker_killed_around_its_durable_ack.py": _A_STEP_OF_THE_STIMULUS,
     "test_hiding_while_my_reconnection_is_promoted_keeps_my_answer.py": _A_STEP_OF_THE_STIMULUS,

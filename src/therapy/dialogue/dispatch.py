@@ -102,6 +102,16 @@ def dispatch_has_qualification_guard(dispatch: ReplyDispatch) -> bool:
     )
 
 
+def safety_takes_over(dispatch: ReplyDispatch | None) -> bool:
+    """Whether the safety rules, rather than the companion's own judgement, shape this reply."""
+    return dispatch is not None and (
+        dispatch.override.safety_action
+        or dispatch.override.elevated
+        or dispatch.override.direct_reply is not None
+        or dispatch.override.requires_draft_qualification
+    )
+
+
 def direct_reply_requires_qualification(
     dispatch: ReplyDispatch,
     prior_required_replies: Collection[str] = (),

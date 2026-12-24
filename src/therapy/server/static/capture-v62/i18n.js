@@ -62,6 +62,8 @@
       outageServerUnreachable: "That's on my side — I'm trying to get back. Nothing you said is lost.",
       outageMicrophoneDenied: "I can't hear you until the microphone is allowed.",
       outageMicrophoneUnavailable: "Something else is using the microphone right now.",
+      microphoneMissing:
+        "No microphone was found. Connect one, or allow it in your computer settings, then try again.",
       outageCallsBlocked:
         "This network is blocking calls. Write to me anyway — I'll get it the "
         + "moment I'm back.",
@@ -70,25 +72,15 @@
       microphoneStarting: "Starting microphone…",
       microphoneNoAudio: "The microphone isn’t sending audio.",
       microphoneNotReady: "The microphone didn't start.",
-      microphoneStopped: "The microphone stopped working.",
-      microphoneStoppedHelp: "Try again to turn it back on.",
       microphoneNotRecorded: "Your message was not recorded. Try again and repeat it.",
-      microphoneUnavailable: "The microphone isn't available.",
-      microphoneUnavailableHelp: "Another app may be using it. Close it and try again.",
-      microphoneBlocked: "The microphone is blocked.",
-      microphoneBlockedHelp: "Allow it in your browser or phone settings, then try again.",
       microphonePermissionHelp:
         "Your browser holds this one: open the site settings beside the address "
         + "bar and allow the microphone.",
       stillConnecting: "Still connecting…",
       tryAgainNow: "Try again",
+      sayItAgain: "Say it again",
       voiceRecordingRetry: "Couldn't process this recording.",
       voiceAudioRetry: "Couldn't prepare the audio for this reply.",
-      sayItAgain: "Say it again",
-      turnNotHeard: "I couldn't make out that one.",
-      turnNoReply: "I heard you, but I couldn't answer just then.",
-      turnAudioLost: "That one didn't reach me.",
-      turnNotDelivered: "Your message didn't reach me.",
       voiceMessageWaiting: "Voice message — waiting for the connection.",
       voiceMessageNotDelivered: "Voice message — this one never reached me.",
       voiceMessageNotAnswered:
@@ -134,8 +126,6 @@
       voiceMessageUnsupportedRate:
         "Voice message — that was recorded in a way I cannot play back. "
         + "Could you try again?",
-      voiceMessageIncomplete:
-        "Voice message — only part of that reached me. Could you say it again?",
       requestFailed: "That action did not finish. Try again.",
       updateReady: "Update ready",
       refreshApp: "Refresh",
@@ -289,6 +279,9 @@
       languageAnytime: "Changeable any time, including mid-conversation.",
       appLanguage: "App language",
       appLanguageDesc: "The language of the app's own text, separate from replies.",
+      appearance: "Appearance",
+      appearanceLight: "Light",
+      appearanceDark: "Dark",
       voiceExtraPatient: "Extra patient",
       voiceExtraPatientDesc: "Wait a little longer when you pause.",
       voiceSpeed: "Voice speed",
@@ -331,8 +324,13 @@
       soundOff: "Off",
       recordingHaptic: "Haptic feedback",
       recordingHapticDesc: "A brief vibration when you press and release to talk. Off by default.",
+      deviceUnlock: "Fingerprint or face",
+      deviceUnlockDesc: "On this device, TheraPy opens with your fingerprint or face.",
       debugNotices: "Debug notices",
       debugNoticesDesc: "Shows every voice message status in words, for testing and bug reports. Off by default.",
+      companionAnimal: "Your companion",
+      companionCats: "Cats",
+      companionDogs: "Dogs",
       seasonalPortraits: "Seasonal portraits",
       seasonalPortraitsDesc: "Festive companion portraits during the holiday week. On by default.",
       signOut: "Sign out",
@@ -451,7 +449,7 @@
       typeMessage: "Escribe un mensaje",
       messageText: "Texto del mensaje",
       send: "Enviar",
-      talk: "Pulsa o mantén pulsado para hablar",
+      talk: "Presiona o mantén presionado para hablar",
       handsFree: "Manos libres",
       voiceReplies: "Respuestas de voz",
       presenceReady: "Lista",
@@ -492,6 +490,8 @@
       outageServerUnreachable: "Es cosa mía — estoy intentando volver. No se perdió nada de lo que dijiste.",
       outageMicrophoneDenied: "No puedo oírte hasta que permitas el micrófono.",
       outageMicrophoneUnavailable: "Otra cosa está usando el micrófono ahora mismo.",
+      microphoneMissing:
+        "No se encontró ningún micrófono. Conecta uno, o permítelo en los ajustes del equipo, y reintenta.",
       outageCallsBlocked:
         "Esta red está bloqueando las llamadas. Escríbeme igual — lo leeré en "
         + "cuanto vuelva.",
@@ -500,25 +500,15 @@
       microphoneStarting: "Iniciando el micrófono…",
       microphoneNoAudio: "El micrófono no está enviando audio.",
       microphoneNotReady: "El micrófono no se activó.",
-      microphoneStopped: "El micrófono dejó de funcionar.",
-      microphoneStoppedHelp: "Reintenta para volver a activarlo.",
       microphoneNotRecorded: "Tu mensaje no se grabó. Reintenta y repítelo.",
-      microphoneUnavailable: "El micrófono no está disponible.",
-      microphoneUnavailableHelp: "Puede que otra app lo esté usando. Ciérrala y reintenta.",
-      microphoneBlocked: "El micrófono está bloqueado.",
-      microphoneBlockedHelp: "Permítelo en los ajustes del navegador o del teléfono y reintenta.",
       microphonePermissionHelp:
         "Esto lo decide tu navegador: abre la configuración del sitio junto a la "
         + "barra de direcciones y permite el micrófono.",
       stillConnecting: "Sigue conectando…",
       tryAgainNow: "Reintentar",
+      sayItAgain: "Dilo otra vez",
       voiceRecordingRetry: "No se pudo procesar esta grabación.",
       voiceAudioRetry: "No se pudo preparar el audio de esta respuesta.",
-      sayItAgain: "Dilo otra vez",
-      turnNotHeard: "No llegué a entender eso.",
-      turnNoReply: "Te escuché, pero no pude responder en ese momento.",
-      turnAudioLost: "Eso no me llegó.",
-      turnNotDelivered: "Tu mensaje no me llegó.",
       voiceMessageWaiting: "Mensaje de voz — esperando la conexión.",
       voiceMessageNotDelivered: "Mensaje de voz — este no me llegó.",
       voiceMessageNotAnswered:
@@ -555,7 +545,7 @@
         "Ese mensaje de voz no se grabó. Inténtalo de nuevo.",
       voiceNoSound: "No se escuchó sonido.",
       voicePressStillHeld:
-        "Aún se está terminando tu última grabación. Pulsa de nuevo en un momento.",
+        "Aún se está terminando tu última grabación. Presiona de nuevo en un momento.",
       voiceMessageHeard: "Mensaje de voz — ya lo tengo, lo estoy pensando.",
       voiceMessageTranscribing: "Mensaje de voz — recibido, transcribiendo.",
       waitingForVoice: "Esperando tu mensaje de voz...",
@@ -568,8 +558,6 @@
       voiceMessageUnsupportedRate:
         "Mensaje de voz — quedó grabado de una forma que no puedo reproducir. "
         + "¿Lo intentamos de nuevo?",
-      voiceMessageIncomplete:
-        "Mensaje de voz — solo me llegó una parte. ¿Me lo dices otra vez?",
       requestFailed: "La acción no terminó. Inténtalo de nuevo.",
       updateReady: "Actualización lista",
       refreshApp: "Recargar",
@@ -695,6 +683,9 @@
       languageAnytime: "Puedes cambiarlo en cualquier momento, incluso durante la conversación.",
       appLanguage: "Idioma de la app",
       appLanguageDesc: "El idioma del texto de la app, distinto del de las respuestas.",
+      appearance: "Apariencia",
+      appearanceLight: "Claro",
+      appearanceDark: "Oscuro",
       voiceExtraPatient: "Muy paciente",
       voiceExtraPatientDesc: "Espera un poco más cuando haces una pausa.",
       voiceSpeed: "Velocidad de voz",
@@ -736,9 +727,14 @@
       soundOn: "Activado",
       soundOff: "Desactivado",
       recordingHaptic: "Vibración al grabar",
-      recordingHapticDesc: "Una vibración breve al pulsar y al soltar para hablar. Desactivada por defecto.",
+      recordingHapticDesc: "Una vibración breve al presionar y al soltar para hablar. Desactivada por defecto.",
+      deviceUnlock: "Huella o cara",
+      deviceUnlockDesc: "En este dispositivo, TheraPy se abre con tu huella o tu cara.",
       debugNotices: "Avisos de depuración",
       debugNoticesDesc: "Muestra en palabras cada estado de los mensajes de voz, para pruebas e informes de errores. Desactivados por defecto.",
+      companionAnimal: "Tu compañía",
+      companionCats: "Gatos",
+      companionDogs: "Perros",
       seasonalPortraits: "Retratos de temporada",
       seasonalPortraitsDesc: "Retratos festivos durante la semana de fiestas. Activados por defecto.",
       signOut: "Cerrar sesión",
@@ -894,6 +890,8 @@
       outageServerUnreachable: "A culpa é minha — estou tentando voltar. Nada do que você disse se perdeu.",
       outageMicrophoneDenied: "Não consigo te ouvir enquanto o microfone não for permitido.",
       outageMicrophoneUnavailable: "Outra coisa está usando o microfone agora.",
+      microphoneMissing:
+        "Nenhum microfone foi encontrado. Conecte um, ou permita nos ajustes do computador, e tente de novo.",
       outageCallsBlocked:
         "Esta rede está bloqueando chamadas. Escreva mesmo assim — eu recebo "
         + "assim que voltar.",
@@ -902,25 +900,15 @@
       microphoneStarting: "Iniciando o microfone…",
       microphoneNoAudio: "O microfone não está enviando áudio.",
       microphoneNotReady: "O microfone não ligou.",
-      microphoneStopped: "O microfone parou de funcionar.",
-      microphoneStoppedHelp: "Tente de novo para ligar outra vez.",
       microphoneNotRecorded: "Sua mensagem não foi gravada. Tente de novo e repita.",
-      microphoneUnavailable: "O microfone não está disponível.",
-      microphoneUnavailableHelp: "Outro app pode estar usando. Feche e tente de novo.",
-      microphoneBlocked: "O microfone está bloqueado.",
-      microphoneBlockedHelp: "Permita nos ajustes do navegador ou do celular e tente de novo.",
       microphonePermissionHelp:
         "Isso é do seu navegador: abra as configurações do site ao lado da barra "
         + "de endereço e permita o microfone.",
       stillConnecting: "Ainda conectando…",
       tryAgainNow: "Tentar de novo",
+      sayItAgain: "Diga de novo",
       voiceRecordingRetry: "Não foi possível processar esta gravação.",
       voiceAudioRetry: "Não foi possível preparar o áudio desta resposta.",
-      sayItAgain: "Diga de novo",
-      turnNotHeard: "Não consegui entender essa.",
-      turnNoReply: "Eu te ouvi, mas não consegui responder naquele momento.",
-      turnAudioLost: "Essa não chegou até mim.",
-      turnNotDelivered: "Sua mensagem não chegou até mim.",
       voiceMessageWaiting: "Mensagem de voz — aguardando a conexão.",
       voiceMessageNotDelivered: "Mensagem de voz — esta não chegou até mim.",
       voiceMessageNotAnswered:
@@ -970,8 +958,6 @@
       voiceMessageUnsupportedRate:
         "Mensagem de voz — ficou gravada de um jeito que não consigo reproduzir. "
         + "Vamos tentar de novo?",
-      voiceMessageIncomplete:
-        "Mensagem de voz — só me chegou uma parte. Pode dizer de novo?",
       requestFailed: "A ação não foi concluída. Tente novamente.",
       updateReady: "Atualização pronta",
       refreshApp: "Recarregar",
@@ -1097,6 +1083,9 @@
       languageAnytime: "Pode ser alterado a qualquer momento, inclusive durante a conversa.",
       appLanguage: "Idioma do app",
       appLanguageDesc: "O idioma do texto do próprio app, separado do das respostas.",
+      appearance: "Aparência",
+      appearanceLight: "Claro",
+      appearanceDark: "Escuro",
       voiceExtraPatient: "Bem paciente",
       voiceExtraPatientDesc: "Espera um pouco mais quando você faz uma pausa.",
       voiceSpeed: "Velocidade da voz",
@@ -1139,8 +1128,13 @@
       soundOff: "Desligado",
       recordingHaptic: "Vibração ao gravar",
       recordingHapticDesc: "Uma vibração breve ao tocar e ao soltar para falar. Desligada por padrão.",
+      deviceUnlock: "Digital ou rosto",
+      deviceUnlockDesc: "Neste dispositivo, o TheraPy abre com sua digital ou seu rosto.",
       debugNotices: "Avisos de depuração",
       debugNoticesDesc: "Mostra em palavras cada estado das mensagens de voz, para testes e relatos de erros. Desligados por padrão.",
+      companionAnimal: "Sua companhia",
+      companionCats: "Gatos",
+      companionDogs: "Cachorros",
       seasonalPortraits: "Retratos sazonais",
       seasonalPortraitsDesc: "Retratos festivos durante a semana de festas. Ligados por padrão.",
       signOut: "Sair",

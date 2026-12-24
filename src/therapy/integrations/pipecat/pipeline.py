@@ -224,6 +224,7 @@ from therapy.dialogue.dispatch import (
     qualified_reply_outcome,
     reply_fallback,
     resolve_reply_dispatch,
+    safety_takes_over,
     unavailable_reply,
 )
 from therapy.dialogue.egress_gate import (
@@ -260,6 +261,7 @@ from therapy.dialogue.policy import (
     reply_language_reminder,
     resume_note,
 )
+from therapy.dialogue.policy_completion import ask_until_it_answers
 from therapy.dialogue.publication import reserve_display
 from therapy.dialogue.reply_framing import AnswerFraming
 from therapy.dialogue.reply_warmth import ollama_endpoint
@@ -303,6 +305,8 @@ from therapy.inference_routing import (
     require_credential,
     require_route_current,
     resolve_chat_route,
+    resolve_llm,
+    voice_account_id,
 )
 from therapy.integrations.pipecat.dialogue_context import DialogueContext, DialogueRow
 from therapy.integrations.pipecat.headless import (
@@ -369,6 +373,7 @@ from therapy.memory.store import (
     VoiceIntakeRecord,
     VoiceReplyRecovery,
     VoiceReplyWriteResult,
+    recovering_under_lease,
     resume_window_secs,
     track_display_delivery,
 )
@@ -2630,6 +2635,7 @@ class UserFloorLease:
         self._until = 0.0
         self._since = 0.0
         self._handoff: tuple[str, float] | None = None
+        self._stored: str | None = None
 
     @property
     def turn_id(self) -> str | None:
@@ -2683,12 +2689,16 @@ class UserFloorLease:
             return False
         self._key = None
         self._handoff = (
-            (turn_id, self._now() + self._handoff_s) if reason == "endpoint" else None
+            (turn_id, self._now() + self._handoff_s)
+            if reason == "endpoint" and turn_id != self._stored
+            else None
         )
         return True
 
     def handoff_seen(self, turn_id: str) -> None:
-        """The finished turn's recording is in: nothing more to wait for."""
+        """The turn's recording is in: nothing more to wait for, nor once it finishes.
+        One sent over HTTP is in before the page can say that it finished."""
+        self._stored = turn_id
         if self._handoff is not None and self._handoff[0] == turn_id:
             self._handoff = None
 
@@ -2743,13 +2753,28 @@ def tts_settings_for(
 _SILENT_CLIP_PEAK_ABS = 150
 
 #: Hands-free, a recording peaking 24 dB (a factor of 15.85) below the person's own
-#: recent ones is somebody or something else in the room. Field 2026-12-22: their
-#: speech peaked at 15,000-32,000 and once at 2,753; the room, at 1,264 and 864.
-_ROOM_SOUND_FACTOR = 15.85
+#: recent ones is faint: the room, or the person whispering. No level tells the two
+#: apart, so its words stand unless the recogniser is `_unsure_of_its_words`. Field
+#: 2026-12-22: their speech peaked at 15,000-32,000 and once at 2,753; the room, at
+#: 1,264 and 864.
+_FAINT_FACTOR = 15.85
 #: The person's level is the median peak of their latest recordings with words, for
-#: this long after each: one who has gone quiet for good is not shut out.
+#: this long after each. A faint one does not set it: it may be the room's.
 _OWN_LEVEL_RECORDINGS = 5
 _OWN_LEVEL_KEPT_S = 300.0
+
+
+def _unsure_of_its_words(decode: DecodedUtterance) -> bool:
+    """Whether the recogniser doubts every part of what it made out: one doubtful part
+    does not cost the person the rest of a long message.
+
+    Whisper: a part is a segment, doubtful with a no-speech probability over 0.6 or an
+    average logprob under -0.9 (`classify_whisper_quality`); or none was plausible (`rejected`).
+    Scribe: a part is what one commit carried, up to 25 s, doubtful when at least half its
+    words have a logprob under -0.9 (`scribe._transcript_quality`).
+    Parakeet, and Scribe without word scores, report "unknown", which is no doubt.
+    """
+    return decode.rejected or bool(decode.text) and decode.quality == "low"
 
 
 #: How many recordings are being turned into words right now, counted across
@@ -3677,12 +3702,28 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         stops = tuple(stop for stop in self._decode_dependencies.values() if stop.ready_at(now) is None)
         return _DecodeBlockers(stops) if stops else None
 
-    def _is_sound_from_the_room(self, turn_id: str | None, peak: int) -> bool:
+    def _is_faint(self, turn_id: str | None, peak: int) -> bool:
         if turn_id is None or self._capture_mode_of is None or self._capture_mode_of(turn_id) != "hands_free":
             return False
         since = time.monotonic() - _OWN_LEVEL_KEPT_S
         recent = [own for heard_at, own in self._own_peaks if heard_at > since]
-        return bool(recent) and peak * _ROOM_SOUND_FACTOR < median(recent)
+        return bool(recent) and peak * _FAINT_FACTOR < median(recent)
+
+    def _unless_unsure(self, decode: DecodedUtterance, turn_id: str | None, peak: int) -> DecodedUtterance:
+        """What was heard, or nothing for a faint recording with doubtful words: its
+        person is then told, however quiet it was."""
+        if turn_id is None or not _unsure_of_its_words(decode) or not self._is_faint(turn_id, peak):
+            return replace(decode, quality="low") if decode.quality == "mixed" else decode
+        _quiet_turns.pop(turn_id, None)
+        emit_event(
+            "voice.decode_discarded",
+            component="voice",
+            operation="recogniser",
+            outcome="unsure",
+            peak_abs=peak,
+            turn_id=turn_id,
+        )
+        return replace(decode, text="", language=None, language_probability=0.0, quality="empty")
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[_DecodedTurnTranscriptionFrame, None]:
         """Decode one segment, tracking it when the VAD handler blocks ingress."""
@@ -3753,12 +3794,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                     loudest = audio_float.max() if sample_count else 0.0
                     quietest = audio_float.min() if sample_count else 0.0
                     peak = round(max(float(loudest), -float(quietest)) * 32768)
-                    skipped = (
-                        "silent_clip" if peak < _SILENT_CLIP_PEAK_ABS
-                        else "room_sound" if self._is_sound_from_the_room(decoding_for_turn, peak)
-                        else None
-                    )
-                    if skipped is not None:
+                    if peak < _SILENT_CLIP_PEAK_ABS:
                         # Nothing to hear, so nothing is asked to listen: the
                         # recogniser has made words out of exact silence, and
                         # spent most of a minute doing it.
@@ -3775,7 +3811,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                             "voice.decode_skipped",
                             component="voice",
                             operation="recogniser",
-                            outcome=skipped,
+                            outcome="silent_clip",
                             count=sample_count,
                             peak_abs=peak,
                             turn_id=decoding_for_turn,
@@ -3808,6 +3844,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
             # again from its durable intake once the service is back.
             await self.stop_processing_metrics()
             return
+        decode = self._unless_unsure(decode, decoding_for_turn, peak)
         text, raw_detected, probability = (
             decode.text,
             decode.language,
@@ -3857,6 +3894,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                     remote=remote,
                     claim=decoding_claim,
                     turn_id=decoding_for_turn,
+                    peak=peak,
                     reason="unsupported_detection",
                     listening_pass="recogniser:unsupported_redecode",
                 )
@@ -3908,6 +3946,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                             remote=remote,
                             claim=decoding_claim,
                             turn_id=decoding_for_turn,
+                            peak=peak,
                             reason="low_confidence",
                             listening_pass="recogniser:language_redecode",
                         )
@@ -3969,7 +4008,10 @@ class MultilingualWhisperSTTService(WhisperSTTService):
             1,
             {"outcome": "speech" if text else "silence"},
         )
-        if text.strip() and self._capture_mode_of is not None:
+        if (
+            text.strip() and self._capture_mode_of is not None
+            and not self._is_faint(decoding_for_turn, peak)
+        ):
             self._own_peaks.append((time.monotonic(), peak))
         if not text:
             record_metric("therapy_stt_empty_total", 1, {"reason": "no_speech"})
@@ -4055,6 +4097,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         remote: bool,
         claim: str | None,
         turn_id: str | None,
+        peak: int,
         reason: str,
         listening_pass: str,
     ) -> DecodedUtterance | None:
@@ -4095,7 +4138,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                     heard_again.words = bool(redecode.text.strip())
             if redecode is not None:
                 _record_segment_policy(redecode, retry_span)
-        return redecode
+        return None if redecode is None else self._unless_unsure(redecode, turn_id, peak)
 
     async def _transcription_unavailable(self, turn_id: str | None, claim: str | None) -> None:
         if self._turn_buffer is not None and turn_id is not None:
@@ -4271,6 +4314,8 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         threshold = self._settings.no_speech_prob
         no_speech = threshold if isinstance(threshold, float) else 0.6
         sample_count = len(turn.audio) // 2
+        levels = np.frombuffer(turn.audio, dtype=np.int16)
+        peak = max(int(levels.max()), -int(levels.min())) if sample_count else 0
         with _hearing_someone_out(
             turn_id, "recogniser:whole_turn_redecode", samples=sample_count,
         ) as heard:
@@ -4303,6 +4348,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                 return _WholeTurnRecovery.FAILED
             if not self._owns_decode(turn_id, claim):
                 return _WholeTurnRecovery.WITHDRAWN
+            recovered = self._unless_unsure(recovered, turn_id, peak)
             heard.words = bool(recovered.text.strip())
             return recovered
 
@@ -8400,11 +8446,24 @@ def _provider_request(
     return request
 
 
-class _PendingClaimOptions(TypedDict, total=False):
+class _AcceptOptions(TypedDict, total=False):
+    """What a recording is accepted with where this pipeline knows it."""
+
+    capture_generation: bool
+    capture_mode: _VoiceCaptureMode
+
+
+class _JoiningClaimOptions(TypedDict, total=False):
+    """Which open requests a claimed recording may join."""
+
+    allow_behind_claims: Mapping[str, str]
+    same_message: bool
+
+
+class _PendingClaimOptions(_JoiningClaimOptions, total=False):
     """What the scheduler asks of a pending-recording claim beyond its session."""
 
     capture_generation: bool
-    allow_behind_claims: Mapping[str, str]
 
 
 #: A finished reply let go of by the floor's hold: recorded as it is, never held again.
@@ -8450,8 +8509,13 @@ class FloorHoldPark:
     nothing comes of what they go on to say. A request after it takes it over, and
     one reply answers both."""
 
-    def __init__(self, *, now: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self, *, now: Callable[[], float] = time.monotonic, capped: bool = True,
+    ) -> None:
         self._now = now
+        #: Whether a chain is cut at its caps: with everything already stored, the
+        #: caller bounds the wait and cutting would only split the message.
+        self._capped = capped
         self._snapshots: dict[int, _ReplyRequestFrame] = {}
         self._held: _HeldReply | None = None
         #: The owner went on speaking: a held reply's words are withdrawn.
@@ -8480,7 +8544,8 @@ class FloorHoldPark:
     def chain_expired(self) -> bool:
         """The chain has waited as long as one may: its reply goes ahead."""
         return (
-            self._chain_started is not None
+            self._capped
+            and self._chain_started is not None
             and self._now() - self._chain_started >= FLOOR_HOLD_CHAIN_CAP_S
         )
 
@@ -8488,7 +8553,9 @@ class FloorHoldPark:
         """Whether `generation` may be held: the one held, or one more in the chain."""
         if self._held is not None and self._held.generation == generation:
             return True
-        return not self.chain_expired() and self._pieces < FLOOR_HOLD_CHAIN_CAP_PIECES
+        return not self._capped or (
+            not self.chain_expired() and self._pieces < FLOOR_HOLD_CHAIN_CAP_PIECES
+        )
 
     def hold(self, generation: int, staged: _StagedReply | None = None) -> _HeldReply:
         """Hold `generation`, its finished words too if `staged`."""
@@ -17144,6 +17211,10 @@ class AssistantVoiceArchiver(FrameProcessor):
         self._playout_generation: Callable[[], str] | None = None
         self._playout: _LiveAnswerPlayout | None = None
         self._live_speaking_active: dict[str, dict[str, object]] = {}
+        #: Who each voice still to be heard belongs to, by the frame that starts it, and the
+        #: start the output has reached.
+        self._to_be_heard: OrderedDict[int, dict[str, object]] = OrderedDict()
+        self._output_start_id: int | None = None
         self._transport_tts_start: TTSStartedFrame | None = None
         self._transport_tts_overlap = False
         #: Each streamed reply's playout, by execution, and its voice's context.
@@ -17205,7 +17276,8 @@ class AssistantVoiceArchiver(FrameProcessor):
     async def _note_live_speaking(
         self, context: _SynthesisBuffer, frame: TTSAudioRawFrame
     ) -> None:
-        """Announce the start of live assistant speech at first PCM before archive finishes."""
+        """Announce the start of live assistant speech at first PCM before archive finishes,
+        and that it is the one being heard once the output has reached it."""
         generation = self._playout_generation
         execution = context.execution
         execution_id = execution.execution_id
@@ -17215,7 +17287,6 @@ class AssistantVoiceArchiver(FrameProcessor):
             or context.playout_truncated
             or context.live_speaking_sent
             or execution_id in self._live_speaking_active
-            or execution_id in self._preview_sent
         ):
             return
         transcript = self._pending_transcripts.get(execution_id)
@@ -17259,6 +17330,13 @@ class AssistantVoiceArchiver(FrameProcessor):
             identity["id"] = turn_id
         if execution.stream_id is not None:
             identity["stream_id"] = execution.stream_id
+        self._to_be_heard[context.start_frame_id] = identity
+        while len(self._to_be_heard) > _STREAM_PLAYOUTS_KEPT:
+            self._to_be_heard.popitem(last=False)
+        if execution_id in self._preview_sent:
+            context.live_speaking_sent = True
+            await self._say_who_is_heard()
+            return
         start_message: dict[str, object] = {
             **identity,
             "phase": "start",
@@ -17272,6 +17350,17 @@ class AssistantVoiceArchiver(FrameProcessor):
         context.live_speaking_sent = True
         self._live_speaking_active[execution_id] = identity
         await self.push_frame(OutputTransportMessageUrgentFrame(message=start_message))
+        await self._say_who_is_heard()
+
+    async def _say_who_is_heard(self) -> None:
+        """Replies queue for the output; the client marks the one it is playing."""
+        if self._output_start_id is None:
+            return
+        identity = self._to_be_heard.pop(self._output_start_id, None)
+        if identity is not None:
+            await self.push_frame(
+                OutputTransportMessageUrgentFrame(message={**identity, "phase": "sounding"})
+            )
 
     def _clear_live_speaking_for_transcript(
         self, message: Mapping[str, object], execution_id: str | None = None
@@ -17310,6 +17399,8 @@ class AssistantVoiceArchiver(FrameProcessor):
         )
         self._observe_stream_playout(frame)
         if isinstance(frame, TTSStartedFrame):
+            self._output_start_id = frame.id
+            await self._say_who_is_heard()
             if start is None:
                 self._transport_tts_start = frame
             elif start.context_id != frame.context_id:
@@ -19265,11 +19356,13 @@ def _local_reply_service() -> type[OLLamaLLMService]:
 
         # pipecat's own name: its processors, traces and metrics are named after it.
         class OLLamaLLMService(Pipecat):
+            asked_again: Callable[[], None] | None = None
+
             async def get_chat_completions(
                 self, context: LLMContext
             ) -> AsyncStream[ChatCompletionChunk]:
                 ask = super().get_chat_completions
-                stream = await ask(context)
+                stream = await ask_until_it_answers(lambda: ask(context), failed=self.asked_again)
                 previous = next(
                     (
                         text
@@ -19400,6 +19493,12 @@ def _hosted_free_reply_service() -> type[OpenRouterLLMService]:
         from pipecat.services.openrouter.llm import OpenRouterLLMService as Pipecat
 
         class OpenRouterLLMService(Pipecat):
+            asked_again: Callable[[], None] | None = None
+
+            async def get_chat_completions(self, context: LLMContext) -> AsyncStream[ChatCompletionChunk]:
+                ask = super().get_chat_completions
+                return await ask_until_it_answers(lambda: ask(context), failed=self.asked_again)
+
             def create_client(
                 self,
                 api_key: str | None = None,
@@ -19419,23 +19518,51 @@ def _hosted_free_reply_service() -> type[OpenRouterLLMService]:
     return cast("type[OpenRouterLLMService]", found)
 
 
+#: What a provider's first conversation and first reply import: its service, and
+#: the resource packages its SDK's client resolves lazily.
+_REPLY_SERVICE_MODULES: Final[Mapping[str, tuple[str, ...]]] = {
+    "anthropic": (
+        "pipecat.services.anthropic.llm",
+        "anthropic.resources.beta.messages",
+        "therapy.dialogue.policy_completion",
+    ),
+    "openrouter": ("pipecat.services.openrouter.llm", "openai.resources.chat"),
+    "openai_compatible": ("pipecat.services.openai.llm", "openai.resources.chat"),
+    "ollama": ("pipecat.services.ollama.llm", "openai.resources.chat"),
+}
+
+
+def load_reply_service(provider: str) -> None:
+    """Import all of `provider`'s reply service. Seconds on a busy machine: never on the loop."""
+    if os.environ.get("THERAPY_TEST_MODE") == "1":
+        return
+    for name in ("httpcore", *_REPLY_SERVICE_MODULES.get(provider, ())):
+        __import__(name)
+    if provider == "anthropic":
+        _signed_thought_adapter()
+
+
+def _reply_provider() -> str:
+    """Who answers this server's own account, by the route its conversations resolve."""
+    try:
+        route = resolve_llm(voice_account_id(DEFAULT_ACCOUNT_ID), "chat")
+    except InferenceRouteUnavailable:
+        route = None
+    return route.provider if route else os.environ.get("THERAPY_LLM", "anthropic")
+
+
 def prewarm_reply_client() -> None:
     """Pay the reply client's once-per-process costs before anyone is waiting.
 
     Two of them used to land on the loop in the middle of a conversation: the
-    TLS context (`outbound_tls_context`) on every conversation, and on the first
-    reply the SDK's resource packages — the client resolves ``chat`` lazily, so
-    the first request imported every resource module on the loop, ~350 ms
-    (AC-12 hold census). Runs from the startup reply warm, in its worker thread.
+    TLS context (`outbound_tls_context`) on every conversation, and the provider's
+    packages on the first one. Imported there on an overloaded machine they froze
+    the loop for 15 s, and the worker was killed for it (2026-12-22). Runs from the
+    startup reply warm, in its worker thread.
     """
     if os.environ.get("THERAPY_TEST_MODE") == "1":
         return
-    if os.environ.get("THERAPY_LLM", "anthropic") not in {"ollama", "openrouter", "openai_compatible"} and not any(
-        policy.resolve_llm is not None for policy in extensions.worker_policies()
-    ):
-        return
-    # For its cost, not a name: the import statement is what the first reply paid.
-    __import__("openai.resources.chat")
+    load_reply_service(_reply_provider())
     outbound_tls_context()
 
 
@@ -19497,6 +19624,12 @@ def _streaming_route_service(route: LLMRoute, account_id: str | None) -> FramePr
                 api_key=api_key, base_url=base_url, organization=organization, project=project,
                 default_headers=default_headers, before_request=authorize,
             )
+
+        asked_again: Callable[[], None] | None = None
+
+        async def get_chat_completions(self, context: LLMContext) -> AsyncStream[ChatCompletionChunk]:
+            ask = super().get_chat_completions
+            return await ask_until_it_answers(lambda: ask(context), failed=self.asked_again)
 
         async def cleanup(self) -> None:
             try:
@@ -20029,6 +20162,7 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
             adapter_class = _signed_thought_adapter()
             #: Asked per reply, so the setting applies to a conversation already open.
             memory_search: Callable[[str], Awaitable[MemorySearch | None]] | None = None
+            asked_again: Callable[[], None] | None = None
             _asked = ""
 
             def _get_llm_invocation_params(
@@ -20091,7 +20225,9 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                 )
                 sent_sigs = _message_thinking_signatures(sent_messages)
                 try:
-                    stream = await create_stream(api_call, active_params)
+                    stream = await ask_until_it_answers(
+                        lambda: create_stream(api_call, active_params), failed=self.asked_again
+                    )
                 except Exception as exc:
                     if not (sent_sigs and _is_prefix_mismatch_400(exc)) or used_drop_block:
                         raise
@@ -20640,6 +20776,14 @@ async def run_bot(
     store, user_model = await load_off_the_event_loop(
         lambda: (_memory_store_for(data_dir), _user_model_for(data_dir))
     )
+    if recovering and resume_session_id is not None:
+        # A live conversation commits a newer lease: what it is told is its own.
+        start_lease = await run_in_thread(
+            WorkloadClass.REALTIME, store.session_lease, resume_session_id,
+        )
+        _pipeline_start.get().resources.enter_context(
+            recovering_under_lease(resume_session_id, start_lease)
+        )
     policy_account_id = account_id
     if extensions.worker_policies() or os.environ.get(HANDS_FREE_STREAMING_ACCOUNTS_ENV):
         policy_account_id = await run_in_thread(
@@ -21175,6 +21319,11 @@ async def run_bot(
                 else live.session_persona(intake_session_id)
                 or (session_personas or {}).get(intake_session_id)
             )
+            options: _AcceptOptions = {}
+            if emotion_readings is not None:
+                options["capture_generation"] = True
+            if (mode := capture_modes.get(client_turn_id)) is not None:
+                options["capture_mode"] = mode
             intake = store.accept_voice_intake(
                 intake_session_id,
                 client_turn_id,
@@ -21182,7 +21331,7 @@ async def run_bot(
                 _HELD_TURN_RATE,
                 persona=intake_persona,
                 lease_g=start.lease_g if intake_session_id == session_id else 0,
-                **({"capture_generation": True} if emotion_readings is not None else {}),
+                **options,
             )
             if intake.session_id == session_id and not session_persisted:
                 session_persisted = True
@@ -23465,6 +23614,12 @@ async def run_bot(
                 )
                 else {}
             )
+            # Loaded at warm-up for this server's own account; another account's
+            # route can name another provider.
+            await asyncio.to_thread(
+                load_reply_service,
+                chat_route.provider if chat_route else os.environ.get("THERAPY_LLM", "anthropic"),
+            )
             llm = make_llm_service(*llm_args, **llm_kwargs)
     except InferenceRouteUnavailable:
         route_unavailable = True
@@ -23492,6 +23647,8 @@ async def run_bot(
 
     if hasattr(llm, "memory_search"):
         cast(Any, llm).memory_search = _memory_search
+    if hasattr(llm, "asked_again"):
+        cast(Any, llm).asked_again = lambda: foreground_reply_finalizer.wait_for_first_word_again()
 
     async def _voice_provider_denied(error: InferenceRouteUnavailable | ProviderQuotaOrAuthError) -> str:
         if isinstance(error, ProviderQuotaOrAuthError):
@@ -23889,7 +24046,7 @@ async def run_bot(
     #: waits for them (owner decision 2026-12-10: what they say in pieces is answered
     #: once, as one).
     user_floor = UserFloorLease()
-    floor_hold = FloorHoldPark()
+    floor_hold = FloorHoldPark(capped=not recovering)
     floor_watch: asyncio.Task[None] | None = None
     floor_wakeup = asyncio.Event()
     #: Typed messages on their way to their request, which takes a held reply over:
@@ -23897,6 +24054,8 @@ async def run_bot(
     typed_turns_coming: deque[float] = deque()
     #: Recordings a reply recorded here answers: none of them is still coming.
     answered_here: set[str] = set()
+    #: Recordings claimed here that were captured hands-free, as the store has them.
+    hands_free_recordings: set[str] = set()
     #: The order this pipeline first heard of each recording in.
     turn_order: dict[str, int] = {}
     turn_orders = itertools.count(1)
@@ -23914,8 +24073,8 @@ async def run_bot(
 
     def _may_hold(generation: int) -> bool:
         """Whether a reply may wait for the floor: an ordinary request, not a return's
-        courtesy, a deadline's note, or a recovered turn's, whose words reach the shared
-        context only with its own request."""
+        courtesy, a deadline's note, or, outside a recovery job, a recovered turn's, whose
+        words reach the shared context only with its own request."""
         obligation = reply_ledger.obligation(generation)
         snapshot = floor_hold.snapshot(generation)
         return (
@@ -23925,7 +24084,7 @@ async def run_bot(
             and (
                 snapshot is None
                 or (
-                    snapshot.recognized_input is None
+                    (recovering or snapshot.recognized_input is None)
                     and snapshot.metadata.get(_FLOOR_LET_GO) is not True
                 )
             )
@@ -23977,6 +24136,29 @@ async def run_bot(
             typed_turns_coming.popleft()
         return bool(coming) or (typed and bool(typed_turns_coming))
 
+    def _in_unattended_parts(generation: int | None) -> bool:
+        """Whether `generation` answers a hands-free message nobody is here to finish: its
+        page is gone, so the store says what more of it there is, not the floor."""
+        return _is_departing() and any(
+            turn_id in hands_free_recordings for turn_id in _turns_of(generation)
+        )
+
+    async def _the_message_goes_on(generation: int) -> bool:
+        """Whether more of the unattended message `generation` answers is to be answered
+        with it. A recovery job waits for a next part as long as a floor nobody renews is
+        held; a departing conversation takes no new recording, so it waits for none."""
+        if not _in_unattended_parts(generation):
+            return False
+        try:
+            return await run_in_thread(
+                WorkloadClass.REALTIME, store.hands_free_message_goes_on,
+                session_id, _turns_of(generation), claimant=intake_claimant,
+                pause_s=USER_FLOOR_TTL_S if recovering else 0.0,
+            )
+        except (OSError, sqlite3.Error):
+            # Asked again at the next look, for as long as the reply's own hold lasts.
+            return True
+
     def _held_for_the_floor_now(client_turn_id: str) -> bool:
         held = floor_hold.held
         return (
@@ -23990,8 +24172,8 @@ async def run_bot(
             typed_turns_coming.popleft()
         _watch_the_floor()
 
-    def _hold_a_request_for_the_floor(_generation: int) -> bool:
-        return user_floor.holds
+    def _hold_a_request_for_the_floor(generation: int) -> bool:
+        return user_floor.holds or _in_unattended_parts(generation)
 
     def _held_for_the_floor(generation: int) -> None:
         """`generation` waits for the floor: its request's hold counts from now, and the
@@ -24000,6 +24182,8 @@ async def run_bot(
             "request", subjects=(("reply", generation),), for_s=_REQUEST_HOLD_S
         )
         _watch_the_floor()
+        if _in_unattended_parts(generation):
+            intake_scheduler_wakeup.set()
 
     def _hold_for_the_floor(generation: int, staged: _StagedReply) -> bool:
         """A finished reply waits, unrecorded, while the owner holds the floor: its words
@@ -24010,7 +24194,9 @@ async def run_bot(
             or (held is not None and held.generation != generation)
             or not _may_hold(generation)
             or not floor_hold.may_hold(generation)
-            or not (user_floor.holds or floor_hold.continuing)
+            or not (
+                user_floor.holds or floor_hold.continuing or _in_unattended_parts(generation)
+            )
         ):
             return False
         floor_hold.hold(generation, staged)
@@ -24039,14 +24225,17 @@ async def run_bot(
                 elif floor_hold.held is not None and not floor_hold.continuing:
                     floor_hold.go_on()
             held = floor_hold.held
+            goes_on = held is not None and await _the_message_goes_on(held.generation)
             if (
                 held is not None
+                and floor_hold.held is held
                 and not foreground_reply_finalizer.reply_in_flight
                 and not bot_text_relay.reply_in_flight
                 and (
                     floor_hold.chain_expired()
                     or not (
                         user_floor.holds
+                        or goes_on
                         or _a_later_turn_is_coming(held.generation, typed=True)
                     )
                 )
@@ -24871,6 +25060,26 @@ async def run_bot(
         key = (context, dispatch.override.policy_revision, dispatch.override.capture_policy)
         return hashlib.blake2s(repr(key).encode(), digest_size=16).hexdigest()
 
+    async def _about_person(
+        frame: LLMContextFrame, effective: ReplyDispatch | None, *, withheld: bool = False,
+    ) -> str:
+        """Read for every reply, so an edit in Profile reaches the conversation under way."""
+        with suppress(OSError, sqlite3.Error):
+            return await run_in_thread(
+                WorkloadClass.REALTIME, store.person_note, _metadata_int(frame, _POLICY_USER_TURN),
+                withheld=withheld or safety_takes_over(effective),
+            )
+        return ""
+
+    async def _introduce_person(frame: LLMContextFrame) -> None:
+        """Add the person to this request's own system prompt, never to the conversation's."""
+        if frame.context is context or not (about_person := await _about_person(frame, None)):
+            return
+        request_messages = frame.context.get_messages()
+        prompt = request_messages[0]
+        if isinstance(prompt, dict) and prompt.get("role") == "system":
+            request_messages[0] = {"role": "system", "content": f"{prompt.get('content')}\n\n{about_person}"}
+
     async def _guarded_provider(frame: LLMContextFrame) -> _GuardedVoiceReply | None:
         expected_language = clamp_language(
             foreground_reply_finalizer.voice_reply_language or reply_language.language,
@@ -24884,6 +25093,7 @@ async def run_bot(
                 position, note = guidance
                 request_messages.insert(position, {"role": "system", "content": note})
         if not extensions.worker_policies() and not route_unavailable:
+            await _introduce_person(frame)
             return None
         try:
             dispatch = await _resolve_voice_reply_dispatch(frame)
@@ -24895,6 +25105,8 @@ async def run_bot(
                 return QualifiedReply(reply_fallback(reply_language.language)), None
 
             return _GuardedVoiceReply(denied, fallback)
+        if dispatch is None:
+            await _introduce_person(frame)
 
         can_stream_reply = (
             reply_streams_for(streaming_mode, _reply_capture_mode_of(frame))
@@ -24903,7 +25115,7 @@ async def run_bot(
         )
 
         def messages(
-            effective: ReplyDispatch | None, *, continuation_prefix: str | None = None,
+            effective: ReplyDispatch | None, *, about_person: str = "", continuation_prefix: str | None = None,
         ) -> list[Message]:
             prompt = (
                 build_system_prompt(
@@ -24911,6 +25123,8 @@ async def run_bot(
                     crisis_country=effective.context.country, override=effective.override,
                 ) if effective else None
             )
+            if prompt is not None and about_person:
+                prompt += "\n\n" + about_person
             history = [
                 {"role": message["role"], "content": content}
                 for message in frame.context.get_messages()
@@ -24925,11 +25139,16 @@ async def run_bot(
             effective: ReplyDispatch | None, deadline: float,
         ) -> str:
             route = await resolve_chat_route(policy_account_id)
-            asked = messages(effective)
+            about_person = await _about_person(frame, effective) if effective else ""
+            asked = messages(effective, about_person=about_person)
             search = await _memory_search(_newest_user_text(asked)) if effective is None else None
             with llm_request_scope(policy_account_id, "chat", deadline), searching_memory(search):
-                return await _dispatch_with_voice_memory_guard(
-                    frame, lambda: complete_policy_reply(lambda: messages(effective), route)
+                return await ask_until_it_answers(
+                    lambda: _dispatch_with_voice_memory_guard(
+                        frame,
+                        lambda: complete_policy_reply(lambda: messages(effective, about_person=about_person), route),
+                    ),
+                    failed=foreground_reply_finalizer.wait_for_first_word_again,
                 )
 
         async def _stream_policy_attempt(
@@ -24937,9 +25156,10 @@ async def run_bot(
             continuation_prefix: str | None = None,
         ) -> AsyncGenerator[str, None]:
             route = await resolve_chat_route(policy_account_id)
+            about_person = await _about_person(frame, effective) if effective else ""
 
             async def open_and_pull_first() -> tuple[AsyncGenerator[str, None], str | None]:
-                built = messages(effective, continuation_prefix=continuation_prefix)
+                built = messages(effective, about_person=about_person, continuation_prefix=continuation_prefix)
                 stream = stream_policy_reply(lambda: built, route)
                 try:
                     return stream, await anext(stream, None)
@@ -24948,7 +25168,10 @@ async def run_bot(
                     raise
 
             with llm_request_scope(policy_account_id, "chat", deadline):
-                stream, first = await _dispatch_with_voice_memory_guard(frame, open_and_pull_first)
+                stream, first = await ask_until_it_answers(
+                    lambda: _dispatch_with_voice_memory_guard(frame, open_and_pull_first),
+                    failed=foreground_reply_finalizer.wait_for_first_word_again,
+                )
                 async with aclosing(stream):
                     if first is not None:
                         yield first
@@ -25020,6 +25243,8 @@ async def run_bot(
             current = await _resolve_voice_reply_dispatch(
                 frame, attempt=attempt, continuation_prefix=continuation_prefix,
             )
+            if safety_takes_over(current):
+                await _about_person(frame, current)
             return current
 
         async def guarded(deadline: float) -> tuple[QualifiedReply, str | None]:
@@ -25029,6 +25254,8 @@ async def run_bot(
                 return await complete_guarded(effective, deadline)
 
             reply = await qualified_reply_outcome(dispatch, generate, refresh, deadline=deadline)
+            if reply.safety_action:
+                await _about_person(frame, None, withheld=True)
             return reply, _voice_dispatch_key(current)
 
         epoch = foreground_reply_finalizer.dispatch_epoch
@@ -25274,7 +25501,14 @@ async def run_bot(
                     if attempt_id not in relay_pending:
                         settle_disposition(attempt_id, "speculative_discarded")
 
-        return _GuardedVoiceReply(guarded, policy_fallback, stream_guarded if can_stream_reply else None)
+        async def stream_noting_safety(deadline: float) -> AsyncGenerator[_GuardedStreamEvent, None]:
+            async with aclosing(stream_guarded(deadline)) as events:
+                async for event in events:
+                    if isinstance(event, _GuardedStreamEnd) and event.safety_action:
+                        await _about_person(frame, None, withheld=True)
+                    yield event
+
+        return _GuardedVoiceReply(guarded, policy_fallback, stream_noting_safety if can_stream_reply else None)
 
     def _strip_stale_frame_memory(frame: LLMContextFrame) -> None:
         frame.context.set_messages(
@@ -26487,6 +26721,17 @@ async def run_bot(
                 return None
             return recovery
 
+    def _joining_open_requests() -> _JoiningClaimOptions:
+        """A recording behind one this pipeline's open request still holds joins that
+        request's reply (owner decision 2026-12-10); in a recovery job, only a further
+        part of the same hands-free message does."""
+        behind = {
+            turn_id: claim
+            for turn_id, claim in reply_ledger.held_by_requests()
+            if intake_claims.get(turn_id) == claim
+        }
+        return {"allow_behind_claims": behind, "same_message": recovering} if behind else {}
+
     async def _queue_pending_voice_intakes() -> None:
         """Claim one byte-bounded durable intake batch in session order.
 
@@ -26665,7 +26910,7 @@ async def run_bot(
                 return
         if (
             not revoicing_intake_ids
-            and not _a_reply_holds_claims()
+            and (not _a_reply_holds_claims() or (recovering and floor_hold.held is not None))
             and not bot_text_relay.reply_in_flight
         ):
             if not _still_claimed(claimed_recognition):
@@ -26675,12 +26920,17 @@ async def run_bot(
                     session_id,
                     claimant=intake_claimant,
                     excluding=_turns_held_here(),
+                    **_joining_open_requests(),
                 )
                 if recognized:
                     intake = recognized[0]
                     if intake.claim_token is None:
                         raise RuntimeError("recognized voice intake lacks ownership")
                     claimed_recognition = intake
+                    if recovering:
+                        _heard_of(intake.client_turn_id)
+                    if intake.hands_free:
+                        hands_free_recordings.add(intake.client_turn_id)
                     _claimed({intake.client_turn_id: intake.claim_token})
                     claim_holds.hold(
                         ("turn", intake.client_turn_id),
@@ -26734,18 +26984,9 @@ async def run_bot(
                 and not await bot_text_relay.called_off_reservation_settled()
             ):
                 return
-            # A recording behind one this pipeline's open request still holds joins
-            # that request's reply (owner decision 2026-12-10).
-            behind = {
-                turn_id: claim
-                for turn_id, claim in reply_ledger.held_by_requests()
-                if intake_claims.get(turn_id) == claim
-            }
-            options: _PendingClaimOptions = {}
+            options: _PendingClaimOptions = {**_joining_open_requests()}
             if emotion_readings is not None:
                 options["capture_generation"] = True
-            if behind:
-                options["allow_behind_claims"] = behind
             pending = await _claim_on_scheduler(
                 store.claim_pending_voice_intakes,
                 session_id,
@@ -26760,6 +27001,15 @@ async def run_bot(
             for claimed in pending:
                 _heard_of(claimed.client_turn_id)
                 user_floor.handoff_seen(claimed.client_turn_id)
+                if claimed.hands_free:
+                    hands_free_recordings.add(claimed.client_turn_id)
+            if recovering and hands_free_recordings.intersection(
+                claimed.client_turn_id for claimed in pending
+            ) and foreground_reply_finalizer.reply_in_flight:
+                # The message went on after its reply was asked for: it waits for this part.
+                parked = await foreground_reply_finalizer.park_for_floor_hold()
+                if parked is not None:
+                    _held_for_the_floor(parked)
             for claimed in pending:
                 _hold_the_recording(
                     claimed.client_turn_id, cast(str, claimed.claim_token)

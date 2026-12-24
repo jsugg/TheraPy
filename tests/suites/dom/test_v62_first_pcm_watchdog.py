@@ -71,7 +71,7 @@ def test_v62_attached_hold_without_pcm_fails(app: AppHarness, action: str) -> No
         page.mouse.up()
     else:
         expect(page.locator("#microphone-notice-text")).to_contain_text(
-            "The microphone stopped working.", timeout=8_000
+            "The microphone isn’t sending audio.", timeout=8_000
         )
         page.mouse.up()
     expect(page.locator("#microphone-notice-text strong")).to_be_visible()

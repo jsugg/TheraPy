@@ -51,3 +51,15 @@ def test_export_and_restore_carry_the_provenance(tmp_path: Path) -> None:
     target = DataSovereignty(tmp_path / "target")
     target.restore_snapshot(snapshot)
     assert target.store.voice_stream_provenance("t-prov") == RECORD
+
+
+def test_a_streams_record_leaves_the_capture_mode_its_recording_was_stored_with(tmp_path: Path) -> None:
+    store = DataSovereignty(tmp_path).store
+    session = store.create_session()
+    intake = store.accept_voice_intake(
+        session, "t-both", b"\x01\x00" * 160, 16_000, capture_mode="hands_free",
+    )
+    assert store.record_stream_provenance(session, "t-both", intake.sha256, RECORD)
+    assert not store.record_stream_provenance(session, "t-both", intake.sha256, RECORD)
+    kept = json.loads(store.voice_stream_provenance("t-both") or "null")
+    assert kept == {**json.loads(RECORD), "capture_mode": "hands_free"}

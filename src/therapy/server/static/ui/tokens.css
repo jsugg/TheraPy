@@ -82,6 +82,7 @@
      near-black ground. Only true overlays (sheet, slide-over) earn a shadow. */
   --edge-1: inset 0 0 0 1px rgb(255 255 255 / .04);
   --edge-2: inset 0 0 0 1px rgb(255 255 255 / .08);
+  --shade: 1;
 
   --font-display: "Newsreader", Georgia, "Times New Roman", serif;
   --font-body: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -108,6 +109,9 @@
   --accent-glow: #B6E0D8;
   --accent-ink: #08110F;
 
+  /* The arrow of a select, in --text-mid. */
+  --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23A7B4B1' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+
   color-scheme: dark;
 }
 
@@ -125,6 +129,61 @@
   --accent-dim: #5E4433;
   --accent-glow: #E3B48D;
   --accent-ink: #120C08;
+}
+
+/* Light mode, chosen in the More menu. The same names and roles: paper instead
+   of ink, and accents deep enough to read on it. */
+:root[data-theme="light"] {
+  --ink-000: #EDEFEB;
+  --ink-100: #FFFFFF;
+  --ink-200: #E3E6E1;
+  --ink-300: #D6D9D3;
+  --ink-400: #737974;
+  --field-edge: #6B716D;
+
+  --text-hi: #181D1B;
+  --text-mid: #3C4340;
+  --text-low: #4F5653;
+
+  --warn: #875800;
+  --danger: #B0222F;
+  --offline: #2C3330;
+  --positive: #3F6E2A;
+  --positive-ink: #FFFFFF;
+
+  --user: #DCE0D9;
+  /* As in dark mode, what sits inside a surface is lighter than it, never a grey that looks switched off. */
+  --field: #FFFFFF;
+  --quiet-button: #EDEFEB;
+  --border: rgb(24 29 27 / .14);
+  --shadow: 0 18px 45px rgb(24 29 27 / .1);
+  --edge-1: inset 0 0 0 1px rgb(24 29 27 / .07);
+  --edge-2: inset 0 0 0 1px rgb(24 29 27 / .11);
+  --shade: .4;
+  --scrim: .4;
+
+  --accent: #2A6B5F;
+  --accent-dim: #4F7F75;
+  --accent-soft: #E0ECE8;
+  --accent-glow: #1D5047;
+  --accent-ink: #FFFFFF;
+
+  --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%233C4340' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+
+  color-scheme: light;
+}
+
+:root[data-theme="light"] :is(.sheet, .owner-accounts) {
+  --ink-100: #EDEFEB;
+  --ink-200: #FFFFFF;
+  --ink-300: #E3E6E1;
+}
+
+:root[data-theme="light"][data-persona="nico"] {
+  --accent: #94482A;
+  --accent-dim: #A8694D;
+  --accent-soft: #F4E8DE;
+  --accent-glow: #6E3219;
 }
 
 @media (prefers-reduced-motion: reduce) {

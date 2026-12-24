@@ -103,7 +103,8 @@ def _wait_for_end(app: AppHarness, turn_id: str) -> None:
 
 
 def _advance_to_bound(app: AppHarness, earlier: str, later: str, *, require_blocked: bool = True) -> None:
-    """Witness an earlier end, a withheld later payload, and delivery at expiry."""
+    """Witness an earlier end, a withheld later payload, and its delivery once the earlier one has
+    had its time. The earlier one is still sent again, and nobody is told anything."""
     app.page.wait_for_function("id => !!audioTurnOutbox.get(id)?.ledger", arg=later, timeout=3000)
     before = cast("dict[str, object]", app.page.evaluate("""([earlier, later]) => {
         const entry = audioTurnOutbox.get(earlier);
@@ -126,7 +127,7 @@ def _advance_to_bound(app: AppHarness, earlier: str, later: str, *, require_bloc
     assert next(i for i, m in enumerate(sent) if m["turn_id"] == earlier and m["phase"] == "end") < next(
         i for i, m in enumerate(sent) if m["turn_id"] == later and m.get("pcm")
     )
-    assert app.page.evaluate("id => audioTurnOutbox.get(id)?.undelivered === true", earlier)
+    assert app.page.evaluate("id => audioTurnOutbox.get(id)?.undelivered === false", earlier)
 
 
 def _unconfirmed_in_order(app: AppHarness, count: int) -> dict[str, list[dict[str, object]]]:
@@ -139,6 +140,8 @@ def _unconfirmed_in_order(app: AppHarness, count: int) -> dict[str, list[dict[st
             get: () => origin - (window.__deliveryClockAdvanceMs ?? 0),
         });
     }""")
+    # All of them on one connection, which is otherwise replaced for being silent about the first.
+    app.page.evaluate("() => { replaceConnection = () => {}; }")
     first, frames = _finish_on_wire(app, _release(app, request_checkpoint=True))
     originals = {first: frames}
     previous = first
@@ -164,7 +167,7 @@ def test_native_successor_reaches_the_wire_at_the_earlier_attempts_bound(app: Ap
     later = _release(app)
     _advance_to_bound(app, earlier, later)
     _finish_on_wire(app, later)
-    assert app.page.locator(f'[data-voice-undelivered-retry="{earlier}"]').is_visible()
+    assert app.page.locator("[data-voice-undelivered-retry]").count() == 0
 
 
 def _stored(app: AppHarness) -> list[dict[str, object]]:
