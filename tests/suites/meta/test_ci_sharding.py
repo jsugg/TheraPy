@@ -11,7 +11,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
+from collections.abc import Sequence
 from pathlib import Path
 from typing import cast
 
@@ -19,7 +21,7 @@ import coverage
 import pytest
 import yaml
 
-from tests.scripts import ci_shard_tests, fetch_test_models
+from tests.scripts import ci_apt, ci_shard_tests, fetch_test_models
 from tests.suites.dom import known_failures
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -1319,7 +1321,8 @@ def test_ci_runs_every_browser_test_one_at_a_time() -> None:
 
     # The tests skip an engine that is not installed, so all three have to be.
     scripts = [str(step.get("run", "")) for step in _ci_steps("dom")]
-    assert any("playwright install --with-deps chromium firefox webkit" in script for script in scripts)
+    assert any("playwright install-deps chromium firefox webkit" in script for script in scripts)
+    assert any("playwright install chromium firefox webkit" in script for script in scripts)
     run_step = next(step for step in _ci_steps("dom") if "ci_shard_tests.py run" in str(step.get("run")))
     run_env = cast(dict[str, object], run_step["env"])
     assert run_env["MANIFEST"] == ".local/ci-plan/dom/manifest-${{ matrix.shard }}.json"
@@ -1816,3 +1819,446 @@ def test_spoken_turn_test_allows_cold_ci_hub_download_only_when_network_enabled(
     body = source.split(anchor, 1)[1][:1500]
     assert 'if os.environ.get("THERAPY_TESTS_ALLOW_NETWORK") != "1":' in body
     assert 'monkeypatch.setattr(hub_constants, "HF_HUB_OFFLINE", True)' in body
+
+
+CACHE_ACTION_SHA = "caa296126883cff596d87d8935842f9db880ef25"
+BROWSER_CACHE_PATH = "~/.cache/ms-playwright"
+
+
+def _named_step(job: str, name: str) -> dict[str, object]:
+    return next(step for step in _ci_steps(job) if step.get("name") == name)
+
+
+def _wrapped_apt_script(script: str, per_attempt_timeout: int) -> tuple[str, str]:
+    """Split a step into the script run under ci_apt.py and whatever follows it."""
+    match = re.search(
+        rf"^python3 tests/scripts/ci_apt\.py run --per-attempt-timeout {per_attempt_timeout}"
+        r" -- bash -euo pipefail -c '(.*?)'\n(.*)$",
+        script,
+        re.S,
+    )
+    assert match is not None, script
+    return match.group(1), match.group(2)
+
+
+def test_every_apt_step_of_the_test_jobs_fails_over_and_cannot_hang_the_job() -> None:
+    expected = {
+        ("static", "Install native collection libraries"): (5, 90),
+        ("test", "Install system dependencies"): (6, 100),
+        ("dom", "Install browsers and a silent audio output"): (8, 120),
+        ("quality", "Install native collection libraries"): (5, 90),
+    }
+    attempts = 1 + len(ci_apt.FALLBACK_MIRRORS)
+    for job in ("static", "test", "dom", "quality"):
+        for step in _ci_steps(job):
+            if "apt-get" in str(step.get("run", "")):
+                assert (job, str(step["name"])) in expected, (job, step["name"])
+    for (job, name), (minutes, per_attempt) in expected.items():
+        step = _named_step(job, name)
+        assert step["timeout-minutes"] == minutes, (job, name)
+        assert cast(int, step["timeout-minutes"]) <= 10
+        assert attempts * per_attempt < minutes * 60, (job, name)
+        wrapped, after = _wrapped_apt_script(str(step["run"]), per_attempt)
+        assert "apt-get" in wrapped, (job, name)
+        assert "--no-upgrade" in wrapped, (job, name)
+        assert "apt-get" not in after, (job, name)
+        subprocess.run(["bash", "-n", "-c", str(step["run"])], check=True)
+
+
+def test_static_installs_the_native_libraries_under_the_apt_failover() -> None:
+    for job in ("static", "quality"):
+        wrapped, after = _wrapped_apt_script(
+            str(_named_step(job, "Install native collection libraries")["run"]), 90,
+        )
+        assert after == ""
+        assert "sudo apt-get update" in wrapped
+        assert "sudo apt-get install -y --no-install-recommends --no-upgrade" in wrapped
+        for lib in ("libatomic1", "libgl1", "libglib2.0-0t64", "libxcb1"):
+            assert lib in wrapped
+
+
+def test_test_shards_install_their_system_dependencies_under_the_apt_failover() -> None:
+    wrapped, after = _wrapped_apt_script(
+        str(_named_step("test", "Install system dependencies")["run"]), 100,
+    )
+    assert after == ""
+    assert "sudo apt-get update" in wrapped
+    assert "sudo apt-get install -y --no-install-recommends --no-upgrade" in wrapped
+    for package in (
+        "libatomic1", "libgl1", "libglib2.0-0t64", "libxcb1", "tesseract-ocr",
+        "tesseract-ocr-eng", "tesseract-ocr-spa", "tesseract-ocr-por", "age", "ffmpeg",
+    ):
+        assert package in wrapped
+
+
+def test_static_reads_the_playwright_pin_and_keeps_the_browsers_for_every_shard() -> None:
+    steps = _ci_steps("static")
+    names = [str(step.get("name")) for step in steps]
+    jobs = cast(dict[str, dict[str, object]], _ci_workflow()["jobs"])
+    outputs = cast(dict[str, object], jobs["static"]["outputs"])
+    assert outputs["playwright_version"] == "${{ steps.pw_version.outputs.version }}"
+
+    read = steps[names.index("Read pinned Playwright version")]
+    assert read["id"] == "pw_version"
+    assert read["run"] == (
+        'python3 tests/scripts/ci_apt.py playwright-version --lockfile uv.lock'
+        ' --github-output "${GITHUB_OUTPUT}"'
+    )
+    assert names.index("Read pinned Playwright version") == 1
+
+    key = "playwright-browsers-v1-${{ runner.os }}-${{ steps.pw_version.outputs.version }}"
+    gate = "steps.changes.outputs.run_tests == 'true' || github.event_name == 'push'"
+    missed = "steps.pw_browsers.outputs.cache-hit != 'true'"
+    look = steps[names.index("Look for Playwright browsers")]
+    fetch = steps[names.index("Fetch Playwright browsers")]
+    save = steps[names.index("Save Playwright browsers")]
+    assert look["id"] == "pw_browsers"
+    assert look["if"] == gate
+    assert look["uses"] == f"actions/cache/restore@{CACHE_ACTION_SHA}"
+    assert look["with"] == {"path": BROWSER_CACHE_PATH, "key": key, "lookup-only": True}
+    assert fetch["if"] == f"({gate}) && {missed}"
+    assert fetch["timeout-minutes"] == 8
+    assert fetch["run"] == "uv run --locked playwright install chromium firefox webkit"
+    assert save["if"] == f"({gate}) && {missed}"
+    assert save["uses"] == f"actions/cache/save@{CACHE_ACTION_SHA}"
+    assert save["with"] == {"path": BROWSER_CACHE_PATH, "key": key}
+    assert (
+        names.index("Save the test models")
+        < names.index("Look for Playwright browsers")
+        < names.index("Fetch Playwright browsers")
+        < names.index("Save Playwright browsers")
+        < names.index("Upload shard plan")
+    )
+    assert names.index("Sync locked dependencies") < names.index("Fetch Playwright browsers")
+
+
+def test_a_browser_shard_restores_the_browsers_and_cannot_hang_installing_them() -> None:
+    steps = _ci_steps("dom")
+    names = [str(step.get("name")) for step in steps]
+    restore = steps[names.index("Restore Playwright browsers")]
+    assert restore["uses"] == f"actions/cache/restore@{CACHE_ACTION_SHA}"
+    assert restore["with"] == {
+        "path": BROWSER_CACHE_PATH,
+        "key": "playwright-browsers-v1-${{ runner.os }}-${{ needs.static.outputs.playwright_version }}",
+    }
+    install = steps[names.index("Install browsers and a silent audio output")]
+    assert names.index("Restore Playwright browsers") < names.index(
+        "Install browsers and a silent audio output",
+    )
+    assert cast(int, install["timeout-minutes"]) <= 10
+
+    wrapped, after = _wrapped_apt_script(str(install["run"]), 120)
+    assert "uv run --locked playwright install-deps chromium firefox webkit" in wrapped
+    assert "sudo apt-get install -y --no-install-recommends --no-upgrade pulseaudio pulseaudio-utils" in wrapped
+    assert "playwright install chromium" not in wrapped
+    assert after.splitlines() == [
+        "uv run --locked playwright install chromium firefox webkit",
+        "pulseaudio --start --exit-idle-time=-1",
+        "pactl load-module module-null-sink",
+    ]
+    assert "--with-deps" not in str(install["run"])
+
+
+def test_the_dom_job_keeps_the_host_runner_the_audio_priority_and_the_models() -> None:
+    jobs = cast(dict[str, dict[str, object]], _ci_workflow()["jobs"])
+    for job in ("static", "test", "dom", "quality"):
+        assert jobs[job]["runs-on"] == "ubuntu-24.04"
+    assert "container" not in jobs["dom"]
+    run = str(_named_step("dom", "Run browser shard ${{ matrix.shard }}/9")["run"])
+    assert "sudo prlimit --pid $$ --rtprio=99 --nice=40" in run
+    assert _named_step("dom", "Restore the test models")["with"] == {
+        "path": "${{ env.TEST_MODELS }}",
+        "key": "test-models-${{ hashFiles('tests/scripts/fetch_test_models.py') }}",
+        "fail-on-cache-miss": True,
+    }
+
+
+def test_the_playwright_pin_is_read_from_the_lockfile(tmp_path: Path) -> None:
+    lock_text = (REPO_ROOT / "uv.lock").read_text(encoding="utf-8")
+    pinned = re.search(r'\[\[package\]\]\nname = "playwright"\nversion = "([^"]+)"', lock_text)
+    assert pinned is not None
+    assert ci_apt.read_playwright_version(REPO_ROOT / "uv.lock") == pinned.group(1)
+
+    lockfile = tmp_path / "uv.lock"
+    lockfile.write_text(
+        'version = 1\n\n[[package]]\nname = "pytest-playwright"\nversion = "0.7.2"\n\n'
+        '[[package]]\nname = "playwright"\nversion = "9.8.7"\n',
+        encoding="utf-8",
+    )
+    assert ci_apt.read_playwright_version(lockfile) == "9.8.7"
+    lockfile.write_text(
+        'version = 1\n\n[[package]]\nname = "pytest-playwright"\nversion = "0.7.2"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="playwright"):
+        ci_apt.read_playwright_version(lockfile)
+
+
+def test_the_playwright_pin_reaches_the_github_output_of_the_step(tmp_path: Path) -> None:
+    output = tmp_path / "github-output"
+    output.write_text("run_tests=true\n", encoding="utf-8")
+    res = subprocess.run(
+        [
+            sys.executable, "tests/scripts/ci_apt.py", "playwright-version",
+            "--lockfile", "uv.lock", "--github-output", str(output),
+        ],
+        cwd=REPO_ROOT, capture_output=True, text=True, check=False,
+    )
+    version = ci_apt.read_playwright_version(REPO_ROOT / "uv.lock")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert version in res.stdout
+    assert output.read_text(encoding="utf-8") == f"run_tests=true\nversion={version}\n"
+
+
+def _write_apt_sources(root: Path) -> dict[str, Path]:
+    azure = "http://azure.archive.ubuntu.com/ubuntu/"
+    paths = {
+        "mirrors": root / "apt-mirrors.txt",
+        "legacy": root / "sources.list",
+        "deb822": root / "sources.list.d" / "ubuntu.sources",
+        "list": root / "sources.list.d" / "extra.list",
+        "third_party": root / "sources.list.d" / "microsoft.list",
+    }
+    paths["deb822"].parent.mkdir()
+    paths["mirrors"].write_text(f"{azure}\tpriority:1\nhttps://azure.archive.ubuntu.com/ubuntu\n", encoding="utf-8")
+    paths["legacy"].write_text(
+        f"deb {azure} noble main\ndeb http://security.ubuntu.com/ubuntu/ noble-security main\n",
+        encoding="utf-8",
+    )
+    paths["deb822"].write_text(
+        f"Types: deb\nURIs: {azure}\nSuites: noble noble-updates\nComponents: main\n\n"
+        "Types: deb\nURIs: http://security.ubuntu.com/ubuntu/\nSuites: noble-security\n",
+        encoding="utf-8",
+    )
+    paths["list"].write_text(
+        "deb https://mirrors.edge.kernel.org/ubuntu/ noble universe\n"
+        "deb http://archive.ubuntu.com/ubuntu/ noble multiverse\n",
+        encoding="utf-8",
+    )
+    paths["third_party"].write_text(
+        "deb [arch=amd64] https://packages.microsoft.com/ubuntu/24.04/prod noble main\n",
+        encoding="utf-8",
+    )
+    return paths
+
+
+def test_a_mirror_rewrite_moves_only_the_ubuntu_archive_entries(tmp_path: Path) -> None:
+    paths = _write_apt_sources(tmp_path)
+    third_party = paths["third_party"].read_text(encoding="utf-8")
+    kernel = "https://mirrors.edge.kernel.org/ubuntu/"
+
+    changed = ci_apt.rewrite_ubuntu_mirrors(
+        kernel,
+        mirrors_file=paths["mirrors"],
+        sources_file=paths["legacy"],
+        sources_dir=paths["deb822"].parent,
+    )
+
+    assert sorted(changed) == sorted([paths["mirrors"], paths["legacy"], paths["deb822"], paths["list"]])
+    assert paths["mirrors"].read_text(encoding="utf-8") == f"{kernel}\tpriority:1\n{kernel}\n"
+    assert paths["legacy"].read_text(encoding="utf-8") == (
+        f"deb {kernel} noble main\ndeb http://security.ubuntu.com/ubuntu/ noble-security main\n"
+    )
+    deb822 = paths["deb822"].read_text(encoding="utf-8")
+    assert f"URIs: {kernel}\nSuites: noble noble-updates" in deb822
+    assert "URIs: http://security.ubuntu.com/ubuntu/\n" in deb822
+    assert "azure.archive.ubuntu.com" not in deb822
+    assert paths["list"].read_text(encoding="utf-8") == (
+        f"deb {kernel} noble universe\ndeb {kernel} noble multiverse\n"
+    )
+    assert paths["third_party"].read_text(encoding="utf-8") == third_party
+
+    assert ci_apt.rewrite_ubuntu_mirrors(
+        kernel,
+        mirrors_file=paths["mirrors"],
+        sources_file=paths["legacy"],
+        sources_dir=paths["deb822"].parent,
+    ) == []
+
+    archive = "http://archive.ubuntu.com/ubuntu/"
+    changed = ci_apt.rewrite_ubuntu_mirrors(
+        archive,
+        mirrors_file=paths["mirrors"],
+        sources_file=tmp_path / "absent.list",
+        sources_dir=paths["deb822"].parent,
+    )
+    assert sorted(changed) == sorted([paths["mirrors"], paths["deb822"], paths["list"]])
+    assert paths["mirrors"].read_text(encoding="utf-8") == f"{archive}\tpriority:1\n{archive}\n"
+    assert "kernel.org" not in paths["list"].read_text(encoding="utf-8")
+
+
+def test_the_apt_resilience_settings_are_written_whole(tmp_path: Path) -> None:
+    assert ci_apt.APT_RESILIENCE_CONF == (
+        'Acquire::Retries "3";\n'
+        'Acquire::http::Timeout "20";\n'
+        'Acquire::https::Timeout "20";\n'
+        'Acquire::ForceIPv4 "true";\n'
+        'DPkg::Lock::Timeout "30";\n'
+    )
+    assert ci_apt.FALLBACK_MIRRORS == (
+        "https://mirrors.edge.kernel.org/ubuntu/",
+        "http://archive.ubuntu.com/ubuntu/",
+    )
+    conf = tmp_path / "apt.conf.d" / "99-ci-resilience"
+    conf.parent.mkdir()
+    ci_apt.write_apt_resilience_conf(conf)
+    assert conf.read_text(encoding="utf-8") == ci_apt.APT_RESILIENCE_CONF
+
+
+def _failover(outcomes: list[int | subprocess.TimeoutExpired]) -> tuple[int, list[str]]:
+    events: list[str] = []
+    pending = iter(outcomes)
+
+    def run_attempt(command: Sequence[str], timeout_s: int) -> int:
+        events.append(f"run {' '.join(command)} {timeout_s}")
+        outcome = next(pending)
+        if isinstance(outcome, subprocess.TimeoutExpired):
+            raise outcome
+        return outcome
+
+    def rewrite(mirror: str) -> list[Path]:
+        events.append(f"rewrite {mirror}")
+        return []
+
+    code = ci_apt.run_with_mirror_failover(
+        ["apt-get", "update"],
+        per_attempt_timeout_s=90,
+        run_attempt=run_attempt,
+        write_conf=lambda: events.append("conf"),
+        recover=lambda: events.append("recover"),
+        rewrite=rewrite,
+    )
+    return code, events
+
+
+def test_apt_succeeds_on_the_first_mirror_without_touching_the_sources() -> None:
+    assert _failover([0]) == (0, ["conf", "run apt-get update 90"])
+
+
+def test_apt_fails_over_to_the_kernel_mirror_after_a_failure_or_a_stall() -> None:
+    expected = [
+        "conf", "run apt-get update 90", "recover",
+        "rewrite https://mirrors.edge.kernel.org/ubuntu/", "run apt-get update 90",
+    ]
+    assert _failover([100, 0]) == (0, expected)
+    assert _failover([subprocess.TimeoutExpired("apt-get", 90), 0]) == (0, expected)
+
+
+def test_apt_fails_over_to_the_ubuntu_archive_after_the_kernel_mirror_fails() -> None:
+    code, events = _failover([100, 100, 0])
+    assert code == 0
+    assert events == [
+        "conf", "run apt-get update 90", "recover",
+        "rewrite https://mirrors.edge.kernel.org/ubuntu/", "run apt-get update 90", "recover",
+        "rewrite http://archive.ubuntu.com/ubuntu/", "run apt-get update 90",
+    ]
+
+
+def test_apt_fails_the_step_when_every_mirror_fails() -> None:
+    code, events = _failover([100, subprocess.TimeoutExpired("apt-get", 90), 7])
+    assert code == 7
+    assert [event for event in events if event.startswith("run")] == ["run apt-get update 90"] * 3
+    assert events[-1] == "run apt-get update 90"
+    code, _ = _failover([1, 1, subprocess.TimeoutExpired("apt-get", 90)])
+    assert code != 0
+
+
+def test_a_stalled_apt_attempt_is_killed_with_everything_it_started(tmp_path: Path) -> None:
+    pid_file = tmp_path / "child.pid"
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        ci_apt.run_attempt(
+            ["bash", "-c", f"sleep 60 & echo $! > {pid_file}; wait"], timeout_s=1,
+        )
+    assert time.monotonic() - started < 30
+    child = int(pid_file.read_text(encoding="utf-8"))
+    for _ in range(50):
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        os.kill(child, 9)
+        pytest.fail("the stalled attempt left its child running")
+
+
+def test_an_apt_attempt_keeps_its_output_and_its_exit_code(capfd: pytest.CaptureFixture[str]) -> None:
+    assert ci_apt.run_attempt(["bash", "-c", "echo to-out; echo to-err >&2; exit 3"], 30) == 3
+    captured = capfd.readouterr()
+    assert "to-out" in captured.out
+    assert "to-err" in captured.err
+
+
+def test_recovery_clears_partial_lists_and_finishes_interrupted_installs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+
+    def record(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(ci_apt.subprocess, "run", record)
+    ci_apt.recover_apt()
+    flat = [" ".join(call) for call in calls]
+    kill_idx = next(i for i, call in enumerate(flat) if "pkill" in call and "apt-get" in call)
+    assert any("pkill" in call and "dpkg" in call for call in flat)
+    partial_idx = next(i for i, call in enumerate(flat) if "/var/lib/apt/lists/partial/" in call)
+    assert any("/var/cache/apt/archives/partial/" in call for call in flat)
+    dpkg_idx = flat.index("sudo dpkg --configure -a")
+    assert kill_idx < partial_idx < dpkg_idx
+
+
+def test_stalled_root_child_kill_handles_permission_error_via_sudo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    killed: list[list[str]] = []
+
+    class _FakeProcess:
+        pid = 424242
+
+        def wait(self, timeout: int | None = None) -> int:
+            if timeout is not None:
+                raise subprocess.TimeoutExpired(["sudo", "apt-get"], timeout)
+            return -9
+
+    def fake_popen(*_args: object, **_kwargs: object) -> _FakeProcess:
+        return _FakeProcess()
+
+    def deny_killpg(_pid: int, _sig: int) -> None:
+        raise PermissionError
+
+    def record_run(
+        cmd: Sequence[str], **_kwargs: object,
+    ) -> subprocess.CompletedProcess[str]:
+        killed.append(list(cmd))
+        return subprocess.CompletedProcess(list(cmd), 0)
+
+    monkeypatch.setattr(ci_apt.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(ci_apt.os, "killpg", deny_killpg)
+    monkeypatch.setattr(ci_apt.os, "geteuid", lambda: 1001)
+    monkeypatch.setattr(ci_apt.subprocess, "run", record_run)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        ci_apt.run_attempt(["sudo", "apt-get", "update"], timeout_s=1)
+    assert ["sudo", "-n", "kill", "-KILL", "-424242"] in killed
+
+
+def test_the_run_command_hands_what_follows_the_dashes_to_the_failover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[list[str], int]] = []
+
+    def failover(command: Sequence[str], *, per_attempt_timeout_s: int) -> int:
+        seen.append((list(command), per_attempt_timeout_s))
+        return 5
+
+    monkeypatch.setattr(ci_apt, "run_with_mirror_failover", failover)
+    code = ci_apt.main(
+        ["run", "--per-attempt-timeout", "150", "--", "bash", "-euo", "pipefail", "-c", "a b"],
+    )
+    assert code == 5
+    assert seen == [(["bash", "-euo", "pipefail", "-c", "a b"], 150)]
+    with pytest.raises(SystemExit):
+        ci_apt.main(["run", "--per-attempt-timeout", "150", "--"])

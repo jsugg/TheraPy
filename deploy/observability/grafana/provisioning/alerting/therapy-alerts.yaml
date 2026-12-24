@@ -624,6 +624,337 @@ groups:
               conditions:
                 - evaluator: {type: gt, params: [2]}
               refId: C
+  - orgId: 1
+    name: therapy-people
+    folder: TheraPy
+    interval: 1m
+    rules:
+      - uid: phone-microphone-fails
+        title: The microphone does not start on a phone
+        condition: C
+        for: 0m
+        keepFiringFor: 30m
+        noDataState: OK
+        execErrState: KeepLast
+        annotations:
+          runbook: deploy/observability/runbooks/people.md
+          summary: >-
+            {{ if gt $values.A.Value 2.0 }}Failed microphone starts in the last 10 minutes: {{ printf "%.0f" $values.A.Value }}.
+            Openings of the app affected: {{ printf "%.0f" $values.B.Value }}. First one: {{ slice (humanizeTimestamp $values.S.Value) 0 16 }} UTC.
+            {{ else }}Over. No new failures for 30 minutes.{{ end }}
+        labels: {severity: critical, group: phones}
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: loki
+            model:
+              expr: >-
+                sum(count_over_time({service_name="therapy"} | event_name="client_audio_capture_backend" | outcome="failed" [10m])) or vector(0)
+              queryType: instant
+              instant: true
+              range: false
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: loki
+            model:
+              expr: >-
+                count(sum by (trace_id) (count_over_time({service_name="therapy"} | event_name="client_audio_capture_backend" | outcome="failed" [10m]))) or vector(0)
+              queryType: instant
+              instant: true
+              range: false
+              refId: B
+          - refId: S
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: loki
+            model:
+              expr: >-
+                min(min_over_time({service_name="therapy"} | event_name="client_audio_capture_backend" | outcome="failed"
+                | label_format at="{{ __timestamp__ | unixEpoch }}" | unwrap at [10m])) or vector(0)
+              queryType: instant
+              instant: true
+              range: false
+              refId: S
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [2]}
+              refId: C
+      - uid: voice-message-not-delivered
+        title: Voice messages do not get through
+        condition: C
+        for: 0m
+        keepFiringFor: 30m
+        noDataState: OK
+        execErrState: KeepLast
+        annotations:
+          runbook: deploy/observability/runbooks/people.md
+          summary: >-
+            {{ if gt $values.D.Value 0.0 }}Voice messages phones could not record or send in the last 10 minutes: {{ printf "%.0f" $values.A.Value }}.
+            Refused by the server: {{ printf "%.0f" $values.B.Value }}.
+            {{ if gt $values.S.Value 0.0 }}First one on a phone: about {{ slice (humanizeTimestamp $values.S.Value) 0 16 }} UTC. {{ end }}{{ if gt $values.R.Value 0.0 }}First one refused: {{ slice (humanizeTimestamp $values.R.Value) 0 16 }} UTC.{{ end }}
+            {{ else }}Over. No new failures for 30 minutes.{{ end }}
+        labels: {severity: critical, group: messages}
+        data:
+          - refId: A
+            relativeTimeRange: {from: 25200, to: 0}
+            datasourceUid: prometheus
+            model:
+              expr: >-
+                sum((therapy_client_events_total{name="audio_turn_undelivered", outcome=~"failed|not_recorded"}
+                - last_over_time(therapy_client_events_total{name="audio_turn_undelivered", outcome=~"failed|not_recorded"}[6h] offset 10m))
+                or therapy_client_events_total{name="audio_turn_undelivered", outcome=~"failed|not_recorded"}) or vector(0)
+              instant: true
+              range: false
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: loki
+            model:
+              expr: >-
+                sum(count_over_time({service_name="therapy"} | event_name="voice.turn_admission_sent"
+                | outcome="rejected" | reason!~"empty|unheard|incomplete" [10m])) or vector(0)
+              queryType: instant
+              instant: true
+              range: false
+              refId: B
+          - refId: S
+            relativeTimeRange: {from: 25200, to: 0}
+            datasourceUid: prometheus
+            model:
+              expr: >-
+                min_over_time((time() * (sum((therapy_client_events_total{name="audio_turn_undelivered", outcome=~"failed|not_recorded"} - last_over_time(therapy_client_events_total{name="audio_turn_undelivered", outcome=~"failed|not_recorded"}[6h] offset 1m)) or therapy_client_events_total{name="audio_turn_undelivered", outcome=~"failed|not_recorded"}) > bool 0) > 0)[10m:1m]) or vector(0)
+              instant: true
+              range: false
+              refId: S
+          - refId: R
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: loki
+            model:
+              expr: >-
+                min(min_over_time({service_name="therapy"} | event_name="voice.turn_admission_sent"
+                | outcome="rejected" | reason!~"empty|unheard|incomplete"
+                | label_format at="{{ __timestamp__ | unixEpoch }}" | unwrap at [10m])) or vector(0)
+              queryType: instant
+              instant: true
+              range: false
+              refId: R
+          - refId: D
+            datasourceUid: __expr__
+            model:
+              type: math
+              expression: $A + $B
+              refId: D
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: D
+              conditions:
+                - evaluator: {type: gt, params: [0]}
+              refId: C
+      - uid: voice-message-unanswered
+        title: Voice messages get no answer
+        condition: C
+        for: 0m
+        keepFiringFor: 30m
+        noDataState: OK
+        execErrState: KeepLast
+        annotations:
+          runbook: deploy/observability/runbooks/people.md
+          summary: >-
+            {{ if gt $values.A.Value 0.0 }}Voice messages the server accepted and has not answered after 5 minutes: {{ printf "%.0f" $values.A.Value }}.
+            Openings of the app affected: {{ printf "%.0f" $values.B.Value }}. First one: {{ slice (humanizeTimestamp $values.S.Value) 0 16 }} UTC.
+            {{ else }}Over. No new cases for 30 minutes.{{ end }}
+        labels: {severity: critical, group: messages}
+        data:
+          - refId: A
+            relativeTimeRange: {from: 3600, to: 0}
+            datasourceUid: loki
+            model:
+              expr: >-
+                (count(sum by (turn_ids) (count_over_time({service_name="therapy"} | event_name="voice.intake_claimed" [30m] offset 5m))
+                unless on (turn_ids) (
+                sum by (turn_ids) (count_over_time({service_name="therapy"} | event_name=~"voice.reply_committed|voice.answer_landed"
+                | turn_ids=~".{36,}" | label_format turn_ids="{{ substr 0 36 .turn_ids }}" [1h]))
+                or sum by (turn_ids) (count_over_time({service_name="therapy"} | event_name=~"voice.reply_committed|voice.answer_landed"
+                | turn_ids=~".{73,}" | label_format turn_ids="{{ substr 37 73 .turn_ids }}" [1h]))
+                or sum by (turn_ids) (count_over_time({service_name="therapy"} | event_name=~"voice.reply_committed|voice.answer_landed"
+                | turn_ids=~".{110,}" | label_format turn_ids="{{ substr 74 110 .turn_ids }}" [1h]))
+                or sum by (turn_ids) (count_over_time({service_name="therapy"} | event_name=~"voice.reply_committed|voice.answer_landed"
+                | turn_ids=~".{147,}" | label_format turn_ids="{{ substr 111 147 .turn_ids }}" [1h]))
+                or sum by (turn_ids) (count_over_time({service_name="therapy"} | event_name=~"voice.reply_committed|voice.answer_landed"
+                | turn_ids=~".{184,}" | label_format turn_ids="{{ substr 148 184 .turn_ids }}" [1h]))
+                or sum by (turn_ids) (count_over_time({service_name="therapy"} | event_name=~"voice.reply_committed|voice.answer_landed"
+                | turn_ids=~".{221,}" | label_format turn_ids="{{ substr 185 221 .turn_ids }}" [1h]))
+                ))
+                - (sum(count_over_time({service_name="therapy"} | event_name="voice.turn_refused" | operation="no_words" [35m])) or vector(0)))
+                or vector(0)
+              queryType: instant
+              instant: true
+              range: false
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 3600, to: 0}
+            datasourceUid: loki
+            model:
+              expr: >-
+                count(sum by (trace_id) (
+                sum by (trace_id, turn_ids) (count_over_time({service_name="therapy"} | event_name="voice.intake_claimed" [30m] offset 5m))
+                unless on (turn_ids) (
+                sum by (turn_ids) (count_over_time({service_name="therapy"} | event_name=~"voice.reply_committed|voice.answer_landed"
+                | turn_ids=~".{36,}" | label_format turn_ids="{{ substr 0 36 .turn_ids }}" [1h]))
+                or sum by (turn_ids) (count_over_time({service_name="therapy"} | event_name=~"voice.reply_committed|voice.answer_landed"
+                | turn_ids=~".{73,}" | label_format turn_ids="{{ substr 37 73 .turn_ids }}" [1h]))
+                or sum by (turn_ids) (count_over_time({service_name="therapy"} | event_name=~"voice.reply_committed|voice.answer_landed"
+                | turn_ids=~".{110,}" | label_format turn_ids="{{ substr 74 110 .turn_ids }}" [1h]))
+                or sum by (turn_ids) (count_over_time({service_name="therapy"} | event_name=~"voice.reply_committed|voice.answer_landed"
+                | turn_ids=~".{147,}" | label_format turn_ids="{{ substr 111 147 .turn_ids }}" [1h]))
+                or sum by (turn_ids) (count_over_time({service_name="therapy"} | event_name=~"voice.reply_committed|voice.answer_landed"
+                | turn_ids=~".{184,}" | label_format turn_ids="{{ substr 148 184 .turn_ids }}" [1h]))
+                or sum by (turn_ids) (count_over_time({service_name="therapy"} | event_name=~"voice.reply_committed|voice.answer_landed"
+                | turn_ids=~".{221,}" | label_format turn_ids="{{ substr 185 221 .turn_ids }}" [1h]))
+                )
+                )) or vector(0)
+              queryType: instant
+              instant: true
+              range: false
+              refId: B
+          - refId: S
+            relativeTimeRange: {from: 3600, to: 0}
+            datasourceUid: loki
+            model:
+              expr: >-
+                min(min by (turn_ids) (min_over_time({service_name="therapy"} | event_name="voice.intake_claimed"
+                | label_format at="{{ __timestamp__ | unixEpoch }}" | unwrap at [30m] offset 5m))
+                unless on (turn_ids) (
+                sum by (turn_ids) (count_over_time({service_name="therapy"} | event_name=~"voice.reply_committed|voice.answer_landed"
+                | turn_ids=~".{36,}" | label_format turn_ids="{{ substr 0 36 .turn_ids }}" [1h]))
+                or sum by (turn_ids) (count_over_time({service_name="therapy"} | event_name=~"voice.reply_committed|voice.answer_landed"
+                | turn_ids=~".{73,}" | label_format turn_ids="{{ substr 37 73 .turn_ids }}" [1h]))
+                or sum by (turn_ids) (count_over_time({service_name="therapy"} | event_name=~"voice.reply_committed|voice.answer_landed"
+                | turn_ids=~".{110,}" | label_format turn_ids="{{ substr 74 110 .turn_ids }}" [1h]))
+                or sum by (turn_ids) (count_over_time({service_name="therapy"} | event_name=~"voice.reply_committed|voice.answer_landed"
+                | turn_ids=~".{147,}" | label_format turn_ids="{{ substr 111 147 .turn_ids }}" [1h]))
+                or sum by (turn_ids) (count_over_time({service_name="therapy"} | event_name=~"voice.reply_committed|voice.answer_landed"
+                | turn_ids=~".{184,}" | label_format turn_ids="{{ substr 148 184 .turn_ids }}" [1h]))
+                or sum by (turn_ids) (count_over_time({service_name="therapy"} | event_name=~"voice.reply_committed|voice.answer_landed"
+                | turn_ids=~".{221,}" | label_format turn_ids="{{ substr 185 221 .turn_ids }}" [1h]))
+                )) or vector(0)
+              queryType: instant
+              instant: true
+              range: false
+              refId: S
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [0]}
+              refId: C
+      - uid: reply-sound-not-saved
+        title: The sound of a reply was not saved
+        condition: C
+        for: 0m
+        keepFiringFor: 30m
+        noDataState: OK
+        execErrState: KeepLast
+        annotations:
+          runbook: deploy/observability/runbooks/people.md
+          summary: >-
+            {{ if gt $values.A.Value 0.0 }}Openings of the app where saving a spoken reply failed and no retry worked: {{ printf "%.0f" $values.A.Value }}.
+            First failure: {{ slice (humanizeTimestamp $values.S.Value) 0 16 }} UTC. The written reply is not affected.
+            {{ else }}Over. No new cases for 30 minutes.{{ end }}
+        labels: {severity: warning, group: messages}
+        data:
+          - refId: A
+            relativeTimeRange: {from: 1320, to: 0}
+            datasourceUid: loki
+            model:
+              expr: >-
+                count((max by (trace_id) (max_over_time({service_name="therapy"} | event_name="voice.reply_archived" | outcome=~"archive_failed|archive_timeout"
+                | label_format at="{{ __timestamp__ | unixEpoch }}" | unwrap at [20m] offset 2m))
+                > on (trace_id) max by (trace_id) (max_over_time({service_name="therapy"} | event_name="voice.reply_archived" | outcome="archived"
+                | label_format at="{{ __timestamp__ | unixEpoch }}" | unwrap at [22m])))
+                or (max by (trace_id) (max_over_time({service_name="therapy"} | event_name="voice.reply_archived" | outcome=~"archive_failed|archive_timeout"
+                | label_format at="{{ __timestamp__ | unixEpoch }}" | unwrap at [20m] offset 2m))
+                unless on (trace_id) max by (trace_id) (max_over_time({service_name="therapy"} | event_name="voice.reply_archived" | outcome="archived"
+                | label_format at="{{ __timestamp__ | unixEpoch }}" | unwrap at [22m]))))
+                or vector(0)
+              queryType: instant
+              instant: true
+              range: false
+              refId: A
+          - refId: S
+            relativeTimeRange: {from: 1320, to: 0}
+            datasourceUid: loki
+            model:
+              expr: >-
+                min(min_over_time({service_name="therapy"} | event_name="voice.reply_archived" | outcome=~"archive_failed|archive_timeout"
+                | label_format at="{{ __timestamp__ | unixEpoch }}" | unwrap at [20m] offset 2m)) or vector(0)
+              queryType: instant
+              instant: true
+              range: false
+              refId: S
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [0]}
+              refId: C
+  - orgId: 1
+    name: therapy-check-ins
+    folder: TheraPy
+    interval: 5m
+    rules:
+      - uid: check-in-without-notification
+        title: Check-ins are marked as sent but reach no phone
+        condition: C
+        for: 0m
+        noDataState: OK
+        execErrState: KeepLast
+        annotations:
+          runbook: deploy/observability/runbooks/people.md
+          summary: >-
+            {{ if gt $values.A.Value 0.0 }}Check-ins of the last 26 hours without a notification accepted for any phone: {{ printf "%.0f" $values.A.Value }}.
+            First one: about {{ slice (humanizeTimestamp $values.S.Value) 0 16 }} UTC.
+            {{ else }}Over. No new cases for 26 hours.{{ end }}
+        labels: {severity: warning, group: check-ins}
+        data:
+          - refId: A
+            relativeTimeRange: {from: 97200, to: 0}
+            datasourceUid: prometheus
+            model:
+              expr: >-
+                sum_over_time(((sum((therapy_proactivity_jobs_total{channel="check_in", stage="delivered"} - last_over_time(therapy_proactivity_jobs_total{channel="check_in", stage="delivered"}[1h] offset 10m)) or therapy_proactivity_jobs_total{channel="check_in", stage="delivered"})
+                - (sum((therapy_webpush_deliveries_total{status_class="2xx"} - last_over_time(therapy_webpush_deliveries_total{status_class="2xx"}[1h] offset 12m)) or therapy_webpush_deliveries_total{status_class="2xx"}) or vector(0))) > 0)[26h:10m]) or vector(0)
+              instant: true
+              range: false
+              refId: A
+          - refId: S
+            relativeTimeRange: {from: 97200, to: 0}
+            datasourceUid: prometheus
+            model:
+              expr: >-
+                min_over_time((time() * ((sum((therapy_proactivity_jobs_total{channel="check_in", stage="delivered"} - last_over_time(therapy_proactivity_jobs_total{channel="check_in", stage="delivered"}[1h] offset 10m)) or therapy_proactivity_jobs_total{channel="check_in", stage="delivered"})
+                - (sum((therapy_webpush_deliveries_total{status_class="2xx"} - last_over_time(therapy_webpush_deliveries_total{status_class="2xx"}[1h] offset 12m)) or therapy_webpush_deliveries_total{status_class="2xx"}) or vector(0))) > bool 0) > 0)[26h:10m]) or vector(0)
+              instant: true
+              range: false
+              refId: S
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [0]}
+              refId: C
 # Grafana keeps provisioned rules that leave this file until they are deleted here.
 deleteRules:
   - {orgId: 1, uid: voice-pipeline-orphan}
