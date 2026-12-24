@@ -258,7 +258,7 @@ def test_a_turn_recorded_before_the_greeting_is_resent_to_that_conversation(
         app.page.wait_for_function("""id => (window.__rtc.channel()?.sent || []).map(JSON.parse)
           .some(m=>m.type==='audio_turn' && m.turn_id===id && m.phase==='end')""",
           arg=proved["id"], timeout=8000)
-        original = [m for m in app.sent() if m.get("turn_id") == proved["id"]]
+        original = [m for m in app.sent() if m.get("type") == "audio_turn" and m.get("turn_id") == proved["id"]]
         assert original[0]["phase"] == "begin"
         assert original[0]["session_id"] == SESSION_A
         assert any(m["phase"] == "chunk" and m.get("pcm") for m in original)
