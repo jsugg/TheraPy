@@ -16,7 +16,7 @@ import uuid
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, replace
-from typing import Literal, cast
+from typing import Final, Literal, cast
 
 from therapy.dialogue.dispatch import (
     ReplyDispatch,
@@ -54,6 +54,25 @@ _CANCELLED_TASKS: weakref.WeakSet[asyncio.Task[object]] = weakref.WeakSet()
 _DETACHED_CLEANUP_TASKS: set[asyncio.Future[object]] = set()
 _SENTENCE_END_CHARS = frozenset(".!?。！？\n")
 _CLAUSE_CHECK_CHARS = frozenset(".!?。！？,;:—\n")
+#: Words whose trailing period does not end a sentence.
+SENTENCE_ABBREVIATIONS: Final[frozenset[str]] = frozenset(
+    {
+        "dr", "dra", "mr", "mrs", "ms", "mx", "prof", "profa", "sr", "sra", "srta", "jr",
+        "st", "sta", "sto", "ud", "uds", "vd", "vds", "dña", "lic", "lda", "ldo", "ing",
+        "eng", "arq", "pe", "mt", "ft", "av", "ave", "rd", "blvd", "gen", "col", "lt",
+        "sgt", "capt", "gov", "sen", "rep", "pres", "hon", "rev", "dept", "corp", "inc",
+        "ltd", "ltda", "co", "cia", "cía", "fig", "figs", "vol", "vols", "ch", "pp", "pg",
+        "pág", "pag", "núm", "num", "tel", "ext", "ed", "sept", "vs", "etc", "approx",
+        "aprox", "cf", "e.g", "i.e", "p.ej", "p.ex", "a.m", "p.m", "psic", "mtro", "mtra",
+        "lcdo", "lcda", "avda", "sres", "sras", "dres", "dras", "dpto", "depto", "univ",
+    }
+)
+
+
+def word_before_period(prefix: str) -> str:
+    """Return the token immediately preceding a period, stripped of opening punctuation."""
+    words = prefix.split()
+    return words[-1].lstrip("(\"'¿¡“‘«") if words else ""
 
 
 def _text_sha256(text: str) -> str:
@@ -212,6 +231,8 @@ class _ClauseAccumulator:
                 if prev_ch.isdigit() and not next_ch and text[:idx].strip().isdigit():
                     continue
                 if next_ch and not next_ch.isspace():
+                    continue
+                if word_before_period(text[:idx]).lower() in SENTENCE_ABBREVIATIONS:
                     continue
             elif ch in ("!", "?"):
                 next_ch = text[idx + 1] if idx + 1 < n else ""

@@ -228,6 +228,7 @@ from therapy.dialogue.dispatch import (
     unavailable_reply,
 )
 from therapy.dialogue.egress_gate import (
+    SENTENCE_ABBREVIATIONS,
     EgressHoldbackGate,
     FallbackReply,
     GateRuntimeState,
@@ -236,6 +237,7 @@ from therapy.dialogue.egress_gate import (
     SpeculativeBinding,
     SpeculativeTTSRequest,
     SpeechBoundaryFactory,
+    word_before_period,
 )
 from therapy.dialogue.language_choice import (
     ReplyLanguage,
@@ -10944,18 +10946,7 @@ _SENTENCE_ENDINGS = (".", "!", "?", "…", "\n")
 #: Words whose period does not end a sentence, whatever follows it. Capitalised ones
 #: of up to `_SHORT_CAPITALISED` letters, three-letter months among them, are held
 #: anyway; these are the longer ones and those written in lowercase.
-_ABBREVIATIONS: Final = frozenset(
-    {
-        "dr", "dra", "mr", "mrs", "ms", "mx", "prof", "profa", "sr", "sra", "srta", "jr",
-        "st", "sta", "sto", "ud", "uds", "vd", "vds", "dña", "lic", "lda", "ldo", "ing",
-        "eng", "arq", "pe", "mt", "ft", "av", "ave", "rd", "blvd", "gen", "col", "lt",
-        "sgt", "capt", "gov", "sen", "rep", "pres", "hon", "rev", "dept", "corp", "inc",
-        "ltd", "ltda", "co", "cia", "cía", "fig", "figs", "vol", "vols", "ch", "pp", "pg",
-        "pág", "pag", "núm", "num", "tel", "ext", "ed", "sept", "vs", "etc", "approx",
-        "aprox", "cf", "e.g", "i.e", "p.ej", "p.ex", "a.m", "p.m", "psic", "mtro", "mtra",
-        "lcdo", "lcda", "avda", "sres", "sras", "dres", "dras", "dpto", "depto", "univ",
-    }
-)
+_ABBREVIATIONS: Final = SENTENCE_ABBREVIATIONS
 #: A capitalised word this short before a period is read as an abbreviation ("Lic.",
 #: "Av.", "Mt."): a cut there is a pause mid-sentence, a hold only waits for the next
 #: sentence.
@@ -11077,8 +11068,7 @@ def _period_runs_on(sentence: str, after: str) -> bool:
         return True
     if following[:1].isdigit() and "\n" not in after[: len(after) - len(following)]:
         return True
-    words = sentence[:-1].split()
-    word = words[-1].lstrip("(\"'¿¡") if words else ""
+    word = word_before_period(sentence[:-1])
     lowered = word.lower()
     if lowered in _ABBREVIATIONS or word.isdigit() or (len(word) == 1 and word.isalpha()):
         return True
