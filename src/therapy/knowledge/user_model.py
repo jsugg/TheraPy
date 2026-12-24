@@ -236,6 +236,7 @@ class GraphQuote(TypedDict):
     session_id: NotRequired[str]
     turn_id: NotRequired[int]
     observed_at: NotRequired[str]
+    rationale: NotRequired[str | None]
 
 
 class ClaimEvidence(TypedDict):
@@ -250,6 +251,7 @@ class ClaimEvidence(TypedDict):
     observed_at: str
     language: str | None
     quote_text: str | None
+    rationale: NotRequired[str | None]
     source_state: str
     source_deleted_at: str | None
     source_marker: str | None
@@ -3078,6 +3080,8 @@ class UserModel:
         quote_text = quote["text"].strip() if quote is not None else None
         language = quote["language"].strip() if quote is not None else None
         turn_id = quote.get("turn_id") if quote is not None else None
+        raw_rationale = quote.get("rationale") if quote is not None else None
+        rationale = raw_rationale.strip()[:1_000] if isinstance(raw_rationale, str) and raw_rationale.strip() else None
         # Missing dates on imported turns must not acquire the import date.
         observed_at = quote.get("observed_at") if quote is not None else None
         if observed_at is None:
@@ -3101,9 +3105,9 @@ class UserModel:
             """
             INSERT OR IGNORE INTO claim_evidence (
                 id, claim_kind, claim_id, source_type, source_session_id,
-                source_turn_id, observed_at, language, quote_text,
+                source_turn_id, observed_at, language, quote_text, rationale,
                 source_state, extractor_version, evidence_key
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
             """,
             (
                 uuid4().hex,
@@ -3115,6 +3119,7 @@ class UserModel:
                 observed_at,
                 language,
                 quote_text,
+                rationale,
                 extractor_version,
                 evidence_key,
             ),
@@ -5749,8 +5754,9 @@ class UserModel:
                             pass
                 connection.execute(
                     "DELETE FROM semantic_embeddings "
-                    "WHERE entity_kind = 'episode' AND entity_id = ?",
-                    (session_id,),
+                    "WHERE (entity_kind = 'episode' AND entity_id = ?) "
+                    "   OR (entity_kind = 'turn_chunk' AND entity_id LIKE ?)",
+                    (session_id, f"{session_id}:%"),
                 )
                 if removed_claims:
                     prune_orphan_node_vectors(connection)

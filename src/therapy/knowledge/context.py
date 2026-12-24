@@ -216,6 +216,7 @@ class _PastConversations:
     shareable: set[str]
     cue: RecallCue
     zone: ZoneInfo
+    blocked: tuple[str, ...] = ()
 
     def current(self, text: str, stamp: str) -> bool:
         return not self.cue.stale_statement(text, stamp) and not self.cue.contradicts(text)
@@ -363,6 +364,14 @@ class ContextAssembler:
                                 (entity_id,),
                             ).fetchone()
                             if live is None or str(live["summary"] or "") != content:
+                                continue
+                        elif kind == "turn_chunk":
+                            chunk_sid = entity_id.split(":", 1)[0]
+                            live = connection.execute(
+                                "SELECT 1 FROM sessions WHERE id = ?",
+                                (chunk_sid,),
+                            ).fetchone()
+                            if live is None:
                                 continue
                         connection.execute(
                             """
@@ -1238,6 +1247,7 @@ class ContextAssembler:
                 zone=ZoneInfo(db.execute(
                     "SELECT timezone FROM proactivity_settings WHERE channel = 'check_in'"
                 ).fetchone()[0]),
+                blocked=tuple(hidden),
             )
 
     @staticmethod
@@ -1303,15 +1313,157 @@ class ContextAssembler:
             lines.append(head + detail if position <= _ALWAYS_SUMMARISED or room >= 0 else head)
         lines.append(
             "Use this whenever the user refers to an earlier conversation, by order, date or subject. "
-            "Otherwise do not bring it up. Where only a title is listed, say that is all you have "
-            "and never guess what was said."
+            "When the user opens a new conversation generically (for example a brief greeting) and the "
+            "most recent conversation left an important open thread or resonant moment (not covered by "
+            "any Limit), use your judgment: you may gently offer once to pick it back up while giving "
+            "them an easy out to talk about something else today. If they open with a fresh topic or "
+            "the last conversation felt complete, start from a clean slate and follow their lead. "
+            "Where only a title is listed, say that is all you have and never guess what was said."
         )
         return "\n".join(lines)
+
+    def _read_session_excerpt(
+        self,
+        past: _PastConversations,
+        rows: Mapping[str, sqlite3.Row],
+        target_sid: str,
+        *,
+        around_turn_id: int | None,
+        query: str,
+    ) -> str:
+        """Return a bounded verbatim excerpt (<=12 turns, <=3500 chars) from one shareable past session."""
+        if target_sid not in rows or target_sid not in past.shareable:
+            return _NOTHING_FOUND
+        with self._connect() as db:
+            turn_rows = db.execute(
+                """
+                SELECT id, role, text, ts FROM turns
+                WHERE session_id = ? AND role IN ('user', 'assistant') AND text != ''
+                ORDER BY id ASC
+                """,
+                (target_sid,),
+            ).fetchall()
+        if not turn_rows:
+            return _NOTHING_FOUND
+        # Filter out any turn violating current boundaries or retracted plans.
+        safe_turns = [
+            row
+            for row in turn_rows
+            if (row["role"] != "user" or past.current(str(row["text"]), str(row["ts"])))
+            and not any(boundary_matches(p, str(row["text"])) for p in past.blocked)
+        ]
+        if not safe_turns:
+            return _NOTHING_FOUND
+        window_size = 12
+        center_idx: int | None = None
+        if around_turn_id is not None:
+            for idx, row in enumerate(safe_turns):
+                if int(row["id"]) == around_turn_id:
+                    center_idx = idx
+                    break
+        if center_idx is None and query:
+            q_tokens = meaningful_tokens(query)
+            best_score = 0
+            for idx, row in enumerate(safe_turns):
+                overlap = len(q_tokens & meaningful_tokens(str(row["text"])))
+                if overlap > best_score:
+                    best_score = overlap
+                    center_idx = idx
+        if center_idx is None:
+            selected = safe_turns[-window_size:]
+        else:
+            half = window_size // 2
+            start = max(0, center_idx - half)
+            end = min(len(safe_turns), start + window_size)
+            start = max(0, end - window_size)
+            selected = safe_turns[start:end]
+        header = f"Excerpt from {past.heading(rows[target_sid])} [session_id={target_sid}]:"
+        out_lines = [header]
+        budget_chars = 3_500 - len(header)
+        for row in selected:
+            speaker = "The user" if row["role"] == "user" else "You (companion)"
+            line = f"[turn {int(row['id'])}] {speaker}: {str(row['text']).strip()[:600]}"
+            if len(line) + 1 > budget_chars:
+                break
+            out_lines.append(line)
+            budget_chars -= len(line) + 1
+        return "\n".join(out_lines)
+
+    def _chunk_search(
+        self,
+        past: _PastConversations,
+        rows: Mapping[str, sqlite3.Row],
+        query: str,
+    ) -> dict[str, list[tuple[str, int, str]]]:
+        """Semantic search over overlapping 4-turn (user+companion) exchange chunks."""
+        from therapy.inference.client import InferenceUnavailable
+
+        shareable_sids = sorted(past.shareable & set(rows))
+        if not shareable_sids:
+            return {}
+        chunks: list[tuple[str, str, str, list[tuple[str, int, str]]]] = []
+        with self._connect() as db:
+            for sid in shareable_sids[:40]:
+                trows = db.execute(
+                    """
+                    SELECT id, role, text, ts FROM turns
+                    WHERE session_id = ? AND role IN ('user', 'assistant') AND text != ''
+                    ORDER BY id ASC
+                    """,
+                    (sid,),
+                ).fetchall()
+                safe = [
+                    (str(r["role"]), int(r["id"]), str(r["text"]).strip())
+                    for r in trows
+                    if (r["role"] != "user" or past.current(str(r["text"]), str(r["ts"])))
+                    and not any(boundary_matches(p, str(r["text"])) for p in past.blocked)
+                ]
+                if not safe:
+                    continue
+                window, stride = 4, 2
+                for start in range(0, len(safe), stride):
+                    group = safe[start : start + window]
+                    if not group:
+                        break
+                    chunk_id = f"{sid}:{group[0][1]}:{group[-1][1]}"
+                    chunk_text = "\n".join(
+                        f"{role}: {txt[:400]}" for role, _, txt in group
+                    )
+                    chunks.append((chunk_id, sid, chunk_text, group))
+                    if start + window >= len(safe):
+                        break
+        if not chunks:
+            return {}
+        try:
+            vectors = self._vectors(
+                "turn_chunk", [(cid, ctext) for cid, _, ctext, _ in chunks]
+            )
+            target = self.embedder.embed_query(query)
+        except InferenceUnavailable:
+            return {}
+        scored = sorted(
+            (
+                (cosine_similarity(target, vectors[cid]), sid, group)
+                for cid, sid, _, group in chunks
+                if cid in vectors
+            ),
+            key=lambda item: -item[0],
+        )
+        hits: dict[str, list[tuple[str, int, str]]] = {}
+        for score, sid, group in scored:
+            if score < self.budget.episode_threshold:
+                break
+            if sid in hits:
+                continue
+            hits[sid] = [(role, tid, txt[:300]) for role, tid, txt in group]
+            if len(hits) >= 3:
+                break
+        return hits
 
     def search_conversations(
         self, arguments: Mapping[str, object], *, topic: str, session_id: str
     ) -> str:
-        """Answer one `search_past_conversations` call. Reads only."""
+        """Answer one `search_past_conversations` call (bidirectional search or excerpt drill-down)."""
         from therapy.database import owner_generation
         from therapy.inference.client import InferenceUnavailable
 
@@ -1325,6 +1477,11 @@ class ContextAssembler:
         first, last = days
         dated = first is not None or last is not None
         query = str(arguments.get("query") or "").strip()[:200]
+        target_sid = str(arguments.get("session_id") or "").strip()
+        raw_around = arguments.get("around_turn_id")
+        around_turn_id = (
+            raw_around if isinstance(raw_around, int) and not isinstance(raw_around, bool) else None
+        )
         words = meaningful_tokens(query)
         with self._connect() as db:
             generation = owner_generation(db)
@@ -1343,6 +1500,10 @@ class ContextAssembler:
         if (found := candidates()) is None or not found[1]:
             return _NOTHING_FOUND
         past, rows = found
+        if target_sid:
+            return self._read_session_excerpt(
+                past, rows, target_sid, around_turn_id=around_turn_id, query=query
+            )
         intro = ""
         quotes = self._matching_words(past, rows, words) if words else {}
         if query:
@@ -1357,32 +1518,46 @@ class ContextAssembler:
             elif not ranked:
                 # Unrelated sentences also score high, so nearness alone is only a suggestion.
                 intro = "No earlier conversation contains those words. The nearest ones, possibly unrelated:"
-                try:
-                    vectors = self._vectors("episode", [
-                        (sid, str(row["summary"])) for sid, row in rows.items() if past.summary(row)
-                    ])
-                    target = self.embedder.embed_query(query)
-                    near = {sid: cosine_similarity(target, vector) for sid, vector in vectors.items()}
-                except InferenceUnavailable:
-                    near = {}
-                ranked = sorted(
-                    (sid for sid, score in near.items() if score >= self.budget.episode_threshold),
-                    key=lambda sid: -near[sid],
-                )[:3]
+                chunk_hits = self._chunk_search(past, rows, query)
+                if chunk_hits:
+                    for csid, csnips in chunk_hits.items():
+                        quotes.setdefault(csid, []).extend(csnips)
+                    ranked = list(chunk_hits)
+                if not ranked:
+                    try:
+                        vectors = self._vectors("episode", [
+                            (sid, str(row["summary"])) for sid, row in rows.items() if past.summary(row)
+                        ])
+                        target = self.embedder.embed_query(query)
+                        near = {sid: cosine_similarity(target, vector) for sid, vector in vectors.items()}
+                    except InferenceUnavailable:
+                        near = {}
+                    ranked = sorted(
+                        (sid for sid, score in near.items() if score >= self.budget.episode_threshold),
+                        key=lambda sid: -near[sid],
+                    )[:3]
                 # The embedder may take a second, and the user may delete or withhold meanwhile.
                 if not ranked or (found := candidates()) is None:
                     return _NOTHING_FOUND
                 past, rows = found
-                ranked = [sid for sid in ranked if sid in rows and past.summary(rows[sid])]
+                ranked = [
+                    sid for sid in ranked
+                    if sid in rows and (past.summary(rows[sid]) or sid in quotes)
+                ]
                 if not ranked:
                     return _NOTHING_FOUND
         else:
             ranked = list(rows)
         lines = [intro] if intro else []
         for sid in ranked[:_SEARCH_RESULTS]:
-            line = f"{past.heading(rows[sid])}: {past.summary(rows[sid]) or 'no summary is available.'}"
+            line = f"{past.heading(rows[sid])} [session_id={sid}]: {past.summary(rows[sid]) or 'no summary is available.'}"
             if said := quotes.get(sid):
-                line += " The user said: " + " / ".join(f'"{text}"' for text in said)
+                user_parts = [f'"{text}"' for role, _, text in said if role == "user"]
+                bot_parts = [f'[turn {tid}] "{text}"' for role, tid, text in said if role == "assistant"]
+                if user_parts:
+                    line += " The user said: " + " / ".join(user_parts)
+                if bot_parts:
+                    line += " You said: " + " / ".join(bot_parts)
             lines.append(line)
         if len(ranked) > _SEARCH_RESULTS:
             lines.append(
@@ -1392,14 +1567,15 @@ class ContextAssembler:
 
     def _matching_words(
         self, past: _PastConversations, rows: Mapping[str, sqlite3.Row], words: set[str]
-    ) -> dict[str, list[str]]:
-        """The user's own best-matching sentences, by conversation, best conversation first."""
-        quotes: dict[str, list[str]] = {}
+    ) -> dict[str, list[tuple[str, int, str]]]:
+        """Best-matching sentences from BOTH speakers, by conversation, best conversation first."""
+        quotes: dict[str, list[tuple[str, int, str]]] = {}
         with self._connect() as db:
-            for sid, text, stamp in db.execute(
-                """SELECT turns.session_id, turns.text, turns.ts FROM turn_search
+            for sid, tid, role, text, stamp in db.execute(
+                """SELECT turns.session_id, turns.id, turns.role, turns.text, turns.ts
+                   FROM turn_search
                    JOIN turns ON turns.id = turn_search.rowid
-                   WHERE turn_search MATCH ? AND turns.role = 'user'
+                   WHERE turn_search MATCH ? AND turns.role IN ('user', 'assistant')
                      AND turns.session_id IN (SELECT value FROM json_each(?))
                    ORDER BY bm25(turn_search) LIMIT 200""",
                 (
@@ -1407,8 +1583,13 @@ class ContextAssembler:
                     json.dumps(sorted(past.shareable & set(rows))),
                 ),
             ):
-                if len(quotes.get(sid, ())) < 3 and past.current(text, stamp):
-                    quotes.setdefault(sid, []).append(text[:300])
+                if len(quotes.get(sid, ())) >= 3:
+                    continue
+                if role == "user" and not past.current(text, stamp):
+                    continue
+                if any(boundary_matches(p, text) for p in past.blocked):
+                    continue
+                quotes.setdefault(sid, []).append((str(role), int(tid), str(text)[:300]))
         return quotes
 
     def _withdrawn_sources(self) -> tuple[set[tuple[str, int]], set[str]]:

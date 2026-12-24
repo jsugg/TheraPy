@@ -1151,7 +1151,9 @@ class TextTurnService:
                     search = (
                         await run_in_thread(
                             WorkloadClass.REALTIME, self._memory_search, text, session_id
-                        ) if effective is None else None
+                        )
+                        if (effective is None or effective.override.allow_memory_search)
+                        else None
                     )
                     with llm_request_scope(owner, "chat", deadline), searching_memory(search):
                         return await run_with_handoff_guard(

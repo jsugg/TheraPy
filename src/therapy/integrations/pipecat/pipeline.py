@@ -25155,7 +25155,11 @@ async def run_bot(
             route = await resolve_chat_route(policy_account_id)
             about_person = await _about_person(frame, effective) if effective else ""
             asked = messages(effective, about_person=about_person)
-            search = await _memory_search(_newest_user_text(asked)) if effective is None else None
+            search = (
+                await _memory_search(_newest_user_text(asked))
+                if (effective is None or effective.override.allow_memory_search)
+                else None
+            )
             with llm_request_scope(policy_account_id, "chat", deadline), searching_memory(search):
                 return await ask_until_it_answers(
                     lambda: _dispatch_with_voice_memory_guard(

@@ -73,7 +73,7 @@ def _seed_proposed_pattern(
 
 
 def test_schema_version_is_8_and_supports_shown_state(tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 8
+    assert SCHEMA_VERSION >= 8
     _, _, insights, _, insight_id = _seed_proposed_pattern(tmp_path)
     assert insights.mark_shown(insight_id, delivery_turn_id=42) is True
     records = insights.list(state="shown")

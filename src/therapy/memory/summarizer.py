@@ -48,31 +48,32 @@ from therapy.observability.model import (
 )
 from therapy.voice import attention
 
-SUMMARY_PROMPT = """Summarize only what the user said in at most about eight
-sentences of English prose. Preserve names, specific facts, stated feelings,
-preferences and explicit requests. Omit topics you would have to infer from
-short replies. Describe plans as plans at the time of the statement. Anchor
-relative dates to the dated user turn when available. Respect later corrections
-and preserve completed events as past. A timing correction alone is not a
-request to avoid a topic. Keep uncertainty, negation and speaker attribution.
-Omit pretend scenarios, conditionals and quoted examples. Another person's
-preference is never the user's. Do not add advice, diagnoses or speculation."""
+SUMMARY_PROMPT = """Summarize the conversation in concise English prose using both speakers
+for context while keeping strict speaker attribution ("The user said..." vs "The companion
+reflected..."). Preserve names, specific facts, stated feelings, preferences, and explicit
+requests. Anchor relative dates to dated turns, respect later corrections, keep completed
+events as past, and omit pretend scenarios or conditionals. Another person's preference is
+never the user's. Do not add advice, diagnoses, or speculation.
 
-#: What the summary above is allowed to cost, in tokens.
-#:
-#: Everything here queues behind one model server, so how long a write-up runs
-#: is how long the machine is gone — and the app leaves it alone for only thirty
-#: seconds after a conversation ends before starting one. Uncapped, this
-#: inherited the generic five-hundred-token budget and was measured at 46.4 s,
-#: long enough to still be holding the machine when the owner opened their next
-#: conversation and to fail the connect they were waiting on.
-#:
-#: Sized at what the prompt already asks for — about eight sentences — rather
-#: than at what the settle can absorb, because a summary nobody reads to the end
-#: is not worth a second of somebody's evening either way.
+When present, end with up to two short lines:
+- Open threads: any emotionally significant or unfinished topic that may reward revisiting next time.
+- Resonant moments: any standout realization by the user, or a moving phrase/reframe spoken by
+  the companion that clearly resonated with the user (quoted verbatim with clear speaker attribution)."""
+
+#: What the summary above is allowed to cost, in tokens, on a local model server.
 SUMMARY_MAX_TOKENS = 200
+#: Richer summary budget for cloud providers so open threads and resonant phrases fit cleanly.
+CLOUD_SUMMARY_MAX_TOKENS = 480
 # Ollama replies and summaries; typed and voice replies measured well under it.
 LOCAL_REPLY_MAX_TOKENS = 512
+
+
+def summary_max_tokens(provider: str | None = None) -> int:
+    """Keep compact 200-token budget on local Ollama; allow richer summaries on cloud routes."""
+    resolved = (provider or os.environ.get("THERAPY_LLM", "ollama")).strip().casefold()
+    if resolved == "ollama":
+        return SUMMARY_MAX_TOKENS
+    return CLOUD_SUMMARY_MAX_TOKENS
 
 
 TITLE_PROMPT = """Give this session a very short title: three to six words naming its
@@ -176,6 +177,22 @@ def render_memory_sources(turns: Sequence[Mapping[str, object]]) -> str:
     """Calendar dates belong to user turns, even when processing runs days later."""
     lines: list[str] = []
     for turn in user_turns(turns):
+        timestamp = turn.get("ts")
+        date = f"[{timestamp[:10]}] " if isinstance(timestamp, str) and timestamp else ""
+        lines.append(date + render_transcript([turn]))
+    return "\n".join(lines)
+
+
+def render_dialogue_memory_sources(turns: Sequence[Mapping[str, object]]) -> str:
+    """Render full dated user + companion dialogue for context-aware extraction and summaries."""
+    lines: list[str] = []
+    for turn in turns:
+        role = str(turn.get("role") or "")
+        if role not in {"user", "assistant"}:
+            continue
+        text = str(turn.get("text") or "").strip()
+        if not text:
+            continue
         timestamp = turn.get("ts")
         date = f"[{timestamp[:10]}] " if isinstance(timestamp, str) and timestamp else ""
         lines.append(date + render_transcript([turn]))
@@ -704,14 +721,29 @@ class LLMSummarizer:
         self._base_url = base_url
 
     async def summarize(self, turns: Sequence[Mapping[str, object]]) -> str:
-        """Return a compact session summary, or nothing for an unheard intake."""
+        """Return a session summary with full user + companion context, or nothing for unheard intake."""
         eligible: list[Mapping[str, object]] = []
-        for turn in user_turns(turns):
+        has_user_content = False
+        for turn in turns:
+            role = str(turn.get("role") or "")
+            if role not in {"user", "assistant"}:
+                continue
             # Explicitly empty transcript text must not fall back to chat content.
             raw = turn.get("text", turn.get("content"))
-            if isinstance(raw, str) and (text := episode_source(raw).strip()):
-                eligible.append({**turn, "text": text})
-        sources = render_memory_sources(eligible)
+            if not isinstance(raw, str):
+                continue
+            if role == "user":
+                text = episode_source(raw).strip()
+                if text:
+                    has_user_content = True
+                    eligible.append({**turn, "text": text})
+            else:
+                text = raw.strip()
+                if text:
+                    eligible.append({**turn, "text": text})
+        if not has_user_content:
+            return ""
+        sources = render_dialogue_memory_sources(eligible)
         if not sources:
             return ""
         return await complete(
@@ -720,7 +752,7 @@ class LLMSummarizer:
             provider=self._provider,
             model=self._model,
             base_url=self._base_url,
-            max_tokens=SUMMARY_MAX_TOKENS,
+            max_tokens=summary_max_tokens(self._provider),
             operation=InteractionOperation.SUMMARY,
         )
 

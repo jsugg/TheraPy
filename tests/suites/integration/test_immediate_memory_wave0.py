@@ -7114,7 +7114,7 @@ def _shipped_graph_fixture(
     key = (root / TOMBSTONE_KEY_FILE).read_bytes()
 
     # Match shipped 3924bb9e's v7 database and version-2 archive shape.
-    assert archive["knowledge_schema_version"] == 8
+    assert archive["knowledge_schema_version"] == 9
     assert archive["version"] == 2
     archive = {
         name: archive[name]
