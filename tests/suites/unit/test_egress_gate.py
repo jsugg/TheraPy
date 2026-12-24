@@ -5506,3 +5506,143 @@ def test_natural_voice_groups_never_speculate_on_an_isolated_interjection(
     released = [e.text for e in events if isinstance(e, ReleaseSegment)]
     assert released == ["".join(parts)]
     assert all(t == "".join(parts) for t in spoken)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_s1", "expected_remainder"),
+    [
+        ("Hola Sra. García, ¿cómo estás?", "Hola Sra. García, ¿cómo estás?", ""),
+        ("Buenos días Dr. López. ¿Cómo sigues?", "Buenos días Dr. López.", " ¿Cómo sigues?"),
+        ("Hello Mrs. Smith, how are you?", "Hello Mrs. Smith, how are you?", ""),
+        ("Olá Dra. Silva. Tudo bem?", "Olá Dra. Silva.", " Tudo bem?"),
+        ("Gracias Ud. por venir.", "Gracias Ud. por venir.", ""),
+        ("Hola Sr. Pérez, ¿todo bien?", "Hola Sr. Pérez, ¿todo bien?", ""),
+        ("Hola Srta. Ruiz. ¿Cómo estás?", "Hola Srta. Ruiz.", " ¿Cómo estás?"),
+        ("Gracias Uds. por esperar.", "Gracias Uds. por esperar.", ""),
+        ("Hello Mr. Lee. Nice to meet you.", "Hello Mr. Lee.", " Nice to meet you."),
+        ("Hello Ms. Chen, how are you?", "Hello Ms. Chen, how are you?", ""),
+        ("Hello Prof. Kim. Ready?", "Hello Prof. Kim.", " Ready?"),
+        ("Olá Profa. Ana. Como vai?", "Olá Profa. Ana.", " Como vai?"),
+        ("Hola Lic. Gómez, gracias.", "Hola Lic. Gómez, gracias.", ""),
+        ("Hola Dña. Rosa. ¿Cómo está?", "Hola Dña. Rosa.", " ¿Cómo está?"),
+        ("¿Ud. cómo está? Bien.", "¿Ud. cómo está?", " Bien."),
+        ("(Dr. López) llamó. Gracias.", "(Dr. López) llamó.", " Gracias."),
+    ],
+)
+def test_clause_accumulator_abbreviation_periods_do_not_split_s1(
+    text: str,
+    expected_s1: str,
+    expected_remainder: str,
+) -> None:
+    accumulator = egress_gate_mod._ClauseAccumulator(speech_boundary=None)  # pyright: ignore[reportPrivateUsage]
+    accumulator.feed(text)
+    assert accumulator.pop_first_sentence() == (expected_s1, expected_remainder)
+
+
+def test_clause_accumulator_abbreviation_streaming_tokens_wait_for_sentence_end() -> None:
+    accumulator = egress_gate_mod._ClauseAccumulator(speech_boundary=None)  # pyright: ignore[reportPrivateUsage]
+    accumulator.feed("Hola Sra.")
+    assert accumulator.pop_first_sentence() is None
+    accumulator.feed(" García")
+    assert accumulator.pop_first_sentence() is None
+    accumulator.feed(", ¿cómo estás?")
+    assert accumulator.pop_first_sentence() == ("Hola Sra. García, ¿cómo estás?", "")
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_s1", "expected_remainder"),
+    [
+        ("Yes. Next sentence.", "Yes.", " Next sentence."),
+        ("Sí. Siguiente frase.", "Sí.", " Siguiente frase."),
+        ("I hear you. Take a breath.", "I hear you.", " Take a breath."),
+    ],
+)
+def test_clause_accumulator_abbreviation_check_keeps_short_genuine_sentences_splitting(
+    text: str,
+    expected_s1: str,
+    expected_remainder: str,
+) -> None:
+    accumulator = egress_gate_mod._ClauseAccumulator(speech_boundary=None)  # pyright: ignore[reportPrivateUsage]
+    accumulator.feed(text)
+    assert accumulator.pop_first_sentence() == (expected_s1, expected_remainder)
+
+    streaming = egress_gate_mod._ClauseAccumulator(speech_boundary=None)  # pyright: ignore[reportPrivateUsage]
+    streaming.feed(expected_s1)
+    assert streaming.pop_first_sentence() == (expected_s1, "")
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        ["Hola Sra. García, ¿cómo estás? Estoy aquí contigo."],
+        ["Hola Sra.", " García, ¿cómo estás?", " Estoy aquí contigo."],
+    ],
+)
+def test_prefix_g2_kokoro_path_abbreviation_does_not_split_s1(
+    chunks: list[str],
+) -> None:
+    prefix_seen: list[str] = []
+    spec_requests: list[str] = []
+
+    async def qualify_prefix(draft: ReplyDraft) -> bool:
+        prefix_seen.append(draft.text)
+        return True
+
+    async def qualify_whole(_draft: ReplyDraft) -> bool:
+        return True
+
+    async def synthesize(req: SpeculativeTTSRequest) -> bytes:
+        spec_requests.append(req.text)
+        return b"pcm:" + req.text.encode()
+
+    dispatch = ReplyDispatch(
+        _ctx(),
+        ReplyPolicyOverride(
+            policy_revision="rev-1",
+            egress_gate_mode="prefix_g2",
+            allow_speculative_tts=True,
+            requires_draft_qualification=True,
+        ),
+        (
+            WorkerPolicy(
+                qualify_reply=qualify_whole,
+                qualify_reply_prefix=qualify_prefix,
+            ),
+        ),
+    )
+
+    async def stream_attempt(_dispatch: ReplyDispatch) -> AsyncIterator[str]:
+        for chunk in chunks:
+            yield chunk
+            await asyncio.sleep(0)
+
+    async def run() -> list[EgressEvent]:
+        gate = EgressHoldbackGate(
+            dispatch=dispatch,
+            stream_attempt=stream_attempt,
+            refresh=lambda: dispatch,
+            check_runtime=lambda: _runtime(language="es"),
+            synthesize_speculative=synthesize,
+            tts_is_zdr_or_local=True,
+            speech_boundary=None,
+            deadline=asyncio.get_running_loop().time() + 5.0,
+        )
+        return await _collect(gate.run())
+
+    events = asyncio.run(run())
+    releases = [e for e in events if isinstance(e, ReleaseSegment)]
+    assert prefix_seen == ["Hola Sra. García, ¿cómo estás?"]
+    assert spec_requests[0] == "Hola Sra. García, ¿cómo estás?"
+    assert [r.text for r in releases] == [
+        "Hola Sra. García, ¿cómo estás?",
+        "Estoy aquí contigo.",
+    ]
+    [complete] = [e for e in events if isinstance(e, ReleaseComplete)]
+    assert complete.text == "Hola Sra. García, ¿cómo estás? Estoy aquí contigo."
+    assert complete.truncated is False
+
+
+def test_pipeline_reuses_egress_gate_abbreviation_set() -> None:
+    from therapy.integrations.pipecat import pipeline
+
+    assert pipeline._ABBREVIATIONS is egress_gate_mod.SENTENCE_ABBREVIATIONS  # pyright: ignore[reportPrivateUsage]
