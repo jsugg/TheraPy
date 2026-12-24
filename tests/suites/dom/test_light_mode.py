@@ -558,7 +558,7 @@ def test_the_manifest_still_draws_the_dark_launch() -> None:
 
 def test_every_portrait_asset_is_transparent_for_theme_adaptive_backdrops() -> None:
     portraits = sorted((STATIC / "avatars").glob("*/*.webp"))
-    assert len(portraits) == 16
+    assert len(portraits) == 24
     for path in portraits:
         with Image.open(path) as image:
             assert image.mode == "RGBA", f"{path.name} has mode {image.mode}, expected RGBA"
