@@ -115,10 +115,10 @@ def test_programmatic_hands_free_off_cancels_active_turn_and_clears_red_dot(
 
 @pytest.mark.realtime_audio
 @pytest.mark.parametrize("producer", CAPTURE_KIND_PARAMS)
-def test_cancelling_hands_free_mid_turn_does_not_let_stale_endpoint_kill_next_tap(
+def test_cancelling_hands_free_mid_turn_does_not_let_stale_endpoint_kill_next_hold(
     app: AppHarness, producer: str
 ) -> None:
-    """Turning hands-free off mid-turn resets the worker detector so a fresh tap isn't aborted."""
+    """Turning hands-free off mid-turn resets the worker detector so the next hold stays open until release."""
     _setup_live(app, producer)
     page = app.page
 
@@ -133,20 +133,26 @@ def test_cancelling_hands_free_mid_turn_does_not_let_stale_endpoint_kill_next_ta
     expect(page.locator(CUE)).to_be_hidden()
     expect(page.locator("#mic")).to_have_attribute("aria-pressed", "false")
 
-    # Wait briefly, then start a manual tap and hold silent past the old 1.2 s endpoint window.
+    # Wait briefly, then press and hold silent past the old 1.2 s endpoint window.
     page.wait_for_timeout(200)
-    page.click("#mic")
-    expect(page.locator("#mic")).to_have_attribute("aria-pressed", "true")
-    page.wait_for_timeout(1_800)
+    box = page.locator("#mic").bounding_box()
+    assert box is not None
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    page.mouse.down()
+    try:
+        expect(page.locator("#mic")).to_have_attribute("aria-pressed", "true")
+        page.wait_for_timeout(1_800)
 
-    assert page.evaluate("() => document.getElementById('mic').getAttribute('aria-pressed')") == "true", (
-        "stale hands-free endpoint killed the subsequent tapped recording"
-    )
-    assert page.evaluate("() => window.Turn.state") == "capturing"
-    assert page.evaluate("() => nativeGesture !== null") is True
+        assert page.evaluate("() => document.getElementById('mic').getAttribute('aria-pressed')") == "true", (
+            "stale hands-free endpoint killed the subsequent held recording"
+        )
+        assert page.evaluate("() => window.Turn.state") == "capturing"
+        assert page.evaluate("() => nativeGesture !== null") is True
 
-    # Speaking and pausing now still ends the tap cleanly.
-    play(app, 8_000, 6_000)
+        # Speaking and releasing now ends the held turn cleanly.
+        play(app, 8_000, 6_000)
+    finally:
+        page.mouse.up()
     expect(page.locator("#mic")).to_have_attribute("aria-pressed", "false", timeout=5_000)
     expect(page.locator(CUE)).to_be_hidden()
 
