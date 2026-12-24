@@ -13,6 +13,9 @@ import pytest
 
 from scripts.observability.gen_dashboards import DASHBOARDS
 from therapy.observability.interactions import JsonValue, require_json_object
+from therapy.observability.logging import (
+    _ALLOWED_EVENT_FIELDS,  # pyright: ignore[reportPrivateUsage]
+)
 from therapy.observability.metrics import INSTRUMENTS, InstrumentKind
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -21,6 +24,10 @@ ALERTS_PATH = (
     ROOT / "deploy/observability/grafana/provisioning/alerting/therapy-alerts.yaml"
 )
 RUNBOOK_DIR = ROOT / "deploy/observability/runbooks"
+OWNED_SOURCE = "\n".join(
+    path.read_text(encoding="utf-8")
+    for path in sorted((ROOT / "src/therapy").rglob("*.py"))
+)
 EXTERNAL_PREFIXES = ("process_", "http_", "httpcheck_", "scrape_", "stun_", "turn_")
 METRIC_RE = re.compile(
     r"\b(?:therapy|process|http|httpcheck|scrape|stun|turn)_[A-Za-z0-9_:]+\b|\bup\b"
@@ -54,6 +61,57 @@ def _prometheus_instrument_names() -> set[str]:
         else:
             names.add(spec.name)
     return names
+
+
+RULE_FILE_KEYS = {
+    "uid",
+    "title",
+    "condition",
+    "for",
+    "keepFiringFor",
+    "noDataState",
+    "execErrState",
+    "annotations",
+    "labels",
+    "data",
+}
+#: Exactly as LGTM stores them; a prefix would let a wrong suffix through.
+STORED_EXTERNAL_METRICS = {
+    "up",
+    "process_start_time_seconds",
+    "process_memory_usage_bytes",
+}
+
+
+def _assert_stored_metrics(expr: str, *, context: str) -> None:
+    """Assert an alert reads names Prometheus really holds.
+
+    The OTLP translation gives a gauge of unit "1" the suffix `_ratio`. Three
+    rules read the bare names, matched nothing and never rang.
+    """
+    ratios = {
+        spec.name
+        for spec in INSTRUMENTS
+        if spec.kind is InstrumentKind.GAUGE and spec.unit == "1"
+    }
+    stored = (
+        (_prometheus_instrument_names() - ratios)
+        | {f"{name}_ratio" for name in ratios}
+        | STORED_EXTERNAL_METRICS
+    )
+    unknown = set(METRIC_RE.findall(expr)) - stored
+    assert not unknown, f"{context} reads names never stored: {sorted(unknown)}"
+
+
+def _assert_logql_reads_owned_events(expr: str, *, context: str) -> None:
+    """Assert a log alert names events the server emits and fields it keeps."""
+    names = re.findall(r'event_name=~?"([^"]+)"', expr)
+    assert names, f"{context} names no event"
+    for name in {part for group in names for part in group.split("|")}:
+        assert f'"{name}"' in OWNED_SOURCE, f"{context}: nothing emits {name}"
+    fields = set(re.findall(r'\|\s*(\w+)\s*(?:=~|!~|!=|=)\s*"', expr))
+    unknown = fields - _ALLOWED_EVENT_FIELDS - {"event_name"}
+    assert not unknown, f"{context} filters on fields no line carries: {unknown}"
 
 
 def _assert_known_metrics(expr: str, *, context: str) -> None:
@@ -226,6 +284,8 @@ def _assert_alert_schema(provisioning: dict[str, JsonValue]) -> None:
         assert rules
         for raw_rule in rules:
             rule = require_json_object(raw_rule, "rule")
+            # Grafana drops a key it does not know, such as `keep_firing_for`.
+            assert set(rule) <= RULE_FILE_KEYS
             assert re.fullmatch(r"\d+[smh]", str(rule.get("for")))
             labels = require_json_object(rule.get("labels"), "labels")
             assert labels.get("severity") in {"warning", "critical"}
@@ -241,6 +301,11 @@ def _assert_alert_schema(provisioning: dict[str, JsonValue]) -> None:
                 model = require_json_object(query.get("model"), "model")
                 assert model.get("refId") == query["refId"]
                 if query.get("datasourceUid") == "__expr__":
+                    if model.get("type") == "math":
+                        used = set(re.findall(r"\$(\w+)", str(model["expression"])))
+                        assert used
+                        assert used <= {str(ref) for ref in refs} - {str(query["refId"])}
+                        continue
                     assert model.get("type") == "threshold"
                     assert model.get("expression") in refs
                     assert model.get("expression") != query["refId"]
@@ -261,7 +326,7 @@ def _assert_alert_schema(provisioning: dict[str, JsonValue]) -> None:
                         assert isinstance(params[0], int | float)
                         assert not isinstance(params[0], bool)
                 else:
-                    assert query.get("datasourceUid") == "prometheus"
+                    assert query.get("datasourceUid") in {"prometheus", "loki"}
                     window = require_json_object(
                         query.get("relativeTimeRange"), "window"
                     )
@@ -390,6 +455,42 @@ def test_metric_parity_rejects_invalid_queries(expr: str) -> None:
         _assert_query_parity(expr)
 
 
+@pytest.mark.parametrize(
+    "expr",
+    ["therapy_ser_sidecar_ready", "process_memory_usage", "therapy_voice_pipeline_active"],
+)
+def test_an_alert_may_not_read_a_name_prometheus_never_stores(expr: str) -> None:
+    with pytest.raises(AssertionError, match="never stored"):
+        _assert_stored_metrics(expr, context="mutation")
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        '{service_name="therapy"} | event_name="voice.nobody_emits_this"',
+        '{service_name="therapy"} | event_name="voice.reply_archived" | made_up="x"',
+    ],
+)
+def test_a_log_alert_may_not_read_an_event_nobody_writes(expr: str) -> None:
+    with pytest.raises(AssertionError):
+        _assert_logql_reads_owned_events(expr, context="mutation")
+
+
+def test_alert_schema_rejects_a_rule_key_grafana_drops() -> None:
+    provisioning = deepcopy(_load_mapping(ALERTS_PATH))
+    groups = provisioning["groups"]
+    assert isinstance(groups, list)
+    group = require_json_object(groups[0], "group")
+    rules = group["rules"]
+    assert isinstance(rules, list)
+    rule = require_json_object(rules[0], "rule")
+    rule["keep_firing_for"] = "30m"
+    group["rules"] = [rule]
+    provisioning["groups"] = [group]
+    with pytest.raises(AssertionError):
+        _assert_alert_schema(provisioning)
+
+
 def _assert_query_parity(expr: str) -> None:
     _assert_known_metrics(expr, context="mutation")
     _assert_label_matchers_are_declared(expr, context="mutation")
@@ -468,10 +569,10 @@ def test_alert_promql_and_runbook_provisioning() -> None:
 
             data = rule.get("data")
             assert isinstance(data, list)
-            prometheus_expressions = 0
+            expressions = 0
             for query in data:
                 assert isinstance(query, dict)
-                if query.get("datasourceUid") != "prometheus":
+                if query.get("datasourceUid") == "__expr__":
                     continue
                 model = query.get("model")
                 assert isinstance(model, dict)
@@ -480,15 +581,30 @@ def test_alert_promql_and_runbook_provisioning() -> None:
                 expr = model.get("expr")
                 assert isinstance(expr, str)
                 assert expr
-                _assert_known_metrics(expr, context=f"alert: {title}")
+                expressions += 1
+                # One empty answer turns the whole rule into "no data". That ends an
+                # alarm that is still true, and its text cannot be filled in.
+                assert "$values" not in str(annotations["summary"]) or re.search(
+                    r" or vector\(\d\)$", expr
+                ), f"{title}: a query can come back empty"
+                if query.get("datasourceUid") == "loki":
+                    _assert_logql_reads_owned_events(expr, context=f"alert: {title}")
+                    continue
+                _assert_stored_metrics(expr, context=f"alert: {title}")
                 _assert_label_matchers_are_declared(expr, context=f"alert: {title}")
                 _assert_grouping_labels_are_declared(expr, context=f"alert: {title}")
-                prometheus_expressions += 1
-            assert prometheus_expressions > 0
+            assert expressions > 0
             alert_count += 1
         assert len(group_runbooks) == 1
 
     assert alert_count >= 20
+    assert {
+        "phone-microphone-fails",
+        "voice-message-not-delivered",
+        "voice-message-unanswered",
+        "reply-sound-not-saved",
+        "check-in-without-notification",
+    } <= alert_uids
 
 
 
