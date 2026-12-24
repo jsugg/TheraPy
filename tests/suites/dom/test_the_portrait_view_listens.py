@@ -225,6 +225,12 @@ _SHOWN = """selector => {
     && box.bottom <= innerHeight && points.every(hit => hit && element.contains(hit));
 }"""
 
+_OVERLAPS = """([first, second]) => {
+  const a = document.querySelector(first).getBoundingClientRect();
+  const b = document.querySelector(second).getBoundingClientRect();
+  return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+}"""
+
 
 @pytest.mark.parametrize("size", [SMALL_PHONE, PHONE, SIDEWAYS, LAPTOP], ids=["small-phone", "phone", "sideways", "laptop"])
 @pytest.mark.parametrize(("error", "problem"), [
@@ -245,6 +251,11 @@ def test_the_view_tells_that_the_microphone_failed(
     expect(page.locator("#microphone-notice-text")).not_to_be_empty()
     for selector in ("#microphone-notice", "#microphone-retry", "#focus-exit", "#focus-presence"):
         assert page.evaluate(_SHOWN, selector), f"{selector} is covered or cut off"
+    if size != SIDEWAYS:
+        assert page.evaluate(_SHOWN, "#focus-avatar-frame"), "#focus-avatar-frame is covered or cut off"
+        assert not page.evaluate(_OVERLAPS, ["#focus-exit", "#focus-avatar-frame"]), (
+            "#focus-exit overlaps #focus-avatar-frame"
+        )
     expect(page.locator("#focus-hint")).to_be_hidden()
     expect(page.locator("#focus-presence")).to_have_text(cast("str", page.evaluate("() => I18n.t('presenceMicOff')")))
     expect(page.locator("#focus-avatar-frame")).not_to_have_class("is-pulsing")
