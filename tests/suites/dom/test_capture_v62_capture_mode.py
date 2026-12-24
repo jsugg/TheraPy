@@ -170,7 +170,7 @@ def _extract_begin_frames(
     }, peer3.lease);
     await flush();
 
-    // 2. PTT tap: live begin.
+    // 2. Quick < 200 ms tap cancels cleanly (no begin frame), and keyboard hold emits manual.
     const worker2 = new StubWorker();
     const graph2 = runtime2.graph({
       worker: worker2,
@@ -181,23 +181,40 @@ def _extract_begin_frames(
     });
     worker2.emit({type: 'ready', host: 'stub'});
     const holds2 = [];
+    let quickTaps2 = 0;
     const dock2 = mountVoiceDock({
       input: event => graph2.input(event),
+      onQuickTap: () => { quickTaps2 += 1; },
       holdTimer: fn => { holds2.push(fn); return holds2.length; },
       clearHoldTimer: () => {},
     });
     const beforeTap = peer3.sent.length;
     mic.dispatchEvent(makePointer('pointerdown', 2, 500));
     mic.dispatchEvent(makePointer('pointerup', 2, 560));
-    await waitFor(() => peer3.sent.slice(beforeTap).some(m => m.phase === 'begin'), 'ptt tap live begin');
-    const pttTapBegin = peer3.sent.slice(beforeTap).find(m => m.phase === 'begin');
-    results.pttTapLive = pttTapBegin;
-    // Cancel the tap gesture so both the dispatcher slot and the dock gesture clear cleanly.
-    const tapId = pttTapBegin.turn_id;
-    runtime2.closeOpening(tapId);
-    runtime2.ack({type: 'audio_turn_ack', turn_id: tapId, status: 'rejected', reason: 'empty'}, peer3.lease);
-    graph2.input({type: 'cancel', id: tapId, atUs: (performance.timeOrigin + 600) * 1000});
-    dock2.effect({type: 'discarded', id: tapId});
+    await flush();
+    results.quickTapCancelled = {
+      begins: peer3.sent.slice(beforeTap).filter(m => m.phase === 'begin').length,
+      quickTaps: quickTaps2,
+      pressed: mic.getAttribute('aria-pressed'),
+    };
+    holds2.length = 0;
+    const beforeKeyHold = peer3.sent.length;
+    const makeKey = (type, key, atMs) => {
+      const ev = new KeyboardEvent(type, {key, bubbles: true, cancelable: true});
+      Object.defineProperty(ev, 'timeStamp', {value: atMs});
+      return ev;
+    };
+    mic.dispatchEvent(makeKey('keydown', 'Enter', 600));
+    holds2.shift()();
+    await waitFor(() => peer3.sent.slice(beforeKeyHold).some(m => m.phase === 'begin'), 'ptt key hold live begin');
+    const pttKeyHoldBegin = peer3.sent.slice(beforeKeyHold).find(m => m.phase === 'begin');
+    results.pttKeyHoldLive = pttKeyHoldBegin;
+    // Cancel the key-hold gesture so both the dispatcher slot and the dock gesture clear cleanly.
+    const keyHoldId = pttKeyHoldBegin.turn_id;
+    runtime2.closeOpening(keyHoldId);
+    runtime2.ack({type: 'audio_turn_ack', turn_id: keyHoldId, status: 'rejected', reason: 'empty'}, peer3.lease);
+    graph2.input({type: 'cancel', id: keyHoldId, atUs: (performance.timeOrigin + 650) * 1000});
+    dock2.effect({type: 'discarded', id: keyHoldId});
     await flush();
 
     // 3. Hands-free: live begin -> reconnect replay -> reload replay.
@@ -323,7 +340,8 @@ def test_capture_v62_runtime_emits_capture_mode_across_live_reconnect_and_reload
     and activates server PTT reply streaming for manual turns only."""
     frames = _extract_begin_frames(static_page, db_name="therapy-capture-mode-test-db")
 
-    for key in ("pttHoldLive", "pttHoldReconnect", "pttHoldReload", "pttTapLive", "pttDraftRecovery"):
+    assert frames["quickTapCancelled"] == {"begins": 0, "quickTaps": 1, "pressed": "false"}
+    for key in ("pttHoldLive", "pttHoldReconnect", "pttHoldReload", "pttKeyHoldLive", "pttDraftRecovery"):
         begin = frames[key]
         assert begin["type"] == "audio_turn", (key, begin)
         assert begin["phase"] == "begin", (key, begin)
@@ -397,16 +415,27 @@ def test_capture_v62_page_shell_sends_capture_mode_for_ptt_and_hands_free(
     )
     app.page.wait_for_timeout(150)
 
-    # 2. Push-to-talk tap via real mic button click (pointerdown -> quick pointerup).
+    # 2. Quick < 200 ms tap cancels cleanly with no begin frame, and keyboard hold emits manual.
     before_tap = cast(int, app.page.evaluate("() => window.__rtc.channel().sent.length"))
     app.page.mouse.click(cx, cy)
-    app.page.wait_for_function(
+    app.page.wait_for_timeout(300)
+    assert not app.page.evaluate(
         """(offset) => window.__rtc.channel().sent.slice(offset)
             .some((raw) => JSON.parse(raw).phase === 'begin')""",
-        arg=before_tap,
-        timeout=8_000,
+        before_tap,
     )
-    ptt_tap_begin = cast(
+    app.page.locator("#mic").focus()
+    app.page.keyboard.down("Enter")
+    try:
+        app.page.wait_for_function(
+            """(offset) => window.__rtc.channel().sent.slice(offset)
+                .some((raw) => JSON.parse(raw).phase === 'begin')""",
+            arg=before_tap,
+            timeout=8_000,
+        )
+    finally:
+        app.page.keyboard.up("Enter")
+    ptt_key_begin = cast(
         dict[str, Any],
         app.page.evaluate(
             """(offset) => window.__rtc.channel().sent.slice(offset)
@@ -414,18 +443,16 @@ def test_capture_v62_page_shell_sends_capture_mode_for_ptt_and_hands_free(
             before_tap,
         ),
     )
-    assert ptt_tap_begin.get("capture_mode") == "manual", ptt_tap_begin
-    assert pipeline.reply_streams_for("ptt", ptt_tap_begin.get("capture_mode")) is True
+    assert ptt_key_begin.get("capture_mode") == "manual", ptt_key_begin
+    assert pipeline.reply_streams_for("ptt", ptt_key_begin.get("capture_mode")) is True
 
-    # End the tap gesture cleanly before switching to hands-free.
-    app.page.mouse.click(cx, cy)
     app.page.evaluate(
         """(turnId) => {
           captureRuntime.closeOpening(turnId);
           captureRuntime.ack({type: 'audio_turn_ack', turn_id: turnId, status: 'rejected', reason: 'empty'},
             window.__rtc.channel());
         }""",
-        ptt_tap_begin["turn_id"],
+        ptt_key_begin["turn_id"],
     )
     app.page.wait_for_timeout(150)
 

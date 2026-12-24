@@ -132,8 +132,9 @@ def test_voice_dock_replaces_legacy_mode_controls(static_dir: Path) -> None:
     assert 'id="speaker"' in html.split('id="composer"', maxsplit=1)[0]
     assert 'id="talk"' not in html
     assert 'id="mic-mode"' not in html
-    for legacy_copy in ("Hold to talk", "Push mode", "Open mic"):
+    for legacy_copy in ("Press or hold to talk", "Push mode", "Open mic"):
         assert legacy_copy not in html + app + companion
+    assert ">Hold to talk<" in html
     for module in ("/capture-v62/i18n.js", "/ui/voice-wave.js"):
         assert module in html
         assert module in service_worker

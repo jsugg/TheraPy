@@ -137,14 +137,12 @@ def test_a_held_press_through_a_pause_is_still_one_message(
     assert ids == 1, f"one held press was split across {ids} messages"
 
 
-def test_a_tap_keeps_listening_until_i_tap_again(
+def test_a_quick_tap_cancels_with_hold_hint_and_does_not_latch(
     webrtc_page: Page, e2e_server: str
 ) -> None:
-    """The point: a quick tap latches, so I can talk without holding anything.
-
-    Hold and tap are the same button and differ only in how long it is pressed,
-    which makes it easy to break one while fixing the other. A tap that closed
-    the message on release would cut off everyone who taps and then speaks.
+    """The point: a quick `< 200 ms` tap on `#mic` never latches; it cancels
+    cleanly and shows the `"Hold to talk"` hint, while holding `>= 200 ms`
+    dismisses the hint and sends one complete turn on release.
     """
     page = webrtc_page
     _install_data_channel_probe(page)
@@ -153,22 +151,19 @@ def test_a_tap_keeps_listening_until_i_tap_again(
     warm_mic_for_gesture(page)
     page.evaluate("() => { window.__dcSent.length = 0; }")
     _press_the_halo(page, 0)
+    hint = page.locator('.toast.show[data-notice="hold-to-talk"]')
+    expect(hint).to_be_visible(timeout=2_000)
+    expect(hint.locator(".msg")).to_have_text("Hold to talk")
+    expect(page.locator("#mic")).to_have_attribute("aria-pressed", "false")
     page.wait_for_timeout(400)
     phases = _turn_phases(page)
     held = page.evaluate("() => window.__v62CaptureProbe?.workers > 0 ? window.__v62CaptureProbe.held().length : null")
-    open_count = phases.count("begin") if held is None else held
-    assert open_count == 1, f"a tap did not open exactly one captured turn: {phases}, held={held}"
-    assert phases.count("end") == 0, (
-        f"the tap closed my message before I had said anything: {phases}"
-    )
+    assert phases == [], f"a quick tap sent turn phases: {phases}"
+    assert held in (None, 0), f"a quick tap latched a held turn: held={held}"
 
-    # Still open a full endpointing interval later — nothing but my second tap
-    # decides this message is over.
-    page.wait_for_timeout(1_400)
-    assert _turn_phases(page).count("end") == 0, "my message closed while I was talking"
-
-    _press_the_halo(page, 0)
-    # The message is on the wire once its `end` is and no stop is still owed.
+    # Holding past HOLD_MS dismisses the hint and records one complete turn strictly on release.
+    _press_the_halo(page, 400)
+    expect(hint).to_have_count(0, timeout=2_000)
     page.wait_for_function(
         """() => window.__dcSent.some(
             (m) => m && m.type === 'audio_turn' && m.phase === 'end'
@@ -178,18 +173,10 @@ def test_a_tap_keeps_listening_until_i_tap_again(
         timeout=10_000,
     )
     phases = _turn_phases(page)
-    assert phases.count("end") == 1, (
-        f"my second tap did not close the message: {phases}"
-    )
-    # Ids alongside the phases: a `begin` replayed by the outbox onto a new
-    # channel and a `begin` that opened a second message are the same word on
-    # the wire, and only the turn id tells them apart.
     ids = _turn_ids(page)
     events = _voice_events(page)
-    assert phases.count("begin") == 1, (
-        f"tapping to stop opened another message: {phases} ids={ids} "
-        f"events={events}"
-    )
+    assert phases.count("begin") == 1, f"a held press did not open one message: {phases} ids={ids} events={events}"
+    assert phases.count("end") == 1, f"releasing the hold did not close one message: {phases} ids={ids} events={events}"
 
 
 def test_live_connection_renders_transcript_presence_and_resume_flow(

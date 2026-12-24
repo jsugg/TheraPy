@@ -398,26 +398,42 @@ def test_releasing_talk_opens_output_while_the_recorder_drains(
     )
 
 
-def test_latched_tap_follows_the_approved_speech_mute_rule(live: AppHarness) -> None:
+def test_latched_tap_follows_the_approved_speech_mute_rule(
+    live: AppHarness, shell: str
+) -> None:
     for id_ in (31, 32, 33, 34):
         _reply(live, id_)
     first = _pre_hold_offer(live, 31)
-    expect(live.page.locator("#mic")).to_have_attribute("aria-pressed", "true")
-    _auto(live, 32, rtpOnly=True)
-    _audible(live, 32)
-    _finish(live, 32)
-    live.page.evaluate("() => __replyProbe.speech(true)")
-    live.page.wait_for_function(
-        "() => parseFloat(document.getElementById('mic').style.getPropertyValue('--mic-level')) > 0.045",
-        timeout=WAIT,
-    )
-    _auto(live, 33, rtpOnly=True)
-    _audible(live, 33)
-    _finish(live, 33)
-    _talk(live, "down", id_=2)
-    _auto(live, 34, rtpOnly=True)
-    second = _peaks(live)
-    _talk(live, "up", id_=2)
+    if shell.startswith("v61"):
+        expect(live.page.locator("#mic")).to_have_attribute("aria-pressed", "true")
+        _auto(live, 32, rtpOnly=True)
+        _audible(live, 32)
+        _finish(live, 32)
+        live.page.evaluate("() => __replyProbe.speech(true)")
+        live.page.wait_for_function(
+            "() => parseFloat(document.getElementById('mic').style.getPropertyValue('--mic-level')) > 0.045",
+            timeout=WAIT,
+        )
+        _auto(live, 33, rtpOnly=True)
+        _audible(live, 33)
+        _finish(live, 33)
+        _talk(live, "down", id_=2)
+        _auto(live, 34, rtpOnly=True)
+        second = _peaks(live)
+        _talk(live, "up", id_=2)
+    else:
+        # On v62, a quick < 200 ms tap cancels cleanly instead of latching; once contact
+        # ends, auto-replies are audible again, and a real hold mutes while held down.
+        expect(live.page.locator("#mic")).to_have_attribute("aria-pressed", "false")
+        _auto(live, 32, rtpOnly=True)
+        _audible(live, 32)
+        _finish(live, 32)
+        _talk(live, "down", id_=2)
+        expect(live.page.locator("#mic")).to_have_attribute("aria-pressed", "true", timeout=WAIT)
+        _auto(live, 34, rtpOnly=True)
+        second = _peaks(live)
+        _talk(live, "up", id_=2)
+        expect(live.page.locator("#mic")).to_have_attribute("aria-pressed", "false", timeout=WAIT)
     _silent(first, 31)
     _silent(second, 34)
 

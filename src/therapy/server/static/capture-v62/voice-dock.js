@@ -6,7 +6,7 @@ const ENDPOINT_TIMINGS = Object.freeze({quick: 700, normal: 1200, patient: 2500,
 const ENDPOINT_CAPS = Object.freeze({quick: 1800, normal: 3200, patient: 5000, extra_patient: 8000});
 
 export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
-  clearHoldTimer = clearTimeout, handsFree = false, held = null}) {
+  clearHoldTimer = clearTimeout, handsFree = false, held = null, onQuickTap = null}) {
   const composer = doc.getElementById("composer");
   const mic = doc.getElementById("mic");
   const handsFreeButton = doc.getElementById("hands-free");
@@ -48,9 +48,8 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
   function startContact(kind, token, event) {
     if (contact || gesture?.mode === "hands-free") return;
     event.preventDefault();
-    const pressed = {kind, token, startY: event.clientY, stopping: gesture?.mode === "tap", timer: null};
+    const pressed = {kind, token, startY: event.clientY, timer: null};
     contact = pressed;
-    if (pressed.stopping) return;
     const id = crypto.randomUUID();
     gesture = {id, mode: null};
     input({type: "arm", id, mode: "manual", pressUs: occurrence(event), deliveredUs: nowUs(),
@@ -75,12 +74,14 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
   function endContact(kind, token, event, cancelled = false) {
     if (contact?.kind !== kind || contact.token !== token) return;
     event.preventDefault();
-    const stopping = contact.stopping;
     clearContact();
     if (!gesture) return;
     if (cancelled) endGesture("cancel", occurrence(event));
-    else if (stopping || gesture.mode === "hold") endGesture("release", occurrence(event));
-    else promote("tap");
+    else if (gesture.mode === "hold") endGesture("release", occurrence(event));
+    else {
+      endGesture("cancel", occurrence(event));
+      if (!handsFree) onQuickTap?.();
+    }
   }
 
   function effect(event) {
@@ -105,10 +106,7 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
       input({type: "arm", id, mode: "auto", nativeUs, source, deliveredUs: nowUs(), pressSample: index,
         nativeOnsetBounds});
       promote("hands-free");
-    } else if (edge === "endpoint" && !contact && gesture?.mode === "tap" && index !== undefined) {
-      // The recorder ends only a hands-free turn at a sample. A tapped one ends now, as at a second tap.
-      endGesture("release", nowUs());
-    } else if (edge === "endpoint" && !contact && ["tap", "hands-free"].includes(gesture?.mode)) {
+    } else if (edge === "endpoint" && !contact && gesture?.mode === "hands-free") {
       const {id} = gesture;
       gesture = null;
       input({type: "release", id, nativeUs, source, releaseSample: index});
@@ -246,7 +244,7 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
   }
   render();
   function openContact() {
-    return contact && {kind: contact.kind, token: contact.token, startY: contact.startY, stopping: contact.stopping};
+    return contact && {kind: contact.kind, token: contact.token, startY: contact.startY};
   }
 
   return {effect, endGestureForLifecycle, preserveCancellation, startTyping, endpoint: () => endpoint, setEndpoint, setHandsFree,

@@ -2222,10 +2222,14 @@ function restoreRepliesAfterTalk() {
   const mic = $("mic");
   const onMic = (event) => event.target instanceof Node && mic.contains(event.target);
   document.addEventListener("pointerdown", (event) => {
-    if (onMic(event) && event.isPrimary && event.button === 0) silenceRepliesForTalk(event.pointerId);
+    if (onMic(event) && event.isPrimary && event.button === 0) {
+      micNoticeVisibleAtPress = isMicrophoneNoticeVisible();
+      silenceRepliesForTalk(event.pointerId);
+    }
   }, true);
   document.addEventListener("keydown", (event) => {
     if (onMic(event) && !event.repeat && (event.key === "Enter" || event.key === " ")) {
+      micNoticeVisibleAtPress = isMicrophoneNoticeVisible();
       silenceRepliesForTalk(event.key);
     }
   }, true);
@@ -2264,7 +2268,23 @@ function restoreRepliesAfterTalk() {
   new MutationObserver(() => {
     restoreRepliesAfterTalk();
     abandonPressUnlessRecording();
+    if (mic.getAttribute("aria-pressed") === "true") dismissHoldToTalkHint();
   }).observe(mic, { attributes: true, attributeFilter: ["aria-pressed"] });
+  const micNotice = $("microphone-notice");
+  if (micNotice) {
+    new MutationObserver(() => {
+      if (!micNotice.classList.contains("sr-only")) dismissHoldToTalkHint();
+    }).observe(micNotice, { attributes: true, attributeFilter: ["class"] });
+  }
+  const textToggle = $("text-toggle");
+  document.addEventListener("click", (event) => {
+    if (textToggle && event.target instanceof Node && textToggle.contains(event.target)) {
+      dismissHoldToTalkHint();
+    }
+  }, true);
+  document.addEventListener("therapy:hands-free", (event) => {
+    if (event.detail?.enabled) dismissHoldToTalkHint();
+  });
 }
 
 function applySpeaker() {
@@ -5159,6 +5179,7 @@ function reportCaptureRun(data) {
 async function createWorkletCaptureGraph(generation) {
   workletDockLoaded ??= CaptureV62.loadWorkletDock();
   await workletDockLoaded;
+  window.VoiceDock?.init?.({ onQuickTap: showHoldToTalkHint });
   const AudioContextClass = window.AudioContext || window.webkitAudioContext;
   if (!AudioContextClass) {
     throw new Error("Web Audio capture is unavailable");
@@ -5427,6 +5448,42 @@ function holdLedgerPress(event) {
 
 // While no graph exists the dock stays: its gestures are held for the next graph.
 let rebuildDock = null;
+let holdToTalkToast = null;
+let micNoticeVisibleAtPress = false;
+
+function isMicrophoneNoticeVisible() {
+  const notice = $("microphone-notice");
+  return Boolean(notice && !notice.classList.contains("sr-only"));
+}
+
+function dismissHoldToTalkHint() {
+  micNoticeVisibleAtPress = false;
+  holdToTalkToast?.cancel?.();
+  holdToTalkToast = null;
+}
+
+function showHoldToTalkHint() {
+  const suppressed = isMicrophoneNoticeVisible() || micNoticeVisibleAtPress;
+  micNoticeVisibleAtPress = false;
+  if (suppressed) return;
+  dismissHoldToTalkHint();
+  holdToTalkToast = window.Toast?.show?.({
+    message: I18n.t("talk"),
+    duration: 2000,
+    noticeKey: "hold-to-talk",
+  }) ?? null;
+}
+
+function bindVoiceDock(dock) {
+  return {
+    ...dock,
+    startTyping(options) {
+      dismissHoldToTalkHint();
+      return dock.startTyping(options);
+    },
+    setMicLevel() {},
+  };
+}
 
 function holdColdPressForRebuild(graph) {
   if (pendingLedgerPress) return;
@@ -5448,8 +5505,10 @@ function coldDockContact(pending, contact) {
 function mountRebuildDock() {
   if (captureGraph || rebuildDock) return;
   const held = coldDockContact(pendingLedgerPress, pendingLedgerPress?.contact);
-  rebuildDock = CaptureV62.mountVoiceDock({handsFree: !pushToTalk, input: holdDockInput, held});
-  window.VoiceDock = {...rebuildDock, setMicLevel() {}};
+  rebuildDock = CaptureV62.mountVoiceDock({
+    handsFree: !pushToTalk, input: holdDockInput, held, onQuickTap: showHoldToTalkHint,
+  });
+  window.VoiceDock = bindVoiceDock(rebuildDock);
 }
 
 function holdDockInput(event) {
@@ -5469,6 +5528,7 @@ function holdDockInput(event) {
     resumeAudioCaptureGraph();
     void startVoiceInput();
   } else if (event.type === "promote" && pendingLedgerPress) {
+    if (event.mode === "hold") dismissHoldToTalkHint();
     pendingLedgerPress.mode = event.mode;
     if (pendingLedgerPress.coldPress) {
       if (event.mode === "tap") {
@@ -5485,6 +5545,7 @@ function holdDockInput(event) {
     if (!captureGraph) resumeAudioCaptureGraph();
     replayLedgerPress();
   } else if (event.type === "promote" && !captureGraph) {
+    if (event.mode === "hold") dismissHoldToTalkHint();
     // Its arm was cleared when the rebuild failed, and the owner held on: the turn that begins
     // here has no graph to reach, so it ends once as a capture failure (v62 join Q7).
     rebuildDock?.effect({type: "not-recorded", id: event.id});
@@ -11873,6 +11934,7 @@ async function reconcileMicInputPolicy() {
 if (window.Companion) {
   Companion.onMicMode = (mode, userChanged) => {
     const nextPushToTalk = mode === "push";
+    if (!nextPushToTalk) dismissHoldToTalkHint();
     let policyChanged = pushToTalk !== nextPushToTalk;
     pushToTalk = nextPushToTalk;
     window.VoiceDock?.setHandsFree?.(!pushToTalk);
@@ -12151,6 +12213,7 @@ function endPendingVoiceAdmission(event) {
 document.addEventListener("therapy:voice-start", (event) => {
   const mode = event.detail?.mode;
   if (!["hold", "tap", "hands-free"].includes(mode)) return;
+  if (mode === "hold" || mode === "hands-free") dismissHoldToTalkHint();
   if (pendingLedgerPress?.dockId) {
     event.detail.admission = false;
     event.preventDefault();
@@ -12747,8 +12810,8 @@ function initializeCaptureRuntime() {
 function mountNativeDock(graph, held = null) {
   if (rebuildDock && pendingLedgerPress && !pendingLedgerPress.end) return;
   closeRebuildDock();
-  const dock = graph.ledger.mountDock({handsFree: !pushToTalk, held});
-  window.VoiceDock = {...dock, setMicLevel() {}};
+  const dock = graph.ledger.mountDock({handsFree: !pushToTalk, held, onQuickTap: showHoldToTalkHint});
+  window.VoiceDock = bindVoiceDock(dock);
 }
 
 function retireNativeCapture({failed = false, drain = false, atUs, hide} = {}) {
@@ -12802,7 +12865,10 @@ function applyNativeInput(graph, event) {
     Reconnect.now();
     if (event.mode === "manual" && (!micTrack || voiceMicrophoneRequest)) void startVoiceInput();
     void reconcileMicInputPolicy();
+  } else if (type === "promote") {
+    if (event.mode === "hold") dismissHoldToTalkHint();
   } else if (type === "release" || type === "cancel" || type === "draft") {
+    if (type === "draft") dismissHoldToTalkHint();
     const row = nativeRows.get(id);
     const blocked = type === "release" && row?.promoted && !row.policyAdmitted && !micInputPolicyReady();
     userSpeakingEnded(id, type === "release" && !blocked ? "endpoint" : "cancelled");

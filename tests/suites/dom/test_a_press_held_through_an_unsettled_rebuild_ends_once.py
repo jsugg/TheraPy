@@ -178,11 +178,11 @@ def test_a_hold_by_the_voice_events_cancelled_while_its_rebuild_never_settles_en
     assert _outcome_without_dock(app) == _CANCEL_WITHOUT_DOCK
 
 
-def test_a_tap_while_the_rebuild_never_settles_is_kept_for_the_next_graph(
+def test_a_quick_tap_while_the_rebuild_never_settles_cancels_cleanly(
     app: AppHarness, producer: str
 ) -> None:
-    """Observation window: 500 ms after a tap made while the rebuild is pending. A tap is not a
-    released hold: reds when it is ended rather than kept for the graph to come."""
+    """Observation window: 500 ms after a quick `< 200 ms` tap made while the rebuild is pending.
+    A quick tap cancels cleanly with the `"Hold to talk"` hint rather than latching or failing."""
     _fail_with_an_unsettled_rebuild(app, producer)
     app.page.evaluate(
         """() => {
@@ -195,18 +195,10 @@ def test_a_tap_while_the_rebuild_never_settles_is_kept_for_the_next_graph(
     )
     _assert_still_rebuilding(app)
     outcome = _held_press_outcome(app)
-    assert app.page.evaluate("() => pendingLedgerPress?.mode") == "tap", outcome
-    assert outcome == {**_ENDED_AS_A_CAPTURE_FAILURE, "nothingHeld": False, "dock": [],
+    assert app.page.evaluate("() => pendingLedgerPress") is None, outcome
+    assert outcome == {**_ENDED_AS_A_CAPTURE_FAILURE, "nothingHeld": True, "dock": [],
                        "captureFailed": 0}, outcome
 
-
-_TAP = """() => {
-    const mic = document.getElementById("mic");
-    for (const type of ["pointerdown", "pointerup"]) {
-        mic.dispatchEvent(new PointerEvent(type, {pointerId: 1, isPrimary: true, button: 0,
-            buttons: type === "pointerdown" ? 1 : 0, clientY: 200, bubbles: true}));
-    }
-}"""
 
 _NOTHING_SHOWN = {**_ENDED_AS_A_CAPTURE_FAILURE, "dock": [], "captureFailed": 0}
 
@@ -243,38 +235,41 @@ def test_an_arm_that_never_became_a_turn_shows_nothing_when_the_rebuild_fails(
     assert _held_press_outcome(app) == _NOTHING_SHOWN
 
 
-def test_a_tap_cancelled_while_the_rebuild_is_pending_shows_nothing_when_it_fails(
+def test_a_hold_cancelled_while_the_rebuild_is_pending_shows_nothing_when_it_fails(
     app: AppHarness, producer: str
 ) -> None:
-    """R46 finding 11: an open tap is cancelled with the hands-free control while the rebuild is
+    """R46 finding 11: an open hold is cancelled with the hands-free control while the rebuild is
     pending, then the rebuild fails. The owner cancelled it: reds when anything is still held
     after the cancel or a capture failure is shown."""
-    _fail_with_an_unsettled_rebuild(app, producer)
-    app.page.evaluate(_TAP)
-    assert app.page.evaluate("() => pendingLedgerPress?.mode") == "tap"
-    app.page.evaluate('() => document.getElementById("hands-free").click()')
-    assert app.page.evaluate("() => pendingLedgerPress") is None, "the cancelled tap is still held"
-    app.page.evaluate('() => window.__settleCaptureRebuild(new Error("injected rebuild failure"))')
-    outcome = _held_press_outcome(app)
-    assert outcome["captureFailed"] == 0, outcome
-    assert outcome["kept"] == 0, outcome
+    _press_through_an_unsettled_rebuild(app, producer)
+    try:
+        app.page.evaluate('() => document.getElementById("hands-free").click()')
+        assert app.page.evaluate("() => pendingLedgerPress") is None, "the cancelled hold is still held"
+        app.page.evaluate('() => window.__settleCaptureRebuild(new Error("injected rebuild failure"))')
+        outcome = _held_press_outcome(app)
+        assert outcome["captureFailed"] == 0, outcome
+        assert outcome["kept"] == 0, outcome
+    finally:
+        _lift(app)
 
 
-def test_an_open_tap_is_handed_to_the_rebuilt_graph(app: AppHarness, producer: str) -> None:
-    """R46 finding 11, its control: an open, uncancelled tap made while the rebuild is pending is
-    handed to the graph that comes, as one promoted tap under its dock. Reds when it is ended,
+def test_an_open_hold_is_handed_to_the_rebuilt_graph(app: AppHarness, producer: str) -> None:
+    """R46 finding 11, its control: an open, uncancelled hold made while the rebuild is pending is
+    handed to the graph that comes, as one promoted hold under its dock. Reds when it is ended,
     dropped or doubled."""
-    _fail_with_an_unsettled_rebuild(app, producer)
-    app.page.evaluate(_TAP)
-    app.page.evaluate("() => window.__settleCaptureRebuild()")
-    app.page.wait_for_function(
-        """() => captureGraph?.ledger && !rebuildDock && !pendingLedgerPress
-            && [...nativeRows.values()].some(row => row.mode === "tap" && row.promoted)""",
-        timeout=8_000,
-    )
-    outcome = _held_press_outcome(app)
-    assert app.page.evaluate("() => nativeRows.size") == 1, outcome
-    assert outcome == _NOTHING_SHOWN, outcome
+    _press_through_an_unsettled_rebuild(app, producer)
+    try:
+        app.page.evaluate("() => window.__settleCaptureRebuild()")
+        app.page.wait_for_function(
+            """() => captureGraph?.ledger && !rebuildDock && !pendingLedgerPress
+                && [...nativeRows.values()].some(row => row.mode === "hold" && row.promoted)""",
+            timeout=8_000,
+        )
+        outcome = _held_press_outcome(app)
+        assert app.page.evaluate("() => nativeRows.size") == 1, outcome
+        assert outcome == _NOTHING_SHOWN, outcome
+    finally:
+        _lift(app)
 
 
 def test_a_hold_that_goes_on_after_its_rebuild_failed_ends_as_a_capture_failure(

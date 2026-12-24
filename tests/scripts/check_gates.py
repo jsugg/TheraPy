@@ -203,14 +203,14 @@ def gate_04_voice_dock() -> Result:
     # The wire-bracketing test this used to name went away in 25f91b5, not by
     # accident: a held turn is recorded whole client-side and bracketed by the
     # server on arrival, so `turn_hold` is the fallback path and nothing brackets
-    # anything on the wire. Its two replacements assert the same owner-visible
-    # claim -- a hold is one message, a tap is not a hold -- so the cover moves
-    # with the behaviour rather than the name.
+    # anything on the wire. Its replacements assert the owner-visible contract
+    # -- a hold is one message, a quick tap cancels cleanly with a hint instead
+    # of latching -- so the cover moves with the behaviour rather than the name.
     return _and_covered(
         "three controls, no popup",
         "test_hold_to_talk_handles_longpress_and_pointer_lifecycle",
         "test_a_held_press_through_a_pause_is_still_one_message",
-        "test_a_tap_keeps_listening_until_i_tap_again",
+        "test_a_quick_tap_cancels_with_hold_hint_and_does_not_latch",
     )
 
 
