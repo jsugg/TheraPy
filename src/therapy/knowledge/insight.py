@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 from uuid import uuid4
 
 import regex
@@ -25,6 +25,16 @@ from therapy.database import (
     bump_owner_memory_revision,
     open_database_path,
     owner_generation,
+)
+from therapy.knowledge.reflection_writer import (
+    LINKABLE_EDGE_TYPES,
+    ReflectionPayload,
+    build_conversation_reflection_brief,
+    build_deterministic_reflection,
+    is_positive_reflection,
+    render_opening_question,
+    render_reflection,
+    write_reflection_with_llm,
 )
 from therapy.knowledge.relevance import TOKEN_TO_CONCEPT as _TOKEN_TO_CONCEPT
 from therapy.knowledge.relevance import RecallCue
@@ -49,10 +59,10 @@ from therapy.write_fence import FencedConnection
 
 type Recapper = Callable[[str], Awaitable[str]]
 type InsightState = Literal[
-    "queued", "delivered", "snoozed", "confirmed", "rejected", "dismissed"
+    "queued", "delivered", "shown", "snoozed", "confirmed", "rejected", "dismissed"
 ]
 type InsightMetricState = Literal[
-    "proposed", "delivered", "snoozed", "dismissed", "confirmed", "rejected"
+    "proposed", "delivered", "shown", "snoozed", "dismissed", "confirmed", "rejected"
 ]
 
 _DISCLAIMER_CUES: tuple[str, ...] = (
@@ -1363,12 +1373,34 @@ def reflection_surfaced_in_reply(
     *,
     embedder: object | None = None,
 ) -> bool:
-    """Return True only when the committed reply actually raised `insight` for confirmation."""
+    """Return True only when the committed reply actually raised `insight`."""
     cleaned_reply = _canonical_identity_text(reply)
     if not cleaned_reply:
         return False
     normalized_reply = _normalize_reply(reply)
     if any(_contains_phrase(normalized_reply, cue) for cue in _DISCLAIMER_CUES):
+        return False
+    reflection = str(insight.get("reflection") or "")
+    cleaned_reflection = _canonical_identity_text(reflection)
+    if cleaned_reflection and cleaned_reply.rstrip().endswith(cleaned_reflection):
+        return True
+    # Unified single-turn grounded reflections (Phase 1): detect when the companion
+    # wove at least one of the reflection's grounded quotes or core theme into its reply.
+    grounded_quotes = insight.get("quotes")
+    if isinstance(grounded_quotes, list) and grounded_quotes:
+        reply_tokens = meaningful_tokens(reply)
+        for quote in grounded_quotes:
+            if not quote.strip():
+                continue
+            q_norm = _normalize_reply(quote)
+            if q_norm and q_norm in normalized_reply:
+                return True
+            q_tokens = meaningful_tokens(quote)
+            if len(q_tokens) >= 2 and len(q_tokens & reply_tokens) >= 2:
+                return True
+        stmt_snap = str(insight.get("statement_snapshot") or "")
+        if stmt_snap and meaningful_topic_overlap(reply, stmt_snap):
+            return True
         return False
     if not reply.rstrip().endswith("?"):
         return False
@@ -1378,14 +1410,10 @@ def reflection_surfaced_in_reply(
     last_sentence_norm = _normalize_reply(sentences[-1])
     if not any(_contains_phrase(last_sentence_norm, cue) for cue in _CONFIRMATION_CUES):
         return False
-    reflection = str(insight.get("reflection") or "")
-    statement = _reflection_statement(reflection)
+    statement = str(insight.get("statement_snapshot") or "").strip() or _reflection_statement(reflection)
     target_text = _confirmation_target(sentences)
     if statement and _has_accent_colliding_role_mismatch(statement, target_text):
         return False
-    cleaned_reflection = _canonical_identity_text(reflection)
-    if cleaned_reflection and cleaned_reply.rstrip().endswith(cleaned_reflection):
-        return True
     if not statement:
         return False
     target_norm = _normalize_reply(target_text)
@@ -1533,9 +1561,17 @@ class InsightRecord(TypedDict):
     state: InsightState
     delivery_token: str | None
     delivery_session_id: str | None
+    delivery_turn_id: NotRequired[int | None]
     delivered_at: str | None
     snoozed_until: str | None
+    snooze_count: NotRequired[int]
     resolved_at: str | None
+    note_payload: NotRequired[ReflectionPayload | None]
+    rendered_text: NotRequired[str | None]
+    opening_question: NotRequired[str | None]
+    quotes: NotRequired[list[str]]
+    priority_kind: NotRequired[Literal["positive", "struggle"]]
+    conversational_action: NotRequired[Literal["discuss"] | None]
     created_at: str
     updated_at: str
 
@@ -1548,6 +1584,9 @@ class DeliveredInsight(TypedDict):
     claim_kind: ClaimKind
     claim_id: int
     reflection: str
+    statement_snapshot: NotRequired[str]
+    rendered_text: NotRequired[str]
+    quotes: NotRequired[list[str]]
 
 
 RECAP_PROMPT = """Write a brief end-of-session reflection for the user in {language}: two or
@@ -1586,10 +1625,32 @@ _SNOOZE = {
     "later",
     "not now",
     "ask me later",
+    "snooze",
+    "snooze that",
+    "snooze it",
+    "remind me later",
     "despues",
     "ahora no",
+    "mas tarde",
+    "posponer",
     "mais tarde",
     "agora nao",
+    "depois",
+    "adiar",
+}
+_DISCUSS = {
+    "lets talk about it",
+    "not sure lets talk about it",
+    "talk about it",
+    "tell me more about that",
+    "lets explore that",
+    "hablemos de eso",
+    "hablemos de esto",
+    "no estoy seguro hablemos de esto",
+    "no estoy segura hablemos de esto",
+    "vamos conversar",
+    "vamos conversar sobre isso",
+    "nao tenho certeza vamos conversar",
 }
 _PUNCTUATION_RE: regex.Pattern[str] = regex.compile(r"[^\w\s\p{M}]")
 _ACCENT_FOLDING_SCRIPT_RE: regex.Pattern[str] = regex.compile(
@@ -1770,23 +1831,467 @@ class InsightService:
                 self._record_queue_depth()
         return created
 
-    def list(self, *, state: InsightState | None = None) -> list[InsightRecord]:
+    def list(
+        self,
+        *,
+        state: InsightState | None = None,
+        offered_only: bool = False,
+        now: datetime | None = None,
+    ) -> list[InsightRecord]:
         """Return queue records, oldest proposal first."""
         query = "SELECT * FROM pending_insights"
-        params: tuple[str, ...] = ()
+        params: list[str] = []
+        clauses: list[str] = []
         if state is not None:
-            query += " WHERE state = ?"
-            params = (state,)
+            clauses.append("state = ?")
+            params.append(state)
+        if offered_only:
+            clauses.append(
+                "(state IN ('delivered', 'shown', 'snoozed') AND (delivered_at IS NOT NULL OR state = 'snoozed'))"
+            )
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
         query += " ORDER BY proposed_at, id"
         with self._connect() as connection:
-            rows = connection.execute(query, params).fetchall()
-        return [self._shape(row) for row in rows]
+            rows = connection.execute(query, tuple(params)).fetchall()
+        return [self._shape(row, now=now) for row in rows]
+
+    def get(self, insight_id: str, *, now: datetime | None = None) -> InsightRecord | None:
+        """Return one queue record by id."""
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM pending_insights WHERE id = ?", (insight_id,)
+            ).fetchone()
+        return self._shape(row, now=now) if row is not None else None
+
+    def get_for_turn(
+        self, session_id: str, turn_id: int, *, now: datetime | None = None
+    ) -> InsightRecord | None:
+        """Return the reflection attached to a specific assistant turn, if any."""
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM pending_insights
+                WHERE delivery_session_id = ? AND delivery_turn_id = ?
+                  AND state IN ('delivered', 'shown', 'snoozed', 'confirmed')
+                ORDER BY updated_at DESC LIMIT 1
+                """,
+                (session_id, turn_id),
+            ).fetchone()
+        return self._shape(row, now=now) if row is not None else None
+
+    def attached_for_session(
+        self, session_id: str, *, now: datetime | None = None
+    ) -> dict[int, InsightRecord]:
+        """Return turn_id -> reflection record map for all attached turns in a session."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM pending_insights
+                WHERE delivery_session_id = ? AND delivery_turn_id IS NOT NULL
+                  AND state IN ('delivered', 'shown', 'snoozed', 'confirmed')
+                """,
+                (session_id,),
+            ).fetchall()
+        attached: dict[int, InsightRecord] = {}
+        for row in rows:
+            rec = self._shape(row, now=now)
+            tid = rec.get("delivery_turn_id")
+            if isinstance(tid, int):
+                attached[tid] = rec
+        return attached
 
     @staticmethod
-    def _shape(row: sqlite3.Row) -> InsightRecord:
+    def _shape(row: sqlite3.Row, *, now: datetime | None = None) -> InsightRecord:
         item = dict(row)
         item["evidence_snapshot"] = json.loads(str(item.pop("evidence_snapshot_json")))
+        raw_payload = item.pop("note_payload_json", None)
+        payload: ReflectionPayload | None = None
+        if isinstance(raw_payload, str) and raw_payload.strip():
+            try:
+                loaded = json.loads(raw_payload)
+                if isinstance(loaded, dict):
+                    payload = cast(ReflectionPayload, loaded)
+            except json.JSONDecodeError:
+                payload = None
+        item["note_payload"] = payload
+        if payload is not None:
+            item["rendered_text"] = render_reflection(payload, now=now)
+            item["opening_question"] = render_opening_question(payload)
+            item["quotes"] = [str(q["text"]) for q in payload.get("quotes", []) if q.get("text")]
+            item["priority_kind"] = payload.get("priority_kind", "struggle")
+        else:
+            item["rendered_text"] = None
+            item["opening_question"] = None
+            item["quotes"] = []
+            item["priority_kind"] = "struggle"
         return cast(InsightRecord, item)
+
+    def _latest_session_persona_and_language(self, connection: sqlite3.Connection) -> tuple[str, str]:
+        persona = "luna"
+        language = "en"
+        try:
+            row = connection.execute(
+                "SELECT id, persona FROM sessions ORDER BY started_at DESC LIMIT 1"
+            ).fetchone()
+            if row is not None:
+                if row["persona"]:
+                    persona = str(row["persona"])
+                turns = connection.execute(
+                    "SELECT role, language FROM turns WHERE session_id = ? AND role = 'user'",
+                    (row["id"],),
+                ).fetchall()
+                if turns:
+                    language = dominant_turn_language([dict(t) for t in turns])
+        except sqlite3.OperationalError:
+            pass
+        return persona, language
+
+    def _related_claim_for(
+        self, connection: sqlite3.Connection, claim_kind: ClaimKind, claim_id: int
+    ) -> tuple[str | None, int | None, list[dict[str, object]]]:
+        if claim_kind != "node":
+            return None, None, []
+        placeholders = ",".join("?" for _ in LINKABLE_EDGE_TYPES)
+        edge = connection.execute(
+            f"""
+            SELECT type, src, dst FROM edges
+            WHERE status IN ('observation', 'proposed', 'confirmed')
+              AND type IN ({placeholders})
+              AND (src = ? OR dst = ?)
+            ORDER BY n_auditable_sessions DESC, id ASC LIMIT 1
+            """,
+            (*sorted(LINKABLE_EDGE_TYPES), claim_id, claim_id),
+        ).fetchone()
+        if edge is None:
+            return None, None, []
+        other_id = int(edge["dst"]) if int(edge["src"]) == claim_id else int(edge["src"])
+        other = connection.execute(
+            "SELECT id, type, status, never_initiate FROM nodes WHERE id = ?", (other_id,)
+        ).fetchone()
+        if (
+            other is None
+            or str(other["status"]) not in {"observation", "proposed", "confirmed"}
+            or bool(other["never_initiate"])
+            or str(other["type"]) not in {"goal", "value", "strength", "strategy"}
+        ):
+            return str(edge["type"]), None, []
+        ev_rows = [
+            dict(r)
+            for r in connection.execute(
+                """
+                SELECT * FROM claim_evidence
+                WHERE claim_kind = 'node' AND claim_id = ? AND source_state = 'active'
+                ORDER BY observed_at DESC, id DESC
+                """,
+                (other_id,),
+            ).fetchall()
+        ]
+        return str(edge["type"]), other_id, ev_rows
+
+    def _build_payload_for_row(
+        self, connection: sqlite3.Connection, row: sqlite3.Row
+    ) -> ReflectionPayload | None:
+        kind = cast(ClaimKind, row["claim_kind"])
+        claim_id = int(row["claim_id"])
+        table = "nodes" if kind == "node" else "edges"
+        claim = connection.execute(
+            f"SELECT type, statement FROM {table} WHERE id = ?", (claim_id,)
+        ).fetchone()
+        if claim is None:
+            return None
+        node_type = str(claim["type"])
+        evidence = [
+            dict(r)
+            for r in connection.execute(
+                """
+                SELECT * FROM claim_evidence
+                WHERE claim_kind = ? AND claim_id = ? AND source_state = 'active'
+                ORDER BY observed_at DESC, id DESC
+                """,
+                (kind, claim_id),
+            ).fetchall()
+        ]
+        if not evidence:
+            return None
+        persona, language = self._latest_session_persona_and_language(connection)
+        # Prefer dominant language of the evidence quotes when present.
+        ev_langs = [str(e.get("language") or "") for e in evidence if e.get("language") in {"en", "es", "pt"}]
+        if ev_langs:
+            language = max(set(ev_langs), key=ev_langs.count)
+        rel_edge_type, rel_claim_id, rel_ev = self._related_claim_for(connection, kind, claim_id)
+        return build_deterministic_reflection(
+            claim_kind=kind,
+            claim_id=claim_id,
+            node_type=node_type,
+            evidence=evidence,
+            language=language,
+            persona=persona,
+            related_edge_type=rel_edge_type,
+            related_claim_id=rel_claim_id,
+            related_evidence=rel_ev,
+        )
+
+    def ensure_reflection_payloads(self) -> int:
+        """Build verified reflection payloads for queued/snoozed insights missing one."""
+        updated = 0
+        with self._connect() as connection, connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM pending_insights
+                WHERE state IN ('queued', 'delivered', 'shown', 'snoozed')
+                  AND (note_payload_json IS NULL OR note_payload_json = '')
+                ORDER BY proposed_at, id
+                """
+            ).fetchall()
+            now = _utc_now()
+            for row in rows:
+                payload = self._build_payload_for_row(connection, row)
+                if payload is None:
+                    continue
+                connection.execute(
+                    "UPDATE pending_insights SET note_payload_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(payload, ensure_ascii=False, separators=(",", ":")), now, row["id"]),
+                )
+                updated += 1
+        return updated
+
+    async def ensure_reflection_payloads_async(self, *, use_llm: bool = False) -> int:
+        """Background helper to generate verified reflection payloads (LLM + deterministic fallback)."""
+        if not use_llm:
+            return self.ensure_reflection_payloads()
+        updated = 0
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM pending_insights
+                WHERE state IN ('queued', 'snoozed')
+                  AND (note_payload_json IS NULL OR note_payload_json = '')
+                ORDER BY proposed_at, id
+                """
+            ).fetchall()
+            persona, default_lang = self._latest_session_persona_and_language(connection)
+            candidates: list[tuple[str, ClaimKind, int, str, list[dict[str, object]], str, str | None, int | None, list[dict[str, object]]]] = []
+            for row in rows:
+                kind = cast(ClaimKind, row["claim_kind"])
+                claim_id = int(row["claim_id"])
+                table = "nodes" if kind == "node" else "edges"
+                claim = connection.execute(f"SELECT type FROM {table} WHERE id = ?", (claim_id,)).fetchone()
+                if claim is None:
+                    continue
+                evidence = [
+                    dict(r)
+                    for r in connection.execute(
+                        "SELECT * FROM claim_evidence WHERE claim_kind = ? AND claim_id = ? AND source_state = 'active'",
+                        (kind, claim_id),
+                    ).fetchall()
+                ]
+                if not evidence:
+                    continue
+                ev_langs = [str(e.get("language") or "") for e in evidence if e.get("language") in {"en", "es", "pt"}]
+                lang = max(set(ev_langs), key=ev_langs.count) if ev_langs else default_lang
+                rel_edge_type, rel_claim_id, rel_ev = self._related_claim_for(connection, kind, claim_id)
+                candidates.append(
+                    (str(row["id"]), kind, claim_id, str(claim["type"]), evidence, lang, rel_edge_type, rel_claim_id, rel_ev)
+                )
+        for insight_id, kind, claim_id, node_type, evidence, lang, rel_edge_type, rel_claim_id, rel_ev in candidates:
+            payload = await write_reflection_with_llm(
+                claim_kind=kind,
+                claim_id=claim_id,
+                node_type=node_type,
+                evidence=evidence,
+                language=lang,
+                persona=persona,
+                related_edge_type=rel_edge_type,
+                related_claim_id=rel_claim_id,
+                related_evidence=rel_ev,
+            )
+            if payload is None:
+                payload = build_deterministic_reflection(
+                    claim_kind=kind,
+                    claim_id=claim_id,
+                    node_type=node_type,
+                    evidence=evidence,
+                    language=lang,
+                    persona=persona,
+                    related_edge_type=rel_edge_type,
+                    related_claim_id=rel_claim_id,
+                    related_evidence=rel_ev,
+                )
+            if payload is None:
+                continue
+            with self._connect() as connection, connection:
+                connection.execute(
+                    "UPDATE pending_insights SET note_payload_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(payload, ensure_ascii=False, separators=(",", ":")), _utc_now(), insight_id),
+                )
+            updated += 1
+        return updated
+
+    def prioritized_eligible(self, *, readonly: bool = False) -> list[InsightRecord]:
+        """Return eligible queued/due-snoozed reflections, positive/helpful ones first."""
+        items = self._eligible_queue_readonly() if readonly else self._eligible_queue()
+        with self._connect() as connection:
+            node_types = {
+                int(r["id"]): str(r["type"])
+                for r in connection.execute("SELECT id, type FROM nodes").fetchall()
+            }
+            edge_types = {
+                int(r["id"]): str(r["type"])
+                for r in connection.execute("SELECT id, type FROM edges").fetchall()
+            }
+
+        def _priority_key(rec: InsightRecord) -> tuple[int, str, str]:
+            payload = rec.get("note_payload")
+            if payload is not None and payload.get("priority_kind") == "positive":
+                rank = 0
+            elif rec["claim_kind"] == "node" and is_positive_reflection(node_types.get(rec["claim_id"], "")):
+                rank = 0
+            elif rec["claim_kind"] == "edge" and is_positive_reflection("", edge_types.get(rec["claim_id"], "")):
+                rank = 0
+            else:
+                rank = 1
+            return (rank, rec["proposed_at"], rec["id"])
+
+        return sorted(items, key=_priority_key)
+
+    def mark_shown(
+        self,
+        insight_id: str,
+        *,
+        delivery_turn_id: int | None = None,
+        session_id: str | None = None,
+    ) -> bool:
+        """Mark one reflection as shown (delivered with no verdict yet)."""
+        now = _utc_now()
+        with self._connect() as connection, connection:
+            cursor = connection.execute(
+                """
+                UPDATE pending_insights
+                SET state = 'shown',
+                    delivered_at = COALESCE(delivered_at, ?),
+                    delivery_session_id = COALESCE(?, delivery_session_id),
+                    delivery_turn_id = COALESCE(?, delivery_turn_id),
+                    snoozed_until = NULL,
+                    updated_at = ?
+                WHERE id = ? AND state IN ('queued', 'delivered', 'snoozed')
+                """,
+                (now, session_id, delivery_turn_id, now, insight_id),
+            )
+            if cursor.rowcount != 1:
+                return False
+            details = {"turn_id": delivery_turn_id} if delivery_turn_id is not None else None
+            self._history(connection, insight_id, "shown", session_id, details=details)
+        _record_transition("shown")
+        self._record_queue_depth()
+        return True
+
+    def never_raise(self, insight_id: str) -> InsightRecord | None:
+        """'Never bring this up again': mute theme via never_initiate without rejecting claim."""
+        now = _utc_now()
+        with self._connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM pending_insights WHERE id = ?", (insight_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            claim_kind = cast(ClaimKind, row["claim_kind"])
+            claim_id = int(row["claim_id"])
+            if claim_kind == "node":
+                connection.execute(
+                    "UPDATE nodes SET never_initiate = 1 WHERE id = ?", (claim_id,)
+                )
+            else:
+                edge = connection.execute(
+                    "SELECT src FROM edges WHERE id = ?", (claim_id,)
+                ).fetchone()
+                if edge is not None:
+                    connection.execute(
+                        "UPDATE nodes SET never_initiate = 1 WHERE id = ?",
+                        (int(edge["src"]),),
+                    )
+            connection.execute(
+                """
+                UPDATE pending_insights
+                SET state = 'dismissed', resolved_at = ?, snoozed_until = NULL, updated_at = ?
+                WHERE id = ?
+                """,
+                (now, now, insight_id),
+            )
+            try:
+                connection.execute(
+                    "DELETE FROM in_app_messages WHERE insight_id = ?", (insight_id,)
+                )
+            except sqlite3.OperationalError:
+                pass
+            bump_owner_memory_revision(connection)
+            self._history(connection, insight_id, "never_raise", None)
+            updated = connection.execute(
+                "SELECT * FROM pending_insights WHERE id = ?", (insight_id,)
+            ).fetchone()
+        _record_transition("dismissed")
+        self._record_queue_depth()
+        return self._shape(updated) if updated is not None else None
+
+    def record_discussion_started(self, insight_id: str, session_id: str) -> InsightRecord | None:
+        """Record that 'Not sure, let's talk about it' opened `session_id` for this reflection."""
+        now = _utc_now()
+        with self._connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM pending_insights WHERE id = ?", (insight_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            connection.execute(
+                """
+                UPDATE pending_insights
+                SET state = CASE WHEN state IN ('queued', 'delivered', 'snoozed') THEN 'shown' ELSE state END,
+                    delivered_at = COALESCE(delivered_at, ?),
+                    snoozed_until = NULL,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (now, now, insight_id),
+            )
+            self._history(connection, insight_id, "discussion_started", session_id)
+            updated = connection.execute(
+                "SELECT * FROM pending_insights WHERE id = ?", (insight_id,)
+            ).fetchone()
+        self._record_queue_depth()
+        return self._shape(updated) if updated is not None else None
+
+    def discussion_context(self, session_id: str) -> str | None:
+        """Return exploration-only guidance when `session_id` was opened via 'let's talk about it'."""
+        if not session_id:
+            return None
+        with self._connect() as connection:
+            hist = connection.execute(
+                """
+                SELECT insight_id FROM insight_history
+                WHERE session_id = ? AND event_type = 'discussion_started'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (session_id,),
+            ).fetchone()
+            if hist is None:
+                return None
+            row = connection.execute(
+                "SELECT * FROM pending_insights WHERE id = ?", (hist["insight_id"],)
+            ).fetchone()
+        if row is None:
+            return None
+        rec = self._shape(row)
+        quotes = rec.get("quotes") or []
+        quote_block = " | ".join(f'"{q}"' for q in quotes) if quotes else rec["statement_snapshot"]
+        return (
+            "# Reflection exploration conversation\n"
+            "The person opened this conversation to explore a reflection you raised. "
+            f"What the reflection placed side by side: {quote_block}. "
+            "Explore gently by asking open questions and listening. NEVER state the stored theme "
+            "as an established fact about the person, and NEVER pressure them to agree or disagree."
+        )
 
     def _eligible_queue_readonly(self) -> list[InsightRecord]:
         now = _utc_now()
@@ -1907,7 +2412,7 @@ class InsightService:
             outstanding = connection.execute(
                 """
                 SELECT 1 FROM pending_insights
-                WHERE state = 'delivered' AND delivery_session_id = ?
+                WHERE state IN ('delivered', 'shown') AND delivery_session_id = ?
                 """,
                 (session_id,),
             ).fetchone()
@@ -1967,6 +2472,8 @@ class InsightService:
         def _is_adjacent(item: InsightRecord) -> bool:
             if cue.matches(item["statement_snapshot"]):
                 return True
+            if any(cue.matches(q) for q in item.get("quotes") or ()):
+                return True
             if adjacent_claim_ids is None:
                 return False
             typed_key: tuple[ClaimKind, int] = (item["claim_kind"], item["claim_id"])
@@ -1977,9 +2484,7 @@ class InsightService:
                 and item["claim_id"] in adjacent_claim_ids
             )
 
-        candidates = (
-            self._eligible_queue() if should_commit else self._eligible_queue_readonly()
-        )
+        candidates = self.prioritized_eligible(readonly=not should_commit)
         selected = next(
             (
                 insight
@@ -1990,6 +2495,14 @@ class InsightService:
         )
         if selected is None:
             return None
+        payload = selected.get("note_payload")
+        if payload is None and not selected["id"].startswith("__unsynced__:"):
+            with self._connect() as connection:
+                row = connection.execute(
+                    "SELECT * FROM pending_insights WHERE id = ?", (selected["id"],)
+                ).fetchone()
+                if row is not None:
+                    payload = self._build_payload_for_row(connection, row)
         token = uuid4().hex
         if should_commit:
             if not self.commit_delivery(
@@ -1999,17 +2512,20 @@ class InsightService:
                 require_stored_session=require_stored_session,
             ):
                 return None
-        count = selected["evidence_snapshot"]["auditable_sessions"]
-        reflection = (
-            f"I have noticed this across {count} conversations: "
-            f"{selected['statement_snapshot']} Does that feel accurate to you?"
+        reflection = build_conversation_reflection_brief(
+            payload, selected["statement_snapshot"]
         )
+        rendered_text = render_reflection(payload) if payload is not None else selected["statement_snapshot"]
+        quotes = [str(q["text"]) for q in payload.get("quotes", []) if q.get("text")] if payload is not None else []
         return {
             "insight_id": selected["id"],
             "delivery_token": token,
             "claim_kind": selected["claim_kind"],
             "claim_id": selected["claim_id"],
             "reflection": reflection,
+            "statement_snapshot": selected["statement_snapshot"],
+            "rendered_text": rendered_text,
+            "quotes": quotes,
         }
 
     @staticmethod
@@ -2245,8 +2761,9 @@ class InsightService:
                 with connection:
                     cursor = connection.execute(
                         """
-                        UPDATE pending_insights SET state = 'delivered',
+                        UPDATE pending_insights SET state = 'shown',
                             delivery_token = ?, delivery_session_id = ?,
+                            delivery_turn_id = COALESCE(?, delivery_turn_id),
                             delivered_at = ?, snoozed_until = NULL, updated_at = ?
                         WHERE id = ?
                           AND (
@@ -2255,13 +2772,14 @@ class InsightService:
                           )
                           AND NOT EXISTS (
                               SELECT 1 FROM pending_insights
-                              WHERE state = 'delivered' AND delivery_session_id = ?
+                              WHERE state IN ('delivered', 'shown') AND delivery_session_id = ?
                           )
                         """
                         + session_check,
                         (
                             delivery_token,
                             session_id,
+                            delivery_turn_id,
                             now,
                             now,
                             insight_id,
@@ -2297,7 +2815,7 @@ class InsightService:
                     )
         except (_GenerationMismatch, _DeliveryRejected):
             return False
-        _record_transition("delivered")
+        _record_transition("shown")
         self._record_queue_depth()
         return True
 
@@ -2310,14 +2828,19 @@ class InsightService:
         expected_generation: str | None = None,
         require_stored_assistant: bool = False,
     ) -> InsightRecord | None:
-        """Resolve only latest unresolved insight just raised in this session."""
+        """Handle explicit non-destructive voice/text reflection commands.
+
+        Words spoken or typed in conversation NEVER confirm or reject a theme
+        ('yes'/'no' return None). Only explicit non-destructive commands
+        ('not now' -> snooze 7 days; 'let's talk about it' -> discussion posture)
+        are acted on hands-free.
+        """
         normalized = _normalize_reply(user_text)
-        if normalized in _CONFIRM:
-            target: Literal["confirmed", "rejected", "snoozed"] = "confirmed"
-        elif normalized in _REJECT:
-            target = "rejected"
-        elif normalized in _SNOOZE:
-            target = "snoozed"
+        action: Literal["snoozed", "discuss"] | None = None
+        if normalized in _SNOOZE:
+            action = "snoozed"
+        elif normalized in _DISCUSS:
+            action = "discuss"
         else:
             return None
         should_commit = (
@@ -2337,7 +2860,7 @@ class InsightService:
             row = connection.execute(
                 """
                 SELECT * FROM pending_insights
-                WHERE state = 'delivered' AND delivery_session_id = ?
+                WHERE state IN ('delivered', 'shown') AND delivery_session_id = ?
                 ORDER BY delivered_at DESC, id DESC LIMIT 1
                 """,
                 (session_id,),
@@ -2353,17 +2876,21 @@ class InsightService:
                 require_stored_assistant=require_stored_assistant,
             ):
                 return None
-            if target in {"confirmed", "rejected"} and not self._claim_valid_for_insight_tx(
-                connection, insight["claim_kind"], insight["claim_id"]
-            ):
-                return None
+        if action == "discuss":
+            preview = dict(insight)
+            preview["state"] = "shown"
+            preview["conversational_action"] = "discuss"
+            if should_commit:
+                with self._connect() as connection, connection:
+                    self._history(connection, insight["id"], "discussion_started", session_id)
+            return cast(InsightRecord, preview)
         if not should_commit:
             preview = dict(insight)
-            preview["state"] = target
+            preview["state"] = "snoozed"
             return cast(InsightRecord, preview)
         return self.commit_resolution(
             insight["id"],
-            target,
+            "snoozed",
             session_id,
             expected_generation=effective_gen,
             user_text=user_text,
@@ -2400,7 +2927,7 @@ class InsightService:
                     row = connection.execute(
                         """
                         SELECT * FROM pending_insights
-                        WHERE id = ? AND state = 'delivered' AND delivery_session_id = ?
+                        WHERE id = ? AND state IN ('delivered', 'shown') AND delivery_session_id = ?
                         """,
                         (insight_id, session_id),
                     ).fetchone()
@@ -2436,12 +2963,14 @@ class InsightService:
                     cursor = connection.execute(
                         """
                         UPDATE pending_insights SET state = ?, snoozed_until = ?,
+                            snooze_count = CASE WHEN ? = 'snoozed' THEN snooze_count + 1 ELSE snooze_count END,
                             resolved_at = ?, updated_at = ?
-                        WHERE id = ? AND state = 'delivered' AND delivery_session_id = ?
+                        WHERE id = ? AND state IN ('delivered', 'shown') AND delivery_session_id = ?
                         """,
                         (
                             target,
                             snoozed_until,
+                            target,
                             None if target == "snoozed" else now,
                             now,
                             insight["id"],
@@ -2463,7 +2992,7 @@ class InsightService:
         return self._shape(updated)
 
     def snooze(self, insight_id: str, *, days: int = 7) -> bool:
-        """Snooze queued/delivered proposal for bounded owner-selected period."""
+        """Snooze queued/delivered/shown/snoozed proposal for bounded owner-selected period."""
         if not 1 <= days <= 365:
             raise ValueError("days must be between 1 and 365")
         until = (datetime.now(UTC) + timedelta(days=days)).isoformat()
@@ -2472,8 +3001,8 @@ class InsightService:
                 cursor = connection.execute(
                     """
                     UPDATE pending_insights SET state = 'snoozed',
-                        snoozed_until = ?, updated_at = ?
-                    WHERE id = ? AND state IN ('queued','delivered')
+                        snoozed_until = ?, snooze_count = snooze_count + 1, updated_at = ?
+                    WHERE id = ? AND state IN ('queued','delivered','shown','snoozed')
                     """,
                     (until, _utc_now(), insight_id),
                 )
@@ -2500,7 +3029,7 @@ class InsightService:
             row = connection.execute(
                 "SELECT * FROM pending_insights WHERE id = ?", (insight_id,)
             ).fetchone()
-            if row is None or row["state"] not in {"queued", "delivered", "snoozed"}:
+            if row is None or row["state"] not in {"queued", "delivered", "shown", "snoozed"}:
                 return None
             insight = self._shape(row)
             if not self._claim_valid_for_insight_tx(
@@ -2549,7 +3078,7 @@ class InsightService:
                 for insight in reversed(self.list())
                 if insight["claim_kind"] == claim_kind
                 and insight["claim_id"] == claim_id
-                and insight["state"] in {"queued", "delivered", "snoozed"}
+                and insight["state"] in {"queued", "delivered", "shown", "snoozed"}
             ),
             None,
         )
@@ -2578,7 +3107,7 @@ class InsightService:
             for insight in self.list()
             if insight["claim_kind"] == claim_kind
             and insight["claim_id"] == claim_id
-            and insight["state"] in {"queued", "delivered", "snoozed"}
+            and insight["state"] in {"queued", "delivered", "shown", "snoozed"}
         )
 
     def dismiss(self, insight_id: str) -> bool:
@@ -2590,7 +3119,7 @@ class InsightService:
                     """
                     UPDATE pending_insights SET state = 'dismissed',
                         resolved_at = ?, updated_at = ?
-                    WHERE id = ? AND state IN ('queued','delivered','snoozed')
+                    WHERE id = ? AND state IN ('queued','delivered','shown','snoozed')
                     """,
                     (now, now, insight_id),
                 )

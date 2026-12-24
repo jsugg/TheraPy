@@ -85,10 +85,10 @@ _OWNER_COLUMNS = {
     'answer_display_outbox': frozenset('answer_id session_id deadline token publisher_owner publisher_expires state'.split()),
     'boundaries': frozenset('id kind value created_at'.split()),
     'claim_evidence': frozenset('id claim_kind claim_id source_type source_session_id source_turn_id observed_at language quote_text source_state source_deleted_at source_marker extractor_version validation_event_id evidence_key'.split()),
-    'digests': frozenset('id job_id period_start period_end content state created_at read_at'.split()),
+    'digests': frozenset('id job_id period_start period_end content state created_at read_at insight_ids_json'.split()),
     'distillation_runs': frozenset('id session_id extractor_version state attempt_count started_at finished_at error result_json'.split()),
     'edges': frozenset('id src dst type statement statement_key status source user_edited first_seen last_seen n_occurrences n_sessions n_auditable_occurrences n_auditable_sessions revalidation_due_at superseded_by'.split()),
-    'in_app_messages': frozenset('id job_id channel message state created_at seen_at'.split()),
+    'in_app_messages': frozenset('id job_id channel message state created_at seen_at insight_id'.split()),
     'insight_history': frozenset('id insight_id event_type session_id details_json created_at'.split()),
     'lease_clock': frozenset('id boot_epoch'.split()),
     'lifecycle_events': frozenset('id claim_kind claim_id from_status to_status event_type session_id delivery_id details_json created_at'.split()),
@@ -96,7 +96,7 @@ _OWNER_COLUMNS = {
     'nodes': frozenset('id type statement statement_key status source never_initiate user_edited first_seen last_seen n_occurrences n_sessions n_auditable_occurrences n_auditable_sessions revalidation_due_at superseded_by'.split()),
     'observation_inbox': frozenset('id session_id text language client_turn_id created_at processed_at distillation_run_id'.split()),
     'outreach_topic_suppressions': frozenset('topic created_at'.split()),
-    'pending_insights': frozenset('id claim_kind claim_id proposal_event_id statement_snapshot evidence_snapshot_json proposed_at state delivery_token delivery_session_id delivered_at snoozed_until resolved_at created_at updated_at'.split()),
+    'pending_insights': frozenset('id claim_kind claim_id proposal_event_id statement_snapshot evidence_snapshot_json proposed_at state delivery_token delivery_session_id delivery_turn_id delivered_at snoozed_until snooze_count resolved_at note_payload_json created_at updated_at'.split()),
     # withdrawn_at is optional in knowledge schema 7.
     'privacy_purge_events': frozenset('id boundary_digest graph_claims_removed inbox_rows_removed summaries_removed research_documents_removed created_at'.split()),
     'proactivity_jobs': frozenset('id channel due_at idempotency_key topic payload_json state attempt_count next_attempt_at result_json created_at updated_at delivered_at opened_at'.split()),
@@ -1636,7 +1636,7 @@ class DataOperations:
                 if names:
                     known = None if "schema_migrations" not in names else writer.execute("SELECT version FROM schema_migrations WHERE component='knowledge'").fetchone()
                     required = {**_OWNER_COLUMNS, **{name: columns for name, columns in _OPTIONAL_OWNER_COLUMNS.items() if name in names}}
-                    valid = known is not None and known[0] == 7 and _OWNER_COLUMNS.keys() <= names
+                    valid = known is not None and known[0] == 8 and _OWNER_COLUMNS.keys() <= names
                     for table, columns in required.items():
                         actual = {item[1] for item in writer.execute(f"PRAGMA table_info({table})")}
                         valid = valid and columns.issubset(actual)

@@ -88,8 +88,8 @@ def test_deleting_a_conversation_detaches_resolved_deliveries_without_requeueing
     elif state == "dismissed":
         assert service.dismiss(delivered["insight_id"])
     else:
-        reply = "yes" if state == "confirmed" else "no"
-        assert service.resolve_conversational(session, reply) is not None
+        target = "confirmed" if state == "confirmed" else "rejected"
+        assert service.resolve(delivered["insight_id"], target, session_id=session) is not None
     before = service.list()[0]
 
     assert store.delete_session(session)

@@ -769,8 +769,63 @@ function appendLanguageDivider(language) {
   if (divider) chat.appendChild(divider);
 }
 
+function openReflectionClaimInMemory(reflection) {
+  setWorkspaceVisible(true, false);
+  MemorySurface.select("memories", { focus: false });
+  void loadWorkspace().then(() => {
+    const sel = `#model-list [data-claim-kind="${CSS.escape(String(reflection.claim_kind || "node"))}"][data-claim-id="${CSS.escape(String(reflection.claim_id || ""))}"]`;
+    const el = document.querySelector(sel);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      el.click();
+    }
+  });
+}
+
+function reflectionActionHandlers(extra = {}) {
+  return {
+    api,
+    confirmDialog: confirmSheet,
+    onConfirmOpenMemory: openReflectionClaimInMemory,
+    onDiscuss: async (result) => {
+      setWorkspaceVisible(false);
+      if (result?.session_id) {
+        document.dispatchEvent(new CustomEvent("therapy:session-open", {
+          detail: { sessionId: result.session_id },
+        }));
+      }
+    },
+    onDone: async () => {
+      if (!workspace.hidden) await loadWorkspace();
+    },
+    ...extra,
+  };
+}
+
+function attachReflectionControls(div, reflection) {
+  if (!div.isConnected) {
+    queueMicrotask(() => { if (div.isConnected) attachReflectionControls(div, reflection); });
+    return;
+  }
+  const existing = div.nextElementSibling;
+  if (existing?.classList.contains("chat-reflection-strip")) existing.remove();
+  if (!reflection || !reflection.id) return;
+  if (["confirmed", "dismissed"].includes(reflection.state)) return;
+  const strip = document.createElement("div");
+  strip.className = "chat-reflection-strip";
+  strip.dataset.reflectionId = String(reflection.id);
+  strip.appendChild(MemorySurface.renderReflectionControls(reflection, reflectionActionHandlers({
+    onDone: async (action) => {
+      if (action !== "discuss") strip.remove();
+      if (!workspace.hidden) await loadWorkspace();
+    },
+  })));
+  div.after(strip);
+}
+
 function bindMessageTurn(div, turn) {
   if (div.classList.contains("assistant") && turn?.safety_action === true) div.dataset.safetyAction = "1";
+  if (div.classList.contains("assistant") && turn?.reflection) attachReflectionControls(div, turn.reflection);
   const clientTurnId = turn?.client_turn_id || turn?.turn_id;
   if (typeof clientTurnId === "string" && clientTurnId) {
     div.dataset.clientTurnId = clientTurnId;
@@ -9035,45 +9090,29 @@ function drawGraph(payload) {
 function renderInsights(insights) {
   const root = $("pending-insights");
   root.replaceChildren();
-  const pending = insights.filter((item) => ["queued", "delivered", "snoozed"].includes(item.state));
+  const pending = insights.filter((item) =>
+    ["delivered", "shown", "snoozed"].includes(item.state)
+    && (item.delivered_at || item.state === "snoozed")
+  );
   for (const insight of pending) {
-    const item = document.createElement("article"); item.className = "model-item";
+    const item = document.createElement("article"); item.className = "model-item reflection-card";
+    const status = textElement("p", MemorySurface.formatReflectionStatus(insight), "meta reflection-status");
+    item.append(status);
     const candidates = insight.claim_kind === "node" ? graphPayload.nodes : graphPayload.edges;
     const claim = candidates.find(c => c.id === insight.claim_id && c.statement === insight.statement_snapshot);
-    const line = textElement("strong", claim ? MemorySurface.statement(claim) : insight.statement_snapshot);
+    const display = insight.rendered_text || (claim ? MemorySurface.statement(claim) : insight.statement_snapshot);
+    const line = textElement("p", display, "reflection-text");
     item.append(line);
-    if (claim) {
+    if (!insight.rendered_text && claim) {
       line.dataset.memoryKey = insight.claim_kind + ":" + claim.id;
       const label = memoryText("small", "translatedLabel", "claim-translation");
       label.hidden = true;
       item.append(label);
     }
-    const meta = textElement("p", "", "meta");
-    meta.append(memoryText("span", REFLECTION_KIND_LABELS[insight.claim_kind] || "memoryOther"), " · ",
-      memoryText("span", REFLECTION_STATE_LABELS[insight.state] || "memoryOther"));
-    item.append(meta);
-    const actions = document.createElement("div"); actions.className = "item-actions";
-    for (const action of ["confirm", "reject", "snooze", "dismiss"]) {
-      actions.append(memoryAction(action, async () => {
-        if (action === "confirm" && claim && !await MemorySurface.approve(claim)) return;
-        if (!item.isConnected) return;
-        const version = { expected_statement: insight.statement_snapshot, expected_last_seen: claim?.last_seen };
-        const body = action === "snooze" ? { days: 7 } : action === "dismiss" ? undefined : version;
-        const headers = MemorySurface.accountHeaders();
-        if (body) headers["Content-Type"] = "application/json";
-        MemorySurface.defer({
-          message: I18n.t("changePending"), undoLabel: I18n.t("undo"), duration: 5000,
-          onExpire: async () => {
-            await api(`/api/insights/${insight.id}/${action}`, {
-              method: "POST", headers, body: JSON.stringify(body),
-            });
-            await loadWorkspace();
-          },
-          onError: Toast.reportFailure,
-        });
-      }, action === "confirm" ? "primary" : ""));
-    }
-    item.appendChild(actions); root.appendChild(item);
+    const controls = MemorySurface.renderReflectionControls(insight, reflectionActionHandlers({
+      onDone: async () => { await loadWorkspace(); },
+    }));
+    item.appendChild(controls); root.appendChild(item);
   }
   if (!pending.length) root.appendChild(memoryText("p", "noReflections"));
 }
@@ -9086,7 +9125,7 @@ function boundarySentence(kind, value) {
   return value;
 }
 
-function renderBoundaries(boundaries) {
+function renderBoundaries(boundaries, mutedThemes = []) {
   const root = $("boundary-list"); root.replaceChildren();
   for (const boundary of boundaries) {
     const row = document.createElement("div"); row.className = "boundary-row";
@@ -9107,7 +9146,25 @@ function renderBoundaries(boundaries) {
     }, "danger"));
     root.appendChild(row);
   }
-  if (!boundaries.length) root.appendChild(textElement("p", I18n.t("noBoundaries")));
+  if (mutedThemes.length) {
+    root.appendChild(textElement("h4", I18n.t("mutedThemesHeading"), "muted-themes-heading"));
+    for (const theme of mutedThemes) {
+      const row = document.createElement("div"); row.className = "boundary-row muted-theme-row";
+      const quoteLabel = Array.isArray(theme.quotes) && theme.quotes.length
+        ? theme.quotes.map((q) => `"${q}"`).join(" · ")
+        : String(theme.statement || "");
+      row.append(textElement("span", I18n.t("mutedThemeEntry", { quotes: quoteLabel })));
+      row.append(actionButton(I18n.t("remove"), async () => {
+        await api(
+          `/api/graph/never-initiate/${encodeURIComponent(theme.claim_kind || "node")}/${encodeURIComponent(String(theme.claim_id))}`,
+          { method: "DELETE" },
+        );
+        await loadWorkspace();
+      }, "danger"));
+      root.appendChild(row);
+    }
+  }
+  if (!boundaries.length && !mutedThemes.length) root.appendChild(textElement("p", I18n.t("noBoundaries")));
 }
 
 // Drafts belong to one stored copy of a document: a restore or re-upload gets a new token.
@@ -9393,7 +9450,7 @@ function renderUpcoming(jobs) {
 }
 
 const { renderPushState } = MemorySurface.bindPushSettings(api);
-const { renderWaiting } = MemorySurface.bindCheckIns(api);
+const { renderWaiting } = MemorySurface.bindCheckIns(api, reflectionActionHandlers());
 
 // Cadence is one control with three states, not an on/off switch beside a
 // frequency: a disabled channel has no rhythm, so "off" belongs on the same axis
@@ -9668,7 +9725,7 @@ async function loadWorkspace(opening = false, shown = null) {
       renderMemoryStat(graphPayload);
       renderGraphList(graphPayload); drawGraph(graphPayload);
       renderInsights(graphPayload.pending_insights || []);
-      renderBoundaries(graphPayload.boundaries || []);
+      renderBoundaries(graphPayload.boundaries || [], graphPayload.muted_themes || []);
       shown = payload;
     }
     const [, , sessions] = await Promise.all([

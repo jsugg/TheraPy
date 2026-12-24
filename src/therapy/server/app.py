@@ -20,6 +20,7 @@ from collections.abc import (
     Callable,
     Collection,
     Generator,
+    Mapping,
     Sequence,
 )
 from contextlib import (
@@ -3737,9 +3738,13 @@ def _session_read(
     turns = _client_turns(stored_turns)
     account = current_account.get()
     safety_turns = safety_action_turns(account.account_id if account else DEFAULT_ACCOUNT_ID, session_id)
+    attached_reflections = _insights().attached_for_session(session_id)
     for item in turns:
-        if item["role"] == "assistant" and isinstance(turn_id := item["id"], int) and turn_id in safety_turns:
-            item["safety_action"] = True
+        if item["role"] == "assistant" and isinstance(turn_id := item["id"], int):
+            if turn_id in safety_turns:
+                item["safety_action"] = True
+            if turn_id in attached_reflections:
+                item["reflection"] = _client_reflection(attached_reflections[turn_id])
     _read_rows("session_detail", len(turns))
     detail: dict[str, object] = {
         "session": session,
@@ -4233,11 +4238,13 @@ def graph(
         edges = [edge for edge in edges if edge["source"] == source]
     insights = _insights()
     insights.sync_proposals()
+    insights.ensure_reflection_payloads()
     _read_rows("graph", len(nodes) + len(edges))
     return {
         "nodes": [{**node, "statement_language": statement_language(node["statement"])} for node in nodes],
         "edges": [{**edge, "statement_language": statement_language(edge["statement"])} for edge in edges],
         "boundaries": model.boundaries(),
+        "muted_themes": model.muted_themes(),
         "pending_insights": insights.list(),
     }
 
@@ -4266,17 +4273,34 @@ async def translate_memory(body: MemoryTranslation) -> JSONResponse:
     )
 
 
+def _client_reflection(record: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "id": record["id"],
+        "claim_kind": record["claim_kind"],
+        "claim_id": record["claim_id"],
+        "state": record["state"],
+        "statement_snapshot": record["statement_snapshot"],
+        "rendered_text": record.get("rendered_text") or record["statement_snapshot"],
+        "quotes": record.get("quotes") or [],
+        "snoozed_until": record.get("snoozed_until"),
+        "delivered_at": record.get("delivered_at"),
+        "priority_kind": record.get("priority_kind", "struggle"),
+    }
+
+
 @app.get("/api/graph/pending", dependencies=[Depends(_memory_account)])
 def pending_insights(
     state: Literal[
-        "queued", "delivered", "snoozed", "confirmed", "rejected", "dismissed"
+        "queued", "delivered", "shown", "snoozed", "confirmed", "rejected", "dismissed"
     ]
     | None = None,
+    offered_only: bool = False,
 ) -> dict[str, object]:
     """Return durable pending insight queue records."""
     service = _insights()
     service.sync_proposals()
-    pending = service.list(state=state)
+    service.ensure_reflection_payloads()
+    pending = service.list(state=state, offered_only=offered_only)
     _read_rows("graph_pending", len(pending))
     return {"pending_insights": pending}
 
@@ -4456,8 +4480,27 @@ def delete_edge(edge_id: int, body: GraphVersion | None = None) -> dict[str, obj
 
 @app.get("/api/graph/boundaries", dependencies=[Depends(_memory_account)])
 def boundaries() -> dict[str, object]:
-    """Return the editable `never_store` / `never_initiate` boundaries."""
-    return {"boundaries": _model().boundaries()}
+    """Return the editable `never_store` / `never_initiate` boundaries and muted themes."""
+    model = _model()
+    return {"boundaries": model.boundaries(), "muted_themes": model.muted_themes()}
+
+
+@app.delete(
+    "/api/graph/never-initiate/{claim_kind}/{claim_id}",
+    dependencies=[Depends(_memory_account)],
+)
+def remove_never_initiate_theme(
+    claim_kind: Literal["node", "edge"], claim_id: int
+) -> dict[str, object]:
+    """Remove a per-theme 'Never bring this up again' limit, restoring normal raising."""
+    with _audit("remove_never_initiate_theme", "knowledge"):
+        model = _model()
+        if not model.set_claim_never_initiate(claim_kind, claim_id, False):
+            raise HTTPException(status_code=404, detail="Theme not found")
+        return {
+            "boundaries": model.boundaries(),
+            "muted_themes": model.muted_themes(),
+        }
 
 
 @app.post("/api/graph/boundaries/preview", dependencies=[Depends(_memory_account)])
@@ -4556,11 +4599,70 @@ def reject_insight(insight_id: str, body: GraphVersion | None = None) -> dict[st
 @app.post("/api/insights/{insight_id}/snooze", dependencies=[Depends(_memory_account)])
 def snooze_insight(insight_id: str, body: InsightSnoozeRequest) -> dict[str, object]:
     """Snooze an unresolved insight for an owner-selected duration."""
-    if not _insights().snooze(insight_id, days=body.days):
+    service = _insights()
+    if not service.snooze(insight_id, days=body.days):
         raise HTTPException(
             status_code=409, detail="Insight is missing or not snoozable"
         )
-    return {"insight_id": insight_id, "state": "snoozed", "days": body.days}
+    updated = service.get(insight_id)
+    return {
+        "insight_id": insight_id,
+        "state": "snoozed",
+        "days": body.days,
+        "snoozed_until": updated["snoozed_until"] if updated is not None else None,
+        "insight": updated,
+    }
+
+
+@app.post("/api/insights/{insight_id}/discuss", dependencies=[Depends(_memory_account)])
+def discuss_insight(insight_id: str) -> dict[str, object]:
+    """'Not sure, let's talk about it': open a new conversation started by the companion."""
+    service = _insights()
+    service.ensure_reflection_payloads()
+    rec = service.get(insight_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="Insight not found")
+    opening_text = rec.get("opening_question")
+    if not isinstance(opening_text, str) or not opening_text.strip():
+        quotes = rec.get("quotes") or []
+        if quotes:
+            opening_text = f'You said "{quotes[0]}". When you look back at that, what do you notice?'
+        else:
+            opening_text = f"I noticed something around {rec['statement_snapshot']}. What stands out to you when you look at it?"
+    payload = rec.get("note_payload")
+    language = str(payload.get("language", "en")) if isinstance(payload, dict) else "en"
+    persona = str(payload.get("persona", "luna")) if isinstance(payload, dict) else "luna"
+    store = _store()
+    session_id = store.create_session(persona=persona)
+    turn_id = store.add_turn(session_id, "assistant", "text", language, opening_text)
+    updated = service.record_discussion_started(insight_id, session_id)
+    return {
+        "session_id": session_id,
+        "opening_turn": {
+            "id": turn_id,
+            "session_id": session_id,
+            "role": "assistant",
+            "modality": "text",
+            "language": language,
+            "text": opening_text,
+        },
+        "insight": updated,
+    }
+
+
+@app.post("/api/insights/{insight_id}/never-raise", dependencies=[Depends(_memory_account)])
+def never_raise_insight(insight_id: str) -> dict[str, object]:
+    """'Never bring this up again': add theme to Limits without marking it false."""
+    with _audit("never_raise_insight", "knowledge"):
+        updated = _insights().never_raise(insight_id)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Insight not found")
+        model = _model()
+        return {
+            "insight": updated,
+            "boundaries": model.boundaries(),
+            "muted_themes": model.muted_themes(),
+        }
 
 
 @app.post("/api/insights/{insight_id}/dismiss", dependencies=[Depends(_memory_account)])
@@ -5889,6 +5991,10 @@ def _text_turn_response(
         body["deferred"] = True
     if result.safety_action and not deferred:
         body["safety_action"] = True
+    if not deferred:
+        attached = _insights().get_for_turn(result.session_id, result.answer_id)
+        if attached is not None:
+            body["reflection"] = _client_reflection(attached)
     if result.processing_failed:
         body["processing_failed"] = True
     return _TextTurnResponse(

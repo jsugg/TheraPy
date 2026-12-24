@@ -964,6 +964,7 @@ class ContextAssembler:
                 if insight is not None:
                     from therapy.knowledge.user_model import fold_boundary_text
 
+                    snap_check = insight.get("statement_snapshot") or insight["reflection"]
                     if insight["claim_kind"] == "node":
                         ins_live = current_nodes.get(insight["claim_id"])
                         insight_valid = (
@@ -973,7 +974,7 @@ class ContextAssembler:
                             and _topic_allows_boundaries(ins_live[0])
                             and (not ins_live[2] or meaningful_topic_overlap(topic, ins_live[0]))
                             and fold_boundary_text(ins_live[0])
-                            in fold_boundary_text(insight["reflection"])
+                            in fold_boundary_text(snap_check)
                         )
                     else:
                         ins_e_live = current_edges.get(insight["claim_id"])
@@ -983,7 +984,7 @@ class ContextAssembler:
                             and _not_blocked(ins_e_live[0])
                             and _topic_allows_boundaries(ins_e_live[0])
                             and fold_boundary_text(ins_e_live[0])
-                            in fold_boundary_text(insight["reflection"])
+                            in fold_boundary_text(snap_check)
                         )
                     if not insight_valid or not _not_blocked(insight["reflection"]):
                         insight = None
@@ -1015,9 +1016,10 @@ class ContextAssembler:
             if cue.recent_count == 2 and allowed_sessions and len(episodes) == 1:
                 rank = "most recent" if episodes[0]["session_id"] == next(iter(allowed_sessions)) else "second most recent"
                 period += f" The single supplied summary is from the {rank} conversation."
+            discussion_note = self.insights.discussion_context(session_id)
             note = self._render(
                 graph, episodes, insight, research, resolution, followup=cue.offered is not None,
-                period=period,
+                period=period, discussion=discussion_note,
             )
             if trace is not None:
                 trace.selected(graph, episodes, note)
@@ -1825,6 +1827,7 @@ class ContextAssembler:
         *,
         followup: bool = False,
         period: str = "",
+        discussion: str | None = None,
     ) -> str | None:
         graph_note = render_context(graph)
         episode_block = (
@@ -1848,19 +1851,28 @@ class ContextAssembler:
                     "therapy_context_truncations_total", 1, {"source": "research"}
                 )
         insight_block = (
-            "# Adjacent reflection to raise once\n"
-            + insight["reflection"]
-            + "\nWait for an explicit answer; do not infer confirmation."
+            "# Adjacent reflection to weave naturally once\n" + insight["reflection"]
             if insight is not None
             else ""
         )
-        resolution_block = (
-            "# Explicit insight response recorded\n"
-            f"The owner {resolution['state']} the exact claim just raised. "
-            "Acknowledge this briefly; do not raise another insight this turn."
-            if resolution is not None
-            else ""
-        )
+        if resolution is not None:
+            if resolution.get("conversational_action") == "discuss":
+                quotes = resolution.get("quotes") or []
+                q_text = " | ".join(f'"{q}"' for q in quotes) if quotes else resolution["statement_snapshot"]
+                resolution_block = (
+                    "# Reflection discussion requested\n"
+                    f"The person wants to explore the reflection you just shared ({q_text}). "
+                    "Explore gently with open curiosity; never state the stored theme as a fact "
+                    "about the person or pressure them to agree."
+                )
+            else:
+                resolution_block = (
+                    "# Explicit insight response recorded\n"
+                    f"The owner {resolution['state']} the exact claim just raised. "
+                    "Acknowledge this briefly; do not raise another insight this turn."
+                )
+        else:
+            resolution_block = ""
         followup_block = (
             "Stay within the requested scope. Distinguish what the user explicitly stated from "
             "inferences and preserve qualifiers. Do not repeat details already shared, even "
@@ -1873,8 +1885,9 @@ class ContextAssembler:
                 "If nothing fits, say so for that period and ask for a clue. "
                 "Do not substitute a different conversation."
             ))
+        discussion_block = discussion or ""
         if not any(
-            (graph_note, episode_block, research_block, insight_block, resolution_block, followup_block)
+            (graph_note, episode_block, research_block, insight_block, resolution_block, discussion_block, followup_block)
         ):
             return None
 
@@ -1885,6 +1898,8 @@ class ContextAssembler:
             ordered_sections.append(("episode", episode_block))
         if research_block:
             ordered_sections.append(("research", research_block))
+        if discussion_block:
+            ordered_sections.append(("insight", discussion_block))
         if insight_block:
             ordered_sections.append(("insight", insight_block))
         if resolution_block:

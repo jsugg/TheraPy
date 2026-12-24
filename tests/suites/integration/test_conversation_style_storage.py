@@ -82,7 +82,7 @@ def test_a_chosen_style_is_exported_and_restored(tmp_path: Path, data_dir: Path)
     service.store.set_conversation_style("to_the_point")
     snapshot = json.loads(service.export_json())
     assert snapshot["preferences"] == {"conversation_style": "to_the_point"}
-    assert snapshot["knowledge_schema_version"] == SCHEMA_VERSION == 7
+    assert snapshot["knowledge_schema_version"] == SCHEMA_VERSION == 8
 
     elsewhere = DataSovereignty(tmp_path / "elsewhere")
     elsewhere.restore_snapshot(snapshot)

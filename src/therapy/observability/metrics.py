@@ -1657,6 +1657,22 @@ INSTRUMENTS: tuple[InstrumentSpec, ...] = (
         {"disposition": ("candidate", "promoted", "proposed", "deferred")},
     ),
     InstrumentSpec(
+        "therapy_distillation_resolutions_total",
+        InstrumentKind.COUNTER,
+        "1",
+        {
+            "outcome": (
+                "exact",
+                "merged",
+                "new",
+                "dropped_rejected",
+                "dropped_changed",
+                "embedder_unavailable",
+                "error",
+            )
+        },
+    ),
+    InstrumentSpec(
         "therapy_insight_transitions_total",
         InstrumentKind.COUNTER,
         "1",
@@ -1664,6 +1680,7 @@ INSTRUMENTS: tuple[InstrumentSpec, ...] = (
             "state": (
                 "proposed",
                 "delivered",
+                "shown",
                 "snoozed",
                 "dismissed",
                 "confirmed",
@@ -1680,13 +1697,13 @@ INSTRUMENTS: tuple[InstrumentSpec, ...] = (
         "therapy_insight_backlog",
         InstrumentKind.GAUGE,
         "1",
-        {"state": ("queued", "delivered", "snoozed")},
+        {"state": ("queued", "delivered", "shown", "snoozed")},
     ),
     InstrumentSpec(
         "therapy_insight_oldest_pending_unixtime",
         InstrumentKind.GAUGE,
         "s",
-        {"state": ("queued", "delivered", "snoozed")},
+        {"state": ("queued", "delivered", "shown", "snoozed")},
     ),
     InstrumentSpec(
         "therapy_graph_revalidation_backlog",

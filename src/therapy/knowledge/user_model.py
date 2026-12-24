@@ -3768,12 +3768,50 @@ class UserModel:
                             raise ValueError(
                                 "inferred node candidate requires at least one verbatim quote"
                             )
+                        if candidate.get("resolution_dropped"):
+                            continue
                         try:
                             statement = self._validate_content(
                                 str(candidate["statement"]), quotes
                             )
                         except PermissionError:
                             _record_suppression("node")
+                            continue
+                        resolved_id = candidate.get("resolved_target_id")
+                        resolved_stmt = candidate.get("resolved_target_statement")
+                        if isinstance(resolved_id, int) and not isinstance(resolved_id, bool):
+                            node_id, outcome = self._merge_resolved_node_tx(
+                                connection,
+                                target_id=resolved_id,
+                                expected_statement=str(resolved_stmt or ""),
+                                candidate_type=canonical_node_type(str(candidate["type"])),
+                                candidate_statement=statement,
+                                quotes=quotes,
+                                session_id=session_id,
+                                never_initiate=bool(candidate.get("never_initiate", False)),
+                                extractor_version=extractor_version,
+                                evidence_key=f"{batch_key}:node:{index}",
+                                appended=locked_run["state"] == "succeeded",
+                            )
+                            from therapy.observability import telemetry
+
+                            telemetry.record_metric(
+                                "therapy_distillation_resolutions_total",
+                                1,
+                                {"outcome": outcome},
+                            )
+                            if node_id is None:
+                                continue
+                            node_ids.append(node_id)
+                            references[normalize_statement(statement)] = node_id
+                            if resolved_stmt:
+                                references[normalize_statement(str(resolved_stmt))] = node_id
+                            for alias in cast(
+                                Sequence[Mapping[str, object]], candidate.get("aliases", [])
+                            ):
+                                alias_text = str(alias.get("text", "")).strip()
+                                if alias_text:
+                                    references[normalize_statement(alias_text)] = node_id
                             continue
                         node_id = self._upsert_node_tx(
                             connection,
@@ -3792,6 +3830,13 @@ class UserModel:
                             continue
                         node_ids.append(node_id)
                         references[normalize_statement(statement)] = node_id
+                        raw_opposites = candidate.get("opposite_target_ids")
+                        if isinstance(raw_opposites, Sequence) and not isinstance(raw_opposites, str):
+                            for opp_id in cast(Sequence[object], raw_opposites):
+                                if isinstance(opp_id, int) and not isinstance(opp_id, bool) and opp_id != node_id:
+                                    self._mark_contradicted_tx(
+                                        connection, opp_id, session_id=session_id, contradicting_node_id=node_id
+                                    )
                         for alias in cast(
                             Sequence[Mapping[str, object]], candidate.get("aliases", [])
                         ):
@@ -3987,6 +4032,190 @@ class UserModel:
                     (_utc_now(), f"{type(error).__name__}: {error}"[:1_000], run_id),
                 )
 
+    def resolution_candidates(self, node_type: str) -> list[dict[str, object]]:
+        """Return non-superseded nodes of `node_type` for candidate-to-claim resolution."""
+        canonical = canonical_node_type(node_type)
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, type, statement, statement_key, status, first_seen
+                FROM nodes
+                WHERE type = ? AND status != 'superseded'
+                ORDER BY first_seen ASC, id ASC
+                """,
+                (canonical,),
+            ).fetchall()
+        return [
+            {
+                "id": int(row["id"]),
+                "type": str(row["type"]),
+                "statement": str(row["statement"]),
+                "statement_key": str(row["statement_key"]),
+                "status": str(row["status"]),
+                "first_seen": str(row["first_seen"]),
+            }
+            for row in rows
+        ]
+
+    def candidate_blocked_for_resolution(
+        self, node_type: str, statement: str, quotes: Sequence[GraphQuote]
+    ) -> bool:
+        """Return whether tombstone or never_store rules block a candidate before resolution."""
+        canonical = canonical_node_type(node_type)
+        with self._connect() as connection:
+            if self._is_never_store_tx(connection, statement, quotes):
+                return True
+            signature = self._node_signature(canonical, statement)
+            return self._is_tombstoned(connection, "node", signature)
+
+    def _merge_resolved_node_tx(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        target_id: int,
+        expected_statement: str,
+        candidate_type: str,
+        candidate_statement: str,
+        quotes: list[GraphQuote],
+        session_id: str | None,
+        never_initiate: bool,
+        extractor_version: str,
+        evidence_key: str,
+        appended: bool,
+    ) -> tuple[int | None, Literal["merged", "dropped_rejected", "dropped_changed"]]:
+        """Fail-closed attachment of candidate quotes onto an existing resolved node."""
+        if self._is_never_store_tx(connection, candidate_statement, quotes):
+            _record_suppression("node")
+            return None, "dropped_changed"
+        if self._is_tombstoned(
+            connection, "node", self._node_signature(candidate_type, candidate_statement)
+        ):
+            return None, "dropped_changed"
+        row = connection.execute("SELECT * FROM nodes WHERE id = ?", (target_id,)).fetchone()
+        if row is None:
+            return None, "dropped_changed"
+        status = str(row["status"])
+        if status == "rejected":
+            return None, "dropped_rejected"
+        if (
+            status == "superseded"
+            or str(row["type"]) != candidate_type
+            or (expected_statement and str(row["statement"]) != expected_statement)
+        ):
+            return None, "dropped_changed"
+        next_status = status
+        reopened = False
+        if status == "needs_revalidation":
+            prior_terminal = connection.execute(
+                """
+                SELECT to_status FROM lifecycle_events
+                WHERE claim_kind = 'node' AND claim_id = ?
+                  AND to_status IN ('proposed', 'confirmed', 'rejected')
+                """,
+                (target_id,),
+            ).fetchall()
+            prior_statuses = {str(item["to_status"]) for item in prior_terminal}
+            if "rejected" in prior_statuses:
+                return None, "dropped_rejected"
+            if not prior_statuses:
+                next_status = "observation"
+                reopened = True
+        now = _utc_now()
+        first, last, due = self._claim_dates(
+            row, candidate_type, now, quotes, appended=appended
+        )
+        prev_never_initiate = int(bool(row["never_initiate"]))
+        next_never_initiate = int(never_initiate or bool(row["never_initiate"]))
+        connection.execute(
+            """
+            UPDATE nodes SET first_seen = ?, last_seen = ?, never_initiate = ?,
+                status = ?, revalidation_due_at = ?
+            WHERE id = ?
+            """,
+            (first, last, next_never_initiate, next_status, due, target_id),
+        )
+        if next_never_initiate != prev_never_initiate or reopened:
+            from therapy.database import bump_owner_memory_revision
+
+            bump_owner_memory_revision(connection)
+        if reopened:
+            self._record_event(
+                connection,
+                "node",
+                target_id,
+                "needs_revalidation",
+                "observation",
+                "reopened",
+                session_id=session_id,
+            )
+        inserted_evidence_ids: list[str] = []
+        for idx, quote in enumerate(quotes):
+            item_key = f"{evidence_key}:q{idx}"
+            inserted = self._insert_evidence(
+                connection,
+                claim_kind="node",
+                claim_id=target_id,
+                source_type="conversation",
+                session_id=session_id,
+                quote=quote,
+                extractor_version=extractor_version,
+                evidence_key=item_key,
+            )
+            if inserted:
+                ev_row = connection.execute(
+                    "SELECT id FROM claim_evidence WHERE claim_kind = 'node' AND claim_id = ? AND evidence_key = ?",
+                    (target_id, item_key),
+                ).fetchone()
+                if ev_row is not None:
+                    inserted_evidence_ids.append(str(ev_row["id"]))
+        self._refresh_counts(connection, "node", target_id)
+        self._record_event(
+            connection,
+            "node",
+            target_id,
+            status,
+            next_status,
+            "merged",
+            session_id=session_id,
+            details={"evidence_ids": inserted_evidence_ids},
+        )
+        return target_id, "merged"
+
+    def _mark_contradicted_tx(
+        self,
+        connection: sqlite3.Connection,
+        target_id: int,
+        *,
+        session_id: str | None,
+        contradicting_node_id: int,
+    ) -> None:
+        """Move an observation or proposed claim to needs_revalidation on contradiction."""
+        row = connection.execute(
+            "SELECT status FROM nodes WHERE id = ?", (target_id,)
+        ).fetchone()
+        if row is None:
+            return
+        status = str(row["status"])
+        if status not in {"observation", "proposed"}:
+            return
+        connection.execute(
+            "UPDATE nodes SET status = 'needs_revalidation' WHERE id = ?",
+            (target_id,),
+        )
+        self._record_event(
+            connection,
+            "node",
+            target_id,
+            status,
+            "needs_revalidation",
+            "contradicted",
+            session_id=session_id,
+            details={"contradicting_node_id": contradicting_node_id},
+        )
+        from therapy.database import bump_owner_memory_revision
+
+        bump_owner_memory_revision(connection)
+
     @staticmethod
     def _resolve_node_reference(
         connection: sqlite3.Connection,
@@ -4144,6 +4373,69 @@ class UserModel:
             for row in rows:
                 grouped[int(row["claim_id"])].append(cast(ClaimEvidence, dict(row)))
         return grouped
+
+    def set_claim_never_initiate(
+        self, claim_kind: ClaimKind, claim_id: int, enabled: bool
+    ) -> bool:
+        """Toggle the per-theme never_initiate flag (reversible Limits entry)."""
+        with self._connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if claim_kind == "node":
+                cursor = connection.execute(
+                    "UPDATE nodes SET never_initiate = ? WHERE id = ?",
+                    (int(enabled), claim_id),
+                )
+            else:
+                edge = connection.execute(
+                    "SELECT src FROM edges WHERE id = ?", (claim_id,)
+                ).fetchone()
+                if edge is None:
+                    return False
+                cursor = connection.execute(
+                    "UPDATE nodes SET never_initiate = ? WHERE id = ?",
+                    (int(enabled), int(edge["src"])),
+                )
+            if cursor.rowcount == 0:
+                return False
+            from therapy.database import bump_owner_memory_revision
+
+            bump_owner_memory_revision(connection)
+        return True
+
+    def muted_themes(self) -> list[dict[str, object]]:
+        """Return themes muted via per-theme never_initiate, labelled with verbatim quotes."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, type, statement, status, last_seen
+                FROM nodes
+                WHERE never_initiate = 1 AND status != 'superseded'
+                ORDER BY last_seen DESC, id DESC
+                """
+            ).fetchall()
+            node_ids = [int(row["id"]) for row in rows]
+            ev_map = self._bulk_evidence(connection, "node", node_ids)
+        themes: list[dict[str, object]] = []
+        for row in rows:
+            nid = int(row["id"])
+            quotes = [
+                str(ev["quote_text"]).strip()
+                for ev in ev_map.get(nid, [])
+                if ev.get("source_state") == "active"
+                and isinstance(ev.get("quote_text"), str)
+                and str(ev["quote_text"]).strip()
+            ][:3]
+            themes.append(
+                {
+                    "claim_kind": "node",
+                    "claim_id": nid,
+                    "type": str(row["type"]),
+                    "statement": str(row["statement"]),
+                    "status": str(row["status"]),
+                    "quotes": quotes,
+                }
+            )
+        return themes
 
     def get_node(self, node_id: int) -> GraphNode | None:
         with self._connect() as connection:
@@ -5319,15 +5611,24 @@ class UserModel:
                 connection.execute("BEGIN IMMEDIATE")
                 rows = connection.execute(
                     """
-                    SELECT id, claim_kind, claim_id FROM claim_evidence
+                    SELECT id, claim_kind, claim_id, quote_text FROM claim_evidence
                     WHERE source_session_id = ?
                     """,
                     (session_id,),
                 ).fetchall()
+                deleted_evidence_ids: set[str] = set()
                 for row in rows:
+                    deleted_evidence_ids.add(str(row["id"]))
                     affected.add(
                         (cast(ClaimKind, row["claim_kind"]), int(row["claim_id"]))
                     )
+                    if row["claim_kind"] == "node" and row["quote_text"]:
+                        alias_key = normalize_statement(str(row["quote_text"]))
+                        if alias_key:
+                            connection.execute(
+                                "DELETE FROM node_aliases WHERE node_id = ? AND alias_key = ?",
+                                (int(row["claim_id"]), alias_key),
+                            )
                     if remove_derived:
                         connection.execute(
                             "DELETE FROM claim_evidence WHERE id = ?", (row["id"],)
@@ -5405,6 +5706,47 @@ class UserModel:
                     "WHERE delivery_session_id = ?",
                     (session_id,),
                 )
+                if deleted_evidence_ids:
+                    stale_insight_ids: list[str] = []
+                    for ins_row in connection.execute(
+                        "SELECT id, note_payload_json FROM pending_insights WHERE note_payload_json IS NOT NULL"
+                    ).fetchall():
+                        ev_ids: set[str] = set()
+                        raw_note = ins_row["note_payload_json"]
+                        if raw_note:
+                            note_obj = cast(object, json.loads(str(raw_note)))
+                            if isinstance(note_obj, dict):
+                                note_ids = cast(dict[str, object], note_obj).get("evidence_ids")
+                                if isinstance(note_ids, list):
+                                    ev_ids.update(str(item) for item in cast(list[object], note_ids))
+                        if ev_ids & deleted_evidence_ids:
+                            stale_insight_ids.append(str(ins_row["id"]))
+                    if stale_insight_ids:
+                        ph = ",".join("?" for _ in stale_insight_ids)
+                        connection.execute(
+                            f"DELETE FROM pending_insights WHERE id IN ({ph})",
+                            tuple(stale_insight_ids),
+                        )
+                        try:
+                            connection.execute(
+                                f"DELETE FROM in_app_messages WHERE insight_id IN ({ph})",
+                                tuple(stale_insight_ids),
+                            )
+                        except sqlite3.OperationalError:
+                            pass
+                        try:
+                            for dig_row in connection.execute(
+                                "SELECT id, insight_ids_json FROM digests WHERE insight_ids_json IS NOT NULL"
+                            ).fetchall():
+                                dig_ids = cast(object, json.loads(str(dig_row["insight_ids_json"] or "[]")))
+                                if isinstance(dig_ids, list) and any(
+                                    str(item) in stale_insight_ids for item in cast(list[object], dig_ids)
+                                ):
+                                    connection.execute(
+                                        "DELETE FROM digests WHERE id = ?", (dig_row["id"],)
+                                    )
+                        except sqlite3.OperationalError:
+                            pass
                 connection.execute(
                     "DELETE FROM semantic_embeddings "
                     "WHERE entity_kind = 'episode' AND entity_id = ?",

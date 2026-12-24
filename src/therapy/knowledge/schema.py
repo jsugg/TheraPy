@@ -30,7 +30,7 @@ from therapy.server.data_marker import confined_data_path, confined_sqlite_path
 from therapy.write_fence import FencedConnection
 
 SCHEMA_COMPONENT = "knowledge"
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 TOMBSTONE_KEY_FILE = "tombstone.key"
 MAX_BOUNDARY_CHARS = 1_000
 MAX_QUOTE_CHARS = 8_000
@@ -1173,6 +1173,100 @@ def _migrate_research_block_columns(connection: sqlite3.Connection) -> None:
             connection.execute("ALTER TABLE research_blocks ADD COLUMN generated_text TEXT")
 
 
+def _phase4_reflections_v8(connection: sqlite3.Connection) -> None:
+    """Add `shown` reflection state, structured reflection payload, and delivery linkage."""
+    if _table_exists(connection, "pending_insights"):
+        cols = _columns(connection, "pending_insights")
+        if "note_payload_json" not in cols:
+            connection.execute(
+                """
+                CREATE TABLE pending_insights_v8 (
+                    id TEXT PRIMARY KEY,
+                    claim_kind TEXT NOT NULL CHECK(claim_kind IN ('node','edge')),
+                    claim_id INTEGER NOT NULL,
+                    proposal_event_id INTEGER NOT NULL,
+                    statement_snapshot TEXT NOT NULL,
+                    evidence_snapshot_json TEXT NOT NULL,
+                    proposed_at TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'queued'
+                        CHECK(state IN ('queued','delivered','shown','snoozed',
+                                        'confirmed','rejected','dismissed')),
+                    delivery_token TEXT,
+                    delivery_session_id TEXT,
+                    delivery_turn_id INTEGER,
+                    delivered_at TEXT,
+                    snoozed_until TEXT,
+                    snooze_count INTEGER NOT NULL DEFAULT 0,
+                    resolved_at TEXT,
+                    note_payload_json TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(claim_kind, claim_id, proposal_event_id)
+                )
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO pending_insights_v8 (
+                    id, claim_kind, claim_id, proposal_event_id,
+                    statement_snapshot, evidence_snapshot_json,
+                    proposed_at, state, delivery_token, delivery_session_id,
+                    delivered_at, snoozed_until, resolved_at, created_at, updated_at
+                )
+                SELECT
+                    id, claim_kind, claim_id, proposal_event_id,
+                    statement_snapshot, evidence_snapshot_json,
+                    proposed_at, state, delivery_token, delivery_session_id,
+                    delivered_at, snoozed_until, resolved_at, created_at, updated_at
+                FROM pending_insights
+                """
+            )
+            if _table_exists(connection, "insight_history"):
+                connection.execute(
+                    """
+                    CREATE TABLE insight_history_v8 (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        insight_id TEXT NOT NULL REFERENCES pending_insights_v8(id)
+                            ON DELETE CASCADE,
+                        event_type TEXT NOT NULL,
+                        session_id TEXT,
+                        details_json TEXT NOT NULL DEFAULT '{}',
+                        created_at TEXT NOT NULL
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT INTO insight_history_v8 (
+                        id, insight_id, event_type, session_id, details_json, created_at
+                    )
+                    SELECT id, insight_id, event_type, session_id, details_json, created_at
+                    FROM insight_history
+                    """
+                )
+                connection.execute("DROP TABLE insight_history")
+            connection.execute("DROP TABLE pending_insights")
+            connection.execute("ALTER TABLE pending_insights_v8 RENAME TO pending_insights")
+            if _table_exists(connection, "insight_history_v8"):
+                connection.execute("ALTER TABLE insight_history_v8 RENAME TO insight_history")
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_pending_insight_state "
+                "ON pending_insights(state, proposed_at)"
+            )
+    if _table_exists(connection, "in_app_messages"):
+        try:
+            connection.execute("ALTER TABLE in_app_messages ADD COLUMN insight_id TEXT")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc).lower():
+                raise
+    if _table_exists(connection, "digests"):
+        try:
+            connection.execute("ALTER TABLE digests ADD COLUMN insight_ids_json TEXT")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc).lower():
+                raise
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, _phase4_graph),
     Migration(2, _phase4_proactivity),
@@ -1181,6 +1275,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(5, _outreach_topic_suppression),
     Migration(6, _outreach_opened_at),
     Migration(7, _observation_client_turn_id),
+    Migration(8, _phase4_reflections_v8),
 )
 
 

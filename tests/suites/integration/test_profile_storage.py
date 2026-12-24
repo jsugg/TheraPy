@@ -100,6 +100,6 @@ def test_the_schema_version_stays_so_an_older_build_still_starts(data_dir: Path)
     _save(store)
     with sqlite3.connect(store.db_path) as connection:
         assert connection.execute("SELECT name, sql FROM sqlite_master ORDER BY name").fetchall() == before
-    assert SCHEMA_VERSION == 7
+    assert SCHEMA_VERSION == 8
     assert store.get_conversation_style() == "standard"
     assert store.get_accessibility_preferences() == ("normal", 1.0, "normal")

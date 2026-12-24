@@ -300,8 +300,8 @@ def test_queue_and_relationship_use_the_same_translations_as_the_list(app: AppHa
     _stub(app, nodes=[_claim(7, statement="Painting"), _claim(8, statement="Rest")],
           edges=[_claim(7, type="supports", src=7, dst=8, statement="Painting helps me rest")])
     app.api["/api/graph"]["pending_insights"] = [
-        {"id": "i1", "state": "queued", "claim_kind": "node", "claim_id": 7, "statement_snapshot": "Painting"},
-        {"id": "i2", "state": "queued", "claim_kind": "node", "claim_id": 8, "statement_snapshot": "Old snapshot"},
+        {"id": "i1", "state": "shown", "delivered_at": "2026-12-23T10:00:00+00:00", "claim_kind": "node", "claim_id": 7, "statement_snapshot": "Painting"},
+        {"id": "i2", "state": "shown", "delivered_at": "2026-12-23T10:00:00+00:00", "claim_kind": "node", "claim_id": 8, "statement_snapshot": "Old snapshot"},
     ]
     app.page.evaluate("() => setWorkspaceVisible(true)")
     app.api[_TRANSLATE] = {"revision": "opaque-v1", "translations": [
@@ -312,7 +312,7 @@ def test_queue_and_relationship_use_the_same_translations_as_the_list(app: AppHa
     _request(app)
     expect(app.page.locator("#model-edges .claim-statement")).to_have_text("Pintar me ajuda a descansar.")
     expect(app.page.locator("#model-edges .claim-relationship")).to_contain_text("Pintura → Descanso")
-    expect(app.page.locator("#pending-insights strong")).to_have_text(["Pintura", "Old snapshot"])
+    expect(app.page.locator("#pending-insights .reflection-text")).to_have_text(["Pintura", "Old snapshot"])
     app.page.locator("#review-queue").click()
     expect(app.page.locator("#review-queue-list")).to_contain_text("Pintura")
     expect(app.page.locator("#review-queue-list .claim-translation")).to_have_count(3)

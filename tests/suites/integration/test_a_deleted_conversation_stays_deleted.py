@@ -405,14 +405,14 @@ def test_deleting_a_conversation_lets_go_of_the_insight_raised_in_it(
 
     assert client.delete(f"/api/sessions/{session_id}?mode={mode}").status_code == 200
 
-    assert service.resolve_conversational(session_id, "yes") is None, (
-        "a yes under the deleted conversation's id confirmed the insight raised there"
+    assert service.resolve_conversational(session_id, "not now") is None, (
+        "a snooze under the deleted conversation's id acted on the insight raised there"
     )
     node = model.get_node(node_id)
     assert node is not None
     assert node["status"] == "proposed"
     [pending] = service.list()
-    assert pending["state"] == "delivered"
+    assert pending["state"] == "shown"
     assert pending["delivery_token"] == before["delivery_token"]
     assert pending["delivered_at"] == before["delivered_at"]
     assert pending["delivery_session_id"] is None
@@ -432,8 +432,9 @@ def test_deleting_a_conversation_detaches_an_insight_already_answered_in_it(
     service.sync_proposals()
     session_id = store.create_session()
     store.add_turn(session_id, "user", "text", "en", "lunch again")
-    assert service.next_for_topic("lunch", session_id) is not None
-    assert service.resolve_conversational(session_id, "yes") is not None
+    delivered = service.next_for_topic("lunch", session_id)
+    assert delivered is not None
+    assert service.resolve(delivered["insight_id"], "confirmed", session_id=session_id) is not None
 
     assert client.delete(f"/api/sessions/{session_id}?mode={mode}").status_code == 200
 

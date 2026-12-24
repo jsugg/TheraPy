@@ -13,13 +13,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import random
 import re
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Literal, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 
 from therapy.dialogue.dispatch import (
     ProviderNotAdmitted,
@@ -27,6 +28,11 @@ from therapy.dialogue.dispatch import (
     admit_provider,
     background_reply_source,
     resolve_background_dispatch,
+)
+from therapy.knowledge.embeddings import (
+    EmbeddingBackend,
+    backend_for,
+    cosine_similarity,
 )
 from therapy.knowledge.schema import (
     EDGE_TYPES,
@@ -60,10 +66,22 @@ MAX_CANDIDATES = 100
 MAX_QUOTES_PER_CANDIDATE = 10
 MAX_EXTRACTION_ATTEMPTS = 3
 MAX_SPLIT_DEPTH = 2
+RESOLUTION_SHORTLIST_LIMIT = 5
+NON_REFLECTION_NODE_TYPES: frozenset[str] = frozenset({"identity_fact", "person", "boundary"})
 
 type RawCandidate = dict[str, object]
 type Extractor = Callable[[str, list[str]], Awaitable[list[RawCandidate]]]
 type Judger = Callable[[Literal["node", "edge"], Mapping[str, object]], Awaitable[bool]]
+type Resolver = Callable[[Sequence[Mapping[str, object]]], Awaitable[Mapping[int, Mapping[str, object]]]]
+type ResolutionOutcome = Literal[
+    "exact",
+    "merged",
+    "new",
+    "dropped_rejected",
+    "dropped_changed",
+    "embedder_unavailable",
+    "error",
+]
 type DistillationAttemptOutcome = Literal["success", "invalid", "retry", "error"]
 type CandidateDisposition = Literal["candidate", "promoted", "proposed", "deferred"]
 type DropReason = Literal[
@@ -203,6 +221,10 @@ class ValidatedNode(TypedDict):
     quotes: list[GraphQuote]
     aliases: list[dict[str, str]]
     never_initiate: bool
+    resolved_target_id: NotRequired[int]
+    resolved_target_statement: NotRequired[str]
+    opposite_target_ids: NotRequired[list[int]]
+    resolution_dropped: NotRequired[Literal["dropped_rejected", "dropped_changed"]]
 
 
 class ValidatedEdge(TypedDict):
@@ -245,6 +267,31 @@ Edge types: {edge_types}"""
 JUDGMENT_PROMPT = """Judge whether recurring evidence supports a distinctive,
 useful longitudinal self-knowledge proposal. Reject diagnosis, generic advice,
 one-off events, and claims not supported by counts. Reply only YES or NO."""
+
+RESOLUTION_PROMPT = """Compare each new candidate claim against its shortlisted existing claims
+of the same type. For each candidate index, return:
+- "matches": list of shortlisted ids that state the SAME enduring fact or pattern
+  (same subject, polarity, modality, and scope; if unsure, omit it).
+- "opposites": list of shortlisted ids that the new candidate directly CONTRADICTS
+  (same subject and scope, opposite polarity).
+Return ONLY a JSON array:
+[{"index": 0, "matches": [12], "opposites": []}]
+If nothing matches or contradicts for a candidate, return empty lists for it."""
+
+
+def _record_resolution(outcome: ResolutionOutcome) -> None:
+    from therapy.observability import telemetry
+
+    telemetry.record_metric(
+        "therapy_distillation_resolutions_total", 1, {"outcome": outcome}
+    )
+
+
+def _resolve_claims_enabled() -> bool:
+    raw = os.environ.get("THERAPY_DISTILL_RESOLVE_CLAIMS")
+    if raw is None:
+        return True
+    return raw.strip().casefold() not in {"0", "false", "off", "no"}
 
 
 @dataclass(slots=True)
@@ -831,7 +878,8 @@ async def judge_candidate(
 ) -> bool:
     """Default longitudinal judgment step after mechanical eligibility."""
     raw_quotes = claim.get("quotes")
-    quote_texts: list[str] = []
+    by_session: dict[str, list[str]] = {}
+    fallback_quotes: list[str] = []
     seen_turns: set[tuple[str, int]] = set()
     if isinstance(raw_quotes, list):
         for item in cast(list[object], raw_quotes):
@@ -839,17 +887,36 @@ async def judge_candidate(
                 quote = cast(dict[object, object], item)
                 text = quote.get("text")
                 if isinstance(text, str) and text.strip():
+                    sid = str(quote.get("session_id") or "")
                     turn_id = quote.get("turn_id")
                     if isinstance(turn_id, int):
-                        source = (str(quote.get("session_id")), turn_id)
+                        source = (sid, turn_id)
                         if source in seen_turns:
                             continue
                         seen_turns.add(source)
-                    quote_texts.append(text.strip()[:300])
+                    cleaned = text.strip()[:300]
+                    if sid:
+                        by_session.setdefault(sid, []).append(cleaned)
+                    else:
+                        fallback_quotes.append(cleaned)
             elif isinstance(item, str) and item.strip():
-                quote_texts.append(item.strip()[:300])
-            if len(quote_texts) >= 3:
-                break
+                fallback_quotes.append(item.strip()[:300])
+    # Sample at least one quote per contributing session before taking extras.
+    quote_texts: list[str] = []
+    max_judge_quotes = 6
+    session_queues = [list(items) for items in by_session.values()]
+    while session_queues and len(quote_texts) < max_judge_quotes:
+        next_round: list[list[str]] = []
+        for queue in session_queues:
+            if queue and len(quote_texts) < max_judge_quotes:
+                quote_texts.append(queue.pop(0))
+            if queue:
+                next_round.append(queue)
+        session_queues = next_round
+    for item in fallback_quotes:
+        if len(quote_texts) >= max_judge_quotes:
+            break
+        quote_texts.append(item)
     body = json.dumps(
         {
             "kind": claim_kind,
@@ -934,6 +1001,8 @@ async def graduate(
         model.observation_claims_with_evidence()
     ):
         claim_id = int(claim["id"])
+        if claim_kind == "node" and str(claim.get("type", "")) in NON_REFLECTION_NODE_TYPES:
+            continue
         if claim["status"] != "observation" or not model.is_eligible(claim):
             continue
         if not model.judgment_needed(claim_kind, claim_id):
@@ -1048,6 +1117,261 @@ async def _extract_sources(
     )
 
 
+def _parse_resolution_output(raw: str) -> dict[int, dict[str, list[int]]]:
+    text = raw.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) < 3 or lines[-1].strip() != "```":
+            return {}
+        text = "\n".join(lines[1:-1]).strip()
+    if text.startswith("{"):
+        text = _bare_objects(text)
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(parsed, list):
+        return {}
+    out: dict[int, dict[str, list[int]]] = {}
+    for entry in cast(list[object], parsed):
+        if not isinstance(entry, dict):
+            continue
+        raw_entry = cast(dict[object, object], entry)
+        idx = raw_entry.get("index")
+        if isinstance(idx, bool) or not isinstance(idx, int):
+            continue
+        matches: list[int] = []
+        raw_matches = raw_entry.get("matches", [])
+        if isinstance(raw_matches, list):
+            for item in cast(list[object], raw_matches):
+                if isinstance(item, int) and not isinstance(item, bool):
+                    matches.append(item)
+        opposites: list[int] = []
+        raw_opposites = raw_entry.get("opposites", [])
+        if isinstance(raw_opposites, list):
+            for item in cast(list[object], raw_opposites):
+                if isinstance(item, int) and not isinstance(item, bool):
+                    opposites.append(item)
+        out[idx] = {"matches": matches, "opposites": opposites}
+    return out
+
+
+async def _default_resolve_candidates(
+    items: Sequence[Mapping[str, object]],
+) -> dict[int, dict[str, list[int]]]:
+    body = json.dumps(list(items), ensure_ascii=False)
+    try:
+        raw = await complete(
+            RESOLUTION_PROMPT,
+            body,
+            max_tokens=600,
+            operation=InteractionOperation.DISTILL,
+            before_dispatch=_before_extraction.get(),
+        )
+    except (ProviderNotAdmitted, SessionLeaseRevokedError):
+        raise
+    except Exception:
+        _record_resolution("error")
+        return {}
+    return _parse_resolution_output(raw)
+
+
+def _shortlist_targets(
+    candidate_statement: str,
+    existing: Sequence[Mapping[str, object]],
+    *,
+    embedder: EmbeddingBackend | None,
+    data_dir: object,
+) -> list[dict[str, object]] | None:
+    if len(existing) <= RESOLUTION_SHORTLIST_LIMIT:
+        return [
+            {
+                "id": int(cast(int, row["id"])),
+                "statement": str(row["statement"]),
+                "status": str(row["status"]),
+                "first_seen": str(row["first_seen"]),
+            }
+            for row in existing
+        ]
+    from pathlib import Path
+
+    from therapy.inference.client import InferenceUnavailable
+
+    try:
+        backend = embedder or backend_for(data_dir if isinstance(data_dir, Path) else None)
+        texts = [candidate_statement, *(str(row["statement"]) for row in existing)]
+        vectors = backend.embed_documents(texts)
+    except (InferenceUnavailable, RuntimeError, OSError, ValueError):
+        return None
+    if len(vectors) != len(texts):
+        return None
+    cand_vec = vectors[0]
+    scored = sorted(
+        (
+            (cosine_similarity(cand_vec, vec), idx, row)
+            for idx, (row, vec) in enumerate(zip(existing, vectors[1:], strict=True))
+        ),
+        key=lambda item: (-item[0], item[1]),
+    )[:RESOLUTION_SHORTLIST_LIMIT]
+    return [
+        {
+            "id": int(cast(int, row["id"])),
+            "statement": str(row["statement"]),
+            "status": str(row["status"]),
+            "first_seen": str(row["first_seen"]),
+        }
+        for _, _, row in scored
+    ]
+
+
+def _quotes_support_target(
+    candidate: ValidatedNode,
+    target_statement: str,
+    user_turns: Sequence[Mapping[str, object]],
+) -> bool:
+    check_candidate: dict[str, object] = {
+        "statement": target_statement,
+        "never_initiate": candidate["never_initiate"],
+    }
+    turns_by_id = {
+        int(cast(int, turn["id"])): turn
+        for turn in user_turns
+        if isinstance(turn.get("id"), int) and not isinstance(turn.get("id"), bool)
+    }
+    for quote in candidate["quotes"]:
+        qtext = quote["text"]
+        qlang = str(quote.get("language", ""))
+        turn_id = quote.get("turn_id")
+        matched_turn = turns_by_id.get(turn_id) if isinstance(turn_id, int) else None
+        if matched_turn is not None:
+            full_text = str(matched_turn.get("text", ""))
+            if not _supports_statement(full_text, qtext, check_candidate, qlang):
+                return False
+            continue
+        supporting = [
+            turn
+            for turn in user_turns
+            if qtext in str(turn.get("text", ""))
+            and _supports_statement(str(turn.get("text", "")), qtext, check_candidate, qlang)
+        ]
+        if not supporting:
+            return False
+    return True
+
+
+async def _resolve_candidates(
+    model: UserModel,
+    candidates: list[ValidatedCandidate],
+    turns: Sequence[Mapping[str, object]],
+    *,
+    resolver: Resolver | None,
+    embedder: EmbeddingBackend | None,
+) -> list[ValidatedCandidate]:
+    model.revalidate_stale()
+    user_only = [turn for turn in turns if turn.get("role") == "user"]
+    existing_by_type: dict[str, list[dict[str, object]]] = {}
+    batch_items: list[dict[str, object]] = []
+    shortlist_maps: dict[int, dict[int, dict[str, object]]] = {}
+    for index, candidate in enumerate(candidates):
+        if candidate["kind"] != "node":
+            continue
+        node_type = candidate["type"]
+        if node_type not in existing_by_type:
+            existing_by_type[node_type] = model.resolution_candidates(node_type)
+        existing = existing_by_type[node_type]
+        cand_key = normalize_statement(candidate["statement"])
+        if any(str(row["statement_key"]) == cand_key for row in existing):
+            _record_resolution("exact")
+            continue
+        if model.candidate_blocked_for_resolution(
+            node_type, candidate["statement"], candidate["quotes"]
+        ):
+            candidate["resolution_dropped"] = "dropped_changed"
+            _record_resolution("dropped_changed")
+            continue
+        if not existing:
+            _record_resolution("new")
+            continue
+        shortlist = _shortlist_targets(
+            candidate["statement"],
+            existing,
+            embedder=embedder,
+            data_dir=model.data_dir,
+        )
+        if shortlist is None:
+            _record_resolution("embedder_unavailable")
+            continue
+        shortlist_maps[index] = {int(cast(int, row["id"])): row for row in shortlist}
+        batch_items.append(
+            {
+                "index": index,
+                "type": node_type,
+                "statement": candidate["statement"],
+                "shortlist": [
+                    {"id": row["id"], "statement": row["statement"]}
+                    for row in shortlist
+                ],
+            }
+        )
+    if not batch_items:
+        return candidates
+    resolve_fn = resolver or _default_resolve_candidates
+    try:
+        decisions = await resolve_fn(batch_items)
+    except (ProviderNotAdmitted, SessionLeaseRevokedError):
+        raise
+    except Exception:
+        _record_resolution("error")
+        return candidates
+
+    for item in batch_items:
+        idx = int(cast(int, item["index"]))
+        candidate = cast(ValidatedNode, candidates[idx])
+        allowed = shortlist_maps[idx]
+        decision = decisions.get(idx)
+        if not isinstance(decision, Mapping):
+            _record_resolution("new")
+            continue
+        raw_matches = decision.get("matches", [])
+        raw_opposites = decision.get("opposites", [])
+        matched_ids = [
+            mid
+            for mid in (
+                cast(Sequence[object], raw_matches)
+                if isinstance(raw_matches, Sequence) and not isinstance(raw_matches, str)
+                else ()
+            )
+            if isinstance(mid, int) and not isinstance(mid, bool) and mid in allowed
+        ]
+        opposite_ids = [
+            oid
+            for oid in (
+                cast(Sequence[object], raw_opposites)
+                if isinstance(raw_opposites, Sequence) and not isinstance(raw_opposites, str)
+                else ()
+            )
+            if isinstance(oid, int) and not isinstance(oid, bool) and oid in allowed
+        ]
+        if matched_ids:
+            if any(str(allowed[mid]["status"]) == "rejected" for mid in matched_ids):
+                candidate["resolution_dropped"] = "dropped_rejected"
+                _record_resolution("dropped_rejected")
+                continue
+            oldest_id = min(
+                matched_ids,
+                key=lambda mid: (str(allowed[mid]["first_seen"]), mid),
+            )
+            target_stmt = str(allowed[oldest_id]["statement"])
+            if _quotes_support_target(candidate, target_stmt, user_only):
+                candidate["resolved_target_id"] = oldest_id
+                candidate["resolved_target_statement"] = target_stmt
+                continue
+        if opposite_ids:
+            candidate["opposite_target_ids"] = opposite_ids
+        _record_resolution("new")
+    return candidates
+
+
 async def distill_session(
     model: UserModel,
     turns: Sequence[Mapping[str, object]],
@@ -1055,6 +1379,8 @@ async def distill_session(
     *,
     extractor: Extractor | None = None,
     judger: Judger | None = None,
+    resolver: Resolver | None = None,
+    embedder: EmbeddingBackend | None = None,
     extractor_version: str = EXTRACTOR_VERSION,
     lease_g: int | None = None,
 ) -> DistillResult:
@@ -1095,6 +1421,12 @@ async def distill_session(
                 judger=judger,
                 lease=lease,
             )
+            if proposed_nodes or proposed_edges:
+                from therapy.knowledge.insight import InsightService
+
+                insight_svc = InsightService(model)
+                insight_svc.sync_proposals()
+                insight_svc.ensure_reflection_payloads()
             model.mark_distillation_graduated(
                 session_id,
                 extractor_version=extractor_version,
@@ -1134,6 +1466,20 @@ async def distill_session(
                 verified, inbox_ids, failure = await _extract_sources(
                     extractor or extract_candidates, turns, pending, session_id
                 )
+                should_resolve = _resolve_claims_enabled() and (
+                    resolver is not None
+                    or extractor is None
+                    or extractor is extract_candidates
+                    or os.environ.get("THERAPY_DISTILL_RESOLVE_CLAIMS") is not None
+                )
+                if should_resolve and verified:
+                    verified = await _resolve_candidates(
+                        model,
+                        verified,
+                        turns,
+                        resolver=resolver,
+                        embedder=embedder,
+                    )
             finally:
                 _before_extraction.reset(token)
         if failure is not None and not inbox_ids:
@@ -1164,6 +1510,12 @@ async def distill_session(
                 judger=judger,
                 lease=lease,
             )
+            if proposed_nodes or proposed_edges:
+                from therapy.knowledge.insight import InsightService
+
+                insight_svc = InsightService(model)
+                insight_svc.sync_proposals()
+                insight_svc.ensure_reflection_payloads()
             model.mark_distillation_graduated(
                 session_id,
                 extractor_version=extractor_version,
