@@ -558,8 +558,10 @@ def test_the_client_and_the_server_agree_on_every_telemetry_event_name(
     )
 
 
+@pytest.mark.parametrize("script", ["app.js", "capture-v62/app.js"])
 def test_the_client_and_the_server_agree_on_every_telemetry_outcome(
     static_dir: Path,
+    script: str,
 ) -> None:
     """The same three-way agreement, for the label that actually broke.
 
@@ -589,9 +591,9 @@ def test_the_client_and_the_server_agree_on_every_telemetry_outcome(
         INSTRUMENT_INDEX["therapy_client_events_total"].attributes["outcome"]
     )
 
-    source = (static_dir / "app.js").read_text(encoding="utf-8")
+    source = (static_dir / script).read_text(encoding="utf-8")
     declaration = re.search(r"const OUTCOMES = new Set\(\[(.*?)\]\)", source, re.S)
-    assert declaration is not None, "app.js no longer declares an OUTCOMES set"
+    assert declaration is not None, f"{script} no longer declares an OUTCOMES set"
     client_outcomes = set(re.findall(r"\"([\w.]+)\"", declaration.group(1)))
 
     annotation = ClientTelemetryEvent.model_fields["outcome"].annotation
@@ -601,7 +603,7 @@ def test_the_client_and_the_server_agree_on_every_telemetry_outcome(
     )
 
     assert client_outcomes == manifest_outcomes, (
-        "the browser and the metrics manifest disagree on outcomes; "
+        f"{script} and the metrics manifest disagree on outcomes; "
         f"browser only: {sorted(client_outcomes - manifest_outcomes)}, "
         f"manifest only: {sorted(manifest_outcomes - client_outcomes)}"
     )

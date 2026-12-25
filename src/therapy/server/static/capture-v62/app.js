@@ -60,6 +60,8 @@ const telemetry = (() => {
     "success", "error", "timeout", "fallback", "recovered", "denied",
     "granted", "received", "shown", "clicked", "connected", "disconnected",
     "failed", "installed", "activated", "refreshed", "deactivated",
+    "auto_healed", "auto_heal_failed", "permission_default",
+    "permission_denied", "granted_no_sub", "foreign_key",
     "offline", "connecting", "degraded", "healthy",
     // A turn that never became a recording at all, which is not the same as one
     // that was recorded and could not be sent. Undeclared here for weeks while
@@ -10927,7 +10929,7 @@ function renderUpcoming(jobs) {
   root.appendChild(actions);
 }
 
-const { renderPushState, knownPushState, PUSH_STATE_KEYS } = MemorySurface.bindPushSettings(api);
+const { renderPushState, syncPushIfGranted, knownPushState, PUSH_STATE_KEYS } = MemorySurface.bindPushSettings(api);
 const { renderWaiting } = MemorySurface.bindCheckIns(api, reflectionActionHandlers());
 
 // Push lives at the top of check-ins; the menu row goes straight to it.
@@ -12419,6 +12421,7 @@ document.addEventListener("therapy:covered", () => {
 document.addEventListener("therapy:uncovered", () => {
   if (pc && voiceMicrophoneEnabled) void requestVoiceMicrophone();
   void loadConversationStyle();
+  void syncPushIfGranted();
   if (!conversationWaitsForUnlock) return;
   conversationWaitsForUnlock = false;
   if (peerConnectionId || connectionAttempt) return;
@@ -12427,6 +12430,7 @@ document.addEventListener("therapy:uncovered", () => {
   }
 });
 void loadConversationStyle();
+void syncPushIfGranted();
 
 /* The page's lifecycle has one listener, and it is this one.
  *

@@ -672,11 +672,46 @@
       device: ["pushStateUnavailable", "pushDeviceUnavailable"],
       preparing: ["pushPreparing", "pushPreparingDetail"],
     };
+    const PUSH_WANTED_PREF = "pushWanted";
     let state = "unknown";
     let prepared = null;
     let revision = 0;
     let saving = false;
+    let syncInFlight = null;
+    let renderInFlight = null;
+    let lastDiagnosticOutcome = null;
     button.disabled = true;
+
+    function pushWantedState() {
+      if (window.AccountPrefs?.get) return window.AccountPrefs.get(PUSH_WANTED_PREF);
+      try { return localStorage.getItem(PUSH_WANTED_PREF); } catch { return null; }
+    }
+
+    function setPushWanted(wanted) {
+      const value = wanted ? "1" : "0";
+      if (window.AccountPrefs?.set) {
+        window.AccountPrefs.set(PUSH_WANTED_PREF, value);
+        return;
+      }
+      try { localStorage.setItem(PUSH_WANTED_PREF, value); } catch { /* Storage unavailable. */ }
+    }
+
+    function reportPushLifecycle(outcome, { deduplicate = false } = {}) {
+      if (deduplicate && lastDiagnosticOutcome === outcome) return;
+      lastDiagnosticOutcome = outcome;
+      window.telemetry?.enqueue?.({ name: "push_lifecycle", outcome });
+    }
+
+    function reportMissingSubscription(foreign) {
+      if (Notification.permission === "denied") {
+        reportPushLifecycle("permission_denied", { deduplicate: true });
+      } else if (Notification.permission === "default") {
+        reportPushLifecycle("permission_default", { deduplicate: true });
+      } else if (Notification.permission === "granted") {
+        if (foreign) reportPushLifecycle("foreign_key", { deduplicate: true });
+        else if (pushWantedState() !== "0") reportPushLifecycle("granted_no_sub", { deduplicate: true });
+      }
+    }
 
     function browserProblem() {
       if (!("serviceWorker" in navigator) || !("PushManager" in window) || typeof Notification === "undefined") {
@@ -720,49 +755,198 @@
       if (!result.subscription_id) throw new Error();
     }
 
+    async function autoHeal(worker, applicationServerKey, foreign, current) {
+      let nextSubscription = null;
+      let remainingForeign = foreign;
+      try {
+        if (foreign) {
+          await foreign.unsubscribe();
+          remainingForeign = null;
+        }
+        if (revision !== current) return { status: "stale" };
+        nextSubscription = await worker.pushManager.subscribe({
+          userVisibleOnly: true, applicationServerKey,
+        });
+        if (revision !== current) return { status: "stale" };
+        await register(nextSubscription);
+        if (revision !== current) return { status: "stale" };
+        setPushWanted(true);
+        reportPushLifecycle("auto_healed");
+        lastDiagnosticOutcome = null;
+        return { status: "healed" };
+      } catch {
+        if (nextSubscription) await nextSubscription.unsubscribe().catch(() => {});
+        if (revision !== current) return { status: "stale" };
+        reportPushLifecycle("auto_heal_failed");
+        return { status: "failed", remainingForeign };
+      }
+    }
+
     async function renderPushState() {
       if (saving) return;
+      if (syncInFlight) {
+        try { await syncInFlight; } catch { /* handled inside sync */ }
+        if (saving) return;
+      }
       const current = ++revision;
       prepared = null;
       const problem = browserProblem();
-      if (problem) return paint(problem);
+      if (problem) {
+        if (problem === "blocked") reportPushLifecycle("permission_denied", { deduplicate: true });
+        return paint(problem);
+      }
       button.disabled = recheck.disabled = true;
-      try {
-        // Preflight before the tap. Mobile browsers require the permission prompt
-        // to run in the tap itself, before any network await.
-        const [key, registration] = await Promise.all([
-          api("/api/push/public-key", { cache: "no-store", signal: AbortSignal.timeout(6000) }),
-          navigator.serviceWorker.getRegistration?.(),
-        ]);
-        const applicationServerKey = urlBase64ToUint8Array(key.public_key);
-        if (applicationServerKey.length !== 65 || applicationServerKey[0] !== 4) throw new Error();
-        if (revision !== current) return;
-        async function prepare(worker) {
-          try {
-            if (!worker) worker = await window.AppUpdate.ensureRegistration();
-            const subscription = await worker.pushManager.getSubscription();
-            // One left by another account, or from before all data was deleted,
-            // only works with the key it was made for.
-            const madeFor = subscription?.options?.applicationServerKey;
-            const foreign = madeFor && new Uint8Array(madeFor).join() !== applicationServerKey.join();
-            // The server may have lost this device, and "On" promises it has not.
-            if (subscription && !foreign) await register(subscription);
-            if (revision !== current) return;
-            prepared = { registration: worker, applicationServerKey, foreign: foreign && subscription };
-            paint(browserProblem() || (subscription && !foreign ? "on" : "off"));
-          } catch {
-            if (revision === current) paint(browserProblem() || "device");
+      const run = (async () => {
+        try {
+          // Preflight before the tap. Mobile browsers require the permission prompt
+          // to run in the tap itself, before any network await.
+          const [key, registration] = await Promise.all([
+            api("/api/push/public-key", { cache: "no-store", signal: AbortSignal.timeout(6000) }),
+            navigator.serviceWorker.getRegistration?.(),
+          ]);
+          const applicationServerKey = urlBase64ToUint8Array(key.public_key);
+          if (applicationServerKey.length !== 65 || applicationServerKey[0] !== 4) throw new Error();
+          if (revision !== current) return;
+          async function prepare(worker) {
+            try {
+              if (!worker) worker = await window.AppUpdate.ensureRegistration();
+              const subscription = await worker.pushManager.getSubscription();
+              // One left by another account, or from before all data was deleted,
+              // only works with the key it was made for.
+              const madeFor = subscription?.options?.applicationServerKey;
+              const foreign = madeFor && new Uint8Array(madeFor).join() !== applicationServerKey.join();
+              // The server may have lost this device, and "On" promises it has not.
+              if (subscription && !foreign) {
+                await register(subscription);
+                if (revision !== current) return;
+                setPushWanted(true);
+                lastDiagnosticOutcome = null;
+                prepared = { registration: worker, applicationServerKey, foreign: null };
+                paint(browserProblem() || "on");
+                return;
+              }
+              if (revision !== current) return;
+              if (Notification.permission === "granted" && pushWantedState() === "1") {
+                const healed = await autoHeal(worker, applicationServerKey, foreign ? subscription : null, current);
+                if (healed.status === "stale" || revision !== current) return;
+                if (healed.status === "healed") {
+                  prepared = { registration: worker, applicationServerKey, foreign: null };
+                  paint(browserProblem() || "on");
+                  return;
+                }
+                prepared = { registration: worker, applicationServerKey, foreign: healed.remainingForeign };
+                paint(browserProblem() || "off");
+                return;
+              }
+              reportMissingSubscription(Boolean(foreign));
+              prepared = { registration: worker, applicationServerKey, foreign: foreign && subscription };
+              paint(browserProblem() || "off");
+            } catch {
+              if (revision === current) paint(browserProblem() || "device");
+            }
           }
+          if (registration?.pushManager && registration.active?.state === "activated") {
+            await prepare(registration);
+          } else {
+            // Don't hold up the check-in schedule while the app shell installs.
+            paint("preparing");
+            void prepare();
+          }
+        } catch {
+          if (revision === current) paint(browserProblem() || "server");
         }
-        if (registration?.pushManager && registration.active?.state === "activated") {
-          await prepare(registration);
-        } else {
-          // Don't hold up the check-in schedule while the app shell installs.
-          paint("preparing");
-          void prepare();
+      })();
+      renderInFlight = run;
+      try {
+        await run;
+      } finally {
+        if (renderInFlight === run) renderInFlight = null;
+      }
+    }
+
+    async function syncPushIfGranted() {
+      if (document.documentElement.classList.contains("therapy-covered")) return;
+      const gate = window.TherapyAccountGate;
+      if (gate?.accountReady && gate.accountId === undefined) {
+        try { await gate.accountReady; } catch { return; }
+        if (document.documentElement.classList.contains("therapy-covered")) return;
+      }
+      const wanted = pushWantedState();
+      if (wanted === "0") return;
+      const problem = browserProblem();
+      if (problem) {
+        if (wanted === "1" && problem === "blocked") {
+          reportPushLifecycle("permission_denied", { deduplicate: true });
         }
-      } catch {
-        if (revision === current) paint(browserProblem() || "server");
+        return;
+      }
+      if (Notification.permission === "default") {
+        if (wanted === "1") reportPushLifecycle("permission_default", { deduplicate: true });
+        return;
+      }
+      if (Notification.permission !== "granted") return;
+      if (saving || state === "preparing") return;
+      if (renderInFlight) return renderInFlight;
+      if (syncInFlight) return syncInFlight;
+
+      const current = ++revision;
+      const run = (async () => {
+        try {
+          const existingRegistration = await navigator.serviceWorker.getRegistration?.();
+          if (revision !== current) return;
+          if (wanted !== "1") {
+            // Existing users who enabled push before pushWanted existed already hold
+            // an active subscription. Observe and backfill pushWanted without calling
+            // subscribe() or fetching /api/push/public-key when no subscription exists.
+            if (!existingRegistration?.pushManager || existingRegistration.active?.state !== "activated") return;
+            const existingSub = await existingRegistration.pushManager.getSubscription();
+            if (!existingSub || revision !== current) return;
+          }
+          const key = await api("/api/push/public-key", {
+            cache: "no-store",
+            signal: AbortSignal.timeout(6000),
+          });
+          const applicationServerKey = urlBase64ToUint8Array(key.public_key);
+          if (applicationServerKey.length !== 65 || applicationServerKey[0] !== 4) return;
+          if (revision !== current) return;
+          let worker = existingRegistration;
+          if (!worker?.pushManager || worker.active?.state !== "activated") {
+            if (!window.AppUpdate?.ensureRegistration) return;
+            worker = await window.AppUpdate.ensureRegistration();
+          }
+          if (revision !== current || !worker?.pushManager) return;
+          const subscription = await worker.pushManager.getSubscription();
+          if (revision !== current) return;
+          const madeFor = subscription?.options?.applicationServerKey;
+          const foreign = madeFor && new Uint8Array(madeFor).join() !== applicationServerKey.join();
+          if (subscription && !foreign) {
+            await register(subscription);
+            if (revision !== current) return;
+            setPushWanted(true);
+            lastDiagnosticOutcome = null;
+            prepared = { registration: worker, applicationServerKey, foreign: null };
+            paint(browserProblem() || "on");
+            return;
+          }
+          if (Notification.permission !== "granted" || pushWantedState() !== "1") return;
+          const healed = await autoHeal(worker, applicationServerKey, foreign ? subscription : null, current);
+          if (healed.status === "stale" || revision !== current) return;
+          if (healed.status === "healed") {
+            prepared = { registration: worker, applicationServerKey, foreign: null };
+            paint(browserProblem() || "on");
+          } else {
+            prepared = { registration: worker, applicationServerKey, foreign: healed.remainingForeign };
+            paint(browserProblem() || "off");
+          }
+        } catch {
+          // Background sync is silent: never break UI or show an error toast.
+        }
+      })();
+      syncInFlight = run;
+      try {
+        return await run;
+      } finally {
+        if (syncInFlight === run) syncInFlight = null;
       }
     }
 
@@ -777,12 +961,19 @@
         const permission = Notification.permission === "granted"
           ? "granted" : await Notification.requestPermission();
         if (current !== revision) return;
-        if (permission !== "granted") return paint(permission === "denied" ? "blocked" : "off");
+        if (permission !== "granted") {
+          reportPushLifecycle(permission === "denied" ? "permission_denied" : "permission_default", { deduplicate: true });
+          return paint(permission === "denied" ? "blocked" : "off");
+        }
         if (foreign) await foreign.unsubscribe();
         subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey });
         if (current !== revision) return;
         await register(subscription);
-        if (current === revision) paint("on");
+        if (current === revision) {
+          setPushWanted(true);
+          lastDiagnosticOutcome = null;
+          paint("on");
+        }
       } catch {
         if (current !== revision) return;
         // A browser-only subscription would otherwise look registered after reopen.
@@ -802,6 +993,9 @@
       ++revision;
       prepared = null;
       state = "unknown";
+      lastDiagnosticOutcome = null;
+      syncInFlight = null;
+      renderInFlight = null;
       button.disabled = true;
     });
 
@@ -826,6 +1020,7 @@
           });
           await subscription.unsubscribe();
         }
+        setPushWanted(false);
       } catch (error) {
         console.error("[push turn off failed]", error);
         Toast.show({ message: I18n.t("requestFailed"), duration: 6000, noticeKey: "request-failed" });
@@ -835,7 +1030,9 @@
       }
     });
 
-    return { renderPushState, knownPushState: () => browserProblem() || state, PUSH_STATE_KEYS };
+    return {
+      renderPushState, syncPushIfGranted, knownPushState: () => browserProblem() || state, PUSH_STATE_KEYS,
+    };
   }
 
   function init() {

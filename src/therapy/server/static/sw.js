@@ -572,9 +572,85 @@ self.addEventListener("notificationclick", (event) => {
   })());
 });
 
+function urlBase64ToUint8Array(value) {
+  if (typeof value !== "string" || !value) throw new Error("missing public key");
+  const padding = "=".repeat((4 - value.length % 4) % 4);
+  const raw = atob((value + padding).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from([...raw], (character) => character.charCodeAt(0));
+}
+
+async function endpointSubscriptionId(endpoint) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(endpoint));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function deleteSubscriptionByEndpoint(endpoint) {
+  if (typeof endpoint !== "string" || !endpoint) return;
+  try {
+    const id = await endpointSubscriptionId(endpoint);
+    await fetch(`/api/push/subscriptions/${id}`, {
+      method: "DELETE",
+      credentials: "same-origin",
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+  } catch {
+    // Best-effort cleanup of the retired endpoint; ignore 404 or offline errors.
+  }
+}
+
+async function handlePushSubscriptionChange(event) {
+  const oldEndpoint = typeof event.oldSubscription?.endpoint === "string"
+    ? event.oldSubscription.endpoint : null;
+  let newEndpoint = null;
+  let outcome = "deactivated";
+  try {
+    let subscription = event.newSubscription || null;
+    if (!subscription) {
+      if (!self.registration?.pushManager?.subscribe) {
+        throw new Error("pushManager unavailable");
+      }
+      const keyResponse = await fetch("/api/push/public-key", {
+        cache: "no-store",
+        credentials: "same-origin",
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+      if (!keyResponse.ok) throw new Error("public key unavailable");
+      const keyBody = await keyResponse.json();
+      const applicationServerKey = urlBase64ToUint8Array(keyBody?.public_key);
+      if (applicationServerKey.length !== 65 || applicationServerKey[0] !== 4) {
+        throw new Error("invalid public key");
+      }
+      subscription = await self.registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey,
+      });
+    }
+    const serialized = subscription?.toJSON?.();
+    const endpoint = serialized?.endpoint || subscription?.endpoint;
+    const p256dh = serialized?.keys?.p256dh;
+    const auth = serialized?.keys?.auth;
+    if (!endpoint || !p256dh || !auth) throw new Error("incomplete push subscription");
+    const response = await fetch("/api/push/subscriptions", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ endpoint, p256dh, auth }),
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+    if (!response.ok) throw new Error("push registration refused");
+    const body = await response.json().catch(() => null);
+    if (!body?.subscription_id) throw new Error("missing subscription id");
+    newEndpoint = endpoint;
+    outcome = "refreshed";
+  } catch {
+    outcome = "deactivated";
+  }
+  if (oldEndpoint && oldEndpoint !== newEndpoint) {
+    await deleteSubscriptionByEndpoint(oldEndpoint);
+  }
+  await postTelemetry({ name: "push_lifecycle", outcome }).catch(() => {});
+}
+
 self.addEventListener("pushsubscriptionchange", (event) => {
-  const outcome = event.newSubscription ? "refreshed" : "deactivated";
-  waitUntilWithTelemetry(event, postTelemetry({
-    name: "push_lifecycle", outcome,
-  }));
+  waitUntilWithTelemetry(event, handlePushSubscriptionChange(event));
 });
