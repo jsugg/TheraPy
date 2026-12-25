@@ -15,7 +15,7 @@ SCENARIO_INTRO = re.compile(
     r"imagine isso|imagina esto|hagamos un juego de rol)[.!:]?", re.I,
 )
 _PAST = re.compile(
-    r"\b(?:used to|formerly|previously|in the past|antes|antigamente|anteriormente|"
+    r"\b(?:used to|formerly|previously|in the past|antes(?!\s+(?:de|del|da|do|das|dos)\b)|antigamente|anteriormente|"
     r"costumava|sol[ií]a|gustaba|gostava)\b", re.I,
 )
 _POSSIBLE = re.compile(
