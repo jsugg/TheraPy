@@ -1149,12 +1149,19 @@ def test_selected_backend_delivers_pcm_or_reports_reason(
           const scenario = SCENARIO;
           const Native = window.Worker;
           window.__firstCapturePcm = [];
+          window.__workerFirstPcm = new WeakMap();
           window.Worker = class extends Native {
             constructor(...args) {
               super(...args);
               if (!String(args[0]).includes('mic-capture-worker.js')) return;
+              const seen = [];
+              window.__workerFirstPcm.set(this, seen);
               this.addEventListener('message', ({data}) => {
-                if (data.effect?.type === 'native-first-pcm') __firstCapturePcm.push(data.effect);
+                const effect = data.effect;
+                if (effect?.type === 'native-first-pcm') __firstCapturePcm.push(effect);
+                if (effect?.type === 'native-first-pcm' || effect?.type === 'render-first-pcm') {
+                  seen.push(effect);
+                }
               });
             }
           };
@@ -1200,9 +1207,27 @@ def test_selected_backend_delivers_pcm_or_reports_reason(
           resumeAudioCaptureGraph();
         }""")
     expected_kind = "mstp" if producer == "native-marked" else "worklet"
+    expected_first_pcm = (
+        "native-first-pcm" if expected_kind == "mstp" else "render-first-pcm"
+    )
     app.page.wait_for_function(
         "(kind) => captureGraph?.kind === kind && captureGraph.source && captureGraph.ledger.renderNode",
         arg=expected_kind,
+        timeout=_WAIT_MS,
+    )
+    # Wait for the active graph's own worker to emit its first valid PCM before pressing;
+    # otherwise a press during fallback can hand over as incomplete with no live wire turn.
+    app.page.wait_for_function(
+        """([kind, firstPcmType]) => {
+          if (captureGraph?.kind !== kind || !captureGraph.source) return false;
+          const seen = window.__workerFirstPcm.get(captureGraph.worker);
+          return Boolean(
+            seen?.some(
+              (effect) => effect.type === firstPcmType && effect.source === captureGraph.source.id,
+            )
+          );
+        }""",
+        arg=[expected_kind, expected_first_pcm],
         timeout=_WAIT_MS,
     )
     if scenario == "late-attach":
@@ -1214,7 +1239,22 @@ def test_selected_backend_delivers_pcm_or_reports_reason(
     _play(app, 8_000, 2_000)
     _release(app)
     _wait_for_phase(app, "end")
-    (pcm,) = _turns(app).values()
+    turns = _turns(app)
+    assert len(turns) == 1, {
+        "scenario": scenario,
+        "producer": producer,
+        "turn_count": len(turns),
+        "turn_ids": list(turns),
+        "turn_order": _turn_order(app),
+        "turn_state": app.turn,
+        "kept": app.page.evaluate(
+            "() => (window.__rampMic?.kept ?? []).map(({id, disposition, reason, pcm}) => ({id, disposition, reason, samples: pcm.length}))"
+        ),
+        "effects": app.page.evaluate(
+            "() => window.__captureLedger.workers.map((worker) => worker.effects)"
+        ),
+    }
+    (pcm,) = turns.values()
     assert min(pcm) < -2_000, pcm[:20]
     if producer == "native-marked":
         markers = app.page.evaluate("() => __firstCapturePcm")

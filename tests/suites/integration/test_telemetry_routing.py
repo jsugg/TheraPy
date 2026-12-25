@@ -5,10 +5,15 @@ denylisted/content keys; restricted spans pass intact; shutdown/flush stay
 bounded and never raise.
 """
 
+import json
+import logging
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from tests.utils.type_contracts import MetricCall
+from therapy.observability.logging import BROAD_LOGGER_NAME, BroadJsonFormatter
 from therapy.observability.telemetry import PlaneRoutingSpanProcessor, state
 
 
@@ -130,6 +135,113 @@ def test_an_unknown_scope_never_reaches_the_label_as_itself(
         name for name, _, _ in metric_calls if name.endswith("attribute_drops_total")
     ] == []
     assert "private-canary" not in repr(metric_calls)
+
+
+@pytest.mark.parametrize(
+    "vendor_scope",
+    [
+        "opentelemetry.instrumentation.fastapi",
+        "opentelemetry.instrumentation.asgi",
+        "opentelemetry.instrumentation.httpx",
+    ],
+)
+def test_vendor_broad_scope_scrubs_and_counts_without_warning_log(
+    vendor_scope: str,
+    metric_calls: list[MetricCall],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Vendor HTTP instrumentation always emits denylisted semconv attributes.
+
+    Stripping them on the broad plane is the guard rail working as designed:
+    the attributes must still be scrubbed and counted by metric, without
+    flooding production logs with WARNING lines on every request.
+    """
+    broad, restricted = RecordingProcessor(), RecordingProcessor()
+    router = PlaneRoutingSpanProcessor(broad=broad, restricted=restricted)
+    before = state().dropped_forbidden_keys
+    with caplog.at_level(logging.DEBUG, logger=BROAD_LOGGER_NAME):
+        router.on_end(
+            _span(
+                vendor_scope,
+                {
+                    "http.route": "/api/sessions/{session_id}",
+                    "url.path": "/api/sessions/abc-123",
+                    "user_agent.original": "Mozilla/5.0",
+                    "client.address": "203.0.113.10",
+                    "client.port": 54321,
+                },
+            )
+        )
+    assert restricted.ended == []
+    assert len(broad.ended) == 1
+    assert dict(broad.ended[0].attributes) == {
+        "http.route": "/api/sessions/{session_id}"
+    }
+    assert state().dropped_forbidden_keys == before + 4
+    drops = [
+        (value, attrs)
+        for name, value, attrs in metric_calls
+        if name == "therapy_broad_span_attribute_drops_total"
+    ]
+    assert drops == [
+        (4, {"reason": "forbidden_attribute", "scope": vendor_scope})
+    ]
+    dropped_logs = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None)
+        == "telemetry.broad_attribute_dropped"
+    ]
+    assert dropped_logs == []
+
+
+def test_first_party_broad_scope_scrubs_counts_and_emits_warning_log(
+    metric_calls: list[MetricCall],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A denylisted attribute on an owned broad scope still warns at WARNING."""
+    broad, restricted = RecordingProcessor(), RecordingProcessor()
+    router = PlaneRoutingSpanProcessor(broad=broad, restricted=restricted)
+    before = state().dropped_forbidden_keys
+    with caplog.at_level(logging.DEBUG, logger=BROAD_LOGGER_NAME):
+        router.on_end(
+            _span(
+                "therapy.broad",
+                {
+                    "component": "server",
+                    "url.path": "/api/sessions/abc-123",
+                    "client.address": "203.0.113.10",
+                },
+            )
+        )
+    assert restricted.ended == []
+    assert len(broad.ended) == 1
+    assert dict(broad.ended[0].attributes) == {"component": "server"}
+    assert state().dropped_forbidden_keys == before + 2
+    drops = [
+        (value, attrs)
+        for name, value, attrs in metric_calls
+        if name == "therapy_broad_span_attribute_drops_total"
+    ]
+    assert drops == [
+        (2, {"reason": "forbidden_attribute", "scope": "therapy.broad"})
+    ]
+    dropped_logs = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None)
+        == "telemetry.broad_attribute_dropped"
+    ]
+    assert len(dropped_logs) == 1
+    record = dropped_logs[0]
+    assert record.levelno == logging.WARNING
+    formatted = json.loads(BroadJsonFormatter().format(record))
+    assert formatted["event.name"] == "telemetry.broad_attribute_dropped"
+    assert formatted["severity"] == "WARNING"
+    assert formatted["component"] == "telemetry"
+    assert formatted["operation"] == "routing"
+    assert formatted["outcome"] == "rejected"
+    assert formatted["count"] == 2
 
 
 def test_shutdown_and_flush_are_bounded() -> None:

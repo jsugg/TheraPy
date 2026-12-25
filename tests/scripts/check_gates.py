@@ -80,6 +80,10 @@ _TELEMETRY_EVENTS = {
     # timings, and above all none of the audio or the words. It says that a
     # message did not arrive, never what was in it.
     "audio_turn_undelivered",
+    # Lifecycle transitions of the client audio-capture graph: failed or
+    # recovered. Name and closed outcome only — no device identity, no
+    # timings, no turn id, and no audio or content.
+    "audio_capture_graph",
     # How long the owner waited for the first audio of a reply, measured by the
     # peer that actually did the waiting. Carries `duration_ms`, bounded to
     # 600_000 by the schema, and an outcome. A duration is not content: it says
