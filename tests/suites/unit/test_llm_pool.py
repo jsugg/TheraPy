@@ -164,6 +164,24 @@ def test_anthropic_400_credit_balance_classified_as_402_denial() -> None:
     assert denial.status == 402
     assert "credit balance" not in str(denial).casefold()
 
+    workspace_limit = httpx.Response(
+        400,
+        json={
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": (
+                    "You have reached your specified workspace API usage limits. "
+                    "You will regain access on 2027-01-01 at 00:00 UTC."
+                ),
+            },
+        },
+    )
+    ws_denial = denial_from_response(workspace_limit)
+    assert ws_denial is not None
+    assert ws_denial.status == 402
+    assert "usage limits" not in str(ws_denial).casefold()
+
     ordinary_400 = httpx.Response(
         400,
         json={"type": "error", "error": {"type": "invalid_request_error", "message": "max_tokens must be positive"}},

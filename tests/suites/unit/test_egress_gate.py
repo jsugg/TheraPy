@@ -3465,6 +3465,10 @@ def test_round3_deadline_does_not_interrupt_http_stream_aclose_underway(
         return stream_policy_reply(lambda: [{"role": "user", "content": "Hi"}], route)
 
     async def run() -> list[EgressEvent]:
+        # Pre-warm lazy httpx/anyio/httpcore imports before arming the 250 ms deadline
+        # so cold-shard module loading does not expire before the mock stream opens.
+        async with httpx.AsyncClient(verify=False):
+            pass
         gate_deadline = asyncio.get_running_loop().time() + 0.25
         deadline_box.append(gate_deadline)
         try:

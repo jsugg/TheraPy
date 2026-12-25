@@ -402,6 +402,7 @@ def _retry_after(value: str | None) -> float | None:
 _CREDIT_BALANCE_PHRASES = (
     "credit balance is too low",
     "reached your specified api usage limits",
+    "reached your specified workspace api usage limits",
 )
 
 
