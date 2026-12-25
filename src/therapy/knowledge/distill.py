@@ -40,6 +40,7 @@ from therapy.knowledge.schema import (
     NODE_TYPES,
     canonical_edge_type,
     canonical_node_type,
+    compatible_resolution_types,
     normalize_statement,
 )
 from therapy.knowledge.user_model import (
@@ -65,12 +66,12 @@ from therapy.memory.summarizer import (
 from therapy.observability import clock
 from therapy.observability.model import InteractionOperation
 
-EXTRACTOR_VERSION = "phase4-distill-v3"
+EXTRACTOR_VERSION = "phase4-distill-v4"
 MAX_CANDIDATES = 100
 MAX_QUOTES_PER_CANDIDATE = 10
 MAX_EXTRACTION_ATTEMPTS = 3
 MAX_SPLIT_DEPTH = 2
-RESOLUTION_SHORTLIST_LIMIT = 5
+RESOLUTION_SHORTLIST_LIMIT = 8
 NON_REFLECTION_NODE_TYPES: frozenset[str] = frozenset({"identity_fact", "person", "boundary"})
 
 type RawCandidate = dict[str, object]
@@ -311,10 +312,12 @@ the claim's timestamps (first_seen, last_seen, quote_dates) to separate genuine
 recurring themes from transient one-off bursts. Reject diagnosis, generic advice,
 one-off events, and claims not supported by counts. Reply only YES or NO."""
 
-RESOLUTION_PROMPT = """Compare each new candidate claim against its shortlisted existing claims
-of the same type. For each candidate index, return:
-- "matches": list of shortlisted ids that state the SAME enduring fact or pattern
-  (same subject, polarity, modality, and scope; if unsure, omit it).
+RESOLUTION_PROMPT = """Compare each new candidate claim against its shortlisted existing claims.
+Shortlisted experiential claims may carry a different compatible label (preference,
+thread, pattern, goal, or value) for the same underlying theme — match by meaning,
+not label. For each candidate index, return:
+- "matches": list of shortlisted ids that state the SAME underlying theme, fact, or pattern
+  (same subject, polarity, modality, and core meaning; if unsure, omit it).
 - "opposites": list of shortlisted ids that the new candidate directly CONTRADICTS
   (same subject and scope, opposite polarity).
 Return ONLY a JSON array:
@@ -1406,6 +1409,7 @@ def _shortlist_targets(
         return [
             {
                 "id": int(cast(int, row["id"])),
+                "type": str(row["type"]),
                 "statement": str(row["statement"]),
                 "status": str(row["status"]),
                 "first_seen": str(row["first_seen"]),
@@ -1435,6 +1439,7 @@ def _shortlist_targets(
     return [
         {
             "id": int(cast(int, row["id"])),
+            "type": str(row["type"]),
             "statement": str(row["statement"]),
             "status": str(row["status"]),
             "first_seen": str(row["first_seen"]),
@@ -1488,32 +1493,47 @@ async def _resolve_candidates(
 ) -> list[ValidatedCandidate]:
     model.revalidate_stale()
     user_only = [turn for turn in turns if turn.get("role") == "user"]
-    existing_by_type: dict[str, list[dict[str, object]]] = {}
+    existing_by_group: dict[tuple[str, ...], list[dict[str, object]]] = {}
     batch_items: list[dict[str, object]] = []
     shortlist_maps: dict[int, dict[int, dict[str, object]]] = {}
+
+    def _is_rejected_row(row: Mapping[str, object]) -> bool:
+        row_status = str(row["status"])
+        return row_status == "rejected" or (
+            row_status == "needs_revalidation"
+            and model.node_had_status(int(cast(int, row["id"])), "rejected")
+        )
+
     for index, candidate in enumerate(candidates):
         if candidate["kind"] != "node":
             continue
         node_type = candidate["type"]
-        if node_type not in existing_by_type:
-            existing_by_type[node_type] = model.resolution_candidates(node_type)
-        existing = existing_by_type[node_type]
+        group_key = compatible_resolution_types(node_type)
+        if group_key not in existing_by_group:
+            existing_by_group[group_key] = model.resolution_candidates(node_type)
+        existing = existing_by_group[group_key]
         cand_key = normalize_statement(candidate["statement"])
-        exact_row = next(
-            (row for row in existing if str(row["statement_key"]) == cand_key),
-            None,
-        )
-        if exact_row is not None:
-            exact_status = str(exact_row["status"])
-            if exact_status == "rejected" or (
-                exact_status == "needs_revalidation"
-                and model.node_had_status(int(cast(int, exact_row["id"])), "rejected")
-            ):
+        exact_rows = [row for row in existing if str(row["statement_key"]) == cand_key]
+        if exact_rows:
+            if any(_is_rejected_row(row) for row in exact_rows):
                 candidate["resolution_dropped"] = "dropped_rejected"
                 _record_resolution("dropped_rejected")
                 continue
-            _record_resolution("exact")
-            continue
+            exact_row = exact_rows[0]
+            if str(exact_row["type"]) == node_type:
+                _record_resolution("exact")
+                continue
+            if model.candidate_blocked_for_resolution(
+                node_type, candidate["statement"], candidate["quotes"]
+            ):
+                candidate["resolution_dropped"] = "dropped_changed"
+                _record_resolution("dropped_changed")
+                continue
+            target_stmt = str(exact_row["statement"])
+            if _quotes_support_target(candidate, target_stmt, user_only):
+                candidate["resolved_target_id"] = int(cast(int, exact_row["id"]))
+                candidate["resolved_target_statement"] = target_stmt
+                continue
         if model.candidate_blocked_for_resolution(
             node_type, candidate["statement"], candidate["quotes"]
         ):
@@ -1539,7 +1559,11 @@ async def _resolve_candidates(
                 "type": node_type,
                 "statement": candidate["statement"],
                 "shortlist": [
-                    {"id": row["id"], "statement": row["statement"]}
+                    {
+                        "id": row["id"],
+                        "type": row["type"],
+                        "statement": row["statement"],
+                    }
                     for row in shortlist
                 ],
             }
@@ -1589,18 +1613,22 @@ async def _resolve_candidates(
             if isinstance(oid, int) and not isinstance(oid, bool) and oid in allowed
         ]
         if matched_ids:
-            if any(str(allowed[mid]["status"]) == "rejected" for mid in matched_ids):
+            if any(_is_rejected_row(allowed[mid]) for mid in matched_ids):
                 candidate["resolution_dropped"] = "dropped_rejected"
                 _record_resolution("dropped_rejected")
                 continue
-            oldest_id = min(
+            resolved = False
+            for mid in sorted(
                 matched_ids,
-                key=lambda mid: (str(allowed[mid]["first_seen"]), mid),
-            )
-            target_stmt = str(allowed[oldest_id]["statement"])
-            if _quotes_support_target(candidate, target_stmt, user_only):
-                candidate["resolved_target_id"] = oldest_id
-                candidate["resolved_target_statement"] = target_stmt
+                key=lambda item_id: (str(allowed[item_id]["first_seen"]), item_id),
+            ):
+                target_stmt = str(allowed[mid]["statement"])
+                if _quotes_support_target(candidate, target_stmt, user_only):
+                    candidate["resolved_target_id"] = mid
+                    candidate["resolved_target_statement"] = target_stmt
+                    resolved = True
+                    break
+            if resolved:
                 continue
         if opposite_ids:
             candidate["opposite_target_ids"] = opposite_ids
