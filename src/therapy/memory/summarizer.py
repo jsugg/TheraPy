@@ -491,7 +491,7 @@ async def _complete_anthropic(
 ) -> str:
     from anthropic import DEFAULT_TIMEOUT, APIError, APITimeoutError, AsyncAnthropic
 
-    from therapy.dialogue.llm_transport import denial_from_response
+    from therapy.dialogue.llm_transport import denial_from_exception
     from therapy.dialogue.policy_completion import (
         ProviderRequestFailed,
         anthropic_messages_endpoint,
@@ -534,8 +534,7 @@ async def _complete_anthropic(
                     )
                     break
                 except APIError as exc:
-                    response = getattr(exc, "response", None)
-                    denial = denial_from_response(response) if isinstance(response, httpx.Response) else None
+                    denial = denial_from_exception(exc)
                     if denial is None:
                         raise
                 delay = denial.retry_after_s

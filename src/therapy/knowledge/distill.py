@@ -29,6 +29,7 @@ from therapy.dialogue.dispatch import (
     background_reply_source,
     resolve_background_dispatch,
 )
+from therapy.extensions import InferenceRouteUnavailable, ProviderQuotaOrAuthError
 from therapy.knowledge.embeddings import (
     EmbeddingBackend,
     backend_for,
@@ -1214,7 +1215,12 @@ async def _default_resolve_candidates(
             operation=InteractionOperation.DISTILL,
             before_dispatch=_before_extraction.get(),
         )
-    except (ProviderNotAdmitted, SessionLeaseRevokedError):
+    except (
+        ProviderNotAdmitted,
+        SessionLeaseRevokedError,
+        ProviderQuotaOrAuthError,
+        InferenceRouteUnavailable,
+    ):
         raise
     except Exception:
         _record_resolution("error")
@@ -1364,7 +1370,12 @@ async def _resolve_candidates(
     resolve_fn = resolver or _default_resolve_candidates
     try:
         decisions = await resolve_fn(batch_items)
-    except (ProviderNotAdmitted, SessionLeaseRevokedError):
+    except (
+        ProviderNotAdmitted,
+        SessionLeaseRevokedError,
+        ProviderQuotaOrAuthError,
+        InferenceRouteUnavailable,
+    ):
         raise
     except Exception:
         _record_resolution("error")
@@ -1572,7 +1583,14 @@ async def distill_session(
     except Exception as error:
         _record_run("error", idempotent=False)
         _record_duration("error", started)
-        if run_id is not None and not isinstance(error, SessionLeaseRevokedError):
+        if run_id is not None and not isinstance(
+            error,
+            (
+                SessionLeaseRevokedError,
+                ProviderQuotaOrAuthError,
+                InferenceRouteUnavailable,
+            ),
+        ):
             model.fail_distillation_run(run_id, error)
         raise
     result = DistillResult(
