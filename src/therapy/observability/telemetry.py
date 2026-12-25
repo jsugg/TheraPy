@@ -1233,6 +1233,21 @@ def shutdown(timeout_millis: int = 5000) -> None:
         executor.shutdown(wait=False)
 
 
+#: Vendor auto-instrumentation scopes on the broad plane. Their spans always
+#: arrive carrying HTTP semconv attributes (`url.path`, `user_agent.original`,
+#: `client.address`, `client.port`) that the denylist deliberately scrubs;
+#: stripping them is the guard rail working as designed (still counted by
+#: `therapy_broad_span_attribute_drops_total{scope=...}`), not an owned
+#: instrumentation defect that warrants a WARNING log line on every request.
+_VENDOR_BROAD_SCOPES: frozenset[str] = frozenset(
+    {
+        "opentelemetry.instrumentation.fastapi",
+        "opentelemetry.instrumentation.asgi",
+        "opentelemetry.instrumentation.httpx",
+    }
+)
+
+
 class PlaneRoutingSpanProcessor:
     """Default-deny scope router.
 
@@ -1297,15 +1312,16 @@ class PlaneRoutingSpanProcessor:
                             "scope": scope_name or "unknown",
                         },
                     )
-                    emit_event(
-                        "telemetry.broad_attribute_dropped",
-                        severity=logging.WARNING,
-                        component="telemetry",
-                        operation="routing",
-                        outcome="rejected",
-                        count=dropped_count,
-                        rate_limited=True,
-                    )
+                    if scope_name not in _VENDOR_BROAD_SCOPES:
+                        emit_event(
+                            "telemetry.broad_attribute_dropped",
+                            severity=logging.WARNING,
+                            component="telemetry",
+                            operation="routing",
+                            outcome="rejected",
+                            count=dropped_count,
+                            rate_limited=True,
+                        )
                 # EVERY broad span goes out as a strict envelope (audit
                 # C-01): denylisted attributes gone, span events (exception
                 # message/stack carriers) dropped, status description

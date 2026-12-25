@@ -301,9 +301,18 @@
     return id === "profile" ? openProfile() : openCelebration();
   }
 
+  function icon(href) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", "icon");
+    svg.setAttribute("aria-hidden", "true");
+    const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+    use.setAttribute("href", href);
+    svg.append(use);
+    return svg;
+  }
+
   function openProfile() {
-    const close = element("button", { type: "button", class: "icon-button owner-close", "aria-label": I18n.t("close") });
-    close.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>';
+    const close = element("button", { type: "button", class: "icon-button owner-close", "aria-label": I18n.t("close") }, [icon("#i-x")]);
     close.addEventListener("click", () => dialog.close());
     const head = element("header", { class: "owner-head" }, [
       element("h2", { id: "profile-title", i18n: "profile" }), close,
