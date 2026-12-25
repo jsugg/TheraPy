@@ -173,6 +173,12 @@ class RecallTrace:
 
 
 PROPOSED_INSIGHT_SEMANTIC_THRESHOLD = 0.80
+PROPOSED_INSIGHT_SEMANTIC_MARGIN = 0.04
+_SEMANTIC_BASELINE_ANCHORS: tuple[str, ...] = (
+    "What is the capital of France?",
+    "How do I calculate the area of a rectangle?",
+    "What is the boiling point of water in Celsius?",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,6 +277,7 @@ class ContextAssembler:
         self.insights = insight_service or InsightService(model)
         self.research = research or ResearchKB(model.data_dir, embedder=self.embedder)
         self._db_path = open_database_path(model.data_dir)
+        self._semantic_anchor_cache: tuple[EmbeddingBackend, list[np.ndarray]] | None = None
         #: Whether a local model answers, set by whoever resolves the route. Recall never does.
         self.local_model = os.environ.get("THERAPY_LLM") == "ollama" and all(
             policy.resolve_llm is None for policy in extensions.worker_policies()
@@ -1685,15 +1692,40 @@ class ContextAssembler:
             node_vecs = self._vectors(
                 "node", [(str(node["id"]), node["statement"]) for node in proposed_nodes]
             )
+            anchor_vecs: list[np.ndarray] = []
+            cached = self._semantic_anchor_cache
+            if cached is not None and cached[0] is self.embedder:
+                anchor_vecs = cached[1]
+            else:
+                try:
+                    anchor_vecs = self.embedder.embed_documents(
+                        list(_SEMANTIC_BASELINE_ANCHORS)
+                    )
+                    self._semantic_anchor_cache = (self.embedder, anchor_vecs)
+                except Exception:
+                    anchor_vecs = []
             for node in proposed_nodes:
                 vec = node_vecs.get(str(node["id"]))
                 if (
-                    vec is not None
-                    and vec.size == query.size
-                    and not bool(np.allclose(vec, vec[0]))
-                    and cosine_similarity(query, vec) >= threshold
+                    vec is None
+                    or vec.size != query.size
+                    or bool(np.allclose(vec, vec[0]))
                 ):
-                    matched.add(("node", node["id"]))
+                    continue
+                sim = cosine_similarity(query, vec)
+                if sim < threshold:
+                    continue
+                if anchor_vecs:
+                    valid_anchors = [
+                        a for a in anchor_vecs if a.size == vec.size
+                    ]
+                    if valid_anchors:
+                        baseline = sum(
+                            cosine_similarity(a, vec) for a in valid_anchors
+                        ) / len(valid_anchors)
+                        if sim - baseline < PROPOSED_INSIGHT_SEMANTIC_MARGIN:
+                            continue
+                matched.add(("node", node["id"]))
         return matched
 
     def _graph_context(
