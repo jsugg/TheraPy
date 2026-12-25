@@ -252,3 +252,43 @@ def test_distill_replay_cli_dry_run_preserves_dates_and_stops_on_quota(
     assert q_report["stopped_reason"] == "ProviderQuotaOrAuthError"
     assert q_report["processed"] == []
     assert q_report["eligible_count"] == 1
+
+
+def test_distill_replay_loads_worker_policy_extensions_only_for_live_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from therapy import extensions
+
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path))
+    store = MemoryStore(tmp_path)
+    ts = datetime.now(UTC).isoformat()
+    with store._connect() as db, db:  # pyright: ignore[reportPrivateUsage]
+        db.execute(
+            "INSERT INTO sessions (id, started_at, ended_at, persona) VALUES ('s-ext', ?, ?, 'luna')",
+            (ts, ts),
+        )
+    store.add_turn("s-ext", "user", "text", "en", "I enjoy quiet mornings.")
+
+    loads: list[bool] = []
+
+    def fake_load() -> tuple[extensions.WorkerPolicy, ...]:
+        loads.append(True)
+        return ()
+
+    monkeypatch.setattr(extensions, "worker_policies", lambda: ())
+    monkeypatch.setattr(extensions, "load_worker_policy_extensions", fake_load)
+
+    # Dry-run never loads worker policy extensions.
+    dry = memory_cli.run_distill_replay(tmp_path, days=30, dry_run=True)
+    assert dry["eligible_count"] == 1
+    assert loads == []
+
+    # Live run with default LLM stages loads worker policy extensions so Care routing activates.
+    async def empty_extract(_t: str, _o: list[str]) -> list[distill.RawCandidate]:
+        return []
+
+    live = memory_cli.run_distill_replay(
+        tmp_path, days=30, dry_run=False, extractor=empty_extract
+    )
+    assert live["processed"] == ["s-ext"]
+    assert loads == [True]
