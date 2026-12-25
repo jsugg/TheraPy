@@ -40,6 +40,7 @@ from therapy.knowledge.schema import (
     TOMBSTONE_KEY_FILE,
     canonical_edge_type,
     canonical_node_type,
+    compatible_resolution_types,
     edge_base_tombstone_signature,
     load_or_create_tombstone_key,
     migrate_database,
@@ -4127,17 +4128,18 @@ class UserModel:
         return row is not None
 
     def resolution_candidates(self, node_type: str) -> list[dict[str, object]]:
-        """Return non-superseded nodes of `node_type` for candidate-to-claim resolution."""
-        canonical = canonical_node_type(node_type)
+        """Return non-superseded nodes compatible with `node_type` for claim resolution."""
+        allowed_types = compatible_resolution_types(node_type)
+        placeholders = ", ".join("?" for _ in allowed_types)
         with self._connect() as connection:
             rows = connection.execute(
-                """
+                f"""
                 SELECT id, type, statement, statement_key, status, first_seen
                 FROM nodes
-                WHERE type = ? AND status != 'superseded'
+                WHERE type IN ({placeholders}) AND status != 'superseded'
                 ORDER BY first_seen ASC, id ASC
                 """,
-                (canonical,),
+                allowed_types,
             ).fetchall()
         return [
             {
@@ -4155,12 +4157,16 @@ class UserModel:
         self, node_type: str, statement: str, quotes: Sequence[GraphQuote]
     ) -> bool:
         """Return whether tombstone or never_store rules block a candidate before resolution."""
-        canonical = canonical_node_type(node_type)
+        allowed_types = compatible_resolution_types(node_type)
         with self._connect() as connection:
             if self._is_never_store_tx(connection, statement, quotes):
                 return True
-            signature = self._node_signature(canonical, statement)
-            return self._is_tombstoned(connection, "node", signature)
+            return any(
+                self._is_tombstoned(
+                    connection, "node", self._node_signature(compatible_type, statement)
+                )
+                for compatible_type in allowed_types
+            )
 
     def _merge_resolved_node_tx(
         self,
@@ -4182,8 +4188,14 @@ class UserModel:
         if self._is_never_store_tx(connection, candidate_statement, quotes):
             _record_suppression("node")
             return None, "dropped_changed"
-        if self._is_tombstoned(
-            connection, "node", self._node_signature(candidate_type, candidate_statement)
+        allowed_types = compatible_resolution_types(candidate_type)
+        if any(
+            self._is_tombstoned(
+                connection,
+                "node",
+                self._node_signature(compatible_type, candidate_statement),
+            )
+            for compatible_type in allowed_types
         ):
             return None, "dropped_changed"
         row = connection.execute("SELECT * FROM nodes WHERE id = ?", (target_id,)).fetchone()
@@ -4194,7 +4206,7 @@ class UserModel:
             return None, "dropped_rejected"
         if (
             status == "superseded"
-            or str(row["type"]) != candidate_type
+            or str(row["type"]) not in allowed_types
             or (expected_statement and str(row["statement"]) != expected_statement)
         ):
             return None, "dropped_changed"

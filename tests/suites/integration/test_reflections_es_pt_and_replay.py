@@ -292,3 +292,181 @@ def test_distill_replay_loads_worker_policy_extensions_only_for_live_runs(
     )
     assert live["processed"] == ["s-ext"]
     assert loads == [True]
+
+
+def test_select_distinct_quotes_prefers_richest_quote_per_session_and_llm_writer_uses_900_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.knowledge import reflection_writer as rw
+
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    evidence = [
+        {
+            "id": "e-rich",
+            "quote_text": "Y extraño un fin de semana solo, descansando, sin hacer nada más que descansar y tocar guitarra.",
+            "language": "es",
+            "observed_at": (now - timedelta(hours=18, minutes=1)).isoformat(),
+            "source_session_id": "s1",
+            "source_state": "active",
+        },
+        {
+            "id": "e-vague",
+            "quote_text": "Lo he estado intentando y voy a continuar intentando.",
+            "language": "es",
+            "observed_at": (now - timedelta(hours=18)).isoformat(),
+            "source_session_id": "s1",
+            "source_state": "active",
+        },
+        {
+            "id": "e-s2",
+            "quote_text": "I miss a little me time, playing the guitar, doing nothing.",
+            "language": "en",
+            "observed_at": (now - timedelta(hours=1)).isoformat(),
+            "source_session_id": "s2",
+            "source_state": "active",
+        },
+    ]
+    payload = build_deterministic_reflection(
+        claim_kind="node",
+        claim_id=24,
+        node_type="preference",
+        evidence=evidence,
+        language="en",
+        persona="luna",
+    )
+    assert payload is not None
+    # Top 2 per-session picks must be e-s2 (newest session) and e-rich (richest quote in s1, ahead of e-vague).
+    chosen_ids = [q["evidence_id"] for q in payload["quotes"][:2]]
+    assert chosen_ids == ["e-s2", "e-rich"]
+
+    seen_tokens: list[object] = []
+
+    async def fake_complete(_system: str, _body: str, **kwargs: object) -> str:
+        seen_tokens.append(kwargs.get("max_tokens"))
+        return json.dumps(
+            {
+                "segments": [
+                    {"kind": "time", "observed_at": evidence[2]["observed_at"]},
+                    {"kind": "text", "text": " you said "},
+                    {
+                        "kind": "quote",
+                        "evidence_id": "e-s2",
+                        "text": evidence[2]["quote_text"],
+                        "language": "en",
+                    },
+                ],
+                "opening_question": "What would a quiet stretch with your guitar look like right now?",
+            }
+        )
+
+    async def always_ok(_payload: ReflectionPayload, _rendered: str) -> bool:
+        return True
+
+    monkeypatch.setattr(rw, "complete", fake_complete)
+    written = asyncio.run(
+        rw.write_reflection_with_llm(
+            claim_kind="node",
+            claim_id=24,
+            node_type="preference",
+            evidence=evidence,
+            language="en",
+            persona="luna",
+            verifier=always_ok,
+        )
+    )
+    assert written is not None
+    assert seen_tokens == [900]
+
+
+def test_cross_lingual_and_active_quote_reflection_adjacency_respects_privacy(
+    tmp_path: Path,
+) -> None:
+    import numpy as np
+
+    from therapy.knowledge.context import ContextAssembler
+    from therapy.knowledge.embeddings import EmbeddingMetadata
+    from therapy.knowledge.insight import InsightService, deferred_insight_delivery
+
+    class _RestStubEmbedder:
+        @property
+        def metadata(self) -> EmbeddingMetadata:
+            return EmbeddingMetadata("rest-stub", "v1", 4)
+
+        @staticmethod
+        def _vec(text: str) -> np.ndarray:
+            low = text.casefold()
+            if any(w in low for w in ("rest", "weekend", "alone", "desconectar", "descans", "sozinho", "tranquilo")):
+                v = np.asarray([0.95, 0.05, 0.0, 0.0], dtype=np.float32)
+                return v / np.linalg.norm(v)
+            if any(w in low for w in ("car", "oil", "weather", "rain", "supermercado")):
+                v = np.asarray([0.0, 0.0, 0.95, 0.05], dtype=np.float32)
+                return v / np.linalg.norm(v)
+            # Constant placeholder vector for greetings/unknowns.
+            return np.asarray([0.5, 0.5, 0.5, 0.5], dtype=np.float32)
+
+        def embed_documents(self, texts: list[str]) -> list[np.ndarray]:
+            return [self._vec(t) for t in texts]
+
+        def embed_query(self, text: str) -> np.ndarray:
+            return self._vec(text)
+
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+    embedder = _RestStubEmbedder()
+    svc = InsightService(model)
+
+    node_id: int | None = None
+    for sid, lang, quote in (
+        ("s1", "es", "Ah, extraño descansar, estar solo, dormir y pasar un fin de semana tranquilo."),
+        ("s2", "es", "Y extraño un fin de semana solo, descansando y tocando guitarra."),
+        ("s3", "en", "I miss a little me time, playing the guitar, doing nothing."),
+    ):
+        with store._connect() as db, db:  # pyright: ignore[reportPrivateUsage]
+            db.execute("INSERT OR IGNORE INTO sessions (id, started_at, ended_at) VALUES (?, '2026-12-24T12:00:00+00:00', '2026-12-24T12:05:00+00:00')", (sid,))
+        tid = store.add_turn(sid, "user", "text", lang, quote)
+        node_id = model.upsert_node(
+            "preference",
+            "The user misses resting, being alone, and having a quiet weekend.",
+            source="conversation",
+            quotes=[{"text": quote, "language": lang, "session_id": sid, "turn_id": tid}],
+            session_id=sid,
+        )
+    assert node_id is not None
+    assert model.propose(node_id) is True
+    # Only sync_proposals() — note_payload_json is still NULL (item["quotes"] == [])!
+    assert svc.sync_proposals() == 1
+
+    # 1. Even with note_payload_json NULL, Spanish lexical quote overlap matches directly in next_for_topic!
+    active_sid = store.create_session(persona="luna")
+    with deferred_insight_delivery(store.transcript_generation()):
+        direct_es = svc.next_for_topic("Extraño tener un fin de semana solo descansando.", active_sid)
+    assert direct_es is not None
+    assert direct_es["claim_id"] == node_id
+
+    # 2. Through ContextAssembler: cross-lingual ES/PT and paraphrased EN match semantically,
+    #    while greetings and unrelated messages stay None!
+    ctx_asm = ContextAssembler(model, store, embedder=embedder, insight_service=svc)
+    for msg in (
+        "Necesito desconectar un rato y estar solo.",
+        "Preciso de um fim de semana tranquilo sozinho.",
+        "I'm finally getting some rest today.",
+    ):
+        with deferred_insight_delivery(store.transcript_generation()):
+            ctx = ctx_asm.assemble(msg, active_sid)
+        assert ctx["insight"] is not None, f"expected reflection for {msg!r}"
+        assert ctx["insight"]["claim_id"] == node_id
+
+    for non_msg in (
+        "Hey, Luna. Good morning.",
+        "My car needs an oil change.",
+        "Fuimos al supermercado.",
+    ):
+        with deferred_insight_delivery(store.transcript_generation()):
+            ctx = ctx_asm.assemble(non_msg, active_sid)
+        assert ctx["insight"] is None, f"unexpected reflection for {non_msg!r}"
+
+    # 3. Privacy guard: never_initiate=True must NOT surface via semantic similarity alone!
+    model.edit_node(node_id, never_initiate=True)
+    with deferred_insight_delivery(store.transcript_generation()):
+        private_ctx = ctx_asm.assemble("Necesito desconectar un rato.", active_sid)
+    assert private_ctx["insight"] is None

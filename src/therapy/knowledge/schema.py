@@ -49,6 +49,15 @@ NODE_TYPES: tuple[str, ...] = (
     "boundary",
 )
 
+# Fluid experiential node types that a stateless extractor can legitimately
+# label interchangeably across sessions (e.g. missing solo rest as a
+# 'preference' in one session and a 'thread' in another). Entity and hard
+# structural types (person, identity_fact, boundary, strength, strategy,
+# thought_record) stay strictly same-type during claim resolution.
+EXPERIENTIAL_NODE_TYPES: frozenset[str] = frozenset(
+    {"preference", "thread", "pattern", "goal", "value"}
+)
+
 EDGE_TYPES: tuple[str, ...] = (
     "involves",
     "triggers",
@@ -257,6 +266,14 @@ def canonical_node_type(value: str) -> str:
     if mapped not in NODE_TYPES:
         raise ValueError(f"Unknown node type: {value!r}")
     return mapped
+
+
+def compatible_resolution_types(node_type: str) -> tuple[str, ...]:
+    """Return canonical node types eligible to resolve onto one another."""
+    canonical = canonical_node_type(node_type)
+    if canonical in EXPERIENTIAL_NODE_TYPES:
+        return tuple(t for t in NODE_TYPES if t in EXPERIENTIAL_NODE_TYPES)
+    return (canonical,)
 
 
 def canonical_edge_type(value: str) -> str:

@@ -194,6 +194,7 @@ def run_distill_replay(
     from therapy.dialogue.dispatch import background_reply_source
     from therapy.extensions import InferenceRouteUnavailable, ProviderQuotaOrAuthError
     from therapy.knowledge import distill as knowledge_distill
+    from therapy.knowledge.embeddings import EmbeddingBackend, InferenceEmbeddingBackend
     from therapy.knowledge.user_model import UserModel, boundary_matches
     from therapy.memory.store import MemoryStore
 
@@ -215,6 +216,15 @@ def run_distill_replay(
         and not extensions.worker_policies()
     ):
         extensions.load_worker_policy_extensions()
+
+    replay_embedder: EmbeddingBackend | None = None
+    if (
+        os.environ.get("THERAPY_TEST_MODE") != "1"
+        and not os.environ.get("THERAPY_INFERENCE_SOCKET")
+    ):
+        sock = data_dir / "inference.sock"
+        if sock.is_socket():
+            replay_embedder = InferenceEmbeddingBackend(str(sock))
 
     store = MemoryStore(data_dir)
     model = UserModel(data_dir)
@@ -252,6 +262,7 @@ def run_distill_replay(
                         extractor=cast(knowledge_distill.Extractor | None, extractor),
                         judger=cast(knowledge_distill.Judger | None, judger),
                         resolver=cast(knowledge_distill.Resolver | None, resolver),
+                        embedder=replay_embedder,
                         extractor_version=version,
                         preserve_observed_at=True,
                     )

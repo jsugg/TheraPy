@@ -540,3 +540,266 @@ def test_polarity_gate_rejects_opposite_polarity_merge(
     assert target is not None
     assert target["n_auditable_sessions"] == 1
 
+
+def test_cross_type_experiential_resolution_merges_graduates_and_queues_insight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Experiential claims labeled preference/thread/goal across 3 sessions merge onto the oldest node and graduate."""
+    from therapy.knowledge.insight import InsightService
+
+    monkeypatch.setenv("THERAPY_DISTILL_RESOLVE_CLAIMS", "1")
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+
+    sessions_data = [
+        (
+            "s1",
+            "preference",
+            "Ah, extraño descansar, estar solo, dormir y pasar un fin de semana tranquilo.",
+            "The user misses and wants unstructured rest time: a weekend resting and playing guitar.",
+        ),
+        (
+            "s2",
+            "thread",
+            "extraño un fin de semana solo, descansando, sin hacer nada más que descansar y tocar guitarra",
+            "The user misses having a weekend alone, just resting and playing guitar.",
+        ),
+        (
+            "s3",
+            "goal",
+            "But yeah, I mi- I miss a little me time, playing the guitar, doing... Nothing.",
+            "The user wants me time for himself to rest and play guitar.",
+        ),
+    ]
+
+    seen_shortlists: list[list[dict[str, object]]] = []
+
+    async def confirm_cross_type(
+        items: Sequence[Mapping[str, object]],
+    ) -> dict[int, dict[str, object]]:
+        decisions: dict[int, dict[str, object]] = {}
+        for item in items:
+            idx = _as_int(item["index"])
+            shortlist = item["shortlist"]
+            assert isinstance(shortlist, list)
+            seen_shortlists.append(cast(list[dict[str, object]], shortlist))
+            if shortlist:
+                decisions[idx] = {
+                    "matches": [_as_int(cast(dict[str, object], shortlist[0])["id"])],
+                    "opposites": [],
+                }
+        return decisions
+
+    async def always_yes(_kind: Literal["node", "edge"], _claim: Mapping[str, object]) -> bool:
+        return True
+
+    proposed_all: list[int] = []
+    for offset, (sid, node_type, text, stmt) in enumerate(sessions_data):
+        turns = _make_session(store, sid, [text], day_offset=offset)
+
+        async def extractor(
+            _transcript: str,
+            _obs: list[str],
+            nt: str = node_type,
+            s: str = stmt,
+            q: str = text,
+        ) -> list[RawCandidate]:
+            return [{"kind": "node", "type": nt, "statement": s, "quotes": [{"text": q}]}]
+
+        res = asyncio.run(
+            distill_session(
+                model,
+                turns,
+                sid,
+                extractor=extractor,
+                judger=always_yes,
+                resolver=confirm_cross_type,
+            )
+        )
+        proposed_all.extend(res.proposed_nodes)
+
+    # Resolver received existing preference node (with its type label) when s2/s3 emitted thread/goal.
+    assert len(seen_shortlists) == 2
+    assert all(entry.get("type") == "preference" for sl in seen_shortlists for entry in sl)
+
+    nodes = model.nodes(include_evidence=True)
+    assert len(nodes) == 1
+    node = nodes[0]
+    assert node["type"] == "preference"
+    assert node["status"] == "proposed"
+    assert node["n_auditable_occurrences"] == 3
+    assert node["n_auditable_sessions"] == 3
+    assert proposed_all == [node["id"]]
+
+    insights = InsightService(model).list()
+    assert len(insights) == 1
+    assert insights[0]["claim_id"] == node["id"]
+    assert insights[0]["state"] == "queued"
+
+
+def test_non_experiential_types_stay_strictly_isolated_in_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Entity and hard structural types never enter experiential shortlists or merge cross-type."""
+    monkeypatch.setenv("THERAPY_DISTILL_RESOLVE_CLAIMS", "1")
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+
+    t1 = _make_session(
+        store,
+        "s1",
+        [
+            "Juliana brought breakfast in bed.",
+            "My guitar is in my apartment.",
+            "Deep breathing helps me calm down.",
+            "I stay calm under pressure.",
+        ],
+    )
+    person_id = model.upsert_node(
+        "person",
+        "The user has a close person named Juliana.",
+        source="conversation",
+        quotes=[{"text": "Juliana brought breakfast in bed.", "session_id": "s1", "language": "en", "turn_id": _as_int(t1[0]["id"])}],
+        session_id="s1",
+    )
+    fact_id = model.upsert_node(
+        "identity_fact",
+        "The user keeps his guitar in his apartment.",
+        source="conversation",
+        quotes=[{"text": "My guitar is in my apartment.", "session_id": "s1", "language": "en", "turn_id": _as_int(t1[1]["id"])}],
+        session_id="s1",
+    )
+    strategy_id = model.upsert_node(
+        "strategy",
+        "Deep breathing helps the user calm down.",
+        source="conversation",
+        quotes=[{"text": "Deep breathing helps me calm down.", "session_id": "s1", "language": "en", "turn_id": _as_int(t1[2]["id"])}],
+        session_id="s1",
+    )
+    strength_id = model.upsert_node(
+        "strength",
+        "The user stays calm under pressure.",
+        source="conversation",
+        quotes=[{"text": "I stay calm under pressure.", "session_id": "s1", "language": "en", "turn_id": _as_int(t1[3]["id"])}],
+        session_id="s1",
+    )
+    assert all(x is not None for x in (person_id, fact_id, strategy_id, strength_id))
+
+    # None of person/identity_fact/strategy/strength may appear in experiential shortlists.
+    assert model.resolution_candidates("thread") == []
+    assert model.resolution_candidates("preference") == []
+    assert [r["id"] for r in model.resolution_candidates("person")] == [person_id]
+    assert [r["id"] for r in model.resolution_candidates("identity_fact")] == [fact_id]
+    assert [r["id"] for r in model.resolution_candidates("strategy")] == [strategy_id]
+    assert [r["id"] for r in model.resolution_candidates("strength")] == [strength_id]
+
+    # Fail-closed guard inside _merge_resolved_node_tx rejects incompatible cross-type merge.
+    assert fact_id is not None
+    with model._connect() as conn, conn:  # pyright: ignore[reportPrivateUsage]
+        merged_id, outcome = model._merge_resolved_node_tx(  # pyright: ignore[reportPrivateUsage]
+            conn,
+            target_id=fact_id,
+            expected_statement="The user keeps his guitar in his apartment.",
+            candidate_type="thread",
+            candidate_statement="The user misses having his guitar nearby.",
+            quotes=[{"text": "My guitar is in my apartment.", "session_id": "s2", "language": "en"}],
+            session_id="s2",
+            never_initiate=False,
+            extractor_version="phase4-distill-v4",
+            evidence_key="test:incompatible",
+            appended=False,
+        )
+    assert merged_id is None
+    assert outcome == "dropped_changed"
+
+
+def test_cross_type_exact_match_merges_and_respects_rejection_and_tombstone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("THERAPY_DISTILL_RESOLVE_CLAIMS", "1")
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+
+    # 1. Cross-type exact match merges onto existing preference node instead of creating a thread duplicate.
+    t1 = _make_session(store, "s1", ["I miss quiet weekends alone."], day_offset=0)
+    pref_id = model.upsert_node(
+        "preference",
+        "The user misses quiet weekends alone.",
+        source="conversation",
+        quotes=[{"text": "I miss quiet weekends alone.", "session_id": "s1", "language": "en", "turn_id": _as_int(t1[0]["id"])}],
+        session_id="s1",
+    )
+    assert pref_id is not None
+
+    t2 = _make_session(store, "s2", ["I still miss quiet weekends alone."], day_offset=1)
+
+    async def extract_thread(_t: str, _o: list[str]) -> list[RawCandidate]:
+        return [
+            {
+                "kind": "node",
+                "type": "thread",
+                "statement": "The user misses quiet weekends alone.",
+                "quotes": [{"text": "I still miss quiet weekends alone."}],
+            }
+        ]
+
+    res = asyncio.run(distill_session(model, t2, "s2", extractor=extract_thread))
+    assert res.promoted_nodes == [pref_id]
+    assert len(model.nodes(include_evidence=False)) == 1
+    merged = model.get_node(pref_id)
+    assert merged is not None
+    assert merged["type"] == "preference"
+    assert merged["n_auditable_sessions"] == 2
+
+    # 2. Rejected cross-type exact match drops the candidate without reviving or duplicating.
+    with model._connect() as db, db:  # pyright: ignore[reportPrivateUsage]
+        db.execute("UPDATE nodes SET status = 'rejected' WHERE id = ?", (pref_id,))
+    t3 = _make_session(store, "s3", ["I miss quiet weekends alone again."], day_offset=2)
+
+    async def extract_pattern(_t: str, _o: list[str]) -> list[RawCandidate]:
+        return [
+            {
+                "kind": "node",
+                "type": "pattern",
+                "statement": "The user misses quiet weekends alone.",
+                "quotes": [{"text": "I miss quiet weekends alone again."}],
+            }
+        ]
+
+    res_rej = asyncio.run(distill_session(model, t3, "s3", extractor=extract_pattern))
+    assert res_rej.promoted_nodes == []
+    assert len(model.nodes(include_evidence=False)) == 1
+
+    # 3. Tombstoning (deleting) a preference blocks resurrecting exact statement under thread.
+    t4 = _make_session(store, "s4", ["I love late night silence."], day_offset=3)
+    del_id = model.upsert_node(
+        "preference",
+        "The user loves late night silence.",
+        source="conversation",
+        quotes=[{"text": "I love late night silence.", "session_id": "s4", "language": "en", "turn_id": _as_int(t4[0]["id"])}],
+        session_id="s4",
+    )
+    assert del_id is not None
+    assert model.delete_node(del_id) is True
+
+    t5 = _make_session(store, "s5", ["I really love late night silence."], day_offset=4)
+
+    async def extract_tombstoned_as_thread(_t: str, _o: list[str]) -> list[RawCandidate]:
+        return [
+            {
+                "kind": "node",
+                "type": "thread",
+                "statement": "The user loves late night silence.",
+                "quotes": [{"text": "I really love late night silence."}],
+            }
+        ]
+
+    res_del = asyncio.run(
+        distill_session(model, t5, "s5", extractor=extract_tombstoned_as_thread)
+    )
+    assert res_del.promoted_nodes == []
+    assert all(
+        n["statement"] != "The user loves late night silence."
+        for n in model.nodes(include_evidence=False)
+    )
+

@@ -2532,10 +2532,31 @@ class InsightService:
                 dst["statement"], node_private=bool(dst["never_initiate"])
             )
 
+        def _active_evidence_quotes(item: InsightRecord) -> list[str]:
+            stored = [q for q in (item.get("quotes") or ()) if q.strip()]
+            if stored:
+                return stored
+            with self._connect() as connection:
+                rows = connection.execute(
+                    """
+                    SELECT quote_text FROM claim_evidence
+                    WHERE claim_kind = ? AND claim_id = ?
+                      AND source_state = 'active' AND quote_text IS NOT NULL
+                      AND TRIM(quote_text) != ''
+                    ORDER BY observed_at DESC, id DESC
+                    """,
+                    (item["claim_kind"], item["claim_id"]),
+                ).fetchall()
+            return [
+                str(r["quote_text"])
+                for r in rows
+                if _text_allowed(str(r["quote_text"]))
+            ]
+
         def _is_adjacent(item: InsightRecord) -> bool:
             if cue.matches(item["statement_snapshot"]):
                 return True
-            if any(cue.matches(q) for q in item.get("quotes") or ()):
+            if any(cue.matches(q) for q in _active_evidence_quotes(item)):
                 return True
             if adjacent_claim_ids is None:
                 return False
