@@ -1,8 +1,8 @@
 """Focus mode is the immersive, voice-first view: tap the portrait and the
 companion fills the screen, its presence foregrounded, everything else out of
-the way. Voice and barge-in behave exactly as in the base view — it only
-enlarges the companion — so it is a separate overlay laid over the untouched
-base layout, not a reflow of it.
+the way. Voice and barge-in behave exactly as with hands-free in the base view,
+and it is a separate overlay laid over the untouched base layout, not a reflow
+of it.
 
 It had an end-to-end test that opens and closes it and an integration test that
 its markup is present, but nothing in the dom lane and no screenshot: the one

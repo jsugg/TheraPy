@@ -82,6 +82,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     micOff: false, // local mic mute — client-owned, wins over server presence
     micMode: "push",
     focusReturn: null, // element to restore focus to when focus mode closes
+    handsFreeBeforeFocus: false,
     schemeQuery: null,
     playbackAudio: null,
     playbackSelection: null,
@@ -486,7 +487,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     // arriving, not that we stopped sending it.
     if (state.micOff) return "mic-off";
     if (state.serverDriven && state.serverPresence) return state.serverPresence;
-    return state.conversation;
+    // Before the server's first word on it, "speaking" is a guess from a sound element that plays silence too.
+    return state.conversation === "speaking" ? "listening" : state.conversation;
   }
 
   function render() {
@@ -629,6 +631,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   function renderMicrophoneState() {
     renderMicrophoneNotice();
     renderTurn();
+    mirrorFocusPresence(state.presence);
   }
 
   function microphoneStarting() {
@@ -648,8 +651,10 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     const retry = byId("microphone-retry");
     if (!notice || !text || !retry) return;
     const problem = microphoneProblem();
-    if (!problem && document.activeElement === retry) byId("mic")?.focus();
+    if (!problem && document.activeElement === retry) byId(isFocusOpen() ? "focus-exit" : "mic")?.focus();
     notice.classList.toggle("sr-only", !problem);
+    const hint = byId("focus-hint");
+    if (hint) hint.hidden = Boolean(problem);
     // A press on the mic is the retry of one that was not ready; a permission is given elsewhere.
     retry.hidden = !problem || problem === "not-ready";
     const busy = Boolean(state.microphoneRetry?.busy);
@@ -670,6 +675,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       line.textContent = bannerCopy(key);
       return line;
     }));
+    if (problem && isFocusOpen()) byId("focus-mode").scrollTop = byId("focus-mode").scrollHeight;
   }
 
   function setupMicrophoneNotice() {
@@ -702,8 +708,10 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     window.clearTimeout(late);
     if (state.microphoneRetry !== attempt) return;
     state.microphoneRetry = null;
-    if (reopened) api.setMicrophoneNotice(null, problem);
-    else {
+    if (reopened) {
+      api.setMicrophoneNotice(null, problem);
+      listenInFocus();
+    } else {
       if (state.microphoneNotice === "starting") state.microphoneNotice = problem;
       state.microphoneShown = null; // it failed again, which is news
     }
@@ -732,9 +740,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   }
 
   // ---- Fullscreen focus mode (phase C) ---------------------------------
-  // An immersive, voice-first view entered by tapping the portrait. Voice and
-  // barge-in behave exactly as in the base view (speak to interrupt);
-  // this only enlarges the companion and foregrounds its presence. It is a
+  // An immersive, hands-free view entered by tapping the portrait. Voice and
+  // barge-in behave exactly as with hands-free in the base view. It is a
   // separate overlay, not a reflow of the header, so the base layout — and
   // every id the WebRTC path and E2E depend on — is left untouched. All hooks
   // no-op if the overlay markup is absent.
@@ -754,12 +761,15 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     document.addEventListener("keydown", (event) => {
       if (!isFocusOpen() || document.querySelector("dialog:modal")) return;
       if (event.key === "Escape") exitFocus();
-      // The overlay is modal and its close is its only control: Tab stays on it.
+      // The overlay is modal: Tab stays on its close and the microphone warning's button.
       if (event.key === "Tab" && !root.classList.contains("sheet-open")) {
         event.preventDefault();
-        byId("focus-exit")?.focus();
+        const exit = byId("focus-exit");
+        const retry = byId("microphone-retry");
+        (retry && !retry.hidden && document.activeElement === exit ? retry : exit)?.focus();
       }
     });
+    document.addEventListener("therapy:uncovered", listenInFocus);
     updateFocusPortrait();
     mirrorFocusPresence(state.presence);
   }
@@ -767,6 +777,19 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   function isFocusOpen() {
     const overlay = byId("focus-mode");
     return Boolean(overlay && !overlay.hidden);
+  }
+
+  function handsFreeIsOn() {
+    return byId("hands-free")?.getAttribute("aria-pressed") === "true";
+  }
+
+  // Not the button's click: that throws away a message being spoken.
+  function switchHandsFree(enabled) {
+    document.dispatchEvent(new CustomEvent("therapy:hands-free", { detail: { enabled } }));
+  }
+
+  function listenInFocus() {
+    if (isFocusOpen() && !handsFreeIsOn()) switchHandsFree(true);
   }
 
   function enterFocus() {
@@ -779,6 +802,10 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     root.classList.add("focus-active");
     state.focusReturn = document.activeElement;
     byId("focus-exit")?.focus();
+    const notice = byId("microphone-notice");
+    if (notice) byId("focus-hint")?.after(notice);
+    state.handsFreeBeforeFocus = handsFreeIsOn();
+    listenInFocus();
   }
 
   function exitFocus() {
@@ -787,11 +814,20 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     overlay.hidden = true;
     overlay.setAttribute("aria-hidden", "true");
     root.classList.remove("focus-active");
+    const notice = byId("microphone-notice");
+    if (notice) byId("controls")?.before(notice);
+    if (!state.handsFreeBeforeFocus && handsFreeIsOn()) switchHandsFree(false);
     const back = state.focusReturn instanceof HTMLElement ? state.focusReturn : byId("avatar-frame");
     back?.focus?.();
+    // The portrait is gone once a conversation is open.
+    if (back && document.activeElement !== back) byId("mic")?.focus();
   }
 
   function mirrorFocusPresence(presence) {
+    if (presence === "listening") {
+      if (microphoneProblem()) presence = "mic-off";
+      else if (microphoneStarting()) presence = "connecting";
+    }
     const label = byId("focus-presence");
     if (label) {
       label.textContent = window.I18n?.t(PRESENCE_LABEL_KEYS[presence])
