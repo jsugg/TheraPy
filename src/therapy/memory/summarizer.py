@@ -8,6 +8,7 @@ end, off the realtime path.
 """
 
 import asyncio
+import logging
 import os
 from collections.abc import Callable, Mapping, Sequence
 from typing import Protocol
@@ -29,6 +30,7 @@ from therapy.inference_routing import (
     require_credential,
     require_route_current,
     resolve_llm,
+    retry_llm_route,
 )
 from therapy.knowledge.wording import episode_source
 from therapy.llm_compat import post_ollama_completion
@@ -424,6 +426,7 @@ async def _complete_routed(
     system: str, user: str, *, provider: str, base_url: str | None, max_tokens: int,
     route: LLMRoute | None, options: dict[str, JsonValue], handle: AttemptHandle | None = None,
 ) -> str:
+    from therapy.dialogue.llm_transport import current_request_scope
     from therapy.dialogue.policy_completion import (
         ProviderRequestFailed,
         anthropic_messages_endpoint,
@@ -431,39 +434,65 @@ async def _complete_routed(
         complete_with_metadata,
         messages_with_metadata,
     )
+    from therapy.observability.telemetry import emit_event
 
+    tried: set[tuple[str, str]] = set()
+    active_route = route
     try:
-        if route is not None and os.environ.get("THERAPY_TEST_MODE") == "1":
-            raise InferenceRouteUnavailable("not_admitted")
-        if provider == "anthropic":
-            endpoint = anthropic_messages_endpoint(base_url)
-            key = route.api_key if route is not None else llm_key("anthropic")
-            if route is not None and route.credential_ref is not None and not key:
-                raise InferenceRouteUnavailable("credential_unavailable")
-            check_completion_policy(endpoint, route, api_key=key)
-            completion = await messages_with_metadata(
-                endpoint, system, [{"role": "user", "content": user}], max_tokens=max_tokens,
-                route=route, api_key=key,
-            )
-        else:
-            assert base_url is not None
-            endpoint = base_url.rstrip("/") + "/chat/completions"
-            key = route.api_key if route is not None else llm_key(provider)
-            if (route is not None and route.credential_ref is not None and not key) or (
-                provider == "openrouter" and not key
-            ):
-                raise InferenceRouteUnavailable("credential_unavailable")
-            check_completion_policy(endpoint, route, api_key=key)
-            headers = {"Authorization": f"Bearer {key}"} if key else None
-            completion = await complete_with_metadata(endpoint, {
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-                "stream": False,
-                **({"max_tokens": max_tokens} if route is not None else {}),
-                **options,
-            }, headers=headers, route=route)
+        while True:
+            if active_route is not None and os.environ.get("THERAPY_TEST_MODE") == "1":
+                raise InferenceRouteUnavailable("not_admitted")
+            try:
+                if provider == "anthropic":
+                    endpoint = anthropic_messages_endpoint(base_url)
+                    key = active_route.api_key if active_route is not None else llm_key("anthropic")
+                    if active_route is not None and active_route.credential_ref is not None and not key:
+                        raise InferenceRouteUnavailable("credential_unavailable")
+                    check_completion_policy(endpoint, active_route, api_key=key)
+                    completion = await messages_with_metadata(
+                        endpoint, system, [{"role": "user", "content": user}], max_tokens=max_tokens,
+                        route=active_route, api_key=key,
+                    )
+                else:
+                    assert base_url is not None
+                    endpoint = base_url.rstrip("/") + "/chat/completions"
+                    key = active_route.api_key if active_route is not None else llm_key(provider)
+                    if (active_route is not None and active_route.credential_ref is not None and not key) or (
+                        provider == "openrouter" and not key
+                    ):
+                        raise InferenceRouteUnavailable("credential_unavailable")
+                    check_completion_policy(endpoint, active_route, api_key=key)
+                    headers = {"Authorization": f"Bearer {key}"} if key else None
+                    completion = await complete_with_metadata(endpoint, {
+                        "messages": [
+                            {"role": "system", "content": system},
+                            {"role": "user", "content": user},
+                        ],
+                        "stream": False,
+                        **({"max_tokens": max_tokens} if active_route is not None else {}),
+                        **options,
+                    }, headers=headers, route=active_route)
+                break
+            except (ProviderQuotaOrAuthError, InferenceRouteUnavailable) as failure:
+                scope = current_request_scope()
+                if scope is None or active_route is None or not active_route.credential_pool:
+                    raise
+                alternate = await asyncio.to_thread(
+                    retry_llm_route, scope.account_id, scope.purpose, active_route, failure, tried,
+                    already_reported=True,
+                )
+                if alternate is None:
+                    raise
+                emit_event(
+                    "llm.credential_failover",
+                    severity=logging.WARNING,
+                    component="dialogue",
+                    operation=scope.purpose,
+                    outcome="retry",
+                    error_type=type(failure).__name__,
+                    http_status=failure.status if isinstance(failure, ProviderQuotaOrAuthError) else None,
+                )
+                active_route = alternate
     except ProviderNotAdmitted:
         raise
     except Exception as exc:

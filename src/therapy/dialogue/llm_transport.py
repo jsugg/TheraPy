@@ -580,7 +580,14 @@ async def post_completion(
                 return response
             delay = denial.retry_after_s
             remaining = scope.deadline - asyncio.get_running_loop().time() if scope and scope.deadline else 0.0
-            if attempt == 0 and denial.status == 429 and delay is not None and delay <= 5 and delay < remaining:
+            if (
+                attempt == 0
+                and not (route is not None and route.credential_pool)
+                and denial.status == 429
+                and delay is not None
+                and delay <= 5
+                and delay < remaining
+            ):
                 await asyncio.sleep(delay)
                 continue
             await asyncio.to_thread(report_provider_status, "llm", ref, generation, denial)
@@ -704,7 +711,14 @@ async def open_completion_stream(
                     if scope and scope.deadline
                     else 0.0
                 )
-                if attempt == 0 and denial.status == 429 and delay is not None and delay <= 5 and delay < remaining:
+                if (
+                    attempt == 0
+                    and not (route is not None and route.credential_pool)
+                    and denial.status == 429
+                    and delay is not None
+                    and delay <= 5
+                    and delay < remaining
+                ):
                     retry_delay = delay
                 else:
                     await asyncio.to_thread(
