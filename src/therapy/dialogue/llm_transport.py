@@ -399,7 +399,10 @@ def _retry_after(value: str | None) -> float | None:
         return None
 
 
-_CREDIT_BALANCE_PHRASE = "credit balance is too low"
+_CREDIT_BALANCE_PHRASES = (
+    "credit balance is too low",
+    "reached your specified api usage limits",
+)
 
 
 def _is_credit_balance_error_body(body: object) -> bool:
@@ -428,11 +431,11 @@ def _is_credit_balance_error_body(body: object) -> bool:
         if (
             (err_type is None or err_type in {"invalid_request_error", "billing_error"})
             and isinstance(msg, str)
-            and _CREDIT_BALANCE_PHRASE in msg.casefold()
+            and any(phrase in msg.casefold() for phrase in _CREDIT_BALANCE_PHRASES)
         ):
             return True
     msg = fields.get("message")
-    return isinstance(msg, str) and _CREDIT_BALANCE_PHRASE in msg.casefold()
+    return isinstance(msg, str) and any(phrase in msg.casefold() for phrase in _CREDIT_BALANCE_PHRASES)
 
 
 def denial_from_body(

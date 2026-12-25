@@ -805,3 +805,271 @@ def test_non_pooled_route_does_not_fail_over_on_400_low_credit(
     assert exc_info.value.status == 402
     assert sent_keys == ["sk-ant-org1"]
     assert reported == [("llm", "org1-juliana", 402)]
+
+
+def _anthropic_sse_bytes(events: list[tuple[str, dict[str, object]]]) -> bytes:
+    return "".join(f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in events).encode()
+
+
+def test_pipecat_anthropic_failover_with_memory_search_uses_new_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reproduces P1-1 (failover + memory_search) and P1-2 (pause during search) with real AsyncAnthropic."""
+    from anthropic import AsyncAnthropic
+
+    from therapy.knowledge.memory_search import MemorySearch
+
+    primary = _anthropic_route("org1-juliana", "sk-ant-org1", generation="g1", stamp="s1")
+    reserve = replace(
+        primary,
+        api_key="sk-ant-org2",
+        credential_ref="org2-outlook",
+        credential_generation="g2",
+        route_stamp="s2",
+    )
+    third = replace(
+        primary,
+        api_key="sk-ant-org3",
+        credential_ref="org3-juansuggg",
+        credential_generation="g3",
+        route_stamp="s3",
+    )
+    paused: set[str] = set()
+    sent_keys: list[str] = []
+
+    def _resolve(_a: str, _p: str) -> LLMRoute:
+        for route in (primary, reserve, third):
+            if route.credential_ref not in paused:
+                return route
+        return primary
+
+    def _report(_s: str, ref: str, _g: str, _st: int, _r: float | None) -> None:
+        paused.add(ref)
+
+    policy = WorkerPolicy(
+        resolve_llm=_resolve,
+        is_route_current=lambda _a, _s, stamp: stamp in {"s1", "s2", "s3"},
+        is_credential_available=lambda _s, ref, _g: ref not in paused,
+        report_provider_status=_report,
+    )
+    monkeypatch.setattr(extensions, "_worker_policies", (policy,))
+    monkeypatch.setattr(extensions, "_extensions", ())
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    tool_call_sse = _anthropic_sse_bytes([
+        ("message_start", {"type": "message_start", "message": {"id": "m1", "type": "message", "role": "assistant", "model": "claude-opus-5-5", "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 5, "output_tokens": 1}}}),
+        ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "tu_1", "name": "search_conversations", "input": {}}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": '{"query":"sleep"}'}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": None}, "usage": {"output_tokens": 3}}),
+        ("message_stop", {"type": "message_stop"}),
+    ])
+    final_sse = _anthropic_sse_bytes([
+        ("message_start", {"type": "message_start", "message": {"id": "m2", "type": "message", "role": "assistant", "model": "claude-opus-5-5", "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 8, "output_tokens": 1}}}),
+        ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Found it!"}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 4}}),
+        ("message_stop", {"type": "message_stop"}),
+    ])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        key = request.headers.get("x-api-key", "")
+        sent_keys.append(key)
+        if key == "sk-ant-org1":
+            return httpx.Response(400, json=_ANTHROPIC_LOW_CREDIT_BODY)
+        if key == "sk-ant-org2":
+            return httpx.Response(200, content=tool_call_sse, headers={"content-type": "text/event-stream"})
+        return httpx.Response(200, content=final_sse, headers={"content-type": "text/event-stream"})
+
+    transport = httpx.MockTransport(handler)
+
+    def _build_real_client(target: LLMRoute) -> AsyncAnthropic:
+        async def _check(_req: httpx.Request) -> None:
+            await asyncio.to_thread(routing.require_credential, "llm", target.credential_ref, target.credential_generation)
+            await asyncio.to_thread(routing.require_route_current, "owner", "chat", target.route_stamp)
+
+        return AsyncAnthropic(
+            api_key=target.api_key or "",
+            base_url="https://api.anthropic.com",
+            max_retries=0,
+            http_client=httpx.AsyncClient(transport=transport, event_hooks={"request": [_check]}),
+        )
+
+    async def scenario() -> list[str]:
+        service = cast(Any, make_llm_service(primary, account_id="owner"))
+        await service._client.close()
+        service._client = _build_real_client(primary)
+        monkeypatch.setattr(service, "_build_client", _build_real_client)
+
+        async def _run_search(_args: object) -> str:
+            # Simulate another worker pausing org2 mid-search (P1-2) while also exercising P1-1!
+            paused.add("org2-outlook")
+            return "Remembered sleep note"
+
+        async def _memory_search(_asked: str) -> MemorySearch:
+            return MemorySearch(_run_search, apology="sorry")
+
+        service.memory_search = _memory_search
+        try:
+            stream = await service._create_message_stream(
+                service._client.beta.messages.create,
+                {
+                    "model": "claude-opus-5-5",
+                    "max_tokens": 64,
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "What did I say about sleep?"}],
+                },
+            )
+            texts: list[str] = []
+            async for event in cast(AsyncIterator[Any], stream):
+                if getattr(event, "type", None) == "content_block_delta":
+                    text = getattr(getattr(event, "delta", None), "text", None)
+                    if isinstance(text, str):
+                        texts.append(text)
+            assert service.active_credential_ref == "org3-juansuggg"
+            return texts
+        finally:
+            await service.cleanup()
+
+    texts = asyncio.run(scenario())
+    assert "".join(texts) == "Found it!"
+    assert sent_keys == ["sk-ant-org1", "sk-ant-org2", "sk-ant-org3"]
+
+
+def test_pipecat_anthropic_and_openai_pre_send_paused_key_fails_over_on_real_sdk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reproduces P1-2 on both real AsyncAnthropic and real AsyncOpenAI when primary is already paused."""
+    from anthropic import AsyncAnthropic
+    from openai import AsyncOpenAI
+    from pipecat.processors.aggregators.llm_context import LLMContext
+
+    anth_primary = _anthropic_route("org1-juliana", "sk-ant-org1", generation="g1", stamp="s1")
+    anth_reserve = replace(
+        anth_primary,
+        api_key="sk-ant-org2",
+        credential_ref="org2-outlook",
+        credential_generation="g2",
+        route_stamp="s2",
+    )
+    oa_primary = LLMRoute(
+        "openai_compatible",
+        "gpt-5-mini",
+        api_key="sk-oa-1",
+        credential_ref="oa-primary",
+        credential_generation="g1",
+        base_url="https://api.openai.com/v1",
+        retention_policy="standard",
+        allow_opaque_failover=False,
+        route_id="oa-chat",
+        route_revision="1",
+        route_stamp="s1",
+        credential_pool=True,
+    )
+    oa_reserve = replace(
+        oa_primary,
+        api_key="sk-oa-2",
+        credential_ref="oa-reserve",
+        credential_generation="g2",
+        route_stamp="s2",
+    )
+
+    paused: set[str] = {"org1-juliana", "oa-primary"}
+    active_pair: list[tuple[LLMRoute, LLMRoute]] = [(anth_primary, anth_reserve)]
+
+    def _resolve(_a: str, _p: str) -> LLMRoute:
+        first, second = active_pair[0]
+        return first if first.credential_ref not in paused else second
+
+    policy = WorkerPolicy(
+        resolve_llm=_resolve,
+        is_route_current=lambda _a, _s, stamp: stamp in {"s1", "s2"},
+        is_credential_available=lambda _s, ref, _g: ref not in paused,
+        report_provider_status=lambda _s, ref, _g, _st, _r: paused.add(ref),
+    )
+    monkeypatch.setattr(extensions, "_worker_policies", (policy,))
+    monkeypatch.setattr(extensions, "_extensions", ())
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    anth_sent: list[str] = []
+    oa_sent: list[str] = []
+
+    anth_sse = _anthropic_sse_bytes([
+        ("message_start", {"type": "message_start", "message": {"id": "m3", "type": "message", "role": "assistant", "model": "claude-opus-5-5", "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 5, "output_tokens": 1}}}),
+        ("message_stop", {"type": "message_stop"}),
+    ])
+
+    def anth_handler(request: httpx.Request) -> httpx.Response:
+        anth_sent.append(request.headers.get("x-api-key", ""))
+        return httpx.Response(200, content=anth_sse, headers={"content-type": "text/event-stream"})
+
+    def oa_handler(request: httpx.Request) -> httpx.Response:
+        oa_sent.append(request.headers.get("authorization", ""))
+        sse = (
+            b'data: {"id":"1","object":"chat.completion.chunk","created":0,"model":"gpt-5-mini","choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":"stop"}]}\n\n'
+            b"data: [DONE]\n\n"
+        )
+        return httpx.Response(200, content=sse, headers={"content-type": "text/event-stream"})
+
+    anth_transport = httpx.MockTransport(anth_handler)
+    oa_transport = httpx.MockTransport(oa_handler)
+
+    def _build_anth(target: LLMRoute) -> AsyncAnthropic:
+        async def _check(_req: httpx.Request) -> None:
+            await asyncio.to_thread(routing.require_credential, "llm", target.credential_ref, target.credential_generation)
+            await asyncio.to_thread(routing.require_route_current, "owner", "chat", target.route_stamp)
+
+        return AsyncAnthropic(
+            api_key=target.api_key or "",
+            base_url="https://api.anthropic.com",
+            max_retries=0,
+            http_client=httpx.AsyncClient(transport=anth_transport, event_hooks={"request": [_check]}),
+        )
+
+    def _build_oa(target: LLMRoute) -> AsyncOpenAI:
+        async def _check(_req: httpx.Request) -> None:
+            await asyncio.to_thread(routing.require_credential, "llm", target.credential_ref, target.credential_generation)
+            await asyncio.to_thread(routing.require_route_current, "owner", "chat", target.route_stamp)
+
+        return AsyncOpenAI(
+            api_key=target.api_key or "",
+            base_url="https://api.openai.com/v1",
+            max_retries=0,
+            http_client=httpx.AsyncClient(transport=oa_transport, event_hooks={"request": [_check]}),
+        )
+
+    async def scenario() -> None:
+        # 1. Real AsyncAnthropic with primary already paused before send.
+        active_pair[0] = (anth_primary, anth_reserve)
+        anth_svc = cast(Any, make_llm_service(anth_primary, account_id="owner"))
+        await anth_svc._client.close()
+        anth_svc._client = _build_anth(anth_primary)
+        monkeypatch.setattr(anth_svc, "_build_client", _build_anth)
+        try:
+            stream = await anth_svc._create_message_stream(
+                anth_svc._client.beta.messages.create,
+                {"model": "claude-opus-5-5", "max_tokens": 16, "stream": True, "messages": [{"role": "user", "content": "Hi"}]},
+            )
+            _ = [ev async for ev in cast(AsyncIterator[object], stream)]
+            assert anth_svc.active_credential_ref == "org2-outlook"
+        finally:
+            await anth_svc.cleanup()
+
+        # 2. Real AsyncOpenAI with primary already paused before send.
+        active_pair[0] = (oa_primary, oa_reserve)
+        oa_svc = cast(Any, make_llm_service(oa_primary, account_id="owner"))
+        await oa_svc._client.close()
+        oa_svc._client = _build_oa(oa_primary)
+        monkeypatch.setattr(oa_svc, "_build_client", _build_oa)
+        try:
+            oa_stream = await oa_svc.get_chat_completions(LLMContext(messages=[{"role": "user", "content": "Hi"}]))
+            chunks = [chunk async for chunk in oa_stream]
+            assert chunks
+            assert oa_svc.active_credential_ref == "oa-reserve"
+        finally:
+            await oa_svc.cleanup()
+
+    asyncio.run(scenario())
+    assert anth_sent == ["sk-ant-org2"]
+    assert oa_sent == ["Bearer sk-oa-2"]

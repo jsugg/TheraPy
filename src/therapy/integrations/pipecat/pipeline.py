@@ -19672,6 +19672,8 @@ def _streaming_route_service(route: LLMRoute, account_id: str | None) -> FramePr
                     try:
                         return await ask(context)
                     except Exception as exc:
+                        if isinstance(exc.__cause__, InferenceRouteUnavailable):
+                            raise exc.__cause__ from None
                         denial = denial_from_exception(exc)
                         if denial is not None and self._active_route.credential_pool:
                             raise denial from None
@@ -20267,6 +20269,7 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
             async def _create_message_stream(
                 self, api_call: Callable[..., Awaitable[object]], params: dict[str, object]
             ) -> object:
+                uses_client = getattr(api_call, "__self__", None) is self._client.beta.messages
                 search = (
                     await self.memory_search(self._asked) if self.memory_search is not None else None
                 )
@@ -20274,8 +20277,9 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                     return await self._open_message_stream(api_call, params)
 
                 async def open_stream(request: dict[str, object]) -> AsyncIterator[Any]:
+                    current_call = self._client.beta.messages.create if uses_client else api_call
                     return cast(
-                        "AsyncIterator[Any]", await self._open_message_stream(api_call, request)
+                        "AsyncIterator[Any]", await self._open_message_stream(current_call, request)
                     )
 
                 request = offering_search(params)
@@ -20320,6 +20324,8 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                         try:
                             return await create_stream(call, req)
                         except Exception as exc:
+                            if isinstance(exc.__cause__, InferenceRouteUnavailable):
+                                raise exc.__cause__ from None
                             denial = denial_from_exception(exc)
                             if denial is not None and (
                                 (self._active_route is not None and self._active_route.credential_pool)
@@ -20354,7 +20360,7 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                             else:
                                 retry_params["messages"] = _strip_all_thinking_blocks(sent_messages)
                             active_params = retry_params
-                            stream = await create_stream(active_api_call, active_params)
+                            stream = await _call_once(active_api_call, active_params)
                         break
                     except (ProviderQuotaOrAuthError, InferenceRouteUnavailable) as failure:
                         if (
