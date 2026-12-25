@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import math
 import weakref
 from collections import OrderedDict
@@ -398,10 +399,77 @@ def _retry_after(value: str | None) -> float | None:
         return None
 
 
+_CREDIT_BALANCE_PHRASE = "credit balance is too low"
+
+
+def _is_credit_balance_error_body(body: object) -> bool:
+    if isinstance(body, (bytes, bytearray)):
+        if len(body) > 16_384:
+            return False
+        try:
+            body = json.loads(body)
+        except (ValueError, UnicodeDecodeError):
+            return False
+    elif isinstance(body, str):
+        if len(body) > 16_384:
+            return False
+        try:
+            body = json.loads(body)
+        except ValueError:
+            return False
+    if not isinstance(body, dict):
+        return False
+    fields = cast(dict[str, object], body)
+    err = fields.get("error")
+    if isinstance(err, dict):
+        err_fields = cast(dict[str, object], err)
+        err_type = err_fields.get("type")
+        msg = err_fields.get("message")
+        if (
+            (err_type is None or err_type in {"invalid_request_error", "billing_error"})
+            and isinstance(msg, str)
+            and _CREDIT_BALANCE_PHRASE in msg.casefold()
+        ):
+            return True
+    msg = fields.get("message")
+    return isinstance(msg, str) and _CREDIT_BALANCE_PHRASE in msg.casefold()
+
+
+def denial_from_body(
+    status: int, body: object, *, retry_after_s: float | None = None,
+) -> ProviderQuotaOrAuthError | None:
+    if status == 401 or status == 402 or status == 403 or status == 429:
+        return ProviderQuotaOrAuthError(status, retry_after_s=retry_after_s)
+    if status == 400 and _is_credit_balance_error_body(body):
+        return ProviderQuotaOrAuthError(402)
+    return None
+
+
 def denial_from_response(response: httpx.Response) -> ProviderQuotaOrAuthError | None:
     status = response.status_code
     if status == 401 or status == 402 or status == 403 or status == 429:
         return ProviderQuotaOrAuthError(status, retry_after_s=_retry_after(response.headers.get("retry-after")))
+    if status == 400:
+        try:
+            raw = response.content
+        except httpx.ResponseNotRead:
+            return None
+        if _is_credit_balance_error_body(raw):
+            return ProviderQuotaOrAuthError(402)
+    return None
+
+
+def denial_from_exception(exc: BaseException) -> ProviderQuotaOrAuthError | None:
+    if isinstance(exc, ProviderQuotaOrAuthError):
+        return exc
+    response = getattr(exc, "response", None)
+    if isinstance(response, httpx.Response):
+        denial = denial_from_response(response)
+        if denial is not None:
+            return denial
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return denial_from_body(status, getattr(exc, "body", None))
     return None
 
 
@@ -507,7 +575,14 @@ async def post_completion(
                 return response
             delay = denial.retry_after_s
             remaining = scope.deadline - asyncio.get_running_loop().time() if scope and scope.deadline else 0.0
-            if attempt == 0 and denial.status == 429 and delay is not None and delay <= 5 and delay < remaining:
+            if (
+                attempt == 0
+                and not (route is not None and route.credential_pool)
+                and denial.status == 429
+                and delay is not None
+                and delay <= 5
+                and delay < remaining
+            ):
                 await asyncio.sleep(delay)
                 continue
             await asyncio.to_thread(report_provider_status, "llm", ref, generation, denial)
@@ -594,9 +669,9 @@ async def open_completion_stream(
                 headers=headers,
                 close_deadline=close_deadline,
             ) as response:
-                if ollama_compat and response.status_code == 400:
+                if response.status_code == 400:
                     await response.aread()
-                    if rejects_reasoning_effort(response):
+                    if ollama_compat and rejects_reasoning_effort(response):
                         fallback_payload = dict(request_payload)
                         fallback_payload.pop("reasoning_effort", None)
                         await before_send()
@@ -609,6 +684,8 @@ async def open_completion_stream(
                             headers=headers,
                             close_deadline=close_deadline,
                         ) as retry_response:
+                            if retry_response.status_code == 400:
+                                await retry_response.aread()
                             retry_denial = denial_from_response(retry_response)
                             if retry_denial is not None:
                                 await asyncio.to_thread(
@@ -629,7 +706,14 @@ async def open_completion_stream(
                     if scope and scope.deadline
                     else 0.0
                 )
-                if attempt == 0 and denial.status == 429 and delay is not None and delay <= 5 and delay < remaining:
+                if (
+                    attempt == 0
+                    and not (route is not None and route.credential_pool)
+                    and denial.status == 429
+                    and delay is not None
+                    and delay <= 5
+                    and delay < remaining
+                ):
                     retry_delay = delay
                 else:
                     await asyncio.to_thread(
