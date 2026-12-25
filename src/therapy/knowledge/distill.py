@@ -273,9 +273,10 @@ Use the user's own assertions, never fictional scenarios, role-play, questions,
 conditionals or someone else's words. Write canonical English statements beginning with
 "The user ..." that preserve the quote's surface polarity (for example, write
 "The user misses solitary rest" rather than flipping a positive-form statement into a
-negative-form paraphrase) and distinguish wishes from current facts. Quote enough of the
-original clause to identify the speaker, polarity and a unique source turn. Omit ambiguous
-claims and relationships.
+negative-form paraphrase) and distinguish wishes from current facts. Quote enough of the original clause to identify the speaker, polarity and a unique
+source turn. Choose self-contained verbatim quotes that carry the claim on their own —
+avoid vague context-dependent replies like "I've been trying" or "Yes, exactly" when
+a clearer quote exists in the session. Omit ambiguous claims and relationships.
 For explicit requests to keep a topic private, including polite questions,
 set never_initiate to true. An ordinary question grants no permission.
 Respect later corrections. A timing correction alone is neither an enduring
@@ -306,11 +307,17 @@ Node types: {types}
 - boundary: explicit request not to store or initiate a topic (never_initiate: true)
 Edge types: {edge_types}"""
 
-JUDGMENT_PROMPT = """Judge whether recurring evidence supports a distinctive,
-useful longitudinal self-knowledge proposal. Weigh the evidence quotes alongside
-the claim's timestamps (first_seen, last_seen, quote_dates) to separate genuine
-recurring themes from transient one-off bursts. Reject diagnosis, generic advice,
-one-off events, and claims not supported by counts. Reply only YES or NO."""
+JUDGMENT_PROMPT = """Judge whether recurring evidence supports a warm, worthwhile
+self-knowledge reflection to gently share with the user for confirmation.
+Say YES when the user genuinely returns to a meaningful personal theme, feeling,
+preference, need, or pattern across multiple separate conversations (even over 1-2 days)
+and the quotes show it authentically.
+Say NO for: diagnostic labels, generic truisms, fleeting logistical one-offs (e.g. a store
+being closed today), rapid-fire repetition within a single brief burst (all quotes within
+a few minutes of each other), or claims contradicted by the quotes.
+Weigh the substantive quotes and their timestamps (first_seen, last_seen, quote_dates)
+as a whole — do not reject a strong multi-session pattern merely because one accompanying
+quote is a short conversational follow-up. Reply only YES or NO."""
 
 RESOLUTION_PROMPT = """Compare each new candidate claim against its shortlisted existing claims.
 Shortlisted experiential claims may carry a different compatible label (preference,

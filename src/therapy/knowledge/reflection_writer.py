@@ -116,7 +116,10 @@ Return ONLY a JSON object:
 }}
 Rules:
 - Put NO quotation marks inside any "text" segment; quotes come ONLY from "quote" segments.
-- Keep the rendered reflection under 90 words and at most 1 question mark.
+- Each "time" segment already renders as a standalone relative phrase (e.g. "Yesterday",
+  "Earlier today", "Ayer", "Hoy más temprano", "Ontem") — never place a preposition
+  ("on", "en", "em") or another day phrase immediately before a "time" segment.
+- Keep the rendered reflection under 120 words and at most 1 question mark.
 - Plain prose, no lists, no markdown."""
 
 _VERIFIER_PROMPT = """Check whether the companion prose segments in this reflection stay strictly
@@ -305,17 +308,22 @@ def validate_reflection_payload(
 def _select_distinct_quotes(
     evidence: Sequence[Mapping[str, object]], *, limit: int = 3
 ) -> list[ReflectionQuoteRef]:
-    """Select active verbatim quotes across distinct sessions, newest first."""
-    active: list[ReflectionQuoteRef] = []
+    """Select active verbatim quotes across distinct sessions, newest first.
+
+    Within the same session, prefer the most self-contained quote (more
+    substantive tokens) so short anaphoric follow-ups never displace rich
+    session quotes; break ties by newest timestamp.
+    """
+    from therapy.knowledge.user_model import meaningful_tokens
+
     seen_texts: set[str] = set()
     ordered = sorted(
         evidence,
         key=lambda r: (str(r.get("observed_at") or ""), str(r.get("id") or "")),
         reverse=True,
     )
-    by_session: list[ReflectionQuoteRef] = []
-    seen_sessions: set[str] = set()
-    extras: list[ReflectionQuoteRef] = []
+    by_session_bucket: dict[str, list[ReflectionQuoteRef]] = {}
+    no_session: list[ReflectionQuoteRef] = []
     for row in ordered:
         if row.get("source_state", "active") != "active":
             continue
@@ -335,14 +343,26 @@ def _select_distinct_quotes(
             "session_id": str(row["source_session_id"]) if row.get("source_session_id") else None,
         }
         sid = ref.get("session_id") or ""
-        if sid and sid not in seen_sessions:
-            seen_sessions.add(sid)
-            by_session.append(ref)
+        if sid:
+            by_session_bucket.setdefault(sid, []).append(ref)
         else:
-            extras.append(ref)
-    active.extend(by_session)
-    active.extend(extras)
-    return active[:limit]
+            no_session.append(ref)
+
+    def _quote_richness(ref: ReflectionQuoteRef) -> tuple[int, str, str]:
+        return (len(meaningful_tokens(ref["text"])), ref["observed_at"], ref["evidence_id"])
+
+    by_session: list[ReflectionQuoteRef] = []
+    extras: list[ReflectionQuoteRef] = []
+    for bucket in by_session_bucket.values():
+        ranked = sorted(bucket, key=_quote_richness, reverse=True)
+        by_session.append(ranked[0])
+        extras.extend(ranked[1:])
+    by_session.sort(
+        key=lambda ref: (ref["observed_at"], ref["evidence_id"]), reverse=True
+    )
+    extras.extend(no_session)
+    extras.sort(key=_quote_richness, reverse=True)
+    return [*by_session, *extras][:limit]
 
 
 def build_deterministic_reflection(
@@ -674,7 +694,7 @@ async def write_reflection_with_llm(
         raw = await complete(
             system,
             req_body,
-            max_tokens=320,
+            max_tokens=900,
             operation=InteractionOperation.DISTILL,
             before_dispatch=before_dispatch,
         )

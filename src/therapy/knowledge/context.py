@@ -172,6 +172,9 @@ class RecallTrace:
         self.outcome = "selected" if self.nodes or self.edges or self.episodes else "empty"
 
 
+PROPOSED_INSIGHT_SEMANTIC_THRESHOLD = 0.80
+
+
 @dataclass(frozen=True, slots=True)
 class ContextBudget:
     """Strict per-turn memory limits."""
@@ -753,6 +756,15 @@ class ContextAssembler:
                 adjacent_claim_ids.add(("node", node["id"]))
             for edge in graph["walk_edges"]:
                 adjacent_claim_ids.add(("edge", edge["id"]))
+            adjacent_claim_ids.update(
+                self._semantic_adjacent_proposed_ids(
+                    cue,
+                    query,
+                    never_initiate=never_initiate,
+                    never_store=never_store,
+                    paused=paused,
+                )
+            )
             with _context_stage("insight"):
                 from therapy.knowledge.crisis import (
                     active_account_id,
@@ -1631,6 +1643,58 @@ class ContextAssembler:
             {(kind, claim) for kind, claim, _ in rows},
             {sid for _, _, sid in rows if sid is not None} | forgotten,
         )
+
+    def _semantic_adjacent_proposed_ids(
+        self,
+        cue: RecallCue,
+        query: np.ndarray,
+        *,
+        never_initiate: Sequence[str],
+        never_store: Sequence[str],
+        paused: set[tuple[str, int]],
+    ) -> set[tuple[ClaimKind, int]]:
+        """Return non-private proposed claim IDs semantically adjacent to the current turn.
+
+        Bridges cross-lingual (EN/ES/PT) and paraphrased topical turns to queued
+        proactive reflections whose canonical statement_snapshot is English, while
+        strictly honoring never_store, never_initiate, paused, and constant-vector guards.
+        """
+        if (
+            not cue.terms
+            or query.size < 2
+            or bool(np.allclose(query, query[0]))
+        ):
+            return set()
+        threshold = max(PROPOSED_INSIGHT_SEMANTIC_THRESHOLD, self.budget.node_threshold)
+        blocked_patterns = list(never_store)
+        private_patterns = list(never_initiate)
+        proposed_nodes = [
+            node
+            for node in self.model.nodes(include_evidence=False)
+            if node["status"] == "proposed"
+            and ("node", node["id"]) not in paused
+            and not node["never_initiate"]
+            and not any(boundary_matches(p, node["statement"]) for p in blocked_patterns)
+            and not any(boundary_matches(p, node["statement"]) for p in private_patterns)
+            and not cue.stale_statement(
+                node["statement"], node.get("latest_source_at") or ""
+            )
+        ]
+        matched: set[tuple[ClaimKind, int]] = set()
+        if proposed_nodes:
+            node_vecs = self._vectors(
+                "node", [(str(node["id"]), node["statement"]) for node in proposed_nodes]
+            )
+            for node in proposed_nodes:
+                vec = node_vecs.get(str(node["id"]))
+                if (
+                    vec is not None
+                    and vec.size == query.size
+                    and not bool(np.allclose(vec, vec[0]))
+                    and cosine_similarity(query, vec) >= threshold
+                ):
+                    matched.add(("node", node["id"]))
+        return matched
 
     def _graph_context(
         self,
