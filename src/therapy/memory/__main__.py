@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import mkstemp
 from typing import cast
@@ -65,7 +67,215 @@ def _parser() -> argparse.ArgumentParser:
     remove = commands.add_parser("research-delete", help="delete one local source")
     remove.add_argument("document_id", type=int)
     remove.add_argument("--yes", action="store_true")
+
+    replay = commands.add_parser(
+        "distill-replay",
+        help="re-distill ended sessions from the last N days under the current extractor version",
+    )
+    replay.add_argument(
+        "--days",
+        type=int,
+        default=30,
+        help="lookback window in days (default: 30)",
+    )
+    replay.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="maximum number of sessions to process (0 = no limit)",
+    )
+    replay.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="list eligible sessions without modifying data or calling LLMs",
+    )
     return parser
+
+
+def _eligible_replay_sessions(
+    data_dir: Path,
+    *,
+    days: int,
+    limit: int,
+    extractor_version: str,
+) -> list[dict[str, object]]:
+    """Return ended, non-deleted, non-suppressed sessions lacking a succeeded run for `extractor_version`."""
+    from therapy.memory.store import MemoryStore
+
+    if days < 1:
+        raise ValueError("--days must be >= 1")
+    if limit < 0:
+        raise ValueError("--limit must be >= 0")
+    store = MemoryStore(data_dir)
+    cutoff = (datetime.now(UTC) - timedelta(days=days)).isoformat()
+    with store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+        has_state = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_artifact_state'"
+            ).fetchone()
+            is not None
+        )
+        has_runs = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'distillation_runs'"
+            ).fetchone()
+            is not None
+        )
+        rows = conn.execute(
+            """
+            SELECT s.id, s.started_at, s.ended_at,
+                   (SELECT count(*) FROM turns t WHERE t.session_id = s.id AND t.role = 'user') AS user_turns
+            FROM sessions s
+            WHERE s.ended_at IS NOT NULL
+              AND s.started_at >= ?
+              AND s.id NOT IN (SELECT id FROM session_deletions)
+              AND EXISTS (SELECT 1 FROM turns t WHERE t.session_id = s.id AND t.role = 'user')
+            ORDER BY s.started_at ASC, s.id ASC
+            """,
+            (cutoff,),
+        ).fetchall()
+        suppressed: set[str] = set()
+        if has_state:
+            suppressed = {
+                str(r["session_id"])
+                for r in conn.execute(
+                    "SELECT session_id FROM session_artifact_state WHERE artifact = 'distill' AND status = 'suppressed'"
+                )
+            }
+        succeeded_current: set[str] = set()
+        prior_by_session: dict[str, dict[str, object]] = {}
+        if has_runs:
+            for r in conn.execute(
+                """
+                SELECT session_id, extractor_version, state
+                FROM distillation_runs
+                ORDER BY started_at ASC
+                """
+            ):
+                sid = str(r["session_id"])
+                ver = str(r["extractor_version"] or "")
+                st = str(r["state"] or "")
+                if ver == extractor_version and st == "succeeded":
+                    succeeded_current.add(sid)
+                prior_by_session[sid] = {"version": ver, "state": st}
+    eligible: list[dict[str, object]] = []
+    for row in rows:
+        sid = str(row["id"])
+        if sid in suppressed or sid in succeeded_current:
+            continue
+        prior = prior_by_session.get(sid)
+        eligible.append(
+            {
+                "session_id": sid,
+                "started_at": str(row["started_at"]),
+                "ended_at": str(row["ended_at"]),
+                "user_turns": int(row["user_turns"]),
+                "prior_version": prior["version"] if prior else None,
+                "prior_state": prior["state"] if prior else None,
+            }
+        )
+        if limit > 0 and len(eligible) >= limit:
+            break
+    return eligible
+
+
+def run_distill_replay(
+    data_dir: Path,
+    *,
+    days: int = 30,
+    limit: int = 0,
+    dry_run: bool = False,
+    extractor: object | None = None,
+    judger: object | None = None,
+    resolver: object | None = None,
+) -> dict[str, object]:
+    """Re-distill historical ended sessions oldest-first with preserved quote timestamps."""
+    from therapy.dialogue.dispatch import background_reply_source
+    from therapy.extensions import InferenceRouteUnavailable, ProviderQuotaOrAuthError
+    from therapy.knowledge import distill as knowledge_distill
+    from therapy.knowledge.user_model import UserModel, boundary_matches
+    from therapy.memory.store import MemoryStore
+
+    version = knowledge_distill.EXTRACTOR_VERSION
+    candidates = _eligible_replay_sessions(
+        data_dir, days=days, limit=limit, extractor_version=version
+    )
+    if dry_run:
+        return {
+            "dry_run": True,
+            "extractor_version": version,
+            "days": days,
+            "eligible_count": len(candidates),
+            "sessions": candidates,
+        }
+
+    store = MemoryStore(data_dir)
+    model = UserModel(data_dir)
+    processed: list[str] = []
+    promoted_nodes: list[int] = []
+    proposed_nodes: list[int] = []
+    failed: list[dict[str, str]] = []
+    stopped_reason: str | None = None
+
+    async def _run_all() -> None:
+        nonlocal stopped_reason
+        for item in candidates:
+            sid = str(item["session_id"])
+            turns = store.session_turns(sid)
+            patterns = model.never_store_topics()
+            eligible_turns = (
+                [
+                    t
+                    for t in turns
+                    if not any(
+                        boundary_matches(p, str(t.get("text") or "")) for p in patterns
+                    )
+                ]
+                if patterns
+                else list(turns)
+            )
+            if not any(t.get("role") == "user" for t in eligible_turns):
+                continue
+            try:
+                with background_reply_source(data_dir, sid):
+                    res = await knowledge_distill.distill_session(
+                        model,
+                        eligible_turns,
+                        sid,
+                        extractor=cast(knowledge_distill.Extractor | None, extractor),
+                        judger=cast(knowledge_distill.Judger | None, judger),
+                        resolver=cast(knowledge_distill.Resolver | None, resolver),
+                        extractor_version=version,
+                        preserve_observed_at=True,
+                    )
+                if store.artifact_states(sid).get("distill", {}).get("status") != "suppressed":
+                    store.record_artifact_state(
+                        sid,
+                        "distill",
+                        "succeeded",
+                        extractor_version=version,
+                    )
+                processed.append(sid)
+                promoted_nodes.extend(res.promoted_nodes)
+                proposed_nodes.extend(res.proposed_nodes)
+            except (ProviderQuotaOrAuthError, InferenceRouteUnavailable) as exc:
+                stopped_reason = type(exc).__name__
+                return
+            except Exception as exc:
+                failed.append({"session_id": sid, "error": type(exc).__name__})
+
+    asyncio.run(_run_all())
+    return {
+        "dry_run": False,
+        "extractor_version": version,
+        "days": days,
+        "eligible_count": len(candidates),
+        "processed": processed,
+        "promoted_nodes": promoted_nodes,
+        "proposed_nodes": proposed_nodes,
+        "failed": failed,
+        "stopped_reason": stopped_reason,
+    }
 
 
 def _private_write(path: Path, payload: bytes) -> None:
@@ -179,6 +389,16 @@ def main(argv: list[str] | None = None) -> int:
             elif removed_exports == "symlink":
                 print("Removed the exports/ symlink.", file=sys.stderr)
             return 0
+
+        if args.command == "distill-replay":
+            report = run_distill_replay(
+                data_dir,
+                days=args.days,
+                limit=args.limit,
+                dry_run=args.dry_run,
+            )
+            _print_json(report)
+            return 1 if report.get("stopped_reason") else 0
 
         research = ResearchKB()
         if args.command == "research-ingest":

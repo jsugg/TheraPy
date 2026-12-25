@@ -190,6 +190,35 @@ _REFLECTIVE_FRAMING_CUES: tuple[str, ...] = (
     "voce mencionou",
 )
 
+_PRIOR_QUOTE_FRAMING_CUES: tuple[str, ...] = (
+    # English
+    "earlier you",
+    "you mentioned",
+    "you said",
+    "you told me",
+    "last time you",
+    "across our",
+    # Spanish
+    "antes dijiste",
+    "dijiste",
+    "mencionaste",
+    "contaste",
+    "la otra vez",
+    "varias veces",
+    # Portuguese
+    "antes disse",
+    "voce disse",
+    "voce falou",
+    "voce comentou",
+    "da outra vez",
+    "varias vezes",
+)
+
+_GROUNDED_REFLECTION_FRAMING_CUES: tuple[str, ...] = (
+    *_REFLECTIVE_FRAMING_CUES,
+    *_PRIOR_QUOTE_FRAMING_CUES,
+)
+
 _AVOIDANCE_STANCE_WORDS: frozenset[str] = frozenset(
     {
         "avoid", "avoids", "avoiding", "avoided",
@@ -1408,6 +1437,24 @@ def reflection_surfaced_in_reply(
         stmt_snap = str(insight.get("statement_snapshot") or "")
         if stmt_snap and meaningful_topic_overlap(reply, stmt_snap):
             return True
+        if embedder is not None and any(
+            _contains_phrase(normalized_reply, cue)
+            for cue in _GROUNDED_REFLECTION_FRAMING_CUES
+        ):
+            targets = [q for q in grounded_quotes if q.strip()]
+            if stmt_snap:
+                targets.append(stmt_snap)
+            sentences = _reply_sentences(reply) or [reply]
+            for sent in sentences:
+                sent_norm = _normalize_reply(sent)
+                if not sent_norm:
+                    continue
+                if any(
+                    not _clause_contradicts_claim(target, sent_norm, raw_clause=sent)
+                    and _semantic_reflection_match(target, sent, embedder)
+                    for target in targets
+                ):
+                    return True
         return False
     if not reply.rstrip().endswith("?"):
         return False

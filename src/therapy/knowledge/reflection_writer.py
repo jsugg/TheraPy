@@ -22,7 +22,7 @@ from therapy.knowledge.user_model import SessionLeaseRevokedError
 from therapy.memory.summarizer import complete
 from therapy.observability.model import InteractionOperation
 
-MAX_RENDERED_WORDS = 90
+MAX_RENDERED_WORDS = 120
 POSITIVE_NODE_TYPES: frozenset[str] = frozenset({"strength"})
 POSITIVE_EDGE_TYPES: frozenset[str] = frozenset({"soothes", "works_for", "supports"})
 LINKABLE_EDGE_TYPES: frozenset[str] = frozenset(
@@ -265,17 +265,39 @@ def validate_reflection_payload(
     word_count = len(rendered.split())
     if word_count > MAX_RENDERED_WORDS:
         errors.append(f"rendered reflection exceeds {MAX_RENDERED_WORDS} words ({word_count})")
-    if rendered.count("?") > 1:
+    if companion_text.count("?") > 1:
         errors.append("rendered reflection contains more than one question")
 
     opening = payload.get("opening_question", "").strip()
     if not opening:
         errors.append("opening_question is required")
     else:
-        if _FORBIDDEN_DIAGNOSIS_RE.search(opening):
+        verified_quotes = sorted(
+            {
+                q_str
+                for q_str in (
+                    *active_by_id.values(),
+                    *(
+                        str(q.get("text", "")).strip()
+                        for q in payload.get("quotes", [])
+                        if str(q.get("evidence_id", "")) in active_by_id
+                    ),
+                )
+                if q_str
+            },
+            key=len,
+            reverse=True,
+        )
+        opening_companion = opening
+        for verified_q in verified_quotes:
+            if verified_q in opening_companion:
+                opening_companion = opening_companion.replace(verified_q, " ")
+        if _FORBIDDEN_DIAGNOSIS_RE.search(opening_companion):
             errors.append("opening_question contains diagnosis language")
-        if _FORBIDDEN_DIRECTIVE_RE.search(opening):
+        if _FORBIDDEN_DIRECTIVE_RE.search(opening_companion):
             errors.append("opening_question contains directive advice")
+        if _FORBIDDEN_SELF_TALK_RE.search(opening_companion):
+            errors.append("opening_question contains forbidden inner-life self-talk")
 
     return errors
 
@@ -561,25 +583,44 @@ def build_deterministic_reflection(
         "rationale": rationale,
     }
     all_evidence = [*evidence, *related_evidence]
-    # Trim to 2 quotes if 3 quotes pushed rendered length over MAX_RENDERED_WORDS.
-    if validate_reflection_payload(payload, all_evidence) and len(selected) > 2:
-        return build_deterministic_reflection(
-            claim_kind=claim_kind,
-            claim_id=claim_id,
-            node_type=node_type,
-            evidence=[e for e in evidence if str(e.get("id")) != selected[-1]["evidence_id"]],
-            language=lang,
-            persona=persona,
-            related_edge_type=related_edge_type,
-            related_claim_id=related_claim_id,
-            related_evidence=related_evidence,
-            rationale=rationale,
-        )
+    # Deterministic trim cascade if rendered length exceeds MAX_RENDERED_WORDS:
+    # 1) drop related_evidence, 2) trim 3 -> 2 quotes, 3) trim 2 -> 1 quote.
+    if validate_reflection_payload(payload, all_evidence):
+        if related_quote is not None:
+            return build_deterministic_reflection(
+                claim_kind=claim_kind,
+                claim_id=claim_id,
+                node_type=node_type,
+                evidence=evidence,
+                language=lang,
+                persona=persona,
+                related_edge_type=None,
+                related_claim_id=None,
+                related_evidence=(),
+                rationale=rationale,
+            )
+        if len(selected) > 1:
+            return build_deterministic_reflection(
+                claim_kind=claim_kind,
+                claim_id=claim_id,
+                node_type=node_type,
+                evidence=[e for e in evidence if str(e.get("id")) != selected[-1]["evidence_id"]],
+                language=lang,
+                persona=persona,
+                related_edge_type=None,
+                related_claim_id=None,
+                related_evidence=(),
+                rationale=rationale,
+            )
     return payload if not validate_reflection_payload(payload, all_evidence) else None
 
 
 async def verify_reflection_with_llm(payload: ReflectionPayload, rendered: str) -> bool:
     """Ask a lightweight model check whether companion segments overreach."""
+    from therapy.knowledge.distill import (
+        _parse_judge_verdict,  # pyright: ignore[reportPrivateUsage]
+    )
+
     prose = " ".join(
         str(seg.get("text", "")) for seg in payload["segments"] if seg["kind"] == "text"
     )
@@ -588,14 +629,14 @@ async def verify_reflection_with_llm(payload: ReflectionPayload, rendered: str) 
         answer = await complete(
             _VERIFIER_PROMPT,
             body,
-            max_tokens=8,
+            max_tokens=128,
             operation=InteractionOperation.JUDGE,
         )
     except (ProviderNotAdmitted, SessionLeaseRevokedError):
         raise
     except Exception:
         return False
-    return answer.strip().upper().startswith("YES")
+    return _parse_judge_verdict(answer)
 
 
 async def write_reflection_with_llm(
