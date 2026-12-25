@@ -190,6 +190,7 @@ def run_distill_replay(
     resolver: object | None = None,
 ) -> dict[str, object]:
     """Re-distill historical ended sessions oldest-first with preserved quote timestamps."""
+    from therapy import extensions
     from therapy.dialogue.dispatch import background_reply_source
     from therapy.extensions import InferenceRouteUnavailable, ProviderQuotaOrAuthError
     from therapy.knowledge import distill as knowledge_distill
@@ -208,6 +209,12 @@ def run_distill_replay(
             "eligible_count": len(candidates),
             "sessions": candidates,
         }
+    if (
+        candidates
+        and (extractor is None or judger is None or resolver is None)
+        and not extensions.worker_policies()
+    ):
+        extensions.load_worker_policy_extensions()
 
     store = MemoryStore(data_dir)
     model = UserModel(data_dir)
