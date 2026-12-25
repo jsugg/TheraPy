@@ -1696,9 +1696,17 @@ async def distill_session(
             if proposed_nodes or proposed_edges:
                 from therapy.knowledge.insight import InsightService
 
+                use_llm_writer = (
+                    (extractor is None or extractor is extract_candidates)
+                    and os.environ.get("THERAPY_TEST_MODE") != "1"
+                )
                 insight_svc = InsightService(model)
                 insight_svc.sync_proposals()
-                insight_svc.ensure_reflection_payloads()
+                if use_llm_writer:
+                    with background_reply_source(model.data_dir, session_id):
+                        await insight_svc.ensure_reflection_payloads_async(use_llm=True)
+                else:
+                    insight_svc.ensure_reflection_payloads()
             model.mark_distillation_graduated(
                 session_id,
                 extractor_version=extractor_version,
@@ -1786,9 +1794,17 @@ async def distill_session(
             if proposed_nodes or proposed_edges:
                 from therapy.knowledge.insight import InsightService
 
+                use_llm_writer = (
+                    (extractor is None or extractor is extract_candidates)
+                    and os.environ.get("THERAPY_TEST_MODE") != "1"
+                )
                 insight_svc = InsightService(model)
                 insight_svc.sync_proposals()
-                insight_svc.ensure_reflection_payloads()
+                if use_llm_writer:
+                    with background_reply_source(model.data_dir, session_id):
+                        await insight_svc.ensure_reflection_payloads_async(use_llm=True)
+                else:
+                    insight_svc.ensure_reflection_payloads()
             model.mark_distillation_graduated(
                 session_id,
                 extractor_version=extractor_version,

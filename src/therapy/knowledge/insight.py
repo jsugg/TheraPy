@@ -2125,6 +2125,7 @@ class InsightService:
             return self.ensure_reflection_payloads()
         updated = 0
         with self._connect() as connection:
+            start_gen = owner_generation(connection)
             rows = connection.execute(
                 """
                 SELECT * FROM pending_insights
@@ -2134,7 +2135,7 @@ class InsightService:
                 """
             ).fetchall()
             persona, default_lang = self._latest_session_persona_and_language(connection)
-            candidates: list[tuple[str, ClaimKind, int, str, list[dict[str, object]], str, str | None, int | None, list[dict[str, object]]]] = []
+            candidates: list[tuple[str, ClaimKind, int, str, list[dict[str, object]], str, str | None, int | None, list[dict[str, object]], str | None]] = []
             for row in rows:
                 kind = cast(ClaimKind, row["claim_kind"])
                 claim_id = int(row["claim_id"])
@@ -2145,7 +2146,11 @@ class InsightService:
                 evidence = [
                     dict(r)
                     for r in connection.execute(
-                        "SELECT * FROM claim_evidence WHERE claim_kind = ? AND claim_id = ? AND source_state = 'active'",
+                        """
+                        SELECT * FROM claim_evidence
+                        WHERE claim_kind = ? AND claim_id = ? AND source_state = 'active'
+                        ORDER BY observed_at DESC, id DESC
+                        """,
                         (kind, claim_id),
                     ).fetchall()
                 ]
@@ -2154,10 +2159,18 @@ class InsightService:
                 ev_langs = [str(e.get("language") or "") for e in evidence if e.get("language") in {"en", "es", "pt"}]
                 lang = max(set(ev_langs), key=ev_langs.count) if ev_langs else default_lang
                 rel_edge_type, rel_claim_id, rel_ev = self._related_claim_for(connection, kind, claim_id)
-                candidates.append(
-                    (str(row["id"]), kind, claim_id, str(claim["type"]), evidence, lang, rel_edge_type, rel_claim_id, rel_ev)
+                rationale = next(
+                    (
+                        str(e["rationale"]).strip()
+                        for e in evidence
+                        if isinstance(e.get("rationale"), str) and str(e["rationale"]).strip()
+                    ),
+                    None,
                 )
-        for insight_id, kind, claim_id, node_type, evidence, lang, rel_edge_type, rel_claim_id, rel_ev in candidates:
+                candidates.append(
+                    (str(row["id"]), kind, claim_id, str(claim["type"]), evidence, lang, rel_edge_type, rel_claim_id, rel_ev, rationale)
+                )
+        for insight_id, kind, claim_id, node_type, evidence, lang, rel_edge_type, rel_claim_id, rel_ev, rationale in candidates:
             payload = await write_reflection_with_llm(
                 claim_kind=kind,
                 claim_id=claim_id,
@@ -2168,6 +2181,7 @@ class InsightService:
                 related_edge_type=rel_edge_type,
                 related_claim_id=rel_claim_id,
                 related_evidence=rel_ev,
+                rationale=rationale,
             )
             if payload is None:
                 payload = build_deterministic_reflection(
@@ -2180,15 +2194,22 @@ class InsightService:
                     related_edge_type=rel_edge_type,
                     related_claim_id=rel_claim_id,
                     related_evidence=rel_ev,
+                    rationale=rationale,
                 )
             if payload is None:
                 continue
             with self._connect() as connection, connection:
-                connection.execute(
-                    "UPDATE pending_insights SET note_payload_json = ?, updated_at = ? WHERE id = ?",
+                connection.execute("BEGIN IMMEDIATE")
+                if owner_generation(connection) != start_gen:
+                    return updated
+                cursor = connection.execute(
+                    """
+                    UPDATE pending_insights SET note_payload_json = ?, updated_at = ?
+                    WHERE id = ? AND (note_payload_json IS NULL OR note_payload_json = '')
+                    """,
                     (json.dumps(payload, ensure_ascii=False, separators=(",", ":")), _utc_now(), insight_id),
                 )
-            updated += 1
+                updated += int(cursor.rowcount > 0)
         return updated
 
     def prioritized_eligible(self, *, readonly: bool = False) -> list[InsightRecord]:

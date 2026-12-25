@@ -470,3 +470,108 @@ def test_cross_lingual_and_active_quote_reflection_adjacency_respects_privacy(
     with deferred_insight_delivery(store.transcript_generation()):
         private_ctx = ctx_asm.assemble("Necesito desconectar un rato.", active_sid)
     assert private_ctx["insight"] is None
+
+
+def test_ensure_reflection_payloads_async_uses_llm_with_rationale_and_falls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from therapy.knowledge import insight as insight_mod
+    from therapy.knowledge.insight import InsightService
+
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+    node_id: int | None = None
+    for sid, quote in (
+        ("s1", "I miss quiet weekends alone with my guitar."),
+        ("s2", "I still miss unstructured rest time on weekends."),
+        ("s3", "I want a slow weekend resting and playing guitar."),
+    ):
+        with store._connect() as db, db:  # pyright: ignore[reportPrivateUsage]
+            db.execute(
+                "INSERT OR IGNORE INTO sessions (id, started_at, ended_at) VALUES (?, '2026-12-24T12:00:00+00:00', '2026-12-24T12:05:00+00:00')",
+                (sid,),
+            )
+        tid = store.add_turn(sid, "user", "text", "en", quote)
+        node_id = model.upsert_node(
+            "preference",
+            "The user misses quiet solo weekends with his guitar.",
+            source="conversation",
+            quotes=[
+                {
+                    "text": quote,
+                    "language": "en",
+                    "session_id": sid,
+                    "turn_id": tid,
+                    "rationale": "User returned to longing for solo rest across chats.",
+                }
+            ],
+            session_id=sid,
+        )
+    assert node_id is not None
+    assert model.propose(node_id) is True
+    svc = InsightService(model)
+    assert svc.sync_proposals() == 1
+
+    from typing import cast
+
+    seen_rationales: list[object] = []
+
+    async def fake_llm_writer(**kwargs: object) -> ReflectionPayload | None:
+        seen_rationales.append(kwargs.get("rationale"))
+        raw_ev = kwargs["evidence"]
+        assert isinstance(raw_ev, list)
+        ev_list = cast(list[dict[str, object]], raw_ev)
+        assert ev_list
+        first_ev = ev_list[0]
+        return {
+            "version": 1,
+            "claim_kind": "node",
+            "claim_id": node_id,
+            "claim_ids": [node_id],
+            "evidence_ids": [str(first_ev["id"])],
+            "language": "en",
+            "persona": "luna",
+            "priority_kind": "struggle",
+            "segments": [
+                {"kind": "text", "text": "You came back to this: "},
+                {
+                    "kind": "quote",
+                    "evidence_id": str(first_ev["id"]),
+                    "text": str(first_ev["quote_text"]),
+                    "language": "en",
+                },
+            ],
+            "opening_question": "What would even a small piece of that quiet weekend feel like?",
+            "quotes": [
+                {
+                    "evidence_id": str(first_ev["id"]),
+                    "text": str(first_ev["quote_text"]),
+                    "language": "en",
+                    "observed_at": str(first_ev["observed_at"]),
+                    "session_id": str(first_ev["source_session_id"]),
+                }
+            ],
+        }
+
+    monkeypatch.setattr(insight_mod, "write_reflection_with_llm", fake_llm_writer)
+    updated = asyncio.run(svc.ensure_reflection_payloads_async(use_llm=True))
+    assert updated == 1
+    assert seen_rationales == ["User returned to longing for solo rest across chats."]
+    [queued] = svc.list()
+    assert queued.get("opening_question") == "What would even a small piece of that quiet weekend feel like?"
+    rendered = queued.get("rendered_text")
+    assert rendered is not None
+    assert "You came back to this:" in rendered
+
+    # Fallback check: clear note_payload_json and return None from LLM writer -> deterministic fallback succeeds.
+    with model._connect() as db, db:  # pyright: ignore[reportPrivateUsage]
+        db.execute("UPDATE pending_insights SET note_payload_json = NULL")
+
+    async def failing_llm_writer(**_kwargs: object) -> ReflectionPayload | None:
+        return None
+
+    monkeypatch.setattr(insight_mod, "write_reflection_with_llm", failing_llm_writer)
+    assert asyncio.run(svc.ensure_reflection_payloads_async(use_llm=True)) == 1
+    [fallback] = svc.list()
+    assert fallback.get("rendered_text") is not None
+    assert fallback.get("quotes")
