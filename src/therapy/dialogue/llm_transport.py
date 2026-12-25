@@ -399,14 +399,14 @@ def _retry_after(value: str | None) -> float | None:
         return None
 
 
-_CREDIT_BALANCE_PHRASES = (
+_QUOTA_ERROR_PHRASES = (
     "credit balance is too low",
     "reached your specified api usage limits",
     "reached your specified workspace api usage limits",
 )
 
 
-def _is_credit_balance_error_body(body: object) -> bool:
+def _is_quota_error_body(body: object) -> bool:
     if isinstance(body, (bytes, bytearray)):
         if len(body) > 16_384:
             return False
@@ -429,14 +429,15 @@ def _is_credit_balance_error_body(body: object) -> bool:
         err_fields = cast(dict[str, object], err)
         err_type = err_fields.get("type")
         msg = err_fields.get("message")
-        if (
+        return (
             (err_type is None or err_type in {"invalid_request_error", "billing_error"})
             and isinstance(msg, str)
-            and any(phrase in msg.casefold() for phrase in _CREDIT_BALANCE_PHRASES)
-        ):
-            return True
+            and any(phrase in msg.casefold() for phrase in _QUOTA_ERROR_PHRASES)
+        )
     msg = fields.get("message")
-    return isinstance(msg, str) and any(phrase in msg.casefold() for phrase in _CREDIT_BALANCE_PHRASES)
+    return isinstance(msg, str) and any(
+        phrase in msg.casefold() for phrase in _QUOTA_ERROR_PHRASES
+    )
 
 
 def denial_from_body(
@@ -444,7 +445,7 @@ def denial_from_body(
 ) -> ProviderQuotaOrAuthError | None:
     if status == 401 or status == 402 or status == 403 or status == 429:
         return ProviderQuotaOrAuthError(status, retry_after_s=retry_after_s)
-    if status == 400 and _is_credit_balance_error_body(body):
+    if status == 400 and _is_quota_error_body(body):
         return ProviderQuotaOrAuthError(402)
     return None
 
@@ -458,7 +459,7 @@ def denial_from_response(response: httpx.Response) -> ProviderQuotaOrAuthError |
             raw = response.content
         except httpx.ResponseNotRead:
             return None
-        if _is_credit_balance_error_body(raw):
+        if _is_quota_error_body(raw):
             return ProviderQuotaOrAuthError(402)
     return None
 

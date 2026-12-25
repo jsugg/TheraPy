@@ -211,6 +211,7 @@ from therapy.server.data_marker import (
 from therapy.server.freeze import DestructiveFreeze, FreezeToken
 from therapy.server.offer_snapshot import OfferSnapshotReader
 from therapy.server.schemas import (
+    PUSH_LIFECYCLE_OUTCOMES,
     AcceptanceAgentTurn,
     AcceptanceOutreachRun,
     BoundaryRequest,
@@ -6427,37 +6428,29 @@ async def _ingest_client_telemetry(request: Request) -> dict[str, str]:
             1,
             {"name": event.name, "outcome": event.outcome},
         )
-        if event.name == "push_lifecycle":
-            # The SW push handler reports `received`/`shown`/`clicked` as it runs
-            # (sw.js). These are the only client events that must survive to the
-            # operator: an answer notification that never reached this device is a
-            # service failure, and "no OS notification" reads the same as "no push
-            # delivered" unless the fork is recorded. They ship as a metric (below)
-            # PLUS one bounded, non-payload line on the serving seam so the e2e
-            # lane can tell "GMS never saw the push" from "the SW got it but the OS
-            # did not show it" from server.log alone. Only the final outcome and a
-            # total count persist (emit_event's bounded schema); per-outcome values
-            # live in the metric.
+        if event.name == "push_lifecycle" and event.outcome in PUSH_LIFECYCLE_OUTCOMES:
+            # The SW and push-settings path report distinct bounded lifecycle
+            # outcomes (`received`, `shown`, `clicked`, `refreshed`,
+            # `deactivated`, `auto_healed`, `auto_heal_failed`,
+            # `permission_default`, `permission_denied`, `granted_no_sub`,
+            # `foreign_key`). Emit each distinct allowlisted outcome verbatim
+            # with its per-batch count rather than collapsing to `pending`, so
+            # operators can distinguish OS permission reset from subscription
+            # drop and verify silent recovery directly in broad logs.
             _push_lifecycle_outcomes[event.outcome] = (
                 _push_lifecycle_outcomes.get(event.outcome, 0) + 1
             )
     if _push_lifecycle_outcomes:
         from therapy.observability.logging import emit_event
 
-        clicked = _push_lifecycle_outcomes.get("clicked", 0)
-        emit_event(
-            "client_push_lifecycle",
-            component="server",
-            operation="client_telemetry",
-            outcome=(
-                "clicked"
-                if clicked
-                else "shown"
-                if "shown" in _push_lifecycle_outcomes
-                else "pending"
-            ),
-            count=sum(_push_lifecycle_outcomes.values()),
-        )
+        for outcome, count in _push_lifecycle_outcomes.items():
+            emit_event(
+                "client_push_lifecycle",
+                component="server",
+                operation="client_telemetry",
+                outcome=outcome,
+                count=count,
+            )
     return {"status": "accepted"}
 
 

@@ -293,6 +293,12 @@ _CLIENT_OUTCOMES = (
     "activated",
     "refreshed",
     "deactivated",
+    "auto_healed",
+    "auto_heal_failed",
+    "permission_default",
+    "permission_denied",
+    "granted_no_sub",
+    "foreign_key",
     "healthy",
     # The three unhealthy transport states, and they were the ones missing.
     # `transport_state` sends `Transport.STATES` verbatim (`ui/transport.js`):

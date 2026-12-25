@@ -41,6 +41,7 @@ function worker(options = {}) {
   };
   vm.runInNewContext((options.source ?? source).replace(`const CACHE = "${cacheName}"`, `const CACHE = "${current}"`), {
     URL, URLSearchParams, Headers, AbortSignal: options.AbortSignal ?? AbortSignal, Response, crypto: webcrypto,
+    atob, TextEncoder,
     setTimeout: (callback) => timers.push(callback),
     fetch: options.fetch ?? (async () => asset("shell", version)),
     caches: {
@@ -673,3 +674,208 @@ test("notifications speak the app language and never reveal the check-in topic",
     assert.equal(shown[0].data.url, "/#check-ins");
   }
 });
+
+const validVapIdBytes = Uint8Array.from([4, ...Array.from({ length: 64 }, (_, i) => (i + 1) & 0xff)]);
+const validVapidPublicKey = Buffer.from(validVapIdBytes).toString("base64url");
+
+function fakePushSubscription(endpoint, p256dh = "p256dh-val", auth = "auth-val") {
+  return {
+    endpoint,
+    toJSON: () => ({ endpoint, keys: { p256dh, auth } }),
+  };
+}
+
+test("pushsubscriptionchange with newSubscription registers it, retires the old endpoint, and reports refreshed", async () => {
+  const oldEndpoint = "https://push.example.test/old-sub";
+  const newEndpoint = "https://push.example.test/new-sub";
+  const oldId = createHash("sha256").update(oldEndpoint).digest("hex");
+  const requests = [];
+  const probe = worker({
+    windows: [1],
+    fetch: async (url, init = {}) => {
+      requests.push({
+        url: String(url),
+        method: init.method || "GET",
+        credentials: init.credentials,
+        body: init.body ? JSON.parse(init.body) : null,
+      });
+      if (url === "/api/push/subscriptions" && init.method === "POST") {
+        return new Response(JSON.stringify({ subscription_id: "new-id" }), { status: 200 });
+      }
+      if (url === `/api/push/subscriptions/${oldId}` && init.method === "DELETE") {
+        return new Response(null, { status: 404 });
+      }
+      throw new Error(`unexpected fetch ${init.method || "GET"} ${url}`);
+    },
+  });
+
+  await probe.event("pushsubscriptionchange", {
+    oldSubscription: fakePushSubscription(oldEndpoint),
+    newSubscription: fakePushSubscription(newEndpoint, "k-new", "a-new"),
+  });
+
+  assert.deepEqual(requests, [
+    {
+      url: "/api/push/subscriptions",
+      method: "POST",
+      credentials: "same-origin",
+      body: { endpoint: newEndpoint, p256dh: "k-new", auth: "a-new" },
+    },
+    {
+      url: `/api/push/subscriptions/${oldId}`,
+      method: "DELETE",
+      credentials: "same-origin",
+      body: null,
+    },
+  ]);
+  assert.deepEqual(
+    probe.messages.map(([, data]) => data.event),
+    [{ name: "push_lifecycle", outcome: "refreshed" }],
+  );
+});
+
+test("pushsubscriptionchange with unchanged endpoint does not delete the newly registered subscription", async () => {
+  const endpoint = "https://push.example.test/same-endpoint";
+  const requests = [];
+  const probe = worker({
+    windows: [1],
+    fetch: async (url, init = {}) => {
+      requests.push({ url: String(url), method: init.method || "GET" });
+      if (url === "/api/push/subscriptions" && init.method === "POST") {
+        return new Response(JSON.stringify({ subscription_id: "same-id" }), { status: 200 });
+      }
+      throw new Error(`unexpected fetch ${init.method || "GET"} ${url}`);
+    },
+  });
+
+  await probe.event("pushsubscriptionchange", {
+    oldSubscription: fakePushSubscription(endpoint, "k-old", "a-old"),
+    newSubscription: fakePushSubscription(endpoint, "k-rotated", "a-rotated"),
+  });
+
+  assert.deepEqual(requests, [{ url: "/api/push/subscriptions", method: "POST" }]);
+  assert.deepEqual(
+    probe.messages.map(([, data]) => data.event),
+    [{ name: "push_lifecycle", outcome: "refreshed" }],
+  );
+});
+
+test("pushsubscriptionchange without newSubscription fetches public key, resubscribes, registers, and retires old", async () => {
+  const oldEndpoint = "https://push.example.test/expired-sub";
+  const freshEndpoint = "https://push.example.test/fresh-sub";
+  const oldId = createHash("sha256").update(oldEndpoint).digest("hex");
+  const requests = [];
+  const subscribeCalls = [];
+  const probe = worker({
+    windows: [1],
+    registration: {
+      pushManager: {
+        subscribe: async (options) => {
+          subscribeCalls.push(options);
+          return fakePushSubscription(freshEndpoint, "k-fresh", "a-fresh");
+        },
+      },
+    },
+    fetch: async (url, init = {}) => {
+      requests.push({
+        url: String(url),
+        method: init.method || "GET",
+        cache: init.cache,
+        credentials: init.credentials,
+        body: init.body ? JSON.parse(init.body) : null,
+      });
+      if (url === "/api/push/public-key") {
+        return new Response(JSON.stringify({ public_key: validVapidPublicKey }), { status: 200 });
+      }
+      if (url === "/api/push/subscriptions" && init.method === "POST") {
+        return new Response(JSON.stringify({ subscription_id: "fresh-id" }), { status: 200 });
+      }
+      if (url === `/api/push/subscriptions/${oldId}` && init.method === "DELETE") {
+        return new Response(JSON.stringify({ deleted: oldId }), { status: 200 });
+      }
+      throw new Error(`unexpected fetch ${init.method || "GET"} ${url}`);
+    },
+  });
+
+  await probe.event("pushsubscriptionchange", {
+    oldSubscription: fakePushSubscription(oldEndpoint),
+  });
+
+  assert.equal(subscribeCalls.length, 1);
+  assert.equal(subscribeCalls[0].userVisibleOnly, true);
+  assert.deepEqual(Array.from(subscribeCalls[0].applicationServerKey), Array.from(validVapIdBytes));
+  assert.deepEqual(requests, [
+    {
+      url: "/api/push/public-key",
+      method: "GET",
+      cache: "no-store",
+      credentials: "same-origin",
+      body: null,
+    },
+    {
+      url: "/api/push/subscriptions",
+      method: "POST",
+      cache: undefined,
+      credentials: "same-origin",
+      body: { endpoint: freshEndpoint, p256dh: "k-fresh", auth: "a-fresh" },
+    },
+    {
+      url: `/api/push/subscriptions/${oldId}`,
+      method: "DELETE",
+      cache: undefined,
+      credentials: "same-origin",
+      body: null,
+    },
+  ]);
+  assert.deepEqual(
+    probe.messages.map(([, data]) => data.event),
+    [{ name: "push_lifecycle", outcome: "refreshed" }],
+  );
+});
+
+for (const scenario of ["subscribe_rejected", "invalid_public_key", "server_locked_423", "server_unauthorized_401"]) {
+  test(`pushsubscriptionchange reports deactivated and cleans up old endpoint on ${scenario}`, async () => {
+    const oldEndpoint = `https://push.example.test/old-${scenario}`;
+    const oldId = createHash("sha256").update(oldEndpoint).digest("hex");
+    const deletes = [];
+    const probe = worker({
+      windows: [1],
+      registration: {
+        pushManager: {
+          subscribe: async () => {
+            if (scenario === "subscribe_rejected") throw new Error("permission revoked");
+            return fakePushSubscription("https://push.example.test/recreated", "k", "a");
+          },
+        },
+      },
+      fetch: async (url, init = {}) => {
+        if (url === "/api/push/public-key") {
+          const badKey = Buffer.from(Uint8Array.from([3, ...Array(64).fill(1)])).toString("base64url");
+          return new Response(
+            JSON.stringify({ public_key: scenario === "invalid_public_key" ? badKey : validVapidPublicKey }),
+            { status: 200 },
+          );
+        }
+        if (url === "/api/push/subscriptions" && init.method === "POST") {
+          const status = scenario === "server_locked_423" ? 423 : 401;
+          return new Response(JSON.stringify({ detail: "refused" }), { status });
+        }
+        if (url === `/api/push/subscriptions/${oldId}` && init.method === "DELETE") {
+          deletes.push(String(url));
+          return new Response(null, { status: 404 });
+        }
+        throw new Error(`unexpected fetch ${init.method || "GET"} ${url}`);
+      },
+    });
+
+    await probe.event("pushsubscriptionchange", {
+      oldSubscription: fakePushSubscription(oldEndpoint),
+    });
+
+    assert.deepEqual(deletes, [`/api/push/subscriptions/${oldId}`]);
+    assert.deepEqual(
+      probe.messages.map(([, data]) => data.event),
+      [{ name: "push_lifecycle", outcome: "deactivated" }],
+    );
+  });
+}
