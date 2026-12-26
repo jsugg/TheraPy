@@ -57,7 +57,7 @@ from pipecat.processors.aggregators.llm_context import LLMContext, LLMContextMes
 from pipecat.processors.frame_processor import FrameDirection
 
 from therapy import llm_defaults
-from therapy.dialogue.llm_transport import denial_from_response
+from therapy.dialogue.llm_transport import denial_from_exception, denial_from_response
 from therapy.extensions import (
     InferenceRouteUnavailable,
     LLMUsageReport,
@@ -630,12 +630,13 @@ class MetricsFrameAdapter(BaseObserver):
                     output_tokens: int = getattr(usage, "completion_tokens", 0) or 0
                     cache_creation_tokens: int = getattr(usage, "cache_creation_input_tokens", 0) or 0
                     cache_read_tokens: int = getattr(usage, "cache_read_input_tokens", 0) or 0
+                    active_ref = getattr(data.source, "active_credential_ref", self._credential_ref)
                     report = LLMUsageReport(
                         account_id=self._account_id,
                         purpose="chat",
                         provider=self._provider,
                         model=self._model or item.model or "",
-                        credential_ref=self._credential_ref,
+                        credential_ref=active_ref if isinstance(active_ref, str) or active_ref is None else self._credential_ref,
                         route_id=self._route_id,
                         input_tokens=input_tokens,
                         output_tokens=output_tokens,
@@ -723,6 +724,10 @@ def _provider_denial(error: ErrorFrame) -> ProviderDenied | None:
         return exc
     if exc is not None and isinstance(exc.__cause__, InferenceRouteUnavailable):
         return exc.__cause__
+    if exc is not None:
+        denial = denial_from_exception(exc)
+        if denial is not None:
+            return denial
     response = getattr(exc, "response", None)
     if isinstance(response, httpx.Response):
         return denial_from_response(response)

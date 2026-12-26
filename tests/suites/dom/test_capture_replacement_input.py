@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 from tests.suites.dom.capture_input_observer import (
@@ -143,17 +144,36 @@ def _replacement(app: AppHarness, kind: str, operation: str, *, device_rate: int
                          and command["worker"] == point["worker"])
             rate = press["frameMapping"]["rate"]
             own = raw_render_span(observation, hold_id, rate=rate)
-            expected = expected_wire_pcm(own["pcm"], rate).tolist()
+            expected_pcm = expected_wire_pcm(own["pcm"], rate)
             assert own["sourceEpoch"] == point["sourceEpoch"], (own, point)
+            if rate == 16_000:
+                assert publication["pcm"] == expected_pcm.tolist(), (
+                    "publication changed its own pre-batcher input", hold_id,
+                )
+            else:
+                assert len(publication["pcm"]) == len(expected_pcm), (
+                    "publication sample count differs from pre-batcher input",
+                    hold_id, len(publication["pcm"]), len(expected_pcm), rate,
+                )
+                error = np.abs(np.asarray(publication["pcm"], dtype=np.int32) - expected_pcm)
+                assert error.size > 0, (hold_id, rate)
+                worst = int(error.argmax())
+                # One LSB allows floating-point summation and PCM rounding differences. Identity is exact.
+                assert int(error[worst]) <= 1, (
+                    "publication changed its own pre-batcher input",
+                    hold_id, worst, publication["pcm"][worst], int(expected_pcm[worst]), rate,
+                )
+            sample_count = len(expected_pcm)
         else:
             raw = [r for r in observation["native"] if r["worker"] == point["worker"] and r["source"] == point["source"]]
             assert raw, point
             assert all(r["rate"] == 16000 for r in raw), point
             delivered = native_storage_pcm(raw)
             expected = delivered[sealed["first"]:sealed["end"]]
-        assert publication["pcm"] == expected, ("publication changed its own pre-batcher input", hold_id)
-        assert wires[hold_id] == expected, ("wire changed its own pre-batcher input", hold_id)
+            assert publication["pcm"] == expected, ("publication changed its own pre-batcher input", hold_id)
+            sample_count = len(expected)
+        assert wires[hold_id] == publication["pcm"], ("wire changed its published PCM", hold_id)
         evidence["holds"].append({"id": hold_id, "source": sealed["source"], "worker": sealed["worker"],
-                                  "first": sealed["first"], "end": sealed["end"], "samples": len(expected)})
+                                  "first": sealed["first"], "end": sealed["end"], "samples": sample_count})
     assert set(wires) == {first, second}, wires.keys()
     print("REPLACEMENT_RAW_INPUT", json.dumps(evidence), flush=True)

@@ -742,3 +742,91 @@ def test_a_request_taking_over_a_let_go_reply_does_not_start_the_chain_over(
         scene.requests
     )
     assert scene.answered(scene.first) == scene.answered(scene.second)
+
+
+def test_a_manual_http_posted_second_turn_keeps_the_floor_past_ttl_and_coalesces(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> None:
+    """Field 2026-12-24: manual PTT turns uploaded via HTTP (`voice_turn_upload_v1`)
+    send `audio_turn(begin)` with `capture_mode: 'manual'`, zero data-channel chunks,
+    and `audio_turn(end, posted=True)` after HTTP acceptance. With `user_speaking`
+    heartbeats carrying `capture_mode: 'manual'`, a 6+ s hold past USER_FLOOR_TTL_S
+    keeps the floor without dropping `capture_mode: 'manual'`, and `posted=True`
+    completes the floor handoff cleanly so one reply answers both turns in order.
+    """
+    del data_dir
+    observed_modes: list[tuple[str, str | None]] = []
+    real_stream_check = pipeline.reply_streams_for
+
+    def spy_stream(mode: Any, capture_mode: str | None) -> bool:
+        observed_modes.append((str(mode), capture_mode))
+        return real_stream_check(mode, capture_mode)
+
+    monkeypatch.setattr(pipeline, "reply_streams_for", spy_stream)
+    monkeypatch.setenv("THERAPY_REPLY_STREAMING", "ptt")
+
+    async def script(scene: _Scene) -> None:
+        await scene.say(scene.first, FIRST_CLOSE_PCM)
+        await scene.handler(
+            scene.transport,
+            {
+                "type": "audio_turn", "phase": "begin", "seq": 0, "rate": 16_000,
+                "turn_id": scene.second, "capture_mode": "manual", "live": True,
+            },
+            "test-client",
+        )
+        seq = 1
+        await scene.handler(
+            scene.transport,
+            {
+                "type": "user_speaking", "active": True, "turn_id": scene.second,
+                "seq": seq, "reason": "onset", "capture_mode": "manual", "client_heard_ms": 0,
+            },
+            "test-client",
+        )
+        await scene.first_decoded()
+        await _until(lambda: scene.stored_user(scene.first), "the first stored", 15.0)
+        hold_until = time.monotonic() + pipeline.USER_FLOOR_TTL_S + 1.5
+        while time.monotonic() < hold_until:
+            assert not scene.requests, f"asked while manual hold still speaking: {scene.requests}"
+            await asyncio.sleep(1.5)
+            seq += 1
+            await scene.handler(
+                scene.transport,
+                {
+                    "type": "user_speaking", "active": True, "turn_id": scene.second,
+                    "seq": seq, "reason": "heartbeat", "capture_mode": "manual", "client_heard_ms": 0,
+                },
+                "test-client",
+            )
+        seq += 1
+        await scene.handler(
+            scene.transport,
+            {
+                "type": "user_speaking", "active": False, "turn_id": scene.second,
+                "seq": seq, "reason": "endpoint", "capture_mode": "manual", "client_heard_ms": 0,
+            },
+            "test-client",
+        )
+        # Simulate HTTP POST voice-turns upload + empty posted close on data channel.
+        intake = MemoryStore().voice_intake(scene.first, include_pcm=False)
+        assert intake is not None
+        MemoryStore().accept_voice_intake(
+            intake.session_id, scene.second, SECOND_CLOSE_PCM, 16_000, capture_mode="manual",
+        )
+        await scene.handler(
+            scene.transport,
+            {
+                "type": "audio_turn", "phase": "end", "seq": 1, "rate": 16_000,
+                "turn_id": scene.second, "posted": True,
+            },
+            "test-client",
+        )
+        await _until_answered(scene, scene.first, scene.second)
+
+    scene = _run(monkeypatch, "manual-http-floor", script, held=set())
+    assert scene.requests == [[FIRST_CLOSE_TEXT, SECOND_CLOSE_TEXT]], scene.requests
+    assert scene.answered(scene.first) == scene.answered(scene.second)
+    assert len(_replies(scene)) == 1, _replies(scene)
+    assert any(mode == "ptt" and cap == "manual" for mode, cap in observed_modes), observed_modes
+    assert all(cap != "hands_free" for _, cap in observed_modes), observed_modes

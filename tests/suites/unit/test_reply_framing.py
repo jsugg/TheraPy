@@ -181,3 +181,37 @@ def test_private_block_between_paragraphs_never_emits_even_one_delta(prefix: str
         assert framing.feed(char) == ""
     assert framing.feed(end) == end
     assert framing.finish() == ""
+
+
+def test_clean_title_strips_provider_thinking_and_answer_framing() -> None:
+    """Field 2026-12-24: Anthropic prefixed a title with `antml:thinking_mode>\\n\\n</thinking_mode>`
+    and `clean_title` split on `:` to store the literal title `antml`."""
+    from therapy.memory.summarizer import clean_title
+
+    assert (
+        clean_title("antml:thinking_mode>\n\n</thinking_mode>Café da manhã e memória de conversas")
+        == "Café da manhã e memória de conversas"
+    )
+    assert (
+        clean_title("<antml:thinking_mode>\nshort thought\n</antml:thinking_mode>\nMorning walk")
+        == "Morning walk"
+    )
+    assert (
+        clean_title("antml:answer>Evening check-in</antml:answer>")
+        == "Evening check-in"
+    )
+    assert clean_title("antml:thinking_mode>\nonly private thought\n</thinking_mode>") is None
+
+
+def test_summarizer_complete_strips_provider_framing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Background completions (`title`, `summary`, `recap`) never return raw provider framing."""
+    import asyncio
+
+    from therapy.memory import summarizer
+
+    async def fake_dispatch(*_args: object, **_kwargs: object) -> str:
+        return "antml:thinking_mode>\nprivate\n</thinking_mode>Café da manhã na varanda"
+
+    monkeypatch.setattr(summarizer, "_dispatch", fake_dispatch)
+    result = asyncio.run(summarizer.complete("system", "user"))
+    assert result == "Café da manhã na varanda"

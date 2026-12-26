@@ -105,3 +105,152 @@ def test_a_subscription_needs_its_endpoint_and_both_keys(
     # guard has to reject it rather than store a blank the sender can never match.
     blank = client.post("/api/push/subscriptions", json=_subscription(endpoint=""))
     assert blank.status_code == 422, blank.text
+
+
+def test_push_test_delivers_content_free_payload_only_to_targeted_subscription(
+    client: HttpTestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POST /api/push/test sends one high-urgency content-free test push only to
+    the requested subscription so a user can verify delivery on that specific device.
+    """
+    import json
+
+    from therapy.server import app as server_app
+
+    sent: list[dict[str, object]] = []
+
+    def fake_sender(
+        subscription: dict[str, object],
+        payload: str,
+        *,
+        urgency: str = "normal",
+        ttl: int = 86_400,
+    ) -> None:
+        sent.append(
+            {
+                "subscription": subscription,
+                "payload": json.loads(payload),
+                "urgency": urgency,
+                "ttl": ttl,
+            }
+        )
+
+    sub_a = client.post(
+        "/api/push/subscriptions",
+        json=_subscription(endpoint="https://push.example.com/sub/device-a"),
+    )
+    sub_b = client.post(
+        "/api/push/subscriptions",
+        json=_subscription(endpoint="https://push.example.com/sub/device-b"),
+    )
+    assert sub_a.status_code == 200
+    assert sub_b.status_code == 200
+    sub_a_id = sub_a.json()["subscription_id"]
+
+    service = server_app.proactivity_service()
+    monkeypatch.setattr(service, "push_sender", fake_sender)
+
+    response = client.post("/api/push/test", json={"subscription_id": sub_a_id})
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"sent": True, "subscription_id": sub_a_id}
+    assert len(sent) == 1
+    assert sent[0]["subscription"] == {
+        "endpoint": "https://push.example.com/sub/device-a",
+        "keys": {
+            "p256dh": "BExampleUncompressedPointKeyMaterialForTheBrowser",
+            "auth": "authSecretToken",
+        },
+    }
+    assert sent[0]["urgency"] == "high"
+    assert sent[0]["ttl"] == 120
+    assert sent[0]["payload"] == {
+        "title": "TheraPy",
+        "type": "reflection_available",
+        "channel": "push_test",
+        "url": "/#check-ins",
+    }
+
+
+def test_push_test_returns_404_for_unknown_or_dropped_subscription(
+    client: HttpTestClient,
+) -> None:
+    """Testing an unknown or deactivated subscription reports 404 honestly."""
+    missing = client.post("/api/push/test", json={"subscription_id": "a" * 64})
+    assert missing.status_code == 404, missing.text
+
+    created = client.post("/api/push/subscriptions", json=_subscription())
+    sub_id = created.json()["subscription_id"]
+    assert client.delete(f"/api/push/subscriptions/{sub_id}").status_code == 200
+
+    dropped = client.post("/api/push/test", json={"subscription_id": sub_id})
+    assert dropped.status_code == 404, dropped.text
+
+
+@pytest.mark.parametrize("gone_status", [404, 410])
+def test_push_test_deactivates_subscription_and_returns_410_when_provider_rejects_gone(
+    client: HttpTestClient, monkeypatch: pytest.MonkeyPatch, gone_status: int
+) -> None:
+    """When the push service says 404/410, POST /api/push/test prunes the dead
+    row and returns 410 so the client knows its browser registration expired.
+    """
+    from types import SimpleNamespace
+
+    from therapy.server import app as server_app
+
+    class GoneError(RuntimeError):
+        def __init__(self, status_code: int) -> None:
+            super().__init__(f"HTTP {status_code}")
+            self.response = SimpleNamespace(status_code=status_code)
+
+    created = client.post(
+        "/api/push/subscriptions",
+        json=_subscription(endpoint=f"https://push.example.com/sub/gone-{gone_status}"),
+    )
+    sub_id = created.json()["subscription_id"]
+
+    service = server_app.proactivity_service()
+
+    def reject_gone(*_args: object, **_kwargs: object) -> None:
+        raise GoneError(gone_status)
+
+    monkeypatch.setattr(service, "push_sender", reject_gone)
+
+    response = client.post("/api/push/test", json={"subscription_id": sub_id})
+    assert response.status_code == 410, response.text
+    # Subscription row is now deactivated so it is no longer an active device
+    # and a follow-up test reports 404.
+    assert service.device_count() == 0
+    assert client.post("/api/push/test", json={"subscription_id": sub_id}).status_code == 404
+
+
+def test_push_test_returns_502_and_keeps_subscription_active_on_transient_failure(
+    client: HttpTestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Transient push-service errors must return 502 without pruning a healthy row."""
+    from therapy.server import app as server_app
+
+    created = client.post(
+        "/api/push/subscriptions",
+        json=_subscription(endpoint="https://push.example.com/sub/transient"),
+    )
+    sub_id = created.json()["subscription_id"]
+    service = server_app.proactivity_service()
+
+    def fail_transient(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("push gateway timeout")
+
+    monkeypatch.setattr(service, "push_sender", fail_transient)
+
+    response = client.post("/api/push/test", json={"subscription_id": sub_id})
+    assert response.status_code == 502, response.text
+    # Row stays active.
+    assert service.device_count() == 1
+    assert client.delete(f"/api/push/subscriptions/{sub_id}").status_code == 200
+
+
+def test_push_test_rejects_malformed_subscription_id(client: HttpTestClient) -> None:
+    """Only canonical 64-character lowercase hex subscription IDs are accepted."""
+    for bad in ("", "not-hex", "a" * 63, "A" * 64, "g" * 64):
+        response = client.post("/api/push/test", json={"subscription_id": bad})
+        assert response.status_code == 422, f"{bad!r}: {response.status_code} {response.text}"

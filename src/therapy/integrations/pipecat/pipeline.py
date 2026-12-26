@@ -228,6 +228,7 @@ from therapy.dialogue.dispatch import (
     unavailable_reply,
 )
 from therapy.dialogue.egress_gate import (
+    SENTENCE_ABBREVIATIONS,
     EgressHoldbackGate,
     FallbackReply,
     GateRuntimeState,
@@ -236,6 +237,7 @@ from therapy.dialogue.egress_gate import (
     SpeculativeBinding,
     SpeculativeTTSRequest,
     SpeechBoundaryFactory,
+    word_before_period,
 )
 from therapy.dialogue.language_choice import (
     ReplyLanguage,
@@ -246,7 +248,7 @@ from therapy.dialogue.language_choice import (
     supported_language,
     utterance_language,
 )
-from therapy.dialogue.llm_transport import llm_request_scope
+from therapy.dialogue.llm_transport import denial_from_exception, llm_request_scope
 from therapy.dialogue.modality import TEXT, VOICE, ReplyModality
 from therapy.dialogue.policy import (
     build_system_prompt,
@@ -306,6 +308,8 @@ from therapy.inference_routing import (
     require_route_current,
     resolve_chat_route,
     resolve_llm,
+    retry_llm_route,
+    same_pooled_llm_route,
     voice_account_id,
 )
 from therapy.integrations.pipecat.dialogue_context import DialogueContext, DialogueRow
@@ -7083,6 +7087,7 @@ class PersistedVoiceTurn:
     emotion_recording: EmotionRecording | None = None
     emotion_anchor: EmotionAnchor | None = None
     presentation_seq: int | None = None
+    reflection: dict[str, object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -10944,18 +10949,7 @@ _SENTENCE_ENDINGS = (".", "!", "?", "…", "\n")
 #: Words whose period does not end a sentence, whatever follows it. Capitalised ones
 #: of up to `_SHORT_CAPITALISED` letters, three-letter months among them, are held
 #: anyway; these are the longer ones and those written in lowercase.
-_ABBREVIATIONS: Final = frozenset(
-    {
-        "dr", "dra", "mr", "mrs", "ms", "mx", "prof", "profa", "sr", "sra", "srta", "jr",
-        "st", "sta", "sto", "ud", "uds", "vd", "vds", "dña", "lic", "lda", "ldo", "ing",
-        "eng", "arq", "pe", "mt", "ft", "av", "ave", "rd", "blvd", "gen", "col", "lt",
-        "sgt", "capt", "gov", "sen", "rep", "pres", "hon", "rev", "dept", "corp", "inc",
-        "ltd", "ltda", "co", "cia", "cía", "fig", "figs", "vol", "vols", "ch", "pp", "pg",
-        "pág", "pag", "núm", "num", "tel", "ext", "ed", "sept", "vs", "etc", "approx",
-        "aprox", "cf", "e.g", "i.e", "p.ej", "p.ex", "a.m", "p.m", "psic", "mtro", "mtra",
-        "lcdo", "lcda", "avda", "sres", "sras", "dres", "dras", "dpto", "depto", "univ",
-    }
-)
+_ABBREVIATIONS: Final = SENTENCE_ABBREVIATIONS
 #: A capitalised word this short before a period is read as an abbreviation ("Lic.",
 #: "Av.", "Mt."): a cut there is a pause mid-sentence, a hold only waits for the next
 #: sentence.
@@ -11077,8 +11071,7 @@ def _period_runs_on(sentence: str, after: str) -> bool:
         return True
     if following[:1].isdigit() and "\n" not in after[: len(after) - len(following)]:
         return True
-    words = sentence[:-1].split()
-    word = words[-1].lstrip("(\"'¿¡") if words else ""
+    word = word_before_period(sentence[:-1])
     lowered = word.lower()
     if lowered in _ABBREVIATIONS or word.isdigit() or (len(word) == 1 and word.isalpha()):
         return True
@@ -14564,6 +14557,8 @@ class BotTextRelay(FrameProcessor):
         }
         if stream.safety_action:
             message["safety_action"] = True
+        if persisted.reflection is not None:
+            message["reflection"] = persisted.reflection
         if stream.stream is not None and stream.stream.stream_id:
             message["stream_id"] = stream.stream.stream_id
         if persisted.reply_to_voice_turn_ids:
@@ -15120,6 +15115,8 @@ class BotTextRelay(FrameProcessor):
                     message["retry_user_turn_id"] = persisted.retry_user_turn_id
                 if persisted.reply_to_voice_turn_ids:
                     message["reply_to_voice_turn_ids"] = list(persisted.reply_to_voice_turn_ids)
+                if persisted.reflection is not None:
+                    message["reflection"] = persisted.reflection
                 self._answer_handed_on()
             intake_deadline_turn = frame.metadata.get("therapy.intake_deadline_turn_id")
             if isinstance(intake_deadline_turn, str):
@@ -19612,35 +19609,9 @@ def _route_for_provider(
 def _streaming_route_service(route: LLMRoute, account_id: str | None) -> FrameProcessor:
     from pipecat.services.openai.llm import OpenAILLMService
 
-    authorize = _route_for_provider(route, account_id)
-
-    class RoutedOpenAILLMService(OpenAILLMService):
-        def create_client(
-            self, api_key: str | None = None, base_url: str | None = None,
-            organization: str | None = None, project: str | None = None,
-            default_headers: Mapping[str, str] | None = None, **kwargs: object,
-        ) -> AsyncOpenAI:
-            return _openai_compatible_client(
-                api_key=api_key, base_url=base_url, organization=organization, project=project,
-                default_headers=default_headers, before_request=authorize,
-            )
-
-        asked_again: Callable[[], None] | None = None
-
-        async def get_chat_completions(self, context: LLMContext) -> AsyncStream[ChatCompletionChunk]:
-            ask = super().get_chat_completions
-            return await ask_until_it_answers(lambda: ask(context), failed=self.asked_again)
-
-        async def cleanup(self) -> None:
-            try:
-                await super().cleanup()
-            finally:
-                await self._client.close()
-
-    extra: dict[str, object]
     if route.provider == "ollama":
         base = route.base_url or llm_defaults.ollama_direct_base_url()
-        extra = {"reasoning_effort": "none"} if route.thinking_mode != "adaptive" else {}
+        extra: dict[str, object] = {"reasoning_effort": "none"} if route.thinking_mode != "adaptive" else {}
     elif route.provider == "openrouter":
         base = route.base_url or "https://openrouter.ai/api/v1"
         extra = {}
@@ -19649,6 +19620,92 @@ def _streaming_route_service(route: LLMRoute, account_id: str | None) -> FramePr
     else:
         base = route.base_url or "https://api.openai.com/v1"
         extra = {"reasoning_effort": "none"} if route.thinking_mode == "off" else {}
+
+    class RoutedOpenAILLMService(OpenAILLMService):
+        _active_route: LLMRoute = route
+        _account_id: str | None = account_id
+        _base_url: str = base
+
+        @property
+        def active_route(self) -> LLMRoute:
+            return self._active_route
+
+        @property
+        def active_credential_ref(self) -> str | None:
+            return self._active_route.credential_ref
+
+        def _build_client(self, target_route: LLMRoute) -> AsyncOpenAI:
+            return _openai_compatible_client(
+                api_key=target_route.api_key or "local",
+                base_url=self._base_url,
+                organization=None,
+                project=None,
+                default_headers=None,
+                before_request=_route_for_provider(target_route, self._account_id),
+            )
+
+        async def switch_route(self, new_route: LLMRoute) -> None:
+            old_client = self._client
+            self._active_route = new_route
+            self._api_key = new_route.api_key or "local"
+            self._client = self._build_client(new_route)
+            await old_client.close()
+
+        def create_client(
+            self, api_key: str | None = None, base_url: str | None = None,
+            organization: str | None = None, project: str | None = None,
+            default_headers: Mapping[str, str] | None = None, **kwargs: object,
+        ) -> AsyncOpenAI:
+            return _openai_compatible_client(
+                api_key=api_key, base_url=base_url, organization=organization, project=project,
+                default_headers=default_headers,
+                before_request=_route_for_provider(self._active_route, self._account_id),
+            )
+
+        asked_again: Callable[[], None] | None = None
+
+        async def get_chat_completions(self, context: LLMContext) -> AsyncStream[ChatCompletionChunk]:
+            ask = super().get_chat_completions
+            tried: set[tuple[str, str]] = set()
+            while True:
+                async def _call_once() -> AsyncStream[ChatCompletionChunk]:
+                    try:
+                        return await ask(context)
+                    except Exception as exc:
+                        if isinstance(exc.__cause__, InferenceRouteUnavailable):
+                            raise exc.__cause__ from None
+                        denial = denial_from_exception(exc)
+                        if denial is not None and self._active_route.credential_pool:
+                            raise denial from None
+                        raise
+
+                try:
+                    return await ask_until_it_answers(_call_once, failed=self.asked_again)
+                except (ProviderQuotaOrAuthError, InferenceRouteUnavailable) as failure:
+                    if self._account_id is None or not self._active_route.credential_pool:
+                        raise
+                    alternate = await asyncio.to_thread(
+                        retry_llm_route, self._account_id, "chat", self._active_route, failure, tried,
+                    )
+                    if alternate is None:
+                        raise
+                    emit_event(
+                        "llm.credential_failover",
+                        severity=logging.WARNING,
+                        component="dialogue",
+                        operation="answer",
+                        outcome="retry",
+                        error_type=type(failure).__name__,
+                        http_status=failure.status if isinstance(failure, ProviderQuotaOrAuthError) else None,
+                    )
+                    await self.switch_route(alternate)
+
+        async def cleanup(self) -> None:
+            try:
+                await super().cleanup()
+            finally:
+                await self._client.close()
+
     return RoutedOpenAILLMService(
         api_key=route.api_key or "local", base_url=base,
         settings=OpenAILLMService.Settings(
@@ -20143,20 +20200,25 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
 
         from therapy.dialogue.policy_completion import anthropic_messages_endpoint
 
-        authorize = _route_for_provider(route, account_id)
+        def _make_anthropic_client(target_route: LLMRoute | None, target_key: str) -> AsyncAnthropic:
+            authorize = _route_for_provider(target_route, account_id)
 
-        async def check(_request: httpx.Request) -> None:
-            await authorize()
+            async def check(_request: httpx.Request) -> None:
+                await authorize()
 
-        client = AsyncAnthropic(
-            api_key=key,
-            base_url=anthropic_messages_endpoint(route.base_url if route else None).removesuffix("/v1/messages"),
-            max_retries=0,
-            http_client=httpx.AsyncClient(
-                verify=outbound_tls_context(), trust_env=False, follow_redirects=False,
-                event_hooks={"request": [check]},
-            ),
-        )
+            return AsyncAnthropic(
+                api_key=target_key,
+                base_url=anthropic_messages_endpoint(
+                    target_route.base_url if target_route else None
+                ).removesuffix("/v1/messages"),
+                max_retries=0,
+                http_client=httpx.AsyncClient(
+                    verify=outbound_tls_context(), trust_env=False, follow_redirects=False,
+                    event_hooks={"request": [check]},
+                ),
+            )
+
+        client = _make_anthropic_client(route, key)
 
         class RoutedAnthropicLLMService(AnthropicLLMService):
             adapter_class = _signed_thought_adapter()
@@ -20164,6 +20226,32 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
             memory_search: Callable[[str], Awaitable[MemorySearch | None]] | None = None
             asked_again: Callable[[], None] | None = None
             _asked = ""
+            _active_route: LLMRoute | None = route
+            _account_id: str | None = account_id
+
+            @property
+            def active_route(self) -> LLMRoute | None:
+                return self._active_route
+
+            @property
+            def active_credential_ref(self) -> str | None:
+                return (
+                    self._active_route.credential_ref
+                    if self._active_route is not None
+                    else default_credential_ref("llm")
+                )
+
+            def _build_client(self, target_route: LLMRoute) -> AsyncAnthropic:
+                assert target_route.api_key is not None
+                return _make_anthropic_client(target_route, target_route.api_key)
+
+            async def switch_route(self, new_route: LLMRoute) -> None:
+                old_client = self._client
+                self._active_route = new_route
+                if new_route.api_key is not None:
+                    self._api_key = new_route.api_key
+                self._client = self._build_client(new_route)
+                await old_client.close()
 
             def _get_llm_invocation_params(
                 self, context: LLMContext
@@ -20181,6 +20269,7 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
             async def _create_message_stream(
                 self, api_call: Callable[..., Awaitable[object]], params: dict[str, object]
             ) -> object:
+                uses_client = getattr(api_call, "__self__", None) is self._client.beta.messages
                 search = (
                     await self.memory_search(self._asked) if self.memory_search is not None else None
                 )
@@ -20188,8 +20277,9 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                     return await self._open_message_stream(api_call, params)
 
                 async def open_stream(request: dict[str, object]) -> AsyncIterator[Any]:
+                    current_call = self._client.beta.messages.create if uses_client else api_call
                     return cast(
-                        "AsyncIterator[Any]", await self._open_message_stream(api_call, request)
+                        "AsyncIterator[Any]", await self._open_message_stream(current_call, request)
                     )
 
                 request = offering_search(params)
@@ -20224,34 +20314,79 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                     "list[Mapping[str, object]]", active_params.get("messages") or []
                 )
                 sent_sigs = _message_thinking_signatures(sent_messages)
-                try:
-                    stream = await ask_until_it_answers(
-                        lambda: create_stream(api_call, active_params), failed=self.asked_again
-                    )
-                except Exception as exc:
-                    if not (sent_sigs and _is_prefix_mismatch_400(exc)) or used_drop_block:
-                        raise
-                    adapter.invalidate_signatures(sent_sigs)
-                    retry_params = dict(active_params)
-                    thinking_cfg = retry_params.get("thinking")
-                    if (
-                        _has_open_tool_continuation(sent_messages)
-                        and isinstance(thinking_cfg, dict)
-                        and cast("dict[str, object]", thinking_cfg).get("type") == "adaptive"
-                    ):
-                        used_drop_block = True
-                        retry_params["thinking"] = {
-                            **cast("dict[str, object]", thinking_cfg),
-                            "block_binding": {"prefix_mismatch_behavior": "drop_block"},
-                        }
-                        betas = list(cast("Iterable[str]", retry_params.get("betas") or ()))
-                        if _THINKING_BINDING_BETA not in betas:
-                            betas.append(_THINKING_BINDING_BETA)
-                        retry_params["betas"] = betas
-                    else:
-                        retry_params["messages"] = _strip_all_thinking_blocks(sent_messages)
-                    active_params = retry_params
-                    stream = await create_stream(api_call, active_params)
+                tried: set[tuple[str, str]] = set()
+                active_api_call = api_call
+                while True:
+                    async def _call_once(
+                        call: Callable[..., Awaitable[object]] = active_api_call,
+                        req: dict[str, object] = active_params,
+                    ) -> object:
+                        try:
+                            return await create_stream(call, req)
+                        except Exception as exc:
+                            if isinstance(exc.__cause__, InferenceRouteUnavailable):
+                                raise exc.__cause__ from None
+                            denial = denial_from_exception(exc)
+                            if denial is not None and (
+                                (self._active_route is not None and self._active_route.credential_pool)
+                                or (getattr(exc, "status_code", None) == 400 and denial.status == 402)
+                            ):
+                                raise denial from None
+                            raise
+
+                    try:
+                        try:
+                            stream = await ask_until_it_answers(_call_once, failed=self.asked_again)
+                        except Exception as exc:
+                            if not (sent_sigs and _is_prefix_mismatch_400(exc)) or used_drop_block:
+                                raise
+                            adapter.invalidate_signatures(sent_sigs)
+                            retry_params = dict(active_params)
+                            thinking_cfg = retry_params.get("thinking")
+                            if (
+                                _has_open_tool_continuation(sent_messages)
+                                and isinstance(thinking_cfg, dict)
+                                and cast("dict[str, object]", thinking_cfg).get("type") == "adaptive"
+                            ):
+                                used_drop_block = True
+                                retry_params["thinking"] = {
+                                    **cast("dict[str, object]", thinking_cfg),
+                                    "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+                                }
+                                betas = list(cast("Iterable[str]", retry_params.get("betas") or ()))
+                                if _THINKING_BINDING_BETA not in betas:
+                                    betas.append(_THINKING_BINDING_BETA)
+                                retry_params["betas"] = betas
+                            else:
+                                retry_params["messages"] = _strip_all_thinking_blocks(sent_messages)
+                            active_params = retry_params
+                            stream = await _call_once(active_api_call, active_params)
+                        break
+                    except (ProviderQuotaOrAuthError, InferenceRouteUnavailable) as failure:
+                        if (
+                            self._account_id is None
+                            or self._active_route is None
+                            or not self._active_route.credential_pool
+                        ):
+                            raise
+                        alternate = await asyncio.to_thread(
+                            retry_llm_route, self._account_id, "chat", self._active_route, failure, tried,
+                        )
+                        if alternate is None:
+                            raise
+                        emit_event(
+                            "llm.credential_failover",
+                            severity=logging.WARNING,
+                            component="dialogue",
+                            operation="answer",
+                            outcome="retry",
+                            error_type=type(failure).__name__,
+                            http_status=failure.status if isinstance(failure, ProviderQuotaOrAuthError) else None,
+                        )
+                        was_client_call = getattr(active_api_call, "__self__", None) is self._client.beta.messages
+                        await self.switch_route(alternate)
+                        if was_client_call:
+                            active_api_call = self._client.beta.messages.create
 
                 active_messages = cast(
                     "list[Mapping[str, object]]", active_params.get("messages") or []
@@ -20313,7 +20448,7 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                 try:
                     await super().cleanup()
                 finally:
-                    await client.close()
+                    await self._client.close()
 
         thinking = route.thinking_mode if route else os.getenv("THERAPY_LLM_THINKING_MODE", "off")
         anthropic_model = model or llm_defaults.ANTHROPIC_MODEL
@@ -22291,7 +22426,7 @@ async def run_bot(
 
     def _settle_pending_insight(
         explicit: int | None, boundary_ids: Sequence[str], turn_id: int, canonical_text: str
-    ) -> None:
+    ) -> dict[str, object] | None:
         """The insight or resolution the reply's recall offered is settled by the reply
         that won its turn. Under `session_write_lock`, on a store thread."""
         pending_insight_entry = (
@@ -22305,7 +22440,7 @@ async def run_bot(
             pending_insight_entry = pending_opening_insight.pop()
         active_assembler = assembler_ref()
         if pending_insight_entry is None or active_assembler is None:
-            return
+            return None
         recall_gen, pending_insight, pending_resolution = pending_insight_entry
         if pending_resolution is not None:
             res_state = pending_resolution["state"]
@@ -22323,17 +22458,32 @@ async def run_bot(
                 pending_insight,
                 embedder=active_assembler.embedder,
             ):
-                active_assembler.insights.commit_delivery(
+                if active_assembler.insights.commit_delivery(
                     pending_insight["insight_id"],
                     pending_insight["delivery_token"],
                     session_id,
                     require_stored_session=True,
                     expected_generation=recall_gen,
                     delivery_turn_id=turn_id,
-                )
+                ):
+                    attached = active_assembler.insights.get_for_turn(session_id, turn_id)
+                    if attached is not None:
+                        return {
+                            "id": attached["id"],
+                            "claim_kind": attached["claim_kind"],
+                            "claim_id": attached["claim_id"],
+                            "state": attached["state"],
+                            "statement_snapshot": attached["statement_snapshot"],
+                            "rendered_text": attached.get("rendered_text") or attached["statement_snapshot"],
+                            "quotes": attached.get("quotes") or [],
+                            "snoozed_until": attached.get("snoozed_until"),
+                            "delivered_at": attached.get("delivered_at"),
+                            "priority_kind": attached.get("priority_kind", "struggle"),
+                        }
             elif pending_insight["insight_id"].startswith("__unsynced__:"):
                 with expected_insight_generation(recall_gen):
                     active_assembler.insights.sync_proposals()
+        return None
 
     def _stream_target(start: LLMFullResponseStartFrame | None) -> ReplyStreamTarget | None:
         """What a reply may stream as: the recordings its own request claimed, under one
@@ -22397,8 +22547,9 @@ async def run_bot(
         boundary_ids = promoted.client_turn_ids
         if promoted.inserted and boundary_ids:
             _note_reply_committed(boundary_ids, turn_id)
+        attached_reflection: dict[str, object] | None = None
         if promoted.inserted:
-            _settle_pending_insight(
+            attached_reflection = _settle_pending_insight(
                 promoted.answers_turn_id, boundary_ids, turn_id, promoted.text
             )
         replies_in_context.on_its_way(turn_id)
@@ -22454,6 +22605,7 @@ async def run_bot(
             client_turn_id=boundary_ids[0] if len(boundary_ids) == 1 else None,
             reply_to_voice_turn_ids=boundary_ids,
             presentation_seq=promoted.presentation_seq,
+            reflection=attached_reflection,
         )
 
     def _credit_streamed_barge_in(
@@ -22715,8 +22867,9 @@ async def run_bot(
                 canonical_text = write.text
                 canonical_language = write.language
                 resolved_modality = write.modality
+            attached_reflection: dict[str, object] | None = None
             if write is None or (write.inserted and write.verdict == "won"):
-                _settle_pending_insight(explicit, boundary_ids, turn_id, canonical_text)
+                attached_reflection = _settle_pending_insight(explicit, boundary_ids, turn_id, canonical_text)
             if revoicing and replies_in_context.holds(turn_id):
                 # Its words are already in the context: voiced again, they add none.
                 canonical_replies_in_context.add(turn_id)
@@ -22784,6 +22937,7 @@ async def run_bot(
                 else None
             ),
             synthesis_id=synthesis_id,
+            reflection=attached_reflection,
         )
 
     def record_assistant_audio(
@@ -23652,10 +23806,11 @@ async def run_bot(
 
     async def _voice_provider_denied(error: InferenceRouteUnavailable | ProviderQuotaOrAuthError) -> str:
         if isinstance(error, ProviderQuotaOrAuthError):
+            active = cast(LLMRoute | None, getattr(llm, "active_route", chat_route))
             await asyncio.to_thread(
                 report_provider_status, "llm",
-                chat_route.credential_ref if chat_route else default_credential_ref("llm"),
-                chat_route.credential_generation if chat_route else "", error,
+                active.credential_ref if active else default_credential_ref("llm"),
+                active.credential_generation if active else "", error,
             )
         return unavailable_reply(reply_language.language)
 
@@ -25141,7 +25296,11 @@ async def run_bot(
             route = await resolve_chat_route(policy_account_id)
             about_person = await _about_person(frame, effective) if effective else ""
             asked = messages(effective, about_person=about_person)
-            search = await _memory_search(_newest_user_text(asked)) if effective is None else None
+            search = (
+                await _memory_search(_newest_user_text(asked))
+                if (effective is None or effective.override.allow_memory_search)
+                else None
+            )
             with llm_request_scope(policy_account_id, "chat", deadline), searching_memory(search):
                 return await ask_until_it_answers(
                     lambda: _dispatch_with_voice_memory_guard(
@@ -25181,8 +25340,10 @@ async def run_bot(
         if dispatch is None:
             try:
                 resolved = await resolve_chat_route(policy_account_id)
+                active_chat = cast(LLMRoute | None, getattr(llm, "active_route", chat_route))
+                same_route = resolved == active_chat or same_pooled_llm_route(active_chat, resolved)
                 streaming = (
-                    not route_unavailable and resolved == chat_route
+                    not route_unavailable and same_route
                     and (
                         resolved is None
                         or (
@@ -25191,6 +25352,10 @@ async def run_bot(
                         )
                     )
                 )
+                if streaming and resolved is not None and resolved != active_chat:
+                    switch_fn = getattr(llm, "switch_route", None)
+                    if callable(switch_fn):
+                        await cast(Callable[[LLMRoute], Awaitable[None]], switch_fn)(resolved)
             except InferenceRouteUnavailable:
                 streaming = False
             if streaming:
@@ -25301,7 +25466,7 @@ async def run_bot(
                 if dispatch.override.direct_reply is None:
                     try:
                         route = await resolve_chat_route(policy_account_id)
-                        route_valid = route == initial_route
+                        route_valid = route == initial_route or same_pooled_llm_route(initial_route, route)
                         if route_valid:
                             await run_in_thread(
                                 WorkloadClass.REALTIME, require_credential, "llm",
@@ -27484,6 +27649,7 @@ async def run_bot(
         """When a turn's `begin`, first chunk and `end` reach the server, with their PCM bytes,
         so a field session shows how fast the client's channel carried it."""
         turn_ref, seq = message.get("turn_id"), message.get("seq")
+        raw_mode = message.get("capture_mode")
         if operation == "end" and message.get("posted") is True:
             operation = "posted_end"
         emit_event(
@@ -27494,6 +27660,7 @@ async def run_bot(
             turn_id=turn_ref if isinstance(turn_ref, str) else None,
             held_bytes=pcm_bytes,
             count=seq if type(seq) is int else None,
+            capture_mode=raw_mode if isinstance(raw_mode, str) else None,
         )
 
     async def _dispatch_app_message(message_value: object) -> None:
@@ -27637,7 +27804,11 @@ async def run_bot(
                 # An opening still being reserved is called off, never voiced over them.
                 called_off = taken and bot_text_relay.cancel_pending_reservation()
                 if taken:
-                    _remember_capture_mode(speaking_turn, "hands_free")
+                    speaking_mode = message.get("capture_mode")
+                    _remember_capture_mode(
+                        speaking_turn,
+                        "manual" if speaking_mode == "manual" else "hands_free",
+                    )
                 _count_app_message("user_speaking", "accepted" if taken else "duplicate")
                 # A reply still being written waits for them instead (`_keep_the_floor`).
                 if (
@@ -27828,7 +27999,7 @@ async def run_bot(
                     )
                     if user_floor.release(
                         client_turn_id, None, "endpoint" if arrived else "cancelled"
-                    ) and raw_pcm:
+                    ) and arrived:
                         floor_hold.go_on()
                     _watch_the_floor()
                 if not raw_pcm:

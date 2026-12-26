@@ -27,9 +27,10 @@ from tests.suites.dom.harness import AppHarness
 pytestmark = pytest.mark.dom
 
 MEMORIES_PANEL = "[data-memory-panel='memories']"
+OUTREACH_PANEL = "[data-memory-panel='outreach']"
 _STATUS_CHIPS = "#graph-status-chips .filter-chip"
 _CLAIMS_CARD = "#model-list"
-_REFLECTIONS_CARD = f"{MEMORIES_PANEL} section[aria-labelledby='insights-heading']"
+_REFLECTIONS_CARD = f"{OUTREACH_PANEL} section[aria-labelledby='insights-heading']"
 _CONSTELLATION_CARD = f"{MEMORIES_PANEL} .constellation-card"
 
 # A snake_case identifier of the kind a schema leaks: two lowercase runs joined
@@ -63,12 +64,15 @@ def _node(**overrides: object) -> dict[str, object]:
 
 
 def _insight(**overrides: object) -> dict[str, object]:
-    """One pending reflection as `/api/graph` embeds it under pending_insights."""
+    """One offered reflection as `/api/graph` embeds it under pending_insights."""
     base: dict[str, object] = {
         "id": "i1",
         "statement_snapshot": "You have been sleeping badly this week.",
+        "rendered_text": 'Last week you said "I barely slept at all."',
         "claim_kind": "node",
-        "state": "queued",
+        "state": "shown",
+        "delivered_at": "2026-12-23T10:00:00+00:00",
+        "quotes": ["I barely slept at all."],
     }
     base.update(overrides)
     return base
@@ -157,14 +161,10 @@ def test_the_status_filters_read_in_words(app: AppHarness) -> None:
 def test_a_pending_reflection_reads_in_words_not_kind_and_state(
     app: AppHarness,
 ) -> None:
-    """A pin: a reflection's meta line reads in words, not ``node · queued``.
-
-    The card asks a person to confirm or reject something the companion noticed;
-    the line under it should say what it is in words, not the claim's kind enum
-    and the delivery state it happens to be in.
-    """
-    _stub_memories(app, insights=[_insight(claim_kind="node", state="queued")])
+    """A pin: a reflection's meta line reads in words, not ``node · shown``."""
+    _stub_memories(app, insights=[_insight(claim_kind="node", state="shown")])
     _open_memories(app)
+    app.page.locator("#memory-tab-outreach").click()
     app.page.wait_for_function(
         "() => document.querySelectorAll('#pending-insights article').length >= 1",
     )
@@ -409,110 +409,101 @@ def _decide(app: AppHarness, label: str):
 
 
 def test_a_pending_reflection_offers_every_decision(app: AppHarness) -> None:
-    """The card asks for a decision, so every decision must be reachable on it.
-
-    A reflection can be confirmed, rejected, snoozed or dismissed; all four ride
-    one row on a 390px card. A control that renders off the edge cannot be tapped,
-    so each is asserted visible and the row is photographed to be looked at.
-    """
-    _stub_memories(app, insights=[_insight(state="queued")])
+    """Every one of the four owner reflection controls is visible on the Reflections card."""
+    _stub_memories(app, insights=[_insight(state="shown")])
     _open_memories(app)
+    app.page.locator("#memory-tab-outreach").click()
     app.page.wait_for_selector(_REFLECTION)
 
-    for action in ("confirm", "reject", "snooze", "dismiss"):
-        label = _t(app, f"window.I18n.t('{action}')")
+    for key in (
+        "reflectionNotNow",
+        "reflectionMakesSense",
+        "reflectionDiscuss",
+        "reflectionNeverRaise",
+    ):
+        label = _t(app, f"window.I18n.t('{key}')")
         expect(_decide(app, label)).to_be_visible()
     app.screenshot("memories-reflection-actions", _REFLECTIONS_CARD)
 
 
-@pytest.mark.fake_clock
 def test_confirming_a_reflection_tells_the_server(app: AppHarness) -> None:
-    """Confirm resolves, after its grace period, into the confirm call for the insight."""
-    _stub_memories(app, insights=[_insight(id="i1", state="queued")])
+    """'Yeah, makes sense' confirms the reflection on the server."""
+    _stub_memories(app, insights=[_insight(id="i1", state="shown")])
     app.api["/api/insights/i1/confirm"] = {"ok": True}
     _open_memories(app)
+    app.page.locator("#memory-tab-outreach").click()
     app.page.wait_for_selector(_REFLECTION)
 
     with app.page.expect_request(
         lambda r: r.url.endswith("/api/insights/i1/confirm") and r.method == "POST",
     ):
-        _decide(app, _t(app, "window.I18n.t('confirm')")).click()
-        expect(app.page.locator(_TOAST)).to_contain_text(
-            _t(app, "window.I18n.t('changePending')"),
-        )
-        app.fast_forward(6)
+        _decide(app, _t(app, "window.I18n.t('reflectionMakesSense')")).click()
 
 
-@pytest.mark.fake_clock
 def test_snoozing_a_reflection_asks_for_more_time(app: AppHarness) -> None:
-    """Snooze is the one decision that carries a body — a week's delay in the call.
-
-    Every other action is a bare POST; snooze sends how long to wait. A snooze that
-    forgets the delay is a silently different request, so the body is asserted, not
-    just the endpoint.
-    """
-    _stub_memories(app, insights=[_insight(id="i1", state="queued")])
+    """'Not now' snoozes the reflection for 7 days."""
+    _stub_memories(app, insights=[_insight(id="i1", state="shown")])
     app.api["/api/insights/i1/snooze"] = {"ok": True}
     _open_memories(app)
+    app.page.locator("#memory-tab-outreach").click()
     app.page.wait_for_selector(_REFLECTION)
 
     with app.page.expect_request(
         lambda r: r.url.endswith("/api/insights/i1/snooze") and r.method == "POST",
     ) as info:
-        _decide(app, _t(app, "window.I18n.t('snooze')")).click()
-        app.fast_forward(6)
+        _decide(app, _t(app, "window.I18n.t('reflectionNotNow')")).click()
     body = info.value.post_data or ""
     assert '"days"' in body, f"snooze dropped the delay it asks for: {body!r}"
     assert "7" in body, f"snooze sent a delay other than a week: {body!r}"
 
 
-@pytest.mark.fake_clock
 def test_dismissing_a_reflection_tells_the_server(app: AppHarness) -> None:
-    """Dismiss retires the reflection without keeping it — its own call, deferred the same."""
-    _stub_memories(app, insights=[_insight(id="i1", state="queued")])
-    app.api["/api/insights/i1/dismiss"] = {"ok": True}
+    """'Not sure, let's talk about it' opens a companion-started discussion session."""
+    _stub_memories(app, insights=[_insight(id="i1", state="shown")])
+    app.api["/api/insights/i1/discuss"] = {
+        "session_id": "discuss-1",
+        "opening_turn": {"id": 1, "role": "assistant", "text": "Let's look at those together."},
+    }
+    app.api["/api/sessions/discuss-1"] = {
+        "session": {"id": "discuss-1", "title": "Reflection", "persona": "luna"},
+        "turns": [{"id": 1, "role": "assistant", "text": "Let's look at those together.", "language": "en"}],
+        "voice_intakes": [],
+        "owner_generation": "g1",
+        "publication_watermark": 1,
+        "cursor": "g1.1.0",
+    }
     _open_memories(app)
+    app.page.locator("#memory-tab-outreach").click()
     app.page.wait_for_selector(_REFLECTION)
 
     with app.page.expect_request(
-        lambda r: r.url.endswith("/api/insights/i1/dismiss") and r.method == "POST",
+        lambda r: r.url.endswith("/api/insights/i1/discuss") and r.method == "POST",
     ):
-        _decide(app, _t(app, "window.I18n.t('dismiss')")).click()
-        app.fast_forward(6)
+        _decide(app, _t(app, "window.I18n.t('reflectionDiscuss')")).click()
 
 
-@pytest.mark.fake_clock
 def test_rejecting_a_reflection_tells_the_server(app: AppHarness) -> None:
-    """Reject retires a reflection as noticed-but-wrong — its own deferred call.
-
-    The fourth decision the card offers, and the one left untested: confirm, snooze
-    and dismiss are each pinned to their endpoint above, but a reject button wired
-    to the wrong route, the wrong method, or to nothing at all would pass every
-    other test on this card. `/api/insights/{id}/reject` is a real server route
-    (`resolve(id, "rejected")`), so the button that carries a person's "no" has to
-    reach it.
-    """
-    _stub_memories(app, insights=[_insight(id="i1", state="queued")])
-    app.api["/api/insights/i1/reject"] = {"ok": True}
+    """'Never bring this up again' requires explicit confirmation before calling /never-raise."""
+    _stub_memories(app, insights=[_insight(id="i1", state="shown")])
+    app.api["/api/insights/i1/never-raise"] = {"ok": True}
     _open_memories(app)
+    app.page.locator("#memory-tab-outreach").click()
     app.page.wait_for_selector(_REFLECTION)
 
     with app.page.expect_request(
-        lambda r: r.url.endswith("/api/insights/i1/reject") and r.method == "POST",
+        lambda r: r.url.endswith("/api/insights/i1/never-raise") and r.method == "POST",
     ):
-        _decide(app, _t(app, "window.I18n.t('reject')")).click()
-        app.fast_forward(6)
+        _decide(app, _t(app, "window.I18n.t('reflectionNeverRaise')")).click()
+        confirm_label = _t(app, "window.I18n.t('neverRaiseConfirm')")
+        app.page.locator("dialog button, .sheet button", has_text=confirm_label).first.click()
 
 
 def test_undoing_a_reflection_decision_sends_nothing(app: AppHarness) -> None:
-    """Undo cancels the pending decision before it is ever sent.
-
-    The grace period is real: an owner who taps then reconsiders leaves the
-    reflection exactly as it was, and the server hears nothing at all.
-    """
-    _stub_memories(app, insights=[_insight(id="i1", state="queued")])
-    app.api["/api/insights/i1/confirm"] = {"ok": True}
+    """Cancelling the 'Never bring this up again' confirmation sends nothing to the server."""
+    _stub_memories(app, insights=[_insight(id="i1", state="shown")])
+    app.api["/api/insights/i1/never-raise"] = {"ok": True}
     _open_memories(app)
+    app.page.locator("#memory-tab-outreach").click()
     app.page.wait_for_selector(_REFLECTION)
 
     hits: list[str] = []
@@ -522,13 +513,10 @@ def test_undoing_a_reflection_decision_sends_nothing(app: AppHarness) -> None:
             hits.append(request.url) if "/api/insights/" in request.url else None
         ),
     )
-    _decide(app, _t(app, "window.I18n.t('confirm')")).click()
-    toast = app.page.locator(_TOAST)
-    expect(toast).to_contain_text(_t(app, "window.I18n.t('changePending')"))
-    toast.locator(".undo").click()
-
-    expect(toast).not_to_have_class(re.compile(r"\bshow\b"))
-    assert not hits, f"undo still reached the server: {hits}"
+    _decide(app, _t(app, "window.I18n.t('reflectionNeverRaise')")).click()
+    cancel_label = _t(app, "window.I18n.t('cancel')")
+    app.page.locator("dialog button, .sheet button", has_text=cancel_label).first.click()
+    assert not hits, f"cancel still reached the server: {hits}"
 
 
 def test_the_memories_list_says_when_it_is_being_rebuilt(app: AppHarness) -> None:

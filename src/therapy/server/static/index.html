@@ -11,7 +11,7 @@
       const apply = (mode) => {
         if (mode === "light") root.dataset.theme = "light";
         else delete root.dataset.theme;
-        document.querySelector("meta[name=theme-color]").content = mode === "light" ? "#EDEFEB" : "#0B0F0E";
+        document.querySelector("meta[name=theme-color]").content = mode === "light" ? "#EFECE6" : "#0B0F0E";
       };
       window.Appearance = {
         get mode() { return root.dataset.theme || "dark"; },
@@ -90,7 +90,7 @@
       --launch-haze: rgb(160 202 189 / .5), rgb(198 222 214 / .3) 45%;
       background:
         radial-gradient(circle 77px at calc(50% - 2px) calc(50% - 3px),
-          #D3E5DF, #DDEAE5 28%, #E7EEEA 58%, #EBEEEA 84%, #EDEFEB);
+          #D8E7E1, #E2ECE6 28%, #EAECE7 58%, #EEECE6 84%, #EFECE6);
     }
     :root[data-theme="light"] .launch-name { color: #181D1B; }
     :root[data-theme="light"] #launch-moonlight stop { stop-color: #6FA899; }
@@ -359,7 +359,7 @@
           <button id="memory-tab-memories" type="button" role="tab" aria-selected="true"
                   aria-controls="memory-panel-memories" data-memory-tab="memories" data-i18n="memories">Memories</button>
           <button id="memory-tab-outreach" type="button" role="tab" aria-selected="false"
-                  aria-controls="memory-panel-outreach" data-memory-tab="outreach" data-i18n="reachingOut">Check-ins</button>
+                  aria-controls="memory-panel-outreach" data-memory-tab="outreach" data-i18n="reachingOut">Reflections</button>
           <button id="memory-tab-data" type="button" role="tab" aria-selected="false"
                   aria-controls="memory-panel-data" data-memory-tab="data" data-i18n="yourData">Your data</button>
         </nav>
@@ -399,16 +399,15 @@
             <section><h3 data-i18n="relationships">Relationships</h3><div id="model-edges"></div></section>
           </div>
 
-          <section class="workspace-card" aria-labelledby="insights-heading">
-            <h3 id="insights-heading" data-i18n="pendingReflections">Pending reflections</h3>
-            <div id="pending-insights"></div>
-          </section>
-
         </section>
 
         <section id="memory-panel-outreach" class="memory-panel" role="tabpanel"
                  aria-labelledby="memory-tab-outreach" data-memory-panel="outreach" hidden>
           <p id="check-ins-intro" class="panel-intro" data-i18n="checkInsIntro">Sometimes the companion reaches out first. You decide when, and how often.</p>
+          <section class="workspace-card" aria-labelledby="insights-heading">
+            <h3 id="insights-heading" data-i18n="pendingReflections">Reflections</h3>
+            <div id="pending-insights"></div>
+          </section>
           <div id="in-app-outreach" aria-live="polite"></div>
           <section class="workspace-card" aria-labelledby="proactivity-heading">
             <h3 id="proactivity-heading" data-i18n="proactiveReflections">Proactive reflections</h3>
@@ -421,9 +420,11 @@
               <p id="push-consequence" class="consequence" data-i18n="pushOffConsequence">Push is off, so check-ins wait until you open the app.</p>
               <div class="push-actions">
                 <button id="push-subscribe" type="button" data-i18n="enablePush">Turn on push notifications</button>
+                <button id="push-test" type="button" data-i18n="pushSendTest" hidden>Send test notification</button>
                 <button id="push-unsubscribe" type="button" data-i18n="pushTurnOff" hidden>Turn off</button>
                 <button id="push-recheck" type="button" data-i18n="pushCheckAgain" hidden>Check again</button>
               </div>
+              <p id="push-test-status" class="push-test-status" role="status" aria-live="polite" hidden></p>
             </div>
             <div id="proactivity-channels"></div>
             <div id="digest-list"></div>
@@ -503,7 +504,7 @@
            opening one would announce its name as if it had just been said. -->
       <h2 id="session-title" class="session-heading" hidden></h2>
       <main id="chat" aria-live="polite" data-i18n-aria="conversation"></main>
-      <p id="talk-hint" class="talk-hint" data-i18n="talk" aria-hidden="true">Press or hold to talk</p>
+      <p id="talk-hint" class="talk-hint" data-i18n="talk" aria-hidden="true">Hold to talk</p>
       <!-- `aria-busy` on the transcript silences its own live region while the
            skeletons are up, so the one polite load message goes out here. -->
       <p id="transcript-status" class="sr-only" role="status" aria-live="polite"></p>

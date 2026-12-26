@@ -863,9 +863,6 @@ def test_rejected_gesture_cannot_suppress_the_next_real_release(
             pointerId: 1, isPrimary: true, button: 0, buttons: 1,
             clientY: 200, bubbles: true,
           }));
-          mic.dispatchEvent(new PointerEvent("pointerup", {
-            pointerId: 1, isPrimary: true, button: 0, bubbles: true,
-          }));
         }""",
         native,
     )
@@ -873,6 +870,13 @@ def test_rejected_gesture_cannot_suppress_the_next_real_release(
         """() => window.Turn.state === "failed"
             && window.Turn.reason === 'not_recorded'""",
         timeout=3_000,
+    )
+    app.page.evaluate(
+        """() => document.getElementById("mic").dispatchEvent(
+          new PointerEvent("pointerup", {
+            pointerId: 1, isPrimary: true, button: 0, bubbles: true,
+          }),
+        )"""
     )
 
     app.page.evaluate(

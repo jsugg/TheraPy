@@ -300,8 +300,8 @@ def test_queue_and_relationship_use_the_same_translations_as_the_list(app: AppHa
     _stub(app, nodes=[_claim(7, statement="Painting"), _claim(8, statement="Rest")],
           edges=[_claim(7, type="supports", src=7, dst=8, statement="Painting helps me rest")])
     app.api["/api/graph"]["pending_insights"] = [
-        {"id": "i1", "state": "queued", "claim_kind": "node", "claim_id": 7, "statement_snapshot": "Painting"},
-        {"id": "i2", "state": "queued", "claim_kind": "node", "claim_id": 8, "statement_snapshot": "Old snapshot"},
+        {"id": "i1", "state": "shown", "delivered_at": "2026-12-23T10:00:00+00:00", "claim_kind": "node", "claim_id": 7, "statement_snapshot": "Painting"},
+        {"id": "i2", "state": "shown", "delivered_at": "2026-12-23T10:00:00+00:00", "claim_kind": "node", "claim_id": 8, "statement_snapshot": "Old snapshot"},
     ]
     app.page.evaluate("() => setWorkspaceVisible(true)")
     app.api[_TRANSLATE] = {"revision": "opaque-v1", "translations": [
@@ -312,7 +312,7 @@ def test_queue_and_relationship_use_the_same_translations_as_the_list(app: AppHa
     _request(app)
     expect(app.page.locator("#model-edges .claim-statement")).to_have_text("Pintar me ajuda a descansar.")
     expect(app.page.locator("#model-edges .claim-relationship")).to_contain_text("Pintura → Descanso")
-    expect(app.page.locator("#pending-insights strong")).to_have_text(["Pintura", "Old snapshot"])
+    expect(app.page.locator("#pending-insights .reflection-text")).to_have_text(["Pintura", "Old snapshot"])
     app.page.locator("#review-queue").click()
     expect(app.page.locator("#review-queue-list")).to_contain_text("Pintura")
     expect(app.page.locator("#review-queue-list .claim-translation")).to_have_count(3)
@@ -540,7 +540,14 @@ def test_review_translated_reflection_checks_original_before_save(app: AppHarnes
     page.evaluate("() => {window.TherapyAccountGate = {settled:true,accountId:'owner-7'}; I18n.setLocale('pt')}")
     _stub(app, nodes=[_claim(7, statement=_ORIGINAL)])
     app.api["/api/graph"]["pending_insights"] = [
-        {"id": "i1", "state": "queued", "claim_kind": "node", "claim_id": 7, "statement_snapshot": _ORIGINAL},
+        {
+            "id": "i1",
+            "state": "shown",
+            "delivered_at": "2026-12-23T10:00:00+00:00",
+            "claim_kind": "node",
+            "claim_id": 7,
+            "statement_snapshot": _ORIGINAL,
+        },
     ]
     app.api[_TRANSLATE] = _result("Eu restauro relógios.")
     path = "/api/insights/i1/confirm"
@@ -549,10 +556,11 @@ def test_review_translated_reflection_checks_original_before_save(app: AppHarnes
     page.on("request", lambda req: sent.append(req) if req.url.endswith(path) else None)
     page.evaluate("() => setWorkspaceVisible(true)")
     _request(app)
+    page.locator("#memory-tab-outreach").click()
     item = page.locator("#pending-insights article")
-    expect(item.locator("strong")).to_have_text("Eu restauro relógios.")
+    expect(item.locator(".reflection-text")).to_have_text("Eu restauro relógios.")
     expect(item.locator(".claim-translation")).to_be_visible()
-    item.locator(".item-actions button").first.click()
+    item.locator('.item-actions button[data-reflection-action="confirm"]').click()
     expect(page.locator(".sheet.show")).to_contain_text(_ORIGINAL)
     expect(page.locator(".sheet.show .sub")).to_contain_text("Eu restauro relógios.")
     page.locator('.sheet.show .opt[data-id="confirm"]').click()
@@ -565,7 +573,7 @@ def test_review_translated_reflection_checks_original_before_save(app: AppHarnes
         return
     if change == "language":
         page.evaluate("() => I18n.setLocale('es')")
-        expect(item.locator("strong")).to_have_text(_ORIGINAL)
+        expect(item.locator(".reflection-text")).to_have_text(_ORIGINAL)
     else:
         page.evaluate("() => document.dispatchEvent(new Event('therapy:account-changed'))")
         expect(item).to_have_count(0)

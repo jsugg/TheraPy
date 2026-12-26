@@ -78,14 +78,21 @@ def _wait_for_messages(app: AppHarness, deliveries: _Deliveries, count: int, wit
     raise AssertionError(f"{len(_messages(app, deliveries))} of {count} messages left within {within_ms} ms")
 
 
-def _tap_and_talk(app: AppHarness, samples: int, base: int) -> float:
-    """One tap, then the ramp, then silence until the button is idle. Returns how long it was not."""
+def _hold_and_talk(app: AppHarness, samples: int, base: int) -> float:
+    """Press and hold `#mic`, play the ramp, then release. Returns how long the button showed active."""
     app.page.evaluate("() => { window.__button.length = 0; }")
-    app.page.locator("#mic").click()
-    expect(app.page.locator("#mic")).to_have_attribute("aria-pressed", "true")
-    app.page.wait_for_timeout(200)
-    play(app, samples, base)
-    expect(app.page.locator("#mic")).to_have_attribute("aria-pressed", "false", timeout=8_000)
+    box = app.page.locator("#mic").bounding_box()
+    assert box is not None
+    cx, cy = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    app.page.mouse.move(cx, cy)
+    app.page.mouse.down()
+    try:
+        expect(app.page.locator("#mic")).to_have_attribute("aria-pressed", "true", timeout=4_000)
+        app.page.wait_for_timeout(100)
+        play(app, samples, base)
+    finally:
+        app.page.mouse.up()
+    expect(app.page.locator("#mic")).to_have_attribute("aria-pressed", "false", timeout=4_000)
     [(_, started), (_, stopped)] = cast("list[tuple[str, float]]", app.page.evaluate("() => window.__button"))
     return (stopped - started) * RATE / 1000
 
@@ -95,25 +102,47 @@ def test_nothing_after_the_button_went_idle_is_recorded_or_waited_for(app: AppHa
     """Reds when the message leaves late, is longer than the button showed, holds what was said
     after it, or lacks any of what was said before."""
     deliveries = _live(app, producer)
-    shown = _tap_and_talk(app, SAID, 0)
+    shown = _hold_and_talk(app, SAID, 0)
     app.page.wait_for_timeout(TAIL_MS + 80)
     play(app, SAID_LATER, LATER)
 
     [message] = _wait_for_messages(app, deliveries, 1, within_ms=2_000)
     assert_whole_ramp(message, 0, SAID)
     assert not [sample for sample in message if sample <= -LATER], "sound from after the end was sent"
-    assert len(message) <= shown + TAIL_MS * RATE // 1000 + SLACK, (len(message) / RATE, shown / RATE)
+    # Pre-roll starts at pointerdown (HOLD_MS = 200 ms before aria-pressed flips true).
+    assert len(message) <= shown + (200 + TAIL_MS) * RATE // 1000 + SLACK, (len(message) / RATE, shown / RATE)
 
 
 @pytest.mark.parametrize("producer", CAPTURE_KIND_PARAMS)
-def test_a_second_tap_soon_after_gives_a_second_whole_message(app: AppHarness, producer: str) -> None:
+def test_a_second_hold_soon_after_gives_a_second_whole_message(app: AppHarness, producer: str) -> None:
     deliveries = _live(app, producer)
-    _tap_and_talk(app, SAID, 0)
+    _hold_and_talk(app, SAID, 0)
     app.page.wait_for_timeout(500)
-    _tap_and_talk(app, SAID_LATER, LATER)
+    _hold_and_talk(app, SAID_LATER, LATER)
 
     first, second = _wait_for_messages(app, deliveries, 2, within_ms=3_000)
     assert_whole_ramp(first, 0, SAID)
     assert_whole_ramp(second, LATER, SAID_LATER)
     assert not [sample for sample in first if sample <= -LATER], "the second message is in the first"
+    assert not [sample for sample in second if -SAID <= sample < 0], "the first message is in the second"
+
+
+@pytest.mark.parametrize("producer", CAPTURE_KIND_PARAMS)
+def test_hands_free_silence_endpointing_gives_separate_whole_messages(app: AppHarness, producer: str) -> None:
+    """In hands-free mode, silence endpoints each utterance on its own without leaking the next."""
+    deliveries = _live(app, producer)
+    app.page.locator("#hands-free").click()
+    expect(app.page.locator("#hands-free")).to_have_attribute("aria-pressed", "true")
+    app.page.wait_for_timeout(200)
+
+    play(app, SAID, 0)
+    [first] = _wait_for_messages(app, deliveries, 1, within_ms=8_000)
+    assert_whole_ramp(first, 0, SAID)
+
+    app.page.wait_for_timeout(500)
+    play(app, SAID_LATER, LATER)
+    first_after, second = _wait_for_messages(app, deliveries, 2, within_ms=8_000)
+    assert_whole_ramp(first_after, 0, SAID)
+    assert_whole_ramp(second, LATER, SAID_LATER)
+    assert not [sample for sample in first_after if sample <= -LATER], "the second message is in the first"
     assert not [sample for sample in second if -SAID <= sample < 0], "the first message is in the second"

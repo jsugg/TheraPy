@@ -104,6 +104,14 @@ class ReplyPolicyContext:
 
 
 @dataclass(frozen=True, slots=True)
+class CrisisMoment:
+    session_id: str
+    recorded_at: str
+    severity: str
+    reason: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class ReplyPolicyOverride:
     external_contact_clause: str | None = None
     extra_prompt_sections: tuple[str, ...] = ()
@@ -119,6 +127,7 @@ class ReplyPolicyOverride:
     requires_draft_qualification: bool = field(default=True, kw_only=True)
     egress_gate_mode: EgressGateMode = field(default="whole", kw_only=True)
     allow_speculative_tts: bool = field(default=False, kw_only=True)
+    allow_memory_search: bool = field(default=False, kw_only=True)
 
 
 type InferencePurpose = Literal["chat", "background"]
@@ -177,6 +186,7 @@ class LLMRoute:
     fallback_base_url: str | None = field(default=None, kw_only=True)
     validated_server_model: str | None = field(default=None, kw_only=True)
     validated_server_origins: tuple[str, ...] | None = field(default=None, kw_only=True)
+    credential_pool: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,6 +335,12 @@ class WorkerPolicy:
         Callable[[ReplyDraft], Awaitable[bool | ReplyQualification] | bool | ReplyQualification]
         | None
     ) = field(default=None, kw_only=True)
+    recent_crisis_moments: Callable[[str, str], tuple[CrisisMoment, ...]] | None = field(
+        default=None, kw_only=True
+    )
+    advanced_crisis_active: Callable[[str], bool] | None = field(
+        default=None, kw_only=True
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -459,6 +475,28 @@ def safety_action_turns(account_id: str, session_id: str) -> frozenset[int]:
         turn_id
         for extension in get_extensions() if extension.turn_safety_actions is not None
         for turn_id in extension.turn_safety_actions(account_id, session_id)
+    )
+
+
+def recent_crisis_moments(account_id: str, since_iso: str) -> tuple[CrisisMoment, ...]:
+    moments: list[CrisisMoment] = []
+    for policy in _worker_policies:
+        if policy.recent_crisis_moments is not None:
+            moments.extend(policy.recent_crisis_moments(account_id, since_iso))
+    return tuple(moments)
+
+
+def has_advanced_crisis_hook() -> bool:
+    """Return True when any installed extension implements `advanced_crisis_active`."""
+    return any(policy.advanced_crisis_active is not None for policy in _worker_policies)
+
+
+def advanced_crisis_active(account_id: str) -> bool:
+    """Return True when an extension owns Tier 2 crisis detection for `account_id`."""
+    return any(
+        policy.advanced_crisis_active(account_id)
+        for policy in _worker_policies
+        if policy.advanced_crisis_active is not None
     )
 
 

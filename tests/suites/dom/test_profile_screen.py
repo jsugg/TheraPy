@@ -352,3 +352,48 @@ def test_a_failed_edit_says_so_and_keeps_the_words(phone: BrowserContext, origin
     expect(page.locator("#profile-dialog .profile-message")).to_have_text("That action did not finish. Try again.")
     assert page.locator("#profile-dialog [name=name]").input_value() == "Nita"
     expect(page.locator("#profile-dialog .profile-continue")).to_have_count(0)
+
+
+def test_birthday_day_and_year_reject_non_digit_punctuation(
+    phone: BrowserContext, origin: Origin, person: Person,
+) -> None:
+    """Field 2026-12-24: Android's numeric keypad offers `.`, `-`, and `,`, and typing
+    them produced `.1` in Day and `.9,5` in Year. Both fields must only accept digits.
+    """
+    del person
+    page = _open(phone, origin, language="pt")
+    _unlock(page)
+    expect(page.locator("#profile-ask")).to_be_visible()
+    day = page.locator(".profile-form [name=day]")
+    year = page.locator(".profile-form [name=year]")
+
+    day.click()
+    page.keyboard.type(".1")
+    assert day.input_value() == "1"
+
+    year.click()
+    page.keyboard.type(".9,5")
+    assert year.input_value() == "95"
+
+    # Pasting mixed punctuation/letters strips non-digits before maxlength clips.
+    day.fill("")
+    day.evaluate(
+        """(el) => {
+          const dt = new DataTransfer();
+          dt.setData('text/plain', '0.7a');
+          el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, cancelable: true }));
+        }"""
+    )
+    assert day.input_value() == "07"
+    year.fill("")
+    year.evaluate(
+        """(el) => {
+          const dt = new DataTransfer();
+          dt.setData('text/plain', '19-9,5x');
+          el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, cancelable: true }));
+        }"""
+    )
+    assert year.input_value() == "1995"
+    # Direct input event (e.g. Android IME composition commit) strips non-digits too.
+    year.fill("1.9,")
+    assert year.input_value() == "19"

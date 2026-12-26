@@ -149,7 +149,9 @@
     // A type-star carries the status of what it holds — amber while something
     // inside is still waiting to be reviewed. That keeps the page's single
     // accent fill on the active tab, where the budget says it belongs.
-    const waiting = nodes.some((node) => node.status === "proposed");
+    const waiting = nodes.some(
+      (node) => node.status === "proposed" || node.status === "needs_revalidation",
+    );
     const active = type === activeType;
     const group = element("g", {
       class: `graph-cluster${waiting ? " status-proposed" : ""}${active ? " active" : ""}`,

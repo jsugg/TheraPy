@@ -283,3 +283,52 @@ for (const rate of [16000, 48000]) {
     r.close();
   });
 }
+
+test('turning hands-free off mid-turn resets detector state and emits no stale endpoint', () => {
+  const rate = 16000;
+  const r = rig(rate);
+  r.policy({handsFree: true, endpointMs: 1200});
+  r.feed(500, silence);
+  r.feed(400, tone(rate, 440, 0.18));
+  const [onset] = r.detector('onset');
+  assert.ok(onset, 'speech opened no hands-free turn');
+  r.core.receive({type: 'arm', id: 'hf-1', mode: 'auto', owner: 'o', session: 's',
+    nativeUs: onset.nativeUs, source: 1, deliveredUs: onset.nativeUs, pressSample: onset.sample, revision: 1});
+  r.core.receive({type: 'promote', id: 'hf-1', mode: 'hands-free', revision: 2});
+  r.core.receive({type: 'cancel', id: 'hf-1', atUs: onset.nativeUs + 400_000, revision: 3});
+  r.policy({handsFree: false});
+  r.feed(2000, silence);
+  r.close();
+  assert.deepEqual(r.detector('endpoint'), [], 'stale endpoint fired after hands-free turned off');
+});
+
+test('re-enabling hands-free after sound while off still detects fresh speech onset', () => {
+  const rate = 16000;
+  const r = rig(rate);
+  r.policy({handsFree: true, endpointMs: 1200});
+  r.feed(300, silence);
+  r.policy({handsFree: false});
+  // Sound arrives while hands-free is off; must not leave lastVoiceUs latched.
+  r.feed(400, tone(rate, 440, 0.18));
+  r.feed(300, silence);
+  r.policy({handsFree: true});
+  const before = r.detector('onset').length;
+  r.feed(400, tone(rate, 440, 0.18));
+  r.close();
+  assert.equal(r.detector('onset').length, before + 1, 're-enabled hands-free missed speech onset');
+});
+
+test('turning hands-free off while a manual tap is open still endpoints the tap on silence', () => {
+  const rate = 16000;
+  const r = rig(rate);
+  r.policy({handsFree: true, endpointMs: 1200});
+  r.feed(300, silence);
+  r.core.receive({type: 'arm', id: 'tap-1', mode: 'manual', owner: 'o', session: 's',
+    pressUs: 300_000, deliveredUs: 300_000, source: 1, revision: 1});
+  r.core.receive({type: 'promote', id: 'tap-1', mode: 'tap', revision: 2});
+  r.feed(400, tone(rate, 440, 0.18));
+  r.policy({handsFree: false});
+  r.feed(2000, silence);
+  r.close();
+  assert.equal(r.detector('endpoint').length, 1, 'manual tap lost silence endpointing when hands-free turned off');
+});

@@ -13,6 +13,7 @@
   window.MemorySurface = Object.freeze({
     init, select, setClaims, statement, clearTranslations, bindPushSettings, bindCheckIns, digestText,
     decorate, appendQuote, counts, approve, accountHeaders, defer, current,
+    renderReflectionControls, formatReflectionStatus,
   });
 
   I18n.extend({
@@ -33,6 +34,13 @@
       pushPreparing: "Preparing", pushPreparingDetail: "Getting this device ready for notifications…",
       pushDeviceUnavailable: "This device isn’t ready for notifications. Check again to retry setup.",
       pushServerUnavailable: "Push notifications are unavailable on this server. You’ll see check-ins when you open the app.",
+      pushSendTest: "Send test notification",
+      pushSendingTest: "Sending test…",
+      pushTestSent: "Test sent. Tap the notification to confirm it arrived. If nothing appeared, check your device's notification settings for this app.",
+      pushTestConfirmed: "Confirmed. Notifications are working on this device.",
+      pushTestOsBlocked: "Your device blocked the test notification. Allow notifications for this app in App info or browser settings, then turn push on again.",
+      pushTestExpired: "This browser's notification registration had expired. Turn push on again to refresh it.",
+      pushTestFailed: "Couldn't send a test notification right now. Please try again.",
       translateMemories: "Translate memories", memoryOriginals: "Show originals",
       translationCount_one: "Translate {count} item?", translationCount_other: "Translate {count} items?",
       translateNotice: "English translations are saved to your account. Only new or changed text from these memories and connections goes to your AI provider and may use credits. Originals stay unchanged.",
@@ -49,6 +57,21 @@
       checkInsKept_one: "{count} message stayed in the app and was not sent to any device.",
       checkInsKept_other: "{count} messages stayed in the app and were not sent to any device.",
       digestHeading: "Reflection digest", digestReading: "Suggested reading",
+      reflectionNotNow: "Not now",
+      reflectionMakesSense: "Yeah, makes sense",
+      reflectionDiscuss: "Not sure, let's talk about it",
+      reflectionNeverRaise: "Never bring this up again",
+      neverRaiseTitle: "Never bring this up again?",
+      neverRaiseDesc: "This goes on your list of topics the companion never raises first. You can still bring it up yourself, and you can take it off the list in Limits any time.",
+      neverRaiseConfirm: "Never bring this up",
+      reflectionSnoozedToast: "Okay. It'll be under Reflections whenever you want it.",
+      reflectionConfirmedToast: "Good to know. I'll keep it in mind.",
+      reflectionSeeHowNoted: "See how I noted it",
+      reflectionSnoozedUntil: "Snoozed until {date}",
+      reflectionOfferedWhen: "Offered {when}",
+      reflectionOffered: "Offered",
+      mutedThemeEntry: "Never raise first: {quotes}",
+      mutedThemesHeading: "Muted reflection topics",
     },
     pt: {
       observationCount_one: "{count} observação", observationCount_other: "{count} observações",
@@ -67,6 +90,13 @@
       pushPreparing: "Preparando", pushPreparingDetail: "Preparando este dispositivo para receber notificações…",
       pushDeviceUnavailable: "Este dispositivo ainda não está pronto para receber notificações. Toque em Verificar de novo.",
       pushServerUnavailable: "As notificações estão indisponíveis neste servidor. Você verá os check-ins ao abrir o app.",
+      pushSendTest: "Enviar notificação de teste",
+      pushSendingTest: "Enviando teste…",
+      pushTestSent: "Teste enviado. Toque na notificação para confirmar. Se nada aparecer, confira as configurações de notificação do app no dispositivo.",
+      pushTestConfirmed: "Confirmado. As notificações estão funcionando neste dispositivo.",
+      pushTestOsBlocked: "Seu dispositivo bloqueou a notificação de teste. Permita notificações para este app nas informações do app ou do navegador e ative novamente.",
+      pushTestExpired: "O registro de notificações deste navegador expirou. Ative as notificações novamente para renovar.",
+      pushTestFailed: "Não foi possível enviar a notificação de teste agora. Tente de novo.",
       translateMemories: "Traduzir memórias", memoryOriginals: "Ver originais",
       translationCount_one: "Traduzir {count} item?", translationCount_other: "Traduzir {count} itens?",
       translateNotice: "As traduções para o português ficam salvas na sua conta. Seu provedor de IA só recebe textos novos ou alterados destas memórias e relações, o que pode consumir créditos. Os originais não mudam.",
@@ -83,6 +113,21 @@
       checkInsKept_one: "{count} mensagem ficou só no app e não foi enviada a nenhum aparelho.",
       checkInsKept_other: "{count} mensagens ficaram só no app e não foram enviadas a nenhum aparelho.",
       digestHeading: "Resumo das reflexões", digestReading: "Sugestões de leitura",
+      reflectionNotNow: "Agora não",
+      reflectionMakesSense: "Sim, faz sentido",
+      reflectionDiscuss: "Não tenho certeza, vamos conversar",
+      reflectionNeverRaise: "Nunca mais toque nesse assunto",
+      neverRaiseTitle: "Nunca mais tocar nesse assunto?",
+      neverRaiseDesc: "Este tema entra na sua lista de tópicos que o companheiro nunca puxa primeiro. Você ainda pode trazê-lo quando quiser e remover da lista em Limites a qualquer momento.",
+      neverRaiseConfirm: "Nunca mais tocar nisso",
+      reflectionSnoozedToast: "Tudo bem. Vai ficar em Reflexões quando você quiser.",
+      reflectionConfirmedToast: "Bom saber. Vou manter isso em mente.",
+      reflectionSeeHowNoted: "Ver como anotei",
+      reflectionSnoozedUntil: "Adiado até {date}",
+      reflectionOfferedWhen: "Mostrada {when}",
+      reflectionOffered: "Mostrada",
+      mutedThemeEntry: "Nunca puxar primeiro: {quotes}",
+      mutedThemesHeading: "Temas silenciados",
     },
     es: {
       observationCount_one: "{count} observación", observationCount_other: "{count} observaciones",
@@ -101,6 +146,13 @@
       pushPreparing: "Preparando", pushPreparingDetail: "Preparando este dispositivo para recibir notificaciones…",
       pushDeviceUnavailable: "Este dispositivo aún no está listo para recibir notificaciones. Presiona Comprobar de nuevo.",
       pushServerUnavailable: "Las notificaciones no están disponibles en este servidor. Verás los mensajes de seguimiento al abrir la app.",
+      pushSendTest: "Enviar notificación de prueba",
+      pushSendingTest: "Enviando prueba…",
+      pushTestSent: "Prueba enviada. Toca la notificación para confirmar. Si no apareció nada, revisa los ajustes de notificaciones de la app en tu dispositivo.",
+      pushTestConfirmed: "Confirmado. Las notificaciones funcionan en este dispositivo.",
+      pushTestOsBlocked: "Tu dispositivo bloqueó la notificación de prueba. Permite las notificaciones en la información de la app o del navegador y vuelve a activarlas.",
+      pushTestExpired: "El registro de notificaciones de este navegador expiró. Activa las notificaciones de nuevo para renovarlo.",
+      pushTestFailed: "No se pudo enviar la notificación de prueba ahora. Inténtalo de nuevo.",
       translateMemories: "Traducir recuerdos", memoryOriginals: "Ver originales",
       translationCount_one: "¿Traducir {count} elemento?", translationCount_other: "¿Traducir {count} elementos?",
       translateNotice: "Las traducciones al español se guardan en tu cuenta. Tu proveedor de IA solo recibe textos nuevos o modificados de estos recuerdos y relaciones, lo que puede consumir créditos. Los originales no cambian.",
@@ -117,6 +169,21 @@
       checkInsKept_one: "{count} mensaje se quedó en la app y no se envió a ningún dispositivo.",
       checkInsKept_other: "{count} mensajes se quedaron en la app y no se enviaron a ningún dispositivo.",
       digestHeading: "Resumen de reflexiones", digestReading: "Lecturas sugeridas",
+      reflectionNotNow: "Ahora no",
+      reflectionMakesSense: "Sí, tiene sentido",
+      reflectionDiscuss: "No estoy seguro, hablemos de esto",
+      reflectionNeverRaise: "No vuelvas a sacar este tema",
+      neverRaiseTitle: "¿No volver a sacar este tema?",
+      neverRaiseDesc: "Este tema se agrega a tu lista de temas que tu acompañante nunca saca primero. Aún puedes mencionarlo tú y quitarlo de Límites en cualquier momento.",
+      neverRaiseConfirm: "No volver a sacarlo",
+      reflectionSnoozedToast: "De acuerdo. Quedará en Reflexiones cuando quieras verlo.",
+      reflectionConfirmedToast: "Gracias por decírmelo. Lo tendré en cuenta.",
+      reflectionSeeHowNoted: "Ver cómo lo anoté",
+      reflectionSnoozedUntil: "Pospuesto hasta {date}",
+      reflectionOfferedWhen: "Mostrada {when}",
+      reflectionOffered: "Mostrada",
+      mutedThemeEntry: "No sacar primero: {quotes}",
+      mutedThemesHeading: "Temas silenciados",
     },
   });
 
@@ -406,7 +473,148 @@
       .map((line) => (Object.hasOwn(headings, line) ? I18n.t(headings[line]) : line)).join("\n");
   }
 
-  function bindCheckIns(api) {
+  function formatReflectionStatus(insight) {
+    if (insight?.state === "snoozed" && insight.snoozed_until) {
+      const parsed = new Date(insight.snoozed_until);
+      if (!Number.isNaN(parsed.getTime())) {
+        const formatted = new Intl.DateTimeFormat(I18n.locale(), {
+          weekday: "long", day: "numeric", month: "long",
+        }).format(parsed);
+        return I18n.t("reflectionSnoozedUntil", { date: formatted });
+      }
+    }
+    if (insight?.delivered_at) {
+      const when = window.DateGroups?.group?.(insight.delivered_at);
+      if (when) return I18n.t("reflectionOfferedWhen", { when });
+    }
+    return I18n.t("reflectionOffered");
+  }
+
+  function renderReflectionControls(reflection, options = {}) {
+    const {
+      api, claim, onDone, onDiscuss, onConfirmOpenMemory, confirmDialog,
+    } = options;
+    const bar = document.createElement("div");
+    bar.className = "item-actions reflection-controls";
+    bar.dataset.reflectionId = String(reflection.id);
+    const quotes = Array.isArray(reflection.quotes) && reflection.quotes.length
+      ? reflection.quotes.map((q) => `"${q}"`).join(" · ")
+      : String(reflection.statement_snapshot || "");
+
+    const makeBtn = (labelKey, actionName, handler, extraClass = "") => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `reflection-btn${extraClass ? ` ${extraClass}` : ""}`;
+      btn.dataset.reflectionAction = actionName;
+      btn.dataset.i18n = labelKey;
+      btn.textContent = I18n.t(labelKey);
+      btn.addEventListener("click", async () => {
+        if (btn.disabled) return;
+        const buttons = [...bar.querySelectorAll("button")];
+        buttons.forEach((b) => { b.disabled = true; });
+        try {
+          await handler();
+        } catch (error) {
+          buttons.forEach((b) => { b.disabled = false; });
+          Toast?.reportFailure?.(error);
+        }
+      });
+      return btn;
+    };
+
+    bar.append(
+      makeBtn("reflectionNotNow", "snooze", async () => {
+        const headers = { ...accountHeaders(), "Content-Type": "application/json" };
+        await api(`/api/insights/${encodeURIComponent(reflection.id)}/snooze`, {
+          method: "POST", headers, body: JSON.stringify({ days: 7 }),
+        });
+        Toast?.show?.({ message: I18n.t("reflectionSnoozedToast"), duration: 5000 });
+        await onDone?.("snooze", reflection);
+      }),
+      makeBtn("reflectionMakesSense", "confirm", async () => {
+        if (claim && !await approve(claim)) {
+          bar.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+          return;
+        }
+        if (!bar.isConnected) return;
+        const headers = { ...accountHeaders(), "Content-Type": "application/json" };
+        const version = {};
+        if (reflection.statement_snapshot) version.expected_statement = reflection.statement_snapshot;
+        if (claim?.last_seen) version.expected_last_seen = claim.last_seen;
+        if (claim && (view?.show || view?.failed)) {
+          defer({
+            message: I18n.t("changePending"),
+            undoLabel: I18n.t("undo"),
+            duration: 5000,
+            onUndo: () => {
+              bar.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+            },
+            onExpire: async () => {
+              await api(`/api/insights/${encodeURIComponent(reflection.id)}/confirm`, {
+                method: "POST", headers, body: JSON.stringify(version),
+              });
+              await onDone?.("confirm", reflection);
+            },
+            onError: Toast.reportFailure,
+          });
+          return;
+        }
+        await api(`/api/insights/${encodeURIComponent(reflection.id)}/confirm`, {
+          method: "POST", headers, body: JSON.stringify(version),
+        });
+        Toast?.show?.({
+          message: I18n.t("reflectionConfirmedToast"),
+          undoLabel: onConfirmOpenMemory ? I18n.t("reflectionSeeHowNoted") : undefined,
+          onUndo: onConfirmOpenMemory ? () => onConfirmOpenMemory(reflection) : undefined,
+          duration: 6000,
+        });
+        await onDone?.("confirm", reflection);
+      }, "confirm"),
+      makeBtn("reflectionDiscuss", "discuss", async () => {
+        const headers = accountHeaders();
+        const result = await api(`/api/insights/${encodeURIComponent(reflection.id)}/discuss`, {
+          method: "POST", headers,
+        });
+        if (onDiscuss) {
+          await onDiscuss(result);
+        } else if (result?.session_id) {
+          document.dispatchEvent(new CustomEvent("therapy:session-open", {
+            detail: { sessionId: result.session_id },
+          }));
+        }
+        await onDone?.("discuss", reflection);
+      }),
+      makeBtn("reflectionNeverRaise", "never-raise", async () => {
+        const desc = quotes
+          ? `${quotes}\n\n${I18n.t("neverRaiseDesc")}`
+          : I18n.t("neverRaiseDesc");
+        let ok = false;
+        if (confirmDialog) {
+          ok = await confirmDialog(I18n.t("neverRaiseTitle"), desc, I18n.t("neverRaiseConfirm"));
+        } else if (window.Sheet?.open) {
+          const picked = await window.Sheet.open({
+            title: I18n.t("neverRaiseTitle"),
+            subtitle: desc,
+            options: [{ id: "confirm", label: I18n.t("neverRaiseConfirm"), tone: "danger" }],
+            cancelLabel: I18n.t("cancel"),
+          });
+          ok = picked === "confirm";
+        }
+        if (!ok) {
+          bar.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+          return;
+        }
+        const headers = accountHeaders();
+        await api(`/api/insights/${encodeURIComponent(reflection.id)}/never-raise`, {
+          method: "POST", headers,
+        });
+        await onDone?.("never-raise", reflection);
+      }, "danger"),
+    );
+    return bar;
+  }
+
+  function bindCheckIns(api, reflectionHandlers = {}) {
     const root = document.getElementById("in-app-outreach");
     const onScreen = new Set();
     let observer = null;
@@ -439,8 +647,18 @@
         card.className = "outreach-message";
         card.dataset.messageId = message.id;
         const text = document.createElement("p");
-        text.textContent = waitingText(message);
+        text.className = "reflection-text";
+        text.textContent = message.rendered_text || waitingText(message);
         card.append(text);
+        if (message.insight_id && message.insight_state !== "confirmed" && message.insight_state !== "dismissed") {
+          card.append(renderReflectionControls({
+            id: message.insight_id,
+            claim_kind: message.claim_kind,
+            claim_id: message.claim_id,
+            statement_snapshot: message.statement || "",
+            quotes: message.quotes || [],
+          }, { api, ...reflectionHandlers }));
+        }
         if (!message.notified && message.channel !== "greeting") {
           const note = document.createElement("p");
           note.className = "outreach-note";
@@ -457,6 +675,8 @@
   function bindPushSettings(api) {
     const panel = document.getElementById("push-panel");
     const button = document.getElementById("push-subscribe");
+    const testButton = document.getElementById("push-test");
+    const testStatus = document.getElementById("push-test-status");
     const recheck = document.getElementById("push-recheck");
     const remove = document.getElementById("push-unsubscribe");
     const caption = document.getElementById("push-consequence");
@@ -475,11 +695,127 @@
       device: ["pushStateUnavailable", "pushDeviceUnavailable"],
       preparing: ["pushPreparing", "pushPreparingDetail"],
     };
+    const PUSH_WANTED_PREF = "pushWanted";
     let state = "unknown";
     let prepared = null;
     let revision = 0;
+    let testToken = 0;
     let saving = false;
+    let testing = false;
+    let removing = false;
+    let pendingTest = false;
+    let postTestTimer = null;
+    let deferredVerifyListener = null;
+    let deferredRevealListener = null;
+    let syncInFlight = null;
+    let renderInFlight = null;
+    let lastDiagnosticOutcome = null;
     button.disabled = true;
+
+    function clearPostTestTimer() {
+      if (postTestTimer !== null) {
+        clearTimeout(postTestTimer);
+        postTestTimer = null;
+      }
+      if (deferredVerifyListener) {
+        document.removeEventListener("therapy:uncovered", deferredVerifyListener);
+        deferredVerifyListener = null;
+      }
+    }
+
+    function clearDeferredReveal() {
+      if (deferredRevealListener) {
+        document.removeEventListener("therapy:uncovered", deferredRevealListener);
+        deferredRevealListener = null;
+      }
+    }
+
+    function resetTestState({ clearStatus = true } = {}) {
+      ++testToken;
+      testing = false;
+      pendingTest = false;
+      clearPostTestTimer();
+      clearDeferredReveal();
+      remove.disabled = removing;
+      if (testButton) {
+        testButton.disabled = state !== "on" || removing;
+        label(testButton, "pushSendTest");
+      }
+      if (clearStatus) setTestStatus("");
+    }
+
+    function revealCheckIns() {
+      const workspace = document.getElementById("model-workspace");
+      const panelEl = document.querySelector('[data-memory-panel="outreach"]');
+      const visible = Boolean(workspace && !workspace.hidden && panelEl && !panelEl.hidden);
+      if (visible) return;
+      clearDeferredReveal();
+      const open = () => {
+        deferredRevealListener = null;
+        if (location.hash === "#check-ins") {
+          window.dispatchEvent(new HashChangeEvent("hashchange"));
+        } else {
+          location.hash = "#check-ins";
+        }
+      };
+      if (document.documentElement.classList.contains("therapy-covered")) {
+        deferredRevealListener = open;
+        document.addEventListener("therapy:uncovered", open, { once: true });
+      } else {
+        open();
+      }
+    }
+
+    function setTestStatus(key, tone = "") {
+      if (!testStatus) return;
+      if (!key) {
+        delete testStatus.dataset.i18n;
+        delete testStatus.dataset.tone;
+        testStatus.textContent = "";
+        testStatus.hidden = true;
+        return;
+      }
+      label(testStatus, key);
+      if (tone) testStatus.dataset.tone = tone;
+      else delete testStatus.dataset.tone;
+      testStatus.hidden = false;
+    }
+
+    async function endpointSubscriptionId(endpoint) {
+      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(endpoint));
+      return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+    }
+
+    function pushWantedState() {
+      if (window.AccountPrefs?.get) return window.AccountPrefs.get(PUSH_WANTED_PREF);
+      try { return localStorage.getItem(PUSH_WANTED_PREF); } catch { return null; }
+    }
+
+    function setPushWanted(wanted) {
+      const value = wanted ? "1" : "0";
+      if (window.AccountPrefs?.set) {
+        window.AccountPrefs.set(PUSH_WANTED_PREF, value);
+        return;
+      }
+      try { localStorage.setItem(PUSH_WANTED_PREF, value); } catch { /* Storage unavailable. */ }
+    }
+
+    function reportPushLifecycle(outcome, { deduplicate = false } = {}) {
+      if (deduplicate && lastDiagnosticOutcome === outcome) return;
+      lastDiagnosticOutcome = outcome;
+      window.telemetry?.enqueue?.({ name: "push_lifecycle", outcome });
+    }
+
+    function reportMissingSubscription(foreign) {
+      if (Notification.permission === "denied") {
+        reportPushLifecycle("permission_denied", { deduplicate: true });
+      } else if (Notification.permission === "default") {
+        reportPushLifecycle("permission_default", { deduplicate: true });
+      } else if (Notification.permission === "granted") {
+        if (foreign) reportPushLifecycle("foreign_key", { deduplicate: true });
+        else if (pushWantedState() !== "0") reportPushLifecycle("granted_no_sub", { deduplicate: true });
+      }
+    }
 
     function browserProblem() {
       if (!("serviceWorker" in navigator) || !("PushManager" in window) || typeof Notification === "undefined") {
@@ -508,7 +844,13 @@
       label(button, action);
       button.disabled = state !== "off";
       button.hidden = state === "server" || state === "device" || state === "preparing";
+      if (testButton) {
+        testButton.hidden = state !== "on";
+        testButton.disabled = state !== "on" || testing || removing;
+        label(testButton, testing ? "pushSendingTest" : "pushSendTest");
+      }
       remove.hidden = state !== "on";
+      remove.disabled = removing || testing;
       recheck.hidden = state !== "blocked" && state !== "server" && state !== "device";
       recheck.disabled = false;
     }
@@ -523,55 +865,205 @@
       if (!result.subscription_id) throw new Error();
     }
 
-    async function renderPushState() {
+    async function autoHeal(worker, applicationServerKey, foreign, current) {
+      let nextSubscription = null;
+      let remainingForeign = foreign;
+      try {
+        if (foreign) {
+          await foreign.unsubscribe();
+          remainingForeign = null;
+        }
+        if (revision !== current) return { status: "stale" };
+        nextSubscription = await worker.pushManager.subscribe({
+          userVisibleOnly: true, applicationServerKey,
+        });
+        if (revision !== current) return { status: "stale" };
+        await register(nextSubscription);
+        if (revision !== current) return { status: "stale" };
+        setPushWanted(true);
+        reportPushLifecycle("auto_healed");
+        lastDiagnosticOutcome = null;
+        return { status: "healed" };
+      } catch {
+        if (nextSubscription) await nextSubscription.unsubscribe().catch(() => {});
+        if (revision !== current) return { status: "stale" };
+        reportPushLifecycle("auto_heal_failed");
+        return { status: "failed", remainingForeign };
+      }
+    }
+
+    async function renderPushState({ allowAutoHeal = true } = {}) {
       if (saving) return;
+      if (syncInFlight) {
+        try { await syncInFlight; } catch { /* handled inside sync */ }
+        if (saving) return;
+      }
       const current = ++revision;
       prepared = null;
       const problem = browserProblem();
-      if (problem) return paint(problem);
+      if (problem) {
+        if (problem === "blocked") reportPushLifecycle("permission_denied", { deduplicate: true });
+        return paint(problem);
+      }
       button.disabled = recheck.disabled = true;
-      try {
-        // Preflight before the tap. Mobile browsers require the permission prompt
-        // to run in the tap itself, before any network await.
-        const [key, registration] = await Promise.all([
-          api("/api/push/public-key", { cache: "no-store", signal: AbortSignal.timeout(6000) }),
-          navigator.serviceWorker.getRegistration?.(),
-        ]);
-        const applicationServerKey = urlBase64ToUint8Array(key.public_key);
-        if (applicationServerKey.length !== 65 || applicationServerKey[0] !== 4) throw new Error();
-        if (revision !== current) return;
-        async function prepare(worker) {
-          try {
-            if (!worker) worker = await window.AppUpdate.ensureRegistration();
-            const subscription = await worker.pushManager.getSubscription();
-            // One left by another account, or from before all data was deleted,
-            // only works with the key it was made for.
-            const madeFor = subscription?.options?.applicationServerKey;
-            const foreign = madeFor && new Uint8Array(madeFor).join() !== applicationServerKey.join();
-            // The server may have lost this device, and "On" promises it has not.
-            if (subscription && !foreign) await register(subscription);
-            if (revision !== current) return;
-            prepared = { registration: worker, applicationServerKey, foreign: foreign && subscription };
-            paint(browserProblem() || (subscription && !foreign ? "on" : "off"));
-          } catch {
-            if (revision === current) paint(browserProblem() || "device");
+      const run = (async () => {
+        try {
+          // Preflight before the tap. Mobile browsers require the permission prompt
+          // to run in the tap itself, before any network await.
+          const [key, registration] = await Promise.all([
+            api("/api/push/public-key", { cache: "no-store", signal: AbortSignal.timeout(6000) }),
+            navigator.serviceWorker.getRegistration?.(),
+          ]);
+          const applicationServerKey = urlBase64ToUint8Array(key.public_key);
+          if (applicationServerKey.length !== 65 || applicationServerKey[0] !== 4) throw new Error();
+          if (revision !== current) return;
+          async function prepare(worker) {
+            try {
+              if (!worker) worker = await window.AppUpdate.ensureRegistration();
+              const subscription = await worker.pushManager.getSubscription();
+              // One left by another account, or from before all data was deleted,
+              // only works with the key it was made for.
+              const madeFor = subscription?.options?.applicationServerKey;
+              const foreign = madeFor && new Uint8Array(madeFor).join() !== applicationServerKey.join();
+              // The server may have lost this device, and "On" promises it has not.
+              if (subscription && !foreign) {
+                await register(subscription);
+                if (revision !== current) return;
+                setPushWanted(true);
+                lastDiagnosticOutcome = null;
+                prepared = { registration: worker, applicationServerKey, foreign: null };
+                paint(browserProblem() || "on");
+                return;
+              }
+              if (revision !== current) return;
+              if (allowAutoHeal && Notification.permission === "granted" && pushWantedState() === "1") {
+                const healed = await autoHeal(worker, applicationServerKey, foreign ? subscription : null, current);
+                if (healed.status === "stale" || revision !== current) return;
+                if (healed.status === "healed") {
+                  prepared = { registration: worker, applicationServerKey, foreign: null };
+                  paint(browserProblem() || "on");
+                  return;
+                }
+                prepared = { registration: worker, applicationServerKey, foreign: healed.remainingForeign };
+                paint(browserProblem() || "off");
+                return;
+              }
+              reportMissingSubscription(Boolean(foreign));
+              prepared = { registration: worker, applicationServerKey, foreign: foreign && subscription };
+              paint(browserProblem() || "off");
+            } catch {
+              if (revision === current) paint(browserProblem() || "device");
+            }
           }
+          if (registration?.pushManager && registration.active?.state === "activated") {
+            await prepare(registration);
+          } else {
+            // Don't hold up the check-in schedule while the app shell installs.
+            paint("preparing");
+            void prepare();
+          }
+        } catch {
+          if (revision === current) paint(browserProblem() || "server");
         }
-        if (registration?.pushManager && registration.active?.state === "activated") {
-          await prepare(registration);
-        } else {
-          // Don't hold up the check-in schedule while the app shell installs.
-          paint("preparing");
-          void prepare();
+      })();
+      renderInFlight = run;
+      try {
+        await run;
+      } finally {
+        if (renderInFlight === run) renderInFlight = null;
+      }
+    }
+
+    async function syncPushIfGranted() {
+      if (document.documentElement.classList.contains("therapy-covered")) return;
+      const gate = window.TherapyAccountGate;
+      if (gate?.accountReady && gate.accountId === undefined) {
+        try { await gate.accountReady; } catch { return; }
+        if (document.documentElement.classList.contains("therapy-covered")) return;
+      }
+      const wanted = pushWantedState();
+      if (wanted === "0") return;
+      const problem = browserProblem();
+      if (problem) {
+        if (wanted === "1" && problem === "blocked") {
+          reportPushLifecycle("permission_denied", { deduplicate: true });
         }
-      } catch {
-        if (revision === current) paint(browserProblem() || "server");
+        return;
+      }
+      if (Notification.permission === "default") {
+        if (wanted === "1") reportPushLifecycle("permission_default", { deduplicate: true });
+        return;
+      }
+      if (Notification.permission !== "granted") return;
+      if (saving || testing || pendingTest || state === "preparing") return;
+      if (renderInFlight) return renderInFlight;
+      if (syncInFlight) return syncInFlight;
+
+      const current = ++revision;
+      const run = (async () => {
+        try {
+          const existingRegistration = await navigator.serviceWorker.getRegistration?.();
+          if (revision !== current) return;
+          if (wanted !== "1") {
+            // Existing users who enabled push before pushWanted existed already hold
+            // an active subscription. Observe and backfill pushWanted without calling
+            // subscribe() or fetching /api/push/public-key when no subscription exists.
+            if (!existingRegistration?.pushManager || existingRegistration.active?.state !== "activated") return;
+            const existingSub = await existingRegistration.pushManager.getSubscription();
+            if (!existingSub || revision !== current) return;
+          }
+          const key = await api("/api/push/public-key", {
+            cache: "no-store",
+            signal: AbortSignal.timeout(6000),
+          });
+          const applicationServerKey = urlBase64ToUint8Array(key.public_key);
+          if (applicationServerKey.length !== 65 || applicationServerKey[0] !== 4) return;
+          if (revision !== current) return;
+          let worker = existingRegistration;
+          if (!worker?.pushManager || worker.active?.state !== "activated") {
+            if (!window.AppUpdate?.ensureRegistration) return;
+            worker = await window.AppUpdate.ensureRegistration();
+          }
+          if (revision !== current || !worker?.pushManager) return;
+          const subscription = await worker.pushManager.getSubscription();
+          if (revision !== current) return;
+          const madeFor = subscription?.options?.applicationServerKey;
+          const foreign = madeFor && new Uint8Array(madeFor).join() !== applicationServerKey.join();
+          if (subscription && !foreign) {
+            await register(subscription);
+            if (revision !== current) return;
+            setPushWanted(true);
+            lastDiagnosticOutcome = null;
+            prepared = { registration: worker, applicationServerKey, foreign: null };
+            paint(browserProblem() || "on");
+            return;
+          }
+          if (Notification.permission !== "granted" || pushWantedState() !== "1") return;
+          const healed = await autoHeal(worker, applicationServerKey, foreign ? subscription : null, current);
+          if (healed.status === "stale" || revision !== current) return;
+          if (healed.status === "healed") {
+            prepared = { registration: worker, applicationServerKey, foreign: null };
+            paint(browserProblem() || "on");
+          } else {
+            prepared = { registration: worker, applicationServerKey, foreign: healed.remainingForeign };
+            paint(browserProblem() || "off");
+          }
+        } catch {
+          // Background sync is silent: never break UI or show an error toast.
+        }
+      })();
+      syncInFlight = run;
+      try {
+        return await run;
+      } finally {
+        if (syncInFlight === run) syncInFlight = null;
       }
     }
 
     button.addEventListener("click", async () => {
       if (saving || !prepared || state !== "off") return;
       if (browserProblem()) return renderPushState();
+      resetTestState();
       const { registration, applicationServerKey, foreign } = prepared;
       const current = revision;
       saving = button.disabled = true;
@@ -580,12 +1072,19 @@
         const permission = Notification.permission === "granted"
           ? "granted" : await Notification.requestPermission();
         if (current !== revision) return;
-        if (permission !== "granted") return paint(permission === "denied" ? "blocked" : "off");
+        if (permission !== "granted") {
+          reportPushLifecycle(permission === "denied" ? "permission_denied" : "permission_default", { deduplicate: true });
+          return paint(permission === "denied" ? "blocked" : "off");
+        }
         if (foreign) await foreign.unsubscribe();
         subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey });
         if (current !== revision) return;
         await register(subscription);
-        if (current === revision) paint("on");
+        if (current === revision) {
+          setPushWanted(true);
+          lastDiagnosticOutcome = null;
+          paint("on");
+        }
       } catch {
         if (current !== revision) return;
         // A browser-only subscription would otherwise look registered after reopen.
@@ -597,14 +1096,129 @@
       }
     });
 
-    recheck.addEventListener("click", renderPushState);
+    async function verifyAfterTest(currentTest, { final = false } = {}) {
+      if (currentTest !== testToken || !pendingTest) return;
+      if (document.documentElement.classList.contains("therapy-covered")) {
+        clearPostTestTimer();
+        deferredVerifyListener = () => {
+          deferredVerifyListener = null;
+          void verifyAfterTest(currentTest, { final });
+        };
+        document.addEventListener("therapy:uncovered", deferredVerifyListener, { once: true });
+        return;
+      }
+      try {
+        if (typeof Notification !== "undefined" && Notification.permission !== "granted") {
+          pendingTest = false;
+          clearPostTestTimer();
+          setTestStatus("pushTestOsBlocked", "warn");
+          await renderPushState({ allowAutoHeal: false });
+          return;
+        }
+        const registration = await navigator.serviceWorker.getRegistration?.();
+        if (currentTest !== testToken || !pendingTest) return;
+        const subscription = registration ? await registration.pushManager.getSubscription() : null;
+        if (currentTest !== testToken || !pendingTest) return;
+        if (!subscription) {
+          pendingTest = false;
+          clearPostTestTimer();
+          setTestStatus("pushTestOsBlocked", "warn");
+          await renderPushState({ allowAutoHeal: false });
+        }
+      } catch {
+        // Keep the sent guidance visible if inspection fails transiently.
+      } finally {
+        if (final && currentTest === testToken) pendingTest = false;
+      }
+    }
+
+    testButton?.addEventListener("click", async () => {
+      if (testing || saving || removing || state !== "on") return;
+      const currentTest = ++testToken;
+      clearPostTestTimer();
+      clearDeferredReveal();
+      pendingTest = false;
+      testing = true;
+      testButton.disabled = true;
+      remove.disabled = true;
+      label(testButton, "pushSendingTest");
+      setTestStatus("");
+      let subscription = null;
+      try {
+        const registration = await navigator.serviceWorker.getRegistration?.();
+        subscription = registration ? await registration.pushManager.getSubscription() : null;
+        if (currentTest !== testToken) return;
+        if (!subscription?.endpoint) {
+          setTestStatus("pushTestExpired", "warn");
+          await renderPushState({ allowAutoHeal: false });
+          return;
+        }
+        const subscription_id = await endpointSubscriptionId(subscription.endpoint);
+        if (currentTest !== testToken) return;
+        await api("/api/push/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ subscription_id }),
+          signal: AbortSignal.timeout(10000),
+        });
+        if (currentTest !== testToken) return;
+        pendingTest = true;
+        setTestStatus("pushTestSent");
+        postTestTimer = setTimeout(() => {
+          postTestTimer = null;
+          void verifyAfterTest(currentTest, { final: true });
+        }, 2500);
+      } catch (error) {
+        if (currentTest !== testToken) return;
+        if (error?.status === 410) {
+          await subscription?.unsubscribe().catch(() => {});
+          if (currentTest !== testToken) return;
+          setTestStatus("pushTestExpired", "warn");
+          await renderPushState({ allowAutoHeal: false });
+        } else if (error?.status === 404) {
+          setTestStatus("pushTestFailed", "warn");
+          await renderPushState({ allowAutoHeal: false });
+        } else {
+          setTestStatus("pushTestFailed", "warn");
+        }
+      } finally {
+        if (currentTest === testToken) {
+          testing = false;
+          remove.disabled = removing;
+          if (testButton) {
+            testButton.disabled = state !== "on" || removing;
+            label(testButton, "pushSendTest");
+          }
+        }
+      }
+    });
+
+    recheck.addEventListener("click", () => {
+      resetTestState();
+      void renderPushState();
+    });
     navigator.serviceWorker?.addEventListener("controllerchange", () => {
       if (state === "device") void renderPushState();
+    });
+    navigator.serviceWorker?.addEventListener("message", (event) => {
+      if (event.data?.type === "push_test_confirmed") {
+        event.ports?.[0]?.postMessage(true);
+        pendingTest = false;
+        clearPostTestTimer();
+        setTestStatus("pushTestConfirmed", "ok");
+        revealCheckIns();
+      } else if (event.data?.type === "push_test_received" && pendingTest) {
+        void verifyAfterTest(testToken);
+      }
     });
     document.addEventListener("therapy:account-changed", () => {
       ++revision;
       prepared = null;
       state = "unknown";
+      resetTestState();
+      lastDiagnosticOutcome = null;
+      syncInFlight = null;
+      renderInFlight = null;
       button.disabled = true;
     });
 
@@ -617,28 +1231,33 @@
     // The server files a subscription under the SHA-256 of its endpoint, so turning
     // push off needs no id kept from when it was turned on.
     remove.addEventListener("click", async () => {
-      remove.disabled = true;
+      if (saving || testing || removing) return;
+      removing = true;
+      resetTestState();
       try {
         const registration = await navigator.serviceWorker.getRegistration();
         const subscription = registration ? await registration.pushManager.getSubscription() : null;
         if (subscription) {
-          const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(subscription.endpoint));
-          const id = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+          const id = await endpointSubscriptionId(subscription.endpoint);
           await api(`/api/push/subscriptions/${id}`, { method: "DELETE" }).catch((error) => {
             if (error.status !== 404) throw error;
           });
           await subscription.unsubscribe();
         }
+        setPushWanted(false);
       } catch (error) {
         console.error("[push turn off failed]", error);
         Toast.show({ message: I18n.t("requestFailed"), duration: 6000, noticeKey: "request-failed" });
       } finally {
-        remove.disabled = false;
+        removing = false;
+        remove.disabled = testing;
         await renderPushState();
       }
     });
 
-    return { renderPushState, knownPushState: () => browserProblem() || state, PUSH_STATE_KEYS };
+    return {
+      renderPushState, syncPushIfGranted, knownPushState: () => browserProblem() || state, PUSH_STATE_KEYS,
+    };
   }
 
   function init() {

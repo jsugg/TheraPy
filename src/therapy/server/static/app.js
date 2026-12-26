@@ -49,6 +49,8 @@ const telemetry = (() => {
     "success", "error", "timeout", "fallback", "recovered", "denied",
     "granted", "received", "shown", "clicked", "connected", "disconnected",
     "failed", "installed", "activated", "refreshed", "deactivated",
+    "auto_healed", "auto_heal_failed", "permission_default",
+    "permission_denied", "granted_no_sub", "foreign_key",
     "offline", "connecting", "degraded", "healthy",
     // A turn that never became a recording at all, which is not the same as one
     // that was recorded and could not be sent. Undeclared here for weeks while
@@ -769,8 +771,63 @@ function appendLanguageDivider(language) {
   if (divider) chat.appendChild(divider);
 }
 
+function openReflectionClaimInMemory(reflection) {
+  setWorkspaceVisible(true, false);
+  MemorySurface.select("memories", { focus: false });
+  void loadWorkspace().then(() => {
+    const sel = `#model-list [data-claim-kind="${CSS.escape(String(reflection.claim_kind || "node"))}"][data-claim-id="${CSS.escape(String(reflection.claim_id || ""))}"]`;
+    const el = document.querySelector(sel);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      el.click();
+    }
+  });
+}
+
+function reflectionActionHandlers(extra = {}) {
+  return {
+    api,
+    confirmDialog: confirmSheet,
+    onConfirmOpenMemory: openReflectionClaimInMemory,
+    onDiscuss: async (result) => {
+      setWorkspaceVisible(false);
+      if (result?.session_id) {
+        document.dispatchEvent(new CustomEvent("therapy:session-open", {
+          detail: { sessionId: result.session_id },
+        }));
+      }
+    },
+    onDone: async () => {
+      if (!workspace.hidden) await loadWorkspace();
+    },
+    ...extra,
+  };
+}
+
+function attachReflectionControls(div, reflection) {
+  if (!div.isConnected) {
+    queueMicrotask(() => { if (div.isConnected) attachReflectionControls(div, reflection); });
+    return;
+  }
+  const existing = div.nextElementSibling;
+  if (existing?.classList.contains("chat-reflection-strip")) existing.remove();
+  if (!reflection || !reflection.id) return;
+  if (["confirmed", "dismissed"].includes(reflection.state)) return;
+  const strip = document.createElement("div");
+  strip.className = "chat-reflection-strip";
+  strip.dataset.reflectionId = String(reflection.id);
+  strip.appendChild(MemorySurface.renderReflectionControls(reflection, reflectionActionHandlers({
+    onDone: async (action) => {
+      if (action !== "discuss") strip.remove();
+      if (!workspace.hidden) await loadWorkspace();
+    },
+  })));
+  div.after(strip);
+}
+
 function bindMessageTurn(div, turn) {
   if (div.classList.contains("assistant") && turn?.safety_action === true) div.dataset.safetyAction = "1";
+  if (div.classList.contains("assistant") && turn?.reflection) attachReflectionControls(div, turn.reflection);
   const clientTurnId = turn?.client_turn_id || turn?.turn_id;
   if (typeof clientTurnId === "string" && clientTurnId) {
     div.dataset.clientTurnId = clientTurnId;
@@ -865,7 +922,63 @@ function findLiveSpeakingBubble(turn) {
   return null;
 }
 
+const pendingLiveSpeaking = new Map();
+
+function matchesPendingLiveSpeaking(entry, { executionId = null, streamId = null, turnId = null, sessionId = null } = {}) {
+  if (!entry) return false;
+  if (sessionId && entry.session_id && entry.session_id !== sessionId) return false;
+  if (executionId && entry.execution_id === executionId) return true;
+  if (streamId && entry.stream_id === streamId) return true;
+  const entryTurnId = Number.isSafeInteger(entry.id) ? String(entry.id) : null;
+  if (turnId && entryTurnId === turnId) return true;
+  return false;
+}
+
+function dropPendingLiveSpeaking(criteria) {
+  for (const [key, entry] of pendingLiveSpeaking.entries()) {
+    if (matchesPendingLiveSpeaking(entry, criteria)) pendingLiveSpeaking.delete(key);
+  }
+}
+
+function takePendingLiveSpeaking(criteria) {
+  for (const [key, entry] of pendingLiveSpeaking.entries()) {
+    if (matchesPendingLiveSpeaking(entry, criteria)) {
+      pendingLiveSpeaking.delete(key);
+      return entry;
+    }
+  }
+  return null;
+}
+
+function renderLiveSpeakingBubble(msg, { announced }) {
+  const executionId = typeof msg.execution_id === "string" && msg.execution_id ? msg.execution_id : null;
+  if (!executionId) return null;
+  const sessionId = typeof msg.session_id === "string" && msg.session_id ? msg.session_id : null;
+  const streamId = typeof msg.stream_id === "string" && msg.stream_id ? msg.stream_id : null;
+  const turnId = Number.isSafeInteger(msg.id) ? String(msg.id) : null;
+  appendLanguageDivider(msg.language);
+  const div = document.createElement("div");
+  div.className = "msg assistant";
+  div.dataset.liveSpeaking = "true";
+  div.dataset.liveExecutionId = executionId;
+  if (sessionId) div.dataset.liveSessionId = sessionId;
+  if (turnId) div.dataset.liveTurnId = turnId;
+  if (streamId) div.dataset.streamId = streamId;
+  if (Number.isSafeInteger(msg.presentation_seq)) {
+    div.dataset.presentationSeq = String(msg.presentation_seq);
+  }
+  const label = languageLabel(msg.language);
+  if (label) div.dataset.language = label;
+  chat.appendChild(div);
+  positionByPresentationSeq(div, msg.presentation_seq);
+  window.Companion?.attachLiveSpeaking?.(div, { announced });
+  markVoiceReplyShown(div, msg.reply_to_voice_turn_ids);
+  if (chatFollowsEnd) scrollChatToEnd();
+  return div;
+}
+
 function clearTransientLiveSpeaking() {
+  pendingLiveSpeaking.clear();
   const bubbles = [...chat.querySelectorAll('.msg.assistant[data-live-speaking="true"]')];
   if (!bubbles.length) return;
   for (const bubble of bubbles) {
@@ -899,6 +1012,7 @@ function handleReplySpeaking(msg) {
 
   if (msg.phase === "end") {
     if (msg.discarded !== true) return;
+    dropPendingLiveSpeaking({ executionId, streamId, turnId, sessionId });
     let removed = false;
     for (const el of [...chat.querySelectorAll('.msg.assistant[data-live-speaking="true"]')]) {
       if (sessionId && el.dataset.liveSessionId && el.dataset.liveSessionId !== sessionId) continue;
@@ -922,7 +1036,13 @@ function handleReplySpeaking(msg) {
         || (streamId && el.dataset.streamId === streamId)
         || (turnId && el.dataset.liveTurnId === turnId)
       ));
-    if (bubble) window.Companion?.attachLiveSpeaking?.(bubble);
+    if (bubble) {
+      dropPendingLiveSpeaking({ executionId, streamId, turnId, sessionId });
+      window.Companion?.attachLiveSpeaking?.(bubble);
+      return;
+    }
+    const queued = takePendingLiveSpeaking({ executionId, streamId, turnId, sessionId });
+    if (queued) renderLiveSpeakingBubble(queued, { announced: false });
     return;
   }
   if (msg.phase !== "start") return;
@@ -932,6 +1052,7 @@ function handleReplySpeaking(msg) {
       (message) => message.dataset.turnId === turnId && message.dataset.sessionId === sessionId,
     );
     if (existingCanonical) {
+      dropPendingLiveSpeaking({ executionId, streamId, turnId, sessionId });
       markVoiceReplyShown(existingCanonical, msg.reply_to_voice_turn_ids);
       return;
     }
@@ -946,26 +1067,15 @@ function handleReplySpeaking(msg) {
       return;
     }
   }
-  clearTransientLiveSpeaking();
-
-  appendLanguageDivider(msg.language);
-  const div = document.createElement("div");
-  div.className = "msg assistant";
-  div.dataset.liveSpeaking = "true";
-  div.dataset.liveExecutionId = executionId;
-  if (sessionId) div.dataset.liveSessionId = sessionId;
-  if (turnId) div.dataset.liveTurnId = turnId;
-  if (streamId) div.dataset.streamId = streamId;
-  if (Number.isSafeInteger(msg.presentation_seq)) {
-    div.dataset.presentationSeq = String(msg.presentation_seq);
+  // A reply whose audio is queued behind one currently being heard waits until
+  // `sounding` or its canonical transcript arrives instead of drawing an
+  // unplayable flat placeholder beneath the active reply.
+  if (window.Companion?.hasActiveLiveSpeaking?.()) {
+    pendingLiveSpeaking.set(executionId, msg);
+    return;
   }
-  const label = languageLabel(msg.language);
-  if (label) div.dataset.language = label;
-  chat.appendChild(div);
-  positionByPresentationSeq(div, msg.presentation_seq);
-  window.Companion?.attachLiveSpeaking?.(div, { announced: true });
-  markVoiceReplyShown(div, msg.reply_to_voice_turn_ids);
-  if (chatFollowsEnd) scrollChatToEnd();
+  clearTransientLiveSpeaking();
+  renderLiveSpeakingBubble(msg, { announced: true });
 }
 
 if (typeof Transport !== "undefined" && typeof Transport.subscribe === "function") {
@@ -1001,6 +1111,11 @@ function upgradePersistedMessage(role, text, turn) {
     positionByPresentationSeq(existing, turn.presentation_seq);
   }
   if (role === "assistant") {
+    dropPendingLiveSpeaking({
+      streamId: typeof turn.stream_id === "string" && turn.stream_id ? turn.stream_id : null,
+      turnId,
+      sessionId,
+    });
     if (turn.safety_action === true) existing.dataset.safetyAction = "1";
     markVoiceReplyShown(existing, turn.reply_to_voice_turn_ids);
   }
@@ -1075,7 +1190,14 @@ function addMessage(role, text, language, turn = null, persona = null, { scroll 
       rederiveLanguageDividers();
     }
   }
-  if (role === "assistant") markVoiceReplyShown(div, turn?.reply_to_voice_turn_ids);
+  if (role === "assistant") {
+    dropPendingLiveSpeaking({
+      streamId: typeof turn?.stream_id === "string" && turn.stream_id ? turn.stream_id : null,
+      turnId: turn?.id != null ? String(turn.id) : null,
+      sessionId: typeof turn?.session_id === "string" && turn.session_id ? turn.session_id : null,
+    });
+    markVoiceReplyShown(div, turn?.reply_to_voice_turn_ids);
+  }
   else if (role === "user" && div.dataset.clientTurnId) {
     drawDurableVoiceNotice(div.dataset.clientTurnId, div);
   }
@@ -8844,12 +8966,8 @@ function renderClaim(claim, kind, nodeNames) {
       memoryAction("confirm", async () => {
         if (await MemorySurface.approve(claim)) deferClaimMutation(kind, claim, "confirm");
       }, "confirm"),
+      memoryAction("reject", () => deferClaimMutation(kind, claim, "reject")),
     );
-    if (claim.status === "proposed") {
-      actions.append(
-        memoryAction("reject", () => deferClaimMutation(kind, claim, "reject")),
-      );
-    }
     item.append(actions);
   }
   item.append(detail);
@@ -8970,45 +9088,30 @@ function drawGraph(payload) {
 function renderInsights(insights) {
   const root = $("pending-insights");
   root.replaceChildren();
-  const pending = insights.filter((item) => ["queued", "delivered", "snoozed"].includes(item.state));
+  const pending = insights.filter((item) =>
+    ["delivered", "shown", "snoozed"].includes(item.state)
+    && (item.delivered_at || item.state === "snoozed")
+  );
   for (const insight of pending) {
-    const item = document.createElement("article"); item.className = "model-item";
+    const item = document.createElement("article"); item.className = "model-item reflection-card";
+    const status = textElement("p", MemorySurface.formatReflectionStatus(insight), "meta reflection-status");
+    item.append(status);
     const candidates = insight.claim_kind === "node" ? graphPayload.nodes : graphPayload.edges;
     const claim = candidates.find(c => c.id === insight.claim_id && c.statement === insight.statement_snapshot);
-    const line = textElement("strong", claim ? MemorySurface.statement(claim) : insight.statement_snapshot);
+    const display = insight.rendered_text || (claim ? MemorySurface.statement(claim) : insight.statement_snapshot);
+    const line = textElement("p", display, "reflection-text");
     item.append(line);
-    if (claim) {
+    if (!insight.rendered_text && claim) {
       line.dataset.memoryKey = insight.claim_kind + ":" + claim.id;
       const label = memoryText("small", "translatedLabel", "claim-translation");
       label.hidden = true;
       item.append(label);
     }
-    const meta = textElement("p", "", "meta");
-    meta.append(memoryText("span", REFLECTION_KIND_LABELS[insight.claim_kind] || "memoryOther"), " · ",
-      memoryText("span", REFLECTION_STATE_LABELS[insight.state] || "memoryOther"));
-    item.append(meta);
-    const actions = document.createElement("div"); actions.className = "item-actions";
-    for (const action of ["confirm", "reject", "snooze", "dismiss"]) {
-      actions.append(memoryAction(action, async () => {
-        if (action === "confirm" && claim && !await MemorySurface.approve(claim)) return;
-        if (!item.isConnected) return;
-        const version = { expected_statement: insight.statement_snapshot, expected_last_seen: claim?.last_seen };
-        const body = action === "snooze" ? { days: 7 } : action === "dismiss" ? undefined : version;
-        const headers = MemorySurface.accountHeaders();
-        if (body) headers["Content-Type"] = "application/json";
-        MemorySurface.defer({
-          message: I18n.t("changePending"), undoLabel: I18n.t("undo"), duration: 5000,
-          onExpire: async () => {
-            await api(`/api/insights/${insight.id}/${action}`, {
-              method: "POST", headers, body: JSON.stringify(body),
-            });
-            await loadWorkspace();
-          },
-          onError: Toast.reportFailure,
-        });
-      }, action === "confirm" ? "primary" : ""));
-    }
-    item.appendChild(actions); root.appendChild(item);
+    const controls = MemorySurface.renderReflectionControls(insight, reflectionActionHandlers({
+      claim,
+      onDone: async () => { await loadWorkspace(); },
+    }));
+    item.appendChild(controls); root.appendChild(item);
   }
   if (!pending.length) root.appendChild(memoryText("p", "noReflections"));
 }
@@ -9021,7 +9124,7 @@ function boundarySentence(kind, value) {
   return value;
 }
 
-function renderBoundaries(boundaries) {
+function renderBoundaries(boundaries, mutedThemes = []) {
   const root = $("boundary-list"); root.replaceChildren();
   for (const boundary of boundaries) {
     const row = document.createElement("div"); row.className = "boundary-row";
@@ -9042,7 +9145,25 @@ function renderBoundaries(boundaries) {
     }, "danger"));
     root.appendChild(row);
   }
-  if (!boundaries.length) root.appendChild(textElement("p", I18n.t("noBoundaries")));
+  if (mutedThemes.length) {
+    root.appendChild(textElement("h4", I18n.t("mutedThemesHeading"), "muted-themes-heading"));
+    for (const theme of mutedThemes) {
+      const row = document.createElement("div"); row.className = "boundary-row muted-theme-row";
+      const quoteLabel = Array.isArray(theme.quotes) && theme.quotes.length
+        ? theme.quotes.map((q) => `"${q}"`).join(" · ")
+        : String(theme.statement || "");
+      row.append(textElement("span", I18n.t("mutedThemeEntry", { quotes: quoteLabel })));
+      row.append(actionButton(I18n.t("remove"), async () => {
+        await api(
+          `/api/graph/never-initiate/${encodeURIComponent(theme.claim_kind || "node")}/${encodeURIComponent(String(theme.claim_id))}`,
+          { method: "DELETE" },
+        );
+        await loadWorkspace();
+      }, "danger"));
+      root.appendChild(row);
+    }
+  }
+  if (!boundaries.length && !mutedThemes.length) root.appendChild(textElement("p", I18n.t("noBoundaries")));
 }
 
 // Drafts belong to one stored copy of a document: a restore or re-upload gets a new token.
@@ -9327,8 +9448,8 @@ function renderUpcoming(jobs) {
   root.appendChild(actions);
 }
 
-const { renderPushState } = MemorySurface.bindPushSettings(api);
-const { renderWaiting } = MemorySurface.bindCheckIns(api);
+const { renderPushState, syncPushIfGranted } = MemorySurface.bindPushSettings(api);
+const { renderWaiting } = MemorySurface.bindCheckIns(api, reflectionActionHandlers());
 
 // Cadence is one control with three states, not an on/off switch beside a
 // frequency: a disabled channel has no rhythm, so "off" belongs on the same axis
@@ -9433,8 +9554,7 @@ async function loadProactivity() {
 // user needs scale and urgency, not a repeated explanation of the feature.
 function renderMemoryStat(payload, rebuildQueue = true) {
   const claims = (payload.nodes || []).length + (payload.edges || []).length;
-  const toReview = [...(payload.nodes || []), ...(payload.edges || [])]
-    .filter((claim) => claim.status === "proposed").length;
+  const toReview = proposedClaims(payload).length;
   const parts = [MemorySurface.counts(payload, $("graph-type").value || $("graph-status").value)];
   if (toReview) parts.push(I18n.plural("toReview", toReview));
   setText("model-subtitle", parts.join(" · "));
@@ -9458,7 +9578,7 @@ function proposedClaims(payload) {
   return [
     ...(payload.nodes || []).map((claim) => [claim, "node"]),
     ...(payload.edges || []).map((claim) => [claim, "edge"]),
-  ].filter(([claim]) => claim.status === "proposed");
+  ].filter(([claim]) => claim.status === "proposed" || claim.status === "needs_revalidation");
 }
 
 // Confirm/Reject inline: `renderClaim` already grows those two buttons for a
@@ -9603,7 +9723,7 @@ async function loadWorkspace(opening = false, shown = null) {
       renderMemoryStat(graphPayload);
       renderGraphList(graphPayload); drawGraph(graphPayload);
       renderInsights(graphPayload.pending_insights || []);
-      renderBoundaries(graphPayload.boundaries || []);
+      renderBoundaries(graphPayload.boundaries || [], graphPayload.muted_themes || []);
       shown = payload;
     }
     const [, , sessions] = await Promise.all([
@@ -10538,8 +10658,10 @@ document.addEventListener("therapy:covered", () => {
 
 document.addEventListener("therapy:uncovered", () => {
   void window.ConversationSettings.load(api);
+  void syncPushIfGranted();
   if (pc && voiceMicrophoneEnabled) void requestVoiceMicrophone();
 });
+void syncPushIfGranted();
 
 /* The page's lifecycle has one listener, and it is this one.
  *

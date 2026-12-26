@@ -46,7 +46,7 @@ def test_stored_text_delivery_and_deletion_are_serialized_at_the_binding_write(
         with original_connect() as db:
 
             def traced(sql: str) -> None:
-                if "UPDATE pending_insights SET state = 'delivered'" in sql:
+                if "UPDATE pending_insights SET state = 'shown'" in sql:
                     binding.set()
 
             db.set_trace_callback(traced)
@@ -219,5 +219,5 @@ def test_stored_text_delivery_and_deletion_are_serialized_at_the_binding_write(
         assert service.history(row["id"]) == []
     else:
         assert reflections[0] is not None
-        assert row["state"] == "delivered"
+        assert row["state"] == "shown"
         assert row["delivered_at"] is not None

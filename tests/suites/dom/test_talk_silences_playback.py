@@ -314,7 +314,7 @@ def test_playing_a_reply_talk_cut_off_resumes_where_luna_stopped(
     )
 
 
-def test_a_latched_tap_keeps_live_speech_silent_until_the_recording_ends(
+def test_a_held_press_keeps_live_speech_silent_until_release(
     app: AppHarness,
 ) -> None:
     live_conversation(app)
@@ -322,13 +322,13 @@ def test_a_latched_tap_keeps_live_speech_silent_until_the_recording_ends(
     speak(app, 41)
     mic = app.page.locator("#mic")
 
-    mic.click()
-
-    expect(mic).to_have_attribute("aria-pressed", "true")
-    app.page.wait_for_timeout(250)
-    assert bot_audio(app) == {"muted": True, "paused": False}
-
-    mic.click()
+    press(app, "pointer")
+    try:
+        expect(mic).to_have_attribute("aria-pressed", "true", timeout=4_000)
+        app.page.wait_for_timeout(250)
+        assert bot_audio(app) == {"muted": True, "paused": False}
+    finally:
+        release(app, "pointer")
 
     expect(mic).to_have_attribute("aria-pressed", "false")
     app.page.wait_for_function("() => !document.getElementById('bot-audio').muted")

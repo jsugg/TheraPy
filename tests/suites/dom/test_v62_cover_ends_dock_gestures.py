@@ -45,7 +45,7 @@ def press(page: Page) -> None:
     page.mouse.down()
 
 
-@pytest.mark.parametrize("gesture", ["tap", "hold"])
+@pytest.mark.parametrize("gesture", ["armed", "hold"])
 def test_cover_ends_cold_rebuild_dock_press(app: AppHarness, gesture: str) -> None:
     page = open_chat(app)
     page.evaluate(GATE_DEVICE)
@@ -53,9 +53,8 @@ def test_cover_ends_cold_rebuild_dock_press(app: AppHarness, gesture: str) -> No
     press(page)
     try:
         page.wait_for_function("() => pendingLedgerPress?.dockId && review.requests === 1")
-        if gesture == "tap":
-            page.mouse.up()
-        page.wait_for_function("mode => pendingLedgerPress?.mode === mode", arg=gesture)
+        if gesture == "hold":
+            page.wait_for_function("() => pendingLedgerPress?.mode === 'hold'")
         page.evaluate(COVER, True)
         covered = state(page)
         page.evaluate("() => { review.coverMark = review.states.length; }")
@@ -64,8 +63,7 @@ def test_cover_ends_cold_rebuild_dock_press(app: AppHarness, gesture: str) -> No
         page.wait_for_function("() => captureGraph && review.tracks.length === review.requests")
         reopened = state(page)
     finally:
-        if gesture == "hold":
-            page.mouse.up()
+        page.mouse.up()
     after = state(page)
     print("cold rebuild press", gesture, "covered", covered, "reopened", reopened, "after", after)
     assert covered["pending"] is None, "the cover left the rebuild dock's press pending"
@@ -79,7 +77,7 @@ def test_cover_ends_cold_rebuild_dock_press(app: AppHarness, gesture: str) -> No
 
 @pytest.mark.skipif(getenv("THERAPY_TYPE_NOMIC_BROWSER") == "firefox",
                     reason="The Firefox routed worklet keeps this press on the cold path")
-@pytest.mark.parametrize("gesture", ["tap", "hold"])
+@pytest.mark.parametrize("gesture", ["armed", "hold"])
 def test_second_cover_ends_dock_press_waiting_for_warm_microphone(
     app: AppHarness, gesture: str,
 ) -> None:
@@ -93,9 +91,8 @@ def test_second_cover_ends_dock_press_waiting_for_warm_microphone(
     press(page)
     try:
         page.wait_for_function("() => pendingLedgerPress?.dockId || nativeRows.size > 0")
-        if gesture == "tap":
-            page.mouse.up()
-        page.wait_for_function("() => [...nativeRows.values()].some(row => row.promoted && !row.ended)")
+        if gesture == "hold":
+            page.wait_for_function("() => [...nativeRows.values()].some(row => row.promoted && !row.ended)")
         assert page.evaluate("() => !micTrack && !!voiceMicrophoneRequest")
         page.evaluate(COVER, True)
         covered = state(page)
@@ -106,8 +103,7 @@ def test_second_cover_ends_dock_press_waiting_for_warm_microphone(
             && captureGraph?.source?.track === micTrack && micTrack?.readyState === 'live'""")
         reopened = state(page)
     finally:
-        if gesture == "hold":
-            page.mouse.up()
+        page.mouse.up()
     after = state(page)
     print("second cover", gesture, "covered", covered, "reopened", reopened, "after", after)
     assert covered["activeRows"] == 0, "the cover left a row waiting for the microphone"

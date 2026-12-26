@@ -1,7 +1,7 @@
 """Validated HTTP request contracts for the local owner API."""
 
 from datetime import datetime
-from typing import Literal
+from typing import Final, Literal
 
 from pydantic import (
     BaseModel,
@@ -201,6 +201,12 @@ class PushSubscriptionRequest(APIRequest):
         return value
 
 
+class PushTestRequest(APIRequest):
+    """Target one active browser subscription by its SHA-256 endpoint id."""
+
+    subscription_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class ProactivityChannelPatch(APIRequest):
     """Owner-controlled channel settings."""
 
@@ -260,6 +266,33 @@ class ProfilePatch(APIRequest):
         return None if value is None else parse_birthday(value).isoformat()
 
 
+PUSH_LIFECYCLE_OUTCOMES: Final[frozenset[str]] = frozenset(
+    {
+        "received",
+        "shown",
+        "clicked",
+        "refreshed",
+        "deactivated",
+        "auto_healed",
+        "auto_heal_failed",
+        "permission_default",
+        "permission_denied",
+        "granted_no_sub",
+        "foreign_key",
+    }
+)
+_PUSH_ONLY_OUTCOMES: Final[frozenset[str]] = frozenset(
+    {
+        "auto_healed",
+        "auto_heal_failed",
+        "permission_default",
+        "permission_denied",
+        "granted_no_sub",
+        "foreign_key",
+    }
+)
+
+
 class ClientTelemetryEvent(APIRequest):
     """One strict first-party browser event.
 
@@ -312,6 +345,12 @@ class ClientTelemetryEvent(APIRequest):
         "activated",
         "refreshed",
         "deactivated",
+        "auto_healed",
+        "auto_heal_failed",
+        "permission_default",
+        "permission_denied",
+        "granted_no_sub",
+        "foreign_key",
         "offline",
         "connecting",
         "degraded",
@@ -395,6 +434,16 @@ class ClientTelemetryEvent(APIRequest):
                 raise ValueError("audio_capture_dropout requires a successful sample and count")
         elif self.dropout_count is not None:
             raise ValueError("dropout_count is reserved for audio_capture_dropout")
+        return self
+
+    @model_validator(mode="after")
+    def require_push_lifecycle_outcome(self) -> "ClientTelemetryEvent":
+        """Keep push_lifecycle outcomes bounded to its explicit vocabulary."""
+        if self.name == "push_lifecycle":
+            if self.outcome not in PUSH_LIFECYCLE_OUTCOMES:
+                raise ValueError("push_lifecycle outcome is not in the allowlist")
+        elif self.outcome in _PUSH_ONLY_OUTCOMES:
+            raise ValueError("push diagnostic outcome is reserved for push_lifecycle")
         return self
 
     @model_validator(mode="after")

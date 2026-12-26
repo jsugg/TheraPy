@@ -293,6 +293,12 @@ _CLIENT_OUTCOMES = (
     "activated",
     "refreshed",
     "deactivated",
+    "auto_healed",
+    "auto_heal_failed",
+    "permission_default",
+    "permission_denied",
+    "granted_no_sub",
+    "foreign_key",
     "healthy",
     # The three unhealthy transport states, and they were the ones missing.
     # `transport_state` sends `Transport.STATES` verbatim (`ui/transport.js`):
@@ -382,6 +388,7 @@ _SOVEREIGNTY_STAGES = (
     "table_voice_reply_publication",
     "table_session_deletions",
     "table_turn_emotion_reading",
+    "table_crisis_arcs",
     "proactivity",
     "research",
     "model",
@@ -1032,6 +1039,14 @@ INSTRUMENTS: tuple[InstrumentSpec, ...] = (
                 "invalid_field",
                 "endpoint_missing",
                 "quote_not_verbatim",
+                "evidence_unsupported",
+                "evidence_ambiguous",
+                "evidence_scenario",
+                "evidence_attribution",
+                "evidence_question",
+                "evidence_condition",
+                "evidence_polarity",
+                "evidence_qualifier",
                 "endpoint_dropped",
                 "endpoint_unresolved",
                 "self_loop",
@@ -1657,6 +1672,22 @@ INSTRUMENTS: tuple[InstrumentSpec, ...] = (
         {"disposition": ("candidate", "promoted", "proposed", "deferred")},
     ),
     InstrumentSpec(
+        "therapy_distillation_resolutions_total",
+        InstrumentKind.COUNTER,
+        "1",
+        {
+            "outcome": (
+                "exact",
+                "merged",
+                "new",
+                "dropped_rejected",
+                "dropped_changed",
+                "embedder_unavailable",
+                "error",
+            )
+        },
+    ),
+    InstrumentSpec(
         "therapy_insight_transitions_total",
         InstrumentKind.COUNTER,
         "1",
@@ -1664,6 +1695,7 @@ INSTRUMENTS: tuple[InstrumentSpec, ...] = (
             "state": (
                 "proposed",
                 "delivered",
+                "shown",
                 "snoozed",
                 "dismissed",
                 "confirmed",
@@ -1680,13 +1712,13 @@ INSTRUMENTS: tuple[InstrumentSpec, ...] = (
         "therapy_insight_backlog",
         InstrumentKind.GAUGE,
         "1",
-        {"state": ("queued", "delivered", "snoozed")},
+        {"state": ("queued", "delivered", "shown", "snoozed")},
     ),
     InstrumentSpec(
         "therapy_insight_oldest_pending_unixtime",
         InstrumentKind.GAUGE,
         "s",
-        {"state": ("queued", "delivered", "snoozed")},
+        {"state": ("queued", "delivered", "shown", "snoozed")},
     ),
     InstrumentSpec(
         "therapy_graph_revalidation_backlog",
@@ -1888,6 +1920,7 @@ INSTRUMENTS: tuple[InstrumentSpec, ...] = (
         {
             "reason": (
                 "channel_disabled",
+                "crisis_hold",
                 "never_initiate",
                 "nothing_due",
                 "skipped",

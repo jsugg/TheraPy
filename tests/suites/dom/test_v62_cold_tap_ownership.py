@@ -65,16 +65,28 @@ def _assert_empty(app: AppHarness) -> None:
     assert not any(message["type"] == "audio_turn" for message in app.sent())
 
 
-def test_physical_tap_queued_during_a_cold_rebuild_keeps_prior_release_behavior(app: AppHarness) -> None:
+def test_physical_quick_tap_and_hold_during_a_cold_rebuild(app: AppHarness) -> None:
     page = _prepare(app)
     _defer_rebuild(page)
+    # A quick < 200 ms tap cancels cleanly without latching or claiming a failed recording.
     page.locator("#mic").click()
-    page.wait_for_function("""() => captureGraph === null && window.__settleRebuild
-        && pendingLedgerPress?.mode === "tap" && pendingLedgerPress.dockId""")
-    assert page.evaluate("() => !voiceCaptureWasLive")
-    _settle_rebuild(page)
-    page.wait_for_function("() => !rebuildDock && !pendingLedgerPress")
-    print("Physical tap after cold graph rebuild, before PCM", _snapshot(page))
+    assert page.evaluate("() => captureGraph === null && pendingLedgerPress === null && !voiceCaptureWasLive")
+    expect(page.locator('.toast.show[data-notice="hold-to-talk"]')).to_be_visible(timeout=2_000)
+
+    # A real hold (>= 200 ms) queued during a cold rebuild and released before PCM still
+    # reports that the microphone didn't start once the rebuild settles.
+    box = page.locator("#mic").bounding_box()
+    assert box is not None
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    page.mouse.down()
+    try:
+        page.wait_for_function("""() => captureGraph === null && window.__settleRebuild
+            && pendingLedgerPress?.mode === "hold" && pendingLedgerPress.dockId""")
+        _settle_rebuild(page)
+        page.wait_for_function("() => !rebuildDock && !pendingLedgerPress && captureGraph?.ledger?.waitingForMicrophone")
+    finally:
+        page.mouse.up()
+    print("Physical hold after cold graph rebuild, before PCM", _snapshot(page))
     _assert_empty(app)
     expect(page.get_by_text("The microphone didn't start.", exact=False)).to_be_visible()
 
@@ -127,8 +139,9 @@ def test_cold_tap_pair_keeps_only_the_admitted_contact(
                 detail: {cancelled: false},
             }))""")
     else:
-        # Issue the second start in the same task so the first contact is still a tap.
-        admission = mic.evaluate("""(mic, cancel) => {
+        # Issue the second start in the same task while the first contact is armed; then hold past
+        # HOLD_MS before releasing (or cancel immediately when testing cancellation).
+        admission = mic.evaluate("""async (mic, cancel) => {
             const physical = type => mic.dispatchEvent(new PointerEvent(type, {
                 pointerId: 47, pointerType: "touch", button: 0, isPrimary: true,
                 bubbles: true, cancelable: true,
@@ -138,10 +151,20 @@ def test_cold_tap_pair_keeps_only_the_admitted_contact(
                 detail: {mode: "tap"}, cancelable: true,
             });
             document.dispatchEvent(explicit);
-            physical(cancel ? "pointercancel" : "pointerup");
+            if (!cancel) {
+                await new Promise(resolve => setTimeout(resolve, 260));
+            }
             return explicit.detail.admission;
         }""", cancel)
         assert admission is False
+        if rebuild and not cancel:
+            _settle_rebuild(page)
+            page.wait_for_function("() => !rebuildDock && !pendingLedgerPress")
+        mic.evaluate("""(mic, cancel) => mic.dispatchEvent(new PointerEvent(
+            cancel ? "pointercancel" : "pointerup", {
+                pointerId: 47, pointerType: "touch", button: 0, isPrimary: true,
+                bubbles: true, cancelable: true,
+            }))""", cancel)
     if rebuild:
         if page.evaluate("() => captureGraph === null"):
             _settle_rebuild(page)

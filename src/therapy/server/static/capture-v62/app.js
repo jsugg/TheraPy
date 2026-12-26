@@ -60,6 +60,8 @@ const telemetry = (() => {
     "success", "error", "timeout", "fallback", "recovered", "denied",
     "granted", "received", "shown", "clicked", "connected", "disconnected",
     "failed", "installed", "activated", "refreshed", "deactivated",
+    "auto_healed", "auto_heal_failed", "permission_default",
+    "permission_denied", "granted_no_sub", "foreign_key",
     "offline", "connecting", "degraded", "healthy",
     // A turn that never became a recording at all, which is not the same as one
     // that was recorded and could not be sent. Undeclared here for weeks while
@@ -918,8 +920,63 @@ function appendLanguageDivider(language) {
   if (divider) chat.appendChild(divider);
 }
 
+function openReflectionClaimInMemory(reflection) {
+  setWorkspaceVisible(true, false);
+  MemorySurface.select("memories", { focus: false });
+  void loadWorkspace().then(() => {
+    const sel = `#model-list [data-claim-kind="${CSS.escape(String(reflection.claim_kind || "node"))}"][data-claim-id="${CSS.escape(String(reflection.claim_id || ""))}"]`;
+    const el = document.querySelector(sel);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      el.click();
+    }
+  });
+}
+
+function reflectionActionHandlers(extra = {}) {
+  return {
+    api,
+    confirmDialog: confirmSheet,
+    onConfirmOpenMemory: openReflectionClaimInMemory,
+    onDiscuss: async (result) => {
+      setWorkspaceVisible(false);
+      if (result?.session_id) {
+        document.dispatchEvent(new CustomEvent("therapy:session-open", {
+          detail: { sessionId: result.session_id },
+        }));
+      }
+    },
+    onDone: async () => {
+      if (!workspace.hidden) await loadWorkspace();
+    },
+    ...extra,
+  };
+}
+
+function attachReflectionControls(div, reflection) {
+  if (!div.isConnected) {
+    queueMicrotask(() => { if (div.isConnected) attachReflectionControls(div, reflection); });
+    return;
+  }
+  const existing = div.nextElementSibling;
+  if (existing?.classList.contains("chat-reflection-strip")) existing.remove();
+  if (!reflection || !reflection.id) return;
+  if (["confirmed", "dismissed"].includes(reflection.state)) return;
+  const strip = document.createElement("div");
+  strip.className = "chat-reflection-strip";
+  strip.dataset.reflectionId = String(reflection.id);
+  strip.appendChild(MemorySurface.renderReflectionControls(reflection, reflectionActionHandlers({
+    onDone: async (action) => {
+      if (action !== "discuss") strip.remove();
+      if (!workspace.hidden) await loadWorkspace();
+    },
+  })));
+  div.after(strip);
+}
+
 function bindMessageTurn(div, turn) {
   if (div.classList.contains("assistant") && turn?.safety_action === true) div.dataset.safetyAction = "1";
+  if (div.classList.contains("assistant") && turn?.reflection) attachReflectionControls(div, turn.reflection);
   const clientTurnId = turn?.client_turn_id || turn?.turn_id;
   if (typeof clientTurnId === "string" && clientTurnId) {
     div.dataset.clientTurnId = clientTurnId;
@@ -1215,7 +1272,63 @@ function findLiveSpeakingBubble(turn) {
   return null;
 }
 
+const pendingLiveSpeaking = new Map();
+
+function matchesPendingLiveSpeaking(entry, { executionId = null, streamId = null, turnId = null, sessionId = null } = {}) {
+  if (!entry) return false;
+  if (sessionId && entry.session_id && entry.session_id !== sessionId) return false;
+  if (executionId && entry.execution_id === executionId) return true;
+  if (streamId && entry.stream_id === streamId) return true;
+  const entryTurnId = Number.isSafeInteger(entry.id) ? String(entry.id) : null;
+  if (turnId && entryTurnId === turnId) return true;
+  return false;
+}
+
+function dropPendingLiveSpeaking(criteria) {
+  for (const [key, entry] of pendingLiveSpeaking.entries()) {
+    if (matchesPendingLiveSpeaking(entry, criteria)) pendingLiveSpeaking.delete(key);
+  }
+}
+
+function takePendingLiveSpeaking(criteria) {
+  for (const [key, entry] of pendingLiveSpeaking.entries()) {
+    if (matchesPendingLiveSpeaking(entry, criteria)) {
+      pendingLiveSpeaking.delete(key);
+      return entry;
+    }
+  }
+  return null;
+}
+
+function renderLiveSpeakingBubble(msg, { announced }) {
+  const executionId = typeof msg.execution_id === "string" && msg.execution_id ? msg.execution_id : null;
+  if (!executionId) return null;
+  const sessionId = typeof msg.session_id === "string" && msg.session_id ? msg.session_id : null;
+  const streamId = typeof msg.stream_id === "string" && msg.stream_id ? msg.stream_id : null;
+  const turnId = Number.isSafeInteger(msg.id) ? String(msg.id) : null;
+  appendLanguageDivider(msg.language);
+  const div = document.createElement("div");
+  div.className = "msg assistant";
+  div.dataset.liveSpeaking = "true";
+  div.dataset.liveExecutionId = executionId;
+  if (sessionId) div.dataset.liveSessionId = sessionId;
+  if (turnId) div.dataset.liveTurnId = turnId;
+  if (streamId) div.dataset.streamId = streamId;
+  if (Number.isSafeInteger(msg.presentation_seq)) {
+    div.dataset.presentationSeq = String(msg.presentation_seq);
+  }
+  const label = languageLabel(msg.language);
+  if (label) div.dataset.language = label;
+  chat.appendChild(div);
+  positionByPresentationSeq(div, msg.presentation_seq);
+  window.Companion?.attachLiveSpeaking?.(div, { announced });
+  markVoiceReplyShown(div, msg.reply_to_voice_turn_ids);
+  if (chatFollowsEnd) scrollChatToEnd();
+  return div;
+}
+
 function clearTransientLiveSpeaking() {
+  pendingLiveSpeaking.clear();
   const bubbles = [...chat.querySelectorAll('.msg.assistant[data-live-speaking="true"]')];
   if (!bubbles.length) return;
   for (const bubble of bubbles) {
@@ -1249,6 +1362,7 @@ function handleReplySpeaking(msg) {
 
   if (msg.phase === "end") {
     if (msg.discarded !== true) return;
+    dropPendingLiveSpeaking({ executionId, streamId, turnId, sessionId });
     let removed = false;
     for (const el of [...chat.querySelectorAll('.msg.assistant[data-live-speaking="true"]')]) {
       if (sessionId && el.dataset.liveSessionId && el.dataset.liveSessionId !== sessionId) continue;
@@ -1272,7 +1386,13 @@ function handleReplySpeaking(msg) {
         || (streamId && el.dataset.streamId === streamId)
         || (turnId && el.dataset.liveTurnId === turnId)
       ));
-    if (bubble) window.Companion?.attachLiveSpeaking?.(bubble);
+    if (bubble) {
+      dropPendingLiveSpeaking({ executionId, streamId, turnId, sessionId });
+      window.Companion?.attachLiveSpeaking?.(bubble);
+      return;
+    }
+    const queued = takePendingLiveSpeaking({ executionId, streamId, turnId, sessionId });
+    if (queued) renderLiveSpeakingBubble(queued, { announced: false });
     return;
   }
   if (msg.phase !== "start") return;
@@ -1280,6 +1400,7 @@ function handleReplySpeaking(msg) {
   if (turnId && sessionId) {
     const existingCanonical = messageForTurn(sessionId, msg.id);
     if (existingCanonical) {
+      dropPendingLiveSpeaking({ executionId, streamId, turnId, sessionId });
       markVoiceReplyShown(existingCanonical, msg.reply_to_voice_turn_ids);
       return;
     }
@@ -1294,26 +1415,15 @@ function handleReplySpeaking(msg) {
       return;
     }
   }
-  clearTransientLiveSpeaking();
-
-  appendLanguageDivider(msg.language);
-  const div = document.createElement("div");
-  div.className = "msg assistant";
-  div.dataset.liveSpeaking = "true";
-  div.dataset.liveExecutionId = executionId;
-  if (sessionId) div.dataset.liveSessionId = sessionId;
-  if (turnId) div.dataset.liveTurnId = turnId;
-  if (streamId) div.dataset.streamId = streamId;
-  if (Number.isSafeInteger(msg.presentation_seq)) {
-    div.dataset.presentationSeq = String(msg.presentation_seq);
+  // A reply whose audio is queued behind one currently being heard waits until
+  // `sounding` or its canonical transcript arrives instead of drawing an
+  // unplayable flat placeholder beneath the active reply.
+  if (window.Companion?.hasActiveLiveSpeaking?.()) {
+    pendingLiveSpeaking.set(executionId, msg);
+    return;
   }
-  const label = languageLabel(msg.language);
-  if (label) div.dataset.language = label;
-  chat.appendChild(div);
-  positionByPresentationSeq(div, msg.presentation_seq);
-  window.Companion?.attachLiveSpeaking?.(div, { announced: true });
-  markVoiceReplyShown(div, msg.reply_to_voice_turn_ids);
-  if (chatFollowsEnd) scrollChatToEnd();
+  clearTransientLiveSpeaking();
+  renderLiveSpeakingBubble(msg, { announced: true });
 }
 
 if (typeof Transport !== "undefined" && typeof Transport.subscribe === "function") {
@@ -1347,6 +1457,11 @@ function upgradePersistedMessage(role, text, turn) {
     positionByPresentationSeq(existing, turn.presentation_seq);
   }
   if (role === "assistant") {
+    dropPendingLiveSpeaking({
+      streamId: typeof turn.stream_id === "string" && turn.stream_id ? turn.stream_id : null,
+      turnId,
+      sessionId,
+    });
     if (turn.safety_action === true) existing.dataset.safetyAction = "1";
     markVoiceReplyShown(existing, turn.reply_to_voice_turn_ids);
   }
@@ -1421,7 +1536,14 @@ function addMessage(role, text, language, turn = null, persona = null, { scroll 
       rederiveLanguageDividers();
     }
   }
-  if (role === "assistant") markVoiceReplyShown(div, turn?.reply_to_voice_turn_ids);
+  if (role === "assistant") {
+    dropPendingLiveSpeaking({
+      streamId: typeof turn?.stream_id === "string" && turn.stream_id ? turn.stream_id : null,
+      turnId: turn?.id != null ? String(turn.id) : null,
+      sessionId: typeof turn?.session_id === "string" && turn.session_id ? turn.session_id : null,
+    });
+    markVoiceReplyShown(div, turn?.reply_to_voice_turn_ids);
+  }
   else if (role === "user" && div.dataset.clientTurnId) {
     drawDurableVoiceNotice(div.dataset.clientTurnId, div);
     // Words that arrive after the reply answering them with others.
@@ -2102,10 +2224,14 @@ function restoreRepliesAfterTalk() {
   const mic = $("mic");
   const onMic = (event) => event.target instanceof Node && mic.contains(event.target);
   document.addEventListener("pointerdown", (event) => {
-    if (onMic(event) && event.isPrimary && event.button === 0) silenceRepliesForTalk(event.pointerId);
+    if (onMic(event) && event.isPrimary && event.button === 0) {
+      micNoticeVisibleAtPress = isMicrophoneNoticeVisible();
+      silenceRepliesForTalk(event.pointerId);
+    }
   }, true);
   document.addEventListener("keydown", (event) => {
     if (onMic(event) && !event.repeat && (event.key === "Enter" || event.key === " ")) {
+      micNoticeVisibleAtPress = isMicrophoneNoticeVisible();
       silenceRepliesForTalk(event.key);
     }
   }, true);
@@ -2144,7 +2270,23 @@ function restoreRepliesAfterTalk() {
   new MutationObserver(() => {
     restoreRepliesAfterTalk();
     abandonPressUnlessRecording();
+    if (mic.getAttribute("aria-pressed") === "true") dismissHoldToTalkHint();
   }).observe(mic, { attributes: true, attributeFilter: ["aria-pressed"] });
+  const micNotice = $("microphone-notice");
+  if (micNotice) {
+    new MutationObserver(() => {
+      if (!micNotice.classList.contains("sr-only")) dismissHoldToTalkHint();
+    }).observe(micNotice, { attributes: true, attributeFilter: ["class"] });
+  }
+  const textToggle = $("text-toggle");
+  document.addEventListener("click", (event) => {
+    if (textToggle && event.target instanceof Node && textToggle.contains(event.target)) {
+      dismissHoldToTalkHint();
+    }
+  }, true);
+  document.addEventListener("therapy:hands-free", (event) => {
+    if (event.detail?.enabled) dismissHoldToTalkHint();
+  });
 }
 
 function applySpeaker() {
@@ -2337,20 +2479,24 @@ function sendUserSpeaking(active, reason) {
   userSpeaking.seq += 1;
   channel.send(JSON.stringify({
     type: "user_speaking", active, turn_id: userSpeaking.turnId, seq: userSpeaking.seq, reason,
+    ...(userSpeaking.captureMode === "manual" ? {capture_mode: "manual"} : {}),
     client_heard_ms: liveReplyStartedAt === null ? 0 : Math.round(performance.now() - liveReplyStartedAt),
   }));
 }
 
-function userSpeakingBegan(turnId) {
+function userSpeakingBegan(turnId, captureMode = "hands_free") {
   interruptLivePlayout();
   window.Companion?.stopPlayback?.();
   if (userSpeaking?.turnId === turnId) return;
   userSpeakingEnded(userSpeaking?.turnId, "cancelled");
-  userSpeaking = {turnId, seq: 0, timer: setInterval(() => sendUserSpeaking(true, "heartbeat"), USER_SPEAKING_HEARTBEAT_MS)};
+  userSpeaking = {
+    turnId, captureMode, seq: 0,
+    timer: setInterval(() => sendUserSpeaking(true, "heartbeat"), USER_SPEAKING_HEARTBEAT_MS),
+  };
   sendUserSpeaking(true, "onset");
   // A reply still awaited is superseded, not failed: what it waited for goes on.
   cancelTtfaWait();
-  if (liveReplyStartedAt !== null) {
+  if (captureMode === "hands_free" && liveReplyStartedAt !== null) {
     handsFreeSilencesReply = true;
     applySpeaker();
     clearInterval(replyDuckRamp);
@@ -5035,6 +5181,7 @@ function reportCaptureRun(data) {
 async function createWorkletCaptureGraph(generation) {
   workletDockLoaded ??= CaptureV62.loadWorkletDock();
   await workletDockLoaded;
+  window.VoiceDock?.init?.({ onQuickTap: showHoldToTalkHint });
   const AudioContextClass = window.AudioContext || window.webkitAudioContext;
   if (!AudioContextClass) {
     throw new Error("Web Audio capture is unavailable");
@@ -5303,6 +5450,42 @@ function holdLedgerPress(event) {
 
 // While no graph exists the dock stays: its gestures are held for the next graph.
 let rebuildDock = null;
+let holdToTalkToast = null;
+let micNoticeVisibleAtPress = false;
+
+function isMicrophoneNoticeVisible() {
+  const notice = $("microphone-notice");
+  return Boolean(notice && !notice.classList.contains("sr-only"));
+}
+
+function dismissHoldToTalkHint() {
+  micNoticeVisibleAtPress = false;
+  holdToTalkToast?.cancel?.();
+  holdToTalkToast = null;
+}
+
+function showHoldToTalkHint() {
+  const suppressed = isMicrophoneNoticeVisible() || micNoticeVisibleAtPress;
+  micNoticeVisibleAtPress = false;
+  if (suppressed) return;
+  dismissHoldToTalkHint();
+  holdToTalkToast = window.Toast?.show?.({
+    message: I18n.t("talk"),
+    duration: 2000,
+    noticeKey: "hold-to-talk",
+  }) ?? null;
+}
+
+function bindVoiceDock(dock) {
+  return {
+    ...dock,
+    startTyping(options) {
+      dismissHoldToTalkHint();
+      return dock.startTyping(options);
+    },
+    setMicLevel() {},
+  };
+}
 
 function holdColdPressForRebuild(graph) {
   if (pendingLedgerPress) return;
@@ -5324,8 +5507,10 @@ function coldDockContact(pending, contact) {
 function mountRebuildDock() {
   if (captureGraph || rebuildDock) return;
   const held = coldDockContact(pendingLedgerPress, pendingLedgerPress?.contact);
-  rebuildDock = CaptureV62.mountVoiceDock({handsFree: !pushToTalk, input: holdDockInput, held});
-  window.VoiceDock = {...rebuildDock, setMicLevel() {}};
+  rebuildDock = CaptureV62.mountVoiceDock({
+    handsFree: !pushToTalk, input: holdDockInput, held, onQuickTap: showHoldToTalkHint,
+  });
+  window.VoiceDock = bindVoiceDock(rebuildDock);
 }
 
 function holdDockInput(event) {
@@ -5345,6 +5530,7 @@ function holdDockInput(event) {
     resumeAudioCaptureGraph();
     void startVoiceInput();
   } else if (event.type === "promote" && pendingLedgerPress) {
+    if (event.mode === "hold") dismissHoldToTalkHint();
     pendingLedgerPress.mode = event.mode;
     if (pendingLedgerPress.coldPress) {
       if (event.mode === "tap") {
@@ -5361,6 +5547,7 @@ function holdDockInput(event) {
     if (!captureGraph) resumeAudioCaptureGraph();
     replayLedgerPress();
   } else if (event.type === "promote" && !captureGraph) {
+    if (event.mode === "hold") dismissHoldToTalkHint();
     // Its arm was cleared when the rebuild failed, and the owner held on: the turn that begins
     // here has no graph to reach, so it ends once as a capture failure (v62 join Q7).
     rebuildDock?.effect({type: "not-recorded", id: event.id});
@@ -10254,12 +10441,8 @@ function renderClaim(claim, kind, nodeNames) {
       memoryAction("confirm", async () => {
         if (await MemorySurface.approve(claim)) deferClaimMutation(kind, claim, "confirm");
       }, "confirm"),
+      memoryAction("reject", () => deferClaimMutation(kind, claim, "reject")),
     );
-    if (claim.status === "proposed") {
-      actions.append(
-        memoryAction("reject", () => deferClaimMutation(kind, claim, "reject")),
-      );
-    }
     item.append(actions);
   }
   item.append(detail);
@@ -10380,45 +10563,32 @@ function drawGraph(payload) {
 function renderInsights(insights) {
   const root = $("pending-insights");
   root.replaceChildren();
-  const pending = insights.filter((item) => ["queued", "delivered", "snoozed"].includes(item.state));
+  // List reflections that were offered at least once (shown/delivered/snoozed),
+  // keeping unoffered queued reflections hidden so quiet hours and holds apply.
+  const pending = insights.filter((item) =>
+    ["delivered", "shown", "snoozed"].includes(item.state)
+    && (item.delivered_at || item.state === "snoozed")
+  );
   for (const insight of pending) {
-    const item = document.createElement("article"); item.className = "model-item";
+    const item = document.createElement("article"); item.className = "model-item reflection-card";
+    const status = textElement("p", MemorySurface.formatReflectionStatus(insight), "meta reflection-status");
+    item.append(status);
     const candidates = insight.claim_kind === "node" ? graphPayload.nodes : graphPayload.edges;
     const claim = candidates.find(c => c.id === insight.claim_id && c.statement === insight.statement_snapshot);
-    const line = textElement("strong", claim ? MemorySurface.statement(claim) : insight.statement_snapshot);
+    const display = insight.rendered_text || (claim ? MemorySurface.statement(claim) : insight.statement_snapshot);
+    const line = textElement("p", display, "reflection-text");
     item.append(line);
-    if (claim) {
+    if (!insight.rendered_text && claim) {
       line.dataset.memoryKey = insight.claim_kind + ":" + claim.id;
       const label = memoryText("small", "translatedLabel", "claim-translation");
       label.hidden = true;
       item.append(label);
     }
-    const meta = textElement("p", "", "meta");
-    meta.append(memoryText("span", REFLECTION_KIND_LABELS[insight.claim_kind] || "memoryOther"), " · ",
-      memoryText("span", REFLECTION_STATE_LABELS[insight.state] || "memoryOther"));
-    item.append(meta);
-    const actions = document.createElement("div"); actions.className = "item-actions";
-    for (const action of ["confirm", "reject", "snooze", "dismiss"]) {
-      actions.append(memoryAction(action, async () => {
-        if (action === "confirm" && claim && !await MemorySurface.approve(claim)) return;
-        if (!item.isConnected) return;
-        const version = { expected_statement: insight.statement_snapshot, expected_last_seen: claim?.last_seen };
-        const body = action === "snooze" ? { days: 7 } : action === "dismiss" ? undefined : version;
-        const headers = MemorySurface.accountHeaders();
-        if (body) headers["Content-Type"] = "application/json";
-        MemorySurface.defer({
-          message: I18n.t("changePending"), undoLabel: I18n.t("undo"), duration: 5000,
-          onExpire: async () => {
-            await api(`/api/insights/${insight.id}/${action}`, {
-              method: "POST", headers, body: JSON.stringify(body),
-            });
-            await loadWorkspace();
-          },
-          onError: Toast.reportFailure,
-        });
-      }, action === "confirm" ? "confirm" : ""));
-    }
-    item.appendChild(actions); root.appendChild(item);
+    const controls = MemorySurface.renderReflectionControls(insight, reflectionActionHandlers({
+      claim,
+      onDone: async () => { await loadWorkspace(); },
+    }));
+    item.appendChild(controls); root.appendChild(item);
   }
   if (!pending.length) root.appendChild(memoryText("p", "noReflections"));
 }
@@ -10431,7 +10601,7 @@ function boundarySentence(kind, value) {
   return value;
 }
 
-function renderBoundaries(boundaries) {
+function renderBoundaries(boundaries, mutedThemes = []) {
   const root = $("boundary-list"); root.replaceChildren();
   for (const boundary of boundaries) {
     const row = document.createElement("div"); row.className = "boundary-row";
@@ -10452,7 +10622,25 @@ function renderBoundaries(boundaries) {
     }, "danger"));
     root.appendChild(row);
   }
-  if (!boundaries.length) root.appendChild(textElement("p", I18n.t("noBoundaries")));
+  if (mutedThemes.length) {
+    root.appendChild(textElement("h4", I18n.t("mutedThemesHeading"), "muted-themes-heading"));
+    for (const theme of mutedThemes) {
+      const row = document.createElement("div"); row.className = "boundary-row muted-theme-row";
+      const quoteLabel = Array.isArray(theme.quotes) && theme.quotes.length
+        ? theme.quotes.map((q) => `"${q}"`).join(" · ")
+        : String(theme.statement || "");
+      row.append(textElement("span", I18n.t("mutedThemeEntry", { quotes: quoteLabel })));
+      row.append(actionButton(I18n.t("remove"), async () => {
+        await api(
+          `/api/graph/never-initiate/${encodeURIComponent(theme.claim_kind || "node")}/${encodeURIComponent(String(theme.claim_id))}`,
+          { method: "DELETE" },
+        );
+        await loadWorkspace();
+      }, "danger"));
+      root.appendChild(row);
+    }
+  }
+  if (!boundaries.length && !mutedThemes.length) root.appendChild(textElement("p", I18n.t("noBoundaries")));
 }
 
 // Drafts belong to one stored copy of a document: a restore or re-upload gets a new token.
@@ -10737,8 +10925,8 @@ function renderUpcoming(jobs) {
   root.appendChild(actions);
 }
 
-const { renderPushState, knownPushState, PUSH_STATE_KEYS } = MemorySurface.bindPushSettings(api);
-const { renderWaiting } = MemorySurface.bindCheckIns(api);
+const { renderPushState, syncPushIfGranted, knownPushState, PUSH_STATE_KEYS } = MemorySurface.bindPushSettings(api);
+const { renderWaiting } = MemorySurface.bindCheckIns(api, reflectionActionHandlers());
 
 // Push lives at the top of check-ins; the menu row goes straight to it.
 function openPushSettings() {
@@ -10977,8 +11165,7 @@ $("research-file").addEventListener("change", (event) => {
 // user needs scale and urgency, not a repeated explanation of the feature.
 function renderMemoryStat(payload, rebuildQueue = true) {
   const claims = (payload.nodes || []).length + (payload.edges || []).length;
-  const toReview = [...(payload.nodes || []), ...(payload.edges || [])]
-    .filter((claim) => claim.status === "proposed").length;
+  const toReview = proposedClaims(payload).length;
   const parts = [MemorySurface.counts(payload, $("graph-type").value || $("graph-status").value)];
   if (toReview) parts.push(I18n.plural("toReview", toReview));
   setText("model-subtitle", parts.join(" · "));
@@ -11009,7 +11196,7 @@ function proposedClaims(payload) {
   return [
     ...(payload.nodes || []).map((claim) => [claim, "node"]),
     ...(payload.edges || []).map((claim) => [claim, "edge"]),
-  ].filter(([claim]) => claim.status === "proposed");
+  ].filter(([claim]) => claim.status === "proposed" || claim.status === "needs_revalidation");
 }
 
 // Confirm/Reject inline: `renderClaim` already grows those two buttons for a
@@ -11154,7 +11341,7 @@ async function loadWorkspace(opening = false, shown = null) {
       renderMemoryStat(graphPayload);
       renderGraphList(graphPayload); drawGraph(graphPayload);
       renderInsights(graphPayload.pending_insights || []);
-      renderBoundaries(graphPayload.boundaries || []);
+      renderBoundaries(graphPayload.boundaries || [], graphPayload.muted_themes || []);
       shown = payload;
     }
     const [, , sessions] = await Promise.all([
@@ -11744,6 +11931,7 @@ async function reconcileMicInputPolicy() {
 if (window.Companion) {
   Companion.onMicMode = (mode, userChanged) => {
     const nextPushToTalk = mode === "push";
+    if (!nextPushToTalk) dismissHoldToTalkHint();
     let policyChanged = pushToTalk !== nextPushToTalk;
     pushToTalk = nextPushToTalk;
     window.VoiceDock?.setHandsFree?.(!pushToTalk);
@@ -12022,6 +12210,7 @@ function endPendingVoiceAdmission(event) {
 document.addEventListener("therapy:voice-start", (event) => {
   const mode = event.detail?.mode;
   if (!["hold", "tap", "hands-free"].includes(mode)) return;
+  if (mode === "hold" || mode === "hands-free") dismissHoldToTalkHint();
   if (pendingLedgerPress?.dockId) {
     event.detail.admission = false;
     event.preventDefault();
@@ -12227,6 +12416,7 @@ document.addEventListener("therapy:covered", () => {
 document.addEventListener("therapy:uncovered", () => {
   if (pc && voiceMicrophoneEnabled) void requestVoiceMicrophone();
   void loadConversationStyle();
+  void syncPushIfGranted();
   if (!conversationWaitsForUnlock) return;
   conversationWaitsForUnlock = false;
   if (peerConnectionId || connectionAttempt) return;
@@ -12235,6 +12425,7 @@ document.addEventListener("therapy:uncovered", () => {
   }
 });
 void loadConversationStyle();
+void syncPushIfGranted();
 
 /* The page's lifecycle has one listener, and it is this one.
  *
@@ -12618,8 +12809,8 @@ function initializeCaptureRuntime() {
 function mountNativeDock(graph, held = null) {
   if (rebuildDock && pendingLedgerPress && !pendingLedgerPress.end) return;
   closeRebuildDock();
-  const dock = graph.ledger.mountDock({handsFree: !pushToTalk, held});
-  window.VoiceDock = {...dock, setMicLevel() {}};
+  const dock = graph.ledger.mountDock({handsFree: !pushToTalk, held, onQuickTap: showHoldToTalkHint});
+  window.VoiceDock = bindVoiceDock(dock);
 }
 
 function retireNativeCapture({failed = false, drain = false, atUs, hide} = {}) {
@@ -12673,12 +12864,15 @@ function applyNativeInput(graph, event) {
     Reconnect.now();
     if (event.mode === "manual" && (!micTrack || voiceMicrophoneRequest)) void startVoiceInput();
     void reconcileMicInputPolicy();
+  } else if (type === "promote") {
+    if (event.mode === "hold") dismissHoldToTalkHint();
   } else if (type === "release" || type === "cancel" || type === "draft") {
-    userSpeakingEnded(id, type === "release" ? "endpoint" : "cancelled");
-    // A draft sends no audio: its opening is closed now, while the channel can still carry the end.
-    if (type === "draft") captureRuntime.closeOpening(id);
+    if (type === "draft") dismissHoldToTalkHint();
     const row = nativeRows.get(id);
     const blocked = type === "release" && row?.promoted && !row.policyAdmitted && !micInputPolicyReady();
+    userSpeakingEnded(id, type === "release" && !blocked ? "endpoint" : "cancelled");
+    // A draft sends no audio: its opening is closed now, while the channel can still carry the end.
+    if (type === "draft") captureRuntime.closeOpening(id);
     if (row) {
       row.ended = true;
       row.released = type === "release" && !blocked;
@@ -12748,8 +12942,9 @@ async function admitNativeGesture(graph, {id, mode}) {
   }
   row.mode = mode;
   row.promoted = true;
+  const captureMode = mode === "hands-free" ? "hands_free" : "manual";
   if (mode === "hands-free") handsFreeTurns.add(id);
-  if (mode === "hands-free" && !row.ended) userSpeakingBegan(id);
+  if (!row.ended) userSpeakingBegan(id, captureMode);
   if (!row.ended && nativeGesture === id) {
     Turn.capture();
     if (row.sounded) window.Cues?.soundArrived?.();
@@ -12812,7 +13007,10 @@ function applyGraphEffect(graph, effect) {
       const row = nativeRows.get(id);
       row?.micReady?.();
       nativeRows.delete(id);
-      if (nativeGesture === id) nativeGesture = null;
+      if (nativeGesture === id) {
+        nativeGesture = null;
+        if (Turn.state === Turn.STATES.CAPTURING) Turn.reset();
+      }
       if (externalNativeId === id) externalNativeId = null;
     }
     if (graph === captureGraph) {

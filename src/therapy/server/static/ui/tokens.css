@@ -109,6 +109,15 @@
   --accent-glow: #B6E0D8;
   --accent-ink: #08110F;
 
+  --portrait-bg-luna: radial-gradient(circle at 48% 42%, #17201E 0%, #151B19 64%, #101514 100%);
+  --portrait-bg-nico: radial-gradient(circle at 48% 42%, #1D1A18 0%, #161A19 64%, #111514 100%);
+  --portrait-bg: var(--portrait-bg-luna);
+  --portrait-chip-bg-luna: var(--portrait-bg-luna);
+  --portrait-chip-bg-nico: var(--portrait-bg-nico);
+  --portrait-chip-bg: var(--portrait-chip-bg-luna);
+  --portrait-filter: none;
+  --portrait-picker-filter: none;
+
   /* The arrow of a select, in --text-mid. */
   --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23A7B4B1' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
 
@@ -120,6 +129,8 @@
   --accent-dim: #3E625C;
   --accent-glow: #B6E0D8;
   --accent-ink: #08110F;
+  --portrait-bg: var(--portrait-bg-luna);
+  --portrait-chip-bg: var(--portrait-chip-bg-luna);
 }
 
 /* Nico's accent is drawn from his own fur and berries, not the old spring
@@ -129,17 +140,19 @@
   --accent-dim: #5E4433;
   --accent-glow: #E3B48D;
   --accent-ink: #120C08;
+  --portrait-bg: var(--portrait-bg-nico);
+  --portrait-chip-bg: var(--portrait-chip-bg-nico);
 }
 
-/* Light mode, chosen in the More menu. The same names and roles: paper instead
-   of ink, and accents deep enough to read on it. */
+/* Light mode, chosen in the More menu. Warm paper instead of ink, and studio
+   portrait medallions tuned so transparent companion cutouts settle into it. */
 :root[data-theme="light"] {
-  --ink-000: #EDEFEB;
-  --ink-100: #FFFFFF;
-  --ink-200: #E3E6E1;
-  --ink-300: #D6D9D3;
-  --ink-400: #737974;
-  --field-edge: #6B716D;
+  --ink-000: #EFECE6;
+  --ink-100: #FAF8F5;
+  --ink-200: #E5E2DA;
+  --ink-300: #D8D4CB;
+  --ink-400: #75746E;
+  --field-edge: #6B6B65;
 
   --text-hi: #181D1B;
   --text-mid: #3C4340;
@@ -151,10 +164,10 @@
   --positive: #3F6E2A;
   --positive-ink: #FFFFFF;
 
-  --user: #DCE0D9;
+  --user: #E3DFD6;
   /* As in dark mode, what sits inside a surface is lighter than it, never a grey that looks switched off. */
-  --field: #FFFFFF;
-  --quiet-button: #EDEFEB;
+  --field: #FCFBF9;
+  --quiet-button: #EFECE6;
   --border: rgb(24 29 27 / .14);
   --shadow: 0 18px 45px rgb(24 29 27 / .1);
   --edge-1: inset 0 0 0 1px rgb(24 29 27 / .07);
@@ -164,9 +177,18 @@
 
   --accent: #2A6B5F;
   --accent-dim: #4F7F75;
-  --accent-soft: #E0ECE8;
+  --accent-soft: #E3EDE8;
   --accent-glow: #1D5047;
   --accent-ink: #FFFFFF;
+
+  --portrait-bg-luna: radial-gradient(circle at 46% 36%, #F5F7F3 0%, #E4ECE6 58%, #D2E0D8 100%);
+  --portrait-bg-nico: radial-gradient(circle at 46% 36%, #FBF5EE 0%, #F1E2D3 58%, #E3CEB9 100%);
+  --portrait-bg: var(--portrait-bg-luna);
+  --portrait-chip-bg-luna: radial-gradient(circle at 46% 36%, #F6F8F5 0%, #DFEAE4 100%);
+  --portrait-chip-bg-nico: radial-gradient(circle at 46% 36%, #FBF6F0 0%, #EFE0D1 100%);
+  --portrait-chip-bg: var(--portrait-chip-bg-luna);
+  --portrait-filter: brightness(1.07) contrast(0.97) saturate(1.05);
+  --portrait-picker-filter: brightness(1.03) contrast(0.98) saturate(1.05);
 
   --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%233C4340' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
 
@@ -174,16 +196,18 @@
 }
 
 :root[data-theme="light"] :is(.sheet, .owner-accounts) {
-  --ink-100: #EDEFEB;
-  --ink-200: #FFFFFF;
-  --ink-300: #E3E6E1;
+  --ink-100: #EFECE6;
+  --ink-200: #FAF8F5;
+  --ink-300: #E5E2DA;
 }
 
 :root[data-theme="light"][data-persona="nico"] {
   --accent: #94482A;
   --accent-dim: #A8694D;
-  --accent-soft: #F4E8DE;
+  --accent-soft: #F3E5D8;
   --accent-glow: #6E3219;
+  --portrait-bg: var(--portrait-bg-nico);
+  --portrait-chip-bg: var(--portrait-chip-bg-nico);
 }
 
 @media (prefers-reduced-motion: reduce) {

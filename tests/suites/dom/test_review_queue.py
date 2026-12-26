@@ -107,17 +107,12 @@ def _t(app: AppHarness, expr: str) -> str:
 
 
 def test_nothing_to_review_keeps_the_queue_out_of_the_way(app: AppHarness) -> None:
-    """A settled memory raises no queue: with nothing proposed, the button is gone.
-
-    The queue is an interruption earned only by a pending decision. A confirmed
-    claim and one awaiting revalidation are the store's steady state, and neither
-    should put a call to action on the page.
-    """
+    """A settled memory raises no queue: with nothing proposed or needing review, the button is gone."""
     _stub(
         app,
         nodes=[
             _claim("n1", status="confirmed"),
-            _claim("n2", status="needs_revalidation"),
+            _claim("n2", status="rejected"),
         ],
     )
     _open_memories(app)
@@ -165,30 +160,32 @@ def test_expanding_the_queue_shows_each_proposal_with_confirm_and_reject(
     app.screenshot("review-queue-expanded", _QUEUE_WRAP)
 
 
-def test_the_queue_excludes_confirmed_and_revalidation_claims(app: AppHarness) -> None:
-    """Confirmed and revalidation claims stay outside the queue.
-
-    The tab shows every claim; the queue is the subset still awaiting the owner.
-    Mixing a confirmed and a revalidation claim in with one proposal, the count
-    reads one and the opened list holds exactly the proposed row.
-    """
+def test_the_queue_includes_proposed_and_revalidation_and_excludes_settled(
+    app: AppHarness,
+) -> None:
+    """Proposed and needs_revalidation claims both enter the queue with Confirm & Reject; settled claims stay out."""
     _stub(
         app,
         nodes=[
             _claim("n1", status="proposed"),
             _claim("n2", status="confirmed"),
             _claim("n3", status="needs_revalidation"),
+            _claim("n4", status="rejected"),
         ],
     )
     _open_memories(app)
 
     expect(app.page.locator(_QUEUE_BUTTON)).to_have_text(
-        _t(app, "window.I18n.plural('reviewQueue', 1)"),
+        _t(app, "window.I18n.plural('reviewQueue', 2)"),
     )
     _expand_queue(app)
     items = app.page.locator(f"{_QUEUE_LIST} .model-item")
-    expect(items).to_have_count(1)
-    expect(items.first).to_have_attribute("data-claim-id", "n1")
+    expect(items).to_have_count(2)
+    expect(items.nth(0)).to_have_attribute("data-claim-id", "n1")
+    expect(items.nth(1)).to_have_attribute("data-claim-id", "n3")
+    for index in range(2):
+        expect(_confirm(items.nth(index))).to_be_visible()
+        expect(_reject(items.nth(index))).to_be_visible()
 
 
 def test_confirming_asks_the_server_after_a_grace_period(app: AppHarness) -> None:

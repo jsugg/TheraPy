@@ -75,13 +75,15 @@ def _banner(app: AppHarness) -> dict[str, object]:
 def test_a_quick_tap_that_records_nothing_says_nothing(
     app: AppHarness, producer: str, seconds: float
 ) -> None:
-    """Observation window: an 80 ms tap (latched) or a 300 ms press, through its refusal and
-    500 ms after. Reds when either failure notice appears or the turn is left failed."""
+    """Observation window: an 80 ms quick tap (cancels before hold) or a 300 ms brief hold
+    (refused), through 500 ms after. Reds when either failure notice appears or the turn is left failed."""
     _live_with_the_sender_not_ready(app, producer)
     _press(app, seconds)
-    _refused(app)
+    if seconds >= 0.2:
+        _refused(app)
     app.page.wait_for_timeout(500)
-    assert [effect["reason"] for effect in ledger_reasons(app)] == ["sender_not_ready"]
+    expected_reasons = [] if seconds < 0.2 else ["sender_not_ready"]
+    assert [effect["reason"] for effect in ledger_reasons(app)] == expected_reasons
     assert app.page.locator(_FAILED).count() == 0
     assert _banner(app) == {"status": "", "retry": False}
     assert app.turn["state"] != "failed"

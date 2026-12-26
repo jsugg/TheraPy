@@ -311,9 +311,23 @@ HTTP_ROUTE_MANIFEST: list[RoutePolicy] = [
     RoutePolicy(
         "DELETE", "/api/graph/boundaries", "remove_boundary", mutation_audit=True
     ),
+    RoutePolicy("GET", "/api/graph/never-initiate", "muted_themes"),
+    RoutePolicy(
+        "DELETE",
+        "/api/graph/never-initiate/{claim_kind}/{claim_id}",
+        "remove_never_initiate_theme",
+        mutation_audit=True,
+    ),
     RoutePolicy("POST", "/api/insights/{insight_id}/confirm", "confirm_insight"),
     RoutePolicy("POST", "/api/insights/{insight_id}/reject", "reject_insight"),
     RoutePolicy("POST", "/api/insights/{insight_id}/snooze", "snooze_insight"),
+    RoutePolicy("POST", "/api/insights/{insight_id}/discuss", "discuss_insight"),
+    RoutePolicy(
+        "POST",
+        "/api/insights/{insight_id}/never-raise",
+        "never_raise_insight",
+        mutation_audit=True,
+    ),
     RoutePolicy("POST", "/api/insights/{insight_id}/dismiss", "dismiss_insight"),
     RoutePolicy("GET", "/api/insights/{insight_id}/history", "insight_history"),
     RoutePolicy("GET", "/api/research", "research_documents"),
@@ -358,6 +372,7 @@ HTTP_ROUTE_MANIFEST: list[RoutePolicy] = [
         "/api/push/subscriptions/{subscription_id}",
         "remove_push_subscription",
     ),
+    RoutePolicy("POST", "/api/push/test", "send_push_test"),
     RoutePolicy("GET", "/api/proactivity/in-app", "in_app_outreach"),
     RoutePolicy(
         "POST",

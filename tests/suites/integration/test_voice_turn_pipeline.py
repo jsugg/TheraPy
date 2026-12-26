@@ -27853,11 +27853,11 @@ def test_a_turn_logs_when_its_begin_first_chunk_and_end_arrive_and_a_posted_clos
     async def deliver(handler: _AppMessageHandler, transport: object) -> None:
         for turn_id, messages in (
             (refused, (
-                {"phase": "begin", "seq": 0, "rate": 48_000},
+                {"phase": "begin", "seq": 0, "rate": 48_000, "capture_mode": "manual"},
                 {"phase": "chunk", "seq": 1, "rate": 48_000, "pcm": pcm},
                 {"phase": "end", "seq": 2, "rate": 48_000},
             )),
-            (posted_turn, ({"phase": "begin", "seq": 0, "rate": 16_000}, end)),
+            (posted_turn, ({"phase": "begin", "seq": 0, "rate": 16_000, "capture_mode": "hands_free"}, end)),
         ):
             for message in messages:
                 await handler(
@@ -27878,16 +27878,17 @@ def test_a_turn_logs_when_its_begin_first_chunk_and_end_arrive_and_a_posted_clos
             getattr(record, "turn_id", None),
             getattr(record, "operation", None),
             getattr(record, "held_bytes", None),
+            getattr(record, "capture_mode", None),
         )
         for record in caplog.records
         if getattr(record, "event_name", None) == "voice.audio_turn_arrived"
     ]
     assert arrivals == [
-        (refused, "begin", 0),
-        (refused, "first_chunk", 3200),
-        (refused, "end", 0),
-        (posted_turn, "begin", 0),
-        (posted_turn, "posted_end" if posted else "end", 0),
+        (refused, "begin", 0, "manual"),
+        (refused, "first_chunk", 3200, None),
+        (refused, "end", 0, None),
+        (posted_turn, "begin", 0, "hands_free"),
+        (posted_turn, "posted_end" if posted else "end", 0, None),
     ]
     reasons = [
         call[2].get("reason")

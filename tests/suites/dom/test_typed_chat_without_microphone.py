@@ -287,18 +287,24 @@ def test_a_press_ended_while_the_microphone_starts_leaves_no_turn(
 ) -> None:
     _open_chat(app)
     _observe_ledger_input(app)
-    app.page.evaluate("""(end) => {
+    app.page.evaluate("""() => {
         const getUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
         navigator.mediaDevices.getUserMedia = async (...args) => {
             await new Promise(resolve => { window.__grantMicrophone = resolve; });
             return getUserMedia(...args);
         };
         const mic = document.getElementById("mic");
-        const dispatch = type => mic.dispatchEvent(new PointerEvent(type, {
+        mic.dispatchEvent(new PointerEvent("pointerdown", {
             pointerId: 1, isPrimary: true, button: 0, bubbles: true, cancelable: true,
         }));
-        dispatch("pointerdown");
-        dispatch(end === "cancel" ? "pointercancel" : "pointerup");
+    }""")
+    if end == "release":
+        expect(app.page.locator("#mic")).to_have_attribute("aria-pressed", "true", timeout=2_000)
+    app.page.evaluate("""(end) => {
+        const mic = document.getElementById("mic");
+        mic.dispatchEvent(new PointerEvent(end === "cancel" ? "pointercancel" : "pointerup", {
+            pointerId: 1, isPrimary: true, button: 0, bubbles: true, cancelable: true,
+        }));
     }""", end)
 
     expect(app.page.get_by_text("Starting microphone…", exact=True)).to_be_hidden()

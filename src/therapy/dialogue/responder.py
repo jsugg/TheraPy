@@ -12,6 +12,7 @@ swap the voice path makes with its deterministic LLM.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import aclosing
@@ -66,6 +67,7 @@ from therapy.inference_routing import (
     report_provider_status,
     require_credential,
     require_route_current,
+    retry_llm_route,
 )
 from therapy.knowledge.context import TurnContext
 from therapy.knowledge.memory_search import (
@@ -76,7 +78,7 @@ from therapy.knowledge.memory_search import (
 )
 from therapy.memory.summarizer import LOCAL_REPLY_MAX_TOKENS
 from therapy.observability.capture_policy import active_metadata_capture
-from therapy.observability.telemetry import outbound_tls_context
+from therapy.observability.telemetry import emit_event, outbound_tls_context
 
 if TYPE_CHECKING:
     from anthropic.types import Message as AnthropicMessage
@@ -194,6 +196,31 @@ async def _answer_stream(deltas: AsyncGenerator[str]) -> AsyncGenerator[str]:
         yield tail
 
 
+async def _next_pooled_route(
+    route: LLMRoute | None,
+    failure: ProviderQuotaOrAuthError | InferenceRouteUnavailable,
+    tried: set[tuple[str, str]],
+) -> LLMRoute | None:
+    scope = current_request_scope()
+    if scope is None or route is None or not route.credential_pool:
+        return None
+    alternate = await asyncio.to_thread(
+        retry_llm_route, scope.account_id, scope.purpose, route, failure, tried,
+        already_reported=True,
+    )
+    if alternate is not None:
+        emit_event(
+            "llm.credential_failover",
+            severity=logging.WARNING,
+            component="dialogue",
+            operation="answer" if scope.purpose == "chat" else scope.purpose,
+            outcome="retry",
+            error_type=type(failure).__name__,
+            http_status=failure.status if isinstance(failure, ProviderQuotaOrAuthError) else None,
+        )
+    return alternate
+
+
 class _AnthropicResponder:
     """Claude over the Anthropic Messages API, request/response.
 
@@ -244,14 +271,23 @@ class _AnthropicResponder:
         route = self._route
         max_tokens = (route.max_tokens if route else None) or 1_024
         if active_metadata_capture.get() is not None or route is not None:
-            if route is not None:
-                self.check_policy()
-            identity = active_admitted_provider.get()
-            if identity is None:
-                raise ProviderNotAdmitted("Provider admission denied")
-            return await messages_with_metadata(
-                identity.endpoint, system, conversation, max_tokens=max_tokens, route=route,
-            )
+            tried: set[tuple[str, str]] = set()
+            active_route = route
+            while True:
+                if active_route is not None:
+                    check_completion_policy(self._endpoint, active_route, api_key=active_route.api_key)
+                identity = active_admitted_provider.get()
+                if identity is None:
+                    raise ProviderNotAdmitted("Provider admission denied")
+                try:
+                    return await messages_with_metadata(
+                        identity.endpoint, system, conversation, max_tokens=max_tokens, route=active_route,
+                    )
+                except (ProviderQuotaOrAuthError, InferenceRouteUnavailable) as denial_error:
+                    alternate = await _next_pooled_route(active_route, denial_error, tried)
+                    if alternate is None:
+                        raise
+                    active_route = alternate
         key = llm_key("anthropic")
         if not key:
             raise InferenceRouteUnavailable("credential_unavailable")
@@ -326,19 +362,32 @@ class _AnthropicResponder:
         route = self._route
         max_tokens = (route.max_tokens if route else None) or 1_024
         if active_metadata_capture.get() is not None or route is not None:
-            if route is not None:
-                self.check_policy()
-            identity = active_admitted_provider.get()
-            if identity is None:
-                raise ProviderNotAdmitted("Provider admission denied")
-            async with aclosing(
-                stream_messages_with_metadata(
-                    identity.endpoint, system, conversation, max_tokens=max_tokens, route=route,
-                )
-            ) as deltas:
-                async for delta in deltas:
-                    yield delta
-            return
+            tried: set[tuple[str, str]] = set()
+            active_route = route
+            while True:
+                if active_route is not None:
+                    check_completion_policy(self._endpoint, active_route, api_key=active_route.api_key)
+                identity = active_admitted_provider.get()
+                if identity is None:
+                    raise ProviderNotAdmitted("Provider admission denied")
+                yielded_any = False
+                try:
+                    async with aclosing(
+                        stream_messages_with_metadata(
+                            identity.endpoint, system, conversation, max_tokens=max_tokens, route=active_route,
+                        )
+                    ) as deltas:
+                        async for delta in deltas:
+                            yielded_any = True
+                            yield delta
+                    return
+                except (ProviderQuotaOrAuthError, InferenceRouteUnavailable) as failure:
+                    if yielded_any:
+                        raise
+                    alternate = await _next_pooled_route(active_route, failure, tried)
+                    if alternate is None:
+                        raise
+                    active_route = alternate
         key = llm_key("anthropic")
         if not key:
             raise InferenceRouteUnavailable("credential_unavailable")
@@ -448,9 +497,24 @@ class _OpenAICompatibleResponder:
             raise InferenceRouteUnavailable("credential_unavailable")
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         if active_metadata_capture.get() is not None or route is not None:
-            if route is not None:
-                self.check_policy()
-            return await complete_with_metadata(endpoint, payload, headers=headers, route=route)
+            tried: set[tuple[str, str]] = set()
+            active_route = route
+            while True:
+                active_key = active_route.api_key if active_route is not None else self._api_key
+                if active_route is not None and active_route.credential_ref is not None and not active_key:
+                    raise InferenceRouteUnavailable("credential_unavailable")
+                active_headers = {"Authorization": f"Bearer {active_key}"} if active_key else {}
+                if active_route is not None:
+                    check_completion_policy(endpoint, active_route, api_key=active_key)
+                try:
+                    return await complete_with_metadata(
+                        endpoint, payload, headers=active_headers, route=active_route,
+                    )
+                except (ProviderQuotaOrAuthError, InferenceRouteUnavailable) as denial_error:
+                    alternate = await _next_pooled_route(active_route, denial_error, tried)
+                    if alternate is None:
+                        raise
+                    active_route = alternate
         failure: ProviderRequestFailed | None = None
         response: httpx.Response | None = None
         try:
@@ -480,16 +544,33 @@ class _OpenAICompatibleResponder:
             raise InferenceRouteUnavailable("credential_unavailable")
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         if active_metadata_capture.get() is not None or route is not None:
-            if route is not None:
-                self.check_policy()
-            async with aclosing(
-                stream_complete_with_metadata(
-                    endpoint, payload, headers=headers, route=route,
-                )
-            ) as deltas:
-                async for delta in deltas:
-                    yield delta
-            return
+            tried: set[tuple[str, str]] = set()
+            active_route = route
+            while True:
+                active_key = active_route.api_key if active_route is not None else self._api_key
+                if active_route is not None and active_route.credential_ref is not None and not active_key:
+                    raise InferenceRouteUnavailable("credential_unavailable")
+                active_headers = {"Authorization": f"Bearer {active_key}"} if active_key else {}
+                if active_route is not None:
+                    check_completion_policy(endpoint, active_route, api_key=active_key)
+                yielded_any = False
+                try:
+                    async with aclosing(
+                        stream_complete_with_metadata(
+                            endpoint, payload, headers=active_headers, route=active_route,
+                        )
+                    ) as deltas:
+                        async for delta in deltas:
+                            yielded_any = True
+                            yield delta
+                    return
+                except (ProviderQuotaOrAuthError, InferenceRouteUnavailable) as failure:
+                    if yielded_any:
+                        raise
+                    alternate = await _next_pooled_route(active_route, failure, tried)
+                    if alternate is None:
+                        raise
+                    active_route = alternate
         stream_payload = {**payload, "stream": True}
         if not self._thinking_off:
             stream_payload["stream_options"] = {"include_usage": True}

@@ -20,6 +20,7 @@ from collections.abc import (
     Callable,
     Collection,
     Generator,
+    Mapping,
     Sequence,
 )
 from contextlib import (
@@ -210,6 +211,7 @@ from therapy.server.data_marker import (
 from therapy.server.freeze import DestructiveFreeze, FreezeToken
 from therapy.server.offer_snapshot import OfferSnapshotReader
 from therapy.server.schemas import (
+    PUSH_LIFECYCLE_OUTCOMES,
     AcceptanceAgentTurn,
     AcceptanceOutreachRun,
     BoundaryRequest,
@@ -228,6 +230,7 @@ from therapy.server.schemas import (
     ProactivityChannelPatch,
     ProfilePatch,
     PushSubscriptionRequest,
+    PushTestRequest,
     RenameSessionRequest,
     ResearchBlockCorrection,
     SetPinRequest,
@@ -3737,9 +3740,18 @@ def _session_read(
     turns = _client_turns(stored_turns)
     account = current_account.get()
     safety_turns = safety_action_turns(account.account_id if account else DEFAULT_ACCOUNT_ID, session_id)
+    attached_reflections: Mapping[int, Mapping[str, object]] = {}
+    if any(item["role"] == "assistant" and isinstance(item["id"], int) for item in turns):
+        from therapy.control_format import ControlFormatError
+
+        with suppress(ControlFormatError):
+            attached_reflections = _insights().attached_for_session(session_id)
     for item in turns:
-        if item["role"] == "assistant" and isinstance(turn_id := item["id"], int) and turn_id in safety_turns:
-            item["safety_action"] = True
+        if item["role"] == "assistant" and isinstance(turn_id := item["id"], int):
+            if turn_id in safety_turns:
+                item["safety_action"] = True
+            if turn_id in attached_reflections:
+                item["reflection"] = _client_reflection(attached_reflections[turn_id])
     _read_rows("session_detail", len(turns))
     detail: dict[str, object] = {
         "session": session,
@@ -4233,11 +4245,13 @@ def graph(
         edges = [edge for edge in edges if edge["source"] == source]
     insights = _insights()
     insights.sync_proposals()
+    insights.ensure_reflection_payloads()
     _read_rows("graph", len(nodes) + len(edges))
     return {
         "nodes": [{**node, "statement_language": statement_language(node["statement"])} for node in nodes],
         "edges": [{**edge, "statement_language": statement_language(edge["statement"])} for edge in edges],
         "boundaries": model.boundaries(),
+        "muted_themes": model.muted_themes(),
         "pending_insights": insights.list(),
     }
 
@@ -4266,17 +4280,34 @@ async def translate_memory(body: MemoryTranslation) -> JSONResponse:
     )
 
 
+def _client_reflection(record: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "id": record["id"],
+        "claim_kind": record["claim_kind"],
+        "claim_id": record["claim_id"],
+        "state": record["state"],
+        "statement_snapshot": record["statement_snapshot"],
+        "rendered_text": record.get("rendered_text") or record["statement_snapshot"],
+        "quotes": record.get("quotes") or [],
+        "snoozed_until": record.get("snoozed_until"),
+        "delivered_at": record.get("delivered_at"),
+        "priority_kind": record.get("priority_kind", "struggle"),
+    }
+
+
 @app.get("/api/graph/pending", dependencies=[Depends(_memory_account)])
 def pending_insights(
     state: Literal[
-        "queued", "delivered", "snoozed", "confirmed", "rejected", "dismissed"
+        "queued", "delivered", "shown", "snoozed", "confirmed", "rejected", "dismissed"
     ]
     | None = None,
+    offered_only: bool = False,
 ) -> dict[str, object]:
     """Return durable pending insight queue records."""
     service = _insights()
     service.sync_proposals()
-    pending = service.list(state=state)
+    service.ensure_reflection_payloads()
+    pending = service.list(state=state, offered_only=offered_only)
     _read_rows("graph_pending", len(pending))
     return {"pending_insights": pending}
 
@@ -4365,14 +4396,15 @@ def confirm_node(node_id: int, body: GraphVersion | None = None) -> dict[str, ob
 
 @app.post("/api/graph/nodes/{node_id}/reject", dependencies=[Depends(_memory_account)])
 def reject_node(node_id: int, body: GraphVersion | None = None) -> dict[str, object]:
-    """Durably reject one proposed node at its evidence snapshot."""
+    """Durably reject one proposed or revalidation-due node at its evidence snapshot."""
     model = _model()
     node = model.get_node(node_id)
     if node is None:
         raise HTTPException(status_code=404, detail="Node not found")
-    if node["status"] != "proposed":
+    if node["status"] not in {"proposed", "needs_revalidation"}:
         raise HTTPException(
-            status_code=409, detail="Only proposed nodes can be rejected"
+            status_code=409,
+            detail="Only proposed or revalidation-due nodes can be rejected",
         )
     if not _insights().resolve_claim(
         "node", node_id, "rejected", expected=body.version if body else None,
@@ -4429,14 +4461,15 @@ def confirm_edge(edge_id: int, body: GraphVersion | None = None) -> dict[str, ob
 
 @app.post("/api/graph/edges/{edge_id}/reject", dependencies=[Depends(_memory_account)])
 def reject_edge(edge_id: int, body: GraphVersion | None = None) -> dict[str, object]:
-    """Durably reject one proposed edge at its evidence snapshot."""
+    """Durably reject one proposed or revalidation-due edge at its evidence snapshot."""
     model = _model()
     edge = model.get_edge(edge_id)
     if edge is None:
         raise HTTPException(status_code=404, detail="Edge not found")
-    if edge["status"] != "proposed":
+    if edge["status"] not in {"proposed", "needs_revalidation"}:
         raise HTTPException(
-            status_code=409, detail="Only proposed edges can be rejected"
+            status_code=409,
+            detail="Only proposed or revalidation-due edges can be rejected",
         )
     if not _insights().resolve_claim(
         "edge", edge_id, "rejected", expected=body.version if body else None,
@@ -4458,6 +4491,30 @@ def delete_edge(edge_id: int, body: GraphVersion | None = None) -> dict[str, obj
 def boundaries() -> dict[str, object]:
     """Return the editable `never_store` / `never_initiate` boundaries."""
     return {"boundaries": _model().boundaries()}
+
+
+@app.get("/api/graph/never-initiate", dependencies=[Depends(_memory_account)])
+def muted_themes() -> dict[str, object]:
+    """Return per-theme 'Never bring this up again' muted reflection topics."""
+    return {"muted_themes": _model().muted_themes()}
+
+
+@app.delete(
+    "/api/graph/never-initiate/{claim_kind}/{claim_id}",
+    dependencies=[Depends(_memory_account)],
+)
+def remove_never_initiate_theme(
+    claim_kind: Literal["node", "edge"], claim_id: int
+) -> dict[str, object]:
+    """Remove a per-theme 'Never bring this up again' limit, restoring normal raising."""
+    with _audit("remove_never_initiate_theme", "knowledge"):
+        model = _model()
+        if not model.set_claim_never_initiate(claim_kind, claim_id, False):
+            raise HTTPException(status_code=404, detail="Theme not found")
+        return {
+            "boundaries": model.boundaries(),
+            "muted_themes": model.muted_themes(),
+        }
 
 
 @app.post("/api/graph/boundaries/preview", dependencies=[Depends(_memory_account)])
@@ -4556,11 +4613,70 @@ def reject_insight(insight_id: str, body: GraphVersion | None = None) -> dict[st
 @app.post("/api/insights/{insight_id}/snooze", dependencies=[Depends(_memory_account)])
 def snooze_insight(insight_id: str, body: InsightSnoozeRequest) -> dict[str, object]:
     """Snooze an unresolved insight for an owner-selected duration."""
-    if not _insights().snooze(insight_id, days=body.days):
+    service = _insights()
+    if not service.snooze(insight_id, days=body.days):
         raise HTTPException(
             status_code=409, detail="Insight is missing or not snoozable"
         )
-    return {"insight_id": insight_id, "state": "snoozed", "days": body.days}
+    updated = service.get(insight_id)
+    return {
+        "insight_id": insight_id,
+        "state": "snoozed",
+        "days": body.days,
+        "snoozed_until": updated["snoozed_until"] if updated is not None else None,
+        "insight": updated,
+    }
+
+
+@app.post("/api/insights/{insight_id}/discuss", dependencies=[Depends(_memory_account)])
+def discuss_insight(insight_id: str) -> dict[str, object]:
+    """'Not sure, let's talk about it': open a new conversation started by the companion."""
+    service = _insights()
+    service.ensure_reflection_payloads()
+    rec = service.get(insight_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="Insight not found")
+    opening_text = rec.get("opening_question")
+    if not isinstance(opening_text, str) or not opening_text.strip():
+        quotes = rec.get("quotes") or []
+        if quotes:
+            opening_text = f'You said "{quotes[0]}". When you look back at that, what do you notice?'
+        else:
+            opening_text = f"I noticed something around {rec['statement_snapshot']}. What stands out to you when you look at it?"
+    payload = rec.get("note_payload")
+    language = str(payload.get("language", "en")) if isinstance(payload, dict) else "en"
+    persona = str(payload.get("persona", "luna")) if isinstance(payload, dict) else "luna"
+    store = _store()
+    session_id = store.create_session(persona=persona)
+    turn_id = store.add_turn(session_id, "assistant", "text", language, opening_text)
+    updated = service.record_discussion_started(insight_id, session_id)
+    return {
+        "session_id": session_id,
+        "opening_turn": {
+            "id": turn_id,
+            "session_id": session_id,
+            "role": "assistant",
+            "modality": "text",
+            "language": language,
+            "text": opening_text,
+        },
+        "insight": updated,
+    }
+
+
+@app.post("/api/insights/{insight_id}/never-raise", dependencies=[Depends(_memory_account)])
+def never_raise_insight(insight_id: str) -> dict[str, object]:
+    """'Never bring this up again': add theme to Limits without marking it false."""
+    with _audit("never_raise_insight", "knowledge"):
+        updated = _insights().never_raise(insight_id)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Insight not found")
+        model = _model()
+        return {
+            "insight": updated,
+            "boundaries": model.boundaries(),
+            "muted_themes": model.muted_themes(),
+        }
 
 
 @app.post("/api/insights/{insight_id}/dismiss", dependencies=[Depends(_memory_account)])
@@ -4881,6 +4997,23 @@ def remove_push_subscription(subscription_id: str) -> dict[str, str]:
     if not proactivity_service().unsubscribe(subscription_id):
         raise HTTPException(status_code=404, detail="Push subscription not found")
     return {"deleted": subscription_id}
+
+
+@app.post("/api/push/test")
+def send_push_test(body: PushTestRequest) -> dict[str, object]:
+    """Send one content-free test push to confirm delivery on one browser."""
+    try:
+        status = proactivity_service().send_test_push(body.subscription_id)
+    except Exception:
+        raise HTTPException(
+            status_code=502,
+            detail="Push service refused the test notification",
+        ) from None
+    if status == "not_found":
+        raise HTTPException(status_code=404, detail="Push subscription not found")
+    if status == "expired":
+        raise HTTPException(status_code=410, detail="Push subscription expired")
+    return {"sent": True, "subscription_id": body.subscription_id}
 
 
 @app.get("/api/proactivity/in-app")
@@ -5889,6 +6022,10 @@ def _text_turn_response(
         body["deferred"] = True
     if result.safety_action and not deferred:
         body["safety_action"] = True
+    if not deferred:
+        attached = _insights().get_for_turn(result.session_id, result.answer_id)
+        if attached is not None:
+            body["reflection"] = _client_reflection(attached)
     if result.processing_failed:
         body["processing_failed"] = True
     return _TextTurnResponse(
@@ -6311,37 +6448,29 @@ async def _ingest_client_telemetry(request: Request) -> dict[str, str]:
             1,
             {"name": event.name, "outcome": event.outcome},
         )
-        if event.name == "push_lifecycle":
-            # The SW push handler reports `received`/`shown`/`clicked` as it runs
-            # (sw.js). These are the only client events that must survive to the
-            # operator: an answer notification that never reached this device is a
-            # service failure, and "no OS notification" reads the same as "no push
-            # delivered" unless the fork is recorded. They ship as a metric (below)
-            # PLUS one bounded, non-payload line on the serving seam so the e2e
-            # lane can tell "GMS never saw the push" from "the SW got it but the OS
-            # did not show it" from server.log alone. Only the final outcome and a
-            # total count persist (emit_event's bounded schema); per-outcome values
-            # live in the metric.
+        if event.name == "push_lifecycle" and event.outcome in PUSH_LIFECYCLE_OUTCOMES:
+            # The SW and push-settings path report distinct bounded lifecycle
+            # outcomes (`received`, `shown`, `clicked`, `refreshed`,
+            # `deactivated`, `auto_healed`, `auto_heal_failed`,
+            # `permission_default`, `permission_denied`, `granted_no_sub`,
+            # `foreign_key`). Emit each distinct allowlisted outcome verbatim
+            # with its per-batch count rather than collapsing to `pending`, so
+            # operators can distinguish OS permission reset from subscription
+            # drop and verify silent recovery directly in broad logs.
             _push_lifecycle_outcomes[event.outcome] = (
                 _push_lifecycle_outcomes.get(event.outcome, 0) + 1
             )
     if _push_lifecycle_outcomes:
         from therapy.observability.logging import emit_event
 
-        clicked = _push_lifecycle_outcomes.get("clicked", 0)
-        emit_event(
-            "client_push_lifecycle",
-            component="server",
-            operation="client_telemetry",
-            outcome=(
-                "clicked"
-                if clicked
-                else "shown"
-                if "shown" in _push_lifecycle_outcomes
-                else "pending"
-            ),
-            count=sum(_push_lifecycle_outcomes.values()),
-        )
+        for outcome, count in _push_lifecycle_outcomes.items():
+            emit_event(
+                "client_push_lifecycle",
+                component="server",
+                operation="client_telemetry",
+                outcome=outcome,
+                count=count,
+            )
     return {"status": "accepted"}
 
 

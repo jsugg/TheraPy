@@ -1603,13 +1603,15 @@ def emotion_readings_exist(connection: sqlite3.Connection) -> bool:
 
 
 
-def provisional_title(text: str) -> str | None:
+def provisional_title(text: str, *, language: str = "en") -> str | None:
     """Name a conversation after its opening line; None if there is nothing to use.
 
     Deterministic, instant, free, and it is the thing the person actually
     said — which beats any generated title for the first minutes of a
     conversation, when the history list is most likely to be consulted and
-    the model has nothing to summarise yet.
+    the model has nothing to summarise yet. When the opening carries raw
+    crisis wording, return a calm neutral placeholder until the fast model
+    generates a gentle title.
 
     Cuts on a word boundary and appends nothing: a bare truncation reads as a
     sentence someone stopped writing, and an ellipsis would collide with the
@@ -1618,6 +1620,10 @@ def provisional_title(text: str) -> str | None:
     collapsed = " ".join(text.split())
     if not collapsed:
         return None
+    from therapy.knowledge.crisis import is_sensitive_opening, neutral_provisional_title
+
+    if is_sensitive_opening(collapsed):
+        return neutral_provisional_title(language)
     if len(collapsed) <= PROVISIONAL_TITLE_CHARS:
         return collapsed
     window = collapsed[: PROVISIONAL_TITLE_CHARS + 1]
@@ -5735,7 +5741,7 @@ class MemoryStore:
                     ),
                 ).fetchone()
             assert row is not None
-            title = provisional_title(text)
+            title = provisional_title(text, language=language)
             if (
                 title
                 and not _matches_never_store_tx(connection, text)

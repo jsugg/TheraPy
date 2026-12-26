@@ -450,6 +450,18 @@ def test_an_invited_accounts_data_stays_in_its_own_root(
         accounts.owner.delete(f"/api/push/subscriptions/{subscription}").status_code
         == 404
     )
+    assert (
+        accounts.owner.post(
+            "/api/push/test", json={"subscription_id": subscription}
+        ).status_code
+        == 404
+    )
+    assert (
+        accounts.anonymous.post(
+            "/api/push/test", json={"subscription_id": subscription}
+        ).status_code
+        == 401
+    )
     assert (accounts.member_root / "therapy-v2.db").exists()
     assert "member topic" in accounts.member.get("/api/graph/boundaries").text
     assert (

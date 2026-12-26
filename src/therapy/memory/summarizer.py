@@ -8,6 +8,7 @@ end, off the realtime path.
 """
 
 import asyncio
+import logging
 import os
 from collections.abc import Callable, Mapping, Sequence
 from typing import Protocol
@@ -16,6 +17,7 @@ import httpx
 
 from therapy import extensions, llm_defaults
 from therapy.dialogue.dispatch import ProviderNotAdmitted
+from therapy.dialogue.reply_framing import answer_body
 from therapy.extensions import (
     InferenceRouteUnavailable,
     LLMRoute,
@@ -28,6 +30,7 @@ from therapy.inference_routing import (
     require_credential,
     require_route_current,
     resolve_llm,
+    retry_llm_route,
 )
 from therapy.knowledge.wording import episode_source
 from therapy.llm_compat import post_ollama_completion
@@ -48,37 +51,40 @@ from therapy.observability.model import (
 )
 from therapy.voice import attention
 
-SUMMARY_PROMPT = """Summarize only what the user said in at most about eight
-sentences of English prose. Preserve names, specific facts, stated feelings,
-preferences and explicit requests. Omit topics you would have to infer from
-short replies. Describe plans as plans at the time of the statement. Anchor
-relative dates to the dated user turn when available. Respect later corrections
-and preserve completed events as past. A timing correction alone is not a
-request to avoid a topic. Keep uncertainty, negation and speaker attribution.
-Omit pretend scenarios, conditionals and quoted examples. Another person's
-preference is never the user's. Do not add advice, diagnoses or speculation."""
+SUMMARY_PROMPT = """Summarize the conversation in concise English prose using both speakers
+for context while keeping strict speaker attribution ("The user said..." vs "The companion
+reflected..."). Preserve names, specific facts, stated feelings, preferences, and explicit
+requests. Anchor relative dates to dated turns, respect later corrections, keep completed
+events as past, and omit pretend scenarios or conditionals. Another person's preference is
+never the user's. Do not add advice, diagnoses, or speculation.
 
-#: What the summary above is allowed to cost, in tokens.
-#:
-#: Everything here queues behind one model server, so how long a write-up runs
-#: is how long the machine is gone — and the app leaves it alone for only thirty
-#: seconds after a conversation ends before starting one. Uncapped, this
-#: inherited the generic five-hundred-token budget and was measured at 46.4 s,
-#: long enough to still be holding the machine when the owner opened their next
-#: conversation and to fail the connect they were waiting on.
-#:
-#: Sized at what the prompt already asks for — about eight sentences — rather
-#: than at what the settle can absorb, because a summary nobody reads to the end
-#: is not worth a second of somebody's evening either way.
+When present, end with up to two short lines:
+- Open threads: any emotionally significant or unfinished topic that may reward revisiting next time.
+- Resonant moments: any standout realization by the user, or a moving phrase/reframe spoken by
+  the companion that clearly resonated with the user (quoted verbatim with clear speaker attribution)."""
+
+#: What the summary above is allowed to cost, in tokens, on a local model server.
 SUMMARY_MAX_TOKENS = 200
+#: Richer summary budget for cloud providers so open threads and resonant phrases fit cleanly.
+CLOUD_SUMMARY_MAX_TOKENS = 480
 # Ollama replies and summaries; typed and voice replies measured well under it.
 LOCAL_REPLY_MAX_TOKENS = 512
 
 
+def summary_max_tokens(provider: str | None = None) -> int:
+    """Keep compact 200-token budget on local Ollama; allow richer summaries on cloud routes."""
+    resolved = (provider or os.environ.get("THERAPY_LLM", "ollama")).strip().casefold()
+    if resolved == "ollama":
+        return SUMMARY_MAX_TOKENS
+    return CLOUD_SUMMARY_MAX_TOKENS
+
+
 TITLE_PROMPT = """Give this session a very short title: three to six words naming its
-main topic. Write the title in {language}. Output only the title itself —
-no quotes, no colon or subtitle, no trailing punctuation, no explanation.
-Keep it within 48 characters."""
+main topic. Write the title in {language}. If the conversation includes acute distress,
+self-harm thoughts, or harsh self-criticism, gently rephrase it into calm, respectful,
+recognizable wording (for example "A heavy evening") rather than repeating graphic or
+painful words verbatim. Output only the title itself — no quotes, no colon or subtitle,
+no trailing punctuation, no explanation. Keep it within 48 characters."""
 
 _TITLE_LANGUAGES = {"en": "English", "es": "Spanish", "pt": "Portuguese"}
 _DEFAULT_MAX_TOKENS = 500
@@ -102,7 +108,7 @@ def dominant_turn_language(turns: Sequence[Mapping[str, object]]) -> str:
 
 def clean_title(raw: str) -> str | None:
     """First line of LLM output, dequoted and capped; None if unusable."""
-    stripped = raw.strip()
+    stripped = answer_body(raw).strip()
     if not stripped:
         return None
     line = stripped.splitlines()[0].strip().strip("\"'“”«»").rstrip(".!…").strip()
@@ -124,7 +130,9 @@ def user_turns(
     return [turn for turn in turns if turn.get("role") == "user"]
 
 
-async def entitle(turns: Sequence[Mapping[str, object]]) -> str | None:
+async def entitle(
+    turns: Sequence[Mapping[str, object]], *, force_gentle: bool = False
+) -> str | None:
     """A short topic title in the session's dominant language.
 
     **The titler never sees an assistant turn.** A session was observed titled
@@ -134,8 +142,13 @@ async def entitle(turns: Sequence[Mapping[str, object]]) -> str | None:
     unlikely: titles exist to help a person find their own thoughts again, so
     only their own words are eligible input.
     """
+    from therapy.knowledge.crisis import is_sensitive_opening
+
     spoken = user_turns(turns)
-    if len(spoken) < TITLE_UPGRADE_MIN_USER_TURNS:
+    if not spoken:
+        return None
+    sensitive = any(is_sensitive_opening(str(t.get("text") or "")) for t in spoken)
+    if len(spoken) < TITLE_UPGRADE_MIN_USER_TURNS and not force_gentle and not sensitive:
         return None
     language = dominant_turn_language(spoken)
     raw = await complete(
@@ -176,6 +189,22 @@ def render_memory_sources(turns: Sequence[Mapping[str, object]]) -> str:
     """Calendar dates belong to user turns, even when processing runs days later."""
     lines: list[str] = []
     for turn in user_turns(turns):
+        timestamp = turn.get("ts")
+        date = f"[{timestamp[:10]}] " if isinstance(timestamp, str) and timestamp else ""
+        lines.append(date + render_transcript([turn]))
+    return "\n".join(lines)
+
+
+def render_dialogue_memory_sources(turns: Sequence[Mapping[str, object]]) -> str:
+    """Render full dated user + companion dialogue for context-aware extraction and summaries."""
+    lines: list[str] = []
+    for turn in turns:
+        role = str(turn.get("role") or "")
+        if role not in {"user", "assistant"}:
+            continue
+        text = str(turn.get("text") or "").strip()
+        if not text:
+            continue
         timestamp = turn.get("ts")
         date = f"[{timestamp[:10]}] " if isinstance(timestamp, str) and timestamp else ""
         lines.append(date + render_transcript([turn]))
@@ -223,18 +252,20 @@ async def complete(
     async with attention.my_turn_at_the_machine(operation.value):
         if before_dispatch is not None:
             await asyncio.to_thread(before_dispatch)
-        return await _dispatch(
-            system,
-            user,
-            provider=provider,
-            model=model,
-            base_url=base_url,
-            max_tokens=max_tokens,
-            operation=operation,
-            session_id=session_id,
-            turn_id=turn_id,
-            account_id=account_id,
-            before_dispatch=before_dispatch,
+        return answer_body(
+            await _dispatch(
+                system,
+                user,
+                provider=provider,
+                model=model,
+                base_url=base_url,
+                max_tokens=max_tokens,
+                operation=operation,
+                session_id=session_id,
+                turn_id=turn_id,
+                account_id=account_id,
+                before_dispatch=before_dispatch,
+            )
         )
 
 
@@ -395,6 +426,7 @@ async def _complete_routed(
     system: str, user: str, *, provider: str, base_url: str | None, max_tokens: int,
     route: LLMRoute | None, options: dict[str, JsonValue], handle: AttemptHandle | None = None,
 ) -> str:
+    from therapy.dialogue.llm_transport import current_request_scope
     from therapy.dialogue.policy_completion import (
         ProviderRequestFailed,
         anthropic_messages_endpoint,
@@ -402,39 +434,65 @@ async def _complete_routed(
         complete_with_metadata,
         messages_with_metadata,
     )
+    from therapy.observability.telemetry import emit_event
 
+    tried: set[tuple[str, str]] = set()
+    active_route = route
     try:
-        if route is not None and os.environ.get("THERAPY_TEST_MODE") == "1":
-            raise InferenceRouteUnavailable("not_admitted")
-        if provider == "anthropic":
-            endpoint = anthropic_messages_endpoint(base_url)
-            key = route.api_key if route is not None else llm_key("anthropic")
-            if route is not None and route.credential_ref is not None and not key:
-                raise InferenceRouteUnavailable("credential_unavailable")
-            check_completion_policy(endpoint, route, api_key=key)
-            completion = await messages_with_metadata(
-                endpoint, system, [{"role": "user", "content": user}], max_tokens=max_tokens,
-                route=route, api_key=key,
-            )
-        else:
-            assert base_url is not None
-            endpoint = base_url.rstrip("/") + "/chat/completions"
-            key = route.api_key if route is not None else llm_key(provider)
-            if (route is not None and route.credential_ref is not None and not key) or (
-                provider == "openrouter" and not key
-            ):
-                raise InferenceRouteUnavailable("credential_unavailable")
-            check_completion_policy(endpoint, route, api_key=key)
-            headers = {"Authorization": f"Bearer {key}"} if key else None
-            completion = await complete_with_metadata(endpoint, {
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-                "stream": False,
-                **({"max_tokens": max_tokens} if route is not None else {}),
-                **options,
-            }, headers=headers, route=route)
+        while True:
+            if active_route is not None and os.environ.get("THERAPY_TEST_MODE") == "1":
+                raise InferenceRouteUnavailable("not_admitted")
+            try:
+                if provider == "anthropic":
+                    endpoint = anthropic_messages_endpoint(base_url)
+                    key = active_route.api_key if active_route is not None else llm_key("anthropic")
+                    if active_route is not None and active_route.credential_ref is not None and not key:
+                        raise InferenceRouteUnavailable("credential_unavailable")
+                    check_completion_policy(endpoint, active_route, api_key=key)
+                    completion = await messages_with_metadata(
+                        endpoint, system, [{"role": "user", "content": user}], max_tokens=max_tokens,
+                        route=active_route, api_key=key,
+                    )
+                else:
+                    assert base_url is not None
+                    endpoint = base_url.rstrip("/") + "/chat/completions"
+                    key = active_route.api_key if active_route is not None else llm_key(provider)
+                    if (active_route is not None and active_route.credential_ref is not None and not key) or (
+                        provider == "openrouter" and not key
+                    ):
+                        raise InferenceRouteUnavailable("credential_unavailable")
+                    check_completion_policy(endpoint, active_route, api_key=key)
+                    headers = {"Authorization": f"Bearer {key}"} if key else None
+                    completion = await complete_with_metadata(endpoint, {
+                        "messages": [
+                            {"role": "system", "content": system},
+                            {"role": "user", "content": user},
+                        ],
+                        "stream": False,
+                        **({"max_tokens": max_tokens} if active_route is not None else {}),
+                        **options,
+                    }, headers=headers, route=active_route)
+                break
+            except (ProviderQuotaOrAuthError, InferenceRouteUnavailable) as failure:
+                scope = current_request_scope()
+                if scope is None or active_route is None or not active_route.credential_pool:
+                    raise
+                alternate = await asyncio.to_thread(
+                    retry_llm_route, scope.account_id, scope.purpose, active_route, failure, tried,
+                    already_reported=True,
+                )
+                if alternate is None:
+                    raise
+                emit_event(
+                    "llm.credential_failover",
+                    severity=logging.WARNING,
+                    component="dialogue",
+                    operation=scope.purpose,
+                    outcome="retry",
+                    error_type=type(failure).__name__,
+                    http_status=failure.status if isinstance(failure, ProviderQuotaOrAuthError) else None,
+                )
+                active_route = alternate
     except ProviderNotAdmitted:
         raise
     except Exception as exc:
@@ -462,7 +520,7 @@ async def _complete_anthropic(
 ) -> str:
     from anthropic import DEFAULT_TIMEOUT, APIError, APITimeoutError, AsyncAnthropic
 
-    from therapy.dialogue.llm_transport import denial_from_response
+    from therapy.dialogue.llm_transport import denial_from_exception
     from therapy.dialogue.policy_completion import (
         ProviderRequestFailed,
         anthropic_messages_endpoint,
@@ -505,8 +563,7 @@ async def _complete_anthropic(
                     )
                     break
                 except APIError as exc:
-                    response = getattr(exc, "response", None)
-                    denial = denial_from_response(response) if isinstance(response, httpx.Response) else None
+                    denial = denial_from_exception(exc)
                     if denial is None:
                         raise
                 delay = denial.retry_after_s
@@ -704,23 +761,63 @@ class LLMSummarizer:
         self._base_url = base_url
 
     async def summarize(self, turns: Sequence[Mapping[str, object]]) -> str:
-        """Return a compact session summary, or nothing for an unheard intake."""
+        """Return a session summary with full user + companion context, or nothing for unheard intake."""
         eligible: list[Mapping[str, object]] = []
-        for turn in user_turns(turns):
+        has_user_content = False
+        for turn in turns:
+            role = str(turn.get("role") or "")
+            if role not in {"user", "assistant"}:
+                continue
             # Explicitly empty transcript text must not fall back to chat content.
             raw = turn.get("text", turn.get("content"))
-            if isinstance(raw, str) and (text := episode_source(raw).strip()):
-                eligible.append({**turn, "text": text})
-        sources = render_memory_sources(eligible)
+            if not isinstance(raw, str):
+                continue
+            if role == "user":
+                text = episode_source(raw).strip()
+                if text:
+                    has_user_content = True
+                    eligible.append({**turn, "text": text})
+            else:
+                text = raw.strip()
+                if text:
+                    eligible.append({**turn, "text": text})
+        if not has_user_content:
+            return ""
+        sources = render_dialogue_memory_sources(eligible)
         if not sources:
             return ""
+        from therapy import extensions as core_extensions
+        from therapy.knowledge.crisis import (
+            CRISIS_SUMMARY_PROMPT,
+            active_account_id,
+            assess_conversation_arc,
+            session_has_tier2_crisis,
+        )
+
+        cur_account = active_account_id()
+        if core_extensions.advanced_crisis_active(cur_account):
+            sid = next(
+                (
+                    str(turn["session_id"])
+                    for turn in eligible
+                    if isinstance(turn.get("session_id"), str) and turn["session_id"]
+                ),
+                "",
+            )
+            use_crisis_prompt = bool(sid and session_has_tier2_crisis(cur_account, sid))
+        else:
+            use_crisis_prompt = assess_conversation_arc(eligible) in {
+                "heavy_crisis",
+                "acute_crisis",
+            }
+        prompt = CRISIS_SUMMARY_PROMPT if use_crisis_prompt else SUMMARY_PROMPT
         return await complete(
-            SUMMARY_PROMPT,
+            prompt,
             sources,
             provider=self._provider,
             model=self._model,
             base_url=self._base_url,
-            max_tokens=SUMMARY_MAX_TOKENS,
+            max_tokens=summary_max_tokens(self._provider),
             operation=InteractionOperation.SUMMARY,
         )
 

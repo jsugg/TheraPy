@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Literal
 
+from therapy.extensions import InferenceRouteUnavailable, ProviderQuotaOrAuthError
 from therapy.knowledge import distill as knowledge_distill
 from therapy.knowledge.insight import session_recap
 from therapy.knowledge.user_model import (
@@ -76,7 +77,7 @@ def reconnect_grace_secs() -> float:
 
 
 type ArtifactOutcome = Literal[
-    "succeeded", "failed", "suppressed", "skipped", "lease_revoked"
+    "succeeded", "failed", "deferred", "suppressed", "skipped", "lease_revoked"
 ]
 
 
@@ -319,6 +320,23 @@ async def generate_session_artifacts(
         )
 
     has_user_turns = any(turn.get("role") == "user" for turn in turns)
+    from therapy import extensions as core_extensions
+    from therapy.knowledge.crisis import (
+        CrisisSeverity,
+        active_account_id,
+        assess_conversation_arc,
+        session_has_tier2_crisis,
+    )
+
+    cur_account = active_account_id(model.data_dir)
+    if core_extensions.advanced_crisis_active(cur_account):
+        crisis_arc: CrisisSeverity = (
+            "heavy_crisis" if session_has_tier2_crisis(cur_account, session_id) else "none"
+        )
+    else:
+        crisis_arc = assess_conversation_arc(turns)
+        if crisis_arc != "none":
+            model.record_crisis_arc(session_id, crisis_arc, source="core_arc")
 
     def live_eligible_turns() -> list[Mapping[str, object]]:
         patterns = model.never_store_topics()
@@ -377,6 +395,9 @@ async def generate_session_artifacts(
                     else:
                         summary_outcome = "skipped"
                     artifact_outcome("summary", "success")
+            except (ProviderQuotaOrAuthError, InferenceRouteUnavailable) as exc:
+                summary_outcome = "deferred"
+                artifact_failed("summary", exc)
             except Exception as exc:
                 summary_outcome = "failed"
                 artifact_failed("summary", exc)
@@ -409,6 +430,9 @@ async def generate_session_artifacts(
             except SessionLeaseRevokedError:
                 distill_outcome = "lease_revoked"
                 artifact_outcome("distill", "lease_revoked")
+            except (ProviderQuotaOrAuthError, InferenceRouteUnavailable) as exc:
+                distill_outcome = "deferred"
+                artifact_failed("distill", exc)
             except Exception as exc:
                 distill_outcome = "failed"
                 artifact_failed("distill", exc)
@@ -445,6 +469,9 @@ async def generate_session_artifacts(
                     else:
                         recap_outcome = "skipped"
                     artifact_outcome("recap", "success")
+            except (ProviderQuotaOrAuthError, InferenceRouteUnavailable) as exc:
+                recap_outcome = "deferred"
+                artifact_failed("recap", exc)
             except Exception as exc:
                 recap_outcome = "failed"
                 artifact_failed("recap", exc)
@@ -462,6 +489,8 @@ async def generate_session_artifacts(
                     turn.get("role") == "user" for turn in stage_turns
                 ):
                     return stage_suppressed
+                if title is entitle and crisis_arc != "none":
+                    return await entitle(stage_turns, force_gentle=True)
                 return await title(stage_turns)
 
             try:
@@ -481,6 +510,9 @@ async def generate_session_artifacts(
                     else:
                         title_outcome = "skipped"
                     artifact_outcome("title", "success")
+            except (ProviderQuotaOrAuthError, InferenceRouteUnavailable) as exc:
+                title_outcome = "deferred"
+                artifact_failed("title", exc)
             except Exception as exc:
                 title_outcome = "failed"
                 artifact_failed("title", exc)
@@ -802,12 +834,12 @@ async def _finalize_under_one_lease(
         ("distill", distill_outcome),
     )
     for artifact_name, outcome in artifact_outcomes:
-        if outcome not in {"failed", "suppressed"}:
+        if outcome not in {"failed", "deferred", "suppressed"}:
             continue
         current = pre_close_states.get(artifact_name, {}).get("status")
         if current == "suppressed" and outcome != "suppressed":
             continue
-        if outcome == "failed":
+        if outcome in {"failed", "deferred"}:
             next_status: Literal[
                 "succeeded", "failed", "suppressed", "pending_graduation"
             ] = (
@@ -821,7 +853,7 @@ async def _finalize_under_one_lease(
                 session_id,
                 artifact_name,
                 next_status,
-                increment_attempts=True,
+                increment_attempts=(outcome == "failed"),
                 extractor_version=knowledge_distill.EXTRACTOR_VERSION
                 if artifact_name == "distill"
                 else "",

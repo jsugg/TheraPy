@@ -229,7 +229,7 @@ def test_a_hide_while_the_post_is_in_flight_sends_the_turn_whole_on_the_channel(
         Object.defineProperty(document, "visibilityState", {configurable: true, value: "hidden"});
         document.dispatchEvent(new Event("visibilitychange"));
     }""")
-    on_wire = [m for m in app.sent_on_every_peer() if m.get("turn_id") == turn_id]
+    on_wire = [m for m in app.sent_on_every_peer() if m.get("type") == "audio_turn" and m.get("turn_id") == turn_id]
     chunks = [m for m in on_wire if m.get("phase") == "chunk"]
     sent = sum(len(b64decode(cast(str, m["pcm"]))) // 2 for m in chunks)
     for route in server.held:

@@ -130,7 +130,8 @@ def _old_check_in(service: ProactivityService, due: datetime, topic: str) -> Non
              stamp, stamp, stamp),
         )
         db.execute(
-            "INSERT INTO in_app_messages VALUES (?, ?, 'check_in', ?, 'queued', ?, NULL)",
+            "INSERT INTO in_app_messages (id, job_id, channel, message, state, created_at, seen_at) "
+            "VALUES (?, ?, 'check_in', ?, 'queued', ?, NULL)",
             (f"message-{period}", f"job-{period}",
              f"A gentle check-in about {topic} is here whenever useful.", stamp),
         )

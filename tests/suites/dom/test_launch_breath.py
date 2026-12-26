@@ -43,6 +43,49 @@ MARKS = """
   })();
 """
 
+# Paces rAF ticks once #therapy-lock[open] appears so each drawn frame can be
+# captured as a real composited screenshot without wall-clock screencast starvation.
+PIN_FADE_STEPPER = """
+  (() => {
+    const nativeRAF = window.requestAnimationFrame.bind(window);
+    const nativeCancelRAF = window.cancelAnimationFrame.bind(window);
+    let armed = false;
+    let stepping = false;
+    let nextId = 1;
+    const queued = new Map();
+    window.__armPinFadeStepper = () => { armed = true; };
+    window.__releasePinFadeStepper = () => {
+      armed = false;
+      stepping = false;
+      const callbacks = [...queued.values()];
+      queued.clear();
+      for (const cb of callbacks) nativeRAF(cb);
+    };
+    window.requestAnimationFrame = (cb) => {
+      if (armed && !stepping && document.querySelector('#therapy-lock[open]')) {
+        stepping = true;
+      }
+      if (!stepping) return nativeRAF(cb);
+      const id = -nextId++;
+      queued.set(id, cb);
+      return id;
+    };
+    window.cancelAnimationFrame = (id) => {
+      if (id < 0) queued.delete(id);
+      else nativeCancelRAF(id);
+    };
+    window.__stepPinFadeFrame = () => new Promise((resolve) => {
+      const callbacks = [...queued.values()];
+      queued.clear();
+      nativeRAF((now) => {
+        for (const cb of callbacks) cb(now);
+        // Wait one bare compositor tick so the pixels from this rAF commit before capture.
+        nativeRAF(() => resolve(queued.size));
+      });
+    });
+  })();
+"""
+
 
 class ScreencastMetadata(TypedDict):
     timestamp: float
@@ -75,16 +118,16 @@ def _film(
     page.add_init_script(f"window.busyFrames = {busy_frames};" + MARKS)
     session = phone.new_cdp_session(page)
     cdp = cast(CdpCommands, session)
-    shots: list[tuple[float, bytes]] = []
+    shots: list[tuple[float, str]] = []
 
     def keep(event: dict[str, object]) -> None:
         frame = cast(ScreencastFrame, event)
-        shots.append((frame["metadata"]["timestamp"] * 1000, b64decode(frame["data"])))
         cdp.send("Page.screencastFrameAck", {"sessionId": frame["sessionId"]})
+        shots.append((frame["metadata"]["timestamp"] * 1000, frame["data"]))
 
     session.on("Page.screencastFrame", keep)
     cdp.send("Emulation.setCPUThrottlingRate", {"rate": slowdown})
-    cdp.send("Page.startScreencast", {"format": "png", "everyNthFrame": 1})
+    cdp.send("Page.startScreencast", {"format": "jpeg", "quality": 90, "everyNthFrame": 1})
     # A fast check shows the PIN before any artwork. The film needs both.
     held: list[Route] = []
     page.route("**/api/auth/me", lambda route: held.append(route))
@@ -107,8 +150,8 @@ def _film(
     middle = width // 2
     halo: list[tuple[float, float]] = []
     pressed: list[tuple[float, float]] = []
-    for at, data in sorted(shots):
-        image = Image.open(BytesIO(data)).convert("L")
+    for at, encoded in sorted(shots):
+        image = Image.open(BytesIO(b64decode(encoded))).convert("L")
 
         def mean(left: float, top: float, right: float, bottom: float, image: Image.Image = image) -> float:
             return ImageStat.Stat(image.crop((round(left), round(top), round(right), round(bottom)))).mean[0]
@@ -161,14 +204,93 @@ def test_the_pin_does_not_wait_for_the_glow(phone: BrowserContext, origin: Origi
     assert not exposed
 
 
+def _capture_grayscale(
+    cdp: CdpCommands, clip: dict[str, float] | None = None
+) -> Image.Image:
+    params: dict[str, object] = {"format": "png"}
+    if clip is not None:
+        params["clip"] = clip
+    shot = cast(dict[str, str], cdp.send("Page.captureScreenshot", params))
+    return Image.open(BytesIO(b64decode(shot["data"]))).convert("L")
+
+
+def _pin_fade_frames(
+    phone: BrowserContext, origin: Origin, *, slowdown: int, busy_frames: int,
+) -> tuple[float, list[float], bool]:
+    """Real composited luminance of the PIN button before opening and on each rAF tick of the fade."""
+    width = 390
+    page = phone.new_page()
+    page.set_viewport_size({"width": width, "height": 800})
+    page.emulate_media(reduced_motion="no-preference")
+    page.add_init_script(f"window.busyFrames = {busy_frames};" + MARKS + PIN_FADE_STEPPER)
+    session = phone.new_cdp_session(page)
+    cdp = cast(CdpCommands, session)
+    cdp.send("Emulation.setCPUThrottlingRate", {"rate": slowdown})
+    held: list[Route] = []
+    page.route("**/api/auth/me", lambda route: held.append(route))
+    page.goto(origin.url + "?launch=installed", wait_until="commit")
+    page.wait_for_timeout(1_200)
+    while not held:
+        page.wait_for_timeout(50)
+
+    middle = width // 2
+    pre_pin = _capture_grayscale(cdp)
+    deadline = time.monotonic() + 5.0
+    while not (105 < ImageStat.Stat(pre_pin.crop((middle - 48, 352, middle + 48, 448))).mean[0] < 180):
+        assert time.monotonic() < deadline, "No launch artwork before the PIN"
+        page.wait_for_timeout(50)
+        pre_pin = _capture_grayscale(cdp)
+
+    page.evaluate("() => window.__armPinFadeStepper()")
+    origin.locked = True
+    held[0].fulfill(json=origin.api("GET", "/api/auth/me"))
+    button = page.locator("#therapy-lock-pin button")
+    expect(button).to_be_visible(timeout=15000)
+    box = button.bounding_box()
+    assert box is not None
+    left, top = round(box["x"] + 20), round(box["y"] + 6)
+    right, bottom = round(box["x"] + 60), round(box["y"] + box["height"] - 6)
+    clip: dict[str, float] = {
+        "x": float(left),
+        "y": float(top),
+        "width": float(right - left),
+        "height": float(bottom - top),
+        "scale": 1.0,
+    }
+    glow = ImageStat.Stat(pre_pin.crop((left, top, right, bottom))).mean[0]
+
+    def button_level() -> float:
+        return ImageStat.Stat(_capture_grayscale(cdp, clip)).mean[0]
+
+    frames: list[float] = [button_level()]
+    while page.evaluate("() => document.querySelector('#therapy-lock')?.getAnimations({subtree: true}).length ?? 0") > 0:
+        assert len(frames) < 80, f"PIN fade did not finish within 80 rAF frames: {frames}"
+        page.evaluate("() => window.__stepPinFadeFrame()")
+        frames.append(button_level())
+
+    page.evaluate("() => window.__releasePinFadeStepper()")
+    page.wait_for_function("() => !document.querySelector('#therapy-lock').getAnimations({subtree: true}).length")
+    frames.append(button_level())
+    exposed = bool(page.evaluate("() => marks.exposed"))
+    page.close()
+    return glow, frames, exposed
+
+
 @pytest.mark.parametrize(("slowdown", "busy_frames"), [(1, 0), (4, 0), (6, 0), (1, 250), (4, 250)])
 def test_the_pin_fades_in_over_the_glow(phone: BrowserContext, origin: Origin, slowdown: int, busy_frames: int) -> None:
-    film = _film(phone, origin, 390, slowdown=slowdown, check_takes=1_200, busy_frames=busy_frames)
-    lit = film.button[-1][1]
-    glow = max(level for at, level in film.button if 0 <= at < film.pin)
-    assert lit - glow > 50
-    between = [level for at, level in film.button if at >= film.pin and glow + 5 < level < lit - 5]
-    assert len({round(level) for level in between}) >= 3, film.button
+    glow, frames, exposed = _pin_fade_frames(phone, origin, slowdown=slowdown, busy_frames=busy_frames)
+    lit = frames[-1]
+    assert not exposed
+    assert lit - glow > 50, (glow, frames)
+    # Measure strictly rising rendered pixel frames from the fade's dark floor to full brightness:
+    # `.launch` may finish its own fade-out underneath during slow/busy frames, so counting only
+    # strictly increasing levels after the darkest frame ensures pre-fade glow motion cannot count.
+    floor = min(frames)
+    rising: list[float] = []
+    for level in frames[frames.index(floor) + 1 :]:
+        if floor + 5 < level < lit - 5 and (not rising or level > rising[-1] + 1):
+            rising.append(level)
+    assert len(rising) >= 3, (glow, frames, rising)
 
 
 def test_a_phone_too_busy_to_draw_still_steps_through_the_fade(phone: BrowserContext, origin: Origin) -> None:

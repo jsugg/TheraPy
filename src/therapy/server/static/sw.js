@@ -43,12 +43,16 @@ const SHELL = [
   "/avatars/index.json", "/avatars/luna/manifest.json",
   "/avatars/luna/portrait.webp", "/avatars/luna/portrait-sm.webp",
   "/avatars/luna/portrait-holiday.webp", "/avatars/luna/portrait-sm-holiday.webp",
+  "/avatars/luna/portrait-birthday.webp", "/avatars/luna/portrait-sm-birthday.webp",
   "/avatars/luna/portrait-dog.webp", "/avatars/luna/portrait-sm-dog.webp",
   "/avatars/luna/portrait-dog-holiday.webp", "/avatars/luna/portrait-sm-dog-holiday.webp",
+  "/avatars/luna/portrait-dog-birthday.webp", "/avatars/luna/portrait-sm-dog-birthday.webp",
   "/avatars/nico/manifest.json", "/avatars/nico/portrait.webp", "/avatars/nico/portrait-sm.webp",
   "/avatars/nico/portrait-holiday.webp", "/avatars/nico/portrait-sm-holiday.webp",
+  "/avatars/nico/portrait-birthday.webp", "/avatars/nico/portrait-sm-birthday.webp",
   "/avatars/nico/portrait-dog.webp", "/avatars/nico/portrait-sm-dog.webp",
   "/avatars/nico/portrait-dog-holiday.webp", "/avatars/nico/portrait-sm-dog-holiday.webp",
+  "/avatars/nico/portrait-dog-birthday.webp", "/avatars/nico/portrait-sm-dog-birthday.webp",
 ];
 // Served only when accounts are enabled; precached when present (200) and skipped on 404.
 const OPTIONAL_SHELL = ["/ui/account-gate.js", "/signin.html", "/ui/signin.js", "/ui/owner-accounts.js"];
@@ -448,16 +452,19 @@ const NOTIFICATION_TEXT = {
     answer: "Your answer is ready.",
     check_in: "Just checking in to see how you are.",
     reflection: "A reflection is available whenever you want it.",
+    test: "Notifications are working on this device.",
   },
   es: {
     answer: "Tu respuesta está lista.",
     check_in: "Paso a ver cómo estás.",
     reflection: "Tienes una reflexión para ver cuando quieras.",
+    test: "Las notificaciones funcionan en este dispositivo.",
   },
   pt: {
     answer: "Sua resposta está pronta.",
     check_in: "Passando para saber como você está.",
     reflection: "Há uma reflexão para você ver quando quiser.",
+    test: "As notificações estão funcionando neste dispositivo.",
   },
 };
 
@@ -491,18 +498,28 @@ self.addEventListener("push", (event) => {
   const isAnswer = payload.type === "answer_available";
   // Same reason for a check-in: today's must alert even over yesterday's.
   const isCheckIn = payload.channel === "check_in";
+  const isPushTest = payload.channel === "push_test";
   waitUntilWithTelemetry(event, (async () => {
     await postTelemetry({ name: "push_lifecycle", outcome: "received" })
       .catch(() => {});
     await self.registration.showNotification(title, {
-      body: await notificationText(isAnswer ? "answer" : isCheckIn ? "check_in" : "reflection"),
+      body: await notificationText(
+        isAnswer ? "answer" : isPushTest ? "test" : isCheckIn ? "check_in" : "reflection",
+      ),
       icon: "/icon-192.png",
       badge: "/notification-badge.png",
-      data: { url: payload.url || "/#model", job_id: payload.job_id },
+      data: { url: payload.url || "/#model", job_id: payload.job_id, push_test: isPushTest },
       tag: isAnswer ? "therapy-answer-available"
+        : isPushTest ? "therapy-push-test"
         : isCheckIn ? "therapy-check-in" : "therapy-reflection-available",
-      renotify: isAnswer || isCheckIn,
+      renotify: isAnswer || isCheckIn || isPushTest,
     });
+    if (isPushTest) {
+      const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+      for (const client of clients) {
+        client.postMessage({ type: "push_test_received" });
+      }
+    }
     await postTelemetry({ name: "push_lifecycle", outcome: "shown" })
       .catch(() => {});
   })());
@@ -532,6 +549,7 @@ self.addEventListener("notificationclick", (event) => {
     self.location.origin,
   );
   const jobId = event.notification.data?.job_id;
+  const isPushTest = event.notification.data?.push_test === true;
   waitUntilWithTelemetry(event, (async () => {
     await postTelemetry({ name: "push_lifecycle", outcome: "clicked" })
       .catch(() => {});
@@ -548,6 +566,9 @@ self.addEventListener("notificationclick", (event) => {
     for (const client of clients) {
       const current = new URL(client.url);
       if (current.origin !== self.location.origin || !("focus" in client)) continue;
+      if (isPushTest && await openHashInWindow(client, "push_test_confirmed", target.hash)) {
+        return client.focus();
+      }
       // A WindowClient can still report its URL from before a hash change.
       const extensionHash = event.notification.data?.hash;
       if (current.pathname === "/" && extensionHash === target.hash
@@ -568,9 +589,85 @@ self.addEventListener("notificationclick", (event) => {
   })());
 });
 
+function urlBase64ToUint8Array(value) {
+  if (typeof value !== "string" || !value) throw new Error("missing public key");
+  const padding = "=".repeat((4 - value.length % 4) % 4);
+  const raw = atob((value + padding).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from([...raw], (character) => character.charCodeAt(0));
+}
+
+async function endpointSubscriptionId(endpoint) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(endpoint));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function deleteSubscriptionByEndpoint(endpoint) {
+  if (typeof endpoint !== "string" || !endpoint) return;
+  try {
+    const id = await endpointSubscriptionId(endpoint);
+    await fetch(`/api/push/subscriptions/${id}`, {
+      method: "DELETE",
+      credentials: "same-origin",
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+  } catch {
+    // Best-effort cleanup of the retired endpoint; ignore 404 or offline errors.
+  }
+}
+
+async function handlePushSubscriptionChange(event) {
+  const oldEndpoint = typeof event.oldSubscription?.endpoint === "string"
+    ? event.oldSubscription.endpoint : null;
+  let newEndpoint = null;
+  let outcome = "deactivated";
+  try {
+    let subscription = event.newSubscription || null;
+    if (!subscription) {
+      if (!self.registration?.pushManager?.subscribe) {
+        throw new Error("pushManager unavailable");
+      }
+      const keyResponse = await fetch("/api/push/public-key", {
+        cache: "no-store",
+        credentials: "same-origin",
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+      if (!keyResponse.ok) throw new Error("public key unavailable");
+      const keyBody = await keyResponse.json();
+      const applicationServerKey = urlBase64ToUint8Array(keyBody?.public_key);
+      if (applicationServerKey.length !== 65 || applicationServerKey[0] !== 4) {
+        throw new Error("invalid public key");
+      }
+      subscription = await self.registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey,
+      });
+    }
+    const serialized = subscription?.toJSON?.();
+    const endpoint = serialized?.endpoint || subscription?.endpoint;
+    const p256dh = serialized?.keys?.p256dh;
+    const auth = serialized?.keys?.auth;
+    if (!endpoint || !p256dh || !auth) throw new Error("incomplete push subscription");
+    const response = await fetch("/api/push/subscriptions", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ endpoint, p256dh, auth }),
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+    if (!response.ok) throw new Error("push registration refused");
+    const body = await response.json().catch(() => null);
+    if (!body?.subscription_id) throw new Error("missing subscription id");
+    newEndpoint = endpoint;
+    outcome = "refreshed";
+  } catch {
+    outcome = "deactivated";
+  }
+  if (oldEndpoint && oldEndpoint !== newEndpoint) {
+    await deleteSubscriptionByEndpoint(oldEndpoint);
+  }
+  await postTelemetry({ name: "push_lifecycle", outcome }).catch(() => {});
+}
+
 self.addEventListener("pushsubscriptionchange", (event) => {
-  const outcome = event.newSubscription ? "refreshed" : "deactivated";
-  waitUntilWithTelemetry(event, postTelemetry({
-    name: "push_lifecycle", outcome,
-  }));
+  waitUntilWithTelemetry(event, handlePushSubscriptionChange(event));
 });

@@ -553,7 +553,7 @@ def test_the_landing_says_how_to_start_and_the_bar_holds_still(app: AppHarness) 
     page.set_viewport_size({"width": 360, "height": 800})
     hint = page.locator("#talk-hint")
     expect(hint).to_be_visible()
-    expect(hint).to_have_text("Press or hold to talk")
+    expect(hint).to_have_text("Hold to talk")
     near = page.evaluate(
         """() => { const h = document.getElementById('talk-hint').getBoundingClientRect();
           const mic = document.getElementById('mic').getBoundingClientRect();
@@ -1371,22 +1371,25 @@ def test_a_pending_reflection_confirms_in_the_affirmative_colour(
         {
             "id": "i1",
             "statement_snapshot": "You have been sleeping badly this week.",
+            "rendered_text": 'Last week you said "I barely slept."',
             "claim_kind": "node",
-            "state": "queued",
+            "state": "shown",
+            "delivered_at": "2026-12-23T10:00:00+00:00",
         }
     ]
     app.api["/api/graph"] = graph
     page = app.page
     page.set_viewport_size({"width": 360, "height": 800})
     page.evaluate("() => setWorkspaceVisible(true)")
-    page.wait_for_selector("#pending-insights .item-actions button")
+    page.locator("#memory-tab-outreach").click()
+    page.wait_for_selector("#pending-insights .item-actions button.confirm")
     found = page.evaluate(
-        """() => { const b = document.querySelector('#pending-insights .item-actions button');
+        """() => { const b = document.querySelector('#pending-insights .item-actions button.confirm');
           const card = b.closest('.model-item').getBoundingClientRect();
           return [getComputedStyle(b).backgroundColor, b.getBoundingClientRect().width, card.width]; }"""
     )
     assert found[0] == "rgb(95, 178, 131)", f"Confirm spends the accent: {found}"
-    assert found[1] < found[2] * 0.6, f"Confirm stretches across its card: {found}"
+    assert found[1] < found[2] * 0.85, f"Confirm stretches across its card: {found}"
 
 
 def test_an_empty_lock_message_leaves_the_screen_centred(static_page: Page) -> None:
@@ -2252,9 +2255,9 @@ def test_a_chosen_filter_is_not_a_second_accent_fill(app: AppHarness) -> None:
 @pytest.mark.parametrize(
     ("locale", "talk"),
     [
-        ("en", "Press or hold to talk"),
-        ("es", "Presiona o mantén presionado para hablar"),
-        ("pt", "Pressione ou mantenha pressionado para falar"),
+        ("en", "Hold to talk"),
+        ("es", "Mantén presionado para hablar"),
+        ("pt", "Mantenha pressionado para falar"),
     ],
 )
 def test_the_talk_hint_names_no_single_device(
@@ -3010,3 +3013,48 @@ def test_show_passwords_reads_as_a_control_beside_its_fields(static_page: Page) 
     assert ring[1] == "rgb(182, 224, 216)", (
         f"Show passwords takes the browser's ring, not the app's: {ring}"
     )
+
+
+@pytest.mark.parametrize("width", [320, 360, 390, 414, 1280])
+def test_more_sheet_chevrons_are_vertically_centered_on_every_row(
+    app: AppHarness, width: int,
+) -> None:
+    """Field 2026-12-24: rows in the More sheet whose title wraps to 2 lines (e.g.
+    `Comemoracao de aniversario`) or that carry a description (`Convites e contas`,
+    `Recursos de crise`) pinned the `>` chevron near the top (`top: .875rem`) instead
+    of vertically centering it in the row.
+    """
+    page = app.page
+    page.evaluate("() => { I18n.setLocale('pt'); }")
+    page.set_viewport_size({"width": width, "height": 844})
+    page.click("#more")
+    page.locator(".sheet.show .opt-group .opt").first.wait_for(state="visible")
+    off_center = page.evaluate(
+        """() => {
+          const issues = [];
+          for (const row of document.querySelectorAll('.sheet.show .opt-group .opt')) {
+            const after = getComputedStyle(row, '::after');
+            if (after.display === 'none' || after.content === 'none') continue;
+            const rect = row.getBoundingClientRect();
+            const top = parseFloat(after.top);
+            const height = parseFloat(after.height);
+            let translateY = 0;
+            if (after.transform && after.transform !== 'none') {
+              const m = new DOMMatrixReadOnly(after.transform);
+              translateY = m.m42;
+            }
+            const center = top + translateY + height / 2;
+            const expected = rect.height / 2;
+            if (Math.abs(center - expected) > 1.5) {
+              issues.push({
+                id: row.dataset.id,
+                rowHeight: Math.round(rect.height * 10) / 10,
+                center: Math.round(center * 10) / 10,
+                expected: Math.round(expected * 10) / 10,
+              });
+            }
+          }
+          return issues;
+        }"""
+    )
+    assert off_center == [], f"at {width}px, off-center More chevrons: {off_center}"

@@ -110,7 +110,7 @@ def test_reconnect_then_first_fresh_hold(app: AppHarness, covered: bool) -> None
 
 @WORKLET_ONLY
 @pytest.mark.skipif(V61 or FIREFOX, reason="Only the Chromium v62 lane reaches the warm wait")
-@pytest.mark.parametrize("gesture", ["tap", "hold"])
+@pytest.mark.parametrize("gesture", ["armed", "hold"])
 def test_second_cover_then_first_fresh_hold(app: AppHarness, gesture: str) -> None:
     page = connect(app)
     warm_graph(page)
@@ -122,9 +122,8 @@ def test_second_cover_then_first_fresh_hold(app: AppHarness, gesture: str) -> No
     press(page)
     try:
         page.wait_for_function("() => pendingLedgerPress?.dockId || nativeRows.size > 0")
-        if gesture == "tap":
-            page.mouse.up()
-        page.wait_for_function("() => [...nativeRows.values()].some(row => row.promoted && !row.ended)")
+        if gesture == "hold":
+            page.wait_for_function("() => [...nativeRows.values()].some(row => row.promoted && !row.ended)")
         page.evaluate(COVER, True)
         assert page.evaluate("() => [...nativeRows.values()].every(row => row.ended)")
         page.evaluate(COVER, False)
@@ -132,8 +131,7 @@ def test_second_cover_then_first_fresh_hold(app: AppHarness, gesture: str) -> No
         page.wait_for_function("""() => review.requests === 3 && !voiceMicrophoneRequest
             && captureGraph?.source?.track === micTrack && micTrack?.readyState === 'live'""")
     finally:
-        if gesture == "hold":
-            page.mouse.up()
+        page.mouse.up()
     first_fresh_hold_sends_pcm(app)
 
 

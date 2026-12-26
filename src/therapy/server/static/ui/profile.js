@@ -135,13 +135,49 @@
   }
 
   function profileForm(onSaved, onFailed) {
-    const digits = (name, length, autocomplete) => element("input", {
-      name, type: "text", inputmode: "numeric", pattern: "[0-9]*", maxlength: length, autocomplete,
-    });
+    const digits = (name, length, autocomplete, enterkeyhint) => {
+      const input = element("input", {
+        name, type: "text", inputmode: "numeric", pattern: "[0-9]*",
+        maxlength: length, autocomplete, spellcheck: "false", enterkeyhint,
+      });
+      input.addEventListener("beforeinput", (event) => {
+        if (event.inputType === "insertText" && typeof event.data === "string" && !/\d/.test(event.data)) {
+          event.preventDefault();
+        }
+      });
+      const sanitize = () => {
+        const raw = input.value;
+        const clean = raw.replace(/\D+/g, "").slice(0, length);
+        if (clean === raw) return;
+        const start = input.selectionStart;
+        const caret = start == null ? clean.length : raw.slice(0, start).replace(/\D+/g, "").length;
+        input.value = clean;
+        if (start != null) {
+          const next = Math.min(caret, clean.length);
+          input.setSelectionRange(next, next);
+        }
+      };
+      input.addEventListener("input", sanitize);
+      input.addEventListener("compositionend", sanitize);
+      input.addEventListener("paste", (event) => {
+        const pasted = event.clipboardData?.getData("text");
+        if (typeof pasted !== "string") return;
+        const clean = pasted.replace(/\D+/g, "");
+        if (clean === pasted) return;
+        event.preventDefault();
+        const start = input.selectionStart ?? input.value.length;
+        const end = input.selectionEnd ?? input.value.length;
+        const nextValue = (input.value.slice(0, start) + clean + input.value.slice(end)).replace(/\D+/g, "").slice(0, length);
+        const caret = Math.min(start + clean.length, nextValue.length);
+        input.value = nextValue;
+        input.setSelectionRange(caret, caret);
+      });
+      return input;
+    };
     const name = element("input", {
       name: "name", type: "text", maxlength: 40, autocomplete: "given-name", autocapitalize: "words", enterkeyhint: "next",
     });
-    const day = digits("day", 2, "bday-day");
+    const day = digits("day", 2, "bday-day", "next");
     const month = element("select", { name: "month", autocomplete: "bday-month" }, [
       element("option", { value: "" }),
       ...Array.from({ length: 12 }, (_, index) => {
@@ -150,7 +186,7 @@
         return option;
       }),
     ]);
-    const year = digits("year", 4, "bday-year");
+    const year = digits("year", 4, "bday-year", "done");
     const message = element("p", { id: "profile-message", class: "profile-message", role: "alert" });
     const submit = element("button", { type: "submit", class: "is-primary primary", i18n: "save" });
     const form = element("form", { class: "profile-form", novalidate: "" }, [
@@ -265,9 +301,18 @@
     return id === "profile" ? openProfile() : openCelebration();
   }
 
+  function icon(href) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", "icon");
+    svg.setAttribute("aria-hidden", "true");
+    const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+    use.setAttribute("href", href);
+    svg.append(use);
+    return svg;
+  }
+
   function openProfile() {
-    const close = element("button", { type: "button", class: "icon-button owner-close", "aria-label": I18n.t("close") });
-    close.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>';
+    const close = element("button", { type: "button", class: "icon-button owner-close", "aria-label": I18n.t("close") }, [icon("#i-x")]);
     close.addEventListener("click", () => dialog.close());
     const head = element("header", { class: "owner-head" }, [
       element("h2", { id: "profile-title", i18n: "profile" }), close,

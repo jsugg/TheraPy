@@ -74,11 +74,14 @@ def test_queue_records_snapshot_delivery_and_exact_confirmation(
 
     delivered = service.next_for_topic("lunch and meals", "session")
     assert delivered is not None
-    assert "Does that feel accurate" in delivered["reflection"]
+    assert "Skips lunch when busy." in delivered["reflection"]
     assert service.next_for_topic("lunch", "session") is None
     assert service.resolve_conversational("session", "maybe") is None
+    # Spoken/typed "yes" never auto-confirms a theme; explicit control resolves it.
+    assert service.resolve_conversational("session", "Yes, that fits.") is None
+    assert _node(model, node_id)["status"] == "proposed"
 
-    resolved = service.resolve_conversational("session", "Yes, that fits.")
+    resolved = service.resolve(delivered["insight_id"], "confirmed", session_id="session")
     assert resolved is not None
     assert resolved["state"] == "confirmed"
     assert _node(model, node_id)["status"] == "confirmed"
@@ -91,7 +94,7 @@ def test_queue_records_snapshot_delivery_and_exact_confirmation(
         for name, _, attrs in metric_calls
         if name == "therapy_insight_transitions_total"
     ]
-    assert transitions == ["proposed", "delivered", "confirmed"]
+    assert transitions == ["proposed", "shown", "confirmed"]
     assert [
         value
         for name, value, attrs in metric_calls
@@ -111,7 +114,10 @@ def test_rejection_updates_only_claim_just_delivered(
 
     delivered = service.next_for_topic("lunch", "session")
     assert delivered is not None
-    resolved = service.resolve_conversational("session", "Não")
+    # Spoken/typed "Não" never auto-rejects; explicit resolution targets only that insight.
+    assert service.resolve_conversational("session", "Não") is None
+    assert _node(model, first)["status"] == "proposed"
+    resolved = service.resolve(delivered["insight_id"], "rejected", session_id="session")
 
     assert resolved is not None
     assert resolved["claim_id"] == first
@@ -250,7 +256,7 @@ def test_spanish_si_confirms_insight_never_initiate_blocks_queue_and_recap_targe
     model = UserModel(tmp_path)
     service = insight.InsightService(model)
 
-    # 1. Spanish "Sí" (with accent) must confirm a delivered insight.
+    # 1. Spanish "¡Sí!" must NOT auto-confirm; explicit Spanish "Ahora no" snoozes hands-free.
     lunch_id: int | None = None
     for sid in ("s1", "s1", "s2"):
         lunch_id = model.upsert_node("pattern", "Skips lunch when busy.", session_id=sid)
@@ -258,12 +264,13 @@ def test_spanish_si_confirms_insight_never_initiate_blocks_queue_and_recap_targe
     assert model.propose(lunch_id)
     delivered = service.next_for_topic("lunch busy", "es-session")
     assert delivered is not None
-    resolved = service.resolve_conversational("es-session", "¡Sí!")
-    assert resolved is not None
-    assert resolved["state"] == "confirmed"
+    assert service.resolve_conversational("es-session", "¡Sí!") is None
+    snoozed = service.resolve_conversational("es-session", "¡Ahora no!")
+    assert snoozed is not None
+    assert snoozed["state"] == "snoozed"
     node = model.get_node(lunch_id)
     assert node is not None
-    assert node["status"] == "confirmed"
+    assert node["status"] == "proposed"
 
     # 2. Queued insight matching an unraised never_initiate boundary (or node flag)
     # must NOT be delivered via lexical overlap.

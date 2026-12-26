@@ -84,7 +84,7 @@ def test_only_an_unstored_unleased_finalizer_can_detach_a_missing_session(
 
     [row] = service.list()
     assert row["delivery_session_id"] == (session if lease == 4 else None)
-    assert row["state"] == "delivered"
+    assert row["state"] == "shown"
 
 
 def test_materialization_and_a_hosted_resume_keep_the_delivery_at_expiry(

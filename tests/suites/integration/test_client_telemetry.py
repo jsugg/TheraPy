@@ -916,3 +916,111 @@ def test_client_fallback_dropout_observation_counts_each_packet(
             == 422
         ), invalid
     assert [value for name, value in recorded if name == metric] == [2]
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "received",
+        "shown",
+        "clicked",
+        "refreshed",
+        "deactivated",
+        "auto_healed",
+        "auto_heal_failed",
+        "permission_default",
+        "permission_denied",
+        "granted_no_sub",
+        "foreign_key",
+    ],
+)
+def test_push_lifecycle_outcomes_are_logged_and_counted_verbatim(
+    client: HttpTestClient,
+    enabled: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    """Every allowlisted push_lifecycle outcome survives verbatim in logs and metrics."""
+    import json
+
+    from therapy.observability import telemetry
+
+    recorded: list[tuple[str, float, dict[str, str]]] = []
+
+    def _record_metric(
+        name: str, value: float, attrs: dict[str, str] | None = None
+    ) -> None:
+        recorded.append((name, value, attrs or {}))
+
+    enabled.setattr(telemetry, "record_metric", _record_metric)
+    with capture_broad_log() as stream:
+        response = client.post(
+            "/api/telemetry/client",
+            json=_batch([{"name": "push_lifecycle", "outcome": outcome}]),
+        )
+
+    assert response.status_code == 200, response.text
+    logged = [
+        record
+        for line in stream.getvalue().splitlines()
+        if (record := json.loads(line))["event.name"] == "client_push_lifecycle"
+    ]
+    assert [(entry["outcome"], entry["count"]) for entry in logged] == [(outcome, 1)]
+    assert (
+        "therapy_client_events_total",
+        1,
+        {"name": "push_lifecycle", "outcome": outcome},
+    ) in recorded
+
+
+def test_push_lifecycle_batch_preserves_distinct_outcomes_without_collapsing(
+    client: HttpTestClient,
+    enabled: pytest.MonkeyPatch,
+) -> None:
+    """A batch with multiple push_lifecycle outcomes emits each distinct outcome and count."""
+    import json
+
+    with capture_broad_log() as stream:
+        response = client.post(
+            "/api/telemetry/client",
+            json=_batch(
+                [
+                    {"name": "push_lifecycle", "outcome": "shown"},
+                    {"name": "push_lifecycle", "outcome": "auto_healed"},
+                    {"name": "push_lifecycle", "outcome": "auto_healed"},
+                    {"name": "push_lifecycle", "outcome": "permission_default"},
+                ]
+            ),
+        )
+
+    assert response.status_code == 200, response.text
+    logged = [
+        (record["outcome"], record["count"])
+        for line in stream.getvalue().splitlines()
+        if (record := json.loads(line))["event.name"] == "client_push_lifecycle"
+    ]
+    assert logged == [
+        ("shown", 1),
+        ("auto_healed", 2),
+        ("permission_default", 1),
+    ]
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"name": "push_lifecycle", "outcome": "pending"},
+        {"name": "push_lifecycle", "outcome": "success"},
+        {"name": "push_lifecycle", "outcome": "made_up_reason"},
+        {"name": "shell_fetch", "outcome": "auto_healed"},
+        {"name": "shell_fetch", "outcome": "permission_default"},
+        {"name": "shell_fetch", "outcome": "granted_no_sub"},
+    ],
+)
+def test_push_lifecycle_rejects_unlisted_or_misrouted_outcomes(
+    client: HttpTestClient,
+    enabled: pytest.MonkeyPatch,
+    event: dict[str, object],
+) -> None:
+    """Unknown push_lifecycle outcomes and push-only outcomes on other events are refused."""
+    response = client.post("/api/telemetry/client", json=_batch([event]))
+    assert response.status_code == 422, response.text

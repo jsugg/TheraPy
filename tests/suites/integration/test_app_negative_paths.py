@@ -296,14 +296,18 @@ def test_node_state_guards_reject_non_proposals_and_stale_resolutions(
         "detail": "Only proposed or revalidation-due nodes can be confirmed"
     }
     assert reject.status_code == 409
-    assert reject.json() == {"detail": "Only proposed nodes can be rejected"}
+    assert reject.json() == {
+        "detail": "Only proposed or revalidation-due nodes can be rejected"
+    }
 
-    # Revalidation-due nodes can be reconfirmed while observations/rejected remain blocked.
+    # Revalidation-due nodes can be reconfirmed OR rejected while observations/confirmed remain blocked.
     from datetime import UTC, datetime, timedelta
 
     due_node = model.add_user_statement("thread", "Due node thread.")
+    due_reject_node = model.add_user_statement("thread", "Due node to reject.")
     assert due_node is not None
-    assert model.revalidate_stale(datetime.now(UTC) + timedelta(days=30)) >= 1
+    assert due_reject_node is not None
+    assert model.revalidate_stale(datetime.now(UTC) + timedelta(days=30)) >= 2
     reconfirmed = client.post(f"/api/graph/nodes/{due_node}/confirm")
     assert reconfirmed.status_code == 200
     assert reconfirmed.json()["node"]["status"] == "confirmed"
@@ -312,6 +316,15 @@ def test_node_state_guards_reject_non_proposals_and_stale_resolutions(
     assert already_confirmed.json() == {
         "detail": "Only proposed or revalidation-due nodes can be confirmed"
     }
+    already_confirmed_reject = client.post(f"/api/graph/nodes/{due_node}/reject")
+    assert already_confirmed_reject.status_code == 409
+    assert already_confirmed_reject.json() == {
+        "detail": "Only proposed or revalidation-due nodes can be rejected"
+    }
+    rejected_due = client.post(f"/api/graph/nodes/{due_reject_node}/reject")
+    assert rejected_due.status_code == 200
+    assert rejected_due.json()["node"]["status"] == "rejected"
+    assert rejected_due.json()["node"]["revalidation_due_at"] is None
 
     rejected_id = _proposed_node(model, "Reject this node.")
     rejected = client.post(f"/api/graph/nodes/{rejected_id}/reject")
@@ -350,16 +363,22 @@ def test_edge_state_guards_reject_non_proposals_and_stale_resolutions(
         "detail": "Only proposed or revalidation-due edges can be confirmed"
     }
     assert reject.status_code == 409
-    assert reject.json() == {"detail": "Only proposed edges can be rejected"}
+    assert reject.json() == {
+        "detail": "Only proposed or revalidation-due edges can be rejected"
+    }
 
-    # Revalidation-due edges can be reconfirmed while observations/confirmed remain blocked.
+    # Revalidation-due edges can be reconfirmed OR rejected while observations/confirmed remain blocked.
     from datetime import UTC, datetime, timedelta
 
     due_edge = model.add_user_edge(
         source, target, "supports", statement="Due relationship."
     )
+    due_reject_edge = model.add_user_edge(
+        source, target, "conflicts_with", statement="Outdated relationship."
+    )
     assert due_edge is not None
-    assert model.revalidate_stale(datetime.now(UTC) + timedelta(days=100)) >= 1
+    assert due_reject_edge is not None
+    assert model.revalidate_stale(datetime.now(UTC) + timedelta(days=100)) >= 2
     reconfirmed_edge = client.post(f"/api/graph/edges/{due_edge}/confirm")
     assert reconfirmed_edge.status_code == 200
     assert reconfirmed_edge.json()["edge"]["status"] == "confirmed"
@@ -368,6 +387,15 @@ def test_edge_state_guards_reject_non_proposals_and_stale_resolutions(
     assert already_confirmed_edge.json() == {
         "detail": "Only proposed or revalidation-due edges can be confirmed"
     }
+    already_confirmed_edge_reject = client.post(f"/api/graph/edges/{due_edge}/reject")
+    assert already_confirmed_edge_reject.status_code == 409
+    assert already_confirmed_edge_reject.json() == {
+        "detail": "Only proposed or revalidation-due edges can be rejected"
+    }
+    rejected_due_edge = client.post(f"/api/graph/edges/{due_reject_edge}/reject")
+    assert rejected_due_edge.status_code == 200
+    assert rejected_due_edge.json()["edge"]["status"] == "rejected"
+    assert rejected_due_edge.json()["edge"]["revalidation_due_at"] is None
 
     rejected_id = _proposed_edge(model, "rejected")
     rejected = client.post(f"/api/graph/edges/{rejected_id}/reject")

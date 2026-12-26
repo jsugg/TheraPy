@@ -393,8 +393,10 @@ def test_legacy_rows_survive_control_import(tmp_path: Path, ownership: DataDirOw
     state = control.initialize(ownership, boot_id=BOOT)
     assert state.phase == "BOOT"
     with sqlite3.connect(control.db_path) as reader:
+        from therapy.knowledge.schema import SCHEMA_VERSION
+
         assert reader.execute("SELECT text FROM turns WHERE session_id=?", (session,)).fetchall() == [("kept legacy words",)]
-        assert reader.execute("SELECT version FROM schema_migrations WHERE component='knowledge'").fetchone() == (7,)
+        assert reader.execute("SELECT version FROM schema_migrations WHERE component='knowledge'").fetchone() == (SCHEMA_VERSION,)
 
 
 def test_unknown_legacy_layout_does_not_initialize_open(tmp_path: Path, ownership: DataDirOwnership) -> None:
@@ -818,11 +820,13 @@ def test_knowledge_seven_enrolls_with_or_without_purge_withdrawal_column(
 ) -> None:
     service, _ = legacy_owner_layout
     with sqlite3.connect(service.db_path) as writer:
+        from therapy.knowledge.schema import SCHEMA_VERSION
+
         if not withdrawal_column:
             writer.execute("ALTER TABLE privacy_purge_events DROP COLUMN withdrawn_at")
         assert writer.execute(
             "SELECT version FROM schema_migrations WHERE component='knowledge'"
-        ).fetchone() == (7,)
+        ).fetchone() == (SCHEMA_VERSION,)
     assert operations.DataOperations(tmp_path).initialize(ownership, boot_id=BOOT).phase == "BOOT"
 
 

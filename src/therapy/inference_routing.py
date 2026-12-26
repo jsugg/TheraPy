@@ -189,6 +189,97 @@ def alternate_stt_route(
     return _alternate_speech_route(account_id, slot, route, resolve_stt)
 
 
+_MAX_LLM_FAILOVER_ATTEMPTS = 8
+
+
+def same_pooled_llm_route(first: LLMRoute | None, second: LLMRoute | None) -> bool:
+    """True when two routes differ only by pooled credential and stamp."""
+    if first is None or second is None:
+        return False
+    if first == second:
+        return True
+    if not (first.credential_pool and second.credential_pool):
+        return False
+    if not (
+        first.credential_ref and second.credential_ref
+        and first.credential_generation and second.credential_generation
+        and second.api_key
+    ):
+        return False
+    return (
+        replace(
+            first,
+            api_key=second.api_key,
+            credential_ref=second.credential_ref,
+            credential_generation=second.credential_generation,
+            route_stamp=second.route_stamp,
+        )
+        == second
+    )
+
+
+def alternate_llm_route(
+    account_id: str,
+    purpose: InferencePurpose,
+    route: LLMRoute,
+    *,
+    tried: set[tuple[str, str]] | None = None,
+) -> LLMRoute | None:
+    if (
+        not route.credential_pool
+        or route.provider == "ollama"
+        or not route.credential_ref
+    ):
+        return None
+    try:
+        require_route_current(account_id, purpose, route.route_stamp)
+        other = resolve_llm(account_id, purpose)
+        if (
+            other is None
+            or not other.api_key
+            or not other.credential_ref
+            or other.credential_ref == route.credential_ref
+            or not other.credential_generation
+            or other.api_key == route.api_key
+        ):
+            return None
+        if tried is not None and (other.credential_ref, other.credential_generation) in tried:
+            return None
+        if not same_pooled_llm_route(route, other):
+            return None
+        require_route_current(account_id, purpose, other.route_stamp)
+        require_credential("llm", other.credential_ref, other.credential_generation)
+        return other
+    except InferenceRouteUnavailable:
+        return None
+
+
+def retry_llm_route(
+    account_id: str,
+    purpose: InferencePurpose,
+    route: LLMRoute | None,
+    error: ProviderQuotaOrAuthError | InferenceRouteUnavailable,
+    tried: set[tuple[str, str]],
+    *,
+    already_reported: bool = False,
+) -> LLMRoute | None:
+    if (
+        route is None
+        or not route.credential_pool
+        or not route.credential_ref
+    ):
+        return None
+    tried.add((route.credential_ref, route.credential_generation))
+    if isinstance(error, ProviderQuotaOrAuthError):
+        if not already_reported:
+            report_provider_status("llm", route.credential_ref, route.credential_generation, error)
+    elif error.reason != "credential_unavailable":
+        return None
+    if len(tried) >= _MAX_LLM_FAILOVER_ATTEMPTS:
+        return None
+    return alternate_llm_route(account_id, purpose, route, tried=tried)
+
+
 def canonical_host(host: str) -> str:
     stripped = host.strip().rstrip(".")
     if not stripped:

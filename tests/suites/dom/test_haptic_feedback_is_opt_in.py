@@ -194,15 +194,17 @@ def test_a_press_cancelled_before_recording_does_not_silence_the_next_hands_free
     )
 
 
-def test_tapping_to_stop_a_tap_locked_recording_buzzes_once(app: AppHarness) -> None:
-    _live(app)
+@pytest.mark.parametrize("kind", CAPTURE_KIND_PARAMS)
+def test_a_quick_tap_does_not_buzz_release_or_silence_the_next_hands_free_turn(
+    app: AppHarness, kind: str
+) -> None:
+    _live(app, kind)
     app.page.evaluate("() => { window.Cues.haptic = true; }")
-    app.page.locator("#mic").click()
-    app.page.wait_for_function(
-        "() => document.getElementById('mic').getAttribute('aria-pressed') === 'true'",
-        timeout=4000,
-    )
     pressed = _pointer(app, "pointerdown")
     released = _pointer(app, "pointerup")
-    assert _felt(pressed) == [], "the stopping tap buzzed on its pointerdown too"
-    assert _felt(released), "the stopping tap did not buzz on its pointerup"
+    assert _felt(pressed), "the press did not buzz on pointerdown"
+    assert _felt(released) == [], "a quick tap cancelled before hold buzzed on pointerup"
+    expect(app.page.locator("#mic")).to_have_attribute("aria-pressed", "false")
+    assert _gestureless_turn_vibes(app), (
+        "a quick tap cancelled before recording silenced the next hands-free turn"
+    )

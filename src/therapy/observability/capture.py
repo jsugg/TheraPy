@@ -764,12 +764,12 @@ def _inspect_product_backlogs(db_path: Path) -> bool:
                 """
                 SELECT state, COUNT(*) AS count, MIN(proposed_at) AS oldest
                 FROM pending_insights
-                WHERE state IN ('queued','delivered','snoozed')
+                WHERE state IN ('queued','delivered','shown','snoozed')
                 GROUP BY state
                 """
             ).fetchall()
             by_state = {str(row["state"]): row for row in rows}
-            for state in ("queued", "delivered", "snoozed"):
+            for state in ("queued", "delivered", "shown", "snoozed"):
                 row = by_state.get(state)
                 record_metric(
                     "therapy_insight_backlog",

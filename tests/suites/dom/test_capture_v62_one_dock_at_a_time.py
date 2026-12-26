@@ -144,13 +144,26 @@ def test_tapping_to_start_and_stop_across_conversations_keeps_one_dock(
     app.page.wait_for_function("() => voiceCaptureWasLive && !pushToTalk")
     hands_free.click()
     app.page.wait_for_function("() => pushToTalk && [...nativeRows.values()].every(row => row.ended)")
+    # A quick tap does not open a latched turn and keeps one dock.
     app.page.locator("#mic").click()
-    assert _listeners(app) == ONE_EACH, "after a warm tap started the turn"
-    assert _open_turns(app) == 1
+    assert _listeners(app) == ONE_EACH, "after a warm quick tap"
+    assert _open_turns(app) == 0, "a warm quick tap latched an open turn"
 
-    app.page.locator("#mic").click()
-    assert _listeners(app) == ONE_EACH, "after the tap that stops the turn"
-    assert _open_turns(app) == 0, "the tap that should stop the turn started another"
+    # A warm press-and-hold opens one turn and releasing closes it, keeping one dock.
+    x, y = _mic_centre(app)
+    app.page.mouse.move(x, y)
+    app.page.mouse.down()
+    try:
+        app.page.wait_for_function(
+            "() => [...nativeRows.values()].some((row) => row.mode === 'hold' && !row.ended)",
+            timeout=8000,
+        )
+        assert _listeners(app) == ONE_EACH, "while a warm hold is active"
+        assert _open_turns(app) == 1
+    finally:
+        app.page.mouse.up()
+    assert _listeners(app) == ONE_EACH, "after releasing the warm hold"
+    assert _open_turns(app) == 0, "releasing the hold left an open turn"
 
     _end(app)
     assert _listeners(app) == ONE_EACH, "after the second conversation ended"
@@ -270,8 +283,16 @@ def test_a_tap_started_and_stopped_before_the_graph_is_built_leaves_one_dock(
     _end(app)
     app.page.evaluate(HOLD_THE_GRAPH_BUILD)
 
+    # A quick tap cancels cleanly while the graph build is held; a synthetic ended turn
+    # still waits for replay and leaves one dock once the graph arrives.
     app.page.locator("#mic").click()
-    app.page.locator("#mic").click()
+    assert app.page.evaluate("() => pendingLedgerPress === null && captureGraph === null")
+    app.page.evaluate(
+        """() => {
+            document.dispatchEvent(new CustomEvent("therapy:voice-start", {detail: {mode: "tap"}}));
+            document.dispatchEvent(new CustomEvent("therapy:voice-end", {detail: {cancelled: false}}));
+        }"""
+    )
     assert app.page.evaluate("() => pendingLedgerPress?.end !== null && captureGraph === null")
     app.page.evaluate("() => window.__releaseGraphBuild()")
     app.page.wait_for_function("() => captureGraph !== null && pendingLedgerPress === null", timeout=8000)
@@ -559,12 +580,16 @@ def test_a_tap_held_for_the_next_graph_is_not_overwritten_by_another_tap(app: Ap
         && micTrack?.readyState === "live" && pushToTalk""")
     app.page.evaluate(HOLD_THE_GRAPH_BUILD)
 
-    app.page.locator("#mic").click()
-    app.page.locator("#mic").click()
+    app.page.evaluate(
+        """() => {
+            document.dispatchEvent(new CustomEvent("therapy:voice-start", {detail: {mode: "tap"}}));
+            document.dispatchEvent(new CustomEvent("therapy:voice-end", {detail: {cancelled: false}}));
+        }"""
+    )
     first = app.page.evaluate("() => pendingLedgerPress")
     assert first["mode"] == "tap" and first["end"], first  # noqa: PT018
     app.page.locator("#mic").click()
-    assert app.page.evaluate("() => pendingLedgerPress?.dockId") == first["dockId"]
+    assert app.page.evaluate("() => pendingLedgerPress?.pressUs") == first["pressUs"]
     assert app.page.locator("#mic").get_attribute("aria-pressed") == "false"
     # Refused, not silent: the owner may already be speaking into it.
     notice = app.page.locator("[data-voice-still-finishing]")
@@ -572,7 +597,7 @@ def test_a_tap_held_for_the_next_graph_is_not_overwritten_by_another_tap(app: Ap
     assert notice.inner_text() == "Still finishing your last recording. Press again in a moment."
     app.page.evaluate("() => { window.__firstRefusal = document.querySelector('[data-voice-still-finishing]'); }")
     app.page.locator("#mic").click()
-    assert app.page.evaluate("() => pendingLedgerPress?.dockId") == first["dockId"]
+    assert app.page.evaluate("() => pendingLedgerPress?.pressUs") == first["pressUs"]
     assert notice.count() == 1
     assert app.page.evaluate("() => !window.__firstRefusal.isConnected")
     app.page.evaluate("""() => {
