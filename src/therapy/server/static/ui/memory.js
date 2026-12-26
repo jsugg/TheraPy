@@ -699,10 +699,13 @@
     let state = "unknown";
     let prepared = null;
     let revision = 0;
+    let testToken = 0;
     let saving = false;
     let testing = false;
     let pendingTest = false;
     let postTestTimer = null;
+    let deferredVerifyListener = null;
+    let deferredRevealListener = null;
     let syncInFlight = null;
     let renderInFlight = null;
     let lastDiagnosticOutcome = null;
@@ -712,6 +715,48 @@
       if (postTestTimer !== null) {
         clearTimeout(postTestTimer);
         postTestTimer = null;
+      }
+      if (deferredVerifyListener) {
+        document.removeEventListener("therapy:uncovered", deferredVerifyListener);
+        deferredVerifyListener = null;
+      }
+    }
+
+    function clearDeferredReveal() {
+      if (deferredRevealListener) {
+        document.removeEventListener("therapy:uncovered", deferredRevealListener);
+        deferredRevealListener = null;
+      }
+    }
+
+    function resetTestState({ clearStatus = true } = {}) {
+      ++testToken;
+      testing = false;
+      pendingTest = false;
+      clearPostTestTimer();
+      clearDeferredReveal();
+      if (clearStatus) setTestStatus("");
+    }
+
+    function revealCheckIns() {
+      const workspace = document.getElementById("model-workspace");
+      const panelEl = document.querySelector('[data-memory-panel="outreach"]');
+      const visible = Boolean(workspace && !workspace.hidden && panelEl && !panelEl.hidden);
+      if (visible) return;
+      clearDeferredReveal();
+      const open = () => {
+        deferredRevealListener = null;
+        if (location.hash === "#check-ins") {
+          window.dispatchEvent(new HashChangeEvent("hashchange"));
+        } else {
+          location.hash = "#check-ins";
+        }
+      };
+      if (document.documentElement.classList.contains("therapy-covered")) {
+        deferredRevealListener = open;
+        document.addEventListener("therapy:uncovered", open, { once: true });
+      } else {
+        open();
       }
     }
 
@@ -840,7 +885,7 @@
       }
     }
 
-    async function renderPushState() {
+    async function renderPushState({ allowAutoHeal = true } = {}) {
       if (saving) return;
       if (syncInFlight) {
         try { await syncInFlight; } catch { /* handled inside sync */ }
@@ -884,7 +929,7 @@
                 return;
               }
               if (revision !== current) return;
-              if (Notification.permission === "granted" && pushWantedState() === "1") {
+              if (allowAutoHeal && Notification.permission === "granted" && pushWantedState() === "1") {
                 const healed = await autoHeal(worker, applicationServerKey, foreign ? subscription : null, current);
                 if (healed.status === "stale" || revision !== current) return;
                 if (healed.status === "healed") {
@@ -943,7 +988,7 @@
         return;
       }
       if (Notification.permission !== "granted") return;
-      if (saving || state === "preparing") return;
+      if (saving || testing || pendingTest || state === "preparing") return;
       if (renderInFlight) return renderInFlight;
       if (syncInFlight) return syncInFlight;
 
@@ -1011,9 +1056,7 @@
     button.addEventListener("click", async () => {
       if (saving || !prepared || state !== "off") return;
       if (browserProblem()) return renderPushState();
-      clearPostTestTimer();
-      pendingTest = false;
-      setTestStatus("");
+      resetTestState();
       const { registration, applicationServerKey, foreign } = prepared;
       const current = revision;
       saving = button.disabled = true;
@@ -1046,25 +1089,34 @@
       }
     });
 
-    async function verifyAfterTest(current) {
-      if (current !== revision || !pendingTest) return;
+    async function verifyAfterTest(currentTest) {
+      if (currentTest !== testToken || !pendingTest) return;
+      if (document.documentElement.classList.contains("therapy-covered")) {
+        clearPostTestTimer();
+        deferredVerifyListener = () => {
+          deferredVerifyListener = null;
+          void verifyAfterTest(currentTest);
+        };
+        document.addEventListener("therapy:uncovered", deferredVerifyListener, { once: true });
+        return;
+      }
       try {
         if (typeof Notification !== "undefined" && Notification.permission !== "granted") {
           pendingTest = false;
           clearPostTestTimer();
           setTestStatus("pushTestOsBlocked", "warn");
-          await renderPushState();
+          await renderPushState({ allowAutoHeal: false });
           return;
         }
         const registration = await navigator.serviceWorker.getRegistration?.();
-        if (current !== revision || !pendingTest) return;
+        if (currentTest !== testToken || !pendingTest) return;
         const subscription = registration ? await registration.pushManager.getSubscription() : null;
-        if (current !== revision || !pendingTest) return;
+        if (currentTest !== testToken || !pendingTest) return;
         if (!subscription) {
           pendingTest = false;
           clearPostTestTimer();
           setTestStatus("pushTestOsBlocked", "warn");
-          await renderPushState();
+          await renderPushState({ allowAutoHeal: false });
         }
       } catch {
         // Keep the sent guidance visible if inspection fails transiently.
@@ -1072,59 +1124,68 @@
     }
 
     testButton?.addEventListener("click", async () => {
-      if (testing || saving || state !== "on") return;
-      const current = revision;
+      if (testing || saving || remove.disabled || state !== "on") return;
+      const currentTest = ++testToken;
       clearPostTestTimer();
+      clearDeferredReveal();
       pendingTest = false;
       testing = true;
       testButton.disabled = true;
+      remove.disabled = true;
       label(testButton, "pushSendingTest");
       setTestStatus("");
+      let subscription = null;
       try {
         const registration = await navigator.serviceWorker.getRegistration?.();
-        const subscription = registration ? await registration.pushManager.getSubscription() : null;
-        if (current !== revision) return;
+        subscription = registration ? await registration.pushManager.getSubscription() : null;
+        if (currentTest !== testToken) return;
         if (!subscription?.endpoint) {
           setTestStatus("pushTestExpired", "warn");
-          await renderPushState();
+          await renderPushState({ allowAutoHeal: false });
           return;
         }
         const subscription_id = await endpointSubscriptionId(subscription.endpoint);
-        if (current !== revision) return;
+        if (currentTest !== testToken) return;
         await api("/api/push/test", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ subscription_id }),
           signal: AbortSignal.timeout(10000),
         });
-        if (current !== revision) return;
+        if (currentTest !== testToken) return;
         pendingTest = true;
         setTestStatus("pushTestSent");
         postTestTimer = setTimeout(() => {
           postTestTimer = null;
-          void verifyAfterTest(current);
+          void verifyAfterTest(currentTest);
         }, 2500);
       } catch (error) {
-        if (current !== revision) return;
-        if (error?.status === 410 || error?.status === 404) {
-          setTestStatus(error.status === 410 ? "pushTestExpired" : "pushTestFailed", "warn");
-          await renderPushState();
+        if (currentTest !== testToken) return;
+        if (error?.status === 410) {
+          await subscription?.unsubscribe().catch(() => {});
+          if (currentTest !== testToken) return;
+          setTestStatus("pushTestExpired", "warn");
+          await renderPushState({ allowAutoHeal: false });
+        } else if (error?.status === 404) {
+          setTestStatus("pushTestFailed", "warn");
+          await renderPushState({ allowAutoHeal: false });
         } else {
           setTestStatus("pushTestFailed", "warn");
         }
       } finally {
-        testing = false;
-        if (testButton) {
-          testButton.disabled = state !== "on";
-          label(testButton, "pushSendTest");
+        if (currentTest === testToken) {
+          testing = false;
+          remove.disabled = false;
+          if (testButton) {
+            testButton.disabled = state !== "on";
+            label(testButton, "pushSendTest");
+          }
         }
       }
     });
 
     recheck.addEventListener("click", () => {
-      clearPostTestTimer();
-      pendingTest = false;
-      setTestStatus("");
+      resetTestState();
       void renderPushState();
     });
     navigator.serviceWorker?.addEventListener("controllerchange", () => {
@@ -1136,18 +1197,21 @@
         pendingTest = false;
         clearPostTestTimer();
         setTestStatus("pushTestConfirmed", "ok");
+        revealCheckIns();
       } else if (event.data?.type === "push_test_received" && pendingTest) {
-        void verifyAfterTest(revision);
+        void verifyAfterTest(testToken);
       }
     });
     document.addEventListener("therapy:account-changed", () => {
       ++revision;
       prepared = null;
       state = "unknown";
-      testing = false;
-      pendingTest = false;
-      clearPostTestTimer();
-      setTestStatus("");
+      resetTestState();
+      remove.disabled = false;
+      if (testButton) {
+        testButton.disabled = true;
+        label(testButton, "pushSendTest");
+      }
       lastDiagnosticOutcome = null;
       syncInFlight = null;
       renderInFlight = null;
@@ -1163,10 +1227,10 @@
     // The server files a subscription under the SHA-256 of its endpoint, so turning
     // push off needs no id kept from when it was turned on.
     remove.addEventListener("click", async () => {
-      clearPostTestTimer();
-      pendingTest = false;
-      setTestStatus("");
+      if (saving || testing || remove.disabled) return;
+      resetTestState();
       remove.disabled = true;
+      if (testButton) testButton.disabled = true;
       try {
         const registration = await navigator.serviceWorker.getRegistration();
         const subscription = registration ? await registration.pushManager.getSubscription() : null;

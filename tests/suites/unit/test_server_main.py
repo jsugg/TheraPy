@@ -45,6 +45,7 @@ def test_server_main_supports_therapy_uds_with_json_logging(
         return None
 
     monkeypatch.setenv("THERAPY_UDS", "/backend/app.sock")
+    monkeypatch.setenv("THERAPY_PORT", "")
     monkeypatch.setattr(server_main, "check_compatibility", lambda: None)
     monkeypatch.setattr(server_main, "announce_e2e_startup", lambda: None)
     monkeypatch.setattr(server_main, "report_e2e_boot_phase", fake_boot_phase)

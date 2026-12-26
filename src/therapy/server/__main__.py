@@ -63,7 +63,7 @@ def main() -> int:
     # them by anything else has already been wrong once.
     uds = os.environ.get("THERAPY_UDS", "").strip()
     host = os.environ.get("THERAPY_HOST", "0.0.0.0")
-    port = int(os.environ.get("THERAPY_PORT", "8000"))
+    port = 0 if uds else int(os.environ.get("THERAPY_PORT", "8000"))
     emit_event(
         "app.starting",
         severity=logging.INFO,

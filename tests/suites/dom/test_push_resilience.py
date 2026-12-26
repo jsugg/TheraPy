@@ -617,11 +617,88 @@ def test_push_test_sends_for_current_device_confirms_on_tap_and_fits_phone_width
     expect(status).to_have_attribute("data-tone", "ok")
 
 
+@pytest.mark.parametrize("post_delivery_permission", ["default", "granted"])
 def test_push_test_detects_os_block_when_delivery_revokes_permission(
+    device: AppHarness, post_delivery_permission: str
+) -> None:
+    """When delivery drops the browser subscription (with permission reset to
+    default or still transiently granted), the self-test repaints out of On
+    without auto-healing back to On and explains App info settings.
+    """
+    sub_id = hashlib.sha256(ENDPOINT.encode()).hexdigest()
+    device.api["/api/push/test"] = {"sent": True, "subscription_id": sub_id}
+    _install_push_stub(device, permission="granted", subscribed=True, push_wanted="1")
+    open_check_ins(device)
+    page = device.page
+
+    expect(page.locator("#push-state")).to_have_text("On", timeout=3000)
+    page.evaluate("() => { pushResilience.writes = []; }")
+    page.locator("#push-test").click()
+    expect(page.locator("#push-test-status")).to_be_visible(timeout=2000)
+
+    # Simulate OS-level block detected upon delivery: browser unsubscribes and
+    # permission either resets to default or transiently stays granted.
+    page.evaluate(
+        """(perm) => {
+            pushResilience.permission = perm;
+            pushResilience.subscribed = false;
+            navigator.serviceWorker.dispatchEvent(
+                new MessageEvent("message", { data: { type: "push_test_received" } })
+            );
+        }""",
+        post_delivery_permission,
+    )
+    expect(page.locator("#push-state")).to_have_text("Off", timeout=3000)
+    expect(page.locator("#push-subscribe")).to_be_enabled()
+    expect(page.locator("#push-test")).to_be_hidden()
+    expect(page.locator("#push-test-status")).to_be_visible()
+    expect(page.locator("#push-test-status")).to_have_attribute("data-tone", "warn")
+    expect(page.locator("#push-test-status")).to_contain_text("App info")
+    assert page.evaluate("() => [pushResilience.attempts, pushResilience.writes]") == [
+        0,
+        ["POST /api/push/test"],
+    ]
+
+
+@pytest.mark.parametrize(("status_code", "expected_fragment"), [(410, "expired"), (502, "try again")])
+def test_push_test_reports_expired_and_transient_errors_honestly(
+    device: AppHarness, status_code: int, expected_fragment: str
+) -> None:
+    """410 unsubscribes the dead browser subscription without resurrecting it in
+    the server DB and transitions cleanly to Off; 502 keeps On and allows retry.
+    """
+    device.break_endpoint("/api/push/test", status=status_code)
+    _install_push_stub(device, permission="granted", subscribed=True, push_wanted="1")
+    open_check_ins(device)
+    page = device.page
+
+    expect(page.locator("#push-state")).to_have_text("On", timeout=3000)
+    page.evaluate("() => { pushResilience.writes = []; }")
+    page.locator("#push-test").click()
+    status = page.locator("#push-test-status")
+    expect(status).to_be_visible(timeout=2000)
+    expect(status).to_have_attribute("data-tone", "warn")
+    expect(status).to_contain_text(expected_fragment)
+    if status_code == 502:
+        expect(page.locator("#push-state")).to_have_text("On")
+        expect(page.locator("#push-test")).to_be_enabled()
+        assert page.evaluate("() => [pushResilience.unsubscribes, pushResilience.writes]") == [
+            0,
+            ["POST /api/push/test"],
+        ]
+    else:
+        expect(page.locator("#push-state")).to_have_text("Off", timeout=3000)
+        expect(page.locator("#push-subscribe")).to_be_enabled()
+        assert page.evaluate(
+            "() => [pushResilience.unsubscribes, pushResilience.attempts, pushResilience.subscribed, pushResilience.writes]"
+        ) == [1, 0, False, ["POST /api/push/test"]]
+
+
+def test_push_test_confirmation_reveals_check_ins_when_user_left_tab(
     device: AppHarness,
 ) -> None:
-    """When Android drops a WebAPK notification and resets origin permission on
-    delivery, the self-test repaints out of On and explains App info settings.
+    """If the user leaves Check-ins while waiting for the test notification,
+    tapping it opens Check-ins so the Confirmed status is actually visible.
     """
     sub_id = hashlib.sha256(ENDPOINT.encode()).hexdigest()
     device.api["/api/push/test"] = {"sent": True, "subscription_id": sub_id}
@@ -633,43 +710,25 @@ def test_push_test_detects_os_block_when_delivery_revokes_permission(
     page.locator("#push-test").click()
     expect(page.locator("#push-test-status")).to_be_visible(timeout=2000)
 
-    # Simulate OS-level block detected upon delivery: permission resets to default
-    # and the browser unsubscribes.
-    page.evaluate(
-        """() => {
-            pushResilience.permission = "default";
-            pushResilience.subscribed = false;
+    # User switches back to Memories tab before tapping the OS notification.
+    page.evaluate("() => window.MemorySurface.select('memories', { focus: false })")
+    expect(page.locator('[data-memory-panel="outreach"]')).to_be_hidden()
+
+    acked = page.evaluate(
+        """() => new Promise(resolve => {
+            const { port1, port2 } = new MessageChannel();
+            port1.onmessage = (e) => resolve(e.data);
+            setTimeout(() => resolve(false), 1000);
             navigator.serviceWorker.dispatchEvent(
-                new MessageEvent("message", { data: { type: "push_test_received" } })
+                new MessageEvent("message", {
+                    data: { type: "push_test_confirmed", hash: "#check-ins" },
+                    ports: [port2],
+                })
             );
-        }"""
+        })"""
     )
-    expect(page.locator("#push-state")).to_have_text("Off", timeout=3000)
-    expect(page.locator("#push-test")).to_be_hidden()
+    assert acked is True
+    expect(page.locator('[data-memory-panel="outreach"]')).to_be_visible(timeout=2000)
     expect(page.locator("#push-test-status")).to_be_visible()
-    expect(page.locator("#push-test-status")).to_have_attribute("data-tone", "warn")
-    expect(page.locator("#push-test-status")).to_contain_text("App info")
-
-
-@pytest.mark.parametrize(("status_code", "expected_fragment"), [(410, "expired"), (502, "try again")])
-def test_push_test_reports_expired_and_transient_errors_honestly(
-    device: AppHarness, status_code: int, expected_fragment: str
-) -> None:
-    """410 reports expiry and refreshes state; 502 reports failure and allows retry."""
-    device.break_endpoint("/api/push/test", status=status_code)
-    _install_push_stub(device, permission="granted", subscribed=True, push_wanted="1")
-    open_check_ins(device)
-    page = device.page
-
-    expect(page.locator("#push-state")).to_have_text("On", timeout=3000)
-    if status_code == 410:
-        page.evaluate("() => { pushResilience.subscribed = false; pushResilience.permission = 'default'; }")
-    page.locator("#push-test").click()
-    status = page.locator("#push-test-status")
-    expect(status).to_be_visible(timeout=2000)
-    expect(status).to_have_attribute("data-tone", "warn")
-    expect(status).to_contain_text(expected_fragment)
-    if status_code == 502:
-        expect(page.locator("#push-test")).to_be_enabled()
-    else:
-        expect(page.locator("#push-state")).to_have_text("Off", timeout=3000)
+    expect(page.locator("#push-test-status")).to_contain_text("working on this device")
+    expect(page.locator("#push-test-status")).to_have_attribute("data-tone", "ok")
