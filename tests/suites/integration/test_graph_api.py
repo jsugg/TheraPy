@@ -487,11 +487,17 @@ def test_boundary_preview_api_stale_count_409_and_needs_revalidation_confirm_api
     assert dup.status_code == 200, dup.text
     assert dup.json()["created"] is False
 
-    # Expire thread_id -> needs_revalidation -> confirm via API restores confirmed!
-    assert model.revalidate_stale(datetime.now(UTC) + timedelta(days=30)) >= 1
+    # Expire thread_id -> needs_revalidation -> confirm via API restores confirmed,
+    # and rejecting a second expired thread transitions it cleanly to rejected.
+    discard_thread_id = model.add_user_statement("thread", "Old temporary sprint.")
+    assert discard_thread_id is not None
+    assert model.revalidate_stale(datetime.now(UTC) + timedelta(days=30)) >= 2
     reconfirmed = client.post(f"/api/graph/nodes/{thread_id}/confirm")
     assert reconfirmed.status_code == 200, reconfirmed.text
     assert reconfirmed.json()["node"]["status"] == "confirmed"
+    rejected_due = client.post(f"/api/graph/nodes/{discard_thread_id}/reject")
+    assert rejected_due.status_code == 200, rejected_due.text
+    assert rejected_due.json()["node"]["status"] == "rejected"
 
 
 @pytest.mark.parametrize(
