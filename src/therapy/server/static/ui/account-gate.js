@@ -258,6 +258,14 @@
   const OFFER_LATER_MS = 30 * 24 * 3600 * 1000;
   const HEARTBEAT_MS = 60 * 1000;
   const USE_REPORT_MS = 30 * 1000;
+  const RESUME_TIMEOUT_MS = 3500;
+  const RESUME_RETRY_TIMEOUT_MS = 4500;
+  const ME_TIMEOUT_MS = 5000;
+  const ME_RETRY_TIMEOUT_MS = 4000;
+  const LOCK_TIMEOUT_MS = 3500;
+  const LOCK_RETRY_TIMEOUT_MS = 3500;
+  const HEARTBEAT_TIMEOUT_MS = 8000;
+  const ONBOARDING_PRE_DIALOG_TIMEOUT_MS = 8000;
   const MY_DATA = ["data-export", "data-restore", "data-delete", "account-delete"];
   const TAB = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, "0")).join("");
   const tabs = "BroadcastChannel" in window ? new BroadcastChannel("therapy-lock") : null;
@@ -273,6 +281,13 @@
   let lockEpoch = 0;
   let lockedElsewhere = false;
   let accountTransition = null;
+  let returningReport = null;
+  let activeCheck = null;
+
+  function cancelReturningReport() {
+    returningReport?.abort();
+    returningReport = null;
+  }
   // The PIN or a sign-in opened the app just now: the moment to offer this device its own unlock.
   let proved = false;
   try {
@@ -328,14 +343,84 @@
     const { signal } = controller;
     const epoch = lockEpoch;
     const valid = () => !signal.aborted && lockEpoch === epoch && state && !state.locked;
+    const hasInteractiveDialog = () => Boolean(
+      document.querySelector("dialog[data-therapy-onboarding][open], #crisis-resources:modal"),
+    );
     const operation = { controller, promise: null };
     onboardingActive = operation;
     operation.promise = (async () => {
       const crisis = document.querySelector("#crisis-resources:modal");
       if (crisis) await waitForDialog(crisis, signal);
-      for (const step of onboardingSteps) {
-        if (!valid()) return false;
-        await step({ state, signal });
+      let timer = null;
+      let observer = null;
+      let rejectTimeout = null;
+      const clearTimer = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      };
+      const syncTimer = () => {
+        if (!valid() || hasInteractiveDialog()) {
+          clearTimer();
+          return;
+        }
+        if (timer === null && rejectTimeout) {
+          timer = setTimeout(() => {
+            timer = null;
+            if (!valid() || hasInteractiveDialog()) return;
+            const error = new DOMException("Onboarding timed out", "TimeoutError");
+            rejectTimeout?.(error);
+            controller.abort(error);
+          }, ONBOARDING_PRE_DIALOG_TIMEOUT_MS);
+        }
+      };
+      const onAbort = () => clearTimer();
+      signal.addEventListener("abort", onAbort, { once: true });
+      const root = document.body || document.documentElement;
+      if (root) {
+        observer = new MutationObserver(syncTimer);
+        observer.observe(root, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ["open"],
+        });
+      }
+      try {
+        for (const step of onboardingSteps) {
+          if (!valid()) return false;
+          let timedOutError = null;
+          const stepDone = Promise.resolve().then(() => step({ state, signal }));
+          // Keep the abandoned promise from surfacing an unhandled rejection if the timeout wins.
+          stepDone.catch(() => {});
+          let onCancel = null;
+          const race = new Promise((resolve, reject) => {
+            rejectTimeout = (error) => {
+              timedOutError = error;
+              reject(error);
+            };
+            onCancel = () => {
+              if (timedOutError) reject(timedOutError);
+              else resolve(undefined);
+            };
+            signal.addEventListener("abort", onCancel, { once: true });
+          });
+          syncTimer();
+          try {
+            await Promise.race([stepDone, race]);
+          } finally {
+            rejectTimeout = null;
+            clearTimer();
+            if (onCancel) signal.removeEventListener("abort", onCancel);
+          }
+          if (timedOutError) throw timedOutError;
+          if (!valid()) return false;
+        }
+      } finally {
+        clearTimer();
+        observer?.disconnect();
+        signal.removeEventListener("abort", onAbort);
       }
       while (valid()) {
         const modal = document.querySelector("dialog[data-therapy-onboarding]:modal");
@@ -360,20 +445,70 @@
     resolveStartup?.(false);
     accountTransition = "leaving";
     lockEpoch += 1;
+    cancelReturningReport();
+    activeCheck?.abort();
     setAccount(undefined);
     cover();
     cancelOnboarding();
     location.replace(signInUrl());
   }
 
-  function api(method, path, body, extra) {
-    return fetch(path, Object.assign({
+  function fetchAttempt(method, path, body, { keepalive, signal, timeoutMs } = {}) {
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    }
+    const controller = timeoutMs || signal ? new AbortController() : null;
+    let timedOut = false;
+    let timer = null;
+    const onAbort = controller && signal
+      ? () => controller.abort(signal.reason ?? new DOMException("Aborted", "AbortError"))
+      : null;
+    if (onAbort) signal.addEventListener("abort", onAbort, { once: true });
+    if (controller && timeoutMs) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort(new DOMException("Request timed out", "TimeoutError"));
+      }, timeoutMs);
+    }
+    const init = {
       method,
       credentials: "same-origin",
       cache: "no-store",
       headers: body === undefined ? {} : { "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
-    }, extra || {}));
+    };
+    if (keepalive) init.keepalive = true;
+    if (controller) init.signal = controller.signal;
+    return fetch(path, init).finally(() => {
+      if (timer !== null) clearTimeout(timer);
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+    }).catch((error) => {
+      if (timedOut && !signal?.aborted) {
+        throw new DOMException("Request timed out", "TimeoutError");
+      }
+      throw error;
+    });
+  }
+
+  async function api(method, path, body, extra) {
+    const { timeouts, signal, keepalive } = extra || {};
+    if (!timeouts || timeouts.length === 0) {
+      return fetchAttempt(method, path, body, { keepalive, signal });
+    }
+    let lastError;
+    for (let i = 0; i < timeouts.length; i += 1) {
+      if (signal?.aborted) {
+        throw signal.reason ?? new DOMException("Aborted", "AbortError");
+      }
+      try {
+        // HTTP responses (401/403/404/423/5xx) pass straight through without retry.
+        return await fetchAttempt(method, path, body, { keepalive, signal, timeoutMs: timeouts[i] });
+      } catch (error) {
+        lastError = error;
+        if (signal?.aborted || i + 1 >= timeouts.length) throw error;
+      }
+    }
+    throw lastError;
   }
 
   // Each device keeps the id of its own registration, or OFF once its owner said no to one.
@@ -636,6 +771,7 @@
     resolveStartup?.(false);
     stopHeartbeat();
     cover();
+    finishLaunch();
     if (document.getElementById("therapy-unreachable")) return;
     cancelOnboarding();
     openSheet("therapy-unreachable", t("unreachable"), withCrisisButton([
@@ -650,7 +786,7 @@
     showLock();
     if (tabs) tabs.postMessage("locked");
     try {
-      const response = await api("POST", "/api/auth/lock");
+      const response = await api("POST", "/api/auth/lock", undefined, { timeouts: [LOCK_TIMEOUT_MS] });
       if (response.status === 401) signIn();
     } catch (_) {
       /* offline: this tab is locked; the server locks on its own clock */
@@ -867,7 +1003,7 @@
   gate.confirmRecentUnlock = async (proceed) => {
     const epoch = lockEpoch;
     try {
-      const response = await api("GET", "/api/auth/me");
+      const response = await api("GET", "/api/auth/me", undefined, { timeouts: [ME_TIMEOUT_MS] });
       if (response.status === 401) return signIn();
       if (!response.ok) return;
       const verified = await response.json();
@@ -1112,17 +1248,30 @@
   async function report(visible, returning) {
     if (!hasLock()) return;
     if (!visible) {
+      cancelReturningReport();
       stopHeartbeat();
       if (pendingDiscard) closeSheet();
       cover();
       api("POST", "/api/auth/presence", { visible: false, tab: TAB }, { keepalive: true }).catch(() => {});
       return;
     }
+    let controller = null;
+    if (returning) {
+      cancelReturningReport();
+      controller = new AbortController();
+      returningReport = controller;
+    }
     // A resumed app reuses its document, including the finished splash.
+    let startedGlow = false;
     const glow = returning && setTimeout(() => {
-      if (document.visibilityState === "visible" && document.documentElement.classList.contains(COVERED)
-          && !sheet?.matches(":modal") && !onboardingActive) {
-        document.querySelector(".launch[data-launch=ready]")?.setAttribute("data-launch", "pending");
+      if (returningReport === controller && !controller.signal.aborted &&
+          document.visibilityState === "visible" && document.documentElement.classList.contains(COVERED) &&
+          !sheet?.matches(":modal") && !onboardingActive) {
+        const launch = document.querySelector(".launch[data-launch=ready]");
+        if (launch) {
+          launch.setAttribute("data-launch", "pending");
+          startedGlow = true;
+        }
       }
     }, 250);
     const active = usedSince;
@@ -1130,10 +1279,19 @@
     if (active) lastUseReport = Date.now();
     const epoch = lockEpoch;
     try {
-      const response = await api("POST", "/api/auth/presence", { visible: true, tab: TAB, active });
+      const response = await api(
+        "POST",
+        "/api/auth/presence",
+        { visible: true, tab: TAB, active },
+        returning
+          ? { timeouts: [RESUME_TIMEOUT_MS, RESUME_RETRY_TIMEOUT_MS], signal: controller.signal }
+          : { timeouts: [HEARTBEAT_TIMEOUT_MS] },
+      );
+      if (controller?.signal.aborted || accountTransition) return;
       if (response.status === 401) return signIn();
       if (response.ok) {
         const body = await response.json();
+        if (controller?.signal.aborted || accountTransition) return;
         // An answer to a request sent before a Lock press must not reopen the app.
         if (epoch === lockEpoch) await apply(body);
         return;
@@ -1142,8 +1300,15 @@
       /* offline: the server locks on its own clock */
     } finally {
       if (glow) clearTimeout(glow);
+      if (controller && returningReport === controller) returningReport = null;
+      if (startedGlow && controller?.signal.aborted && document.visibilityState !== "visible") {
+        finishLaunch();
+      }
     }
-    if (returning) showUnreachable();
+    if (returning && !controller.signal.aborted && !accountTransition &&
+        epoch === lockEpoch && document.visibilityState === "visible") {
+      showUnreachable();
+    }
   }
 
   function startHeartbeat() {
@@ -1181,7 +1346,7 @@
   // Another window of this browser set a lock up or took one away.
   async function refresh() {
     const epoch = lockEpoch;
-    const response = await api("GET", "/api/auth/me").catch(() => null);
+    const response = await api("GET", "/api/auth/me", undefined, { timeouts: [HEARTBEAT_TIMEOUT_MS] }).catch(() => null);
     if (!response?.ok) return;
     const body = await response.json();
     if (state && epoch === lockEpoch) await apply(body);
@@ -1203,60 +1368,77 @@
   }
 
   async function check() {
+    cancelReturningReport();
+    activeCheck?.abort();
+    const controller = new AbortController();
+    const { signal } = controller;
+    activeCheck = controller;
     showChecking();
     const epoch = lockEpoch;
     let response = null;
     let body = null;
     try {
-      response = await api("GET", "/api/auth/me");
-      if (response.ok) body = await response.json();
-    } catch (_) {
-      response = null;
-    }
-    await domReady();
-    if (accountTransition || epoch !== lockEpoch) return;
-    if (response && response.status === 401) return signIn();
-    // A server without the account routes runs with accounts off: today's app.
-    if (response && (response.status === 404 || (body && body.mode === "legacy"))) {
-      if (!confirmAccount(null)) return;
-      allowPrivateRequests();
-      closeSheet();
-      return uncover();
-    }
-    if (!body || body.mode !== "required" || !body.signed_in) return showUnreachable();
-    // A new installed window must not inherit the previous window's grace period. A sign-in made in
-    // this window has just proved more, and may be the only way in on this device.
-    if (installedLaunch && !sameWindow && !freshSignIn && hasLock(body) && !body.locked) {
       try {
-        const locked = await api("POST", "/api/auth/lock");
-        if (locked.status === 401) return signIn();
-        if (!locked.ok || (await locked.json()).locked !== true) return showUnreachable();
-      } catch {
-        return showUnreachable();
+        response = await api("GET", "/api/auth/me", undefined, {
+          timeouts: [ME_TIMEOUT_MS, ME_RETRY_TIMEOUT_MS],
+          signal,
+        });
+        if (response.ok) body = await response.json();
+      } catch (_) {
+        response = null;
       }
-      if (accountTransition || epoch !== lockEpoch) return;
-      body.locked = true;
-      tabs?.postMessage("locked");
-    }
-    if (typeof body.owner_generation === "string") gate.ownerGeneration = body.owner_generation;
-    if (typeof body.account_id === "string" && body.account_id && !confirmAccount(body.account_id)) return;
-    if (installedLaunch) {
-      if (!body.locked) allowPrivateRequests();
-      // The PIN shows as soon as it can: the glow never holds it back.
       await domReady();
-      if (accountTransition || epoch !== lockEpoch) return;
+      if (signal.aborted || accountTransition || epoch !== lockEpoch) return;
+      if (response && response.status === 401) return signIn();
+      // A server without the account routes runs with accounts off: today's app.
+      if (response && (response.status === 404 || (body && body.mode === "legacy"))) {
+        if (!confirmAccount(null)) return;
+        allowPrivateRequests();
+        closeSheet();
+        return uncover();
+      }
+      if (!body || body.mode !== "required" || !body.signed_in) return showUnreachable();
+      // A new installed window must not inherit the previous window's grace period. A sign-in made in
+      // this window has just proved more, and may be the only way in on this device.
+      if (installedLaunch && !sameWindow && !freshSignIn && hasLock(body) && !body.locked) {
+        try {
+          const locked = await api("POST", "/api/auth/lock", undefined, {
+            timeouts: [LOCK_TIMEOUT_MS, LOCK_RETRY_TIMEOUT_MS],
+            signal,
+          });
+          if (signal.aborted || accountTransition || epoch !== lockEpoch) return;
+          if (locked.status === 401) return signIn();
+          if (!locked.ok || (await locked.json()).locked !== true) return showUnreachable();
+        } catch {
+          if (signal.aborted || accountTransition || epoch !== lockEpoch) return;
+          return showUnreachable();
+        }
+        if (signal.aborted || accountTransition || epoch !== lockEpoch) return;
+        body.locked = true;
+        tabs?.postMessage("locked");
+      }
+      if (typeof body.owner_generation === "string") gate.ownerGeneration = body.owner_generation;
+      if (typeof body.account_id === "string" && body.account_id && !confirmAccount(body.account_id)) return;
+      if (installedLaunch) {
+        if (!body.locked) allowPrivateRequests();
+        // The PIN shows as soon as it can: the glow never holds it back.
+        await domReady();
+        if (signal.aborted || accountTransition || epoch !== lockEpoch) return;
+      }
+      if (lockedElsewhere) body.locked = true;
+      gate.signedIn = true;
+      gate.owner = body.owner === true;
+      if (gate.owner) {
+        const tools = document.createElement("script");
+        const version = document.querySelector('meta[name="therapy-shell-version"]')?.content;
+        const digest = /^(?:therapy-shell-)?([a-f0-9]{64})$/.exec(version || "")?.[1];
+        tools.src = digest ? `/_shell/${digest}/ui/owner-accounts.js` : "/ui/owner-accounts.js";
+        document.head.append(tools);
+      }
+      await apply(body);
+    } finally {
+      if (activeCheck === controller) activeCheck = null;
     }
-    if (lockedElsewhere) body.locked = true;
-    gate.signedIn = true;
-    gate.owner = body.owner === true;
-    if (gate.owner) {
-      const tools = document.createElement("script");
-      const version = document.querySelector('meta[name="therapy-shell-version"]')?.content;
-      const digest = /^(?:therapy-shell-)?([a-f0-9]{64})$/.exec(version || "")?.[1];
-      tools.src = digest ? `/_shell/${digest}/ui/owner-accounts.js` : "/ui/owner-accounts.js";
-      document.head.append(tools);
-    }
-    await apply(body);
   }
 
   // Rejects when the server did not sign out, so the caller can say so and the user stays.
@@ -1268,6 +1450,8 @@
     if (pending && !await askToDiscard()) return false;
     if (accountTransition || gate.accountId !== accountId || state?.locked) return false;
     lockEpoch += 1;
+    cancelReturningReport();
+    activeCheck?.abort();
     accountTransition = "signing-out";
     setAccount(undefined);
     try {
