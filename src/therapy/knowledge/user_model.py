@@ -5505,11 +5505,7 @@ class UserModel:
         allowed_from = (
             {"proposed"}
             if require_proposed
-            else (
-                {"proposed", "needs_revalidation"}
-                if target == "confirmed"
-                else {"proposed"}
-            )
+            else {"proposed", "needs_revalidation"}
         )
         if observation_statement is not None:
             if require_proposed or row is None or row["statement"] != observation_statement:
@@ -5550,7 +5546,7 @@ class UserModel:
             )
         else:
             connection.execute(
-                f"UPDATE {table} SET status = ?, last_seen = ? WHERE id = ?",
+                f"UPDATE {table} SET status = ?, last_seen = ?, revalidation_due_at = NULL WHERE id = ?",
                 (target, now, claim_id),
             )
         event_id = self._record_event(

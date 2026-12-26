@@ -8966,12 +8966,8 @@ function renderClaim(claim, kind, nodeNames) {
       memoryAction("confirm", async () => {
         if (await MemorySurface.approve(claim)) deferClaimMutation(kind, claim, "confirm");
       }, "confirm"),
+      memoryAction("reject", () => deferClaimMutation(kind, claim, "reject")),
     );
-    if (claim.status === "proposed") {
-      actions.append(
-        memoryAction("reject", () => deferClaimMutation(kind, claim, "reject")),
-      );
-    }
     item.append(actions);
   }
   item.append(detail);
@@ -9558,8 +9554,7 @@ async function loadProactivity() {
 // user needs scale and urgency, not a repeated explanation of the feature.
 function renderMemoryStat(payload, rebuildQueue = true) {
   const claims = (payload.nodes || []).length + (payload.edges || []).length;
-  const toReview = [...(payload.nodes || []), ...(payload.edges || [])]
-    .filter((claim) => claim.status === "proposed").length;
+  const toReview = proposedClaims(payload).length;
   const parts = [MemorySurface.counts(payload, $("graph-type").value || $("graph-status").value)];
   if (toReview) parts.push(I18n.plural("toReview", toReview));
   setText("model-subtitle", parts.join(" · "));
@@ -9583,7 +9578,7 @@ function proposedClaims(payload) {
   return [
     ...(payload.nodes || []).map((claim) => [claim, "node"]),
     ...(payload.edges || []).map((claim) => [claim, "edge"]),
-  ].filter(([claim]) => claim.status === "proposed");
+  ].filter(([claim]) => claim.status === "proposed" || claim.status === "needs_revalidation");
 }
 
 // Confirm/Reject inline: `renderClaim` already grows those two buttons for a

@@ -540,7 +540,7 @@ def test_never_store_boundary_previews_and_confirms_without_fake_undo_at_mobile_
 def test_needs_revalidation_claim_card_exposes_confirm_action(
     app: AppHarness,
 ) -> None:
-    """Finding #16: due memories expose Confirm (and not Reject) on their card."""
+    """Due memories expose both Confirm and Reject actions on their card."""
     app.api["/api/graph"] = {
         "nodes": [
             {
@@ -568,6 +568,9 @@ def test_needs_revalidation_claim_card_exposes_confirm_action(
     app.api["/api/graph/nodes/7/confirm"] = {
         "node": {"id": 7, "status": "confirmed"}
     }
+    app.api["/api/graph/nodes/7/reject"] = {
+        "node": {"id": 7, "status": "rejected"}
+    }
 
     app.page.evaluate("() => setWorkspaceVisible(true)")
     app.page.evaluate("() => window.MemorySurface.select('memories')")
@@ -576,7 +579,8 @@ def test_needs_revalidation_claim_card_exposes_confirm_action(
     confirm_btns = card.locator("button.confirm")
     assert confirm_btns.count() == 1
     assert confirm_btns.first.is_visible()
-    assert card.locator(".claim-decide button").count() == 1
+    assert card.locator(".claim-decide button").count() == 2
+    assert card.locator(".claim-decide button:not(.confirm)").first.is_visible()
 
 
 def test_never_store_preview_names_uploaded_original_documents_at_320px(

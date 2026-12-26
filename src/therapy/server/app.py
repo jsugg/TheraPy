@@ -4396,14 +4396,15 @@ def confirm_node(node_id: int, body: GraphVersion | None = None) -> dict[str, ob
 
 @app.post("/api/graph/nodes/{node_id}/reject", dependencies=[Depends(_memory_account)])
 def reject_node(node_id: int, body: GraphVersion | None = None) -> dict[str, object]:
-    """Durably reject one proposed node at its evidence snapshot."""
+    """Durably reject one proposed or revalidation-due node at its evidence snapshot."""
     model = _model()
     node = model.get_node(node_id)
     if node is None:
         raise HTTPException(status_code=404, detail="Node not found")
-    if node["status"] != "proposed":
+    if node["status"] not in {"proposed", "needs_revalidation"}:
         raise HTTPException(
-            status_code=409, detail="Only proposed nodes can be rejected"
+            status_code=409,
+            detail="Only proposed or revalidation-due nodes can be rejected",
         )
     if not _insights().resolve_claim(
         "node", node_id, "rejected", expected=body.version if body else None,
@@ -4460,14 +4461,15 @@ def confirm_edge(edge_id: int, body: GraphVersion | None = None) -> dict[str, ob
 
 @app.post("/api/graph/edges/{edge_id}/reject", dependencies=[Depends(_memory_account)])
 def reject_edge(edge_id: int, body: GraphVersion | None = None) -> dict[str, object]:
-    """Durably reject one proposed edge at its evidence snapshot."""
+    """Durably reject one proposed or revalidation-due edge at its evidence snapshot."""
     model = _model()
     edge = model.get_edge(edge_id)
     if edge is None:
         raise HTTPException(status_code=404, detail="Edge not found")
-    if edge["status"] != "proposed":
+    if edge["status"] not in {"proposed", "needs_revalidation"}:
         raise HTTPException(
-            status_code=409, detail="Only proposed edges can be rejected"
+            status_code=409,
+            detail="Only proposed or revalidation-due edges can be rejected",
         )
     if not _insights().resolve_claim(
         "edge", edge_id, "rejected", expected=body.version if body else None,
