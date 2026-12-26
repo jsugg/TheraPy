@@ -107,6 +107,19 @@ def check_in_payload(job_id: str) -> str:
     )
 
 
+def push_test_payload() -> str:
+    """A content-free test push to confirm notifications arrive on one device.
+
+    Keeps type ``reflection_available`` so older service workers still display a
+    notification instead of dropping an unknown type.
+    """
+    return _content_free(
+        type="reflection_available",
+        channel="push_test",
+        url="/#check-ins",
+    )
+
+
 def answer_payload(session_id: str) -> str:
     """A content-free push that an answer is waiting, and which one holds it.
 
@@ -1383,6 +1396,48 @@ class ProactivityService:
             )
             _record_active_subscriptions(len(self._subscriptions()))
         return deactivated
+
+    def send_test_push(
+        self, subscription_id: str
+    ) -> Literal["sent", "not_found", "expired"]:
+        """Send one high-urgency content-free test push to one active subscription.
+
+        Prunes the subscription and returns ``"expired"`` when the push service
+        rejects it with 404 or 410. Re-raises transient delivery failures so the
+        caller can report 502 without deactivating a healthy subscription.
+        """
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT endpoint, p256dh, auth
+                FROM push_subscriptions
+                WHERE id = ? AND active = 1
+                """,
+                (subscription_id,),
+            ).fetchone()
+        if row is None:
+            return "not_found"
+        subscription: dict[str, object] = {
+            "endpoint": row["endpoint"],
+            "keys": {"p256dh": row["p256dh"], "auth": row["auth"]},
+        }
+        try:
+            self.push_sender(
+                subscription,
+                push_test_payload(),
+                urgency="high",
+                ttl=120,
+            )
+        except Exception as exc:
+            response = getattr(exc, "response", None)
+            if response is not None and getattr(response, "status_code", None) in {
+                404,
+                410,
+            }:
+                self.unsubscribe(subscription_id)
+                return "expired"
+            raise
+        return "sent"
 
     def notify_answer_ready(self, session_id: str) -> int:
         """Tell the owner an answer they are not present for is now waiting.

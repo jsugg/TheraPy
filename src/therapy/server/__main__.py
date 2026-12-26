@@ -61,15 +61,16 @@ def main() -> int:
     # names only a port, and several servers of this repository run at the same
     # time: the container's, and one per test that wants its own. Correlating
     # them by anything else has already been wrong once.
+    uds = os.environ.get("THERAPY_UDS", "").strip()
     host = os.environ.get("THERAPY_HOST", "0.0.0.0")
-    port = int(os.environ.get("THERAPY_PORT", "8000"))
+    port = 0 if uds else int(os.environ.get("THERAPY_PORT", "8000"))
     emit_event(
         "app.starting",
         severity=logging.INFO,
         component="server",
         operation="bootstrap",
         outcome="success" if otel_on or not config.otel_enabled else "error",
-        listening_on=f"{host}:{port}",
+        listening_on=uds if uds else f"{host}:{port}",
     )
 
     report_e2e_boot_phase("app imports")
@@ -79,15 +80,26 @@ def main() -> int:
     from therapy.voice.stream_ingest import WS_MAX_SIZE
 
     try:
-        uvicorn.run(
-            "therapy.server.app:app",
-            host=host,
-            port=port,
-            proxy_headers=False,
-            access_log=False,
-            ws_max_size=WS_MAX_SIZE,
-            log_config=None,
-        )
+        if uds:
+            uvicorn.run(
+                "therapy.server.app:app",
+                uds=uds,
+                proxy_headers=False,
+                access_log=False,
+                server_header=False,
+                ws_max_size=WS_MAX_SIZE,
+                log_config=None,
+            )
+        else:
+            uvicorn.run(
+                "therapy.server.app:app",
+                host=host,
+                port=port,
+                proxy_headers=False,
+                access_log=False,
+                ws_max_size=WS_MAX_SIZE,
+                log_config=None,
+            )
     finally:
         # Torn down by whoever built it. The app's lifespan cannot: it is not
         # always the process, and flushing providers it does not own cancels

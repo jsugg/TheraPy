@@ -201,6 +201,12 @@ class PushSubscriptionRequest(APIRequest):
         return value
 
 
+class PushTestRequest(APIRequest):
+    """Target one active browser subscription by its SHA-256 endpoint id."""
+
+    subscription_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class ProactivityChannelPatch(APIRequest):
     """Owner-controlled channel settings."""
 

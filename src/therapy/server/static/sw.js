@@ -452,16 +452,19 @@ const NOTIFICATION_TEXT = {
     answer: "Your answer is ready.",
     check_in: "Just checking in to see how you are.",
     reflection: "A reflection is available whenever you want it.",
+    test: "Notifications are working on this device.",
   },
   es: {
     answer: "Tu respuesta está lista.",
     check_in: "Paso a ver cómo estás.",
     reflection: "Tienes una reflexión para ver cuando quieras.",
+    test: "Las notificaciones funcionan en este dispositivo.",
   },
   pt: {
     answer: "Sua resposta está pronta.",
     check_in: "Passando para saber como você está.",
     reflection: "Há uma reflexão para você ver quando quiser.",
+    test: "As notificações estão funcionando neste dispositivo.",
   },
 };
 
@@ -495,18 +498,28 @@ self.addEventListener("push", (event) => {
   const isAnswer = payload.type === "answer_available";
   // Same reason for a check-in: today's must alert even over yesterday's.
   const isCheckIn = payload.channel === "check_in";
+  const isPushTest = payload.channel === "push_test";
   waitUntilWithTelemetry(event, (async () => {
     await postTelemetry({ name: "push_lifecycle", outcome: "received" })
       .catch(() => {});
     await self.registration.showNotification(title, {
-      body: await notificationText(isAnswer ? "answer" : isCheckIn ? "check_in" : "reflection"),
+      body: await notificationText(
+        isAnswer ? "answer" : isPushTest ? "test" : isCheckIn ? "check_in" : "reflection",
+      ),
       icon: "/icon-192.png",
       badge: "/notification-badge.png",
-      data: { url: payload.url || "/#model", job_id: payload.job_id },
+      data: { url: payload.url || "/#model", job_id: payload.job_id, push_test: isPushTest },
       tag: isAnswer ? "therapy-answer-available"
+        : isPushTest ? "therapy-push-test"
         : isCheckIn ? "therapy-check-in" : "therapy-reflection-available",
-      renotify: isAnswer || isCheckIn,
+      renotify: isAnswer || isCheckIn || isPushTest,
     });
+    if (isPushTest) {
+      const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+      for (const client of clients) {
+        client.postMessage({ type: "push_test_received" });
+      }
+    }
     await postTelemetry({ name: "push_lifecycle", outcome: "shown" })
       .catch(() => {});
   })());
@@ -536,6 +549,7 @@ self.addEventListener("notificationclick", (event) => {
     self.location.origin,
   );
   const jobId = event.notification.data?.job_id;
+  const isPushTest = event.notification.data?.push_test === true;
   waitUntilWithTelemetry(event, (async () => {
     await postTelemetry({ name: "push_lifecycle", outcome: "clicked" })
       .catch(() => {});
@@ -552,6 +566,9 @@ self.addEventListener("notificationclick", (event) => {
     for (const client of clients) {
       const current = new URL(client.url);
       if (current.origin !== self.location.origin || !("focus" in client)) continue;
+      if (isPushTest && await openHashInWindow(client, "push_test_confirmed", target.hash)) {
+        return client.focus();
+      }
       // A WindowClient can still report its URL from before a hash change.
       const extensionHash = event.notification.data?.hash;
       if (current.pathname === "/" && extensionHash === target.hash
