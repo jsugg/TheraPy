@@ -3606,16 +3606,23 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
   text-align: center;
 }
 
-.push-actions { display: flex; align-items: center; justify-content: space-between; gap: .75rem; min-width: 0; }
+.push-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem .75rem; min-width: 0; }
 .push-actions #push-subscribe { flex: 1 1 auto; min-width: 0; }
+.workspace-card .push-panel[data-state="on"] .push-actions #push-subscribe { flex: 1 1 100%; }
+.workspace-card .push-panel #push-test,
 .workspace-card .push-panel #push-unsubscribe {
-  flex: none;
+  flex: 0 1 auto;
+  max-width: 100%;
+  white-space: normal;
   border-color: var(--ink-400);
   background: transparent;
   color: var(--text-hi);
   font-size: var(--t-meta);
   font-weight: 600;
 }
+.push-panel .push-test-status { margin: 0; color: var(--text-mid); font-size: var(--t-meta); overflow-wrap: anywhere; }
+.push-panel .push-test-status[data-tone="ok"] { color: var(--positive); }
+.push-panel .push-test-status[data-tone="warn"] { color: var(--warn); }
 .channel-settings:not([data-cadence="off"]) .channel-state { background: var(--accent); color: var(--accent-ink); }
 
 /* A daily channel has no day; the field says so instead of showing a stale one. */

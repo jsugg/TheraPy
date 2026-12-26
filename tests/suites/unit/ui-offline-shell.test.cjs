@@ -41,8 +41,8 @@ function worker(options = {}) {
   };
   vm.runInNewContext((options.source ?? source).replace(`const CACHE = "${cacheName}"`, `const CACHE = "${current}"`), {
     URL, URLSearchParams, Headers, AbortSignal: options.AbortSignal ?? AbortSignal, Response, crypto: webcrypto,
-    atob, TextEncoder,
-    setTimeout: (callback) => timers.push(callback),
+    atob, TextEncoder, MessageChannel, clearTimeout,
+    setTimeout: (callback) => { timers.push(callback); return timers.length; },
     fetch: options.fetch ?? (async () => asset("shell", version)),
     caches: {
       keys: async () => { cacheScans += 1; options.onCacheScan?.(); return [...stores.keys()]; },
@@ -69,7 +69,8 @@ function worker(options = {}) {
       skipWaiting: async () => { skips += 1; },
       clients: {
         claim: async () => { claims += 1; },
-        matchAll: async () => windows.map((id) => ({ id, postMessage: (data) => {
+        openWindow: options.openWindow ?? (async () => null),
+        matchAll: async () => options.clients ?? windows.map((id) => ({ id, postMessage: (data) => {
           messages.push([id, JSON.parse(JSON.stringify(data))]);
         } })),
       },
@@ -879,3 +880,69 @@ for (const scenario of ["subscribe_rejected", "invalid_public_key", "server_lock
     );
   });
 }
+
+test("push_test payload shows localized test notification and notifies open windows", async () => {
+  const expectedByLocale = {
+    en: "Notifications are working on this device.",
+    es: "Las notificaciones funcionan en este dispositivo.",
+    pt: "As notificações estão funcionando neste dispositivo.",
+  };
+  for (const [language, expectedBody] of Object.entries(expectedByLocale)) {
+    const shown = [];
+    const probe = worker({
+      language,
+      windows: [1],
+      registration: {
+        showNotification: async (title, options) => { shown.push({ title, ...options }); },
+      },
+    });
+    await probe.event("push", {
+      data: {
+        json: () => ({
+          title: "TheraPy",
+          type: "reflection_available",
+          channel: "push_test",
+          url: "/#check-ins",
+        }),
+      },
+    });
+    assert.equal(shown.length, 1);
+    assert.equal(shown[0].body, expectedBody);
+    assert.equal(shown[0].tag, "therapy-push-test");
+    assert.equal(shown[0].renotify, true);
+    assert.equal(shown[0].data.push_test, true);
+    assert.equal(shown[0].data.url, "/#check-ins");
+    assert.ok(
+      probe.messages.some(([, data]) => data.type === "push_test_received"),
+      `expected push_test_received window message for ${language}`,
+    );
+  }
+});
+
+test("notificationclick on push_test confirms in open window without navigating away", async () => {
+  const received = [];
+  let focused = 0;
+  let navigated = 0;
+  let closed = 0;
+  const openClient = {
+    id: 1,
+    url: "https://example.test/?launch=installed",
+    focus: async () => { focused += 1; return openClient; },
+    navigate: async () => { navigated += 1; return openClient; },
+    postMessage: (data, ports = []) => {
+      received.push(data);
+      if (data?.type === "push_test_confirmed" && ports[0]) ports[0].postMessage(true);
+    },
+  };
+  const probe = worker({ clients: [openClient] });
+  await probe.event("notificationclick", {
+    notification: {
+      close: () => { closed += 1; },
+      data: { url: "/#check-ins", push_test: true },
+    },
+  });
+  assert.equal(closed, 1);
+  assert.equal(focused, 1);
+  assert.equal(navigated, 0);
+  assert.ok(received.some((msg) => msg.type === "push_test_confirmed"));
+});

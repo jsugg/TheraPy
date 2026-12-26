@@ -536,3 +536,140 @@ def test_existing_subscribed_device_backfills_push_wanted_on_unlock_and_heals_la
     )
     page.wait_for_function("() => pushResilience.attempts === 1 && pushResilience.subscribed === true", timeout=3000)
     assert _push_lifecycle_outcomes(device) == ["auto_healed"]
+
+
+def test_push_test_sends_for_current_device_confirms_on_tap_and_fits_phone_widths(
+    device: AppHarness,
+) -> None:
+    """With push On, the user can send a real test push for this browser, confirm it
+    when the notification is tapped, and every control stays inside #push-panel across
+    320..1280 px in en, es, and pt.
+    """
+    sub_id = hashlib.sha256(ENDPOINT.encode()).hexdigest()
+    device.api["/api/push/test"] = {"sent": True, "subscription_id": sub_id}
+    _install_push_stub(device, permission="granted", subscribed=True, push_wanted="1")
+    open_check_ins(device)
+    page = device.page
+
+    expect(page.locator("#push-state")).to_have_text("On", timeout=3000)
+    test_btn = page.locator("#push-test")
+    expect(test_btn).to_be_visible()
+    expect(test_btn).to_be_enabled()
+
+    with page.expect_request(
+        lambda req: req.method == "POST" and req.url.endswith("/api/push/test")
+    ) as req_info:
+        test_btn.click()
+
+    assert json.loads(req_info.value.post_data or "{}") == {"subscription_id": sub_id}
+    status = page.locator("#push-test-status")
+    expect(status).to_be_visible(timeout=2000)
+    expect(status).to_contain_text("notification settings")
+
+    # Layout containment check in en/es/pt across narrow phone widths and desktop.
+    for locale in ("en", "es", "pt"):
+        page.evaluate("(loc) => I18n.setLocale(loc)", locale)
+        for width in (320, 360, 414, 1280):
+            page.set_viewport_size({"width": width, "height": 840})
+            overflow = page.locator("#push-panel").evaluate(
+                """panel => {
+                    const issues = [];
+                    const panelBox = panel.getBoundingClientRect();
+                    for (const el of panel.querySelectorAll('span,p,button')) {
+                        const box = el.getBoundingClientRect();
+                        if (!box.width) continue;
+                        const parent = el.parentNode.getBoundingClientRect();
+                        if (box.left < parent.left - 1 || box.right > parent.right + 1) {
+                            issues.push(`${el.id || el.tagName} outside parent`);
+                        }
+                        if (box.right > panelBox.right + 1) {
+                            issues.push(`${el.id || el.tagName} outside panel`);
+                        }
+                        if (el.scrollWidth > el.clientWidth + 1) {
+                            issues.push(`${el.id || el.tagName} clips text`);
+                        }
+                    }
+                    if (document.documentElement.scrollWidth > window.innerWidth + 1) {
+                        issues.push('page horizontal overflow');
+                    }
+                    return issues;
+                }"""
+            )
+            assert overflow == [], f"locale={locale} width={width}: {overflow}"
+
+    page.evaluate("() => I18n.setLocale('en')")
+    # Simulate SW notificationclick posting push_test_confirmed with a MessageChannel port.
+    acked = page.evaluate(
+        """() => new Promise(resolve => {
+            const { port1, port2 } = new MessageChannel();
+            port1.onmessage = (e) => resolve(e.data);
+            setTimeout(() => resolve(false), 1000);
+            navigator.serviceWorker.dispatchEvent(
+                new MessageEvent("message", {
+                    data: { type: "push_test_confirmed", hash: "#check-ins" },
+                    ports: [port2],
+                })
+            );
+        })"""
+    )
+    assert acked is True
+    expect(status).to_contain_text("working on this device", timeout=2000)
+    expect(status).to_have_attribute("data-tone", "ok")
+
+
+def test_push_test_detects_os_block_when_delivery_revokes_permission(
+    device: AppHarness,
+) -> None:
+    """When Android drops a WebAPK notification and resets origin permission on
+    delivery, the self-test repaints out of On and explains App info settings.
+    """
+    sub_id = hashlib.sha256(ENDPOINT.encode()).hexdigest()
+    device.api["/api/push/test"] = {"sent": True, "subscription_id": sub_id}
+    _install_push_stub(device, permission="granted", subscribed=True, push_wanted="1")
+    open_check_ins(device)
+    page = device.page
+
+    expect(page.locator("#push-state")).to_have_text("On", timeout=3000)
+    page.locator("#push-test").click()
+    expect(page.locator("#push-test-status")).to_be_visible(timeout=2000)
+
+    # Simulate OS-level block detected upon delivery: permission resets to default
+    # and the browser unsubscribes.
+    page.evaluate(
+        """() => {
+            pushResilience.permission = "default";
+            pushResilience.subscribed = false;
+            navigator.serviceWorker.dispatchEvent(
+                new MessageEvent("message", { data: { type: "push_test_received" } })
+            );
+        }"""
+    )
+    expect(page.locator("#push-state")).to_have_text("Off", timeout=3000)
+    expect(page.locator("#push-test")).to_be_hidden()
+    expect(page.locator("#push-test-status")).to_be_visible()
+    expect(page.locator("#push-test-status")).to_have_attribute("data-tone", "warn")
+    expect(page.locator("#push-test-status")).to_contain_text("App info")
+
+
+@pytest.mark.parametrize(("status_code", "expected_fragment"), [(410, "expired"), (502, "try again")])
+def test_push_test_reports_expired_and_transient_errors_honestly(
+    device: AppHarness, status_code: int, expected_fragment: str
+) -> None:
+    """410 reports expiry and refreshes state; 502 reports failure and allows retry."""
+    device.break_endpoint("/api/push/test", status=status_code)
+    _install_push_stub(device, permission="granted", subscribed=True, push_wanted="1")
+    open_check_ins(device)
+    page = device.page
+
+    expect(page.locator("#push-state")).to_have_text("On", timeout=3000)
+    if status_code == 410:
+        page.evaluate("() => { pushResilience.subscribed = false; pushResilience.permission = 'default'; }")
+    page.locator("#push-test").click()
+    status = page.locator("#push-test-status")
+    expect(status).to_be_visible(timeout=2000)
+    expect(status).to_have_attribute("data-tone", "warn")
+    expect(status).to_contain_text(expected_fragment)
+    if status_code == 502:
+        expect(page.locator("#push-test")).to_be_enabled()
+    else:
+        expect(page.locator("#push-state")).to_have_text("Off", timeout=3000)

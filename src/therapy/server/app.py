@@ -230,6 +230,7 @@ from therapy.server.schemas import (
     ProactivityChannelPatch,
     ProfilePatch,
     PushSubscriptionRequest,
+    PushTestRequest,
     RenameSessionRequest,
     ResearchBlockCorrection,
     SetPinRequest,
@@ -4994,6 +4995,23 @@ def remove_push_subscription(subscription_id: str) -> dict[str, str]:
     if not proactivity_service().unsubscribe(subscription_id):
         raise HTTPException(status_code=404, detail="Push subscription not found")
     return {"deleted": subscription_id}
+
+
+@app.post("/api/push/test")
+def send_push_test(body: PushTestRequest) -> dict[str, object]:
+    """Send one content-free test push to confirm delivery on one browser."""
+    try:
+        status = proactivity_service().send_test_push(body.subscription_id)
+    except Exception:
+        raise HTTPException(
+            status_code=502,
+            detail="Push service refused the test notification",
+        ) from None
+    if status == "not_found":
+        raise HTTPException(status_code=404, detail="Push subscription not found")
+    if status == "expired":
+        raise HTTPException(status_code=410, detail="Push subscription expired")
+    return {"sent": True, "subscription_id": body.subscription_id}
 
 
 @app.get("/api/proactivity/in-app")

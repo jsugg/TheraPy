@@ -34,6 +34,13 @@
       pushPreparing: "Preparing", pushPreparingDetail: "Getting this device ready for notifications…",
       pushDeviceUnavailable: "This device isn’t ready for notifications. Check again to retry setup.",
       pushServerUnavailable: "Push notifications are unavailable on this server. You’ll see check-ins when you open the app.",
+      pushSendTest: "Send test notification",
+      pushSendingTest: "Sending test…",
+      pushTestSent: "Test sent. Tap the notification to confirm it arrived. If nothing appeared, check your device's notification settings for this app.",
+      pushTestConfirmed: "Confirmed. Notifications are working on this device.",
+      pushTestOsBlocked: "Your device blocked the test notification. Allow notifications for this app in App info or browser settings, then turn push on again.",
+      pushTestExpired: "This browser's notification registration had expired. Turn push on again to refresh it.",
+      pushTestFailed: "Couldn't send a test notification right now. Please try again.",
       translateMemories: "Translate memories", memoryOriginals: "Show originals",
       translationCount_one: "Translate {count} item?", translationCount_other: "Translate {count} items?",
       translateNotice: "English translations are saved to your account. Only new or changed text from these memories and connections goes to your AI provider and may use credits. Originals stay unchanged.",
@@ -83,6 +90,13 @@
       pushPreparing: "Preparando", pushPreparingDetail: "Preparando este dispositivo para receber notificações…",
       pushDeviceUnavailable: "Este dispositivo ainda não está pronto para receber notificações. Toque em Verificar de novo.",
       pushServerUnavailable: "As notificações estão indisponíveis neste servidor. Você verá os check-ins ao abrir o app.",
+      pushSendTest: "Enviar notificação de teste",
+      pushSendingTest: "Enviando teste…",
+      pushTestSent: "Teste enviado. Toque na notificação para confirmar. Se nada aparecer, confira as configurações de notificação do app no dispositivo.",
+      pushTestConfirmed: "Confirmado. As notificações estão funcionando neste dispositivo.",
+      pushTestOsBlocked: "Seu dispositivo bloqueou a notificação de teste. Permita notificações para este app nas informações do app ou do navegador e ative novamente.",
+      pushTestExpired: "O registro de notificações deste navegador expirou. Ative as notificações novamente para renovar.",
+      pushTestFailed: "Não foi possível enviar a notificação de teste agora. Tente de novo.",
       translateMemories: "Traduzir memórias", memoryOriginals: "Ver originais",
       translationCount_one: "Traduzir {count} item?", translationCount_other: "Traduzir {count} itens?",
       translateNotice: "As traduções para o português ficam salvas na sua conta. Seu provedor de IA só recebe textos novos ou alterados destas memórias e relações, o que pode consumir créditos. Os originais não mudam.",
@@ -132,6 +146,13 @@
       pushPreparing: "Preparando", pushPreparingDetail: "Preparando este dispositivo para recibir notificaciones…",
       pushDeviceUnavailable: "Este dispositivo aún no está listo para recibir notificaciones. Presiona Comprobar de nuevo.",
       pushServerUnavailable: "Las notificaciones no están disponibles en este servidor. Verás los mensajes de seguimiento al abrir la app.",
+      pushSendTest: "Enviar notificación de prueba",
+      pushSendingTest: "Enviando prueba…",
+      pushTestSent: "Prueba enviada. Toca la notificación para confirmar. Si no apareció nada, revisa los ajustes de notificaciones de la app en tu dispositivo.",
+      pushTestConfirmed: "Confirmado. Las notificaciones funcionan en este dispositivo.",
+      pushTestOsBlocked: "Tu dispositivo bloqueó la notificación de prueba. Permite las notificaciones en la información de la app o del navegador y vuelve a activarlas.",
+      pushTestExpired: "El registro de notificaciones de este navegador expiró. Activa las notificaciones de nuevo para renovarlo.",
+      pushTestFailed: "No se pudo enviar la notificación de prueba ahora. Inténtalo de nuevo.",
       translateMemories: "Traducir recuerdos", memoryOriginals: "Ver originales",
       translationCount_one: "¿Traducir {count} elemento?", translationCount_other: "¿Traducir {count} elementos?",
       translateNotice: "Las traducciones al español se guardan en tu cuenta. Tu proveedor de IA solo recibe textos nuevos o modificados de estos recuerdos y relaciones, lo que puede consumir créditos. Los originales no cambian.",
@@ -654,6 +675,8 @@
   function bindPushSettings(api) {
     const panel = document.getElementById("push-panel");
     const button = document.getElementById("push-subscribe");
+    const testButton = document.getElementById("push-test");
+    const testStatus = document.getElementById("push-test-status");
     const recheck = document.getElementById("push-recheck");
     const remove = document.getElementById("push-unsubscribe");
     const caption = document.getElementById("push-consequence");
@@ -677,10 +700,40 @@
     let prepared = null;
     let revision = 0;
     let saving = false;
+    let testing = false;
+    let pendingTest = false;
+    let postTestTimer = null;
     let syncInFlight = null;
     let renderInFlight = null;
     let lastDiagnosticOutcome = null;
     button.disabled = true;
+
+    function clearPostTestTimer() {
+      if (postTestTimer !== null) {
+        clearTimeout(postTestTimer);
+        postTestTimer = null;
+      }
+    }
+
+    function setTestStatus(key, tone = "") {
+      if (!testStatus) return;
+      if (!key) {
+        delete testStatus.dataset.i18n;
+        delete testStatus.dataset.tone;
+        testStatus.textContent = "";
+        testStatus.hidden = true;
+        return;
+      }
+      label(testStatus, key);
+      if (tone) testStatus.dataset.tone = tone;
+      else delete testStatus.dataset.tone;
+      testStatus.hidden = false;
+    }
+
+    async function endpointSubscriptionId(endpoint) {
+      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(endpoint));
+      return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+    }
 
     function pushWantedState() {
       if (window.AccountPrefs?.get) return window.AccountPrefs.get(PUSH_WANTED_PREF);
@@ -740,6 +793,11 @@
       label(button, action);
       button.disabled = state !== "off";
       button.hidden = state === "server" || state === "device" || state === "preparing";
+      if (testButton) {
+        testButton.hidden = state !== "on";
+        testButton.disabled = state !== "on" || testing;
+        label(testButton, testing ? "pushSendingTest" : "pushSendTest");
+      }
       remove.hidden = state !== "on";
       recheck.hidden = state !== "blocked" && state !== "server" && state !== "device";
       recheck.disabled = false;
@@ -953,6 +1011,9 @@
     button.addEventListener("click", async () => {
       if (saving || !prepared || state !== "off") return;
       if (browserProblem()) return renderPushState();
+      clearPostTestTimer();
+      pendingTest = false;
+      setTestStatus("");
       const { registration, applicationServerKey, foreign } = prepared;
       const current = revision;
       saving = button.disabled = true;
@@ -985,14 +1046,108 @@
       }
     });
 
-    recheck.addEventListener("click", renderPushState);
+    async function verifyAfterTest(current) {
+      if (current !== revision || !pendingTest) return;
+      try {
+        if (typeof Notification !== "undefined" && Notification.permission !== "granted") {
+          pendingTest = false;
+          clearPostTestTimer();
+          setTestStatus("pushTestOsBlocked", "warn");
+          await renderPushState();
+          return;
+        }
+        const registration = await navigator.serviceWorker.getRegistration?.();
+        if (current !== revision || !pendingTest) return;
+        const subscription = registration ? await registration.pushManager.getSubscription() : null;
+        if (current !== revision || !pendingTest) return;
+        if (!subscription) {
+          pendingTest = false;
+          clearPostTestTimer();
+          setTestStatus("pushTestOsBlocked", "warn");
+          await renderPushState();
+        }
+      } catch {
+        // Keep the sent guidance visible if inspection fails transiently.
+      }
+    }
+
+    testButton?.addEventListener("click", async () => {
+      if (testing || saving || state !== "on") return;
+      const current = revision;
+      clearPostTestTimer();
+      pendingTest = false;
+      testing = true;
+      testButton.disabled = true;
+      label(testButton, "pushSendingTest");
+      setTestStatus("");
+      try {
+        const registration = await navigator.serviceWorker.getRegistration?.();
+        const subscription = registration ? await registration.pushManager.getSubscription() : null;
+        if (current !== revision) return;
+        if (!subscription?.endpoint) {
+          setTestStatus("pushTestExpired", "warn");
+          await renderPushState();
+          return;
+        }
+        const subscription_id = await endpointSubscriptionId(subscription.endpoint);
+        if (current !== revision) return;
+        await api("/api/push/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ subscription_id }),
+          signal: AbortSignal.timeout(10000),
+        });
+        if (current !== revision) return;
+        pendingTest = true;
+        setTestStatus("pushTestSent");
+        postTestTimer = setTimeout(() => {
+          postTestTimer = null;
+          void verifyAfterTest(current);
+        }, 2500);
+      } catch (error) {
+        if (current !== revision) return;
+        if (error?.status === 410 || error?.status === 404) {
+          setTestStatus(error.status === 410 ? "pushTestExpired" : "pushTestFailed", "warn");
+          await renderPushState();
+        } else {
+          setTestStatus("pushTestFailed", "warn");
+        }
+      } finally {
+        testing = false;
+        if (testButton) {
+          testButton.disabled = state !== "on";
+          label(testButton, "pushSendTest");
+        }
+      }
+    });
+
+    recheck.addEventListener("click", () => {
+      clearPostTestTimer();
+      pendingTest = false;
+      setTestStatus("");
+      void renderPushState();
+    });
     navigator.serviceWorker?.addEventListener("controllerchange", () => {
       if (state === "device") void renderPushState();
+    });
+    navigator.serviceWorker?.addEventListener("message", (event) => {
+      if (event.data?.type === "push_test_confirmed") {
+        event.ports?.[0]?.postMessage(true);
+        pendingTest = false;
+        clearPostTestTimer();
+        setTestStatus("pushTestConfirmed", "ok");
+      } else if (event.data?.type === "push_test_received" && pendingTest) {
+        void verifyAfterTest(revision);
+      }
     });
     document.addEventListener("therapy:account-changed", () => {
       ++revision;
       prepared = null;
       state = "unknown";
+      testing = false;
+      pendingTest = false;
+      clearPostTestTimer();
+      setTestStatus("");
       lastDiagnosticOutcome = null;
       syncInFlight = null;
       renderInFlight = null;
@@ -1008,13 +1163,15 @@
     // The server files a subscription under the SHA-256 of its endpoint, so turning
     // push off needs no id kept from when it was turned on.
     remove.addEventListener("click", async () => {
+      clearPostTestTimer();
+      pendingTest = false;
+      setTestStatus("");
       remove.disabled = true;
       try {
         const registration = await navigator.serviceWorker.getRegistration();
         const subscription = registration ? await registration.pushManager.getSubscription() : null;
         if (subscription) {
-          const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(subscription.endpoint));
-          const id = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+          const id = await endpointSubscriptionId(subscription.endpoint);
           await api(`/api/push/subscriptions/${id}`, { method: "DELETE" }).catch((error) => {
             if (error.status !== 404) throw error;
           });

@@ -372,6 +372,7 @@ HTTP_ROUTE_MANIFEST: list[RoutePolicy] = [
         "/api/push/subscriptions/{subscription_id}",
         "remove_push_subscription",
     ),
+    RoutePolicy("POST", "/api/push/test", "send_push_test"),
     RoutePolicy("GET", "/api/proactivity/in-app", "in_app_outreach"),
     RoutePolicy(
         "POST",
