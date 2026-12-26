@@ -783,7 +783,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     return byId("hands-free")?.getAttribute("aria-pressed") === "true";
   }
 
-  // Not the button's click: that throws away a message being spoken.
+  // Dispatch the mode event rather than clicking the button so entering keeps any active turn.
   function switchHandsFree(enabled) {
     document.dispatchEvent(new CustomEvent("therapy:hands-free", { detail: { enabled } }));
   }

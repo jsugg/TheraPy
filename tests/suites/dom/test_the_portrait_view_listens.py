@@ -26,6 +26,7 @@ pytestmark = pytest.mark.dom
 
 PHONE = (390, 844)
 SMALL_PHONE = (320, 568)
+LARGE_PHONE = (414, 896)
 SIDEWAYS = (844, 390)
 LAPTOP = (1366, 633)
 SPOKEN = 24_000
@@ -138,7 +139,7 @@ def test_what_is_said_in_the_view_is_sent_whole(app: AppHarness, producer: str, 
 
 @pytest.mark.parametrize("how", ["button", "Escape"])
 @pytest.mark.parametrize("producer", CAPTURE_KIND_PARAMS)
-def test_a_message_being_spoken_when_the_view_closes_is_sent_whole(
+def test_closing_the_view_cancels_the_active_hands_free_turn_and_clears_capture_and_cue(
     app: AppHarness, producer: str, how: str,
 ) -> None:
     deliveries = _microphone(app, producer)
@@ -148,17 +149,39 @@ def test_a_message_being_spoken_when_the_view_closes_is_sent_whole(
     _capture_runs(app, producer)
     play(app, SPOKEN, 0)
     _wait_for_speech(app)
+    app.page.wait_for_function(
+        "() => window.Turn.state === 'capturing' && !document.getElementById('recording-cue').hidden",
+        timeout=5_000,
+    )
     app.page.wait_for_timeout(400)
 
     _close(app, how)
     _hands_free(app, False)
-    _wait_until_sent(app, deliveries, 1)
-
-    assert _sent(app, deliveries) == [(1, SPOKEN, True)]
+    after = app.page.evaluate(
+        """() => ({
+            hfPressed: document.getElementById('hands-free').getAttribute('aria-pressed'),
+            micPressed: document.getElementById('mic').getAttribute('aria-pressed'),
+            micArmed: document.getElementById('mic').classList.contains('armed'),
+            micHandsFree: document.getElementById('mic').classList.contains('hands-free'),
+            cueHidden: document.getElementById('recording-cue').hidden,
+            turnState: window.Turn.state,
+            nativeGesture,
+        })"""
+    )
+    assert after == {
+        "hfPressed": "false",
+        "micPressed": "false",
+        "micArmed": False,
+        "micHandsFree": False,
+        "cueHidden": True,
+        "turnState": "idle",
+        "nativeGesture": None,
+    }, after
     app.page.wait_for_function("() => micTrack?.enabled === false")
+    assert _sent(app, deliveries) == []
     play(app, 8_000, SPOKEN)
     app.page.wait_for_timeout(2_500)
-    assert _sent(app, deliveries) == [(1, SPOKEN, True)], "it still listened after the view was closed"
+    assert _sent(app, deliveries) == [], "it still listened after the view was closed"
 
 
 @pytest.mark.parametrize("producer", CAPTURE_KIND_PARAMS)
@@ -187,21 +210,32 @@ def test_hands_free_that_was_on_stays_on(app: AppHarness, producer: str) -> None
 
 @pytest.mark.parametrize("producer", CAPTURE_KIND_PARAMS)
 def test_opening_the_view_keeps_a_message_already_begun(app: AppHarness, producer: str) -> None:
-    _microphone(app, producer)
+    deliveries = _microphone(app, producer)
+    speak_in_band(app)
     _slow_connection(app)
-    app.page.locator("#mic").click(delay=80)
+    app.page.locator("#hands-free").click()
+    _hands_free(app, True)
+    _connect(app)
+    _capture_runs(app, producer)
+    play(app, SPOKEN, 0)
     _wait_for_speech(app)
 
-    _open(app)
-    _connect(app)
-    app.page.wait_for_timeout(500)
-
-    assert app.page.evaluate("() => [...nativeRows.values()].map(row => [row.mode, row.ended])") == [["tap", False]]
+    # Opening the portrait while a hands-free turn is already in flight must not disturb it.
+    app.page.evaluate("() => document.getElementById('avatar-frame').click()")
+    expect(app.page.locator("#focus-mode")).to_be_visible()
+    assert app.page.evaluate(
+        "() => [...nativeRows.values()].map(row => [row.mode, row.ended])"
+    ) == [["hands-free", False]]
+    _hands_free(app, True)
+    _wait_until_sent(app, deliveries, 1)
+    assert _sent(app, deliveries) == [(1, SPOKEN, True)]
+    _close(app)
     _hands_free(app, True)
 
 
 @pytest.mark.parametrize("key", ["Enter", " "], ids=["enter", "space"])
 def test_a_key_opens_the_view_and_listens(app: AppHarness, key: str) -> None:
+    app.hang("/api/offer")
     _open(app, key=key)
     _hands_free(app, True)
     _close(app, "Escape")
@@ -232,7 +266,11 @@ _OVERLAPS = """([first, second]) => {
 }"""
 
 
-@pytest.mark.parametrize("size", [SMALL_PHONE, PHONE, SIDEWAYS, LAPTOP], ids=["small-phone", "phone", "sideways", "laptop"])
+@pytest.mark.parametrize(
+    "size",
+    [SMALL_PHONE, PHONE, LARGE_PHONE, SIDEWAYS, LAPTOP],
+    ids=["small-phone", "phone", "large-phone", "sideways", "laptop"],
+)
 @pytest.mark.parametrize(("error", "problem"), [
     ("NotAllowedError", "microphone_denied"),
     ("NotReadableError", "microphone_unavailable"),
@@ -316,12 +354,54 @@ def test_the_page_says_speaking_only_when_the_server_does(app: AppHarness) -> No
     expect(page.locator("#presence-label")).to_have_text(speaking)
 
 
+@pytest.mark.parametrize("theme", ["dark", "light"])
+@pytest.mark.parametrize(
+    "size",
+    [SMALL_PHONE, PHONE, LARGE_PHONE, LAPTOP],
+    ids=["small-phone", "phone", "large-phone", "laptop"],
+)
+def test_the_view_renders_cleanly_in_dark_and_light_themes(
+    app: AppHarness, theme: str, size: tuple[int, int],
+) -> None:
+    page = app.page
+    page.set_viewport_size({"width": size[0], "height": size[1]})
+    page.evaluate("mode => { Appearance.mode = mode; }", theme)
+    if theme == "light":
+        expect(page.locator("html")).to_have_attribute("data-theme", "light")
+    else:
+        assert not page.locator("html[data-theme]").count()
+
+    _open(app)
+    _hands_free(app, True)
+    _connect(app)
+    for selector in ("#focus-exit", "#focus-avatar-frame", "#focus-presence", "#focus-hint"):
+        assert page.evaluate(_SHOWN, selector), (theme, size, selector)
+    assert not page.evaluate(_OVERLAPS, ["#focus-exit", "#focus-avatar-frame"]), (theme, size)
+    assert not page.evaluate(_OVERLAPS, ["#focus-avatar-frame", "#focus-presence"]), (theme, size)
+    assert not page.evaluate(_OVERLAPS, ["#focus-presence", "#focus-hint"]), (theme, size)
+    assert page.evaluate(
+        "() => document.documentElement.scrollWidth <= window.innerWidth"
+    ), (theme, size)
+
+    _close(app)
+    _hands_free(app, False)
+
+
 def test_the_view_listens_again_after_an_unlock(app: AppHarness) -> None:
     _open(app)
     _hands_free(app, True)
+    _connect(app)
+    app.page.wait_for_function(
+        "() => micTrack?.readyState === 'live' && captureSource !== null",
+        timeout=8_000,
+    )
     app.page.evaluate("() => document.dispatchEvent(new Event('therapy:covered'))")
     _hands_free(app, False)
     app.page.evaluate("() => document.dispatchEvent(new Event('therapy:uncovered'))")
     _hands_free(app, True)
+    app.page.wait_for_function(
+        "() => micTrack?.readyState === 'live' && captureSource !== null",
+        timeout=8_000,
+    )
     _close(app)
     _hands_free(app, False)
