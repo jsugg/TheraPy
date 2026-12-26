@@ -530,11 +530,16 @@ def test_existing_subscribed_device_backfills_push_wanted_on_unlock_and_heals_la
     # When the browser later drops the subscription, a subsequent unlock heals it silently.
     page.evaluate(
         """() => {
+            window.telemetry.flush();
             pushResilience.subscribed = false;
             document.dispatchEvent(new Event("therapy:uncovered"));
         }"""
     )
-    page.wait_for_function("() => pushResilience.attempts === 1 && pushResilience.subscribed === true", timeout=3000)
+    page.wait_for_function(
+        "() => pushResilience.attempts === 1 && pushResilience.subscribed === true"
+        " && pushResilience.writes.length >= 2 && window.telemetry.size > 0",
+        timeout=3000,
+    )
     assert _push_lifecycle_outcomes(device) == ["auto_healed"]
 
 
@@ -732,3 +737,39 @@ def test_push_test_confirmation_reveals_check_ins_when_user_left_tab(
     expect(page.locator("#push-test-status")).to_be_visible()
     expect(page.locator("#push-test-status")).to_contain_text("working on this device")
     expect(page.locator("#push-test-status")).to_have_attribute("data-tone", "ok")
+
+
+def test_dismissed_healthy_push_test_does_not_block_later_unlock_auto_heal(
+    device: AppHarness,
+) -> None:
+    """If the user sees a healthy test notification and dismisses it instead of
+    tapping it, pendingTest clears after the post-test check so future unlock
+    auto-heal keeps working.
+    """
+    sub_id = hashlib.sha256(ENDPOINT.encode()).hexdigest()
+    device.api["/api/push/test"] = {"sent": True, "subscription_id": sub_id}
+    _install_push_stub(device, permission="granted", subscribed=True, push_wanted="1")
+    open_check_ins(device)
+    page = device.page
+
+    expect(page.locator("#push-state")).to_have_text("On", timeout=3000)
+    page.locator("#push-test").click()
+    expect(page.locator("#push-test-status")).to_be_visible(timeout=2000)
+
+    # Wait past the 2.5s post-test verification window without tapping the notification.
+    page.wait_for_timeout(2700)
+    page.evaluate(
+        """() => {
+            window.telemetry.flush();
+            pushResilience.writes = [];
+            pushResilience.subscribed = false;
+            document.dispatchEvent(new Event("therapy:uncovered"));
+        }"""
+    )
+    page.wait_for_function(
+        "() => pushResilience.attempts === 1 && pushResilience.subscribed === true"
+        " && pushResilience.writes.includes('POST /api/push/subscriptions')"
+        " && window.telemetry.size > 0",
+        timeout=3000,
+    )
+    assert _push_lifecycle_outcomes(device) == ["auto_healed"]

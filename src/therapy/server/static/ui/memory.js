@@ -702,6 +702,7 @@
     let testToken = 0;
     let saving = false;
     let testing = false;
+    let removing = false;
     let pendingTest = false;
     let postTestTimer = null;
     let deferredVerifyListener = null;
@@ -735,6 +736,11 @@
       pendingTest = false;
       clearPostTestTimer();
       clearDeferredReveal();
+      remove.disabled = removing;
+      if (testButton) {
+        testButton.disabled = state !== "on" || removing;
+        label(testButton, "pushSendTest");
+      }
       if (clearStatus) setTestStatus("");
     }
 
@@ -840,10 +846,11 @@
       button.hidden = state === "server" || state === "device" || state === "preparing";
       if (testButton) {
         testButton.hidden = state !== "on";
-        testButton.disabled = state !== "on" || testing;
+        testButton.disabled = state !== "on" || testing || removing;
         label(testButton, testing ? "pushSendingTest" : "pushSendTest");
       }
       remove.hidden = state !== "on";
+      remove.disabled = removing || testing;
       recheck.hidden = state !== "blocked" && state !== "server" && state !== "device";
       recheck.disabled = false;
     }
@@ -1089,13 +1096,13 @@
       }
     });
 
-    async function verifyAfterTest(currentTest) {
+    async function verifyAfterTest(currentTest, { final = false } = {}) {
       if (currentTest !== testToken || !pendingTest) return;
       if (document.documentElement.classList.contains("therapy-covered")) {
         clearPostTestTimer();
         deferredVerifyListener = () => {
           deferredVerifyListener = null;
-          void verifyAfterTest(currentTest);
+          void verifyAfterTest(currentTest, { final });
         };
         document.addEventListener("therapy:uncovered", deferredVerifyListener, { once: true });
         return;
@@ -1120,11 +1127,13 @@
         }
       } catch {
         // Keep the sent guidance visible if inspection fails transiently.
+      } finally {
+        if (final && currentTest === testToken) pendingTest = false;
       }
     }
 
     testButton?.addEventListener("click", async () => {
-      if (testing || saving || remove.disabled || state !== "on") return;
+      if (testing || saving || removing || state !== "on") return;
       const currentTest = ++testToken;
       clearPostTestTimer();
       clearDeferredReveal();
@@ -1157,7 +1166,7 @@
         setTestStatus("pushTestSent");
         postTestTimer = setTimeout(() => {
           postTestTimer = null;
-          void verifyAfterTest(currentTest);
+          void verifyAfterTest(currentTest, { final: true });
         }, 2500);
       } catch (error) {
         if (currentTest !== testToken) return;
@@ -1175,9 +1184,9 @@
       } finally {
         if (currentTest === testToken) {
           testing = false;
-          remove.disabled = false;
+          remove.disabled = removing;
           if (testButton) {
-            testButton.disabled = state !== "on";
+            testButton.disabled = state !== "on" || removing;
             label(testButton, "pushSendTest");
           }
         }
@@ -1207,11 +1216,6 @@
       prepared = null;
       state = "unknown";
       resetTestState();
-      remove.disabled = false;
-      if (testButton) {
-        testButton.disabled = true;
-        label(testButton, "pushSendTest");
-      }
       lastDiagnosticOutcome = null;
       syncInFlight = null;
       renderInFlight = null;
@@ -1227,10 +1231,9 @@
     // The server files a subscription under the SHA-256 of its endpoint, so turning
     // push off needs no id kept from when it was turned on.
     remove.addEventListener("click", async () => {
-      if (saving || testing || remove.disabled) return;
+      if (saving || testing || removing) return;
+      removing = true;
       resetTestState();
-      remove.disabled = true;
-      if (testButton) testButton.disabled = true;
       try {
         const registration = await navigator.serviceWorker.getRegistration();
         const subscription = registration ? await registration.pushManager.getSubscription() : null;
@@ -1246,7 +1249,8 @@
         console.error("[push turn off failed]", error);
         Toast.show({ message: I18n.t("requestFailed"), duration: 6000, noticeKey: "request-failed" });
       } finally {
-        remove.disabled = false;
+        removing = false;
+        remove.disabled = testing;
         await renderPushState();
       }
     });
