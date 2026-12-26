@@ -237,9 +237,14 @@ def test_choosing_dogs_changes_every_portrait_at_once_and_is_remembered(app: App
         page.set_viewport_size({"width": width, "height": 844})
         _assert_contained(page, "#avatar", "#avatar-frame")
         _assert_contained(page, "#avatar-chip", "#avatar-chip-frame")
-        page.locator("#avatar-frame").click()
+    page.locator("#avatar-frame").click()
+    for width in VIEWPORT_WIDTHS:
+        page.set_viewport_size({"width": width, "height": 844})
         _assert_contained(page, "#focus-avatar", "#focus-avatar-frame")
-        page.locator("#focus-exit").click()
+    page.locator("#focus-exit").click()
+    for width in VIEWPORT_WIDTHS:
+        page.set_viewport_size({"width": width, "height": 844})
+        _assert_contained(page, "#avatar-chip", "#avatar-chip-frame")
     page.set_viewport_size({"width": 390, "height": 844})
 
     _choose(page, "cats")
@@ -301,10 +306,6 @@ def test_every_dog_stays_inside_its_container_as_the_cat_does(app: AppHarness, d
             page.set_viewport_size({"width": width, "height": 844})
             _wait_image_loaded(page, "#avatar", f"/avatars/luna/portrait{look}.webp")
             fits += _fit(page, HOME)
-            page.locator("#avatar-frame").click()
-            _wait_image_loaded(page, "#focus-avatar", f"/avatars/luna/portrait{look}.webp")
-            fits += _fit(page, FOCUS)
-            page.locator("#focus-exit").click()
             page.locator("#avatar-pick").click()
             for persona in ("luna", "nico"):
                 _wait_image_loaded(
@@ -319,6 +320,16 @@ def test_every_dog_stays_inside_its_container_as_the_cat_does(app: AppHarness, d
             )
             fits += _fit(page, CHAT)
             _clear_chat(page)
+    # Opening the large portrait starts listening (and collapses the idle home portrait),
+    # so check focus-mode geometry across widths after checking the idle home layout.
+    page.locator("#avatar-frame").click()
+    for animal, look in (("cats", season), ("dogs", "-dog" + season)):
+        page.evaluate("animal => window.Companion.setCompanionAnimal(animal)", animal)
+        for width in (320, 360, 390, 414, 1280):
+            page.set_viewport_size({"width": width, "height": 844})
+            _wait_image_loaded(page, "#focus-avatar", f"/avatars/luna/portrait{look}.webp")
+            layouts[animal] += _fit(page, FOCUS)
+    page.locator("#focus-exit").click()
     assert layouts["dogs"] == layouts["cats"]
 
 

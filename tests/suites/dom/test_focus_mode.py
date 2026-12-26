@@ -1,8 +1,8 @@
 """Focus mode is the immersive, voice-first view: tap the portrait and the
 companion fills the screen, its presence foregrounded, everything else out of
-the way. Voice and barge-in behave exactly as in the base view — it only
-enlarges the companion — so it is a separate overlay laid over the untouched
-base layout, not a reflow of it.
+the way. Voice and barge-in behave exactly as with hands-free in the base view,
+and it is a separate overlay laid over the untouched base layout, not a reflow
+of it.
 
 It had an end-to-end test that opens and closes it and an integration test that
 its markup is present, but nothing in the dom lane and no screenshot: the one
@@ -20,6 +20,7 @@ import pytest
 from playwright.sync_api import expect
 
 from tests.suites.dom.harness import AppHarness
+from tests.suites.dom.test_holiday_portraits import dom_browser as dom_browser
 
 pytestmark = pytest.mark.dom
 
@@ -37,9 +38,49 @@ _PRESENCE_KEYS = {
 }
 
 
+def _allow_synthetic_microphone(app: AppHarness) -> None:
+    """Playwright WebKit on Linux has no fake audio device flag; synthesize a live silent track."""
+    app.page.evaluate(
+        """() => {
+          if (window.__focusSyntheticInstalled) return;
+          window.__focusSyntheticInstalled = true;
+          const proto = typeof MediaDevices !== "undefined" ? MediaDevices.prototype : null;
+          const nativeGum = proto?.getUserMedia;
+          if (!proto || !nativeGum) return;
+          const invoke = async (self, constraints) => {
+            window.__micAsks = (window.__micAsks || 0) + 1;
+            if (window.__micRefusal) {
+              throw new DOMException("refused by the dom lane", window.__micRefusal);
+            }
+            try {
+              return await nativeGum.call(self, constraints);
+            } catch {
+              if (!window.__focusSyntheticMic) {
+                const ctx = new (window.AudioContext || window.webkitAudioContext)();
+                const dest = ctx.createMediaStreamDestination();
+                const osc = ctx.createOscillator();
+                const gain = ctx.createGain();
+                gain.gain.value = 0;
+                osc.connect(gain).connect(dest);
+                osc.start();
+                window.__focusSyntheticMic = { ctx, dest, osc, gain };
+              }
+              await window.__focusSyntheticMic.ctx.resume();
+              const track = window.__focusSyntheticMic.dest.stream.getAudioTracks()[0].clone();
+              return new MediaStream([track]);
+            }
+          };
+          proto.getUserMedia = function (constraints) {
+            return invoke(this, constraints);
+          };
+          if (navigator.mediaDevices) delete navigator.mediaDevices.getUserMedia;
+        }"""
+    )
+
+
 def _live(app: AppHarness) -> None:
-    """Take the client to a live conversation, where presence is inferred, not offline."""
-    app.start_conversation()
+    """Finish the conversation focus mode began, where presence is inferred, not offline."""
+    app.page.wait_for_function("() => window.__rtc.latest() !== null")
     app.open_channel()
     app.drive("connected")
 
@@ -51,6 +92,7 @@ def _open_focus(app: AppHarness) -> None:
     pulses, and a forever-animating element is never "stable" for a click, so the
     tap is made while the companion is still at rest and presence is driven after.
     """
+    _allow_synthetic_microphone(app)
     app.page.locator(_OPENER).click()
     expect(app.page.locator(_OVERLAY)).to_be_visible()
 
@@ -129,9 +171,86 @@ def test_focus_mode_moves_the_keyboard_to_the_exit_and_back(app: AppHarness) -> 
     focuses the exit so the next key acts on the overlay, not the page beneath;
     leaving restores the portrait that opened it, so the next Tab is where it was.
     """
+    app.hang("/api/offer")
     _open_focus(app)
     assert app.page.evaluate("() => document.activeElement.id") == "focus-exit"
 
     app.page.locator(_EXIT).click()
     expect(app.page.locator(_OVERLAY)).to_be_hidden()
     assert app.page.evaluate("() => document.activeElement.id") == "avatar-frame"
+
+
+_SHOWN = """selector => {
+  const element = document.querySelector(selector), box = element.getBoundingClientRect();
+  const points = [[.5, .5], [.02, .5], [.98, .5]].map(([x, y]) =>
+    document.elementFromPoint(box.left + box.width * x, box.top + box.height * y));
+  return box.width > 0 && box.left >= 0 && box.top >= 0 && box.right <= innerWidth
+    && box.bottom <= innerHeight && points.every(hit => hit && element.contains(hit));
+}"""
+
+_OVERLAPS = """([first, second]) => {
+  const a = document.querySelector(first).getBoundingClientRect();
+  const b = document.querySelector(second).getBoundingClientRect();
+  return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+}"""
+
+
+@pytest.mark.parametrize("theme", ["dark", "light"])
+@pytest.mark.parametrize(
+    "size",
+    [(320, 568), (390, 844), (414, 896), (1366, 633)],
+    ids=["small-phone", "phone", "large-phone", "laptop"],
+)
+def test_focus_mode_renders_cleanly_in_dark_and_light_themes(
+    app: AppHarness, theme: str, size: tuple[int, int],
+) -> None:
+    """In both dark and light themes from 320 px phones to laptop, the overlay fits without overlap."""
+    page = app.page
+    page.set_viewport_size({"width": size[0], "height": size[1]})
+    page.evaluate("mode => { Appearance.mode = mode; }", theme)
+    if theme == "light":
+        expect(page.locator("html")).to_have_attribute("data-theme", "light")
+    else:
+        assert not page.locator("html[data-theme]").count()
+
+    _open_focus(app)
+    expect(page.locator("#hands-free")).to_have_attribute("aria-pressed", "true")
+    _live(app)
+
+    for selector in (_EXIT, _FOCUS_FRAME, _FOCUS_PRESENCE, "#focus-hint"):
+        assert page.evaluate(_SHOWN, selector), (theme, size, selector)
+    assert not page.evaluate(_OVERLAPS, [_EXIT, _FOCUS_FRAME]), (theme, size)
+    assert not page.evaluate(_OVERLAPS, [_FOCUS_FRAME, _FOCUS_PRESENCE]), (theme, size)
+    assert not page.evaluate(_OVERLAPS, [_FOCUS_PRESENCE, "#focus-hint"]), (theme, size)
+    assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth"), (theme, size)
+
+    page.locator(_EXIT).click()
+    expect(page.locator(_OVERLAY)).to_be_hidden()
+    expect(page.locator("#hands-free")).to_have_attribute("aria-pressed", "false")
+
+
+@pytest.mark.parametrize("theme", ["dark", "light"])
+@pytest.mark.parametrize("size", [(320, 568), (414, 896)], ids=["small-phone", "large-phone"])
+def test_focus_mode_mic_error_layout_fits_on_phones(
+    app: AppHarness, theme: str, size: tuple[int, int],
+) -> None:
+    """Microphone refusal inside focus mode fits on 320–414 px phones with no overlap across themes."""
+    page = app.page
+    page.set_viewport_size({"width": size[0], "height": size[1]})
+    page.evaluate("mode => { Appearance.mode = mode; }", theme)
+    app.refuse_microphone("NotAllowedError")
+
+    _open_focus(app)
+    _live(app)
+
+    expect(page.locator("#microphone-notice")).to_have_attribute("data-cause", "microphone_denied")
+    expect(page.locator("#focus-hint")).to_be_hidden()
+    expect(page.locator("#hands-free")).to_have_attribute("aria-pressed", "false")
+    for selector in (_EXIT, _FOCUS_FRAME, _FOCUS_PRESENCE, "#microphone-notice", "#microphone-retry"):
+        assert page.evaluate(_SHOWN, selector), (theme, size, selector)
+    assert not page.evaluate(_OVERLAPS, [_EXIT, _FOCUS_FRAME]), (theme, size)
+    assert not page.evaluate(_OVERLAPS, [_FOCUS_FRAME, "#microphone-notice"]), (theme, size)
+    assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth"), (theme, size)
+
+    page.locator(_EXIT).click()
+    expect(page.locator(_OVERLAY)).to_be_hidden()
