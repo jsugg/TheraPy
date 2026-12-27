@@ -306,6 +306,10 @@ def focus(page: Page) -> None:
     home(page)
     page.evaluate("() => document.getElementById('hands-free').click()")
     expect(page.locator("#focus-mode")).to_be_visible()
+    page.evaluate(
+        "() => { Transport.observe({ peer: 'connected', channel: 'open' }); Companion.setServerPresence('listening'); }"
+    )
+    expect(page.locator("#focus-avatar-frame")).to_have_attribute("data-presence", "listening")
 
 
 def focus_reflection(page: Page) -> None:

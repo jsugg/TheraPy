@@ -1625,6 +1625,18 @@ button.toggle[aria-pressed="false"] { opacity: 0.44; }
 .check-in-entry { padding: 0.35rem 0; border-top: 1px solid var(--border); }
 .check-in-status { margin-left: 0.4rem; color: var(--muted); font-size: 0.8rem; white-space: nowrap; }
 .check-in-status::before { content: "· "; }
+.check-in-snippet {
+  margin: 0.25rem 0 0;
+  color: var(--text-mid);
+  font-size: 0.85rem;
+  line-height: 1.4;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
 .check-ins-kept { margin: 0.75rem 0 0; color: var(--text-low); font-size: 0.85rem; }
 
 .upcoming-when { margin: 0 0 0.6rem; }
@@ -3009,6 +3021,7 @@ html.focus-active {
   inset: 0;
   /* Above the docked rail (910), below sheets and toasts. */
   z-index: 950;
+  overflow-x: clip;
   overflow-y: auto;
   overscroll-behavior: contain;
   padding:
@@ -3032,6 +3045,17 @@ html.focus-active {
   padding-block: 3.5rem 1rem;
   gap: 1.35rem;
   text-align: center;
+  overflow-x: clip;
+}
+
+.focus-presence-slot {
+  display: grid;
+  place-items: center;
+  min-height: 3.6rem;
+}
+
+.focus-mode.has-reflection .focus-presence-slot {
+  min-height: 2.1rem;
 }
 
 /* Fixed, not absolute: on a short screen focus mode scrolls, and its only exit must not. */
@@ -3053,6 +3077,7 @@ html.focus-active {
 
 #focus-avatar-frame {
   --focus-ring-color: var(--muted);
+  --mic-level: 0;
 
   position: relative;
   display: grid;
@@ -3072,6 +3097,17 @@ html.focus-active {
   opacity: 0.46;
   box-shadow: 0 0 0 0.65rem var(--accent-soft);
   pointer-events: none;
+  transition: border-color var(--dur) var(--ease), opacity var(--dur) var(--ease),
+    transform 80ms linear, box-shadow 80ms linear;
+}
+
+#focus-avatar-frame::after {
+  content: "";
+  position: absolute;
+  inset: -0.75rem;
+  border: 2px solid transparent;
+  border-radius: 50%;
+  pointer-events: none;
 }
 
 #focus-avatar-frame.is-pulsing::before {
@@ -3083,17 +3119,61 @@ html.focus-active {
   --focus-ring-color: var(--warn);
 }
 
-#focus-avatar-frame[data-presence="listening"],
-#focus-avatar-frame[data-presence="speaking"] {
+#focus-avatar-frame[data-presence="connecting"]::before,
+#focus-avatar-frame[data-presence="reconnecting"]::before {
+  --ring-track: color-mix(in srgb, var(--text-low) 30%, transparent);
+  border-color: var(--warn) var(--ring-track) var(--ring-track) var(--ring-track);
+  opacity: 1;
+  animation: ring-sweep 1.6s linear infinite;
+}
+
+#focus-avatar-frame[data-presence="listening"] {
   --focus-ring-color: var(--accent);
+}
+
+#focus-avatar-frame[data-presence="capturing"] {
+  --focus-ring-color: var(--accent-glow);
+}
+
+#focus-avatar-frame[data-presence="capturing"]::before {
+  animation: none;
+  opacity: 0.92;
+  transform: scale(calc(1.02 + var(--mic-level) * 0.14));
+  box-shadow: 0 0 0 calc(0.65rem + var(--mic-level) * 0.7rem)
+    color-mix(in srgb, var(--accent) 26%, transparent);
+}
+
+#focus-avatar-frame[data-presence="speaking"] {
+  --focus-ring-color: var(--accent-glow);
+}
+
+#focus-avatar-frame[data-presence="speaking"]::before {
+  opacity: 0.85;
+  animation: ring-breathe 2.4s var(--ease) infinite;
+}
+
+#focus-avatar-frame[data-presence="speaking"]::after {
+  border-color: var(--accent-glow);
+  animation: ring-ripple 1.4s var(--ease) infinite;
 }
 
 #focus-avatar-frame[data-presence="thinking"] {
   --focus-ring-color: var(--accent);
 }
 
+#focus-avatar-frame[data-presence="thinking"]::before {
+  border-style: dashed;
+  opacity: 0.85;
+  animation: ring-think 4.8s linear infinite;
+}
+
 #focus-avatar-frame[data-presence="mic-off"] {
   --focus-ring-color: var(--offline);
+}
+
+#focus-avatar-frame[data-presence="mic-off"]::before {
+  border-style: dashed;
+  opacity: 0.55;
 }
 
 #focus-avatar {
@@ -3237,8 +3317,13 @@ html.focus-active {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  #focus-avatar-frame::before,
+  #focus-avatar-frame::after,
   #focus-avatar-frame.is-pulsing::before {
     animation: none;
+    transition: none;
+  }
+  #focus-avatar-frame.is-pulsing::before {
     opacity: 0.62;
     transform: none;
   }
