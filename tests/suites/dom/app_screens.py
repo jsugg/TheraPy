@@ -304,7 +304,7 @@ def accounts(page: Page) -> None:
 
 def focus(page: Page) -> None:
     home(page)
-    page.evaluate("() => document.getElementById('avatar-frame').click()")
+    page.evaluate("() => document.getElementById('hands-free').click()")
     expect(page.locator("#focus-mode")).to_be_visible()
 
 

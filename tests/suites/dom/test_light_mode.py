@@ -659,7 +659,12 @@ def test_portraits_harmonise_with_warm_paper_in_light_mode_and_twilight_in_dark_
     page.keyboard.press("Escape")
 
     # Focus mode (#focus-avatar) also renders with warm light medallion.
-    page.locator("#avatar-frame").click()
+    from tests.suites.dom.test_focus_mode import (
+        _allow_synthetic_microphone,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    _allow_synthetic_microphone(app)
+    page.locator("#hands-free").click()
     expect(page.locator("#focus-mode")).to_be_visible()
     page.wait_for_timeout(150)
     fbox = page.locator("#focus-avatar").bounding_box()

@@ -43,7 +43,7 @@ def test_conversations_shortcut_leaves_crisis_on_top(app: AppHarness, shortcut: 
 def test_escape_closes_crisis_before_companion_focus_mode(app: AppHarness) -> None:
     page = app.page
     page.wait_for_function("typeof window.CrisisResources?.open === 'function'")
-    page.locator("#avatar-frame").focus()
+    page.locator("#hands-free").focus()
     page.keyboard.press("Enter")
     overlay = page.locator("#focus-mode")
     expect(overlay).to_be_visible()

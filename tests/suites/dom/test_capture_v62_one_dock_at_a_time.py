@@ -142,7 +142,7 @@ def test_tapping_to_start_and_stop_across_conversations_keeps_one_dock(
     hands_free = app.page.locator("#hands-free")
     hands_free.click()
     app.page.wait_for_function("() => voiceCaptureWasLive && !pushToTalk")
-    hands_free.click()
+    app.page.locator("#focus-exit").click()
     app.page.wait_for_function("() => pushToTalk && [...nativeRows.values()].every(row => row.ended)")
     # A quick tap does not open a latched turn and keeps one dock.
     app.page.locator("#mic").click()
@@ -190,7 +190,7 @@ def test_hands_free_toggles_once_per_click_after_a_tap_started_the_conversation(
     )
 
     app.page.locator("#hands-free").click()
-    app.page.locator("#hands-free").click()
+    app.page.locator("#focus-exit").click()
 
     toggles = app.page.evaluate("() => window.__handsFree")
     assert len(toggles) == 2 and toggles[0] != toggles[1], toggles  # noqa: PT018
@@ -574,7 +574,7 @@ def test_a_tap_held_for_the_next_graph_is_not_overwritten_by_another_tap(app: Ap
     app.drive("connected")
     app.page.locator("#hands-free").click()
     app.page.wait_for_function("() => voiceCaptureWasLive")
-    app.page.locator("#hands-free").click()
+    app.page.locator("#focus-exit").click()
     app.page.evaluate("() => retireNativeCapture()")
     assert app.page.evaluate("""() => captureGraph === null && voiceCaptureWasLive
         && micTrack?.readyState === "live" && pushToTalk""")

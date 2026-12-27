@@ -306,7 +306,11 @@ def _finish(app: AppHarness, id_: int) -> None:
 
 
 def _play(app: AppHarness, id_: int) -> None:
-    app.page.locator(f'.msg.assistant[data-turn-id="{id_}"] .play-button').click()
+    button = app.page.locator(f'.msg.assistant[data-turn-id="{id_}"] .play-button')
+    if app.page.locator("#focus-mode").is_visible():
+        button.evaluate("el => el.click()")
+    else:
+        button.click()
     _audible(app, id_)
 
 
@@ -316,7 +320,8 @@ def _focus(app: AppHarness, id_: int, landing: str) -> None:
         "turns": [_attach(id_)],
         "voice_intakes": [],
     }
-    app.page.evaluate("() => document.getElementById('avatar-frame').click()")
+    if not app.page.locator("#focus-mode").is_visible():
+        app.page.locator("#hands-free").click()
     expect(app.page.locator("#focus-mode")).to_be_visible()
     app.receive(
         {
@@ -512,15 +517,14 @@ def test_recording_stops_an_inflight_start_and_play_restarts_from_zero(
         )
 
     id_ = 51
-    if trigger == "hands-free":
-        live.page.locator("#hands-free").click()
     held: list[Route] = []
     _reply(live, id_)
     _media(live, id_, held)
     live.page.evaluate("defer => { __replyProbe.deferPreparation = defer; }", defer)
     with live.page.expect_request(f"**{MEDIA}/{id_}/audio", timeout=WAIT):
         _focus(live, id_, "reply-load-race")
-    live.page.locator("#focus-exit").click()
+    if trigger == "pointer":
+        live.page.locator("#focus-exit").click()
     begin(1)
     live.page.evaluate("id => __replyProbe.reset(id)", id_)
     assert len(held) == 1
@@ -557,6 +561,8 @@ def test_recording_stops_an_inflight_start_and_play_restarts_from_zero(
     _silent(_after_stop(live, id_), id_)
     assert stopped == {"paused": True, "time": 0}
     end(2)
+    if trigger == "hands-free":
+        live.page.locator("#focus-exit").click()
     live.page.locator("#speaker").click()
     expect(live.page.locator("#speaker")).to_have_attribute("aria-pressed", "false")
     _play(live, id_)

@@ -238,9 +238,7 @@ def _close_sessions(app: AppHarness) -> None:
 
 
 def _open_focus(app: AppHarness) -> None:
-    # The element's own click, not the pointer's: a live portrait pulses, and is
-    # never stable to click.
-    app.page.evaluate("() => document.getElementById('avatar-frame').click()")
+    app.page.locator("#hands-free").click()
     expect(app.page.locator("#focus-mode")).to_be_visible()
 
 

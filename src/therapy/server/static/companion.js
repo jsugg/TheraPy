@@ -82,7 +82,6 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     micOff: false, // local mic mute — client-owned, wins over server presence
     micMode: "push",
     focusReturn: null, // element to restore focus to when focus mode closes
-    handsFreeBeforeFocus: false,
     schemeQuery: null,
     playbackAudio: null,
     playbackSelection: null,
@@ -190,6 +189,14 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       configurable: true,
       enumerable: true,
       get() {
+        if (name === "onMicMode" && callbacks.onMicMode) {
+          const fn = callbacks.onMicMode;
+          return (mode, userChanged) => {
+            state.micMode = mode === "open" ? "open" : "push";
+            if (state.micMode === "push" && closeFocusOverlay()) restoreFocusAfterExit();
+            return fn(mode, userChanged);
+          };
+        }
         return callbacks[name];
       },
       set(fn) {
@@ -545,7 +552,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
 
   function setMicLevel(level) {
     const normalized = Number.isFinite(level) ? Math.min(1, Math.max(0, level)) : 0;
-    for (const id of ["avatar-frame", "avatar-chip-frame"]) {
+    for (const id of ["avatar-frame", "avatar-chip-frame", "focus-avatar-frame"]) {
       byId(id)?.style.setProperty("--mic-level", normalized.toFixed(3));
     }
     // A level that moves is a microphone being heard; a dead one leaves it still.
@@ -710,7 +717,6 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     state.microphoneRetry = null;
     if (reopened) {
       api.setMicrophoneNotice(null, problem);
-      listenInFocus();
     } else {
       if (state.microphoneNotice === "starting") state.microphoneNotice = problem;
       state.microphoneShown = null; // it failed again, which is news
@@ -740,23 +746,15 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   }
 
   // ---- Fullscreen focus mode (phase C) ---------------------------------
-  // An immersive, hands-free view entered by tapping the portrait. Voice and
-  // barge-in behave exactly as with hands-free in the base view. It is a
-  // separate overlay, not a reflow of the header, so the base layout — and
-  // every id the WebRTC path and E2E depend on — is left untouched. All hooks
-  // no-op if the overlay markup is absent.
+  // Fullscreen focus mode is hands-free mode: opened exclusively via the
+  // #hands-free button and closed via #focus-exit or Escape (which turns
+  // hands-free off and returns to the chat view with exchanged bubbles, or the
+  // centered home portrait when #chat is still empty). It is a separate
+  // overlay, not a reflow of the header, so the base layout — and every id the
+  // WebRTC path and E2E depend on — is left untouched. All hooks no-op if the
+  // overlay markup is absent.
 
   function setupFocusMode() {
-    const opener = byId("avatar-frame");
-    if (opener) {
-      opener.addEventListener("click", enterFocus);
-      opener.addEventListener("keydown", (event) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          enterFocus();
-        }
-      });
-    }
     byId("focus-exit")?.addEventListener("click", exitFocus);
     document.addEventListener("keydown", (event) => {
       if (!isFocusOpen() || document.querySelector("dialog:modal")) return;
@@ -769,7 +767,6 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
         (retry && !retry.hidden && document.activeElement === exit ? retry : exit)?.focus();
       }
     });
-    document.addEventListener("therapy:uncovered", listenInFocus);
     updateFocusPortrait();
     mirrorFocusPresence(state.presence);
   }
@@ -783,13 +780,15 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     return byId("hands-free")?.getAttribute("aria-pressed") === "true";
   }
 
-  // Dispatch the mode event rather than clicking the button so entering keeps any active turn.
   function switchHandsFree(enabled) {
     document.dispatchEvent(new CustomEvent("therapy:hands-free", { detail: { enabled } }));
   }
 
-  function listenInFocus() {
-    if (isFocusOpen() && !handsFreeIsOn()) switchHandsFree(true);
+  function restoreFocusAfterExit() {
+    if (document.querySelector("dialog:modal") || root.classList.contains("therapy-covered")) return;
+    const back = state.focusReturn instanceof HTMLElement ? state.focusReturn : byId("hands-free");
+    back?.focus?.();
+    if (back && document.activeElement !== back) byId("mic")?.focus();
   }
 
   function enterFocus() {
@@ -800,27 +799,37 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     overlay.hidden = false;
     overlay.setAttribute("aria-hidden", "false");
     root.classList.add("focus-active");
-    state.focusReturn = document.activeElement;
+    state.focusReturn = byId("hands-free") || document.activeElement;
     byId("focus-exit")?.focus();
+    const cue = byId("recording-cue");
+    if (cue) byId("focus-presence")?.before(cue);
     const notice = byId("microphone-notice");
     if (notice) byId("focus-hint")?.after(notice);
-    state.handsFreeBeforeFocus = handsFreeIsOn();
-    listenInFocus();
+    renderMicrophoneNotice();
   }
 
-  function exitFocus() {
+  function closeFocusOverlay() {
     const overlay = byId("focus-mode");
-    if (!overlay || !isFocusOpen()) return;
+    if (!overlay || !isFocusOpen()) return false;
     overlay.hidden = true;
     overlay.setAttribute("aria-hidden", "true");
     root.classList.remove("focus-active");
     const notice = byId("microphone-notice");
     if (notice) byId("controls")?.before(notice);
-    if (!state.handsFreeBeforeFocus && handsFreeIsOn()) switchHandsFree(false);
-    const back = state.focusReturn instanceof HTMLElement ? state.focusReturn : byId("avatar-frame");
-    back?.focus?.();
-    // The portrait is gone once a conversation is open.
-    if (back && document.activeElement !== back) byId("mic")?.focus();
+    const cue = byId("recording-cue");
+    if (cue) (notice || byId("controls"))?.before(cue);
+    return true;
+  }
+
+  function exitFocus() {
+    if (!closeFocusOverlay()) return;
+    if (handsFreeIsOn()) {
+      byId("hands-free")?.click();
+      if (handsFreeIsOn()) switchHandsFree(false);
+    } else if (state.micMode === "open") {
+      switchHandsFree(false);
+    }
+    restoreFocusAfterExit();
   }
 
   function mirrorFocusPresence(presence) {
@@ -1036,8 +1045,11 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       safeCall(callbacks.onHoldEnd);
     });
     document.addEventListener("therapy:hands-free", (event) => {
-      state.micMode = event.detail?.enabled === true ? "open" : "push";
+      const enabled = event.detail?.enabled === true;
+      state.micMode = enabled ? "open" : "push";
       safeCall(callbacks.onMicMode, state.micMode, true);
+      if (enabled) enterFocus();
+      else if (closeFocusOverlay()) restoreFocusAfterExit();
     });
   }
 
