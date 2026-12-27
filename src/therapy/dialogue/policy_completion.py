@@ -813,7 +813,13 @@ async def stream_openai_sse_response(
                 if first_choice is not None:
                     raw_delta = first_choice.get("delta")
                     if isinstance(raw_delta, dict):
-                        raw_content = cast(dict[str, object], raw_delta).get("content")
+                        delta = cast(dict[str, object], raw_delta)
+                        for key in ("reasoning_content", "reasoning"):
+                            raw_reasoning = delta.get(key)
+                            if isinstance(raw_reasoning, str) and raw_reasoning:
+                                timing.thinking()
+                                break
+                        raw_content = delta.get("content")
                         if isinstance(raw_content, str) and raw_content:
                             timing.text()
                             content = raw_content

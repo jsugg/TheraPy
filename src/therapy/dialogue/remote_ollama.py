@@ -299,6 +299,7 @@ class RemoteOllamaTransport(httpx.AsyncBaseTransport):
         self, body: bytes, extensions: dict[str, Any] | None = None
     ) -> httpx.Request:
         extensions = dict(extensions or {})
+        extensions.pop("trace", None)
         extensions["timeout"] = {**extensions.get("timeout", {}), "connect": _CONNECT_S}
         return httpx.Request(
             "POST",
@@ -310,6 +311,7 @@ class RemoteOllamaTransport(httpx.AsyncBaseTransport):
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         from therapy.dialogue.dispatch import active_reply_dispatch
+        from therapy.dialogue.llm_transport import trace_reply_request
         from therapy.observability.capture_policy import active_metadata_capture
 
         dispatch = active_reply_dispatch.get()
@@ -322,6 +324,7 @@ class RemoteOllamaTransport(httpx.AsyncBaseTransport):
             try:
                 body = await request.aread()
                 remote = self._request(body, request.extensions)
+                await trace_reply_request(remote)
                 return await self._buffer(remote)
             except Exception:
                 raise httpx.TransportError("Remote provider request failed") from None
@@ -345,6 +348,7 @@ class RemoteOllamaTransport(httpx.AsyncBaseTransport):
                 else:
                     try:
                         remote = self._request(body, request.extensions)
+                        await trace_reply_request(remote)
                         return await self._buffer(remote)
                     except Exception:
                         file.write(b"1")

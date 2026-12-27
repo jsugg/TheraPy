@@ -3099,7 +3099,7 @@ class EgressHoldbackGate:
     ) -> str:
         close_deadline = self._deadline if deadline is None else deadline
         continuation_prefix = tail_dispatch.context.continuation_prefix
-        with reply_dispatch_scope(tail_dispatch):
+        with reply_dispatch_scope(tail_dispatch), reply_timing_scope(None):
             if self._generate_tail is not None:
                 if _callable_accepts_continuation(self._generate_tail):
                     raw = cast(

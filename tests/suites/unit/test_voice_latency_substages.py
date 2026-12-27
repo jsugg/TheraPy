@@ -39,6 +39,7 @@ from therapy.extensions import (
     ReplyDraft,
     ReplyPolicyContext,
     ReplyPolicyOverride,
+    ReplyQualification,
     WorkerPolicy,
 )
 from therapy.integrations.pipecat import pipeline
@@ -444,3 +445,271 @@ def test_ttfa_uses_a_20_ms_timer_for_both_initial_and_repeat_polls() -> None:
     assert "const TTFA_POLL_MS = 20;" in timer
     assert timer.count("ttfaTimer = setTimeout(pollTtfa, TTFA_POLL_MS);") == 2
     assert "requestAnimationFrame" not in timer
+
+
+def test_deadline_binds_turn_clock_before_await_and_uses_final_admitted_voice_turns(
+    monkeypatch: pytest.MonkeyPatch, events: Any,
+) -> None:
+    now = 10.0
+    monkeypatch.setattr(pipeline, "time", SimpleNamespace(monotonic=lambda: now, time_ns=lambda: 0))
+    clock = pipeline.TurnClock()
+    clock.start()
+    clock.bind_turn(TURN)
+
+    finalizer = pipeline._ForegroundReplyFinalizer(FrameProcessor(), lambda: "en")
+    finalizer.push_frame = AsyncMock()
+    fallback = QualifiedReply("fallback"), None
+
+    async def reconcile(_frame: LLMContextFrame) -> None:
+        nonlocal now
+        now = 50.0
+        clock.abandon()
+        clock.start()  # Another recording reopens the shared clock during await.
+
+    async def prepare_shared(_generation: int, req: pipeline._ReplyRequestFrame) -> bool:
+        req.voice_turns = (
+            pipeline._VoiceReplyTurn(1, TURN, "first", "en", 1),
+            pipeline._VoiceReplyTurn(2, OTHER, "second", "en", 2),
+        )
+        return True
+
+    async def stream(_deadline: float) -> AsyncGenerator[pipeline._GuardedStreamEvent, None]:
+        pipeline.reply_milestone("llm_first_text")
+        yield pipeline._GuardedStreamEnd("answer", hold_whole=True)
+
+    guarded = pipeline._GuardedVoiceReply(
+        AsyncMock(return_value=fallback), lambda: fallback, stream, "gated",
+    )
+    deadline = pipeline._ForegroundReplyDeadline(
+        finalizer,
+        reconcile=reconcile,
+        clock=clock,
+        guarded_provider=AsyncMock(return_value=guarded),
+        prepare_shared=prepare_shared,
+    )
+    frame = pipeline._ReplyRequestFrame(context=LLMContext())
+    frame.metadata[pipeline._REPLY_GENERATION] = 1
+    frame.metadata["therapy.client_turn_ids"] = (TURN,)
+    frame.metadata[pipeline._TURN_OPENED_AT] = 10.0
+    frame.metadata[pipeline._REPLY_CAPTURE_MODE] = "manual"
+
+    async def run() -> None:
+        nonlocal now
+        try:
+            await deadline.process_frame(frame, DOWN)
+            now = 52.5
+            assert finalizer._guarded_task is not None
+            await finalizer._guarded_task
+        finally:
+            await finalizer.close()
+
+    asyncio.run(run())
+    rows = [r for r in events() if r["stage"] == "llm_first_text"]
+    assert len(rows) == 1
+    assert rows[0]["turn_ids"] == f"{TURN},{OTHER}"
+    assert "turn_id" not in rows[0]
+    assert rows[0]["duration_ms"] == 42500
+
+
+def test_tail_regeneration_does_not_repeat_opening_llm_milestones(events: Any) -> None:
+    calls = 0
+
+    async def stream_attempt(
+        _dispatch: ReplyDispatch, *, continuation_prefix: str | None = None,
+    ) -> AsyncGenerator[str, None]:
+        nonlocal calls
+        calls += 1
+        timing = policy_completion.ProviderStreamTiming()
+        if continuation_prefix is None:
+            timing.text()
+            yield "Opening sentence that is long enough to cross the boundary cleanly. "
+            yield "Tail with a forbidden claim."
+        else:
+            timing.thinking()
+            timing.text()
+            yield "Safe regenerated tail."
+
+    async def qualify_tail(draft: ReplyDraft) -> ReplyQualification:
+        if "forbidden" in draft.text:
+            return ReplyQualification(approved=False)
+        return ReplyQualification(approved=True)
+
+    async def qualify_prefix(_draft: ReplyDraft) -> bool:
+        return True
+
+    hooks = (WorkerPolicy(qualify_reply=qualify_tail, qualify_reply_prefix=qualify_prefix),)
+    override = ReplyPolicyOverride(
+        policy_revision="rev-1",
+        egress_gate_mode="prefix_g2",
+        requires_draft_qualification=True,
+        allow_speculative_tts=True,
+    )
+    dispatch = ReplyDispatch(
+        ReplyPolicyContext(
+            account_id="acct-1", session_id=OTHER, locale="en", country=None,
+            style="standard", style_user_set=False, user_text=CANARY, capture_mode="manual",
+            attempt=1,
+        ),
+        override,
+        hooks,
+    )
+
+    async def refresh(
+        attempt: Any = 2, *, continuation_prefix: str | None = None,
+    ) -> ReplyDispatch:
+        return ReplyDispatch(
+            ReplyPolicyContext(
+                account_id="acct-1", session_id=OTHER, locale="en", country=None,
+                style="standard", style_user_set=False, user_text=CANARY, capture_mode="manual",
+                attempt=attempt, continuation_prefix=continuation_prefix,
+            ),
+            override,
+            hooks,
+        )
+
+    async def run() -> None:
+        timing = pipeline._ReplyTiming(0.0, (TURN,), "manual", "gated")
+        gate = EgressHoldbackGate(
+            dispatch=dispatch,
+            stream_attempt=stream_attempt,
+            refresh=refresh,
+            check_runtime=lambda: GateRuntimeState("v", "en", "s", "rev-1"),
+            confirm_release=lambda _text, _index: True,
+            synthesize_speculative=AsyncMock(return_value=b"ab"),
+            tts_is_zdr_or_local=True,
+            deadline=asyncio.get_running_loop().time() + 10.0,
+        )
+        with pipeline.reply_timing_scope(timing.mark):
+            async for _ in gate.run():
+                pass
+
+    asyncio.run(run())
+    assert calls == 2
+    stages = [r["stage"] for r in events()]
+    assert stages.count("llm_first_text") == 1
+    assert "llm_first_thinking" not in stages
+
+
+def test_openai_sse_and_native_openai_streams_emit_thinking_and_text_milestones(
+    events: Any,
+) -> None:
+    sse_lines = [
+        'data: {"id":"gen-1","choices":[{"delta":{"reasoning_content":"step 1"}}]}',
+        'data: {"id":"gen-1","choices":[{"delta":{"reasoning":"step 2"}}]}',
+        'data: {"id":"gen-1","choices":[{"delta":{"content":"Hello"}}]}',
+        'data: {"id":"gen-1","choices":[{"delta":{"content":" world"}}]}',
+        "data: [DONE]",
+    ]
+
+    class FakeResponse:
+        headers: dict[str, str] = {}
+
+        async def aiter_lines(self) -> AsyncIterator[str]:
+            for line in sse_lines:
+                yield line
+                yield ""
+
+    class FakeChunkStream:
+        def __init__(self, chunks: list[SimpleNamespace]) -> None:
+            self._chunks = iter(chunks)
+
+        def __aiter__(self) -> FakeChunkStream:
+            return self
+
+        async def __anext__(self) -> SimpleNamespace:
+            try:
+                return next(self._chunks)
+            except StopIteration as exc:
+                raise StopAsyncIteration from exc
+
+    async def run() -> None:
+        timing = pipeline._ReplyTiming(0.0, (TURN,), "manual", "gated")
+        with pipeline.reply_timing_scope(timing.mark):
+            parts = [
+                part
+                async for part in policy_completion.stream_openai_sse_response(
+                    cast(httpx.Response, FakeResponse()),
+                    "https://example.test/v1/chat/completions",
+                    {"model": "test"},
+                    identity=None,
+                    route=None,
+                )
+            ]
+        assert "".join(parts) == "Hello world"
+
+        native_timing = pipeline._ReplyTiming(0.0, (OTHER,), "manual", "native")
+        chunks = [
+            SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content=None, model_extra={"reasoning": "plan"}))]
+            ),
+            SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content="Hi", model_extra={}))]
+            ),
+            SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content=" there", model_extra={}))]
+            ),
+        ]
+        wrapped = pipeline._timed_chat_stream(cast(Any, FakeChunkStream(chunks)))
+        with pipeline.reply_timing_scope(native_timing.mark):
+            received = [chunk async for chunk in wrapped]
+        assert len(received) == 3
+
+    asyncio.run(run())
+    rows = [(r["turn_id"], r["path"], r["stage"]) for r in events()]
+    assert rows == [
+        (TURN, "gated", "llm_first_thinking"),
+        (TURN, "gated", "llm_first_text"),
+        (OTHER, "native", "llm_first_thinking"),
+        (OTHER, "native", "llm_first_text"),
+    ]
+
+
+def test_remote_ollama_fallback_reports_local_reused_connection_truthfully(
+    tmp_path: Path, events: Any,
+) -> None:
+    from therapy.dialogue.remote_ollama import RemoteOllamaTransport
+
+    class FailingRemoteTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            trace = request.extensions.get("trace")
+            if callable(trace):
+                await cast(Any, trace)("connection.connect_tcp.started", {})
+                await cast(Any, trace)("connection.connect_tcp.failed", {})
+            raise httpx.ConnectError("remote unavailable")
+
+    class ReusedLocalTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            trace = request.extensions.get("trace")
+            if callable(trace):
+                await cast(Any, trace)("http11.send_request_headers.started", {})
+                await cast(Any, trace)("http11.send_request_body.complete", {})
+                await cast(Any, trace)("http11.receive_response_headers.complete", {})
+            return httpx.Response(200, content=b"data: [DONE]\n\n", request=request)
+
+    async def run() -> None:
+        transport = RemoteOllamaTransport(
+            remote_url="http://remote.test/v1",
+            local_transport=ReusedLocalTransport(),
+            remote_transport=FailingRemoteTransport(),
+            health_transport=FailingRemoteTransport(),
+            circuit_file=tmp_path / "circuit",
+        )
+        timing = pipeline._ReplyTiming(0.0, (TURN,), "manual", "native")
+        try:
+            async with httpx.AsyncClient(
+                transport=transport,
+                event_hooks={"request": [llm_transport.trace_reply_request]},
+            ) as client:
+                with pipeline.reply_timing_scope(timing.mark):
+                    resp = await client.post(
+                        "http://local.test/v1/chat/completions",
+                        json={"model": "llama3", "stream": True, "messages": []},
+                    )
+                    assert resp.status_code == 200
+        finally:
+            await transport.aclose()
+
+    asyncio.run(run())
+    headers = [r for r in events() if r["stage"] == "llm_headers"]
+    assert len(headers) == 1
+    assert headers[0]["llm_connection_reused"] is True
