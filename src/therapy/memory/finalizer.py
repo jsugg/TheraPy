@@ -7,7 +7,6 @@ import logging
 import math
 import os
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -687,11 +686,14 @@ async def _finalize_under_one_lease(
     title_outcome: ArtifactOutcome = "skipped"
     # Drain any voice turns left `observation_state='pending'` by an off-path write
     # or detached retirement before inspecting `pending_observations` or distilling.
-    with suppress(Exception):
+    observation_drain_failed = False
+    try:
         await run_in_thread(
             WorkloadClass.BACKGROUND,
             partial(user_model.drain_pending_turn_observations, busy_timeout_ms=1500),
         )
+    except Exception:
+        observation_drain_failed = True
     existing_states = await run_in_thread(
         WorkloadClass.BACKGROUND, store.artifact_states, session_id
     )
@@ -735,6 +737,9 @@ async def _finalize_under_one_lease(
                     if ver and ver != knowledge_distill.EXTRACTOR_VERSION:
                         continue
                 skip_set.add(art)
+    defer_distill_for_pending = observation_drain_failed and "distill" not in skip_set
+    if defer_distill_for_pending:
+        skip_set.add("distill")
     skip_artifacts = frozenset(skip_set)
     if turns:
         if test_mode:
@@ -809,6 +814,8 @@ async def _finalize_under_one_lease(
             distill_outcome = artifacts.distill_outcome
             recap_outcome = artifacts.recap_outcome
             title_outcome = artifacts.title_outcome
+    if defer_distill_for_pending and distill_outcome == "skipped":
+        distill_outcome = "failed"
     # Guarded, not merely truthy: a failed or junk generation must leave the
     # provisional title from the opening line standing. Blanking a working
     # title is strictly worse than never upgrading it, and `entitle` returns

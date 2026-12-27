@@ -12787,6 +12787,9 @@ def test_a_recording_whose_observation_fails_is_still_shown_and_stays_pending(
 
     assert _stored_observation_state(turn_id) == "pending"
     assert UserModel().pending_observations(include_processed=True) == []
+    stored_turn = MemoryStore().stored_client_turn(turn_id)
+    assert stored_turn is not None
+    assert MemoryStore().artifact_states(stored_turn.session_id).get("distill", {}).get("status") == "failed"
     locked = False
     assert UserModel().drain_pending_turn_observations() == 1
     assert _stored_observation_state(turn_id) == "recorded"
