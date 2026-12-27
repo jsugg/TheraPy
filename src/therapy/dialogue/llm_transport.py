@@ -307,6 +307,7 @@ async def _shielded_stream(
 def _new_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(
         timeout=60, verify=outbound_tls_context(), trust_env=False, follow_redirects=False,
+        limits=httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=60.0),
     )
 
 

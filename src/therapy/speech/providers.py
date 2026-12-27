@@ -6,7 +6,7 @@ voice consumes any of them the same way.
 
 ElevenLabs is an overlay on Kokoro, never a replacement: the live voice keeps
 Kokoro loaded and speaks a sentence through it whenever ElevenLabs fails before
-any audio arrived. A failed provider then rests for `ELEVENLABS_COOLDOWN_S` so
+any audio arrived. A failed provider usually rests for `ELEVENLABS_COOLDOWN_S` so
 every later sentence goes straight to Kokoro instead of waiting on the same
 failure. Selecting `elevenlabs` with no usable API key refuses to start.
 
@@ -23,13 +23,21 @@ import os
 import re
 import time
 import unicodedata
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
-from contextlib import contextmanager
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Generator,
+    Iterable,
+    Mapping,
+)
+from contextlib import AsyncExitStack, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, Protocol, cast
 from weakref import WeakKeyDictionary
 
+import httpcore
 import httpx
 import numpy as np
 from numpy.typing import NDArray
@@ -47,6 +55,7 @@ from therapy.inference_routing import (
     require_credential,
     resolve_tts,
 )
+from therapy.observability.logging import emit_event
 from therapy.speech import tts
 
 if TYPE_CHECKING:
@@ -63,6 +72,9 @@ ELEVENLABS_VOICES: Final[Mapping[str, str]] = {
 }
 ELEVENLABS_COOLDOWN_S: Final = 60.0
 _ELEVENLABS_TIMEOUT: Final = httpx.Timeout(20.0, connect=5.0)
+_ELEVENLABS_LIMITS: Final = httpx.Limits(
+    max_connections=100, max_keepalive_connections=20, keepalive_expiry=60.0,
+)
 #: Models that refuse `language_code`; the rest are told the turn's language.
 _NO_LANGUAGE_CODE: Final = frozenset(
     {"eleven_multilingual_v2", "eleven_multilingual_v1", "eleven_monolingual_v1"}
@@ -723,6 +735,105 @@ def _cost_units(response: httpx.Response) -> float | None:
     return cost if math.isfinite(cost) and cost >= 0 else None
 
 
+class _ElevenLabsAttempt:
+    def __init__(self) -> None:
+        self.events: set[str] = set()
+        self.read_attempted = False
+        self.received_bytes = False
+
+    async def trace(self, event: str, _info: dict[str, object]) -> None:
+        self.events.add(event)
+
+    @property
+    def fresh(self) -> bool:
+        return "connection.connect_tcp.started" in self.events
+
+    @property
+    def reused(self) -> bool:
+        return not self.fresh and any(event.startswith("http11.") for event in self.events)
+
+    @property
+    def send_started(self) -> bool:
+        return (
+            "http11.send_request_headers.started" in self.events
+            or "http11.send_request_body.started" in self.events
+        )
+
+    @property
+    def headers_started(self) -> bool:
+        return "http11.receive_response_headers.started" in self.events
+
+    @property
+    def zero_response_bytes(self) -> bool:
+        return not self.received_bytes and (self.read_attempted or not self.headers_started)
+
+    def log_connection(self) -> None:
+        if self.fresh or self.reused:
+            emit_event(
+                "tts.http_connection", component="speech", operation="elevenlabs",
+                outcome="fresh" if self.fresh else "reused",
+            )
+
+
+_elevenlabs_attempt: ContextVar[_ElevenLabsAttempt | None] = ContextVar(
+    "elevenlabs_http_attempt", default=None,
+)
+
+
+class _ElevenLabsStream(httpcore.AsyncNetworkStream):
+    def __init__(self, stream: httpcore.AsyncNetworkStream) -> None:
+        self._stream = stream
+
+    async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        # The header-read trace starts before any bytes arrive. Observe the
+        # read itself so a truncated status line still triggers the cooldown.
+        attempt = _elevenlabs_attempt.get()
+        if attempt is not None:
+            attempt.read_attempted = True
+        data = await self._stream.read(max_bytes, timeout)
+        if data and attempt is not None:
+            attempt.received_bytes = True
+        return data
+
+    async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        await self._stream.write(buffer, timeout)
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+    async def start_tls(
+        self, ssl_context: ssl.SSLContext, server_hostname: str | None = None,
+        timeout: float | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        return _ElevenLabsStream(await self._stream.start_tls(ssl_context, server_hostname, timeout))
+
+    def get_extra_info(self, info: str) -> object:
+        return self._stream.get_extra_info(info)
+
+
+class _ElevenLabsBackend(httpcore.AsyncNetworkBackend):
+    def __init__(self) -> None:
+        self._backend = cast(httpcore.AsyncNetworkBackend, httpcore.AnyIOBackend())
+
+    async def connect_tcp(
+        self, host: str, port: int, timeout: float | None = None, local_address: str | None = None,
+        socket_options: Iterable[httpcore.SOCKET_OPTION] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        stream = await self._backend.connect_tcp(host, port, timeout, local_address, socket_options)
+        return _ElevenLabsStream(stream)
+
+
+class _ElevenLabsHTTPTransport(httpx.AsyncHTTPTransport):
+    def __init__(self) -> None:
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=_tls(),
+            max_connections=_ELEVENLABS_LIMITS.max_connections,
+            max_keepalive_connections=_ELEVENLABS_LIMITS.max_keepalive_connections,
+            keepalive_expiry=_ELEVENLABS_LIMITS.keepalive_expiry,
+            network_backend=_ElevenLabsBackend(),
+        )
+
+
 class ElevenLabsProvider:
     """ElevenLabs streaming text-to-speech as raw 24 kHz PCM."""
 
@@ -830,6 +941,16 @@ class ElevenLabsProvider:
             return _tls()
         return True
 
+    def _new_stream_client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            base_url=self._base_url,
+            timeout=_ELEVENLABS_TIMEOUT,
+            transport=self._transport if self._transport is not None else _ElevenLabsHTTPTransport(),
+            trust_env=False,
+            follow_redirects=False,
+            event_hooks={"request": [_run_tts_before_request]},
+        )
+
     def _failed(self, reason: str, status: int | None = None) -> SpeechProviderError:
         if not (
             status in (401, 402, 403, 429)
@@ -905,20 +1026,8 @@ class ElevenLabsProvider:
             if on_usage is not None or require_explicit_callbacks
             else _tts_usage.get()
         )
-        if effective_before_request is None:
-            await asyncio.to_thread(
-                require_credential, "tts", self._credential_ref, self._credential_generation,
-            )
         if self._client is None:
-            self._client = httpx.AsyncClient(
-                base_url=self._base_url,
-                timeout=_ELEVENLABS_TIMEOUT,
-                verify=self._verify(),
-                transport=self._transport,
-                trust_env=False,
-                follow_redirects=False,
-                event_hooks={"request": [_run_tts_before_request]},
-            )
+            self._client = self._new_stream_client()
         failure: SpeechProviderError | None = None
         samples = _WholeSamples()
         url, params, headers = self._stream_args(voice)
@@ -931,27 +1040,70 @@ class ElevenLabsProvider:
             next_text=next_text,
         )
         try:
-            async with self._client.stream(
-                "POST",
-                url,
-                params=params,
-                headers=headers,
-                json=body,
-                extensions={_BEFORE_REQUEST_EXTENSION: effective_before_request},
-            ) as response:
-                failure = self._refusal(response)
-                if failure is not None:
-                    await asyncio.to_thread(self._report_denial, response)
-                else:
-                    self._emit_usage_receipt(
-                        body,
-                        response,
-                        on_usage=effective_on_usage,
-                        use_context_var=False,
-                    )
-                    async for chunk in response.aiter_bytes():
-                        if pcm := samples.feed(chunk):
-                            yield pcm
+            async with AsyncExitStack() as stack:
+                client = self._client
+                for retry in (False, True):
+                    if retry:
+                        # An empty pool guarantees a new socket without closing concurrent streams.
+                        client = await stack.enter_async_context(self._new_stream_client())
+                    if effective_before_request is None:
+                        await asyncio.to_thread(
+                            require_credential, "tts", self._credential_ref, self._credential_generation,
+                        )
+                    attempt = _ElevenLabsAttempt()
+                    token = _elevenlabs_attempt.set(attempt)
+                    try:
+                        response = await stack.enter_async_context(client.stream(
+                            "POST", url, params=params, headers=headers, json=body,
+                            extensions={
+                                _BEFORE_REQUEST_EXTENSION: effective_before_request,
+                                "trace": attempt.trace,
+                            },
+                        ))
+                    except httpx.TransportError as exc:
+                        if (
+                            attempt.reused
+                            and not attempt.send_started
+                            and not attempt.headers_started
+                            and not retry
+                            and self._transport is None
+                        ):
+                            emit_event(
+                                "tts.stale_reused_reset", component="speech", operation="elevenlabs",
+                                outcome="retry", retry_count=1,
+                            )
+                            continue
+                        if (
+                            isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError))
+                            and attempt.reused
+                            and attempt.send_started
+                            and attempt.zero_response_bytes
+                        ):
+                            emit_event(
+                                "tts.stale_reused_reset", component="speech", operation="elevenlabs",
+                                outcome="cooldown_exempt",
+                            )
+                            failure = SpeechProviderError(self.name, type(exc).__name__)
+                            break
+                        raise
+                    finally:
+                        _elevenlabs_attempt.reset(token)
+                        attempt.log_connection()
+
+                    failure = self._refusal(response)
+                    if failure is not None:
+                        await asyncio.to_thread(self._report_denial, response)
+                    else:
+                        self._emit_usage_receipt(
+                            body,
+                            response,
+                            on_usage=effective_on_usage,
+                            use_context_var=False,
+                        )
+                        async for chunk in response.aiter_bytes():
+                            if pcm := samples.feed(chunk):
+                                yield pcm
+                    break
         except httpx.HTTPError as exc:
             failure = self._failed(type(exc).__name__)
         if failure is not None:
@@ -980,13 +1132,15 @@ class ElevenLabsProvider:
             previous_text=previous_text,
             next_text=next_text,
         )
+        transport = self._sync_transport
+        if transport is None:
+            transport = httpx.HTTPTransport(verify=self._verify(), limits=_ELEVENLABS_LIMITS)
         try:
             with (
                 httpx.Client(
                     base_url=self._base_url,
                     timeout=_ELEVENLABS_TIMEOUT,
-                    verify=self._verify(),
-                    transport=self._sync_transport,
+                    transport=transport,
                     trust_env=False, follow_redirects=False,
                 ) as client,
                 client.stream(
