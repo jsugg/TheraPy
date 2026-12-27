@@ -251,14 +251,23 @@ def test_elevenlabs_retries_checkout_to_write_disconnect_on_new_socket(
     ]
 
 
-@pytest.mark.parametrize("streaming", [True, False], ids=["stream", "post"])
+@pytest.mark.parametrize(
+    "mode", ["stream", "post", "ollama_post", "ollama_stream_fallback"],
+)
+@pytest.mark.parametrize("rst", [False, True], ids=["fin", "rst"])
 def test_llm_transport_retries_checkout_to_write_disconnect_without_backoff(
-    monkeypatch: pytest.MonkeyPatch, streaming: bool,
+    monkeypatch: pytest.MonkeyPatch, mode: str, rst: bool,
 ) -> None:
-    """Real checkout-to-write disconnect on pooled LLM transport retries with 0 ms sleep."""
+    """Real checkout-to-write FIN/RST on pooled LLM transport retries with 0 ms sleep."""
     llm_ok = (
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
         b"Content-Length: 2\r\n\r\n{}"
+    )
+    reject_body = b'{"error":{"message":"unsupported reasoning_effort"}}'
+    llm_reject = (
+        b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n"
+        + f"Content-Length: {len(reject_body)}\r\n\r\n".encode()
+        + reject_body
     )
     requests: list[tuple[int, bytes]] = []
     writers: dict[int, asyncio.StreamWriter] = {}
@@ -280,7 +289,7 @@ def test_llm_transport_retries_checkout_to_write_disconnect_without_backoff(
             and not disconnected
         ):
             disconnected = True
-            await _close_peer_before_write(writers[1], rst=False)
+            await _close_peer_before_write(writers[1], rst=rst)
 
     async def no_backoff_sleep(seconds: float) -> None:
         if seconds > 0:
@@ -313,8 +322,12 @@ def test_llm_transport_retries_checkout_to_write_disconnect_without_backoff(
                     for line in headers.splitlines()
                     if line.lower().startswith(b"content-length:")
                 )
-                requests.append((conn, await reader.readexactly(length)))
-                writer.write(llm_ok)
+                body = await reader.readexactly(length)
+                requests.append((conn, body))
+                if mode in ("ollama_post", "ollama_stream_fallback") and b"reasoning_effort" in body:
+                    writer.write(llm_reject)
+                else:
+                    writer.write(llm_ok)
                 await writer.drain()
         except (ConnectionResetError, BrokenPipeError, asyncio.IncompleteReadError):
             pass
@@ -337,17 +350,30 @@ def test_llm_transport_retries_checkout_to_write_disconnect_without_backoff(
                 credential_ref="ref-test", credential_generation="gen-1",
             )
             try:
-                for _ in range(2):
-                    if streaming:
+                if mode == "stream":
+                    for _ in range(2):
                         async with llm_transport.open_completion_stream(
                             endpoint, {"messages": []}, {}, route=route,
                         ) as resp:
                             assert await resp.aread() == b"{}"
-                    else:
+                elif mode == "post":
+                    for _ in range(2):
                         resp = await llm_transport.post_completion(
                             endpoint, {"messages": []}, {}, route=route,
                         )
                         assert resp.content == b"{}"
+                elif mode == "ollama_post":
+                    resp = await llm_transport.post_completion(
+                        endpoint, {"messages": [], "reasoning_effort": "none"}, {},
+                        route=route, ollama_compat=True,
+                    )
+                    assert resp.content == b"{}"
+                else:
+                    async with llm_transport.open_completion_stream(
+                        endpoint, {"messages": [], "reasoning_effort": "none"}, {},
+                        route=route, ollama_compat=True,
+                    ) as resp:
+                        assert await resp.aread() == b"{}"
                 assert disconnected
                 assert [c for c, _ in requests] == [1, 2]
                 assert before_sends == 3
@@ -358,8 +384,9 @@ def test_llm_transport_retries_checkout_to_write_disconnect_without_backoff(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("streaming", [True, False], ids=["stream", "post"])
 def test_llm_transport_does_not_replay_post_write_disconnect(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, streaming: bool,
 ) -> None:
     """After a POST write reaches the peer, a zero-byte disconnect must NOT replay."""
     llm_ok = (
@@ -369,6 +396,7 @@ def test_llm_transport_does_not_replay_post_write_disconnect(
     requests: list[tuple[int, bytes]] = []
     handlers: set[asyncio.Task[None]] = set()
     connections = 0
+
     def allow(*_args: object) -> None:
         return None
 
@@ -412,15 +440,25 @@ def test_llm_transport_does_not_replay_post_write_disconnect(
                 credential_ref="ref-test", credential_generation="gen-2",
             )
             try:
-                async with llm_transport.open_completion_stream(
-                    endpoint, {"messages": []}, {}, route=route,
-                ) as resp:
-                    assert await resp.aread() == b"{}"
-                with pytest.raises(httpx.RemoteProtocolError):
+                if streaming:
                     async with llm_transport.open_completion_stream(
                         endpoint, {"messages": []}, {}, route=route,
-                    ):
-                        pass
+                    ) as resp:
+                        assert await resp.aread() == b"{}"
+                    with pytest.raises(httpx.RemoteProtocolError):
+                        async with llm_transport.open_completion_stream(
+                            endpoint, {"messages": []}, {}, route=route,
+                        ):
+                            pass
+                else:
+                    resp = await llm_transport.post_completion(
+                        endpoint, {"messages": []}, {}, route=route,
+                    )
+                    assert resp.content == b"{}"
+                    with pytest.raises(httpx.RemoteProtocolError):
+                        await llm_transport.post_completion(
+                            endpoint, {"messages": []}, {}, route=route,
+                        )
                 assert [c for c, _ in requests] == [1, 1]
             finally:
                 await llm_transport.close_llm_clients()
