@@ -744,8 +744,10 @@ button.confirm:hover { border-color: var(--positive); }
 
 /* Collapsed, the portrait leaves the tab order and the accessibility tree too,
    once its fade has run. Only collapse once #chat has content (or is hydrating
-   an opened conversation), so an empty live conversation never leaves a blank screen. */
-html.conversation-active .app-shell:has(#chat:not(:empty), #chat.hydrating) .companion-portrait {
+   an opened conversation), so an empty live conversation never leaves a blank screen.
+   Driven by O(1) html.chat-has-content rather than :has(#chat:not(:empty)) so
+   mutating a 3,200-turn transcript never triggers an O(N) CSS :has() invalidation. */
+html.conversation-active.chat-has-content .companion-portrait {
   max-height: 0;
   padding-block: 0;
   opacity: 0;
@@ -764,7 +766,7 @@ html.conversation-active .avatar-chip-frame {
   height: 2rem;
 }
 html.conversation-active .persona-chip { min-height: 2.75rem; padding-block: 0.125rem; padding-inline-start: 0.5rem; align-items: center; }
-html.conversation-active .app-shell:has(#chat:not(:empty), #chat.hydrating) .avatar-chip-frame > .breath-ring { display: block; }
+html.conversation-active.chat-has-content .avatar-chip-frame > .breath-ring { display: block; }
 
 #avatar {
   position: relative;
@@ -812,7 +814,7 @@ html[data-awaiting-dogs] :is(#avatar, #avatar-chip, #focus-avatar) { visibility:
   font-size: var(--t-meta);
   text-align: center;
 }
-html.conversation-active .app-shell:has(#chat:not(:empty), #chat.hydrating) .talk-hint,
+html.conversation-active.chat-has-content .talk-hint,
 .memory-open .talk-hint { display: none; }
 
 .content-shell {
@@ -823,11 +825,11 @@ html.conversation-active .app-shell:has(#chat:not(:empty), #chat.hydrating) .tal
 }
 /* Before the first turn the portrait sits in the middle of the free space and
    the start hint stays down by the mic — even if a live connection is already up. */
-html:not(.memory-open) .content-shell:has(> #chat:empty:not(.hydrating)) {
+html:not(.memory-open):not(.chat-has-content) .content-shell {
   flex: 0 0 auto;
 }
-html:not(.memory-open) #chat:empty:not(.hydrating) { padding-block: 0; }
-html:not(.memory-open) .app-shell:has(#chat:empty:not(.hydrating)) .companion-portrait {
+html:not(.memory-open):not(.chat-has-content) #chat { padding-block: 0; }
+html:not(.memory-open):not(.chat-has-content) .companion-portrait {
   margin-block: auto;
 }
 

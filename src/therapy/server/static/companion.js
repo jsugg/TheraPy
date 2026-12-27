@@ -1067,8 +1067,25 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     });
   }
 
+  function syncChatHasContent(chat) {
+    if (!chat) return;
+    const hasContent = Boolean(chat.firstChild || chat.classList.contains("hydrating"));
+    if (root.classList.contains("chat-has-content") !== hasContent) {
+      root.classList.toggle("chat-has-content", hasContent);
+    }
+  }
+
   function setupMessageObservers() {
-    observeMessages(byId("chat"), true);
+    const chat = byId("chat");
+    syncChatHasContent(chat);
+    if (chat && typeof MutationObserver === "function") {
+      new MutationObserver(() => syncChatHasContent(chat)).observe(chat, {
+        childList: true,
+        attributes: true,
+        attributeFilter: ["class"],
+      });
+    }
+    observeMessages(chat, true);
     observeMessages(byId("session-turns"), false);
   }
 
