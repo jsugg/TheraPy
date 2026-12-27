@@ -179,6 +179,10 @@ class OutreachJob(TypedDict):
     updated_at: str
     delivered_at: str | None
     opened_at: str | None
+    #: When the in-app card for this contact was actually viewed on screen.
+    seen_at: str | None
+    #: The delivered message snippet (from in_app_messages / digest), if any.
+    message: str | None
     #: The topic worth naming, or None when it only repeats the channel's name.
     about: str | None
     #: How it reached the person. "app_only" never left the server.
@@ -248,10 +252,12 @@ def _outcome(result: Mapping[str, object]) -> str:
 
 
 def _reach(job: OutreachJob) -> Literal["opened", "sent", "seen", "app_only"] | None:
-    if _notified(job["result"]):
-        return "opened" if job["opened_at"] else "sent"
     if job["opened_at"]:
+        return "opened" if _notified(job["result"]) else "seen"
+    if job.get("seen_at"):
         return "seen"
+    if _notified(job["result"]):
+        return "sent"
     kept = job["state"] == "delivered" or (
         job["state"] == "failed" and job["channel"] != PUSH
     )
@@ -622,6 +628,8 @@ class ProactivityService:
         item["payload"] = json.loads(str(item.pop("payload_json")))
         result = item.pop("result_json")
         item["result"] = json.loads(str(result)) if result else None
+        item.setdefault("seen_at", None)
+        item.setdefault("message", None)
         job = cast(OutreachJob, item)
         job["about"] = _about(job["topic"])
         job["reach"] = _reach(job)
@@ -1052,12 +1060,26 @@ class ProactivityService:
 
     def jobs(self, *, state: JobState | None = None) -> list[OutreachJob]:
         """Return observable job ledger records."""
-        query = "SELECT * FROM proactivity_jobs"
+        query = """
+            SELECT j.*,
+                   (SELECT m.seen_at FROM in_app_messages m
+                    WHERE m.job_id = j.id AND m.seen_at IS NOT NULL
+                    ORDER BY m.rowid DESC LIMIT 1) AS seen_at,
+                   COALESCE(
+                       (SELECT m.message FROM in_app_messages m
+                        WHERE m.job_id = j.id
+                        ORDER BY m.rowid DESC LIMIT 1),
+                       (SELECT d.content FROM digests d
+                        WHERE d.job_id = j.id
+                        ORDER BY d.rowid DESC LIMIT 1)
+                   ) AS message
+            FROM proactivity_jobs j
+        """
         params: tuple[str, ...] = ()
         if state is not None:
-            query += " WHERE state = ?"
+            query += " WHERE j.state = ?"
             params = (state,)
-        query += " ORDER BY due_at, id"
+        query += " ORDER BY j.due_at, j.id"
         with self._connect() as connection:
             rows = connection.execute(query, params).fetchall()
         return [self._job(row) for row in rows]
@@ -1666,30 +1688,70 @@ class ProactivityService:
         )
 
     def _deliver_content(self, job: OutreachJob, now: datetime) -> dict[str, object]:
+        from therapy.knowledge.crisis import active_account_id, reflections_on_hold
         from therapy.knowledge.insight import InsightService
+        from therapy.memory.store import MemoryStore
 
         if job["channel"] == CHECK_IN:
-            message = (
-                f"A gentle check-in about {job['about']} is here whenever useful."
-                if job["about"]
-                else "A gentle check-in is here whenever it would be useful."
-            )
-            with self._connect() as connection, connection:
-                connection.execute("BEGIN IMMEDIATE")
-                if self._authorized_topic(connection, job, now) is None:
-                    return {"suppressed": "nothing_due"}
-                self._local_message(connection, job, message)
+            insight_id: str | None = None
+            if job["about"]:
+                message = f"A gentle check-in about {job['about']} is here whenever useful."
+                with self._connect() as connection, connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    if self._authorized_topic(connection, job, now) is None:
+                        return {"suppressed": "nothing_due"}
+                    self._local_message(connection, job, message)
+            else:
+                if reflections_on_hold(
+                    self.model,
+                    MemoryStore(self.data_dir),
+                    account_id=active_account_id(self.data_dir),
+                    now=now,
+                ):
+                    return {"suppressed": "crisis_hold"}
+                insight_service = InsightService(self.model)
+                insight_service.sync_proposals()
+                insight_service.ensure_reflection_payloads()
+                with self._connect() as connection, connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    statements, _, _ = self._live_content(
+                        connection, job, now, []
+                    )
+                    if not statements:
+                        return {"suppressed": "nothing_due"}
+                    insight_id, first_text = next(iter(statements.items()))
+                    self._local_message(
+                        connection,
+                        job,
+                        first_text,
+                        insight_id=insight_id,
+                    )
+                    stamp = _iso(now)
+                    connection.execute(
+                        """
+                        UPDATE pending_insights
+                        SET state = 'shown',
+                            delivered_at = COALESCE(delivered_at, ?),
+                            snoozed_until = NULL,
+                            updated_at = ?
+                        WHERE id = ? AND state IN ('queued', 'delivered', 'snoozed')
+                        """,
+                        (stamp, stamp, insight_id),
+                    )
             # An hour after it was due, the server's own delay has cost the moment.
             ready_at = _parse_datetime(job["next_attempt_at"] or job["due_at"])
             on_time = now - ready_at <= timedelta(seconds=_WEBPUSH_TTL_SECONDS)
             devices = (job["result"] or {}).get("devices")
             reached = cast(list[str], devices) if isinstance(devices, list) else []
-            if on_time and not job["opened_at"] and self._subscriptions():
+            with self._connect() as connection:
+                seen_row = connection.execute(
+                    "SELECT 1 FROM in_app_messages WHERE job_id = ? AND seen_at IS NOT NULL LIMIT 1",
+                    (job["id"],),
+                ).fetchone()
+            already_seen = seen_row is not None
+            if on_time and not job["opened_at"] and not already_seen and self._subscriptions():
                 self._send_check_in(job, now, reached)
             return {"in_app": 1, "push_subscriptions": len(reached), "devices": reached}
-
-        from therapy.knowledge.crisis import active_account_id, reflections_on_hold
-        from therapy.memory.store import MemoryStore
 
         if reflections_on_hold(
             self.model,
@@ -2124,11 +2186,6 @@ class ProactivityService:
                     "UPDATE in_app_messages SET state = 'seen', "
                     "seen_at = COALESCE(seen_at, ?) WHERE id = ?",
                     (current, message_id),
-                )
-                connection.execute(
-                    "UPDATE proactivity_jobs SET opened_at = ?, updated_at = ? "
-                    "WHERE id = ? AND opened_at IS NULL",
-                    (current, current, row["job_id"]),
                 )
         return True
 

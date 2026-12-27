@@ -538,9 +538,11 @@ def test_proactivity_job_and_subscription_metrics_cover_lifecycle(
     tmp_path: Path, metric_calls: list[MetricCall]
 ) -> None:
     service = ProactivityService(tmp_path, push_sender=_discard_push)
-    _settings(service, "check_in", quiet_start="00:00", quiet_end="00:00")
+    _settings(service, "check_in", quiet_start="00:00", quiet_end="00:00", topic="planning")
     now = datetime(2026, 7, 17, 12, tzinfo=UTC)
-    service.enqueue("check_in", now - timedelta(seconds=5), idempotency_key="metric")
+    service.enqueue(
+        "check_in", now - timedelta(seconds=5), idempotency_key="metric", topic="planning"
+    )
 
     assert service.tick(now=now) >= 1
     _settings(service, "check_in", enabled=False)

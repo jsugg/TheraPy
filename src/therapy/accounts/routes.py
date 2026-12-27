@@ -105,6 +105,7 @@ class Presence(_Strict):
     visible: bool
     tab: str = Field("", max_length=64, pattern=r"^[A-Za-z0-9_-]*$")
     active: bool = False
+    seq: int | None = Field(default=None, ge=0)
 
 
 class PasswordSignIn(_Strict):
@@ -288,7 +289,11 @@ def presence(body: Presence) -> JSONResponse:
     """The app went to the background or came back; the answer says if it is locked."""
     account = _signed_in()
     unlocked = catalog_for().presence(
-        account.session_id, visible=body.visible, tab=body.tab, active=body.active
+        account.session_id,
+        visible=body.visible,
+        tab=body.tab,
+        active=body.active,
+        seq=body.seq,
     )
     return JSONResponse(
         _me_body(account, locked=not unlocked), headers={"cache-control": "no-store"}

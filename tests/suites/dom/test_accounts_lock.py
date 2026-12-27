@@ -501,7 +501,14 @@ def test_only_a_tap_or_a_key_counts_as_use_and_each_tab_says_which_it_is(
 
     static_page.click("#talk")
     _until(static_page, lambda: len(server.reports) >= 2)
-    assert server.reports[1] == {"visible": True, "tab": tab, "active": True}
+    assert server.reports[1]["visible"] is True
+    assert server.reports[1]["tab"] == tab
+    assert server.reports[1]["active"] is True
+    hb_seq = heartbeat["seq"]
+    click_seq = server.reports[1]["seq"]
+    assert isinstance(hb_seq, int)
+    assert isinstance(click_seq, int)
+    assert click_seq > hb_seq
 
     other = static_page.context.new_page()
     _open(other, server)

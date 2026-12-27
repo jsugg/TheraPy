@@ -1087,3 +1087,45 @@ def test_greeting_and_digest_speak_the_app_language(app: AppHarness) -> None:
     expect(app.page.locator("#digest-list pre")).to_have_text(
         "Resumo das reflexões\n• Reuniões tarde cansam.\n\nSugestões de leitura\n• Livro, p. 3"
     )
+
+
+@pytest.mark.parametrize("width", _PHONES)
+def test_past_check_in_shows_message_snippet_and_fits_phone_widths(
+    app: AppHarness, width: int
+) -> None:
+    """Entries in 'What's been sent' show their message text snippet and stay contained at 320-414 px."""
+    _speak(app, "en", width)
+    stub_check_ins(
+        app,
+        jobs=[
+            _job(
+                id="ref-1",
+                topic=None,
+                about=None,
+                reach="seen",
+                delivered_at="2026-07-20T18:00",
+                opened_at=None,
+                seen_at="2026-07-20T18:30",
+                message="Unstructured weekends with guitar help me recharge.",
+            ),
+            _job(
+                id="topic-1",
+                topic="Sleep",
+                about="Sleep",
+                reach="sent",
+                delivered_at="2026-07-19T18:00",
+                opened_at=None,
+                seen_at=None,
+                message="A gentle check-in about Sleep is here whenever useful.",
+            ),
+        ],
+    )
+    open_check_ins(app)
+
+    snippets = app.page.locator("#past-check-ins .check-in-snippet")
+    expect(snippets).to_have_count(2)
+    expect(snippets.nth(0)).to_contain_text("guitar")
+    expect(snippets.nth(1)).to_contain_text("Sleep")
+    expect(app.page.locator(_PAST_STATUS).nth(0)).to_have_text("Seen in the app")
+    expect(app.page.locator(_PAST_STATUS).nth(1)).to_have_text("Sent")
+    _assert_each_part_fits(app, "#past-check-ins")

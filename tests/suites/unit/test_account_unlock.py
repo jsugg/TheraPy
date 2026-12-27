@@ -601,3 +601,27 @@ def test_another_tab_away_since_before_an_unlock_is_timed_from_the_unlock(
         assert catalog.presence(session, visible=True, tab="a", active=True) is True
     assert catalog.presence(session, visible=True, tab="b") is False
     assert _resolve(catalog, token).locked
+
+
+def test_stale_background_presence_seq_does_not_overwrite_foreground(
+    catalog: Catalog, clock: Clock
+) -> None:
+    """A delayed keepalive visible=False arriving after visible=True must not stamp away_at."""
+    token, session = _protected(catalog, "pin")
+
+    # Foreground return (seq=2) arrives BEFORE the delayed background hide (seq=1).
+    assert catalog.presence(session, visible=True, tab="mobile", active=True, seq=2) is True
+    assert catalog.presence(session, visible=False, tab="mobile", seq=1) is True
+
+    # Ongoing call activity (note_use keeps active_at fresh) must NOT falsely lock
+    # from a stale away_at stamped by the out-of-order hide.
+    for _ in range(LOCK_AFTER // 60 + 2):
+        clock.now += 60
+        assert catalog.note_use(session) is True
+    assert not _resolve(catalog, token).locked
+
+    # A newer hide (higher seq) still locks properly after the idle limit.
+    assert catalog.presence(session, visible=False, tab="mobile", seq=100) is True
+    clock.now += LOCK_AFTER + 10
+    assert catalog.presence(session, visible=True, tab="mobile", seq=101) is False
+    assert _resolve(catalog, token).locked
