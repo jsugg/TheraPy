@@ -1535,7 +1535,7 @@ def test_hands_free_switch_during_push_stop_tail_releases_push_ownership(
     finally:
         _restore_hands_free_vad(app)
         if opened_mode:
-            app.page.click("#hands-free")
+            app.page.click("#focus-exit")
 
 
 def test_hands_free_switch_during_pending_push_disarms_ownership(
@@ -1586,7 +1586,7 @@ def test_hands_free_switch_during_pending_push_disarms_ownership(
     finally:
         _restore_hands_free_vad(app)
         if opened_mode:
-            app.page.click("#hands-free")
+            app.page.click("#focus-exit")
 
 
 @pytest.mark.parametrize("kind", CAPTURE_KIND_PARAMS)
@@ -1638,7 +1638,7 @@ def test_hands_free_turn_overtaking_push_done_releases_push_ownership(
         finally:
             app.page.evaluate("() => window.__publishPushStop?.()")
             _restore_hands_free_vad(app)
-            app.page.click("#hands-free")
+            app.page.click("#focus-exit")
         return
     app.page.evaluate(
         """() => document.getElementById("mic").dispatchEvent(
@@ -1739,7 +1739,7 @@ def test_hands_free_turn_overtaking_push_done_releases_push_ownership(
         if vad_controlled:
             _restore_hands_free_vad(app)
         if opened_mode:
-            app.page.click("#hands-free")
+            app.page.click("#focus-exit")
 
 
 def test_named_turn_progress_structural_diagnostic(app: AppHarness) -> None:

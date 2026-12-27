@@ -1436,7 +1436,7 @@ def test_a_stalled_reconnect_preserves_deliberate_voice_input(
         }""")
     finally:
         if monitoring:
-            app.page.click("#hands-free")
+            app.page.click("#focus-exit")
         else:
             app.page.mouse.up()
 

@@ -210,7 +210,7 @@ def test_holding_mic_dismisses_hint_arms_from_t0_and_ends_strictly_on_release(
     expect(toast).to_be_visible(timeout=2_000)
     app.page.locator("#hands-free").click()
     expect(toast).to_have_count(0, timeout=1_000)
-    app.page.locator("#hands-free").click()
+    app.page.locator("#focus-exit").click()
 
     # Starting typing also dismisses any visible "Hold to talk" toast immediately.
     _quick_tap_mic(app, "pointer")
@@ -229,21 +229,31 @@ def test_quick_tap_while_hands_free_on_does_not_show_hint_or_disrupt_hands_free(
     toast = app.page.locator(HOLD_HINT_SELECTOR)
 
     hands_free.click()
+    expect(app.page.locator("#focus-mode")).to_be_visible()
     expect(hands_free).to_have_attribute("aria-pressed", "true")
     expect(mic).to_have_attribute("aria-pressed", "true")
     assert app.page.evaluate("() => !pushToTalk && document.getElementById('mic').classList.contains('hands-free')")
 
-    for trigger in ("pointer", " "):
-        _quick_tap_mic(app, trigger)
-        app.page.wait_for_timeout(150)
-        expect(toast).to_have_count(0)
-        expect(hands_free).to_have_attribute("aria-pressed", "true")
-        expect(mic).to_have_attribute("aria-pressed", "true")
-        assert app.page.evaluate(
-            "() => !pushToTalk"
-            " && document.getElementById('mic').classList.contains('hands-free')"
-            " && document.getElementById('mic').classList.contains('armed')"
-        )
+    # Even if pointer/keyboard quick-tap events reach #mic directly while hands-free is on,
+    # voice-dock ignores them without showing the Hold-to-talk hint or dropping hands-free.
+    app.page.evaluate(
+        """() => {
+            const mic = document.getElementById('mic');
+            mic.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, isPrimary: true, button: 0, bubbles: true }));
+            mic.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, isPrimary: true, button: 0, bubbles: true }));
+            mic.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+            mic.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+        }"""
+    )
+    app.page.wait_for_timeout(150)
+    expect(toast).to_have_count(0)
+    expect(hands_free).to_have_attribute("aria-pressed", "true")
+    expect(mic).to_have_attribute("aria-pressed", "true")
+    assert app.page.evaluate(
+        "() => !pushToTalk"
+        " && document.getElementById('mic').classList.contains('hands-free')"
+        " && document.getElementById('mic').classList.contains('armed')"
+    )
 
 
 @pytest.mark.parametrize("producer", CAPTURE_KIND_PARAMS)

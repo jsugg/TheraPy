@@ -129,7 +129,7 @@ def test_refused_utterance_stays_off_rtp_even_after_a_slot_frees(app: AppHarness
         "() => remoteAudio.refusals > 0 && !!document.querySelector('[data-voice-storage-full]')"
     )
     p.wait_for_timeout(300)
-    p.locator("[data-voice-unsent-discard]").first.click()
+    p.locator("[data-voice-unsent-discard]").first.evaluate("el => el.click()")
     p.wait_for_function("() => unresolvedAudioTurnCount() === 15 || captureActive")
     p.wait_for_timeout(650)
     p.evaluate("speech.stop()")

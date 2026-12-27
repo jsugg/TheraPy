@@ -230,6 +230,9 @@ def _label(seconds: float) -> str:
 def _whole_message(voice: Voice, turn_ids: list[str], words: str) -> None:
     """One message: every part's words, their joined length, and their sound in order."""
     page = voice.app.page
+    if page.locator("#focus-mode").is_visible():
+        page.locator("#focus-exit").click()
+        expect(page.locator("#focus-mode")).to_be_hidden()
     bubble = page.locator("#chat .msg.user:visible")
     expect(bubble).to_have_count(1)
     expect(bubble.locator(".voice-transcript p")).to_have_text(words)

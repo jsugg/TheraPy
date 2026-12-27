@@ -743,8 +743,11 @@ button.confirm:hover { border-color: var(--positive); }
 }
 
 /* Collapsed, the portrait leaves the tab order and the accessibility tree too,
-   once its fade has run. */
-html.conversation-active .companion-portrait {
+   once its fade has run. Only collapse once #chat has content (or is hydrating
+   an opened conversation), so an empty live conversation never leaves a blank screen.
+   Driven by O(1) html.chat-has-content rather than :has(#chat:not(:empty)) so
+   mutating a 3,200-turn transcript never triggers an O(N) CSS :has() invalidation. */
+html.conversation-active.chat-has-content .companion-portrait {
   max-height: 0;
   padding-block: 0;
   opacity: 0;
@@ -763,7 +766,7 @@ html.conversation-active .avatar-chip-frame {
   height: 2rem;
 }
 html.conversation-active .persona-chip { min-height: 2.75rem; padding-block: 0.125rem; padding-inline-start: 0.5rem; align-items: center; }
-html.conversation-active .avatar-chip-frame > .breath-ring { display: block; }
+html.conversation-active.chat-has-content .avatar-chip-frame > .breath-ring { display: block; }
 
 #avatar {
   position: relative;
@@ -811,7 +814,7 @@ html[data-awaiting-dogs] :is(#avatar, #avatar-chip, #focus-avatar) { visibility:
   font-size: var(--t-meta);
   text-align: center;
 }
-html.conversation-active .talk-hint,
+html.conversation-active.chat-has-content .talk-hint,
 .memory-open .talk-hint { display: none; }
 
 .content-shell {
@@ -821,12 +824,12 @@ html.conversation-active .talk-hint,
   flex-direction: column;
 }
 /* Before the first turn the portrait sits in the middle of the free space and
-   the start hint stays down by the mic. */
-html:not(.conversation-active):not(.memory-open) .content-shell:has(> #chat:empty) {
+   the start hint stays down by the mic — even if a live connection is already up. */
+html:not(.memory-open):not(.chat-has-content) .content-shell {
   flex: 0 0 auto;
 }
-html:not(.conversation-active):not(.memory-open) #chat:empty { padding-block: 0; }
-html:not(.conversation-active):not(.memory-open) .app-shell:has(#chat:empty) .companion-portrait {
+html:not(.memory-open):not(.chat-has-content) #chat { padding-block: 0; }
+html:not(.memory-open):not(.chat-has-content) .companion-portrait {
   margin-block: auto;
 }
 
@@ -2992,23 +2995,17 @@ html.sheet-open { overflow: hidden; }
 }
 
 /* ---- Fullscreen focus mode (phase C) --------------------------------------
-   An immersive, voice-first overlay entered by tapping the portrait. Hidden by
-   the global [hidden] rule until companion.js reveals it; scroll-locks the page
-   behind via html.focus-active. Colors follow the runtime-swapped avatar accent
-   tokens; only the amber/olive/terracotta presence hues (shared with the header
-   pill) are fixed. */
+   An immersive, hands-free voice overlay entered exclusively via the #hands-free
+   button. Hidden by the global [hidden] rule until companion.js reveals it;
+   scroll-locks the page behind via html.focus-active. Colors follow the
+   runtime-swapped avatar accent tokens; only the amber/olive/terracotta presence
+   hues (shared with the header pill) are fixed. */
 html.focus-active {
   overflow: hidden;
 }
 
-#avatar-frame[role="button"] {
-  cursor: pointer;
-  touch-action: manipulation;
-}
-
-#avatar-frame[role="button"]:focus-visible {
-  outline: 3px solid var(--accent);
-  outline-offset: 0.65rem;
+.focus-mode .recording-cue {
+  margin: 0;
 }
 
 .focus-mode {

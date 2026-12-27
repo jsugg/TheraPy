@@ -22,6 +22,9 @@ from playwright.sync_api import (
 
 from tests.suites.dom.conftest import STATIC
 from tests.suites.dom.harness import ORIGIN, AppHarness, wait_for_client
+from tests.suites.dom.test_focus_mode import (
+    _allow_synthetic_microphone,  # pyright: ignore[reportPrivateUsage]
+)
 from tests.suites.dom.test_holiday_portraits import (
     VIEWPORT_WIDTHS,
     _assert_contained,  # pyright: ignore[reportPrivateUsage]
@@ -237,7 +240,8 @@ def test_choosing_dogs_changes_every_portrait_at_once_and_is_remembered(app: App
         page.set_viewport_size({"width": width, "height": 844})
         _assert_contained(page, "#avatar", "#avatar-frame")
         _assert_contained(page, "#avatar-chip", "#avatar-chip-frame")
-    page.locator("#avatar-frame").click()
+    _allow_synthetic_microphone(app)
+    page.locator("#hands-free").click()
     for width in VIEWPORT_WIDTHS:
         page.set_viewport_size({"width": width, "height": 844})
         _assert_contained(page, "#focus-avatar", "#focus-avatar-frame")
@@ -320,9 +324,9 @@ def test_every_dog_stays_inside_its_container_as_the_cat_does(app: AppHarness, d
             )
             fits += _fit(page, CHAT)
             _clear_chat(page)
-    # Opening the large portrait starts listening (and collapses the idle home portrait),
-    # so check focus-mode geometry across widths after checking the idle home layout.
-    page.locator("#avatar-frame").click()
+    # Opening hands-free (#hands-free) opens the fullscreen portrait view.
+    _allow_synthetic_microphone(app)
+    page.locator("#hands-free").click()
     for animal, look in (("cats", season), ("dogs", "-dog" + season)):
         page.evaluate("animal => window.Companion.setCompanionAnimal(animal)", animal)
         for width in (320, 360, 390, 414, 1280):

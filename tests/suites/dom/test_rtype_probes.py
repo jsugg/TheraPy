@@ -141,7 +141,6 @@ def test_hands_free_attachment_failure_reports_microphone_error(app: AppHarness,
         app.page.wait_for_function(
             "() => voiceMicrophoneRequest === null && captureSource?.track === micTrack && micInputPolicyReady()"
         )
-        _type_and_see_reply(app, "chat stays up with hands-free on")
         observed = app.page.evaluate("""() => ({
             handsFree: document.getElementById("hands-free").getAttribute("aria-pressed"),
             rejected: window.__rejectedVoiceRoute ?? false,
@@ -149,6 +148,8 @@ def test_hands_free_attachment_failure_reports_microphone_error(app: AppHarness,
             senderTrack: window.__rtc.latest().getSenders()[0].track?.readyState ?? null,
         })""")
         assert observed == {"handsFree": "true", "rejected": False, "cause": None, "senderTrack": None}
+        app.page.locator("#focus-exit").click()
+        _type_and_see_reply(app, "chat stays up after hands-free")
         assert app.peer_id() == peer
         return
     app.page.wait_for_function("() => voiceMicrophoneRequest === null && window.__rejectedVoiceRoute")
@@ -244,7 +245,7 @@ def test_recovery_journals_a_source_free_press_without_mapping_it(app: AppHarnes
         """() => performance.getEntriesByName("capture.backend").some(
             entry => entry.detail.outcome === "success")"""
     )
-    app.page.locator("#hands-free").click()
+    app.page.locator("#focus-exit").click()
     _observe_ledger_input(app)
     observed = app.page.evaluate("""() => {
         const graph = captureGraph.ledger;

@@ -129,7 +129,8 @@ def test_cancelling_hands_free_mid_turn_does_not_let_stale_endpoint_kill_next_ho
         "() => window.Turn.state === 'capturing' && !document.getElementById('recording-cue').hidden",
         timeout=5_000,
     )
-    page.click("#hands-free")
+    page.click("#focus-exit")
+    expect(page.locator("#focus-mode")).to_be_hidden()
     expect(page.locator(CUE)).to_be_hidden()
     expect(page.locator("#mic")).to_have_attribute("aria-pressed", "false")
 
@@ -182,7 +183,8 @@ def test_reenabling_hands_free_after_sound_while_off_still_detects_speech(
         app.receive({"type": "presence", "state": "listening"})
         page.wait_for_timeout(100)
 
-    page.click("#hands-free")
+    page.click("#focus-exit")
+    expect(page.locator("#focus-mode")).to_be_hidden()
     expect(page.locator("#hands-free")).to_have_attribute("aria-pressed", "false")
     play(app, 8_000, 6_000)
     page.wait_for_timeout(400)
@@ -198,7 +200,8 @@ def test_reenabling_hands_free_after_sound_while_off_still_detects_speech(
     )
     expect(page.locator(CUE)).to_be_visible()
 
-    page.click("#hands-free")
+    page.click("#focus-exit")
+    expect(page.locator("#focus-mode")).to_be_hidden()
     expect(page.locator(CUE)).to_be_hidden()
     expect(page.locator("#mic")).to_have_attribute("aria-pressed", "false")
 

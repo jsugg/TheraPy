@@ -577,10 +577,20 @@ def test_the_landing_says_how_to_start_and_the_bar_holds_still(app: AppHarness) 
         "() => document.getElementById('avatar-pick').getBoundingClientRect().height"
     )
     assert landing == talking, f"the persona chip is {landing}px, then {talking}px"
+    # While #chat is still empty, the welcome portrait stays visible (no blank screen).
+    empty_portrait = page.evaluate(
+        "() => document.querySelector('.companion-portrait').getBoundingClientRect().height"
+    )
+    assert empty_portrait > 40, "an empty conversation collapsed the portrait into a blank screen"
+    # Once a message enters #chat, the portrait and hint collapse so the transcript has room.
+    page.evaluate(
+        "() => { const m = document.createElement('div'); m.className = 'msg user'; m.textContent = 'Hi'; document.getElementById('chat').append(m); }"
+    )
+    page.wait_for_timeout(600)
     portrait = page.evaluate(
         "() => document.querySelector('.companion-portrait').getBoundingClientRect().height"
     )
-    assert portrait == 0, "the hint stays on screen once the conversation starts"
+    assert portrait == 0, "the portrait stayed on screen once the conversation had messages"
 
 
 def test_the_unreachable_lock_screen_explains_itself(static_page: Page) -> None:
@@ -1204,7 +1214,7 @@ def test_tab_stays_inside_focus_mode(app: AppHarness) -> None:
     page = app.page
     page.set_viewport_size({"width": 360, "height": 800})
     page.wait_for_timeout(500)
-    page.click("#avatar-frame", force=True)
+    page.click("#hands-free")
     page.locator("#focus-mode:not([hidden])").wait_for()
     for key in ("Tab", "Tab", "Shift+Tab"):
         page.keyboard.press(key)
@@ -1632,7 +1642,7 @@ def test_focus_mode_covers_the_docked_rail(app: AppHarness) -> None:
     page = app.page
     page.set_viewport_size({"width": 1280, "height": 800})
     page.wait_for_timeout(500)
-    page.click("#avatar-frame", force=True)
+    page.click("#hands-free")
     page.locator("#focus-mode:not([hidden])").wait_for()
     page.wait_for_timeout(400)
     on_top = page.evaluate(
@@ -1838,7 +1848,7 @@ def test_focus_mode_keeps_its_exit_in_reach_on_a_short_screen(app: AppHarness) -
     page = app.page
     page.set_viewport_size({"width": 800, "height": 360})
     page.wait_for_timeout(500)
-    page.click("#avatar-frame", force=True)
+    page.click("#hands-free")
     page.locator("#focus-mode:not([hidden])").wait_for()
     scrolls = page.evaluate(
         """() => { const f = document.getElementById('focus-mode');

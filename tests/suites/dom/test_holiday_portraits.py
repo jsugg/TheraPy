@@ -399,7 +399,12 @@ def test_holiday_window_renders_loaded_holiday_portraits_for_luna_and_nico(
     )
 
     # Focus mode displays and decodes the holiday portrait cleanly.
-    page.locator("#avatar-frame").click()
+    from tests.suites.dom.test_focus_mode import (
+        _allow_synthetic_microphone,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    _allow_synthetic_microphone(app)
+    page.locator("#hands-free").click()
     expect(page.locator("#focus-mode")).to_be_visible()
     focus_img = _wait_image_loaded(page, "#focus-avatar", "/avatars/nico/portrait-holiday.webp")
     assert cast("int", focus_img["naturalWidth"]) > 0
@@ -642,7 +647,12 @@ def test_custom_pack_without_holiday_assets_falls_back_cleanly(app: AppHarness) 
         "holiday small portrait was never attempted before fallback"
     )
 
-    page.locator("#avatar-frame").click()
+    from tests.suites.dom.test_focus_mode import (
+        _allow_synthetic_microphone,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    _allow_synthetic_microphone(app)
+    page.locator("#hands-free").click()
     expect(page.locator("#focus-mode")).to_be_visible()
     focus_img = _wait_image_loaded(page, "#focus-avatar", "/avatars/sage/portrait.webp")
     assert cast("int", focus_img["naturalWidth"]) > 0

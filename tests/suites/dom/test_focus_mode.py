@@ -1,15 +1,7 @@
-"""Focus mode is the immersive, voice-first view: tap the portrait and the
+"""Focus mode is hands-free mode: tap the hands-free button (∞) and the
 companion fills the screen, its presence foregrounded, everything else out of
-the way. Voice and barge-in behave exactly as with hands-free in the base view,
-and it is a separate overlay laid over the untouched base layout, not a reflow
-of it.
-
-It had an end-to-end test that opens and closes it and an integration test that
-its markup is present, but nothing in the dom lane and no screenshot: the one
-place a person actually meets it — the enlarged portrait, the presence line that
-must track what the header pill says, the pulse that must follow only real
-sound, and the way out that a keyboard has to reach — was never looked at. These
-drive it there and photograph it live.
+the way. Closing it (× or Escape) turns hands-free off and returns to the chat
+view (or the centered welcome portrait when #chat is still empty).
 """
 
 from __future__ import annotations
@@ -26,7 +18,7 @@ pytestmark = pytest.mark.dom
 
 _OVERLAY = "#focus-mode"
 _EXIT = "#focus-exit"
-_OPENER = "#avatar-frame"
+_OPENER = "#hands-free"
 _FOCUS_FRAME = "#focus-avatar-frame"
 _FOCUS_PRESENCE = "#focus-presence"
 
@@ -165,19 +157,14 @@ def test_escape_leaves_focus_mode(app: AppHarness) -> None:
 
 
 def test_focus_mode_moves_the_keyboard_to_the_exit_and_back(app: AppHarness) -> None:
-    """Opening moves focus to the way out; closing returns it to the portrait.
-
-    An overlay that hands the keyboard nowhere strands a user behind it. Entering
-    focuses the exit so the next key acts on the overlay, not the page beneath;
-    leaving restores the portrait that opened it, so the next Tab is where it was.
-    """
+    """Opening moves focus to the way out; closing returns it to the hands-free button."""
     app.hang("/api/offer")
     _open_focus(app)
     assert app.page.evaluate("() => document.activeElement.id") == "focus-exit"
 
     app.page.locator(_EXIT).click()
     expect(app.page.locator(_OVERLAY)).to_be_hidden()
-    assert app.page.evaluate("() => document.activeElement.id") == "avatar-frame"
+    assert app.page.evaluate("() => document.activeElement.id") == "hands-free"
 
 
 _SHOWN = """selector => {
@@ -234,18 +221,21 @@ def test_focus_mode_renders_cleanly_in_dark_and_light_themes(
 def test_focus_mode_mic_error_layout_fits_on_phones(
     app: AppHarness, theme: str, size: tuple[int, int],
 ) -> None:
-    """Microphone refusal inside focus mode fits on 320–414 px phones with no overlap across themes."""
+    """Microphone notice inside focus mode (no-audio) fits on 320–414 px phones across themes."""
     page = app.page
     page.set_viewport_size({"width": size[0], "height": size[1]})
     page.evaluate("mode => { Appearance.mode = mode; }", theme)
-    app.refuse_microphone("NotAllowedError")
 
     _open_focus(app)
     _live(app)
+    page.wait_for_function("() => micTrack?.readyState === 'live'", timeout=8_000)
+    page.evaluate(
+        "() => { window.Turn.captureFailed(); window.Companion.setMicrophoneNotice('no-audio'); }"
+    )
 
-    expect(page.locator("#microphone-notice")).to_have_attribute("data-cause", "microphone_denied")
+    expect(page.locator("#microphone-notice")).to_have_attribute("data-cause", "no-audio")
     expect(page.locator("#focus-hint")).to_be_hidden()
-    expect(page.locator("#hands-free")).to_have_attribute("aria-pressed", "false")
+    expect(page.locator("#hands-free")).to_have_attribute("aria-pressed", "true")
     for selector in (_EXIT, _FOCUS_FRAME, _FOCUS_PRESENCE, "#microphone-notice", "#microphone-retry"):
         assert page.evaluate(_SHOWN, selector), (theme, size, selector)
     assert not page.evaluate(_OVERLAPS, [_EXIT, _FOCUS_FRAME]), (theme, size)
@@ -254,3 +244,4 @@ def test_focus_mode_mic_error_layout_fits_on_phones(
 
     page.locator(_EXIT).click()
     expect(page.locator(_OVERLAY)).to_be_hidden()
+    expect(page.locator("#hands-free")).to_have_attribute("aria-pressed", "false")

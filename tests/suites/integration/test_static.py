@@ -424,9 +424,13 @@ def test_focus_mode_markup_and_presence_wiring_present(static_dir: Path) -> None
         'id="focus-avatar-frame"',
     ):
         assert needed in html, f"index.html missing {needed}"
-    # The portrait is the (keyboard-reachable) opener.
-    assert re.search(r'id="avatar-frame"[^>]*role="button"', html), (
-        "the portrait must be an accessible focus-mode opener"
+    # The hands-free button is the sole keyboard-reachable opener; the welcome
+    # portrait itself is display-only and must not carry role="button".
+    assert re.search(r'<button[^>]*id="hands-free"', html), (
+        "the hands-free button must be an accessible focus-mode opener"
+    )
+    assert not re.search(r'id="avatar-frame"[^>]*role="button"', html), (
+        "the welcome portrait must not act as a focus-mode button"
     )
     assert "setupFocusMode" in companion, "focus-mode wiring missing"
     # Server-pushed presence must be consumed by both the companion and the app.

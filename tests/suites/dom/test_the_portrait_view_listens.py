@@ -41,14 +41,12 @@ def _microphone(app: AppHarness, producer: str) -> _Deliveries:
 
 
 def _open(app: AppHarness, *, key: str | None = None) -> None:
-    portrait = app.page.locator("#avatar-frame")
+    opener = app.page.locator("#hands-free")
     if key:
-        portrait.focus()
+        opener.focus()
         app.page.keyboard.press(key)
     else:
-        box = portrait.bounding_box()
-        assert box
-        app.page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        opener.click()
     expect(app.page.locator("#focus-mode")).to_be_visible()
 
 
@@ -70,11 +68,6 @@ def _capture_runs(app: AppHarness, producer: str) -> None:
     app.page.wait_for_timeout(800)
 
 
-def _microphone_is_open(app: AppHarness) -> bool:
-    return cast("bool", app.page.evaluate(
-        "() => [micTrack, ...__captureLedger.clones].some(track => track?.readyState === 'live' && track.enabled)"))
-
-
 def _sent(app: AppHarness, deliveries: _Deliveries) -> list[tuple[int, int, bool]]:
     turns = [*wire_turns(app).values(), *(np.frombuffer(body, dtype="<i2").tolist() for _, body in deliveries.posted)]
     return [ramp_span(decode_speech_band(turn)) for turn in turns if turn]
@@ -93,15 +86,6 @@ def _connect(app: AppHarness) -> None:
     app.page.wait_for_function("() => window.__rtc.latest() !== null")
     app.open_channel()
     app.drive("connected")
-
-
-def _slow_connection(app: AppHarness) -> None:
-    """The portrait leaves the first screen once the conversation has its session."""
-    app.page.evaluate("""() => { const send = window.fetch;
-      window.fetch = async (...args) => {
-        if (String(args[0]?.url ?? args[0]).includes("/offer")) await new Promise(go => setTimeout(go, 1500));
-        return send(...args);
-      }; }""")
 
 
 def _wait_for_speech(app: AppHarness) -> None:
@@ -184,53 +168,42 @@ def test_closing_the_view_cancels_the_active_hands_free_turn_and_clears_capture_
     assert _sent(app, deliveries) == [], "it still listened after the view was closed"
 
 
+def test_clicking_the_portrait_does_not_open_focus_or_hands_free(app: AppHarness) -> None:
+    """Only #hands-free opens fullscreen portrait mode; clicking the welcome portrait does nothing."""
+    portrait = app.page.locator("#avatar-frame")
+    expect(portrait).to_be_visible()
+    portrait.click()
+    app.page.keyboard.press("Enter")
+    app.page.keyboard.press(" ")
+    expect(app.page.locator("#focus-mode")).to_be_hidden()
+    _hands_free(app, False)
+
+
 @pytest.mark.parametrize("producer", CAPTURE_KIND_PARAMS)
-def test_hands_free_that_was_on_stays_on(app: AppHarness, producer: str) -> None:
+def test_hands_free_button_mid_conversation_opens_view_and_returns_to_chat(
+    app: AppHarness, producer: str,
+) -> None:
+    """Mid-conversation, tapping ∞ opens the fullscreen listening view and closing returns to chat."""
     deliveries = _microphone(app, producer)
     speak_in_band(app)
-    _slow_connection(app)
-    app.page.locator("#hands-free").click()
-    app.page.evaluate("""() => { window.__switched = 0;
-      document.addEventListener('therapy:hands-free', () => { window.__switched += 1; }); }""")
+    app.start_conversation()
+    app.open_channel()
+    app.drive("connected")
+    app.receive({"type": "transcript", "role": "user", "text": "Earlier typed turn"})
+    app.receive({"type": "transcript", "role": "assistant", "text": "Earlier reply"})
+    expect(app.page.locator("#chat .msg")).to_have_count(2)
 
     _open(app)
     _hands_free(app, True)
-    _connect(app)
     _capture_runs(app, producer)
     play(app, SPOKEN, 0)
-    _wait_for_speech(app)
-    _close(app)
-
-    _hands_free(app, True)
-    assert app.page.evaluate("() => window.__switched") == 0
     _wait_until_sent(app, deliveries, 1)
     assert _sent(app, deliveries) == [(1, SPOKEN, True)]
-    assert _microphone_is_open(app)
 
-
-@pytest.mark.parametrize("producer", CAPTURE_KIND_PARAMS)
-def test_opening_the_view_keeps_a_message_already_begun(app: AppHarness, producer: str) -> None:
-    deliveries = _microphone(app, producer)
-    speak_in_band(app)
-    _slow_connection(app)
-    app.page.locator("#hands-free").click()
-    _hands_free(app, True)
-    _connect(app)
-    _capture_runs(app, producer)
-    play(app, SPOKEN, 0)
-    _wait_for_speech(app)
-
-    # Opening the portrait while a hands-free turn is already in flight must not disturb it.
-    app.page.evaluate("() => document.getElementById('avatar-frame').click()")
-    expect(app.page.locator("#focus-mode")).to_be_visible()
-    assert app.page.evaluate(
-        "() => [...nativeRows.values()].map(row => [row.mode, row.ended])"
-    ) == [["hands-free", False]]
-    _hands_free(app, True)
-    _wait_until_sent(app, deliveries, 1)
-    assert _sent(app, deliveries) == [(1, SPOKEN, True)]
     _close(app)
-    _hands_free(app, True)
+    _hands_free(app, False)
+    expect(app.page.locator("#chat .msg.user")).to_have_count(2)
+    expect(app.page.locator("#chat .msg.assistant")).to_contain_text("Earlier reply")
 
 
 @pytest.mark.parametrize("key", ["Enter", " "], ids=["enter", "space"])
@@ -240,13 +213,14 @@ def test_a_key_opens_the_view_and_listens(app: AppHarness, key: str) -> None:
     _hands_free(app, True)
     _close(app, "Escape")
     _hands_free(app, False)
-    expect(app.page.locator("#avatar-frame")).to_be_focused()
+    expect(app.page.locator("#hands-free")).to_be_focused()
 
 
-def test_the_keyboard_goes_to_the_microphone_when_the_portrait_is_gone(app: AppHarness) -> None:
+def test_the_keyboard_goes_to_the_microphone_when_the_opener_is_hidden(app: AppHarness) -> None:
     _open(app, key="Enter")
     _connect(app)
-    expect(app.page.locator("#avatar-frame")).to_be_hidden()
+    # Hide #hands-free (as in typing mode) so exit falls back cleanly to #mic.
+    app.page.evaluate("() => document.getElementById('composer').classList.add('typing')")
     _close(app, "Escape")
     expect(app.page.locator("#mic")).to_be_focused()
 
@@ -276,16 +250,41 @@ _OVERLAPS = """([first, second]) => {
     ("NotReadableError", "microphone_unavailable"),
     ("NotFoundError", "microphone_unavailable"),
 ])
-def test_the_view_tells_that_the_microphone_failed(
+def test_microphone_refusal_closes_focus_and_shows_notice_above_dock(
     app: AppHarness, error: str, problem: str, size: tuple[int, int],
 ) -> None:
     page = app.page
     page.set_viewport_size({"width": size[0], "height": size[1]})
     app.refuse_microphone(error)
+    page.locator("#hands-free").click()
+
+    expect(page.locator("#hands-free")).to_have_attribute("aria-pressed", "false", timeout=5_000)
+    expect(page.locator("#focus-mode")).to_be_hidden()
+    expect(page.locator("#microphone-notice")).to_have_attribute("data-cause", problem)
+    expect(page.locator("#microphone-notice-text")).not_to_be_empty()
+    assert page.evaluate("() => document.getElementById('controls').previousElementSibling.id") == "microphone-notice"
+    assert page.evaluate(_SHOWN, "#microphone-notice"), f"#microphone-notice covered at {size}"
+    assert page.evaluate(_SHOWN, "#microphone-retry"), f"#microphone-retry covered at {size}"
+
+
+@pytest.mark.parametrize(
+    "size",
+    [SMALL_PHONE, PHONE, LARGE_PHONE, SIDEWAYS, LAPTOP],
+    ids=["small-phone", "phone", "large-phone", "sideways", "laptop"],
+)
+def test_the_view_tells_that_the_microphone_has_no_audio(
+    app: AppHarness, size: tuple[int, int],
+) -> None:
+    page = app.page
+    page.set_viewport_size({"width": size[0], "height": size[1]})
     _open(app)
     _connect(app)
+    page.wait_for_function("() => micTrack?.readyState === 'live'", timeout=8_000)
+    page.evaluate(
+        "() => { window.Turn.captureFailed(); window.Companion.setMicrophoneNotice('no-audio'); }"
+    )
 
-    expect(page.locator("#microphone-notice")).to_have_attribute("data-cause", problem)
+    expect(page.locator("#microphone-notice")).to_have_attribute("data-cause", "no-audio")
     expect(page.locator("#microphone-notice-text")).not_to_be_empty()
     for selector in ("#microphone-notice", "#microphone-retry", "#focus-exit", "#focus-presence"):
         assert page.evaluate(_SHOWN, selector), f"{selector} is covered or cut off"
@@ -297,7 +296,7 @@ def test_the_view_tells_that_the_microphone_failed(
     expect(page.locator("#focus-hint")).to_be_hidden()
     expect(page.locator("#focus-presence")).to_have_text(cast("str", page.evaluate("() => I18n.t('presenceMicOff')")))
     expect(page.locator("#focus-avatar-frame")).not_to_have_class("is-pulsing")
-    _hands_free(app, False)
+    _hands_free(app, True)
 
     page.keyboard.press("Tab")
     expect(page.locator("#microphone-retry")).to_be_focused()
@@ -312,11 +311,13 @@ def test_the_view_tells_that_the_microphone_failed(
 
 def test_trying_again_in_the_view_listens(app: AppHarness) -> None:
     page = app.page
-    app.refuse_microphone("NotReadableError")
     _open(app)
     _connect(app)
+    page.wait_for_function("() => micTrack?.readyState === 'live'", timeout=8_000)
+    page.evaluate(
+        "() => { window.Turn.captureFailed(); window.Companion.setMicrophoneNotice('no-audio'); }"
+    )
     expect(page.locator("#microphone-retry")).to_be_visible()
-    app.allow_microphone()
     page.keyboard.press("Tab")
     page.keyboard.press("Enter")
 
@@ -387,7 +388,7 @@ def test_the_view_renders_cleanly_in_dark_and_light_themes(
     _hands_free(app, False)
 
 
-def test_the_view_listens_again_after_an_unlock(app: AppHarness) -> None:
+def test_cover_closes_view_and_reopening_after_unlock_listens_again(app: AppHarness) -> None:
     _open(app)
     _hands_free(app, True)
     _connect(app)
@@ -397,7 +398,13 @@ def test_the_view_listens_again_after_an_unlock(app: AppHarness) -> None:
     )
     app.page.evaluate("() => document.dispatchEvent(new Event('therapy:covered'))")
     _hands_free(app, False)
+    expect(app.page.locator("#focus-mode")).to_be_hidden()
     app.page.evaluate("() => document.dispatchEvent(new Event('therapy:uncovered'))")
+    # Unlocking must never silently re-open a hot mic.
+    _hands_free(app, False)
+    expect(app.page.locator("#focus-mode")).to_be_hidden()
+    # Tapping ∞ again cleanly re-enters fullscreen listening.
+    _open(app)
     _hands_free(app, True)
     app.page.wait_for_function(
         "() => micTrack?.readyState === 'live' && captureSource !== null",

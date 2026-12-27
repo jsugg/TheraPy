@@ -362,23 +362,31 @@ def test_reading_a_conversation_collapses_the_welcome_portrait(
     app.screenshot(f"read-portrait-{arrive.__name__.strip('_').replace('_', '-')}")
 
 
-def test_a_live_conversation_also_collapses_the_portrait(app: AppHarness) -> None:
-    """The guard: the case the collapse was first written for must survive the fix.
-
-    The portrait collapsed for a live call before a read-only open existed. The
-    fix routes both through one switch on the conversation being on screen; this
-    is what fails if that switch stops flipping for the live one.
-    """
+def test_a_live_conversation_collapses_the_portrait_only_once_it_has_content(app: AppHarness) -> None:
+    """Connecting an empty live call keeps the welcome portrait visible; once a turn lands it collapses."""
     assert not app.page.evaluate(
         "() => document.documentElement.classList.contains('conversation-active')",
     ), "the home screen collapsed its own portrait before anything opened"
 
     app.start_conversation()
+    app.open_channel()
+    app.drive("connected")
     app.page.wait_for_function("() => peerConnectionId !== null", timeout=8000)
 
     assert app.page.evaluate(
         "() => document.documentElement.classList.contains('conversation-active')",
-    ), "connecting to a conversation left the portrait uncollapsed"
+    ), "connecting to a conversation did not mark conversation-active"
+    # Empty #chat must never collapse into a blank black screen.
+    assert app.page.evaluate(
+        "() => document.querySelector('.companion-portrait').getBoundingClientRect().height",
+    ) > 40, "an empty live conversation collapsed the welcome portrait into a blank screen"
+
+    # Once a message lands in #chat, the portrait collapses to give the transcript room.
+    app.receive({"type": "transcript", "role": "user", "text": "Hello"})
+    app.page.wait_for_function(
+        "() => document.querySelector('.companion-portrait').getBoundingClientRect().height < 8",
+        timeout=4000,
+    )
 
 
 def test_the_home_screen_keeps_its_welcome_portrait(app: AppHarness) -> None:
