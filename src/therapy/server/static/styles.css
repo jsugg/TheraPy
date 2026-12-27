@@ -1883,10 +1883,21 @@ html[data-voice-cue] .halo::after { animation: voice-cue 0.8s ease-out 2; }
   align-items: center;
   gap: 0.5rem;
 }
-.dock.typing .textfield { display: flex; }
-.dock.typing #text-toggle,
+.dock.typing .textfield { display: flex; gap: 0.25rem; }
 .dock.typing #hands-free { display: none; }
-.dock.typing { --dock-halo-size: var(--dock-button-size); }
+.dock:not(.typing) #text-toggle .icon-close,
+.dock.typing #text-toggle .icon-type { display: none; }
+.dock.typing #text-toggle > .icon-close {
+  width: 1.25rem;
+  height: 1.25rem;
+  margin: 0;
+}
+.dock.typing {
+  --dock-halo-size: var(--dock-button-size);
+  padding-left: max(0.75rem, var(--safe-l));
+  padding-right: max(0.75rem, var(--safe-r));
+}
+.dock.typing #controls { gap: 0.375rem; }
 .dock #text {
   min-height: var(--dock-button-size);
   border-color: var(--field-edge);
@@ -2935,6 +2946,12 @@ html.sheet-open { overflow: hidden; }
   }
 
   .dock #controls { gap: min(0.875rem, 16px); }
+  .dock.typing {
+    padding-left: max(min(0.75rem, 12px), var(--safe-l));
+    padding-right: max(min(0.75rem, 12px), var(--safe-r));
+  }
+  .dock.typing #controls { gap: min(0.375rem, 6px); }
+  .dock.typing .aux { --dock-button-size: clamp(44px, 2.875rem, 60px); }
   .dock #send { padding: 0; }
   .dock #text { padding-inline: min(0.95rem, 16px); }
 
