@@ -364,7 +364,9 @@ def test_everything_can_be_read_in_light_mode(app: AppHarness, name: str) -> Non
         page.set_viewport_size({"width": width, "height": height})
         page.wait_for_timeout(700)
         count, faint = _audit(page)
-        assert count >= 3, "The screen is empty"
+        # Clean hands-free portrait view intentionally shows only #focus-exit and #focus-presence (no subtitle).
+        min_count = 2 if name == "focus" else 3
+        assert count >= min_count, "The screen is empty"
         assert faint == [], (width, persona)
         assert page.evaluate("""() => [...document.querySelectorAll('input, select, textarea, button')]
           .filter((el) => getComputedStyle(el).colorScheme !== 'light').map((el) => el.id || el.className)""") == []

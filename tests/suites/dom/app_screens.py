@@ -308,11 +308,31 @@ def focus(page: Page) -> None:
     expect(page.locator("#focus-mode")).to_be_visible()
 
 
+def focus_reflection(page: Page) -> None:
+    focus(page)
+    page.evaluate(
+        """() => {
+          const ref = {
+            id: 'ref-light-1',
+            claim_kind: 'node',
+            claim_id: 7,
+            state: 'delivered',
+            statement_snapshot: 'Late-evening calls leave me drained',
+            rendered_text: 'You have mentioned feeling drained after late-evening calls lately — does that ring true?',
+            quotes: ['Late calls leave me drained'],
+          };
+          const controls = MemorySurface.renderReflectionControls(ref, {});
+          Companion.showFocusReflection({ id: ref.id, text: ref.rendered_text, controls });
+        }"""
+    )
+    expect(page.locator("#focus-reflection")).to_be_visible()
+
+
 SCREENS: dict[str, Callable[[Page], None]] = {
     "home": home, "chat": chat, "typing": typing, "notices": notices, "loading": loading, "microphone": microphone,
     "recording": recording, "conversations": conversations, "search": search, "more": more, "choice": choice,
     "companions": companions, "deletion": deletion, "memory": memory, "check-ins": check_ins, "your-data": your_data,
-    "detail": detail, "crisis": crisis, "accounts": accounts, "focus": focus,
+    "detail": detail, "crisis": crisis, "accounts": accounts, "focus": focus, "focus-reflection": focus_reflection,
 }
 
 
