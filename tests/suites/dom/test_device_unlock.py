@@ -625,3 +625,104 @@ def _with_pin_and_reader(phone: Device) -> Device:
     phone.page.click(ACCEPT)
     phone.in_the_chat()
     return phone
+
+
+def test_tapping_passkey_while_auto_prompt_is_initializing_joins_without_error_or_400(
+    device: DeviceFactory,
+) -> None:
+    """Android Chrome race: tapping Unlock while askByItself's credentials.get is pending must not
+    start a second request (which throws OperationError -> 'That did not work.' and overwrites
+    the server challenge -> 400 passkey_rejected when the native sheet resolves)."""
+    phone = _with_pin_and_reader(device())
+    page = phone.page
+
+    # Simulate Android Credential Manager: first credentials.get() stays pending until released,
+    # ignores signal.abort() while initializing, and rejects any concurrent second get() with
+    # OperationError ("A request is already pending"), exactly as Chrome on Android does.
+    page.add_init_script(
+        """
+        (() => {
+          if (!navigator.credentials?.get) return;
+          const origGet = navigator.credentials.get.bind(navigator.credentials);
+          let pending = false;
+          let releaseFirst = null;
+          window.__firstGetReady = false;
+          window.__releaseFirstGet = () => releaseFirst?.();
+          navigator.credentials.get = (options) => {
+            if (pending) {
+              return Promise.reject(new DOMException("A request is already pending.", "OperationError"));
+            }
+            pending = true;
+            window.__firstGetReady = true;
+            return new Promise((resolve, reject) => {
+              releaseFirst = () => {
+                // Call the real virtual authenticator without the aborted signal (as Android does
+                // when its native biometric sheet finishes initializing after an abort).
+                origGet({ publicKey: options.publicKey }).then(
+                  (cred) => { pending = false; resolve(cred); },
+                  (err) => { pending = false; reject(err); },
+                );
+              };
+            });
+          };
+        })();
+        """
+    )
+
+    options_calls = 0
+    unlock_statuses: list[int] = []
+
+    def track_options(route: Route) -> None:
+        nonlocal options_calls
+        options_calls += 1
+        route.continue_()
+
+    page.route("**/api/auth/unlock/passkey/options", track_options)
+    page.on(
+        "response",
+        lambda resp: unlock_statuses.append(resp.status)
+        if resp.url.endswith("/api/auth/unlock/passkey")
+        else None,
+    )
+
+    phone.open()
+    expect(page.locator(BY_FINGER)).to_be_visible()
+    page.wait_for_function("() => window.__firstGetReady === true", timeout=5_000)
+
+    # User taps "Unlock with fingerprint or face" while askByItself's prompt is still initializing.
+    page.click(BY_FINGER)
+    page.wait_for_timeout(300)
+
+    # Must NOT show "That did not work. Try again." and must NOT overwrite the server challenge.
+    expect(page.locator(MESSAGE)).to_be_empty()
+    assert options_calls == 1, f"expected 1 challenge request, got {options_calls}"
+
+    # Native biometric sheet pops up and user authenticates -> must unlock with 200 (never 400).
+    page.evaluate("() => window.__releaseFirstGet()")
+    phone.in_the_chat()
+    assert unlock_statuses == [200], unlock_statuses
+
+
+def test_tapping_passkey_again_clears_previous_error_immediately(
+    device: DeviceFactory,
+) -> None:
+    """After a failed tapped passkey attempt, tapping Unlock again clears the error before prompting."""
+    phone = _with_pin_and_reader(device())
+    page = phone.page
+    phone.accepts(False)
+    phone.open()
+    page.wait_for_function("() => window.__asks.length === 1")
+    page.wait_for_timeout(400)
+
+    page.click(BY_FINGER)
+    expect(page.locator(MESSAGE)).to_have_text("That did not work. Try again.")
+
+    # Hold the next /options call so we can observe the message right after tapping.
+    held: list[Route] = []
+    page.route("**/api/auth/unlock/passkey/options", lambda route: held.append(route))
+    phone.accepts(True)
+    page.click(BY_FINGER)
+    expect(page.locator(MESSAGE)).to_be_empty()
+    assert len(held) == 1
+    held[0].continue_()
+    phone.in_the_chat()

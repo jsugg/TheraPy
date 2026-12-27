@@ -520,3 +520,87 @@ def test_open_onboarding_dialog_is_never_aborted_past_pre_dialog_timeout(
     expect(page.locator("#mic")).to_be_visible(timeout=3000)
     expect(page.locator('.launch[data-launch="pending"]')).to_have_count(0)
     _assert_no_rejections(page)
+
+
+def test_resume_recovers_automatically_from_transient_400_and_502_with_monotonic_seq(
+    static_page: Page,
+) -> None:
+    """Transient 400 (truncated body) / 502 on mobile resume auto-retries with backoff and monotonic seq."""
+    page = static_page
+    page.set_viewport_size({"width": 390, "height": 844})
+    _install_shell(page)
+    hide_seqs: list[object] = []
+    visible_seqs: list[object] = []
+
+    def presence(route: Route) -> None:
+        body = cast("dict[str, object]", route.request.post_data_json)
+        if not body.get("visible"):
+            hide_seqs.append(body.get("seq"))
+            route.fulfill(json=_UNLOCKED)
+            return
+        visible_seqs.append(body.get("seq"))
+        if len(visible_seqs) == 1:
+            route.fulfill(status=400, json={"detail": "There was an error parsing the body"})
+            return
+        if len(visible_seqs) == 2:
+            route.fulfill(status=502, body="Bad Gateway")
+            return
+        route.fulfill(json=_UNLOCKED)
+
+    page.route("**/api/auth/me", lambda route: route.fulfill(json=_UNLOCKED))
+    page.route("**/api/auth/presence", presence)
+    page.goto(ORIGIN)
+    page.wait_for_function("() => window.TherapyAccountGate?.settled === true")
+    expect(page.locator("#mic")).to_be_visible()
+
+    page.evaluate("() => window.__setHidden(true)")
+    page.evaluate("() => window.__setHidden(false)")
+
+    expect(page.locator("#mic")).to_be_visible(timeout=5000)
+    expect(page.locator("#therapy-unreachable")).to_have_count(0)
+    assert len(visible_seqs) == 3
+    assert len(hide_seqs) == 1
+    assert isinstance(hide_seqs[0], int)
+    assert isinstance(visible_seqs[0], int)
+    assert hide_seqs[0] < visible_seqs[0]
+    _assert_no_rejections(page)
+
+
+def test_retry_after_unreachable_syncs_foreground_presence(static_page: Page) -> None:
+    """Clicking Try again after unreachable clears stale server away_at by reporting visible presence."""
+    page = static_page
+    _install_shell(page)
+    fail_presence = True
+    visible_reports = 0
+
+    def presence(route: Route) -> None:
+        nonlocal visible_reports
+        body = cast("dict[str, object]", route.request.post_data_json)
+        if not body.get("visible"):
+            route.fulfill(json=_UNLOCKED)
+            return
+        visible_reports += 1
+        if fail_presence:
+            route.fulfill(status=503, content_type="application/json", body="{}")
+            return
+        route.fulfill(json=_UNLOCKED)
+
+    page.route("**/api/auth/me", lambda route: route.fulfill(json=_UNLOCKED))
+    page.route("**/api/auth/presence", presence)
+    page.goto(ORIGIN)
+    page.wait_for_function("() => window.TherapyAccountGate?.settled === true")
+
+    page.evaluate("() => window.__setHidden(true)")
+    page.evaluate("() => window.__setHidden(false)")
+    expect(page.locator("#therapy-unreachable")).to_be_visible(timeout=3000)
+    before_retry = visible_reports
+
+    fail_presence = False
+    page.locator("#therapy-retry").click()
+    expect(page.locator("#mic")).to_be_visible(timeout=3000)
+    for _ in range(50):
+        if visible_reports > before_retry:
+            break
+        page.wait_for_timeout(20)
+    assert visible_reports > before_retry, "Try again did not sync foreground presence"
+    _assert_no_rejections(page)
