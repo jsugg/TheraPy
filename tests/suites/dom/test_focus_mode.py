@@ -95,17 +95,12 @@ def _t(app: AppHarness, expr: str) -> str:
 
 
 def test_tapping_the_portrait_opens_the_immersive_view(app: AppHarness) -> None:
-    """The portrait is the door: tapping it enlarges the companion and foregrounds it.
-
-    The base view stays put behind — this is an overlay, not a reflow — so
-    entering it should reveal the enlarged portrait, the presence line, and the
-    hint that tells a person they can just speak. Photographed live, as it is met.
-    """
+    """Hands-free opens the immersive view: enlarged portrait and presence line without subtitle clutter."""
     _open_focus(app)
     _live(app)
 
     expect(app.page.locator("#focus-avatar")).to_be_visible()
-    expect(app.page.locator("#focus-hint")).to_be_visible()
+    assert app.page.locator("#focus-hint").count() == 0
     expect(app.page.locator(_FOCUS_PRESENCE)).not_to_be_empty()
     app.screenshot("focus-mode")
 
@@ -204,11 +199,11 @@ def test_focus_mode_renders_cleanly_in_dark_and_light_themes(
     expect(page.locator("#hands-free")).to_have_attribute("aria-pressed", "true")
     _live(app)
 
-    for selector in (_EXIT, _FOCUS_FRAME, _FOCUS_PRESENCE, "#focus-hint"):
+    for selector in (_EXIT, _FOCUS_FRAME, _FOCUS_PRESENCE):
         assert page.evaluate(_SHOWN, selector), (theme, size, selector)
     assert not page.evaluate(_OVERLAPS, [_EXIT, _FOCUS_FRAME]), (theme, size)
     assert not page.evaluate(_OVERLAPS, [_FOCUS_FRAME, _FOCUS_PRESENCE]), (theme, size)
-    assert not page.evaluate(_OVERLAPS, [_FOCUS_PRESENCE, "#focus-hint"]), (theme, size)
+    assert page.locator("#focus-hint").count() == 0
     assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth"), (theme, size)
 
     page.locator(_EXIT).click()
@@ -234,7 +229,6 @@ def test_focus_mode_mic_error_layout_fits_on_phones(
     )
 
     expect(page.locator("#microphone-notice")).to_have_attribute("data-cause", "no-audio")
-    expect(page.locator("#focus-hint")).to_be_hidden()
     expect(page.locator("#hands-free")).to_have_attribute("aria-pressed", "true")
     for selector in (_EXIT, _FOCUS_FRAME, _FOCUS_PRESENCE, "#microphone-notice", "#microphone-retry"):
         assert page.evaluate(_SHOWN, selector), (theme, size, selector)

@@ -5,8 +5,8 @@
     en: Object.freeze({
       messageComposer: "Message composer",
       companionHeader: "Companion header", companionPresence: "Companion presence",
-      openFocusMode: "Open focus mode", focusMode: "Focus mode", exitFocusMode: "Exit focus mode",
-      focusHint: "Just speak to talk; use the close button to leave focus", conversation: "Conversation",
+      focusMode: "Hands-free", exitFocusMode: "Back to chat",
+      reflectionLabel: "Reflection", conversation: "Conversation",
       claimDetail: "Memory detail", companionPortrait: "{persona} companion portrait",
       typeMessage: "Type a message",
       messageText: "Message text",
@@ -445,8 +445,8 @@
     es: Object.freeze({
       messageComposer: "Compositor de mensajes",
       companionHeader: "Cabecera de la compañía", companionPresence: "Presencia de la compañía",
-      openFocusMode: "Abrir modo de enfoque", focusMode: "Modo de enfoque", exitFocusMode: "Salir del modo de enfoque",
-      focusHint: "Habla para conversar; usa el botón de cerrar para salir", conversation: "Conversación",
+      focusMode: "Manos libres", exitFocusMode: "Volver al chat",
+      reflectionLabel: "Reflexión", conversation: "Conversación",
       claimDetail: "Detalle del recuerdo", companionPortrait: "Retrato de {persona}",
       typeMessage: "Escribe un mensaje",
       messageText: "Texto del mensaje",
@@ -846,8 +846,8 @@
     pt: Object.freeze({
       messageComposer: "Compositor de mensagens",
       companionHeader: "Cabeçalho da companhia", companionPresence: "Presença da companhia",
-      openFocusMode: "Abrir modo de foco", focusMode: "Modo de foco", exitFocusMode: "Sair do modo de foco",
-      focusHint: "Fale para conversar; use o botão de fechar para sair", conversation: "Conversa",
+      focusMode: "Mãos livres", exitFocusMode: "Voltar à conversa",
+      reflectionLabel: "Reflexão", conversation: "Conversa",
       claimDetail: "Detalhes da memória", companionPortrait: "Retrato de {persona}",
       typeMessage: "Digite uma mensagem",
       messageText: "Texto da mensagem",

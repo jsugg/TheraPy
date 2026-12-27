@@ -293,7 +293,6 @@ def test_the_view_tells_that_the_microphone_has_no_audio(
         assert not page.evaluate(_OVERLAPS, ["#focus-exit", "#focus-avatar-frame"]), (
             "#focus-exit overlaps #focus-avatar-frame"
         )
-    expect(page.locator("#focus-hint")).to_be_hidden()
     expect(page.locator("#focus-presence")).to_have_text(cast("str", page.evaluate("() => I18n.t('presenceMicOff')")))
     expect(page.locator("#focus-avatar-frame")).not_to_have_class("is-pulsing")
     _hands_free(app, True)
@@ -324,7 +323,6 @@ def test_trying_again_in_the_view_listens(app: AppHarness) -> None:
     _hands_free(app, True)
     expect(page.locator("#microphone-retry")).to_be_hidden()
     expect(page.locator("#focus-exit")).to_be_focused()
-    expect(page.locator("#focus-hint")).to_be_visible()
     expect(page.locator("#focus-presence")).to_have_text(cast("str", page.evaluate("() => I18n.t('presenceListening')")))
     _close(app)
     _hands_free(app, False)
@@ -375,11 +373,11 @@ def test_the_view_renders_cleanly_in_dark_and_light_themes(
     _open(app)
     _hands_free(app, True)
     _connect(app)
-    for selector in ("#focus-exit", "#focus-avatar-frame", "#focus-presence", "#focus-hint"):
+    for selector in ("#focus-exit", "#focus-avatar-frame", "#focus-presence"):
         assert page.evaluate(_SHOWN, selector), (theme, size, selector)
     assert not page.evaluate(_OVERLAPS, ["#focus-exit", "#focus-avatar-frame"]), (theme, size)
     assert not page.evaluate(_OVERLAPS, ["#focus-avatar-frame", "#focus-presence"]), (theme, size)
-    assert not page.evaluate(_OVERLAPS, ["#focus-presence", "#focus-hint"]), (theme, size)
+    assert page.locator("#focus-hint").count() == 0
     assert page.evaluate(
         "() => document.documentElement.scrollWidth <= window.innerWidth"
     ), (theme, size)
