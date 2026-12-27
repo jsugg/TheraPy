@@ -270,6 +270,8 @@ class StoreAcceptor:
                 for expected in (generation, owner_generation):
                     if expected is not None and expected != store.transcript_generation():
                         return audio_turn_ack(turn_id, "rejected", "stale")
+                if store.session_deleted(session_id):
+                    return audio_turn_ack(turn_id, "rejected", "conversation_deleted")
                 if existing and not store.has_session(session_id):
                     return audio_turn_ack(turn_id, "rejected", "session_not_stored")
                 provenance = json.dumps(record, separators=(",", ":"))
@@ -420,6 +422,7 @@ class IngestHub:
         self.max_sockets_per_sign_in = max_sockets_per_sign_in
         self.table = ingest_table() if table is None else table
         self._turns: dict[TurnKey, _Turn] = {}
+        self._admitting: dict[TurnKey, asyncio.Event] = {}
         self._acks: OrderedDict[TurnKey, tuple[str, Message]] = OrderedDict()
         self._subscribers: list[Callable[[LiveTurnStream], None]] = []
         self._tasks: set[asyncio.Task[object]] = set()
@@ -451,8 +454,8 @@ class IngestHub:
 
     @property
     def active_count(self) -> int:
-        """All open/resumable turns, in-flight finish/ACK tasks, and background hub tasks."""
-        return len(self._turns) + len(self._finishing) + len(self._tasks)
+        """All open/resumable turns, in-flight admissions/finishes, and background hub tasks."""
+        return len(self._turns) + len(self._admitting) + len(self._finishing) + len(self._tasks)
 
     @property
     def is_quiescent(self) -> bool:
@@ -513,6 +516,20 @@ class IngestHub:
 
     def turn(self, key: TurnKey) -> _Turn | None:
         return self._turns.get(key)
+
+    async def wait_admission(self, key: TurnKey) -> None:
+        while (in_flight := self._admitting.get(key)) is not None:
+            await in_flight.wait()
+
+    def start_admission(self, key: TurnKey) -> asyncio.Event:
+        done = asyncio.Event()
+        self._admitting[key] = done
+        return done
+
+    def finish_admission(self, key: TurnKey, done: asyncio.Event) -> None:
+        if self._admitting.get(key) is done:
+            del self._admitting[key]
+        done.set()
 
     def spawn(self, work: Coroutine[object, object, object]) -> None:
         """Run `work` in the background, holding it until it is done."""
@@ -645,6 +662,7 @@ class _Connection:
     caller_account: str = LOCAL_CALLER
     _send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _open: bool = True
+    _refused_turns: OrderedDict[str, str] = field(default_factory=lambda: OrderedDict())
 
     async def run(self) -> None:
         try:
@@ -845,6 +863,7 @@ class _Connection:
         capture = message["capture"]
         assert isinstance(capture, dict)
         key = (session_id, turn_id)
+        await self.hub.wait_admission(key)
         existing = self.hub.turn(key)
         if existing is not None and existing.account_id != self.account_id:
             await self._send(
@@ -852,19 +871,24 @@ class _Connection:
             )
             return
         mismatch = message.get("account_id", self.caller_account) != self.caller_account
-        if existing is not None and mismatch:
+        if mismatch:
+            if existing is None:
+                self.hub.table.mark_slot_stale(self, slot, key)
+                self._remember_refused(turn_id, "account_mismatch")
             await self._send(
                 {"type": "turn_progress", "turn_id": turn_id, "acked_samples": 0, "refused": "account_mismatch"}
             )
             return
+        self._refused_turns.pop(turn_id, None)
         if existing is not None and existing.ending is not None:
             self._answer_when(existing.ending)
             return
         if existing is None and not self.hub.accepting_new_turns:
+            self.hub.table.mark_slot_stale(self, slot, key)
             await self._warming(turn_id)
             return
-        outcome = self.hub.table.begin(self, session_id, turn_id, slot, capture)
         if existing is not None:
+            outcome = self.hub.table.begin(self, session_id, turn_id, slot, capture)
             if outcome == "rebound":
                 existing.unbound_since = None
                 existing.last_seen = time.monotonic()
@@ -872,39 +896,54 @@ class _Connection:
             else:
                 await self._progress(existing, "busy")
             return
-        turn = _Turn(
-            key,
-            bool(message["live"]),
-            LiveTurnStream(session_id, turn_id, account_id=self.account_id),
-            account_id=self.account_id,
-            meta={k: message[k] for k in ("capture_mode", "owner_generation", "existing") if k in message},
-        )
-        spool = self.hub.table.spools[key]
-        if outcome == "opened":
-            if mismatch:
-                spool.refuse("account_mismatch")
-            elif not await asyncio.to_thread(self.admits):
-                spool.refuse("locked")
-            elif (admit := self.hub.admit_onset) is not None:
-                epoch = message.get("client_session_epoch_id")
-                onset = message.get("onset_mono_ms")
-                if isinstance(epoch, str) and isinstance(onset, (int, float)):
-                    try:
-                        turn.capture_onset_generation = await asyncio.to_thread(
-                            admit, session_id, turn_id, epoch, onset,
-                        )
-                    except Exception as exc:
-                        logger.warning("Voice capture onset unavailable (%s)", type(exc).__name__)
-                        # Not opened, as when new turns are fenced: the slot stays free.
-                        self.hub.table.abandon(key)
-                        await self._warming(turn_id)
-                        return
-        if spool.refused is not None:
-            turn.stream.invalidate_continuity()
-        turn.stream.publish(CaptureChange(0, capture))
-        self.hub.opened(turn)
-        turn.told_refusal = spool.refused is not None
+        done = self.hub.start_admission(key)
+        opened = False
+        try:
+            outcome = self.hub.table.begin(self, session_id, turn_id, slot, capture)
+            turn = _Turn(
+                key,
+                bool(message["live"]),
+                LiveTurnStream(session_id, turn_id, account_id=self.account_id),
+                account_id=self.account_id,
+                meta={k: message[k] for k in ("capture_mode", "owner_generation", "existing") if k in message},
+            )
+            spool = self.hub.table.spools[key]
+            if outcome == "opened":
+                if not await asyncio.to_thread(self.admits):
+                    spool.refuse("locked")
+                elif (admit := self.hub.admit_onset) is not None:
+                    epoch = message.get("client_session_epoch_id")
+                    onset = message.get("onset_mono_ms")
+                    if isinstance(epoch, str) and isinstance(onset, (int, float)):
+                        try:
+                            turn.capture_onset_generation = await asyncio.to_thread(
+                                admit, session_id, turn_id, epoch, onset,
+                            )
+                        except Exception as exc:
+                            logger.warning("Voice capture onset unavailable (%s)", type(exc).__name__)
+                            # Not opened, as when new turns are fenced: the slot stays free.
+                            self.hub.table.abandon(key)
+                            await self._warming(turn_id)
+                            return
+            if not self._open or key not in self.hub.table.spools:
+                return
+            if spool.refused is not None:
+                turn.stream.invalidate_continuity()
+            turn.stream.publish(CaptureChange(0, capture))
+            self.hub.opened(turn)
+            opened = True
+            turn.told_refusal = spool.refused is not None
+        finally:
+            if not opened and self.hub.turn(key) is None and key in self.hub.table.spools:
+                self.hub.table.abandon(key)
+            self.hub.finish_admission(key, done)
         await self._progress(turn)
+
+    def _remember_refused(self, turn_id: str, reason: str) -> None:
+        self._refused_turns[turn_id] = reason
+        self._refused_turns.move_to_end(turn_id)
+        while len(self._refused_turns) > _ACKS_KEPT:
+            self._refused_turns.popitem(last=False)
 
     async def _warming(self, turn_id: str) -> None:
         await self._send(
@@ -913,6 +952,7 @@ class _Connection:
 
     async def _resume(self, turn_id: str, session_id: str, slot: int) -> None:
         key = (session_id, turn_id)
+        await self.hub.wait_admission(key)
         turn = self.hub.turn(key)
         if turn is not None and turn.account_id != self.account_id:
             await self._unknown(turn_id)
@@ -947,6 +987,9 @@ class _Connection:
         sha256 = str(message["sha256"])
         turn = self._bound(turn_id)
         if turn is None:
+            if (refused := self._refused_turns.pop(turn_id, None)) is not None:
+                await self._send(audio_turn_ack(turn_id, "rejected", refused))
+                return
             if self.hub.table.superseded(self, turn_id):
                 return
             if first_sample == end_sample:

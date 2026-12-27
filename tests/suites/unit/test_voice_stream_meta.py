@@ -201,6 +201,8 @@ def test_an_owner_generation_from_an_earlier_archive_is_stale(tmp_path: Path) ->
 
 def test_a_begin_naming_another_account_is_refused_and_stores_nothing(tmp_path: Path) -> None:
     store, woken, hub = _stored(tmp_path)
+    opened_streams: list[str] = []
+    hub.subscribe(lambda stream: opened_streams.append(stream.turn_id))
     session = uuid4().hex
     pcm = speech(1600 * 2)
     acks: list[Message] = []
@@ -208,6 +210,8 @@ def test_a_begin_naming_another_account_is_refused_and_stores_nothing(tmp_path: 
 
     async def scenario(peer: _Peer) -> None:
         refused.append(await peer.begin("t-theirs", session, 1, account_id="acct_someone_else"))
+        assert hub.resident_turns == frozenset()
+        assert opened_streams == []
         peer.frame(1, 0, pcm[:3200])
         acks.append(await peer.end("t-theirs", pcm))
         assert "refused" not in await peer.begin("t-mine", session, account_id="acct_owner")
@@ -226,6 +230,7 @@ def test_a_begin_naming_another_account_is_refused_and_stores_nothing(tmp_path: 
     assert acks[0] == {
         "type": "audio_turn_ack", "turn_id": "t-theirs", "status": "rejected", "reason": "account_mismatch",
     }
+    assert opened_streams == ["t-mine"]
     assert store.voice_intake("t-theirs") is None
     assert acks[1]["status"] == "accepted"
     assert woken == [session]
@@ -284,3 +289,150 @@ def test_a_begin_refused_warming_by_a_write_freeze_binds_nothing(tmp_path: Path)
     stored = store.voice_intake("t-frozen")
     assert stored is not None
     assert stored.pcm == pcm
+
+
+def test_deleted_conversation_with_existing_true_returns_conversation_deleted(
+    tmp_path: Path,
+) -> None:
+    store, woken, hub = _stored(tmp_path)
+    deleted_sid = uuid4().hex
+    store.ensure_session(deleted_sid)
+    store.delete_session(deleted_sid)
+    pcm = speech(1600 * 2)
+    acks: list[Message] = []
+
+    async def scenario(peer: _Peer) -> None:
+        acks.append(await peer.turn("t-del", deleted_sid, pcm, existing=True))
+
+    _drive(hub, scenario)
+    assert acks == [
+        {"type": "audio_turn_ack", "turn_id": "t-del", "status": "rejected", "reason": "conversation_deleted"}
+    ]
+    assert store.voice_intake("t-del") is None
+    assert woken == []
+
+
+def test_restart_drain_warming_drops_late_frames_without_closing_active_socket(
+    tmp_path: Path,
+) -> None:
+    store, woken, hub = _stored(tmp_path)
+    session = uuid4().hex
+    pcm = speech(1600 * 2)
+    seen: list[Message] = []
+
+    async def scenario(peer: _Peer) -> None:
+        seen.append(await peer.begin("t-active", session, 0))
+        hub.fence_new_turns(False)
+        seen.append(await peer.begin("t-fenced", session, 1))
+        # Late binary frame for the fenced turn must drop cleanly without 4400.
+        peer.frame(1, 0, pcm[:3200])
+        for first, chunk in frames(pcm):
+            peer.frame(0, first, chunk)
+        seen.append(await peer.end("t-active", pcm))
+
+    peer = _drive(hub, scenario)
+    assert peer.closed == 1000
+    assert seen[0] == {"type": "turn_progress", "turn_id": "t-active", "acked_samples": 0}
+    assert seen[1] == {
+        "type": "turn_progress", "turn_id": "t-fenced", "acked_samples": 0, "refused": "warming",
+    }
+    assert seen[2]["status"] == "accepted"
+    assert store.voice_intake("t-active") is not None
+    assert store.voice_intake("t-fenced") is None
+    assert woken == [session]
+
+
+def test_reconnect_during_admission_waits_for_first_begin_and_keeps_its_metadata(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    store, _, _ = _stored(tmp_path)
+    entered = threading.Event()
+    release = threading.Event()
+    fail_first = [False]
+    calls = 0
+
+    def slow_admit(session_id: str, turn_id: str, epoch: str, onset: float) -> str | None:
+        nonlocal calls
+        del session_id, turn_id, epoch, onset
+        calls += 1
+        if calls == 1:
+            entered.set()
+            assert release.wait(5.0)
+            if fail_first[0]:
+                raise BlockingIOError("write freeze")
+        return store.transcript_generation()
+
+    acceptor = stream_ingest.StoreAcceptor(lambda: store, lambda _: None)
+    hub = stream_ingest.IngestHub(acceptor, admit_onset=slow_admit)
+    opened_streams: list[str] = []
+    hub.subscribe(lambda stream: opened_streams.append(stream.turn_id))
+    session = uuid4().hex
+    pcm = speech(1600 * 2)
+    onset: dict[str, JsonValue] = {"client_session_epoch_id": "ep-1", "onset_mono_ms": 10.0}
+
+    async def run_case(turn_id: str, should_fail_first: bool) -> tuple[Message, Message, Message]:
+        nonlocal calls
+        calls = 0
+        entered.clear()
+        release.clear()
+        fail_first[0] = should_fail_first
+        p1, p2 = _Peer(), _Peer()
+        t1 = asyncio.create_task(hub.serve(p1))
+        t2 = asyncio.create_task(hub.serve(p2))
+        hello: Message = {"type": "hello", "version": 1, "capabilities": ["voice_stream_v2", "voice_stream_v2_meta"]}
+        p1.say(hello)
+        p2.say(hello)
+        await p1.next("hello")
+        await p2.next("hello")
+        try:
+            p1.say({
+                "type": "turn_begin", "turn_id": turn_id, "session_id": session, "slot": 0,
+                "rate": 16000, "live": True, "capture": CAPTURE, "capture_mode": "hands_free", **onset,
+            })
+            assert await asyncio.to_thread(entered.wait, 5.0)
+            # Reconnect arrives mid-admission with a different capture_mode.
+            p2.say({
+                "type": "turn_begin", "turn_id": turn_id, "session_id": session, "slot": 0,
+                "rate": 16000, "live": True, "capture": CAPTURE, "capture_mode": "manual", **onset,
+            })
+            await asyncio.sleep(0.05)
+            release.set()
+            prog1 = await p1.next("turn_progress", turn_id)
+            prog2 = await p2.next("turn_progress", turn_id)
+            for first, chunk in frames(pcm):
+                p2.frame(0, first, chunk)
+            ack = await p2.end(turn_id, pcm)
+            return prog1, prog2, ack
+        finally:
+            release.set()
+            if p1.closed is None:
+                await p1.close(1000)
+            if p2.closed is None:
+                await p2.close(1000)
+            await asyncio.gather(t1, t2)
+
+    async def scenario() -> None:
+        # Subcase A: first begin succeeds -> reconnect rebinds and preserves hands_free metadata.
+        p1_ok, p2_ok, ack_ok = await run_case("t-race-ok", False)
+        assert "refused" not in p1_ok
+        assert "refused" not in p2_ok
+        assert ack_ok["status"] == "accepted"
+        assert opened_streams == ["t-race-ok"]
+        intake_ok = store.voice_intake("t-race-ok")
+        assert intake_ok is not None
+        assert intake_ok.hands_free is True
+
+        # Subcase B: first begin hits warming -> reconnect cleanly runs its own admission (manual).
+        opened_streams.clear()
+        p1_warm, p2_warm, ack_warm = await run_case("t-race-warm", True)
+        assert p1_warm.get("refused") == "warming"
+        assert "refused" not in p2_warm
+        assert ack_warm["status"] == "accepted"
+        assert opened_streams == ["t-race-warm"]
+        intake_warm = store.voice_intake("t-race-warm")
+        assert intake_warm is not None
+        assert intake_warm.hands_free is False
+
+    asyncio.run(scenario())

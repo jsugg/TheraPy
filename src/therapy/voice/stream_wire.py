@@ -869,6 +869,12 @@ class TurnTable:
             self._stale_slots[binding] = key
             self._remember_turn(binding[0], key)
 
+    def mark_slot_stale(self, socket: object, slot: int, key: TurnKey) -> None:
+        """Record a refused begin's slot as stale without opening or binding a spool."""
+        self._check_slot(socket, slot, key)
+        self._stale_slots[(socket, slot)] = key
+        self._remember_turn(socket, key)
+
     def drop_socket(self, socket: object) -> None:
         for key in [k for k, (s, _) in self._binding.items() if s is socket]:
             self._unbind(key)
