@@ -29204,6 +29204,7 @@ async def run_bot(
         # writing into it would race the answer this exists to save.
         await _cancel_held_typed_tasks()
         await _deliver_owner_left()
+        await turn_observations.drain()
         schedule_finalize()
         # Do not cancel the worker while an owner-left detach wait is still in
         # progress (a count is shared with `finish_the_answer_...`'s own body):

@@ -236,3 +236,58 @@ def test_a_cancelled_teardown_does_not_abandon_the_observation_it_waited_for(
 
     asyncio.run(scenario())
     assert _inbox(model) == [words]
+
+
+def test_a_later_observation_does_not_bypass_accent_folded_never_store(
+    tmp_path: Path,
+) -> None:
+    """When a later turn drains an earlier pending turn, accent-folded never_store still holds."""
+    store, model = MemoryStore(tmp_path), UserModel(tmp_path)
+    session_id = store.create_session()
+    prohibited = "Falei com meu irmão."
+    allowed = "Depois tomei café."
+
+    # Case 1: turn already durable as pending before the rule is evaluated by the later writer's drain.
+    first_id = _voice_turn(store, session_id, prohibited)
+    model.add_boundary("never_store", "irmao")
+    second_id = _voice_turn(store, session_id, allowed)
+
+    # Case 2: a fresh turn stored while the rule is already active is also caught immediately.
+    third_id = _voice_turn(store, session_id, "Visitei o irmão ontem.")
+    assert _observation_state(store, third_id) == "recorded"
+
+    write, entered, release = _held(model, prohibited)
+    outcomes: _Outcomes = []
+
+    async def scenario() -> None:
+        writes = _writes(write, outcomes)
+        try:
+            writes.start(
+                prohibited, session_id=session_id, language="pt",
+                client_turn_id="turn-prohibited", source_turn_id=first_id,
+            )
+            assert await asyncio.to_thread(entered.wait, 5.0)
+            writes.start(
+                allowed, session_id=session_id, language="pt",
+                client_turn_id="turn-allowed", source_turn_id=second_id,
+            )
+            deadline = time.monotonic() + 10.0
+            while _observation_state(store, second_id) != "recorded":
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.01)
+            assert _observation_state(store, first_id) == "recorded"
+            assert _inbox(model) == [allowed]
+        finally:
+            release.set()
+        await asyncio.wait_for(writes.drain(), 10.0)
+
+    asyncio.run(scenario())
+    assert _inbox(model) == [allowed]
+    # Snapshot synthesizer must also respect accent-folded never_store.
+    synth = UserModel.synthesize_pending_turn_observations(
+        [{"id": 999, "session_id": session_id, "role": "user", "modality": "voice",
+          "text": prohibited, "language": "pt", "observation_state": "pending"}],
+        [],
+        [{"kind": "never_store", "value": "irmao"}],
+    )
+    assert synth == []

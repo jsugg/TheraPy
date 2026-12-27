@@ -9316,11 +9316,14 @@ def _table_present(connection: sqlite3.Connection, table: str) -> bool:
 
 def matches_never_store(connection: sqlite3.Connection, text: str) -> bool:
     """Whether an active never_store rule covers these words, read in the caller's transaction."""
-    lowered = text.strip().casefold()
+    cleaned = text.strip()
+    lowered = cleaned.casefold()
     if not lowered or not _table_present(connection, "boundaries"):
         return False
+    from therapy.knowledge.user_model import boundary_matches
+
     return any(
-        str(row[0]).casefold() in lowered
+        (raw := str(row[0])).casefold() in lowered or boundary_matches(raw, cleaned)
         for row in connection.execute("SELECT value FROM boundaries WHERE kind = 'never_store'")
         if row[0]
     )

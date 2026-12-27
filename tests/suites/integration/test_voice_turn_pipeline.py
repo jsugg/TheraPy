@@ -12762,10 +12762,11 @@ def test_a_recording_whose_observation_fails_is_still_shown_and_stays_pending(
     words = "My observation could not be written."
     _simulate_stt_on_release(monkeypatch, words)
     failed = threading.Event()
+    locked = True
     real_observe = UserModel.add_observation
 
     def observation_fails(self: UserModel, text: str, **kwargs: Any) -> int | None:
-        if text == words and not failed.is_set():
+        if text == words and locked:
             failed.set()
             raise sqlite3.OperationalError("database is locked")
         return real_observe(self, text, **kwargs)
@@ -12786,10 +12787,96 @@ def test_a_recording_whose_observation_fails_is_still_shown_and_stays_pending(
 
     assert _stored_observation_state(turn_id) == "pending"
     assert UserModel().pending_observations(include_processed=True) == []
+    locked = False
     assert UserModel().drain_pending_turn_observations() == 1
     assert _stored_observation_state(turn_id) == "recorded"
     [recovered] = UserModel().pending_observations(include_processed=True)
     assert recovered["text"] == words
+
+
+def test_disconnect_and_detached_finalization_drain_held_observation_before_distilling(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+) -> None:
+    """Real client disconnect with an observation held past reconnect grace still distills it,
+    and detached finalization (hosted retirement) drains any still-pending observation itself."""
+    del data_dir
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
+    words = "My observation is still held when the client disconnects."
+    _simulate_stt_on_release(monkeypatch, words)
+    writing, release = threading.Event(), threading.Event()
+    real_observe = UserModel.add_observation
+
+    def observation_held(self: UserModel, text: str, **kwargs: Any) -> int | None:
+        if text == words:
+            writing.set()
+            assert release.wait(30.0), "the held observation was never released"
+        return real_observe(self, text, **kwargs)
+
+    monkeypatch.setattr(UserModel, "add_observation", observation_held)
+    turn_id = str(uuid.uuid4())
+    within_s = 10.0
+
+    async def deliver(handler: _AppMessageHandler, transport: object) -> None:
+        releasing = threading.Timer(0.6, release.set)
+        try:
+            await _deliver_audio_turn(handler, transport, turn_id)
+            await _until(writing.is_set, "the observation write starting", within_s)
+            await _until(lambda: bool(_recorded_assistant_transcripts()), "the answer", within_s)
+            assert not release.is_set()
+            releasing.start()
+            # Trigger real disconnect (which schedules finalization immediately in the handler)
+            # while the observation write is still blocked past the 0.05s test reconnect grace.
+            rec_transport = cast(_RecordingTransport, transport)
+            on_disconnect = cast(
+                Callable[[object, object], Awaitable[None]],
+                rec_transport.handlers["on_client_disconnected"],
+            )
+            await on_disconnect(rec_transport, rec_transport.webrtc_connection)
+        finally:
+            if not release.is_set():
+                release.set()
+
+    with finalizing_runner(5.0) as scenario_runner:
+        _run_bot_with_delivery(monkeypatch, deliver, runner=scenario_runner)
+
+    assert _stored_observation_state(turn_id) == "recorded"
+    [observed] = UserModel().pending_observations(include_processed=True)
+    assert observed["text"] == words
+    assert observed["processed_at"] is not None, "disconnect finalized before observation landed"
+    assert observed["distillation_run_id"]
+
+    # Detached hosted retirement path: finalizer runs while turn is still observation_state='pending'.
+    from therapy.memory import finalizer as finalizer_mod
+    from therapy.voice import live as live_mod
+
+    store = MemoryStore()
+    detached_sid = store.create_session()
+    detached_words = "A detached worker left my observation pending."
+    store.add_turn(
+        detached_sid, "user", "voice", "en", detached_words,
+        client_turn_id="detached-turn-1", pending_observation=True,
+    )
+    store.add_turn(detached_sid, "assistant", "voice", "en", "Heard you.")
+    owner = live_mod.claim(detached_sid)
+    try:
+        asyncio.run(
+            finalizer_mod._finalize_under_one_lease(  # pyright: ignore[reportPrivateUsage]
+                detached_sid,
+                store=store,
+                user_model=UserModel(),
+                owner=owner,
+                test_mode=True,
+                is_hosted=lambda _sid: False,
+            )
+        )
+    finally:
+        live_mod.release(detached_sid, owner)
+    assert _stored_observation_state("detached-turn-1") == "recorded"
+    detached_obs = UserModel().pending_observations(detached_sid, include_processed=True)
+    assert [row["text"] for row in detached_obs] == [detached_words]
+    assert detached_obs[0]["processed_at"] is not None
+    assert detached_obs[0]["distillation_run_id"]
 
 
 def test_atomic_turn_loser_repairs_observation_from_the_stored_winner(

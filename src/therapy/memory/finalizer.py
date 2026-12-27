@@ -7,7 +7,9 @@ import logging
 import math
 import os
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Final, Literal
 
@@ -683,6 +685,13 @@ async def _finalize_under_one_lease(
     distill_outcome: ArtifactOutcome = "skipped"
     recap_outcome: ArtifactOutcome = "skipped"
     title_outcome: ArtifactOutcome = "skipped"
+    # Drain any voice turns left `observation_state='pending'` by an off-path write
+    # or detached retirement before inspecting `pending_observations` or distilling.
+    with suppress(Exception):
+        await run_in_thread(
+            WorkloadClass.BACKGROUND,
+            partial(user_model.drain_pending_turn_observations, busy_timeout_ms=1500),
+        )
     existing_states = await run_in_thread(
         WorkloadClass.BACKGROUND, store.artifact_states, session_id
     )
