@@ -759,6 +759,80 @@ def _sqlite_contention(error: BaseException) -> bool:
     return "busy" in message or "locked" in message
 
 
+class _TurnObservationWrites:
+    """Stored voice turns' observations, written behind the turn that stored them.
+
+    A turn handed over is already durable with `observation_state='pending'`, so a
+    write that fails, or that its pipeline never gets to, is left to the pending drain.
+    """
+
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        write: Callable[..., object],
+        persisted: Callable[[str, str], None],
+    ) -> None:
+        self._loop = loop
+        self._write = write
+        self._persisted = persisted
+        self._lock = threading.Lock()
+        self._writes: set[Future[None]] = set()
+
+    def start(
+        self,
+        text: str,
+        *,
+        session_id: str,
+        language: str,
+        client_turn_id: str | None,
+        source_turn_id: int,
+    ) -> None:
+        """Any thread. The write is owed to `drain` from here, before the loop begins it."""
+        writing = self._run(
+            partial(
+                self._write,
+                text,
+                session_id=session_id,
+                language=language,
+                client_turn_id=client_turn_id,
+                source_turn_id=source_turn_id,
+            )
+        )
+        with self._lock:
+            try:
+                written = asyncio.run_coroutine_threadsafe(writing, self._loop)
+            except RuntimeError:
+                writing.close()
+                written = None
+            else:
+                self._writes.add(written)
+        if written is None:
+            self._persisted("observation", "error")
+        else:
+            written.add_done_callback(self._ended)
+
+    def _ended(self, written: Future[None]) -> None:
+        with self._lock:
+            self._writes.discard(written)
+
+    async def _run(self, write: Callable[[], object]) -> None:
+        try:
+            await run_in_thread(WorkloadClass.BACKGROUND, write)
+        except Exception:
+            self._persisted("observation", "error")
+        else:
+            self._persisted("observation", "success")
+
+    async def drain(self) -> None:
+        """Wait for every write handed over. A cancelled wait leaves them running."""
+        while True:
+            with self._lock:
+                owed = [asyncio.wrap_future(written) for written in self._writes]
+            if not owed:
+                return
+            await asyncio.wait(owed)
+
+
 def _memory_store_for(data_dir: Path | None) -> MemoryStore:
     """The MemoryStore for a data directory, built once per process.
 
@@ -21530,6 +21604,9 @@ async def run_bot(
         return held != claim if claim is not None else held is not None
 
     pending_unkeyed_voice_turns: dict[int, threading.Event] = {}
+    turn_observations = _TurnObservationWrites(
+        pipeline_loop, user_model.add_observation, _persisted
+    )
 
     def _release_unkeyed_voice_turns(
         turn_ids: Iterable[int], *, wake_reconnect: bool = False
@@ -21653,26 +21730,17 @@ async def run_bot(
                 _persisted("audio", "success", len(audio))
                 _persisted("turn", "success", len(text.encode("utf-8")))
             # Freeform observation inbox: distillation promotes it between
-            # sessions. never_store is enforced inside add_observation.
-            try:
-                user_model.add_observation(
-                    text,
-                    session_id=session_id,
-                    language=language,
-                    client_turn_id=client_turn_id,
-                    source_turn_id=stored_turn_id,
-                )
-            except Exception:
-                _persisted("observation", "error")
-                # An unkeyed voice turn is already durable with
-                # `pending_observation=True` and has no client replay; letting
-                # the derived observation error escape before `_persist_and_confirm`
-                # would hide the user's transcript. Keep the observation pending
-                # for background/startup repair and let the committed turn publish.
-                if client_turn_id is not None and not accepted_intake:
-                    raise
-            else:
-                _persisted("observation", "success")
+            # sessions. never_store is enforced inside add_observation. The turn
+            # is already durable with `pending_observation=True`, so the write
+            # runs behind it: a failure keeps the observation pending for
+            # background/startup repair and the committed turn still publishes.
+            turn_observations.start(
+                text,
+                session_id=session_id,
+                language=language,
+                client_turn_id=client_turn_id,
+                source_turn_id=stored_turn_id,
+            )
             return PersistedVoiceTurn(
                 id=stored_turn_id, session_id=session_id, text=text, language=language,
                 emotion_recording=recording, emotion_anchor=anchor,
@@ -29234,6 +29302,8 @@ async def run_bot(
         if reply_releases:
             await asyncio.gather(*reply_releases, return_exceptions=True)
         reply_ledger.let_go_of_all()
+        # Before the session is distilled: it reads only observations already written.
+        await turn_observations.drain()
         if recovering and writes_permitted():
             # What a recovered turn still owes memory is written before the job
             # lets its claims go; whatever still loses the lock waits for a drain.

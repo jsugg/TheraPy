@@ -12677,6 +12677,121 @@ def test_replay_repairs_an_observation_that_failed_after_turn_persistence(
     assert processed["distillation_run_id"]
 
 
+def _stored_observation_state(client_turn_id: str) -> str | None:
+    with closing(sqlite3.connect(MemoryStore().db_path)) as connection:
+        [(state,)] = connection.execute(
+            "SELECT observation_state FROM turns WHERE client_turn_id = ? AND role = 'user'",
+            (client_turn_id,),
+        ).fetchall()
+    return state
+
+
+def test_a_recordings_transcript_and_answer_do_not_wait_for_its_observation(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> None:
+    """The observation is a derived write behind an already-durable turn: stalled, it
+    holds neither the turn's transcript, its acknowledgement nor its answer, and the
+    pipeline's teardown still waits for it before the conversation is distilled."""
+    del data_dir
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
+    words = "My observation is written behind me."
+    _simulate_stt_on_release(monkeypatch, words)
+    writing, release = threading.Event(), threading.Event()
+    real_observe = UserModel.add_observation
+
+    def observation_held(self: UserModel, text: str, **kwargs: Any) -> int | None:
+        if text == words:
+            writing.set()
+            assert release.wait(30.0), "the held observation was never released"
+        return real_observe(self, text, **kwargs)
+
+    monkeypatch.setattr(UserModel, "add_observation", observation_held)
+    turn_id = str(uuid.uuid4())
+    while_held: dict[str, object] = {}
+    within_s = 10.0
+
+    async def deliver(handler: _AppMessageHandler, transport: object) -> None:
+        releasing = threading.Timer(1.0, release.set)
+        try:
+            await _deliver_audio_turn(handler, transport, turn_id)
+            await _until(writing.is_set, "the observation write starting", within_s)
+            await _until(
+                lambda: bool(_recorded_user_transcripts()),
+                "the transcript while its observation is still being written",
+                within_s,
+            )
+            assert await _await_acks(1) == 1
+            await _until(
+                lambda: bool(_recorded_assistant_transcripts()),
+                "the answer while the observation is still being written",
+                within_s,
+            )
+            assert not release.is_set(), "the observation was released before the answer"
+            while_held["state"] = _stored_observation_state(turn_id)
+            while_held["inbox"] = UserModel().pending_observations(include_processed=True)
+        finally:
+            # Still held when the pipeline is told to stop: its teardown has to wait.
+            releasing.start()
+
+    with finalizing_runner(5.0) as scenario_runner:
+        _run_bot_with_delivery(monkeypatch, deliver, runner=scenario_runner)
+        assert release.is_set(), "the pipeline ended while its observation was still held"
+        assert _stored_observation_state(turn_id) == "recorded", (
+            "the pipeline ended without waiting for its observation"
+        )
+
+    assert while_held == {"state": "pending", "inbox": []}
+    [published] = [cast("Mapping[object, object]", item) for item in _recorded_user_transcripts()]
+    assert (published.get("turn_id"), published.get("text")) == (turn_id, words)
+    assert _stored_user_turn_count() == 1
+    [observed] = UserModel().pending_observations(include_processed=True)
+    assert observed["text"] == words
+    assert observed["processed_at"] is not None, "the conversation was distilled without it"
+    assert observed["distillation_run_id"]
+
+
+def test_a_recording_whose_observation_fails_is_still_shown_and_stays_pending(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> None:
+    """A failed observation costs the owner nothing they can see, and the stored turn
+    keeps `observation_state='pending'` for the drain that recovers it."""
+    del data_dir
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
+    words = "My observation could not be written."
+    _simulate_stt_on_release(monkeypatch, words)
+    failed = threading.Event()
+    real_observe = UserModel.add_observation
+
+    def observation_fails(self: UserModel, text: str, **kwargs: Any) -> int | None:
+        if text == words and not failed.is_set():
+            failed.set()
+            raise sqlite3.OperationalError("database is locked")
+        return real_observe(self, text, **kwargs)
+
+    monkeypatch.setattr(UserModel, "add_observation", observation_fails)
+    turn_id = str(uuid.uuid4())
+    within_s = 10.0
+
+    async def deliver(handler: _AppMessageHandler, transport: object) -> None:
+        await _deliver_audio_turn(handler, transport, turn_id)
+        await _until(failed.is_set, "the observation write failing", within_s)
+        await _until(lambda: bool(_recorded_user_transcripts()), "the transcript", within_s)
+        assert await _await_acks(1) == 1
+        await _until(lambda: bool(_recorded_assistant_transcripts()), "the answer", within_s)
+
+    with finalizing_runner(5.0) as scenario_runner:
+        _run_bot_with_delivery(monkeypatch, deliver, runner=scenario_runner)
+
+    assert _stored_observation_state(turn_id) == "pending"
+    assert UserModel().pending_observations(include_processed=True) == []
+    assert UserModel().drain_pending_turn_observations() == 1
+    assert _stored_observation_state(turn_id) == "recorded"
+    [recovered] = UserModel().pending_observations(include_processed=True)
+    assert recovered["text"] == words
+
+
 def test_atomic_turn_loser_repairs_observation_from_the_stored_winner(
     monkeypatch: pytest.MonkeyPatch, data_dir: Path
 ) -> None:
@@ -16356,15 +16471,28 @@ def test_a_boundary_cut_off_while_it_persists_keeps_its_turns_past_the_next_boun
     )
     written = _words_at_the_relay(monkeypatch)
     storing, stored_on = threading.Event(), threading.Event()
-    real_observe = UserModel.add_observation
+    from therapy.observability import telemetry
 
-    def observation_held(self: UserModel, text: str, **kwargs: Any) -> int | None:
-        if text == words and not storing.is_set():
+    real_metric = telemetry.record_metric
+
+    def stored_turn_held(
+        name: str, value: float, attributes: dict[str, str] | None = None
+    ) -> None:
+        # U's persistence reporting its stored row: the row is durable and the write
+        # has not returned. Its observation is written behind it and holds nothing.
+        if (
+            name == "therapy_persist_bytes"
+            and attributes == {"artifact": "turn"}
+            and value == len(words.encode("utf-8"))
+            and not storing.is_set()
+        ):
             storing.set()
-            assert stored_on.wait(30.0), "recording observation never released"
-        return real_observe(self, text, **kwargs)
+            # T2's request waits for U's boundary, so this ends by expiring, as it
+            # did while it was held in the observation write, which swallowed it.
+            stored_on.wait(30.0)
+        real_metric(name, value, attributes)
 
-    monkeypatch.setattr(UserModel, "add_observation", observation_held)
+    monkeypatch.setattr(telemetry, "record_metric", stored_turn_held)
 
     session_id = MemoryStore().create_session()
     turn_u = str(uuid.uuid4())
