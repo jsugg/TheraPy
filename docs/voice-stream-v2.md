@@ -18,11 +18,16 @@ WAV holds exactly the bytes that were streamed.
 
 - URL: `wss://<host>/api/voice/stream` (`ws://` on plain HTTP). One socket per page.
 - The server advertises the transport in the data channel's `session` message, the reply
-  to `client_ready`: `"capabilities": ["voice_stream_v2"]`. Absent key or absent entry
-  means the server does not offer it. Turning that entry off is the rollback.
+  to `client_ready`: `"capabilities": ["voice_stream_v2", "voice_stream_v2_meta"]`. Absent
+  key or absent `voice_stream_v2` means the server does not offer it. Turning it off
+  (`THERAPY_VOICE_STREAM_V2=0`) removes both entries and is the rollback.
 - On the socket the client sends `hello` first and waits for the server's `hello`. Until
   then it sends nothing else. The server's `hello` must list `voice_stream_v2` and carry
   `version: 1`.
+- `voice_stream_v2_meta` in the server's `hello` says it reads and enforces the
+  `turn_begin` fields under "turn_begin meta" below. A server without it ignores them as
+  unknown keys and enforces nothing, so a client that depends on them sends the turn
+  another way when the entry is absent.
 
 ### Client fallback
 
@@ -109,7 +114,7 @@ protocol error: the server closes with 4400.
 | type | fields |
 |---|---|
 | `hello` | `version` (int, 1), `capabilities` (array of strings) |
-| `turn_begin` | `turn_id`, `session_id`, `slot` (0-255), `rate` (16000), `live` (bool), `capture` (object), optional pair `client_session_epoch_id` and `onset_mono_ms` |
+| `turn_begin` | `turn_id`, `session_id`, `slot` (0-255), `rate` (16000), `live` (bool), `capture` (object), optional pair `client_session_epoch_id` and `onset_mono_ms`, optional `capture_mode`, `account_id`, `owner_generation`, `existing` |
 | `turn_mark` | `turn_id`, `kind` (`gap`, `reply_playing`, `cancelled`), `first_sample`, `end_sample` (> `first_sample`) |
 | `turn_capture` | `turn_id`, `first_sample`, optional `cause`, `capture` (object) |
 | `turn_end` | `turn_id`, `first_sample`, `end_sample`, `sha256` |
@@ -126,7 +131,7 @@ arrival times. The server must not interrupt a reply it is speaking for a
 
 | type | fields |
 |---|---|
-| `hello` | `version`, `capabilities` (includes `voice_stream_v2`) |
+| `hello` | `version`, `capabilities` (includes `voice_stream_v2` and `voice_stream_v2_meta`) |
 | `turn_progress` | `turn_id`, `acked_samples`, optional `refused` |
 | `audio_turn_ack` | unchanged from the data channel: `turn_id`, `status`, optional `reason`, `quiet`, `session_id`, `acceptance` |
 | `audio_turn_outcome` | unchanged: `turn_id`, `session_id`, `status` (`unheard`, `failed`, `audio_failed`), `revision`, optional `retryable`, `quiet` |
@@ -152,6 +157,9 @@ socket. Clients handle both messages on either channel, idempotently by `turn_id
   `trimmed` is not a client mark kind.
 - `capabilities`: strings of 1 to 64 printable ASCII characters. `cause`, `refused`,
   `status`, `reason`, `acceptance`: 1 to 64 of `[a-z_]`.
+- `capture_mode`: `"manual"` or `"hands_free"`. `account_id`, `owner_generation`: 1 to 128
+  printable ASCII characters. `existing`: a boolean. Each is optional and independent of
+  the others; a present one that is malformed is a field error like any other.
 - Nesting: at most 8 levels of arrays and objects, the message itself counting as 1.
   Receivers check this on the raw text before parsing (code `depth`, a protocol error);
   brackets inside strings do not count.
@@ -160,6 +168,22 @@ socket. Clients handle both messages on either channel, idempotently by `turn_id
   error (close 4400).
 - Receivers compare text frames by value. The reference encoders write fields in the
   order of the tables above, without whitespace, and produce the vector bytes exactly.
+
+### turn_begin meta (`voice_stream_v2_meta`)
+
+Four optional `turn_begin` fields say what the POST route is told in its query and
+headers, and the server holds the turn to them the same way:
+
+| field | POST equivalent | server check |
+|---|---|---|
+| `capture_mode` | `?capture_mode=` | none; stored with the recording, which makes a `hands_free` turn a possible part of a longer message |
+| `account_id` | `X-Therapy-Account` | at `turn_begin`: must be the signed-in account's id, or `local` without sign-in. Otherwise the turn is refused `account_mismatch` |
+| `owner_generation` | `X-Therapy-Owner-Generation` | at `turn_end`: must be the archive's generation then. Otherwise `rejected`/`stale` |
+| `existing` | `?existing=true` | at `turn_end`, when `true`: the conversation must already be stored. Otherwise `rejected`/`session_not_stored` and no session is created |
+
+An absent field is not checked, and an absent `existing` is `false`, so a `turn_begin`
+without them behaves as before. `account_id` is checked on every `turn_begin`; for a
+begin that acts as a resume the other three stand as the first begin gave them.
 
 ### capture{}: provenance
 
@@ -212,7 +236,7 @@ this socket. A socket may hold at most one open turn per `turn_id`; a `turn_begi
 
 Slots belong to a socket. A slot is bound by `turn_begin` or `turn_resume` and freed when
 its turn's terminal `audio_turn_ack` is sent, when the turn is rebound to another slot or
-socket, or when the socket closes. A `turn_begin` or `turn_resume` naming a slot bound to
+socket, or when the socket closes. A `turn_begin` refused `warming` binds nothing. A `turn_begin` or `turn_resume` naming a slot bound to
 a different turn is a protocol error (4400); it never rebinds. A binary frame for a slot
 no turn holds is a protocol error, except on a superseded socket (below).
 
@@ -319,6 +343,14 @@ turn's audio until then.
   the client drops the audio and does not POST, as the POST route's 410 means. The data
   channel answers `retryable` here; on the socket that would mean retrying forever. Full
   storage is `status: "retryable", reason: "storage_full"`, as on the data channel.
+  A data write freeze (a restore or delete-all in progress) is `status: "retryable",
+  reason: "warming"`.
+- `owner_generation` given and not the archive's generation: `rejected`/`stale`. Terminal,
+  as the POST route's 412: the recording belongs to an earlier archive.
+- `existing: true` and the conversation is not stored yet: `rejected`/`session_not_stored`.
+  Nothing is stored and no session is created. The first turn of a new conversation is
+  stored by its pipeline, with its persona, so the client delivers this turn on the data
+  channel or by POST, as it would without the socket.
 - No turn by that id bound to this socket: see "Turns, slots and limits" (dropped on a
   superseded socket, otherwise `unknown_turn` or rejected/empty).
 - Samples outside the span become `trimmed` ranges, `[0, first_sample)` and
@@ -335,7 +367,8 @@ turn's audio until then.
 | `gap`, `overlap` | resend from `acked_samples` |
 | `incomplete` | send what is missing, then `turn_end` again |
 | `unknown_turn` | the server has no open turn by that id (spool lost or never begun): `turn_begin` again and send from 0 |
-| anything else (`busy`, `capacity`, `too_long`, `too_many_records`, `frame_size`, `locked`, `invalid_session`, `conflict`, …) | terminal: the turn is refused. Send no more frames, send `turn_end` (any span), which is answered `rejected` with that reason |
+| `warming` | not terminal: the turn was not opened and its slot is not bound. Send nothing more for it; `turn_begin` again later, or deliver it by POST after release |
+| anything else (`busy`, `capacity`, `too_long`, `too_many_records`, `frame_size`, `locked`, `invalid_session`, `conflict`, `account_mismatch`, …) | terminal: the turn is refused. Send no more frames, send `turn_end` (any span), which is answered `rejected` with that reason |
 
 After `busy`, `capacity`, `too_long`, `too_many_records`, `frame_size` or `idle` the
 client sends `turn_end` and, whatever answers it (`rejected` with that reason, or
@@ -343,8 +376,17 @@ client sends `turn_end` and, whatever answers it (`rejected` with that reason, o
 over the socket. These are limits of the socket transport, not of the audio. POST checks its own limit, 600 s of stored samples; the
 socket's 600 s counts the whole timeline, gap and cancelled ranges included, so a turn
 with a long capture stall can be refused here and accepted there. After `locked`,
-`invalid_session`, `conflict`, `empty` or `conversation_deleted` it does not POST, since POST would refuse the
-turn too.
+`invalid_session`, `conflict`, `empty`, `conversation_deleted`, `account_mismatch` or `stale` it does not POST, since POST would refuse the
+turn too. After `session_not_stored` it uses the data channel or POST.
+
+`warming` answers a `turn_begin` the server is not taking now: it is draining for a
+restart, or a data write freeze held when the begin's capture onset was to be recorded.
+Either way no turn is open and the slot is free for another `turn_begin` at once; the
+same turn may be begun again later, on any slot. The client sends no frames and no
+`turn_end` for it. What it already sent is not treated alike in the two cases: under a
+write freeze, frames and text for the refused turn are dropped silently, as on a
+superseded socket; under a restart drain a frame for the slot is a frame for an unbound
+slot (4400) and a `turn_end` is answered `unknown_turn`.
 
 A `turn_begin` the server cannot take (locked sign-in, invalid session) is refused this
 way at once, so the client stops streaming early; the end is still required. Frames,
@@ -373,7 +415,10 @@ credential, as on the POST route.
   `turn_progress{acked_samples: 0, refused: "unknown_turn"}`.
 
 A `turn_begin` for a `(session_id, turn_id)` whose spool is still open acts as
-`turn_resume`; the first begin's `capture` and `live` stand. A `turn_begin` with the same
+`turn_resume`; the first begin's `capture`, `live`, `capture_mode`, `owner_generation`
+and `existing` stand. One naming another account is answered
+`turn_progress{acked_samples: 0, refused: "account_mismatch"}` and leaves the turn where
+it was. A `turn_begin` with the same
 `turn_id` under another session opens a different turn.
 
 ## Retention
@@ -473,6 +518,16 @@ anywhere, including consumer buffers and logs.
   count toward the 64 MiB.
 - A bound turn idle for 60 s is refused `idle`.
 - Long integers are read the same way by both codecs.
+
+## Changes for `voice_stream_v2_meta` (2026-12-27)
+
+- `turn_begin` may carry `capture_mode`, `account_id`, `owner_generation` and `existing`,
+  and the server enforces them as the POST route enforces its own. The server's `hello`
+  and the `session` message list `voice_stream_v2_meta`.
+- New refusals: `account_mismatch` (terminal, no POST), `stale` (terminal, no POST) and
+  `session_not_stored` (data channel or POST).
+- `warming` is defined, and never binds a slot: a begin refused by a write freeze used
+  to keep its slot until a `turn_end`, so the next `turn_begin` on it was a 4400.
 
 ## Not verified
 

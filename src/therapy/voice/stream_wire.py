@@ -22,6 +22,7 @@ type Message = dict[str, JsonValue]
 
 WIRE_VERSION = 1
 CAPABILITY = "voice_stream_v2"
+META_CAPABILITY = "voice_stream_v2_meta"
 RATE = 16_000
 HEADER_BYTES = 8
 MAX_FRAME_SAMPLES = RATE // 10
@@ -31,6 +32,7 @@ U32_MAX = 2**32 - 1
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 RECOVERABLE_REFUSALS = frozenset({"gap", "overlap", "incomplete", "unknown_turn"})
 CLIENT_MARK_KINDS = ("gap", "reply_playing", "cancelled")
+CAPTURE_MODES = ("manual", "hands_free")
 MAX_JSON_DEPTH = 8
 MAX_SAFE_INTEGER = 2**53 - 1
 MAX_MARKS_PER_TURN = 16_384
@@ -343,6 +345,17 @@ def _turn_begin(r: _Reader) -> Message:
         if type(onset) not in (int, float) or not 0 <= cast(float, onset) <= MAX_SAFE_INTEGER:
             raise WireError("field", r.field("onset_mono_ms"))
         message["onset_mono_ms"] = cast(float, onset)
+    if r.has("capture_mode"):
+        mode = r.get("capture_mode")
+        if not isinstance(mode, str) or mode not in CAPTURE_MODES:
+            raise WireError("field", "capture_mode")
+        message["capture_mode"] = mode
+    if r.has("account_id"):
+        message["account_id"] = r.matching("account_id", _LABEL)
+    if r.has("owner_generation"):
+        message["owner_generation"] = r.matching("owner_generation", _LABEL)
+    if r.has("existing"):
+        message["existing"] = r.boolean("existing")
     return message
 
 
