@@ -662,6 +662,7 @@ class _Connection:
     caller_account: str = LOCAL_CALLER
     _send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _open: bool = True
+    _admitting_count: int = 0
     _refused_turns: OrderedDict[str, str] = field(default_factory=lambda: OrderedDict())
 
     async def run(self) -> None:
@@ -722,7 +723,7 @@ class _Connection:
             await self.socket.close(code)
 
     def has_active_turns(self) -> bool:
-        return any(
+        return self._admitting_count > 0 or any(
             turn.ending is not None or turn.closing or self.hub.spool(turn) is not None
             for turn in self._mine()
         )
@@ -864,6 +865,8 @@ class _Connection:
         assert isinstance(capture, dict)
         key = (session_id, turn_id)
         await self.hub.wait_admission(key)
+        if not self._open:
+            return
         existing = self.hub.turn(key)
         if existing is not None and existing.account_id != self.account_id:
             await self._send(
@@ -897,6 +900,7 @@ class _Connection:
                 await self._progress(existing, "busy")
             return
         done = self.hub.start_admission(key)
+        self._admitting_count += 1
         opened = False
         try:
             outcome = self.hub.table.begin(self, session_id, turn_id, slot, capture)
@@ -934,6 +938,7 @@ class _Connection:
             opened = True
             turn.told_refusal = spool.refused is not None
         finally:
+            self._admitting_count -= 1
             if not opened and self.hub.turn(key) is None and key in self.hub.table.spools:
                 self.hub.table.abandon(key)
             self.hub.finish_admission(key, done)
@@ -953,6 +958,8 @@ class _Connection:
     async def _resume(self, turn_id: str, session_id: str, slot: int) -> None:
         key = (session_id, turn_id)
         await self.hub.wait_admission(key)
+        if not self._open:
+            return
         turn = self.hub.turn(key)
         if turn is not None and turn.account_id != self.account_id:
             await self._unknown(turn_id)

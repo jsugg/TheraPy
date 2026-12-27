@@ -435,4 +435,48 @@ def test_reconnect_during_admission_waits_for_first_begin_and_keeps_its_metadata
         assert intake_warm is not None
         assert intake_warm.hands_free is False
 
+        # Subcase C: reconnect socket closes while awaiting admission -> must NOT steal binding from p1.
+        nonlocal calls
+        calls = 0
+        entered.clear()
+        release.clear()
+        fail_first[0] = False
+        opened_streams.clear()
+        p1, p2 = _Peer(), _Peer()
+        t1 = asyncio.create_task(hub.serve(p1))
+        t2 = asyncio.create_task(hub.serve(p2))
+        hello: Message = {"type": "hello", "version": 1, "capabilities": ["voice_stream_v2", "voice_stream_v2_meta"]}
+        p1.say(hello)
+        p2.say(hello)
+        await p1.next("hello")
+        await p2.next("hello")
+        try:
+            p1.say({
+                "type": "turn_begin", "turn_id": "t-closed-waiter", "session_id": session, "slot": 0,
+                "rate": 16000, "live": True, "capture": CAPTURE, **onset,
+            })
+            assert await asyncio.to_thread(entered.wait, 5.0)
+            p2.say({
+                "type": "turn_begin", "turn_id": "t-closed-waiter", "session_id": session, "slot": 0,
+                "rate": 16000, "live": True, "capture": CAPTURE, **onset,
+            })
+            await asyncio.sleep(0.05)
+            # Drain closes idle reconnect socket p2 while it is parked in wait_admission().
+            await hub.close_idle_connections(code=1001)
+            release.set()
+            prog1 = await p1.next("turn_progress", "t-closed-waiter")
+            assert "refused" not in prog1
+            for first, chunk in frames(pcm):
+                p1.frame(0, first, chunk)
+            ack1 = await p1.end("t-closed-waiter", pcm)
+            assert ack1["status"] == "accepted"
+            assert store.voice_intake("t-closed-waiter") is not None
+        finally:
+            release.set()
+            if p1.closed is None:
+                await p1.close(1000)
+            if p2.closed is None:
+                await p2.close(1000)
+            await asyncio.gather(t1, t2)
+
     asyncio.run(scenario())
