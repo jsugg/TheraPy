@@ -195,8 +195,8 @@ def test_quiet_first_utterance_survives_a_silent_reply_track(app: AppHarness) ->
         "() => __effects.some(e => e.name === 'capture.vad' && e.state === 'ready')",
         timeout=30_000,
     )
-    p.click("#speaker")
-    p.click("#speaker")
+    p.locator("#speaker").evaluate("el => el.click()")
+    p.locator("#speaker").evaluate("el => el.click()")
     p.wait_for_function("() => !botAudio.muted")
 
     speech = [round(v / 8) for v in _speech()]
