@@ -39,6 +39,7 @@ from therapy.inference_routing import (
     require_route_current,
 )
 from therapy.llm_compat import post_ollama_completion, rejects_reasoning_effort
+from therapy.observability.context import active_reply_timing
 from therapy.observability.telemetry import outbound_tls_context
 
 
@@ -304,9 +305,28 @@ async def _shielded_stream(
         yield response
 
 
+async def trace_reply_request(request: httpx.Request) -> None:
+    record = active_reply_timing.get()
+    if record is None or "trace" in request.extensions:
+        return
+    reused = True
+
+    async def trace(name: str, _info: object) -> None:
+        nonlocal reused
+        if name in ("connection.connect_tcp.started", "connection.connect_unix_socket.started"):
+            reused = False
+        elif name.endswith(".send_request_body.complete"):
+            record("llm_request_sent", None)
+        elif name.endswith(".receive_response_headers.complete"):
+            record("llm_headers", reused)
+
+    request.extensions["trace"] = trace
+
+
 def _new_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(
         timeout=60, verify=outbound_tls_context(), trust_env=False, follow_redirects=False,
+        event_hooks={"request": [trace_reply_request]},
     )
 
 

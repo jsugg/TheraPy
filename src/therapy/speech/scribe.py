@@ -58,6 +58,8 @@ from therapy.inference_routing import (
     require_route_current,
     require_speech_admission,
 )
+from therapy.observability import clock as timing
+from therapy.observability.logging import emit_event
 from therapy.perception.stt import TranscriptQuality, quality_of_parts
 from therapy.speech import providers
 
@@ -501,6 +503,14 @@ class ScribeSession:
         return _joined(self._segments)
 
 
+def _batch_ms(start: float, end: float, total: float | None = 0.0) -> float | None:
+    elapsed = timing.measure_between(start, end)
+    if elapsed is None:
+        timing.record_clock_refusal()
+        return None
+    return total + elapsed * 1000 if total is not None else None
+
+
 class ScribeSTT:
     """Scribe behind a 60 s circuit breaker; every failure raises `ScribeError`."""
 
@@ -626,6 +636,7 @@ class ScribeSTT:
         language: str | None = None,
         *,
         authorize_send: Callable[[bool], Awaitable[None]] | None = None,
+        turn_id: str | None = None,
     ) -> ScribeTranscript:
         """A whole recording in windows of at most 25 s, each sent in 100 ms chunks and committed on its last.
 
@@ -635,12 +646,56 @@ class ScribeSTT:
         """
         if silent(pcm):
             return ScribeTranscript("", None, "empty")
-        async with self.session(language, authorize_send=authorize_send) as session:
-            for window in _windows(pcm):
-                if not silent(window):
-                    await session.stream(window, commit=True)
-                    await session.settled()
-            return await session.result()
+        auth_checks = 0
+        auth_ms: float | None = 0.0
+        wait_ms: float | None = 0.0
+
+        async def authorize(commit: bool) -> None:
+            nonlocal auth_checks, auth_ms
+            assert authorize_send is not None
+            auth_checks += 1
+            started = self._clock()
+            try:
+                await authorize_send(commit)
+            finally:
+                auth_ms = _batch_ms(started, self._clock(), auth_ms)
+
+        async def wait_for_commit(session: ScribeSession) -> None:
+            nonlocal wait_ms
+            sent = self._clock()
+            try:
+                await session.settled()
+            finally:
+                wait_ms = _batch_ms(sent, self._clock(), wait_ms)
+
+        # A connection is usable only after session_started. Exit also joins the reader.
+        opened = closing = None
+        started = self._clock()
+        outcome = "failed"
+        try:
+            async with self.session(
+                language, authorize_send=authorize if authorize_send is not None else None,
+            ) as session:
+                opened = self._clock()
+                try:
+                    for window in _windows(pcm):
+                        if not silent(window):
+                            await session.stream(window, commit=True)
+                            await wait_for_commit(session)
+                    result = await session.result()
+                finally:
+                    closing = self._clock()
+            outcome = "success"
+            return result
+        finally:
+            ended = self._clock()
+            emit_event(
+                "voice.scribe_timing", component="voice", operation="batch_stt", outcome=outcome,
+                turn_id=turn_id, duration_ms=_batch_ms(started, ended),
+                ws_connect_ms=_batch_ms(started, opened if opened is not None else ended),
+                auth_checks_ms=auth_ms, auth_checks_count=auth_checks, commit_wait_ms=wait_ms,
+                ws_close_ms=_batch_ms(closing, ended) if closing is not None else None,
+            )
 
 
 def _language_code(language: str) -> str:

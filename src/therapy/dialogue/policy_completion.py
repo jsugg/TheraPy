@@ -51,6 +51,7 @@ from therapy.observability.capture_policy import (
     active_metadata_capture,
     metadata_attempt,
 )
+from therapy.observability.context import reply_milestone
 from therapy.observability.telemetry import emit_event, outbound_tls_context
 
 MAX_UNCONFIRMED_STREAM_BYTES = 65_536
@@ -686,6 +687,24 @@ def _verify_openrouter_metadata(
     return confirmed_model, confirmed_provider
 
 
+@dataclass(slots=True)
+class ProviderStreamTiming:
+    """First nonempty provider deltas, before framing or release checks."""
+
+    thinking_seen: bool = False
+    text_seen: bool = False
+
+    def thinking(self) -> None:
+        if not self.thinking_seen:
+            self.thinking_seen = True
+            reply_milestone("llm_first_thinking")
+
+    def text(self) -> None:
+        if not self.text_seen:
+            self.text_seen = True
+            reply_milestone("llm_first_text")
+
+
 async def stream_openai_sse_response(
     response: httpx.Response,
     endpoint: str,
@@ -698,6 +717,7 @@ async def stream_openai_sse_response(
 ) -> AsyncGenerator[str]:
     """Parse an OpenAI/OpenRouter SSE stream with fail-closed gateway identity gating."""
     require_pin = identity is not None and identity.gateway_pinned
+    timing = ProviderStreamTiming()
     confirmed_model = False
     confirmed_provider = False
     response_id: str | None = None
@@ -795,6 +815,7 @@ async def stream_openai_sse_response(
                     if isinstance(raw_delta, dict):
                         raw_content = cast(dict[str, object], raw_delta).get("content")
                         if isinstance(raw_content, str) and raw_content:
+                            timing.text()
                             content = raw_content
 
                 if require_pin and content is not None and chunk_id is None:
@@ -868,6 +889,7 @@ async def stream_anthropic_sse_response(
     route: LLMRoute | None,
 ) -> AsyncGenerator[str]:
     """Parse an Anthropic direct SSE stream, yielding only verified text_delta blocks."""
+    timing = ProviderStreamTiming()
     confirmed_model = False
     message_stopped = False
     block_types: dict[int, str] = {}
@@ -923,6 +945,7 @@ async def stream_anthropic_sse_response(
                 if expected_model and (not isinstance(model, str) or model != expected_model):
                     raise ProviderNotAdmitted("Anthropic stream did not confirm the model")
                 confirmed_model = True
+                reply_milestone("llm_message_start")
                 _merge_usage(msg.get("usage"))
             elif etype == "content_block_start":
                 if not confirmed_model:
@@ -937,24 +960,30 @@ async def stream_anthropic_sse_response(
                     if raw_block_type == "text":
                         initial_text = block.get("text")
                         if isinstance(initial_text, str) and initial_text:
+                            timing.text()
                             yield initial_text
             elif etype == "content_block_delta":
                 if not confirmed_model:
                     raise ProviderNotAdmitted("Anthropic delta arrived before message_start")
                 raw_index = event.get("index")
+                raw_delta = event.get("delta")
+                if not isinstance(raw_delta, dict):
+                    continue
+                delta = cast(dict[str, object], raw_delta)
+                thinking = delta.get("thinking")
+                if delta.get("type") == "thinking_delta" and isinstance(thinking, str) and thinking:
+                    timing.thinking()
                 if (
                     isinstance(raw_index, int)
                     and not isinstance(raw_index, bool)
                     and block_types.get(raw_index) in ("thinking", "redacted_thinking", "tool_use")
                 ):
                     continue
-                raw_delta = event.get("delta")
-                if isinstance(raw_delta, dict):
-                    delta = cast(dict[str, object], raw_delta)
-                    if delta.get("type") == "text_delta":
-                        text = delta.get("text")
-                        if isinstance(text, str) and text:
-                            yield text
+                if delta.get("type") == "text_delta":
+                    text = delta.get("text")
+                    if isinstance(text, str) and text:
+                        timing.text()
+                        yield text
             elif etype == "content_block_stop":
                 if not confirmed_model:
                     raise ProviderNotAdmitted(
