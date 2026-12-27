@@ -936,16 +936,28 @@
   }
 
   async function unlockWithPasskey(tapped) {
-    // A tap while the challenge is on its way joins that request; one on a request left open replaces it.
-    if (asking && !asking.open) return void (asking.tapped ||= tapped);
-    asking?.controller.abort();
+    // Only one passkey request at a time: tapping while the auto-prompt or a
+    // prior tap is already in flight joins it instead of aborting and racing
+    // WebAuthn (Android rejects overlapping credentials.get() calls with
+    // OperationError and a second /options call overwrites the server's
+    // single-use challenge).
+    if (asking) {
+      if (tapped) {
+        say("");
+        asking.tapped = true;
+      }
+      return;
+    }
+    if (tapped) say("");
     const own = asking = { tapped, open: false, controller: new AbortController() };
     const { signal } = own.controller;
     try {
       const id = ownPasskey();
-      const challenged = await api("POST", "/api/auth/unlock/passkey/options");
+      const challenged = await api("POST", "/api/auth/unlock/passkey/options", undefined, { signal });
+      if (signal.aborted) return;
       if (challenged.status === 401) return signIn();
       const options = await challenged.json();
+      if (signal.aborted) return;
       if (!options.allow.includes(id)) throw new Error("not registered");
       own.open = true;
       const assertion = await navigator.credentials.get({
@@ -959,12 +971,13 @@
           timeout: 60000,
         },
       });
+      if (signal.aborted) return;
       const response = await api("POST", "/api/auth/unlock/passkey", {
         credential_id: encode(assertion.rawId),
         client_data_json: encode(assertion.response.clientDataJSON),
         authenticator_data: encode(assertion.response.authenticatorData),
         signature: encode(assertion.response.signature),
-      });
+      }, { signal });
       if (signal.aborted) return;
       if (response.ok) return unlocked();
       if (response.status === 401) return signIn();
