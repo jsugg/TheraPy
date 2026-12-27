@@ -14,15 +14,25 @@ from collections.abc import (
     Awaitable,
     Callable,
     Generator,
+    Iterable,
 )
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
+from contextlib import (
+    AbstractAsyncContextManager,
+    AsyncExitStack,
+    asynccontextmanager,
+    contextmanager,
+)
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
+import httpcore
 import httpx
+
+if TYPE_CHECKING:
+    import ssl
 
 from therapy.extensions import (
     InferencePurpose,
@@ -277,6 +287,100 @@ class _ShieldedAsyncByteStream(httpx.AsyncByteStream):
         )
 
 
+_LLM_KEEPALIVE_LIMITS = httpx.Limits(
+    max_connections=100, max_keepalive_connections=20, keepalive_expiry=60.0,
+)
+
+
+class _LLMAttempt:
+    def __init__(self) -> None:
+        self.events: set[str] = set()
+        self.write_attempted = False
+        self.stale_before_write = False
+
+    async def trace(self, event: str, _info: dict[str, object]) -> None:
+        self.events.add(event)
+
+    @property
+    def fresh(self) -> bool:
+        return "connection.connect_tcp.started" in self.events
+
+    @property
+    def reused(self) -> bool:
+        return not self.fresh and any(event.startswith("http11.") for event in self.events)
+
+    @property
+    def retryable_stale_before_write(self) -> bool:
+        return self.reused and self.stale_before_write and not self.write_attempted
+
+
+_llm_attempt: ContextVar[_LLMAttempt | None] = ContextVar("llm_http_attempt", default=None)
+
+
+class _LLMPreWriteStream(httpcore.AsyncNetworkStream):
+    def __init__(self, stream: httpcore.AsyncNetworkStream) -> None:
+        self._stream = stream
+
+    async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        return await self._stream.read(max_bytes, timeout)
+
+    async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        if not buffer:
+            return
+        attempt = _llm_attempt.get()
+        if attempt is not None and not attempt.write_attempted:
+            if attempt.reused and bool(self._stream.get_extra_info("is_readable")):
+                attempt.stale_before_write = True
+                raise httpcore.ConnectError("reused socket closed before write")
+            attempt.write_attempted = True
+        await self._stream.write(buffer, timeout)
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+    async def start_tls(
+        self,
+        ssl_context: ssl.SSLContext,
+        server_hostname: str | None = None,
+        timeout: float | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        return _LLMPreWriteStream(
+            await self._stream.start_tls(ssl_context, server_hostname, timeout)
+        )
+
+    def get_extra_info(self, info: str) -> object:
+        return self._stream.get_extra_info(info)
+
+
+class _LLMNetworkBackend(httpcore.AsyncNetworkBackend):
+    def __init__(self) -> None:
+        self._backend = cast(httpcore.AsyncNetworkBackend, httpcore.AnyIOBackend())
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[httpcore.SOCKET_OPTION] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        stream = await self._backend.connect_tcp(
+            host, port, timeout, local_address, socket_options,
+        )
+        return _LLMPreWriteStream(stream)
+
+
+class _LLMHTTPTransport(httpx.AsyncHTTPTransport):
+    def __init__(self) -> None:
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=httpx.create_ssl_context(verify=outbound_tls_context(), trust_env=False),
+            max_connections=_LLM_KEEPALIVE_LIMITS.max_connections,
+            max_keepalive_connections=_LLM_KEEPALIVE_LIMITS.max_keepalive_connections,
+            keepalive_expiry=_LLM_KEEPALIVE_LIMITS.keepalive_expiry,
+            network_backend=_LLMNetworkBackend(),
+        )
+
+
 @asynccontextmanager
 async def _shielded_stream(
     http: httpx.AsyncClient,
@@ -286,9 +390,10 @@ async def _shielded_stream(
     json: dict[str, object],
     headers: dict[str, str] | None,
     close_deadline: list[float | None] | None = None,
+    extensions: dict[str, object] | None = None,
 ) -> AsyncGenerator[httpx.Response]:
     async with _shielded_async_context(
-        http.stream(method, url, json=json, headers=headers),
+        http.stream(method, url, json=json, headers=headers, extensions=extensions),
         close_deadline=close_deadline,
         client=http,
     ) as response:
@@ -306,8 +411,10 @@ async def _shielded_stream(
 
 def _new_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(
-        timeout=60, verify=outbound_tls_context(), trust_env=False, follow_redirects=False,
-        limits=httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=60.0),
+        timeout=60,
+        transport=_LLMHTTPTransport(),
+        trust_env=False,
+        follow_redirects=False,
     )
 
 
@@ -566,7 +673,29 @@ async def post_completion(
             if ollama_compat:
                 response, _ = await post_ollama_completion(http, endpoint, payload, headers=headers, before_retry=before_send)
             else:
-                response = await http.post(endpoint, json=payload, headers=headers)
+                async with AsyncExitStack() as stack:
+                    active_http = http
+                    posted: httpx.Response | None = None
+                    for stale_retry in (False, True):
+                        if stale_retry:
+                            await before_send()
+                            active_http = await stack.enter_async_context(_new_client())
+                        probe = _LLMAttempt()
+                        token = _llm_attempt.set(probe)
+                        try:
+                            posted = await active_http.post(
+                                endpoint, json=payload, headers=headers,
+                                extensions={"trace": probe.trace},
+                            )
+                        except httpx.TransportError:
+                            if not stale_retry and probe.retryable_stale_before_write:
+                                continue
+                            raise
+                        finally:
+                            _llm_attempt.reset(token)
+                        break
+                    assert posted is not None
+                    response = posted
             denial = denial_from_response(response)
             if denial is None:
                 response.raise_for_status()
@@ -667,14 +796,35 @@ async def open_completion_stream(
         for attempt in range(2):
             close_deadline[0] = None
             await before_send()
-            async with _shielded_stream(
-                http,
-                "POST",
-                endpoint,
-                json=request_payload,
-                headers=headers,
-                close_deadline=close_deadline,
-            ) as response:
+            async with AsyncExitStack() as stack:
+                active_http = http
+                opened: httpx.Response | None = None
+                for stale_retry in (False, True):
+                    if stale_retry:
+                        close_deadline[0] = None
+                        await before_send()
+                        active_http = await stack.enter_async_context(_new_client())
+                    probe = _LLMAttempt()
+                    token = _llm_attempt.set(probe)
+                    try:
+                        opened = await stack.enter_async_context(_shielded_stream(
+                            active_http,
+                            "POST",
+                            endpoint,
+                            json=request_payload,
+                            headers=headers,
+                            close_deadline=close_deadline,
+                            extensions={"trace": probe.trace},
+                        ))
+                    except httpx.TransportError:
+                        if not stale_retry and probe.retryable_stale_before_write:
+                            continue
+                        raise
+                    finally:
+                        _llm_attempt.reset(token)
+                    break
+                assert opened is not None
+                response = opened
                 if response.status_code == 400:
                     await response.aread()
                     if ollama_compat and rejects_reasoning_effort(response):
@@ -683,7 +833,7 @@ async def open_completion_stream(
                         await before_send()
                         close_deadline[0] = None
                         async with _shielded_stream(
-                            http,
+                            active_http,
                             "POST",
                             endpoint,
                             json=fallback_payload,

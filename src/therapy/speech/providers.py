@@ -738,6 +738,8 @@ def _cost_units(response: httpx.Response) -> float | None:
 class _ElevenLabsAttempt:
     def __init__(self) -> None:
         self.events: set[str] = set()
+        self.write_attempted = False
+        self.stale_before_write = False
         self.read_attempted = False
         self.received_bytes = False
 
@@ -754,10 +756,7 @@ class _ElevenLabsAttempt:
 
     @property
     def send_started(self) -> bool:
-        return (
-            "http11.send_request_headers.started" in self.events
-            or "http11.send_request_body.started" in self.events
-        )
+        return self.write_attempted
 
     @property
     def headers_started(self) -> bool:
@@ -796,6 +795,18 @@ class _ElevenLabsStream(httpcore.AsyncNetworkStream):
         return data
 
     async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        if not buffer:
+            return
+        attempt = _elevenlabs_attempt.get()
+        if attempt is not None and not attempt.write_attempted:
+            # On an idle HTTP/1.1 keep-alive socket before any request byte is
+            # written, readability means the peer already sent FIN/RST/alert.
+            # Raising ConnectError (not WriteError, which httpcore suppresses)
+            # closes and evicts the dead socket before a single byte leaves.
+            if attempt.reused and bool(self._stream.get_extra_info("is_readable")):
+                attempt.stale_before_write = True
+                raise httpcore.ConnectError("reused socket closed before write")
+            attempt.write_attempted = True
         await self._stream.write(buffer, timeout)
 
     async def aclose(self) -> None:
@@ -1063,6 +1074,7 @@ class ElevenLabsProvider:
                     except httpx.TransportError as exc:
                         if (
                             attempt.reused
+                            and attempt.stale_before_write
                             and not attempt.send_started
                             and not attempt.headers_started
                             and not retry

@@ -6,15 +6,15 @@ import json
 import logging
 import socket
 import struct
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any, cast
 
-import httpcore
 import httpx
 import pytest
 
 from therapy.dialogue import llm_transport
+from therapy.extensions import LLMRoute
 from therapy.integrations.pipecat import pipeline
 from therapy.observability.logging import BroadJsonFormatter
 from therapy.speech import providers
@@ -80,6 +80,7 @@ def test_elevenlabs_sync_client_keepalive(monkeypatch: pytest.MonkeyPatch) -> No
 @asynccontextmanager
 async def _elevenlabs_server(
     *replies: bytes | None,
+    server_writers: dict[int, asyncio.StreamWriter] | None = None,
 ) -> AsyncGenerator[tuple[providers.ElevenLabsProvider, list[tuple[int, bytes]]]]:
     requests: list[tuple[int, bytes]] = []
     connections = 0
@@ -89,6 +90,8 @@ async def _elevenlabs_server(
         nonlocal connections
         connections += 1
         connection = connections
+        if server_writers is not None:
+            server_writers[connection] = writer
         try:
             while header := await reader.readline():
                 assert header.startswith(b"POST ")
@@ -109,9 +112,14 @@ async def _elevenlabs_server(
                 await writer.drain()
                 if reply != _OK:
                     return
+        except (ConnectionResetError, BrokenPipeError, asyncio.IncompleteReadError):
+            pass
         finally:
             writer.close()
-            await writer.wait_closed()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
 
     def connected(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         handlers.add(asyncio.create_task(serve(reader, writer)))
@@ -167,42 +175,63 @@ def test_elevenlabs_async_client_keepalive_and_connection_telemetry(
     ]
 
 
-@pytest.mark.parametrize("explicit", [True, False], ids=["explicit", "context"])
-def test_elevenlabs_retries_pre_send_failure_on_new_socket(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, explicit: bool,
+async def _close_peer_before_write(
+    writer: asyncio.StreamWriter, *, rst: bool = False,
 ) -> None:
-    caplog.set_level(logging.INFO)
-    send = httpcore.AsyncHTTP11Connection.handle_async_request
-    attempts = 0
-    authorized: list[int] = []
+    if rst:
+        raw_socket = writer.get_extra_info("socket")
+        raw_socket.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        writer.transport.abort()
+    else:
+        writer.close()
+        await writer.wait_closed()
+    # Let the kernel deliver the loopback FIN/RST before the write runs.
+    for _ in range(5):
+        await asyncio.sleep(0)
 
-    async def fail_before_send(
-        connection: httpcore.AsyncHTTP11Connection, request: httpcore.Request,
-    ) -> httpcore.Response:
-        nonlocal attempts
-        attempts += 1
-        if attempts == 2:
-            extensions = cast(
-                dict[str, Callable[[str, dict[str, object]], Awaitable[None]]],
-                cast(Any, request).extensions,
-            )
-            trace = extensions.get("trace")
-            if trace is not None:
-                await trace("http11.response_closed.started", {})
-            raise httpcore.ReadError("stale before send")
-        return await send(connection, request)
+
+@pytest.mark.parametrize("explicit", [True, False], ids=["explicit", "context"])
+@pytest.mark.parametrize("rst", [False, True], ids=["fin", "rst"])
+def test_elevenlabs_retries_checkout_to_write_disconnect_on_new_socket(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    explicit: bool,
+    rst: bool,
+) -> None:
+    """Real checkout-to-write disconnect: peer closes after pool checkout, before write."""
+    caplog.set_level(logging.INFO)
+    writers: dict[int, asyncio.StreamWriter] = {}
+    authorized: list[int] = []
+    disconnected = False
+    original_trace = providers._ElevenLabsAttempt.trace
+    real_sleep = asyncio.sleep
+
+    async def trace_with_mid_checkout_close(
+        self: providers._ElevenLabsAttempt, event: str, info: dict[str, object],
+    ) -> None:
+        nonlocal disconnected
+        await original_trace(self, event, info)
+        if (
+            event == "http11.send_request_headers.started"
+            and self.reused
+            and not disconnected
+        ):
+            disconnected = True
+            await _close_peer_before_write(writers[1], rst=rst)
 
     async def authorize() -> None:
-        authorized.append(attempts)
+        authorized.append(len(authorized) + 1)
 
-    async def unexpected_sleep(_seconds: float) -> None:
-        pytest.fail("A pre-send socket retry slept")
+    async def no_backoff_sleep(seconds: float) -> None:
+        if seconds > 0:
+            pytest.fail(f"A pre-write stale-socket retry slept for {seconds}s")
+        await real_sleep(0)
 
-    monkeypatch.setattr(httpcore.AsyncHTTP11Connection, "handle_async_request", fail_before_send)
-    monkeypatch.setattr(asyncio, "sleep", unexpected_sleep)
+    monkeypatch.setattr(providers._ElevenLabsAttempt, "trace", trace_with_mid_checkout_close)
+    monkeypatch.setattr(asyncio, "sleep", no_backoff_sleep)
 
     async def run() -> None:
-        async with _elevenlabs_server(_OK, _OK) as (provider, requests):
+        async with _elevenlabs_server(_OK, _OK, server_writers=writers) as (provider, requests):
             assert await _speak(provider) == _AUDIO
             with providers.elevenlabs_before_request(None if explicit else authorize):
                 assert b"".join([
@@ -211,8 +240,8 @@ def test_elevenlabs_retries_pre_send_failure_on_new_socket(
                         before_request=authorize if explicit else None,
                     )
                 ]) == _AUDIO
+            assert disconnected
             assert [connection for connection, _ in requests] == [1, 2]
-            assert attempts == 3
             assert authorized == [1, 2]
             assert provider._resting_until == 0.0
 
@@ -220,6 +249,184 @@ def test_elevenlabs_retries_pre_send_failure_on_new_socket(
     assert [event["outcome"] for event in _events(caplog, "tts.stale_reused_reset")] == [
         "retry",
     ]
+
+
+@pytest.mark.parametrize("streaming", [True, False], ids=["stream", "post"])
+def test_llm_transport_retries_checkout_to_write_disconnect_without_backoff(
+    monkeypatch: pytest.MonkeyPatch, streaming: bool,
+) -> None:
+    """Real checkout-to-write disconnect on pooled LLM transport retries with 0 ms sleep."""
+    llm_ok = (
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        b"Content-Length: 2\r\n\r\n{}"
+    )
+    requests: list[tuple[int, bytes]] = []
+    writers: dict[int, asyncio.StreamWriter] = {}
+    handlers: set[asyncio.Task[None]] = set()
+    connections = 0
+    disconnected = False
+    before_sends = 0
+    original_trace = llm_transport._LLMAttempt.trace
+    real_sleep = asyncio.sleep
+
+    async def trace_with_mid_checkout_close(
+        self: llm_transport._LLMAttempt, event: str, info: dict[str, object],
+    ) -> None:
+        nonlocal disconnected
+        await original_trace(self, event, info)
+        if (
+            event == "http11.send_request_headers.started"
+            and self.reused
+            and not disconnected
+        ):
+            disconnected = True
+            await _close_peer_before_write(writers[1], rst=False)
+
+    async def no_backoff_sleep(seconds: float) -> None:
+        if seconds > 0:
+            pytest.fail(f"A pre-write LLM stale-socket retry slept for {seconds}s")
+        await real_sleep(0)
+
+    def authorize(*_args: object) -> None:
+        nonlocal before_sends
+        before_sends += 1
+
+    def allow(*_args: object) -> None:
+        return None
+
+    monkeypatch.setattr(llm_transport._LLMAttempt, "trace", trace_with_mid_checkout_close)
+    monkeypatch.setattr(asyncio, "sleep", no_backoff_sleep)
+    monkeypatch.setattr(llm_transport, "require_credential", authorize)
+    monkeypatch.setattr(llm_transport, "require_route_current", allow)
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal connections
+        connections += 1
+        conn = connections
+        writers[conn] = writer
+        try:
+            while header := await reader.readline():
+                assert header.startswith(b"POST ")
+                headers = await reader.readuntil(b"\r\n\r\n")
+                length = next(
+                    int(line.split(b":", 1)[1])
+                    for line in headers.splitlines()
+                    if line.lower().startswith(b"content-length:")
+                )
+                requests.append((conn, await reader.readexactly(length)))
+                writer.write(llm_ok)
+                await writer.drain()
+        except (ConnectionResetError, BrokenPipeError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
+
+    async def run() -> None:
+        await llm_transport.close_llm_clients()
+        async with await asyncio.start_server(
+            lambda r, w: handlers.add(asyncio.create_task(serve(r, w))), "127.0.0.1", 0,
+        ) as server:
+            port = server.sockets[0].getsockname()[1]
+            endpoint = f"http://127.0.0.1:{port}/v1/messages"
+            route = LLMRoute(
+                provider="anthropic", model="claude-opus-5-5",
+                credential_ref="ref-test", credential_generation="gen-1",
+            )
+            try:
+                for _ in range(2):
+                    if streaming:
+                        async with llm_transport.open_completion_stream(
+                            endpoint, {"messages": []}, {}, route=route,
+                        ) as resp:
+                            assert await resp.aread() == b"{}"
+                    else:
+                        resp = await llm_transport.post_completion(
+                            endpoint, {"messages": []}, {}, route=route,
+                        )
+                        assert resp.content == b"{}"
+                assert disconnected
+                assert [c for c, _ in requests] == [1, 2]
+                assert before_sends == 3
+            finally:
+                await llm_transport.close_llm_clients()
+                await asyncio.gather(*handlers)
+
+    asyncio.run(run())
+
+
+def test_llm_transport_does_not_replay_post_write_disconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After a POST write reaches the peer, a zero-byte disconnect must NOT replay."""
+    llm_ok = (
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        b"Content-Length: 2\r\n\r\n{}"
+    )
+    requests: list[tuple[int, bytes]] = []
+    handlers: set[asyncio.Task[None]] = set()
+    connections = 0
+    def allow(*_args: object) -> None:
+        return None
+
+    monkeypatch.setattr(llm_transport, "require_credential", allow)
+    monkeypatch.setattr(llm_transport, "require_route_current", allow)
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal connections
+        connections += 1
+        conn = connections
+        try:
+            while await reader.readline():
+                headers = await reader.readuntil(b"\r\n\r\n")
+                length = next(
+                    int(line.split(b":", 1)[1])
+                    for line in headers.splitlines()
+                    if line.lower().startswith(b"content-length:")
+                )
+                requests.append((conn, await reader.readexactly(length)))
+                if len(requests) == 1:
+                    writer.write(llm_ok)
+                    await writer.drain()
+                else:
+                    return  # Drop after receiving POST body
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
+
+    async def run() -> None:
+        await llm_transport.close_llm_clients()
+        async with await asyncio.start_server(
+            lambda r, w: handlers.add(asyncio.create_task(serve(r, w))), "127.0.0.1", 0,
+        ) as server:
+            port = server.sockets[0].getsockname()[1]
+            endpoint = f"http://127.0.0.1:{port}/v1/messages"
+            route = LLMRoute(
+                provider="anthropic", model="claude-opus-5-5",
+                credential_ref="ref-test", credential_generation="gen-2",
+            )
+            try:
+                async with llm_transport.open_completion_stream(
+                    endpoint, {"messages": []}, {}, route=route,
+                ) as resp:
+                    assert await resp.aread() == b"{}"
+                with pytest.raises(httpx.RemoteProtocolError):
+                    async with llm_transport.open_completion_stream(
+                        endpoint, {"messages": []}, {}, route=route,
+                    ):
+                        pass
+                assert [c for c, _ in requests] == [1, 1]
+            finally:
+                await llm_transport.close_llm_clients()
+                await asyncio.gather(*handlers)
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(
