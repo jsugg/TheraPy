@@ -2276,11 +2276,11 @@ def test_the_talk_hint_names_no_single_device(
     page = app.page
     page.evaluate(f"window.I18n.setLocale('{locale}')")
     expect(page.locator("#talk-hint")).to_have_text(talk)
-    hint = page.evaluate("() => I18n.t('focusHint')")
-    if locale == "en":
-        assert hint == "Just speak to talk; use the close button to leave focus", hint
-    for touch_word in ("tap", "toca", "toque"):
-        assert touch_word not in hint.lower(), hint
+    assert page.locator("#focus-hint").count() == 0
+    for key in ("focusMode", "exitFocusMode"):
+        label = page.evaluate("k => I18n.t(k)", key)
+        for bad_word in ("tap", "toca", "toque", "focus", "enfoque", "foco"):
+            assert bad_word not in label.lower(), (locale, key, label)
 
 
 def test_the_spanish_vibration_setting_says_presionar(app: AppHarness) -> None:

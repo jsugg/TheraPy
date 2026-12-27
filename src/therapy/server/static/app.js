@@ -772,6 +772,7 @@ function appendLanguageDivider(language) {
 }
 
 function openReflectionClaimInMemory(reflection) {
+  if (focusModeOpen()) document.getElementById("focus-exit")?.click();
   setWorkspaceVisible(true, false);
   MemorySurface.select("memories", { focus: false });
   void loadWorkspace().then(() => {
@@ -818,11 +819,26 @@ function attachReflectionControls(div, reflection) {
   strip.dataset.reflectionId = String(reflection.id);
   strip.appendChild(MemorySurface.renderReflectionControls(reflection, reflectionActionHandlers({
     onDone: async (action) => {
+      window.Companion?.clearFocusReflection?.(reflection.id, { dismiss: true });
       if (action !== "discuss") strip.remove();
       if (!workspace.hidden) await loadWorkspace();
     },
   })));
   div.after(strip);
+  if (focusModeOpen() && !chat.classList.contains("hydrating") && window.Companion?.showFocusReflection) {
+    const focusControls = MemorySurface.renderReflectionControls(reflection, reflectionActionHandlers({
+      onDiscussInPlace: async () => {
+        window.Companion?.clearFocusReflection?.(reflection.id, { dismiss: true });
+      },
+      onDone: async (action) => {
+        window.Companion?.clearFocusReflection?.(reflection.id, { dismiss: true });
+        if (action !== "discuss") strip.remove();
+        if (!workspace.hidden) await loadWorkspace();
+      },
+    }));
+    const text = reflection.rendered_text || reflection.statement_snapshot || "";
+    window.Companion.showFocusReflection({ id: reflection.id, text, controls: focusControls });
+  }
 }
 
 function bindMessageTurn(div, turn) {

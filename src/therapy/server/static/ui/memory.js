@@ -492,7 +492,7 @@
 
   function renderReflectionControls(reflection, options = {}) {
     const {
-      api, claim, onDone, onDiscuss, onConfirmOpenMemory, confirmDialog,
+      api, claim, onDone, onDiscuss, onDiscussInPlace, onConfirmOpenMemory, confirmDialog,
     } = options;
     const bar = document.createElement("div");
     bar.className = "item-actions reflection-controls";
@@ -571,6 +571,11 @@
         await onDone?.("confirm", reflection);
       }, "confirm"),
       makeBtn("reflectionDiscuss", "discuss", async () => {
+        if (onDiscussInPlace) {
+          await onDiscussInPlace(reflection);
+          await onDone?.("discuss", reflection);
+          return;
+        }
         const headers = accountHeaders();
         const result = await api(`/api/insights/${encodeURIComponent(reflection.id)}/discuss`, {
           method: "POST", headers,

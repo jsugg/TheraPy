@@ -579,8 +579,7 @@
   </aside>
 
   <section id="focus-mode" class="focus-mode" hidden aria-hidden="true"
-           role="dialog" aria-modal="true" data-i18n-aria="focusMode"
-           aria-describedby="focus-hint">
+           role="dialog" aria-modal="true" data-i18n-aria="focusMode">
     <button id="focus-exit" type="button" data-i18n-aria="exitFocusMode">
       <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
     </button>
@@ -590,7 +589,12 @@
              alt="Companion portrait" decoding="async">
       </div>
       <p id="focus-presence" aria-live="polite" aria-atomic="true" data-i18n="presenceReady">Ready</p>
-      <p id="focus-hint" data-i18n="focusHint">Just speak to talk; use the close button to leave focus</p>
+      <div id="focus-reflection" class="focus-reflection" hidden role="region"
+           aria-labelledby="focus-reflection-label">
+        <p id="focus-reflection-label" class="focus-reflection__eyebrow" data-i18n="reflectionLabel">Reflection</p>
+        <p id="focus-reflection-text" class="focus-reflection__text"></p>
+        <div id="focus-reflection-controls" class="focus-reflection__controls"></div>
+      </div>
     </div>
   </section>
 

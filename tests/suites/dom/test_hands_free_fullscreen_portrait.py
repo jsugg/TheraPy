@@ -1,6 +1,6 @@
 """Tapping the hands-free button (∞) is the sole trigger for the fullscreen portrait listening view.
 
-Owner directive (2026-12-27):
+Owner directives (2026-12-27):
 - Only the `#hands-free` (`∞`) button triggers the hands-free fullscreen portrait listening view
   (`#focus-mode`) — clicking `#avatar-frame` (centered home portrait) or `#avatar-pick` (top
   companion selector chip) never opens `#focus-mode` or turns hands-free on.
@@ -10,6 +10,11 @@ Owner directive (2026-12-27):
   (cancelling any active turn cleanly), and returns to the usual chat view containing any
   exchanged turns/bubbles — or keeps the centered home portrait visible if `#chat` is still empty
   (never collapsing into a blank black screen).
+- The red recording dot (`#recording-cue`) never appears inside `#focus-mode` and never displaces
+  its layout; the redundant/jargon `#focus-hint` subtitle is removed; ARIA labels use plain
+  hands-free / back-to-chat wording.
+- When a live assistant turn carries an actionable reflection while `#focus-mode` is open, a
+  reflection card renders inside `#focus-mode` with all 4 reflection buttons.
 """
 
 from __future__ import annotations
@@ -17,7 +22,7 @@ from __future__ import annotations
 from typing import cast
 
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Page, Route, expect
 
 from tests.suites.dom.harness import CAPTURE_KIND_PARAMS, AppHarness
 from tests.suites.dom.ramp_microphone import (
@@ -104,14 +109,43 @@ def _connect(app: AppHarness) -> None:
     app.drive("connected")
 
 
-def _assert_focus_contained(page: Page, *, include_cue: bool = False) -> None:
-    selectors = ["#focus-exit", "#focus-avatar-frame", "#focus-presence", "#focus-hint"]
-    if include_cue:
-        selectors.append("#recording-cue")
-    for width in PHONE_WIDTHS:
-        page.set_viewport_size({"width": width, "height": 780})
+def _assert_focus_contained(
+    page: Page,
+    *,
+    include_reflection: bool = False,
+    viewports: tuple[tuple[int, int], ...] | None = None,
+) -> None:
+    selectors = ["#focus-exit", "#focus-avatar-frame", "#focus-presence"]
+    if include_reflection:
+        selectors.append("#focus-reflection")
+    assert page.locator("#focus-hint").count() == 0
+    assert page.locator("#focus-mode #recording-cue").count() == 0
+    sizes = viewports or tuple((w, 780) for w in PHONE_WIDTHS)
+    for width, height in sizes:
+        page.set_viewport_size({"width": width, "height": height})
         issues = cast("list[object]", page.evaluate(_LAYOUT_CHECK, selectors))
-        assert issues == [], (width, issues)
+        assert issues == [], ((width, height), issues)
+        if include_reflection:
+            btn_issues = cast(
+                "list[object]",
+                page.evaluate(
+                    """() => {
+                      const card = document.getElementById('focus-reflection');
+                      if (!card) return [['missing-card']];
+                      const cr = card.getBoundingClientRect();
+                      const out = [];
+                      for (const btn of card.querySelectorAll('button')) {
+                        const r = btn.getBoundingClientRect();
+                        if (r.height < 44 - 0.5) out.push(['short-btn', btn.dataset.reflectionAction, r.height]);
+                        if (r.left < cr.left - 1 || r.right > cr.right + 1 || r.top < cr.top - 1 || r.bottom > cr.bottom + 1) {
+                          out.push(['btn-outside-card', btn.dataset.reflectionAction, r, cr]);
+                        }
+                      }
+                      return out;
+                    }"""
+                ),
+            )
+            assert btn_issues == [], ((width, height), btn_issues)
 
 
 def test_only_hands_free_button_opens_fullscreen_portrait_view(app: AppHarness) -> None:
@@ -231,10 +265,10 @@ def test_hands_free_exchanged_messages_appear_in_chat_after_closing_and_reentry_
 
 
 @pytest.mark.parametrize("producer", CAPTURE_KIND_PARAMS)
-def test_hands_free_fullscreen_shows_live_recording_cue_and_delivers_speech_whole(
+def test_hands_free_fullscreen_hides_recording_dot_without_layout_shift_and_delivers_speech_whole(
     app: AppHarness, producer: str
 ) -> None:
-    """Speaking in fullscreen hands-free lights #recording-cue inside #focus-mode and delivers audio whole."""
+    """Speaking in fullscreen hands-free never shows the red recording dot or shifts layout, and delivers audio whole."""
     page = app.page
     if page.context.browser is not None and page.context.browser.browser_type.name != "chromium":
         pytest.skip("ramp microphone AudioWorklet/MSTP synthesis runs on Chromium")
@@ -255,11 +289,26 @@ def test_hands_free_fullscreen_shows_live_recording_cue_and_delivers_speech_whol
     )
     page.wait_for_timeout(800)
 
-    # Start speaking -> #recording-cue becomes visible inside #focus-mode and does not overlap.
+    before_frame = page.locator("#focus-avatar-frame").bounding_box()
+    before_presence = page.locator("#focus-presence").bounding_box()
+    assert before_frame is not None
+    assert before_presence is not None
+
+    # Start speaking -> capture runs, but the red recording dot stays out of #focus-mode
+    # and the portrait / presence label stay completely still (no layout displacement).
     play(app, SPOKEN, 0)
     page.wait_for_function("() => window.Turn.state === 'capturing'", timeout=5_000)
-    expect(page.locator("#focus-mode #recording-cue")).to_be_visible()
-    _assert_focus_contained(page, include_cue=True)
+    assert page.locator("#focus-mode #recording-cue").count() == 0
+    assert page.evaluate(
+        "() => document.getElementById('composer').contains(document.getElementById('recording-cue'))"
+    )
+    after_frame = page.locator("#focus-avatar-frame").bounding_box()
+    after_presence = page.locator("#focus-presence").bounding_box()
+    assert after_frame is not None
+    assert after_presence is not None
+    assert abs(after_frame["y"] - before_frame["y"]) < 1.0, (before_frame, after_frame)
+    assert abs(after_presence["y"] - before_presence["y"]) < 1.0, (before_presence, after_presence)
+    _assert_focus_contained(page)
 
     # Wait for turn to finish and verify audio delivered whole.
     for _ in range(60):
@@ -270,13 +319,222 @@ def test_hands_free_fullscreen_shows_live_recording_cue_and_delivers_speech_whol
     turns = [*wire_turns(app).values()]
     assert [ramp_span(decode_speech_band(t)) for t in turns if t] == [(1, SPOKEN, True)]
 
-    # Exiting returns #recording-cue to #composer and turns hands-free off.
+    # Exiting turns hands-free off and keeps #recording-cue in #composer.
     page.locator("#focus-exit").click()
     expect(page.locator("#focus-mode")).to_be_hidden()
     expect(page.locator("#hands-free")).to_have_attribute("aria-pressed", "false")
     assert page.evaluate(
         "() => document.getElementById('composer').contains(document.getElementById('recording-cue'))"
     )
+
+
+@pytest.mark.parametrize("locale", ["en", "es", "pt"])
+def test_hands_free_view_has_no_subtitle_or_focus_jargon_across_locales(
+    app: AppHarness, locale: str
+) -> None:
+    """No redundant #focus-hint subtitle and no 'focus/enfoque/foco' technical jargon in ARIA labels."""
+    page = app.page
+    _allow_synthetic_microphone(app)
+    page.evaluate("loc => window.I18n.setLocale(loc)", locale)
+
+    page.locator("#hands-free").click()
+    expect(page.locator("#focus-mode")).to_be_visible()
+    assert page.locator("#focus-hint").count() == 0
+    assert page.locator("#focus-mode").get_attribute("aria-describedby") is None
+
+    dialog_label = (page.locator("#focus-mode").get_attribute("aria-label") or "").strip()
+    exit_label = (page.locator("#focus-exit").get_attribute("aria-label") or "").strip()
+    assert dialog_label
+    assert exit_label
+    for label in (dialog_label, exit_label):
+        low = label.lower()
+        for jargon in ("focus", "enfoque", "foco", "tap", "toca", "toque"):
+            assert jargon not in low, (locale, label)
+
+
+def _sample_reflection(ref_id: str = "ref-hf-1") -> dict[str, object]:
+    return {
+        "id": ref_id,
+        "claim_kind": "node",
+        "claim_id": 7,
+        "state": "delivered",
+        "statement_snapshot": "Late-evening calls leave me drained",
+        "rendered_text": "You've mentioned feeling drained after late-evening calls lately — does that ring true?",
+        "quotes": ["Late calls leave me drained"],
+    }
+
+
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_hands_free_reflection_card_renders_all_four_buttons_and_layout_fits(
+    app: AppHarness, theme: str
+) -> None:
+    """A live turn with a reflection renders #focus-reflection with all 4 buttons cleanly across themes and widths."""
+    page = app.page
+    _allow_synthetic_microphone(app)
+    page.evaluate("mode => { Appearance.mode = mode; }", theme)
+    page.locator("#hands-free").click()
+    expect(page.locator("#focus-mode")).to_be_visible()
+    _connect(app)
+
+    expect(page.locator("#focus-reflection")).to_be_hidden()
+
+    ref = _sample_reflection("ref-layout-1")
+    app.receive({
+        "type": "transcript",
+        "role": "assistant",
+        "id": 201,
+        "text": "I've noticed something in our talks lately.",
+        "reflection": ref,
+    })
+
+    card = page.locator("#focus-reflection")
+    expect(card).to_be_visible()
+    expect(card).to_have_attribute("data-reflection-id", "ref-layout-1")
+    expect(page.locator("#focus-reflection-text")).to_have_text(str(ref["rendered_text"]))
+    buttons = card.locator("button[data-reflection-action]")
+    expect(buttons).to_have_count(4)
+    actions = buttons.evaluate_all("els => els.map(el => el.dataset.reflectionAction)")
+    assert actions == ["snooze", "confirm", "discuss", "never-raise"], actions
+
+    _assert_focus_contained(
+        page,
+        include_reflection=True,
+        viewports=((320, 568), (360, 780), (390, 844), (414, 896), (1366, 633)),
+    )
+
+    # Keyboard Tab cycles cleanly from #focus-exit through all 4 reflection buttons and back.
+    page.locator("#focus-exit").focus()
+    seen_focus: list[str] = []
+    for _ in range(5):
+        page.keyboard.press("Tab")
+        seen_focus.append(
+            cast(
+                "str",
+                page.evaluate(
+                    "() => document.activeElement?.dataset?.reflectionAction || document.activeElement?.id || ''"
+                ),
+            )
+        )
+    assert seen_focus == ["snooze", "confirm", "discuss", "never-raise", "focus-exit"], seen_focus
+
+    # Closing hands-free without acting clears #focus-reflection and preserves the strip in #chat.
+    page.locator("#focus-exit").click()
+    expect(page.locator("#focus-mode")).to_be_hidden()
+    expect(card).to_be_hidden()
+    expect(page.locator(".chat-reflection-strip[data-reflection-id='ref-layout-1']")).to_be_visible()
+
+
+def test_hands_free_reflection_card_actions_resolve_cleanly(app: AppHarness) -> None:
+    """All 4 reflection buttons work inside #focus-mode without breaking hands-free."""
+    page = app.page
+    page.set_viewport_size({"width": 390, "height": 844})
+    _allow_synthetic_microphone(app)
+
+    hits: list[tuple[str, str]] = []
+
+    def _record_insight(route: Route) -> None:
+        hits.append((route.request.method, route.request.url))
+        route.fulfill(status=200, content_type="application/json", body='{"ok": true}')
+
+    page.route("**/api/insights/**", _record_insight)
+
+    page.locator("#hands-free").click()
+    expect(page.locator("#focus-mode")).to_be_visible()
+    _connect(app)
+
+    # 1. "Not now" (snooze) -> POST /snooze, dismisses focus card & chat strip, keeps hands-free ON.
+    app.receive({
+        "type": "transcript",
+        "role": "assistant",
+        "id": 301,
+        "text": "Reflection one.",
+        "reflection": _sample_reflection("ref-snooze"),
+    })
+    card = page.locator("#focus-reflection")
+    expect(card).to_be_visible()
+    card.locator("button[data-reflection-action='snooze']").click()
+    expect(card).to_be_hidden()
+    expect(page.locator("#focus-mode")).to_be_visible()
+    expect(page.locator("#hands-free")).to_have_attribute("aria-pressed", "true")
+    expect(page.locator(".chat-reflection-strip[data-reflection-id='ref-snooze']")).to_have_count(0)
+    assert any(m == "POST" and "/api/insights/ref-snooze/snooze" in u for m, u in hits), hits
+
+    # 2. "Not sure, let's talk about it" (discuss) -> dismisses card in place WITHOUT /discuss,
+    #    stays in hands-free, leaves chat strip intact, and ignores duplicate turn refresh.
+    ref_discuss = _sample_reflection("ref-discuss")
+    app.receive({
+        "type": "transcript",
+        "role": "assistant",
+        "id": 302,
+        "text": "Reflection two.",
+        "reflection": ref_discuss,
+    })
+    expect(card).to_be_visible()
+    card.locator("button[data-reflection-action='discuss']").click()
+    expect(card).to_be_hidden()
+    expect(page.locator("#focus-mode")).to_be_visible()
+    expect(page.locator("#hands-free")).to_have_attribute("aria-pressed", "true")
+    assert not any("/api/insights/ref-discuss/discuss" in u for _, u in hits), hits
+    assert page.locator(".chat-reflection-strip[data-reflection-id='ref-discuss']").count() == 1
+    # Re-delivering the same turn (e.g. delta sync) must not re-pop the dismissed card.
+    app.receive({
+        "type": "transcript",
+        "role": "assistant",
+        "id": 302,
+        "text": "Reflection two.",
+        "reflection": ref_discuss,
+    })
+    expect(card).to_be_hidden()
+
+    # 3. "Never bring this up again" (never-raise) -> confirm sheet opens above #focus-mode;
+    #    Escape cancels ONLY the sheet (leaving #focus-mode & card open); confirming calls /never-raise.
+    app.receive({
+        "type": "transcript",
+        "role": "assistant",
+        "id": 303,
+        "text": "Reflection three.",
+        "reflection": _sample_reflection("ref-never"),
+    })
+    expect(card).to_be_visible()
+    card.locator("button[data-reflection-action='never-raise']").click()
+    expect(page.locator(".sheet.show")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.locator(".sheet.show")).to_be_hidden()
+    expect(page.locator("#focus-mode")).to_be_visible()
+    expect(card).to_be_visible()
+    assert not any("/api/insights/ref-never/never-raise" in u for _, u in hits), hits
+
+    card.locator("button[data-reflection-action='never-raise']").click()
+    expect(page.locator(".sheet.show")).to_be_visible()
+    page.locator(".sheet.show button.opt.danger").click()
+    expect(card).to_be_hidden()
+    expect(page.locator("#focus-mode")).to_be_visible()
+    expect(page.locator("#hands-free")).to_have_attribute("aria-pressed", "true")
+    expect(page.locator(".chat-reflection-strip[data-reflection-id='ref-never']")).to_have_count(0)
+    assert any(m == "POST" and "/api/insights/ref-never/never-raise" in u for m, u in hits), hits
+
+    # 4. "Yeah, makes sense" (confirm) -> POST /confirm, clears card & chat strip, shows toast;
+    #    tapping "See how I noted it" closes #focus-mode (hands-free OFF) and opens Memory.
+    app.receive({
+        "type": "transcript",
+        "role": "assistant",
+        "id": 304,
+        "text": "Reflection four.",
+        "reflection": _sample_reflection("ref-confirm"),
+    })
+    expect(card).to_be_visible()
+    card.locator("button[data-reflection-action='confirm']").click()
+    expect(card).to_be_hidden()
+    expect(page.locator("#focus-mode")).to_be_visible()
+    expect(page.locator(".chat-reflection-strip[data-reflection-id='ref-confirm']")).to_have_count(0)
+    assert any(m == "POST" and "/api/insights/ref-confirm/confirm" in u for m, u in hits), hits
+
+    toast_action = page.locator(".toast button").first
+    expect(toast_action).to_be_visible()
+    toast_action.click()
+    expect(page.locator("#focus-mode")).to_be_hidden()
+    expect(page.locator("#hands-free")).to_have_attribute("aria-pressed", "false")
+    expect(page.locator("#model-workspace")).to_be_visible()
 
 
 def test_hands_free_mic_denial_closes_fullscreen_and_surfaces_notice_for_typing(

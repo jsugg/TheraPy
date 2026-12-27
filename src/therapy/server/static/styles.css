@@ -3004,10 +3004,6 @@ html.focus-active {
   overflow: hidden;
 }
 
-.focus-mode .recording-cue {
-  margin: 0;
-}
-
 .focus-mode {
   position: fixed;
   inset: 0;
@@ -3123,12 +3119,90 @@ html.focus-active {
   letter-spacing: 0.015em;
 }
 
-#focus-hint {
-  max-width: 32ch;
+.focus-mode.has-reflection .focus-mode__content {
+  gap: 0.75rem;
+  padding-block: 3.25rem 0.5rem;
+}
+
+.focus-mode.has-reflection #focus-avatar-frame {
+  width: clamp(6.75rem, 30vmin, 11rem);
+}
+
+.focus-mode.has-reflection #focus-avatar-frame::before {
+  inset: -0.45rem;
+  box-shadow: 0 0 0 0.35rem var(--accent-soft);
+}
+
+.focus-mode.has-reflection #focus-presence {
+  margin-top: 0.1rem;
+  font-size: clamp(1.35rem, 5.5vw, 1.95rem);
+}
+
+.focus-reflection[hidden] {
+  display: none;
+}
+
+.focus-reflection {
+  width: 100%;
+  max-width: 100%;
+  padding: 0.85rem 0.95rem 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: 1.125rem;
+  background: color-mix(in srgb, var(--ink-100) 90%, transparent);
+  box-shadow: var(--shadow);
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.focus-reflection__eyebrow {
   margin: 0;
-  text-wrap: balance;
-  color: var(--muted);
-  line-height: 1.5;
+  color: var(--accent);
+  font-size: var(--t-micro);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.focus-reflection__text {
+  margin: 0;
+  color: var(--text-hi);
+  font-size: var(--t-body);
+  line-height: 1.45;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.focus-reflection__controls .reflection-controls {
+  margin-top: 0.1rem;
+}
+
+@media (max-height: 40rem) {
+  .focus-mode.has-reflection {
+    padding-block:
+      calc(0.75rem + env(safe-area-inset-top, 0px))
+      calc(0.75rem + env(safe-area-inset-bottom, 0px));
+  }
+
+  .focus-mode.has-reflection .focus-mode__content {
+    gap: 0.5rem;
+    padding-block: 2.75rem 0.25rem;
+  }
+
+  .focus-mode.has-reflection #focus-avatar-frame {
+    width: clamp(5.5rem, 22vmin, 7.5rem);
+  }
+
+  .focus-mode.has-reflection #focus-presence {
+    margin-top: 0;
+    font-size: clamp(1.2rem, 5vw, 1.5rem);
+  }
+
+  .focus-reflection {
+    padding: 0.65rem 0.75rem;
+    gap: 0.4rem;
+  }
 }
 
 @media (max-height: 42rem) {

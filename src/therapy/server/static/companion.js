@@ -82,6 +82,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     micOff: false, // local mic mute — client-owned, wins over server presence
     micMode: "push",
     focusReturn: null, // element to restore focus to when focus mode closes
+    dismissedFocusReflections: new Set(),
     schemeQuery: null,
     playbackAudio: null,
     playbackSelection: null,
@@ -120,6 +121,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     setPresence,
     setServerPresence,
     setMicLevel,
+    showFocusReflection,
+    clearFocusReflection,
     setMicrophoneNotice(key, previous = state.microphoneNotice, { missing = false } = {}) {
       if (state.microphoneNotice !== previous) return;
       if (key === "no-audio" && (state.turn !== "failed" || state.turnReason !== "not_recorded")) return;
@@ -660,8 +663,6 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     const problem = microphoneProblem();
     if (!problem && document.activeElement === retry) byId(isFocusOpen() ? "focus-exit" : "mic")?.focus();
     notice.classList.toggle("sr-only", !problem);
-    const hint = byId("focus-hint");
-    if (hint) hint.hidden = Boolean(problem);
     // A press on the mic is the retry of one that was not ready; a permission is given elsewhere.
     retry.hidden = !problem || problem === "not-ready";
     const busy = Boolean(state.microphoneRetry?.busy);
@@ -754,17 +755,41 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   // WebRTC path and E2E depend on — is left untouched. All hooks no-op if the
   // overlay markup is absent.
 
+  function focusModeTabbables() {
+    const items = [];
+    const exit = byId("focus-exit");
+    if (exit && !exit.hidden && !exit.disabled) items.push(exit);
+    const notice = byId("microphone-notice");
+    const retry = byId("microphone-retry");
+    if (notice && !notice.classList.contains("sr-only") && retry && !retry.hidden && !retry.disabled) {
+      items.push(retry);
+    }
+    const card = byId("focus-reflection");
+    if (card && !card.hidden) {
+      for (const btn of card.querySelectorAll("button")) {
+        if (!btn.hidden && !btn.disabled) items.push(btn);
+      }
+    }
+    return items;
+  }
+
   function setupFocusMode() {
     byId("focus-exit")?.addEventListener("click", exitFocus);
     document.addEventListener("keydown", (event) => {
-      if (!isFocusOpen() || document.querySelector("dialog:modal")) return;
+      if (!isFocusOpen() || document.querySelector("dialog:modal") || root.classList.contains("sheet-open")) return;
       if (event.key === "Escape") exitFocus();
-      // The overlay is modal: Tab stays on its close and the microphone warning's button.
-      if (event.key === "Tab" && !root.classList.contains("sheet-open")) {
+      // The overlay is modal: Tab cycles across its close button, microphone
+      // warning button, and any visible reflection actions.
+      if (event.key === "Tab") {
         event.preventDefault();
-        const exit = byId("focus-exit");
-        const retry = byId("microphone-retry");
-        (retry && !retry.hidden && document.activeElement === exit ? retry : exit)?.focus();
+        const items = focusModeTabbables();
+        if (!items.length) return;
+        const idx = items.indexOf(document.activeElement);
+        const step = event.shiftKey ? -1 : 1;
+        const next = idx < 0
+          ? (event.shiftKey ? items[items.length - 1] : items[0])
+          : items[(idx + step + items.length) % items.length];
+        next?.focus();
       }
     });
     updateFocusPortrait();
@@ -791,9 +816,53 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     if (back && document.activeElement !== back) byId("mic")?.focus();
   }
 
+  function showFocusReflection({ id, text = "", controls } = {}) {
+    if (!isFocusOpen() || !id || !(controls instanceof HTMLElement)) return false;
+    const key = String(id);
+    if (state.dismissedFocusReflections.has(key)) return false;
+    const overlay = byId("focus-mode");
+    const card = byId("focus-reflection");
+    const body = byId("focus-reflection-text");
+    const host = byId("focus-reflection-controls");
+    if (!overlay || !card || !body || !host) return false;
+    if (!card.hidden && card.dataset.reflectionId === key) return false;
+    card.dataset.reflectionId = key;
+    const display = typeof text === "string" ? text.trim() : "";
+    body.textContent = display;
+    body.hidden = !display;
+    host.replaceChildren(controls);
+    card.hidden = false;
+    overlay.classList.add("has-reflection");
+    return true;
+  }
+
+  function clearFocusReflection(id = null, { dismiss = false } = {}) {
+    const key = id != null ? String(id) : null;
+    if (dismiss && key) state.dismissedFocusReflections.add(key);
+    const overlay = byId("focus-mode");
+    const card = byId("focus-reflection");
+    const body = byId("focus-reflection-text");
+    const host = byId("focus-reflection-controls");
+    if (!card) return false;
+    if (key !== null && card.dataset.reflectionId !== key) return false;
+    const hadFocus = card.contains(document.activeElement);
+    delete card.dataset.reflectionId;
+    if (body) {
+      body.textContent = "";
+      body.hidden = true;
+    }
+    host?.replaceChildren();
+    card.hidden = true;
+    overlay?.classList.remove("has-reflection");
+    if (hadFocus && isFocusOpen()) byId("focus-exit")?.focus();
+    return true;
+  }
+
   function enterFocus() {
     const overlay = byId("focus-mode");
     if (!overlay || isFocusOpen()) return;
+    state.dismissedFocusReflections.clear();
+    clearFocusReflection();
     updateFocusPortrait();
     mirrorFocusPresence(state.presence);
     overlay.hidden = false;
@@ -801,23 +870,21 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     root.classList.add("focus-active");
     state.focusReturn = byId("hands-free") || document.activeElement;
     byId("focus-exit")?.focus();
-    const cue = byId("recording-cue");
-    if (cue) byId("focus-presence")?.before(cue);
     const notice = byId("microphone-notice");
-    if (notice) byId("focus-hint")?.after(notice);
+    if (notice) byId("focus-presence")?.after(notice);
     renderMicrophoneNotice();
   }
 
   function closeFocusOverlay() {
     const overlay = byId("focus-mode");
     if (!overlay || !isFocusOpen()) return false;
+    clearFocusReflection();
+    state.dismissedFocusReflections.clear();
     overlay.hidden = true;
     overlay.setAttribute("aria-hidden", "true");
     root.classList.remove("focus-active");
     const notice = byId("microphone-notice");
     if (notice) byId("controls")?.before(notice);
-    const cue = byId("recording-cue");
-    if (cue) (notice || byId("controls"))?.before(cue);
     return true;
   }
 
