@@ -713,3 +713,59 @@ def test_remote_ollama_fallback_reports_local_reused_connection_truthfully(
     headers = [r for r in events() if r["stage"] == "llm_headers"]
     assert len(headers) == 1
     assert headers[0]["llm_connection_reused"] is True
+
+
+def test_recovered_voice_reply_preserves_recording_id_and_capture_mode(
+    events: Any,
+) -> None:
+    """Recovered voice turns carry their claim on ReplyTarget with empty `voice_turns`."""
+    finalizer = pipeline._ForegroundReplyFinalizer(FrameProcessor(), lambda: "en")
+    finalizer.push_frame = AsyncMock()
+    fallback = QualifiedReply("fallback"), None
+    seen_ids: list[object] = []
+
+    obligation = pipeline._ReplyObligation(
+        target=pipeline.ReplyTarget(claims=((TURN, "claim-token-1"),)),
+    )
+
+    async def prepare_shared(_generation: int, req: pipeline._ReplyRequestFrame) -> bool:
+        pipeline._sync_admitted_voice_turns(req, obligation, ())
+        return True
+
+    async def guarded_provider(req: LLMContextFrame) -> pipeline._GuardedVoiceReply:
+        seen_ids.append(req.metadata.get("therapy.client_turn_ids"))
+
+        async def stream(_deadline: float) -> AsyncGenerator[pipeline._GuardedStreamEvent, None]:
+            pipeline.reply_milestone("llm_first_text")
+            yield pipeline._GuardedStreamEnd("answer", hold_whole=True)
+
+        return pipeline._GuardedVoiceReply(
+            AsyncMock(return_value=fallback), lambda: fallback, stream, "gated",
+        )
+
+    deadline = pipeline._ForegroundReplyDeadline(
+        finalizer,
+        reconcile=AsyncMock(),
+        guarded_provider=guarded_provider,
+        prepare_shared=prepare_shared,
+    )
+    frame = pipeline._ReplyRequestFrame(context=LLMContext())
+    frame.metadata[pipeline._REPLY_GENERATION] = 1
+    frame.metadata["therapy.client_turn_ids"] = (TURN,)
+    frame.metadata[pipeline._REPLY_CAPTURE_MODE] = "hands_free"
+    assert frame.voice_turns == ()
+
+    async def run() -> None:
+        try:
+            await deadline.process_frame(frame, DOWN)
+            assert finalizer._guarded_task is not None
+            await finalizer._guarded_task
+        finally:
+            await finalizer.close()
+
+    asyncio.run(run())
+    assert seen_ids == [(TURN,)]
+    rows = [r for r in events() if r["stage"] == "llm_first_text"]
+    assert len(rows) == 1
+    assert rows[0]["turn_id"] == TURN
+    assert rows[0]["capture_mode"] == "hands_free"

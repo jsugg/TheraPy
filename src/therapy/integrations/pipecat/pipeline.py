@@ -12323,6 +12323,34 @@ class _GuardedVoiceReply:
     stream_path: Literal["gated", "native", "whole"] = "gated"
 
 
+def _sync_admitted_voice_turns(
+    frame: _ReplyRequestFrame,
+    obligation: _ReplyObligation,
+    all_covered: tuple[int, ...],
+) -> None:
+    """Keep `frame.voice_turns` and `therapy.client_turn_ids` aligned with admitted claims."""
+    target = obligation.target
+    voice_clients = tuple(
+        dict.fromkeys(
+            turn_id for turn_id, _ in (*target.claims, *obligation.taken_over) if turn_id
+        )
+    )
+    voice_client_set = set(voice_clients)
+    voice_rows = {target.answers_turn_id, *all_covered}
+    frame.voice_turns = tuple(
+        turn for turn in frame.voice_turns
+        if turn.row in voice_rows or turn.client_turn_id in voice_client_set
+    )
+    frame.metadata["therapy.client_turn_ids"] = tuple(
+        dict.fromkeys(
+            (
+                *(turn.client_turn_id for turn in frame.voice_turns if turn.client_turn_id),
+                *voice_clients,
+            )
+        )
+    )
+
+
 class _ForegroundReplyDeadline(FrameProcessor):
     """The dispatch barrier, immediately before each canonical LLM request: arm reply
     finalization for the request's generation, then bring the context up to date with
@@ -12753,20 +12781,23 @@ class _ForegroundReplyDeadline(FrameProcessor):
                             snapshot.metadata[_POLICY_USER_TURN] = frame.metadata[_POLICY_USER_TURN]
                 for settings in output:
                     await self.push_frame(settings, direction)
-            admitted_ids: tuple[str, ...]
-            if isinstance(frame, _ReplyRequestFrame) and (
-                frame.voice_turns or (self._prepare_shared is not None and generation is not None)
-            ):
+            raw_ids = frame.metadata.get("therapy.client_turn_ids") or ()
+            meta_ids = tuple(item for item in raw_ids if isinstance(item, str))
+            if isinstance(frame, _ReplyRequestFrame) and frame.voice_turns:
                 admitted_ids = tuple(
                     dict.fromkeys(
-                        turn.client_turn_id
-                        for turn in frame.voice_turns
-                        if turn.client_turn_id
+                        (
+                            *(
+                                turn.client_turn_id
+                                for turn in frame.voice_turns
+                                if turn.client_turn_id
+                            ),
+                            *meta_ids,
+                        )
                     )
                 )
             else:
-                raw_ids = frame.metadata.get("therapy.client_turn_ids") or ()
-                admitted_ids = tuple(item for item in raw_ids if isinstance(item, str))
+                admitted_ids = meta_ids
             frame = _provider_request(frame, prior_barged_in=self._prior_barged_in())
             bound_opened_at = (
                 self._turn_clock.opened_at_for(admitted_ids)
@@ -22387,17 +22418,7 @@ async def run_bot(
             )
         )
         reply_ledger.retain_admitted_overlap(generation, all_covered)
-        voice_clients = {turn_id for turn_id, _ in (*target.claims, *obligation.taken_over)}
-        voice_rows = {target.answers_turn_id, *all_covered}
-        frame.voice_turns = tuple(
-            turn for turn in frame.voice_turns
-            if turn.row in voice_rows or turn.client_turn_id in voice_clients
-        )
-        frame.metadata["therapy.client_turn_ids"] = tuple(
-            dict.fromkeys(
-                turn.client_turn_id for turn in frame.voice_turns if turn.client_turn_id
-            )
-        )
+        _sync_admitted_voice_turns(frame, obligation, all_covered)
         if target.answers_turn_id is None:
             if target.claims:
                 newest = target.claims[-1][0]
