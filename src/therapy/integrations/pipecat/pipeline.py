@@ -3473,15 +3473,24 @@ class _TranscriptionUnavailable(RuntimeError):
 async def _heard_by_scribe(
     pcm_int16: bytes, language: str | None, no_speech: float, *, turn_id: str | None,
     recall: bool = True,
+    billing_turn_id: str | None = None,
+    redecode: bool = False,
 ) -> DecodedUtterance | None:
     """Scribe's reading of a recording when `THERAPY_STT=elevenlabs`; None to decode locally.
 
     With recall enabled, use the transcript the inference service kept for
-    exactly this recording (`live_scribe`). Batch timings use the same turn ID.
+    exactly this recording (`live_scribe`). Batch timings and attempt metering
+    correlate via `billing_turn_id` (falling back to `turn_id`) so forced-language
+    re-decodes never trigger transcript reuse.
     On a credential refusal, try another admitted key before local recognition.
     """
-    from therapy.extensions import InferenceRouteUnavailable, STTRoute
+    from therapy.extensions import (
+        InferenceRouteUnavailable,
+        STTRoute,
+        STTUsageDisposition,
+    )
     from therapy.inference_routing import (
+        has_stt_usage_recorder,
         local_speech_permitted,
         resolve_stt,
         voice_account_id,
@@ -3490,7 +3499,10 @@ async def _heard_by_scribe(
     from therapy.voice.fence import session_owner
 
     route = None
-    owner = session_owner().account_id
+    owner_ctx = session_owner()
+    owner = owner_ctx.account_id
+    session_id = owner_ctx.session_id
+    report_turn_id = billing_turn_id if billing_turn_id is not None else turn_id
     has_speech_policy = any(
         policy.resolve_stt is not None or policy.admit_speech_provider is not None
         for policy in extensions.worker_policies()
@@ -3501,14 +3513,17 @@ async def _heard_by_scribe(
             return True
         return await asyncio.to_thread(local_speech_permitted, owner, "batch_stt")
 
-    if has_speech_policy:
+    if has_speech_policy or has_stt_usage_recorder():
         owner = await asyncio.to_thread(voice_account_id, owner)
+    if has_speech_policy:
         try:
             route = await asyncio.to_thread(resolve_stt, owner)
         except InferenceRouteUnavailable as error:
             if not error.allow_local_fallback or not await _local_stt_permitted():
                 raise _TranscriptionUnavailable from None
             return None
+
+    attempt_holder: list[scribe.ScribeAttempt] = []
 
     async def _attempt(selected: STTRoute | None, stt: scribe.ScribeSTT) -> scribe.ScribeTranscript:
         await asyncio.to_thread(scribe.admit_route, owner, "batch_stt", selected, stt)
@@ -3534,11 +3549,17 @@ async def _heard_by_scribe(
             await asyncio.to_thread(scribe.check_route_current, owner, "batch_stt", selected, stt)
 
         return await stt.transcribe(
-            pcm_int16, language, authorize_send=_authorize_batch_send, turn_id=turn_id,
+            pcm_int16,
+            language,
+            authorize_send=_authorize_batch_send,
+            turn_id=report_turn_id,
+            route=selected,
+            on_attempt=attempt_holder.append,
         )
 
     tried: set[str] = set()
     while True:
+        attempt_holder.clear()
         try:
             stt = scribe.for_route(route)
             if stt is None:
@@ -3546,8 +3567,57 @@ async def _heard_by_scribe(
                     raise _TranscriptionUnavailable
                 return None
             heard = await _attempt(route, stt)
+        except asyncio.CancelledError:
+            if attempt_holder:
+                scribe.enqueue_attempt_usage(
+                    attempt_holder.pop(),
+                    account_id=owner,
+                    slot="batch_stt",
+                    disposition="cancelled",
+                    turn_id=report_turn_id,
+                    session_id=session_id,
+                    redecode=redecode,
+                )
+            raise
         except (scribe.ScribeError, InferenceRouteUnavailable) as failure:
-            alternate = await asyncio.to_thread(scribe.retry_route, owner, "batch_stt", route, failure, tried)
+            failure_disposition: STTUsageDisposition = (
+                "cancelled" if isinstance(failure, InferenceRouteUnavailable) else "unknown_billability"
+            )
+            try:
+                alternate = await asyncio.to_thread(scribe.retry_route, owner, "batch_stt", route, failure, tried)
+            except asyncio.CancelledError:
+                if attempt_holder:
+                    scribe.enqueue_attempt_usage(
+                        attempt_holder.pop(),
+                        account_id=owner,
+                        slot="batch_stt",
+                        disposition=failure_disposition,
+                        turn_id=report_turn_id,
+                        session_id=session_id,
+                        redecode=redecode,
+                    )
+                raise
+            if attempt_holder:
+                if alternate is not None:
+                    scribe.enqueue_attempt_usage(
+                        attempt_holder.pop(),
+                        account_id=owner,
+                        slot="batch_stt",
+                        disposition="retried",
+                        turn_id=report_turn_id,
+                        session_id=session_id,
+                        redecode=redecode,
+                    )
+                else:
+                    await scribe.report_attempt_usage(
+                        attempt_holder.pop(),
+                        account_id=owner,
+                        slot="batch_stt",
+                        disposition=failure_disposition,
+                        turn_id=report_turn_id,
+                        session_id=session_id,
+                        redecode=redecode,
+                    )
             if alternate is not None:
                 route = alternate
                 continue
@@ -3561,7 +3631,7 @@ async def _heard_by_scribe(
                     outcome="fallback" if allow_local else "unavailable",
                     error_type=failure.reason,
                     http_status=failure.status,
-                    turn_id=turn_id,
+                    turn_id=report_turn_id,
                 )
             if allow_local:
                 return None
@@ -3570,10 +3640,42 @@ async def _heard_by_scribe(
     # A parallel cooldown after a complete transcript must not replay the recording.
     try:
         await asyncio.to_thread(scribe.check_route_current, owner, "batch_stt", route, stt)
+    except asyncio.CancelledError:
+        if attempt_holder:
+            scribe.enqueue_attempt_usage(
+                attempt_holder.pop(),
+                account_id=owner,
+                slot="batch_stt",
+                disposition="discarded",
+                turn_id=report_turn_id,
+                session_id=session_id,
+                redecode=redecode,
+            )
+        raise
     except InferenceRouteUnavailable:
+        if attempt_holder:
+            await scribe.report_attempt_usage(
+                attempt_holder.pop(),
+                account_id=owner,
+                slot="batch_stt",
+                disposition="discarded",
+                turn_id=report_turn_id,
+                session_id=session_id,
+                redecode=redecode,
+            )
         if (route is None or route.allow_local_fallback) and await _local_stt_permitted():
             return None
         raise _TranscriptionUnavailable from None
+    if attempt_holder:
+        await scribe.report_attempt_usage(
+            attempt_holder.pop(),
+            account_id=owner,
+            slot="batch_stt",
+            disposition="delivered",
+            turn_id=report_turn_id,
+            session_id=session_id,
+            redecode=redecode,
+        )
     detected = heard.language or language
     if language is not None:
         language_probability = 1.0
@@ -4266,6 +4368,8 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                             remote=remote,
                             claim=claim,
                             language=self.current_language,
+                            billing_turn_id=turn_id,
+                            redecode=True,
                         )
                     except _TranscriptionUnavailable:
                         await self._transcription_unavailable(turn_id, claim)
@@ -4332,6 +4436,8 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         claim: str | None,
         language: str | None = None,
         turn_id: str | None = None,
+        billing_turn_id: str | None = None,
+        redecode: bool = False,
     ) -> DecodedUtterance:
         """One pass on the active backend, with its ordinary execution budget.
 
@@ -4339,7 +4445,13 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         while it was spoken (`therapy.voice.streaming_stt`).
         """
         scribed = await _heard_by_scribe(
-            pcm_int16, language, no_speech, turn_id=turn_id, recall=remote,
+            pcm_int16,
+            language,
+            no_speech,
+            turn_id=turn_id,
+            recall=remote,
+            billing_turn_id=billing_turn_id,
+            redecode=redecode,
         )
         if scribed is not None:
             decoded = scribed
@@ -4466,6 +4578,8 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                 recovered = await self._decode_audio(
                     turn.audio, None, no_speech, remote=_uses_inference_service(),
                     claim=claim, language=self.current_language,
+                    billing_turn_id=turn_id,
+                    redecode=True,
                 )
             except _TranscriptionUnavailable:
                 await self._transcription_unavailable(turn_id, claim)

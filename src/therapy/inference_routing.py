@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
+import math
 import os
 import socket
 import stat
@@ -29,6 +30,7 @@ from therapy.extensions import (
     SpeechProviderIdentity,
     SpeechSlot,
     STTRoute,
+    STTUsageReport,
     TTSRoute,
     TTSUsageReport,
 )
@@ -457,6 +459,26 @@ def report_tts_usage_after_spool_failure(
     """Deliver a receipt whose spool write failed, right on the calling thread."""
     note_tts_usage_spool_failure(exc)
     report_tts_usage(report)
+
+
+def has_stt_usage_recorder() -> bool:
+    return any(policy.record_stt_usage is not None for policy in extensions.worker_policies())
+
+
+def report_stt_usage(report: STTUsageReport) -> None:
+    if (
+        isinstance(report.audio_seconds, bool)
+        or not math.isfinite(report.audio_seconds)
+        or report.audio_seconds <= 0
+    ):
+        return
+    for policy in extensions.worker_policies():
+        if policy.record_stt_usage is None:
+            continue
+        try:
+            policy.record_stt_usage(report)
+        except (Exception, asyncio.CancelledError) as exc:
+            _LOGGER.warning("stt usage report failed (%s)", type(exc).__name__)
 
 
 def _secret_file(path: Path) -> str:

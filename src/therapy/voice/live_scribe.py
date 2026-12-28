@@ -33,7 +33,7 @@ from uuid import uuid4
 import numpy as np
 
 from therapy import extensions
-from therapy.extensions import InferenceRouteUnavailable, STTRoute
+from therapy.extensions import InferenceRouteUnavailable, STTRoute, STTUsageDisposition
 from therapy.inference.client import InferenceClient, InferenceUnavailable
 from therapy.inference_routing import (
     resolve_stt,
@@ -85,6 +85,17 @@ class LiveScribe:
     @property
     def route_stamp(self) -> str | None:
         return self._route.route_stamp if self._route else None
+
+    def _usage_account(self, stream: TurnAudioStream) -> str:
+        if self._account_id is not None:
+            return self._account_id
+        account = getattr(stream, "account_id", DEFAULT_ACCOUNT_ID)
+        return account if isinstance(account, str) and account else DEFAULT_ACCOUNT_ID
+
+    @staticmethod
+    def _usage_session(stream: TurnAudioStream) -> str | None:
+        session = getattr(stream, "session_id", None)
+        return session if isinstance(session, str) and session else None
 
     async def _check_route(self) -> None:
         if self._account_id is not None:
@@ -188,53 +199,107 @@ class LiveScribe:
         registration: LiveRegistration | None, tried: set[str], registered: list[str],
     ) -> str:
         turn_id = stream.turn_id
-        attempt_id = uuid4().hex if registration is not None else None
+        attempt_id = uuid4().hex
+        remember_attempt_id = attempt_id if registration is not None else None
         remembered = False
         retrying = False
-        async with contextlib.AsyncExitStack() as resources:
-            try:
-                heard = await self._listen(
-                    resources, stream, events, held, first_loud, registration, attempt_id, registered,
-                )
-                if heard is None:
-                    return "done"
-                if self._audio_invalidated(stream, registration):
-                    return "done"
-                await self._check_route()
-                if self._audio_invalidated(stream, registration):
-                    return "done"
-                with contextlib.suppress(InferenceUnavailable):
-                    if attempt_id is None:
-                        await self._remember(*heard)
-                    else:
-                        await self._remember(*heard, attempt_id=attempt_id)
-                    remembered = True
-                    registered.clear()
+        finished = False
+        attempt_holder: list[scribe.ScribeAttempt] = []
+        disposition: STTUsageDisposition | None = None
+        try:
+            async with contextlib.AsyncExitStack() as resources:
+                try:
+                    heard, listen_disposition = await self._listen(
+                        resources, stream, events, held, first_loud, registration, attempt_id, registered,
+                        attempt_holder,
+                    )
+                    if heard is None:
+                        disposition = listen_disposition
+                        return "done"
+                    finished = True
+                    if self._audio_invalidated(stream, registration):
+                        disposition = "discarded"
+                        return "done"
+                    await self._check_route()
+                    if self._audio_invalidated(stream, registration):
+                        disposition = "discarded"
+                        return "done"
+                    with contextlib.suppress(InferenceUnavailable):
+                        if remember_attempt_id is None:
+                            await self._remember(*heard)
+                        else:
+                            await self._remember(*heard, attempt_id=remember_attempt_id)
+                        remembered = True
+                        registered.clear()
+                        if registration is not None:
+                            registration.expecting = False
+                    disposition = "delivered" if remembered else "discarded"
+                    return "remembered" if remembered else "done"
+                except (scribe.ScribeError, InferenceRouteUnavailable) as failure:
+                    if self._audio_invalidated(stream, registration):
+                        disposition = "discarded" if finished else "cancelled"
+                        return "done"
                     if registration is not None:
-                        registration.expecting = False
-                return "remembered" if remembered else "done"
-            except (scribe.ScribeError, InferenceRouteUnavailable) as failure:
-                if self._audio_invalidated(stream, registration):
-                    return "done"
-                if registration is not None:
-                    registration.ready.clear()
-                alternate = await asyncio.to_thread(
-                    scribe.retry_route, self._account_id if held else None, "live_stt",
-                    self._route, failure, tried,
+                        registration.ready.clear()
+                    disposition = (
+                        "discarded" if finished
+                        else ("cancelled" if isinstance(failure, InferenceRouteUnavailable) else "unknown_billability")
+                    )
+                    alternate = await asyncio.to_thread(
+                        scribe.retry_route, self._account_id if held else None, "live_stt",
+                        self._route, failure, tried,
+                    )
+                    if alternate is None:
+                        raise
+                    if self._audio_invalidated(stream, registration):
+                        disposition = "discarded" if finished else "cancelled"
+                        return "done"
+                    replacement = scribe.for_route(alternate, self._stt)
+                    if replacement is None:
+                        return "done"
+                    self._route, self._stt = alternate, replacement
+                    retrying = True
+                    disposition = "retried"
+                    return "retry"
+                finally:
+                    if not remembered and not retrying:
+                        await self._abandon_registered(turn_id, registration, registered)
+        except asyncio.CancelledError:
+            if attempt_holder:
+                scribe.enqueue_attempt_usage(
+                    attempt_holder.pop(),
+                    account_id=self._usage_account(stream),
+                    slot="live_stt",
+                    disposition=disposition or "cancelled",
+                    turn_id=turn_id,
+                    session_id=self._usage_session(stream),
+                    redecode=False,
                 )
-                if alternate is None:
-                    raise
-                if self._audio_invalidated(stream, registration):
-                    return "done"
-                replacement = scribe.for_route(alternate, self._stt)
-                if replacement is None:
-                    return "done"
-                self._route, self._stt = alternate, replacement
-                retrying = True
-                return "retry"
-            finally:
-                if not remembered and not retrying:
-                    await self._abandon_registered(turn_id, registration, registered)
+            raise
+        finally:
+            if attempt_holder:
+                attempt = attempt_holder.pop()
+                final_disposition = disposition or "unknown_billability"
+                if retrying:
+                    scribe.enqueue_attempt_usage(
+                        attempt,
+                        account_id=self._usage_account(stream),
+                        slot="live_stt",
+                        disposition=final_disposition,
+                        turn_id=turn_id,
+                        session_id=self._usage_session(stream),
+                        redecode=False,
+                    )
+                else:
+                    await scribe.report_attempt_usage(
+                        attempt,
+                        account_id=self._usage_account(stream),
+                        slot="live_stt",
+                        disposition=final_disposition,
+                        turn_id=turn_id,
+                        session_id=self._usage_session(stream),
+                        redecode=False,
+                    )
 
     async def _expect_transcript(
         self, turn_id: str, stream: TurnAudioStream, registration: LiveRegistration, attempt_id: str,
@@ -263,8 +328,9 @@ class LiveScribe:
     async def _listen(
         self, resources: contextlib.AsyncExitStack, stream: TurnAudioStream, events: AsyncIterator[StreamEvent],
         held: list[bytes], first_loud: int, registration: LiveRegistration | None,
-        attempt_id: str | None, registered: list[str],
-    ) -> _LiveTranscript | None:
+        attempt_id: str, registered: list[str],
+        attempt_holder: list[scribe.ScribeAttempt],
+    ) -> tuple[_LiveTranscript | None, STTUsageDisposition]:
         turn_id = stream.turn_id
         if not self._stt.available:
             raise InferenceRouteUnavailable("credential_unavailable")
@@ -274,7 +340,7 @@ class LiveScribe:
             await asyncio.to_thread(scribe.admit_route, self._account_id, "live_stt", self._route, self._stt)
         if self._audio_invalidated(stream, registration):
             held.clear()
-            return None
+            return None, "cancelled"
 
         async def authorize_send(_commit: bool) -> None:
             if self._audio_invalidated(stream, registration):
@@ -285,20 +351,27 @@ class LiveScribe:
 
         now = asyncio.get_running_loop().time
         refresh_at = float("inf")
-        session = await resources.enter_async_context(self._stt.session(authorize_send=authorize_send))
+        session = await resources.enter_async_context(
+            self._stt.session(
+                authorize_send=authorize_send,
+                attempt_id=attempt_id,
+                route=self._route,
+                on_attempt=attempt_holder.append,
+            )
+        )
         if self._audio_invalidated(stream, registration):
             held.clear()
-            return None
+            return None, "cancelled"
         for pcm in tuple(held):
             if self._audio_invalidated(stream, registration):
                 held.clear()
-                return None
+                return None, "cancelled"
             await session.hear(pcm)
             digest.update(pcm)
             samples += len(pcm) // 2
-        if registration is not None and attempt_id is not None:
+        if registration is not None:
             if not await self._expect_transcript(turn_id, stream, registration, attempt_id, registered):
-                return None
+                return None, "cancelled"
             refresh_at = now() + _REGISTRATION_REFRESH_S
         async for event in events:
             if isinstance(event, PcmFrame):
@@ -310,24 +383,26 @@ class LiveScribe:
                         held.clear()
                 await session.hear(event.pcm)
                 digest.update(event.pcm)
-                if registration is not None and attempt_id is not None and now() >= refresh_at:
+                if registration is not None and now() >= refresh_at:
                     if not await self._expect_transcript(turn_id, stream, registration, attempt_id, registered):
-                        return None
+                        return None, "cancelled"
                     refresh_at = now() + _REGISTRATION_REFRESH_S
             elif isinstance(event, SpanMark) and event.kind in ("cancelled", "trimmed"):
                 held.clear()
-                return None
+                return None, "cancelled"
             elif isinstance(event, TurnEnded):
                 held.clear()
-                if event.status != "accepted" or event.sha256 != digest.hexdigest():
-                    return None
+                if event.status != "accepted":
+                    return None, "cancelled"
+                if event.sha256 != digest.hexdigest():
+                    return None, "discarded"
                 transcript = await session.finish()
                 return (
                     digest.hexdigest(), samples, first_loud,
                     transcript.text, transcript.language, transcript.quality,
                     transcript.language_probability,
-                )
-        return None
+                ), "delivered"
+        return None, "cancelled"
 
 
 async def _watch(stream: TurnAudioStream, default: scribe.ScribeSTT | None) -> None:
