@@ -363,6 +363,9 @@ HTTP_ROUTE_MANIFEST: list[RoutePolicy] = [
         "POST", "/api/proactivity/jobs/{job_id}/opened", "mark_proactivity_job_opened"
     ),
     RoutePolicy(
+        "POST", "/api/proactivity/jobs/{job_id}/discuss", "discuss_proactivity_job"
+    ),
+    RoutePolicy(
         "POST", "/api/proactivity/topics/suppress", "suppress_proactivity_topic"
     ),
     RoutePolicy("GET", "/api/push/public-key", "push_public_key"),

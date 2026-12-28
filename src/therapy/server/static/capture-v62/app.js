@@ -10993,7 +10993,7 @@ function renderPastCheckIns(jobs, options = {}) {
           await discussPastCheckIn(job);
         } catch (error) {
           entry.disabled = false;
-          if (window.Toast?.reportFailure) window.Toast.reportFailure(error);
+          window.Toast?.reportFailure?.(error);
         }
       });
       group.appendChild(entry);

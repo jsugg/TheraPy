@@ -248,6 +248,7 @@ _CLIENTS: dict[str, tuple[str, str]] = {
     "deferClaimMutation": (_OWN, "forgetFailed reportFailure"),
     "expandClaim": (_OWN, "requestFailed"),
     "renderBoundaries": (_OWN, "removeBoundaryDesc reportFailure"),
+    "renderPastCheckIns": (_OWN, "reportFailure"),
     "reportResearchEditFailure": (_OWN, "reportFailure researchEditBoundary researchEditFailed"),
     "openResearchEditor": (_OWN, "reportResearchEditFailure reportResearchEditFailure"),
     "loadResearchDocuments": (_OWN, "reportFailure reportFailure"),
