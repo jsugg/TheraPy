@@ -8896,7 +8896,31 @@ async function connect(
 
 const VOICE_UPLOAD_BARRIER_MS = 2000;
 const inFlightVoiceUploads = new Set();
+const inFlightStreamUploads = new Map();
 const waitingVoiceTurns = new Map();
+
+function registerInFlightStreamUpload(turnId, session, owner) {
+  if (!turnId || inFlightStreamUploads.has(turnId)) return;
+  let resolve;
+  const promise = new Promise((done) => {
+    resolve = done;
+  });
+  const entry = {
+    sessionId: session || null,
+    ownershipToken: session ? null : (owner ?? conversationOwnershipToken),
+    promise,
+  };
+  inFlightVoiceUploads.add(entry);
+  inFlightStreamUploads.set(turnId, { entry, resolve });
+}
+
+function resolveInFlightStreamUpload(turnId) {
+  const active = inFlightStreamUploads.get(turnId);
+  if (!active) return;
+  inFlightStreamUploads.delete(turnId);
+  inFlightVoiceUploads.delete(active.entry);
+  active.resolve();
+}
 
 function matchingInFlightVoiceUploads() {
   return [...inFlightVoiceUploads]
@@ -13130,6 +13154,17 @@ function tellCaptureFailure(row, ownsTurn) {
 
 function applyCaptureEffect(effect) {
   const {id, session, type} = effect;
+  if (type === "stream-publishing") {
+    registerInFlightStreamUpload(id, session, effect.owner);
+    return;
+  }
+  if (["accepted", "rejected", "omitted", "publication-failed", "publication-manual", "stream-upload-ended"].includes(type)) {
+    resolveInFlightStreamUpload(id);
+    if (type === "stream-upload-ended") return;
+  }
+  if (type === "completed-end" && !effect.stream && !effect.posted) {
+    resolveInFlightStreamUpload(id);
+  }
   if (type === "diagnostic" && effect.name === "capture.successor_after_publish") return;
   if (["draft", "overlap", "not-recorded", "refused", "discarded"].includes(type)) {
     const released = type === "draft" && ["unsent-incomplete", "unsent-complete"].includes(effect.disposition);

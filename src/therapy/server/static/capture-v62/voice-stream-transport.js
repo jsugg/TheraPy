@@ -135,6 +135,11 @@ export class VoiceStreamTransport {
   mark(id, kind, first, end) {
     const turn = this.#turns.get(id);
     if (!turn || turn.closing || turn.publishing || turn.end) return false;
+    return this.#mark(turn, kind, first, end);
+  }
+
+  #mark(turn, kind, first, end) {
+    const id = turn.begin.turn_id;
     const frontier = turn.frontier + turn.pendingSize;
     if (!CLIENT_MARK_KINDS.includes(kind) || !Number.isInteger(first) || !Number.isInteger(end)
       || first < 0 || end <= first || first > frontier
@@ -176,10 +181,10 @@ export class VoiceStreamTransport {
     const turn = this.#turns.get(id);
     if (!turn) return;
     turn.released = true;
-    if (!this.ready) this.#abandon(turn, {type: "fallback"});
+    if (!this.ready && !turn.end) this.#abandon(turn, {type: "fallback"});
   }
 
-  async publish(id, {pcm, digest}, first = 0) {
+  async publish(id, {pcm, digest}, first = 0, replyMarks = []) {
     const turn = this.#turns.get(id);
     if (!turn || turn.closing || turn.publishing || turn.end) return false;
     turn.released = true;
@@ -203,7 +208,15 @@ export class VoiceStreamTransport {
       return false;
     }
     this.#frame(turn);
-    turn.end = endMessage(id, first, matches.end + pcm.length - matches.offset, digest);
+    const endSample = matches.end + pcm.length - matches.offset;
+    for (const [markFirst, markEnd] of replyMarks ?? []) {
+      const clampedFirst = Math.max(0, markFirst);
+      const clampedEnd = Math.min(endSample, markEnd);
+      if (clampedEnd > clampedFirst && !this.#mark(turn, "reply_playing", clampedFirst, clampedEnd)) {
+        return false;
+      }
+    }
+    turn.end = endMessage(id, first, endSample, digest);
     this.#flush(turn);
     return true;
   }
@@ -270,7 +283,9 @@ export class VoiceStreamTransport {
       this.#ready = true;
       this.#connected = true;
       if (!this.#turns.size) this.#retry = 0;
-      for (const turn of this.#turns.values()) this.#openTurn(turn, true);
+      for (const turn of this.#turns.values()) {
+        if (!turn.noResume) this.#openTurn(turn, true);
+      }
       if (this.ready) this.onReady();
       return;
     }
@@ -417,6 +432,7 @@ export class VoiceStreamTransport {
     if (!turn.closing) {
       turn.closing = true;
       turn.erase = !refused;
+      turn.noResume = refused;
       turn.log = [];
       turn.replay = [];
       turn.annotations = [];
@@ -483,11 +499,12 @@ export class VoiceStreamTransport {
     if (!socket || socket !== this.#socket) return;
     this.#closeSocket(code === CLOSE_PROTOCOL_ERROR || code === CLOSE_UNSUPPORTED_VERSION ? code : undefined);
     if (code === CLOSE_PROTOCOL_ERROR || code === CLOSE_UNSUPPORTED_VERSION) this.#disabled = true;
-    for (const turn of this.#turns.values()) {
+    for (const turn of [...this.#turns.values()]) {
       this.timers.clear(turn.timer);
-      if (turn.released && !turn.closing) {
-        if (turn.end) this.#finish(turn, {type: "fallback"});
-        else this.#abandon(turn, {type: "fallback"});
+      if (turn.closing) {
+        if (turn.noResume || turn.endSent) this.#finish(turn);
+      } else if (turn.released && !turn.end) {
+        this.#abandon(turn, {type: "fallback"});
       }
     }
     this.#reconnect();

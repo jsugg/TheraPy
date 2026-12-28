@@ -248,6 +248,8 @@ export class OrderedDispatch {
       for (const row of this.#rows.values()) {
         // A post in flight is not waited on: the new channel carries the turn now.
         const posting = this.#abortPost(row) && !row.failed;
+        if (row.streamLease) row.streamLease = null;
+        if (!peer && row.streamFallback) this.#onState({type: "stream-upload-ended", id: row.id, session: row.session});
         if (!row.legacy && (row.attempts.size || posting) && !row.intent?.manualOnly
           && (this.#automatic || row.intent?.explicit)) row.replay = true;
       }
@@ -288,11 +290,11 @@ export class OrderedDispatch {
       }
       row.streamSpan = span;
       if (span.capture && !this.#captureChanged(row, span.capture)) return false;
-      if (!span.replyPlaying) this.#endReplyMark(row);
-      else row.replyFirst ??= row.streamSamples ?? 0;
     }
     if (!this.#stream.append(id, pcm)) return false;
-    row.streamSamples = (row.streamSamples ?? 0) + pcm.length;
+    const nextSamples = (row.streamSamples ?? 0) + pcm.length;
+    row.streamSamples = nextSamples;
+    if (span) this.#trackReplyMarks(row, span.replyMarks, nextSamples);
     return true;
   }
 
@@ -306,10 +308,25 @@ export class OrderedDispatch {
     return true;
   }
 
-  #endReplyMark(row) {
-    if (row.replyFirst == null) return;
-    this.#stream.mark(row.id, "reply_playing", row.replyFirst, row.streamSamples);
-    row.replyFirst = null;
+  #trackReplyMarks(row, marks, chunkEnd) {
+    for (const [first, end] of marks ?? []) {
+      if (!(end > first)) continue;
+      if (row.openReply && first <= row.openReply.end) {
+        row.openReply.end = Math.max(row.openReply.end, end);
+      } else {
+        if (row.openReply) this.#flushReplyMark(row);
+        row.openReply = {first, end};
+      }
+    }
+    if (row.openReply && row.openReply.end < chunkEnd) {
+      this.#flushReplyMark(row);
+    }
+  }
+
+  #flushReplyMark(row) {
+    if (!row.openReply) return;
+    this.#stream.mark(row.id, "reply_playing", row.openReply.first, row.openReply.end);
+    row.openReply = null;
   }
 
   cancelProvisional(id) {
@@ -337,6 +354,8 @@ export class OrderedDispatch {
   #cancelStream(row) {
     if (!row.streamActive) return;
     row.streamActive = false;
+    row.streamLease = null;
+    row.openReply = null;
     row.streamExcluded = true;
     this.#stopSource(row);
     this.#stream.cancel(row.id);
@@ -346,22 +365,31 @@ export class OrderedDispatch {
     if (this.#rows.get(row.id) !== row) return;
     this.#stopSource(row);
     row.streamActive = false;
+    row.openReply = null;
     row.streamExcluded = true;
     if (result.type === "rejected") {
+      row.streamLease = null;
       row.streamRejected = result;
       if (row.intent) this.#settle(row, "rejected", result.reason, result.quiet);
       else this.closeOpening(row.id);
     } else if (row.intent && result.type === "accepted") {
+      row.streamLease = null;
       row.posted = true;
       this.#settle(row);
     } else if (row.intent && !row.failed) {
       row.streamFallback = true;
+      if (!this.#peer) {
+        row.streamLease = null;
+        this.#onState({type: "stream-upload-ended", id: row.id, session: row.session});
+      }
       this.pump();
+    } else {
+      row.streamLease = null;
     }
   }
 
   // The input journal calls this after staging. True pins the immutable attempt in this task.
-  publish(intent, {capture, source, first, nativeRate} = {}) {
+  publish(intent, {capture, source, first, nativeRate, replyMarks} = {}) {
     if (!validIntent(intent) || !this.#joined || (!this.#automatic && !intent.explicit)) return false;
     const row = this.#rows.get(intent.id);
     if (!row || row.intent || row.owner !== intent.owner || row.session !== intent.session
@@ -388,12 +416,31 @@ export class OrderedDispatch {
     if (row.streamActive || this.canStream(row.id) && this.#beginStream(row, capture, false, null, pinned)) {
       const {lease} = this.#slot;
       this.#attempt(row, pinned);
-      this.#endReplyMark(row);
       this.#stopSource(row);
       if (row.streamActive) {
-        this.#onState({type: "completed-end", id: row.id, session: row.session, lease});
-        void this.#stream.publish(row.id, pinned, streamFirst).then(sent => {
-          if (!sent && row.streamActive) this.#streamResult(row, {type: "fallback"});
+        row.streamLease = lease;
+        const provisionalEnd = row.streamSamples ?? 0;
+        const finalMarks = [];
+        let open = row.openReply;
+        row.openReply = null;
+        for (const [markFirst, markEnd] of replyMarks ?? []) {
+          const shiftedFirst = streamFirst + markFirst;
+          const shiftedEnd = streamFirst + markEnd;
+          const tailFirst = Math.max(shiftedFirst, provisionalEnd);
+          if (!(shiftedEnd > tailFirst)) continue;
+          if (open && tailFirst <= open.end) {
+            open.end = Math.max(open.end, shiftedEnd);
+          } else {
+            if (open) finalMarks.push([open.first, open.end]);
+            open = {first: tailFirst, end: shiftedEnd};
+          }
+        }
+        if (open) finalMarks.push([open.first, open.end]);
+        this.#onState({type: "stream-publishing", id: row.id, session: row.session, owner: row.owner});
+        void this.#stream.publish(row.id, pinned, streamFirst, finalMarks).then(sent => {
+          if (this.#rows.get(row.id) !== row || !row.streamActive) return;
+          if (sent) this.#onState({type: "completed-end", id: row.id, session: row.session, lease, stream: true});
+          else this.#streamResult(row, {type: "fallback"});
         });
       }
       return true;
@@ -534,12 +581,12 @@ export class OrderedDispatch {
   ack(reply, lease) {
     const slot = this.#slot;
     if (reply?.type !== "audio_turn_ack") return false;
-    if (reply.status === "rejected" && reply.reason === "empty" && this.#expiredClosures.get(reply.turn_id) === lease) {
+    const emptyClosureAck = reply.status === "rejected" && reply.reason !== "incomplete";
+    if (emptyClosureAck && this.#expiredClosures.get(reply.turn_id) === lease) {
       this.#expiredClosures.delete(reply.turn_id);
       return true;
     }
-    if (slot?.phase === "awaiting-empty" && slot.lease === lease && slot.row.id === reply.turn_id
-      && reply.status === "rejected" && reply.reason === "empty") {
+    if (slot?.phase === "awaiting-empty" && slot.lease === lease && slot.row.id === reply.turn_id && emptyClosureAck) {
       this.#slot = null;
       this.pump();
       return true;
@@ -593,7 +640,13 @@ export class OrderedDispatch {
   }
 
   pendingEndIds(lease) {
-    return this.#ordered().filter(row => row.attempts.get(lease)?.ended).map(row => row.id);
+    return this.#ordered().filter(row =>
+      row.attempts.get(lease)?.ended
+      || Boolean(row.intent && !row.failed && (
+        (row.streamActive || row.streamFallback) && row.streamLease === lease
+        || row.posting && row.postLease === lease
+      ))
+    ).map(row => row.id);
   }
 
   #settle(row, type = row.intent ? "accepted" : "omitted", reason, quiet = false) {
@@ -697,6 +750,7 @@ export class OrderedDispatch {
     const {row} = slot;
     this.#attempt(row, pinned);
     row.posting = true;
+    row.postLease = slot.lease;
     row.postedAt = this.#now();
     this.#onState({type: "completed-end", id: row.id, session: row.session, lease: slot.lease, posted: true});
     const {id, session, pcm, persona, accountId} = row.intent;
@@ -714,6 +768,7 @@ export class OrderedDispatch {
       if (row.postAbort !== abort) return;
       row.postAbort = null;
       row.posting = false;
+      row.postLease = null;
       if (this.#rows.get(id) !== row) return;
       if (accepted === true) {
         // Only a close after acceptance says the audio went over HTTP.
@@ -752,6 +807,7 @@ export class OrderedDispatch {
     row.postAbort?.abort();
     row.postAbort = null;
     row.posting = false;
+    row.postLease = null;
     return true;
   }
 
@@ -780,9 +836,11 @@ export class OrderedDispatch {
         if (replay === slot.row && replay.streamFallback) {
           if (this.#post && this.#peer.posts) {
             replay.streamFallback = false;
+            replay.streamLease = null;
             this.#postPcm(slot, replay.intent);
           } else if (this.#startPcm(slot, replay.intent)) {
             replay.streamFallback = false;
+            replay.streamLease = null;
             continue;
           }
         } else if (replay === slot.row && this.#startPcm(slot, replay.intent)) continue;

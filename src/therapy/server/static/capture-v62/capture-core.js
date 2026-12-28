@@ -154,6 +154,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
   const handsFreeIds = new Set();
   const tapIds = new Set();
   const turnChecks = new Map();
+  const replySpans = new Map();
   let replyPlaying = false;
   let handsFree = false;
   let vadRunner = null;
@@ -163,10 +164,36 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
 
   const nowUs = () => (performance.timeOrigin + performance.now()) * 1000;
 
+  function replyRangesFor(source, nativeStart, nativeEnd, nativeRate, originNativeFirst, outStart, outEnd) {
+    const history = replySpans.get(source);
+    if (!history || !(nativeEnd > nativeStart) || !(outEnd > outStart) || !nativeRate) return [];
+    const intervals = history.active !== null
+      ? [...history.spans, {first: history.active, end: Math.max(history.active, nativeEnd)}]
+      : history.spans;
+    const ranges = [];
+    for (const {first, end} of intervals) {
+      const start = Math.max(first, nativeStart);
+      const stop = Math.min(end, nativeEnd);
+      if (!(stop > start)) continue;
+      const mappedFirst = Math.max(outStart, Math.floor((start - originNativeFirst) * CAPTURE_RATE / nativeRate));
+      const mappedEnd = Math.min(outEnd, Math.ceil((stop - originNativeFirst) * CAPTURE_RATE / nativeRate));
+      if (!(mappedEnd > mappedFirst)) continue;
+      const previous = ranges.at(-1);
+      if (previous && mappedFirst <= previous[1]) previous[1] = Math.max(previous[1], mappedEnd);
+      else ranges.push([mappedFirst, mappedEnd]);
+    }
+    return ranges;
+  }
+
   function postEffect(effect) {
     const arrays = [];
     if (effect.pcm && (effect.type === "publication" || effect.type === "draft" && !effect.missingPcm?.length)) {
-      effect = {...effect, nativeRate: effect.rate, rate: CAPTURE_RATE, pcm: normalizePcm(effect.pcm, effect.rate)};
+      const nativeRate = effect.rate;
+      const pcm = normalizePcm(effect.pcm, nativeRate);
+      const replyMarks = effect.type === "publication"
+        ? replyRangesFor(effect.source, effect.first, effect.end, nativeRate, effect.first, 0, pcm.length)
+        : undefined;
+      effect = {...effect, nativeRate, rate: CAPTURE_RATE, pcm, ...(replyMarks?.length ? {replyMarks} : {})};
     }
     const manifest = mapEffectPcm(effect, pcm => {
       arrays.push(pcm);
@@ -234,7 +261,10 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
           advance({type: "proposal-deadline", id: effect.id, proposalRevision: effect.revision, atUs: nowUs()});
         }, STOP_DEADLINE_MS));
       }
-      if (effect.type === "release-source") lastReadAt.delete(effect.source);
+      if (effect.type === "release-source") {
+        lastReadAt.delete(effect.source);
+        replySpans.delete(effect.source);
+      }
       if (["sealed", "draft", "discarded", "overlap", "not-recorded"].includes(effect.type)) {
         for (const id of effect.ids ?? [effect.id]) {
           clearDeadline(id);
@@ -281,8 +311,15 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       const {pcm: input, ...bounds} = span;
       stream.span = bounds;
       stream.resampler ??= new PcmResampler(span.rate, CAPTURE_RATE);
+      const outStart = stream.resampler.produced;
       const pcm = stream.resampler.push(input);
-      if (pcm.length) post({type: "stream-pcm", effect: {id, ...bounds, pcm, replyPlaying}}, [pcm.buffer]);
+      const outEnd = stream.resampler.produced;
+      if (pcm.length) {
+        const nativeStart = span.first + Math.floor(outStart * span.rate / CAPTURE_RATE);
+        const nativeEnd = span.first + Math.ceil(outEnd * span.rate / CAPTURE_RATE);
+        const replyMarks = replyRangesFor(source, nativeStart, nativeEnd, span.rate, span.first, outStart, outEnd);
+        post({type: "stream-pcm", effect: {id, ...bounds, pcm, replyMarks}}, [pcm.buffer]);
+      }
     }
   }
 
@@ -1429,7 +1466,18 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         if (Number.isFinite(event.endpointMs)) endpointUs = event.endpointMs * 1000;
         if (Number.isFinite(event.endpointCapMs)) endpointCapUs = event.endpointCapMs * 1000;
         if (typeof event.smartTurn === "boolean") smartTurn = event.smartTurn;
-        if (typeof event.replyPlaying === "boolean") replyPlaying = event.replyPlaying;
+        if (typeof event.replyPlaying === "boolean" && event.replyPlaying !== replyPlaying) {
+          replyPlaying = event.replyPlaying;
+          for (const [source, history] of replySpans) {
+            const at = ledger.sourceSampleCount(source);
+            if (replyPlaying) {
+              history.active = at;
+            } else if (history.active !== null) {
+              if (at > history.active) history.spans.push({first: history.active, end: at});
+              history.active = null;
+            }
+          }
+        }
         if (typeof event.handsFree === "boolean") handsFree = event.handsFree;
         if (wasHandsFree !== handsFree) {
           for (const [source, meter] of meters) {
@@ -1493,6 +1541,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         if (readers.has(source)) return;
         const {relayCounterPort, ...sourceMetadata} = metadata;
         advance({...sourceMetadata, source, rawCounterRequired:!!relayCounterPort});
+        replySpans.set(source, {active: replyPlaying ? ledger.sourceSampleCount(source) : null, spans: []});
         if (relayReadable && relayWritable) {
           metadata.relay = {source, inputRate:null, expected:0, written:0, delivered:0, renderedThrough:0,
             rawEof:false, counterFinalized:!relayCounterPort, rawDiscardedTail:0};

@@ -202,8 +202,8 @@ export class CaptureRuntime {
       publish: effect => this.#publish(effect),
       onEffect: effect => {
         if (effect.type === "stream-pcm") {
-          const {id, pcm, source, first, rate, replyPlaying} = effect;
-          this.#dispatch.streamPcm(id, pcm, {source, first, rate, replyPlaying, capture: options.streamCapture?.()});
+          const {id, pcm, source, first, rate, replyMarks} = effect;
+          this.#dispatch.streamPcm(id, pcm, {source, first, rate, replyMarks, capture: options.streamCapture?.()});
           return;
         }
         if (effect.type === "stream-invalid") {
@@ -505,9 +505,9 @@ export class CaptureRuntime {
   #publish(effect) {
     const job = this.#jobs.get(effect.id);
     if (!job?.intent || job.intent.revision !== effect.revision || !job.graph.canPublish(effect)) return false;
-    const {source, first, nativeRate} = effect;
+    const {source, first, nativeRate, replyMarks} = effect;
     const capture = this.#dispatch.canStream(effect.id) ? job.streamCapture?.() : undefined;
-    return this.#dispatch.publish(job.intent, {capture, source, first, nativeRate});
+    return this.#dispatch.publish(job.intent, {capture, source, first, nativeRate, replyMarks});
   }
 
   #retryAfterBackpressure() {

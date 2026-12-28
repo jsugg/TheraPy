@@ -85,7 +85,7 @@ def test_node_websocket_sends_exact_pcm_to_the_python_ingest(
           transport.changeCapture(id, {...capture, build: "test-changed"});
           transport.append(id, input.subarray(1700, 3300));
           const pcm = input.subarray(137);
-          assert.equal(await transport.publish(id, {pcm, digest: await pcmDigest(pcm)}, 137), true);
+          assert.equal(await transport.publish(id, {pcm, digest: await pcmDigest(pcm)}, 137, [[2020, 4020]]), true);
           assert.deepEqual(await promise, {type: "accepted"});
           const unstored = Promise.withResolvers();
           const missing = `${id}-unstored`;
@@ -121,4 +121,6 @@ def test_node_websocket_sends_exact_pcm_to_the_python_ingest(
     record = json.loads(store.voice_stream_provenance(turn_id) or "null")
     assert [item["first_sample"] for item in record["captures"]] == [0, 2020]
     assert [item["capture"]["build"] for item in record["captures"]] == ["test", "test-changed"]
-    assert {span["kind"] for span in record["marks"]} == {"gap", "trimmed"}
+    assert {span["kind"] for span in record["marks"]} == {"gap", "trimmed", "reply_playing"}
+    reply_spans = [(span["first_sample"], span["end_sample"]) for span in record["marks"] if span["kind"] == "reply_playing"]
+    assert reply_spans == [(2020, 4020)]

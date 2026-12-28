@@ -304,3 +304,165 @@ test("a POST fallback closes posted only after the existing route accepts", asyn
     assert.equal(h.postCalls.length, 1);
   } finally { h.stop(); }
 });
+
+test("hang-up names a released unacknowledged WS turn immediately and delays completed-end until publish finishes", async () => {
+  const {VoiceStreamTransport} = await import("../../../src/therapy/server/static/capture-v62/voice-stream-transport.js");
+  let resolveDigest;
+  const sent = [];
+  const socket = {readyState: 1, close() {}, send: data => sent.push(typeof data === "string" ? JSON.parse(data) : data)};
+  const transport = new VoiceStreamTransport({
+    url: "ws://example.test/api/voice/stream",
+    createSocket: () => socket,
+    sha256: () => new Promise(resolve => { resolveDigest = resolve; }),
+  });
+  const states = [];
+  const dc = {...peer("hangup"), ...streamRoute};
+  const dispatch = new OrderedDispatch({stream: transport, onState: state => states.push(state)});
+  dispatch.join({v62: [], legacy: []});
+  dispatch.setPeer(dc);
+  dispatch.allowStream(dc.lease, streamCaps, true);
+  socket.onopen();
+  const say = msg => socket.onmessage({data: JSON.stringify(msg)});
+  say({type: "hello", version: 1, capabilities: streamCaps});
+  const pcm = new Int16Array(1800).fill(5);
+  const digest = createHash("sha256").update(Buffer.from(pcm.buffer)).digest("hex");
+  const staged = {id: "turn-hangup", ...streamRoute, digest, rate: 16000, pcm, captureMode: "hands_free"};
+  dispatch.reserve({id: staged.id, ...streamRoute, captureMode: "hands_free", live: true});
+  assert.equal(dispatch.provisional(staged.id, streamCapture, () => {}), true);
+  try {
+    // Admission is delayed (no turn_progress yet) and sha256 is pending.
+    dispatch.released(staged.id);
+    assert.equal(dispatch.publish(staged, {capture: streamCapture}), true);
+    assert.deepEqual(dispatch.pendingEndIds(dc.lease), [staged.id],
+      "disconnect must name the released WS turn before admission or ACK");
+    assert.equal(states.some(s => s.type === "completed-end"), false,
+      "completed-end must not fire before async WS publish finishes");
+    resolveDigest(digest);
+    await tick();
+    assert.equal(states.some(s => s.type === "completed-end" && s.id === staged.id), true);
+    assert.deepEqual(dispatch.pendingEndIds(dc.lease), [staged.id]);
+    say({type: "turn_progress", turn_id: staged.id, acked_samples: 0});
+    assert.equal(sent.at(-1).type, "turn_end");
+    assert.deepEqual(dispatch.pendingEndIds(dc.lease), [staged.id]);
+    say({type: "audio_turn_ack", turn_id: staged.id, status: "accepted", acceptance: "durable_audio", session_id: streamRoute.session});
+    assert.deepEqual(dispatch.pendingEndIds(dc.lease), []);
+  } finally { dispatch.stopPosting(); }
+});
+
+test("typed messages wait behind in-flight WS voice uploads and across HTTP POST fallback", async () => {
+  // Verify the shipped app.js upload barrier registers WS publications and stays held through fallback.
+  assert.match(app, /registerInFlightStreamUpload|stream-publishing/);
+  const barrierFn = app.match(
+    /function (?:matchingInFlightVoiceUploads|registerInFlightStreamUpload|resolveInFlightStreamUpload)\([\s\S]*?^\}/gm,
+  );
+  assert.ok(barrierFn && barrierFn.length >= 3, "expected WS upload barrier helpers in app.js");
+  const env = runInNewContext(
+    `const inFlightVoiceUploads = new Set(); const inFlightStreamUploads = new Map();
+     let openSessionId = ${JSON.stringify(streamRoute.session)};
+     let conversationOwnershipToken = ${JSON.stringify(streamRoute.owner)};
+     ${barrierFn.join("\n")}
+     ({inFlightVoiceUploads, matchingInFlightVoiceUploads, registerInFlightStreamUpload, resolveInFlightStreamUpload,
+       setOpen: s => { openSessionId = s; }});`,
+    {},
+  );
+  const h = await streaming({postAccepted: true});
+  try {
+    h.say({type: "turn_progress", turn_id: h.staged.id, acked_samples: 0});
+    assert.equal(h.dispatch.publish(h.staged, {capture: streamCapture}), true);
+    const startEvent = h.states.find(s => s.type === "stream-publishing");
+    assert.ok(startEvent, "OrderedDispatch must emit stream-publishing synchronously on publish");
+    env.registerInFlightStreamUpload(startEvent.id, startEvent.session, startEvent.owner);
+    const waiting = env.matchingInFlightVoiceUploads();
+    assert.equal(waiting.length, 1);
+    let barrierCleared = false;
+    void Promise.allSettled(waiting).then(() => { barrierCleared = true; });
+    await tick();
+    assert.equal(barrierCleared, false, "typed message must wait while WS upload is unacknowledged");
+    // Switch to another session: barrier must NOT block the other session.
+    env.setOpen("c".repeat(32));
+    assert.equal(env.matchingInFlightVoiceUploads().length, 0);
+    env.setOpen(streamRoute.session);
+    assert.equal(env.matchingInFlightVoiceUploads().length, 1);
+    // WS durable ACK releases the barrier.
+    h.say({type: "audio_turn_ack", turn_id: h.staged.id, status: "accepted",
+      acceptance: "durable_audio", session_id: streamRoute.session});
+    env.resolveInFlightStreamUpload(h.staged.id);
+    await tick();
+    assert.equal(barrierCleared, true);
+    assert.equal(env.matchingInFlightVoiceUploads().length, 0);
+  } finally { h.stop(); }
+
+  // Now verify the barrier stays held across WS -> delayed HTTP POST fallback until acceptance.
+  let finishPost;
+  const fallbackStates = [];
+  const {VoiceStreamTransport} = await import("../../../src/therapy/server/static/capture-v62/voice-stream-transport.js");
+  const fbSocket = {readyState: 1, close() {}, send() {}};
+  const fbTransport = new VoiceStreamTransport({
+    url: "ws://example.test/api/voice/stream",
+    createSocket: () => fbSocket,
+    sha256: s => createHash("sha256").update(Buffer.from(s.buffer, s.byteOffset, s.byteLength)).digest("hex"),
+  });
+  const fbDc = {...peer("fb-barrier"), ...streamRoute};
+  const fbDispatch = new OrderedDispatch({
+    stream: fbTransport,
+    post: () => new Promise(resolve => { finishPost = resolve; }),
+    onState: state => {
+      fallbackStates.push(state);
+      if (state.type === "stream-publishing") env.registerInFlightStreamUpload(state.id, state.session, state.owner);
+      if (["accepted", "rejected", "omitted", "publication-failed", "publication-manual", "stream-upload-ended"].includes(state.type)
+        || (state.type === "completed-end" && !state.stream && !state.posted)) {
+        env.resolveInFlightStreamUpload(state.id);
+      }
+    },
+  });
+  fbDispatch.join({v62: [], legacy: []});
+  fbDispatch.setPeer(fbDc);
+  fbDispatch.allowPosts(fbDc.lease);
+  fbDispatch.allowStream(fbDc.lease, streamCaps, true);
+  fbSocket.onopen();
+  const fbSay = msg => fbSocket.onmessage({data: JSON.stringify(msg)});
+  fbSay({type: "hello", version: 1, capabilities: streamCaps});
+  const fbPcm = new Int16Array(1600).fill(3);
+  const fbDigest = createHash("sha256").update(Buffer.from(fbPcm.buffer)).digest("hex");
+  const fbTurn = {id: "turn-fb", ...streamRoute, digest: fbDigest, rate: 16000, pcm: fbPcm, captureMode: "manual"};
+  fbDispatch.reserve({id: fbTurn.id, ...streamRoute, captureMode: "manual", live: true});
+  assert.equal(fbDispatch.provisional(fbTurn.id, streamCapture, () => {}), true);
+  try {
+    fbDispatch.released(fbTurn.id);
+    assert.equal(fbDispatch.publish(fbTurn, {capture: streamCapture}), true);
+    const fbWaiting = env.matchingInFlightVoiceUploads();
+    assert.equal(fbWaiting.length, 1);
+    let fbCleared = false;
+    void Promise.allSettled(fbWaiting).then(() => { fbCleared = true; });
+    fbSay({type: "turn_progress", turn_id: fbTurn.id, acked_samples: 0, refused: "warming"});
+    await tick();
+    assert.equal(typeof finishPost, "function", "expected fallback HTTP POST to start");
+    assert.equal(fbCleared, false, "barrier must remain held while fallback HTTP POST is in flight");
+    finishPost(true);
+    await tick();
+    assert.equal(fbCleared, true, "barrier must release once fallback HTTP POST settles");
+    assert.equal(env.matchingInFlightVoiceUploads().length, 0);
+  } finally { fbDispatch.stopPosting(); }
+});
+
+test("locked early WS rejection releases awaiting-empty DataChannel slot on rejected/locked for the next turn", async () => {
+  const h = await streaming();
+  try {
+    h.say({type: "turn_progress", turn_id: h.staged.id, acked_samples: 0, refused: "locked"});
+    assert.deepEqual(h.dc.sent.map(x => x.phase), ["begin", "end"]);
+    // Server answers the empty DataChannel close with rejected/locked (not rejected/empty).
+    assert.equal(
+      h.dispatch.ack({type: "audio_turn_ack", turn_id: h.staged.id, status: "rejected", reason: "locked"}, h.dc.lease),
+      true,
+    );
+    // Settle the rejected first turn on publish, then publish a second turn on the same DataChannel lease.
+    await h.release();
+    assert.equal(h.states.at(-1).type, "rejected");
+    const secondPcm = new Int16Array(1600).fill(9);
+    const secondDigest = createHash("sha256").update(Buffer.from(secondPcm.buffer)).digest("hex");
+    const second = {id: "turn-2", ...streamRoute, digest: secondDigest, rate: 16000, pcm: secondPcm, captureMode: "manual"};
+    assert.equal(h.dispatch.reserve({id: second.id, ...streamRoute, captureMode: "manual", live: true}), true);
+    assert.equal(h.dc.sent.some(x => x.turn_id === second.id && x.phase === "begin"), true,
+      "subsequent recording must open on the same DataChannel lease after rejected/locked closure");
+  } finally { h.stop(); }
+});

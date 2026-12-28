@@ -421,3 +421,134 @@ test("a cancellation inside pending PCM is replayable and keeps only the uncance
   assert.equal(socket.sent.at(-1).end_sample, 1900);
   assert.equal(socket.sent.at(-1).sha256, await pcmDigest(kept));
 });
+
+test("a released turn with turn_end survives 1001/1012 disconnect and resumes for direct ACK or replay", async () => {
+  for (const mode of ["direct-ack", "replay-end", "unknown-fallback"]) {
+    const h = await harness();
+    const socket = h.connect();
+    h.begin();
+    socket.say(progress());
+    const audio = pcm(3200);
+    assert.equal(await h.publish(audio), true);
+    assert.equal(socket.sent.at(-1).type, "turn_end");
+    socket.drop(mode === "direct-ack" ? 1012 : 1001);
+    assert.deepEqual(h.result, [], `${mode}: must not fall back before trying turn_resume`);
+    h.advance(1000);
+    const next = h.hello();
+    assert.deepEqual(next.sent.map(entry => entry.type), ["hello", "turn_resume"]);
+    if (mode === "direct-ack") {
+      next.say(ack("accepted", {session_id: session, acceptance: "durable_audio"}));
+      assert.equal(h.result[0]?.type, "accepted");
+    } else if (mode === "replay-end") {
+      next.say(progress(1600));
+      assert.deepEqual(next.sent.slice(2).map(entry => entry.type ?? entry.pcm.length), [1600, "turn_end"]);
+      next.say(ack("accepted", {session_id: session, acceptance: "durable_audio"}));
+      assert.equal(h.result[0]?.type, "accepted");
+    } else {
+      next.say(progress(0, "unknown_turn"));
+      assert.equal(h.result[0]?.type, "fallback");
+    }
+  }
+});
+
+test("transport-limit refused turns are never resumed after reconnect", async () => {
+  for (const reason of ["busy", "capacity", "too_long", "too_many_records", "frame_size", "idle"]) {
+    const h = await harness();
+    const socket = h.connect();
+    h.begin();
+    socket.say(progress());
+    h.transport.append(meta.id, pcm(1600));
+    socket.say(progress(1600, reason));
+    assert.equal(h.result[0]?.type, "fallback");
+    // Socket drops before empty turn_end ack returns.
+    socket.drop(1001);
+    h.advance(1000);
+    const next = h.hello();
+    assert.deepEqual(next.sent.map(entry => entry.type), ["hello"], `${reason} turn must not be resumed`);
+  }
+});
+
+test("reply_playing provenance follows capture sample positions and extends through sealed release tail", async () => {
+  const {createCaptureCore} = await import("../../../src/therapy/server/static/capture-v62/capture-core.js");
+  const {OrderedDispatch} = await import("../../../src/therapy/server/static/capture-v62/ordered-dispatch.js");
+  const data = pcm(9600);
+  const posted = [];
+  const port = {postMessage() {}, close() {}};
+  const core = createCaptureCore({host: "test", post: message => posted.push(message)});
+  const send = event => core.receive(event);
+  // Start with replyPlaying=true during [0, 3200), false during [3200, 6400), true during [6400, 9600) through release.
+  // tailUs=250_000 (4000 samples at 16 kHz) withholds provisional PCM past the first playback transition!
+  send({type: "meter-policy", replyPlaying: true});
+  send({type: "attach", source: 1, epoch: "e", timeKind: "render", rate: 16000, port,
+    frameEpoch: "f", sourceEpoch: "s", tailUs: 250_000, atUs: 0});
+  send({type: "arm", id: meta.id, owner: "owner", session, pressUs: 0, deliveredUs: 0, mode: "auto", pressSample: 0});
+  send({type: "promote", id: meta.id, mode: "hands-free"});
+  send({type: "stream-capture", id: meta.id, enabled: true});
+  send({type: "policy", id: meta.id, granted: true});
+  const feedBlock = first => {
+    port.onmessage({data: {type: "render-batch", protocolVersion: 4, sequence: first / 320 + 1,
+      pcm: data.slice(first, first + 320), samples: 320, filled: 1, frames: Float64Array.of(first),
+      lengths: Uint32Array.of(320), present: Uint8Array.of(1), frameEpoch: "f", sourceEpoch: "s"}});
+  };
+  for (let first = 0; first < 3200; first += 320) feedBlock(first);
+  // Playback stops at sample 3200 BEFORE provisionalPcm releases [0, 3200)!
+  send({type: "meter-policy", replyPlaying: false});
+  for (let first = 3200; first < 6400; first += 320) feedBlock(first);
+  // Playback resumes at sample 6400 and stays true through release at 9600!
+  send({type: "meter-policy", replyPlaying: true});
+  for (let first = 6400; first < 9600; first += 320) feedBlock(first);
+  send({type: "release", id: meta.id, atUs: 600_000, releaseSample: 9600,
+    frameMapping: {epoch: "f", sourceEpoch: "s", mappingValid: true, frameLow: 9600, frameHigh: 9600}});
+  // Feed one more block past release so publication seals cleanly.
+  port.onmessage({data: {type: "render-batch", protocolVersion: 4, sequence: 31,
+    pcm: new Int16Array(320), samples: 320, filled: 1, frames: Float64Array.of(9600),
+    lengths: Uint32Array.of(320), present: Uint8Array.of(1), frameEpoch: "f", sourceEpoch: "s"}});
+  send({type: "barrier", atUs: 1_200_000});
+  // Drain chunked PCM transfers from capture-core.
+  let pubEffect = null;
+  let pubPcm = null;
+  for (let i = 0; i < posted.length; i++) {
+    const msg = posted[i];
+    if (msg.type === "effect-start" && msg.effect.type === "publication") {
+      pubEffect = msg.effect;
+      pubPcm = new Int16Array(msg.effect.pcm.length);
+    } else if (msg.type === "pcm" && pubPcm) {
+      pubPcm.set(msg.pcm, msg.offset);
+      send({type: "pcm-accepted", id: msg.id});
+    } else if (msg.type === "effect" && msg.effect.type === "publication") {
+      pubEffect = msg.effect;
+      pubPcm = msg.effect.pcm;
+    }
+  }
+  assert.ok(pubEffect && pubPcm, "expected publication effect from capture-core");
+
+  const h = await harness();
+  const socket = h.connect();
+  const dcSent = [];
+  const dc = {lease: "dc", owner: "owner", session, channel: {readyState: "open", send: text => dcSent.push(JSON.parse(text))}};
+  const {promise: endSent, resolve: onEndSent} = Promise.withResolvers();
+  const dispatch = new OrderedDispatch({
+    stream: h.transport,
+    onState: state => { if (state.type === "completed-end") onEndSent(state); },
+  });
+  dispatch.join({v62: [], legacy: []});
+  dispatch.setPeer(dc);
+  dispatch.allowStream(dc.lease, caps, true);
+  dispatch.reserve({id: meta.id, owner: "owner", session, captureMode: "hands_free", live: true});
+  assert.equal(dispatch.provisional(meta.id, capture, () => {}), true);
+  socket.say(progress());
+  const streamChunks = posted.filter(m => m.type === "stream-pcm").map(m => m.effect);
+  assert.ok(streamChunks.length > 0, "expected live provisional chunks");
+  for (const chunk of streamChunks) {
+    assert.equal(dispatch.streamPcm(meta.id, chunk.pcm, chunk), true);
+  }
+  const digest = await pcmDigest(pubPcm);
+  assert.equal(dispatch.publish({id: meta.id, owner: "owner", session, digest, rate: 16000, pcm: pubPcm, captureMode: "hands_free"},
+    {capture, source: pubEffect.source, first: pubEffect.first, nativeRate: pubEffect.nativeRate, replyMarks: pubEffect.replyMarks}), true);
+  await endSent;
+  assert.equal(socket.sent.at(-1).type, "turn_end");
+  assert.equal(socket.sent.at(-1).end_sample, 9600);
+  const replyMarks = socket.sent.filter(m => m.type === "turn_mark" && m.kind === "reply_playing")
+    .map(m => [m.first_sample, m.end_sample]);
+  assert.deepEqual(replyMarks, [[0, 3200], [6400, 9600]]);
+});
