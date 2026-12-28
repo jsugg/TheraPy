@@ -324,3 +324,90 @@ def test_arming_hands_free_is_not_a_recording_cue(app: AppHarness) -> None:
     assert not app.page.locator(CUE).is_visible(), (
         "the cue fired on arming, not on voice"
     )
+
+
+def _spy_audio_tones(app: AppHarness) -> None:
+    """Count every oscillator tone created by Cues.tone()."""
+    app.page.evaluate(
+        """() => {
+            window.__tones = [];
+            const Ctx = window.AudioContext || window.webkitAudioContext;
+            if (!Ctx || Ctx.prototype.__therapyToneSpied) return;
+            const orig = Ctx.prototype.createOscillator;
+            Ctx.prototype.createOscillator = function (...args) {
+                const osc = orig.apply(this, args);
+                window.__tones.push(osc);
+                return osc;
+            };
+            Ctx.prototype.__therapyToneSpied = true;
+        }""",
+    )
+
+
+def test_recording_sound_is_disabled_during_hands_free_and_works_outside_it(
+    app: AppHarness,
+) -> None:
+    """Hands-free silences start/stop recording tones without mutating the preference."""
+    _spy_audio_tones(app)
+    _spy_vibration(app)
+    app.page.evaluate("() => { window.Cues.sound = true; }")
+    assert app.page.evaluate("() => window.localStorage.getItem('cueSound')") == "on"
+
+    # Enter hands-free mode.
+    app.page.click("#hands-free")
+    app.page.wait_for_function(
+        "() => document.getElementById('hands-free').getAttribute('aria-pressed') === 'true'",
+    )
+
+    # Start and end a turn during hands-free: zero tones, preference untouched, haptics preserved.
+    _capturing(app)
+    start_channels = _channels(app)
+    assert start_channels["audio"] is False, "hands-free played start recording sound"
+    assert start_channels["haptic"] is True, "hands-free unexpectedly muted haptics"
+    assert app.page.evaluate("() => window.__tones.length") == 0
+
+    _finish(app)
+    stop_channels = _channels(app)
+    assert stop_channels["audio"] is False, "hands-free played stop recording sound"
+    assert app.page.evaluate("() => window.__tones.length") == 0
+    assert app.page.evaluate("() => window.Cues.sound") is True
+    assert app.page.evaluate("() => window.localStorage.getItem('cueSound')") == "on"
+
+    # A turn started in hands-free that finishes as hands-free turns off stays silent too.
+    _capturing(app)
+    assert app.page.evaluate("() => window.__tones.length") == 0
+    app.page.evaluate(
+        """() => {
+            document.getElementById('hands-free').setAttribute('aria-pressed', 'false');
+            document.getElementById('focus-mode').hidden = true;
+        }"""
+    )
+    _finish(app)
+    assert _channels(app)["audio"] is False, (
+        "completing a hands-free turn after hands-free turned off played a stop tone"
+    )
+    assert app.page.evaluate("() => window.__tones.length") == 0
+
+    # Restore DOM attributes and exit hands-free via the real #focus-exit button.
+    app.page.evaluate(
+        """() => {
+            window.Turn.reset();
+            document.getElementById('hands-free').setAttribute('aria-pressed', 'true');
+            document.getElementById('focus-mode').hidden = false;
+        }"""
+    )
+    app.page.click("#focus-exit")
+    app.page.wait_for_function(
+        "() => document.getElementById('hands-free').getAttribute('aria-pressed') === 'false'",
+    )
+
+    # Back in normal mode: start and stop tones play as usual.
+    app.page.evaluate("() => window.Turn.reset()")
+    _capturing(app)
+    assert _channels(app)["audio"] is True, "normal turn stayed silent after hands-free"
+    assert app.page.evaluate("() => window.__tones.length") == 1
+
+    _finish(app)
+    assert _channels(app)["audio"] is True, "normal stop tone stayed silent after hands-free"
+    assert app.page.evaluate("() => window.__tones.length") == 2
+    assert app.page.evaluate("() => window.Cues.sound") is True
