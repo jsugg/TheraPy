@@ -446,6 +446,15 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     updateFocusPortrait();
   }
 
+  function presenceLabelKey(presence) {
+    if (presence === "connecting" && window.Transport?.slow) return "stillConnecting";
+    if (state.avatarId === "nico") {
+      if (presence === "offline") return "presenceReadyNico";
+      if (presence === "listening") return "presenceListeningNico";
+    }
+    return PRESENCE_LABEL_KEYS[presence] || PRESENCE_LABEL_KEYS.offline;
+  }
+
   function updateCompanionText() {
     setText("avatar-name", state.manifest.name);
     setText("avatar-tagline", window.I18n?.t(state.avatarId === "nico" ? "nicoStyle" : "lunaStyle") || state.manifest.tagline);
@@ -455,6 +464,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       pickerButton.setAttribute("aria-label", label);
       pickerButton.title = label;
     }
+    updatePresenceLabel(state.presence);
+    mirrorFocusPresence(state.presence);
     renderTransport(); // the offline copy names the persona
   }
 
@@ -535,9 +546,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     state.thinkingRotations = 0;
     const label = byId("presence-label");
     if (!label) return;
-    const key = presence === "connecting" && window.Transport?.slow
-      ? "stillConnecting"
-      : PRESENCE_LABEL_KEYS[presence];
+    const key = presenceLabelKey(presence);
+    label.dataset.i18n = key;
     const base = window.I18n?.t(key) || presence;
     label.textContent = base;
     if (presence !== "thinking") return;
@@ -920,8 +930,10 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     }
     const label = byId("focus-presence");
     if (label) {
-      label.textContent = window.I18n?.t(PRESENCE_LABEL_KEYS[presence])
-        || window.I18n?.t(PRESENCE_LABEL_KEYS.offline)
+      const key = presenceLabelKey(presence);
+      label.dataset.i18n = key;
+      label.textContent = window.I18n?.t(key)
+        || window.I18n?.t(presenceLabelKey("offline"))
         || presence;
       // Normal mode shows the single calm prompt only when waiting to listen
       // (plus mic-off/offline fallback); active states are communicated by the

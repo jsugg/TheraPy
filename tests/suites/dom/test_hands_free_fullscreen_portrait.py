@@ -648,3 +648,54 @@ def test_hands_free_shows_prompt_only_when_waiting_and_capturing_overrides_think
     assert restored_box is not None
     assert restored_box["width"] > 30, restored_box
     assert restored_box["height"] > 14, restored_box
+
+
+@pytest.mark.parametrize(
+    ("locale", "luna_ready", "luna_listen", "nico_ready", "nico_listen"),
+    [
+        ("pt", "Pronta", "Pronta para ouvir", "Pronto", "Pronto para ouvir"),
+        ("es", "Lista", "Lista para escuchar", "Listo", "Listo para escuchar"),
+        ("en", "Ready", "Ready to listen", "Ready", "Ready to listen"),
+    ],
+)
+def test_presence_and_hands_free_copy_matches_companion_gender_in_pt_and_es(
+    app: AppHarness,
+    locale: str,
+    luna_ready: str,
+    luna_listen: str,
+    nico_ready: str,
+    nico_listen: str,
+) -> None:
+    """Nico uses masculine PT/ES presence & hands-free copy; Luna keeps feminine copy."""
+    page = app.page
+    page.set_viewport_size({"width": 390, "height": 844})
+    _allow_synthetic_microphone(app)
+    page.evaluate("(loc) => window.I18n.setLocale(loc)", locale)
+
+    # Luna (default): offline -> Ready; hands-free listening -> Ready to listen.
+    page.evaluate("async () => { await window.Companion.showConversationPersona('luna'); }")
+    page.evaluate("() => window.Companion.setPresence('offline')")
+    expect(page.locator("#presence-label")).to_have_text(luna_ready)
+    expect(page.locator("#focus-presence")).to_have_text(luna_ready)
+
+    page.locator("#hands-free").click()
+    expect(page.locator("#focus-mode")).to_be_visible()
+    _connect(app)
+    expect(page.locator("#presence-label")).to_have_text(luna_listen)
+    expect(page.locator("#focus-presence")).to_have_text(luna_listen)
+
+    # Switching to Nico updates both labels immediately without leaking feminine forms.
+    page.evaluate("async () => { await window.Companion.showConversationPersona('nico'); }")
+    expect(page.locator("#presence-label")).to_have_text(nico_listen)
+    expect(page.locator("#focus-presence")).to_have_text(nico_listen)
+
+    # Re-applying UI locale while Nico is active preserves masculine forms (data-i18n synced).
+    page.evaluate("(loc) => window.I18n.setLocale(loc)", locale)
+    expect(page.locator("#presence-label")).to_have_text(nico_listen)
+    expect(page.locator("#focus-presence")).to_have_text(nico_listen)
+
+    page.locator("#focus-exit").click()
+    page.evaluate("() => window.Transport.reset()")
+    page.evaluate("() => window.Companion.setPresence('offline')")
+    expect(page.locator("#presence-label")).to_have_text(nico_ready)
+    expect(page.locator("#focus-presence")).to_have_text(nico_ready)
