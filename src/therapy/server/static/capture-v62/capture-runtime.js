@@ -59,7 +59,8 @@ export class CaptureRuntime {
   #turnChecks = new Map();
   #closed = false;
 
-  constructor({store, legacy, route, onEffect, resolutionBudgetMs = 25_000, post = null, checkTurn = null, captureOnset = () => undefined}) {
+  constructor({store, legacy, route, onEffect, resolutionBudgetMs = 25_000, post = null, stream = null,
+    checkTurn = null, captureOnset = () => undefined}) {
     this.#store = store;
     this.#checkTurn = checkTurn;
     this.#captureOnset = captureOnset;
@@ -71,6 +72,7 @@ export class CaptureRuntime {
       onState: state => this.#wireState(state),
       onBackpressure: () => this.#retryAfterBackpressure(),
       post,
+      stream,
     });
     this.#unsubscribe = store.subscribe(() => {
       for (const id of this.#cardGraphs.keys()) {
@@ -148,10 +150,16 @@ export class CaptureRuntime {
     const graph = new CaptureGraph({...options, route: this.#route,
       admit: async intent => {
         const granted = await options.admit(intent);
-        // A transport opening carries metadata only. PCM still requires the
-        // worker's sealed cut, including the input-delivery barrier.
         if (granted === true && graph.canOpenMetadata) {
-          this.#dispatch.admit(intent.id, captureModeOf(intent.mode));
+          const provisionStream = options.streamCapture && (() => {
+            if (!graph.canOpenMetadata) return;
+            const streamCapture = options.streamCapture?.();
+            const stop = () => graph.input({type: "stream-capture", id: intent.id, enabled: false});
+            if (this.#dispatch.provisional(intent.id, streamCapture, stop)) {
+              graph.input({type: "stream-capture", id: intent.id, enabled: true});
+            }
+          });
+          this.#dispatch.admit(intent.id, captureModeOf(intent.mode), provisionStream);
         }
         return granted;
       },
@@ -193,7 +201,16 @@ export class CaptureRuntime {
       },
       publish: effect => this.#publish(effect),
       onEffect: effect => {
-        this.#effect(graph, effect);
+        if (effect.type === "stream-pcm") {
+          const {id, pcm, source, first, rate, replyPlaying} = effect;
+          this.#dispatch.streamPcm(id, pcm, {source, first, rate, replyPlaying, capture: options.streamCapture?.()});
+          return;
+        }
+        if (effect.type === "stream-invalid") {
+          this.#dispatch.cancelProvisional(effect.id);
+          return;
+        }
+        this.#effect(graph, effect, options.streamCapture);
         options.onEffect?.(effect);
       },
       onClose: abandoned => {
@@ -276,6 +293,13 @@ export class CaptureRuntime {
 
   allowPosts(lease) { this.#dispatch.allowPosts(lease); }
 
+  allowStream(lease, capabilities, stored) { this.#dispatch.allowStream(lease, capabilities, stored); }
+
+  noteStored(session) {
+    this.#dispatch.noteStored(session);
+    this.pump();
+  }
+
   stopPosting() { this.#dispatch.stopPosting(); }
 
   expire(id) {
@@ -352,10 +376,10 @@ export class CaptureRuntime {
     for (const graph of this.#graphs) graph.retryPublications();
   }
 
-  #effect(graph, effect) {
+  #effect(graph, effect, streamCapture) {
     switch (effect.type) {
       case "publication": {
-        const job = {graph, effect, intent: null};
+        const job = {graph, effect, streamCapture, intent: null};
         this.#jobs.set(effect.id, job);
         if (this.#dispatch.blockedByPrior(effect)) graph.waitForTransport(effect, this.#resolutionBudgetMs);
         if (this.#joined) void this.#stage(job);
@@ -479,8 +503,11 @@ export class CaptureRuntime {
   }
 
   #publish(effect) {
-    const intent = this.#jobs.get(effect.id)?.intent;
-    return intent?.revision === effect.revision && this.#dispatch.publish(intent);
+    const job = this.#jobs.get(effect.id);
+    if (!job?.intent || job.intent.revision !== effect.revision || !job.graph.canPublish(effect)) return false;
+    const {source, first, nativeRate} = effect;
+    const capture = this.#dispatch.canStream(effect.id) ? job.streamCapture?.() : undefined;
+    return this.#dispatch.publish(job.intent, {capture, source, first, nativeRate});
   }
 
   #retryAfterBackpressure() {

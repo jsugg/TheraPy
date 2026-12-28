@@ -5089,6 +5089,7 @@ function createRenderCaptureGraph() {
   graph.ledger = captureRuntime.graph({worker, producer: "render", tailMs: RENDER_TAIL_MS,
     pushToTalk: () => pushToTalk,
     admit: intent => admitNativeGesture(graph, intent),
+    streamCapture: () => voiceStreamCapture(graph),
     onInput: event => applyNativeInput(graph, event),
     onEffect: effect => applyGraphEffect(graph, effect),
     coldMicrophone: coldLedgerMicrophone,
@@ -5141,6 +5142,7 @@ function createTrackProcessorCaptureGraph() {
   graph.ledger = captureRuntime.graph({worker, producer:"native-marked", tailMs:RENDER_TAIL_MS,
     pushToTalk: () => pushToTalk,
     admit: intent => admitNativeGesture(graph, intent),
+    streamCapture: () => voiceStreamCapture(graph),
     onInput: event => applyNativeInput(graph, event),
     onEffect: effect => applyGraphEffect(graph, effect),
     coldMicrophone: coldLedgerMicrophone,
@@ -8506,6 +8508,7 @@ async function connect(
         }
       }
       if (msg.type === "transcript" && msg.text) {
+        if (msg.role === "user" && !msg.turn_id) captureRuntime.noteStored(msg.session_id ?? openSessionId);
         // Keep the pending voice placeholder as the live send-order anchor even
         // when the settled voice transcript carries presentation_seq, because a
         // later typed bubble's live echo may not carry a presentation_seq yet.
@@ -8564,7 +8567,11 @@ async function connect(
       if (msg.type === "turn_waiting") {
         handleTurnWaiting(msg);
       }
-      if (msg.type === "session" && !renderSessionFrame(msg)) return;
+      if (msg.type === "session") {
+        if (!renderSessionFrame(msg)) return;
+        captureRuntime.allowStream(dataChannel, msg.capabilities,
+          Boolean(msg.resumed || msg.turns?.length || msg.voice_intakes?.length || msg.publication_watermark > 0));
+      }
       if (msg.type === "session" && Reconnect.recovering && !channelAwaitsItsName(dataChannel)) Reconnect.stop();
       if (msg.type === "presence") noteLivePresence(msg.state);
       if (msg.type === "presence" && window.Companion) {
@@ -12663,7 +12670,35 @@ window.addEventListener("focus", () => { void reportTimezone(); });
 function captureRoute() {
   const persona = chat.querySelector(".msg[data-persona]")?.dataset.persona
     || window.Companion?.pickedPersona?.();
-  return {owner: conversationOwnershipToken, session: openSessionId, persona, accountId: voiceAccountId()};
+  return {owner: conversationOwnershipToken, session: openSessionId, persona, accountId: voiceAccountId(),
+    ownerGeneration: window.TherapyAccountGate?.ownerGeneration};
+}
+
+function voiceStreamCapture(graph) {
+  const track = graph.source?.track;
+  if (!track) return null;
+  const settings = track.getSettings?.() ?? {};
+  const ua = navigator.userAgent;
+  const match = ua.match(/\b(EdgA?|EdgiOS|OPR)\/([\d.]+)/)
+    ?? ua.match(/\b(Chrome|CriOS|Firefox|FxiOS)\/([\d.]+)/)
+    ?? ua.match(/\b(Version)\/([\d.]+).*Safari\//);
+  const family = {Edg: "edge", EdgA: "edge", EdgiOS: "edge", OPR: "opera", Chrome: "chrome",
+    CriOS: "chrome", Firefox: "firefox", FxiOS: "firefox", Version: "safari"}[match?.[1]] ?? "unknown";
+  const platform = /Android/.test(ua) ? "-android"
+    : /iPhone|iPad|iPod/.test(ua) || navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1 ? "-ios" : "";
+  return {
+    kind: graph.kind,
+    settings: {
+      echoCancellation: typeof settings.echoCancellation === "boolean" ? settings.echoCancellation : null,
+      noiseSuppression: typeof settings.noiseSuppression === "boolean" ? settings.noiseSuppression : null,
+      autoGainControl: typeof settings.autoGainControl === "boolean" ? settings.autoGainControl : null,
+      sampleRate: Number.isInteger(settings.sampleRate) && settings.sampleRate > 0 ? settings.sampleRate : null,
+      channelCount: Number.isInteger(settings.channelCount) && settings.channelCount > 0 ? settings.channelCount : null,
+    },
+    browser: {family: family + platform, version: match?.[2] ?? "unknown"},
+    resampler: {id: "capture-v61-sinc16", version: "1"},
+    build: document.querySelector('meta[name="therapy-shell-version"]')?.content || "capture-v62",
+  };
 }
 
 function voiceAccountId() {
@@ -12804,6 +12839,10 @@ function initializeCaptureRuntime() {
     onEffect: applyCaptureEffect,
     resolutionBudgetMs: AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS,
     post: postReleasedTurn,
+    stream: new CaptureV62.VoiceStreamTransport({
+      onReady: () => captureRuntime.pump(),
+      onOutcome: applyVoiceIntakeOutcome,
+    }),
     checkTurn: askTurnComplete,
     captureOnset: window.PresentationReceipts.onset,
   });

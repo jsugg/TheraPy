@@ -1191,6 +1191,42 @@ export class TurnLedger {
 
   sourceSampleCount(id) { return this.#sources.get(id)?.count ?? 0; }
 
+  provisionalPcm(id, previous, through = Infinity) {
+    const row = this.#rows.get(id);
+    const source = row?.source;
+    if (!source?.rate || !row.granted || !row.promoted || released(row) || row.interruptedUs !== null
+      || source.stopped || source.ended || row.terminalRequest
+      || [...this.#rows.values()].some(other => other !== row && other.source === source)
+      || source.erasures.length || !nativeOpeningKnown(row)) return null;
+
+    const count = Math.ceil(source.rate / 10);
+    if (previous && source.count - previous.next < count) return null;
+    const range = this.#range(row);
+    if (!range || range.enableOpening?.proved === false) return null;
+    let end = Math.min(through, source.count - Math.ceil(source.rate * (source.tailUs ?? MANUAL_MARGIN_US) / SECOND_US));
+    const raw = source.raw;
+    if (raw) {
+      if (!rawClockBounds(raw) || raw.finalCounterPending || raw.tailFenced) return null;
+      const proved = Math.min(raw.counterThrough, raw.pendingLossFirst ?? Infinity);
+      if (Number.isFinite(proved)) end = Math.min(end, renderRawCut(source, proved));
+    } else if (!source.render && source.counter !== null) end = Math.min(end, source.countAtClean);
+
+    const owned = nativeCopyRange(row, {...range, end});
+    const {first} = owned;
+    const next = previous?.next ?? first;
+    if (previous && (previous.first !== first || previous.source !== source.id)) return {unsafe: true};
+    if (!(owned.end - next >= count)) return null;
+    end = next + Math.floor((owned.end - next) / count) * count;
+    if (source.render) {
+      if (row.pressSample === null && row.pressFrames?.mappingPending) return null;
+      const endFrame = frameAt(source, end - 1) + 1;
+      if (this.#renderProofFailure(row, {first, end, endFrame},
+        source.stampProof.state(frameAt(source, first), endFrame), true)) return null;
+    } else if (!range.startProved || range.width > MANUAL_MARGIN_US || !this.#covered(source, first, end, row)
+      || this.#gapped(source, first, end) || lossy(this.#continuity(row, first, end))) return null;
+    return {source: source.id, rate: source.rate, first, next: end, pcm: readRange(source, next, end)};
+  }
+
   nativeOnsetBounds(id, sample) {
     const source = this.#source;
     if (!source || source.id !== id || source.ended || !source.raw || !Number.isSafeInteger(sample)) return undefined;
@@ -1798,10 +1834,10 @@ export class TurnLedger {
     effects.push({type: "publication", ...this.#identity(a), ...a.proposal, pcm});
   }
 
-  #renderProofFailure(row, {first, end, endMapping, endFrame}, stampState) {
+  #renderProofFailure(row, {first, end, endMapping, endFrame}, stampState, provisional = false) {
     const {source} = row;
     if (source.raw && row.faultReason && row.faultReason !== "source_ended") return row.faultReason;
-    if (recoveredParts(row, first, end, row.releaseUs).length) return "producer_drop";
+    if (!provisional && recoveredParts(row, first, end, row.releaseUs).length) return "producer_drop";
     if (this.#openingMissing(row) || !(first >= source.frontier
       && first >= (source.frames[0]?.first ?? source.count) && end > first && end <= source.count)) {
       return "unproved_capture";

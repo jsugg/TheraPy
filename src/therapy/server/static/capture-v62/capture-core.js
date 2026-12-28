@@ -144,6 +144,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
   const erasureDeadlines = new Map();
   const lastReadAt = new Map();
   const checkpoints = new Map();
+  const streams = new Map();
   const transfers = [];
   let transferId = 0;
   let endpointUs = 1_200_000;
@@ -241,6 +242,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
           proposalDeadlines.delete(id);
           clearTimeout(checkpoints.get(id));
           checkpoints.delete(id);
+          streams.delete(id);
           armedIds.delete(id);
           handsFreeIds.delete(id);
           tapIds.delete(id);
@@ -260,7 +262,28 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       }, STOP_DEADLINE_MS));
     }
     for (const relay of relays.values()) trimNativeTail(relay);
+    if (streams.size && event.type !== "read") streamPcm();
     return effects;
+  }
+
+  function streamPcm(onlySource) {
+    for (const [id, stream] of streams) {
+      const source = ledger.sourceForTurn(id);
+      if (onlySource !== undefined && source !== onlySource) continue;
+      const through = Math.min(stream.end ?? Infinity, meters.get(source)?.streamThrough() ?? Infinity);
+      const span = ledger.provisionalPcm(id, stream.span, through);
+      if (!span) continue;
+      if (span.unsafe) {
+        streams.delete(id);
+        post({type: "stream-invalid", id});
+        continue;
+      }
+      const {pcm: input, ...bounds} = span;
+      stream.span = bounds;
+      stream.resampler ??= new PcmResampler(span.rate, CAPTURE_RATE);
+      const pcm = stream.resampler.push(input);
+      if (pcm.length) post({type: "stream-pcm", effect: {id, ...bounds, pcm, replyPlaying}}, [pcm.buffer]);
+    }
   }
 
   function scheduleCheckpoint(id, delayMs = CHECKPOINT_INTERVAL_MS) {
@@ -386,6 +409,11 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       hold = null;
     };
     const endpoint = (nativeUs, sample) => {
+      if (streams.size && Number.isSafeInteger(sample)) {
+        for (const [id, stream] of streams) {
+          if (ledger.sourceForTurn(id) === source && (handsFreeIds.has(id) || tapIds.has(id))) stream.end = sample;
+        }
+      }
       lastVoiceUs = null;
       dropHold();
       checks = 0;
@@ -624,7 +652,10 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       endCandidate();
       if (heard) heard.floor = heard.total;
     };
-    return {read, reset, stopNeural, close: () => {
+    return {read, reset, stopNeural, streamThrough: () => {
+      const lookahead = neural ? Math.ceil((VAD_MAX_PENDING + 1) * VAD_FRAME * neural.rate / VAD_RATE) : 0;
+      return Math.min(hold?.boundary?.[1] ?? Infinity, ledger.sourceSampleCount(source) - lookahead);
+    }, close: () => {
       reset();
       neural = null;
     }};
@@ -674,6 +705,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
           finishRelayDrain(relay);
         }
         meter.read(channel,ledger.sourceReadEnd(source),metadata.rate);
+        if (streams.size) streamPcm(source);
       }}) : null;
     const markedReader = adapter ? {adapter, reader, detached:false} : null;
     if (markedReader) nativeFrames.set(source, markedReader);
@@ -718,6 +750,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
             break;
           }
           meter.read(channel, ledger.sourceReadEnd(source), rate);
+          if (streams.size) streamPcm(source);
         } finally {
           frame.close();
         }
@@ -1356,6 +1389,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
             frameEpoch:data.frameEpoch, producer:"render", rate});
         }
         meter.read(Float32Array.from(pcm, sample => sample / 32768), ledger.sourceReadEnd(source), rate);
+        if (streams.size) streamPcm(source);
       } catch {
         advance({type: "fault", source});
         postEffect({type: "fault", source, reason: "readable_error"});
@@ -1379,6 +1413,13 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
 
   function receive(event) {
     try {
+      if (event.type === "stream-capture") {
+        if (event.enabled) {
+          if (!streams.has(event.id)) streams.set(event.id, {});
+          streamPcm();
+        } else streams.delete(event.id);
+        return;
+      }
       if (event.type === "enable-checkpoints") {
         checkpointsEnabled = true;
         return;
@@ -1517,6 +1558,8 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       else if (["promote", "release", "cancel", "draft"].includes(event.type)) handsFreeIds.delete(event.id);
       if (event.type === "promote" && event.mode === "tap") tapIds.add(event.id);
       else if (["promote", "release", "cancel", "draft"].includes(event.type)) tapIds.delete(event.id);
+      if (event.type === "interrupt") streams.clear();
+      else if (["release", "cancel", "draft"].includes(event.type)) streams.delete(event.id);
       if (cancelledHandsFreeSource !== null && !hasTap(cancelledHandsFreeSource)) {
         meters.get(cancelledHandsFreeSource)?.reset();
       }
