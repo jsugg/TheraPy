@@ -445,3 +445,75 @@ def test_code_switched_english_still_counts_against_the_spanish_or_portuguese_wo
 def test_an_even_english_and_portuguese_mix_keeps_current(current: str) -> None:
     assert dominant_language("Hoje eu estou bem cansado, but I guess it's fine", current) == current
 
+
+# --- Field defect 2026-12-28: short PT/ES turns with fillers or weak lingua margins ---
+# In a live Portuguese session on staging, the user said "Ah, ela fala fácil." (heard="pt").
+# lingua scored es=0.5005 vs pt=0.4986 (margin 0.0019, below _WEAK_CONFIDENCE 0.70), and
+# counting "Ah" as a 4th word bypassed MIN_WORDS_TO_SWITCH and flipped the reply language
+# to Spanish. Vocal fillers must not count as switch words or bias lingua, and low-confidence
+# ties must never flip an established conversation.
+
+_SHORT_PORTUGUESE_IN_PORTUGUESE_SESSION = [
+    "Ah, ela fala fácil.",
+    "Ah, claro que pode.",
+    "Ah, ela está aqui.",
+    "Ah, ela está mal.",
+    "Ah, parece bem legal.",
+    "Ah, nada de especial.",
+    "Ah, ela fica calma.",
+    "Ah, ela é calma.",
+    "Ah, ela anda cansada.",
+    "Eh, ela fala fácil.",
+    "Acho que está difícil.",
+    "Parece que está normal.",
+]
+
+_SHORT_SPANISH_IN_SPANISH_SESSION = [
+    "Ah, él está calmo.",
+    "Ah, ella habla fácil.",
+    "Ah, todo normal aquí.",
+]
+
+
+@pytest.mark.parametrize("text", _SHORT_PORTUGUESE_IN_PORTUGUESE_SESSION)
+@pytest.mark.parametrize("heard", ["pt", None])
+def test_short_portuguese_turns_with_fillers_or_weak_margins_never_flip_to_spanish(
+    text: str, heard: str | None,
+) -> None:
+    choice = ReplyLanguage(initial="pt", established=True)
+    assert choice.note_phrase(text, heard) == "pt"
+
+
+@pytest.mark.parametrize("text", _SHORT_SPANISH_IN_SPANISH_SESSION)
+@pytest.mark.parametrize("heard", ["es", None])
+def test_short_spanish_turns_with_fillers_never_flip_to_portuguese(
+    text: str, heard: str | None,
+) -> None:
+    choice = ReplyLanguage(initial="es", established=True)
+    assert choice.note_phrase(text, heard) == "es"
+
+
+def test_dominant_language_ignores_leading_vocal_filler_on_short_portuguese() -> None:
+    assert dominant_language("Ah, ela fala fácil.", "pt") == "pt"
+    assert dominant_language("Ah, ela fala fácil.", "es") == "pt"
+
+
+def test_filler_stripping_preserves_real_spanish_portuguese_and_english_words() -> None:
+    # "ahí", "ahora", "ha", "he", "um", "é" are content words, never fillers.
+    assert ReplyLanguage(initial="pt", established=True).note_phrase("Ahora hablemos en español.") == "es"
+    assert ReplyLanguage(initial="pt", established=True).note_phrase("Él ha estado ahí hoy.") == "es"
+    assert ReplyLanguage(initial="es", established=True).note_phrase("Agora vamos falar português.") == "pt"
+    assert ReplyLanguage(initial="es", established=True).note_phrase("É um bom dia hoje.") == "pt"
+    assert ReplyLanguage(initial="pt", established=True).note_phrase("He said it is fine.") == "en"
+    assert dominant_language("É um dia bem difícil.", "en") == "pt"
+
+
+def test_agreeing_stt_keeps_established_language_when_text_detector_is_uncertain() -> None:
+    # Even at 6+ words, if STT acoustics agree with the established language and
+    # lingua's confidence is below _WEAK_CONFIDENCE, do not flip on text noise.
+    choice = ReplyLanguage(initial="pt", established=True)
+    assert choice.note_phrase("No, para mí está funcionando bien.", heard="pt") == "pt"
+    # When STT hears Spanish (or is absent, as in typed chat), the 6-word Spanish sentence switches.
+    assert choice.note_phrase("No, para mí está funcionando bien.", heard="es") == "es"
+
+

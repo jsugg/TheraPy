@@ -91,20 +91,53 @@ def utterance_language(text: str) -> tuple[str | None, float]:
 
 
 _WEAK_CONFIDENCE = 0.70
+_SHORT_SWITCH_WORDS = 6
+_ESTABLISHED_SWITCH_MARGIN = 0.25
+_NEAR_TIE_MARGIN = 0.015
+
+# Cross-language vocal hesitations that carry no language signal and must neither
+# pad a short phrase past MIN_WORDS_TO_SWITCH nor skew lingua toward Spanish
+# (field defect 2026-12-28: "Ah, ela fala fácil." scored es=0.5005 vs pt=0.4986).
+# Excludes real content words such as "ha", "he", "um", "é", "ahí", and "ahora".
+_VOCAL_FILLERS = re.compile(
+    r"\b(?:a+h+|e+h+|o+h+|u+h+|h+m+|h+ã+)\b",
+    re.IGNORECASE,
+)
+
 
 def _without_names(text: str) -> str:
     """`text` without the companions' names: "Luna" alone reads as Spanish."""
     return re.sub(rf"\b(?:{'|'.join(persona_names())})\b", "", text, flags=re.IGNORECASE)
 
 
+def _without_fillers(text: str) -> str:
+    """Drop pure vocal fillers when real words remain so they cannot skew detection."""
+    cleaned = _VOCAL_FILLERS.sub("", text)
+    return cleaned if re.search(r"[^\W\d_]", cleaned) else text
+
+
+def _content_for_detection(text: str) -> str:
+    """Words that carry language signal: companion names and vocal fillers stripped."""
+    return _without_fillers(_without_names(text))
+
+
+def _confidence_scores(text: str) -> dict[str, float]:
+    """Per-language confidence map from the 3-language detector."""
+    return {
+        _LINGUA_TO_CODE[c.language]: c.value
+        for c in _detector_instance().compute_language_confidence_values(text)
+        if c.language in _LINGUA_TO_CODE
+    }
+
+
 def names_its_language(text: str) -> bool:
     """Whether the words are enough for the detector to tell which language they are in."""
-    return utterance_language(_without_names(text))[1] >= _WEAK_CONFIDENCE
+    return utterance_language(_content_for_detection(text))[1] >= _WEAK_CONFIDENCE
 
 
 def dominant_language(text: str, current: str) -> str:
     """Dominant language; ties, shared acknowledgements and uncertainty keep `current`."""
-    text = _without_names(text)
+    text = _content_for_detection(text)
     words = re.findall(r"[^\W\d_]+", text.casefold())
     if len(words) == 1 and words[0] in {"ok", "okay"}:
         return current
@@ -132,7 +165,12 @@ def dominant_language(text: str, current: str) -> str:
             for code in (_LINGUA_TO_CODE[c.language] for c in confidences)
             if code != "en"
         )
-    return _LINGUA_TO_CODE.get(confidences[0].language, current)
+    best = _LINGUA_TO_CODE.get(confidences[0].language, current)
+    if current and best != current:
+        scores = {_LINGUA_TO_CODE[c.language]: c.value for c in confidences}
+        if confidences[0].value - scores.get(current, 0.0) < _NEAR_TIE_MARGIN:
+            return current
+    return best
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,7 +291,8 @@ class ReplyLanguage:
     ) -> str:
         """Read the complete utterance using the state before its first fragment."""
         auto, established = base.auto, base.established
-        total = sum(word_language_counts(_without_names(text)).values())
+        content = _content_for_detection(text)
+        total = sum(word_language_counts(content).values())
         clear = bool(total) and names_its_language(text)
         unsure = not established and not clear
         if self._known and text.strip() and not re.search(r"[^\W\d_]", _without_names(text)):
@@ -268,6 +307,17 @@ class ReplyLanguage:
                 elif not detected or DEFAULT_LANGUAGE not in (detected, self._known):
                     detected = self._known or detected
             if detected and (not established or not short):
+                if established and detected != auto and not clear:
+                    # Switching an established conversation requires conviction,
+                    # never a low-confidence lingua split between sister languages.
+                    scores = _confidence_scores(content)
+                    margin = scores.get(detected, 0.0) - scores.get(auto, 0.0)
+                    if (
+                        heard == auto
+                        or margin < _NEAR_TIE_MARGIN
+                        or (total < _SHORT_SWITCH_WORDS and margin < _ESTABLISHED_SWITCH_MARGIN)
+                    ):
+                        detected = auto
                 auto, established = detected, True
         previous = self._auto
         self._auto, self._established, self._unsure = auto, established and not unsure, unsure

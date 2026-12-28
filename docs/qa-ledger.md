@@ -2,6 +2,10 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-28: Short Portuguese turn (`"Ah, ela fala fácil."`) flipped an established Portuguese conversation into Spanish
+
+During a live Portuguese voice conversation on `netcup` staging (`T146` → `T147`), the user said `"Ah, ela fala fácil."` (`heard="pt"` from Scribe STT). Counting the cross-language vocal filler `"Ah"` as a 4th word pushed the phrase to `MIN_WORDS_TO_SWITCH = 4`, lingua scored a 50.05% vs 49.86% coin flip (`es=0.5005, pt=0.4986`, well below `_WEAK_CONFIDENCE = 0.70`), and `ReplyLanguage.recompute_coalesced_turn()` ignored both `clear=False` and `heard="pt"` once `established=True` — flipping `expected_language` to `"es"`, injecting Spanish turn guidance into the LLM request, and switching TTS to `language:es`. `language_choice.py` now strips pure vocal fillers (`ah`, `eh`, `oh`, `uh`, `hm`, `hã`, preserving real words like `"ahí"`, `"ahora"`, `"ha"`, `"he"`, `"um"`, `"é"`) before word-counting and detection, keeps `current` on near-ties in `dominant_language()`, and prevents low-confidence (`< 0.70`) splits from flipping an established conversation when STT agrees with `auto` or on short (4–5 content-word) low-margin (`< 0.25`) utterances while preserving genuine intentional switches across EN/ES/PT. Covered by `test_language_choice.py` (12 everyday short PT phrases + short ES phrases + filler boundary preservation + agreeing-STT low-confidence guard). In review, test real short conversational PT/ES utterances starting with `"Ah,"`/`"Eh,"` and cognate-heavy 4-word turns against an established session in both voice (`heard` set) and typed (`heard=None`) modes.
+
 ## 2026-12-28: Check-ins silently skipped enabled daily schedules, kept legacy falsely-`Opened` / boilerplate history rows, and showed `"Nothing is scheduled right now."`
 
 Three user-visible defects surfaced on `netcup` staging right after PR `#175`:
