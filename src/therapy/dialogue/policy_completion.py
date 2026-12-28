@@ -10,7 +10,7 @@ import math
 import os
 import re
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import aclosing, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from therapy import llm_defaults
+from therapy.dialogue.anthropic_cache import anthropic_request_with_cache
 from therapy.dialogue.dispatch import (
     ProviderNotAdmitted,
     active_admitted_provider,
@@ -871,119 +872,117 @@ async def stream_anthropic_sse_response(
     confirmed_model = False
     message_stopped = False
     block_types: dict[int, str] = {}
-    input_tokens = 0
-    output_tokens = 0
-    cache_creation_tokens = 0
-    cache_read_tokens = 0
+    tokens = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 0,
+    }
+    observed_usage = False
 
     def _merge_usage(raw_usage: object) -> None:
-        nonlocal input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens
+        nonlocal observed_usage
         if not isinstance(raw_usage, dict):
             return
-        usage = cast(dict[str, object], raw_usage)
-        if "input_tokens" in usage and usage["input_tokens"] is not None:
-            input_tokens = max(input_tokens, _token_int(usage["input_tokens"]))
-        if "output_tokens" in usage and usage["output_tokens"] is not None:
-            output_tokens = max(output_tokens, _token_int(usage["output_tokens"]))
-        if "cache_creation_input_tokens" in usage and usage["cache_creation_input_tokens"] is not None:
-            cache_creation_tokens = max(
-                cache_creation_tokens, _token_int(usage["cache_creation_input_tokens"])
-            )
-        if "cache_read_input_tokens" in usage and usage["cache_read_input_tokens"] is not None:
-            cache_read_tokens = max(
-                cache_read_tokens, _token_int(usage["cache_read_input_tokens"])
-            )
+        usage = cast("dict[str, object]", raw_usage)
+        for name, prior in tokens.items():
+            count = usage.get(name)
+            if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+                observed_usage = True
+                tokens[name] = max(prior, count)
 
-    async with aclosing(_iter_sse_events(response)) as events:
-        async for event_name, raw_data in events:
-            stripped = raw_data.strip()
-            if not stripped:
-                continue
-            try:
-                parsed: object = json.loads(stripped)
-            except ValueError:
-                raise ProviderRequestFailed() from None
-            if not isinstance(parsed, dict):
-                raise ProviderRequestFailed()
-            event = cast(dict[str, object], parsed)
-            raw_type = event.get("type")
-            etype = raw_type if isinstance(raw_type, str) else event_name
-            if etype == "ping":
-                continue
-            if etype == "error" or ("error" in event and event["error"] is not None):
-                raise ProviderRequestFailed()
-            if etype == "message_start":
-                if confirmed_model:
-                    raise ProviderNotAdmitted("Anthropic stream emitted duplicate message_start")
-                raw_msg = event.get("message")
-                if not isinstance(raw_msg, dict):
-                    raise ProviderNotAdmitted("Anthropic stream omitted message_start payload")
-                msg = cast(dict[str, object], raw_msg)
-                model = msg.get("model")
-                if expected_model and (not isinstance(model, str) or model != expected_model):
-                    raise ProviderNotAdmitted("Anthropic stream did not confirm the model")
-                confirmed_model = True
-                _merge_usage(msg.get("usage"))
-            elif etype == "content_block_start":
-                if not confirmed_model:
-                    raise ProviderNotAdmitted("Anthropic content block arrived before message_start")
-                raw_index = event.get("index")
-                raw_block = event.get("content_block")
-                if isinstance(raw_block, dict):
-                    block = cast(dict[str, object], raw_block)
-                    raw_block_type = block.get("type")
-                    if isinstance(raw_index, int) and not isinstance(raw_index, bool) and isinstance(raw_block_type, str):
-                        block_types[raw_index] = raw_block_type
-                    if raw_block_type == "text":
-                        initial_text = block.get("text")
-                        if isinstance(initial_text, str) and initial_text:
-                            yield initial_text
-            elif etype == "content_block_delta":
-                if not confirmed_model:
-                    raise ProviderNotAdmitted("Anthropic delta arrived before message_start")
-                raw_index = event.get("index")
-                if (
-                    isinstance(raw_index, int)
-                    and not isinstance(raw_index, bool)
-                    and block_types.get(raw_index) in ("thinking", "redacted_thinking", "tool_use")
-                ):
+    try:
+        async with aclosing(_iter_sse_events(response)) as events:
+            async for event_name, raw_data in events:
+                stripped = raw_data.strip()
+                if not stripped:
                     continue
-                raw_delta = event.get("delta")
-                if isinstance(raw_delta, dict):
-                    delta = cast(dict[str, object], raw_delta)
-                    if delta.get("type") == "text_delta":
-                        text = delta.get("text")
-                        if isinstance(text, str) and text:
-                            yield text
-            elif etype == "content_block_stop":
-                if not confirmed_model:
-                    raise ProviderNotAdmitted(
-                        "Anthropic content block stop arrived before message_start"
-                    )
-            elif etype == "message_delta":
-                if not confirmed_model:
-                    raise ProviderNotAdmitted("Anthropic message_delta arrived before message_start")
-                _merge_usage(event.get("usage"))
-            elif etype == "message_stop":
-                if not confirmed_model:
+                try:
+                    parsed: object = json.loads(stripped)
+                except ValueError:
+                    raise ProviderRequestFailed() from None
+                if not isinstance(parsed, dict):
                     raise ProviderRequestFailed()
-                message_stopped = True
-                break
+                event = cast(dict[str, object], parsed)
+                raw_type = event.get("type")
+                etype = raw_type if isinstance(raw_type, str) else event_name
+                if etype == "ping":
+                    continue
+                if etype == "error" or ("error" in event and event["error"] is not None):
+                    raise ProviderRequestFailed()
+                if etype == "message_start":
+                    if confirmed_model:
+                        raise ProviderNotAdmitted("Anthropic stream emitted duplicate message_start")
+                    raw_msg = event.get("message")
+                    if not isinstance(raw_msg, dict):
+                        raise ProviderNotAdmitted("Anthropic stream omitted message_start payload")
+                    msg = cast(dict[str, object], raw_msg)
+                    model = msg.get("model")
+                    if expected_model and (not isinstance(model, str) or model != expected_model):
+                        raise ProviderNotAdmitted("Anthropic stream did not confirm the model")
+                    confirmed_model = True
+                    _merge_usage(msg.get("usage"))
+                elif etype == "content_block_start":
+                    if not confirmed_model:
+                        raise ProviderNotAdmitted("Anthropic content block arrived before message_start")
+                    raw_index = event.get("index")
+                    raw_block = event.get("content_block")
+                    if isinstance(raw_block, dict):
+                        block = cast(dict[str, object], raw_block)
+                        raw_block_type = block.get("type")
+                        if isinstance(raw_index, int) and not isinstance(raw_index, bool) and isinstance(raw_block_type, str):
+                            block_types[raw_index] = raw_block_type
+                        if raw_block_type == "text":
+                            initial_text = block.get("text")
+                            if isinstance(initial_text, str) and initial_text:
+                                yield initial_text
+                elif etype == "content_block_delta":
+                    if not confirmed_model:
+                        raise ProviderNotAdmitted("Anthropic delta arrived before message_start")
+                    raw_index = event.get("index")
+                    if (
+                        isinstance(raw_index, int)
+                        and not isinstance(raw_index, bool)
+                        and block_types.get(raw_index) in ("thinking", "redacted_thinking", "tool_use")
+                    ):
+                        continue
+                    raw_delta = event.get("delta")
+                    if isinstance(raw_delta, dict):
+                        delta = cast(dict[str, object], raw_delta)
+                        if delta.get("type") == "text_delta":
+                            text = delta.get("text")
+                            if isinstance(text, str) and text:
+                                yield text
+                elif etype == "content_block_stop":
+                    if not confirmed_model:
+                        raise ProviderNotAdmitted(
+                            "Anthropic content block stop arrived before message_start"
+                        )
+                elif etype == "message_delta":
+                    if not confirmed_model:
+                        raise ProviderNotAdmitted("Anthropic message_delta arrived before message_start")
+                    _merge_usage(event.get("usage"))
+                elif etype == "message_stop":
+                    if not confirmed_model:
+                        raise ProviderRequestFailed()
+                    message_stopped = True
+                    break
 
-    if not confirmed_model:
-        raise ProviderNotAdmitted("Anthropic stream ended without model confirmation")
-    if not message_stopped:
-        raise ProviderRequestFailed()
-
-    await record_stream_usage(
-        endpoint,
-        payload,
-        route=route,
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        cache_creation_tokens=cache_creation_tokens,
-        cache_read_tokens=cache_read_tokens,
-    )
+        if not confirmed_model:
+            raise ProviderNotAdmitted("Anthropic stream ended without model confirmation")
+        if not message_stopped:
+            raise ProviderRequestFailed()
+    finally:
+        if confirmed_model and observed_usage:
+            await asyncio.shield(record_stream_usage(
+                endpoint,
+                payload,
+                route=route,
+                input_tokens=tokens["input_tokens"],
+                output_tokens=tokens["output_tokens"],
+                cache_creation_tokens=tokens["cache_creation_input_tokens"],
+                cache_read_tokens=tokens["cache_read_input_tokens"],
+            ))
 
 
 async def complete_with_metadata(
@@ -1082,7 +1081,7 @@ async def stream_complete_with_metadata(
 
 async def messages_with_metadata(
     endpoint: str,
-    system: str,
+    system: str | Sequence[Mapping[str, object]],
     messages: list[dict[str, str]],
     *,
     max_tokens: int,
@@ -1112,7 +1111,9 @@ async def messages_with_metadata(
     }
     search = active_memory_search.get()
     if search is None:
-        return await _post_with_metadata(endpoint, payload, completion, headers=headers, route=route)
+        return await _post_with_metadata(
+            endpoint, anthropic_request_with_cache(payload, route), completion, headers=headers, route=route,
+        )
     payload = offering_search(payload)
     for searches in range(1, MAX_SEARCHES + 2):
         content: list[dict[str, object]] = []
@@ -1121,9 +1122,10 @@ async def messages_with_metadata(
             into.extend(response.json()["content"])
             return completion(response)
 
-        text = await _post_with_metadata(endpoint, payload, read, headers=headers, route=route)
+        request = anthropic_request_with_cache(payload, route)
+        text = await _post_with_metadata(endpoint, request, read, headers=headers, route=route)
         follow_up = await after_searching(
-            payload, [block for block in content if block["type"] != "text"],
+            request, [block for block in content if block["type"] != "text"],
             search, last=searches == MAX_SEARCHES,
         )
         if follow_up is None:
@@ -1134,7 +1136,7 @@ async def messages_with_metadata(
 
 async def stream_messages_with_metadata(
     endpoint: str,
-    system: str,
+    system: str | Sequence[Mapping[str, object]],
     messages: list[dict[str, str]],
     *,
     max_tokens: int,
@@ -1159,7 +1161,9 @@ async def stream_messages_with_metadata(
         "anthropic-version": "2023-06-01",
         "accept": "text/event-stream",
     }
-    prepared = _prepare_metadata_request(endpoint, payload, headers=headers, route=route)
+    prepared = _prepare_metadata_request(
+        endpoint, anthropic_request_with_cache(payload, route), headers=headers, route=route,
+    )
     try:
         with metadata_attempt(prepared.capture) if prepared.capture is not None else nullcontext():
             async with open_completion_stream(

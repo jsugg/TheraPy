@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 import httpx
 
 from therapy import llm_defaults
+from therapy.dialogue.anthropic_cache import anthropic_request_with_cache
 from therapy.dialogue.dispatch import (
     ProviderNotAdmitted,
     active_admitted_provider,
@@ -266,7 +267,7 @@ class _AnthropicResponder:
                 yield delta
 
     async def _complete(self, messages: list[Message]) -> str:
-        system = "\n\n".join(message["content"] for message in messages if message["role"] == "system")
+        system = [message for message in messages if message["role"] == "system"]
         conversation = [message for message in messages if message["role"] in ("user", "assistant")]
         route = self._route
         max_tokens = (route.max_tokens if route else None) or 1_024
@@ -331,6 +332,7 @@ class _AnthropicResponder:
                 if search is not None:
                     request = offering_search(request)
                 for searches in range(1, MAX_SEARCHES + 2):
+                    request = anthropic_request_with_cache(request, None)
                     message = cast("AnthropicMessage", await client.messages.create(**cast("Any", request)))
                     text = "".join(b.text for b in message.content if b.type == "text").strip()
                     follow_up = await after_searching(
@@ -357,7 +359,7 @@ class _AnthropicResponder:
         return text
 
     async def _stream(self, messages: list[Message]) -> AsyncGenerator[str]:
-        system = "\n\n".join(message["content"] for message in messages if message["role"] == "system")
+        system = [message for message in messages if message["role"] == "system"]
         conversation = [message for message in messages if message["role"] in ("user", "assistant")]
         route = self._route
         max_tokens = (route.max_tokens if route else None) or 1_024
@@ -411,6 +413,7 @@ class _AnthropicResponder:
             "accept": "text/event-stream",
         }
         try:
+            payload = anthropic_request_with_cache(payload, None)
             async with open_completion_stream(self._endpoint, payload, headers, route=None) as response:
                 async with aclosing(
                     stream_anthropic_sse_response(
