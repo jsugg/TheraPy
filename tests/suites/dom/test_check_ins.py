@@ -1036,6 +1036,23 @@ def test_a_waiting_card_is_seen_only_once_it_is_on_screen(app: AppHarness) -> No
     app.page.wait_for_timeout(300)
     assert seen == [], "a card behind the lock counted as seen"
 
+    # A brief scroll-past (uncovered < 1.5s then covered again) must NOT mark seen.
+    app.page.evaluate(
+        """() => {
+          document.documentElement.classList.remove("therapy-covered");
+          document.dispatchEvent(new Event("therapy:uncovered"));
+        }"""
+    )
+    app.page.wait_for_timeout(400)
+    app.page.evaluate(
+        """() => {
+          document.documentElement.classList.add("therapy-covered");
+          document.dispatchEvent(new Event("therapy:covered"));
+        }"""
+    )
+    app.page.wait_for_timeout(1600)
+    assert seen == [], "a fleeting glance (< 1.5s dwell) falsely marked the card seen"
+
     with app.page.expect_request("**/api/proactivity/in-app/m1/seen"):
         app.page.evaluate(
             """() => {

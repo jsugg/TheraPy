@@ -326,12 +326,20 @@ def _outcome(result: Mapping[str, object]) -> str:
     )
 
 
+def _in_app_seen_at(result: object) -> str | None:
+    if not isinstance(result, dict):
+        return None
+    val = cast(dict[object, object], result).get("in_app_seen_at")
+    return val.strip() if isinstance(val, str) and val.strip() else None
+
+
 def _reach(job: OutreachJob) -> Literal["opened", "sent", "seen", "app_only"] | None:
+    result = job["result"]
     if job["opened_at"]:
-        return "opened" if _notified(job["result"]) else "seen"
-    if job.get("seen_at"):
+        return "opened" if _notified(result) else "seen"
+    if _in_app_seen_at(result):
         return "seen"
-    if _notified(job["result"]):
+    if _notified(result):
         return "sent"
     kept = job["state"] == "delivered" or (
         job["state"] == "failed" and job["channel"] != PUSH
@@ -730,8 +738,9 @@ class ProactivityService:
         payload = json.loads(str(item.pop("payload_json")))
         item["payload"] = payload
         result = item.pop("result_json")
-        item["result"] = json.loads(str(result)) if result else None
-        item.setdefault("seen_at", None)
+        decoded_result = json.loads(str(result)) if result else None
+        item["result"] = decoded_result
+        item["seen_at"] = _in_app_seen_at(decoded_result)
         raw_message = item.get("message")
         job = cast(OutreachJob, item)
         job["about"] = _about(job["topic"])
@@ -2543,7 +2552,7 @@ class ProactivityService:
         return waiting
 
     def mark_seen(self, message_id: str, *, now: datetime | None = None) -> bool:
-        """Record that a waiting message was on the person's screen."""
+        """Record that a waiting message was genuinely viewed on the person's screen."""
         current = _iso((now or _utc_now()).astimezone(UTC))
         with self._connect() as connection:
             with connection:
@@ -2556,6 +2565,15 @@ class ProactivityService:
                     "UPDATE in_app_messages SET state = 'seen', "
                     "seen_at = COALESCE(seen_at, ?) WHERE id = ?",
                     (current, message_id),
+                )
+                seen_patch = json.dumps(
+                    {"in_app_seen_at": current}, ensure_ascii=False, separators=(",", ":")
+                )
+                connection.execute(
+                    "UPDATE proactivity_jobs "
+                    "SET result_json = json_patch(COALESCE(result_json, '{}'), ?), "
+                    "updated_at = ? WHERE id = ?",
+                    (seen_patch, current, row["job_id"]),
                 )
         return True
 

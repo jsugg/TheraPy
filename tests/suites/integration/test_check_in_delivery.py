@@ -885,8 +885,8 @@ def test_old_rows_are_neither_sent_nor_called_sent(
     updated.tick(now=DUE - timedelta(hours=6))
 
     assert push.attempts == 0, "an old check-in went out after the update"
-    # Old seen rows show 'seen' (never 'sent' or 'opened'); unseen rows stay 'app_only'.
-    assert {job["reach"] for job in updated.jobs()} <= {"app_only", "seen"}
+    # Legacy bulk-marked in_app_messages.seen_at rows stay 'app_only' (never claimed 'seen' or 'opened').
+    assert {job["reach"] for job in updated.jobs()} == {"app_only"}
     assert len(updated.in_app_messages()) == 1
     exported = updated.export_all()
     assert len(cast(list[object], exported["in_app_messages"])) == 12
@@ -1167,8 +1167,8 @@ def test_legacy_history_housekeeping_repairs_false_opened_and_hides_boilerplate(
     by_id = {job["id"]: job for job in restarted.jobs()}
 
     assert by_id["job-false"]["opened_at"] is None
-    assert by_id["job-false"]["seen_at"] == false_open_ts
-    assert by_id["job-false"]["reach"] == "seen"
+    assert by_id["job-false"]["seen_at"] is None
+    assert by_id["job-false"]["reach"] == "sent"
     assert by_id["job-false"]["message"] is None
 
     assert by_id["job-real"]["opened_at"] == real_open_ts
