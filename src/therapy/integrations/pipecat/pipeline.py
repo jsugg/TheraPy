@@ -3385,7 +3385,8 @@ async def _heard_by_scribe(
 
             with suppress(InferenceUnavailable):
                 recalled = await inference_client().recall_transcript(
-                    pcm_int16, turn_id=turn_id, **({"route_stamp": selected.route_stamp} if selected else {}),
+                    pcm_int16, turn_id=turn_id, wait_s=1.8,
+                    **({"route_stamp": selected.route_stamp} if selected else {}),
                 )
                 if recalled is not None:
                     return scribe.ScribeTranscript(*recalled)
@@ -21478,6 +21479,20 @@ async def run_bot(
             _persisted("audio", "success", len(pcm))
             return intake
 
+    async def _accept_data_channel_turn(
+        client_turn_id: str, pcm: bytes, intake_session_id: str, pcm_sha256: str,
+    ) -> VoiceIntakeRecord | None:
+        from therapy.inference.client import fence_fallback_transcript
+
+        if not session_is_live() or not writes_permitted():
+            return None
+        await fence_fallback_transcript(
+            client_turn_id, account_id=account_id, session_id=intake_session_id, sha256=pcm_sha256,
+        )
+        return await run_in_thread(
+            WorkloadClass.REALTIME, _accept_complete_audio_turn, client_turn_id, pcm, intake_session_id,
+        )
+
     def _claim_is_current(client_turn_id: str, claim: str) -> bool:
         """Whether this claim still permits normal pipeline work. Any thread."""
         return intake_claims.get(client_turn_id) == claim
@@ -28218,12 +28233,8 @@ async def run_bot(
                         )
                         if accept_task is None:
                             accept_task = asyncio.create_task(
-                                run_in_thread(
-                                    WorkloadClass.REALTIME,
-                                    _accept_complete_audio_turn,
-                                    turn_ref,
-                                    raw_pcm,
-                                    intake_session_id,
+                                _accept_data_channel_turn(
+                                    turn_ref, raw_pcm, intake_session_id, audio_identity[1],
                                 ),
                                 name="voice-turn-accept-intake",
                             )

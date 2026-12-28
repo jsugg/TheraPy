@@ -12,10 +12,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import sys
-import time
 import uuid
 import wave
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
@@ -69,14 +68,6 @@ async def _service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncGene
             await process.wait()
 
 
-async def _until(predicate: Callable[[], object], message: str, timeout: float = 10.0) -> None:
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        if time.monotonic() >= deadline:
-            raise AssertionError(message)
-        await asyncio.sleep(0.02)
-
-
 @pytest.mark.parametrize("trim", [False, True], ids=["whole", "trimmed"])
 def test_the_worker_recalls_scribes_live_words_only_for_the_stored_audio(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trim: bool,
@@ -121,23 +112,10 @@ def test_the_worker_recalls_scribes_live_words_only_for_the_stored_audio(
                 speech_after = lead + stored + pcm[:3_200] + tail
                 elsewhere: list[object] = []
                 try:
+                    elsewhere.append(await worker.recall_transcript(speech_after, turn_id=turn_id))
+                    heard = await worker.recall_transcript(replayed, turn_id=turn_id, wait_s=1.8)
                     if not trim:
-                        await _until(lambda: server.connections[0].commits, "Scribe was never committed")
-                        recalled: list[object] = []
-
-                        async def poll() -> None:
-                            while not recalled or recalled[-1] is None:
-                                elsewhere.append(await worker.recall_transcript(speech_after, turn_id=turn_id))
-                                recalled.append(await worker.recall_transcript(replayed, turn_id=turn_id))
-                                await asyncio.sleep(0.02)
-
-                        await asyncio.wait_for(poll(), 10.0)
-                        heard = recalled[-1]
                         assert await worker.recall_transcript(replayed, turn_id=turn_id) is None, "kept after use"
-                    else:
-                        await asyncio.sleep(0.5)
-                        elsewhere.append(await worker.recall_transcript(speech_after, turn_id=turn_id))
-                        heard = await worker.recall_transcript(replayed, turn_id=turn_id)
                 finally:
                     await worker.close()
                     shared = client_module._shared_client  # pyright: ignore[reportPrivateUsage]

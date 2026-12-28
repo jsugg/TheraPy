@@ -949,10 +949,11 @@ class _Recall:
         self.transcribed = 0
 
     async def recall_transcript(
-        self, audio: bytes, *, turn_id: str,
+        self, audio: bytes, *, turn_id: str, wait_s: float,
     ) -> tuple[str, str | None, TranscriptQuality, float | None] | None:
         self.asked += 1
         assert turn_id == TURN
+        assert wait_s == 1.8
         return self.turns.recall_transcript(TURN_KEY, audio)
 
     async def transcribe(self, _audio: bytes, **_: object) -> DecodedUtterance:
@@ -1248,8 +1249,9 @@ def test_live_scribe_switches_before_release_and_worker_reuses_the_reserve_trans
             self.stamps.append(fields["route_stamp"])
             self.turns.remember_transcript(TURN_KEY, **fields)
 
-        async def recall_transcript(self, pcm: bytes, *, turn_id: str, route_stamp: str) -> Any:
+        async def recall_transcript(self, pcm: bytes, *, turn_id: str, route_stamp: str, wait_s: float) -> Any:
             assert turn_id == TURN
+            assert wait_s == 1.8
             return self.turns.recall_transcript(TURN_KEY, pcm, route_stamp=route_stamp)
 
     client = Client()
@@ -1600,10 +1602,11 @@ def test_live_scribe_recalled_pt_flip_redecodes_anchored_and_authorizes_route(
             self.asked = 0
 
         async def recall_transcript(
-            self, audio: bytes, *, turn_id: str, route_stamp: str | None = None,
+            self, audio: bytes, *, turn_id: str, wait_s: float, route_stamp: str | None = None,
         ) -> Any:
             self.asked += 1
             assert turn_id == TURN
+            assert wait_s == 1.8
             return turns.recall_transcript(TURN_KEY, audio, route_stamp=route_stamp)
 
     recall = _RoutedRecall()

@@ -61,6 +61,17 @@ class StreamedTurns:
         with self._lock:
             self._turns.pop(turn_id, None)
 
+    def has_transcript(self, turn_id: TurnKey) -> bool:
+        with self._lock:
+            turn = self._turns.get(turn_id)
+            return turn is not None and turn.transcript is not None
+
+    def clear_transcript(self, turn_id: TurnKey, sha256: str | None) -> None:
+        with self._lock:
+            turn = self._turns.get(turn_id)
+            if turn is not None and turn.transcript is not None and turn.transcript[0] != sha256:
+                turn.transcript = None
+
     def decode(
         self,
         decoder: _Decode,
@@ -122,9 +133,9 @@ class StreamedTurns:
         quality: TranscriptQuality = "unknown", language_probability: float | None = None,
         route_stamp: str | None = None, route_current: Callable[[str | None], bool] | None = None,
     ) -> None:
+        if route_current is not None and not route_current(route_stamp):
+            return
         with self._lock:
-            if route_current is not None and not route_current(route_stamp):
-                return
             turn = self._turns.pop(turn_id, None) or _Turn()
             self._turns[turn_id] = turn
             turn.transcript = (
@@ -159,14 +170,12 @@ class StreamedTurns:
             return None
         if hashlib.sha256(payload[start * 2 : (start + samples) * 2]).hexdigest() != digest:
             return None
+        current = route_current is None or route_current(stored_stamp)
         with self._lock:
             if self._turns.get(turn_id) is not turn or turn.transcript is not kept:
                 return None
-            if route_current is not None and not route_current(stored_stamp):
-                turn.transcript = None
-                return None
             turn.transcript = None
-            return text, language, quality, language_probability
+            return (text, language, quality, language_probability) if current else None
 
     def _keep(
         self,
@@ -179,6 +188,9 @@ class StreamedTurns:
         *,
         route_stamp: str | None = None,
     ) -> None:
+        key = (hashlib.sha256(payload).digest(), language, no_speech)
+        opening = payload[:_PROBE_BYTES]
+        probe = span[0] == 0 and len(opening) == _PROBE_BYTES and not streaming_stt.silent(opening)
         with self._lock:
             turn = self._turns.pop(turn_id, None) or _Turn()
             self._turns[turn_id] = turn
@@ -187,11 +199,9 @@ class StreamedTurns:
                 turn.piece_stamps.clear()
                 turn.probe = None
                 turn.probe_stamp = None
-            key = (hashlib.sha256(payload).digest(), language, no_speech)
             turn.pieces[key] = result
             turn.piece_stamps[key] = route_stamp
-            opening = payload[:_PROBE_BYTES]
-            if span[0] == 0 and len(opening) == _PROBE_BYTES and not streaming_stt.silent(opening):
+            if probe:
                 turn.probe = opening
                 turn.probe_stamp = route_stamp
             while len(self._turns) > _KEPT_TURNS:
