@@ -35,7 +35,8 @@ export class CaptureSession {
 
   input(event) {
     const {id, type} = event;
-    if (["meter-policy", "turn-check-result", "frame-mapping", "render-enable-receipt", "native-block", "native-end"].includes(type)) {
+    if (["meter-policy", "turn-check-result", "frame-mapping", "render-enable-receipt", "native-block", "native-end",
+      "stream-capture"].includes(type)) {
       this.#post(event);
       return;
     }
@@ -174,6 +175,8 @@ export class CaptureSession {
         case "effect-start": this.#beginEffect(message); break;
         case "pcm": this.#receivePcm(message); break;
         case "effect-end": this.#finishEffect(message.id); break;
+        case "stream-pcm": this.#onEffect({type: "stream-pcm", ...message.effect}); break;
+        case "stream-invalid": this.#onEffect({type: "stream-invalid", id: message.id}); break;
       }
     } catch {
       this.#onEffect({type: "fault", reason: "invalid_worker_effect"});

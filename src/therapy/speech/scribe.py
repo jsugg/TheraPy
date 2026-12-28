@@ -58,6 +58,8 @@ from therapy.inference_routing import (
     require_route_current,
     require_speech_admission,
 )
+from therapy.observability import clock as timing
+from therapy.observability.logging import emit_event
 from therapy.perception.stt import TranscriptQuality, quality_of_parts
 from therapy.speech import providers
 
@@ -83,6 +85,9 @@ _TAIL_BYTES: Final = 3 * RATE * 2
 _QUIET_S: Final = 2.0
 #: A failed session is not waited on to close.
 _CLOSE_TIMEOUT_S: Final = 1.0
+_MAX_DETACHED_CLOSES = 32
+_DETACHED_CLOSE_TIMEOUT_S = 2.0
+_DETACHED_CLOSES: dict[asyncio.AbstractEventLoop, set[asyncio.Task[None]]] = {}
 
 _DEFAULT_KEY_FILE: Final = "/run/secrets/elevenlabs-api-key"
 #: Server messages that end a session (ElevenLabs realtime event reference).
@@ -243,6 +248,38 @@ def _websockets_connect(url: str, headers: dict[str, str]) -> AbstractAsyncConte
         url, additional_headers=headers, open_timeout=None, close_timeout=_CLOSE_TIMEOUT_S,
         max_size=2**20, proxy=None,
     )
+
+
+async def _detach_socket_close(ws_cm: AsyncExitStack) -> None:
+    async def close() -> None:
+        # A failed handshake cannot invalidate a completed transcript.
+        with suppress(Exception):
+            async with asyncio.timeout(_DETACHED_CLOSE_TIMEOUT_S):
+                await ws_cm.aclose()
+
+    loop = asyncio.get_running_loop()
+    pending = _DETACHED_CLOSES.setdefault(loop, set())
+    if len(pending) >= _MAX_DETACHED_CLOSES:
+        await close()
+        return
+
+    def finished(task: asyncio.Task[None]) -> None:
+        pending.discard(task)
+        if not pending:
+            del _DETACHED_CLOSES[loop]
+
+    task = loop.create_task(close())
+    pending.add(task)
+    task.add_done_callback(finished)
+
+
+async def drain_detached_closes(timeout: float = 2.0) -> None:
+    if tasks := _DETACHED_CLOSES.get(asyncio.get_running_loop()):
+        _, pending = await asyncio.wait(tasks, timeout=timeout)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
 
 def _failure(exc: BaseException) -> ScribeError:
@@ -415,8 +452,10 @@ class ScribeSession:
 
     async def close(self) -> None:
         self._reader.cancel()
-        with suppress(asyncio.CancelledError):
-            await self._reader
+        # Consume the reader's cancellation but propagate cancellation of the caller.
+        await asyncio.gather(self._reader, return_exceptions=True)
+        if not self._reader.cancelled():
+            self._reader.result()
 
     async def send(self, pcm: bytes, *, commit: bool = False) -> None:
         self._raise_failure()
@@ -499,6 +538,14 @@ class ScribeSession:
             self._raise_failure()
             raise ScribeError("ws_closed")
         return _joined(self._segments)
+
+
+def _batch_ms(start: float, end: float, total: float | None = 0.0) -> float | None:
+    elapsed = timing.measure_between(start, end)
+    if elapsed is None:
+        timing.record_clock_refusal()
+        return None
+    return total + elapsed * 1000 if total is not None else None
 
 
 class ScribeSTT:
@@ -589,9 +636,11 @@ class ScribeSTT:
     async def session(
         self, language: str | None = None, *,
         authorize_send: Callable[[bool], Awaitable[None]] | None = None,
+        detach_close: bool = False,
     ) -> AsyncGenerator[ScribeSession]:
         """A started session; raises `ScribeError` (and rests Scribe) on any failure."""
         failure: ScribeError | None = None
+        socket_close: AsyncExitStack | None = None
         try:
             async with AsyncExitStack() as stack:
                 async with asyncio.timeout(self._connect_timeout_s):
@@ -605,8 +654,12 @@ class ScribeSTT:
                     socket, self._result_timeout_s, language=_language_code(language) if language else None,
                     authorize_send=authorize_send,
                 )
-                stack.push_async_callback(session.close)
-                yield session
+                try:
+                    yield session
+                finally:
+                    await session.close()
+                if detach_close:
+                    socket_close = stack.pop_all()
         except InferenceRouteUnavailable:
             raise
         except Exception as exc:  # noqa: BLE001 - every failure falls back
@@ -619,6 +672,8 @@ class ScribeSTT:
             ):
                 self.trip()
             raise failure from None
+        if socket_close is not None:
+            await _detach_socket_close(socket_close)
 
     async def transcribe(
         self,
@@ -626,6 +681,7 @@ class ScribeSTT:
         language: str | None = None,
         *,
         authorize_send: Callable[[bool], Awaitable[None]] | None = None,
+        turn_id: str | None = None,
     ) -> ScribeTranscript:
         """A whole recording in windows of at most 25 s, each sent in 100 ms chunks and committed on its last.
 
@@ -635,12 +691,57 @@ class ScribeSTT:
         """
         if silent(pcm):
             return ScribeTranscript("", None, "empty")
-        async with self.session(language, authorize_send=authorize_send) as session:
-            for window in _windows(pcm):
-                if not silent(window):
-                    await session.stream(window, commit=True)
-                    await session.settled()
-            return await session.result()
+        auth_checks = 0
+        auth_ms: float | None = 0.0
+        wait_ms: float | None = 0.0
+
+        async def authorize(commit: bool) -> None:
+            nonlocal auth_checks, auth_ms
+            assert authorize_send is not None
+            auth_checks += 1
+            started = self._clock()
+            try:
+                await authorize_send(commit)
+            finally:
+                auth_ms = _batch_ms(started, self._clock(), auth_ms)
+
+        async def wait_for_commit(session: ScribeSession) -> None:
+            nonlocal wait_ms
+            sent = self._clock()
+            try:
+                await session.settled()
+            finally:
+                wait_ms = _batch_ms(sent, self._clock(), wait_ms)
+
+        # A connection is usable only after session_started. Exit also joins the reader.
+        opened = closing = None
+        started = self._clock()
+        outcome = "failed"
+        try:
+            async with self.session(
+                language, authorize_send=authorize if authorize_send is not None else None,
+                detach_close=True,
+            ) as session:
+                opened = self._clock()
+                try:
+                    for window in _windows(pcm):
+                        if not silent(window):
+                            await session.stream(window, commit=True)
+                            await wait_for_commit(session)
+                    result = await session.result()
+                finally:
+                    closing = self._clock()
+            outcome = "success"
+            return result
+        finally:
+            ended = self._clock()
+            emit_event(
+                "voice.scribe_timing", component="voice", operation="batch_stt", outcome=outcome,
+                turn_id=turn_id, duration_ms=_batch_ms(started, ended),
+                ws_connect_ms=_batch_ms(started, opened if opened is not None else ended),
+                auth_checks_ms=auth_ms, auth_checks_count=auth_checks, commit_wait_ms=wait_ms,
+                ws_close_ms=_batch_ms(closing, ended) if closing is not None else None,
+            )
 
 
 def _language_code(language: str) -> str:

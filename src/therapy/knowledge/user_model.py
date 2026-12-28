@@ -2710,7 +2710,7 @@ class UserModel:
 
         linked = ensure_observation_sources(connection)
         patterns = [
-            str(row["value"]).casefold()
+            str(row["value"])
             for row in connection.execute(
                 "SELECT value FROM boundaries WHERE kind = 'never_store'"
             )
@@ -2724,7 +2724,10 @@ class UserModel:
             key = self._pending_turn_key(sid, turn_id, str(row["modality"]), own_key)
             cleaned = str(row["text"] or "").strip()
             lowered = cleaned.casefold()
-            if any(pattern in lowered for pattern in patterns):
+            if any(
+                pattern.casefold() in lowered or boundary_matches(pattern, cleaned)
+                for pattern in patterns
+            ):
                 _record_suppression("turn")
             elif (
                 cleaned
@@ -2856,7 +2859,7 @@ class UserModel:
         ]
         next_id = max(existing_ids, default=0) + 1
         suppressed_values = [
-            str(row["value"]).casefold()
+            str(row["value"])
             for row in boundary_rows
             if row.get("kind") == "never_store" and row.get("value")
         ]
@@ -2887,7 +2890,10 @@ class UserModel:
             if not cleaned or len(cleaned) > MAX_QUOTE_CHARS:
                 continue
             lowered = cleaned.casefold()
-            if any(val in lowered for val in suppressed_values):
+            if any(
+                val.casefold() in lowered or boundary_matches(val, cleaned)
+                for val in suppressed_values
+            ):
                 continue
             if key is not None:
                 existing_keys.add(key)

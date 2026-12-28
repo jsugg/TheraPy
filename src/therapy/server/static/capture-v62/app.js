@@ -3072,7 +3072,7 @@ function disconnectConversation(
  * and losing resolution is recoverable.
  */
 const TTFA_SILENCE_FLOOR = 0.01; // RMS of a track carrying nothing but itself
-const TTFA_POLL_MS = 100;
+const TTFA_POLL_MS = 20;
 // The point where the client stops watching and files the turn as unanswered.
 // Deliberately NOT named a budget: the other `*_BUDGET_MS` in this file and in
 // `reconnect.js` are deadlines with teeth -- when they run out the app retries,
@@ -3185,7 +3185,7 @@ function pollTtfa() {
   if (ttfaStartedAt === null) return;
   const waited = performance.now() - ttfaStartedAt;
   // The cutoff is tested FIRST, and the order is the whole point of having one.
-  // Timers drift and coalesce, so over the ~1,200 polls of a full wait one of
+  // Timers drift and coalesce, so over the ~6,000 polls of a full wait one of
   // them lands past the cutoff; if that poll also heard audio, checking
   // audibility first would record a duration the cutoff exists to exclude. The
   // bound has to hold on every sample or it is not a bound, and a histogram
@@ -5089,6 +5089,7 @@ function createRenderCaptureGraph() {
   graph.ledger = captureRuntime.graph({worker, producer: "render", tailMs: RENDER_TAIL_MS,
     pushToTalk: () => pushToTalk,
     admit: intent => admitNativeGesture(graph, intent),
+    streamCapture: () => voiceStreamCapture(graph),
     onInput: event => applyNativeInput(graph, event),
     onEffect: effect => applyGraphEffect(graph, effect),
     coldMicrophone: coldLedgerMicrophone,
@@ -5141,6 +5142,7 @@ function createTrackProcessorCaptureGraph() {
   graph.ledger = captureRuntime.graph({worker, producer:"native-marked", tailMs:RENDER_TAIL_MS,
     pushToTalk: () => pushToTalk,
     admit: intent => admitNativeGesture(graph, intent),
+    streamCapture: () => voiceStreamCapture(graph),
     onInput: event => applyNativeInput(graph, event),
     onEffect: effect => applyGraphEffect(graph, effect),
     coldMicrophone: coldLedgerMicrophone,
@@ -8506,6 +8508,7 @@ async function connect(
         }
       }
       if (msg.type === "transcript" && msg.text) {
+        if (msg.role === "user" && !msg.turn_id) captureRuntime.noteStored(msg.session_id ?? openSessionId);
         // Keep the pending voice placeholder as the live send-order anchor even
         // when the settled voice transcript carries presentation_seq, because a
         // later typed bubble's live echo may not carry a presentation_seq yet.
@@ -8564,7 +8567,11 @@ async function connect(
       if (msg.type === "turn_waiting") {
         handleTurnWaiting(msg);
       }
-      if (msg.type === "session" && !renderSessionFrame(msg)) return;
+      if (msg.type === "session") {
+        if (!renderSessionFrame(msg)) return;
+        captureRuntime.allowStream(dataChannel, msg.capabilities,
+          Boolean(msg.resumed || msg.turns?.length || msg.voice_intakes?.length || msg.publication_watermark > 0));
+      }
       if (msg.type === "session" && Reconnect.recovering && !channelAwaitsItsName(dataChannel)) Reconnect.stop();
       if (msg.type === "presence") noteLivePresence(msg.state);
       if (msg.type === "presence" && window.Companion) {
@@ -8889,7 +8896,31 @@ async function connect(
 
 const VOICE_UPLOAD_BARRIER_MS = 2000;
 const inFlightVoiceUploads = new Set();
+const inFlightStreamUploads = new Map();
 const waitingVoiceTurns = new Map();
+
+function registerInFlightStreamUpload(turnId, session, owner) {
+  if (!turnId || inFlightStreamUploads.has(turnId)) return;
+  let resolve;
+  const promise = new Promise((done) => {
+    resolve = done;
+  });
+  const entry = {
+    sessionId: session || null,
+    ownershipToken: session ? null : (owner ?? conversationOwnershipToken),
+    promise,
+  };
+  inFlightVoiceUploads.add(entry);
+  inFlightStreamUploads.set(turnId, { entry, resolve });
+}
+
+function resolveInFlightStreamUpload(turnId) {
+  const active = inFlightStreamUploads.get(turnId);
+  if (!active) return;
+  inFlightStreamUploads.delete(turnId);
+  inFlightVoiceUploads.delete(active.entry);
+  active.resolve();
+}
 
 function matchingInFlightVoiceUploads() {
   return [...inFlightVoiceUploads]
@@ -12663,7 +12694,35 @@ window.addEventListener("focus", () => { void reportTimezone(); });
 function captureRoute() {
   const persona = chat.querySelector(".msg[data-persona]")?.dataset.persona
     || window.Companion?.pickedPersona?.();
-  return {owner: conversationOwnershipToken, session: openSessionId, persona, accountId: voiceAccountId()};
+  return {owner: conversationOwnershipToken, session: openSessionId, persona, accountId: voiceAccountId(),
+    ownerGeneration: window.TherapyAccountGate?.ownerGeneration};
+}
+
+function voiceStreamCapture(graph) {
+  const track = graph.source?.track;
+  if (!track) return null;
+  const settings = track.getSettings?.() ?? {};
+  const ua = navigator.userAgent;
+  const match = ua.match(/\b(EdgA?|EdgiOS|OPR)\/([\d.]+)/)
+    ?? ua.match(/\b(Chrome|CriOS|Firefox|FxiOS)\/([\d.]+)/)
+    ?? ua.match(/\b(Version)\/([\d.]+).*Safari\//);
+  const family = {Edg: "edge", EdgA: "edge", EdgiOS: "edge", OPR: "opera", Chrome: "chrome",
+    CriOS: "chrome", Firefox: "firefox", FxiOS: "firefox", Version: "safari"}[match?.[1]] ?? "unknown";
+  const platform = /Android/.test(ua) ? "-android"
+    : /iPhone|iPad|iPod/.test(ua) || navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1 ? "-ios" : "";
+  return {
+    kind: graph.kind,
+    settings: {
+      echoCancellation: typeof settings.echoCancellation === "boolean" ? settings.echoCancellation : null,
+      noiseSuppression: typeof settings.noiseSuppression === "boolean" ? settings.noiseSuppression : null,
+      autoGainControl: typeof settings.autoGainControl === "boolean" ? settings.autoGainControl : null,
+      sampleRate: Number.isInteger(settings.sampleRate) && settings.sampleRate > 0 ? settings.sampleRate : null,
+      channelCount: Number.isInteger(settings.channelCount) && settings.channelCount > 0 ? settings.channelCount : null,
+    },
+    browser: {family: family + platform, version: match?.[2] ?? "unknown"},
+    resampler: {id: "capture-v61-sinc16", version: "1"},
+    build: document.querySelector('meta[name="therapy-shell-version"]')?.content || "capture-v62",
+  };
 }
 
 function voiceAccountId() {
@@ -12804,6 +12863,10 @@ function initializeCaptureRuntime() {
     onEffect: applyCaptureEffect,
     resolutionBudgetMs: AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS,
     post: postReleasedTurn,
+    stream: new CaptureV62.VoiceStreamTransport({
+      onReady: () => captureRuntime.pump(),
+      onOutcome: applyVoiceIntakeOutcome,
+    }),
     checkTurn: askTurnComplete,
     captureOnset: window.PresentationReceipts.onset,
   });
@@ -13091,6 +13154,17 @@ function tellCaptureFailure(row, ownsTurn) {
 
 function applyCaptureEffect(effect) {
   const {id, session, type} = effect;
+  if (type === "stream-publishing") {
+    registerInFlightStreamUpload(id, session, effect.owner);
+    return;
+  }
+  if (["accepted", "rejected", "omitted", "publication-failed", "publication-manual", "stream-upload-ended"].includes(type)) {
+    resolveInFlightStreamUpload(id);
+    if (type === "stream-upload-ended") return;
+  }
+  if (type === "completed-end" && !effect.stream && !effect.posted) {
+    resolveInFlightStreamUpload(id);
+  }
   if (type === "diagnostic" && effect.name === "capture.successor_after_publish") return;
   if (["draft", "overlap", "not-recorded", "refused", "discarded"].includes(type)) {
     const released = type === "draft" && ["unsent-incomplete", "unsent-complete"].includes(effect.disposition);
