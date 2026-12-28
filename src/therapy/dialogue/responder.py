@@ -16,11 +16,13 @@ import logging
 import os
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import aclosing
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import httpx
 
 from therapy import llm_defaults
+from therapy.dialogue.anthropic_cache import anthropic_request_with_cache
 from therapy.dialogue.dispatch import (
     ProviderNotAdmitted,
     active_admitted_provider,
@@ -86,6 +88,12 @@ if TYPE_CHECKING:
 
 # One prior conversation turn as the chat APIs expect it: a role and its text.
 Message = dict[str, str]
+# Request-local `(joined, stable_base, dynamic_notes)` so `_AnthropicResponder.respond`
+# keeps a single system message at the `complete_messages` boundary while splitting
+# stable vs. dynamic blocks at the wire layer for prompt caching.
+_typed_system_split: ContextVar[tuple[str, str, str] | None] = ContextVar(
+    "typed_system_split", default=None,
+)
 
 
 @runtime_checkable
@@ -104,6 +112,38 @@ class TextResponder(Protocol):
     ) -> str: ...
 
 
+def system_sections(
+    context: TurnContext,
+    persona: str | None = None,
+    *,
+    language: str | None = None,
+    style: ConversationStyle = DEFAULT_CONVERSATION_STYLE,
+    history: Sequence[Message] = (),
+) -> tuple[str, str]:
+    """Return `(stable_base_prompt, dynamic_turn_notes)` for typed request/response turns."""
+    note = context.get("note")
+    dispatch = active_reply_dispatch.get()
+    base = build_system_prompt(
+        persona, style=style,
+        style_user_set=dispatch.context.style_user_set if dispatch else False,
+        override=dispatch.override if dispatch else None,
+    )
+    dynamic_parts: list[str] = []
+    if about_person := context.get("about_person"):
+        dynamic_parts.append(about_person)
+    if language is not None and (guidance := recent_reply_note(history, language)):
+        dynamic_parts.append(guidance[1])
+    if note:
+        dynamic_parts.append(note)
+    if language is not None:
+        reminder = (
+            follow_words_note(context["follow_words"]) if "follow_words" in context
+            else reply_language_reminder(language)
+        )
+        dynamic_parts.append(f"{reminder}\n{plain_text_reply_note(language)}")
+    return base, "\n\n".join(dynamic_parts)
+
+
 def system_text(
     context: TurnContext,
     persona: str | None = None,
@@ -120,29 +160,10 @@ def system_text(
     a typed turn is answered by the same character a spoken one would be;
     `style` is the account's conversation style, read the same way.
     """
-    note = context.get("note")
-    dispatch = active_reply_dispatch.get()
-    prompt = build_system_prompt(
-        persona, style=style,
-        style_user_set=dispatch.context.style_user_set if dispatch else False,
-        override=dispatch.override if dispatch else None,
+    base, dynamic = system_sections(
+        context, persona, language=language, style=style, history=history,
     )
-    if about_person := context.get("about_person"):
-        prompt += "\n\n" + about_person
-    if language is not None and (guidance := recent_reply_note(history, language)):
-        prompt += "\n\n" + guidance[1]
-    if note:
-        prompt = f"{prompt}\n\n{note}"
-    if language is not None:
-        reminder = (
-            follow_words_note(context["follow_words"]) if "follow_words" in context
-            else reply_language_reminder(language)
-        )
-        prompt = (
-            f"{prompt}\n\n{reminder}\n"
-            f"{plain_text_reply_note(language)}"
-        )
-    return prompt
+    return f"{base}\n\n{dynamic}" if dynamic else base
 
 
 def _conversation(history: list[Message], text: str) -> list[Message]:
@@ -250,13 +271,18 @@ class _AnthropicResponder:
         persona: str | None = None,
         style: ConversationStyle = DEFAULT_CONVERSATION_STYLE,
     ) -> str:
-        return await self.complete_messages([
-            {
-                "role": "system",
-                "content": system_text(context, persona, language=language, style=style, history=history),
-            },
-            *_conversation(history, text),
-        ])
+        base, dynamic = system_sections(
+            context, persona, language=language, style=style, history=history,
+        )
+        joined = f"{base}\n\n{dynamic}" if dynamic else base
+        token = _typed_system_split.set((joined, base, dynamic) if dynamic else None)
+        try:
+            return await self.complete_messages([
+                {"role": "system", "content": joined},
+                *_conversation(history, text),
+            ])
+        finally:
+            _typed_system_split.reset(token)
 
     async def complete_messages(self, messages: list[Message]) -> str:
         return answer_body(await self._complete(messages))
@@ -267,7 +293,13 @@ class _AnthropicResponder:
                 yield delta
 
     async def _complete(self, messages: list[Message]) -> str:
-        system = "\n\n".join(message["content"] for message in messages if message["role"] == "system")
+        system = [message for message in messages if message["role"] == "system"]
+        split = _typed_system_split.get()
+        if split is not None and len(system) == 1 and system[0]["content"] == split[0]:
+            system = [
+                {"role": "system", "content": split[1]},
+                {"role": "system", "content": split[2]},
+            ]
         conversation = [message for message in messages if message["role"] in ("user", "assistant")]
         route = self._route
         max_tokens = (route.max_tokens if route else None) or 1_024
@@ -332,6 +364,7 @@ class _AnthropicResponder:
                 if search is not None:
                     request = offering_search(request)
                 for searches in range(1, MAX_SEARCHES + 2):
+                    request = anthropic_request_with_cache(request, None)
                     message = cast("AnthropicMessage", await client.messages.create(**cast("Any", request)))
                     text = "".join(b.text for b in message.content if b.type == "text").strip()
                     follow_up = await after_searching(
@@ -358,7 +391,7 @@ class _AnthropicResponder:
         return text
 
     async def _stream(self, messages: list[Message]) -> AsyncGenerator[str]:
-        system = "\n\n".join(message["content"] for message in messages if message["role"] == "system")
+        system = [message for message in messages if message["role"] == "system"]
         conversation = [message for message in messages if message["role"] in ("user", "assistant")]
         route = self._route
         max_tokens = (route.max_tokens if route else None) or 1_024
@@ -412,6 +445,7 @@ class _AnthropicResponder:
             "accept": "text/event-stream",
         }
         try:
+            payload = anthropic_request_with_cache(payload, None)
             async with open_completion_stream(self._endpoint, payload, headers, route=None) as response:
                 async with aclosing(
                     stream_anthropic_sse_response(

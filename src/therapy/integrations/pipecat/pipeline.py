@@ -216,6 +216,11 @@ from pipecat.utils.tracing.service_decorators import (
 )
 
 from therapy import extensions, llm_defaults
+from therapy.dialogue.anthropic_cache import (
+    anthropic_prompt_cache_allowed,
+    anthropic_request_with_cache,
+    anthropic_system_text,
+)
 from therapy.dialogue.dispatch import (
     QualifiedReply,
     ReplyDispatch,
@@ -20142,6 +20147,26 @@ def _valid_anthropic_specific_message(message: LLMContextMessage) -> bool:
     return isinstance(raw.get("role"), str) and isinstance(raw.get("content"), (str, list))
 
 
+def _guarded_reply_messages(
+    prompt: str,
+    history: list[Message],
+    *,
+    about_person: str,
+    continuation_note: str,
+    separate_system_notes: bool,
+) -> list[Message]:
+    notes = [note for note in (about_person, continuation_note) if note]
+    system = [prompt, *notes] if separate_system_notes else ["\n\n".join((prompt, *notes))]
+    return [{"role": "system", "content": text} for text in system] + history[1:]
+
+
+def _uses_anthropic(route: LLMRoute | None) -> bool:
+    return (
+        os.environ.get("THERAPY_TEST_MODE") != "1"
+        and (route.provider if route else os.environ.get("THERAPY_LLM", "anthropic")) == "anthropic"
+    )
+
+
 def _newest_user_text(messages: Sequence[object]) -> str:
     """What the user said in the request being answered."""
     for message in reversed(messages):
@@ -20186,7 +20211,7 @@ def _anthropic_prefix_fingerprint(
     and preceding non-thinking content (ignoring cache_control markers)."""
     from anthropic import NotGiven
 
-    norm_system = None if isinstance(system, NotGiven) else _strip_cache_and_thinking(system)
+    norm_system = None if isinstance(system, NotGiven) else anthropic_system_text(system)
     norm_tools = _strip_cache_and_thinking(tools if tools is not None else [])
     norm_messages: list[dict[str, object]] = []
     for msg in messages:
@@ -20329,6 +20354,12 @@ class _ThoughtTrackingAdapter(Protocol):
 
     def set_adaptive_thinking(self, enabled: bool) -> None: ...
 
+    def set_prompt_cache_enabled(self, enabled: bool) -> None: ...
+
+    def validate_thinking_blocks(
+        self, system: object, tools: object, messages: Sequence[Mapping[str, object]],
+    ) -> list[dict[str, object]]: ...
+
     def consume_drop_block(self) -> bool: ...
 
 
@@ -20360,10 +20391,14 @@ def _signed_thought_adapter() -> type[AnthropicLLMAdapter]:
             self._thought_bindings: OrderedDict[str, tuple[str, str | None]] = OrderedDict()
             self._invalidated_signatures: OrderedDict[str, None] = OrderedDict()
             self._adaptive_thinking = False
+            self._prompt_cache_enabled: bool | None = None
             self._needs_drop_block = False
 
         def set_adaptive_thinking(self, enabled: bool) -> None:
             self._adaptive_thinking = enabled
+
+        def set_prompt_cache_enabled(self, enabled: bool) -> None:
+            self._prompt_cache_enabled = enabled
 
         def consume_drop_block(self) -> bool:
             needed = self._needs_drop_block
@@ -20444,12 +20479,12 @@ def _signed_thought_adapter() -> type[AnthropicLLMAdapter]:
                 system=converted.system,
             )
 
-        def _validate_thinking_blocks(
+        def validate_thinking_blocks(
             self,
             system: object,
             tools: object,
-            messages: list[MessageParam],
-        ) -> list[MessageParam]:
+            messages: Sequence[Mapping[str, object]],
+        ) -> list[dict[str, object]]:
             self._needs_drop_block = False
             validated: list[dict[str, object]] = []
             last_kept_signature: str | None = None
@@ -20511,8 +20546,7 @@ def _signed_thought_adapter() -> type[AnthropicLLMAdapter]:
                     if remaining:
                         msg["content"] = remaining
                         validated.append(msg)
-            cleaned = _clean_anthropic_messages(validated)
-            return cast("list[MessageParam]", cleaned)
+            return _clean_anthropic_messages(validated)
 
         def get_llm_invocation_params(
             self,
@@ -20520,25 +20554,42 @@ def _signed_thought_adapter() -> type[AnthropicLLMAdapter]:
             enable_prompt_caching: bool,
             system_instruction: str | None = None,
         ) -> AnthropicLLMInvocationParams:
+            cache_allowed = (
+                self._prompt_cache_enabled
+                if self._prompt_cache_enabled is not None
+                else anthropic_prompt_cache_allowed(None)
+            )
+            if not cache_allowed:
+                return super().get_llm_invocation_params(
+                    context, enable_prompt_caching, system_instruction=system_instruction,
+                )
+            messages = self.get_messages(context)
+            leading_system: list[str] = []
+            for item in messages:
+                if not isinstance(item, dict) or item.get("role") != "system":
+                    break
+                if not isinstance(text := item.get("content"), str):
+                    break
+                leading_system.append(text)
+            separate = 1 < len(leading_system) < len(messages)
             converted = self._from_universal_context_messages(
-                self.get_messages(context), system_instruction=system_instruction
+                [messages[0], *messages[len(leading_system):]] if separate else messages,
+                system_instruction=system_instruction,
             )
             system = self._resolve_system_instruction(
                 converted.system if is_given(converted.system) else None,
                 system_instruction,
                 discard_context_system=True,
             )
-            tools = self.from_standard_tools(context.tools) or []
-            validated = self._validate_thinking_blocks(system, tools, converted.messages)
-            return {
-                "system": system if system is not None else NOT_GIVEN,
-                "messages": (
-                    self._with_cache_control_markers(validated)
-                    if enable_prompt_caching
-                    else validated
-                ),
-                "tools": tools,
-            }
+            wire_system: object = system if system is not None else NOT_GIVEN
+            if separate and not system_instruction:
+                wire_system = [{"type": "text", "text": text} for text in leading_system]
+            # Pipecat types system as a string. The Anthropic API also accepts text blocks.
+            return cast("AnthropicLLMInvocationParams", {
+                "system": wire_system,
+                "messages": converted.messages,
+                "tools": self.from_standard_tools(context.tools) or [],
+            })
 
     return SignedThoughtAdapter
 
@@ -20642,12 +20693,9 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                 self, context: LLMContext
             ) -> AnthropicLLMInvocationParams:
                 adapter = cast("_ThoughtTrackingAdapter", self.get_llm_adapter())
-                thinking_cfg: object = self._settings.extra.get("thinking")
-                is_adaptive = (
-                    isinstance(thinking_cfg, dict)
-                    and cast("dict[str, object]", thinking_cfg).get("type") == "adaptive"
+                adapter.set_prompt_cache_enabled(
+                    anthropic_prompt_cache_allowed(self._active_route)
                 )
-                adapter.set_adaptive_thinking(is_adaptive)
                 self._asked = _newest_user_text(context.get_messages())
                 return super()._get_llm_invocation_params(context)
 
@@ -20659,34 +20707,46 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                     await self.memory_search(self._asked) if self.memory_search is not None else None
                 )
                 if search is None:
-                    return await self._open_message_stream(api_call, params)
+                    current_call = self._client.beta.messages.create if uses_client else api_call
+                    return await self._open_message_stream(current_call, params)
 
                 async def open_stream(request: dict[str, object]) -> AsyncIterator[Any]:
                     current_call = self._client.beta.messages.create if uses_client else api_call
                     return cast(
-                        "AsyncIterator[Any]", await self._open_message_stream(current_call, request)
+                        "AsyncIterator[Any]",
+                        await self._open_message_stream(current_call, request, preserve_prefix=True),
                     )
 
                 request = offering_search(params)
                 return stream_with_search(await open_stream(request), request, search, open_stream)
 
             async def _open_message_stream(
-                self, api_call: Callable[..., Awaitable[object]], params: dict[str, object]
+                self, api_call: Callable[..., Awaitable[object]], params: dict[str, object],
+                *, preserve_prefix: bool = False,
             ) -> object:
                 adapter = cast("_ThoughtTrackingAdapter", self.get_llm_adapter())
                 create_stream = cast(
                     "Callable[[Callable[..., Awaitable[object]], dict[str, object]], Awaitable[object]]",
                     super()._create_message_stream,  # pyright: ignore[reportUnknownMemberType]
                 )
-                active_params = dict(params)
-                used_drop_block = False
-                if adapter.consume_drop_block():
+                tried: set[tuple[str, str]] = set()
+                active_api_call = api_call
+                while True:
+                    active_params = anthropic_request_with_cache(params, self._active_route)
                     thinking_cfg = active_params.get("thinking")
-                    if (
+                    is_adaptive = (
                         isinstance(thinking_cfg, dict)
                         and cast("dict[str, object]", thinking_cfg).get("type") == "adaptive"
-                    ):
-                        used_drop_block = True
+                    )
+                    adapter.set_adaptive_thinking(is_adaptive)
+                    sent_messages = adapter.validate_thinking_blocks(
+                        active_params.get("system"),
+                        active_params.get("tools"),
+                        cast("list[Mapping[str, object]]", active_params.get("messages") or []),
+                    )
+                    active_params["messages"] = sent_messages
+                    used_drop_block = adapter.consume_drop_block() and is_adaptive
+                    if used_drop_block:
                         active_params["thinking"] = {
                             **cast("dict[str, object]", thinking_cfg),
                             "block_binding": {"prefix_mismatch_behavior": "drop_block"},
@@ -20695,13 +20755,8 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                         if _THINKING_BINDING_BETA not in betas:
                             betas.append(_THINKING_BINDING_BETA)
                         active_params["betas"] = betas
-                sent_messages = cast(
-                    "list[Mapping[str, object]]", active_params.get("messages") or []
-                )
-                sent_sigs = _message_thinking_signatures(sent_messages)
-                tried: set[tuple[str, str]] = set()
-                active_api_call = api_call
-                while True:
+                    sent_sigs = _message_thinking_signatures(sent_messages)
+
                     async def _call_once(
                         call: Callable[..., Awaitable[object]] = active_api_call,
                         req: dict[str, object] = active_params,
@@ -20773,6 +20828,10 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                         if was_client_call:
                             active_api_call = self._client.beta.messages.create
 
+                if preserve_prefix:
+                    # Tool follow-ups must extend the request that produced the signed thought.
+                    params.clear()
+                    params.update(active_params)
                 active_messages = cast(
                     "list[Mapping[str, object]]", active_params.get("messages") or []
                 )
@@ -25623,14 +25682,17 @@ async def run_bot(
             )
         return ""
 
-    async def _introduce_person(frame: LLMContextFrame) -> None:
+    async def _introduce_person(frame: LLMContextFrame, route: LLMRoute | None) -> None:
         """Add the person to this request's own system prompt, never to the conversation's."""
         if frame.context is context or not (about_person := await _about_person(frame, None)):
             return
         request_messages = frame.context.get_messages()
         prompt = request_messages[0]
         if isinstance(prompt, dict) and prompt.get("role") == "system":
-            request_messages[0] = {"role": "system", "content": f"{prompt.get('content')}\n\n{about_person}"}
+            if _uses_anthropic(route):
+                request_messages.insert(1, {"role": "system", "content": about_person})
+            else:
+                request_messages[0] = {"role": "system", "content": f"{prompt.get('content')}\n\n{about_person}"}
 
     async def _guarded_provider(frame: LLMContextFrame) -> _GuardedVoiceReply | None:
         expected_language = clamp_language(
@@ -25645,7 +25707,7 @@ async def run_bot(
                 position, note = guidance
                 request_messages.insert(position, {"role": "system", "content": note})
         if not extensions.worker_policies() and not route_unavailable:
-            await _introduce_person(frame)
+            await _introduce_person(frame, chat_route)
             return None
         try:
             dispatch = await _resolve_voice_reply_dispatch(frame)
@@ -25657,8 +25719,6 @@ async def run_bot(
                 return QualifiedReply(reply_fallback(reply_language.language)), None
 
             return _GuardedVoiceReply(denied, fallback)
-        if dispatch is None:
-            await _introduce_person(frame)
 
         can_stream_reply = (
             reply_streams_for(streaming_mode, _reply_capture_mode_of(frame))
@@ -25667,7 +25727,8 @@ async def run_bot(
         )
 
         def messages(
-            effective: ReplyDispatch | None, *, about_person: str = "", continuation_prefix: str | None = None,
+            effective: ReplyDispatch | None, route: LLMRoute | None, *,
+            about_person: str = "", continuation_prefix: str | None = None,
         ) -> list[Message]:
             prompt = (
                 build_system_prompt(
@@ -25675,24 +25736,26 @@ async def run_bot(
                     crisis_country=effective.context.country, override=effective.override,
                 ) if effective else None
             )
-            if prompt is not None and about_person:
-                prompt += "\n\n" + about_person
             history = [
                 {"role": message["role"], "content": content}
                 for message in frame.context.get_messages()
                 if isinstance(message, dict) and isinstance(content := message.get("content"), str)
             ]
             prefix = continuation_prefix or (effective.context.continuation_prefix if effective else None)
-            if prefix and prompt is not None:
-                prompt += "\n\n" + continuation_prompt_note(prefix, language=expected_language)
-            return [{"role": "system", "content": prompt}, *history[1:]] if prompt is not None else history
+            if prompt is None:
+                return history
+            return _guarded_reply_messages(
+                prompt, history, about_person=about_person,
+                continuation_note=continuation_prompt_note(prefix, language=expected_language) if prefix else "",
+                separate_system_notes=_uses_anthropic(route),
+            )
 
         async def complete_guarded(
             effective: ReplyDispatch | None, deadline: float,
         ) -> str:
             route = await resolve_chat_route(policy_account_id)
             about_person = await _about_person(frame, effective) if effective else ""
-            asked = messages(effective, about_person=about_person)
+            asked = messages(effective, route, about_person=about_person)
             search = (
                 await _memory_search(_newest_user_text(asked))
                 if (effective is None or effective.override.allow_memory_search)
@@ -25702,7 +25765,7 @@ async def run_bot(
                 return await ask_until_it_answers(
                     lambda: _dispatch_with_voice_memory_guard(
                         frame,
-                        lambda: complete_policy_reply(lambda: messages(effective, about_person=about_person), route),
+                        lambda: complete_policy_reply(lambda: messages(effective, route, about_person=about_person), route),
                     ),
                     failed=foreground_reply_finalizer.wait_for_first_word_again,
                 )
@@ -25715,7 +25778,7 @@ async def run_bot(
             about_person = await _about_person(frame, effective) if effective else ""
 
             async def open_and_pull_first() -> tuple[AsyncGenerator[str, None], str | None]:
-                built = messages(effective, about_person=about_person, continuation_prefix=continuation_prefix)
+                built = messages(effective, route, about_person=about_person, continuation_prefix=continuation_prefix)
                 stream = stream_policy_reply(lambda: built, route)
                 try:
                     return stream, await anext(stream, None)
@@ -25735,6 +25798,7 @@ async def run_bot(
                             yield delta
 
         if dispatch is None:
+            resolved = chat_route
             try:
                 resolved = await resolve_chat_route(policy_account_id)
                 active_chat = cast(LLMRoute | None, getattr(llm, "active_route", chat_route))
@@ -25755,6 +25819,7 @@ async def run_bot(
                         await cast(Callable[[LLMRoute], Awaitable[None]], switch_fn)(resolved)
             except InferenceRouteUnavailable:
                 streaming = False
+            await _introduce_person(frame, resolved)
             if streaming:
                 return None
 
