@@ -84,7 +84,9 @@ class Client:
     async def frame(self, slot: int, first_sample: int, pcm: bytes) -> None:
         await self.ws.send(encode_binary(BinaryFrame(slot, first_sample, pcm)))
 
-    async def begin(self, turn_id: str, session_id: str, slot: int = 0, live: bool = True) -> Message:
+    async def begin(
+        self, turn_id: str, session_id: str, slot: int = 0, live: bool = True, **meta: JsonValue
+    ) -> Message:
         await self.send(
             {
                 "type": "turn_begin",
@@ -94,6 +96,7 @@ class Client:
                 "rate": 16000,
                 "live": live,
                 "capture": CAPTURE,
+                **meta,
             }
         )
         return await self.expect("turn_progress", turn_id)

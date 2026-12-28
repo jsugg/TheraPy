@@ -53,6 +53,7 @@ from therapy.inference_routing import (
     require_route_current,
 )
 from therapy.llm_compat import rejects_reasoning_effort
+from therapy.observability.context import active_reply_timing
 from therapy.observability.telemetry import outbound_tls_context
 
 
@@ -440,6 +441,33 @@ class _NullCookieJar(CookieJar):
         return None
 
 
+async def trace_reply_request(request: httpx.Request) -> None:
+    record = active_reply_timing.get()
+    if record is None:
+        return
+    existing = request.extensions.get("trace")
+    if getattr(existing, "_reply_traced", False):
+        return
+    reused = True
+
+    async def trace(name: str, info: object) -> None:
+        nonlocal reused
+        if callable(existing):
+            await cast("Callable[[str, object], Awaitable[None]]", existing)(name, info)
+        if name in ("connection.connect_tcp.started", "connection.connect_unix_socket.started"):
+            reused = False
+        elif name.endswith(".failed"):
+            reused = True
+        elif name.endswith(".send_request_body.complete"):
+            record("llm_request_sent", None)
+        elif name.endswith(".receive_response_headers.complete"):
+            record("llm_headers", reused)
+            reused = True
+
+    trace._reply_traced = True  # type: ignore[attr-defined]
+    request.extensions["trace"] = trace
+
+
 def _new_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(
         timeout=60,
@@ -447,6 +475,7 @@ def _new_client() -> httpx.AsyncClient:
         cookies=_NullCookieJar(),
         trust_env=False,
         follow_redirects=False,
+        event_hooks={"request": [trace_reply_request]},
     )
 
 

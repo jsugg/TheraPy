@@ -155,17 +155,21 @@ def test_extension_contract_defaults_are_fail_closed() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("legacy", [False, True])
 def test_resolve_reply_dispatch_forces_qualification_and_whole_when_hooks_disagree(
     monkeypatch: pytest.MonkeyPatch,
+    legacy: bool,
 ) -> None:
     async def second_qualifier(_draft: ReplyDraft) -> bool:
         return True
 
     primary = WorkerPolicy(
         reply_policy=lambda _ctx: ReplyPolicyOverride(
-            requires_draft_qualification=False,
-            allow_speculative_tts=True,
-            egress_gate_mode="prefix_g2",
+            requires_draft_qualification=not legacy,
+            allow_speculative_tts=legacy,
+            allow_s1_speculative_tts=True,
+            allow_s2_speculative_tts=True,
+            egress_gate_mode="prefix_g2" if legacy else "whole",
         ),
     )
     unoverridden = WorkerPolicy(qualify_reply=second_qualifier)
@@ -175,11 +179,15 @@ def test_resolve_reply_dispatch_forces_qualification_and_whole_when_hooks_disagr
     assert dispatch is not None
     assert dispatch.override.requires_draft_qualification is True
     assert dispatch.override.allow_speculative_tts is False
+    assert dispatch.override.allow_s1_speculative_tts is False
+    assert dispatch.override.allow_s2_speculative_tts is False
     assert dispatch.override.egress_gate_mode == "whole"
 
 
+@pytest.mark.parametrize("legacy", [False, True])
 def test_resolve_reply_dispatch_disables_speculation_and_prefix_g2_on_direct_reply(
     monkeypatch: pytest.MonkeyPatch,
+    legacy: bool,
 ) -> None:
     async def qualify(_draft: ReplyDraft) -> bool:
         return True
@@ -187,8 +195,10 @@ def test_resolve_reply_dispatch_disables_speculation_and_prefix_g2_on_direct_rep
     policy = WorkerPolicy(
         reply_policy=lambda _ctx: ReplyPolicyOverride(
             direct_reply="Deterministic response.",
-            allow_speculative_tts=True,
-            egress_gate_mode="prefix_g2",
+            allow_speculative_tts=legacy,
+            allow_s1_speculative_tts=True,
+            allow_s2_speculative_tts=True,
+            egress_gate_mode="prefix_g2" if legacy else "whole",
         ),
         qualify_reply=qualify,
         qualify_reply_prefix=qualify,
@@ -199,6 +209,8 @@ def test_resolve_reply_dispatch_disables_speculation_and_prefix_g2_on_direct_rep
     assert dispatch is not None
     assert dispatch.override.direct_reply == "Deterministic response."
     assert dispatch.override.allow_speculative_tts is False
+    assert dispatch.override.allow_s1_speculative_tts is False
+    assert dispatch.override.allow_s2_speculative_tts is False
     assert dispatch.override.egress_gate_mode == "whole"
 
 
@@ -1903,13 +1915,18 @@ def test_direct_reply_rejection_preserves_safety_action_on_fallback() -> None:
     assert asyncio.run(run()) == ("Safety fallback.", True)
 
 
+@pytest.mark.parametrize("legacy", [False, True])
 def test_resolve_reply_dispatch_safety_action_and_missing_prefix_verifier_force_whole(
     monkeypatch: pytest.MonkeyPatch,
+    legacy: bool,
 ) -> None:
     safety_policy = WorkerPolicy(
         reply_policy=lambda _ctx: ReplyPolicyOverride(
-            egress_gate_mode="prefix_g2",
+            egress_gate_mode="prefix_g2" if legacy else "whole",
             safety_action=True,
+            allow_speculative_tts=legacy,
+            allow_s1_speculative_tts=True,
+            allow_s2_speculative_tts=True,
         ),
         qualify_reply=lambda _d: asyncio.sleep(0, result=True),
         qualify_reply_prefix=lambda _d: True,
@@ -1918,6 +1935,9 @@ def test_resolve_reply_dispatch_safety_action_and_missing_prefix_verifier_force_
     safety_dispatch = resolve_reply_dispatch(_context())
     assert safety_dispatch is not None
     assert safety_dispatch.override.egress_gate_mode == "whole"
+    assert safety_dispatch.override.allow_speculative_tts is False
+    assert safety_dispatch.override.allow_s1_speculative_tts is False
+    assert safety_dispatch.override.allow_s2_speculative_tts is False
 
     no_prefix_policy = WorkerPolicy(
         reply_policy=lambda _ctx: ReplyPolicyOverride(

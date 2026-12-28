@@ -44,6 +44,7 @@ from therapy.extensions import (
     ReplyQualification,
     TTSUsageDisposition,
 )
+from therapy.observability.context import reply_milestone, reply_timing_scope
 
 MAX_SPECULATIVE_CHARS = 350
 _PREFIX_CHECK_STRIDE_CHARS = 80
@@ -792,9 +793,17 @@ class EgressHoldbackGate:
     ) -> None:
         await self._notify_dispositions_safe((binding,), disposition)
 
-    def _can_speculate(self, dispatch: ReplyDispatch) -> bool:
+    def _can_speculate(self, dispatch: ReplyDispatch, *, stage: Literal["s1", "s2"]) -> bool:
+        override = dispatch.override
+        allowed = (
+            override.effective_s1_speculative_tts
+            if stage == "s1"
+            else override.effective_s2_speculative_tts
+        )
         return (
-            dispatch.override.allow_speculative_tts
+            allowed
+            and not override.safety_action
+            and not self._turn_safety_action
             and self._tts_is_zdr_or_local
             and self._synthesize_speculative is not None
         )
@@ -837,10 +846,11 @@ class EgressHoldbackGate:
         dispatch: ReplyDispatch,
         segment_text: str,
         *,
+        stage: Literal["s1", "s2"],
         previous_text: str | None,
         attempt_token: str,
     ) -> _SpeculativeSlot | None:
-        if not self._can_speculate(dispatch):
+        if not self._can_speculate(dispatch, stage=stage):
             return None
         if not segment_text or len(segment_text) > self._max_speculative_chars:
             return None
@@ -871,7 +881,10 @@ class EgressHoldbackGate:
         )
 
         async def _run_synth() -> bytes | None:
-            return await synth(request)
+            pcm = await synth(request)
+            if previous_text is None and pcm:
+                reply_milestone("spec_tts_done")
+            return pcm
 
         task: asyncio.Task[bytes | None] = asyncio.create_task(_run_synth())
         slot = _SpeculativeSlot(
@@ -964,7 +977,8 @@ class EgressHoldbackGate:
                 await self._discard_slot_on_cancel(slot)
             raise
 
-    def _effective_mode(self, dispatch: ReplyDispatch) -> Literal["whole", "prefix_g2"]:
+    @staticmethod
+    def effective_mode(dispatch: ReplyDispatch) -> Literal["whole", "prefix_g2"]:
         if dispatch.override.direct_reply is not None:
             return "whole"
         if dispatch.override.safety_action:
@@ -1689,9 +1703,11 @@ class EgressHoldbackGate:
                                     aborted_by_prefix = True
                                     break
                                 s1_text = candidate_s1
+                                reply_milestone("s1_boundary_cut")
                                 spec_slot = await self._start_speculative(
                                     dispatch,
                                     s1_text,
+                                    stage="s1",
                                     previous_text=None,
                                     attempt_token=attempt_token,
                                 )
@@ -1822,7 +1838,10 @@ class EgressHoldbackGate:
         if self._confirm_release is None:
             return True
         result = self._confirm_release(text, index)
-        return await result if inspect.isawaitable(result) else result
+        confirmed = await result if inspect.isawaitable(result) else result
+        if not index:
+            reply_milestone("confirm_release_done")
+        return confirmed
 
     async def _invoke_rollback_release(self, index: int) -> None:
         if self._rollback_release is not None:
@@ -2029,6 +2048,7 @@ class EgressHoldbackGate:
                         s1_lexical_abort = True
                         break
                     s1_text = candidate_s1
+                    reply_milestone("s1_boundary_cut")
                     if remainder:
                         tail_chunks.append(remainder)
                     break
@@ -2084,8 +2104,10 @@ class EgressHoldbackGate:
                         async for event in retry_iter:
                             yield event
                     return
+                reply_milestone("hold_whole_eof")
                 s1_slot = await self._start_speculative(
-                    dispatch, full_eof_text, previous_text=None, attempt_token=attempt_token,
+                    dispatch, full_eof_text, stage="s1", previous_text=None,
+                    attempt_token=attempt_token,
                 )
                 eof_outcome = _FinalizeOutcome()
                 async with contextlib.aclosing(
@@ -2116,13 +2138,14 @@ class EgressHoldbackGate:
 
             # Launch prefix qualification and speculative TTS(S1) IN PARALLEL!
             s1_slot = await self._start_speculative(
-                dispatch, s1_text, previous_text=None, attempt_token=attempt_token,
+                dispatch, s1_text, stage="s1", previous_text=None, attempt_token=attempt_token,
             )
             if self._latch_qualification_requirement(dispatch):
                 prefix_qual_task = asyncio.create_task(
                     qualify_reply_prefix(dispatch, s1_text, attempt_token, 1)
                 )
                 s1_result = await prefix_qual_task
+                reply_milestone("prefix_qual_done")
                 prefix_qual_task = None
                 if not s1_result.approved:
                     self._turn_requires_qualification = True
@@ -2415,7 +2438,9 @@ class EgressHoldbackGate:
                     tail_lexical_abort = True
                     return
                 if s2_text is None:
-                    split = tail_acc.pop_first_sentence()
+                    # A short tail cannot delay the opening that was already released.
+                    with reply_timing_scope(None):
+                        split = tail_acc.pop_first_sentence()
                     if split is not None:
                         candidate_s2, _rest = split
                         if abort_draft_prefix(dispatch, combined_now):
@@ -2436,6 +2461,7 @@ class EgressHoldbackGate:
                         s2_slot = await self._start_speculative(
                             dispatch,
                             s2_text,
+                            stage="s2",
                             previous_text=s1_text,
                             attempt_token=attempt_token,
                         )
@@ -3085,7 +3111,7 @@ class EgressHoldbackGate:
     ) -> str:
         close_deadline = self._deadline if deadline is None else deadline
         continuation_prefix = tail_dispatch.context.continuation_prefix
-        with reply_dispatch_scope(tail_dispatch):
+        with reply_dispatch_scope(tail_dispatch), reply_timing_scope(None):
             if self._generate_tail is not None:
                 if _callable_accepts_continuation(self._generate_tail):
                     raw = cast(
@@ -3130,7 +3156,7 @@ class EgressHoldbackGate:
         released_text = ""
         final_segment_emitted = False
         loop = asyncio.get_running_loop()
-        mode = self._effective_mode(dispatch)
+        mode = self.effective_mode(dispatch)
         if mode == "prefix_g2":
             iterator = self._run_prefix_g2(dispatch, safety_action=safety_action)
         else:
