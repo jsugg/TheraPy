@@ -85,6 +85,9 @@ _TAIL_BYTES: Final = 3 * RATE * 2
 _QUIET_S: Final = 2.0
 #: A failed session is not waited on to close.
 _CLOSE_TIMEOUT_S: Final = 1.0
+_MAX_DETACHED_CLOSES = 32
+_DETACHED_CLOSE_TIMEOUT_S = 2.0
+_DETACHED_CLOSES: dict[asyncio.AbstractEventLoop, set[asyncio.Task[None]]] = {}
 
 _DEFAULT_KEY_FILE: Final = "/run/secrets/elevenlabs-api-key"
 #: Server messages that end a session (ElevenLabs realtime event reference).
@@ -245,6 +248,38 @@ def _websockets_connect(url: str, headers: dict[str, str]) -> AbstractAsyncConte
         url, additional_headers=headers, open_timeout=None, close_timeout=_CLOSE_TIMEOUT_S,
         max_size=2**20, proxy=None,
     )
+
+
+async def _detach_socket_close(ws_cm: AsyncExitStack) -> None:
+    async def close() -> None:
+        # A failed handshake cannot invalidate a completed transcript.
+        with suppress(Exception):
+            async with asyncio.timeout(_DETACHED_CLOSE_TIMEOUT_S):
+                await ws_cm.aclose()
+
+    loop = asyncio.get_running_loop()
+    pending = _DETACHED_CLOSES.setdefault(loop, set())
+    if len(pending) >= _MAX_DETACHED_CLOSES:
+        await close()
+        return
+
+    def finished(task: asyncio.Task[None]) -> None:
+        pending.discard(task)
+        if not pending:
+            del _DETACHED_CLOSES[loop]
+
+    task = loop.create_task(close())
+    pending.add(task)
+    task.add_done_callback(finished)
+
+
+async def drain_detached_closes(timeout: float = 2.0) -> None:
+    if tasks := _DETACHED_CLOSES.get(asyncio.get_running_loop()):
+        _, pending = await asyncio.wait(tasks, timeout=timeout)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
 
 def _failure(exc: BaseException) -> ScribeError:
@@ -417,8 +452,10 @@ class ScribeSession:
 
     async def close(self) -> None:
         self._reader.cancel()
-        with suppress(asyncio.CancelledError):
-            await self._reader
+        # Consume the reader's cancellation but propagate cancellation of the caller.
+        await asyncio.gather(self._reader, return_exceptions=True)
+        if not self._reader.cancelled():
+            self._reader.result()
 
     async def send(self, pcm: bytes, *, commit: bool = False) -> None:
         self._raise_failure()
@@ -599,9 +636,11 @@ class ScribeSTT:
     async def session(
         self, language: str | None = None, *,
         authorize_send: Callable[[bool], Awaitable[None]] | None = None,
+        detach_close: bool = False,
     ) -> AsyncGenerator[ScribeSession]:
         """A started session; raises `ScribeError` (and rests Scribe) on any failure."""
         failure: ScribeError | None = None
+        socket_close: AsyncExitStack | None = None
         try:
             async with AsyncExitStack() as stack:
                 async with asyncio.timeout(self._connect_timeout_s):
@@ -615,8 +654,12 @@ class ScribeSTT:
                     socket, self._result_timeout_s, language=_language_code(language) if language else None,
                     authorize_send=authorize_send,
                 )
-                stack.push_async_callback(session.close)
-                yield session
+                try:
+                    yield session
+                finally:
+                    await session.close()
+                if detach_close:
+                    socket_close = stack.pop_all()
         except InferenceRouteUnavailable:
             raise
         except Exception as exc:  # noqa: BLE001 - every failure falls back
@@ -629,6 +672,8 @@ class ScribeSTT:
             ):
                 self.trip()
             raise failure from None
+        if socket_close is not None:
+            await _detach_socket_close(socket_close)
 
     async def transcribe(
         self,
@@ -675,6 +720,7 @@ class ScribeSTT:
         try:
             async with self.session(
                 language, authorize_send=authorize if authorize_send is not None else None,
+                detach_close=True,
             ) as session:
                 opened = self._clock()
                 try:
