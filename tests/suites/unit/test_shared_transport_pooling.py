@@ -469,3 +469,46 @@ def test_midstream_speech_revocation_retires_shared_transport(
             assert [n for n, _ in requests] == [1, 1, 2]
 
     asyncio.run(run())
+
+
+def test_cancellation_during_speech_eviction_does_not_leak_transport_ref(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling a stream while begin_stream awaits LRU eviction never leaks a transport ref."""
+    monkeypatch.setattr(providers, "_MAX_SHARED_TRANSPORTS", 1)
+
+    async def run() -> None:
+        async with _elevenlabs_server(_OK, _OK) as (first, _requests):
+            assert await _speak(first) == _AUDIO
+            assert first._slot is not None
+            assert first._slot.shared is not None
+            evicted = first._slot.shared
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            real_retire = evicted.retire
+
+            async def slow_retire() -> None:
+                entered.set()
+                await release.wait()
+                await real_retire()
+
+            monkeypatch.setattr(evicted, "retire", slow_retire)
+            second = providers.ElevenLabsProvider("second-key", base_url=first._base_url)
+            try:
+                task = asyncio.create_task(_speak(second))
+                await entered.wait()
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert second._slot is not None
+                assert second._slot.shared is not None
+                shared2 = second._slot.shared
+                assert shared2.uses == 1  # Wrapper only, zero leaked stream ref.
+                await providers.close_elevenlabs_transports()
+                await second.aclose()
+                assert shared2.uses == 0
+            finally:
+                release.set()
+                await second.aclose()
+
+    asyncio.run(run())

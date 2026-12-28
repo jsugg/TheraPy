@@ -21,6 +21,7 @@ import asyncio
 import math
 import os
 import re
+import threading
 import time
 import unicodedata
 from collections import OrderedDict
@@ -32,7 +33,7 @@ from collections.abc import (
     Iterable,
     Mapping,
 )
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import AsyncExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from http.cookiejar import CookieJar
@@ -851,6 +852,7 @@ class _ElevenLabsHTTPTransport(httpx.AsyncHTTPTransport):
 
 type _TransportKey = tuple[tuple[str, str, int | None], str, str]
 _MAX_SHARED_TRANSPORTS = 16
+_shared_transports_lock = threading.Lock()
 _shared_transports: WeakKeyDictionary[
     asyncio.AbstractEventLoop, OrderedDict[_TransportKey, _SharedTransport]
 ] = WeakKeyDictionary()
@@ -883,43 +885,58 @@ class _SharedTransport(_ElevenLabsHTTPTransport):
         self.owner = ref(asyncio.get_running_loop())
         self.uses = 0
         self.retired = False
+        self._closed = False
 
     @classmethod
     def acquire(cls, key: _TransportKey) -> _SharedTransport:
-        pool = _shared_transports.setdefault(asyncio.get_running_loop(), OrderedDict())
-        entry = pool.get(key)
-        if entry is None:
-            entry = pool[key] = cls(key)
-        entry.uses += 1
-        return entry
+        loop = asyncio.get_running_loop()
+        with _shared_transports_lock:
+            pool = _shared_transports.setdefault(loop, OrderedDict())
+            entry = pool.get(key)
+            if entry is None:
+                entry = pool[key] = cls(key)
+            entry.uses += 1
+            return entry
 
     def is_current(self) -> bool:
-        pool = _shared_transports.get(asyncio.get_running_loop())
-        return pool is not None and pool.get(self.key) is self
+        loop = asyncio.get_running_loop()
+        with _shared_transports_lock:
+            pool = _shared_transports.get(loop)
+            return pool is not None and pool.get(self.key) is self
 
     async def begin_stream(self) -> None:
+        loop = asyncio.get_running_loop()
+        evicted: _SharedTransport | None = None
+        with _shared_transports_lock:
+            pool = _shared_transports.get(loop)
+            if pool is not None and pool.get(self.key) is self:
+                pool.move_to_end(self.key)
+                if len(pool) > _MAX_SHARED_TRANSPORTS:
+                    _, evicted = pool.popitem(last=False)
+                    evicted.retired = True
+        if evicted is not None:
+            await evicted.retire()
+        # Increment after the last await so cancellation mid-eviction never leaks a ref.
         self.uses += 1
-        pool = _shared_transports.get(asyncio.get_running_loop())
-        if pool is not None and pool.get(self.key) is self:
-            pool.move_to_end(self.key)
-            if len(pool) > _MAX_SHARED_TRANSPORTS:
-                _, evicted = pool.popitem(last=False)
-                await evicted.retire()
 
     async def retire(self) -> None:
-        if self.retired:
-            return
         self.retired = True
-        pool = _shared_transports.get(asyncio.get_running_loop())
-        if pool is not None and pool.get(self.key) is self:
-            del pool[self.key]
-        if not self.uses:
+        loop = asyncio.get_running_loop()
+        with _shared_transports_lock:
+            pool = _shared_transports.get(loop)
+            if pool is not None and pool.get(self.key) is self:
+                del pool[self.key]
+        if not self.uses and not self._closed:
+            self._closed = True
             await super().aclose()
 
     @classmethod
     async def retire_key(cls, key: _TransportKey) -> None:
-        pool = _shared_transports.get(asyncio.get_running_loop())
-        if pool is not None and (entry := pool.get(key)) is not None:
+        loop = asyncio.get_running_loop()
+        with _shared_transports_lock:
+            pool = _shared_transports.get(loop)
+            entry = None if pool is None else pool.get(key)
+        if entry is not None:
             await entry.retire()
 
     def retire_from_sync(self) -> None:
@@ -929,27 +946,34 @@ class _SharedTransport(_ElevenLabsHTTPTransport):
 
     @classmethod
     def retire_key_from_sync(cls, key: _TransportKey) -> None:
-        for loop, pool in list(_shared_transports.items()):
-            entry = pool.get(key)
-            if entry is None:
-                continue
-            if loop.is_running():
+        to_retire: list[tuple[asyncio.AbstractEventLoop, _SharedTransport]] = []
+        with _shared_transports_lock:
+            for loop, pool in tuple(_shared_transports.items()):
+                entry = pool.get(key)
+                if entry is None:
+                    continue
+                if loop.is_running():
+                    to_retire.append((loop, entry))
+                else:
+                    entry.retired = True
+                    pool.pop(key, None)
+        for loop, entry in to_retire:
+            with suppress(RuntimeError):
                 asyncio.run_coroutine_threadsafe(entry.retire(), loop)
-            else:
-                entry.retired = True
-                pool.pop(key, None)
 
     async def aclose(self) -> None:
         self.uses -= 1
-        if self.retired and not self.uses:
+        if self.retired and not self.uses and not self._closed:
+            self._closed = True
             await super().aclose()
 
 
 async def close_elevenlabs_transports() -> None:
-    pool = _shared_transports.pop(asyncio.get_running_loop(), None)
-    if pool is None:
-        return
-    for entry in pool.values():
+    loop = asyncio.get_running_loop()
+    with _shared_transports_lock:
+        pool = _shared_transports.pop(loop, None)
+        entries = () if pool is None else tuple(pool.values())
+    for entry in entries:
         await entry.retire()
 
 
