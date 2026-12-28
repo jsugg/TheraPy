@@ -268,3 +268,204 @@ def test_worker_shutdown_closes_both_pools(monkeypatch: pytest.MonkeyPatch) -> N
     asyncio.run(worker._serve_until_terminated(service, 1))
     close_llm.assert_awaited_once()
     close_tts.assert_awaited_once()
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["post", "stream"])
+def test_llm_pool_never_replays_set_cookie_across_accounts(
+    monkeypatch: pytest.MonkeyPatch, streaming: bool,
+) -> None:
+    """Shared LLM clients discard Set-Cookie so one account's upstream session never leaks."""
+    def allow(*_args: object) -> None:
+        return None
+
+    monkeypatch.setattr(llm, "require_credential", allow)
+    monkeypatch.setattr(llm, "require_route_current", allow)
+    seen_headers: list[bytes] = []
+    seen_conns: list[int] = []
+    handlers: set[asyncio.Task[None]] = set()
+    connections = 0
+    reply = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Type: application/json\r\n"
+        b"Set-Cookie: upstream_session=acct-a-secret; Path=/\r\n"
+        b"Content-Length: 2\r\n\r\n{}"
+    )
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal connections
+        connections += 1
+        conn = connections
+        try:
+            while await reader.readline():
+                headers = await reader.readuntil(b"\r\n\r\n")
+                seen_headers.append(headers.lower())
+                length = next(
+                    int(line.split(b":", 1)[1])
+                    for line in headers.splitlines()
+                    if line.lower().startswith(b"content-length:")
+                )
+                await reader.readexactly(length)
+                seen_conns.append(conn)
+                writer.write(reply)
+                await writer.drain()
+        except (ConnectionResetError, BrokenPipeError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
+
+    async def run() -> None:
+        await llm.close_llm_clients()
+        async with await asyncio.start_server(
+            lambda r, w: handlers.add(asyncio.create_task(serve(r, w))), "127.0.0.1", 0,
+        ) as server:
+            port = server.sockets[0].getsockname()[1]
+            endpoint = f"http://127.0.0.1:{port}/v1/messages"
+            req_headers = {"x-api-key": "shared-env-key"}
+            try:
+                for _ in range(2):
+                    if streaming:
+                        async with llm.open_completion_stream(
+                            endpoint, {"messages": []}, req_headers, route=None,
+                        ) as resp:
+                            assert await resp.aread() == b"{}"
+                    else:
+                        resp = await llm.post_completion(
+                            endpoint, {"messages": []}, req_headers, route=None,
+                        )
+                        assert resp.content == b"{}"
+            finally:
+                await llm.close_llm_clients()
+                await asyncio.gather(*handlers)
+
+    asyncio.run(run())
+    assert seen_conns == [1, 1]
+    assert len(seen_headers) == 2
+    assert b"cookie:" not in seen_headers[1]
+    assert b"acct-a-secret" not in seen_headers[1]
+
+
+def test_speech_rebind_does_not_close_client_held_by_suspended_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rebinding a provider's retired transport never closes a wrapper held by an in-flight stream."""
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+    calls = 0
+
+    def slow_first_credential(*_args: object) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            assert release.wait(5.0)
+
+    monkeypatch.setattr(providers, "require_credential", slow_first_credential)
+
+    async def run() -> None:
+        async with _elevenlabs_server(_OK, _OK) as (provider, requests):
+            # Stream 1 acquires the initial wrapper and parks inside default require_credential.
+            task1 = asyncio.create_task(_speak_default(provider))
+            assert await asyncio.to_thread(entered.wait, 5.0)
+            # Another caller retires the shared transport while stream 1 is still parked.
+            await providers.close_elevenlabs_transports()
+            # Stream 2 on the same provider rebinds to a fresh shared transport and wrapper.
+            assert await _speak_default(provider) == _AUDIO
+            # Stream 1 now resumes and must NOT fail with RuntimeError("client has been closed").
+            release.set()
+            assert await task1 == _AUDIO
+            assert len(requests) == 2
+
+    async def _speak_default(p: providers.ElevenLabsProvider) -> bytes:
+        return b"".join([
+            chunk async for chunk in p.synthesize_stream("hi", voice="voice", language="en")
+        ])
+
+    asyncio.run(run())
+
+
+def test_sync_speech_failure_on_fresh_provider_retires_pool_warmed_by_another() -> None:
+    """A fresh sync-only provider hitting 401/403/503 retires a pool warmed by another instance."""
+    async def run() -> None:
+        async with _elevenlabs_server(_OK, _OK) as (warm, requests):
+            assert await _speak(warm) == _AUDIO
+            fresh_sync = providers.ElevenLabsProvider(
+                _KEY,
+                base_url=warm._base_url,
+                sync_transport=httpx.MockTransport(lambda _: httpx.Response(401)),
+            )
+            assert fresh_sync._slot is None
+            with pytest.raises(providers.SpeechProviderError, match="HTTP 401"):
+                await asyncio.to_thread(fresh_sync.synthesize, "test", voice="voice", language="en")
+            # Yield briefly so run_coroutine_threadsafe retirement settles on this loop.
+            await asyncio.sleep(0.02)
+            assert await _speak(warm) == _AUDIO
+            assert [n for n, _ in requests] == [1, 2]
+
+    asyncio.run(run())
+
+
+def test_midstream_speech_revocation_retires_shared_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mid-stream revocation inside the pipeline retires the shared speech transport before exit."""
+    from typing import Any
+
+    from therapy import inference_routing
+    from therapy.extensions import InferenceRouteUnavailable, TTSRoute
+
+    checks = 0
+
+    def allow(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    def check_route(*_args: object, **_kwargs: object) -> None:
+        nonlocal checks
+        checks += 1
+        if checks >= 2:
+            raise InferenceRouteUnavailable("route_revoked")
+
+    def no_alternate(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(inference_routing, "require_credential", allow)
+    monkeypatch.setattr(inference_routing, "require_speech_admission", allow)
+    monkeypatch.setattr(inference_routing, "require_route_current", check_route)
+    monkeypatch.setattr(inference_routing, "alternate_tts_route", no_alternate)
+
+    async def run() -> None:
+        async with _elevenlabs_server(_OK, _OK, _OK) as (provider, requests):
+            assert await _speak(provider) == _AUDIO
+            route = TTSRoute("elevenlabs", _KEY, model=provider.model, route_stamp="stamp-1")
+            def not_aborted(_cid: str, _abort: object) -> bool:
+                return False
+
+            fake_service: Any = SimpleNamespace(
+                _speech_account="acct-1",
+                _persona=None,
+                _speech_context_is_aborted=not_aborted,
+            )
+
+            async def drain() -> None:
+                async with aclosing(
+                    pipeline._SharedVoiceKokoroTTSService._elevenlabs_chunk(
+                        fake_service, provider, route,
+                        text="second", language="en", speed=1.0,
+                        previous_text=None, next_text=None,
+                        context_id="ctx-1", abort=asyncio.Event(),
+                    )
+                ) as pcm_stream:
+                    async for _ in pcm_stream:
+                        pass
+
+            with pytest.raises(InferenceRouteUnavailable):
+                await drain()
+            assert await _speak(provider) == _AUDIO
+            assert [n for n, _ in requests] == [1, 1, 2]
+
+    asyncio.run(run())

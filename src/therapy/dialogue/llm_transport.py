@@ -28,6 +28,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from http.cookiejar import CookieJar
 from typing import TYPE_CHECKING, cast
 
 import httpcore
@@ -429,10 +430,21 @@ async def _shielded_stream(
         yield response
 
 
+class _NullCookieJar(CookieJar):
+    """Discard response Set-Cookie headers so pooled clients stay stateless across accounts."""
+
+    def extract_cookies(self, response: object, request: object) -> None:
+        return None
+
+    def add_cookie_header(self, request: object) -> None:
+        return None
+
+
 def _new_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(
         timeout=60,
         transport=_LLMHTTPTransport(),
+        cookies=_NullCookieJar(),
         trust_env=False,
         follow_redirects=False,
     )

@@ -34,6 +34,8 @@ from collections.abc import (
 )
 from contextlib import AsyncExitStack, contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
+from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, Protocol, cast
 from weakref import WeakKeyDictionary, ref
@@ -854,6 +856,24 @@ _shared_transports: WeakKeyDictionary[
 ] = WeakKeyDictionary()
 
 
+class _NullCookieJar(CookieJar):
+    """Discard response Set-Cookie headers so pooled transports stay stateless across accounts."""
+
+    def extract_cookies(self, response: object, request: object) -> None:
+        return None
+
+    def add_cookie_header(self, request: object) -> None:
+        return None
+
+
+@dataclass(slots=True)
+class _StreamClientSlot:
+    http: httpx.AsyncClient
+    shared: _SharedTransport | None
+    uses: int = 0
+    retired: bool = False
+
+
 class _SharedTransport(_ElevenLabsHTTPTransport):
     """Each client wrapper and each in-flight stream holds one reference."""
 
@@ -879,11 +899,12 @@ class _SharedTransport(_ElevenLabsHTTPTransport):
 
     async def begin_stream(self) -> None:
         self.uses += 1
-        pool = _shared_transports[asyncio.get_running_loop()]
-        pool.move_to_end(self.key)
-        if len(pool) > _MAX_SHARED_TRANSPORTS:
-            _, evicted = pool.popitem(last=False)
-            await evicted.retire()
+        pool = _shared_transports.get(asyncio.get_running_loop())
+        if pool is not None and pool.get(self.key) is self:
+            pool.move_to_end(self.key)
+            if len(pool) > _MAX_SHARED_TRANSPORTS:
+                _, evicted = pool.popitem(last=False)
+                await evicted.retire()
 
     async def retire(self) -> None:
         if self.retired:
@@ -895,10 +916,28 @@ class _SharedTransport(_ElevenLabsHTTPTransport):
         if not self.uses:
             await super().aclose()
 
+    @classmethod
+    async def retire_key(cls, key: _TransportKey) -> None:
+        pool = _shared_transports.get(asyncio.get_running_loop())
+        if pool is not None and (entry := pool.get(key)) is not None:
+            await entry.retire()
+
     def retire_from_sync(self) -> None:
         loop = self.owner()
         if loop is not None and loop.is_running():
             asyncio.run_coroutine_threadsafe(self.retire(), loop)
+
+    @classmethod
+    def retire_key_from_sync(cls, key: _TransportKey) -> None:
+        for loop, pool in list(_shared_transports.items()):
+            entry = pool.get(key)
+            if entry is None:
+                continue
+            if loop.is_running():
+                asyncio.run_coroutine_threadsafe(entry.retire(), loop)
+            else:
+                entry.retired = True
+                pool.pop(key, None)
 
     async def aclose(self) -> None:
         self.uses -= 1
@@ -937,8 +976,7 @@ class ElevenLabsProvider:
         self._base_url = base_url
         self._transport = transport
         self._sync_transport = sync_transport
-        self._client: httpx.AsyncClient | None = None
-        self._shared: _SharedTransport | None = None
+        self._slot: _StreamClientSlot | None = None
         self._resting_until = 0.0
         self._credential_ref = credential_ref
         self._credential_generation = credential_generation
@@ -1022,29 +1060,56 @@ class ElevenLabsProvider:
             return _tls()
         return True
 
+    @property
+    def _client(self) -> httpx.AsyncClient | None:
+        return None if self._slot is None else self._slot.http
+
+    def _transport_key(self) -> _TransportKey:
+        return (
+            origin(self._base_url),
+            self._credential_ref or "",
+            self._credential_generation or pool_key_hmac(self._api_key),
+        )
+
     def _new_stream_client(self, transport: httpx.AsyncBaseTransport) -> httpx.AsyncClient:
         return httpx.AsyncClient(
             base_url=self._base_url,
             timeout=_ELEVENLABS_TIMEOUT,
             transport=transport,
+            cookies=_NullCookieJar(),
             trust_env=False,
             follow_redirects=False,
             event_hooks={"request": [_run_tts_before_request]},
         )
 
-    async def _stream_client(self) -> tuple[httpx.AsyncClient, _SharedTransport | None]:
-        if self._shared is not None and not self._shared.is_current():
+    async def _acquire_stream_slot(self) -> _StreamClientSlot:
+        if (
+            self._slot is not None
+            and self._slot.shared is not None
+            and not self._slot.shared.is_current()
+        ):
             await self.aclose()
-        if self._client is None:
+        if self._slot is None:
             transport = self._transport
+            shared: _SharedTransport | None = None
             if transport is None:
-                key = (
-                    origin(self._base_url), self._credential_ref or "",
-                    self._credential_generation or pool_key_hmac(self._api_key),
-                )
-                transport = self._shared = _SharedTransport.acquire(key)
-            self._client = self._new_stream_client(transport)
-        return self._client, self._shared
+                transport = shared = _SharedTransport.acquire(self._transport_key())
+            self._slot = _StreamClientSlot(self._new_stream_client(transport), shared)
+        slot = self._slot
+        slot.uses += 1
+        return slot
+
+    async def _release_stream_slot(self, slot: _StreamClientSlot) -> None:
+        slot.uses -= 1
+        if slot.retired and slot.uses == 0:
+            await slot.http.aclose()
+
+    async def retire_shared_transport(self) -> None:
+        if self._transport is not None:
+            return
+        if self._slot is not None and self._slot.shared is not None:
+            await self._slot.shared.retire()
+        await _SharedTransport.retire_key(self._transport_key())
 
     def _failed(self, reason: str, status: int | None = None) -> SpeechProviderError:
         if not (
@@ -1132,10 +1197,13 @@ class ElevenLabsProvider:
             previous_text=previous_text,
             next_text=next_text,
         )
-        client, shared = await self._stream_client()
+        slot = await self._acquire_stream_slot()
+        client, shared = slot.http, slot.shared
+        stream_began = False
         try:
             if shared is not None:
                 await shared.begin_stream()
+                stream_began = True
             async with AsyncExitStack() as stack:
                 for retry in (False, True):
                     if retry:
@@ -1213,8 +1281,9 @@ class ElevenLabsProvider:
             if shared is not None:
                 await shared.retire()
         finally:
-            if shared is not None:
+            if shared is not None and stream_began:
                 await shared.aclose()
+            await self._release_stream_slot(slot)
         if failure is not None:
             raise failure
 
@@ -1231,8 +1300,8 @@ class ElevenLabsProvider:
         try:
             require_credential("tts", self._credential_ref, self._credential_generation)
         except InferenceRouteUnavailable:
-            if self._shared is not None:
-                self._shared.retire_from_sync()
+            if self._transport is None:
+                _SharedTransport.retire_key_from_sync(self._transport_key())
             raise
         failure: SpeechProviderError | None = None
         samples = _WholeSamples()
@@ -1276,16 +1345,17 @@ class ElevenLabsProvider:
         except httpx.HTTPError as exc:
             failure = self._failed(type(exc).__name__)
         if failure is not None:
-            if self._shared is not None and (failure.status in (401, 403) or not self.available):
-                self._shared.retire_from_sync()
+            if self._transport is None and (failure.status in (401, 403) or not self.available):
+                _SharedTransport.retire_key_from_sync(self._transport_key())
             raise failure
         return pcm
 
     async def aclose(self) -> None:
-        client, self._client = self._client, None
-        self._shared = None
-        if client is not None:
-            await client.aclose()
+        slot, self._slot = self._slot, None
+        if slot is not None:
+            slot.retired = True
+            if slot.uses == 0:
+                await slot.http.aclose()
 
 
 def _tls() -> ssl.SSLContext:
