@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -873,10 +874,17 @@ class _Connection:
 
         async def answer() -> None:
             try:
-                complete, probability = await check_pause(pcm)
-                probability = float(probability)
-                if 0 <= probability <= 1:
-                    result.update(status="ok", decision="commit" if complete else "extend", probability=probability)
+                complete, raw_probability = await check_pause(pcm)
+                if (
+                    not isinstance(raw_probability, bool)
+                    and math.isfinite(raw_probability)
+                    and 0.0 <= raw_probability <= 1.0
+                ):
+                    result.update(
+                        status="ok",
+                        decision="commit" if complete else "extend",
+                        probability=float(raw_probability),
+                    )
             except Exception:
                 logger.debug("voice stream pause check unavailable", exc_info=True)
             if self._bound(turn_id) is turn and not turn.closing and turn.ending is None:

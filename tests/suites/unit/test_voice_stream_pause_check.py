@@ -109,6 +109,24 @@ def test_pause_check_reports_frontier_absence_and_model_failure() -> None:
     _drive(stream_ingest.IngestHub(_Accepts(), check_pause=check), scenario)
 
 
+@pytest.mark.parametrize("bad_probability", [True, False, float("nan"), float("inf"), -0.1, 1.1])
+def test_pause_check_rejects_boolean_and_non_unit_probabilities(bad_probability: object) -> None:
+    session = uuid4().hex
+
+    async def check(_pcm: bytes) -> tuple[bool, float]:
+        return True, bad_probability  # type: ignore[return-value]
+
+    async def scenario(peer: _Peer) -> None:
+        await peer.begin("turn", session)
+        peer.frame(0, 0, speech(1600))
+        _pause(peer, "turn", 1, 0, 1600)
+        assert await peer.next("turn_pause_result") == {
+            "type": "turn_pause_result", "turn_id": "turn", "check_id": 1, "status": "unavailable",
+        }
+
+    _drive(stream_ingest.IngestHub(_Accepts(), check_pause=check), scenario)
+
+
 def test_slow_pause_checks_allow_frames_and_end_replace_same_turn_and_drain() -> None:
     samples = speech(3200)
     session = uuid4().hex

@@ -316,6 +316,9 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       const pcm = stream.resampler.push(input);
       const outEnd = stream.resampler.produced;
       if (pcm.length) {
+        stream.ring ??= new Int16Array(TURN_CHECK_RING_SAMPLES);
+        for (let i = 0; i < pcm.length; i++) stream.ring[(outStart + i) % stream.ring.length] = pcm[i];
+        stream.produced = outEnd;
         const nativeStart = span.first + Math.floor(outStart * span.rate / CAPTURE_RATE);
         const nativeEnd = span.first + Math.ceil(outEnd * span.rate / CAPTURE_RATE);
         const replyMarks = replyRangesFor(source, nativeStart, nativeEnd, span.rate, span.first, outStart, outEnd);
@@ -493,6 +496,8 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         || !Number.isFinite(check.probability) || check.probability < earlyCommitThreshold) return false;
       const [nativeUs, sample, rate] = check.quiet;
       if (!quietFor(nativeUs, rate, 700_000)) return false;
+      if (Number.isSafeInteger(sample) && Number.isSafeInteger(lastVoiceSample)
+        && sample - lastVoiceSample < Math.ceil(700_000 * rate / SECOND_US)) return false;
       endpoint(nativeUs, sample);
       return true;
     };
@@ -500,7 +505,29 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
     const probe = (nativeUs) => {
       const id = heard && checks < TURN_CHECK_LIMIT ? handsFreeTurn(source) : null;
       if (id === null) return;
-      const pcm = turnAudio();
+      let streamSpan;
+      let pcm = null;
+      const stream = streams.get(id);
+      if (stream?.span?.source === source && stream.resampler && stream.ring) {
+        const {first, rate} = stream.span;
+        const voiceSample = lastVoiceSample ?? ledger.sourceSampleCount(source)
+          - Math.round((heard.throughUs - lastVoiceUs) * rate / SECOND_US);
+        const endSample = Math.round((voiceSample - first) * CAPTURE_RATE / rate);
+        const produced = stream.produced ?? 0;
+        const oldest = Math.max(0, produced - stream.ring.length);
+        if (endSample > 0 && endSample <= produced) {
+          const firstSample = Math.max(oldest, endSample - TURN_CHECK_SAMPLES);
+          if (endSample > firstSample) {
+            streamSpan = {firstSample, endSample};
+            const slice = new Int16Array(endSample - firstSample);
+            for (let i = 0; i < slice.length; i++) {
+              slice[i] = stream.ring[(firstSample + i) % stream.ring.length];
+            }
+            pcm = slice.buffer;
+          }
+        }
+      }
+      pcm ??= turnAudio();
       if (!pcm.byteLength) return;
       checks++;
       const check = {checkId: ++turnCheckId, boundary: null, decision: null, timer: null};
@@ -514,17 +541,6 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         if (check.boundary && check.decision === "commit") endpoint(...check.boundary);
         else commitEarly(check);
       });
-      let streamSpan;
-      const stream = streams.get(id);
-      if (stream?.span?.source === source && stream.resampler) {
-        const {first, rate} = stream.span;
-        const voiceSample = lastVoiceSample ?? ledger.sourceSampleCount(source)
-          - Math.round((heard.throughUs - lastVoiceUs) * rate / SECOND_US);
-        const endSample = Math.round((voiceSample - first) * CAPTURE_RATE / rate);
-        if (endSample > 0 && endSample <= stream.resampler.produced) {
-          streamSpan = {firstSample: Math.max(0, endSample - TURN_CHECK_SAMPLES), endSample};
-        }
-      }
       const timeoutMs = Math.max(0, endpointUs - (nativeUs - lastVoiceUs)) / 1000 + TURN_CHECK_GRACE_MS;
       post({type: "effect", effect: {type: "turn-check", id, checkId: check.checkId, source, pcm, timeoutMs,
         ...(streamSpan && {streamSpan})}}, [pcm]);
