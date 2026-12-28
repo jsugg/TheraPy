@@ -31,6 +31,7 @@
   // A press already buzzed for this turn, so its cues do not buzz again.
   let pressed = false;
   let turnFromPress = false;
+  let turnFromHandsFree = false;
   let last = Object.freeze({ visual: false, audio: false, haptic: false });
   // A client that opts in shows "recording" only once the microphone delivers
   // sound, not at the press (spec decisions, 2026-11-26, push-to-talk enable).
@@ -98,9 +99,14 @@
     }
   }
 
+  function inHandsFree() {
+    return document.getElementById("hands-free")?.getAttribute("aria-pressed") === "true"
+      || document.getElementById("focus-mode")?.hidden === false;
+  }
+
   function announce(phase) {
     const visual = show(phase === "start");
-    const played = tone(TONE[phase]);
+    const played = !(turnFromHandsFree || inHandsFree()) && tone(TONE[phase]);
     const buzzed = !turnFromPress && buzz(HAPTIC[phase]);
     last = Object.freeze({ visual, audio: played, haptic: buzzed });
   }
@@ -191,6 +197,7 @@
     if (state === previous) return;
     if (state === Turn.STATES.CAPTURING) {
       turnFromPress = pressed;
+      turnFromHandsFree = !turnFromPress && inHandsFree();
       pressed = false;
       if (waitForSound) awaitingSound = true;
       else announce("start");
@@ -206,5 +213,6 @@
     else clear();
     pressed = false;
     turnFromPress = false;
+    turnFromHandsFree = false;
   });
 })();
