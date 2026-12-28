@@ -3829,6 +3829,7 @@ def test_round4_normal_completion_after_done_shields_http_aclose_at_deadline(
     pooled: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import contextlib
     import json
     from types import TracebackType
 
@@ -3980,7 +3981,11 @@ def test_round4_normal_completion_after_done_shields_http_aclose_at_deadline(
         finally:
             await llm_transport_mod.close_llm_clients()
 
-    events = asyncio.run(run())
+    with contextlib.ExitStack() as stack:
+        if not pooled:
+            other_runner = stack.enter_context(asyncio.Runner())
+            monkeypatch.setattr(llm_transport_mod, "_client_loop", other_runner.get_loop())
+        events = asyncio.run(run())
     assert [e for e in events if isinstance(e, ReleaseSegment)] == []
     [fallback] = [e for e in events if isinstance(e, FallbackReply)]
     assert fallback.reason == "deadline_exceeded"
