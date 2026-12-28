@@ -32,6 +32,7 @@ const SHELL = [
   "/capture-v62/mic-capture-worker.js", "/capture-v62/capture-core.js", "/capture-v62/native-frame-marker.js",
   "/capture-v62/capture-page-host.js", "/capture-v62/turn-ledger.js",
   "/capture-v62/ordered-dispatch.js", "/capture-v62/pcm-transfer.js", "/capture-v62/capture-pcm.js",
+  "/capture-v62/stream-wire.js", "/capture-v62/voice-stream-transport.js",
   "/capture-v62/recovery-store.js", "/capture-v62/voice-outbox.js", "/capture-v62/voice-dock.js",
   "/capture-v62/worklet-dock.js", "/capture-v62/render-worklet.js", "/capture-v62/render-batcher.js",
   "/capture-v62/silero-vad.js",
