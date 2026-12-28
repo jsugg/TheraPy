@@ -181,17 +181,29 @@ class LiveTurnStream:
     def ended(self) -> TurnEnded | None:
         return self._ended
 
+    @property
+    def live_audio_valid(self) -> bool:
+        return (
+            self._continuous
+            and not self._live_audio_changed
+            and (self._ended is None or self._ended.status == "accepted")
+        )
+
     def publish(self, event: StreamEvent) -> None:
         if self._ended is not None:
             return
         if isinstance(event, SpanMark) and event.kind in ("cancelled", "trimmed"):
             self._live_audio_changed = True
+            if self._live_registration is not None:
+                self._live_registration.invalidated = True
         self._slots.append([event])
         if isinstance(event, TurnEnded):
             self._ended = event
             if event.status == "accepted" and event.first_sample is not None and event.end_sample is not None:
                 self._final = (event.first_sample, event.end_sample)
             else:
+                if self._live_registration is not None:
+                    self._live_registration.invalidated = True
                 # Nothing derived from a turn that was not stored may outlive it.
                 for slot in self._slots:
                     slot[:] = [e for e in slot if not isinstance(e, PcmFrame)]
@@ -224,6 +236,8 @@ class LiveTurnStream:
 
     def invalidate_continuity(self) -> None:
         self._continuous = False
+        if self._live_registration is not None:
+            self._live_registration.invalidated = True
         self._wake()
 
     def _wake(self) -> None:

@@ -7,6 +7,7 @@ import base64
 import hashlib
 import json
 import tempfile
+import threading
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,7 +18,7 @@ import pytest
 from tests.suites.unit.test_voice_stream_meta import (
     _Peer,  # pyright: ignore[reportPrivateUsage]
 )
-from therapy.extensions import InferenceRouteUnavailable
+from therapy.extensions import InferenceRouteUnavailable, STTRoute
 from therapy.inference import client as ipc
 from therapy.inference import service as inference
 from therapy.memory import MemoryStore
@@ -210,15 +211,29 @@ def test_fallback_clears_waiters_and_fences_late_publishers(matching: bool) -> N
 
 
 class _ScribeSocket:
-    def __init__(self, close_gate: asyncio.Event | None = None) -> None:
+    def __init__(
+        self,
+        close_gate: asyncio.Event | None = None,
+        *,
+        connect_entered: asyncio.Event | None = None,
+        connect_gate: asyncio.Event | None = None,
+        on_send: object = None,
+    ) -> None:
         self.opened = 0
         self.chunks: list[bytes] = []
         self.replies: asyncio.Queue[str] = asyncio.Queue()
         self.close_gate = close_gate
+        self.connect_entered = connect_entered
+        self.connect_gate = connect_gate
+        self.on_send = on_send
 
     @asynccontextmanager
     async def connect(self, _url: str, _headers: Mapping[str, str]) -> AsyncGenerator[_ScribeSocket]:
         self.opened += 1
+        if self.connect_entered is not None:
+            self.connect_entered.set()
+        if self.connect_gate is not None:
+            await self.connect_gate.wait()
         self.replies.put_nowait('{"message_type":"session_started"}')
         try:
             yield self
@@ -234,7 +249,12 @@ class _ScribeSocket:
 
     async def send(self, raw: str | bytes) -> None:
         message = json.loads(raw)
-        self.chunks.append(base64.b64decode(message["audio_base_64"]))
+        chunk = base64.b64decode(message["audio_base_64"])
+        if callable(self.on_send):
+            outcome = self.on_send(len(self.chunks), chunk, bool(message["commit"]))
+            if asyncio.iscoroutine(outcome):
+                await outcome
+        self.chunks.append(chunk)
         if message["commit"]:
             self.replies.put_nowait('{"message_type":"committed_transcript","text":"live words"}')
             self.replies.put_nowait(
@@ -467,5 +487,260 @@ def test_repeated_expect_keeps_existing_waiters_until_the_refreshed_attempt_fini
             assert not waiter.done()
             await _remember(publisher)
             assert await asyncio.wait_for(waiter, 0.1) == TRANSCRIPT
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["cancelled-during-connect", "discontinuity-during-connect", "cancelled-during-replay"],
+)
+def test_cancelled_or_discontinuous_turn_blocks_startup_replay(case: str) -> None:
+    async def scenario() -> None:
+        connect_entered = asyncio.Event()
+        connect_gate = asyncio.Event()
+        first_chunk_sent = asyncio.Event()
+        allow_next_chunk = asyncio.Event()
+        remembered: list[tuple[object, ...]] = []
+
+        async def remember(*args: object) -> None:
+            remembered.append(args)
+
+        async def on_send(index: int, _chunk: bytes, _commit: bool) -> None:
+            if case == "cancelled-during-replay" and index == 0:
+                first_chunk_sent.set()
+                await allow_next_chunk.wait()
+
+        socket = _ScribeSocket(
+            connect_entered=connect_entered,
+            connect_gate=connect_gate if "connect" in case else None,
+            on_send=on_send if case == "cancelled-during-replay" else None,
+        )
+        stream = stream_ingest.LiveTurnStream("session", TURN)
+        _feed(stream, PCM)
+        runner = asyncio.create_task(
+            live_scribe.LiveScribe(scribe.ScribeSTT("fixture", connect=socket.connect), remember).run(stream)
+        )
+        try:
+            if "connect" in case:
+                await asyncio.wait_for(connect_entered.wait(), 0.4)
+                if case == "cancelled-during-connect":
+                    stream.erase(SpanMark("cancelled", 0, len(PCM) // 2))
+                else:
+                    stream.invalidate_continuity()
+                connect_gate.set()
+                await asyncio.wait_for(runner, 0.4)
+                assert socket.chunks == []
+            else:
+                await asyncio.wait_for(first_chunk_sent.wait(), 0.4)
+                stream.erase(SpanMark("cancelled", len(QUIET) // 2, len(PCM) // 2))
+                allow_next_chunk.set()
+                await asyncio.wait_for(runner, 0.4)
+                assert len(socket.chunks) == 1
+            assert not remembered
+        finally:
+            connect_gate.set()
+            allow_next_chunk.set()
+            if not runner.done():
+                runner.cancel()
+                await asyncio.gather(runner, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_disconnected_recall_blocked_in_route_check_does_not_consume_transcript(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory(prefix="scribe-ipc-") as directory:
+            path = Path(directory) / "inference.sock"
+            service = inference.InferenceService(path)
+            server = await asyncio.start_unix_server(
+                service._connection, path,  # pyright: ignore[reportPrivateUsage]
+            )
+            publisher = ipc.InferenceClient(path, deadline_s=3.0)
+            worker1 = ipc.InferenceClient(path, deadline_s=3.0)
+            worker2 = ipc.InferenceClient(path, deadline_s=3.0)
+            entered = threading.Event()
+            release = threading.Event()
+            block_next = False
+
+            def check_route(_account: str, _stamp: str | None) -> bool:
+                nonlocal block_next
+                if block_next:
+                    block_next = False
+                    entered.set()
+                    release.wait(timeout=2.0)
+                return True
+
+            monkeypatch.setattr(inference, "_transcript_route_current", check_route)
+            async with server:
+                try:
+                    await publisher.remember_transcript(
+                        TURN, sha256=DIGEST, samples=len(PCM) // 2, first_loud=len(QUIET) // 2,
+                        text=TRANSCRIPT[0], language=TRANSCRIPT[1], route_stamp="stamp-1",
+                    )
+                    await publisher.hello()
+                    block_next = True
+                    recall1 = asyncio.create_task(
+                        worker1.recall_transcript(PCM, turn_id=TURN, route_stamp="stamp-1")
+                    )
+                    for _ in range(100):
+                        if entered.is_set():
+                            break
+                        await asyncio.sleep(0.01)
+                    assert entered.is_set()
+                    await worker1.close()
+                    await asyncio.gather(recall1, return_exceptions=True)
+                    await asyncio.sleep(0.02)
+                    release.set()
+                    await asyncio.sleep(0.05)
+                    recalled = await asyncio.wait_for(
+                        worker2.recall_transcript(PCM, turn_id=TURN, route_stamp="stamp-1"), 0.5,
+                    )
+                    assert recalled == TRANSCRIPT
+                finally:
+                    release.set()
+                    await worker2.close()
+                    await worker1.close()
+                    await publisher.close()
+
+    asyncio.run(scenario())
+
+
+def test_credential_retry_after_first_ack_with_paused_sqlite_delivers_live_transcript(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        async with _inference() as (publisher, worker):
+            monkeypatch.setattr(ipc, "inference_client", lambda: publisher)
+            monkeypatch.setenv("THERAPY_INFERENCE_SOCKET", "fixture")
+            first_route = STTRoute(
+                provider="elevenlabs", api_key="key-1", model=scribe.SCRIBE_MODEL,
+                route_id="pool-route", route_stamp="stamp-pool",
+                credential_ref="cred-1", credential_pool=True,
+            )
+            second_route = STTRoute(
+                provider="elevenlabs", api_key="key-2", model=scribe.SCRIBE_MODEL,
+                route_id="pool-route", route_stamp="stamp-pool",
+                credential_ref="cred-2", credential_pool=True,
+            )
+            first_acked = asyncio.Event()
+            retry_connect_entered = asyncio.Event()
+            allow_retry_connect = asyncio.Event()
+            allow_first_failure = asyncio.Event()
+            accept_entered = threading.Event()
+            allow_accept = threading.Event()
+            original_expect = publisher.expect_transcript
+
+            async def observed_expect(turn_id: str, *, attempt_id: str, route_stamp: str | None = None) -> bool:
+                accepted = await original_expect(turn_id, attempt_id=attempt_id, route_stamp=route_stamp)
+                if accepted:
+                    first_acked.set()
+                return accepted
+
+            def same_account(account: str) -> str:
+                return account
+
+            def resolved_first(_owner: str) -> STTRoute:
+                return first_route
+
+            def allow_route(*_args: object) -> None:
+                return None
+
+            def retry_second(
+                _account: str | None,
+                _slot: str,
+                current: STTRoute | None,
+                failure: BaseException,
+                _tried: set[str],
+            ) -> STTRoute | None:
+                if current is first_route and isinstance(failure, scribe.ScribeError) and failure.credential_denied:
+                    return second_route
+                return None
+
+            monkeypatch.setattr(publisher, "expect_transcript", observed_expect)
+            monkeypatch.setattr(live_scribe, "voice_account_id", same_account)
+            monkeypatch.setattr(live_scribe, "resolve_stt", resolved_first)
+            monkeypatch.setattr(scribe, "admit_route", allow_route)
+            monkeypatch.setattr(scribe, "check_route_current", allow_route)
+            monkeypatch.setattr(scribe, "retry_route", retry_second)
+
+            async def fail_on_fourth_chunk(index: int, _chunk: bytes, _commit: bool) -> None:
+                if index == 3:
+                    await allow_first_failure.wait()
+                    raise scribe.ScribeError("auth_error", 401)
+
+            first_socket = _ScribeSocket(on_send=fail_on_fourth_chunk)
+            second_socket = _ScribeSocket(
+                connect_entered=retry_connect_entered,
+                connect_gate=allow_retry_connect,
+            )
+
+            def route_stt(route: STTRoute | None, _default: scribe.ScribeSTT | None = None) -> scribe.ScribeSTT | None:
+                if route is first_route:
+                    return scribe.ScribeSTT("key-1", connect=first_socket.connect, credential_ref="cred-1")
+                if route is second_route:
+                    return scribe.ScribeSTT("key-2", connect=second_socket.connect, credential_ref="cred-2")
+                return None
+
+            monkeypatch.setattr(scribe, "for_route", route_stt)
+            store = MemoryStore(tmp_path)
+            original_accept = store.accept_voice_intake
+
+            def paused_accept(*args: object, **kwargs: object) -> object:
+                accept_entered.set()
+                allow_accept.wait(timeout=3.0)
+                return original_accept(*args, **kwargs)  # type: ignore[arg-type]
+
+            monkeypatch.setattr(store, "accept_voice_intake", paused_accept)
+            hub = stream_ingest.IngestHub(stream_ingest.StoreAcceptor(lambda: store, lambda _: None))
+            detach = live_scribe.attach(hub, scribe.ScribeSTT("key-1", connect=first_socket.connect))
+            assert detach is not None
+            peer = _Peer()
+            session = uuid4().hex
+            own_session(session)
+            serving = asyncio.create_task(hub.serve(peer, admits=lambda: True))
+            worker_recall: asyncio.Task[object] | None = None
+            try:
+                peer.say({"type": "hello", "version": 1, "capabilities": ["voice_stream_v2"]})
+                await peer.next("hello")
+                await peer.begin(TURN, session)
+                for index in range(3):
+                    chunk = PCM[index * len(VOICED) : (index + 1) * len(VOICED)]
+                    peer.frame(0, index * len(VOICED) // 2, chunk)
+                await asyncio.wait_for(first_acked.wait(), 0.5)
+                peer.frame(0, 3 * len(VOICED) // 2, PCM[3 * len(VOICED) :])
+                peer.say({
+                    "type": "turn_end", "turn_id": TURN, "first_sample": 0,
+                    "end_sample": len(PCM) // 2, "sha256": DIGEST,
+                })
+                for _ in range(100):
+                    if accept_entered.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                assert accept_entered.is_set()
+                allow_first_failure.set()
+                await asyncio.wait_for(retry_connect_entered.wait(), 0.5)
+                allow_accept.set()
+                assert (await peer.next("audio_turn_ack", TURN))["status"] == "accepted"
+                worker_recall = asyncio.create_task(
+                    worker.recall_transcript(PCM, turn_id=TURN, route_stamp="stamp-pool", wait_s=1.8)
+                )
+                await asyncio.sleep(0.05)
+                assert not worker_recall.done(), "worker observed a miss before the retry attempt registered"
+                allow_retry_connect.set()
+                assert await asyncio.wait_for(worker_recall, 1.0) == TRANSCRIPT
+                assert b"".join(second_socket.chunks) == PCM
+            finally:
+                allow_first_failure.set()
+                allow_accept.set()
+                allow_retry_connect.set()
+                if worker_recall is not None and not worker_recall.done():
+                    worker_recall.cancel()
+                    await asyncio.gather(worker_recall, return_exceptions=True)
+                peer.incoming.put_nowait(None)
+                await serving
+                await detach.close(timeout=1.0)
 
     asyncio.run(scenario())

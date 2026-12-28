@@ -43,7 +43,7 @@ from therapy.inference.stall_fault import (
     hold_the_loop,
     stall_faults_enabled,
 )
-from therapy.inference.streamed_turns import StreamedTurns, TurnKey
+from therapy.inference.streamed_turns import MatchedTranscript, StreamedTurns, TurnKey
 from therapy.observability.gc_pauses import (
     install_gc_pause_observer,
     thread_gc_ms,
@@ -358,6 +358,7 @@ class _Connection:
     )
     states_posted: asyncio.Event = field(default_factory=asyncio.Event)
     recall_tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict[str, asyncio.Task[None]])
+    closed: bool = False
 
     async def send(self, header: dict[str, object], payload: bytes = b"") -> None:
         async with self.write_lock:
@@ -1420,7 +1421,7 @@ class InferenceService:
                 self._reply_to_decode(job, kind=DECODE_ADMISSION_EXPIRED)
 
     async def _cancel(self, request_id: str, connection: _Connection) -> None:
-        if (recall := connection.recall_tasks.get(request_id)) is not None:
+        if (recall := connection.recall_tasks.pop(request_id, None)) is not None:
             recall.cancel()
         job = self._jobs.get(request_id)
         if job is not None and job.connection is not connection:
@@ -2024,9 +2025,12 @@ class InferenceService:
                     if pending is None or pending.owner is not connection or (
                         pending.attempt_id, pending.route_stamp
                     ) != (attempt_id, stamp):
-                        if pending is not None:
-                            self._resolve_pending(key, pending)
+                        previous = pending
                         pending = self._pending_transcripts[key] = _PendingTranscript(attempt_id, stamp, connection)
+                        if previous is not None:
+                            if previous.expiry is not None:
+                                previous.expiry.cancel()
+                            previous.event.set()
                     elif pending.expiry is not None:
                         pending.expiry.cancel()
                     self._pending_transcripts.move_to_end(key)
@@ -2094,40 +2098,72 @@ class InferenceService:
         pending = self._pending_transcripts.get(key)
         task = asyncio.create_task(self._recall_transcript(frame, connection, key, kept, pending))
         connection.recall_tasks[request_id] = task
-        task.add_done_callback(lambda _: connection.recall_tasks.pop(request_id))
+
+        def _clear_recall(_done: asyncio.Task[None]) -> None:
+            if connection.recall_tasks.get(request_id) is task:
+                connection.recall_tasks.pop(request_id, None)
+
+        task.add_done_callback(_clear_recall)
 
     async def _recall_transcript(
         self, frame: Frame, connection: _Connection, key: TurnKey, kept: bool, pending: _PendingTranscript | None,
     ) -> None:
+        request_id = cast(str, frame.header["id"])
         stamp = cast(str | None, frame.header.get("route_stamp"))
 
-        def lookup() -> tuple[str, str | None, TranscriptQuality, float | None] | None:
-            return self._streamed_turns.recall_transcript(
+        def is_live() -> bool:
+            return (
+                not connection.closed
+                and not connection.writer.is_closing()
+                and connection.recall_tasks.get(request_id) is asyncio.current_task()
+            )
+
+        def match() -> MatchedTranscript | None:
+            return self._streamed_turns.match_transcript(
                 key, frame.payload, route_stamp=stamp,
                 route_current=lambda candidate: _transcript_route_current(key[0], candidate),
             )
 
         wait_s = float(min(cast(int | float, frame.header.get("wait_s", 0.0)), _MAX_TRANSCRIPT_WAIT_S))
+        matched: MatchedTranscript | None = None
         try:
-            recalled = None if not kept else await asyncio.to_thread(lookup)
-            if recalled is None and pending is not None and wait_s > 0:
+            if kept:
+                matched = await asyncio.to_thread(match)
+                if matched is not None and not matched.current:
+                    if is_live():
+                        self._streamed_turns.consume_transcript(key, matched)
+                    matched = None
+            if matched is None and pending is not None and wait_s > 0:
                 with suppress(TimeoutError):
                     async with asyncio.timeout(wait_s):
-                        await pending.event.wait()
+                        while True:
+                            await pending.event.wait()
+                            next_pending = self._pending_transcripts.get(key)
+                            if next_pending is None or next_pending is pending:
+                                break
+                            pending = next_pending
                 if self._streamed_turns.has_transcript(key):
-                    recalled = await asyncio.to_thread(lookup)
+                    matched = await asyncio.to_thread(match)
+                    if matched is not None and not matched.current:
+                        if is_live():
+                            self._streamed_turns.consume_transcript(key, matched)
+                        matched = None
         except Exception:
             logger.exception("Live transcript recall failed")
-            recalled = None
+            matched = None
 
-        with suppress(OSError, ProtocolError):
-            await connection.send({
-                "type": "recalled_transcript", "id": frame.header["id"],
-                "text": None if recalled is None else recalled[0],
-                "language": None if recalled is None else recalled[1],
-                "quality": "unknown" if recalled is None else recalled[2],
-                **({"language_probability": recalled[3]} if recalled is not None and recalled[3] is not None else {}),
-            })
+        async with connection.write_lock:
+            if not is_live():
+                return
+            recalled = None if matched is None else self._streamed_turns.consume_transcript(key, matched)
+            with suppress(OSError, ProtocolError):
+                await write_frame(connection.writer, {
+                    "type": "recalled_transcript", "id": request_id,
+                    "text": None if recalled is None else recalled[0],
+                    "language": None if recalled is None else recalled[1],
+                    "quality": "unknown" if recalled is None else recalled[2],
+                    **({"language_probability": recalled[3]} if recalled is not None and recalled[3] is not None else {}),
+                })
 
     async def _connection(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -2169,10 +2205,12 @@ class InferenceService:
         except (OSError, ProtocolError):
             pass
         finally:
+            connection.closed = True
             for key, pending in tuple(self._pending_transcripts.items()):
                 if pending.owner is connection:
                     self._resolve_pending(key, pending)
             deliveries = list(connection.recall_tasks.values())
+            connection.recall_tasks.clear()
             for recall in deliveries:
                 recall.cancel()
             for request_id in tuple(connection.request_ids):

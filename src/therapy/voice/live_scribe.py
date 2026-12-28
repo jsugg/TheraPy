@@ -138,6 +138,25 @@ class LiveScribe:
                 await self._attempts(stream, events, held, first_loud)
                 return
 
+    @staticmethod
+    def _audio_invalidated(stream: TurnAudioStream, registration: LiveRegistration | None) -> bool:
+        if registration is not None and registration.invalidated:
+            return True
+        return isinstance(stream, LiveTurnStream) and not stream.live_audio_valid
+
+    async def _abandon_registered(
+        self, turn_id: str, registration: LiveRegistration | None, registered: list[str],
+    ) -> None:
+        if registration is None or self._client is None or not registered:
+            return
+        registration.ready.clear()
+        attempts = tuple(registered)
+        registered.clear()
+        for aid in attempts:
+            with contextlib.suppress(InferenceUnavailable):
+                await self._client.abandon_transcript(turn_id, attempt_id=aid)
+        registration.expecting = False
+
     async def _attempts(
         self, stream: TurnAudioStream, events: AsyncIterator[StreamEvent], held: list[bytes], first_loud: int,
     ) -> None:
@@ -147,94 +166,138 @@ class LiveScribe:
             if registration is None:
                 return
         tried: set[str] = set()
+        registered: list[str] = []
+        remembered = False
         try:
-            while registration is None or not registration.invalidated:
-                try:
-                    await self._publish_attempt(stream.turn_id, events, held, first_loud, registration)
-                    return
-                except (scribe.ScribeError, InferenceRouteUnavailable) as failure:
-                    alternate = await asyncio.to_thread(
-                        scribe.retry_route, self._account_id if held else None, "live_stt",
-                        self._route, failure, tried,
-                    )
-                    if alternate is None:
-                        raise
-                    replacement = scribe.for_route(alternate, self._stt)
-                    if replacement is None:
-                        return
-                    self._route, self._stt = alternate, replacement
+            while not self._audio_invalidated(stream, registration):
+                outcome = await self._publish_attempt(
+                    stream, events, held, first_loud, registration, tried, registered,
+                )
+                if outcome == "retry":
+                    continue
+                remembered = outcome == "remembered"
+                return
         finally:
+            if not remembered:
+                await self._abandon_registered(stream.turn_id, registration, registered)
             if registration is not None:
                 registration.ready.set()
 
     async def _publish_attempt(
-        self, turn_id: str, events: AsyncIterator[StreamEvent], held: list[bytes], first_loud: int,
-        registration: LiveRegistration | None,
-    ) -> None:
+        self, stream: TurnAudioStream, events: AsyncIterator[StreamEvent], held: list[bytes], first_loud: int,
+        registration: LiveRegistration | None, tried: set[str], registered: list[str],
+    ) -> str:
+        turn_id = stream.turn_id
         attempt_id = uuid4().hex if registration is not None else None
         remembered = False
+        retrying = False
         async with contextlib.AsyncExitStack() as resources:
             try:
-                heard = await self._listen(resources, events, held, first_loud, turn_id, registration, attempt_id)
+                heard = await self._listen(
+                    resources, stream, events, held, first_loud, registration, attempt_id, registered,
+                )
                 if heard is None:
-                    return
+                    return "done"
+                if self._audio_invalidated(stream, registration):
+                    return "done"
                 await self._check_route()
+                if self._audio_invalidated(stream, registration):
+                    return "done"
                 with contextlib.suppress(InferenceUnavailable):
                     if attempt_id is None:
                         await self._remember(*heard)
                     else:
                         await self._remember(*heard, attempt_id=attempt_id)
                     remembered = True
-            finally:
-                if (
-                    not remembered and registration is not None and registration.expecting
-                    and self._client is not None and attempt_id is not None
-                ):
-                    registration.ready.clear()
-                    with contextlib.suppress(InferenceUnavailable):
-                        await self._client.abandon_transcript(turn_id, attempt_id=attempt_id)
+                    registered.clear()
+                    if registration is not None:
                         registration.expecting = False
+                return "remembered" if remembered else "done"
+            except (scribe.ScribeError, InferenceRouteUnavailable) as failure:
+                if self._audio_invalidated(stream, registration):
+                    return "done"
+                if registration is not None:
+                    registration.ready.clear()
+                alternate = await asyncio.to_thread(
+                    scribe.retry_route, self._account_id if held else None, "live_stt",
+                    self._route, failure, tried,
+                )
+                if alternate is None:
+                    raise
+                if self._audio_invalidated(stream, registration):
+                    return "done"
+                replacement = scribe.for_route(alternate, self._stt)
+                if replacement is None:
+                    return "done"
+                self._route, self._stt = alternate, replacement
+                retrying = True
+                return "retry"
+            finally:
+                if not remembered and not retrying:
+                    await self._abandon_registered(turn_id, registration, registered)
 
-    async def _expect_transcript(self, turn_id: str, registration: LiveRegistration, attempt_id: str) -> bool:
-        if self._client is None or registration.invalidated:
+    async def _expect_transcript(
+        self, turn_id: str, stream: TurnAudioStream, registration: LiveRegistration, attempt_id: str,
+        registered: list[str],
+    ) -> bool:
+        if self._client is None or self._audio_invalidated(stream, registration):
             return False
         registration.ready.clear()
         registration.expecting = True
+        if attempt_id not in registered:
+            registered.append(attempt_id)
         try:
             accepted = await self._client.expect_transcript(turn_id, attempt_id=attempt_id, route_stamp=self.route_stamp)
         except InferenceUnavailable:
             return False
-        if not accepted or registration.invalidated:
+        if not accepted:
+            registered.clear()
+            registration.expecting = False
+            return False
+        registered[:] = [attempt_id]
+        if self._audio_invalidated(stream, registration):
             return False
         registration.ready.set()
         return True
 
     async def _listen(
-        self, resources: contextlib.AsyncExitStack, events: AsyncIterator[StreamEvent],
-        held: list[bytes], first_loud: int, turn_id: str, registration: LiveRegistration | None,
-        attempt_id: str | None,
+        self, resources: contextlib.AsyncExitStack, stream: TurnAudioStream, events: AsyncIterator[StreamEvent],
+        held: list[bytes], first_loud: int, registration: LiveRegistration | None,
+        attempt_id: str | None, registered: list[str],
     ) -> _LiveTranscript | None:
+        turn_id = stream.turn_id
         if not self._stt.available:
             raise InferenceRouteUnavailable("credential_unavailable")
         digest = hashlib.sha256()
         samples = 0
         if self._account_id is not None:
             await asyncio.to_thread(scribe.admit_route, self._account_id, "live_stt", self._route, self._stt)
+        if self._audio_invalidated(stream, registration):
+            held.clear()
+            return None
 
         async def authorize_send(_commit: bool) -> None:
-            if registration is not None and registration.invalidated:
+            if self._audio_invalidated(stream, registration):
                 raise InferenceRouteUnavailable("not_admitted")
             await self._check_route()
+            if self._audio_invalidated(stream, registration):
+                raise InferenceRouteUnavailable("not_admitted")
 
         now = asyncio.get_running_loop().time
         refresh_at = float("inf")
         session = await resources.enter_async_context(self._stt.session(authorize_send=authorize_send))
-        for pcm in held:
+        if self._audio_invalidated(stream, registration):
+            held.clear()
+            return None
+        for pcm in tuple(held):
+            if self._audio_invalidated(stream, registration):
+                held.clear()
+                return None
             await session.hear(pcm)
             digest.update(pcm)
             samples += len(pcm) // 2
         if registration is not None and attempt_id is not None:
-            if not await self._expect_transcript(turn_id, registration, attempt_id):
+            if not await self._expect_transcript(turn_id, stream, registration, attempt_id, registered):
                 return None
             refresh_at = now() + _REGISTRATION_REFRESH_S
         async for event in events:
@@ -248,7 +311,7 @@ class LiveScribe:
                 await session.hear(event.pcm)
                 digest.update(event.pcm)
                 if registration is not None and attempt_id is not None and now() >= refresh_at:
-                    if not await self._expect_transcript(turn_id, registration, attempt_id):
+                    if not await self._expect_transcript(turn_id, stream, registration, attempt_id, registered):
                         return None
                     refresh_at = now() + _REGISTRATION_REFRESH_S
             elif isinstance(event, SpanMark) and event.kind in ("cancelled", "trimmed"):
