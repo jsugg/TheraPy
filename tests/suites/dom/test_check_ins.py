@@ -1090,10 +1090,10 @@ def test_greeting_and_digest_speak_the_app_language(app: AppHarness) -> None:
 
 
 @pytest.mark.parametrize("width", _PHONES)
-def test_past_check_in_shows_message_snippet_and_fits_phone_widths(
+def test_past_check_in_shows_message_snippet_hides_boilerplate_and_fits_phone_widths(
     app: AppHarness, width: int
 ) -> None:
-    """Entries in 'What's been sent' show their message text snippet and stay contained at 320-414 px."""
+    """Entries in 'What's been sent' show real phrases, hide boilerplate, and fit 320-414 px."""
     _speak(app, "en", width)
     stub_check_ins(
         app,
@@ -1106,14 +1106,24 @@ def test_past_check_in_shows_message_snippet_and_fits_phone_widths(
                 delivered_at="2026-07-20T18:00",
                 opened_at=None,
                 seen_at="2026-07-20T18:30",
-                message="Unstructured weekends with guitar help me recharge.",
+                message="Saudade de voltar ao esporte",
+            ),
+            _job(
+                id="legacy-boilerplate",
+                topic=None,
+                about=None,
+                reach="seen",
+                delivered_at="2026-07-19T18:00",
+                opened_at=None,
+                seen_at="2026-07-19T19:00",
+                message="A gentle check-in is here whenever it would be useful.",
             ),
             _job(
                 id="topic-1",
                 topic="Sleep",
                 about="Sleep",
                 reach="sent",
-                delivered_at="2026-07-19T18:00",
+                delivered_at="2026-07-18T18:00",
                 opened_at=None,
                 seen_at=None,
                 message="A gentle check-in about Sleep is here whenever useful.",
@@ -1123,9 +1133,75 @@ def test_past_check_in_shows_message_snippet_and_fits_phone_widths(
     open_check_ins(app)
 
     snippets = app.page.locator("#past-check-ins .check-in-snippet")
-    expect(snippets).to_have_count(2)
-    expect(snippets.nth(0)).to_contain_text("guitar")
-    expect(snippets.nth(1)).to_contain_text("Sleep")
+    expect(snippets).to_have_count(1)
+    expect(snippets.nth(0)).to_have_text("Saudade de voltar ao esporte")
+    history = app.page.locator("#past-check-ins").text_content() or ""
+    assert "whenever it would be useful" not in history
+    assert "whenever useful" not in history
     expect(app.page.locator(_PAST_STATUS).nth(0)).to_have_text("Seen in the app")
-    expect(app.page.locator(_PAST_STATUS).nth(1)).to_have_text("Sent")
+    expect(app.page.locator(_PAST_STATUS).nth(1)).to_have_text("Seen in the app")
+    expect(app.page.locator(_PAST_STATUS).nth(2)).to_have_text("Sent")
     _assert_each_part_fits(app, "#past-check-ins")
+
+
+@pytest.mark.parametrize("width", _PHONES)
+def test_upcoming_shows_next_scheduled_window_without_pending_job(
+    app: AppHarness, width: int
+) -> None:
+    """When a schedule is enabled with no pending row yet, Coming up names the next window."""
+    _speak(app, "en", width)
+    stub_check_ins(
+        app,
+        channels=[_channel(channel="check_in", enabled=True, frequency="daily", schedule_time="08:30")],
+        jobs=[],
+    )
+    app.api["/api/proactivity/jobs"] = {
+        "jobs": [],
+        "upcoming": {
+            "channel": "check_in",
+            "due_at": _SOON,
+            "topic": None,
+            "about": None,
+            "scheduled": True,
+        },
+    }
+    open_check_ins(app)
+    app.page.wait_for_selector(f"{_UPCOMING} .upcoming-when", timeout=6000)
+
+    text = app.page.locator(_UPCOMING).text_content() or ""
+    expected_day = datetime.fromisoformat(_SOON).strftime("%A")
+    assert expected_day in text, text
+    assert "Check-in" in text, text
+    assert "Nothing is scheduled" not in text, text
+    assert app.page.locator(f"{OUTREACH_PANEL} .upcoming-skip").count() == 0
+    _assert_each_part_fits(app, _UPCOMING)
+
+
+def test_grounded_waiting_check_in_uses_context_phrase_in_app_language(
+    app: AppHarness,
+) -> None:
+    """A grounded check-in waiting card renders its context phrase in the UI language."""
+    _speak(app, "pt", 390)
+    stub_check_ins(
+        app,
+        messages=[
+            {
+                "id": "m-ctx",
+                "job_id": "j-ctx",
+                "channel": "check_in",
+                "message": "Saudade de voltar ao esporte",
+                "about": None,
+                "context": "Saudade de voltar ao esporte",
+                "notified": True,
+                "statement": None,
+                "state": "queued",
+                "created_at": "2026-07-20T18:00",
+                "seen_at": None,
+            }
+        ],
+        devices=1,
+    )
+    open_check_ins(app)
+    expect(app.page.locator(f"{_CARDS} p:first-child")).to_have_text(
+        "Passando para saber como você está. Quer falar sobre Saudade de voltar ao esporte?"
+    )

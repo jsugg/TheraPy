@@ -9388,6 +9388,16 @@ function channelLabel(channel) {
 // the app; it is counted below the list and never called sent.
 const REACH_LABELS = { opened: "checkInOpened", sent: "checkInSent", seen: "checkInSeen" };
 
+const LEGACY_CHECK_IN_BOILERPLATE = "A gentle check-in is here whenever it would be useful.";
+const LEGACY_CHECK_IN_ABOUT_RE = /^A gentle check-in about .+ is here whenever useful\.$/;
+
+function cleanCheckInSnippet(job) {
+  const raw = typeof job.message === "string" ? job.message.trim() : "";
+  if (!raw || raw === LEGACY_CHECK_IN_BOILERPLATE) return "";
+  if (job.about && LEGACY_CHECK_IN_ABOUT_RE.test(raw)) return "";
+  return raw;
+}
+
 function renderPastCheckIns(jobs) {
   const root = $("past-check-ins"); root.replaceChildren();
   const reachedAt = (job) => (job.reach === "seen" ? (job.seen_at || job.opened_at || job.delivered_at) : job.delivered_at);
@@ -9414,7 +9424,7 @@ function renderPastCheckIns(jobs) {
     const status = textElement("span", I18n.t(REACH_LABELS[job.reach]), "check-in-status");
     status.dataset.opened = String(job.reach === "opened");
     entry.appendChild(status);
-    const snippetText = typeof job.message === "string" ? job.message.trim() : "";
+    const snippetText = cleanCheckInSnippet(job);
     if (snippetText) {
       entry.appendChild(textElement("p", snippetText, "check-in-snippet"));
     }
@@ -9429,11 +9439,12 @@ function renderPastCheckIns(jobs) {
 // would be a lie. Skip retires just this one; Not this topic mutes the topic for
 // good (and needs a topic to mute). Both refresh so the block reflects the new
 // state at once.
-function renderUpcoming(jobs) {
+function renderUpcoming(jobs, upcoming = null) {
   const root = $("upcoming-check-in"); root.replaceChildren();
-  const next = jobs
+  const pending = jobs
     .filter((job) => job.state === "pending")
     .sort((a, b) => Date.parse(a.due_at) - Date.parse(b.due_at))[0];
+  const next = pending || (upcoming && upcoming.due_at && upcoming.channel ? upcoming : null);
   if (!next) {
     root.appendChild(textElement("p", I18n.t("noUpcomingCheckIn")));
     return;
@@ -9448,19 +9459,21 @@ function renderUpcoming(jobs) {
     : label;
   root.appendChild(textElement("p", `${phrase} — ${detail}`, "upcoming-when"));
 
+  if (!pending) return;
+
   const actions = document.createElement("div"); actions.className = "upcoming-actions";
   const skip = textElement("button", I18n.t("skipThisOne"));
   skip.type = "button"; skip.className = "upcoming-skip";
   skip.addEventListener("click", async () => {
-    await api(`/api/proactivity/jobs/${encodeURIComponent(next.id)}/suppress`, { method: "POST" });
+    await api(`/api/proactivity/jobs/${encodeURIComponent(pending.id)}/suppress`, { method: "POST" });
     await loadProactivity();
   });
   const mute = textElement("button", I18n.t("notThisTopic"));
-  mute.type = "button"; mute.className = "upcoming-mute"; mute.disabled = !next.topic;
+  mute.type = "button"; mute.className = "upcoming-mute"; mute.disabled = !pending.topic;
   mute.addEventListener("click", async () => {
     await api("/api/proactivity/topics/suppress", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ topic: next.topic }),
+      body: JSON.stringify({ topic: pending.topic }),
     });
     await loadProactivity();
   });
@@ -9558,7 +9571,7 @@ async function loadProactivity() {
     renderPushState(),
   ]);
   renderProactivity(settings.channels || []);
-  renderUpcoming(ledger.jobs || []);
+  renderUpcoming(ledger.jobs || [], ledger.upcoming);
   renderPastCheckIns(ledger.jobs || []);
   renderWaiting(outreach);
   const digestRoot = $("digest-list"); digestRoot.replaceChildren();

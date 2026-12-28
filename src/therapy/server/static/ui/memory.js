@@ -458,8 +458,9 @@
 
   function waitingText(message) {
     if (message.channel === "check_in") {
-      return message.about
-        ? I18n.t("checkInWaitingAbout", { topic: message.about }) : I18n.t("checkInWaiting");
+      const topic = message.about || message.context;
+      return topic
+        ? I18n.t("checkInWaitingAbout", { topic }) : I18n.t("checkInWaiting");
     }
     if (message.channel === "greeting") return I18n.t("greetingWaiting", { statement: message.statement });
     if (message.channel === "digest") return I18n.t("digestWaiting");
