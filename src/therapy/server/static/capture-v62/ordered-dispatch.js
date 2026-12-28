@@ -249,7 +249,7 @@ export class OrderedDispatch {
         // A post in flight is not waited on: the new channel carries the turn now.
         const posting = this.#abortPost(row) && !row.failed;
         if (row.streamLease) row.streamLease = null;
-        if (!peer && row.streamFallback) this.#onState({type: "stream-upload-ended", id: row.id, session: row.session});
+        if (!peer || row.session && peer.session !== row.session) this.#endStreamBarrier(row);
         if (!row.legacy && (row.attempts.size || posting) && !row.intent?.manualOnly
           && (this.#automatic || row.intent?.explicit)) row.replay = true;
       }
@@ -361,6 +361,12 @@ export class OrderedDispatch {
     this.#stream.cancel(row.id);
   }
 
+  #endStreamBarrier(row) {
+    if (!row.streamBarrier) return;
+    row.streamBarrier = false;
+    this.#onState({type: "stream-upload-ended", id: row.id, session: row.session});
+  }
+
   #streamResult(row, result) {
     if (this.#rows.get(row.id) !== row) return;
     this.#stopSource(row);
@@ -380,11 +386,12 @@ export class OrderedDispatch {
       row.streamFallback = true;
       if (!this.#peer) {
         row.streamLease = null;
-        this.#onState({type: "stream-upload-ended", id: row.id, session: row.session});
+        this.#endStreamBarrier(row);
       }
       this.pump();
     } else {
       row.streamLease = null;
+      this.#endStreamBarrier(row);
     }
   }
 
@@ -436,6 +443,7 @@ export class OrderedDispatch {
           }
         }
         if (open) finalMarks.push([open.first, open.end]);
+        row.streamBarrier = true;
         this.#onState({type: "stream-publishing", id: row.id, session: row.session, owner: row.owner});
         void this.#stream.publish(row.id, pinned, streamFirst, finalMarks).then(sent => {
           if (this.#rows.get(row.id) !== row || !row.streamActive) return;
@@ -536,6 +544,7 @@ export class OrderedDispatch {
     row.failed = true;
     row.replay = false;
     row.manualRequested = false;
+    row.streamBarrier = false;
     this.#stopHolding(row);
     this.#onState({type: "publication-failed", id, session: row.session, memoryOnly: row.intent.memoryOnly});
     this.pump();
@@ -652,6 +661,7 @@ export class OrderedDispatch {
   #settle(row, type = row.intent ? "accepted" : "omitted", reason, quiet = false) {
     this.#cancelStream(row);
     if (type === "accepted") this.noteStored(row.session);
+    row.streamBarrier = false;
     row.settled = true;
     this.#rows.delete(row.id);
     this.#settled.add(row.id);
@@ -690,6 +700,7 @@ export class OrderedDispatch {
     }
     for (const row of restoring ? attempted.filter(row => row.intent.manualOnly) : demoted) {
       row.failed = true;
+      row.streamBarrier = false;
       const {id, owner, session, createdAt, memoryOnly} = row.intent;
       this.#onState({type: "publication-manual", id, owner, session, createdAt, memoryOnly});
     }
@@ -795,6 +806,7 @@ export class OrderedDispatch {
     } else {
       if (!this.#send(frame(row, "end", seq), lease)) return false;
       Object.assign(row.attempts.get(lease), {ended: true, queued: this.#queued, buffered: undefined});
+      row.streamBarrier = false;
       this.#slot = null;
       this.#onState({type: "completed-end", id: row.id, session: row.session, lease});
     }

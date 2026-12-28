@@ -443,6 +443,55 @@ test("typed messages wait behind in-flight WS voice uploads and across HTTP POST
     assert.equal(fbCleared, true, "barrier must release once fallback HTTP POST settles");
     assert.equal(env.matchingInFlightVoiceUploads().length, 0);
   } finally { fbDispatch.stopPosting(); }
+
+  // Also verify disconnect (setPeer(null)) during a WS -> HTTP POST fallback releases the barrier immediately.
+  let finishDiscPost;
+  const discSocket = {readyState: 1, close() {}, send() {}};
+  const discTransport = new VoiceStreamTransport({
+    url: "ws://example.test/api/voice/stream",
+    createSocket: () => discSocket,
+    sha256: s => createHash("sha256").update(Buffer.from(s.buffer, s.byteOffset, s.byteLength)).digest("hex"),
+  });
+  const discDc = {...peer("disc-barrier"), ...streamRoute};
+  const discDispatch = new OrderedDispatch({
+    stream: discTransport,
+    post: () => new Promise(resolve => { finishDiscPost = resolve; }),
+    onState: state => {
+      if (state.type === "stream-publishing") env.registerInFlightStreamUpload(state.id, state.session, state.owner);
+      if (["accepted", "rejected", "omitted", "publication-failed", "publication-manual", "stream-upload-ended"].includes(state.type)
+        || (state.type === "completed-end" && !state.stream && !state.posted)) {
+        env.resolveInFlightStreamUpload(state.id);
+      }
+    },
+  });
+  discDispatch.join({v62: [], legacy: []});
+  discDispatch.setPeer(discDc);
+  discDispatch.allowPosts(discDc.lease);
+  discDispatch.allowStream(discDc.lease, streamCaps, true);
+  discSocket.onopen();
+  const discSay = msg => discSocket.onmessage({data: JSON.stringify(msg)});
+  discSay({type: "hello", version: 1, capabilities: streamCaps});
+  const discTurn = {id: "turn-disc-fb", ...streamRoute, digest: fbDigest, rate: 16000, pcm: fbPcm, captureMode: "manual"};
+  discDispatch.reserve({id: discTurn.id, ...streamRoute, captureMode: "manual", live: true});
+  assert.equal(discDispatch.provisional(discTurn.id, streamCapture, () => {}), true);
+  try {
+    discDispatch.released(discTurn.id);
+    assert.equal(discDispatch.publish(discTurn, {capture: streamCapture}), true);
+    const discWaiting = env.matchingInFlightVoiceUploads();
+    assert.equal(discWaiting.length, 1);
+    let discCleared = false;
+    void Promise.allSettled(discWaiting).then(() => { discCleared = true; });
+    discSay({type: "turn_progress", turn_id: discTurn.id, acked_samples: 0, refused: "warming"});
+    await tick();
+    assert.equal(typeof finishDiscPost, "function", "expected fallback HTTP POST to start before disconnect");
+    assert.equal(discCleared, false);
+    discDispatch.setPeer(null);
+    await tick();
+    assert.equal(discCleared, true, "disconnect during WS -> HTTP POST fallback must release the upload barrier");
+    assert.equal(env.matchingInFlightVoiceUploads().length, 0);
+    finishDiscPost(false);
+    await tick();
+  } finally { discDispatch.stopPosting(); }
 });
 
 test("locked early WS rejection releases awaiting-empty DataChannel slot on rejected/locked for the next turn", async () => {
