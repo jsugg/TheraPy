@@ -121,3 +121,98 @@ def test_a_lost_registration_reinstalls_once_and_waits_for_activation(update_app
       return [registrations, premature, await ready];
     }""")
     assert result == [1, False, True]
+
+
+def test_stale_waiting_worker_catches_up_to_latest_server_shell_in_one_tap(
+    update_app: UpdateApp,
+) -> None:
+    """When two deploys land between opens, one Refresh tap skips the stale worker and activates latest."""
+    stale = "therapy-shell-test-intermediate"
+    update_app.server_shell = NEXT
+    update_app.state("openSessionId = 'reading'")
+    page = update_app.page
+    page.evaluate(
+        """([stale, latest]) => {
+          sessionStorage.removeItem('test.sw.activations');
+          const record = (who) => {
+            const list = JSON.parse(sessionStorage.getItem('test.sw.activations') || '[]');
+            list.push(who);
+            sessionStorage.setItem('test.sw.activations', JSON.stringify(list));
+          };
+          updateFixture.install(stale);
+          const staleWorker = updateFixture.registration.waiting;
+          const origStalePost = staleWorker.postMessage;
+          staleWorker.postMessage = (msg, ports) => {
+            if (msg.type === 'SKIP_WAITING') record('stale');
+            return origStalePost(msg, ports);
+          };
+          updateFixture.registration.update = async () => {
+            updateFixture.checks += 1;
+            const latestWorker = Object.assign(new EventTarget(), {
+              state: 'installing',
+              postMessage(msg, ports) {
+                if (msg.type === 'sw_version') ports[0].postMessage({version: latest});
+                if (msg.type === 'SKIP_WAITING') {
+                  record('latest');
+                  latestWorker.state = 'activated';
+                  ports[0].postMessage({accepted: true});
+                  latestWorker.dispatchEvent(new Event('statechange'));
+                }
+              },
+            });
+            updateFixture.registration.installing = latestWorker;
+            updateFixture.registration.dispatchEvent(new Event('updatefound'));
+            setTimeout(() => {
+              latestWorker.state = 'installed';
+              updateFixture.registration.installing = null;
+              updateFixture.registration.waiting = latestWorker;
+              latestWorker.dispatchEvent(new Event('statechange'));
+            }, 40);
+          };
+        }""",
+        [stale, NEXT],
+    )
+    expect(page.locator(UPDATE)).to_be_visible(timeout=1500)
+    with page.expect_navigation(wait_until="commit", timeout=5000):
+        page.locator(".toast .undo").click()
+    wait_for_client(page)
+    page.wait_for_load_state("networkidle")
+    activations = page.evaluate("() => JSON.parse(sessionStorage.getItem('test.sw.activations') || '[]')")
+    assert activations == ["latest"], f"expected only latest worker to activate, got {activations}"
+    assert len(update_app.calls) == 1
+    assert len(update_app.navigations) == 1
+
+
+def test_waiting_worker_does_not_block_foreground_update_checks(update_app: UpdateApp) -> None:
+    """A stale waiting worker must not silence subsequent foreground registration.update() checks."""
+    stale = "therapy-shell-test-intermediate"
+    update_app.state("openSessionId = 'reading'")
+    page = update_app.page
+    page.evaluate("v => updateFixture.install(v)", stale)
+    expect(page.locator(UPDATE)).to_be_visible(timeout=1500)
+    before = page.evaluate("updateFixture.checks")
+    page.evaluate("() => { updateFixture.hide(); updateFixture.show(300001); }")
+    page.wait_for_function("b => updateFixture.checks > b", arg=before, timeout=2000)
+
+
+def test_explicit_browser_reload_promotes_waiting_worker_even_when_lock_holds_update(
+    update_app: UpdateApp,
+) -> None:
+    """An explicit browser reload (not app's own reload) promotes a waiting worker on an idle home."""
+    page = update_app.page
+    page.evaluate(
+        """() => {
+          window.TherapyAccountGate = {
+            settled: true,
+            holdsUpdate: () => true,
+            isOwnReload: () => false,
+            reload: () => location.reload(),
+          };
+        }""",
+    )
+    with page.expect_navigation(wait_until="commit", timeout=4000):
+        page.evaluate("next => updateFixture.install(next)", NEXT)
+    wait_for_client(page)
+    assert len(update_app.calls) == 1
+    assert len(update_app.navigations) == 1
+

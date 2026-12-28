@@ -7,6 +7,7 @@
   const VERSION_REPLY_MS = 350;
   const SERVER_TIMEOUT_MS = 3000;
   const ACTIVATION_TIMEOUT_MS = 15_000;
+  const CATCH_UP_TIMEOUT_MS = 12_000;
   const CONNECT_DEFER_MS = 5000;
   const LEGACY_SHELL = /^therapy-shell-v\d+$/;
   const MANIFEST_SHELL = /^therapy-shell-[a-f0-9]{64}$/;
@@ -21,11 +22,13 @@
   let registration;
   let registering;
   let waitingWorker;
+  let waitingVersion = null;
   let lastUpdateAt = -Infinity;
   let checkingWorker = false;
   let preflighting = false;
   let reloading = false;
   let legacyControllerUpdateNeeded = false;
+  let explicitReload = false;
   let notice;
   const announced = new Set();
   const guards = new Set();
@@ -77,6 +80,8 @@
     config = options;
     hadController = Boolean(worker.controller);
     pageShellVersion = document.querySelector('meta[name="therapy-shell-version"]')?.content || null;
+    const navType = performance.getEntriesByType?.("navigation")?.[0]?.type;
+    explicitReload = navType === "reload" && !window.TherapyAccountGate?.isOwnReload?.();
     shareLanguage();
     document.addEventListener("therapy:ui-language", shareLanguage);
 
@@ -205,6 +210,7 @@
     if (registration.waiting !== worker || typeof response?.version !== "string") return;
     const newlyWaiting = waitingWorker !== worker;
     waitingWorker = worker;
+    waitingVersion = response.version;
     if (newlyWaiting) refreshWaitingHome();
     acceptVersion(response.version);
   }
@@ -232,6 +238,50 @@
       acceptVersion(response?.version);
     }
     if (registration?.waiting) await queryWaiting();
+  }
+
+  async function waitForLatestWorker(expectedShell) {
+    if (!registration?.update || typeof expectedShell !== "string" || !expectedShell) return;
+    const matchesExpected = async (worker) => {
+      if (!worker) return false;
+      const reply = await queryWorker(worker, { type: "sw_version" });
+      return reply?.version === expectedShell;
+    };
+    try {
+      await registration.update();
+    } catch {
+      return;
+    }
+    if (registration.waiting && registration.waiting !== waitingWorker) {
+      await queryWaiting();
+      if (waitingVersion === expectedShell) return;
+    }
+    const installing = registration.installing;
+    if (!installing) return;
+    await new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timeout);
+        installing.removeEventListener?.("statechange", check);
+        resolve();
+      };
+      const check = () => {
+        if (installing.state === "installed" || installing.state === "activated" || installing.state === "redundant") {
+          done();
+        }
+      };
+      const timeout = setTimeout(done, CATCH_UP_TIMEOUT_MS);
+      installing.addEventListener?.("statechange", check);
+      check();
+    });
+    if (registration.waiting) {
+      await queryWaiting();
+      if (waitingVersion === expectedShell) return;
+    }
+    if (await matchesExpected(navigator.serviceWorker?.controller)) {
+      waitingWorker = undefined;
+      waitingVersion = null;
+      acceptVersion(expectedShell);
+    }
   }
 
   function activateWaiting(worker) {
@@ -274,7 +324,7 @@
       // Let the app resume calls, acknowledge visible answers and check presence first.
       await delay(0);
       if (wake !== foreground || !visible()) return;
-      if (!registration?.waiting) void checkForWorkerUpdate();
+      void checkForWorkerUpdate();
       await queryController();
       if (wake !== foreground || !visible() || !isAvailable()) return;
       if (covered() && window.TherapyAccountGate?.settled && !document.querySelector("[data-therapy-gate]")) {
@@ -359,17 +409,17 @@
     }
   }
 
-  async function serverHasNewShell() {
+  async function fetchServerShell() {
     try {
       const response = await fetch("/api/version", {
         cache: "no-store",
         signal: AbortSignal.timeout(SERVER_TIMEOUT_MS),
       });
-      if (!response.ok) return false;
+      if (!response.ok) return null;
       const { shell } = await response.json();
-      return typeof shell === "string" && shell.length > 0 && shell !== pageShellVersion;
+      return typeof shell === "string" && shell.length > 0 && shell !== pageShellVersion ? shell : null;
     } catch {
-      return false;
+      return null;
     }
   }
 
@@ -383,7 +433,7 @@
 
   async function refresh(foreground) {
     if (preflighting || reloading || !isAvailable()) return;
-    const target = targetVersion;
+    let target = targetVersion;
     const manual = foreground === null;
     const failed = () => { if (manual) feedback("requestFailed", "request-failed-update"); };
     const safe = () => manual
@@ -405,7 +455,8 @@
     if (manual) notice?.cancel();
     if (!config.hasNetwork()) return failed();
     if (!ready()) return;
-    if (!manual && (window.TherapyAccountGate?.holdsUpdate?.() || !canAutoReload(target))) return;
+    const heldByLock = !explicitReload && Boolean(window.TherapyAccountGate?.holdsUpdate?.());
+    if (!manual && (heldByLock || !canAutoReload(target))) return;
 
     preflighting = true;
     let progress;
@@ -415,8 +466,14 @@
       });
     }, 500);
     try {
-      if (!await serverHasNewShell() || !config.hasNetwork()) return failed();
+      const serverShell = await fetchServerShell();
+      if (!serverShell || !config.hasNetwork()) return failed();
       if (!ready()) return;
+      if (waitingWorker && registration?.waiting === waitingWorker && waitingVersion && serverShell !== waitingVersion) {
+        await waitForLatestWorker(serverShell);
+        if (targetVersion && targetVersion !== pageShellVersion) target = targetVersion;
+        if (!ready()) return;
+      }
       if (waitingWorker && registration?.waiting === waitingWorker) {
         const outcome = await activateWaiting(waitingWorker);
         if (outcome === "other_tabs") {
@@ -425,6 +482,7 @@
         }
         if (outcome !== "ok") return updateFailed();
         waitingWorker = undefined;
+        waitingVersion = null;
         if (!ready()) return;
       }
       if (!manual && !canAutoReload(target, true)) return;
