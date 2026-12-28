@@ -355,6 +355,9 @@ def test_scribe_batch_times_all_windows_and_authorizations(events: Any) -> None:
             )
             assert result.text == f"{CANARY} {CANARY}"
             assert len(server.connections[0].commits) == 2
+            before_drain = now
+            await scribe.drain_detached_closes()
+            assert round((now - before_drain) * 1000) == 11
 
     asyncio.run(run())
     rows = events("voice.scribe_timing")
@@ -365,7 +368,7 @@ def test_scribe_batch_times_all_windows_and_authorizations(events: Any) -> None:
     assert row["auth_checks_ms"] == 522
     assert row["commit_wait_ms"] == 50
     assert row["ws_connect_ms"] == 32
-    assert row["ws_close_ms"] == 11
+    assert row["ws_close_ms"] == 0
 
 
 def test_batch_authorization_failure_is_timed_without_sending_or_resting(events: Any) -> None:
