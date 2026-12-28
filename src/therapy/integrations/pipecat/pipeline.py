@@ -248,7 +248,11 @@ from therapy.dialogue.language_choice import (
     supported_language,
     utterance_language,
 )
-from therapy.dialogue.llm_transport import denial_from_exception, llm_request_scope
+from therapy.dialogue.llm_transport import (
+    denial_from_exception,
+    llm_request_scope,
+    trace_reply_request,
+)
 from therapy.dialogue.modality import TEXT, VOICE, ReplyModality
 from therapy.dialogue.policy import (
     build_system_prompt,
@@ -382,7 +386,13 @@ from therapy.memory.store import (
     track_display_delivery,
 )
 from therapy.observability import clock, thread_cpu
-from therapy.observability.context import TraceContext, current_trace_context
+from therapy.observability.context import (
+    TraceContext,
+    active_reply_timing,
+    current_trace_context,
+    reply_milestone,
+    reply_timing_scope,
+)
 from therapy.observability.gc_pauses import thread_gc_ms
 from therapy.observability.interactions import JsonValue, require_json_object
 from therapy.observability.logging import emit_event
@@ -594,9 +604,27 @@ def reply_streams_for(mode: ReplyStreamingMode, capture_mode: str | None) -> boo
 REPLY_TIMING_FIELDS: Final[frozenset[str]] = frozenset(
     {
         "component", "operation", "outcome", "stage", "duration_ms", "streaming_mode",
-        "capture_mode", "pc_id", "session_id",
+        "capture_mode", "pc_id", "session_id", "turn_id", "turn_ids", "path", "llm_connection_reused",
     }
 )
+
+
+_REPLY_TIMING: Final = "therapy.reply_timing"
+_TURN_OPENED_AT: Final = "therapy.turn_opened_at"
+_TIMING_TURN_IDS: Final = "therapy.timing_turn_ids"
+
+
+@dataclass(frozen=True, slots=True)
+class _ReplyTiming:
+    """Freeze the clock and recording IDs before another turn can take them over."""
+
+    opened_at: float
+    turn_ids: tuple[str, ...]
+    capture_mode: str | None
+    path: Literal["gated", "native", "whole"]
+
+    def mark(self, stage: str, reused: bool | None = None) -> None:
+        _reply_timing(stage, timing=self, llm_connection_reused=reused)
 
 
 def _reply_timing(
@@ -607,10 +635,20 @@ def _reply_timing(
     outcome: str = "reached",
     pc_id: str | None = None,
     session_id: str | None = None,
+    timing: _ReplyTiming | None = None,
+    llm_connection_reused: bool | None = None,
+    turn_id: str | None = None,
 ) -> None:
     """One streamed-reply milestone, metadata only: `duration_ms` is the time since the
     owner's turn ended, when the turn clock knows it."""
     start = _pipeline_start.get(None)
+    ids = timing.turn_ids if timing is not None else ()
+    if timing is not None:
+        elapsed = clock.measure_between(timing.opened_at, time.monotonic())
+        if elapsed is None:
+            clock.record_clock_refusal()
+        elapsed_ms = elapsed * 1000 if elapsed is not None else None
+        capture_mode = timing.capture_mode
     emit_event(
         "voice.reply_timing",
         component="voice",
@@ -621,7 +659,11 @@ def _reply_timing(
         streaming_mode=start.streaming_mode if start is not None else reply_streaming_mode(),
         capture_mode=capture_mode,
         pc_id=pc_id or None,
-        session_id=session_id,
+        session_id=session_id or (start.session_id if start else None),
+        turn_id=ids[0] if len(ids) == 1 else turn_id,
+        turn_ids=ids if len(ids) > 1 else None,
+        path=timing.path if timing is not None else None,
+        llm_connection_reused=llm_connection_reused,
     )
 _PARTIAL_DEADLINE: Final = "therapy.partial_deadline"
 #: Request metadata of a request sent unregistered (a typed turn's): the stored user
@@ -757,6 +799,80 @@ def _sqlite_contention(error: BaseException) -> bool:
         return (code & 0xFF) in (5, 6)
     message = str(error).lower()
     return "busy" in message or "locked" in message
+
+
+class _TurnObservationWrites:
+    """Stored voice turns' observations, written behind the turn that stored them.
+
+    A turn handed over is already durable with `observation_state='pending'`, so a
+    write that fails, or that its pipeline never gets to, is left to the pending drain.
+    """
+
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        write: Callable[..., object],
+        persisted: Callable[[str, str], None],
+    ) -> None:
+        self._loop = loop
+        self._write = write
+        self._persisted = persisted
+        self._lock = threading.Lock()
+        self._writes: set[Future[None]] = set()
+
+    def start(
+        self,
+        text: str,
+        *,
+        session_id: str,
+        language: str,
+        client_turn_id: str | None,
+        source_turn_id: int,
+    ) -> None:
+        """Any thread. The write is owed to `drain` from here, before the loop begins it."""
+        writing = self._run(
+            partial(
+                self._write,
+                text,
+                session_id=session_id,
+                language=language,
+                client_turn_id=client_turn_id,
+                source_turn_id=source_turn_id,
+            )
+        )
+        with self._lock:
+            try:
+                written = asyncio.run_coroutine_threadsafe(writing, self._loop)
+            except RuntimeError:
+                writing.close()
+                written = None
+            else:
+                self._writes.add(written)
+        if written is None:
+            self._persisted("observation", "error")
+        else:
+            written.add_done_callback(self._ended)
+
+    def _ended(self, written: Future[None]) -> None:
+        with self._lock:
+            self._writes.discard(written)
+
+    async def _run(self, write: Callable[[], object]) -> None:
+        try:
+            await run_in_thread(WorkloadClass.BACKGROUND, write)
+        except Exception:
+            self._persisted("observation", "error")
+        else:
+            self._persisted("observation", "success")
+
+    async def drain(self) -> None:
+        """Wait for every write handed over. A cancelled wait leaves them running."""
+        while True:
+            with self._lock:
+                owed = [asyncio.wrap_future(written) for written in self._writes]
+            if not owed:
+                return
+            await asyncio.wait(owed)
 
 
 def _memory_store_for(data_dir: Path | None) -> MemoryStore:
@@ -3341,11 +3457,12 @@ class _TranscriptionUnavailable(RuntimeError):
 
 async def _heard_by_scribe(
     pcm_int16: bytes, language: str | None, no_speech: float, *, turn_id: str | None,
+    recall: bool = True,
 ) -> DecodedUtterance | None:
     """Scribe's reading of a recording when `THERAPY_STT=elevenlabs`; None to decode locally.
 
-    With `turn_id`, the transcript Scribe made while the turn was spoken is used
-    if the inference service kept one for exactly this audio (`live_scribe`).
+    With recall enabled, use the transcript the inference service kept for
+    exactly this recording (`live_scribe`). Batch timings use the same turn ID.
     On a credential refusal, try another admitted key before local recognition.
     """
     from therapy.extensions import InferenceRouteUnavailable, STTRoute
@@ -3381,7 +3498,7 @@ async def _heard_by_scribe(
     async def _attempt(selected: STTRoute | None, stt: scribe.ScribeSTT) -> scribe.ScribeTranscript:
         await asyncio.to_thread(scribe.admit_route, owner, "batch_stt", selected, stt)
         recall_attempted = False
-        if turn_id is not None and language is None:
+        if recall and turn_id is not None and language is None:
             from therapy.inference.client import InferenceUnavailable, inference_client
 
             with suppress(InferenceUnavailable):
@@ -3400,7 +3517,9 @@ async def _heard_by_scribe(
         async def _authorize_batch_send(_commit: bool) -> None:
             await asyncio.to_thread(scribe.check_route_current, owner, "batch_stt", selected, stt)
 
-        return await stt.transcribe(pcm_int16, language, authorize_send=_authorize_batch_send)
+        return await stt.transcribe(
+            pcm_int16, language, authorize_send=_authorize_batch_send, turn_id=turn_id,
+        )
 
     tried: set[str] = set()
     while True:
@@ -4204,7 +4323,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         while it was spoken (`therapy.voice.streaming_stt`).
         """
         scribed = await _heard_by_scribe(
-            pcm_int16, language, no_speech, turn_id=turn_id if remote else None,
+            pcm_int16, language, no_speech, turn_id=turn_id, recall=remote,
         )
         if scribed is not None:
             decoded = scribed
@@ -5339,6 +5458,8 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                 on_usage=_BoundTTSUsage(attempt_id, accepted), require_explicit_callbacks=True,
             )) as chunks:
                 async for chunk in chunks:
+                    if chunk and not pcm and request.previous_text is None:
+                        reply_milestone("spec_tts_first_chunk")
                     pcm.extend(chunk)
             provider: Literal["elevenlabs", "kokoro"] = "elevenlabs"
             sample_rate = elevenlabs.sample_rate
@@ -5354,6 +5475,8 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                     if pcm and sample_rate != rate:
                         return None
                     if not pcm:
+                        if request.previous_text is None:
+                            reply_milestone("spec_tts_first_chunk")
                         accepted(attempt_id, len(text), None, None)
                     sample_rate = rate
                     pcm.extend((samples * 32767).astype(np.int16).tobytes())
@@ -9854,6 +9977,15 @@ class UserTurnAssembler(FrameProcessor):
                             ):
                                 emotion_anchors.append(anchor)
                 frame.metadata.setdefault("therapy.client_turn_ids", tuple(drained))
+                for drained_id in drained:
+                    self._turn_clock.bind_turn(drained_id)
+                recorded_opened_at = (
+                    self._turn_clock.opened_at_for(drained)
+                    if drained
+                    else self._turn_clock.opened_at
+                )
+                if recorded_opened_at is not None:
+                    frame.metadata.setdefault(_TURN_OPENED_AT, recorded_opened_at)
                 if speech and not drained:
                     frame.metadata[_REPLY_CAPTURE_MODE] = "hands_free"
                 request = _reply_request(frame, generation)
@@ -10541,7 +10673,13 @@ class TurnRelay(FrameProcessor):
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         if isinstance(frame, TranscriptionFrame) and direction == FrameDirection.DOWNSTREAM:
-            _reply_timing("stt_done", elapsed_ms=self._turn_clock.elapsed_ms())
+            raw_turn_id = getattr(frame, "client_turn_id", None)
+            bound_turn_id = raw_turn_id if isinstance(raw_turn_id, str) and raw_turn_id else None
+            self._turn_clock.bind_turn(bound_turn_id)
+            _reply_timing(
+                "stt_done", elapsed_ms=self._turn_clock.elapsed_ms(),
+                turn_id=bound_turn_id,
+            )
         if isinstance(frame, InterruptionFrame):
             # An interruption empties this processor's queue, and a decoded turn
             # still waiting in it is discarded with everything else — silently,
@@ -11029,8 +11167,9 @@ class ElevenLabsStreamBoundary:
             if not end:
                 return 0
             length = len(text[:end].strip())
-            if length < _MIN_STREAM_SENTENCE_CHARS:
+            if length < _MIN_STREAM_SENTENCE_CHARS and not self._grouping:
                 self._grouping = True
+                reply_milestone("s1_grouping")
             if not self._grouping or length >= MIN_PARAGRAPH_CHARS:
                 self._cut = end
         if self._grouping and (
@@ -11148,6 +11287,7 @@ class _ForegroundReplyFinalizer(FrameProcessor):
         self._taken_from_the_floor: _HeldReply | None = None
         self._provider = provider
         self._provider_token: str | None = None
+        self.reply_timing: _ReplyTiming | None = None
         self._provider_dispatched = False
         self._guarded_task: asyncio.Task[None] | None = None
         self._closing_guarded_tasks: set[asyncio.Task[None]] = set()
@@ -11163,6 +11303,8 @@ class _ForegroundReplyFinalizer(FrameProcessor):
                 framing.set(AnswerFraming())
                 token = frame.metadata.get(_PROVIDER_REQUEST_TOKEN)
                 origin.set(token if isinstance(token, str) else None)
+                timing = frame.metadata.get(_REPLY_TIMING)
+                active_reply_timing.set(timing.mark if isinstance(timing, _ReplyTiming) else None)
 
         async def send_output(_provider: FrameProcessor, frame: Frame) -> None:
             if not isinstance(frame, (LLMFullResponseStartFrame, LLMTextFrame, LLMFullResponseEndFrame)):
@@ -11463,6 +11605,7 @@ class _ForegroundReplyFinalizer(FrameProcessor):
                     self._covered_turn_ids = covered_turn_ids
                     self.voice_reply_language = None
                     self.reply_capture_mode = None
+                    self.reply_timing = None
                     self._active = True
                     self._idle_event.clear()
                     self._active_user_pseq = None
@@ -11515,11 +11658,12 @@ class _ForegroundReplyFinalizer(FrameProcessor):
         if self.dispatch_epoch != epoch or self._expire_if_due():
             return
         self._guarded_fallback = fallback_reply
-        self._guarded_task = asyncio.create_task(
-            self._finish_guarded_reply(epoch, generate, fallback_reply)
-            if stream is None else self._run_streamed_guarded_reply(epoch, stream, fallback_reply),
-            name=f"therapy-qualified-reply-{epoch}",
-        )
+        with reply_timing_scope(self.reply_timing.mark if self.reply_timing else None):
+            self._guarded_task = asyncio.create_task(
+                self._finish_guarded_reply(epoch, generate, fallback_reply)
+                if stream is None else self._run_streamed_guarded_reply(epoch, stream, fallback_reply),
+                name=f"therapy-qualified-reply-{epoch}",
+            )
 
     async def _run_streamed_guarded_reply(
         self, epoch: int, stream: _GuardedReplyStream,
@@ -11598,7 +11742,7 @@ class _ForegroundReplyFinalizer(FrameProcessor):
                         _HOLD_WHOLE_REPLY: end.hold_whole, _GUARDED_REPLY_KEY: end.key,
                         _SAFETY_ACTION: end.safety_action,
                     })
-                    _reply_timing("qualifier_done", capture_mode=start.metadata.get(_REPLY_CAPTURE_MODE))
+                    _reply_timing("qualifier_done", capture_mode=self.reply_capture_mode, timing=self.reply_timing)
                     await self.push_frame(start)
                     await self.push_frame(LLMTextFrame(text=end.text))
                 terminal = self._retired(LLMFullResponseEndFrame())
@@ -11644,7 +11788,7 @@ class _ForegroundReplyFinalizer(FrameProcessor):
             end = self._retired(LLMFullResponseEndFrame())
             end.metadata[_GUARDED_REPLY_KEY] = key
             end.metadata[_SAFETY_ACTION] = reply.safety_action
-            _reply_timing("qualifier_done", capture_mode=start.metadata.get(_REPLY_CAPTURE_MODE))
+            _reply_timing("qualifier_done", capture_mode=self.reply_capture_mode, timing=self.reply_timing)
             await self.push_frame(start)
             await self.push_frame(LLMTextFrame(text=reply.text))
             await self.push_frame(end)
@@ -11835,6 +11979,8 @@ class _ForegroundReplyFinalizer(FrameProcessor):
         start.metadata.setdefault(_SAFETY_ACTION, False)
         if self.reply_capture_mode is not None:
             start.metadata[_REPLY_CAPTURE_MODE] = self.reply_capture_mode
+        if self.reply_timing is not None:
+            start.metadata[_REPLY_TIMING] = self.reply_timing
         return start
 
     def _retired[EndT: Frame](self, end: EndT) -> EndT:
@@ -12253,6 +12399,35 @@ class _GuardedVoiceReply:
     generate: Callable[[float], Awaitable[tuple[QualifiedReply, str | None]]]
     fallback_reply: Callable[[], tuple[QualifiedReply, str | None]]
     stream: _GuardedReplyStream | None = None
+    stream_path: Literal["gated", "native", "whole"] = "gated"
+
+
+def _sync_admitted_voice_turns(
+    frame: _ReplyRequestFrame,
+    obligation: _ReplyObligation,
+    all_covered: tuple[int, ...],
+) -> None:
+    """Keep `frame.voice_turns` and telemetry timing turn IDs aligned with admitted claims."""
+    target = obligation.target
+    voice_clients = tuple(
+        dict.fromkeys(
+            turn_id for turn_id, _ in (*target.claims, *obligation.taken_over) if turn_id
+        )
+    )
+    voice_client_set = set(voice_clients)
+    voice_rows = {target.answers_turn_id, *all_covered}
+    frame.voice_turns = tuple(
+        turn for turn in frame.voice_turns
+        if turn.row in voice_rows or turn.client_turn_id in voice_client_set
+    )
+    frame.metadata[_TIMING_TURN_IDS] = tuple(
+        dict.fromkeys(
+            (
+                *(turn.client_turn_id for turn in frame.voice_turns if turn.client_turn_id),
+                *voice_clients,
+            )
+        )
+    )
 
 
 class _ForegroundReplyDeadline(FrameProcessor):
@@ -12267,6 +12442,7 @@ class _ForegroundReplyDeadline(FrameProcessor):
         finalizer: _ForegroundReplyFinalizer,
         *,
         reconcile: Callable[[LLMContextFrame], Awaitable[None]],
+        clock: TurnClock | None = None,
         guarded_provider: Callable[[LLMContextFrame], Awaitable[_GuardedVoiceReply | None]] | None = None,
         admit: Callable[[int], Awaitable[bool]] | None = None,
         prepare_shared: Callable[[int, _ReplyRequestFrame], Awaitable[bool]] | None = None,
@@ -12298,6 +12474,7 @@ class _ForegroundReplyDeadline(FrameProcessor):
     ) -> None:
         _initialize_frame_processor(self)
         self._capture_mode_of = capture_mode_of
+        self._turn_clock = clock
         self._typed_request_arrived = typed_request_arrived
         #: The replies the owner talked over with these turns, taken for their request.
         self._barged_in = barged_in
@@ -12380,6 +12557,13 @@ class _ForegroundReplyDeadline(FrameProcessor):
         if direction == FrameDirection.DOWNSTREAM and isinstance(
             frame, LLMContextFrame
         ):
+            raw_frame_opened = frame.metadata.get(_TURN_OPENED_AT)
+            early_opened_at: float | None = (
+                float(raw_frame_opened)
+                if isinstance(raw_frame_opened, (int, float))
+                and not isinstance(raw_frame_opened, bool)
+                else (self._turn_clock.opened_at if self._turn_clock else None)
+            )
             generation = _reply_generation(frame)
             unkeyed_candidates = (
                 _request_unkeyed_ids(frame)
@@ -12676,12 +12860,54 @@ class _ForegroundReplyDeadline(FrameProcessor):
                             snapshot.metadata[_POLICY_USER_TURN] = frame.metadata[_POLICY_USER_TURN]
                 for settings in output:
                     await self.push_frame(settings, direction)
+            if _TIMING_TURN_IDS in frame.metadata:
+                raw_timing_ids = frame.metadata.pop(_TIMING_TURN_IDS, ())
+                admitted_ids = tuple(
+                    item for item in cast(tuple[object, ...], raw_timing_ids) if isinstance(item, str)
+                )
+            else:
+                raw_ids = frame.metadata.get("therapy.client_turn_ids") or ()
+                meta_ids = tuple(item for item in raw_ids if isinstance(item, str))
+                if isinstance(frame, _ReplyRequestFrame) and frame.voice_turns:
+                    admitted_ids = tuple(
+                        dict.fromkeys(
+                            (
+                                *(
+                                    turn.client_turn_id
+                                    for turn in frame.voice_turns
+                                    if turn.client_turn_id
+                                ),
+                                *meta_ids,
+                            )
+                        )
+                    )
+                else:
+                    admitted_ids = meta_ids
             frame = _provider_request(frame, prior_barged_in=self._prior_barged_in())
+            bound_opened_at = (
+                self._turn_clock.opened_at_for(admitted_ids)
+                if self._turn_clock is not None and admitted_ids
+                else None
+            )
+            opened_at = (
+                bound_opened_at
+                if bound_opened_at is not None
+                else early_opened_at
+            )
+            timing = _ReplyTiming(
+                opened_at if opened_at is not None else entered_at,
+                admitted_ids,
+                self._finalizer.reply_capture_mode, "native",
+            )
             if self._validate_memory is not None:
                 await self._validate_memory(frame)
             if self._guarded_provider is not None:
                 guarded = await self._guarded_provider(frame)
                 if guarded is not None:
+                    if self._finalizer.dispatch_epoch == epoch:
+                        self._finalizer.reply_timing = replace(
+                            timing, path=guarded.stream_path if guarded.stream is not None else "whole",
+                        )
                     self._finalizer.dispatch_guarded(
                         epoch, guarded.generate, fallback_reply=guarded.fallback_reply,
                         stream=guarded.stream,
@@ -12691,6 +12917,8 @@ class _ForegroundReplyDeadline(FrameProcessor):
                     await self._validate_memory(frame)
             if not self._finalizer.dispatch_provider(epoch):
                 return
+            self._finalizer.reply_timing = timing
+            frame.metadata[_REPLY_TIMING] = timing
             frame.metadata[_PROVIDER_REQUEST_TOKEN] = token
             if self._dispatch_with_memory_guard is not None:
                 guarded_frame = frame
@@ -13218,6 +13446,8 @@ class BotTextRelay(FrameProcessor):
         self._withdraw_retry_task: asyncio.Task[None] | None = None
         self._stream_owned_generations: set[int] = set()
         self._capture_mode: str | None = None
+        self._reply_timing: _ReplyTiming | None = None
+        self._timed_boundary = False
         self._reply_started_at: float | None = None
         #: Asked, on the loop and without waiting, whether a finished reply waits for
         #: the owner, who holds the floor: taken there whole, it is not recorded here.
@@ -13624,6 +13854,8 @@ class BotTextRelay(FrameProcessor):
 
     def _begin_reply(self) -> None:
         """Forget the last reply completely before taking in the next one."""
+        self._reply_timing = None
+        self._timed_boundary = False
         self._parts = []
         self._sentence_ends = _SentenceEnds(self._speech_boundary)
         self._buffering = True
@@ -13692,6 +13924,7 @@ class BotTextRelay(FrameProcessor):
     def _timing(self, stage: str, *, outcome: str = "reached") -> None:
         _reply_timing(
             stage,
+            timing=self._reply_timing,
             elapsed_ms=self._turn_clock.elapsed_ms(),
             capture_mode=self._capture_mode,
             outcome=outcome,
@@ -13701,9 +13934,14 @@ class BotTextRelay(FrameProcessor):
     async def _release_opening(self, direction: FrameDirection) -> None:
         """Release the opening sentence, once there is one worth judging: reserve its
         stream, and voice it once the store holds it."""
-        opening = self._finished_sentence("".join(self._parts))
+        # The relay reads native deltas on its own task, after the provider's scope.
+        with reply_timing_scope(self._reply_timing.mark if self._reply_timing else None):
+            opening = self._finished_sentence("".join(self._parts))
         if opening is None:
             return
+        if not self._timed_boundary:
+            self._timed_boundary = True
+            self._timing("s1_boundary_cut")
         if self._get_unsure() and not label_language(opening, fallback=""):
             # "Claro, vamos." could be either: voiced wrong, it would cost the sentences after it.
             return
@@ -14826,6 +15064,7 @@ class BotTextRelay(FrameProcessor):
             self._reply_in_flight = True
             self._begin_reply()
             self._buffered_start = frame
+            self._reply_timing = frame.metadata.get(_REPLY_TIMING)
             self._reply_recovery = _canonical_reply_recovery(frame)
             capture = frame.metadata.get(_REPLY_CAPTURE_MODE)
             self._capture_mode = capture if isinstance(capture, str) else None
@@ -14942,6 +15181,8 @@ class BotTextRelay(FrameProcessor):
         if self._speaking:
             await self._end_unreserved(text, frame, direction)
             return
+        if text and self._streams_this_reply and not self._timed_boundary:
+            self._timing("hold_whole_eof")
         self._parts = []
         self._sentence_ends = _SentenceEnds(self._speech_boundary)
         expected_language = self._get_language()
@@ -15314,6 +15555,28 @@ class _DeterministicTestAudioInput(FrameProcessor):
             await self.push_frame(frame, direction)
 
 
+class _ReplaySileroTiming:
+    """Time only ONNX runs on this stream, leaving the shared session untouched."""
+
+    def __init__(self, session: InferenceSession) -> None:
+        self._session = session
+        self.elapsed_s: float | None = None
+
+    def run(self, outputs: Sequence[str] | None, inputs: Mapping[str, object]) -> list[object]:
+        if self.elapsed_s is None:
+            return self._session.run(outputs, inputs)
+        started = time.monotonic()
+        try:
+            return self._session.run(outputs, inputs)
+        finally:
+            elapsed = clock.measure_between(started, time.monotonic())
+            if elapsed is None:
+                clock.record_clock_refusal()
+                self.elapsed_s = None
+            else:
+                self.elapsed_s += elapsed
+
+
 class _VerdictVADAnalyzer(SileroVADAnalyzer):
     """Silero that reports its own verdict.
 
@@ -15338,6 +15601,11 @@ class _VerdictVADAnalyzer(SileroVADAnalyzer):
         self._verdict = VADState.QUIET
         self._windows = 0
         self._bytes_seen = 0
+
+    def time_replays(self) -> _ReplaySileroTiming:
+        timer = _ReplaySileroTiming(self._model.session)
+        self._model.session = cast("InferenceSession", timer)
+        return timer
 
     async def analyze_audio(self, buffer: bytes) -> VADState:
         from therapy.observability.telemetry import record_metric
@@ -15521,6 +15789,7 @@ class _ReplayReleasingVADProcessor(VADProcessor):
         self._verdict_witness = (
             vad_analyzer if isinstance(vad_analyzer, _VerdictVADAnalyzer) else None
         )
+        self._silero = self._verdict_witness.time_replays() if self._verdict_witness else None
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         pending_verdict: tuple[str, int, float] | None = None
@@ -15528,6 +15797,8 @@ class _ReplayReleasingVADProcessor(VADProcessor):
         # swap/forensics: it proves the old "did Silero fire?" question is now
         # irrelevant because intake brackets synthetically.
         if isinstance(frame, _ReplayVADParamsUpdateFrame):
+            if self._silero is not None:
+                self._silero.elapsed_s = 0.0
             pending_verdict = (
                 self._verdict_witness.snapshot()
                 if self._verdict_witness is not None
@@ -15549,12 +15820,16 @@ class _ReplayReleasingVADProcessor(VADProcessor):
         if isinstance(frame, _ReleaseAudioFrame):
             if self._verdict_witness is not None:
                 verdict, windows, seconds = self._verdict_witness.snapshot()
+                elapsed = self._silero.elapsed_s if self._silero else None
+                if self._silero is not None:
+                    self._silero.elapsed_s = None
                 emit_event(
                     "voice.vad_at_release",
                     component="voice",
                     operation="vad",
                     outcome=verdict,
                     turn_id=frame.client_turn_id,
+                    duration_ms=elapsed * 1000 if elapsed is not None else None,
                     count=windows,
                     audio_seconds=round(seconds, 3),
                 )
@@ -16712,6 +16987,32 @@ class TurnClock:
         #: The stages passed so far, as already-ended intervals waiting for the
         #: turn to finish so they can be published together.
         self._stages: list[CompletedSpan] = []
+        #: Per-recording opened_at timestamps so concurrent turns cannot swap clocks.
+        self._opened_by_turn: dict[str, float] = {}
+
+    def bind_turn(self, turn_id: str | None) -> float | None:
+        """Bind the currently open clock reading to `turn_id` without overwriting."""
+        if not turn_id:
+            return None
+        existing = self._opened_by_turn.get(turn_id)
+        if existing is not None:
+            return existing
+        opened = self._opened_at
+        if opened is None:
+            return None
+        if len(self._opened_by_turn) >= 64:
+            self._opened_by_turn.pop(next(iter(self._opened_by_turn)))
+        self._opened_by_turn[turn_id] = opened
+        return opened
+
+    def opened_at_for(self, turn_ids: Iterable[str]) -> float | None:
+        """Return the newest bound clock reading for any turn in `turn_ids`."""
+        matched = [
+            self._opened_by_turn[turn_id]
+            for turn_id in turn_ids
+            if turn_id in self._opened_by_turn
+        ]
+        return max(matched) if matched else None
 
     def start(self) -> None:
         """Open a turn at the end of the speech that is going to be answered.
@@ -16735,6 +17036,10 @@ class TurnClock:
         # its stages: they were measured against the anchor being replaced here,
         # and drawn against the new one they would fall outside their own root.
         self._stages = []
+
+    @property
+    def opened_at(self) -> float | None:
+        return self._opened_at
 
     def since_opened_s(self) -> float | None:
         """How long ago the speech the turn in flight answers ended; None when none."""
@@ -16930,14 +17235,16 @@ class TTFAMonitor(FrameProcessor):
         self._cold = True
         #: A reply started and none of its audio has passed yet.
         self._reply_unheard = False
+        self._reply_timing: _ReplyTiming | None = None
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
         if isinstance(frame, LLMFullResponseStartFrame) and direction == FrameDirection.DOWNSTREAM:
             self._reply_unheard = True
+            self._reply_timing = frame.metadata.get(_REPLY_TIMING)
         elif isinstance(frame, TTSAudioRawFrame) and frame.audio and self._reply_unheard:
             self._reply_unheard = False
-            _reply_timing("first_pcm_sent", elapsed_ms=self._turn_clock.elapsed_ms())
+            _reply_timing("first_pcm_sent", elapsed_ms=self._turn_clock.elapsed_ms(), timing=self._reply_timing)
         if isinstance(frame, UserStoppedSpeakingFrame):
             self._turn_started_at = clock.now()
         elif isinstance(frame, (CancelFrame, EndFrame)):
@@ -19175,7 +19482,7 @@ def _openai_compatible_client(
             transport=transport,
             trust_env=False,
             follow_redirects=False,
-            event_hooks={"request": [authorize]} if before_request is not None else None,
+            event_hooks={"request": [authorize, trace_reply_request]},
         ),
         default_headers=default_headers,
         max_retries=0,
@@ -19363,7 +19670,9 @@ def _local_reply_service() -> type[OLLamaLLMService]:
                 self, context: LLMContext
             ) -> AsyncStream[ChatCompletionChunk]:
                 ask = super().get_chat_completions
-                stream = await ask_until_it_answers(lambda: ask(context), failed=self.asked_again)
+                stream = _timed_chat_stream(
+                    await ask_until_it_answers(lambda: ask(context), failed=self.asked_again)
+                )
                 previous = next(
                     (
                         text
@@ -19479,6 +19788,69 @@ def _local_reply_service() -> type[OLLamaLLMService]:
     return cast("type[OLLamaLLMService]", found)
 
 
+class _TimedChatCompletionStream:
+    """Observe first reasoning/text deltas on OpenAI-compatible SDK streams."""
+
+    def __init__(self, stream: AsyncStream[ChatCompletionChunk]) -> None:
+        from therapy.dialogue.policy_completion import ProviderStreamTiming
+
+        self._stream = stream
+        self._iterator: AsyncIterator[ChatCompletionChunk] | None = None
+        self._timing = ProviderStreamTiming()
+
+    def __aiter__(self) -> _TimedChatCompletionStream:
+        return self
+
+    async def __anext__(self) -> ChatCompletionChunk:
+        if self._iterator is None:
+            self._iterator = self._stream.__aiter__()
+        chunk = await self._iterator.__anext__()
+        choices = getattr(chunk, "choices", None)
+        if choices:
+            delta = getattr(choices[0], "delta", None)
+            if delta is not None:
+                reasoning = getattr(delta, "reasoning_content", None) or getattr(
+                    delta, "reasoning", None
+                )
+                if not (isinstance(reasoning, str) and reasoning):
+                    extra = getattr(delta, "model_extra", None)
+                    if isinstance(extra, Mapping):
+                        extra_map = cast("Mapping[str, object]", extra)
+                        reasoning = extra_map.get("reasoning_content") or extra_map.get("reasoning")
+                if isinstance(reasoning, str) and reasoning:
+                    self._timing.thinking()
+                content = getattr(delta, "content", None)
+                if isinstance(content, str) and content:
+                    self._timing.text()
+        return chunk
+
+    async def __aenter__(self) -> _TimedChatCompletionStream:
+        enter = getattr(self._stream, "__aenter__", None)
+        if callable(enter):
+            await cast("Awaitable[object]", enter())
+        return self
+
+    async def __aexit__(self, *args: object) -> object:
+        exit_fn = getattr(self._stream, "__aexit__", None)
+        if callable(exit_fn):
+            return await cast("Awaitable[object]", exit_fn(*args))
+        return None
+
+    async def close(self) -> None:
+        close_fn = getattr(self._stream, "close", None)
+        if callable(close_fn):
+            await cast("Awaitable[object]", close_fn())
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._stream, name)
+
+
+def _timed_chat_stream(
+    stream: AsyncStream[ChatCompletionChunk],
+) -> AsyncStream[ChatCompletionChunk]:
+    return cast("AsyncStream[ChatCompletionChunk]", _TimedChatCompletionStream(stream))
+
+
 _streaming_before_request: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar(
     "streaming_before_request", default=None,
 )
@@ -19498,7 +19870,8 @@ def _hosted_free_reply_service() -> type[OpenRouterLLMService]:
 
             async def get_chat_completions(self, context: LLMContext) -> AsyncStream[ChatCompletionChunk]:
                 ask = super().get_chat_completions
-                return await ask_until_it_answers(lambda: ask(context), failed=self.asked_again)
+                stream = await ask_until_it_answers(lambda: ask(context), failed=self.asked_again)
+                return _timed_chat_stream(stream)
 
             def create_client(
                 self,
@@ -19684,7 +20057,8 @@ def _streaming_route_service(route: LLMRoute, account_id: str | None) -> FramePr
                         raise
 
                 try:
-                    return await ask_until_it_answers(_call_once, failed=self.asked_again)
+                    stream = await ask_until_it_answers(_call_once, failed=self.asked_again)
+                    return _timed_chat_stream(stream)
                 except (ProviderQuotaOrAuthError, InferenceRouteUnavailable) as failure:
                     if self._account_id is None or not self._active_route.credential_pool:
                         raise
@@ -20202,7 +20576,10 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
         )
         from pipecat.services.anthropic.llm import AnthropicLLMService
 
-        from therapy.dialogue.policy_completion import anthropic_messages_endpoint
+        from therapy.dialogue.policy_completion import (
+            ProviderStreamTiming,
+            anthropic_messages_endpoint,
+        )
 
         def _make_anthropic_client(target_route: LLMRoute | None, target_key: str) -> AsyncAnthropic:
             authorize = _route_for_provider(target_route, account_id)
@@ -20221,7 +20598,7 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                     limits=httpx.Limits(
                         max_connections=100, max_keepalive_connections=20, keepalive_expiry=60.0,
                     ),
-                    event_hooks={"request": [check]},
+                    event_hooks={"request": [check, trace_reply_request]},
                 ),
             )
 
@@ -20422,10 +20799,15 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                     )
 
                     nonlocal last_sig
+                    timing = ProviderStreamTiming()
                     async for event in cast("AsyncIterator[object]", stream):
                         event_type = getattr(event, "type", None)
-                        if event_type == "content_block_start":
+                        if event_type == "message_start":
+                            reply_milestone("llm_message_start")
+                        elif event_type == "content_block_start":
                             block = getattr(event, "content_block", None)
+                            if getattr(block, "type", None) == "text" and getattr(block, "text", None):
+                                timing.text()
                             if getattr(block, "type", None) == "redacted_thinking":
                                 data = getattr(block, "data", None)
                                 if isinstance(data, str) and data:
@@ -20443,6 +20825,10 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                                     )
                         elif event_type == "content_block_delta":
                             delta = getattr(event, "delta", None)
+                            if getattr(delta, "type", None) == "thinking_delta" and getattr(delta, "thinking", None):
+                                timing.thinking()
+                            if getattr(delta, "type", None) == "text_delta" and getattr(delta, "text", None):
+                                timing.text()
                             signature = getattr(delta, "signature", None)
                             if isinstance(signature, str) and signature:
                                 adapter.record_thought(signature, request_fp, last_sig)
@@ -21537,6 +21923,9 @@ async def run_bot(
         return held != claim if claim is not None else held is not None
 
     pending_unkeyed_voice_turns: dict[int, threading.Event] = {}
+    turn_observations = _TurnObservationWrites(
+        pipeline_loop, user_model.add_observation, _persisted
+    )
 
     def _release_unkeyed_voice_turns(
         turn_ids: Iterable[int], *, wake_reconnect: bool = False
@@ -21660,26 +22049,17 @@ async def run_bot(
                 _persisted("audio", "success", len(audio))
                 _persisted("turn", "success", len(text.encode("utf-8")))
             # Freeform observation inbox: distillation promotes it between
-            # sessions. never_store is enforced inside add_observation.
-            try:
-                user_model.add_observation(
-                    text,
-                    session_id=session_id,
-                    language=language,
-                    client_turn_id=client_turn_id,
-                    source_turn_id=stored_turn_id,
-                )
-            except Exception:
-                _persisted("observation", "error")
-                # An unkeyed voice turn is already durable with
-                # `pending_observation=True` and has no client replay; letting
-                # the derived observation error escape before `_persist_and_confirm`
-                # would hide the user's transcript. Keep the observation pending
-                # for background/startup repair and let the committed turn publish.
-                if client_turn_id is not None and not accepted_intake:
-                    raise
-            else:
-                _persisted("observation", "success")
+            # sessions. never_store is enforced inside add_observation. The turn
+            # is already durable with `pending_observation=True`, so the write
+            # runs behind it: a failure keeps the observation pending for
+            # background/startup repair and the committed turn still publishes.
+            turn_observations.start(
+                text,
+                session_id=session_id,
+                language=language,
+                client_turn_id=client_turn_id,
+                source_turn_id=stored_turn_id,
+            )
             return PersistedVoiceTurn(
                 id=stored_turn_id, session_id=session_id, text=text, language=language,
                 emotion_recording=recording, emotion_anchor=anchor,
@@ -22120,12 +22500,7 @@ async def run_bot(
             )
         )
         reply_ledger.retain_admitted_overlap(generation, all_covered)
-        voice_clients = {turn_id for turn_id, _ in (*target.claims, *obligation.taken_over)}
-        voice_rows = {target.answers_turn_id, *all_covered}
-        frame.voice_turns = tuple(
-            turn for turn in frame.voice_turns
-            if turn.row in voice_rows or turn.client_turn_id in voice_clients
-        )
+        _sync_admitted_voice_turns(frame, obligation, all_covered)
         if target.answers_turn_id is None:
             if target.claims:
                 newest = target.claims[-1][0]
@@ -25395,7 +25770,7 @@ async def run_bot(
                     return
                 yield _GuardedStreamEnd("".join(parts), hold_whole=not parts)
 
-            return _GuardedVoiceReply(request, unavailable, stream_unprotected if can_stream_reply else None)
+            return _GuardedVoiceReply(request, unavailable, stream_unprotected if can_stream_reply else None, "native")
 
         current: ReplyDispatch | None = dispatch
 
@@ -25501,15 +25876,21 @@ async def run_bot(
             ) -> AsyncGenerator[str, None]:
                 nonlocal current, last_progress
                 current = effective
-                async with aclosing(_stream_policy_attempt(
-                    effective, deadline=deadline, continuation_prefix=continuation_prefix,
-                )) as deltas:
-                    async for delta in deltas:
-                        now = time.monotonic()
-                        if stream_handle is not None and now - last_progress >= 0.25:
-                            last_progress = now
-                            _note_stream_progress()
-                        yield delta
+                timing_scope = (
+                    reply_timing_scope(None)
+                    if continuation_prefix is not None
+                    else nullcontext()
+                )
+                with timing_scope:
+                    async with aclosing(_stream_policy_attempt(
+                        effective, deadline=deadline, continuation_prefix=continuation_prefix,
+                    )) as deltas:
+                        async for delta in deltas:
+                            now = time.monotonic()
+                            if stream_handle is not None and now - last_progress >= 0.25:
+                                last_progress = now
+                                _note_stream_progress()
+                            yield delta
 
             async def confirm_release(text: str, index: int) -> bool:
                 nonlocal stream_handle, gated_language
@@ -25680,7 +26061,10 @@ async def run_bot(
                         await _about_person(frame, None, withheld=True)
                     yield event
 
-        return _GuardedVoiceReply(guarded, policy_fallback, stream_noting_safety if can_stream_reply else None)
+        return _GuardedVoiceReply(
+            guarded, policy_fallback, stream_noting_safety if can_stream_reply else None,
+            "gated" if EgressHoldbackGate.effective_mode(dispatch) == "prefix_g2" else "whole",
+        )
 
     def _strip_stale_frame_memory(frame: LLMContextFrame) -> None:
         frame.context.set_messages(
@@ -25750,6 +26134,7 @@ async def run_bot(
             _ForegroundReplyDeadline(
                 foreground_reply_finalizer,
                 reconcile=_reconcile_context,
+                clock=turn_clock,
                 guarded_provider=_guarded_provider,
                 admit=_admit_reply_off_loop,
                 prepare_shared=_prepare_shared_reply,
@@ -29143,6 +29528,7 @@ async def run_bot(
         # writing into it would race the answer this exists to save.
         await _cancel_held_typed_tasks()
         await _deliver_owner_left()
+        await turn_observations.drain()
         schedule_finalize()
         # Do not cancel the worker while an owner-left detach wait is still in
         # progress (a count is shared with `finish_the_answer_...`'s own body):
@@ -29241,6 +29627,8 @@ async def run_bot(
         if reply_releases:
             await asyncio.gather(*reply_releases, return_exceptions=True)
         reply_ledger.let_go_of_all()
+        # Before the session is distilled: it reads only observations already written.
+        await turn_observations.drain()
         if recovering and writes_permitted():
             # What a recovered turn still owes memory is written before the job
             # lets its claims go; whatever still loses the lock waits for a drain.

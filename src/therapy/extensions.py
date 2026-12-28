@@ -127,7 +127,21 @@ class ReplyPolicyOverride:
     requires_draft_qualification: bool = field(default=True, kw_only=True)
     egress_gate_mode: EgressGateMode = field(default="whole", kw_only=True)
     allow_speculative_tts: bool = field(default=False, kw_only=True)
+    allow_s1_speculative_tts: bool | None = field(default=None, kw_only=True)
+    allow_s2_speculative_tts: bool | None = field(default=None, kw_only=True)
     allow_memory_search: bool = field(default=False, kw_only=True)
+
+    @property
+    def effective_s1_speculative_tts(self) -> bool:
+        if self.allow_s1_speculative_tts is None:
+            return self.allow_speculative_tts
+        return self.allow_s1_speculative_tts
+
+    @property
+    def effective_s2_speculative_tts(self) -> bool:
+        if self.allow_s2_speculative_tts is None:
+            return self.allow_speculative_tts
+        return self.allow_s2_speculative_tts
 
 
 type InferencePurpose = Literal["chat", "background"]
