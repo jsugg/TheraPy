@@ -611,6 +611,7 @@ REPLY_TIMING_FIELDS: Final[frozenset[str]] = frozenset(
 
 _REPLY_TIMING: Final = "therapy.reply_timing"
 _TURN_OPENED_AT: Final = "therapy.turn_opened_at"
+_TIMING_TURN_IDS: Final = "therapy.timing_turn_ids"
 
 
 @dataclass(frozen=True, slots=True)
@@ -12328,7 +12329,7 @@ def _sync_admitted_voice_turns(
     obligation: _ReplyObligation,
     all_covered: tuple[int, ...],
 ) -> None:
-    """Keep `frame.voice_turns` and `therapy.client_turn_ids` aligned with admitted claims."""
+    """Keep `frame.voice_turns` and telemetry timing turn IDs aligned with admitted claims."""
     target = obligation.target
     voice_clients = tuple(
         dict.fromkeys(
@@ -12341,7 +12342,7 @@ def _sync_admitted_voice_turns(
         turn for turn in frame.voice_turns
         if turn.row in voice_rows or turn.client_turn_id in voice_client_set
     )
-    frame.metadata["therapy.client_turn_ids"] = tuple(
+    frame.metadata[_TIMING_TURN_IDS] = tuple(
         dict.fromkeys(
             (
                 *(turn.client_turn_id for turn in frame.voice_turns if turn.client_turn_id),
@@ -12781,23 +12782,29 @@ class _ForegroundReplyDeadline(FrameProcessor):
                             snapshot.metadata[_POLICY_USER_TURN] = frame.metadata[_POLICY_USER_TURN]
                 for settings in output:
                     await self.push_frame(settings, direction)
-            raw_ids = frame.metadata.get("therapy.client_turn_ids") or ()
-            meta_ids = tuple(item for item in raw_ids if isinstance(item, str))
-            if isinstance(frame, _ReplyRequestFrame) and frame.voice_turns:
+            if _TIMING_TURN_IDS in frame.metadata:
+                raw_timing_ids = frame.metadata.pop(_TIMING_TURN_IDS, ())
                 admitted_ids = tuple(
-                    dict.fromkeys(
-                        (
-                            *(
-                                turn.client_turn_id
-                                for turn in frame.voice_turns
-                                if turn.client_turn_id
-                            ),
-                            *meta_ids,
-                        )
-                    )
+                    item for item in cast(tuple[object, ...], raw_timing_ids) if isinstance(item, str)
                 )
             else:
-                admitted_ids = meta_ids
+                raw_ids = frame.metadata.get("therapy.client_turn_ids") or ()
+                meta_ids = tuple(item for item in raw_ids if isinstance(item, str))
+                if isinstance(frame, _ReplyRequestFrame) and frame.voice_turns:
+                    admitted_ids = tuple(
+                        dict.fromkeys(
+                            (
+                                *(
+                                    turn.client_turn_id
+                                    for turn in frame.voice_turns
+                                    if turn.client_turn_id
+                                ),
+                                *meta_ids,
+                            )
+                        )
+                    )
+                else:
+                    admitted_ids = meta_ids
             frame = _provider_request(frame, prior_barged_in=self._prior_barged_in())
             bound_opened_at = (
                 self._turn_clock.opened_at_for(admitted_ids)
