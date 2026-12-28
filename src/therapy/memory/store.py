@@ -21,13 +21,11 @@ import shutil
 import sqlite3
 import stat
 import struct
-import sys
 import threading
 import time
 import uuid
 import wave
 import weakref
-from array import array
 from bisect import bisect_right
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import (
@@ -5828,8 +5826,8 @@ class MemoryStore:
             raise ValueError("client_turn_id is reserved for user turns")
         if voice_intake_claim is not None and client_turn_id is None:
             raise ValueError("voice_intake_claim requires client_turn_id")
-        # Computed OUTSIDE the write transaction on purpose: this loop walks
-        # every PCM sample in Python, and doing it inside `with connection:`
+        # Computed OUTSIDE the write transaction on purpose: it reads every
+        # PCM sample, and as a Python loop inside `with connection:` it
         # held SQLite's single writer lock for as long as the utterance was
         # long — the shape behind every "database is locked" report. The WAV
         # write below stays inside deliberately: it needs the turn id the
@@ -6063,7 +6061,7 @@ class MemoryStore:
             raise ValueError("sample_rate must be > 0")
         if not audio:
             return False
-        # Same reasoning as `add_turn_once`: the per-sample Python loop runs
+        # Same reasoning as `add_turn_once`: the peaks are summarized
         # before the transaction opens, never under the writer lock.
         peaks = _peaks_from_pcm(audio)
         relative_path = _wav_archive_name(session_id, turn_id)
@@ -9318,11 +9316,14 @@ def _table_present(connection: sqlite3.Connection, table: str) -> bool:
 
 def matches_never_store(connection: sqlite3.Connection, text: str) -> bool:
     """Whether an active never_store rule covers these words, read in the caller's transaction."""
-    lowered = text.strip().casefold()
+    cleaned = text.strip()
+    lowered = cleaned.casefold()
     if not lowered or not _table_present(connection, "boundaries"):
         return False
+    from therapy.knowledge.user_model import boundary_matches
+
     return any(
-        str(row[0]).casefold() in lowered
+        (raw := str(row[0])).casefold() in lowered or boundary_matches(raw, cleaned)
         for row in connection.execute("SELECT value FROM boundaries WHERE kind = 'never_store'")
         if row[0]
     )
@@ -11277,26 +11278,23 @@ def _answer_with_stored_reply(
 
 def _peaks_from_pcm(audio: bytes, buckets: int = 40) -> str:
     """Summarize little-endian int16 mono PCM into base64 peak buckets."""
-    samples: array[int] = array("h")
-    samples.frombytes(audio[: len(audio) - len(audio) % 2])
-    if sys.byteorder == "big":
-        samples.byteswap()
+    import numpy as np
 
-    sample_count = len(samples)
-    if sample_count == 0:
+    sample_count = len(audio) // 2
+    if sample_count == 0 or buckets <= 0:
         return base64.b64encode(bytes(buckets)).decode("ascii")
 
-    peak_bytes = bytearray(buckets)
-    for bucket in range(buckets):
-        start = bucket * sample_count // buckets
-        end = (bucket + 1) * sample_count // buckets
-        value = min(
-            max((abs(samples[index]) for index in range(start, end)), default=0),
-            32767,
-        )
-        scaled = min(max(value * 255 // 32767, 0), 255)
-        peak_bytes[bucket] = scaled
-    return base64.b64encode(peak_bytes).decode("ascii")
+    # int32 before abs: -32768 has no int16 magnitude.
+    magnitudes = np.abs(np.frombuffer(audio, dtype="<i2", count=sample_count).astype(np.int32))
+    edges = np.arange(buckets + 1, dtype=np.int64) * sample_count // buckets
+    starts = edges[:-1]
+    # With fewer samples than buckets some buckets are empty and stay 0; the
+    # others tile the clip, so each runs up to the next one's start.
+    filled = edges[1:] > starts
+    peaks = np.zeros(buckets, dtype=np.int64)
+    peaks[filled] = np.maximum.reduceat(magnitudes, starts[filled])
+    scaled = np.minimum(peaks, 32767) * 255 // 32767
+    return base64.b64encode(scaled.astype(np.uint8).tobytes()).decode("ascii")
 
 
 def _pcm_wav_duration(source: BufferedReader, file_size: int) -> int | None:
