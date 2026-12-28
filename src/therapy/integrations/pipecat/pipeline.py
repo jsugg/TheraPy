@@ -20214,6 +20214,9 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                 max_retries=0,
                 http_client=httpx.AsyncClient(
                     verify=outbound_tls_context(), trust_env=False, follow_redirects=False,
+                    limits=httpx.Limits(
+                        max_connections=100, max_keepalive_connections=20, keepalive_expiry=60.0,
+                    ),
                     event_hooks={"request": [check]},
                 ),
             )
