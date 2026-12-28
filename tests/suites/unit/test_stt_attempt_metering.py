@@ -8,6 +8,7 @@ import base64
 import hashlib
 import json
 import math
+import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -71,6 +72,8 @@ class _FakeScribeSocket:
         server_error_after_send: tuple[int, str] | None = None,
         block_on_send: int | None = None,
         send_started: asyncio.Event | None = None,
+        block_on_exit: bool = False,
+        exit_started: asyncio.Event | None = None,
         reply: Callable[[bytes, dict[str, str]], tuple[str, str]] | None = None,
     ) -> None:
         self._fail_handshake = fail_handshake
@@ -79,6 +82,8 @@ class _FakeScribeSocket:
         self._server_error_after_send = server_error_after_send
         self._block_on_send = block_on_send
         self._send_started = send_started
+        self._block_on_exit = block_on_exit
+        self._exit_started = exit_started
         self._reply = reply
         self._incoming: asyncio.Queue[str] = asyncio.Queue()
         self.sends = 0
@@ -98,6 +103,10 @@ class _FakeScribeSocket:
         try:
             yield self
         finally:
+            if self._block_on_exit:
+                if self._exit_started is not None:
+                    self._exit_started.set()
+                await asyncio.Future()
             self.closed = True
 
     async def send(self, raw: str) -> None:
@@ -966,3 +975,382 @@ def test_live_scribe_registration_correlates_attempt_id_across_expect_remember_a
     assert reports[0].disposition == "delivered"
     assert reports[0].session_id == "sess-corr"
     assert reports[0].turn_id == "turn-corr"
+
+
+def test_batch_cancellation_during_retry_route_still_meters_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reports: list[STTUsageReport] = []
+    route = _route("cred-1", route_id="rt-pool", stamp="rt-pool@p:1:g:1", pool=True)
+    sock = _FakeScribeSocket(server_error_after_send=(2, "rate_limited"))
+    stt = scribe.ScribeSTT("k", connect=sock.connect, credential_ref="cred-1")
+    entered_retry = threading.Event()
+    release_retry = threading.Event()
+
+    def slow_report_status(*_args: object) -> None:
+        entered_retry.set()
+        release_retry.wait(timeout=2.0)
+
+    monkeypatch.setattr(scribe, "for_route", _const_stt(stt))
+    monkeypatch.setattr(
+        extensions,
+        "_worker_policies",
+        (WorkerPolicy(
+            resolve_stt=lambda _acct: route,
+            report_provider_status=slow_report_status,
+            record_stt_usage=reports.append,
+        ),),
+    )
+
+    async def scenario() -> None:
+        own_session("sess-failover-cancel", account_id="acct-1")
+        task = asyncio.create_task(
+            pipeline._heard_by_scribe(CHUNK * 4, None, 0.6, turn_id="turn-fc", recall=False)
+        )
+        while not entered_retry.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        release_retry.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await scribe.drain_usage_reports(timeout=2.0) is True
+
+    asyncio.run(scenario())
+    assert len(reports) == 1
+    assert reports[0].credential_ref == "cred-1"
+    assert reports[0].disposition == "unknown_billability"
+    assert _close(reports[0].audio_seconds, 0.2)
+    assert reports[0].turn_id == "turn-fc"
+
+
+def test_live_cleanup_cancellation_preserves_delivered_disposition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reports: list[STTUsageReport] = []
+    route = _route("cred-live", route_id="rt-live", stamp="rt-live@p:1:g:1")
+    exit_started = asyncio.Event()
+    sock = _FakeScribeSocket(block_on_exit=True, exit_started=exit_started)
+    stt = scribe.ScribeSTT("k", connect=sock.connect, credential_ref="cred-live")
+    remembered = False
+
+    async def remember(*_args: object, **_kwargs: object) -> None:
+        nonlocal remembered
+        remembered = True
+
+    monkeypatch.setattr(
+        extensions,
+        "_worker_policies",
+        (WorkerPolicy(record_stt_usage=reports.append),),
+    )
+
+    pcm3 = CHUNK * 3
+    stream: TurnAudioStream = _FakeStream(
+        "turn-cleanup",
+        [PcmFrame(0, CHUNK), PcmFrame(1, CHUNK), PcmFrame(2, CHUNK), _ended("accepted", pcm3)],
+    )
+
+    async def scenario() -> None:
+        task = asyncio.create_task(
+            live_scribe.LiveScribe(stt, remember, account_id="acct-1", route=route).run(stream)
+        )
+        await asyncio.wait_for(exit_started.wait(), timeout=2.0)
+        assert remembered is True
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await scribe.drain_usage_reports(timeout=2.0) is True
+
+    asyncio.run(scenario())
+    assert len(reports) == 1
+    assert reports[0].disposition == "delivered"
+    assert _close(reports[0].audio_seconds, 0.3)
+
+
+def test_slow_metering_recorder_does_not_block_live_credential_failover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reports: list[STTUsageReport] = []
+    r1 = _route("cred-1", route_id="rt-pool", stamp="rt-pool@p:1:g:1", pool=True)
+    r2 = _route("cred-2", route_id="rt-pool", stamp="rt-pool@p:1:g:2", pool=True)
+    s1 = _FakeScribeSocket(server_error_after_send=(2, "rate_limited"))
+    s2 = _FakeScribeSocket()
+    first_report_blocked = threading.Event()
+    release_first_report = threading.Event()
+    remembered = asyncio.Event()
+
+    def slow_recorder(report: STTUsageReport) -> None:
+        if report.disposition == "retried":
+            first_report_blocked.set()
+            release_first_report.wait(timeout=3.0)
+        reports.append(report)
+
+    def alt_live(_acct: str, _r: STTRoute, _slot: str) -> STTRoute | None:
+        return r2
+
+    def for_route_live(r: STTRoute | None, _d: scribe.ScribeSTT | None = None) -> scribe.ScribeSTT:
+        return scribe.ScribeSTT("k2", connect=s2.connect, credential_ref=r.credential_ref if r else None)
+
+    monkeypatch.setattr("therapy.inference_routing.alternate_stt_route", alt_live)
+    monkeypatch.setattr(scribe, "for_route", for_route_live)
+    monkeypatch.setattr(
+        extensions,
+        "_worker_policies",
+        (WorkerPolicy(record_stt_usage=slow_recorder),),
+    )
+
+    async def remember(*_args: object, **_kwargs: object) -> None:
+        remembered.set()
+
+    pcm3 = CHUNK * 3
+    stream: TurnAudioStream = _FakeStream(
+        "turn-fast-failover",
+        [PcmFrame(0, CHUNK), PcmFrame(1, CHUNK), PcmFrame(2, CHUNK), _ended("accepted", pcm3)],
+    )
+
+    async def scenario() -> None:
+        task = asyncio.create_task(
+            live_scribe.LiveScribe(
+                scribe.ScribeSTT("k1", connect=s1.connect, credential_ref="cred-1"),
+                remember, account_id="acct-1", route=r1,
+            ).run(stream)
+        )
+        # Replacement attempt must complete and remember even while attempt 1's retried receipt is blocked!
+        await asyncio.wait_for(remembered.wait(), timeout=1.0)
+        assert first_report_blocked.is_set()
+        release_first_report.set()
+        await asyncio.wait_for(task, timeout=2.0)
+        assert await scribe.drain_usage_reports(timeout=2.0) is True
+
+    asyncio.run(scenario())
+    dispositions = {r.credential_ref: r.disposition for r in reports}
+    assert dispositions == {"cred-1": "retried", "cred-2": "delivered"}
+
+
+def test_caller_cancellation_and_drain_timeout_preserve_pending_receipts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reports: list[STTUsageReport] = []
+    route = _route("cred-slow")
+    sock = _FakeScribeSocket()
+    stt = scribe.ScribeSTT("k", connect=sock.connect, credential_ref="cred-slow")
+    recorder_entered = threading.Event()
+    release_recorder = threading.Event()
+
+    def slow_recorder(report: STTUsageReport) -> None:
+        recorder_entered.set()
+        release_recorder.wait(timeout=3.0)
+        reports.append(report)
+
+    monkeypatch.setattr(scribe, "for_route", _const_stt(stt))
+    monkeypatch.setattr(
+        extensions,
+        "_worker_policies",
+        (WorkerPolicy(resolve_stt=lambda _acct: route, record_stt_usage=slow_recorder),),
+    )
+
+    async def scenario() -> None:
+        own_session("sess-drain", account_id="acct-1")
+        task = asyncio.create_task(
+            pipeline._heard_by_scribe(CHUNK * 3, None, 0.6, turn_id="turn-drain", recall=False)
+        )
+        while not recorder_entered.is_set():
+            await asyncio.sleep(0.01)
+        # Cancel caller while receipt delivery is in flight; delivery must stay alive.
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # Short drain timeout must report False without cancelling/discarding the receipt.
+        assert await scribe.drain_usage_reports(timeout=0.05) is False
+        release_recorder.set()
+        assert await scribe.drain_usage_reports(timeout=2.0) is True
+
+    asyncio.run(scenario())
+    assert len(reports) == 1
+    assert reports[0].disposition == "delivered"
+    assert reports[0].turn_id == "turn-drain"
+
+
+def test_recorder_only_batch_policy_uses_canonical_voice_account_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reports: list[STTUsageReport] = []
+    sock = _FakeScribeSocket()
+    stt = scribe.ScribeSTT("k", connect=sock.connect, credential_ref="env-cred")
+    def canonical_owner(_acct: str) -> str:
+        return "acct-owner"
+
+    monkeypatch.setattr(scribe, "for_route", _const_stt(stt))
+    monkeypatch.setattr("therapy.inference_routing.voice_account_id", canonical_owner)
+    monkeypatch.setattr(
+        extensions,
+        "_worker_policies",
+        (WorkerPolicy(record_stt_usage=reports.append),),
+    )
+
+    async def scenario() -> None:
+        own_session("sess-owner", account_id="default")
+        heard = await pipeline._heard_by_scribe(CHUNK * 2, None, 0.6, turn_id="turn-owner", recall=False)
+        assert heard is not None
+
+    asyncio.run(scenario())
+    assert len(reports) == 1
+    assert reports[0].account_id == "acct-owner"
+
+
+def test_explicit_route_without_credential_ref_does_not_inherit_env_credential_ref(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reports: list[STTUsageReport] = []
+    monkeypatch.setenv("THERAPY_ELEVENLABS_STT_CREDENTIAL_REF", "env-stt-ref")
+    route_no_ref = STTRoute(
+        "elevenlabs",
+        api_key="routed-key",
+        credential_ref=None,
+        model="scribe_v3_live",
+        route_id="rt-no-ref",
+        route_stamp="rt-no-ref:1:g:1",
+    )
+    sock_routed = _FakeScribeSocket()
+    stt_routed = scribe.ScribeSTT("routed-key", connect=sock_routed.connect, credential_ref=None)
+    monkeypatch.setattr(scribe, "for_route", _const_stt(stt_routed))
+    monkeypatch.setattr(
+        extensions,
+        "_worker_policies",
+        (WorkerPolicy(resolve_stt=lambda _acct: route_no_ref, record_stt_usage=reports.append),),
+    )
+
+    async def run_routed() -> None:
+        own_session("sess-no-ref", account_id="acct-1")
+        heard = await pipeline._heard_by_scribe(CHUNK * 2, None, 0.6, turn_id="turn-routed", recall=False)
+        assert heard is not None
+
+    asyncio.run(run_routed())
+    assert len(reports) == 1
+    assert reports[0].credential_ref == ""
+    assert reports[0].route_id == "rt-no-ref"
+
+    # Unrouted (route=None) environment provider still reports env credential_ref.
+    reports.clear()
+    sock_env = _FakeScribeSocket()
+    stt_env = scribe.ScribeSTT("env-key", connect=sock_env.connect, credential_ref=None)
+    monkeypatch.setattr(scribe, "for_route", _const_stt(stt_env))
+    monkeypatch.setattr(
+        extensions,
+        "_worker_policies",
+        (WorkerPolicy(record_stt_usage=reports.append),),
+    )
+
+    async def run_env() -> None:
+        own_session("sess-env-ref", account_id="acct-1")
+        heard = await pipeline._heard_by_scribe(CHUNK * 2, None, 0.6, turn_id="turn-env", recall=False)
+        assert heard is not None
+
+    asyncio.run(run_env())
+    assert len(reports) == 1
+    assert reports[0].credential_ref == "env-stt-ref"
+
+
+def test_recorder_raising_cancelled_error_does_not_cancel_decode_or_block_other_recorders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reports: list[STTUsageReport] = []
+    route = _route("cred-1")
+    sock = _FakeScribeSocket()
+    stt = scribe.ScribeSTT("k", connect=sock.connect, credential_ref="cred-1")
+
+    def rogue_recorder(_report: STTUsageReport) -> None:
+        raise asyncio.CancelledError("rogue")
+
+    monkeypatch.setattr(scribe, "for_route", _const_stt(stt))
+    monkeypatch.setattr(
+        extensions,
+        "_worker_policies",
+        (
+            WorkerPolicy(resolve_stt=lambda _acct: route, record_stt_usage=rogue_recorder),
+            WorkerPolicy(record_stt_usage=reports.append),
+        ),
+    )
+
+    async def scenario() -> None:
+        own_session("sess-rogue", account_id="acct-1")
+        heard = await pipeline._heard_by_scribe(CHUNK * 2, None, 0.6, turn_id="turn-rogue", recall=False)
+        assert heard is not None
+        assert heard.text == "hello world"
+
+    asyncio.run(scenario())
+    assert len(reports) == 1
+    assert reports[0].disposition == "delivered"
+
+
+def test_queued_receipt_behind_busy_executor_survives_caller_cancel_and_drain_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    reports: list[STTUsageReport] = []
+    route = _route("cred-busy")
+    sock = _FakeScribeSocket()
+    stt = scribe.ScribeSTT("k", connect=sock.connect, credential_ref="cred-busy")
+    monkeypatch.setattr(scribe, "for_route", _const_stt(stt))
+    monkeypatch.setattr(
+        extensions,
+        "_worker_policies",
+        (WorkerPolicy(resolve_stt=lambda _acct: route, record_stt_usage=reports.append),),
+    )
+
+    blocker_started = threading.Event()
+    release_blocker = threading.Event()
+
+    def occupy_executor() -> None:
+        blocker_started.set()
+        release_blocker.wait(timeout=3.0)
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            loop.set_default_executor(pool)
+            own_session("sess-busy", account_id="acct-1")
+            # Run decode up to receipt delivery, occupying the 1-thread executor right before delivery.
+            attempt = scribe.ScribeAttempt(
+                attempt_id="att-busy",
+                provider="elevenlabs",
+                model="scribe_v3_live",
+                credential_ref="cred-busy",
+                route_id="rt-busy",
+                route_stamp="rt-busy:1:g:1",
+                sent_pcm_bytes=len(CHUNK) * 2,
+                attempted_pcm_bytes=len(CHUNK) * 2,
+            )
+            blocker_fut = loop.run_in_executor(None, occupy_executor)
+            while not blocker_started.is_set():
+                await asyncio.sleep(0.01)
+
+            caller = asyncio.create_task(
+                scribe.report_attempt_usage(
+                    attempt,
+                    account_id="acct-1",
+                    slot="batch_stt",
+                    disposition="delivered",
+                    turn_id="turn-busy",
+                    session_id="sess-busy",
+                )
+            )
+            await asyncio.sleep(0.02)
+            # Receipt is still queued behind the busy 1-thread executor (0 delivered yet).
+            assert reports == []
+            caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+            # Drain timeout must NOT cancel the queued executor work.
+            assert await scribe.drain_usage_reports(timeout=0.05) is False
+            assert reports == []
+            release_blocker.set()
+            await blocker_fut
+            assert await scribe.drain_usage_reports(timeout=2.0) is True
+
+    asyncio.run(scenario())
+    assert len(reports) == 1
+    assert reports[0].attempt_id == "att-busy"
+    assert reports[0].disposition == "delivered"
+
+

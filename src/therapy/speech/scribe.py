@@ -330,8 +330,24 @@ async def _detach_socket_close(ws_cm: AsyncExitStack) -> None:
     task.add_done_callback(finished)
 
 
-async def drain_usage_reports(timeout: float = 2.0) -> None:
-    if tasks := _PENDING_USAGE_REPORTS.get(asyncio.get_running_loop()):
+async def drain_usage_reports(timeout: float = 2.0) -> bool:
+    """Wait up to `timeout` seconds for pending STT usage reports without cancelling them."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while tasks := tuple(_PENDING_USAGE_REPORTS.get(loop, ())):
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            _LOGGER.warning("stt usage drain timed out with %d pending report(s)", len(tasks))
+            return False
+        _, pending = await asyncio.wait(tasks, timeout=remaining)
+        if pending:
+            _LOGGER.warning("stt usage drain timed out with %d pending report(s)", len(pending))
+            return False
+    return True
+
+
+async def _drain_socket_closes(timeout: float) -> None:
+    if tasks := tuple(_DETACHED_CLOSES.get(asyncio.get_running_loop(), ())):
         _, pending = await asyncio.wait(tasks, timeout=timeout)
         for task in pending:
             task.cancel()
@@ -340,16 +356,13 @@ async def drain_usage_reports(timeout: float = 2.0) -> None:
 
 
 async def drain_detached_closes(timeout: float = 2.0) -> None:
-    if tasks := _DETACHED_CLOSES.get(asyncio.get_running_loop()):
-        _, pending = await asyncio.wait(tasks, timeout=timeout)
-        for task in pending:
-            task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-    await drain_usage_reports(timeout=timeout)
+    await asyncio.gather(
+        _drain_socket_closes(timeout),
+        drain_usage_reports(timeout=timeout),
+    )
 
 
-async def report_attempt_usage(
+def enqueue_attempt_usage(
     attempt: ScribeAttempt | None,
     *,
     account_id: str,
@@ -358,9 +371,10 @@ async def report_attempt_usage(
     turn_id: str | None = None,
     session_id: str | None = None,
     redecode: bool = False,
-) -> None:
+) -> asyncio.Task[None] | None:
+    """Schedule delivery of an attempt's usage receipt independently of caller cancellation."""
     if attempt is None or not has_stt_usage_recorder():
-        return
+        return None
     report = attempt.usage_report(
         account_id=account_id,
         slot=slot,
@@ -370,42 +384,16 @@ async def report_attempt_usage(
         redecode=redecode,
     )
     if report is None:
-        return
-    await asyncio.to_thread(report_stt_usage, report)
-
-
-def schedule_attempt_usage(
-    attempt: ScribeAttempt | None,
-    *,
-    account_id: str,
-    slot: STTUsageSlot,
-    disposition: STTUsageDisposition,
-    turn_id: str | None = None,
-    session_id: str | None = None,
-    redecode: bool = False,
-) -> None:
-    """Deliver a cancelled attempt's usage receipt without awaiting in a cancelled task."""
-    if attempt is None or not has_stt_usage_recorder():
-        return
-    report = attempt.usage_report(
-        account_id=account_id,
-        slot=slot,
-        disposition=disposition,
-        turn_id=turn_id,
-        session_id=session_id,
-        redecode=redecode,
-    )
-    if report is None:
-        return
+        return None
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         report_stt_usage(report)
-        return
+        return None
     pending = _PENDING_USAGE_REPORTS.setdefault(loop, set())
     if len(pending) >= _MAX_PENDING_USAGE_REPORTS:
-        _LOGGER.warning("stt usage report dropped: pending cancelled reports full")
-        return
+        _LOGGER.warning("stt usage report dropped: pending usage reports full")
+        return None
 
     async def deliver() -> None:
         with suppress(Exception):
@@ -419,6 +407,52 @@ def schedule_attempt_usage(
     task = loop.create_task(deliver())
     pending.add(task)
     task.add_done_callback(finished)
+    return task
+
+
+async def report_attempt_usage(
+    attempt: ScribeAttempt | None,
+    *,
+    account_id: str,
+    slot: STTUsageSlot,
+    disposition: STTUsageDisposition,
+    turn_id: str | None = None,
+    session_id: str | None = None,
+    redecode: bool = False,
+) -> None:
+    """Enqueue an attempt's usage receipt and await completion without letting caller cancel drop it."""
+    task = enqueue_attempt_usage(
+        attempt,
+        account_id=account_id,
+        slot=slot,
+        disposition=disposition,
+        turn_id=turn_id,
+        session_id=session_id,
+        redecode=redecode,
+    )
+    if task is not None:
+        await asyncio.shield(task)
+
+
+def schedule_attempt_usage(
+    attempt: ScribeAttempt | None,
+    *,
+    account_id: str,
+    slot: STTUsageSlot,
+    disposition: STTUsageDisposition,
+    turn_id: str | None = None,
+    session_id: str | None = None,
+    redecode: bool = False,
+) -> None:
+    enqueue_attempt_usage(
+        attempt,
+        account_id=account_id,
+        slot=slot,
+        disposition=disposition,
+        turn_id=turn_id,
+        session_id=session_id,
+        redecode=redecode,
+    )
 
 
 def _failure(exc: BaseException) -> ScribeError:
@@ -792,12 +826,10 @@ class ScribeSTT:
         on_attempt: Callable[[ScribeAttempt], None] | None = None,
     ) -> AsyncGenerator[ScribeSession]:
         """A started session; raises `ScribeError` (and rests Scribe) on any failure."""
-        credential_ref = (
-            (route.credential_ref if route is not None and route.credential_ref is not None else None)
-            or self._credential_ref
-            or default_credential_ref("stt")
-            or ""
-        )
+        if route is not None:
+            credential_ref = route.credential_ref or ""
+        else:
+            credential_ref = self._credential_ref or default_credential_ref("stt") or ""
         attempt = ScribeAttempt(
             attempt_id=attempt_id or uuid4().hex,
             provider=self.name,

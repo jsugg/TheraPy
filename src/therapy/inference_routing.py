@@ -477,7 +477,7 @@ def report_stt_usage(report: STTUsageReport) -> None:
             continue
         try:
             policy.record_stt_usage(report)
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             _LOGGER.warning("stt usage report failed (%s)", type(exc).__name__)
 
 

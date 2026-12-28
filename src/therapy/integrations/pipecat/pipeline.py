@@ -3475,6 +3475,7 @@ async def _heard_by_scribe(
         STTUsageDisposition,
     )
     from therapy.inference_routing import (
+        has_stt_usage_recorder,
         local_speech_permitted,
         resolve_stt,
         voice_account_id,
@@ -3497,8 +3498,9 @@ async def _heard_by_scribe(
             return True
         return await asyncio.to_thread(local_speech_permitted, owner, "batch_stt")
 
-    if has_speech_policy:
+    if has_speech_policy or has_stt_usage_recorder():
         owner = await asyncio.to_thread(voice_account_id, owner)
+    if has_speech_policy:
         try:
             route = await asyncio.to_thread(resolve_stt, owner)
         except InferenceRouteUnavailable as error:
@@ -3552,7 +3554,7 @@ async def _heard_by_scribe(
             heard = await _attempt(route, stt)
         except asyncio.CancelledError:
             if attempt_holder:
-                scribe.schedule_attempt_usage(
+                scribe.enqueue_attempt_usage(
                     attempt_holder.pop(),
                     account_id=owner,
                     slot="batch_stt",
@@ -3563,22 +3565,44 @@ async def _heard_by_scribe(
                 )
             raise
         except (scribe.ScribeError, InferenceRouteUnavailable) as failure:
-            alternate = await asyncio.to_thread(scribe.retry_route, owner, "batch_stt", route, failure, tried)
+            failure_disposition: STTUsageDisposition = (
+                "cancelled" if isinstance(failure, InferenceRouteUnavailable) else "unknown_billability"
+            )
+            try:
+                alternate = await asyncio.to_thread(scribe.retry_route, owner, "batch_stt", route, failure, tried)
+            except asyncio.CancelledError:
+                if attempt_holder:
+                    scribe.enqueue_attempt_usage(
+                        attempt_holder.pop(),
+                        account_id=owner,
+                        slot="batch_stt",
+                        disposition=failure_disposition,
+                        turn_id=report_turn_id,
+                        session_id=session_id,
+                        redecode=redecode,
+                    )
+                raise
             if attempt_holder:
-                disposition: STTUsageDisposition = (
-                    "retried"
-                    if alternate is not None
-                    else ("cancelled" if isinstance(failure, InferenceRouteUnavailable) else "unknown_billability")
-                )
-                await scribe.report_attempt_usage(
-                    attempt_holder.pop(),
-                    account_id=owner,
-                    slot="batch_stt",
-                    disposition=disposition,
-                    turn_id=report_turn_id,
-                    session_id=session_id,
-                    redecode=redecode,
-                )
+                if alternate is not None:
+                    scribe.enqueue_attempt_usage(
+                        attempt_holder.pop(),
+                        account_id=owner,
+                        slot="batch_stt",
+                        disposition="retried",
+                        turn_id=report_turn_id,
+                        session_id=session_id,
+                        redecode=redecode,
+                    )
+                else:
+                    await scribe.report_attempt_usage(
+                        attempt_holder.pop(),
+                        account_id=owner,
+                        slot="batch_stt",
+                        disposition=failure_disposition,
+                        turn_id=report_turn_id,
+                        session_id=session_id,
+                        redecode=redecode,
+                    )
             if alternate is not None:
                 route = alternate
                 continue
@@ -3603,7 +3627,7 @@ async def _heard_by_scribe(
         await asyncio.to_thread(scribe.check_route_current, owner, "batch_stt", route, stt)
     except asyncio.CancelledError:
         if attempt_holder:
-            scribe.schedule_attempt_usage(
+            scribe.enqueue_attempt_usage(
                 attempt_holder.pop(),
                 account_id=owner,
                 slot="batch_stt",

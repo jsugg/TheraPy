@@ -241,25 +241,21 @@ class LiveScribe:
                         return "done"
                     if registration is not None:
                         registration.ready.clear()
+                    disposition = (
+                        "discarded" if finished
+                        else ("cancelled" if isinstance(failure, InferenceRouteUnavailable) else "unknown_billability")
+                    )
                     alternate = await asyncio.to_thread(
                         scribe.retry_route, self._account_id if held else None, "live_stt",
                         self._route, failure, tried,
                     )
                     if alternate is None:
-                        disposition = (
-                            "discarded" if finished
-                            else ("cancelled" if isinstance(failure, InferenceRouteUnavailable) else "unknown_billability")
-                        )
                         raise
                     if self._audio_invalidated(stream, registration):
                         disposition = "discarded" if finished else "cancelled"
                         return "done"
                     replacement = scribe.for_route(alternate, self._stt)
                     if replacement is None:
-                        disposition = (
-                            "discarded" if finished
-                            else ("cancelled" if isinstance(failure, InferenceRouteUnavailable) else "unknown_billability")
-                        )
                         return "done"
                     self._route, self._stt = alternate, replacement
                     retrying = True
@@ -270,11 +266,11 @@ class LiveScribe:
                         await self._abandon_registered(turn_id, registration, registered)
         except asyncio.CancelledError:
             if attempt_holder:
-                scribe.schedule_attempt_usage(
+                scribe.enqueue_attempt_usage(
                     attempt_holder.pop(),
                     account_id=self._usage_account(stream),
                     slot="live_stt",
-                    disposition="cancelled",
+                    disposition=disposition or "cancelled",
                     turn_id=turn_id,
                     session_id=self._usage_session(stream),
                     redecode=False,
@@ -282,15 +278,28 @@ class LiveScribe:
             raise
         finally:
             if attempt_holder:
-                await scribe.report_attempt_usage(
-                    attempt_holder.pop(),
-                    account_id=self._usage_account(stream),
-                    slot="live_stt",
-                    disposition=disposition or "unknown_billability",
-                    turn_id=turn_id,
-                    session_id=self._usage_session(stream),
-                    redecode=False,
-                )
+                attempt = attempt_holder.pop()
+                final_disposition = disposition or "unknown_billability"
+                if retrying:
+                    scribe.enqueue_attempt_usage(
+                        attempt,
+                        account_id=self._usage_account(stream),
+                        slot="live_stt",
+                        disposition=final_disposition,
+                        turn_id=turn_id,
+                        session_id=self._usage_session(stream),
+                        redecode=False,
+                    )
+                else:
+                    await scribe.report_attempt_usage(
+                        attempt,
+                        account_id=self._usage_account(stream),
+                        slot="live_stt",
+                        disposition=final_disposition,
+                        turn_id=turn_id,
+                        session_id=self._usage_session(stream),
+                        redecode=False,
+                    )
 
     async def _expect_transcript(
         self, turn_id: str, stream: TurnAudioStream, registration: LiveRegistration, attempt_id: str,
