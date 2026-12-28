@@ -41,6 +41,7 @@ OUTAGE_KINDS: Final = frozenset({"wedged", "socket", "connect", "unavailable"})
 UNDISPATCHED_KINDS: Final = frozenset({"connect", "unavailable", DECODE_ADMISSION_EXPIRED})
 #: How often a caller waiting out an outage asks the service whether it is back.
 _WARM_POLL_S: Final = 0.25
+_TRANSCRIPT_CONTROL_TIMEOUT_S: Final = 0.5
 
 
 def configured_deadline_s() -> float:
@@ -517,10 +518,55 @@ class InferenceClient:
         """Have the service drop everything it decoded of a live turn of the caller's conversation."""
         await self._send({"type": "forget_turn", **owner_fields(), "turn_id": turn_id})
 
+    async def _transcript_request(
+        self, header: dict[str, object], response: str, *, timeout: float, payload: bytes = b"",
+    ) -> Frame:
+        request_id = uuid.uuid4().hex
+        future: asyncio.Future[Frame] = asyncio.get_running_loop().create_future()
+        self._pending[request_id] = future
+        try:
+            async with asyncio.timeout(timeout):
+                await self._send({**header, "id": request_id}, payload)
+                frame = await future
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            if response == "recalled_transcript":
+                self._spawn(self._send_cancel(request_id))
+            if isinstance(exc, TimeoutError):
+                raise InferenceUnavailable("deadline") from exc
+            raise
+        finally:
+            self._pending.pop(request_id, None)
+            future.cancel()
+        if frame.header["type"] != response:
+            raise InferenceUnavailable(str(frame.header.get("kind") or frame.header["type"]))
+        return frame
+
+    async def expect_transcript(
+        self, turn_id: str, *, attempt_id: str, route_stamp: str | None = None,
+    ) -> bool:
+        frame = await self._transcript_request({
+            "type": "expect_transcript", **owner_fields(), "turn_id": turn_id, "attempt_id": attempt_id,
+            **({"route_stamp": route_stamp} if route_stamp is not None else {}),
+        }, "expect_transcript_ack", timeout=min(self._deadline_s, _TRANSCRIPT_CONTROL_TIMEOUT_S))
+        return frame.header["accepted"] is True
+
+    async def abandon_transcript(self, turn_id: str, *, attempt_id: str) -> None:
+        await self._transcript_request({
+            "type": "abandon_transcript", **owner_fields(), "turn_id": turn_id, "attempt_id": attempt_id,
+        }, "done", timeout=min(self._deadline_s, _TRANSCRIPT_CONTROL_TIMEOUT_S))
+
+    async def clear_pending_transcript(
+        self, turn_id: str, *, account_id: str, session_id: str, sha256: str | None = None,
+    ) -> None:
+        await self._transcript_request({
+            "type": "clear_pending_transcript", "account_id": account_id, "session_id": session_id,
+            "turn_id": turn_id, **({"sha256": sha256} if sha256 is not None else {}),
+        }, "done", timeout=min(self._deadline_s, _TRANSCRIPT_CONTROL_TIMEOUT_S))
+
     async def remember_transcript(
         self, turn_id: str, *, sha256: str, samples: int, first_loud: int, text: str, language: str | None,
         quality: TranscriptQuality = "unknown", language_probability: float | None = None,
-        route_stamp: str | None = None,
+        route_stamp: str | None = None, attempt_id: str | None = None,
     ) -> None:
         """Keep a live turn's Scribe transcript for the caller's conversation (`live_scribe`)."""
         await self._send({
@@ -529,34 +575,18 @@ class InferenceClient:
             "quality": quality,
             **({"language_probability": language_probability} if language_probability is not None else {}),
             **({"route_stamp": route_stamp} if route_stamp is not None else {}),
+            **({"attempt_id": attempt_id} if attempt_id is not None else {}),
         })
 
     async def recall_transcript(
-        self, audio_int16: bytes, *, turn_id: str, route_stamp: str | None = None,
+        self, audio_int16: bytes, *, turn_id: str, route_stamp: str | None = None, wait_s: float = 0.0,
     ) -> tuple[str, str | None, TranscriptQuality, float | None] | None:
         """The Scribe transcript kept for this turn if `audio_int16` is the audio it was made of."""
-        request_id = uuid.uuid4().hex
-        future: asyncio.Future[Frame] = asyncio.get_running_loop().create_future()
-        self._pending[request_id] = future
-        try:
-            async with asyncio.timeout(self._deadline_s):
-                await self._send(
-                    {
-                        "type": "recall_transcript", "id": request_id, **owner_fields(), "turn_id": turn_id,
-                        **({"route_stamp": route_stamp} if route_stamp is not None else {}),
-                    },
-                    audio_int16,
-                )
-                frame = await future
-        except TimeoutError as exc:
-            self._pending.pop(request_id, None)
-            raise InferenceUnavailable("deadline") from exc
-        except BaseException:
-            self._pending.pop(request_id, None)
-            future.cancel()
-            raise
-        if frame.header["type"] != "recalled_transcript":
-            raise InferenceUnavailable(str(frame.header.get("kind") or frame.header["type"]))
+        frame = await self._transcript_request({
+            "type": "recall_transcript", **owner_fields(), "turn_id": turn_id,
+            **({"route_stamp": route_stamp} if route_stamp is not None else {}),
+            **({"wait_s": wait_s} if wait_s else {}),
+        }, "recalled_transcript", timeout=self._deadline_s, payload=audio_int16)
         text = frame.header["text"]
         if text is None:
             return None
@@ -763,3 +793,12 @@ def inference_client() -> InferenceClient:
         )
         _shared_socket = socket_path
     return _shared_client
+
+
+async def fence_fallback_transcript(turn_id: str, *, account_id: str, session_id: str, sha256: str) -> None:
+    with contextlib.suppress(InferenceUnavailable):
+        clear = getattr(inference_client(), "clear_pending_transcript", None)
+        if callable(clear):
+            await cast("Callable[..., Awaitable[None]]", clear)(
+                turn_id, account_id=account_id, session_id=session_id, sha256=sha256,
+            )

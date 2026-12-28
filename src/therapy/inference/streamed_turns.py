@@ -32,6 +32,7 @@ _PROBE_BYTES: Final = 2 * 4_000
 type _Decode = Callable[[bytes, float, str | None], object]
 #: A turn as ingest keys it: (account, session, turn).
 type TurnKey = tuple[str, str | None, str]
+type _TranscriptEntry = tuple[str, int, int, str, str | None, TranscriptQuality, float | None, str | None]
 
 
 @dataclass(slots=True)
@@ -47,7 +48,16 @@ class _Turn:
     probe_stamp: str | None = None
     #: Scribe's transcript of the turn (`live_scribe`): digest, samples and first loud sample of the
     #: audio it heard, then its text, language, quality, optional probability and route stamp.
-    transcript: tuple[str, int, int, str, str | None, TranscriptQuality, float | None, str | None] | None = None
+    transcript: _TranscriptEntry | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MatchedTranscript:
+    """A read-only transcript match ready to be consumed on the owning event loop."""
+
+    turn: _Turn
+    kept: _TranscriptEntry
+    current: bool
 
 
 class StreamedTurns:
@@ -60,6 +70,17 @@ class StreamedTurns:
     def forget(self, turn_id: TurnKey) -> None:
         with self._lock:
             self._turns.pop(turn_id, None)
+
+    def has_transcript(self, turn_id: TurnKey) -> bool:
+        with self._lock:
+            turn = self._turns.get(turn_id)
+            return turn is not None and turn.transcript is not None
+
+    def clear_transcript(self, turn_id: TurnKey, sha256: str | None) -> None:
+        with self._lock:
+            turn = self._turns.get(turn_id)
+            if turn is not None and turn.transcript is not None and turn.transcript[0] != sha256:
+                turn.transcript = None
 
     def decode(
         self,
@@ -122,9 +143,9 @@ class StreamedTurns:
         quality: TranscriptQuality = "unknown", language_probability: float | None = None,
         route_stamp: str | None = None, route_current: Callable[[str | None], bool] | None = None,
     ) -> None:
+        if route_current is not None and not route_current(route_stamp):
+            return
         with self._lock:
-            if route_current is not None and not route_current(route_stamp):
-                return
             turn = self._turns.pop(turn_id, None) or _Turn()
             self._turns[turn_id] = turn
             turn.transcript = (
@@ -133,21 +154,17 @@ class StreamedTurns:
             while len(self._turns) > _KEPT_TURNS:
                 self._turns.popitem(last=False)
 
-    def recall_transcript(
+    def match_transcript(
         self, turn_id: TurnKey, payload: bytes, *, route_stamp: str | None = None,
         route_current: Callable[[str | None], bool] | None = None,
-    ) -> tuple[str, str | None, TranscriptQuality, float | None] | None:
-        """The kept transcript when `payload` is the audio it was made of, given up on use.
-
-        The worker's audio may lead and trail with replay silence; any sound
-        outside that audio, or audio different from it, is not what Scribe heard.
-        """
+    ) -> MatchedTranscript | None:
+        """Validate `payload` and route currency without consuming the kept transcript."""
         with self._lock:
             turn = self._turns.get(turn_id)
             kept = None if turn is None else turn.transcript
         if turn is None or kept is None:
             return None
-        digest, samples, first_loud, text, language, quality, language_probability, stored_stamp = kept
+        digest, samples, first_loud, _text, _language, _quality, _language_probability, stored_stamp = kept
         if stored_stamp != route_stamp:
             return None
         audio = np.frombuffer(payload[: len(payload) // 2 * 2], dtype=np.int16)
@@ -159,14 +176,31 @@ class StreamedTurns:
             return None
         if hashlib.sha256(payload[start * 2 : (start + samples) * 2]).hexdigest() != digest:
             return None
+        current = route_current is None or route_current(stored_stamp)
+        return MatchedTranscript(turn, kept, current)
+
+    def consume_transcript(
+        self, turn_id: TurnKey, matched: MatchedTranscript,
+    ) -> tuple[str, str | None, TranscriptQuality, float | None] | None:
+        """Consume a previously matched transcript if the same entry is still stored."""
         with self._lock:
-            if self._turns.get(turn_id) is not turn or turn.transcript is not kept:
+            if self._turns.get(turn_id) is not matched.turn or matched.turn.transcript is not matched.kept:
                 return None
-            if route_current is not None and not route_current(stored_stamp):
-                turn.transcript = None
-                return None
-            turn.transcript = None
-            return text, language, quality, language_probability
+            matched.turn.transcript = None
+            _, _, _, text, language, quality, language_probability, _ = matched.kept
+            return (text, language, quality, language_probability) if matched.current else None
+
+    def recall_transcript(
+        self, turn_id: TurnKey, payload: bytes, *, route_stamp: str | None = None,
+        route_current: Callable[[str | None], bool] | None = None,
+    ) -> tuple[str, str | None, TranscriptQuality, float | None] | None:
+        """The kept transcript when `payload` is the audio it was made of, given up on use.
+
+        The worker's audio may lead and trail with replay silence; any sound
+        outside that audio, or audio different from it, is not what Scribe heard.
+        """
+        matched = self.match_transcript(turn_id, payload, route_stamp=route_stamp, route_current=route_current)
+        return None if matched is None else self.consume_transcript(turn_id, matched)
 
     def _keep(
         self,
@@ -179,6 +213,9 @@ class StreamedTurns:
         *,
         route_stamp: str | None = None,
     ) -> None:
+        key = (hashlib.sha256(payload).digest(), language, no_speech)
+        opening = payload[:_PROBE_BYTES]
+        probe = span[0] == 0 and len(opening) == _PROBE_BYTES and not streaming_stt.silent(opening)
         with self._lock:
             turn = self._turns.pop(turn_id, None) or _Turn()
             self._turns[turn_id] = turn
@@ -187,11 +224,9 @@ class StreamedTurns:
                 turn.piece_stamps.clear()
                 turn.probe = None
                 turn.probe_stamp = None
-            key = (hashlib.sha256(payload).digest(), language, no_speech)
             turn.pieces[key] = result
             turn.piece_stamps[key] = route_stamp
-            opening = payload[:_PROBE_BYTES]
-            if span[0] == 0 and len(opening) == _PROBE_BYTES and not streaming_stt.silent(opening):
+            if probe:
                 turn.probe = opening
                 turn.probe_stamp = route_stamp
             while len(self._turns) > _KEPT_TURNS:

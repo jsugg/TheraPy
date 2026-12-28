@@ -3823,6 +3823,7 @@ async def deliver_voice_turn(
     since the first turn of a new one is stored by its pipeline with its persona.
     `capture_mode` (`hands_free` or `manual`) says whether it may be a part of a message.
     """
+    from therapy.inference.client import fence_fallback_transcript
     from therapy.memory.store import SessionDeletedError, VoiceIntakeCapacityError
     from therapy.voice.workers.dispatch_state import AccountId, SessionId
     from therapy.voice.workers.dispatcher import WorkerDispatcher
@@ -3836,26 +3837,43 @@ async def deliver_voice_turn(
         raise HTTPException(status_code=403, detail="Recording belongs to a different account")
     if not 1 <= len(turn_id) <= 256:
         raise HTTPException(status_code=422, detail="Invalid turn id")
+    try:
+        if uuid.UUID(hex=session_id).hex != session_id:
+            raise ValueError("noncanonical session id")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid recording") from exc
     pcm = await request.body()
     if not pcm or len(pcm) % 2 or len(pcm) > _OUTBOX_MAX_BYTES:
         raise HTTPException(status_code=422, detail="Invalid recording")
+
+    expected_generation = request.headers.get("X-Therapy-Owner-Generation")
+
+    def checked_store() -> MemoryStore:
+        store = _store()
+        if expected_generation is not None and expected_generation != store.transcript_generation():
+            raise HTTPException(status_code=412, detail="Recording belongs to an earlier archive")
+        if existing and not store.has_session(session_id):
+            raise HTTPException(status_code=404, detail="Conversation not stored yet")
+        return store
 
     def accept() -> "VoiceIntakeRecord":
         with _destructive_freeze.writer() as admitted:
             if not admitted:
                 _raise_destructive_operation()
-            store = _store()
-            expected_generation = request.headers.get("X-Therapy-Owner-Generation")
-            if expected_generation is not None and expected_generation != store.transcript_generation():
-                raise HTTPException(status_code=412, detail="Recording belongs to an earlier archive")
-            if existing and not store.has_session(session_id):
-                raise HTTPException(status_code=404, detail="Conversation not stored yet")
+            store = checked_store()
             record_capture_onset(store, session_id, turn_id, client_session_epoch_id, onset_mono_ms)
             return store.accept_voice_intake(
                 session_id, turn_id, pcm, _OUTBOX_RATE, persona=persona, capture_mode=capture_mode,
             )
 
+    account_id = _gateway_account()
     try:
+        if expected_generation is not None or existing:
+            await asyncio.to_thread(checked_store)
+        if not await voice_stream_hub.wait_for_settlement(session_id, turn_id, account_id=account_id):
+            voice_stream_hub.discard(session_id, turn_id, account_id=account_id)
+            digest = await asyncio.to_thread(lambda: sha256(pcm).hexdigest())
+            await fence_fallback_transcript(turn_id, account_id=account_id, session_id=session_id, sha256=digest)
         intake = await asyncio.to_thread(accept)
     except SessionDeletedError as exc:
         raise HTTPException(status_code=410, detail="Session deleted") from exc
@@ -3870,9 +3888,8 @@ async def deliver_voice_turn(
     gateway = _voice_gateway
     if isinstance(gateway, WorkerDispatcher):
         gateway.wake_intake_owner(
-            SessionId(intake.session_id), AccountId(_gateway_account())
+            SessionId(intake.session_id), AccountId(account_id)
         )
-    voice_stream_hub.discard(session_id, turn_id, account_id=_gateway_account())
     return {"status": "accepted", "session_id": intake.session_id}
 
 

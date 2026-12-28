@@ -20,6 +20,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
+from therapy.inference.client import fence_fallback_transcript
 from therapy.voice.fence import DEFAULT_ACCOUNT_ID
 from therapy.voice.stream_wire import (
     CAPABILITY,
@@ -86,6 +87,13 @@ class Socket(Protocol):
     async def close(self, code: int) -> None: ...
 
 
+@dataclass(slots=True)
+class LiveRegistration:
+    ready: asyncio.Event = field(default_factory=asyncio.Event)
+    expecting: bool = False
+    invalidated: bool = False
+
+
 class LiveTurnStream:
     """One turn's `TurnAudioStream`: every reader gets the turn from sample 0.
 
@@ -104,6 +112,9 @@ class LiveTurnStream:
         self._signal = asyncio.Event()
         self._ended: TurnEnded | None = None
         self._continuous = True
+        self._live_audio_changed = False
+        self._live_registration: LiveRegistration | None = None
+        self._live_registration_closed = False
         self._final: tuple[int, int] | None = None
         self._done = asyncio.Event()
 
@@ -122,36 +133,77 @@ class LiveTurnStream:
             if require_continuity and not self._continuous:
                 yield TurnEnded("rejected", "discontinuity", None, None, 0, None)
                 return
-            signal = self._signal
-            while index < len(self._slots):
-                for event in tuple(self._slots[index]):
-                    if isinstance(event, SpanMark):
-                        if event in seen:
-                            continue
-                        seen.add(event)
-                    yield event
-                    if isinstance(event, TurnEnded):
-                        return
-                index += 1
-            await signal.wait()
+            if index == len(self._slots):
+                await self._signal.wait()
+                continue
+            for event in tuple(self._slots[index]):
+                if isinstance(event, SpanMark):
+                    if event in seen:
+                        continue
+                    seen.add(event)
+                yield event
+                if isinstance(event, TurnEnded):
+                    return
+            index += 1
 
     async def final_span(self) -> tuple[int, int] | None:
         await self._done.wait()
         return self._final
 
+    def begin_live_registration(self) -> LiveRegistration | None:
+        if (
+            self._live_registration is not None or self._live_registration_closed
+            or not self._continuous or self._live_audio_changed or self._ended is not None
+        ):
+            return None
+        self._live_registration = LiveRegistration()
+        return self._live_registration
+
+    async def sync_live_registration(self, *, timeout: float, sha256: str) -> None:
+        self._live_registration_closed = True
+        registration = self._live_registration
+        if registration is None:
+            return
+        if self._continuous and not self._live_audio_changed:
+            try:
+                async with asyncio.timeout(timeout):
+                    await registration.ready.wait()
+                return
+            except TimeoutError:
+                pass
+        registration.invalidated = True
+        if registration.expecting:
+            await fence_fallback_transcript(
+                self.turn_id, account_id=self.account_id, session_id=self.session_id, sha256=sha256,
+            )
+
     @property
     def ended(self) -> TurnEnded | None:
         return self._ended
 
+    @property
+    def live_audio_valid(self) -> bool:
+        return (
+            self._continuous
+            and not self._live_audio_changed
+            and (self._ended is None or self._ended.status == "accepted")
+        )
+
     def publish(self, event: StreamEvent) -> None:
         if self._ended is not None:
             return
+        if isinstance(event, SpanMark) and event.kind in ("cancelled", "trimmed"):
+            self._live_audio_changed = True
+            if self._live_registration is not None:
+                self._live_registration.invalidated = True
         self._slots.append([event])
         if isinstance(event, TurnEnded):
             self._ended = event
             if event.status == "accepted" and event.first_sample is not None and event.end_sample is not None:
                 self._final = (event.first_sample, event.end_sample)
             else:
+                if self._live_registration is not None:
+                    self._live_registration.invalidated = True
                 # Nothing derived from a turn that was not stored may outlive it.
                 for slot in self._slots:
                     slot[:] = [e for e in slot if not isinstance(e, PcmFrame)]
@@ -184,6 +236,8 @@ class LiveTurnStream:
 
     def invalidate_continuity(self) -> None:
         self._continuous = False
+        if self._live_registration is not None:
+            self._live_registration.invalidated = True
         self._wake()
 
     def _wake(self) -> None:
@@ -332,7 +386,7 @@ class _Turn:
     stream: LiveTurnStream
     unbound_since: float | None = None
     last_seen: float = field(default_factory=time.monotonic)
-    closing: bool = False
+    closing: asyncio.Event | None = None
     ending: asyncio.Task[Message] | None = None
     told_refusal: bool = False
     account_id: str = DEFAULT_ACCOUNT_ID
@@ -501,18 +555,26 @@ class IngestHub:
     def discard(
         self, session_id: str, turn_id: str, *, account_id: str = DEFAULT_ACCOUNT_ID
     ) -> None:
-        """A POST stored this turn: discard its open spool; a socket holding it is superseded."""
+        """Discard an open spool when a POST is about to store its audio."""
         turn = self._turns.get((session_id, turn_id))
-        if (
-            turn is None
-            or turn.account_id != account_id
-            or turn.ending is not None
-            or turn.closing
-        ):
+        if turn is None or turn.account_id != account_id or turn.ending is not None or turn.closing is not None:
             return
         self.table.abandon(turn.key)
         del self._turns[turn.key]
         turn.stream.publish(TurnEnded("abandoned", "posted", None, None, 0, None))
+
+    async def wait_for_settlement(
+        self, session_id: str, turn_id: str, *, account_id: str = DEFAULT_ACCOUNT_ID
+    ) -> bool:
+        """Say whether a WS end already in progress accepts the turn."""
+        while (turn := self._turns.get((session_id, turn_id))) is not None and turn.account_id == account_id:
+            if turn.closing is not None:
+                await turn.closing.wait()
+                continue
+            if turn.ending is not None:
+                return await turn.stream.final_span() is not None
+            break
+        return False
 
     def turn(self, key: TurnKey) -> _Turn | None:
         return self._turns.get(key)
@@ -1012,7 +1074,7 @@ class _Connection:
             return
         spool = self.hub.spool(turn)
         assert isinstance(spool, _Spool)
-        turn.closing = True
+        closing = turn.closing = asyncio.Event()
         try:
             if spool.refused is None and not await asyncio.to_thread(self.admits):
                 spool.refuse("locked")
@@ -1025,7 +1087,8 @@ class _Connection:
             else:
                 end = spool.end(first_sample, end_sample, sha256)
         finally:
-            turn.closing = False
+            turn.closing = None
+            closing.set()
         if end.outcome == "incomplete":
             await self._progress(turn, "incomplete")
             return
@@ -1063,6 +1126,7 @@ class _Connection:
         if turn.capture_onset_generation is not None:
             record["capture_onset_generation"] = turn.capture_onset_generation
         try:
+            await turn.stream.sync_live_registration(timeout=0.5, sha256=sha256)
             ack = await self.hub.acceptor.accept(turn.session_id, turn.turn_id, end.pcm, record)
         except Exception:
             logger.exception("voice stream acceptance failed")

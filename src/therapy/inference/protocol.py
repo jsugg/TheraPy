@@ -406,20 +406,31 @@ def _require_optional_language_probability(header: Mapping[str, object]) -> None
         raise _fail("language_probability must be null or between zero and one")
 
 
+def _require_sha256(digest: object) -> None:
+    if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise _fail("sha256 must be a hex digest")
+
+
+def _require_attempt_id(header: Mapping[str, object]) -> None:
+    attempt_id = header["attempt_id"]
+    if not isinstance(attempt_id, str) or not 0 < len(attempt_id) <= MAX_ID_CHARS:
+        raise _fail("attempt_id must be a non-empty bounded string")
+
+
 def _validate_remember_transcript(header: Mapping[str, object], payload: bytes) -> None:
     """A live turn's Scribe transcript, under the digest of exactly the audio Scribe heard."""
     _require_exact_keys(
         header,
         {"type", "account_id", "turn_id", "sha256", "samples", "first_loud", "text", "language"},
-        frozenset({"session_id", "quality", "language_probability", "route_stamp"}),
+        frozenset({"session_id", "quality", "language_probability", "route_stamp", "attempt_id"}),
     )
     _require_owner(header)
     _require_turn_id(header)
     if payload:
         raise _fail("remember_transcript does not carry a binary payload")
-    digest = header["sha256"]
-    if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
-        raise _fail("sha256 must be a hex digest")
+    _require_sha256(header["sha256"])
+    if "attempt_id" in header:
+        _require_attempt_id(header)
     samples = header["samples"]
     if isinstance(samples, bool) or not isinstance(samples, int) or samples <= 0:
         raise _fail("samples must be a positive integer")
@@ -436,13 +447,40 @@ def _validate_remember_transcript(header: Mapping[str, object], payload: bytes) 
 
 
 def _validate_recall_transcript(header: Mapping[str, object], payload: bytes) -> None:
-    _require_exact_keys(header, {"type", "id", "account_id", "turn_id"}, frozenset({"session_id", "route_stamp"}))
+    _require_exact_keys(
+        header, {"type", "id", "account_id", "turn_id"}, frozenset({"session_id", "route_stamp", "wait_s"}),
+    )
     _require_id(header)
     _require_owner(header)
     _require_turn_id(header)
     _validate_route_stamp(header)
+    wait = header.get("wait_s", 0.0)
+    if isinstance(wait, bool) or not (isinstance(wait, int) or _is_number(wait)) or wait < 0:
+        raise _fail("wait_s must be a non-negative number")
     if not payload or len(payload) % 2:
         raise _fail("recall_transcript payload must contain int16 samples")
+
+
+def _validate_transcript_control(header: Mapping[str, object], payload: bytes) -> None:
+    required = {"type", "account_id", "turn_id"}
+    kind = header["type"]
+    if kind == "expect_transcript":
+        _require_exact_keys(header, required | {"id", "attempt_id"}, frozenset({"session_id", "route_stamp"}))
+        _validate_route_stamp(header)
+    elif kind == "abandon_transcript":
+        _require_exact_keys(header, required | {"attempt_id"}, frozenset({"session_id", "id"}))
+    else:
+        _require_exact_keys(header, required, frozenset({"session_id", "id", "sha256"}))
+        if "sha256" in header:
+            _require_sha256(header["sha256"])
+    if "id" in header:
+        _require_id(header)
+    if "attempt_id" in header:
+        _require_attempt_id(header)
+    _require_owner(header)
+    _require_turn_id(header)
+    if payload:
+        raise _fail("transcript control does not carry a binary payload")
 
 
 def _validate_recalled_transcript(header: Mapping[str, object], payload: bytes) -> None:
@@ -643,6 +681,15 @@ def validate_message(header: Mapping[str, object], payload: bytes) -> None:
         return
     if message_type == "remember_transcript":
         _validate_remember_transcript(header, payload)
+        return
+    if message_type in {"expect_transcript", "abandon_transcript", "clear_pending_transcript"}:
+        _validate_transcript_control(header, payload)
+        return
+    if message_type == "expect_transcript_ack":
+        _require_exact_keys(header, {"type", "id", "accepted"})
+        _require_id(header)
+        if not isinstance(header["accepted"], bool) or payload:
+            raise _fail("expect_transcript_ack message is invalid")
         return
     if message_type == "recall_transcript":
         _validate_recall_transcript(header, payload)
