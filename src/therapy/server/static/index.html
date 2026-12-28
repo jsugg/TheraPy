@@ -521,9 +521,10 @@
         <button id="microphone-retry" class="banner-action" type="button" data-i18n="tryAgainNow" hidden>Try again</button>
       </div>
       <div id="controls" class="dock-row">
-        <button id="text-toggle" class="aux" type="button" data-i18n-aria="typeMessage"
-                data-i18n-title="typeMessage">
-          <svg class="icon" aria-hidden="true"><use href="#i-aa"/></svg>
+        <button id="text-toggle" class="aux" type="button" aria-expanded="false"
+                data-i18n-aria="typeMessage" data-i18n-title="typeMessage">
+          <svg class="icon icon-type" aria-hidden="true"><use href="#i-aa"/></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-x"/></svg>
         </button>
         <div id="textfield" class="textfield">
           <input id="text" type="text" autocomplete="off" enterkeyhint="send"
@@ -588,7 +589,9 @@
         <img id="focus-avatar" src="/avatars/luna/portrait.webp"
              alt="Companion portrait" decoding="async">
       </div>
-      <p id="focus-presence" aria-live="polite" aria-atomic="true" data-i18n="presenceReady">Ready</p>
+      <div class="focus-presence-slot">
+        <p id="focus-presence" aria-live="polite" aria-atomic="true" data-i18n="presenceReady">Ready</p>
+      </div>
       <div id="focus-reflection" class="focus-reflection" hidden role="region"
            aria-labelledby="focus-reflection-label">
         <p id="focus-reflection-label" class="focus-reflection__eyebrow" data-i18n="reflectionLabel">Reflection</p>

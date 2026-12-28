@@ -20,6 +20,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     connecting: "presenceConnecting",
     reconnecting: "presenceReconnecting",
     listening: "presenceListening",
+    capturing: "presenceHearing",
     thinking: "presenceThinking",
     speaking: "presenceSpeaking",
     "mic-off": "presenceMicOff",
@@ -794,6 +795,12 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     });
     updateFocusPortrait();
     mirrorFocusPresence(state.presence);
+    if (typeof MutationObserver === "function") {
+      new MutationObserver(() => mirrorFocusPresence(state.presence)).observe(root, {
+        attributes: true,
+        attributeFilter: ["data-voice-debug"],
+      });
+    }
   }
 
   function isFocusOpen() {
@@ -871,7 +878,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     state.focusReturn = byId("hands-free") || document.activeElement;
     byId("focus-exit")?.focus();
     const notice = byId("microphone-notice");
-    if (notice) byId("focus-presence")?.after(notice);
+    if (notice) (byId("focus-presence")?.parentElement?.classList.contains("focus-presence-slot") ? byId("focus-presence").parentElement : byId("focus-presence"))?.after(notice);
     renderMicrophoneNotice();
   }
 
@@ -904,11 +911,24 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       if (microphoneProblem()) presence = "mic-off";
       else if (microphoneStarting()) presence = "connecting";
     }
+    // Live speech capture overrides server "thinking" / "listening" so split
+    // utterances show the user is being heard rather than stuck on "Thinking…".
+    const canCapture = presence !== "offline" && presence !== "connecting"
+      && presence !== "reconnecting" && presence !== "mic-off";
+    if (canCapture && state.turn === "capturing" && !microphoneProblem()) {
+      presence = "capturing";
+    }
     const label = byId("focus-presence");
     if (label) {
       label.textContent = window.I18n?.t(PRESENCE_LABEL_KEYS[presence])
         || window.I18n?.t(PRESENCE_LABEL_KEYS.offline)
         || presence;
+      // Normal mode shows the single calm prompt only when waiting to listen
+      // (plus mic-off/offline fallback); active states are communicated by the
+      // ring cues, while voice-debug mode reveals exact state words.
+      const debug = root.dataset.voiceDebug === "true";
+      const showPrompt = debug || presence === "listening" || presence === "offline" || presence === "mic-off";
+      label.classList.toggle("sr-only", !showPrompt);
     }
     const frame = byId("focus-avatar-frame");
     if (frame) {

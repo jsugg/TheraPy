@@ -260,6 +260,8 @@
   const USE_REPORT_MS = 30 * 1000;
   const RESUME_TIMEOUT_MS = 3500;
   const RESUME_RETRY_TIMEOUT_MS = 4500;
+  const RESUME_FAST_RETRY_DELAYS_MS = [300, 700];
+  const TRANSIENT_RESUME_STATUSES = new Set([400, 408, 502, 504]);
   const ME_TIMEOUT_MS = 5000;
   const ME_RETRY_TIMEOUT_MS = 4000;
   const LOCK_TIMEOUT_MS = 3500;
@@ -283,6 +285,8 @@
   let accountTransition = null;
   let returningReport = null;
   let activeCheck = null;
+  let presenceSeq = 0;
+  let needsPresenceSync = false;
 
   function cancelReturningReport() {
     returningReport?.abort();
@@ -445,6 +449,7 @@
     resolveStartup?.(false);
     accountTransition = "leaving";
     lockEpoch += 1;
+    needsPresenceSync = false;
     cancelReturningReport();
     activeCheck?.abort();
     setAccount(undefined);
@@ -490,22 +495,61 @@
     });
   }
 
+  function sleep(ms, signal) {
+    if (!ms || ms <= 0) return Promise.resolve();
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    }
+    return new Promise((resolve, reject) => {
+      const done = () => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+      };
+      const timer = setTimeout(done, ms);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
   async function api(method, path, body, extra) {
-    const { timeouts, signal, keepalive } = extra || {};
+    const { timeouts, signal, keepalive, retryStatuses, retryDelays } = extra || {};
     if (!timeouts || timeouts.length === 0) {
       return fetchAttempt(method, path, body, { keepalive, signal });
     }
     let lastError;
-    for (let i = 0; i < timeouts.length; i += 1) {
+    let timeoutAttempts = 0;
+    let fastRetries = 0;
+    while (true) {
       if (signal?.aborted) {
         throw signal.reason ?? new DOMException("Aborted", "AbortError");
       }
+      const timeoutMs = timeouts[Math.min(timeoutAttempts, timeouts.length - 1)];
       try {
-        // HTTP responses (401/403/404/423/5xx) pass straight through without retry.
-        return await fetchAttempt(method, path, body, { keepalive, signal, timeoutMs: timeouts[i] });
+        const response = await fetchAttempt(method, path, body, { keepalive, signal, timeoutMs });
+        if (retryStatuses?.has(response.status) && retryDelays && fastRetries < retryDelays.length) {
+          await sleep(retryDelays[fastRetries], signal);
+          fastRetries += 1;
+          continue;
+        }
+        return response;
       } catch (error) {
         lastError = error;
-        if (signal?.aborted || i + 1 >= timeouts.length) throw error;
+        if (signal?.aborted) throw error;
+        if (error?.name === "TimeoutError") {
+          timeoutAttempts += 1;
+          if (timeoutAttempts >= timeouts.length) throw error;
+          continue;
+        }
+        if (retryDelays && fastRetries < retryDelays.length) {
+          await sleep(retryDelays[fastRetries], signal);
+          fastRetries += 1;
+          continue;
+        }
+        timeoutAttempts += 1;
+        if (timeoutAttempts >= timeouts.length) throw error;
       }
     }
     throw lastError;
@@ -776,7 +820,7 @@
     cancelOnboarding();
     openSheet("therapy-unreachable", t("unreachable"), withCrisisButton([
       element("p", { text: t("unreachable_body") }),
-      button("therapy-retry", t("retry"), () => { closeSheet(); check(); }, "is-primary"),
+      button("therapy-retry", t("retry"), () => { closeSheet(); check({ syncPresence: needsPresenceSync }); }, "is-primary"),
     ]), true);
   }
 
@@ -892,16 +936,28 @@
   }
 
   async function unlockWithPasskey(tapped) {
-    // A tap while the challenge is on its way joins that request; one on a request left open replaces it.
-    if (asking && !asking.open) return void (asking.tapped ||= tapped);
-    asking?.controller.abort();
+    // Only one passkey request at a time: tapping while the auto-prompt or a
+    // prior tap is already in flight joins it instead of aborting and racing
+    // WebAuthn (Android rejects overlapping credentials.get() calls with
+    // OperationError and a second /options call overwrites the server's
+    // single-use challenge).
+    if (asking) {
+      if (tapped) {
+        say("");
+        asking.tapped = true;
+      }
+      return;
+    }
+    if (tapped) say("");
     const own = asking = { tapped, open: false, controller: new AbortController() };
     const { signal } = own.controller;
     try {
       const id = ownPasskey();
-      const challenged = await api("POST", "/api/auth/unlock/passkey/options");
+      const challenged = await api("POST", "/api/auth/unlock/passkey/options", undefined, { signal });
+      if (signal.aborted) return;
       if (challenged.status === 401) return signIn();
       const options = await challenged.json();
+      if (signal.aborted) return;
       if (!options.allow.includes(id)) throw new Error("not registered");
       own.open = true;
       const assertion = await navigator.credentials.get({
@@ -915,12 +971,13 @@
           timeout: 60000,
         },
       });
+      if (signal.aborted) return;
       const response = await api("POST", "/api/auth/unlock/passkey", {
         credential_id: encode(assertion.rawId),
         client_data_json: encode(assertion.response.clientDataJSON),
         authenticator_data: encode(assertion.response.authenticatorData),
         signature: encode(assertion.response.signature),
-      });
+      }, { signal });
       if (signal.aborted) return;
       if (response.ok) return unlocked();
       if (response.status === 401) return signIn();
@@ -1247,12 +1304,13 @@
 
   async function report(visible, returning) {
     if (!hasLock()) return;
+    const seq = ++presenceSeq;
     if (!visible) {
       cancelReturningReport();
       stopHeartbeat();
       if (pendingDiscard) closeSheet();
       cover();
-      api("POST", "/api/auth/presence", { visible: false, tab: TAB }, { keepalive: true }).catch(() => {});
+      api("POST", "/api/auth/presence", { visible: false, tab: TAB, seq }, { keepalive: true }).catch(() => {});
       return;
     }
     let controller = null;
@@ -1282,9 +1340,14 @@
       const response = await api(
         "POST",
         "/api/auth/presence",
-        { visible: true, tab: TAB, active },
+        { visible: true, tab: TAB, active, seq },
         returning
-          ? { timeouts: [RESUME_TIMEOUT_MS, RESUME_RETRY_TIMEOUT_MS], signal: controller.signal }
+          ? {
+            timeouts: [RESUME_TIMEOUT_MS, RESUME_RETRY_TIMEOUT_MS],
+            retryStatuses: TRANSIENT_RESUME_STATUSES,
+            retryDelays: RESUME_FAST_RETRY_DELAYS_MS,
+            signal: controller.signal,
+          }
           : { timeouts: [HEARTBEAT_TIMEOUT_MS] },
       );
       if (controller?.signal.aborted || accountTransition) return;
@@ -1292,6 +1355,7 @@
       if (response.ok) {
         const body = await response.json();
         if (controller?.signal.aborted || accountTransition) return;
+        needsPresenceSync = false;
         // An answer to a request sent before a Lock press must not reopen the app.
         if (epoch === lockEpoch) await apply(body);
         return;
@@ -1307,6 +1371,7 @@
     }
     if (returning && !controller.signal.aborted && !accountTransition &&
         epoch === lockEpoch && document.visibilityState === "visible") {
+      needsPresenceSync = true;
       showUnreachable();
     }
   }
@@ -1367,7 +1432,7 @@
     });
   }
 
-  async function check() {
+  async function check({ syncPresence = false } = {}) {
     cancelReturningReport();
     activeCheck?.abort();
     const controller = new AbortController();
@@ -1436,6 +1501,11 @@
         document.head.append(tools);
       }
       await apply(body);
+      if (syncPresence && !signal.aborted && !accountTransition && epoch === lockEpoch
+          && hasLock() && !state?.locked && document.visibilityState === "visible") {
+        needsPresenceSync = false;
+        void report(true, false);
+      }
     } finally {
       if (activeCheck === controller) activeCheck = null;
     }
@@ -1450,6 +1520,7 @@
     if (pending && !await askToDiscard()) return false;
     if (accountTransition || gate.accountId !== accountId || state?.locked) return false;
     lockEpoch += 1;
+    needsPresenceSync = false;
     cancelReturningReport();
     activeCheck?.abort();
     accountTransition = "signing-out";

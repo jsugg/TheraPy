@@ -113,9 +113,12 @@ def _assert_focus_contained(
     page: Page,
     *,
     include_reflection: bool = False,
+    expect_prompt: bool = True,
     viewports: tuple[tuple[int, int], ...] | None = None,
 ) -> None:
-    selectors = ["#focus-exit", "#focus-avatar-frame", "#focus-presence"]
+    selectors = ["#focus-exit", "#focus-avatar-frame"]
+    if expect_prompt:
+        selectors.append("#focus-presence")
     if include_reflection:
         selectors.append("#focus-reflection")
     assert page.locator("#focus-hint").count() == 0
@@ -178,7 +181,10 @@ def test_only_hands_free_button_opens_fullscreen_portrait_view(app: AppHarness) 
     page.locator("#hands-free").click()
     expect(page.locator("#focus-mode")).to_be_visible()
     expect(page.locator("#hands-free")).to_have_attribute("aria-pressed", "true")
-    _assert_focus_contained(page)
+    _assert_focus_contained(page, expect_prompt=False)
+    _connect(app)
+    expect(page.locator("#focus-avatar-frame")).to_have_attribute("data-presence", "listening")
+    _assert_focus_contained(page, expect_prompt=True)
 
 
 @pytest.mark.parametrize("how", ["button", "Escape"])
@@ -290,25 +296,28 @@ def test_hands_free_fullscreen_hides_recording_dot_without_layout_shift_and_deli
     page.wait_for_timeout(800)
 
     before_frame = page.locator("#focus-avatar-frame").bounding_box()
-    before_presence = page.locator("#focus-presence").bounding_box()
+    before_slot = page.locator(".focus-presence-slot").bounding_box()
     assert before_frame is not None
-    assert before_presence is not None
+    assert before_slot is not None
 
-    # Start speaking -> capture runs, but the red recording dot stays out of #focus-mode
-    # and the portrait / presence label stay completely still (no layout displacement).
+    # Start speaking -> capture runs, red recording dot stays out of #focus-mode,
+    # portrait & reserved slot stay completely still (no layout displacement), and
+    # active capturing hides the idle prompt into sr-only while lighting the ring.
     play(app, SPOKEN, 0)
     page.wait_for_function("() => window.Turn.state === 'capturing'", timeout=5_000)
     assert page.locator("#focus-mode #recording-cue").count() == 0
     assert page.evaluate(
         "() => document.getElementById('composer').contains(document.getElementById('recording-cue'))"
     )
+    expect(page.locator("#focus-avatar-frame")).to_have_attribute("data-presence", "capturing")
+    assert page.evaluate("() => document.getElementById('focus-presence').classList.contains('sr-only')")
     after_frame = page.locator("#focus-avatar-frame").bounding_box()
-    after_presence = page.locator("#focus-presence").bounding_box()
+    after_slot = page.locator(".focus-presence-slot").bounding_box()
     assert after_frame is not None
-    assert after_presence is not None
+    assert after_slot is not None
     assert abs(after_frame["y"] - before_frame["y"]) < 1.0, (before_frame, after_frame)
-    assert abs(after_presence["y"] - before_presence["y"]) < 1.0, (before_presence, after_presence)
-    _assert_focus_contained(page)
+    assert abs(after_slot["y"] - before_slot["y"]) < 1.0, (before_slot, after_slot)
+    _assert_focus_contained(page, expect_prompt=False)
 
     # Wait for turn to finish and verify audio delivered whole.
     for _ in range(60):
@@ -554,3 +563,88 @@ def test_hands_free_mic_denial_closes_fullscreen_and_surfaces_notice_for_typing(
     )
     expect(page.locator("#avatar-frame")).to_be_visible()
     expect(page.locator("#text-toggle")).to_be_visible()
+
+
+def test_hands_free_shows_prompt_only_when_waiting_and_capturing_overrides_thinking(
+    app: AppHarness,
+) -> None:
+    """Normal mode shows 'Ready to listen' only when waiting; active states are ring cues, and capturing overrides thinking."""
+    page = app.page
+    page.set_viewport_size({"width": 390, "height": 844})
+    _allow_synthetic_microphone(app)
+
+    page.locator("#hands-free").click()
+    expect(page.locator("#focus-mode")).to_be_visible()
+    _connect(app)
+
+    frame = page.locator("#focus-avatar-frame")
+    label = page.locator("#focus-presence")
+    expect(frame).to_have_attribute("data-presence", "listening")
+    expect(label).to_have_text(cast("str", page.evaluate("() => I18n.t('presenceListening')")))
+    assert not page.evaluate("() => document.getElementById('focus-presence').classList.contains('sr-only')")
+
+    waiting_frame_box = frame.bounding_box()
+    assert waiting_frame_box is not None
+
+    # 1. Server is thinking while user is silent -> pure ring cue (no visible text, no portrait jump).
+    page.evaluate("() => window.Companion.setServerPresence('thinking')")
+    expect(frame).to_have_attribute("data-presence", "thinking")
+    assert page.evaluate("() => document.getElementById('focus-presence').classList.contains('sr-only')")
+    thinking_box = label.bounding_box()
+    assert thinking_box is not None
+    assert thinking_box["width"] <= 2, thinking_box
+    assert thinking_box["height"] <= 2, thinking_box
+    thinking_frame_box = frame.bounding_box()
+    assert thinking_frame_box is not None
+    assert abs(thinking_frame_box["y"] - waiting_frame_box["y"]) < 1.0, (waiting_frame_box, thinking_frame_box)
+
+    # 2. Split utterance: user starts speaking while server is STILL 'thinking' ->
+    #    capturing MUST override thinking with a voice-reactive ring (not stuck on thinking!).
+    page.evaluate(
+        "() => { if (typeof stopMicLevel === 'function') stopMicLevel(); window.Turn.capture(); window.Companion.setMicLevel(0.7); }"
+    )
+    expect(frame).to_have_attribute("data-presence", "capturing")
+    assert page.evaluate("() => document.getElementById('focus-presence').classList.contains('sr-only')")
+    page.wait_for_function(
+        """() => {
+          const t = getComputedStyle(document.getElementById('focus-avatar-frame'), '::before').transform;
+          const m = t && t.match(/matrix\\(([^,]+),/);
+          return Boolean(m && parseFloat(m[1]) > 1.05);
+        }""",
+        timeout=2_000,
+    )
+    capturing_frame_box = frame.bounding_box()
+    assert capturing_frame_box is not None
+    assert abs(capturing_frame_box["y"] - waiting_frame_box["y"]) < 1.0, (waiting_frame_box, capturing_frame_box)
+
+    # 3. Debug mode surfaces the exact active state words visibly.
+    page.evaluate("() => { document.documentElement.dataset.voiceDebug = 'true'; }")
+    expect(label).to_have_text(cast("str", page.evaluate("() => I18n.t('presenceHearing')")))
+    debug_box = label.bounding_box()
+    assert debug_box is not None
+    assert debug_box["width"] > 30, debug_box
+    assert debug_box["height"] > 14, debug_box
+
+    page.evaluate("() => { window.Turn.reset(); window.Companion.setMicLevel(0); }")
+    expect(frame).to_have_attribute("data-presence", "thinking")
+    expect(label).to_have_text(cast("str", page.evaluate("() => I18n.t('presenceThinking')")))
+
+    page.evaluate("() => window.Companion.setServerPresence('speaking')")
+    expect(frame).to_have_attribute("data-presence", "speaking")
+    expect(label).to_have_text(cast("str", page.evaluate("() => I18n.t('presenceSpeaking')")))
+
+    # Turning debug mode back off hides active state text again while keeping 'speaking' ring.
+    page.evaluate("() => { document.documentElement.dataset.voiceDebug = 'false'; }")
+    speaking_box = label.bounding_box()
+    assert speaking_box is not None
+    assert speaking_box["width"] <= 2, speaking_box
+    assert speaking_box["height"] <= 2, speaking_box
+
+    # Returning to idle listening restores the single calm 'Ready to listen' prompt visibly.
+    page.evaluate("() => window.Companion.setServerPresence('listening')")
+    expect(frame).to_have_attribute("data-presence", "listening")
+    assert not page.evaluate("() => document.getElementById('focus-presence').classList.contains('sr-only')")
+    restored_box = label.bounding_box()
+    assert restored_box is not None
+    assert restored_box["width"] > 30, restored_box
+    assert restored_box["height"] > 14, restored_box

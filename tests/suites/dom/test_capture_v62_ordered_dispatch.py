@@ -34,6 +34,26 @@ def _run(page: Page, body: str) -> object:
     return page.evaluate(f"async () => {{ {_SETUP}\n{body} }}")
 
 
+def test_released_turn_posts_keep_their_capture_mode(static_page: Page) -> None:
+    assert _run(static_page, """
+      return ['hands_free','manual',undefined].map(captureMode => {
+        const p = peer('live');
+        let posted = null;
+        const http = new OrderedDispatch({post: turn => {
+          posted = Object.hasOwn(turn,'captureMode') ? {captureMode:turn.captureMode} : {};
+          return true;
+        }});
+        http.join({v62:[],legacy:[]});http.setPeer(p);http.allowPosts(p.lease);
+        http.reserve({id:'first',session:p.session,owner:p.owner,captureMode});
+        http.released('first');
+        const published = http.publish(intent('first'));
+        return {published,posted};
+      });
+    """) == [{"published": True, "posted": {"captureMode": "hands_free"}},
+             {"published": True, "posted": {"captureMode": "manual"}},
+             {"published": True, "posted": {}}]
+
+
 def test_successor_can_open_metadata_but_pcm_waits_for_matching_durable_ack(static_page: Page) -> None:
     assert _run(static_page, """
       const p = peer('live');dispatcher.setPeer(p);

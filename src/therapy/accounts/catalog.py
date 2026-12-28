@@ -110,6 +110,7 @@ CREATE TABLE IF NOT EXISTS sign_in_tabs (
     tab TEXT NOT NULL,
     away_at REAL,
     seen_at REAL NOT NULL,
+    last_seq INTEGER,
     PRIMARY KEY (session_id, tab)
 );
 CREATE TABLE IF NOT EXISTS password_credentials (
@@ -355,6 +356,11 @@ class Catalog:
                     connection.execute(
                         f"ALTER TABLE sign_in_sessions ADD COLUMN {column} {kind}"
                     )
+            tab_columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(sign_in_tabs)")
+            }
+            if "last_seq" not in tab_columns:
+                connection.execute("ALTER TABLE sign_in_tabs ADD COLUMN last_seq INTEGER")
             if "unlocked_at" not in columns:
                 connection.execute(
                     "UPDATE sign_in_sessions SET unlocked_at = authenticated_at"
@@ -1165,13 +1171,21 @@ class Catalog:
         return True
 
     def presence(
-        self, session_id: str, *, visible: bool, tab: str = "", active: bool = False
+        self,
+        session_id: str,
+        *,
+        visible: bool,
+        tab: str = "",
+        active: bool = False,
+        seq: int | None = None,
     ) -> bool:
         """Record one tab going to the background or coming back; ``False`` if locked.
 
         Only use holds the lock off: a tap or key the page reports, or coming
         back to a tab within the limit. Requests and a page merely in view do
         not, and one tab in view does not clear another tab's time away.
+        When a client sends a monotonic per-tab ``seq``, an older delayed event
+        (such as a keepalive hide flushed after foreground return) is ignored.
         """
         now = self._now()
         with self._write() as connection:
@@ -1181,10 +1195,13 @@ class Catalog:
             if self._settle_lock(connection, session_id, lock, now):
                 return False
             row = connection.execute(
-                "SELECT away_at FROM sign_in_tabs WHERE session_id = ? AND tab = ?",
+                "SELECT away_at, last_seq FROM sign_in_tabs WHERE session_id = ? AND tab = ?",
                 (session_id, tab),
             ).fetchone()
             away_at = None if row is None else row[0]
+            last_seq = None if row is None else row[1]
+            if seq is not None and last_seq is not None and seq < last_seq:
+                return True
             if visible and away_at is not None and lock.protected:
                 away_since = max(away_at, lock.unlocked_at or away_at)
                 if now - away_since >= (self._lock_after or lock_after_seconds()):
@@ -1193,11 +1210,13 @@ class Catalog:
                         (session_id,),
                     )
                     return False
+            next_seq = seq if seq is not None else last_seq
             connection.execute(
-                "INSERT INTO sign_in_tabs (session_id, tab, away_at, seen_at)"
-                " VALUES (?, ?, ?, ?) ON CONFLICT (session_id, tab) DO UPDATE SET"
-                " away_at = excluded.away_at, seen_at = excluded.seen_at",
-                (session_id, tab, None if visible else (away_at or now), now),
+                "INSERT INTO sign_in_tabs (session_id, tab, away_at, seen_at, last_seq)"
+                " VALUES (?, ?, ?, ?, ?) ON CONFLICT (session_id, tab) DO UPDATE SET"
+                " away_at = excluded.away_at, seen_at = excluded.seen_at,"
+                " last_seq = excluded.last_seq",
+                (session_id, tab, None if visible else (away_at or now), now, next_seq),
             )
             connection.execute(
                 "DELETE FROM sign_in_tabs WHERE session_id = ? AND seen_at < ?",

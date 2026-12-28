@@ -10,7 +10,9 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
   const composer = doc.getElementById("composer");
   const mic = doc.getElementById("mic");
   const handsFreeButton = doc.getElementById("hands-free");
+  const textToggle = doc.getElementById("text-toggle");
   const text = doc.getElementById("text");
+  const send = doc.getElementById("send");
   const events = new AbortController();
   let endpoint = readEndpoint();
   // A gesture another dock began and handed over: this dock carries it to its end.
@@ -140,6 +142,20 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
     doc.defaultView?.addEventListener("pagehide", () => lease.abort(), options);
   }
 
+  function syncTypingToggle() {
+    if (!textToggle || !composer) return;
+    const typing = composer.classList.contains("typing");
+    const key = typing ? "backToVoice" : "typeMessage";
+    const label = doc.defaultView?.I18n?.t?.(key) || (typing ? "Back to voice" : "Type a message");
+    textToggle.setAttribute("aria-expanded", String(typing));
+    if (textToggle.dataset) {
+      textToggle.dataset.i18nAria = key;
+      textToggle.dataset.i18nTitle = key;
+    }
+    textToggle.setAttribute("aria-label", label);
+    textToggle.setAttribute("title", label);
+  }
+
   function startTyping({ focus = true, atUs = nowUs() } = {}) {
     if (!composer || !text) return;
     if (gesture?.mode) {
@@ -150,7 +166,17 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
       endGesture("cancel", atUs);
     }
     composer.classList.add("typing");
+    syncTypingToggle();
     if (focus) text.focus();
+  }
+
+  function stopTyping({ focus = false } = {}) {
+    if (!composer) return;
+    const wasTyping = composer.classList.contains("typing");
+    composer.classList.remove("typing");
+    syncTypingToggle();
+    if (wasTyping && text && doc.activeElement === text) text.blur();
+    if (wasTyping && focus) textToggle?.focus();
   }
 
   function submitText() {
@@ -158,7 +184,7 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
     if (!value) return;
     doc.dispatchEvent(new CustomEvent("therapy:text-submit", {detail: {text: value}}));
     text.value = "";
-    composer.classList.remove("typing");
+    stopTyping();
   }
 
   function readEndpoint() {
@@ -227,16 +253,40 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
     doc.dispatchEvent(new CustomEvent("therapy:hands-free", {detail: {enabled: handsFree}}));
     render();
   });
-  listen(doc.getElementById("text-toggle"), "click", event => startTyping({atUs: occurrence(event)}));
-  listen(doc.getElementById("send"), "click", submitText);
+  // Prevent pointerdown on the toggle while typing from blurring #text and collapsing
+  // .typing before the click handler runs (which would otherwise re-open typing).
+  listen(textToggle, "pointerdown", event => {
+    if (composer?.classList.contains("typing")) event.preventDefault();
+  });
+  listen(textToggle, "click", event => {
+    if (composer?.classList.contains("typing")) stopTyping({ focus: true });
+    else startTyping({ atUs: occurrence(event) });
+  });
+  listen(send, "click", submitText);
   // Shift+Enter means a new line on a computer, and Enter can still be finishing an accent.
-  listen(text, "keydown", event => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) submitText(); });
+  listen(text, "keydown", event => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      stopTyping({ focus: true });
+      return;
+    }
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) submitText();
+  });
   listen(text, "blur", () => {
     setTimeout(() => {
       if (events.signal.aborted) return;
-      if (!text.value.trim() && doc.activeElement !== doc.getElementById("send")) composer.classList.remove("typing");
+      if (!text.value.trim() && doc.activeElement !== send && doc.activeElement !== textToggle) {
+        stopTyping();
+      }
     }, 0);
   });
+  // On mobile (Android), tapping the transcript often does not blur #text; collapse empty typing.
+  listen(doc, "pointerdown", event => {
+    if (!composer?.classList.contains("typing") || text?.value.trim()) return;
+    if (event.target instanceof Node && composer.contains(event.target)) return;
+    stopTyping();
+  });
+  syncTypingToggle();
 
   if (handsFree) input({type: "meter-policy", endpointMs: ENDPOINT_TIMINGS[endpoint], endpointCapMs: ENDPOINT_CAPS[endpoint], handsFree});
   if (contact && !gesture.mode && Number.isFinite(held.deliveredUs)) {

@@ -201,28 +201,70 @@
     if (!state.handsFree) state.onQuickTap?.();
   }
 
+  function syncTypingToggle() {
+    const toggle = elements.textToggle;
+    if (!toggle || !elements.dock) return;
+    const typing = elements.dock.classList.contains("typing");
+    const key = typing ? "backToVoice" : "typeMessage";
+    const label = window.I18n?.t?.(key) || (typing ? "Back to voice" : "Type a message");
+    toggle.setAttribute("aria-expanded", String(typing));
+    toggle.dataset.i18nAria = key;
+    toggle.dataset.i18nTitle = key;
+    toggle.setAttribute("aria-label", label);
+    toggle.setAttribute("title", label);
+  }
+
   /* Open the composer, from the toggle or from anywhere else that has reason
    * to — an outage that has taken voice away still leaves this working, and
    * the dock is the only thing that should be touching its own classes. */
   function startTyping({ focus = true } = {}) {
     if (!elements.dock || !elements.input) return;
     elements.dock.classList.add("typing");
+    syncTypingToggle();
     if (focus) elements.input.focus();
   }
 
+  function stopTyping({ focus = false } = {}) {
+    if (!elements.dock) return;
+    const wasTyping = elements.dock.classList.contains("typing");
+    elements.dock.classList.remove("typing");
+    syncTypingToggle();
+    if (wasTyping && elements.input && document.activeElement === elements.input) elements.input.blur();
+    if (wasTyping && focus) elements.textToggle?.focus();
+  }
+
   function wireText() {
-    elements.textToggle.addEventListener("click", () => startTyping());
+    elements.textToggle.addEventListener("pointerdown", (event) => {
+      if (elements.dock?.classList.contains("typing")) event.preventDefault();
+    });
+    elements.textToggle.addEventListener("click", () => {
+      if (elements.dock?.classList.contains("typing")) stopTyping({ focus: true });
+      else startTyping();
+    });
     elements.input.addEventListener("blur", () => {
       window.setTimeout(() => {
-        if (!elements.input.value.trim() && document.activeElement !== elements.send) {
-          elements.dock.classList.remove("typing");
+        if (!elements.input.value.trim()
+          && document.activeElement !== elements.send
+          && document.activeElement !== elements.textToggle) {
+          stopTyping();
         }
       }, 0);
     });
     elements.input.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        stopTyping({ focus: true });
+        return;
+      }
       if (event.key === "Enter") submitText();
     });
     elements.send.addEventListener("click", submitText);
+    document.addEventListener("pointerdown", (event) => {
+      if (!elements.dock?.classList.contains("typing") || elements.input?.value.trim()) return;
+      if (event.target instanceof Node && elements.dock.contains(event.target)) return;
+      stopTyping();
+    });
+    syncTypingToggle();
   }
 
   function submitText() {
@@ -230,7 +272,7 @@
     if (!text) return;
     dispatch("therapy:text-submit", { text });
     elements.input.value = "";
-    elements.dock.classList.remove("typing");
+    stopTyping();
   }
 
   function wireHandsFree() {

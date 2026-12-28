@@ -79,7 +79,7 @@ def _configure(
     channel: Channel = "check_in",
     *,
     enabled: bool = True,
-    topic: str | None = None,
+    topic: str | None = TOPIC,
     quiet: tuple[str, str] = ("00:00", "00:00"),
     at: str = "18:00",
     timezone: str = "UTC",
@@ -289,6 +289,19 @@ def test_nobody_who_turned_it_off_is_notified(
     assert push.attempts == 0
 
 
+def _seed_waiting_reflection(service: ProactivityService, statement: str = "Unstructured rest helps me recharge.") -> None:
+    claim = None
+    for idx in range(3):
+        claim = service.model.upsert_node(
+            "pattern",
+            statement,
+            session_id=f"seed-s{idx}",
+            evidence_key=f"seed-e{idx}",
+        )
+    assert claim is not None
+    assert service.model.propose(claim)
+
+
 @pytest.mark.parametrize("topic", [None, TOPIC])
 @pytest.mark.parametrize(
     "push_option",
@@ -309,14 +322,22 @@ def test_the_push_option_has_no_say_in_check_ins(
 ) -> None:
     for device in ("phone", "laptop"):
         _allow(service, device)
+    if topic is None:
+        _seed_waiting_reflection(service)
     _configure(service, topic=topic)
     _configure(service, "push", **push_option)  # pyright: ignore[reportArgumentType]
 
     for day in range(3):
         service.tick(now=DUE + timedelta(days=day))
 
-    assert push.devices() == ["phone", "laptop"] * 3
-    assert [j["reach"] for j in service.jobs() if j["channel"] == "check_in"] == ["sent"] * 3
+    if topic is None:
+        # Without a topic, check-in delivers the waiting reflection once and suppresses empty days.
+        assert push.devices() == ["phone", "laptop"]
+        check_in_jobs = [j for j in service.jobs() if j["channel"] == "check_in"]
+        assert [j["reach"] for j in check_in_jobs] == ["sent", None, None]
+    else:
+        assert push.devices() == ["phone", "laptop"] * 3
+        assert [j["reach"] for j in service.jobs() if j["channel"] == "check_in"] == ["sent"] * 3
 
 
 def test_the_push_option_still_decides_about_its_own_messages(
@@ -345,7 +366,7 @@ def test_the_push_option_still_decides_about_its_own_messages(
     assert [json.loads(payload).get("channel") for _, payload in push.accepted] == [None]
 
     _configure(service, "push", topic="piano")
-    _configure(service, "digest")
+    _configure(service, "digest", topic=None)
     service.tick(now=DUE + timedelta(days=3))
     assert len(service.digests()) == 1
     assert push.attempts == 1, "a digest about everything was announced as one about piano"
@@ -870,14 +891,16 @@ def test_old_rows_are_neither_sent_nor_called_sent(
     updated.tick(now=DUE - timedelta(hours=6))
 
     assert push.attempts == 0, "an old check-in went out after the update"
-    assert {job["reach"] for job in updated.jobs()} == {"app_only"}
+    # Old seen rows show 'seen' (never 'sent' or 'opened'); unseen rows stay 'app_only'.
+    assert {job["reach"] for job in updated.jobs()} <= {"app_only", "seen"}
     assert len(updated.in_app_messages()) == 1
     exported = updated.export_all()
     assert len(cast(list[object], exported["in_app_messages"])) == 12
 
+    _configure(updated, topic="Sleep")
     updated.tick(now=DUE)
     assert len(push.accepted) == 1
-    assert len(updated.in_app_messages()) == 1
+    assert len(updated.in_app_messages()) == 2
 
 
 @pytest.mark.parametrize(
@@ -898,11 +921,14 @@ def test_a_topic_that_only_names_the_feature_is_left_out(
     _configure(service, topic=topic)
     service.tick(now=DUE)
 
-    message = service.in_app_messages()[0]
     assert service.jobs()[0]["about"] == about
-    assert message["about"] == about
     if about is None:
-        assert "about" not in str(message["message"])
+        # Feature-name or empty topics without waiting reflections are suppressed, never boilerplate.
+        assert service.jobs()[0]["state"] == "suppressed"
+        assert service.in_app_messages() == []
+    else:
+        message = service.in_app_messages()[0]
+        assert message["about"] == about
 
 
 def test_a_greeting_and_a_digest_without_a_device_are_not_called_sent(
@@ -918,8 +944,8 @@ def test_a_greeting_and_a_digest_without_a_device_are_not_called_sent(
     assert claim is not None
     assert model.propose(claim)
     _configure(service, enabled=False)
-    _configure(service, "greeting")
-    _configure(service, "digest")
+    _configure(service, "greeting", topic=None)
+    _configure(service, "digest", topic=None)
     for day in range(2):
         greeting = service.queue_greeting(DUE + timedelta(days=day))
         assert greeting is not None
@@ -955,3 +981,77 @@ def test_the_api_tells_waiting_from_seen(
     assert seen.status_code == 200, seen.text
     assert reaches() == ["app_only", "seen"]
     assert client.post("/api/proactivity/in-app/unknown/seen").status_code == 404
+
+
+def test_seeing_a_notified_check_in_in_app_marks_seen_not_opened_and_exposes_message(
+    service: ProactivityService, push: _PushService
+) -> None:
+    """Viewing a check-in card in the app never falsely labels a pushed check-in as Opened."""
+    _configure(service, topic=TOPIC)
+    _allow(service)
+    service.tick(now=DUE)
+
+    job = service.jobs()[0]
+    assert job["reach"] == "sent"
+    assert job["opened_at"] is None
+    assert TOPIC in str(job["message"])
+
+    msg_id = str(service.in_app_messages()[0]["id"])
+    assert service.mark_seen(msg_id)
+    after_seen = service.jobs()[0]
+    assert after_seen["opened_at"] is None, "mark_seen falsely stamped opened_at"
+    assert after_seen["seen_at"] is not None
+    assert after_seen["reach"] == "seen"
+    assert TOPIC in str(after_seen["message"])
+
+    opened = service.mark_opened(job["id"])
+    assert opened is not None
+    assert opened["opened_at"] is not None
+    assert opened["reach"] == "opened"
+
+
+def test_daily_check_in_without_topic_suppresses_when_empty_and_delivers_waiting_reflection(
+    service: ProactivityService, push: _PushService
+) -> None:
+    """Without an explicit topic, check_in fires only when a reflection is waiting, never boilerplate."""
+    _configure(service, topic=None)
+    _allow(service)
+
+    service.tick(now=DUE)
+    assert push.attempts == 0
+    assert service.in_app_messages() == []
+    assert service.jobs()[0]["state"] == "suppressed"
+    assert service.jobs()[0]["result"] == {"reason": "nothing_due"}
+    assert service.jobs()[0]["reach"] is None
+
+    # A generic feature name ('Check-in') counts as no explicit topic too.
+    _configure(service, topic="Check-in")
+    service.tick(now=DUE + timedelta(days=1))
+    assert push.attempts == 0
+    assert service.in_app_messages() == []
+    assert service.jobs()[-1]["state"] == "suppressed"
+
+    # Once a reflection is waiting, check_in delivers it with insight_id and sends push.
+    claim = None
+    for idx in range(3):
+        claim = service.model.upsert_node(
+            "pattern",
+            "Unstructured weekends with guitar help me recharge.",
+            session_id=f"s{idx}",
+            evidence_key=f"e{idx}",
+        )
+    assert claim is not None
+    assert service.model.propose(claim)
+
+    _configure(service, topic=None)
+    service.tick(now=DUE + timedelta(days=2))
+    assert len(push.accepted) == 1
+    assert "guitar" not in push.accepted[0][1]
+    waiting = service.in_app_messages()
+    assert len(waiting) == 1
+    assert waiting[0]["insight_id"] is not None
+    delivered = service.jobs()[-1]
+    assert delivered["state"] == "delivered"
+    assert delivered["reach"] == "sent"
+    assert delivered["message"] is not None
+    assert "guitar" in str(delivered["message"])

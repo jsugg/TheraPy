@@ -9390,7 +9390,7 @@ const REACH_LABELS = { opened: "checkInOpened", sent: "checkInSent", seen: "chec
 
 function renderPastCheckIns(jobs) {
   const root = $("past-check-ins"); root.replaceChildren();
-  const reachedAt = (job) => (job.reach === "seen" ? job.opened_at : job.delivered_at);
+  const reachedAt = (job) => (job.reach === "seen" ? (job.seen_at || job.opened_at || job.delivered_at) : job.delivered_at);
   const sent = jobs
     .filter((job) => Object.hasOwn(REACH_LABELS, job.reach))
     .sort((a, b) => Date.parse(reachedAt(b)) - Date.parse(reachedAt(a)));
@@ -9414,6 +9414,10 @@ function renderPastCheckIns(jobs) {
     const status = textElement("span", I18n.t(REACH_LABELS[job.reach]), "check-in-status");
     status.dataset.opened = String(job.reach === "opened");
     entry.appendChild(status);
+    const snippetText = typeof job.message === "string" ? job.message.trim() : "";
+    if (snippetText) {
+      entry.appendChild(textElement("p", snippetText, "check-in-snippet"));
+    }
     group.appendChild(entry);
   }
   const kept = jobs.filter((job) => job.reach === "app_only").length;

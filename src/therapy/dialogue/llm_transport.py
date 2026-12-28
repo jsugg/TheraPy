@@ -14,15 +14,25 @@ from collections.abc import (
     Awaitable,
     Callable,
     Generator,
+    Iterable,
 )
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
+from contextlib import (
+    AbstractAsyncContextManager,
+    AsyncExitStack,
+    asynccontextmanager,
+    contextmanager,
+)
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
+import httpcore
 import httpx
+
+if TYPE_CHECKING:
+    import ssl
 
 from therapy.extensions import (
     InferencePurpose,
@@ -38,7 +48,7 @@ from therapy.inference_routing import (
     require_credential,
     require_route_current,
 )
-from therapy.llm_compat import post_ollama_completion, rejects_reasoning_effort
+from therapy.llm_compat import rejects_reasoning_effort
 from therapy.observability.context import active_reply_timing
 from therapy.observability.telemetry import outbound_tls_context
 
@@ -278,6 +288,100 @@ class _ShieldedAsyncByteStream(httpx.AsyncByteStream):
         )
 
 
+_LLM_KEEPALIVE_LIMITS = httpx.Limits(
+    max_connections=100, max_keepalive_connections=20, keepalive_expiry=60.0,
+)
+
+
+class _LLMAttempt:
+    def __init__(self) -> None:
+        self.events: set[str] = set()
+        self.write_attempted = False
+        self.stale_before_write = False
+
+    async def trace(self, event: str, _info: dict[str, object]) -> None:
+        self.events.add(event)
+
+    @property
+    def fresh(self) -> bool:
+        return "connection.connect_tcp.started" in self.events
+
+    @property
+    def reused(self) -> bool:
+        return not self.fresh and any(event.startswith("http11.") for event in self.events)
+
+    @property
+    def retryable_stale_before_write(self) -> bool:
+        return self.reused and self.stale_before_write and not self.write_attempted
+
+
+_llm_attempt: ContextVar[_LLMAttempt | None] = ContextVar("llm_http_attempt", default=None)
+
+
+class _LLMPreWriteStream(httpcore.AsyncNetworkStream):
+    def __init__(self, stream: httpcore.AsyncNetworkStream) -> None:
+        self._stream = stream
+
+    async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        return await self._stream.read(max_bytes, timeout)
+
+    async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        if not buffer:
+            return
+        attempt = _llm_attempt.get()
+        if attempt is not None and not attempt.write_attempted:
+            if attempt.reused and bool(self._stream.get_extra_info("is_readable")):
+                attempt.stale_before_write = True
+                raise httpcore.ConnectError("reused socket closed before write")
+            attempt.write_attempted = True
+        await self._stream.write(buffer, timeout)
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+    async def start_tls(
+        self,
+        ssl_context: ssl.SSLContext,
+        server_hostname: str | None = None,
+        timeout: float | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        return _LLMPreWriteStream(
+            await self._stream.start_tls(ssl_context, server_hostname, timeout)
+        )
+
+    def get_extra_info(self, info: str) -> object:
+        return self._stream.get_extra_info(info)
+
+
+class _LLMNetworkBackend(httpcore.AsyncNetworkBackend):
+    def __init__(self) -> None:
+        self._backend = cast(httpcore.AsyncNetworkBackend, httpcore.AnyIOBackend())
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[httpcore.SOCKET_OPTION] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        stream = await self._backend.connect_tcp(
+            host, port, timeout, local_address, socket_options,
+        )
+        return _LLMPreWriteStream(stream)
+
+
+class _LLMHTTPTransport(httpx.AsyncHTTPTransport):
+    def __init__(self) -> None:
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=httpx.create_ssl_context(verify=outbound_tls_context(), trust_env=False),
+            max_connections=_LLM_KEEPALIVE_LIMITS.max_connections,
+            max_keepalive_connections=_LLM_KEEPALIVE_LIMITS.max_keepalive_connections,
+            keepalive_expiry=_LLM_KEEPALIVE_LIMITS.keepalive_expiry,
+            network_backend=_LLMNetworkBackend(),
+        )
+
+
 @asynccontextmanager
 async def _shielded_stream(
     http: httpx.AsyncClient,
@@ -287,9 +391,10 @@ async def _shielded_stream(
     json: dict[str, object],
     headers: dict[str, str] | None,
     close_deadline: list[float | None] | None = None,
+    extensions: dict[str, object] | None = None,
 ) -> AsyncGenerator[httpx.Response]:
     async with _shielded_async_context(
-        http.stream(method, url, json=json, headers=headers),
+        http.stream(method, url, json=json, headers=headers, extensions=extensions),
         close_deadline=close_deadline,
         client=http,
     ) as response:
@@ -307,12 +412,17 @@ async def _shielded_stream(
 
 async def trace_reply_request(request: httpx.Request) -> None:
     record = active_reply_timing.get()
-    if record is None or "trace" in request.extensions:
+    if record is None:
+        return
+    existing = request.extensions.get("trace")
+    if getattr(existing, "_reply_traced", False):
         return
     reused = True
 
-    async def trace(name: str, _info: object) -> None:
+    async def trace(name: str, info: object) -> None:
         nonlocal reused
+        if callable(existing):
+            await cast("Callable[[str, object], Awaitable[None]]", existing)(name, info)
         if name in ("connection.connect_tcp.started", "connection.connect_unix_socket.started"):
             reused = False
         elif name.endswith(".failed"):
@@ -323,12 +433,16 @@ async def trace_reply_request(request: httpx.Request) -> None:
             record("llm_headers", reused)
             reused = True
 
+    trace._reply_traced = True  # type: ignore[attr-defined]
     request.extensions["trace"] = trace
 
 
 def _new_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(
-        timeout=60, verify=outbound_tls_context(), trust_env=False, follow_redirects=False,
+        timeout=60,
+        transport=_LLMHTTPTransport(),
+        trust_env=False,
+        follow_redirects=False,
         event_hooks={"request": [trace_reply_request]},
     )
 
@@ -559,6 +673,79 @@ def _completion_usage(
     )
 
 
+async def _post_with_stale_retry(
+    http: httpx.AsyncClient,
+    endpoint: str,
+    payload: dict[str, object],
+    *,
+    headers: dict[str, str] | None,
+    before_send: Callable[[], Awaitable[None]],
+) -> httpx.Response:
+    async with AsyncExitStack() as stack:
+        active_http = http
+        posted: httpx.Response | None = None
+        for stale_retry in (False, True):
+            if stale_retry:
+                await before_send()
+                active_http = await stack.enter_async_context(_new_client())
+            probe = _LLMAttempt()
+            token = _llm_attempt.set(probe)
+            try:
+                posted = await active_http.post(
+                    endpoint, json=payload, headers=headers,
+                    extensions={"trace": probe.trace},
+                )
+            except httpx.TransportError:
+                if not stale_retry and probe.retryable_stale_before_write:
+                    continue
+                raise
+            finally:
+                _llm_attempt.reset(token)
+            break
+        assert posted is not None
+        return posted
+
+
+async def _open_stream_with_stale_retry(
+    stack: AsyncExitStack,
+    http: httpx.AsyncClient,
+    endpoint: str,
+    payload: dict[str, object],
+    *,
+    headers: dict[str, str] | None,
+    close_deadline: list[float | None],
+    before_send: Callable[[], Awaitable[None]],
+) -> tuple[httpx.Response, httpx.AsyncClient]:
+    active_http = http
+    opened: httpx.Response | None = None
+    for stale_retry in (False, True):
+        if stale_retry:
+            close_deadline[0] = None
+            await before_send()
+            active_http = await stack.enter_async_context(_new_client())
+        probe = _LLMAttempt()
+        token = _llm_attempt.set(probe)
+        try:
+            opened = await stack.enter_async_context(_shielded_stream(
+                active_http,
+                "POST",
+                endpoint,
+                json=payload,
+                headers=headers,
+                close_deadline=close_deadline,
+                extensions={"trace": probe.trace},
+            ))
+        except httpx.TransportError:
+            if not stale_retry and probe.retryable_stale_before_write:
+                continue
+            raise
+        finally:
+            _llm_attempt.reset(token)
+        break
+    assert opened is not None
+    return opened, active_http
+
+
 async def post_completion(
     endpoint: str,
     payload: dict[str, object],
@@ -585,10 +772,16 @@ async def post_completion(
     async with _http_client(route, endpoint) as http:
         for attempt in range(2):
             await before_send()
-            if ollama_compat:
-                response, _ = await post_ollama_completion(http, endpoint, payload, headers=headers, before_retry=before_send)
-            else:
-                response = await http.post(endpoint, json=payload, headers=headers)
+            response = await _post_with_stale_retry(
+                http, endpoint, payload, headers=headers, before_send=before_send,
+            )
+            if ollama_compat and rejects_reasoning_effort(response):
+                fallback_payload = dict(payload)
+                fallback_payload.pop("reasoning_effort", None)
+                await before_send()
+                response = await _post_with_stale_retry(
+                    http, endpoint, fallback_payload, headers=headers, before_send=before_send,
+                )
             denial = denial_from_response(response)
             if denial is None:
                 response.raise_for_status()
@@ -689,14 +882,16 @@ async def open_completion_stream(
         for attempt in range(2):
             close_deadline[0] = None
             await before_send()
-            async with _shielded_stream(
-                http,
-                "POST",
-                endpoint,
-                json=request_payload,
-                headers=headers,
-                close_deadline=close_deadline,
-            ) as response:
+            async with AsyncExitStack() as stack:
+                response, active_http = await _open_stream_with_stale_retry(
+                    stack,
+                    http,
+                    endpoint,
+                    request_payload,
+                    headers=headers,
+                    close_deadline=close_deadline,
+                    before_send=before_send,
+                )
                 if response.status_code == 400:
                     await response.aread()
                     if ollama_compat and rejects_reasoning_effort(response):
@@ -704,25 +899,26 @@ async def open_completion_stream(
                         fallback_payload.pop("reasoning_effort", None)
                         await before_send()
                         close_deadline[0] = None
-                        async with _shielded_stream(
-                            http,
-                            "POST",
+                        retry_response, _ = await _open_stream_with_stale_retry(
+                            stack,
+                            active_http,
                             endpoint,
-                            json=fallback_payload,
+                            fallback_payload,
                             headers=headers,
                             close_deadline=close_deadline,
-                        ) as retry_response:
-                            if retry_response.status_code == 400:
-                                await retry_response.aread()
-                            retry_denial = denial_from_response(retry_response)
-                            if retry_denial is not None:
-                                await asyncio.to_thread(
-                                    report_provider_status, "llm", ref, generation, retry_denial
-                                )
-                                raise retry_denial
-                            retry_response.raise_for_status()
-                            yield retry_response
-                            return
+                            before_send=before_send,
+                        )
+                        if retry_response.status_code == 400:
+                            await retry_response.aread()
+                        retry_denial = denial_from_response(retry_response)
+                        if retry_denial is not None:
+                            await asyncio.to_thread(
+                                report_provider_status, "llm", ref, generation, retry_denial
+                            )
+                            raise retry_denial
+                        retry_response.raise_for_status()
+                        yield retry_response
+                        return
                 denial = denial_from_response(response)
                 if denial is None:
                     response.raise_for_status()

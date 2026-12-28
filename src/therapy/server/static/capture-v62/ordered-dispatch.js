@@ -544,12 +544,13 @@ export class OrderedDispatch {
     row.postedAt = this.#now();
     this.#onState({type: "completed-end", id: row.id, session: row.session, lease: slot.lease, posted: true});
     const {id, session, pcm, persona, accountId} = row.intent;
+    const captureMode = validCaptureMode(row.captureMode ?? row.intent.captureMode);
     const abort = new AbortController();
     row.postAbort = abort;
     let posted;
     try {
       posted = Promise.resolve(this.#post({id, session, pcm, persona, accountId, signal: abort.signal,
-        ...(row.onset ? {onset: row.onset} : {})}));
+        ...(row.onset ? {onset: row.onset} : {}), ...(captureMode ? {captureMode} : {})}));
     } catch {
       posted = Promise.resolve(false);
     }
