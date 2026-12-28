@@ -9,8 +9,9 @@ from typing import Literal, cast
 
 import pytest
 
+from therapy import extensions
 from therapy.dialogue import egress_gate as egress_gate_mod
-from therapy.dialogue.dispatch import ReplyDispatch
+from therapy.dialogue.dispatch import ReplyDispatch, resolve_reply_dispatch
 from therapy.dialogue.egress_gate import (
     MAX_SPECULATIVE_CHARS,
     DiscardSpeculative,
@@ -82,6 +83,68 @@ async def _collect(iterator: AsyncIterator[EgressEvent]) -> list[EgressEvent]:
 # ---------------------------------------------------------------------------
 # 1. Whole mode (G1)
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("mode", "draft"),
+    [
+        ("whole", "First calm sentence. Second steady sentence."),
+        ("prefix_g2", "Short unpunctuated draft"),
+    ],
+    ids=["whole-opening", "prefix-eof"],
+)
+@pytest.mark.parametrize("legacy", [False, True])
+def test_whole_draft_opening_uses_s1_speculation_flag(
+    mode: Literal["whole", "prefix_g2"], draft: str, legacy: bool,
+) -> None:
+    invoked: list[str] = []
+    prefix_checks: list[str] = []
+
+    async def synthesize(request: SpeculativeTTSRequest) -> bytes:
+        invoked.append(request.text)
+        return request.text.encode()
+
+    def qualify_prefix(candidate: ReplyDraft) -> bool:
+        prefix_checks.append(candidate.text)
+        return True
+
+    dispatch = ReplyDispatch(
+        _ctx(),
+        ReplyPolicyOverride(
+            policy_revision="rev-1",
+            egress_gate_mode=mode,
+            allow_speculative_tts=legacy,
+            allow_s1_speculative_tts=False,
+            allow_s2_speculative_tts=True,
+        ),
+        (
+            WorkerPolicy(
+                qualify_reply=lambda _d: asyncio.sleep(0, result=True),
+                qualify_reply_prefix=qualify_prefix,
+            ),
+        ),
+    )
+
+    async def run() -> list[EgressEvent]:
+        gate = EgressHoldbackGate(
+            dispatch=dispatch,
+            stream_attempt=lambda _d: _async_chunks([draft]),
+            refresh=lambda: dispatch,
+            check_runtime=_runtime,
+            synthesize_speculative=synthesize,
+            tts_is_zdr_or_local=True,
+            deadline=asyncio.get_running_loop().time() + 5.0,
+        )
+        return await _collect(gate.run())
+
+    events = asyncio.run(run())
+    assert invoked == []
+    assert prefix_checks == []
+    [release] = [e for e in events if isinstance(e, ReleaseSegment)]
+    assert release.text == draft
+    assert release.is_final
+    assert release.pcm is None
+    assert release.disposition is None
 
 
 def test_whole_mode_lexical_hit_in_s1_skips_speculative_tts_and_retries_attempt_2() -> None:
@@ -291,7 +354,8 @@ def test_whole_mode_replacement_text_discards_s1_speculative_pcm() -> None:
     assert release.is_final is True
 
 
-def test_whole_mode_skips_speculative_tts_when_not_zdr_or_local_or_over_char_cap() -> None:
+@pytest.mark.parametrize("limit", ["retention", "missing-synthesizer", "char-cap"])
+def test_whole_mode_skips_speculative_tts_when_prerequisite_is_missing(limit: str) -> None:
     spec_calls = 0
 
     async def synthesize(_req: SpeculativeTTSRequest) -> bytes:
@@ -310,41 +374,25 @@ def test_whole_mode_skips_speculative_tts_when_not_zdr_or_local_or_over_char_cap
         (WorkerPolicy(qualify_reply=lambda _d: asyncio.sleep(0, result=True)),),
     )
 
-    async def short_stream(_dispatch: ReplyDispatch) -> AsyncIterator[str]:
-        yield "Short sentence."
+    draft = ("a" * (MAX_SPECULATIVE_CHARS + 10)) + "." if limit == "char-cap" else "Short sentence."
 
-    async def long_stream(_dispatch: ReplyDispatch) -> AsyncIterator[str]:
-        yield ("a" * (MAX_SPECULATIVE_CHARS + 10)) + "."
-
-    async def run_non_zdr() -> list[EgressEvent]:
+    async def run() -> list[EgressEvent]:
         gate = EgressHoldbackGate(
             dispatch=dispatch,
-            stream_attempt=short_stream,
+            stream_attempt=lambda _d: _async_chunks([draft]),
             refresh=lambda: dispatch,
-            check_runtime=lambda: _runtime(),
-            synthesize_speculative=synthesize,
-            tts_is_zdr_or_local=False,
+            check_runtime=_runtime,
+            synthesize_speculative=None if limit == "missing-synthesizer" else synthesize,
+            tts_is_zdr_or_local=limit != "retention",
             deadline=asyncio.get_running_loop().time() + 5.0,
         )
         return await _collect(gate.run())
 
-    async def run_over_cap() -> list[EgressEvent]:
-        gate = EgressHoldbackGate(
-            dispatch=dispatch,
-            stream_attempt=long_stream,
-            refresh=lambda: dispatch,
-            check_runtime=lambda: _runtime(),
-            synthesize_speculative=synthesize,
-            tts_is_zdr_or_local=True,
-            deadline=asyncio.get_running_loop().time() + 5.0,
-        )
-        return await _collect(gate.run())
-
-    events_non_zdr = asyncio.run(run_non_zdr())
-    events_over_cap = asyncio.run(run_over_cap())
+    events = asyncio.run(run())
     assert spec_calls == 0
-    assert [e for e in events_non_zdr if isinstance(e, ReleaseSegment)][0].pcm is None
-    assert [e for e in events_over_cap if isinstance(e, ReleaseSegment)][0].pcm is None
+    [release] = [e for e in events if isinstance(e, ReleaseSegment)]
+    assert release.text == draft
+    assert release.pcm is None
 
 
 def test_whole_mode_voice_or_route_drift_discards_speculative_pcm() -> None:
@@ -439,6 +487,86 @@ def test_egress_gate_direct_reply_falls_back_on_rejection() -> None:
 # ---------------------------------------------------------------------------
 # 2. Prefix G2 mode (two-stage release + non-prefill tail regeneration)
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("legacy", "s1", "s2", "expected_stages"),
+    [
+        (False, False, True, ("s2",)),
+        (True, False, True, ("s2",)),
+        (False, True, False, ("s1",)),
+        (True, True, False, ("s1",)),
+        (False, None, None, ()),
+        (True, None, None, ("s1", "s2")),
+        (True, None, False, ("s1",)),
+        (True, False, None, ("s2",)),
+    ],
+    ids=[
+        "only-s2-legacy-off", "only-s2-legacy-on", "only-s1-legacy-off", "only-s1-legacy-on",
+        "legacy-off", "legacy-on", "s1-inherits", "s2-inherits",
+    ],
+)
+def test_prefix_g2_applies_speculation_flags_to_each_segment(
+    monkeypatch: pytest.MonkeyPatch,
+    legacy: bool,
+    s1: bool | None,
+    s2: bool | None,
+    expected_stages: tuple[str, ...],
+) -> None:
+    opening, tail = "First calm sentence.", "Second steady sentence."
+    draft = f"{opening} {tail}"
+    requests: list[SpeculativeTTSRequest] = []
+    dispositions: list[tuple[SpeculativeBinding, str]] = []
+
+    async def synthesize(request: SpeculativeTTSRequest) -> bytes:
+        requests.append(request)
+        return request.text.encode()
+
+    override = ReplyPolicyOverride(
+        policy_revision="rev-1", egress_gate_mode="prefix_g2", allow_speculative_tts=legacy,
+    )
+    if s1 is not None or s2 is not None:
+        override = replace(override, allow_s1_speculative_tts=s1, allow_s2_speculative_tts=s2)
+    policy = WorkerPolicy(
+        reply_policy=lambda _ctx: override,
+        qualify_reply=lambda _d: asyncio.sleep(0, result=True),
+        qualify_reply_prefix=lambda _d: True,
+    )
+    monkeypatch.setattr(extensions, "worker_policies", lambda: (policy,))
+    dispatch = resolve_reply_dispatch(_ctx())
+    assert dispatch is not None
+
+    async def run() -> list[EgressEvent]:
+        gate = EgressHoldbackGate(
+            dispatch=dispatch,
+            stream_attempt=lambda _d: _async_chunks([opening, f" {tail}"]),
+            refresh=lambda: dispatch,
+            check_runtime=_runtime,
+            synthesize_speculative=synthesize,
+            tts_is_zdr_or_local=True,
+            on_speculative_disposition=lambda binding, status: dispositions.append((binding, status)),
+            deadline=asyncio.get_running_loop().time() + 5.0,
+        )
+        return await _collect(gate.run())
+
+    events = asyncio.run(run())
+    expected_requests = {"s1": (opening, None), "s2": (tail, opening)}
+    assert [(request.text, request.previous_text) for request in requests] == [
+        expected_requests[stage] for stage in expected_stages
+    ]
+    assert dispositions == [(request.binding, "speculative_delivered") for request in requests]
+    assert not any(isinstance(event, DiscardSpeculative) for event in events)
+    releases = [event for event in events if isinstance(event, ReleaseSegment)]
+    assert [(segment.text, segment.previous_text, segment.is_final) for segment in releases] == [
+        (opening, None, False), (tail, opening, True),
+    ]
+    for stage, segment in zip(("s1", "s2"), releases, strict=True):
+        enabled = stage in expected_stages
+        assert segment.pcm == (segment.text.encode() if enabled else None)
+        assert segment.disposition == ("speculative_delivered" if enabled else None)
+    [complete] = [event for event in events if isinstance(event, ReleaseComplete)]
+    assert complete.text == draft
+    assert not complete.truncated
 
 
 def test_prefix_g2_releases_s1_before_s2_and_runs_prefix_verifier_in_parallel_with_tts() -> None:
@@ -1533,6 +1661,11 @@ def test_prefix_g2_initial_safety_action_forces_whole_mode() -> None:
     s2_yielded = False
     released_after_s2 = False
     prefix_calls = 0
+    spec_requests: list[SpeculativeTTSRequest] = []
+
+    async def synthesize(request: SpeculativeTTSRequest) -> bytes:
+        spec_requests.append(request)
+        return request.text.encode()
 
     async def qualify_prefix(_draft: ReplyDraft) -> bool:
         nonlocal prefix_calls
@@ -1547,6 +1680,7 @@ def test_prefix_g2_initial_safety_action_forces_whole_mode() -> None:
         ReplyPolicyOverride(
             policy_revision="rev-1",
             egress_gate_mode="prefix_g2",
+            allow_speculative_tts=True,
             safety_action=True,
             requires_draft_qualification=True,
         ),
@@ -1567,6 +1701,8 @@ def test_prefix_g2_initial_safety_action_forces_whole_mode() -> None:
             stream_attempt=stream_attempt,
             refresh=lambda: dispatch,
             check_runtime=lambda: _runtime(),
+            synthesize_speculative=synthesize,
+            tts_is_zdr_or_local=True,
             deadline=asyncio.get_running_loop().time() + 5.0,
         )
         out: list[EgressEvent] = []
@@ -1577,11 +1713,55 @@ def test_prefix_g2_initial_safety_action_forces_whole_mode() -> None:
         return out
 
     events = asyncio.run(run())
+    assert spec_requests == []
     assert prefix_calls == 0
     assert released_after_s2 is True
     [release] = [e for e in events if isinstance(e, ReleaseSegment)]
     assert release.safety_action is True
     assert release.is_final is True
+    assert release.pcm is None
+
+
+@pytest.mark.parametrize("stage", ["s1", "s2"])
+@pytest.mark.parametrize("override_safety", [False, True], ids=["latched", "override"])
+def test_start_speculative_respects_each_safety_signal(
+    stage: Literal["s1", "s2"], override_safety: bool,
+) -> None:
+    requests: list[SpeculativeTTSRequest] = []
+
+    async def synthesize(request: SpeculativeTTSRequest) -> bytes:
+        requests.append(request)
+        return request.text.encode()
+
+    dispatch = ReplyDispatch(
+        _ctx(),
+        ReplyPolicyOverride(
+            policy_revision="rev-1",
+            safety_action=override_safety,
+            allow_s1_speculative_tts=True,
+            allow_s2_speculative_tts=True,
+        ),
+        (),
+    )
+
+    async def run() -> None:
+        gate = EgressHoldbackGate(
+            dispatch=dispatch,
+            stream_attempt=lambda _d: _async_chunks(["Safe reply."]),
+            refresh=lambda: dispatch,
+            check_runtime=_runtime,
+            synthesize_speculative=synthesize,
+            tts_is_zdr_or_local=True,
+            deadline=asyncio.get_running_loop().time() + 5.0,
+        )
+        gate._turn_safety_action = not override_safety  # pyright: ignore[reportPrivateUsage]
+        slot = await gate._start_speculative(  # pyright: ignore[reportPrivateUsage]
+            dispatch, "Safe reply.", stage=stage, previous_text=None, attempt_token="tok-1",
+        )
+        assert slot is None
+
+    asyncio.run(run())
+    assert requests == []
 
 
 @pytest.mark.parametrize("whole_approves", [True, False])
@@ -3065,11 +3245,11 @@ def test_round3_finalize_whole_draft_directly_fails_closed_without_whole_verifie
             tts_is_zdr_or_local=True,
             deadline=asyncio.get_running_loop().time() + 5.0,
         )
-        gate._turn_safety_action = True  # pyright: ignore[reportPrivateUsage]
         slot = await gate._start_speculative(  # pyright: ignore[reportPrivateUsage]
-            dispatch, "Unverified.", previous_text=None, attempt_token="tok-1",
+            dispatch, "Unverified.", stage="s1", previous_text=None, attempt_token="tok-1",
         )
         assert slot is not None
+        gate._turn_safety_action = True  # pyright: ignore[reportPrivateUsage]
         outcome = egress_gate_mod._FinalizeOutcome()  # pyright: ignore[reportPrivateUsage]
         events = await _collect(
             gate._finalize_whole_draft(  # pyright: ignore[reportPrivateUsage]

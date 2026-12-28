@@ -792,9 +792,17 @@ class EgressHoldbackGate:
     ) -> None:
         await self._notify_dispositions_safe((binding,), disposition)
 
-    def _can_speculate(self, dispatch: ReplyDispatch) -> bool:
+    def _can_speculate(self, dispatch: ReplyDispatch, *, stage: Literal["s1", "s2"]) -> bool:
+        override = dispatch.override
+        allowed = (
+            override.effective_s1_speculative_tts
+            if stage == "s1"
+            else override.effective_s2_speculative_tts
+        )
         return (
-            dispatch.override.allow_speculative_tts
+            allowed
+            and not override.safety_action
+            and not self._turn_safety_action
             and self._tts_is_zdr_or_local
             and self._synthesize_speculative is not None
         )
@@ -837,10 +845,11 @@ class EgressHoldbackGate:
         dispatch: ReplyDispatch,
         segment_text: str,
         *,
+        stage: Literal["s1", "s2"],
         previous_text: str | None,
         attempt_token: str,
     ) -> _SpeculativeSlot | None:
-        if not self._can_speculate(dispatch):
+        if not self._can_speculate(dispatch, stage=stage):
             return None
         if not segment_text or len(segment_text) > self._max_speculative_chars:
             return None
@@ -1692,6 +1701,7 @@ class EgressHoldbackGate:
                                 spec_slot = await self._start_speculative(
                                     dispatch,
                                     s1_text,
+                                    stage="s1",
                                     previous_text=None,
                                     attempt_token=attempt_token,
                                 )
@@ -2085,7 +2095,8 @@ class EgressHoldbackGate:
                             yield event
                     return
                 s1_slot = await self._start_speculative(
-                    dispatch, full_eof_text, previous_text=None, attempt_token=attempt_token,
+                    dispatch, full_eof_text, stage="s1", previous_text=None,
+                    attempt_token=attempt_token,
                 )
                 eof_outcome = _FinalizeOutcome()
                 async with contextlib.aclosing(
@@ -2116,7 +2127,7 @@ class EgressHoldbackGate:
 
             # Launch prefix qualification and speculative TTS(S1) IN PARALLEL!
             s1_slot = await self._start_speculative(
-                dispatch, s1_text, previous_text=None, attempt_token=attempt_token,
+                dispatch, s1_text, stage="s1", previous_text=None, attempt_token=attempt_token,
             )
             if self._latch_qualification_requirement(dispatch):
                 prefix_qual_task = asyncio.create_task(
@@ -2436,6 +2447,7 @@ class EgressHoldbackGate:
                         s2_slot = await self._start_speculative(
                             dispatch,
                             s2_text,
+                            stage="s2",
                             previous_text=s1_text,
                             attempt_token=attempt_token,
                         )

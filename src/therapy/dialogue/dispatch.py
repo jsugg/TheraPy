@@ -177,16 +177,13 @@ def resolve_reply_dispatch(context: ReplyPolicyContext) -> ReplyDispatch | None:
     )
     all_hooks_agree = selected_owner is not None and not other_hooks
     requires_qualification = override.requires_draft_qualification or force_qualification
-    allow_speculative_tts = (
-        override.allow_speculative_tts
-        and all_hooks_agree
-        and override.direct_reply is None
+    speculation_permitted = (
+        all_hooks_agree and override.direct_reply is None and not override.safety_action
     )
-    egress_gate_mode: EgressGateMode = (
-        override.egress_gate_mode
-        if all_hooks_agree and override.direct_reply is None and not override.safety_action
-        else "whole"
-    )
+    allow_speculative_tts = override.allow_speculative_tts and speculation_permitted
+    allow_s1 = override.allow_s1_speculative_tts if speculation_permitted else False
+    allow_s2 = override.allow_s2_speculative_tts if speculation_permitted else False
+    egress_gate_mode: EgressGateMode = override.egress_gate_mode if speculation_permitted else "whole"
     if (
         egress_gate_mode == "prefix_g2"
         and requires_qualification
@@ -196,12 +193,16 @@ def resolve_reply_dispatch(context: ReplyPolicyContext) -> ReplyDispatch | None:
     if (
         requires_qualification != override.requires_draft_qualification
         or allow_speculative_tts != override.allow_speculative_tts
+        or allow_s1 != override.allow_s1_speculative_tts
+        or allow_s2 != override.allow_s2_speculative_tts
         or egress_gate_mode != override.egress_gate_mode
     ):
         override = replace(
             override,
             requires_draft_qualification=requires_qualification,
             allow_speculative_tts=allow_speculative_tts,
+            allow_s1_speculative_tts=allow_s1,
+            allow_s2_speculative_tts=allow_s2,
             egress_gate_mode=egress_gate_mode,
         )
     return ReplyDispatch(context, override, tuple(hooks))
