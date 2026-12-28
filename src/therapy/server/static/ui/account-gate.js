@@ -589,6 +589,7 @@
   const { ownReload, ...historyEntry } = history.state ?? {};
   if (ownReload) history.replaceState(Object.keys(historyEntry).length ? historyEntry : null, "");
   const sameWindow = ownReload && performance.getEntriesByType("navigation")[0]?.type === "reload";
+  gate.isOwnReload = () => sameWindow;
   gate.reload = () => {
     history.replaceState({ ...history.state, ownReload: true }, "");
     location.reload();
