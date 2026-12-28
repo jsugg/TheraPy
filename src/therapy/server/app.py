@@ -1697,6 +1697,7 @@ async def _serving(app: FastAPI) -> AsyncGenerator[None]:
             handles.detach_streaming_stt()
         if handles.detach_live_scribe is not None:
             handles.detach_live_scribe()
+        await scribe.drain_detached_closes()
         if detach_live_ser is not None:
             await detach_live_ser()
         if _ser_supervisor is not None:

@@ -3380,18 +3380,22 @@ async def _heard_by_scribe(
 
     async def _attempt(selected: STTRoute | None, stt: scribe.ScribeSTT) -> scribe.ScribeTranscript:
         await asyncio.to_thread(scribe.admit_route, owner, "batch_stt", selected, stt)
+        recall_attempted = False
         if turn_id is not None and language is None:
             from therapy.inference.client import InferenceUnavailable, inference_client
 
             with suppress(InferenceUnavailable):
-                recalled = await inference_client().recall_transcript(
+                client = inference_client()
+                recall_attempted = True
+                recalled = await client.recall_transcript(
                     pcm_int16, turn_id=turn_id, **({"route_stamp": selected.route_stamp} if selected else {}),
                 )
                 if recalled is not None:
                     return scribe.ScribeTranscript(*recalled)
         if not stt.available:
             raise InferenceRouteUnavailable("credential_unavailable")
-        await asyncio.to_thread(scribe.admit_route, owner, "batch_stt", selected, stt)
+        if recall_attempted:
+            await asyncio.to_thread(scribe.admit_route, owner, "batch_stt", selected, stt)
 
         async def _authorize_batch_send(_commit: bool) -> None:
             await asyncio.to_thread(scribe.check_route_current, owner, "batch_stt", selected, stt)

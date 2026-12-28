@@ -1384,7 +1384,10 @@ class WorkerHost:
 
     async def _run_shutdown(self) -> Reply:
         """Before the pool stops, so nothing a conversation owes is cut (R19)."""
+        from therapy.speech import scribe
+
         await self.close()
+        await scribe.drain_detached_closes()
         self._stopped = True
         return Reply("accepted")
 
