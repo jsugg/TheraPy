@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import replace
 from typing import Literal, cast
 
@@ -3633,17 +3633,27 @@ def test_round5_qualified_reply_outcome_enforces_lexical_veto_on_direct_and_gene
     assert asyncio.run(run()) == "Lexical fallback."
 
 
+@pytest.fixture
+def other_client_loop() -> Iterator[asyncio.AbstractEventLoop]:
+    """A live pool on a different loop forces the unpooled close path."""
+    with asyncio.Runner() as runner:
+        yield runner.get_loop()
+
+
 @pytest.mark.parametrize("pooled", [True, False])
 @pytest.mark.parametrize("trigger", ["midstream_cancel", "eof_cancel"])
 def test_round5_http_stream_aclose_suspending_in_finally_is_bounded_and_preserves_client_order(
     pooled: bool,
     trigger: Literal["midstream_cancel", "eof_cancel"],
+    other_client_loop: asyncio.AbstractEventLoop,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from types import TracebackType
 
     from therapy.dialogue import llm_transport as llm_transport_mod
 
+    if not pooled:
+        monkeypatch.setattr(llm_transport_mod, "_client_loop", other_client_loop)
     monkeypatch.setattr(llm_transport_mod, "_STREAM_CLOSE_GRACE_S", 0.05, raising=False)
     monkeypatch.setattr(llm_transport_mod, "outbound_tls_context", lambda: False)
     monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
@@ -4036,12 +4046,15 @@ def test_round6_explicit_http_stream_aclose_bounded_without_caller_cancel(
     pooled: bool,
     close_kind: Literal["hang_cancel", "catch_and_suspend_finally"],
     entry: Literal["generator_aclose", "response_aclose"],
+    other_client_loop: asyncio.AbstractEventLoop,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from types import TracebackType
 
     from therapy.dialogue import llm_transport as llm_transport_mod
 
+    if not pooled:
+        monkeypatch.setattr(llm_transport_mod, "_client_loop", other_client_loop)
     monkeypatch.setattr(llm_transport_mod, "_STREAM_CLOSE_GRACE_S", 0.05, raising=False)
     monkeypatch.setattr(llm_transport_mod, "outbound_tls_context", lambda: False)
     monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
@@ -4176,6 +4189,7 @@ def test_round6_explicit_http_stream_aclose_bounded_without_caller_cancel(
 
 
 def test_round7_explicit_aclose_shares_single_grace_across_response_and_unpooled_client(
+    other_client_loop: asyncio.AbstractEventLoop,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Explicit `stream_policy_reply().aclose()` must share one grace deadline across
@@ -4186,6 +4200,7 @@ def test_round7_explicit_aclose_shares_single_grace_across_response_and_unpooled
     from therapy.dialogue import llm_transport as llm_transport_mod
 
     grace_s = 0.10
+    monkeypatch.setattr(llm_transport_mod, "_client_loop", other_client_loop)
     monkeypatch.setattr(llm_transport_mod, "_STREAM_CLOSE_GRACE_S", grace_s, raising=False)
     monkeypatch.setattr(llm_transport_mod, "outbound_tls_context", lambda: False)
     monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
@@ -4275,6 +4290,7 @@ def test_round7_explicit_aclose_shares_single_grace_across_response_and_unpooled
 
 
 def test_round8_ollama_fallback_retry_gets_fresh_shared_close_deadline(
+    other_client_loop: asyncio.AbstractEventLoop,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When Ollama compat retries after a 400 rejecting `reasoning_effort`, closing
@@ -4287,6 +4303,7 @@ def test_round8_ollama_fallback_retry_gets_fresh_shared_close_deadline(
 
     grace_s = 0.12
     retry_close_s = 0.06
+    monkeypatch.setattr(llm_transport_mod, "_client_loop", other_client_loop)
     monkeypatch.setattr(llm_transport_mod, "_STREAM_CLOSE_GRACE_S", grace_s, raising=False)
     monkeypatch.setattr(llm_transport_mod, "outbound_tls_context", lambda: False)
     monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)

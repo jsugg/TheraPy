@@ -23,6 +23,7 @@ import os
 import re
 import time
 import unicodedata
+from collections import OrderedDict
 from collections.abc import (
     AsyncGenerator,
     Awaitable,
@@ -35,14 +36,14 @@ from contextlib import AsyncExitStack, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, Protocol, cast
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, ref
 
 import httpcore
 import httpx
 import numpy as np
 from numpy.typing import NDArray
 
-from therapy.dialogue.llm_transport import denial_from_response
+from therapy.dialogue.llm_transport import denial_from_response, pool_key_hmac
 from therapy.dialogue.persona import persona_for, persona_read_ids
 from therapy.extensions import (
     InferenceRouteUnavailable,
@@ -51,6 +52,7 @@ from therapy.extensions import (
 )
 from therapy.inference_routing import (
     extension_manages_cooldowns,
+    origin,
     report_provider_status,
     require_credential,
     resolve_tts,
@@ -845,6 +847,73 @@ class _ElevenLabsHTTPTransport(httpx.AsyncHTTPTransport):
         )
 
 
+type _TransportKey = tuple[tuple[str, str, int | None], str, str]
+_MAX_SHARED_TRANSPORTS = 16
+_shared_transports: WeakKeyDictionary[
+    asyncio.AbstractEventLoop, OrderedDict[_TransportKey, _SharedTransport]
+] = WeakKeyDictionary()
+
+
+class _SharedTransport(_ElevenLabsHTTPTransport):
+    """Each client wrapper and each in-flight stream holds one reference."""
+
+    def __init__(self, key: _TransportKey) -> None:
+        super().__init__()
+        self.key = key
+        self.owner = ref(asyncio.get_running_loop())
+        self.uses = 0
+        self.retired = False
+
+    @classmethod
+    def acquire(cls, key: _TransportKey) -> _SharedTransport:
+        pool = _shared_transports.setdefault(asyncio.get_running_loop(), OrderedDict())
+        entry = pool.get(key)
+        if entry is None:
+            entry = pool[key] = cls(key)
+        entry.uses += 1
+        return entry
+
+    def is_current(self) -> bool:
+        pool = _shared_transports.get(asyncio.get_running_loop())
+        return pool is not None and pool.get(self.key) is self
+
+    async def begin_stream(self) -> None:
+        self.uses += 1
+        pool = _shared_transports[asyncio.get_running_loop()]
+        pool.move_to_end(self.key)
+        if len(pool) > _MAX_SHARED_TRANSPORTS:
+            _, evicted = pool.popitem(last=False)
+            await evicted.retire()
+
+    async def retire(self) -> None:
+        if self.retired:
+            return
+        self.retired = True
+        pool = _shared_transports.get(asyncio.get_running_loop())
+        if pool is not None and pool.get(self.key) is self:
+            del pool[self.key]
+        if not self.uses:
+            await super().aclose()
+
+    def retire_from_sync(self) -> None:
+        loop = self.owner()
+        if loop is not None and loop.is_running():
+            asyncio.run_coroutine_threadsafe(self.retire(), loop)
+
+    async def aclose(self) -> None:
+        self.uses -= 1
+        if self.retired and not self.uses:
+            await super().aclose()
+
+
+async def close_elevenlabs_transports() -> None:
+    pool = _shared_transports.pop(asyncio.get_running_loop(), None)
+    if pool is None:
+        return
+    for entry in pool.values():
+        await entry.retire()
+
+
 class ElevenLabsProvider:
     """ElevenLabs streaming text-to-speech as raw 24 kHz PCM."""
 
@@ -869,6 +938,7 @@ class ElevenLabsProvider:
         self._transport = transport
         self._sync_transport = sync_transport
         self._client: httpx.AsyncClient | None = None
+        self._shared: _SharedTransport | None = None
         self._resting_until = 0.0
         self._credential_ref = credential_ref
         self._credential_generation = credential_generation
@@ -952,15 +1022,29 @@ class ElevenLabsProvider:
             return _tls()
         return True
 
-    def _new_stream_client(self) -> httpx.AsyncClient:
+    def _new_stream_client(self, transport: httpx.AsyncBaseTransport) -> httpx.AsyncClient:
         return httpx.AsyncClient(
             base_url=self._base_url,
             timeout=_ELEVENLABS_TIMEOUT,
-            transport=self._transport if self._transport is not None else _ElevenLabsHTTPTransport(),
+            transport=transport,
             trust_env=False,
             follow_redirects=False,
             event_hooks={"request": [_run_tts_before_request]},
         )
+
+    async def _stream_client(self) -> tuple[httpx.AsyncClient, _SharedTransport | None]:
+        if self._shared is not None and not self._shared.is_current():
+            await self.aclose()
+        if self._client is None:
+            transport = self._transport
+            if transport is None:
+                key = (
+                    origin(self._base_url), self._credential_ref or "",
+                    self._credential_generation or pool_key_hmac(self._api_key),
+                )
+                transport = self._shared = _SharedTransport.acquire(key)
+            self._client = self._new_stream_client(transport)
+        return self._client, self._shared
 
     def _failed(self, reason: str, status: int | None = None) -> SpeechProviderError:
         if not (
@@ -1037,8 +1121,6 @@ class ElevenLabsProvider:
             if on_usage is not None or require_explicit_callbacks
             else _tts_usage.get()
         )
-        if self._client is None:
-            self._client = self._new_stream_client()
         failure: SpeechProviderError | None = None
         samples = _WholeSamples()
         url, params, headers = self._stream_args(voice)
@@ -1050,13 +1132,17 @@ class ElevenLabsProvider:
             previous_text=previous_text,
             next_text=next_text,
         )
+        client, shared = await self._stream_client()
         try:
+            if shared is not None:
+                await shared.begin_stream()
             async with AsyncExitStack() as stack:
-                client = self._client
                 for retry in (False, True):
                     if retry:
                         # An empty pool guarantees a new socket without closing concurrent streams.
-                        client = await stack.enter_async_context(self._new_stream_client())
+                        client = await stack.enter_async_context(
+                            self._new_stream_client(_ElevenLabsHTTPTransport()),
+                        )
                     if effective_before_request is None:
                         await asyncio.to_thread(
                             require_credential, "tts", self._credential_ref, self._credential_generation,
@@ -1104,6 +1190,8 @@ class ElevenLabsProvider:
 
                     failure = self._refusal(response)
                     if failure is not None:
+                        if shared is not None and (response.status_code in (401, 403) or not self.available):
+                            await shared.retire()
                         await asyncio.to_thread(self._report_denial, response)
                     else:
                         self._emit_usage_receipt(
@@ -1116,8 +1204,17 @@ class ElevenLabsProvider:
                             if pcm := samples.feed(chunk):
                                 yield pcm
                     break
+        except InferenceRouteUnavailable:
+            if shared is not None:
+                await shared.retire()
+            raise
         except httpx.HTTPError as exc:
             failure = self._failed(type(exc).__name__)
+            if shared is not None:
+                await shared.retire()
+        finally:
+            if shared is not None:
+                await shared.aclose()
         if failure is not None:
             raise failure
 
@@ -1131,7 +1228,12 @@ class ElevenLabsProvider:
         previous_text: str | None = None,
         next_text: str | None = None,
     ) -> bytes:
-        require_credential("tts", self._credential_ref, self._credential_generation)
+        try:
+            require_credential("tts", self._credential_ref, self._credential_generation)
+        except InferenceRouteUnavailable:
+            if self._shared is not None:
+                self._shared.retire_from_sync()
+            raise
         failure: SpeechProviderError | None = None
         samples = _WholeSamples()
         pcm = b""
@@ -1174,11 +1276,14 @@ class ElevenLabsProvider:
         except httpx.HTTPError as exc:
             failure = self._failed(type(exc).__name__)
         if failure is not None:
+            if self._shared is not None and (failure.status in (401, 403) or not self.available):
+                self._shared.retire_from_sync()
             raise failure
         return pcm
 
     async def aclose(self) -> None:
         client, self._client = self._client, None
+        self._shared = None
         if client is not None:
             await client.aclose()
 

@@ -81,6 +81,7 @@ def test_elevenlabs_sync_client_keepalive(monkeypatch: pytest.MonkeyPatch) -> No
 async def _elevenlabs_server(
     *replies: bytes | None,
     server_writers: dict[int, asyncio.StreamWriter] | None = None,
+    keep_open: bool = False,
 ) -> AsyncGenerator[tuple[providers.ElevenLabsProvider, list[tuple[int, bytes]]]]:
     requests: list[tuple[int, bytes]] = []
     connections = 0
@@ -110,7 +111,7 @@ async def _elevenlabs_server(
                     return
                 writer.write(reply)
                 await writer.drain()
-                if reply != _OK:
+                if reply != _OK and not keep_open:
                     return
         except (ConnectionResetError, BrokenPipeError, asyncio.IncompleteReadError):
             pass
@@ -132,7 +133,9 @@ async def _elevenlabs_server(
                 yield provider, requests
         finally:
             await provider.aclose()
-            await asyncio.gather(*handlers)
+            await providers.close_elevenlabs_transports()
+            async with asyncio.timeout(5):
+                await asyncio.gather(*handlers)
 
 
 async def _authorize() -> None:

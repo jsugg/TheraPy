@@ -74,8 +74,10 @@ async def _serve_until_terminated(service: WorkerService, index: int) -> None:
             await asyncio.gather(hold, return_exceptions=True)
         from therapy.dialogue.llm_transport import close_llm_clients
         from therapy.integrations.pipecat.pipeline import drain_tts_usage_reports
+        from therapy.speech.providers import close_elevenlabs_transports
 
         await close_llm_clients()
+        await close_elevenlabs_transports()
         await drain_tts_usage_reports()
 
 
