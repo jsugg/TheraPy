@@ -28,6 +28,8 @@ WAV holds exactly the bytes that were streamed.
   `turn_begin` fields under "turn_begin meta" below. A server without it ignores them as
   unknown keys and enforces nothing, so a client that depends on them sends the turn
   another way when the entry is absent.
+- A server with a Smart Turn checker also lists `voice_stream_v2_pause_check` in its socket
+  `hello`. The data channel's capability list is the same on both servers.
 
 ### Client fallback
 
@@ -119,6 +121,7 @@ protocol error: the server closes with 4400.
 | `turn_capture` | `turn_id`, `first_sample`, optional `cause`, `capture` (object) |
 | `turn_end` | `turn_id`, `first_sample`, `end_sample`, `sha256` |
 | `turn_resume` | `turn_id`, `session_id`, `slot` |
+| `turn_pause_check` | `turn_id`, `check_id`, `first_sample`, `end_sample` |
 
 `live` has the data channel's meaning (ordered-dispatch.js `frame`): `true` when the
 recording is still going on as the begin goes out, `false` for a finished recording
@@ -131,10 +134,11 @@ arrival times. The server must not interrupt a reply it is speaking for a
 
 | type | fields |
 |---|---|
-| `hello` | `version`, `capabilities` (includes `voice_stream_v2` and `voice_stream_v2_meta`) |
+| `hello` | `version`, `capabilities` (includes `voice_stream_v2` and `voice_stream_v2_meta`, optionally `voice_stream_v2_pause_check`) |
 | `turn_progress` | `turn_id`, `acked_samples`, optional `refused` |
 | `audio_turn_ack` | unchanged from the data channel: `turn_id`, `status`, optional `reason`, `quiet`, `session_id`, `acceptance` |
 | `audio_turn_outcome` | unchanged: `turn_id`, `session_id`, `status` (`unheard`, `failed`, `audio_failed`), `revision`, optional `retryable`, `quiet` |
+| `turn_pause_result` | `turn_id`, `check_id`, `status` (`ok`, `incomplete`, `unavailable`), then `decision` and `probability` only on `ok` |
 
 Every `turn_end` is answered on the socket that carried it: with `turn_progress`
 refused `incomplete` or `unknown_turn`, which leaves the turn open for the client to
@@ -168,6 +172,30 @@ socket. Clients handle both messages on either channel, idempotently by `turn_id
   error (close 4400).
 - Receivers compare text frames by value. The reference encoders write fields in the
   order of the tables above, without whitespace, and produce the vector bytes exactly.
+
+### Pause checks (`voice_stream_v2_pause_check`)
+
+A hands-free client can ask Smart Turn about a pause using audio it already sent on
+the socket. A check names the bound turn and a `check_id` (integer 1 to 2^32 - 1)
+that its result echoes. The span is `[first_sample, end_sample)` with 1 to 128,000
+samples on the turn timeline. The client waits for admission and sends the request
+only once frames through `end_sample` have been sent.
+
+The server reads the span from the open spool with the same gap and cancellation
+rules as `turn_end`. It returns `incomplete` if the spool has yet to reach the
+requested end, or `unavailable` if the audio or prediction is unavailable. An
+`ok` result carries a decision (`commit` or `extend`) and a finite probability in
+[0, 1]. A newer check can cancel inference for the same turn. Inference runs
+alongside ingest and applies the same G.711 µ-law round trip as HTTP `audio/pcmu`.
+
+If the socket cannot send a check or it returns no model result because the socket
+closed or the server reported `incomplete` or `unavailable`, the client uses
+`POST /api/voice/turn-complete` within the same deadline. The optional
+`earlyCommitThreshold` is disabled by default. When configured, it can advance
+the Normal hands-free endpoint to 700 ms of quiet or later, using a confident
+model commit. Field calibration of Smart Turn v3.2 found 10.0%–33.3% new false
+cutoffs on 700–1199 ms thinking pauses at thresholds 0.85–0.98 and no true
+positives at 0.99.
 
 ### turn_begin meta (`voice_stream_v2_meta`)
 

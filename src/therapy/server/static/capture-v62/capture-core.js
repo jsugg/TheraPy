@@ -149,6 +149,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
   let transferId = 0;
   let endpointUs = 1_200_000;
   let endpointCapUs = 3_200_000;
+  let earlyCommitThreshold = null;
   let smartTurn = false;
   let turnCheckId = 0;
   const handsFreeIds = new Set();
@@ -315,6 +316,9 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       const pcm = stream.resampler.push(input);
       const outEnd = stream.resampler.produced;
       if (pcm.length) {
+        stream.ring ??= new Int16Array(TURN_CHECK_RING_SAMPLES);
+        for (let i = 0; i < pcm.length; i++) stream.ring[(outStart + i) % stream.ring.length] = pcm[i];
+        stream.produced = outEnd;
         const nativeStart = span.first + Math.floor(outStart * span.rate / CAPTURE_RATE);
         const nativeEnd = span.first + Math.ceil(outEnd * span.rate / CAPTURE_RATE);
         const replyMarks = replyRangesFor(source, nativeStart, nativeEnd, span.rate, span.first, outStart, outEnd);
@@ -419,6 +423,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
     let noiseFloor = NOISE_FLOOR_START;
     let candidate = null;
     let lastVoiceUs = null;
+    let lastVoiceSample = null;
     let idle = null;
     let neural = null;
     let neuralFailed = false;
@@ -452,6 +457,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         }
       }
       lastVoiceUs = null;
+      lastVoiceSample = null;
       dropHold();
       checks = 0;
       if (heard) heard.floor = heard.total;
@@ -484,33 +490,75 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       for (let i = 0; i < count; i++) pcm[i] = heard.ring[(first + i) % heard.ring.length];
       return pcm.buffer;
     };
-    // Start upload early. Only the normal endpoint can fix the sample where this turn ends.
+    const commitEarly = check => {
+      if (!check?.quiet || check.boundary || earlyCommitThreshold === null || endpointUs !== 1_200_000
+        || check.provenance !== "model" || check.decision !== "commit"
+        || !Number.isFinite(check.probability) || check.probability < earlyCommitThreshold) return false;
+      const [nativeUs, sample, rate] = check.quiet;
+      if (!quietFor(nativeUs, rate, 700_000)) return false;
+      if (Number.isSafeInteger(sample) && Number.isSafeInteger(lastVoiceSample)
+        && sample - lastVoiceSample < Math.ceil(700_000 * rate / SECOND_US)) return false;
+      endpoint(nativeUs, sample);
+      return true;
+    };
+
     const probe = (nativeUs) => {
       const id = heard && checks < TURN_CHECK_LIMIT ? handsFreeTurn(source) : null;
       if (id === null) return;
-      const pcm = turnAudio();
+      let streamSpan;
+      let pcm = null;
+      const stream = streams.get(id);
+      if (stream?.span?.source === source && stream.resampler && stream.ring) {
+        const {first, rate} = stream.span;
+        const voiceSample = lastVoiceSample ?? ledger.sourceSampleCount(source)
+          - Math.round((heard.throughUs - lastVoiceUs) * rate / SECOND_US);
+        const endSample = Math.round((voiceSample - first) * CAPTURE_RATE / rate);
+        const produced = stream.produced ?? 0;
+        const oldest = Math.max(0, produced - stream.ring.length);
+        if (endSample > 0 && endSample <= produced) {
+          const firstSample = Math.max(oldest, endSample - TURN_CHECK_SAMPLES);
+          if (endSample > firstSample) {
+            streamSpan = {firstSample, endSample};
+            const slice = new Int16Array(endSample - firstSample);
+            for (let i = 0; i < slice.length; i++) {
+              slice[i] = stream.ring[(firstSample + i) % stream.ring.length];
+            }
+            pcm = slice.buffer;
+          }
+        }
+      }
+      pcm ??= turnAudio();
       if (!pcm.byteLength) return;
       checks++;
       const check = {checkId: ++turnCheckId, boundary: null, decision: null, timer: null};
       hold = check;
-      turnChecks.set(check.checkId, decision => {
+      turnChecks.set(check.checkId, ({decision, probability, provenance = "legacy"}) => {
         clearTimeout(check.timer);
         turnChecks.delete(check.checkId);
         check.decision = decision === "extend" ? "extend" : "commit";
+        check.probability = probability;
+        check.provenance = decision === check.decision ? provenance : "error";
         if (check.boundary && check.decision === "commit") endpoint(...check.boundary);
+        else commitEarly(check);
       });
       const timeoutMs = Math.max(0, endpointUs - (nativeUs - lastVoiceUs)) / 1000 + TURN_CHECK_GRACE_MS;
-      post({type: "effect", effect: {type: "turn-check", id, checkId: check.checkId, source, pcm, timeoutMs}}, [pcm]);
+      post({type: "effect", effect: {type: "turn-check", id, checkId: check.checkId, source, pcm, timeoutMs,
+        ...(streamSpan && {streamSpan})}}, [pcm]);
     };
     // One window or frame of an open turn. Voice drops any check of the pause it ends.
     const openTurn = (voice, nativeUs, sample, rate) => {
       if (voice) {
         lastVoiceUs = nativeUs;
+        lastVoiceSample = sample;
         dropHold();
         return;
       }
       const probeUs = Math.max(0, Math.min(500_000, endpointUs - 200_000));
       if (!hold && quietFor(nativeUs, rate, probeUs)) probe(nativeUs);
+      if (hold) {
+        hold.quiet = [nativeUs, sample, rate];
+        if (commitEarly(hold)) return;
+      }
       if (!quietFor(nativeUs, rate)) return;
       if (!hold || hold.decision === "commit") {
         endpoint(...(hold?.boundary ?? [nativeUs, sample]));
@@ -538,6 +586,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         edge("onset", candidate.startUs, candidate.startSample);
         endCandidate();
         lastVoiceUs = nativeUs;
+        lastVoiceSample = sample;
       } else if (replyPlaying && !candidate.ducked && candidate.voiced >= DUCK_WINDOWS && duckReady) {
         candidate.ducked = true;
         duck(true);
@@ -684,6 +733,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       clearTimeout(idle);
       idle = null;
       lastVoiceUs = null;
+      lastVoiceSample = null;
       dropHold();
       checks = 0;
       endCandidate();
@@ -1465,6 +1515,10 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         const wasHandsFree = handsFree;
         if (Number.isFinite(event.endpointMs)) endpointUs = event.endpointMs * 1000;
         if (Number.isFinite(event.endpointCapMs)) endpointCapUs = event.endpointCapMs * 1000;
+        if (Object.hasOwn(event, "earlyCommitThreshold")) {
+          const threshold = event.earlyCommitThreshold;
+          earlyCommitThreshold = Number.isFinite(threshold) && threshold > 0 && threshold <= 1 ? threshold : null;
+        }
         if (typeof event.smartTurn === "boolean") smartTurn = event.smartTurn;
         if (typeof event.replyPlaying === "boolean" && event.replyPlaying !== replyPlaying) {
           replyPlaying = event.replyPlaying;
@@ -1490,7 +1544,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         return;
       }
       if (event.type === "turn-check-result") {
-        turnChecks.get(event.checkId)?.(event.decision);
+        turnChecks.get(event.checkId)?.(event);
         return;
       }
       if (event.type === "level-accepted") {

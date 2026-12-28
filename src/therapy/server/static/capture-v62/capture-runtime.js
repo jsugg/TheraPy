@@ -11,28 +11,54 @@ function captureModeOf(mode) {
   return undefined;
 }
 
-// A hands-free pause's Smart Turn answer. Anything but a timely "extend" ends the turn.
-export async function turnDecision(checkTurn, pcm, timeoutMs = SMART_TURN_TIMEOUT_MS, request = new AbortController()) {
-  if (request.signal.aborted) return "commit";
+const failedTurnCheck = provenance => ({decision: "commit", probability: null, provenance});
+const isModelTurnCheck = result => result?.provenance === "model"
+  && (result.decision === "commit" || result.decision === "extend")
+  && Number.isFinite(result.probability) && result.probability >= 0 && result.probability <= 1;
+
+export async function turnDecisionWithProvenance(checkTurn, pcm, timeoutMs = SMART_TURN_TIMEOUT_MS,
+  request = new AbortController(), {inBand} = {}) {
+  const {signal} = request;
+  if (signal.aborted) return failedTurnCheck("abort");
   let timer;
   let onAbort;
+  const stopped = new Promise(resolve => {
+    onAbort = () => resolve(failedTurnCheck("abort"));
+    signal.addEventListener("abort", onAbort, {once: true});
+    timer = setTimeout(() => resolve(failedTurnCheck("timeout")), timeoutMs);
+  });
+  const check = async () => {
+    if (signal.aborted) return failedTurnCheck("abort");
+    if (inBand) {
+      const result = await Promise.resolve().then(() => inBand(signal)).catch(() => null);
+      if (isModelTurnCheck(result)) return result;
+    }
+    if (signal.aborted) return failedTurnCheck("abort");
+    try {
+      const result = await checkTurn(pcm, signal);
+      if (isModelTurnCheck(result)) return result;
+      if (result === "commit" || result === "extend") {
+        return {decision: result, probability: null, provenance: "legacy"};
+      }
+      if (["timeout", "abort", "offline", "error"].includes(result?.provenance)) {
+        return failedTurnCheck(result.provenance);
+      }
+      return failedTurnCheck("error");
+    } catch {
+      return failedTurnCheck(signal.aborted ? "abort" : "error");
+    }
+  };
   try {
-    const decision = await Promise.race([
-      Promise.resolve().then(() => checkTurn(pcm, request.signal)),
-      new Promise(resolve => {
-        onAbort = () => resolve("commit");
-        request.signal.addEventListener("abort", onAbort, {once: true});
-        timer = setTimeout(onAbort, timeoutMs);
-      }),
-    ]);
-    return decision === "extend" ? "extend" : "commit";
-  } catch {
-    return "commit";
+    return await Promise.race([stopped, Promise.resolve().then(check)]);
   } finally {
     clearTimeout(timer);
-    request.signal.removeEventListener("abort", onAbort);
+    signal.removeEventListener("abort", onAbort);
     request.abort();
   }
+}
+
+export async function turnDecision(checkTurn, pcm, timeoutMs, request) {
+  return (await turnDecisionWithProvenance(checkTurn, pcm, timeoutMs, request)).decision;
 }
 
 // One page runtime shares ordering and storage across active and parked graphs.
@@ -419,16 +445,17 @@ export class CaptureRuntime {
     this.#onEffect(effect);
   }
 
-  async #answerTurnCheck(graph, {id, checkId, pcm, timeoutMs}) {
+  async #answerTurnCheck(graph, {id, checkId, pcm, timeoutMs, streamSpan}) {
     const checks = this.#turnChecks.get(graph) ?? new Map();
     this.#turnChecks.set(graph, checks);
     const request = new AbortController();
     checks.set(checkId, request);
-    const decision = this.#checkTurn ? await turnDecision(this.#checkTurn, pcm, timeoutMs, request) : "commit";
+    const inBand = streamSpan ? signal => this.#dispatch.pauseCheck(id, checkId, streamSpan, signal) : null;
+    const result = await turnDecisionWithProvenance(this.#checkTurn, pcm, timeoutMs, request, {inBand});
     checks.delete(checkId);
     if (!checks.size) this.#turnChecks.delete(graph);
     if (!this.#graphs.has(graph)) return;
-    graph.answerTurnCheck({type: "turn-check-result", id, checkId, decision});
+    graph.answerTurnCheck({type: "turn-check-result", id, checkId, ...result});
   }
 
   #releaseCard(id) {

@@ -25,7 +25,7 @@ const POLICIES = {quick: [700, 1800], normal: [1200, 3200], patient: [2500, 5000
 // each turn-check is answered by `answer(check, index)` after `lag` batches. `smartTurn: false`
 // is a page with no checker wired.
 function rig(rate, {loadVad = () => silero, smartTurn = true, endpoint = 'normal', answer = () => 'commit', lag = 2,
-  gesture = 'hands-free', handsFree = true, simulateRequestTimeout = false} = {}) {
+  gesture = 'hands-free', handsFree = true, simulateRequestTimeout = false, earlyCommitThreshold, stream = false} = {}) {
   const effects = [], input = [], checks = [], queued = [];
   let receiving = null;
   let runner = null, revision = 0, open = null, turns = 0, seenOnsets = 0, seenEndpoints = 0;
@@ -49,6 +49,7 @@ function rig(rate, {loadVad = () => silero, smartTurn = true, endpoint = 'normal
         if (decision !== null) queued.push({check, decision, due: overdue ? budget : lag});
       }
     }
+    if (message.type === 'stream-pcm') effects.push({...message.effect, type: 'stream-pcm'});
     if (message.type === 'pcm') {
       receiving.push(...message.pcm);
       core.receive({type: 'pcm-accepted', id: message.id});
@@ -58,7 +59,7 @@ function rig(rate, {loadVad = () => silero, smartTurn = true, endpoint = 'normal
   core.receive({type: 'attach', source: 1, epoch: 'e', timeKind: 'render', rate, port: port1,
     frameEpoch: 'f', sourceEpoch: 's', tailUs: 100000, atUs: 0});
   const [endpointMs, endpointCapMs] = POLICIES[endpoint];
-  core.receive({type: 'meter-policy', handsFree, endpointMs, endpointCapMs, ...(smartTurn ? {smartTurn: true} : {})});
+  core.receive({type: 'meter-policy', handsFree, endpointMs, endpointCapMs, earlyCommitThreshold, ...(smartTurn ? {smartTurn: true} : {})});
   const send = event => core.receive({...event, revision: ++revision});
   let seenPublications = 0;
   const page = () => {
@@ -71,7 +72,8 @@ function rig(rate, {loadVad = () => silero, smartTurn = true, endpoint = 'normal
       core.receive({type: 'published', id: publication.id, revision});
     }
     for (const item of queued) if (item.due-- === 0) {
-      core.receive({type: 'turn-check-result', id: item.check.id, checkId: item.check.checkId, decision: item.decision});
+      const result = typeof item.decision === 'string' ? {decision: item.decision} : item.decision;
+      core.receive({type: 'turn-check-result', id: item.check.id, checkId: item.check.checkId, ...result});
     }
     queued.splice(0, queued.length, ...queued.filter(item => item.due >= 0));
     const onsets = r.detector('onset'), endpoints = r.detector('endpoint');
@@ -82,6 +84,7 @@ function rig(rate, {loadVad = () => silero, smartTurn = true, endpoint = 'normal
       send({type: 'arm', id: open, mode: 'auto', owner: 'o', session: 's', nativeUs: onset.nativeUs, source: 1,
         deliveredUs: onset.nativeUs, pressSample: onset.sample});
       send({type: 'promote', id: open, mode: 'hands-free'});
+      if (stream) send({type: 'stream-capture', id: open, enabled: true});
       send({type: 'policy', id: open, granted: true});
     }
     for (; seenEndpoints < endpoints.length; seenEndpoints++) {
@@ -478,4 +481,237 @@ test('a turn the microphone stops feeding during a check still ends, at the paus
   assert.equal(r.checks.length, 1);
   await sleep(1200 + 150 + 200);
   assert.deepEqual(r.detector('endpoint').map(e => e.sample), [unchecked.sample]);
+});
+
+const confidentCommit = {decision: 'commit', probability: 0.99, provenance: 'model'};
+
+test('normal early commit waits for 700 ms and seals the current quiet sample', async () => {
+  for (const lag of [2, 40]) {
+    const r = await scriptedTurn({earlyCommitThreshold: 0.98, answer: () => confidentCommit, lag}, {quietMs: 1500});
+    const [cut] = r.detector('endpoint');
+    const readyAt = r.checks[0].atSample + lag * 128;
+    assert.equal(cut.sample, Math.max(LAST_VOICE + frames(700), Math.floor(readyAt / VAD_FRAME) * VAD_FRAME));
+    const [turn] = await r.finish();
+    assert.equal(turn.end, cut.sample);
+    assertLossless(r, turn);
+  }
+});
+
+test('only normal with an explicit threshold and confident model provenance cuts early', async () => {
+  const cases = [
+    ...[undefined, null, true, 0, -1, 1.01, Infinity, NaN, '0.98'].map(earlyCommitThreshold =>
+      ({earlyCommitThreshold})),
+    ...['quick', 'patient', 'extra_patient'].map(endpoint => ({endpoint, earlyCommitThreshold: 0.98})),
+    ...['timeout', 'abort', 'offline', 'error', 'legacy'].map(provenance =>
+      ({earlyCommitThreshold: 0.98, answer: () => ({...confidentCommit, provenance})})),
+    {earlyCommitThreshold: 0.98, answer: () => 'commit'},
+    {earlyCommitThreshold: 0.98, answer: () => ({...confidentCommit, decision: 'cut'})},
+    {earlyCommitThreshold: 0.98, answer: () => ({...confidentCommit, probability: 0.97})},
+    {earlyCommitThreshold: 0.98, answer: () => ({...confidentCommit, probability: Infinity})},
+  ];
+  for (const options of cases) {
+    const r = await scriptedTurn({answer: () => confidentCommit, ...options}, {quietMs: 4300});
+    assert.deepEqual(r.detector('endpoint').map(e => e.sample),
+      [LAST_VOICE + frames(POLICIES[options.endpoint ?? 'normal'][0])], JSON.stringify(options));
+    r.close();
+  }
+});
+
+test('speech before the early commit floor preserves the whole recording', async () => {
+  const probs = [...VOICED, ...run(0, 20), ...run(0.9, 10), ...run(0, 50)];
+  const r = rig(16000, {loadVad: scripted(probs), earlyCommitThreshold: 0.98, answer: () => confidentCommit});
+  assert.equal(await r.ready(), 'ready');
+  await r.feed(tone(16000, probs.length * 32));
+  const turns = await r.finish();
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].end, (VOICED.length + 30) * VAD_FRAME + frames(700));
+  assertLossless(r, turns[0]);
+});
+
+test('a streamed probe names the exact last-voice sample and retains byte-identical WS and HTTP fallback audio', async () => {
+  for (const rate of [16000, 44100, 48000]) {
+    // 1.5 s leading silence forces a nonzero look-back offset (`first > 0`) on stream-pcm.
+    const leadFrames = Math.round(1500 / 32);
+    const probs = [...run(0, leadFrames), ...VOICED, ...run(0, 60)];
+    const r = rig(rate, {stream: true, loadVad: scripted(probs)});
+    assert.equal(await r.ready(), 'ready');
+    await r.feed(silence(rate, leadFrames * 32));
+    await r.feed(tone(rate, VOICED.length * 32));
+    await r.feed(silence(rate, 1300));
+    const chunks = r.effects.filter(e => e.type === 'stream-pcm');
+    assert.ok(chunks.length > 0, `${rate} Hz: expected live stream-pcm chunks`);
+    const first = chunks[0].first;
+    assert.ok(first > 0, `${rate} Hz: expected nonzero look-back offset, got ${first}`);
+    const streamed = Int16Array.from(chunks.flatMap(chunk => [...chunk.pcm]));
+    const [probe] = r.checks;
+    assert.ok(probe?.streamSpan, `${rate} Hz: expected streamSpan on probe`);
+    const {firstSample, endSample} = probe.streamSpan;
+    const expectedEnd = (leadFrames + VOICED.length) * VAD_FRAME - Math.round(first * 16000 / rate);
+    assert.equal(firstSample, 0, `${rate} Hz: firstSample`);
+    assert.equal(endSample, expectedEnd, `${rate} Hz: endSample`);
+    const wsSlice = streamed.slice(firstSample, endSample);
+    const httpPcm = new Int16Array(probe.pcm);
+    assert.deepEqual([...httpPcm], [...wsSlice], `${rate} Hz: HTTP fallback PCM diverged from WS spooled slice`);
+    assert.deepEqual([...encodeMuLaw(probe.pcm)], [...encodeMuLaw(wsSlice.buffer)],
+      `${rate} Hz: HTTP fallback mu-law diverged from WS spooled mu-law`);
+  }
+});
+
+test('native relay stall padding cannot defeat the 700 ms early-commit floor', async () => {
+  const MOD = 2 ** 24;
+  const tag = index => (index % MOD + 1) / MOD;
+  const effects = [];
+  const checks = [];
+  const queued = [];
+  let runner = null;
+  let revision = 0;
+  let open = null;
+  let seenOnsets = 0;
+  let seenEndpoints = 0;
+  // 6 voiced frames (onset + speech), 20 quiet frames (640 ms < 700 ms), then 2 blocks (64 ms) of
+  // WebAudio stall padding (render timestamp jumps to 704 ms >= 700 ms while captured quiet stays 640 ms),
+  // followed by 1 quiet frame (672 ms < 700 ms), then 10 voiced frames of resumed speech, then 30 quiet frames.
+  const quietBeforeResume = 21; // 21 * 32 ms = 672 ms of real captured quiet (< 700 ms)
+  const stallPadding = 512; // 32 ms of WebAudio stall padding stripped by NativeFrameAssembler
+  const probs = [...VOICED, ...run(0, quietBeforeResume), ...run(0.9, 10), ...run(0, 35)];
+  const core = createCaptureCore({
+    host: 'test',
+    loadVad: () => {
+      const loading = scripted(probs)();
+      loading.then(value => { runner = value; }, () => {});
+      return loading;
+    },
+    post(message) {
+      if (message.type === 'effect' || message.type === 'effect-start') {
+        effects.push(message.effect);
+        if (message.effect.type === 'turn-check') {
+          checks.push(message.effect);
+          // Deliver confident model commit immediately (within 2 chunks, well before 700 ms).
+          queued.push({check: message.effect, due: 1});
+        }
+      }
+      if (message.type === 'pcm') core.receive({type: 'pcm-accepted', id: message.id});
+    },
+  });
+  let controller;
+  core.receive({
+    type: 'attach', source: 1, epoch: 'e', timeKind: 'render', nativeFrames: true, sourceMarkers: true,
+    frameEpoch: 'f', sourceEpoch: 's', frameAnchor: 0, rate: 16000, tailUs: 100000, atUs: 0,
+    readable: new ReadableStream({start(c) { controller = c; }}),
+  });
+  const [endpointMs, endpointCapMs] = POLICIES.normal;
+  core.receive({type: 'meter-policy', handsFree: true, endpointMs, endpointCapMs, smartTurn: true, earlyCommitThreshold: 0.98});
+  for (let i = 0; i < 100 && !effects.some(e => e.type === 'diagnostic' && e.name === 'capture.vad'); i++) await sleep(5);
+
+  const send = event => core.receive({...event, revision: ++revision});
+  const stepPage = () => {
+    for (const item of queued) if (item.due-- === 0) {
+      core.receive({type: 'turn-check-result', id: item.check.id, checkId: item.check.checkId, ...confidentCommit});
+    }
+    queued.splice(0, queued.length, ...queued.filter(item => item.due >= 0));
+    const onsets = effects.filter(e => e.type === 'detector' && e.edge === 'onset');
+    for (; seenOnsets < onsets.length; seenOnsets++) {
+      if (open) continue;
+      const onset = onsets[seenOnsets];
+      open = 'T1';
+      send({type: 'arm', id: open, mode: 'auto', owner: 'o', session: 's', nativeUs: onset.nativeUs, source: 1,
+        deliveredUs: onset.nativeUs, pressSample: onset.sample});
+      send({type: 'promote', id: open, mode: 'hands-free'});
+      send({type: 'policy', id: open, granted: true});
+    }
+    const endpoints = effects.filter(e => e.type === 'detector' && e.edge === 'endpoint');
+    for (; seenEndpoints < endpoints.length; seenEndpoints++) {
+      if (!open) continue;
+      const ep = endpoints[seenEndpoints];
+      send({type: 'release', id: open, nativeUs: ep.nativeUs, source: 1, releaseSample: ep.sample});
+      open = null;
+    }
+  };
+
+  let renderFrame = 0;
+  let capturedSample = 0;
+  const pushMarked = async (count, {padding = false, voicedTone = false} = {}) => {
+    for (let offset = 0; offset < count; offset += 128) {
+      const len = Math.min(128, count - offset);
+      core.receive({
+        type: 'native-block', source: 1,
+        block: {epoch: 'f', sourceEpoch: 's', firstFrame: renderFrame, rawFirstFrame: renderFrame, length: len, present: true},
+      });
+      const pcmPlane = new Float32Array(len);
+      if (voicedTone) {
+        for (let i = 0; i < len; i++) pcmPlane[i] = 0.2 * Math.sin(2 * Math.PI * 440 * (capturedSample + i) / 16000);
+      }
+      const frameTags = Float32Array.from({length: len}, (_, i) => tag(renderFrame + i));
+      const sourceTags = padding
+        ? new Float32Array(len) // 0 => WebAudio stall padding stripped by NativeFrameAssembler
+        : Float32Array.from({length: len}, (_, i) => tag(capturedSample + i));
+      const planes = [pcmPlane, frameTags, sourceTags];
+      controller.enqueue({
+        sampleRate: 16000, numberOfChannels: 3, numberOfFrames: len, timestamp: renderFrame * 62.5,
+        copyTo(channel, {planeIndex}) { channel.set(planes[planeIndex]); }, close() {},
+      });
+      renderFrame += len;
+      if (!padding) capturedSample += len;
+      await runner?.idle?.();
+      await settle();
+      stepPage();
+    }
+  };
+
+  try {
+    await pushMarked(VOICED.length * VAD_FRAME, {voicedTone: true});
+    // 20 frames (640 ms) quiet, then 32 ms stall padding, then 1 frame (32 ms) quiet =>
+    // render clock elapsed = 704 ms (>= 700 ms), captured quiet = 672 ms (< 700 ms)!
+    await pushMarked(20 * VAD_FRAME);
+    await pushMarked(stallPadding, {padding: true});
+    await pushMarked(1 * VAD_FRAME);
+    const earlyEndpoints = effects.filter(e => e.type === 'detector' && e.edge === 'endpoint');
+    assert.equal(earlyEndpoints.length, 0, 'stall padding caused early commit before 700 ms of real microphone silence');
+    // Speech resumes before 700 ms of captured quiet, then finishes with > 700 ms quiet.
+    await pushMarked(10 * VAD_FRAME, {voicedTone: true});
+    await pushMarked(30 * VAD_FRAME);
+    const finalEndpoints = effects.filter(e => e.type === 'detector' && e.edge === 'endpoint');
+    assert.equal(finalEndpoints.length, 1);
+    const resumedLastVoice = (VOICED.length + quietBeforeResume + 10) * VAD_FRAME;
+    assert.equal(finalEndpoints[0].sample, resumedLastVoice + frames(700));
+  } finally {
+    controller.close();
+    core.receive({type: 'detach', source: 1});
+  }
+});
+
+test('turn decision preserves model confidence and failure provenance through one budget', async () => {
+  const {turnDecisionWithProvenance} = await import('../../../src/therapy/server/static/capture-v62/capture-runtime.js');
+  const pcm = new ArrayBuffer(2);
+  let uploads = 0;
+  const check = input => { assert.equal(input, pcm); uploads++; return confidentCommit; };
+  assert.deepEqual(await turnDecisionWithProvenance(check, pcm, 100, undefined,
+    {inBand: () => confidentCommit}), confidentCommit);
+  assert.equal(uploads, 0);
+  for (const inBand of [() => null, () => { throw new Error('disconnected'); }]) {
+    assert.deepEqual(await turnDecisionWithProvenance(check, pcm, 100, undefined, {inBand}), confidentCommit);
+  }
+  assert.equal(uploads, 2);
+  const controller = new AbortController();
+  const pending = turnDecisionWithProvenance(check, pcm, 100, controller, {inBand: () => new Promise(() => {})});
+  await settle();
+  controller.abort();
+  assert.deepEqual(await pending, {decision: 'commit', probability: null, provenance: 'abort'});
+  const started = performance.now();
+  let fallbackSignal;
+  const result = await turnDecisionWithProvenance(async (_input, signal) => {
+    fallbackSignal = signal;
+    await sleep(200);
+    return confidentCommit;
+  }, pcm, 160, undefined, {inBand: async () => { await sleep(100); return null; }});
+  assert.deepEqual(result, {decision: 'commit', probability: null, provenance: 'timeout'});
+  assert.ok(fallbackSignal?.aborted);
+  assert.ok(performance.now() - started < 240);
+  assert.equal(uploads, 2);
+  assert.deepEqual(await turnDecisionWithProvenance(() => 'extend', pcm),
+    {decision: 'extend', probability: null, provenance: 'legacy'});
+  assert.deepEqual(await turnDecisionWithProvenance(() => { throw new Error('network'); }, pcm),
+    {decision: 'commit', probability: null, provenance: 'error'});
+  const offline = {decision: 'commit', probability: null, provenance: 'offline'};
+  assert.deepEqual(await turnDecisionWithProvenance(() => offline, pcm), offline);
 });

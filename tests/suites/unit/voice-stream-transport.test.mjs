@@ -552,3 +552,84 @@ test("reply_playing provenance follows capture sample positions and extends thro
     .map(m => [m.first_sample, m.end_sample]);
   assert.deepEqual(replyMarks, [[0, 3200], [6400, 9600]]);
 });
+
+const pauseCaps = [...caps, "voice_stream_v2_pause_check"];
+const pauseSpan = {firstSample: 20, endSample: 1600};
+const pauseResult = (check_id, status, result = {}) =>
+  ({type: "turn_pause_result", turn_id: meta.id, check_id, status, ...result});
+
+test("pause checks require the socket capability, admission and a sent frontier", async () => {
+  for (const capabilities of [caps, pauseCaps]) {
+    const h = await harness();
+    h.transport.negotiate(caps);
+    const socket = h.hello(undefined, capabilities);
+    h.begin();
+    h.transport.append(meta.id, pcm(1599));
+    assert.equal(h.transport.pauseCheck(meta.id, 1, pauseSpan), null);
+    socket.say(progress());
+    assert.equal(h.transport.pauseCheck(meta.id, 1, pauseSpan), null);
+    assert.equal(socket.sent.filter(item => item.pcm).length, 0, "the probe flushed a short frame");
+    h.transport.append(meta.id, pcm(1));
+    const result = h.transport.pauseCheck(meta.id, 2, pauseSpan);
+    if (capabilities === caps) {
+      assert.equal(result, null);
+      assert.equal(socket.sent.some(item => item.type === "turn_pause_check"), false);
+    } else {
+      assert.deepEqual(socket.sent.at(-1), {type: "turn_pause_check", turn_id: meta.id,
+        check_id: 2, first_sample: 20, end_sample: 1600});
+      socket.say(pauseResult(1, "ok", {decision: "extend", probability: 0.25}));
+      socket.say(pauseResult(2, "ok", {decision: "commit", probability: 0.75}));
+      assert.deepEqual(await result, {decision: "commit", probability: 0.75, provenance: "model"});
+    }
+    h.transport.stop();
+  }
+});
+
+test("incomplete results and disconnect immediately fall back to the original HTTP PCM", async () => {
+  const {turnDecisionWithProvenance} = await import("../../../src/therapy/server/static/capture-v62/capture-runtime.js");
+  for (const outcome of ["incomplete", "unavailable", "disconnect"]) {
+    const h = await harness();
+    h.transport.negotiate(caps);
+    const socket = h.hello(undefined, pauseCaps);
+    h.begin();
+    socket.say(progress());
+    h.transport.append(meta.id, pcm(1600));
+    const httpPcm = pcm(1200).buffer;
+    const model = {decision: "extend", probability: 0.15, provenance: "model"};
+    let uploads = 0;
+    const result = turnDecisionWithProvenance(input => {
+      assert.equal(input, httpPcm);
+      uploads++;
+      return model;
+    }, httpPcm, 100, undefined, {inBand: signal => {
+      const pending = h.transport.pauseCheck(meta.id, 3, pauseSpan, signal);
+      assert.ok(pending);
+      if (outcome === "disconnect") socket.drop(1001);
+      else socket.say(pauseResult(3, outcome));
+      return pending;
+    }});
+    assert.deepEqual(await result, model);
+    assert.equal(uploads, 1);
+    h.transport.stop();
+  }
+});
+
+test("aborted and abandoned checks resolve without Promise.withResolvers or a server answer", async t => {
+  const withResolvers = Promise.withResolvers;
+  t.after(() => { Promise.withResolvers = withResolvers; });
+  Promise.withResolvers = undefined;
+  const h = await harness();
+  h.transport.negotiate(caps);
+  const socket = h.hello(undefined, pauseCaps);
+  h.begin();
+  socket.say(progress());
+  h.transport.append(meta.id, pcm(1600));
+  const controller = new AbortController();
+  const aborted = h.transport.pauseCheck(meta.id, 1, pauseSpan, controller.signal);
+  controller.abort();
+  assert.equal(await aborted, null);
+  const abandoned = h.transport.pauseCheck(meta.id, 2, pauseSpan);
+  h.transport.cancel(meta.id);
+  assert.equal(await abandoned, null);
+  h.transport.stop();
+});

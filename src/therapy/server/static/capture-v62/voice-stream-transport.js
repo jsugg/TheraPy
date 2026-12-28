@@ -1,6 +1,7 @@
 import {pcmDigest} from "./capture-pcm.js";
 import {
   CAPABILITY, META_CAPABILITY, WIRE_VERSION, RATE, MAX_FRAME_SAMPLES, MAX_OPEN_TURNS_PER_SOCKET,
+  PAUSE_CHECK_CAPABILITY, MAX_PAUSE_CHECK_SAMPLES, U32_MAX,
   MAX_TURN_SAMPLES, MAX_MARKS_PER_TURN, MAX_CAPTURES_PER_TURN, CLIENT_MARK_KINDS, EMPTY_SHA256, CLOSE_PROTOCOL_ERROR,
   CLOSE_UNSUPPORTED_VERSION, encodeText, decodeText, encodeBinary, resumeReplay,
 } from "./stream-wire.js";
@@ -54,6 +55,7 @@ function matchingPrefix(turn, pcm, first) {
 export class VoiceStreamTransport {
   #socket = null;
   #ready = false;
+  #pauseCheck = false;
   #offered = false;
   #disabled = false;
   #connected = false;
@@ -75,6 +77,7 @@ export class VoiceStreamTransport {
   }
 
   get ready() { return this.#ready && this.#socket?.readyState === 1; }
+  get supportsPauseCheck() { return this.ready && this.#pauseCheck; }
 
   negotiate(capabilities) {
     if (!supportsStream(capabilities)) {
@@ -114,6 +117,35 @@ export class VoiceStreamTransport {
     const turn = this.#turns.get(id);
     if (!turn || turn.closing || turn.publishing || turn.end) return false;
     return this.#append(turn, pcm);
+  }
+
+  pauseCheck(id, checkId, {firstSample, endSample}, signal) {
+    const turn = this.#turns.get(id);
+    if (!this.supportsPauseCheck || !turn?.admitted || turn.closing || turn.released || turn.end || signal?.aborted
+      || !Number.isInteger(checkId) || checkId < 1 || checkId > U32_MAX
+      || !Number.isInteger(firstSample) || !Number.isInteger(endSample) || firstSample < 0
+      || endSample <= firstSample || endSample - firstSample > MAX_PAUSE_CHECK_SAMPLES
+      || turn.sentFrontier < endSample || turn.replayIndex < turn.replay.length || turn.position < turn.log.length
+      || this.#socket.bufferedAmount > BUFFER_LIMIT
+      || turn.annotations.some(mark => mark.kind === "cancelled" && mark.first_sample < endSample
+        && mark.end_sample > firstSample)) return null;
+    this.#settlePauseCheck(turn, null);
+    let pending;
+    const promise = new Promise(resolve => { pending = {checkId, resolve}; });
+    turn.pauseCheck = pending;
+    const onAbort = () => {
+      if (turn.pauseCheck === pending) this.#settlePauseCheck(turn, null);
+    };
+    signal?.addEventListener("abort", onAbort, {once: true});
+    if (!this.#send(encodeText({type: "turn_pause_check", turn_id: id, check_id: checkId,
+      first_sample: firstSample, end_sample: endSample}))) onAbort();
+    return promise.finally(() => signal?.removeEventListener("abort", onAbort));
+  }
+
+  #settlePauseCheck(turn, result) {
+    const pending = turn.pauseCheck;
+    turn.pauseCheck = null;
+    pending?.resolve(result);
   }
 
   #append(turn, pcm) {
@@ -181,6 +213,7 @@ export class VoiceStreamTransport {
     const turn = this.#turns.get(id);
     if (!turn) return;
     turn.released = true;
+    this.#settlePauseCheck(turn, null);
     if (!this.ready && !turn.end) this.#abandon(turn, {type: "fallback"});
   }
 
@@ -188,6 +221,7 @@ export class VoiceStreamTransport {
     const turn = this.#turns.get(id);
     if (!turn || turn.closing || turn.publishing || turn.end) return false;
     turn.released = true;
+    this.#settlePauseCheck(turn, null);
     turn.publishing = true;
     if (!this.ready) {
       this.#abandon(turn, {type: "fallback"});
@@ -281,6 +315,7 @@ export class VoiceStreamTransport {
       this.timers.clear(this.#connectionTimer);
       this.#connectionTimer = null;
       this.#ready = true;
+      this.#pauseCheck = message.capabilities.includes(PAUSE_CHECK_CAPABILITY);
       this.#connected = true;
       if (!this.#turns.size) this.#retry = 0;
       for (const turn of this.#turns.values()) {
@@ -297,9 +332,14 @@ export class VoiceStreamTransport {
     if (!turn) return;
     if (message.type === "turn_progress") this.#progress(turn, message);
     if (message.type === "audio_turn_ack") this.#ack(turn, message);
+    if (message.type === "turn_pause_result" && turn.pauseCheck?.checkId === message.check_id) {
+      this.#settlePauseCheck(turn, message.status === "ok"
+        ? {decision: message.decision, probability: message.probability, provenance: "model"} : null);
+    }
   }
 
   #openTurn(turn, resume = false) {
+    this.#settlePauseCheck(turn, null);
     turn.admitted = false;
     turn.resuming = resume;
     turn.position = 0;
@@ -425,6 +465,7 @@ export class VoiceStreamTransport {
 
   #abandon(turn, result, {refused = false} = {}) {
     if (this.#turns.get(turn.begin.turn_id) !== turn) return;
+    this.#settlePauseCheck(turn, null);
     if (!this.ready && (!this.#offered || this.#disabled)) {
       this.#finish(turn, result);
       return;
@@ -452,6 +493,7 @@ export class VoiceStreamTransport {
   }
 
   #finish(turn, result) {
+    this.#settlePauseCheck(turn, null);
     this.timers.clear(turn.timer);
     this.#turns.delete(turn.begin.turn_id);
     this.#report(turn, result);
@@ -487,7 +529,9 @@ export class VoiceStreamTransport {
     this.#connectionTimer = null;
     const socket = this.#socket;
     this.#ready = false;
+    this.#pauseCheck = false;
     this.#socket = null;
+    for (const turn of this.#turns.values()) this.#settlePauseCheck(turn, null);
     try { socket?.close(code); } catch { /* The connection is already unusable. */ }
   }
 
