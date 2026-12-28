@@ -54,6 +54,17 @@ def requests(
     return captured
 
 
+def _system_text(request: dict[str, object], provider: str, messages: list[Message]) -> str:
+    if provider != "anthropic":
+        return messages[0]["content"]
+    raw = request["system"]
+    if isinstance(raw, str):
+        return raw
+    assert isinstance(raw, list)
+    blocks = cast(list[dict[str, object]], raw)
+    return "\n\n".join(cast(str, block["text"]) for block in blocks)
+
+
 @pytest.mark.parametrize("provider", ["ollama", "openrouter", "anthropic"])
 def test_each_text_request_carries_only_its_selected_reply_language(
     provider: str,
@@ -81,10 +92,7 @@ def test_each_text_request_carries_only_its_selected_reply_language(
         assert reply == "Reply."
         request = requests[-1]
         messages = cast(list[Message], request["messages"])
-        system = (
-            cast(str, request["system"]) if provider == "anthropic"
-            else messages[0]["content"]
-        )
+        system = _system_text(request, provider, messages)
         if provider != "anthropic":
             messages = messages[1:]
         assert reply_language_reminder(language) in system
@@ -151,7 +159,7 @@ def test_http_language_omission_and_override_reach_each_provider_and_retry(
     assert len(requests) == (1 if retry == "none" else 2)
     for request in requests:
         messages = cast(list[Message], request["messages"])
-        system = cast(str, request["system"]) if provider == "anthropic" else messages[0]["content"]
+        system = _system_text(request, provider, messages)
         assert system.endswith(
             f"{reply_language_reminder(expected)}\n{plain_text_reply_note(expected)}"
         )
