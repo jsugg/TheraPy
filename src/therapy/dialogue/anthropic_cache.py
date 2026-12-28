@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final, cast
 
@@ -10,6 +11,45 @@ if TYPE_CHECKING:
     from therapy.extensions import LLMRoute
 
 MAX_CACHE_BREAKPOINTS: Final = 4
+_CACHEABLE_RETENTION: Final = frozenset({"standard", "zero_retention_cache_approved"})
+_MID_CONVERSATION_SYSTEM_RE: Final = re.compile(
+    r"(?:^|/)claude-(?:opus|sonnet|haiku)-([5-9]|\d{2,})(?:[.-]|$)"
+)
+
+
+def anthropic_prompt_cache_allowed(route: LLMRoute | None) -> bool:
+    """Whether prompt-cache markers are allowed for this request's retention policy."""
+    if os.getenv("THERAPY_ANTHROPIC_PROMPT_CACHE", "1").strip().lower() in {"0", "false", "off", "no"}:
+        return False
+    if route is not None:
+        return route.retention_policy in _CACHEABLE_RETENTION
+    from therapy.dialogue.dispatch import active_admitted_provider
+    from therapy.observability.capture_policy import active_metadata_capture
+
+    identity = active_admitted_provider.get()
+    if identity is not None:
+        return identity.retention_policy in _CACHEABLE_RETENTION
+    env_retention = (os.getenv("THERAPY_LLM_RETENTION_POLICY") or "").strip()
+    if active_metadata_capture.get() is not None:
+        return env_retention in _CACHEABLE_RETENTION
+    if env_retention:
+        return env_retention in _CACHEABLE_RETENTION
+    return True
+
+
+def _supports_mid_conversation_system(
+    payload: Mapping[str, object], route: LLMRoute | None,
+) -> bool:
+    """Mid-conversation `role: 'system'` is supported on Claude 5+ (not Claude 4.x)."""
+    candidates = (
+        payload.get("model"),
+        route.model_revision if route is not None else None,
+        route.model if route is not None else None,
+    )
+    for candidate in candidates:
+        if isinstance(candidate, str) and candidate.strip():
+            return _MID_CONVERSATION_SYSTEM_RE.search(candidate.strip().lower()) is not None
+    return False
 
 
 def _system_blocks(system: object) -> list[dict[str, object]] | None:
@@ -38,10 +78,7 @@ def anthropic_system_text(system: object) -> object:
 def anthropic_request_with_cache(
     payload: Mapping[str, object], route: LLMRoute | None,
 ) -> dict[str, object]:
-    allowed = (
-        os.getenv("THERAPY_ANTHROPIC_PROMPT_CACHE", "1").strip().lower() not in {"0", "false", "off", "no"}
-        and (route is None or route.retention_policy in {"standard", "zero_retention_cache_approved"})
-    )
+    allowed = anthropic_prompt_cache_allowed(route)
     existing: list[dict[str, object]] = []
 
     def wire_blocks(items: list[object]) -> list[object]:
@@ -77,9 +114,13 @@ def anthropic_request_with_cache(
         required.append(stable)
         dynamic = "\n\n".join(str(block["text"]) for block in blocks[1:])
         request["system"] = [stable]
+        can_use_trailing_system = not dynamic.strip() or _supports_mid_conversation_system(
+            request, route,
+        )
         rolling = (
             _history_tail(messages[-2])
             if os.getenv("THERAPY_ANTHROPIC_HISTORY_CACHE") == "1"
+            and can_use_trailing_system
             and len(messages) >= 2 and _ends_with_user_turn(messages[-1])
             else None
         )

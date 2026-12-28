@@ -496,3 +496,145 @@ def test_native_stage_two_tool_round_extends_the_sent_prefix(
     assert tool["id"] == "tool_1"
     assert continued["messages"][-1]["content"][0]["tool_use_id"] == "tool_1"
     assert _cache_count(continued) <= 4
+
+
+def test_care_route_none_with_zero_retention_never_caches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.dialogue.anthropic_cache import anthropic_request_with_cache
+    from therapy.dialogue.dispatch import active_admitted_provider
+    from therapy.extensions import CapturePolicy, ProviderIdentity
+    from therapy.observability.capture_policy import capture_scope
+
+    payload: dict[str, object] = {
+        "model": _MODEL,
+        "system": [{"type": "text", "text": _BASE}, {"type": "text", "text": "Dynamic note"}],
+        "messages": [_USER],
+    }
+
+    # Case 1: Care admitted provider with zero_retention and route=None -> MUST NOT cache.
+    zero_identity = ProviderIdentity(_ENDPOINT, _MODEL, "zero_retention")
+    token = active_admitted_provider.set(zero_identity)
+    try:
+        zero_req = anthropic_request_with_cache(payload, route=None)
+    finally:
+        active_admitted_provider.reset(token)
+    assert _cache_count(zero_req) == 0
+    assert zero_req["system"] == f"{_BASE}\n\nDynamic note"
+
+    # Case 2: Care metadata_only scope with THERAPY_LLM_RETENTION_POLICY=zero_retention and route=None.
+    monkeypatch.setenv("THERAPY_LLM_RETENTION_POLICY", "zero_retention")
+    with capture_scope(CapturePolicy(True, "care_reply", "rev-1"), "rev-1"):
+        scoped_zero = anthropic_request_with_cache(payload, route=None)
+    assert _cache_count(scoped_zero) == 0
+
+    # Case 3: Care metadata_only scope with zero_retention_cache_approved -> caches safely.
+    monkeypatch.setenv("THERAPY_LLM_RETENTION_POLICY", "zero_retention_cache_approved")
+    with capture_scope(CapturePolicy(True, "care_reply", "rev-1"), "rev-1"):
+        scoped_ok = anthropic_request_with_cache(payload, route=None)
+    assert _cache_count(scoped_ok) == 1
+
+    # Case 4: Unrestricted local direct key (no route, no Care scope, no env retention) -> caches.
+    monkeypatch.delenv("THERAPY_LLM_RETENTION_POLICY", raising=False)
+    local_req = anthropic_request_with_cache(payload, route=None)
+    assert _cache_count(local_req) == 1
+
+
+def test_stage_two_falls_back_to_stage_one_on_claude_4_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.dialogue.anthropic_cache import anthropic_request_with_cache
+
+    monkeypatch.setenv("THERAPY_ANTHROPIC_HISTORY_CACHE", "1")
+    payload: dict[str, object] = {
+        "model": "claude-sonnet-4-6",
+        "system": [{"type": "text", "text": _BASE}, {"type": "text", "text": "Dynamic note"}],
+        "messages": [*_HISTORY, _USER],
+    }
+    sonnet4_route = LLMRoute(
+        "anthropic", "claude-sonnet-4-6", api_key="test-key", retention_policy="standard",
+    )
+    req4 = anthropic_request_with_cache(payload, sonnet4_route)
+    assert req4["system"] == [
+        {"type": "text", "text": _BASE, "cache_control": _CACHE},
+        {"type": "text", "text": "Dynamic note"},
+    ]
+    assert all(msg["role"] != "system" for msg in cast("list[dict[str, object]]", req4["messages"]))
+
+    # Supported Claude 5 model uses Stage 2 trailing role='system' after the user turn.
+    payload5 = {**payload, "model": "claude-opus-5-5"}
+    req5 = anthropic_request_with_cache(payload5, _route("standard"))
+    assert req5["system"] == [{"type": "text", "text": _BASE, "cache_control": _CACHE}]
+    assert cast("list[dict[str, object]]", req5["messages"])[-1] == {
+        "role": "system", "content": "Dynamic note",
+    }
+
+
+def test_native_kill_switch_preserves_original_pipecat_prompt_layout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pipecat.adapters.services.anthropic_adapter import AnthropicLLMAdapter
+
+    async def run() -> None:
+        base_messages = cast("list[LLMContextMessage]", [
+            {"role": "system", "content": _BASE},
+            {"role": "system", "content": "Opening memory note"},
+            _USER,
+        ])
+        expected = AnthropicLLMAdapter().get_llm_invocation_params(
+            LLMContext(messages=list(base_messages)), enable_prompt_caching=False,
+        )
+
+        # Disabled via kill switch
+        monkeypatch.setenv("THERAPY_ANTHROPIC_PROMPT_CACHE", "0")
+        service_off = _native_service(_route("standard"))
+        try:
+            params_off = service_off._get_llm_invocation_params(LLMContext(messages=list(base_messages)))
+        finally:
+            await service_off.cleanup()
+        assert params_off["system"] == expected["system"]
+        assert params_off["messages"] == expected["messages"]
+
+        # Disabled via zero_retention route
+        monkeypatch.setenv("THERAPY_ANTHROPIC_PROMPT_CACHE", "1")
+        service_zdr = _native_service(_route("zero_retention"))
+        try:
+            params_zdr = service_zdr._get_llm_invocation_params(LLMContext(messages=list(base_messages)))
+        finally:
+            await service_zdr.cleanup()
+        assert params_zdr["system"] == expected["system"]
+        assert params_zdr["messages"] == expected["messages"]
+
+    asyncio.run(run())
+
+
+def test_typed_care_anthropic_request_keeps_stable_base_separate_from_dynamic_context(
+    wire_requests: list[dict[str, Any]],
+) -> None:
+    from therapy.dialogue.responder import (
+        _AnthropicResponder,  # pyright: ignore[reportPrivateUsage]
+    )
+    from therapy.knowledge.context import TurnContext
+
+    responder = _AnthropicResponder(_MODEL, route=_route("standard"))
+
+    async def run() -> None:
+        ctx1 = cast(TurnContext, {"about_person": "Profile A", "note": "Memory A"})
+        ctx2 = cast(TurnContext, {"about_person": "Profile B", "note": "Memory B"})
+        await responder.respond("Hello", ctx1, history=[], language="en", persona="luna")
+        await responder.respond("Next", ctx2, history=list(_HISTORY), language="en", persona="luna")
+
+    asyncio.run(run())
+    assert len(wire_requests) == 2
+    first_sys, second_sys = wire_requests[0]["system"], wire_requests[1]["system"]
+    assert isinstance(first_sys, list)
+    assert isinstance(second_sys, list)
+    assert first_sys[0] == second_sys[0]
+    assert first_sys[0]["cache_control"] == _CACHE
+    assert "Profile A" not in first_sys[0]["text"]
+    assert "Memory A" not in first_sys[0]["text"]
+    assert "Profile A" in first_sys[1]["text"]
+    assert "Memory A" in first_sys[1]["text"]
+    assert "cache_control" not in first_sys[1]
+    assert "Profile B" in second_sys[1]["text"]
+    assert "Memory B" in second_sys[1]["text"]

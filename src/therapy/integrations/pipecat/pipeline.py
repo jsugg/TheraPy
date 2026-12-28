@@ -217,6 +217,7 @@ from pipecat.utils.tracing.service_decorators import (
 
 from therapy import extensions, llm_defaults
 from therapy.dialogue.anthropic_cache import (
+    anthropic_prompt_cache_allowed,
     anthropic_request_with_cache,
     anthropic_system_text,
 )
@@ -19974,6 +19975,8 @@ class _ThoughtTrackingAdapter(Protocol):
 
     def set_adaptive_thinking(self, enabled: bool) -> None: ...
 
+    def set_prompt_cache_enabled(self, enabled: bool) -> None: ...
+
     def validate_thinking_blocks(
         self, system: object, tools: object, messages: Sequence[Mapping[str, object]],
     ) -> list[dict[str, object]]: ...
@@ -20009,10 +20012,14 @@ def _signed_thought_adapter() -> type[AnthropicLLMAdapter]:
             self._thought_bindings: OrderedDict[str, tuple[str, str | None]] = OrderedDict()
             self._invalidated_signatures: OrderedDict[str, None] = OrderedDict()
             self._adaptive_thinking = False
+            self._prompt_cache_enabled: bool | None = None
             self._needs_drop_block = False
 
         def set_adaptive_thinking(self, enabled: bool) -> None:
             self._adaptive_thinking = enabled
+
+        def set_prompt_cache_enabled(self, enabled: bool) -> None:
+            self._prompt_cache_enabled = enabled
 
         def consume_drop_block(self) -> bool:
             needed = self._needs_drop_block
@@ -20168,6 +20175,15 @@ def _signed_thought_adapter() -> type[AnthropicLLMAdapter]:
             enable_prompt_caching: bool,
             system_instruction: str | None = None,
         ) -> AnthropicLLMInvocationParams:
+            cache_allowed = (
+                self._prompt_cache_enabled
+                if self._prompt_cache_enabled is not None
+                else anthropic_prompt_cache_allowed(None)
+            )
+            if not cache_allowed:
+                return super().get_llm_invocation_params(
+                    context, enable_prompt_caching, system_instruction=system_instruction,
+                )
             messages = self.get_messages(context)
             leading_system: list[str] = []
             for item in messages:
@@ -20291,6 +20307,10 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
             def _get_llm_invocation_params(
                 self, context: LLMContext
             ) -> AnthropicLLMInvocationParams:
+                adapter = cast("_ThoughtTrackingAdapter", self.get_llm_adapter())
+                adapter.set_prompt_cache_enabled(
+                    anthropic_prompt_cache_allowed(self._active_route)
+                )
                 self._asked = _newest_user_text(context.get_messages())
                 return super()._get_llm_invocation_params(context)
 

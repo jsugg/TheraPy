@@ -104,6 +104,38 @@ class TextResponder(Protocol):
     ) -> str: ...
 
 
+def system_sections(
+    context: TurnContext,
+    persona: str | None = None,
+    *,
+    language: str | None = None,
+    style: ConversationStyle = DEFAULT_CONVERSATION_STYLE,
+    history: Sequence[Message] = (),
+) -> tuple[str, str]:
+    """Return `(stable_base_prompt, dynamic_turn_notes)` for typed request/response turns."""
+    note = context.get("note")
+    dispatch = active_reply_dispatch.get()
+    base = build_system_prompt(
+        persona, style=style,
+        style_user_set=dispatch.context.style_user_set if dispatch else False,
+        override=dispatch.override if dispatch else None,
+    )
+    dynamic_parts: list[str] = []
+    if about_person := context.get("about_person"):
+        dynamic_parts.append(about_person)
+    if language is not None and (guidance := recent_reply_note(history, language)):
+        dynamic_parts.append(guidance[1])
+    if note:
+        dynamic_parts.append(note)
+    if language is not None:
+        reminder = (
+            follow_words_note(context["follow_words"]) if "follow_words" in context
+            else reply_language_reminder(language)
+        )
+        dynamic_parts.append(f"{reminder}\n{plain_text_reply_note(language)}")
+    return base, "\n\n".join(dynamic_parts)
+
+
 def system_text(
     context: TurnContext,
     persona: str | None = None,
@@ -120,29 +152,10 @@ def system_text(
     a typed turn is answered by the same character a spoken one would be;
     `style` is the account's conversation style, read the same way.
     """
-    note = context.get("note")
-    dispatch = active_reply_dispatch.get()
-    prompt = build_system_prompt(
-        persona, style=style,
-        style_user_set=dispatch.context.style_user_set if dispatch else False,
-        override=dispatch.override if dispatch else None,
+    base, dynamic = system_sections(
+        context, persona, language=language, style=style, history=history,
     )
-    if about_person := context.get("about_person"):
-        prompt += "\n\n" + about_person
-    if language is not None and (guidance := recent_reply_note(history, language)):
-        prompt += "\n\n" + guidance[1]
-    if note:
-        prompt = f"{prompt}\n\n{note}"
-    if language is not None:
-        reminder = (
-            follow_words_note(context["follow_words"]) if "follow_words" in context
-            else reply_language_reminder(language)
-        )
-        prompt = (
-            f"{prompt}\n\n{reminder}\n"
-            f"{plain_text_reply_note(language)}"
-        )
-    return prompt
+    return f"{base}\n\n{dynamic}" if dynamic else base
 
 
 def _conversation(history: list[Message], text: str) -> list[Message]:
@@ -250,11 +263,14 @@ class _AnthropicResponder:
         persona: str | None = None,
         style: ConversationStyle = DEFAULT_CONVERSATION_STYLE,
     ) -> str:
+        base, dynamic = system_sections(
+            context, persona, language=language, style=style, history=history,
+        )
+        system_messages: list[Message] = [{"role": "system", "content": base}]
+        if dynamic:
+            system_messages.append({"role": "system", "content": dynamic})
         return await self.complete_messages([
-            {
-                "role": "system",
-                "content": system_text(context, persona, language=language, style=style, history=history),
-            },
+            *system_messages,
             *_conversation(history, text),
         ])
 
