@@ -1496,7 +1496,7 @@ def test_prefix_g2_requires_positive_prefix_verifier_when_qualification_required
             check_runtime=lambda: _runtime(),
             deadline=asyncio.get_running_loop().time() + 5.0,
         )
-        assert gate._effective_mode(dispatch) == "whole"  # pyright: ignore[reportPrivateUsage]
+        assert gate.effective_mode(dispatch) == "whole"
         return await _collect(gate.run())
 
     events = asyncio.run(run())
