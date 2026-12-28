@@ -505,7 +505,7 @@ def test_batch_and_inherited_live_stt_stop_sending_chunks_on_midstream_revocatio
     assert asyncio.run(run_batch()) is None
     assert len(sent_frames) == 1
 
-    # 2. Inherited LiveScribe (route=None): revoking inherited route aborts commit send!
+    # 2. Inherited LiveScribe (route=None): revoking inherited route aborts the very next send!
     sent_frames.clear()
     revoked = False
     remembered: list[object] = []
@@ -528,7 +528,7 @@ def test_batch_and_inherited_live_stt_stop_sending_chunks_on_midstream_revocatio
         remembered.append(args)
 
     asyncio.run(LiveScribe(fake_stt, remember, account_id="acct-1", route=None).run(cast(TurnAudioStream, FakeStream())))
-    assert len(sent_frames) == 2  # initial frames sent, commit aborted once revoked
+    assert len(sent_frames) == 1  # second frame and commit aborted immediately once revoked
     assert remembered == []
 
 
