@@ -317,7 +317,7 @@ def test_server_shutdown_awaits_detached_closes_after_live_detach() -> None:
     serving = next(node for node in ast.parse(source.read_text()).body
                    if isinstance(node, ast.AsyncFunctionDef) and node.name == "_serving")
     shutdown = next(node.finalbody for node in serving.body if isinstance(node, ast.Try)
-                    and any("handles.detach_live_scribe()" in ast.unparse(stmt) for stmt in node.finalbody))
+                    and any("handles.detach_live_scribe.close" in ast.unparse(stmt) for stmt in node.finalbody))
     steps = [ast.unparse(stmt) for stmt in shutdown]
-    detach = next(i for i, step in enumerate(steps) if "handles.detach_live_scribe()" in step)
+    detach = next(i for i, step in enumerate(steps) if "handles.detach_live_scribe.close" in step)
     assert steps[detach + 1] == "await scribe.drain_detached_closes()"

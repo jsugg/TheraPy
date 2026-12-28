@@ -1,4 +1,7 @@
-"""Forward live PCM while the reply worker independently claims the accepted recording."""
+"""Forward live PCM while the reply worker independently claims the accepted recording.
+
+`THERAPY_LIVE_SER_STREAM=0` turns this off and leaves SER to the stored recording.
+"""
 
 from __future__ import annotations
 
@@ -17,6 +20,7 @@ from therapy.voice.stream_wire import PcmFrame, SpanMark, TurnEnded
 # At 16 kHz these budgets allow eight seconds per slow reader, 32 seconds in total.
 _TURN_BYTES = 256_000
 _TOTAL_BYTES = 1_024_000
+ENABLED_ENV = "THERAPY_LIVE_SER_STREAM"
 
 
 class Hub(Protocol):
@@ -160,6 +164,8 @@ async def _forward(
 def attach(
     hub: Hub, generation: Callable[[str], str]
 ) -> Callable[[], Awaitable[None]] | None:
+    if os.environ.get(ENABLED_ENV, "1").strip().lower() in {"0", "false", "off", "no"}:
+        return None
     path = os.environ.get("THERAPY_SER_SOCKET")
     if not path or not emotion_enabled(os.environ):
         return None

@@ -26,6 +26,7 @@ from therapy.voice.stream_wire import (
     CLOSE_PROTOCOL_ERROR,
     CLOSE_UNSUPPORTED_VERSION,
     MAX_SPOOLED_BYTES,
+    META_CAPABILITY,
     RATE,
     WIRE_VERSION,
     CaptureChange,
@@ -61,6 +62,8 @@ WS_MAX_SIZE = 64 * 1024
 HASH_ON_LOOP_BYTES = 1024 * 1024
 _ACKS_KEPT = 256
 CLOSE_POLICY_VIOLATION = 1008
+#: What a page without sign-in names as its account, as in `X-Therapy-Account`.
+LOCAL_CALLER = "local"
 
 
 def enabled() -> bool:
@@ -70,7 +73,7 @@ def enabled() -> bool:
 
 def advertised() -> list[str]:
     """The data channel's `session.capabilities` entries for this transport."""
-    return [CAPABILITY] if enabled() else []
+    return [CAPABILITY, META_CAPABILITY] if enabled() else []
 
 
 class Socket(Protocol):
@@ -261,10 +264,21 @@ class StoreAcceptor:
                     return audio_turn_ack(turn_id, "retryable", "warming")
                 store = self._store()
                 generation = record.pop("capture_onset_generation", None)
-                if generation is not None and generation != store.transcript_generation():
-                    return audio_turn_ack(turn_id, "rejected", "stale")
+                owner_generation = record.pop("owner_generation", None)
+                existing = record.pop("existing", False)
+                capture_mode = record.pop("capture_mode", None)
+                for expected in (generation, owner_generation):
+                    if expected is not None and expected != store.transcript_generation():
+                        return audio_turn_ack(turn_id, "rejected", "stale")
+                if store.session_deleted(session_id):
+                    return audio_turn_ack(turn_id, "rejected", "conversation_deleted")
+                if existing and not store.has_session(session_id):
+                    return audio_turn_ack(turn_id, "rejected", "session_not_stored")
                 provenance = json.dumps(record, separators=(",", ":"))
-                intake = store.accept_voice_intake(session_id, turn_id, pcm, RATE)
+                intake = store.accept_voice_intake(
+                    session_id, turn_id, pcm, RATE,
+                    capture_mode=capture_mode if isinstance(capture_mode, str) else None,
+                )
                 if intake.session_id == session_id:
                     store.record_stream_provenance(session_id, turn_id, intake.sha256, provenance)
         except SessionDeletedError:
@@ -323,6 +337,7 @@ class _Turn:
     told_refusal: bool = False
     account_id: str = DEFAULT_ACCOUNT_ID
     capture_onset_generation: str | None = None
+    meta: Message = field(default_factory=lambda: {})
 
     @property
     def session_id(self) -> str:
@@ -407,6 +422,7 @@ class IngestHub:
         self.max_sockets_per_sign_in = max_sockets_per_sign_in
         self.table = ingest_table() if table is None else table
         self._turns: dict[TurnKey, _Turn] = {}
+        self._admitting: dict[TurnKey, asyncio.Event] = {}
         self._acks: OrderedDict[TurnKey, tuple[str, Message]] = OrderedDict()
         self._subscribers: list[Callable[[LiveTurnStream], None]] = []
         self._tasks: set[asyncio.Task[object]] = set()
@@ -438,8 +454,8 @@ class IngestHub:
 
     @property
     def active_count(self) -> int:
-        """All open/resumable turns, in-flight finish/ACK tasks, and background hub tasks."""
-        return len(self._turns) + len(self._finishing) + len(self._tasks)
+        """All open/resumable turns, in-flight admissions/finishes, and background hub tasks."""
+        return len(self._turns) + len(self._admitting) + len(self._finishing) + len(self._tasks)
 
     @property
     def is_quiescent(self) -> bool:
@@ -501,6 +517,20 @@ class IngestHub:
     def turn(self, key: TurnKey) -> _Turn | None:
         return self._turns.get(key)
 
+    async def wait_admission(self, key: TurnKey) -> None:
+        while (in_flight := self._admitting.get(key)) is not None:
+            await in_flight.wait()
+
+    def start_admission(self, key: TurnKey) -> asyncio.Event:
+        done = asyncio.Event()
+        self._admitting[key] = done
+        return done
+
+    def finish_admission(self, key: TurnKey, done: asyncio.Event) -> None:
+        if self._admitting.get(key) is done:
+            del self._admitting[key]
+        done.set()
+
     def spawn(self, work: Coroutine[object, object, object]) -> None:
         """Run `work` in the background, holding it until it is done."""
         task = asyncio.get_running_loop().create_task(work)
@@ -520,9 +550,14 @@ class IngestHub:
         *,
         admits: Callable[[], bool] = lambda: True,
         account_id: str = DEFAULT_ACCOUNT_ID,
+        caller_account: str = LOCAL_CALLER,
     ) -> None:
-        """Serve one socket; it reaches only `account_id`'s turns."""
-        connection = _Connection(self, socket, admits, account_id)
+        """Serve one socket; it reaches only `account_id`'s turns.
+
+        `caller_account` is what a `turn_begin.account_id` must name: the signed-in
+        account's own id, which for the owner is not the gateway's `account_id`.
+        """
+        connection = _Connection(self, socket, admits, account_id, caller_account)
         self._connections.add(connection)
         try:
             await connection.run()
@@ -624,8 +659,11 @@ class _Connection:
     socket: Socket
     admits: Callable[[], bool]
     account_id: str = DEFAULT_ACCOUNT_ID
+    caller_account: str = LOCAL_CALLER
     _send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _open: bool = True
+    _admitting_count: int = 0
+    _refused_turns: OrderedDict[str, str] = field(default_factory=lambda: OrderedDict())
 
     async def run(self) -> None:
         try:
@@ -640,7 +678,9 @@ class _Connection:
                 raise _ProtocolError
             if hello["version"] != WIRE_VERSION:
                 raise _ProtocolError(CLOSE_UNSUPPORTED_VERSION)
-            await self._send({"type": "hello", "version": WIRE_VERSION, "capabilities": [CAPABILITY]})
+            await self._send(
+                {"type": "hello", "version": WIRE_VERSION, "capabilities": [CAPABILITY, META_CAPABILITY]}
+            )
             ticker = asyncio.create_task(self._tick())
             try:
                 while (data := await self.socket.receive()) is not None:
@@ -683,7 +723,7 @@ class _Connection:
             await self.socket.close(code)
 
     def has_active_turns(self) -> bool:
-        return any(
+        return self._admitting_count > 0 or any(
             turn.ending is not None or turn.closing or self.hub.spool(turn) is not None
             for turn in self._mine()
         )
@@ -824,22 +864,34 @@ class _Connection:
         capture = message["capture"]
         assert isinstance(capture, dict)
         key = (session_id, turn_id)
+        await self.hub.wait_admission(key)
+        if not self._open:
+            return
         existing = self.hub.turn(key)
         if existing is not None and existing.account_id != self.account_id:
             await self._send(
                 {"type": "turn_progress", "turn_id": turn_id, "acked_samples": 0, "refused": "busy"}
             )
             return
+        mismatch = message.get("account_id", self.caller_account) != self.caller_account
+        if mismatch:
+            if existing is None:
+                self.hub.table.mark_slot_stale(self, slot, key)
+                self._remember_refused(turn_id, "account_mismatch")
+            await self._send(
+                {"type": "turn_progress", "turn_id": turn_id, "acked_samples": 0, "refused": "account_mismatch"}
+            )
+            return
+        self._refused_turns.pop(turn_id, None)
         if existing is not None and existing.ending is not None:
             self._answer_when(existing.ending)
             return
         if existing is None and not self.hub.accepting_new_turns:
-            await self._send(
-                {"type": "turn_progress", "turn_id": turn_id, "acked_samples": 0, "refused": "warming"}
-            )
+            self.hub.table.mark_slot_stale(self, slot, key)
+            await self._warming(turn_id)
             return
-        outcome = self.hub.table.begin(self, session_id, turn_id, slot, capture)
         if existing is not None:
+            outcome = self.hub.table.begin(self, session_id, turn_id, slot, capture)
             if outcome == "rebound":
                 existing.unbound_since = None
                 existing.last_seen = time.monotonic()
@@ -847,36 +899,67 @@ class _Connection:
             else:
                 await self._progress(existing, "busy")
             return
-        turn = _Turn(
-            key,
-            bool(message["live"]),
-            LiveTurnStream(session_id, turn_id, account_id=self.account_id),
-            account_id=self.account_id,
-        )
-        spool = self.hub.table.spools[key]
-        if outcome == "opened":
-            if not await asyncio.to_thread(self.admits):
-                spool.refuse("locked")
-            elif (admit := self.hub.admit_onset) is not None:
-                epoch = message.get("client_session_epoch_id")
-                onset = message.get("onset_mono_ms")
-                if isinstance(epoch, str) and isinstance(onset, (int, float)):
-                    try:
-                        turn.capture_onset_generation = await asyncio.to_thread(
-                            admit, session_id, turn_id, epoch, onset,
-                        )
-                    except Exception as exc:
-                        logger.warning("Voice capture onset unavailable (%s)", type(exc).__name__)
-                        spool.refuse("warming")
-        if spool.refused is not None:
-            turn.stream.invalidate_continuity()
-        turn.stream.publish(CaptureChange(0, capture))
-        self.hub.opened(turn)
-        turn.told_refusal = spool.refused is not None
+        done = self.hub.start_admission(key)
+        self._admitting_count += 1
+        opened = False
+        try:
+            outcome = self.hub.table.begin(self, session_id, turn_id, slot, capture)
+            turn = _Turn(
+                key,
+                bool(message["live"]),
+                LiveTurnStream(session_id, turn_id, account_id=self.account_id),
+                account_id=self.account_id,
+                meta={k: message[k] for k in ("capture_mode", "owner_generation", "existing") if k in message},
+            )
+            spool = self.hub.table.spools[key]
+            if outcome == "opened":
+                if not await asyncio.to_thread(self.admits):
+                    spool.refuse("locked")
+                elif (admit := self.hub.admit_onset) is not None:
+                    epoch = message.get("client_session_epoch_id")
+                    onset = message.get("onset_mono_ms")
+                    if isinstance(epoch, str) and isinstance(onset, (int, float)):
+                        try:
+                            turn.capture_onset_generation = await asyncio.to_thread(
+                                admit, session_id, turn_id, epoch, onset,
+                            )
+                        except Exception as exc:
+                            logger.warning("Voice capture onset unavailable (%s)", type(exc).__name__)
+                            # Not opened, as when new turns are fenced: the slot stays free.
+                            self.hub.table.abandon(key)
+                            await self._warming(turn_id)
+                            return
+            if not self._open or key not in self.hub.table.spools:
+                return
+            if spool.refused is not None:
+                turn.stream.invalidate_continuity()
+            turn.stream.publish(CaptureChange(0, capture))
+            self.hub.opened(turn)
+            opened = True
+            turn.told_refusal = spool.refused is not None
+        finally:
+            self._admitting_count -= 1
+            if not opened and self.hub.turn(key) is None and key in self.hub.table.spools:
+                self.hub.table.abandon(key)
+            self.hub.finish_admission(key, done)
         await self._progress(turn)
+
+    def _remember_refused(self, turn_id: str, reason: str) -> None:
+        self._refused_turns[turn_id] = reason
+        self._refused_turns.move_to_end(turn_id)
+        while len(self._refused_turns) > _ACKS_KEPT:
+            self._refused_turns.popitem(last=False)
+
+    async def _warming(self, turn_id: str) -> None:
+        await self._send(
+            {"type": "turn_progress", "turn_id": turn_id, "acked_samples": 0, "refused": "warming"}
+        )
 
     async def _resume(self, turn_id: str, session_id: str, slot: int) -> None:
         key = (session_id, turn_id)
+        await self.hub.wait_admission(key)
+        if not self._open:
+            return
         turn = self.hub.turn(key)
         if turn is not None and turn.account_id != self.account_id:
             await self._unknown(turn_id)
@@ -911,6 +994,9 @@ class _Connection:
         sha256 = str(message["sha256"])
         turn = self._bound(turn_id)
         if turn is None:
+            if (refused := self._refused_turns.pop(turn_id, None)) is not None:
+                await self._send(audio_turn_ack(turn_id, "rejected", refused))
+                return
             if self.hub.table.superseded(self, turn_id):
                 return
             if first_sample == end_sample:
@@ -967,13 +1053,13 @@ class _Connection:
         self, turn: _Turn, end: SpoolEnd, first_sample: int, end_sample: int, sha256: str
     ) -> Message:
         if end.outcome != "accepted":
-            status = "retryable" if end.outcome == "retryable" or end.reason == "warming" else "rejected"
+            status = "retryable" if end.outcome == "retryable" else "rejected"
             turn.stream.publish(TurnEnded(status, end.reason, None, None, 0, None))
             return audio_turn_ack(turn.turn_id, status, end.reason)
         for mark in end.marks:
             if mark.kind == "trimmed":
                 turn.stream.publish(mark)
-        record = _provenance(turn, end, first_sample, end_sample, sha256)
+        record = _provenance(turn, end, first_sample, end_sample, sha256) | turn.meta
         if turn.capture_onset_generation is not None:
             record["capture_onset_generation"] = turn.capture_onset_generation
         try:

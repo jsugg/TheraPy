@@ -45,6 +45,8 @@ class Signed:
     owner: str
     member: str
     member_root: Path
+    owner_id: str = ""
+    member_id: str = ""
 
 
 @pytest.fixture
@@ -70,6 +72,8 @@ def signed(
                 catalog.issue_session(owner, method="test"),
                 catalog.issue_session(member, method="test"),
                 member_root,
+                owner,
+                member,
             )
 
 
@@ -153,6 +157,44 @@ def test_an_invited_accounts_streamed_turn_lands_in_its_own_root_alone(
     assert stored.session_id == session
     assert stored.pcm == pcm
     assert MemoryStore(data_dir).voice_intake("t-member") is None
+
+
+def test_a_begin_that_names_an_account_must_name_the_signed_in_one(
+    signed: Signed, data_dir: Path
+) -> None:
+    session, members = uuid4().hex, uuid4().hex
+    pcm = speech(1600 * 2)
+
+    async def send(client: Client, turn_id: str, session_id: str, account_id: str) -> dict[str, object]:
+        progress = await client.begin(turn_id, session_id, account_id=account_id)
+        if "refused" in progress:
+            assert progress == {
+                "type": "turn_progress", "turn_id": turn_id, "acked_samples": 0, "refused": "account_mismatch",
+            }
+        for start, chunk in frames(pcm):
+            await client.frame(0, start, chunk)
+        return dict(await client.end(turn_id, 0, len(pcm) // 2, sha256(pcm)))
+
+    async def scenario() -> None:
+        owner = await _signed_client(signed, signed.owner)
+        # The gateway keeps the owner's turns under "default"; the page knows its account id.
+        assert (await send(owner, "t-owner-id", session, signed.owner_id))["status"] == "accepted"
+        for wrong in ("default", "local", signed.member_id):
+            ack = await send(owner, f"t-owner-as-{wrong}", session, wrong)
+            assert (ack["status"], ack.get("reason")) == ("rejected", "account_mismatch"), (wrong, ack)
+        await owner.ws.close()
+
+        member = await _signed_client(signed, signed.member)
+        ack = await send(member, "t-member-as-owner", members, signed.owner_id)
+        assert (ack["status"], ack.get("reason")) == ("rejected", "account_mismatch"), ack
+        assert (await send(member, "t-member-id", members, signed.member_id))["status"] == "accepted"
+        await member.ws.close()
+
+    asyncio.run(scenario())
+    owners, theirs = MemoryStore(data_dir), MemoryStore(signed.member_root)
+    assert [row["turn_id"] for row in owners.session_voice_intakes(session)] == ["t-owner-id"]
+    assert [row["turn_id"] for row in theirs.session_voice_intakes(members)] == ["t-member-id"]
+    assert owners.session_voice_intakes(members) == []
 
 
 def test_an_invited_account_cannot_take_over_the_owners_open_turn(

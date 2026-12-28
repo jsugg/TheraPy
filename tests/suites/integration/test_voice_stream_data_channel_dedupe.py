@@ -179,7 +179,7 @@ def test_the_same_turn_over_the_data_channel_and_the_stream_is_stored_once(
 
     session_id = seen["session_id"]
     durable = {"status": "accepted", "session_id": session_id, "acceptance": "durable_audio"}
-    assert seen["capabilities"] == [CAPABILITY, "voice_turn_upload_v1"]
+    assert seen["capabilities"] == [CAPABILITY, "voice_stream_v2_meta", "voice_turn_upload_v1"]
     for key in ("dc-first/channel", "dc-first/stream", "ws-first/stream", "ws-first/channel"):
         ack = cast(dict[str, object], seen[key])
         assert {k: ack.get(k) for k in durable} == durable, (key, ack)

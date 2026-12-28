@@ -149,6 +149,34 @@ def test_stored_bytes_equal_sent_bytes(ingest: Ingest) -> None:
     assert consumer.finals["t-bytes"] == (0, len(pcm) // 2)
 
 
+def test_the_route_offers_meta_and_knows_a_page_without_sign_in_as_local(ingest: Ingest) -> None:
+    session = uuid4().hex
+    pcm = speech(1600 * 2)
+
+    async def scenario() -> None:
+        client = await Client.open(ingest.server.url)
+        assert client.seen[0]["capabilities"] == ["voice_stream_v2", "voice_stream_v2_meta"]
+        refused = await client.begin("t-not-local", session, account_id="default")
+        assert refused["refused"] == "account_mismatch"
+        ack = await client.end("t-not-local", 0, 0, EMPTY_SHA256)
+        assert (ack["status"], ack["reason"]) == ("rejected", "account_mismatch")
+        assert "refused" not in await client.begin(
+            "t-local", session, account_id="local", capture_mode="hands_free",
+            owner_generation=ingest.store.transcript_generation(), existing=False,
+        )
+        for start, chunk in frames(pcm):
+            await client.frame(0, start, chunk)
+        assert (await client.end("t-local", 0, len(pcm) // 2, sha256(pcm)))["status"] == "accepted"
+        await client.ws.close()
+
+    run(scenario())
+    assert ingest.store.voice_intake("t-not-local") is None
+    intake = ingest.store.voice_intake("t-local")
+    assert intake is not None
+    assert intake.pcm == pcm
+    assert intake.hands_free is True
+
+
 def test_a_killed_socket_resumes_from_acked_samples_and_stores_once(ingest: Ingest) -> None:
     session = uuid4().hex
     pcm = speech(16000 * 6 + 700)

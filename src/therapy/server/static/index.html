@@ -521,9 +521,10 @@
         <button id="microphone-retry" class="banner-action" type="button" data-i18n="tryAgainNow" hidden>Try again</button>
       </div>
       <div id="controls" class="dock-row">
-        <button id="text-toggle" class="aux" type="button" data-i18n-aria="typeMessage"
-                data-i18n-title="typeMessage">
-          <svg class="icon" aria-hidden="true"><use href="#i-aa"/></svg>
+        <button id="text-toggle" class="aux" type="button" aria-expanded="false"
+                data-i18n-aria="typeMessage" data-i18n-title="typeMessage">
+          <svg class="icon icon-type" aria-hidden="true"><use href="#i-aa"/></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-x"/></svg>
         </button>
         <div id="textfield" class="textfield">
           <input id="text" type="text" autocomplete="off" enterkeyhint="send"
