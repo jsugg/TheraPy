@@ -36,6 +36,74 @@
    }
   },
   {
+   "name": "hello_server_pause_check",
+   "text": "{\"type\":\"hello\",\"version\":1,\"capabilities\":[\"voice_stream_v2\",\"voice_stream_v2_meta\",\"voice_stream_v2_pause_check\"]}",
+   "message": {
+    "type": "hello",
+    "version": 1,
+    "capabilities": [
+     "voice_stream_v2",
+     "voice_stream_v2_meta",
+     "voice_stream_v2_pause_check"
+    ]
+   }
+  },
+  {
+   "name": "turn_pause_check",
+   "text": "{\"type\":\"turn_pause_check\",\"turn_id\":\"x\",\"check_id\":1,\"first_sample\":0,\"end_sample\":128000}",
+   "message": {
+    "type": "turn_pause_check",
+    "turn_id": "x",
+    "check_id": 1,
+    "first_sample": 0,
+    "end_sample": 128000
+   }
+  },
+  {
+   "name": "turn_pause_result_ok",
+   "text": "{\"type\":\"turn_pause_result\",\"turn_id\":\"x\",\"check_id\":1,\"status\":\"ok\",\"decision\":\"commit\",\"probability\":0.875}",
+   "message": {
+    "type": "turn_pause_result",
+    "turn_id": "x",
+    "check_id": 1,
+    "status": "ok",
+    "decision": "commit",
+    "probability": 0.875
+   }
+  },
+  {
+   "name": "turn_pause_result_ok_zero",
+   "text": "{\"type\":\"turn_pause_result\",\"turn_id\":\"x\",\"check_id\":1,\"status\":\"ok\",\"decision\":\"extend\",\"probability\":0}",
+   "message": {
+    "type": "turn_pause_result",
+    "turn_id": "x",
+    "check_id": 1,
+    "status": "ok",
+    "decision": "extend",
+    "probability": 0
+   }
+  },
+  {
+   "name": "turn_pause_result_incomplete",
+   "text": "{\"type\":\"turn_pause_result\",\"turn_id\":\"x\",\"check_id\":1,\"status\":\"incomplete\"}",
+   "message": {
+    "type": "turn_pause_result",
+    "turn_id": "x",
+    "check_id": 1,
+    "status": "incomplete"
+   }
+  },
+  {
+   "name": "turn_pause_result_unavailable",
+   "text": "{\"type\":\"turn_pause_result\",\"turn_id\":\"x\",\"check_id\":4294967295,\"status\":\"unavailable\"}",
+   "message": {
+    "type": "turn_pause_result",
+    "turn_id": "x",
+    "check_id": 4294967295,
+    "status": "unavailable"
+   }
+  },
+  {
    "name": "hello_no_capabilities",
    "text": "{\"type\":\"hello\",\"version\":2,\"capabilities\":[]}",
    "message": {
@@ -851,6 +919,108 @@
   }
  ],
  "invalid": [
+  {
+   "name": "pause_check_zero_id",
+   "input": "{\"type\":\"turn_pause_check\",\"turn_id\":\"x\",\"check_id\":0,\"first_sample\":0,\"end_sample\":128000}",
+   "code": "field",
+   "field": "check_id"
+  },
+  {
+   "name": "pause_check_bool_id",
+   "input": "{\"type\":\"turn_pause_check\",\"turn_id\":\"x\",\"check_id\":true,\"first_sample\":0,\"end_sample\":128000}",
+   "code": "field",
+   "field": "check_id"
+  },
+  {
+   "name": "pause_check_id_overflow",
+   "input": "{\"type\":\"turn_pause_check\",\"turn_id\":\"x\",\"check_id\":4294967296,\"first_sample\":0,\"end_sample\":128000}",
+   "code": "field",
+   "field": "check_id"
+  },
+  {
+   "name": "pause_check_empty",
+   "input": "{\"type\":\"turn_pause_check\",\"turn_id\":\"x\",\"check_id\":1,\"first_sample\":0,\"end_sample\":0}",
+   "code": "field",
+   "field": "end_sample"
+  },
+  {
+   "name": "pause_check_too_long",
+   "input": "{\"type\":\"turn_pause_check\",\"turn_id\":\"x\",\"check_id\":1,\"first_sample\":0,\"end_sample\":128001}",
+   "code": "field",
+   "field": "end_sample"
+  },
+  {
+   "name": "pause_check_bad_turn_id",
+   "input": "{\"type\":\"turn_pause_check\",\"turn_id\":\"\",\"check_id\":1,\"first_sample\":0,\"end_sample\":128000}",
+   "code": "field",
+   "field": "turn_id"
+  },
+  {
+   "name": "pause_result_bad_status",
+   "input": "{\"type\":\"turn_pause_result\",\"turn_id\":\"x\",\"check_id\":1,\"status\":\"ready\",\"decision\":\"commit\",\"probability\":0.875}",
+   "code": "field",
+   "field": "status"
+  },
+  {
+   "name": "pause_result_missing_decision",
+   "input": "{\"type\":\"turn_pause_result\",\"turn_id\":\"x\",\"check_id\":1,\"status\":\"ok\",\"probability\":0.875}",
+   "code": "field",
+   "field": "decision"
+  },
+  {
+   "name": "pause_result_bad_decision",
+   "input": "{\"type\":\"turn_pause_result\",\"turn_id\":\"x\",\"check_id\":1,\"status\":\"ok\",\"decision\":\"cut\",\"probability\":0.875}",
+   "code": "field",
+   "field": "decision"
+  },
+  {
+   "name": "pause_result_missing_probability",
+   "input": "{\"type\":\"turn_pause_result\",\"turn_id\":\"x\",\"check_id\":1,\"status\":\"ok\",\"decision\":\"commit\"}",
+   "code": "field",
+   "field": "probability"
+  },
+  {
+   "name": "pause_result_bool",
+   "input": "{\"type\":\"turn_pause_result\",\"turn_id\":\"x\",\"check_id\":1,\"status\":\"ok\",\"decision\":\"commit\",\"probability\":true}",
+   "code": "field",
+   "field": "probability"
+  },
+  {
+   "name": "pause_result_infinite",
+   "input": "{\"type\":\"turn_pause_result\",\"turn_id\":\"x\",\"check_id\":1,\"status\":\"ok\",\"decision\":\"commit\",\"probability\":1e400}",
+   "code": "field",
+   "field": "probability"
+  },
+  {
+   "name": "pause_result_nan",
+   "input": "{\"type\":\"turn_pause_result\",\"turn_id\":\"x\",\"check_id\":1,\"status\":\"ok\",\"decision\":\"commit\",\"probability\":NaN}",
+   "code": "json",
+   "field": null
+  },
+  {
+   "name": "pause_result_negative",
+   "input": "{\"type\":\"turn_pause_result\",\"turn_id\":\"x\",\"check_id\":1,\"status\":\"ok\",\"decision\":\"commit\",\"probability\":-0.1}",
+   "code": "field",
+   "field": "probability"
+  },
+  {
+   "name": "pause_result_above_one",
+   "input": "{\"type\":\"turn_pause_result\",\"turn_id\":\"x\",\"check_id\":1,\"status\":\"ok\",\"decision\":\"commit\",\"probability\":1.1}",
+   "code": "field",
+   "field": "probability"
+  },
+  {
+   "name": "pause_result_unavailable_decision",
+   "input": "{\"type\":\"turn_pause_result\",\"turn_id\":\"x\",\"check_id\":4294967295,\"status\":\"unavailable\",\"decision\":\"commit\"}",
+   "code": "field",
+   "field": "decision"
+  },
+  {
+   "name": "pause_result_unavailable_probability",
+   "input": "{\"type\":\"turn_pause_result\",\"turn_id\":\"x\",\"check_id\":4294967295,\"status\":\"unavailable\",\"probability\":null}",
+   "code": "field",
+   "field": "probability"
+  },
   {
    "name": "not_json",
    "input": "{",

@@ -149,6 +149,7 @@ def python_results(wire: Any, vectors: dict[str, Any]) -> dict[str, Any]:
 
 
 EXPECTED_CONSTANTS = {
+    "PAUSE_CHECK_CAPABILITY": "voice_stream_v2_pause_check", "MAX_PAUSE_CHECK_SAMPLES": 128000,
     "WIRE_VERSION": 1, "CAPABILITY": "voice_stream_v2", "META_CAPABILITY": "voice_stream_v2_meta", "RATE": 16000, "HEADER_BYTES": 8,
     "MAX_FRAME_SAMPLES": 1600, "MAX_TEXT_BYTES": 8192, "U32_MAX": 2**32 - 1,
     "EMPTY_SHA256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -778,8 +779,8 @@ def test_marks_first_replay_mutant_strands_the_capture_record(tmp_path: Path) ->
 def test_every_message_type_is_a_row_of_its_table() -> None:
     lines = DOC.read_text().splitlines()
     for heading, types in (
-        ("### Client to server", ("hello", "turn_begin", "turn_mark", "turn_capture", "turn_end", "turn_resume")),
-        ("### Server to client", ("hello", "turn_progress", "audio_turn_ack", "audio_turn_outcome")),
+        ("### Client to server", ("hello", "turn_begin", "turn_mark", "turn_capture", "turn_end", "turn_resume", "turn_pause_check")),
+        ("### Server to client", ("hello", "turn_progress", "audio_turn_ack", "audio_turn_outcome", "turn_pause_result")),
     ):
         start = lines.index(heading) + 2
         end = start

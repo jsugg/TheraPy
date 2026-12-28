@@ -94,6 +94,12 @@ def text() -> dict[str, object]:
         "hello_client": '{"type":"hello","version":1,"capabilities":["durable_voice_acceptance_v1","ordered_reply_receipts_v1"]}',
         "hello_server": '{"type":"hello","version":1,"capabilities":["voice_stream_v2"]}',
         "hello_server_meta": '{"type":"hello","version":1,"capabilities":["voice_stream_v2","voice_stream_v2_meta"]}',
+        "hello_server_pause_check": '{"type":"hello","version":1,"capabilities":["voice_stream_v2","voice_stream_v2_meta","voice_stream_v2_pause_check"]}',
+        "turn_pause_check": '{"type":"turn_pause_check","turn_id":"x","check_id":1,"first_sample":0,"end_sample":128000}',
+        "turn_pause_result_ok": '{"type":"turn_pause_result","turn_id":"x","check_id":1,"status":"ok","decision":"commit","probability":0.875}',
+        "turn_pause_result_ok_zero": '{"type":"turn_pause_result","turn_id":"x","check_id":1,"status":"ok","decision":"extend","probability":0}',
+        "turn_pause_result_incomplete": '{"type":"turn_pause_result","turn_id":"x","check_id":1,"status":"incomplete"}',
+        "turn_pause_result_unavailable": '{"type":"turn_pause_result","turn_id":"x","check_id":4294967295,"status":"unavailable"}',
         "hello_no_capabilities": '{"type":"hello","version":2,"capabilities":[]}',
         "turn_begin_mstp": f'{{"type":"turn_begin","turn_id":"{TURN}","session_id":"{SESSION}","slot":0,"rate":16000,"live":true,"capture":{CAPTURE_MSTP}}}',
         "turn_begin_worklet_extensions": f'{{"type":"turn_begin","turn_id":"t-2","session_id":"{SESSION}","slot":255,"rate":16000,"live":false,"capture":{CAPTURE_WORKLET}}}',
@@ -198,7 +204,27 @@ def text() -> dict[str, object]:
         message = json.loads(valid["turn_end"]) | override
         return json.dumps(message, separators=(",", ":"))
 
+    check = valid["turn_pause_check"]
+    result = valid["turn_pause_result_ok"]
+    unavailable = valid["turn_pause_result_unavailable"]
     invalid = [
+        ("pause_check_zero_id", check.replace('"check_id":1', '"check_id":0'), "field", "check_id"),
+        ("pause_check_bool_id", check.replace('"check_id":1', '"check_id":true'), "field", "check_id"),
+        ("pause_check_id_overflow", check.replace('"check_id":1', '"check_id":4294967296'), "field", "check_id"),
+        ("pause_check_empty", check.replace("128000", "0"), "field", "end_sample"),
+        ("pause_check_too_long", check.replace("128000", "128001"), "field", "end_sample"),
+        ("pause_check_bad_turn_id", check.replace('"x"', '""'), "field", "turn_id"),
+        ("pause_result_bad_status", result.replace('"ok"', '"ready"'), "field", "status"),
+        ("pause_result_missing_decision", result.replace('"decision":"commit",', ""), "field", "decision"),
+        ("pause_result_bad_decision", result.replace('"commit"', '"cut"'), "field", "decision"),
+        ("pause_result_missing_probability", result.replace(',"probability":0.875', ""), "field", "probability"),
+        ("pause_result_bool", result.replace("0.875", "true"), "field", "probability"),
+        ("pause_result_infinite", result.replace("0.875", "1e400"), "field", "probability"),
+        ("pause_result_nan", result.replace("0.875", "NaN"), "json", None),
+        ("pause_result_negative", result.replace("0.875", "-0.1"), "field", "probability"),
+        ("pause_result_above_one", result.replace("0.875", "1.1"), "field", "probability"),
+        ("pause_result_unavailable_decision", unavailable[:-1] + ',"decision":"commit"}', "field", "decision"),
+        ("pause_result_unavailable_probability", unavailable[:-1] + ',"probability":null}', "field", "probability"),
         ("not_json", "{", "json", None),
         ("nan", '{"type":"turn_end","turn_id":"x","first_sample":NaN,"end_sample":1,"sha256":"' + EMPTY + '"}', "json", None),
         ("array", "[]", "not_object", None),

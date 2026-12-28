@@ -5,7 +5,9 @@
 export const WIRE_VERSION = 1;
 export const CAPABILITY = "voice_stream_v2";
 export const META_CAPABILITY = "voice_stream_v2_meta";
+export const PAUSE_CHECK_CAPABILITY = "voice_stream_v2_pause_check";
 export const RATE = 16000;
+export const MAX_PAUSE_CHECK_SAMPLES = 8 * RATE;
 export const HEADER_BYTES = 8;
 export const MAX_FRAME_SAMPLES = RATE / 10;
 export const MAX_TEXT_BYTES = 8192;
@@ -316,6 +318,36 @@ function turnResume(r) {
     slot: r.integer("slot", 0, 255)};
 }
 
+function turnPauseCheck(r) {
+  const turnId = r.matching("turn_id", TURN_ID);
+  const checkId = r.integer("check_id", 1);
+  const firstSample = r.integer("first_sample");
+  return {turn_id: turnId, check_id: checkId, first_sample: firstSample,
+    end_sample: r.integer("end_sample", firstSample + 1, Math.min(U32_MAX, firstSample + MAX_PAUSE_CHECK_SAMPLES))};
+}
+
+function turnPauseResult(r) {
+  const turnId = r.matching("turn_id", TURN_ID);
+  const checkId = r.integer("check_id", 1);
+  const status = r.get("status");
+  if (!["ok", "incomplete", "unavailable"].includes(status)) throw new WireError("field", "status");
+  const message = {turn_id: turnId, check_id: checkId, status};
+  if (status === "ok") {
+    const decision = r.get("decision");
+    if (decision !== "commit" && decision !== "extend") throw new WireError("field", "decision");
+    const probability = r.get("probability");
+    if (!Number.isFinite(probability) || probability < 0 || probability > 1) {
+      throw new WireError("field", "probability");
+    }
+    Object.assign(message, {decision, probability});
+  } else {
+    for (const key of ["decision", "probability"]) {
+      if (r.has(key)) throw new WireError("field", key);
+    }
+  }
+  return message;
+}
+
 function turnProgress(r) {
   const message = {turn_id: r.matching("turn_id", TURN_ID), acked_samples: r.integer("acked_samples")};
   if (r.has("refused")) message.refused = r.matching("refused", WORD);
@@ -350,6 +382,8 @@ const SHAPES = new Map([
   ["turn_capture", turnCapture],
   ["turn_end", turnEnd],
   ["turn_resume", turnResume],
+  ["turn_pause_check", turnPauseCheck],
+  ["turn_pause_result", turnPauseResult],
   ["turn_progress", turnProgress],
   ["audio_turn_ack", audioTurnAck],
   ["audio_turn_outcome", audioTurnOutcome],

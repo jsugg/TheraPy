@@ -298,6 +298,13 @@ export class OrderedDispatch {
     return true;
   }
 
+  pauseCheck(id, checkId, span, signal) {
+    const row = this.#rows.get(id);
+    if (!row?.streamActive || row.intent || !this.#stream?.supportsPauseCheck || !row.streamSpan
+      || !span || span.endSample > row.streamSamples) return null;
+    return this.#stream.pauseCheck(id, checkId, span, signal);
+  }
+
   #captureChanged(row, capture) {
     const next = JSON.stringify(capture);
     if (next !== row.streamCapture && !this.#stream.changeCapture(row.id, capture)) {

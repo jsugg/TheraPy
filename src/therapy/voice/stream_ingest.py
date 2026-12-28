@@ -15,7 +15,7 @@ import os
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
@@ -25,11 +25,14 @@ from therapy.voice.stream_wire import (
     CAPABILITY,
     CLOSE_PROTOCOL_ERROR,
     CLOSE_UNSUPPORTED_VERSION,
+    MAX_OPEN_TURNS_PER_SOCKET,
     MAX_SPOOLED_BYTES,
     META_CAPABILITY,
+    PAUSE_CHECK_CAPABILITY,
     RATE,
     WIRE_VERSION,
     CaptureChange,
+    JsonValue,
     Message,
     PcmFrame,
     Result,
@@ -411,9 +414,11 @@ class IngestHub:
         max_sockets_per_sign_in: int = MAX_SOCKETS_PER_SIGN_IN,
         table: TurnTable | None = None,
         admit_onset: Callable[[str, str, str, float], str | None] | None = None,
+        check_pause: Callable[[bytes], Awaitable[tuple[bool, float]]] | None = None,
     ) -> None:
         self.acceptor = acceptor
         self.admit_onset = admit_onset
+        self.check_pause = check_pause
         self.abandon_after = abandon_after
         self.progress_interval = progress_interval
         self.idle_after = idle_after
@@ -664,6 +669,8 @@ class _Connection:
     _open: bool = True
     _admitting_count: int = 0
     _refused_turns: OrderedDict[str, str] = field(default_factory=lambda: OrderedDict())
+    _pause_checks: dict[str, asyncio.Task[None]] = field(default_factory=dict[str, asyncio.Task[None]])
+    _pause_tasks: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]])
 
     async def run(self) -> None:
         try:
@@ -678,9 +685,10 @@ class _Connection:
                 raise _ProtocolError
             if hello["version"] != WIRE_VERSION:
                 raise _ProtocolError(CLOSE_UNSUPPORTED_VERSION)
-            await self._send(
-                {"type": "hello", "version": WIRE_VERSION, "capabilities": [CAPABILITY, META_CAPABILITY]}
-            )
+            capabilities: list[JsonValue] = [CAPABILITY, META_CAPABILITY]
+            if self.hub.check_pause is not None:
+                capabilities.append(PAUSE_CHECK_CAPABILITY)
+            await self._send({"type": "hello", "version": WIRE_VERSION, "capabilities": capabilities})
             ticker = asyncio.create_task(self._tick())
             try:
                 while (data := await self.socket.receive()) is not None:
@@ -691,7 +699,12 @@ class _Connection:
                         if message is not None:
                             await self._on_text(message)
             finally:
+                self._open = False
                 ticker.cancel()
+                checks = tuple(self._pause_tasks)
+                for check in checks:
+                    check.cancel()
+                await asyncio.gather(*checks, return_exceptions=True)
                 with contextlib.suppress(asyncio.CancelledError):
                     await ticker
         except (WireError, _ProtocolError) as exc:
@@ -811,6 +824,8 @@ class _Connection:
             )
         elif kind == "turn_end":
             await self._end(message)
+        elif kind == "turn_pause_check":
+            await self._pause_check(message)
         elif kind in ("turn_mark", "turn_capture"):
             turn_id = str(message["turn_id"])
             turn = self._bound(turn_id)
@@ -826,6 +841,56 @@ class _Connection:
                 await self._mark(turn, spool, message)
             else:
                 await self._capture(turn, spool, message)
+
+    async def _pause_check(self, message: Message) -> None:
+        turn_id = str(message["turn_id"])
+        result: Message = {"type": "turn_pause_result", "turn_id": turn_id, "check_id": message["check_id"],
+                           "status": "unavailable"}
+        turn = self._bound(turn_id)
+        if turn is None:
+            if not self.hub.table.superseded(self, turn_id):
+                await self._send(result)
+            return
+        turn.last_seen = time.monotonic()
+        spool = self.hub.spool(turn)
+        check_pause = self.hub.check_pause
+        if (check_pause is None or spool is None or spool.closed or spool.refused is not None
+                or turn.closing or turn.ending is not None):
+            await self._send(result)
+            return
+        pcm = spool.slice_pcm(int(str(message["first_sample"])), int(str(message["end_sample"])))
+        if pcm is None:
+            result["status"] = "incomplete"
+        if not pcm:
+            await self._send(result)
+            return
+        previous = self._pause_checks.get(turn_id)
+        if previous is not None:
+            previous.cancel()
+        if len(self._pause_tasks) >= MAX_OPEN_TURNS_PER_SOCKET:
+            await self._send(result)
+            return
+
+        async def answer() -> None:
+            try:
+                complete, probability = await check_pause(pcm)
+                probability = float(probability)
+                if 0 <= probability <= 1:
+                    result.update(status="ok", decision="commit" if complete else "extend", probability=probability)
+            except Exception:
+                logger.debug("voice stream pause check unavailable", exc_info=True)
+            if self._bound(turn_id) is turn and not turn.closing and turn.ending is None:
+                await self._send(result)
+
+        def forget(done: asyncio.Task[None]) -> None:
+            self._pause_tasks.discard(done)
+            if self._pause_checks.get(turn_id) is done:
+                del self._pause_checks[turn_id]
+
+        task = asyncio.create_task(answer())
+        self._pause_checks[turn_id] = task
+        self._pause_tasks.add(task)
+        task.add_done_callback(forget)
 
     async def _unknown(self, turn_id: str) -> None:
         await self._send(

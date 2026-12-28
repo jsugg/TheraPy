@@ -119,7 +119,7 @@ const streamCapture = {
   build: "therapy-shell-test",
 };
 
-async function streaming({stored = true, postAccepted = false} = {}) {
+async function streaming({stored = true, postAccepted = false, pauseCheck = false} = {}) {
   const {VoiceStreamTransport} = await import("../../../src/therapy/server/static/capture-v62/voice-stream-transport.js");
   const {pcmDigest} = await import("../../../src/therapy/server/static/capture-v62/capture-pcm.js");
   const sent = [];
@@ -140,7 +140,7 @@ async function streaming({stored = true, postAccepted = false} = {}) {
   dispatch.allowStream(dc.lease, streamCaps, stored);
   socket.onopen();
   const say = msg => socket.onmessage({data: JSON.stringify(msg)});
-  say({type: "hello", version: 1, capabilities: streamCaps});
+  say({type: "hello", version: 1, capabilities: pauseCheck ? [...streamCaps, "voice_stream_v2_pause_check"] : streamCaps});
   const pcm = Int16Array.from({length: 3300}, (_, i) => i - 1400);
   const staged = {...streamRoute, id: "turn", rate: 16000, pcm, digest: await pcmDigest(pcm), captureMode: "hands_free"};
   dispatch.reserve(staged);
@@ -514,4 +514,24 @@ test("locked early WS rejection releases awaiting-empty DataChannel slot on reje
     assert.equal(h.dc.sent.some(x => x.turn_id === second.id && x.phase === "begin"), true,
       "subsequent recording must open on the same DataChannel lease after rejected/locked closure");
   } finally { h.stop(); }
+});
+
+test("pause checks use only the active provisional turn's streamed range", async () => {
+  const h = await streaming({pauseCheck: true});
+  const {id, pcm} = h.staged;
+  const span = {firstSample: 100, endSample: 1600};
+  try {
+    assert.equal(h.dispatch.pauseCheck(id, 1, span), null);
+    h.say({type: "turn_progress", turn_id: id, acked_samples: 0});
+    assert.equal(h.dispatch.streamPcm(id, pcm, {source: 1, first: 4800, rate: 48000}), true);
+    const pending = h.dispatch.pauseCheck(id, 2, span);
+    assert.deepEqual(h.sent.at(-1), {type: "turn_pause_check", turn_id: id, check_id: 2,
+      first_sample: 100, end_sample: 1600});
+    h.say({type: "turn_pause_result", turn_id: id, check_id: 2, status: "ok", decision: "extend", probability: 0.25});
+    assert.deepEqual(await pending, {decision: "extend", probability: 0.25, provenance: "model"});
+    h.dispatch.cancelProvisional(id);
+    assert.equal(h.dispatch.pauseCheck(id, 3, span), null);
+  } finally {
+    h.stop();
+  }
 });

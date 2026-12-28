@@ -12799,11 +12799,19 @@ function uploadVoiceTurn({id, session, pcm, persona, accountId = null, signal, o
 // Whether a hands-free pause ends the thought, from the server's Smart Turn. The runtime bounds
 // the wait and ends the turn on anything but "extend".
 async function askTurnComplete(pcm, signal) {
-  if (!navigator.onLine) return "commit";
+  if (!navigator.onLine) return {decision: "commit", probability: null, provenance: "offline"};
   const response = await fetch("/api/voice/turn-complete", {
     method: "POST", headers: {"Content-Type": "audio/pcmu"}, body: CaptureV62.encodeMuLaw(pcm), signal,
   });
-  return response.ok ? (await response.json()).decision : "commit";
+  if (response.ok) {
+    const result = await response.json();
+    const {decision, probability} = result ?? {};
+    if ((decision === "commit" || decision === "extend")
+      && Number.isFinite(probability) && probability >= 0 && probability <= 1) {
+      return {decision, probability, provenance: "model"};
+    }
+  }
+  return {decision: "commit", probability: null, provenance: "error"};
 }
 
 function keptRecordingSettled({id, session, outcome, captureMode}) {

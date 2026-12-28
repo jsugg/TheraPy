@@ -3329,6 +3329,25 @@ async def add_voice_candidate(
     return {"attached": attached}
 
 
+async def _predict_voice_pause(
+    pcm: bytes, *, mulaw: bool = False, compand: bool = False,
+) -> tuple[bool, float]:
+    from therapy.integrations.pipecat import pipeline
+    from therapy.observability.model import WorkloadClass
+    from therapy.observability.telemetry import run_in_thread
+
+    def predict() -> tuple[bool, float]:
+        audio = pipeline.encode_mulaw_pcm16(pcm) if compand else pcm
+        if mulaw or compand:
+            audio = pipeline.decode_mulaw_pcm16(audio)
+        timing = _store().get_voice_timing()
+        if timing == "normal":
+            return pipeline.predict_turn_completion(audio)
+        return pipeline.predict_turn_completion(audio, timing=timing)
+
+    return await run_in_thread(WorkloadClass.REALTIME, predict)
+
+
 @app.post(_TURN_CHECK_PATH, response_model=dict[str, str | float])
 async def voice_turn_complete(request: Request) -> dict[str, str | float] | Response:
     """Whether a hands-free pause ends the owner's thought, by Smart Turn v3.2.
@@ -3350,19 +3369,8 @@ async def voice_turn_complete(request: Request) -> dict[str, str | float] | Resp
     if not pcm or (not mulaw and len(pcm) % 2):
         raise HTTPException(status_code=400, detail="Expected audio" if mulaw else "Expected 16-bit PCM")
 
-    from therapy.integrations.pipecat import pipeline
-    from therapy.observability.model import WorkloadClass
-    from therapy.observability.telemetry import run_in_thread
-
     try:
-        def predict() -> tuple[bool, float]:
-            audio = pipeline.decode_mulaw_pcm16(pcm) if mulaw else pcm
-            timing = _store().get_voice_timing()
-            if timing == "normal":
-                return pipeline.predict_turn_completion(audio)
-            return pipeline.predict_turn_completion(audio, timing=timing)
-
-        complete, probability = await run_in_thread(WorkloadClass.REALTIME, predict)
+        complete, probability = await _predict_voice_pause(pcm, mulaw=mulaw)
     except Exception as exc:
         raise HTTPException(status_code=503, detail="Turn check unavailable") from exc
     return {"decision": "commit" if complete else "extend", "probability": probability}
@@ -3889,7 +3897,13 @@ _stream_acceptor = stream_ingest.StoreAcceptor(
     lambda: _store(), _wake_stream_intake_owner, lambda: _destructive_freeze.held,
     writer=_destructive_freeze.writer,
 )
-voice_stream_hub = stream_ingest.IngestHub(_stream_acceptor, admit_onset=_stream_acceptor.admit_onset)
+async def _check_stream_pause(pcm: bytes) -> tuple[bool, float]:
+    return await _predict_voice_pause(pcm, compand=True)
+
+
+voice_stream_hub = stream_ingest.IngestHub(
+    _stream_acceptor, admit_onset=_stream_acceptor.admit_onset, check_pause=_check_stream_pause,
+)
 
 
 class _StarletteVoiceSocket:

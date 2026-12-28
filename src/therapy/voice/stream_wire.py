@@ -23,7 +23,9 @@ type Message = dict[str, JsonValue]
 WIRE_VERSION = 1
 CAPABILITY = "voice_stream_v2"
 META_CAPABILITY = "voice_stream_v2_meta"
+PAUSE_CHECK_CAPABILITY = "voice_stream_v2_pause_check"
 RATE = 16_000
+MAX_PAUSE_CHECK_SAMPLES = 8 * RATE
 HEADER_BYTES = 8
 MAX_FRAME_SAMPLES = RATE // 10
 MAX_TEXT_BYTES = 8_192
@@ -379,6 +381,41 @@ def _turn_resume(r: _Reader) -> Message:
     }
 
 
+def _turn_pause_check(r: _Reader) -> Message:
+    turn_id = r.matching("turn_id", _TURN_ID)
+    check_id = r.integer("check_id", 1)
+    first_sample = r.integer("first_sample")
+    return {
+        "turn_id": turn_id,
+        "check_id": check_id,
+        "first_sample": first_sample,
+        "end_sample": r.integer("end_sample", first_sample + 1, min(U32_MAX, first_sample + MAX_PAUSE_CHECK_SAMPLES)),
+    }
+
+
+def _turn_pause_result(r: _Reader) -> Message:
+    turn_id = r.matching("turn_id", _TURN_ID)
+    check_id = r.integer("check_id", 1)
+    status = r.get("status")
+    if not isinstance(status, str) or status not in ("ok", "incomplete", "unavailable"):
+        raise WireError("field", "status")
+    message: Message = {"turn_id": turn_id, "check_id": check_id, "status": status}
+    if status == "ok":
+        decision = r.get("decision")
+        if not isinstance(decision, str) or decision not in ("commit", "extend"):
+            raise WireError("field", "decision")
+        probability = r.get("probability")
+        if type(probability) not in (int, float) or not 0 <= cast(float, probability) <= 1:
+            raise WireError("field", "probability")
+        number = cast(float, probability)
+        message.update(decision=decision, probability=int(number) if number in (0, 1) else number)
+    else:
+        for key in ("decision", "probability"):
+            if r.has(key):
+                raise WireError("field", key)
+    return message
+
+
 def _turn_progress(r: _Reader) -> Message:
     message: Message = {
         "turn_id": r.matching("turn_id", _TURN_ID),
@@ -454,6 +491,8 @@ _SHAPES: dict[str, Callable[[_Reader], Message]] = {
     "turn_capture": _turn_capture,
     "turn_end": _turn_end,
     "turn_resume": _turn_resume,
+    "turn_pause_check": _turn_pause_check,
+    "turn_pause_result": _turn_pause_result,
     "turn_progress": _turn_progress,
     "audio_turn_ack": _audio_turn_ack,
     "audio_turn_outcome": _audio_turn_outcome,
@@ -661,6 +700,13 @@ class TurnSpool:
         self._captures.append(change)
         self._short_tail = False
         return "recorded"
+
+    def slice_pcm(self, first_sample: int, end_sample: int) -> bytes | None:
+        """Read present samples without changing the turn or its frontier."""
+        if self.closed or self.refused is not None or not 0 <= first_sample < end_sample <= self._acked:
+            return None
+        present = self._present(first_sample, end_sample)
+        return present if len(present) <= MAX_PAUSE_CHECK_SAMPLES * 2 else b""
 
     def end(self, first_sample: int, end_sample: int, sha256: str) -> SpoolEnd:
         """The turn's terminal result; after it, the same result again and nothing else changes."""

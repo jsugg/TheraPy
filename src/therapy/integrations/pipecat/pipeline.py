@@ -2445,6 +2445,16 @@ def decode_mulaw_pcm16(audio: bytes) -> bytes:
     return _MULAW_PCM16[np.frombuffer(audio, dtype=np.uint8)].tobytes()
 
 
+def encode_mulaw_pcm16(pcm_int16_16khz: bytes) -> bytes:
+    """Encode PCM16LE using the same G.711 companding as capture-pcm.js."""
+    samples = np.frombuffer(pcm_int16_16khz, dtype="<i2").astype(np.int32)
+    biased = np.minimum(np.abs(samples), 32635) + 132
+    exponent = np.searchsorted((256, 512, 1024, 2048, 4096, 8192, 16384), biased, side="right")
+    mantissa = (biased >> (exponent + 3)) & 0x0F
+    sign_mask = np.where(samples < 0, 0x7F, 0xFF)
+    return (sign_mask ^ ((exponent << 4) | mantissa)).astype(np.uint8).tobytes()
+
+
 def predict_turn_completion(
     pcm_int16_16khz: bytes, *, timing: VoiceTiming = "normal",
 ) -> tuple[bool, float]:
