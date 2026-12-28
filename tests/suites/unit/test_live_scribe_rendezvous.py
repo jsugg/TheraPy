@@ -744,3 +744,11 @@ def test_credential_retry_after_first_ack_with_paused_sqlite_delivers_live_trans
                 await detach.close(timeout=1.0)
 
     asyncio.run(scenario())
+
+
+def test_fence_fallback_transcript_tolerates_minimal_client_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
+    def minimal_client() -> object:
+        return object()
+
+    monkeypatch.setattr(ipc, "inference_client", minimal_client)
+    asyncio.run(ipc.fence_fallback_transcript(TURN, account_id=DEFAULT_ACCOUNT_ID, session_id="s", sha256=DIGEST))

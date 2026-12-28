@@ -797,6 +797,8 @@ def inference_client() -> InferenceClient:
 
 async def fence_fallback_transcript(turn_id: str, *, account_id: str, session_id: str, sha256: str) -> None:
     with contextlib.suppress(InferenceUnavailable):
-        await inference_client().clear_pending_transcript(
-            turn_id, account_id=account_id, session_id=session_id, sha256=sha256,
-        )
+        clear = getattr(inference_client(), "clear_pending_transcript", None)
+        if callable(clear):
+            await cast("Callable[..., Awaitable[None]]", clear)(
+                turn_id, account_id=account_id, session_id=session_id, sha256=sha256,
+            )
