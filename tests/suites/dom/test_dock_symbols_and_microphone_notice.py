@@ -164,16 +164,17 @@ def test_the_composer_keeps_its_field_and_buttons(app: AppHarness, width: int) -
     page.locator("#text-toggle").click()
     page.locator("#text").wait_for(state="visible")
     _settle(page)
-    boxes = _boxes(page, "#text", "#send", "#mic")
-    field, send, mic = boxes.values()
-    assert field["left"] >= 12, boxes
+    boxes = _boxes(page, "#text-toggle", "#text", "#send", "#mic")
+    toggle, field, send, mic = boxes.values()
+    assert toggle["left"] >= 12, boxes
+    assert toggle["right"] <= field["left"], boxes
     assert field["right"] <= send["left"], boxes
     assert send["right"] <= mic["left"], boxes
     assert mic["right"] <= width - 12, boxes
     assert field["width"] >= 140, boxes
-    assert field["height"] == send["height"] == mic["height"] == 46, boxes
-    for selector in SIDES:
-        expect(page.locator(selector)).to_be_hidden()
+    assert toggle["height"] == field["height"] == send["height"] == mic["height"] == 46, boxes
+    expect(page.locator("#text-toggle")).to_be_visible()
+    expect(page.locator("#hands-free")).to_be_hidden()
 
 
 # What each problem said, and what its button said, before the warning moved above the mic.

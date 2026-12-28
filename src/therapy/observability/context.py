@@ -12,6 +12,7 @@ almost entirely uncorrelated.
 from __future__ import annotations
 
 import secrets
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -55,6 +56,24 @@ _current: ContextVar[TraceContext | None] = ContextVar(
 _current_interaction: ContextVar[str | None] = ContextVar(
     "therapy_interaction_id", default=None
 )
+type ReplyTimingCallback = Callable[[str, bool | None], None]
+active_reply_timing: ContextVar[ReplyTimingCallback | None] = ContextVar(
+    "therapy_reply_timing", default=None
+)
+
+
+@contextmanager
+def reply_timing_scope(record: ReplyTimingCallback | None) -> Generator[None]:
+    token = active_reply_timing.set(record)
+    try:
+        yield
+    finally:
+        active_reply_timing.reset(token)
+
+
+def reply_milestone(stage: str) -> None:
+    if (record := active_reply_timing.get()) is not None:
+        record(stage, None)
 
 
 def _recording_span() -> TraceContext | None:

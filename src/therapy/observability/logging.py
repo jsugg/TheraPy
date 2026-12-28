@@ -72,6 +72,18 @@ PIPELINE_FORCED_END_REASONS: Final = frozenset({"cancel_never_reached_the_sink"}
 REPLY_TIMING_STAGES: Final = frozenset(
     {
         "stt_done",
+        "llm_request_sent",
+        "llm_headers",
+        "llm_message_start",
+        "llm_first_thinking",
+        "llm_first_text",
+        "s1_grouping",
+        "hold_whole_eof",
+        "s1_boundary_cut",
+        "prefix_qual_done",
+        "spec_tts_first_chunk",
+        "spec_tts_done",
+        "confirm_release_done",
         "llm_ttft",
         "s1_ready",
         "llm_eof",
@@ -83,6 +95,7 @@ REPLY_TIMING_STAGES: Final = frozenset(
     }
 )
 REPLY_CAPTURE_MODES: Final = frozenset({"manual", "hands_free", "text"})
+REPLY_PATHS: Final = frozenset({"gated", "native", "whole"})
 REPLY_STREAMING_MODES: Final = frozenset({"off", "ptt", "on"})
 
 #: Why a held turn was refused or left to retry (`voice.turn_admission_sent`).
@@ -383,6 +396,13 @@ _ALLOWED_EVENT_FIELDS: Final = frozenset(
         # A streamed reply's milestone and the capture and flag it ran under, each
         # from a fixed set: timing for the hands-free quiet window, never content.
         "stage",
+        "path",
+        "llm_connection_reused",
+        "ws_connect_ms",
+        "auth_checks_ms",
+        "auth_checks_count",
+        "commit_wait_ms",
+        "ws_close_ms",
         "capture_mode",
         "streaming_mode",
     }
@@ -472,6 +492,8 @@ class BroadJsonFormatter(logging.Formatter):
         }
         for field in _ALLOWED_EVENT_FIELDS:
             value = getattr(record, field.replace(".", "_"), None)
+            if field == "path" and not _reply_path(value):
+                continue
             if value is not None:
                 payload[field] = value
         if record.exc_info and record.exc_info[1] is not None:
@@ -560,6 +582,11 @@ class RateLimitFilter(logging.Filter):
         return float(value)
 
 
+def _reply_path(value: object) -> bool:
+    # Third-party records can also carry a "path" (e.g. a request URL).
+    return isinstance(value, str) and value in REPLY_PATHS
+
+
 def broad_logger() -> logging.Logger:
     return logging.getLogger(BROAD_LOGGER_NAME)
 
@@ -644,6 +671,13 @@ def emit_event(
     probe_end_ns: int | None = None,
     suspect_operation: str | None = None,
     stage: str | None = None,
+    path: str | None = None,
+    llm_connection_reused: bool | None = None,
+    ws_connect_ms: float | None = None,
+    auth_checks_ms: float | None = None,
+    auth_checks_count: int | None = None,
+    commit_wait_ms: float | None = None,
+    ws_close_ms: float | None = None,
     capture_mode: str | None = None,
     streaming_mode: str | None = None,
 ) -> None:
@@ -886,6 +920,20 @@ def emit_event(
         extra["suspect_operation"] = suspect_operation
     if stage in REPLY_TIMING_STAGES:
         extra["stage"] = stage
+    if _reply_path(path):
+        extra["path"] = path
+    if isinstance(llm_connection_reused, bool):
+        extra["llm_connection_reused"] = llm_connection_reused
+    if ws_connect_ms is not None:
+        extra["ws_connect_ms"] = round(ws_connect_ms, 3)
+    if auth_checks_ms is not None:
+        extra["auth_checks_ms"] = round(auth_checks_ms, 3)
+    if auth_checks_count is not None:
+        extra["auth_checks_count"] = auth_checks_count
+    if commit_wait_ms is not None:
+        extra["commit_wait_ms"] = round(commit_wait_ms, 3)
+    if ws_close_ms is not None:
+        extra["ws_close_ms"] = round(ws_close_ms, 3)
     if capture_mode in REPLY_CAPTURE_MODES:
         extra["capture_mode"] = capture_mode
     if streaming_mode in REPLY_STREAMING_MODES:
@@ -1045,6 +1093,8 @@ class BroadAttributeAllowlist(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         if record.name == METADATA_LOGGER_NAME:
             return False
+        if not _reply_path(record.__dict__.get("path")):
+            record.__dict__.pop("path", None)
         for key in set(record.__dict__) - self._KEEP:
             del record.__dict__[key]
         return True

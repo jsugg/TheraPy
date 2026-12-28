@@ -16,6 +16,7 @@ U32_MAX = 2**32 - 1
 SESSION = "0123456789abcdef0123456789abcdef"
 TURN = "6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b"
 EMPTY = hashlib.sha256(b"").hexdigest()
+ACCOUNT = "acct_0123456789abcdef0123456789abcdef"
 
 
 def pcm(samples: list[int]) -> bytes:
@@ -92,9 +93,13 @@ def text() -> dict[str, object]:
     valid = {
         "hello_client": '{"type":"hello","version":1,"capabilities":["durable_voice_acceptance_v1","ordered_reply_receipts_v1"]}',
         "hello_server": '{"type":"hello","version":1,"capabilities":["voice_stream_v2"]}',
+        "hello_server_meta": '{"type":"hello","version":1,"capabilities":["voice_stream_v2","voice_stream_v2_meta"]}',
         "hello_no_capabilities": '{"type":"hello","version":2,"capabilities":[]}',
         "turn_begin_mstp": f'{{"type":"turn_begin","turn_id":"{TURN}","session_id":"{SESSION}","slot":0,"rate":16000,"live":true,"capture":{CAPTURE_MSTP}}}',
         "turn_begin_worklet_extensions": f'{{"type":"turn_begin","turn_id":"t-2","session_id":"{SESSION}","slot":255,"rate":16000,"live":false,"capture":{CAPTURE_WORKLET}}}',
+        "turn_begin_meta": f'{{"type":"turn_begin","turn_id":"{TURN}","session_id":"{SESSION}","slot":0,"rate":16000,"live":true,"capture":{CAPTURE_MSTP},"capture_mode":"hands_free","account_id":"{ACCOUNT}","owner_generation":"original","existing":true}}',
+        "turn_begin_meta_manual_local": f'{{"type":"turn_begin","turn_id":"{TURN}","session_id":"{SESSION}","slot":0,"rate":16000,"live":false,"capture":{CAPTURE_MSTP},"capture_mode":"manual","account_id":"local","existing":false}}',
+        "turn_begin_onset_then_meta": f'{{"type":"turn_begin","turn_id":"{TURN}","session_id":"{SESSION}","slot":0,"rate":16000,"live":true,"capture":{CAPTURE_MSTP},"client_session_epoch_id":"epoch-1","onset_mono_ms":1234.5,"capture_mode":"hands_free","owner_generation":"g 2"}}',
         "turn_mark_gap": f'{{"type":"turn_mark","turn_id":"{TURN}","kind":"gap","first_sample":16000,"end_sample":16160}}',
         "turn_mark_reply_playing": f'{{"type":"turn_mark","turn_id":"{TURN}","kind":"reply_playing","first_sample":0,"end_sample":48000}}',
         "turn_mark_cancelled": f'{{"type":"turn_mark","turn_id":"{TURN}","kind":"cancelled","first_sample":32000,"end_sample":64000}}',
@@ -153,6 +158,11 @@ def text() -> dict[str, object]:
             "hello_fields_in_order",
             '{"capabilities":["voice_stream_v2"],"version":1,"type":"hello"}',
             '{"type":"hello","version":1,"capabilities":["voice_stream_v2"]}',
+        ),
+        (
+            "begin_meta_fields_in_order",
+            f'{{"existing":true,"owner_generation":"original","account_id":"{ACCOUNT}","capture_mode":"manual","type":"turn_begin","turn_id":"x","session_id":"{SESSION}","slot":1,"rate":16000,"live":true,"capture":{CAPTURE_MSTP}}}',
+            f'{{"type":"turn_begin","turn_id":"x","session_id":"{SESSION}","slot":1,"rate":16000,"live":true,"capture":{CAPTURE_MSTP},"capture_mode":"manual","account_id":"{ACCOUNT}","owner_generation":"original","existing":true}}',
         ),
         (
             "integral_float_extra_is_an_integer",
@@ -219,6 +229,19 @@ def text() -> dict[str, object]:
         ("begin_build_empty", begin(capture__build=""), "field", "capture.build"),
         ("begin_browser_version_non_ascii", begin(capture__browser__version="13·1"), "field", "capture.browser.version"),
         ("begin_resampler_missing", begin(capture__resampler=_DROP), "field", "capture.resampler"),
+        ("begin_capture_mode_unknown", begin(capture_mode="auto"), "field", "capture_mode"),
+        ("begin_capture_mode_capital", begin(capture_mode="Hands_Free"), "field", "capture_mode"),
+        ("begin_capture_mode_list", begin(capture_mode=["manual"]), "field", "capture_mode"),
+        ("begin_capture_mode_null", begin(capture_mode=None), "field", "capture_mode"),
+        ("begin_account_id_empty", begin(account_id=""), "field", "account_id"),
+        ("begin_account_id_non_ascii", begin(account_id="acct_\u00e9"), "field", "account_id"),
+        ("begin_account_id_129", begin(account_id="a" * 129), "field", "account_id"),
+        ("begin_account_id_number", begin(account_id=7), "field", "account_id"),
+        ("begin_owner_generation_empty", begin(owner_generation=""), "field", "owner_generation"),
+        ("begin_owner_generation_129", begin(owner_generation="g" * 129), "field", "owner_generation"),
+        ("begin_owner_generation_null", begin(owner_generation=None), "field", "owner_generation"),
+        ("begin_existing_string", begin(existing="true"), "field", "existing"),
+        ("begin_existing_number", begin(existing=1), "field", "existing"),
         ("end_before_first", end(first_sample=10, end_sample=9), "field", "end_sample"),
         ("end_first_bool", end(first_sample=True), "field", "first_sample"),
         ("end_first_string", end(first_sample="0"), "field", "first_sample"),

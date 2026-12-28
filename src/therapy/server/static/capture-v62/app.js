@@ -3072,7 +3072,7 @@ function disconnectConversation(
  * and losing resolution is recoverable.
  */
 const TTFA_SILENCE_FLOOR = 0.01; // RMS of a track carrying nothing but itself
-const TTFA_POLL_MS = 100;
+const TTFA_POLL_MS = 20;
 // The point where the client stops watching and files the turn as unanswered.
 // Deliberately NOT named a budget: the other `*_BUDGET_MS` in this file and in
 // `reconnect.js` are deadlines with teeth -- when they run out the app retries,
@@ -3185,7 +3185,7 @@ function pollTtfa() {
   if (ttfaStartedAt === null) return;
   const waited = performance.now() - ttfaStartedAt;
   // The cutoff is tested FIRST, and the order is the whole point of having one.
-  // Timers drift and coalesce, so over the ~1,200 polls of a full wait one of
+  // Timers drift and coalesce, so over the ~6,000 polls of a full wait one of
   // them lands past the cutoff; if that poll also heard audio, checking
   // audibility first would record a duration the cutoff exists to exclude. The
   // bound has to hold on every sample or it is not a bound, and a histogram

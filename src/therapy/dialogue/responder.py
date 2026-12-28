@@ -34,6 +34,7 @@ from therapy.dialogue.llm_transport import (
     denial_from_response,
     open_completion_stream,
     post_completion,
+    trace_reply_request,
 )
 from therapy.dialogue.policy import (
     build_system_prompt,
@@ -348,7 +349,7 @@ class _AnthropicResponder:
                 verify=outbound_tls_context(),
                 trust_env=False,
                 follow_redirects=False,
-                event_hooks={"request": [check_before_request]},
+                event_hooks={"request": [check_before_request, trace_reply_request]},
             ),
             max_retries=0,
         ) as client:
