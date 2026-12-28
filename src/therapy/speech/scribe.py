@@ -25,6 +25,7 @@ import asyncio
 import base64
 import hmac
 import json
+import logging
 import math
 import os
 import time
@@ -41,6 +42,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Final, Literal, Protocol, cast
 from urllib.parse import urlencode
+from uuid import uuid4
 
 import numpy as np
 
@@ -49,11 +51,16 @@ from therapy.extensions import (
     SpeechProviderIdentity,
     SpeechSlot,
     STTRoute,
+    STTUsageDisposition,
+    STTUsageReport,
+    STTUsageSlot,
 )
 from therapy.inference_routing import (
     default_credential_ref,
     extension_manages_cooldowns,
+    has_stt_usage_recorder,
     report_speech_status,
+    report_stt_usage,
     require_credential,
     require_route_current,
     require_speech_admission,
@@ -88,6 +95,9 @@ _CLOSE_TIMEOUT_S: Final = 1.0
 _MAX_DETACHED_CLOSES = 32
 _DETACHED_CLOSE_TIMEOUT_S = 2.0
 _DETACHED_CLOSES: dict[asyncio.AbstractEventLoop, set[asyncio.Task[None]]] = {}
+_MAX_PENDING_USAGE_REPORTS = 64
+_PENDING_USAGE_REPORTS: dict[asyncio.AbstractEventLoop, set[asyncio.Task[None]]] = {}
+_LOGGER = logging.getLogger(__name__)
 
 _DEFAULT_KEY_FILE: Final = "/run/secrets/elevenlabs-api-key"
 #: Server messages that end a session (ElevenLabs realtime event reference).
@@ -128,6 +138,53 @@ class ScribeTranscript:
     quality: TranscriptQuality = "unknown"
     #: Real language detection probability reported by Scribe when present, else None.
     language_probability: float | None = None
+
+
+@dataclass(slots=True)
+class ScribeAttempt:
+    """Route identity and audio counters captured at `ScribeSTT.session()` initiation."""
+
+    attempt_id: str
+    provider: str
+    model: str
+    credential_ref: str
+    route_id: str
+    route_stamp: str
+    sent_pcm_bytes: int = 0
+    attempted_pcm_bytes: int = 0
+
+    def usage_report(
+        self,
+        *,
+        account_id: str,
+        slot: STTUsageSlot,
+        disposition: STTUsageDisposition,
+        turn_id: str | None = None,
+        session_id: str | None = None,
+        redecode: bool = False,
+    ) -> STTUsageReport | None:
+        pcm_bytes = (
+            self.sent_pcm_bytes
+            if disposition in ("delivered", "discarded")
+            else self.attempted_pcm_bytes
+        )
+        if pcm_bytes <= 0:
+            return None
+        return STTUsageReport(
+            account_id=account_id,
+            attempt_id=self.attempt_id,
+            slot=slot,
+            provider=self.provider,
+            model=self.model,
+            credential_ref=self.credential_ref,
+            route_id=self.route_id,
+            route_stamp=self.route_stamp,
+            audio_seconds=pcm_bytes / (RATE * 2),
+            disposition=disposition,
+            turn_id=turn_id,
+            session_id=session_id,
+            redecode=redecode,
+        )
 
 
 def _language_probability(value: object) -> float | None:
@@ -273,6 +330,15 @@ async def _detach_socket_close(ws_cm: AsyncExitStack) -> None:
     task.add_done_callback(finished)
 
 
+async def drain_usage_reports(timeout: float = 2.0) -> None:
+    if tasks := _PENDING_USAGE_REPORTS.get(asyncio.get_running_loop()):
+        _, pending = await asyncio.wait(tasks, timeout=timeout)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+
 async def drain_detached_closes(timeout: float = 2.0) -> None:
     if tasks := _DETACHED_CLOSES.get(asyncio.get_running_loop()):
         _, pending = await asyncio.wait(tasks, timeout=timeout)
@@ -280,6 +346,79 @@ async def drain_detached_closes(timeout: float = 2.0) -> None:
             task.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
+    await drain_usage_reports(timeout=timeout)
+
+
+async def report_attempt_usage(
+    attempt: ScribeAttempt | None,
+    *,
+    account_id: str,
+    slot: STTUsageSlot,
+    disposition: STTUsageDisposition,
+    turn_id: str | None = None,
+    session_id: str | None = None,
+    redecode: bool = False,
+) -> None:
+    if attempt is None or not has_stt_usage_recorder():
+        return
+    report = attempt.usage_report(
+        account_id=account_id,
+        slot=slot,
+        disposition=disposition,
+        turn_id=turn_id,
+        session_id=session_id,
+        redecode=redecode,
+    )
+    if report is None:
+        return
+    await asyncio.to_thread(report_stt_usage, report)
+
+
+def schedule_attempt_usage(
+    attempt: ScribeAttempt | None,
+    *,
+    account_id: str,
+    slot: STTUsageSlot,
+    disposition: STTUsageDisposition,
+    turn_id: str | None = None,
+    session_id: str | None = None,
+    redecode: bool = False,
+) -> None:
+    """Deliver a cancelled attempt's usage receipt without awaiting in a cancelled task."""
+    if attempt is None or not has_stt_usage_recorder():
+        return
+    report = attempt.usage_report(
+        account_id=account_id,
+        slot=slot,
+        disposition=disposition,
+        turn_id=turn_id,
+        session_id=session_id,
+        redecode=redecode,
+    )
+    if report is None:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        report_stt_usage(report)
+        return
+    pending = _PENDING_USAGE_REPORTS.setdefault(loop, set())
+    if len(pending) >= _MAX_PENDING_USAGE_REPORTS:
+        _LOGGER.warning("stt usage report dropped: pending cancelled reports full")
+        return
+
+    async def deliver() -> None:
+        with suppress(Exception):
+            await asyncio.to_thread(report_stt_usage, report)
+
+    def finished(task: asyncio.Task[None]) -> None:
+        pending.discard(task)
+        if not pending and _PENDING_USAGE_REPORTS.get(loop) is pending:
+            del _PENDING_USAGE_REPORTS[loop]
+
+    task = loop.create_task(deliver())
+    pending.add(task)
+    task.add_done_callback(finished)
 
 
 def _failure(exc: BaseException) -> ScribeError:
@@ -323,10 +462,19 @@ class ScribeSession:
     def __init__(
         self, socket: _Socket, result_timeout_s: float, *, language: str | None,
         authorize_send: Callable[[bool], Awaitable[None]] | None = None,
+        attempt: ScribeAttempt | None = None,
     ) -> None:
         self._socket = socket
         self._result_timeout_s = result_timeout_s
         self._authorize_send = authorize_send
+        self.attempt = attempt or ScribeAttempt(
+            attempt_id=uuid4().hex,
+            provider="elevenlabs",
+            model=SCRIBE_MODEL,
+            credential_ref="",
+            route_id="",
+            route_stamp="",
+        )
         #: A forced language: Scribe then sends no `committed_transcript_with_timestamps`.
         self._language = language
         self._segments: list[ScribeTranscript] = []
@@ -465,6 +613,7 @@ class ScribeSession:
         if commit:
             self._commits += 1
         self._uncommitted = 0 if commit else self._uncommitted + len(pcm)
+        self.attempt.attempted_pcm_bytes += len(pcm)
         async with asyncio.timeout(self._result_timeout_s):
             await self._socket.send(json.dumps({
                 "message_type": "input_audio_chunk",
@@ -472,6 +621,7 @@ class ScribeSession:
                 "commit": commit,
                 "sample_rate": RATE,
             }))
+        self.attempt.sent_pcm_bytes += len(pcm)
 
     async def stream(self, pcm: bytes, *, commit: bool = False) -> None:
         """`pcm` in 100 ms chunks, the last committing when `commit`."""
@@ -637,8 +787,27 @@ class ScribeSTT:
         self, language: str | None = None, *,
         authorize_send: Callable[[bool], Awaitable[None]] | None = None,
         detach_close: bool = False,
+        attempt_id: str | None = None,
+        route: STTRoute | None = None,
+        on_attempt: Callable[[ScribeAttempt], None] | None = None,
     ) -> AsyncGenerator[ScribeSession]:
         """A started session; raises `ScribeError` (and rests Scribe) on any failure."""
+        credential_ref = (
+            (route.credential_ref if route is not None and route.credential_ref is not None else None)
+            or self._credential_ref
+            or default_credential_ref("stt")
+            or ""
+        )
+        attempt = ScribeAttempt(
+            attempt_id=attempt_id or uuid4().hex,
+            provider=self.name,
+            model=self._model,
+            credential_ref=credential_ref,
+            route_id=route.route_id if route is not None else "",
+            route_stamp=route.route_stamp if route is not None else "",
+        )
+        if on_attempt is not None:
+            on_attempt(attempt)
         failure: ScribeError | None = None
         socket_close: AsyncExitStack | None = None
         try:
@@ -653,6 +822,7 @@ class ScribeSTT:
                 session = ScribeSession(
                     socket, self._result_timeout_s, language=_language_code(language) if language else None,
                     authorize_send=authorize_send,
+                    attempt=attempt,
                 )
                 try:
                     yield session
@@ -682,6 +852,9 @@ class ScribeSTT:
         *,
         authorize_send: Callable[[bool], Awaitable[None]] | None = None,
         turn_id: str | None = None,
+        attempt_id: str | None = None,
+        route: STTRoute | None = None,
+        on_attempt: Callable[[ScribeAttempt], None] | None = None,
     ) -> ScribeTranscript:
         """A whole recording in windows of at most 25 s, each sent in 100 ms chunks and committed on its last.
 
@@ -721,6 +894,9 @@ class ScribeSTT:
             async with self.session(
                 language, authorize_send=authorize if authorize_send is not None else None,
                 detach_close=True,
+                attempt_id=attempt_id,
+                route=route,
+                on_attempt=on_attempt,
             ) as session:
                 opened = self._clock()
                 try:

@@ -85,6 +85,10 @@ type EgressGateMode = Literal["whole", "prefix_g2"]
 type TTSUsageDisposition = Literal[
     "delivered", "speculative", "speculative_delivered", "speculative_discarded",
 ]
+type STTUsageDisposition = Literal[
+    "delivered", "cancelled", "retried", "discarded", "unknown_billability",
+]
+type STTUsageSlot = Literal["live_stt", "batch_stt"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,6 +276,25 @@ class STTRoute:
 
 
 @dataclass(frozen=True, slots=True)
+class STTUsageReport:
+    """One speech-to-text provider attempt, reported when its session closes or fails."""
+
+    account_id: str
+    attempt_id: str
+    slot: STTUsageSlot
+    provider: str
+    model: str
+    credential_ref: str
+    route_id: str
+    route_stamp: str
+    audio_seconds: float
+    disposition: STTUsageDisposition = field(default="delivered", kw_only=True)
+    turn_id: str | None = field(default=None, kw_only=True)
+    session_id: str | None = field(default=None, kw_only=True)
+    redecode: bool = field(default=False, kw_only=True)
+
+
+@dataclass(frozen=True, slots=True)
 class SpeechProviderIdentity:
     slot: SpeechSlot
     endpoint: str | None
@@ -344,6 +367,7 @@ class WorkerPolicy:
     )
     record_llm_usage: Callable[[LLMUsageReport], None] | None = field(default=None, kw_only=True)
     record_tts_usage: Callable[[TTSUsageReport], None] | None = field(default=None, kw_only=True)
+    record_stt_usage: Callable[[STTUsageReport], None] | None = field(default=None, kw_only=True)
     abort_draft_prefix: Callable[[ReplyPolicyContext, str], bool] | None = field(default=None, kw_only=True)
     qualify_reply_prefix: (
         Callable[[ReplyDraft], Awaitable[bool | ReplyQualification] | bool | ReplyQualification]
