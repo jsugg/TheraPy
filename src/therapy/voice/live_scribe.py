@@ -14,8 +14,9 @@ to other audio than Scribe heard keeps nothing. A refused pooled credential
 can be replaced during startup. Later failures leave the complete recording
 for the worker to decode.
 
-Enabled by the server STT setting or an extension resolver. The inference
-service keeps the transcript for the worker.
+Enabled by the server STT setting or an extension resolver, unless
+`THERAPY_LIVE_SCRIBE_STREAM=0` turns it off and leaves Scribe to the stored
+recording. The inference service keeps the transcript for the worker.
 """
 
 from __future__ import annotations
@@ -49,6 +50,7 @@ from therapy.voice.stream_wire import (
 )
 
 RATE: Final = scribe.RATE
+ENABLED_ENV: Final = "THERAPY_LIVE_SCRIBE_STREAM"
 # Replay only startup audio, before any Scribe commit. Longer turns use the stored recording.
 _RETRY_SAMPLES: Final = int(scribe.CONNECT_TIMEOUT_S * RATE)
 
@@ -270,7 +272,9 @@ class WatcherHandle:
 
 
 def attach(hub: IngestHub, stt: scribe.ScribeSTT | None = None) -> WatcherHandle | None:
-    """Stream every live turn on `hub` to Scribe; None when Scribe or the service is off."""
+    """Stream every live turn on `hub` to Scribe; None when Scribe, the service or `ENABLED_ENV` is off."""
+    if os.environ.get(ENABLED_ENV, "1").strip().lower() in {"0", "false", "off", "no"}:
+        return None
     if not os.environ.get("THERAPY_INFERENCE_SOCKET"):
         return None
     if os.environ.get("THERAPY_TEST_MODE") == "1" and (stt is None or stt.uses_network):

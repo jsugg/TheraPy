@@ -4,6 +4,7 @@
 
 export const WIRE_VERSION = 1;
 export const CAPABILITY = "voice_stream_v2";
+export const META_CAPABILITY = "voice_stream_v2_meta";
 export const RATE = 16000;
 export const HEADER_BYTES = 8;
 export const MAX_FRAME_SAMPLES = RATE / 10;
@@ -21,6 +22,7 @@ export const U32_MAX = 2 ** 32 - 1;
 export const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 export const RECOVERABLE_REFUSALS = Object.freeze(["gap", "overlap", "incomplete", "unknown_turn"]);
 export const CLIENT_MARK_KINDS = Object.freeze(["gap", "reply_playing", "cancelled"]);
+export const CAPTURE_MODES = Object.freeze(["manual", "hands_free"]);
 export const CLOSE_PROTOCOL_ERROR = 4400;
 export const CLOSE_UNSUPPORTED_VERSION = 4426;
 
@@ -276,6 +278,14 @@ function turnBegin(r) {
     }
     message.onset_mono_ms = onset;
   }
+  if (r.has("capture_mode")) {
+    const mode = r.get("capture_mode");
+    if (!CAPTURE_MODES.includes(mode)) throw new WireError("field", "capture_mode");
+    message.capture_mode = mode;
+  }
+  if (r.has("account_id")) message.account_id = r.matching("account_id", LABEL);
+  if (r.has("owner_generation")) message.owner_generation = r.matching("owner_generation", LABEL);
+  if (r.has("existing")) message.existing = r.boolean("existing");
   return message;
 }
 

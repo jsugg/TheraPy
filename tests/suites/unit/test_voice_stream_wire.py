@@ -149,11 +149,11 @@ def python_results(wire: Any, vectors: dict[str, Any]) -> dict[str, Any]:
 
 
 EXPECTED_CONSTANTS = {
-    "WIRE_VERSION": 1, "CAPABILITY": "voice_stream_v2", "RATE": 16000, "HEADER_BYTES": 8,
+    "WIRE_VERSION": 1, "CAPABILITY": "voice_stream_v2", "META_CAPABILITY": "voice_stream_v2_meta", "RATE": 16000, "HEADER_BYTES": 8,
     "MAX_FRAME_SAMPLES": 1600, "MAX_TEXT_BYTES": 8192, "U32_MAX": 2**32 - 1,
     "EMPTY_SHA256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "RECOVERABLE_REFUSALS": ["gap", "incomplete", "overlap", "unknown_turn"],
-    "CLIENT_MARK_KINDS": ["cancelled", "gap", "reply_playing"],
+    "CLIENT_MARK_KINDS": ["cancelled", "gap", "reply_playing"], "CAPTURE_MODES": ["hands_free", "manual"],
     "CLOSE_PROTOCOL_ERROR": 4400, "CLOSE_UNSUPPORTED_VERSION": 4426,
     "MAX_TURN_SAMPLES": 9_600_000, "MAX_JSON_DEPTH": 8, "MAX_MARKS_PER_TURN": 16_384, "MARK_BYTES": 32,
     "MAX_CAPTURES_PER_TURN": 16, "MAX_OPEN_TURNS_PER_SOCKET": 4, "MAX_OPEN_TURNS_PER_SESSION": 8,
@@ -294,6 +294,12 @@ _PY_MUTANTS = {
     "nested_keys_unchecked": ("        if _EXTRA_KEY.fullmatch(key) is None or key in _FORBIDDEN_CAPTURE_KEYS:", "        if key in _FORBIDDEN_CAPTURE_KEYS:"),
     "resume_without_session": ('        "session_id": r.matching("session_id", _SESSION_ID),\n        "slot": r.integer("slot", 0, 255),',
                                '        "slot": r.integer("slot", 0, 255),'),
+    "any_capture_mode": ("if not isinstance(mode, str) or mode not in CAPTURE_MODES:", "if not isinstance(mode, str):"),
+    "capture_mode_dropped": ('        message["capture_mode"] = mode\n', ""),
+    "account_id_unbounded": ('r.matching("account_id", _LABEL)', 'str(r.get("account_id"))'),
+    "owner_generation_dropped": ('        message["owner_generation"] = r.matching("owner_generation", _LABEL)\n', "        pass\n"),
+    "existing_any_value": ('message["existing"] = r.boolean("existing")', 'message["existing"] = bool(r.get("existing"))'),
+    "onset_pair_dropped": ('    if r.has("client_session_epoch_id") or r.has("onset_mono_ms"):', '    if False:'),
 }
 
 
@@ -329,6 +335,12 @@ _JS_MUTANTS = {
     "extras_fractions": ("if (Number.isSafeInteger(value))", "if (true)"),
     "extras_lone_surrogates": ("    if (!/\\p{Cs}/u.test(value)) return value;", "    return value;"),
     "shapes_on_a_plain_object": ("const shape = SHAPES.get(kind);", "const shape = Object.fromEntries(SHAPES)[kind];"),
+    "any_capture_mode": ("if (!CAPTURE_MODES.includes(mode))", "if (typeof mode !== \"string\")"),
+    "capture_mode_dropped": ("    message.capture_mode = mode;\n", ""),
+    "account_id_unbounded": ("r.matching(\"account_id\", LABEL)", "String(r.get(\"account_id\"))"),
+    "owner_generation_dropped": ("message.owner_generation = r.matching(\"owner_generation\", LABEL);", ";"),
+    "existing_any_value": ("message.existing = r.boolean(\"existing\");", "message.existing = Boolean(r.get(\"existing\"));"),
+    "onset_pair_dropped": ("  if (r.has(\"client_session_epoch_id\") || r.has(\"onset_mono_ms\")) {", "  if (false) {"),
 }
 
 

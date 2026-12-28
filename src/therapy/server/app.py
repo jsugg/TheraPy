@@ -1595,7 +1595,8 @@ async def _serving(app: FastAPI) -> AsyncGenerator[None]:
         # Live turns are decoded while spoken only with THERAPY_STREAMING_STT=1 and the
         # inference service, whose socket is named above.
         handles.detach_streaming_stt = streaming_stt.attach(voice_stream_hub)
-        # Live turns go to Scribe while spoken only with THERAPY_STT=elevenlabs and the service.
+        # Live turns go to Scribe while spoken only with THERAPY_STT=elevenlabs and the service,
+        # and not with THERAPY_LIVE_SCRIBE_STREAM=0.
         handles.detach_live_scribe = live_scribe.attach(voice_stream_hub)
         emit_event(
             "app.ready", component="server", operation="lifecycle", outcome="success"
@@ -1696,7 +1697,7 @@ async def _serving(app: FastAPI) -> AsyncGenerator[None]:
         if handles.detach_streaming_stt is not None:
             handles.detach_streaming_stt()
         if handles.detach_live_scribe is not None:
-            handles.detach_live_scribe()
+            await handles.detach_live_scribe.close(timeout=5.0)
         if detach_live_ser is not None:
             await detach_live_ser()
         if _ser_supervisor is not None:
@@ -3926,11 +3927,14 @@ async def voice_stream(websocket: WebSocket) -> None:
     def admits() -> bool:
         return signed_in is None or not catalog_for().session_locked(signed_in.session_id)
 
+    # What `X-Therapy-Account` names on the POST route; `_gateway_account()` has the owner as "default".
+    expected_caller_account = signed_in.account_id if signed_in is not None else "local"
     token = current_account.set(signed_in) if signed_in is not None else None
     try:
         await websocket.accept()
         await hub.serve(
-            _StarletteVoiceSocket(websocket), admits=admits, account_id=_gateway_account()
+            _StarletteVoiceSocket(websocket), admits=admits, account_id=_gateway_account(),
+            caller_account=expected_caller_account,
         )
     finally:
         hub.release_socket(sign_in)

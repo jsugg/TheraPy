@@ -24,6 +24,18 @@
    }
   },
   {
+   "name": "hello_server_meta",
+   "text": "{\"type\":\"hello\",\"version\":1,\"capabilities\":[\"voice_stream_v2\",\"voice_stream_v2_meta\"]}",
+   "message": {
+    "type": "hello",
+    "version": 1,
+    "capabilities": [
+     "voice_stream_v2",
+     "voice_stream_v2_meta"
+    ]
+   }
+  },
+  {
    "name": "hello_no_capabilities",
    "text": "{\"type\":\"hello\",\"version\":2,\"capabilities\":[]}",
    "message": {
@@ -103,6 +115,110 @@
       ]
      }
     }
+   }
+  },
+  {
+   "name": "turn_begin_meta",
+   "text": "{\"type\":\"turn_begin\",\"turn_id\":\"6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b\",\"session_id\":\"0123456789abcdef0123456789abcdef\",\"slot\":0,\"rate\":16000,\"live\":true,\"capture\":{\"kind\":\"mstp\",\"settings\":{\"echoCancellation\":true,\"noiseSuppression\":true,\"autoGainControl\":null,\"sampleRate\":48000,\"channelCount\":1},\"browser\":{\"family\":\"chrome-android\",\"version\":\"131.0.6778.135\"},\"resampler\":{\"id\":\"capture-v61-sinc16\",\"version\":\"1\"},\"build\":\"therapy-shell-v82\"},\"capture_mode\":\"hands_free\",\"account_id\":\"acct_0123456789abcdef0123456789abcdef\",\"owner_generation\":\"original\",\"existing\":true}",
+   "message": {
+    "type": "turn_begin",
+    "turn_id": "6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b",
+    "session_id": "0123456789abcdef0123456789abcdef",
+    "slot": 0,
+    "rate": 16000,
+    "live": true,
+    "capture": {
+     "kind": "mstp",
+     "settings": {
+      "echoCancellation": true,
+      "noiseSuppression": true,
+      "autoGainControl": null,
+      "sampleRate": 48000,
+      "channelCount": 1
+     },
+     "browser": {
+      "family": "chrome-android",
+      "version": "131.0.6778.135"
+     },
+     "resampler": {
+      "id": "capture-v61-sinc16",
+      "version": "1"
+     },
+     "build": "therapy-shell-v82"
+    },
+    "capture_mode": "hands_free",
+    "account_id": "acct_0123456789abcdef0123456789abcdef",
+    "owner_generation": "original",
+    "existing": true
+   }
+  },
+  {
+   "name": "turn_begin_meta_manual_local",
+   "text": "{\"type\":\"turn_begin\",\"turn_id\":\"6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b\",\"session_id\":\"0123456789abcdef0123456789abcdef\",\"slot\":0,\"rate\":16000,\"live\":false,\"capture\":{\"kind\":\"mstp\",\"settings\":{\"echoCancellation\":true,\"noiseSuppression\":true,\"autoGainControl\":null,\"sampleRate\":48000,\"channelCount\":1},\"browser\":{\"family\":\"chrome-android\",\"version\":\"131.0.6778.135\"},\"resampler\":{\"id\":\"capture-v61-sinc16\",\"version\":\"1\"},\"build\":\"therapy-shell-v82\"},\"capture_mode\":\"manual\",\"account_id\":\"local\",\"existing\":false}",
+   "message": {
+    "type": "turn_begin",
+    "turn_id": "6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b",
+    "session_id": "0123456789abcdef0123456789abcdef",
+    "slot": 0,
+    "rate": 16000,
+    "live": false,
+    "capture": {
+     "kind": "mstp",
+     "settings": {
+      "echoCancellation": true,
+      "noiseSuppression": true,
+      "autoGainControl": null,
+      "sampleRate": 48000,
+      "channelCount": 1
+     },
+     "browser": {
+      "family": "chrome-android",
+      "version": "131.0.6778.135"
+     },
+     "resampler": {
+      "id": "capture-v61-sinc16",
+      "version": "1"
+     },
+     "build": "therapy-shell-v82"
+    },
+    "capture_mode": "manual",
+    "account_id": "local",
+    "existing": false
+   }
+  },
+  {
+   "name": "turn_begin_onset_then_meta",
+   "text": "{\"type\":\"turn_begin\",\"turn_id\":\"6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b\",\"session_id\":\"0123456789abcdef0123456789abcdef\",\"slot\":0,\"rate\":16000,\"live\":true,\"capture\":{\"kind\":\"mstp\",\"settings\":{\"echoCancellation\":true,\"noiseSuppression\":true,\"autoGainControl\":null,\"sampleRate\":48000,\"channelCount\":1},\"browser\":{\"family\":\"chrome-android\",\"version\":\"131.0.6778.135\"},\"resampler\":{\"id\":\"capture-v61-sinc16\",\"version\":\"1\"},\"build\":\"therapy-shell-v82\"},\"client_session_epoch_id\":\"epoch-1\",\"onset_mono_ms\":1234.5,\"capture_mode\":\"hands_free\",\"owner_generation\":\"g 2\"}",
+   "message": {
+    "type": "turn_begin",
+    "turn_id": "6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b",
+    "session_id": "0123456789abcdef0123456789abcdef",
+    "slot": 0,
+    "rate": 16000,
+    "live": true,
+    "capture": {
+     "kind": "mstp",
+     "settings": {
+      "echoCancellation": true,
+      "noiseSuppression": true,
+      "autoGainControl": null,
+      "sampleRate": 48000,
+      "channelCount": 1
+     },
+     "browser": {
+      "family": "chrome-android",
+      "version": "131.0.6778.135"
+     },
+     "resampler": {
+      "id": "capture-v61-sinc16",
+      "version": "1"
+     },
+     "build": "therapy-shell-v82"
+    },
+    "client_session_epoch_id": "epoch-1",
+    "onset_mono_ms": 1234.5,
+    "capture_mode": "hands_free",
+    "owner_generation": "g 2"
    }
   },
   {
@@ -619,6 +735,42 @@
    }
   },
   {
+   "name": "begin_meta_fields_in_order",
+   "input": "{\"existing\":true,\"owner_generation\":\"original\",\"account_id\":\"acct_0123456789abcdef0123456789abcdef\",\"capture_mode\":\"manual\",\"type\":\"turn_begin\",\"turn_id\":\"x\",\"session_id\":\"0123456789abcdef0123456789abcdef\",\"slot\":1,\"rate\":16000,\"live\":true,\"capture\":{\"kind\":\"mstp\",\"settings\":{\"echoCancellation\":true,\"noiseSuppression\":true,\"autoGainControl\":null,\"sampleRate\":48000,\"channelCount\":1},\"browser\":{\"family\":\"chrome-android\",\"version\":\"131.0.6778.135\"},\"resampler\":{\"id\":\"capture-v61-sinc16\",\"version\":\"1\"},\"build\":\"therapy-shell-v82\"}}",
+   "text": "{\"type\":\"turn_begin\",\"turn_id\":\"x\",\"session_id\":\"0123456789abcdef0123456789abcdef\",\"slot\":1,\"rate\":16000,\"live\":true,\"capture\":{\"kind\":\"mstp\",\"settings\":{\"echoCancellation\":true,\"noiseSuppression\":true,\"autoGainControl\":null,\"sampleRate\":48000,\"channelCount\":1},\"browser\":{\"family\":\"chrome-android\",\"version\":\"131.0.6778.135\"},\"resampler\":{\"id\":\"capture-v61-sinc16\",\"version\":\"1\"},\"build\":\"therapy-shell-v82\"},\"capture_mode\":\"manual\",\"account_id\":\"acct_0123456789abcdef0123456789abcdef\",\"owner_generation\":\"original\",\"existing\":true}",
+   "message": {
+    "type": "turn_begin",
+    "turn_id": "x",
+    "session_id": "0123456789abcdef0123456789abcdef",
+    "slot": 1,
+    "rate": 16000,
+    "live": true,
+    "capture": {
+     "kind": "mstp",
+     "settings": {
+      "echoCancellation": true,
+      "noiseSuppression": true,
+      "autoGainControl": null,
+      "sampleRate": 48000,
+      "channelCount": 1
+     },
+     "browser": {
+      "family": "chrome-android",
+      "version": "131.0.6778.135"
+     },
+     "resampler": {
+      "id": "capture-v61-sinc16",
+      "version": "1"
+     },
+     "build": "therapy-shell-v82"
+    },
+    "capture_mode": "manual",
+    "account_id": "acct_0123456789abcdef0123456789abcdef",
+    "owner_generation": "original",
+    "existing": true
+   }
+  },
+  {
    "name": "integral_float_extra_is_an_integer",
    "input": "{\"type\":\"turn_begin\",\"turn_id\":\"x\",\"session_id\":\"0123456789abcdef0123456789abcdef\",\"slot\":1,\"rate\":16000,\"live\":true,\"capture\":{\"kind\":\"mstp\",\"settings\":{\"echoCancellation\":true,\"noiseSuppression\":true,\"autoGainControl\":null,\"sampleRate\":48000,\"channelCount\":1},\"browser\":{\"family\":\"chrome-android\",\"version\":\"131.0.6778.135\"},\"resampler\":{\"id\":\"capture-v61-sinc16\",\"version\":\"1\"},\"build\":\"therapy-shell-v82\",\"rate_hint\":2.0,\"big\":-9007199254740991.0}}",
    "text": "{\"type\":\"turn_begin\",\"turn_id\":\"x\",\"session_id\":\"0123456789abcdef0123456789abcdef\",\"slot\":1,\"rate\":16000,\"live\":true,\"capture\":{\"kind\":\"mstp\",\"settings\":{\"echoCancellation\":true,\"noiseSuppression\":true,\"autoGainControl\":null,\"sampleRate\":48000,\"channelCount\":1},\"browser\":{\"family\":\"chrome-android\",\"version\":\"131.0.6778.135\"},\"resampler\":{\"id\":\"capture-v61-sinc16\",\"version\":\"1\"},\"build\":\"therapy-shell-v82\",\"rate_hint\":2,\"big\":-9007199254740991}}",
@@ -878,6 +1030,84 @@
    "input": "{\"type\":\"turn_begin\",\"turn_id\":\"6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b\",\"session_id\":\"0123456789abcdef0123456789abcdef\",\"slot\":0,\"rate\":16000,\"live\":true,\"capture\":{\"kind\":\"mstp\",\"settings\":{\"echoCancellation\":true,\"noiseSuppression\":true,\"autoGainControl\":null,\"sampleRate\":48000,\"channelCount\":1},\"browser\":{\"family\":\"chrome-android\",\"version\":\"131.0.6778.135\"},\"build\":\"therapy-shell-v82\"}}",
    "code": "field",
    "field": "capture.resampler"
+  },
+  {
+   "name": "begin_capture_mode_unknown",
+   "input": "{\"type\":\"turn_begin\",\"turn_id\":\"6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b\",\"session_id\":\"0123456789abcdef0123456789abcdef\",\"slot\":0,\"rate\":16000,\"live\":true,\"capture\":{\"kind\":\"mstp\",\"settings\":{\"echoCancellation\":true,\"noiseSuppression\":true,\"autoGainControl\":null,\"sampleRate\":48000,\"channelCount\":1},\"browser\":{\"family\":\"chrome-android\",\"version\":\"131.0.6778.135\"},\"resampler\":{\"id\":\"capture-v61-sinc16\",\"version\":\"1\"},\"build\":\"therapy-shell-v82\"},\"capture_mode\":\"auto\"}",
+   "code": "field",
+   "field": "capture_mode"
+  },
+  {
+   "name": "begin_capture_mode_capital",
+   "input": "{\"type\":\"turn_begin\",\"turn_id\":\"6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b\",\"session_id\":\"0123456789abcdef0123456789abcdef\",\"slot\":0,\"rate\":16000,\"live\":true,\"capture\":{\"kind\":\"mstp\",\"settings\":{\"echoCancellation\":true,\"noiseSuppression\":true,\"autoGainControl\":null,\"sampleRate\":48000,\"channelCount\":1},\"browser\":{\"family\":\"chrome-android\",\"version\":\"131.0.6778.135\"},\"resampler\":{\"id\":\"capture-v61-sinc16\",\"version\":\"1\"},\"build\":\"therapy-shell-v82\"},\"capture_mode\":\"Hands_Free\"}",
+   "code": "field",
+   "field": "capture_mode"
+  },
+  {
+   "name": "begin_capture_mode_list",
+   "input": "{\"type\":\"turn_begin\",\"turn_id\":\"6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b\",\"session_id\":\"0123456789abcdef0123456789abcdef\",\"slot\":0,\"rate\":16000,\"live\":true,\"capture\":{\"kind\":\"mstp\",\"settings\":{\"echoCancellation\":true,\"noiseSuppression\":true,\"autoGainControl\":null,\"sampleRate\":48000,\"channelCount\":1},\"browser\":{\"family\":\"chrome-android\",\"version\":\"131.0.6778.135\"},\"resampler\":{\"id\":\"capture-v61-sinc16\",\"version\":\"1\"},\"build\":\"therapy-shell-v82\"},\"capture_mode\":[\"manual\"]}",
+   "code": "field",
+   "field": "capture_mode"
+  },
+  {
+   "name": "begin_capture_mode_null",
+   "input": "{\"type\":\"turn_begin\",\"turn_id\":\"6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b\",\"session_id\":\"0123456789abcdef0123456789abcdef\",\"slot\":0,\"rate\":16000,\"live\":true,\"capture\":{\"kind\":\"mstp\",\"settings\":{\"echoCancellation\":true,\"noiseSuppression\":true,\"autoGainControl\":null,\"sampleRate\":48000,\"channelCount\":1},\"browser\":{\"family\":\"chrome-android\",\"version\":\"131.0.6778.135\"},\"resampler\":{\"id\":\"capture-v61-sinc16\",\"version\":\"1\"},\"build\":\"therapy-shell-v82\"},\"capture_mode\":null}",
+   "code": "field",
+   "field": "capture_mode"
+  },
+  {
+   "name": "begin_account_id_empty",
+   "input": "{\"type\":\"turn_begin\",\"turn_id\":\"6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b\",\"session_id\":\"0123456789abcdef0123456789abcdef\",\"slot\":0,\"rate\":16000,\"live\":true,\"capture\":{\"kind\":\"mstp\",\"settings\":{\"echoCancellation\":true,\"noiseSuppression\":true,\"autoGainControl\":null,\"sampleRate\":48000,\"channelCount\":1},\"browser\":{\"family\":\"chrome-android\",\"version\":\"131.0.6778.135\"},\"resampler\":{\"id\":\"capture-v61-sinc16\",\"version\":\"1\"},\"build\":\"therapy-shell-v82\"},\"account_id\":\"\"}",
+   "code": "field",
+   "field": "account_id"
+  },
+  {
+   "name": "begin_account_id_non_ascii",
+   "input": "{\"type\":\"turn_begin\",\"turn_id\":\"6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b\",\"session_id\":\"0123456789abcdef0123456789abcdef\",\"slot\":0,\"rate\":16000,\"live\":true,\"capture\":{\"kind\":\"mstp\",\"settings\":{\"echoCancellation\":true,\"noiseSuppression\":true,\"autoGainControl\":null,\"sampleRate\":48000,\"channelCount\":1},\"browser\":{\"family\":\"chrome-android\",\"version\":\"131.0.6778.135\"},\"resampler\":{\"id\":\"capture-v61-sinc16\",\"version\":\"1\"},\"build\":\"therapy-shell-v82\"},\"account_id\":\"acct_\\u00e9\"}",
+   "code": "field",
+   "field": "account_id"
+  },
+  {
+   "name": "begin_account_id_129",
+   "input": "{\"type\":\"turn_begin\",\"turn_id\":\"6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b\",\"session_id\":\"0123456789abcdef0123456789abcdef\",\"slot\":0,\"rate\":16000,\"live\":true,\"capture\":{\"kind\":\"mstp\",\"settings\":{\"echoCancellation\":true,\"noiseSuppression\":true,\"autoGainControl\":null,\"sampleRate\":48000,\"channelCount\":1},\"browser\":{\"family\":\"chrome-android\",\"version\":\"131.0.6778.135\"},\"resampler\":{\"id\":\"capture-v61-sinc16\",\"version\":\"1\"},\"build\":\"therapy-shell-v82\"},\"account_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+   "code": "field",
+   "field": "account_id"
+  },
+  {
+   "name": "begin_account_id_number",
+   "input": "{\"type\":\"turn_begin\",\"turn_id\":\"6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b\",\"session_id\":\"0123456789abcdef0123456789abcdef\",\"slot\":0,\"rate\":16000,\"live\":true,\"capture\":{\"kind\":\"mstp\",\"settings\":{\"echoCancellation\":true,\"noiseSuppression\":true,\"autoGainControl\":null,\"sampleRate\":48000,\"channelCount\":1},\"browser\":{\"family\":\"chrome-android\",\"version\":\"131.0.6778.135\"},\"resampler\":{\"id\":\"capture-v61-sinc16\",\"version\":\"1\"},\"build\":\"therapy-shell-v82\"},\"account_id\":7}",
+   "code": "field",
+   "field": "account_id"
+  },
+  {
+   "name": "begin_owner_generation_empty",
+   "input": "{\"type\":\"turn_begin\",\"turn_id\":\"6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b\",\"session_id\":\"0123456789abcdef0123456789abcdef\",\"slot\":0,\"rate\":16000,\"live\":true,\"capture\":{\"kind\":\"mstp\",\"settings\":{\"echoCancellation\":true,\"noiseSuppression\":true,\"autoGainControl\":null,\"sampleRate\":48000,\"channelCount\":1},\"browser\":{\"family\":\"chrome-android\",\"version\":\"131.0.6778.135\"},\"resampler\":{\"id\":\"capture-v61-sinc16\",\"version\":\"1\"},\"build\":\"therapy-shell-v82\"},\"owner_generation\":\"\"}",
+   "code": "field",
+   "field": "owner_generation"
+  },
+  {
+   "name": "begin_owner_generation_129",
+   "input": "{\"type\":\"turn_begin\",\"turn_id\":\"6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b\",\"session_id\":\"0123456789abcdef0123456789abcdef\",\"slot\":0,\"rate\":16000,\"live\":true,\"capture\":{\"kind\":\"mstp\",\"settings\":{\"echoCancellation\":true,\"noiseSuppression\":true,\"autoGainControl\":null,\"sampleRate\":48000,\"channelCount\":1},\"browser\":{\"family\":\"chrome-android\",\"version\":\"131.0.6778.135\"},\"resampler\":{\"id\":\"capture-v61-sinc16\",\"version\":\"1\"},\"build\":\"therapy-shell-v82\"},\"owner_generation\":\"ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}",
+   "code": "field",
+   "field": "owner_generation"
+  },
+  {
+   "name": "begin_owner_generation_null",
+   "input": "{\"type\":\"turn_begin\",\"turn_id\":\"6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b\",\"session_id\":\"0123456789abcdef0123456789abcdef\",\"slot\":0,\"rate\":16000,\"live\":true,\"capture\":{\"kind\":\"mstp\",\"settings\":{\"echoCancellation\":true,\"noiseSuppression\":true,\"autoGainControl\":null,\"sampleRate\":48000,\"channelCount\":1},\"browser\":{\"family\":\"chrome-android\",\"version\":\"131.0.6778.135\"},\"resampler\":{\"id\":\"capture-v61-sinc16\",\"version\":\"1\"},\"build\":\"therapy-shell-v82\"},\"owner_generation\":null}",
+   "code": "field",
+   "field": "owner_generation"
+  },
+  {
+   "name": "begin_existing_string",
+   "input": "{\"type\":\"turn_begin\",\"turn_id\":\"6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b\",\"session_id\":\"0123456789abcdef0123456789abcdef\",\"slot\":0,\"rate\":16000,\"live\":true,\"capture\":{\"kind\":\"mstp\",\"settings\":{\"echoCancellation\":true,\"noiseSuppression\":true,\"autoGainControl\":null,\"sampleRate\":48000,\"channelCount\":1},\"browser\":{\"family\":\"chrome-android\",\"version\":\"131.0.6778.135\"},\"resampler\":{\"id\":\"capture-v61-sinc16\",\"version\":\"1\"},\"build\":\"therapy-shell-v82\"},\"existing\":\"true\"}",
+   "code": "field",
+   "field": "existing"
+  },
+  {
+   "name": "begin_existing_number",
+   "input": "{\"type\":\"turn_begin\",\"turn_id\":\"6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b\",\"session_id\":\"0123456789abcdef0123456789abcdef\",\"slot\":0,\"rate\":16000,\"live\":true,\"capture\":{\"kind\":\"mstp\",\"settings\":{\"echoCancellation\":true,\"noiseSuppression\":true,\"autoGainControl\":null,\"sampleRate\":48000,\"channelCount\":1},\"browser\":{\"family\":\"chrome-android\",\"version\":\"131.0.6778.135\"},\"resampler\":{\"id\":\"capture-v61-sinc16\",\"version\":\"1\"},\"build\":\"therapy-shell-v82\"},\"existing\":1}",
+   "code": "field",
+   "field": "existing"
   },
   {
    "name": "end_before_first",
