@@ -6462,11 +6462,15 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                 before_request=_BoundTTSBeforeRequest(attempt, before_request),
                 on_usage=_BoundTTSUsage(attempt, record), require_explicit_callbacks=True,
             )) as chunks:
-                async for pcm in chunks:
-                    accepted = True
-                    if account is not None:
-                        await asyncio.to_thread(_check_tts)
-                    yield pcm
+                try:
+                    async for pcm in chunks:
+                        accepted = True
+                        if account is not None:
+                            await asyncio.to_thread(_check_tts)
+                        yield pcm
+                except InferenceRouteUnavailable:
+                    await provider.retire_shared_transport()
+                    raise
 
         async def alternate(current: TTSRoute | None) -> TTSRoute | None:
             if account is None or current is None or not current.credential_pool:

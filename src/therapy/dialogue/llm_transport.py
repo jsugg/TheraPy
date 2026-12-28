@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import json
 import math
+import secrets
 import weakref
 from collections import OrderedDict
 from collections.abc import (
@@ -26,6 +28,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from http.cookiejar import CookieJar
 from typing import TYPE_CHECKING, cast
 
 import httpcore
@@ -36,6 +39,7 @@ if TYPE_CHECKING:
 
 from therapy.extensions import (
     InferencePurpose,
+    InferenceRouteUnavailable,
     LLMRoute,
     LLMUsageReport,
     ProviderQuotaOrAuthError,
@@ -80,17 +84,34 @@ def llm_request_scope(
         _request_scope.reset(token)
 
 
+type _ClientKey = tuple[str, tuple[str, str, int | None], str, str]
+
+
 @dataclass(slots=True)
 class _Client:
+    key: _ClientKey
     http: httpx.AsyncClient
     uses: int = 0
     retired: bool = False
 
+    def retire_on_denial(self, error: InferenceRouteUnavailable | ProviderQuotaOrAuthError) -> None:
+        if isinstance(error, ProviderQuotaOrAuthError) and error.status not in (401, 403):
+            return
+        if _clients.get(self.key) is self:
+            del _clients[self.key]
+        self.retired = True
 
-type _ClientKey = tuple[str, tuple[str, str, int | None], str, str]
+    async def report_denial(
+        self, ref: str | None, generation: str, denial: ProviderQuotaOrAuthError,
+    ) -> None:
+        self.retire_on_denial(denial)
+        await asyncio.to_thread(report_provider_status, "llm", ref, generation, denial)
+
+
 _clients: OrderedDict[_ClientKey, _Client] = OrderedDict()
 _client_loop: asyncio.AbstractEventLoop | None = None
 _MAX_CLIENTS = 16
+_POOL_SECRET = secrets.token_bytes(32)
 _STREAM_CLOSE_GRACE_S = 0.5
 _CANCEL_SETTLE_GRACE_S = 0.005
 _SHIELDED_CLOSE_TASKS: weakref.WeakSet[asyncio.Task[object]] = weakref.WeakSet()
@@ -410,6 +431,16 @@ async def _shielded_stream(
         yield response
 
 
+class _NullCookieJar(CookieJar):
+    """Discard response Set-Cookie headers so pooled clients stay stateless across accounts."""
+
+    def extract_cookies(self, response: object, request: object) -> None:
+        return None
+
+    def add_cookie_header(self, request: object) -> None:
+        return None
+
+
 async def trace_reply_request(request: httpx.Request) -> None:
     record = active_reply_timing.get()
     if record is None:
@@ -441,43 +472,48 @@ def _new_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(
         timeout=60,
         transport=_LLMHTTPTransport(),
+        cookies=_NullCookieJar(),
         trust_env=False,
         follow_redirects=False,
         event_hooks={"request": [trace_reply_request]},
     )
 
 
+def pool_key_hmac(raw_secret: str) -> str:
+    return hmac.digest(_POOL_SECRET, raw_secret.encode(), "sha256").hex()[:24] if raw_secret else ""
+
+
+def _client_key(
+    route: LLMRoute | None, endpoint: str, headers: dict[str, str] | None,
+    ref: str | None, ollama_compat: bool,
+) -> _ClientKey:
+    provider = route.provider if route else _completion_provider(httpx.URL(endpoint), ollama=ollama_compat)
+    fingerprint = route.credential_generation if route else ""
+    if not fingerprint:
+        secret = route.api_key if route else None
+        if not secret and headers:
+            auth = httpx.Headers(headers)
+            secret = auth.get("x-api-key") or auth.get("authorization")
+        fingerprint = pool_key_hmac(secret or "")
+    return provider, origin(endpoint), ref or "", fingerprint
+
+
 @asynccontextmanager
 async def _http_client(
-    route: LLMRoute | None,
-    endpoint: str,
+    key: _ClientKey,
     *,
     close_deadline: list[float | None] | None = None,
-) -> AsyncGenerator[httpx.AsyncClient]:
+) -> AsyncGenerator[_Client]:
     global _client_loop
     loop = asyncio.get_running_loop()
-    if route is None or not (route.credential_ref and route.credential_generation):
-        http = _new_client()
-        await http.__aenter__()
-        try:
-            yield http
-        except BaseException as exc:
-            await _close_http_client(
-                http, http.__aexit__(type(exc), exc, exc.__traceback__), close_deadline=close_deadline
-            )
-            raise
-        else:
-            await _close_http_client(
-                http, http.__aexit__(None, None, None), close_deadline=close_deadline
-            )
-        return
-    if _client_loop is None:
+    if _client_loop is None or _client_loop.is_closed():
+        _clients.clear()
         _client_loop = loop
     if _client_loop is not loop:
         http = _new_client()
         await http.__aenter__()
         try:
-            yield http
+            yield _Client(key, http)
         except BaseException as exc:
             await _close_http_client(
                 http, http.__aexit__(type(exc), exc, exc.__traceback__), close_deadline=close_deadline
@@ -488,10 +524,9 @@ async def _http_client(
                 http, http.__aexit__(None, None, None), close_deadline=close_deadline
             )
         return
-    key = (route.provider, origin(endpoint), route.credential_ref, route.credential_generation)
     client = _clients.get(key)
     if client is None:
-        client = _clients[key] = _Client(_new_client())
+        client = _clients[key] = _Client(key, _new_client())
     else:
         _clients.move_to_end(key)
     client.uses += 1
@@ -501,7 +536,10 @@ async def _http_client(
             evicted.retired = True
             if not evicted.uses:
                 await _close_http_client(evicted.http, evicted.http.aclose())
-        yield client.http
+        yield client
+    except (InferenceRouteUnavailable, ProviderQuotaOrAuthError) as exc:
+        client.retire_on_denial(exc)
+        raise
     finally:
         client.uses -= 1
         if client.retired and not client.uses:
@@ -769,7 +807,9 @@ async def post_completion(
             if scope.before_send is not None:
                 await asyncio.to_thread(scope.before_send)
 
-    async with _http_client(route, endpoint) as http:
+    key = _client_key(route, endpoint, headers, ref, ollama_compat)
+    async with _http_client(key) as client:
+        http = client.http
         for attempt in range(2):
             await before_send()
             response = await _post_with_stale_retry(
@@ -806,7 +846,7 @@ async def post_completion(
             ):
                 await asyncio.sleep(delay)
                 continue
-            await asyncio.to_thread(report_provider_status, "llm", ref, generation, denial)
+            await client.report_denial(ref, generation, denial)
             raise denial
     raise AssertionError("Completion attempt did not settle")
 
@@ -878,7 +918,9 @@ async def open_completion_stream(
 
     request_payload = dict(payload)
     close_deadline: list[float | None] = [None]
-    async with _http_client(route, endpoint, close_deadline=close_deadline) as http:
+    key = _client_key(route, endpoint, headers, ref, ollama_compat)
+    async with _http_client(key, close_deadline=close_deadline) as client:
+        http = client.http
         for attempt in range(2):
             close_deadline[0] = None
             await before_send()
@@ -912,9 +954,7 @@ async def open_completion_stream(
                             await retry_response.aread()
                         retry_denial = denial_from_response(retry_response)
                         if retry_denial is not None:
-                            await asyncio.to_thread(
-                                report_provider_status, "llm", ref, generation, retry_denial
-                            )
+                            await client.report_denial(ref, generation, retry_denial)
                             raise retry_denial
                         retry_response.raise_for_status()
                         yield retry_response
@@ -940,9 +980,7 @@ async def open_completion_stream(
                 ):
                     retry_delay = delay
                 else:
-                    await asyncio.to_thread(
-                        report_provider_status, "llm", ref, generation, denial
-                    )
+                    await client.report_denial(ref, generation, denial)
                     raise denial
             await asyncio.sleep(retry_delay)
     raise AssertionError("Streaming completion attempt did not settle")
