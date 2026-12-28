@@ -4983,8 +4983,9 @@ def update_proactivity(
 
 @app.get("/api/proactivity/jobs")
 def proactivity_jobs() -> dict[str, object]:
-    """Return the observable persistent outreach ledger."""
-    return {"jobs": proactivity_service().jobs()}
+    """Return the observable persistent outreach ledger and next scheduled window."""
+    service = proactivity_service()
+    return {"jobs": service.jobs(), "upcoming": service.next_scheduled()}
 
 
 @app.post("/api/proactivity/jobs/{job_id}/suppress")

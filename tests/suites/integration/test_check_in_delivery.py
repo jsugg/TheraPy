@@ -330,14 +330,8 @@ def test_the_push_option_has_no_say_in_check_ins(
     for day in range(3):
         service.tick(now=DUE + timedelta(days=day))
 
-    if topic is None:
-        # Without a topic, check-in delivers the waiting reflection once and suppresses empty days.
-        assert push.devices() == ["phone", "laptop"]
-        check_in_jobs = [j for j in service.jobs() if j["channel"] == "check_in"]
-        assert [j["reach"] for j in check_in_jobs] == ["sent", None, None]
-    else:
-        assert push.devices() == ["phone", "laptop"] * 3
-        assert [j["reach"] for j in service.jobs() if j["channel"] == "check_in"] == ["sent"] * 3
+    assert push.devices() == ["phone", "laptop"] * 3
+    assert [j["reach"] for j in service.jobs() if j["channel"] == "check_in"] == ["sent"] * 3
 
 
 def test_the_push_option_still_decides_about_its_own_messages(
@@ -891,8 +885,8 @@ def test_old_rows_are_neither_sent_nor_called_sent(
     updated.tick(now=DUE - timedelta(hours=6))
 
     assert push.attempts == 0, "an old check-in went out after the update"
-    # Old seen rows show 'seen' (never 'sent' or 'opened'); unseen rows stay 'app_only'.
-    assert {job["reach"] for job in updated.jobs()} <= {"app_only", "seen"}
+    # Legacy bulk-marked in_app_messages.seen_at rows stay 'app_only' (never claimed 'seen' or 'opened').
+    assert {job["reach"] for job in updated.jobs()} == {"app_only"}
     assert len(updated.in_app_messages()) == 1
     exported = updated.export_all()
     assert len(cast(list[object], exported["in_app_messages"])) == 12
@@ -922,13 +916,11 @@ def test_a_topic_that_only_names_the_feature_is_left_out(
     service.tick(now=DUE)
 
     assert service.jobs()[0]["about"] == about
+    message = service.in_app_messages()[0]
+    assert message["about"] == about
+    assert service.jobs()[0]["state"] == "delivered"
     if about is None:
-        # Feature-name or empty topics without waiting reflections are suppressed, never boilerplate.
-        assert service.jobs()[0]["state"] == "suppressed"
-        assert service.in_app_messages() == []
-    else:
-        message = service.in_app_messages()[0]
-        assert message["about"] == about
+        assert service.jobs()[0]["message"] is None
 
 
 def test_a_greeting_and_a_digest_without_a_device_are_not_called_sent(
@@ -983,7 +975,7 @@ def test_the_api_tells_waiting_from_seen(
     assert client.post("/api/proactivity/in-app/unknown/seen").status_code == 404
 
 
-def test_seeing_a_notified_check_in_in_app_marks_seen_not_opened_and_exposes_message(
+def test_seeing_a_notified_check_in_in_app_marks_seen_not_opened_and_exposes_topic(
     service: ProactivityService, push: _PushService
 ) -> None:
     """Viewing a check-in card in the app never falsely labels a pushed check-in as Opened."""
@@ -994,7 +986,8 @@ def test_seeing_a_notified_check_in_in_app_marks_seen_not_opened_and_exposes_mes
     job = service.jobs()[0]
     assert job["reach"] == "sent"
     assert job["opened_at"] is None
-    assert TOPIC in str(job["message"])
+    assert job["about"] == TOPIC
+    assert job["message"] is None, "redundant boilerplate for explicit topic should stay hidden"
 
     msg_id = str(service.in_app_messages()[0]["id"])
     assert service.mark_seen(msg_id)
@@ -1002,7 +995,7 @@ def test_seeing_a_notified_check_in_in_app_marks_seen_not_opened_and_exposes_mes
     assert after_seen["opened_at"] is None, "mark_seen falsely stamped opened_at"
     assert after_seen["seen_at"] is not None
     assert after_seen["reach"] == "seen"
-    assert TOPIC in str(after_seen["message"])
+    assert after_seen["about"] == TOPIC
 
     opened = service.mark_opened(job["id"])
     assert opened is not None
@@ -1010,28 +1003,98 @@ def test_seeing_a_notified_check_in_in_app_marks_seen_not_opened_and_exposes_mes
     assert opened["reach"] == "opened"
 
 
-def test_daily_check_in_without_topic_suppresses_when_empty_and_delivers_waiting_reflection(
+def test_daily_check_in_without_topic_grounds_in_recent_session_and_rotates(
     service: ProactivityService, push: _PushService
 ) -> None:
-    """Without an explicit topic, check_in fires only when a reflection is waiting, never boilerplate."""
+    """Enabled topicless daily check-ins ground in recent sessions, respect boundaries, and rotate."""
+    from therapy.memory.store import MemoryStore
+
+    store = MemoryStore(service.data_dir)
+    s_blocked = store.create_session(persona="nico")
+    store.end_session(s_blocked, summary="Discussed workplace conflict.")
+    store.set_title(s_blocked, "Conflito no trabalho")
+    s_older = store.create_session(persona="nico")
+    store.end_session(s_older, summary="Talked about heat and tomorrow's presentation.")
+    store.set_title(s_older, "Calor e apresentação de amanhã")
+    s_latest = store.create_session(persona="nico")
+    store.end_session(s_latest, summary="Missed going out for a run and doing sports.")
+    store.set_title(s_latest, "Saudade de voltar ao esporte")
+    s_deleted = store.create_session(persona="nico")
+    store.end_session(s_deleted, summary="Deleted conversation.")
+    store.set_title(s_deleted, "Conversa apagada")
+    store.delete_session(s_deleted)
+    s_greeting = store.create_session(persona="nico")
+    store.set_title(s_greeting, "Hola, Nico. ¿Cómo estás?")
+
+    service.model.add_boundary("never_initiate", "trabalho")
     _configure(service, topic=None)
     _allow(service)
 
     service.tick(now=DUE)
-    assert push.attempts == 0
-    assert service.in_app_messages() == []
-    assert service.jobs()[0]["state"] == "suppressed"
-    assert service.jobs()[0]["result"] == {"reason": "nothing_due"}
-    assert service.jobs()[0]["reach"] is None
+    assert len(push.accepted) == 1
+    assert "esporte" not in push.accepted[0][1]
+    job1 = service.jobs()[-1]
+    assert job1["state"] == "delivered"
+    assert job1["reach"] == "sent"
+    assert job1["about"] is None
+    assert job1["message"] == "Saudade de voltar ao esporte"
+    waiting1 = service.in_app_messages()
+    assert len(waiting1) == 1
+    assert waiting1[0]["context"] == "Saudade de voltar ao esporte"
 
-    # A generic feature name ('Check-in') counts as no explicit topic too.
-    _configure(service, topic="Check-in")
+    # Next day rotates to the next eligible summarized session (never blocked/deleted/greeting-only).
     service.tick(now=DUE + timedelta(days=1))
-    assert push.attempts == 0
-    assert service.in_app_messages() == []
-    assert service.jobs()[-1]["state"] == "suppressed"
+    assert len(push.accepted) == 2
+    job2 = service.jobs()[-1]
+    assert job2["state"] == "delivered"
+    assert job2["message"] == "Calor e apresentação de amanhã"
+    assert "trabalho" not in str(job2["message"]).lower()
+    assert "apagada" not in str(job2["message"]).lower()
 
-    # Once a reflection is waiting, check_in delivers it with insight_id and sends push.
+
+def test_daily_check_in_without_topic_prefers_reflection_then_memory_then_warm_fallback(
+    service: ProactivityService, push: _PushService
+) -> None:
+    """Priority order: waiting reflection -> eligible memory node -> warm fallback (never silent skip)."""
+    _configure(service, topic=None)
+    _allow(service)
+
+    # 1. Empty memory & sessions: still fires on schedule with no English boilerplate snippet.
+    service.tick(now=DUE)
+    assert len(push.accepted) == 1
+    empty_job = service.jobs()[-1]
+    assert empty_job["state"] == "delivered"
+    assert empty_job["reach"] == "sent"
+    assert empty_job["message"] is None
+    waiting_empty = service.in_app_messages()
+    assert len(waiting_empty) == 1
+    assert waiting_empty[0]["context"] is None
+
+    # 2. Eligible memory node (with blocked node skipped) grounds the check-in cleanly.
+    service.model.add_boundary("never_initiate", "finances")
+    service.model.upsert_node(
+        "goal",
+        "The user worries about personal finances.",
+        session_id="s-fin",
+        evidence_key="e-fin",
+    )
+    service.model.upsert_node(
+        "goal",
+        "The user wants to get back into exercising, especially running.",
+        session_id="s-run",
+        evidence_key="e-run",
+    )
+    service.tick(now=DUE + timedelta(days=1))
+    assert len(push.accepted) == 2
+    assert "running" not in push.accepted[1][1]
+    mem_job = service.jobs()[-1]
+    assert mem_job["state"] == "delivered"
+    assert mem_job["message"] is not None
+    assert "running" in str(mem_job["message"]).lower()
+    assert not str(mem_job["message"]).lower().startswith("the user ")
+    assert "finances" not in str(mem_job["message"]).lower()
+
+    # 3. Once a reflection is waiting, check_in prioritizes it with insight_id and delivers once-only.
     claim = None
     for idx in range(3):
         claim = service.model.upsert_node(
@@ -1043,15 +1106,126 @@ def test_daily_check_in_without_topic_suppresses_when_empty_and_delivers_waiting
     assert claim is not None
     assert service.model.propose(claim)
 
-    _configure(service, topic=None)
     service.tick(now=DUE + timedelta(days=2))
-    assert len(push.accepted) == 1
-    assert "guitar" not in push.accepted[0][1]
+    assert len(push.accepted) == 3
+    assert "guitar" not in push.accepted[2][1]
     waiting = service.in_app_messages()
-    assert len(waiting) == 1
-    assert waiting[0]["insight_id"] is not None
-    delivered = service.jobs()[-1]
-    assert delivered["state"] == "delivered"
-    assert delivered["reach"] == "sent"
-    assert delivered["message"] is not None
-    assert "guitar" in str(delivered["message"])
+    assert any(m.get("insight_id") is not None for m in waiting)
+    ref_job = service.jobs()[-1]
+    assert ref_job["state"] == "delivered"
+    assert "guitar" in str(ref_job["message"]).lower()
+
+
+def test_legacy_history_housekeeping_repairs_false_opened_and_hides_boilerplate(
+    tmp_path: Path, push: _PushService
+) -> None:
+    """Startup housekeeping repairs pre-fix opened_at==seen_at rows while preserving genuine opens."""
+    service = ProactivityService(tmp_path, push_sender=push)
+    _configure(service, topic=None)
+    delivered_ts = "2026-12-27T11:30:05.515631+00:00"
+    false_open_ts = "2026-12-27T17:45:38.420220+00:00"
+    real_open_ts = "2026-12-26T12:00:00.000000+00:00"
+    later_seen_ts = "2026-12-26T16:17:18.054175+00:00"
+    push_result = json.dumps({"push_subscriptions": 1, "devices": ["d1"], "in_app": 1})
+
+    with sqlite3.connect(service.db_path) as db:
+        # 1. Pre-fix bug: mark_seen stamped identical opened_at == seen_at + boilerplate text.
+        db.execute(
+            "INSERT INTO proactivity_jobs (id, channel, due_at, idempotency_key, topic, "
+            "payload_json, state, attempt_count, result_json, created_at, updated_at, delivered_at, opened_at) "
+            "VALUES ('job-false', 'check_in', ?, 'k-false', NULL, '{}', 'delivered', 1, ?, ?, ?, ?, ?)",
+            (delivered_ts, push_result, delivered_ts, false_open_ts, delivered_ts, false_open_ts),
+        )
+        db.execute(
+            "INSERT INTO in_app_messages (id, job_id, channel, message, state, created_at, seen_at) "
+            "VALUES ('msg-false', 'job-false', 'check_in', "
+            "'A gentle check-in is here whenever it would be useful.', 'seen', ?, ?)",
+            (delivered_ts, false_open_ts),
+        )
+        # 2. Genuine push open (opened_at != seen_at).
+        db.execute(
+            "INSERT INTO proactivity_jobs (id, channel, due_at, idempotency_key, topic, "
+            "payload_json, state, attempt_count, result_json, created_at, updated_at, delivered_at, opened_at) "
+            "VALUES ('job-real', 'check_in', ?, 'k-real', 'Sleep', '{}', 'delivered', 1, ?, ?, ?, ?, ?)",
+            (delivered_ts, push_result, delivered_ts, real_open_ts, delivered_ts, real_open_ts),
+        )
+        db.execute(
+            "INSERT INTO in_app_messages (id, job_id, channel, message, state, created_at, seen_at) "
+            "VALUES ('msg-real', 'job-real', 'check_in', "
+            "'A gentle check-in about Sleep is here whenever useful.', 'seen', ?, ?)",
+            (delivered_ts, later_seen_ts),
+        )
+        # 3. Genuine push open with no seen_at.
+        db.execute(
+            "INSERT INTO proactivity_jobs (id, channel, due_at, idempotency_key, topic, "
+            "payload_json, state, attempt_count, result_json, created_at, updated_at, delivered_at, opened_at) "
+            "VALUES ('job-push-only', 'check_in', ?, 'k-push', 'Sleep', '{}', 'delivered', 1, ?, ?, ?, ?, ?)",
+            (delivered_ts, push_result, delivered_ts, real_open_ts, delivered_ts, real_open_ts),
+        )
+
+    restarted = ProactivityService(tmp_path, push_sender=push)
+    by_id = {job["id"]: job for job in restarted.jobs()}
+
+    assert by_id["job-false"]["opened_at"] is None
+    assert by_id["job-false"]["seen_at"] is None
+    assert by_id["job-false"]["reach"] == "sent"
+    assert by_id["job-false"]["message"] is None
+
+    assert by_id["job-real"]["opened_at"] == real_open_ts
+    assert by_id["job-real"]["reach"] == "opened"
+    assert by_id["job-real"]["about"] == "Sleep"
+    assert by_id["job-real"]["message"] is None
+
+    assert by_id["job-push-only"]["opened_at"] == real_open_ts
+    assert by_id["job-push-only"]["reach"] == "opened"
+
+    # Idempotent on subsequent restarts.
+    assert restarted.repair_legacy_outreach_history() == 0
+
+
+def test_next_scheduled_reports_upcoming_window_for_enabled_channels(
+    client: HttpTestClient, data_dir: Path
+) -> None:
+    """GET /api/proactivity/jobs returns the next scheduled window even with no pending row."""
+    service = ProactivityService(data_dir)
+    assert service.next_scheduled(now=DUE) is None
+    initial = cast(dict[str, object], client.get("/api/proactivity/jobs").json())
+    assert initial["upcoming"] is None
+
+    # Enable push at 08:00 and check_in at 08:30 in America/Sao_Paulo.
+    _configure(service, "push", enabled=True, topic=None, at="08:00", timezone="America/Sao_Paulo")
+    _configure(service, "check_in", enabled=True, topic=None, at="08:30", timezone="America/Sao_Paulo")
+    _configure(service, "digest", enabled=True, topic=None, at="10:00", timezone="America/Sao_Paulo")
+
+    now_brt = datetime(2026, 12, 28, 13, 14, tzinfo=UTC)  # 10:14 AM BRT
+    upcoming = service.next_scheduled(now=now_brt)
+    assert upcoming is not None
+    # With 0 waiting reflections, guaranteed check_in (08:30 BRT = 11:30 UTC next day) is preferred over content-gated push.
+    assert upcoming["channel"] == "check_in"
+    assert datetime.fromisoformat(str(upcoming["due_at"])) == datetime(
+        2026, 12, 29, 11, 30, tzinfo=UTC
+    )
+    assert upcoming["scheduled"] is True
+
+    # API exposes the additive upcoming object.
+    api_body = cast(dict[str, object], client.get("/api/proactivity/jobs").json())
+    assert api_body["upcoming"] is not None
+    api_upcoming = cast(dict[str, object], api_body["upcoming"])
+    assert api_upcoming["channel"] == "check_in"
+
+    # Respect quiet hours: schedule inside quiet hours shifts to quiet_end.
+    _configure(
+        service,
+        "check_in",
+        enabled=True,
+        topic="Morning walks",
+        at="07:00",
+        quiet=("22:00", "08:00"),
+        timezone="UTC",
+    )
+    shifted = service.next_scheduled(now=datetime(2026, 7, 15, 12, 0, tzinfo=UTC))
+    assert shifted is not None
+    assert datetime.fromisoformat(str(shifted["due_at"])) == datetime(
+        2026, 7, 16, 8, 0, tzinfo=UTC
+    )
+    assert shifted["about"] == "Morning walks"

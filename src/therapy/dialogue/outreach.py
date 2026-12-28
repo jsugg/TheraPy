@@ -229,9 +229,84 @@ def _matches(topic: str, boundaries: list[str]) -> bool:
     )
 
 
+_LEGACY_CHECK_IN_BOILERPLATE = "A gentle check-in is here whenever it would be useful."
+_LEGACY_CHECK_IN_ABOUT_RE = re.compile(
+    r"^A gentle check-in about .+ is here whenever useful\.$"
+)
+_THIRD_PERSON_LEAD_RE = re.compile(
+    r"^(?:the\s+user|user)(?:'s)?\s+"
+    r"(?:wants\s+to\s+|needs\s+to\s+|misses\s+and\s+wants\s+|misses\s+|enjoys\s+|"
+    r"craves\s+|is\s+suffering\s+from\s+|is\s+|feels\s+|finds\s+|worries\s+about\s+|"
+    r"struggles\s+with\s+)?",
+    re.IGNORECASE,
+)
+
+
 def _about(topic: str | None) -> str | None:
     named = (topic or "").strip()
     return None if named.strip(" .:!").casefold() in _FEATURE_NAMES else named or None
+
+
+def _clip_phrase(text: str, *, limit: int = 140) -> str:
+    collapsed = " ".join(text.split()).strip()
+    if len(collapsed) <= limit:
+        return collapsed
+    return collapsed[: limit - 1].rstrip(" ,;:-") + "…"
+
+
+def _format_memory_phrase(statement: str) -> str | None:
+    """Turn a canonical third-person memory node statement into a clean check-in phrase."""
+    cleaned = " ".join(statement.split()).strip()
+    if not cleaned:
+        return None
+    stripped = _THIRD_PERSON_LEAD_RE.sub("", cleaned).strip()
+    candidate = stripped if len(stripped) >= 8 else cleaned
+    candidate = candidate.rstrip(".")
+    if not candidate:
+        return None
+    return _clip_phrase(candidate[0].upper() + candidate[1:])
+
+
+def _extract_grounding(raw_payload: object) -> str | None:
+    """Read a non-empty `grounding` string from a JSON string or decoded dict."""
+    loaded: object = raw_payload
+    if isinstance(raw_payload, str):
+        if not raw_payload.strip():
+            return None
+        try:
+            loaded = cast(object, json.loads(raw_payload))
+        except json.JSONDecodeError:
+            return None
+    if not isinstance(loaded, dict):
+        return None
+    val = cast(dict[object, object], loaded).get("grounding")
+    if isinstance(val, str):
+        stripped = val.strip()
+        if stripped:
+            return stripped
+    return None
+
+
+def _clean_job_message(
+    raw: object,
+    *,
+    about: str | None = None,
+    grounding: object = None,
+) -> str | None:
+    """Return a concise non-boilerplate 1-line phrase for 'What's been sent', or None."""
+    if isinstance(grounding, str) and grounding.strip():
+        return _clip_phrase(grounding)
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or text == _LEGACY_CHECK_IN_BOILERPLATE:
+        return None
+    if about and _LEGACY_CHECK_IN_ABOUT_RE.match(text):
+        return None
+    first_line = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    if not first_line or first_line == _LEGACY_CHECK_IN_BOILERPLATE:
+        return None
+    return _clip_phrase(first_line, limit=160)
 
 
 def _notified(result: object) -> bool:
@@ -251,12 +326,20 @@ def _outcome(result: Mapping[str, object]) -> str:
     )
 
 
+def _in_app_seen_at(result: object) -> str | None:
+    if not isinstance(result, dict):
+        return None
+    val = cast(dict[object, object], result).get("in_app_seen_at")
+    return val.strip() if isinstance(val, str) and val.strip() else None
+
+
 def _reach(job: OutreachJob) -> Literal["opened", "sent", "seen", "app_only"] | None:
+    result = job["result"]
     if job["opened_at"]:
-        return "opened" if _notified(job["result"]) else "seen"
-    if job.get("seen_at"):
+        return "opened" if _notified(result) else "seen"
+    if _in_app_seen_at(result):
         return "seen"
-    if _notified(job["result"]):
+    if _notified(result):
         return "sent"
     kept = job["state"] == "delivered" or (
         job["state"] == "failed" and job["channel"] != PUSH
@@ -581,6 +664,7 @@ class ProactivityService:
         self.push_sender = push_sender or WebPushSender(self.vapid)
         if not standby:
             self.recover_interrupted_jobs()
+            self.repair_legacy_outreach_history()
 
     @property
     def delivery_enabled(self) -> bool:
@@ -606,6 +690,32 @@ class ProactivityService:
                 )
         return int(cursor.rowcount)
 
+    def repair_legacy_outreach_history(self) -> int:
+        """Clear `opened_at` on historical rows falsely stamped by old `mark_seen()`.
+
+        Pre-fix `mark_seen()` wrote the exact same microsecond timestamp into both
+        `in_app_messages.seen_at` and `proactivity_jobs.opened_at` in one SQLite
+        transaction. Genuine notification taps call `mark_opened()` independently,
+        so rows with `opened_at != seen_at` or `seen_at IS NULL` stay untouched.
+        """
+        with self._connect() as connection:
+            with connection:
+                cursor = connection.execute(
+                    """
+                    UPDATE proactivity_jobs
+                    SET opened_at = NULL
+                    WHERE opened_at IS NOT NULL
+                      AND EXISTS (
+                          SELECT 1
+                          FROM in_app_messages m
+                          WHERE m.job_id = proactivity_jobs.id
+                            AND m.seen_at IS NOT NULL
+                            AND m.seen_at = proactivity_jobs.opened_at
+                      )
+                    """
+                )
+        return int(cursor.rowcount)
+
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
         connection = sqlite3.connect(confined_sqlite_path(self.db_path), timeout=sqlite_timeout(30.0))
@@ -625,13 +735,18 @@ class ProactivityService:
     @staticmethod
     def _job(row: sqlite3.Row) -> OutreachJob:
         item = dict(row)
-        item["payload"] = json.loads(str(item.pop("payload_json")))
+        payload = json.loads(str(item.pop("payload_json")))
+        item["payload"] = payload
         result = item.pop("result_json")
-        item["result"] = json.loads(str(result)) if result else None
-        item.setdefault("seen_at", None)
-        item.setdefault("message", None)
+        decoded_result = json.loads(str(result)) if result else None
+        item["result"] = decoded_result
+        item["seen_at"] = _in_app_seen_at(decoded_result)
+        raw_message = item.get("message")
         job = cast(OutreachJob, item)
         job["about"] = _about(job["topic"])
+        job["message"] = _clean_job_message(
+            raw_message, about=job["about"], grounding=_extract_grounding(payload)
+        )
         job["reach"] = _reach(job)
         return job
 
@@ -1083,6 +1198,101 @@ class ProactivityService:
         with self._connect() as connection:
             rows = connection.execute(query, params).fetchall()
         return [self._job(row) for row in rows]
+
+    @staticmethod
+    def _next_scheduled_due(settings: ChannelSettings, now: datetime) -> datetime:
+        """Return the earliest future scheduled delivery instant strictly after `now`."""
+        zone = _timezone(settings["timezone"])
+        local_now = now.astimezone(zone)
+        clock = _parse_clock(settings["schedule_time"])
+        if settings["frequency"] == "daily":
+            local_due = datetime.combine(local_now.date(), clock, tzinfo=zone)
+            if local_due.astimezone(UTC) <= now:
+                local_due += timedelta(days=1)
+        else:
+            days_until = (settings["schedule_day"] - local_now.weekday()) % 7
+            due_date = local_now.date() + timedelta(days=days_until)
+            local_due = datetime.combine(due_date, clock, tzinfo=zone)
+            if local_due.astimezone(UTC) <= now:
+                local_due += timedelta(days=7)
+        candidate = local_due.astimezone(UTC)
+        in_quiet, allowed_at = _quiet(settings, candidate)
+        if in_quiet and allowed_at is not None:
+            return allowed_at
+        return candidate
+
+    def next_scheduled(self, now: datetime | None = None) -> dict[str, object] | None:
+        """Return the next upcoming scheduled outreach window from enabled channel settings.
+
+        Prefers channels guaranteed to deliver (enabled `check_in`, plus enabled
+        `push`/`digest` whenever a waiting reflection exists) over content-gated
+        channels that would suppress with `nothing_due`.
+        """
+        current = (now or _utc_now()).astimezone(UTC)
+        channels = self.settings()
+        with self._connect() as connection:
+            blocked = [
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT value FROM boundaries UNION SELECT topic FROM outreach_topic_suppressions"
+                )
+            ]
+            has_waiting_reflection = (
+                connection.execute(
+                    """
+                    SELECT 1
+                    FROM pending_insights p
+                    LEFT JOIN nodes n ON p.claim_kind = 'node' AND n.id = p.claim_id
+                    LEFT JOIN edges e ON p.claim_kind = 'edge' AND e.id = p.claim_id
+                    WHERE (p.state IN ('queued', 'delivered')
+                           OR (p.state = 'snoozed' AND p.snoozed_until <= :now))
+                      AND ((n.status = 'proposed' AND n.never_initiate = 0)
+                           OR e.status = 'proposed')
+                    LIMIT 1
+                    """,
+                    {"now": _iso(current)},
+                ).fetchone()
+                is not None
+            )
+            guaranteed: list[tuple[datetime, int, dict[str, object]]] = []
+            fallback: list[tuple[datetime, int, dict[str, object]]] = []
+            for settings in channels:
+                channel = settings["channel"]
+                if not settings["enabled"] or channel == GREETING:
+                    continue
+                topic = settings["topic"]
+                if topic and _matches(topic, blocked):
+                    continue
+                due = self._next_scheduled_due(settings, current)
+                if channel == CHECK_IN:
+                    half = _half_period(settings)
+                    existing = connection.execute(
+                        "SELECT 1 FROM proactivity_jobs WHERE channel = ? "
+                        "AND idempotency_key LIKE 'schedule:%' AND due_at BETWEEN ? AND ? LIMIT 1",
+                        (CHECK_IN, _iso(due - half), _iso(due)),
+                    ).fetchone()
+                    if existing is not None:
+                        step = timedelta(days=1 if settings["frequency"] == "daily" else 7)
+                        due = self._next_scheduled_due(settings, due + timedelta(seconds=1))
+                        if due <= current:
+                            due = due + step
+                entry: dict[str, object] = {
+                    "channel": channel,
+                    "due_at": _iso(due),
+                    "topic": topic,
+                    "about": _about(topic),
+                    "scheduled": True,
+                }
+                priority = 0 if channel == CHECK_IN else 1
+                if channel == CHECK_IN or has_waiting_reflection:
+                    guaranteed.append((due, priority, entry))
+                else:
+                    fallback.append((due, priority, entry))
+        pool = guaranteed or fallback
+        if not pool:
+            return None
+        pool.sort(key=lambda item: (item[0], item[1]))
+        return pool[0][2]
 
     def suppress_job(
         self, job_id: str, *, now: datetime | None = None
@@ -1687,6 +1897,145 @@ class ProactivityService:
             ),
         )
 
+    def _grounded_check_in_context(
+        self,
+        connection: sqlite3.Connection,
+        blocked: list[str],
+        now: datetime,
+    ) -> tuple[str, str] | None:
+        """Pick a boundary-safe 1-line phrase from recent sessions or active memory.
+
+        Prefers recent summarized, non-deleted, non-crisis conversation titles
+        (already written in the user's own language), falling back to eligible
+        active memory nodes when no summarized session exists. Rotates away from
+        recently used check-in phrases whenever another eligible candidate exists.
+        """
+        from therapy.knowledge.crisis import active_account_id, recent_crisis_moments
+
+        recent_rows = connection.execute(
+            """
+            SELECT j.payload_json,
+                   (SELECT m.message FROM in_app_messages m
+                    WHERE m.job_id = j.id ORDER BY m.rowid DESC LIMIT 1) AS msg
+            FROM proactivity_jobs j
+            WHERE j.channel = ? AND j.state = 'delivered'
+            ORDER BY j.delivered_at DESC, j.rowid DESC
+            LIMIT 5
+            """,
+            (CHECK_IN,),
+        ).fetchall()
+        recent_phrases: set[str] = set()
+        for r in recent_rows:
+            g = _extract_grounding(r["payload_json"])
+            if g is not None:
+                recent_phrases.add(g.casefold())
+            raw_msg = r["msg"]
+            if isinstance(raw_msg, str) and raw_msg.strip():
+                recent_phrases.add(raw_msg.strip().casefold())
+
+        # Exclude crisis sessions from routine check-in grounding.
+        crisis_sessions: set[str] = set()
+        since_iso = (now - timedelta(days=365)).isoformat()
+        try:
+            for arc in self.model.recent_crisis_arcs(since_iso=since_iso):
+                sid = str(arc.get("session_id") or "")
+                if sid:
+                    crisis_sessions.add(sid)
+        except Exception:
+            pass
+        try:
+            acct = active_account_id(self.data_dir)
+            for moment in recent_crisis_moments(acct, since_iso):
+                if moment.session_id:
+                    crisis_sessions.add(str(moment.session_id))
+        except Exception:
+            pass
+
+        # 1. Recent summarized, non-deleted, non-crisis conversations.
+        session_candidates: list[str] = []
+        seen_session_phrases: set[str] = set()
+        try:
+            session_rows = connection.execute(
+                """
+                SELECT s.id, s.title, s.recap, s.summary
+                FROM sessions s
+                WHERE s.id NOT IN (SELECT id FROM session_deletions)
+                  AND s.summary IS NOT NULL
+                  AND trim(COALESCE(s.title, '')) != ''
+                ORDER BY COALESCE(s.ended_at, s.started_at) DESC, s.rowid DESC
+                LIMIT 20
+                """
+            ).fetchall()
+        except sqlite3.OperationalError:
+            session_rows = []
+
+        for row in session_rows:
+            if str(row["id"]) in crisis_sessions:
+                continue
+            title = _clip_phrase(str(row["title"] or ""), limit=120)
+            if not title or title.endswith("?") or _about(title) is None:
+                continue
+            check_texts = [title, row["recap"], row["summary"]]
+            if any(_matches(str(text), blocked) for text in check_texts if text):
+                continue
+            key = title.casefold()
+            if key in seen_session_phrases:
+                continue
+            seen_session_phrases.add(key)
+            session_candidates.append(title)
+
+        for phrase in session_candidates:
+            if phrase.casefold() not in recent_phrases:
+                return phrase, "session"
+        if session_candidates:
+            return session_candidates[0], "session"
+
+        # 2. Eligible active memory nodes (when no summarized session is available).
+        node_rows = connection.execute(
+            """
+            SELECT statement, status, type
+            FROM nodes
+            WHERE status IN ('confirmed', 'proposed', 'observation')
+              AND never_initiate = 0
+              AND COALESCE(sensitivity, 'normal') != 'crisis'
+              AND (revalidation_due_at IS NULL OR revalidation_due_at > :now)
+            ORDER BY
+              CASE status WHEN 'confirmed' THEN 0 WHEN 'proposed' THEN 1 ELSE 2 END,
+              CASE type
+                WHEN 'goal' THEN 0
+                WHEN 'thread' THEN 1
+                WHEN 'preference' THEN 2
+                WHEN 'strategy' THEN 3
+                WHEN 'pattern' THEN 4
+                ELSE 5
+              END,
+              last_seen DESC, id DESC
+            LIMIT 25
+            """,
+            {"now": _iso(now)},
+        ).fetchall()
+        node_candidates: list[str] = []
+        seen_node_phrases: set[str] = set()
+        for row in node_rows:
+            raw_stmt = str(row["statement"] or "")
+            if not raw_stmt.strip() or _matches(raw_stmt, blocked):
+                continue
+            phrase = _format_memory_phrase(raw_stmt)
+            if not phrase or _matches(phrase, blocked):
+                continue
+            key = phrase.casefold()
+            if key in seen_node_phrases:
+                continue
+            seen_node_phrases.add(key)
+            node_candidates.append(phrase)
+
+        for phrase in node_candidates:
+            if phrase.casefold() not in recent_phrases:
+                return phrase, "memory"
+        if node_candidates:
+            return node_candidates[0], "memory"
+        return None
+
     def _deliver_content(self, job: OutreachJob, now: datetime) -> dict[str, object]:
         from therapy.knowledge.crisis import active_account_id, reflections_on_hold
         from therapy.knowledge.insight import InsightService
@@ -1714,30 +2063,58 @@ class ProactivityService:
                 insight_service.ensure_reflection_payloads()
                 with self._connect() as connection, connection:
                     connection.execute("BEGIN IMMEDIATE")
-                    statements, _, _ = self._live_content(
-                        connection, job, now, []
-                    )
-                    if not statements:
+                    blocked = self._authorized_topic(connection, job, now)
+                    if blocked is None:
                         return {"suppressed": "nothing_due"}
-                    insight_id, first_text = next(iter(statements.items()))
-                    self._local_message(
-                        connection,
-                        job,
-                        first_text,
-                        insight_id=insight_id,
-                    )
-                    stamp = _iso(now)
-                    connection.execute(
-                        """
-                        UPDATE pending_insights
-                        SET state = 'shown',
-                            delivered_at = COALESCE(delivered_at, ?),
-                            snoozed_until = NULL,
-                            updated_at = ?
-                        WHERE id = ? AND state IN ('queued', 'delivered', 'snoozed')
-                        """,
-                        (stamp, stamp, insight_id),
-                    )
+                    existing_msg = connection.execute(
+                        "SELECT 1 FROM in_app_messages WHERE job_id = ? LIMIT 1",
+                        (job["id"],),
+                    ).fetchone()
+                    if existing_msg is None:
+                        statements, _, _ = self._live_content(
+                            connection, job, now, []
+                        )
+                        if statements:
+                            insight_id, first_text = next(iter(statements.items()))
+                            self._local_message(
+                                connection,
+                                job,
+                                first_text,
+                                insight_id=insight_id,
+                            )
+                            stamp = _iso(now)
+                            connection.execute(
+                                """
+                                UPDATE pending_insights
+                                SET state = 'shown',
+                                    delivered_at = COALESCE(delivered_at, ?),
+                                    snoozed_until = NULL,
+                                    updated_at = ?
+                                WHERE id = ? AND state IN ('queued', 'delivered', 'snoozed')
+                                """,
+                                (stamp, stamp, insight_id),
+                            )
+                        else:
+                            grounded = self._grounded_check_in_context(
+                                connection, blocked, now
+                            )
+                            if grounded is not None:
+                                phrase, source = grounded
+                                self._local_message(connection, job, phrase)
+                                patch = json.dumps(
+                                    {"grounding": phrase, "grounding_source": source},
+                                    ensure_ascii=False,
+                                    separators=(",", ":"),
+                                )
+                                connection.execute(
+                                    "UPDATE proactivity_jobs "
+                                    "SET payload_json = json_patch(COALESCE(payload_json, '{}'), ?) "
+                                    "WHERE id = ?",
+                                    (patch, job["id"]),
+                                )
+                            else:
+                                # Empty memory / all blocked: still deliver warm fallback without boilerplate.
+                                self._local_message(connection, job, "")
             # An hour after it was due, the server's own delay has cost the moment.
             ready_at = _parse_datetime(job["next_attempt_at"] or job["due_at"])
             on_time = now - ready_at <= timedelta(seconds=_WEBPUSH_TTL_SECONDS)
@@ -2116,7 +2493,7 @@ class ProactivityService:
             with connection:
                 rows = connection.execute(
                     """
-                    SELECT m.*, j.topic, j.result_json,
+                    SELECT m.*, j.topic, j.payload_json, j.result_json,
                            p.claim_kind, p.claim_id, p.note_payload_json, p.state AS insight_state
                     FROM in_app_messages m
                     JOIN proactivity_jobs j ON j.id = m.job_id
@@ -2128,6 +2505,7 @@ class ProactivityService:
                 for row in rows:
                     item = dict(row)
                     about = _about(item.pop("topic"))
+                    raw_job_payload = item.pop("payload_json", None)
                     result = item.pop("result_json")
                     raw_payload = item.pop("note_payload_json", None)
                     claim_kind = item.pop("claim_kind", None)
@@ -2146,6 +2524,7 @@ class ProactivityService:
                         except json.JSONDecodeError:
                             pass
                     item["about"] = about
+                    item["context"] = _extract_grounding(raw_job_payload)
                     item["notified"] = _notified(json.loads(result) if result else None)
                     item["statement"] = (
                         text.removeprefix(_GREETING_LEAD)
@@ -2173,7 +2552,7 @@ class ProactivityService:
         return waiting
 
     def mark_seen(self, message_id: str, *, now: datetime | None = None) -> bool:
-        """Record that a waiting message was on the person's screen."""
+        """Record that a waiting message was genuinely viewed on the person's screen."""
         current = _iso((now or _utc_now()).astimezone(UTC))
         with self._connect() as connection:
             with connection:
@@ -2186,6 +2565,15 @@ class ProactivityService:
                     "UPDATE in_app_messages SET state = 'seen', "
                     "seen_at = COALESCE(seen_at, ?) WHERE id = ?",
                     (current, message_id),
+                )
+                seen_patch = json.dumps(
+                    {"in_app_seen_at": current}, ensure_ascii=False, separators=(",", ":")
+                )
+                connection.execute(
+                    "UPDATE proactivity_jobs "
+                    "SET result_json = json_patch(COALESCE(result_json, '{}'), ?), "
+                    "updated_at = ? WHERE id = ?",
+                    (seen_patch, current, row["job_id"]),
                 )
         return True
 

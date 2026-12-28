@@ -458,8 +458,9 @@
 
   function waitingText(message) {
     if (message.channel === "check_in") {
-      return message.about
-        ? I18n.t("checkInWaitingAbout", { topic: message.about }) : I18n.t("checkInWaiting");
+      const topic = message.about || message.context;
+      return topic
+        ? I18n.t("checkInWaitingAbout", { topic }) : I18n.t("checkInWaiting");
     }
     if (message.channel === "greeting") return I18n.t("greetingWaiting", { statement: message.statement });
     if (message.channel === "digest") return I18n.t("digestWaiting");
@@ -621,31 +622,67 @@
 
   function bindCheckIns(api, reflectionHandlers = {}) {
     const root = document.getElementById("in-app-outreach");
+    const SEEN_DWELL_MS = 1500;
     const onScreen = new Set();
+    const dwellTimers = new Map();
+    const reported = new Set();
     let observer = null;
 
-    // Loading a message proves nothing: another tab, a locked app or a hidden
-    // window can hold it. It is seen once its card is in view.
-    function reportSeen() {
-      if (document.visibilityState !== "visible"
-        || document.documentElement.classList.contains("therapy-covered")) return;
-      for (const id of onScreen) {
-        onScreen.delete(id);
-        api(`/api/proactivity/in-app/${encodeURIComponent(id)}/seen`, { method: "POST" })
-          .catch((error) => console.warn("[check-in seen report failed]", error));
+    function isVisibleAndUncovered() {
+      return document.visibilityState === "visible"
+        && !document.documentElement.classList.contains("therapy-covered");
+    }
+
+    function cancelDwell(id) {
+      const timer = dwellTimers.get(id);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        dwellTimers.delete(id);
       }
     }
-    document.addEventListener("visibilitychange", reportSeen);
-    document.addEventListener("therapy:uncovered", reportSeen);
+
+    function cancelAllDwells() {
+      for (const id of [...dwellTimers.keys()]) cancelDwell(id);
+    }
+
+    // Loading or scrolling past a card proves nothing: require continuous
+    // on-screen dwell while visible and uncovered before marking seen.
+    function syncSeenTimers() {
+      if (!isVisibleAndUncovered()) {
+        cancelAllDwells();
+        return;
+      }
+      for (const id of [...dwellTimers.keys()]) {
+        if (!onScreen.has(id)) cancelDwell(id);
+      }
+      for (const id of onScreen) {
+        if (reported.has(id) || dwellTimers.has(id)) continue;
+        dwellTimers.set(id, setTimeout(() => {
+          dwellTimers.delete(id);
+          if (!onScreen.has(id) || reported.has(id) || !isVisibleAndUncovered()) return;
+          reported.add(id);
+          onScreen.delete(id);
+          api(`/api/proactivity/in-app/${encodeURIComponent(id)}/seen`, { method: "POST" })
+            .catch((error) => {
+              reported.delete(id);
+              console.warn("[check-in seen report failed]", error);
+            });
+        }, SEEN_DWELL_MS));
+      }
+    }
+    document.addEventListener("visibilitychange", syncSeenTimers);
+    document.addEventListener("therapy:covered", cancelAllDwells);
+    document.addEventListener("therapy:uncovered", syncSeenTimers);
 
     function renderWaiting({ messages = [], devices = 0 }) {
       observer?.disconnect();
+      cancelAllDwells();
       onScreen.clear();
       observer = new IntersectionObserver((entries) => {
         for (const entry of entries) {
           onScreen[entry.isIntersecting ? "add" : "delete"](entry.target.dataset.messageId);
         }
-        reportSeen();
+        syncSeenTimers();
       }, { threshold: 0.5 });
       root.replaceChildren(...messages.map((message) => {
         const card = document.createElement("div");
