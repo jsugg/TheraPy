@@ -16,6 +16,7 @@ import logging
 import os
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import aclosing
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import httpx
@@ -86,6 +87,12 @@ if TYPE_CHECKING:
 
 # One prior conversation turn as the chat APIs expect it: a role and its text.
 Message = dict[str, str]
+# Request-local `(joined, stable_base, dynamic_notes)` so `_AnthropicResponder.respond`
+# keeps a single system message at the `complete_messages` boundary while splitting
+# stable vs. dynamic blocks at the wire layer for prompt caching.
+_typed_system_split: ContextVar[tuple[str, str, str] | None] = ContextVar(
+    "typed_system_split", default=None,
+)
 
 
 @runtime_checkable
@@ -266,13 +273,15 @@ class _AnthropicResponder:
         base, dynamic = system_sections(
             context, persona, language=language, style=style, history=history,
         )
-        system_messages: list[Message] = [{"role": "system", "content": base}]
-        if dynamic:
-            system_messages.append({"role": "system", "content": dynamic})
-        return await self.complete_messages([
-            *system_messages,
-            *_conversation(history, text),
-        ])
+        joined = f"{base}\n\n{dynamic}" if dynamic else base
+        token = _typed_system_split.set((joined, base, dynamic) if dynamic else None)
+        try:
+            return await self.complete_messages([
+                {"role": "system", "content": joined},
+                *_conversation(history, text),
+            ])
+        finally:
+            _typed_system_split.reset(token)
 
     async def complete_messages(self, messages: list[Message]) -> str:
         return answer_body(await self._complete(messages))
@@ -284,6 +293,12 @@ class _AnthropicResponder:
 
     async def _complete(self, messages: list[Message]) -> str:
         system = [message for message in messages if message["role"] == "system"]
+        split = _typed_system_split.get()
+        if split is not None and len(system) == 1 and system[0]["content"] == split[0]:
+            system = [
+                {"role": "system", "content": split[1]},
+                {"role": "system", "content": split[2]},
+            ]
         conversation = [message for message in messages if message["role"] in ("user", "assistant")]
         route = self._route
         max_tokens = (route.max_tokens if route else None) or 1_024
