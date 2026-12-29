@@ -87,7 +87,7 @@ _RECENT_CLOCK_SUFFIX = (
     " for the user. Use this to place dates. "
     "Do not remark on the hour unless the user does."
 )
-_LINE_BREAK_RE = re.compile(r"[\r\n\u0085\u2028\u2029]+")
+_LINE_BREAK_RE = re.compile(r"[\r\n\v\f\x1c-\x1e\u0085\u2028\u2029]+")
 _RECENT_FOOTER = (
     "Use this whenever the user refers to an earlier conversation, by order, date or subject. "
     "When the user opens a new conversation generically (for example a brief greeting) and the "
@@ -234,13 +234,17 @@ def _single_line(text: str) -> str:
     return _LINE_BREAK_RE.sub(" ", text).strip()
 
 
+def _split_prompt_lines(text: str) -> list[str]:
+    return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+
 def _is_recent_clock_line(line: str) -> bool:
     return line.startswith(_RECENT_CLOCK_PREFIX) and line.endswith(_RECENT_CLOCK_SUFFIX)
 
 
 def has_recent_clock_line(text: str) -> bool:
     """Whether a `RECENT_MARKER` block still carries the generated per-minute clock line."""
-    lines = text.splitlines()
+    lines = _split_prompt_lines(text)
     return len(lines) >= 2 and lines[0] == RECENT_MARKER and _is_recent_clock_line(lines[1])
 
 
@@ -253,7 +257,7 @@ def split_recent_conversations_block(text: str) -> tuple[str | None, str]:
     retains all other notes plus the extracted clock line. Returns `(None, text)` when
     no structurally valid `RECENT_MARKER` section exists.
     """
-    lines = text.splitlines()
+    lines = _split_prompt_lines(text)
 
     def _is_valid_header(idx: int, limit: int) -> bool:
         if lines[idx] != RECENT_MARKER:
