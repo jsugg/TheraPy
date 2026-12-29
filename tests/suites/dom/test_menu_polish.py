@@ -1922,19 +1922,23 @@ _HEAD_ROWS = """() => {
   const b = back.getBoundingClientRect(), t = title.getBoundingClientRect(), c = close.getBoundingClientRect();
   const line = parseFloat(getComputedStyle(title).lineHeight);
   return { above: Math.round(t.top - b.bottom), lines: Math.round(t.height / line),
-    closeOnBackRow: Math.abs((c.top + c.height / 2) - (b.top + b.height / 2)) <= 2,
+    closeOnBackRow: Math.abs((c.top + c.height / 2) - (b.top + b.height / 2)) <= 2
+      && c.left - b.right > 40,
     startsLevel: Math.abs(Math.round(t.left - b.left)) <= 12, title: title.textContent };
 }"""
 
 
+@pytest.mark.parametrize("width", [320, 390])
 @pytest.mark.parametrize("row", ["crisis", "notifications", "profile", "owner-accounts"])
-def test_on_a_phone_back_stands_above_a_screens_title_as_it_does_on_a_sheet(app: AppHarness, row: str) -> None:
+def test_on_a_phone_back_stands_above_a_screens_title_as_it_does_on_a_sheet(
+    app: AppHarness, row: str, width: int
+) -> None:
     """Beside Back and the close button a title had half the width: "Crisis resources" and
     "Invitaciones y cuentas" broke over two lines at 320px, "Notifications and schedule" at 390px."""
     _signed_in_owner(app)
     stub_check_ins(app)
     page = app.page
-    page.set_viewport_size({"width": 320, "height": 640})
+    page.set_viewport_size({"width": width, "height": 640})
     page.evaluate("() => I18n.setLocale('es')")
     page.locator("#more").click()
     page.locator(f"{SHEET} button[data-id='{row}']").click()

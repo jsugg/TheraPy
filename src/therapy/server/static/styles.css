@@ -2851,7 +2851,8 @@ html.sheet-open { overflow: hidden; }
   header:has(> .more-back-btn) { flex-wrap: wrap; row-gap: .25rem; }
   header:has(> .more-back-btn) > .more-back-btn { order: 1; margin-inline-end: auto; }
   header:has(> .more-back-btn) > :is(button, form):not(.more-back-btn) { order: 2; }
-  header:has(> .more-back-btn) > h2 { order: 3; flex: 1 0 100%; }
+  /* As specific as the crisis dialog's own title rule, which would keep the title on Back's line. */
+  :is(header, #crisis-resources .dialog-head):has(> .more-back-btn) > h2 { order: 3; flex: 1 0 100%; }
 }
 @media (hover: hover) {
   .more-back-btn:hover:not(:disabled) {
