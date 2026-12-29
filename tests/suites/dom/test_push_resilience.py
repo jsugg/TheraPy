@@ -12,7 +12,11 @@ import pytest
 from playwright.sync_api import Browser, expect, sync_playwright
 
 from tests.suites.dom.harness import ORIGIN, AppHarness, wait_for_client
-from tests.suites.dom.test_check_ins import open_check_ins, stub_check_ins
+from tests.suites.dom.test_check_ins import (
+    assert_check_in_card_layout,
+    open_check_ins,
+    stub_check_ins,
+)
 from tests.utils import current_chrome
 
 pytestmark = pytest.mark.dom
@@ -1145,3 +1149,14 @@ def test_legacy_home_tab_opens_memories_in_a_fresh_document(device: AppHarness) 
     destination = opened.value
     expect(destination.locator('[data-memory-panel="memories"]')).to_be_visible(timeout=3000)
     assert destination is not page
+
+
+@pytest.mark.parametrize(("locale", "actions", "start"), [
+    ("en", ["Talk about this", "Not now", "Skip this one", "Not this topic"], "Start talking"),
+    ("es", ["Hablar de esto", "Ahora no", "Omitir este", "No este tema"], "Empezar a hablar"),
+    ("pt", ["Falar sobre isso", "Agora não", "Pular este", "Não este tema"], "Começar a falar"),
+])
+def test_check_in_card_choices_fit_and_read_in_order(
+    device: AppHarness, locale: str, actions: list[str], start: str,
+) -> None:
+    assert_check_in_card_layout(device, locale, actions, start)

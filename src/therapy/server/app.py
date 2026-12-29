@@ -4979,21 +4979,25 @@ async def _create_voice_opening_session(
     """Create a session with a voice opening turn and archived spoken WAV audio."""
     session_id = store.create_session(persona=persona)
     turn_id = store.add_turn(session_id, "assistant", "voice", language, opening_text)
-    has_audio = False
-    audio_duration_ms: int | None = None
-    peaks: str | None = None
-    synthesized = await _synthesize_opening_pcm(
-        opening_text,
-        persona=persona,
-        language=language,
-        account_id=account_id,
-        data_dir=store.data_dir,
+    return await _voice_opening_result(
+        store, session_id, turn_id, opening_text, persona, language, account_id, synthesize=True,
     )
-    if synthesized is not None:
-        pcm, sample_rate = synthesized
-        has_audio = store.set_turn_audio(session_id, turn_id, pcm, sample_rate=sample_rate)
-        if has_audio:
-            audio_duration_ms, peaks = store.turn_audio_metadata(session_id, turn_id)
+
+
+async def _voice_opening_result(
+    store: MemoryStore, session_id: str, turn_id: int, opening_text: str,
+    persona: str, language: str, account_id: str, *, synthesize: bool,
+) -> tuple[str, dict[str, object]]:
+    if synthesize:
+        synthesized = await _synthesize_opening_pcm(
+            opening_text, persona=persona, language=language,
+            account_id=account_id, data_dir=store.data_dir,
+        )
+        if synthesized is not None:
+            pcm, sample_rate = synthesized
+            store.set_turn_audio(session_id, turn_id, pcm, sample_rate=sample_rate)
+    has_audio = store.turn_audio_path(session_id, turn_id) is not None
+    audio_duration_ms, peaks = store.turn_audio_metadata(session_id, turn_id) if has_audio else (None, None)
     opening_turn: dict[str, object] = {
         "id": turn_id,
         "session_id": session_id,
@@ -5388,6 +5392,14 @@ def mark_proactivity_job_opened(job_id: str) -> dict[str, object]:
     return {"job": job}
 
 
+@app.get("/api/proactivity/jobs/{job_id}/message")
+def check_in_message(job_id: str) -> dict[str, object]:
+    messages = proactivity_service().in_app_messages(job_id=job_id)
+    if not messages:
+        raise HTTPException(status_code=404, detail="Check-in unavailable")
+    return messages[0]
+
+
 @app.post("/api/proactivity/jobs/{job_id}/discuss")
 async def discuss_proactivity_job(
     job_id: str, body: DiscussCheckInRequest | None = None
@@ -5395,10 +5407,12 @@ async def discuss_proactivity_job(
     """Open a new voice conversation grounded in a delivered check-in's topic/phrase."""
     service = proactivity_service()
     job = service.get_job(job_id)
-    if job is None or job["reach"] not in {"opened", "sent", "seen"}:
+    if job is None or (job["channel"] != "check_in" and job["reach"] not in {"opened", "sent", "seen"}):
         raise HTTPException(status_code=404, detail="No sent check-in to discuss")
+    message = check_in_message(job_id) if job["channel"] == "check_in" else None
+    check_in = message is not None and not message.get("insight_id")
     topic = (job["message"] or job["about"] or "").strip()
-    if not topic:
+    if not check_in and not topic:
         raise HTTPException(status_code=400, detail="Check-in has no topic to discuss")
     store = _store()
     account = current_account.get()
@@ -5407,16 +5421,36 @@ async def discuss_proactivity_job(
     persona = req_persona or "luna"
     req_lang = body.language if body and body.language in {"en", "es", "pt"} else None
     language = req_lang or store.usual_user_language() or "en"
-    opening_text = await _author_spoken_opening(
-        topic, persona=persona, language=language, account_id=account_id
-    )
-    session_id, opening_turn = await _create_voice_opening_session(
-        store,
-        persona=persona,
-        language=language,
-        opening_text=opening_text,
-        account_id=account_id,
-    )
+    opening_text = ""
+    if not message or not message.get("discussed_session_id"):
+        if topic:
+            opening_text = await _author_spoken_opening(
+                topic, persona=persona, language=language, account_id=account_id
+            )
+            if message is not None:
+                latest = check_in_message(job_id)
+                if any(latest.get(k) != message.get(k) for k in ("id", "about", "context", "message")):
+                    raise HTTPException(status_code=404, detail="Check-in unavailable")
+        else:
+            opening_text = {
+                "es": "Hola. ¿Cómo estás hoy?",
+                "pt": "Oi. Como você está hoje?",
+            }.get(language, "Hey. How are you doing today?")
+    if check_in:
+        claimed = store.open_check_in(job_id, persona, language, opening_text)
+        if claimed is None:
+            raise HTTPException(status_code=404, detail="Check-in unavailable")
+        session_id, turn_id, previous = claimed
+        if previous is not None:
+            language, opening_text = previous
+        session_id, opening_turn = await _voice_opening_result(
+            store, session_id, turn_id, opening_text, persona, language, account_id,
+            synthesize=previous is None,
+        )
+    else:
+        session_id, opening_turn = await _create_voice_opening_session(
+            store, persona=persona, language=language, opening_text=opening_text, account_id=account_id,
+        )
     service.mark_opened(job_id)
     return {
         "session_id": session_id,
@@ -5482,6 +5516,20 @@ def in_app_outreach(consume: bool = True) -> dict[str, object]:
         "messages": service.in_app_messages(consume=consume),
         "devices": service.device_count(),
     }
+
+
+@app.post("/api/proactivity/in-app/{message_id}/snooze")
+def snooze_check_in(message_id: str) -> dict[str, str]:
+    if not proactivity_service().defer_check_in(message_id, dismiss=False):
+        raise HTTPException(status_code=404, detail="Check-in unavailable")
+    return {"snoozed": message_id}
+
+
+@app.post("/api/proactivity/in-app/{message_id}/dismiss")
+def dismiss_check_in(message_id: str) -> dict[str, str]:
+    if not proactivity_service().defer_check_in(message_id, dismiss=True):
+        raise HTTPException(status_code=404, detail="Check-in unavailable")
+    return {"dismissed": message_id}
 
 
 @app.post("/api/proactivity/in-app/{message_id}/seen")

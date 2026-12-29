@@ -89,6 +89,7 @@ _OWNER_COLUMNS = {
     'digests': frozenset('id job_id period_start period_end content state created_at read_at insight_ids_json'.split()),
     'distillation_runs': frozenset('id session_id extractor_version state attempt_count started_at finished_at error result_json'.split()),
     'edges': frozenset('id src dst type statement statement_key status source user_edited first_seen last_seen n_occurrences n_sessions n_auditable_occurrences n_auditable_sessions revalidation_due_at superseded_by'.split()),
+    # disposition, snoozed_until, discussed_session_id are optional additive columns in knowledge schema 10.
     'in_app_messages': frozenset('id job_id channel message state created_at seen_at insight_id'.split()),
     'insight_history': frozenset('id insight_id event_type session_id details_json created_at'.split()),
     'lease_clock': frozenset('id boot_epoch'.split()),

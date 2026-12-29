@@ -9519,25 +9519,6 @@ function reflectionLeadLabel(reflection) {
   return label;
 }
 
-async function discussPastCheckIn(job) {
-  const persona = window.Companion?.current?.() || "luna";
-  const result = await api(`/api/proactivity/jobs/${encodeURIComponent(job.id)}/discuss`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ persona, language: I18n.locale() }),
-  });
-  setWorkspaceVisible(false);
-  if (result?.session_id) {
-    document.dispatchEvent(new CustomEvent("therapy:session-open", {
-      detail: {
-        sessionId: result.session_id,
-        startVoice: true,
-        autoPlayTurnId: result?.opening_turn?.has_audio ? result.opening_turn.id : null,
-      },
-    }));
-  }
-}
-
 async function discussPastReflection(reflection) {
   if (typeof reflection?.delivery_session_id === "string" && reflection.delivery_session_id.trim()) {
     setWorkspaceVisible(false);
@@ -9596,17 +9577,19 @@ function renderPastCheckIns(jobs, options = {}) {
   const reflectionIds = new Set(reflectionItems.map((item) => item.id));
   const jobItems = allJobs
     .filter((job) => (
-      Object.hasOwn(REACH_LABELS, job.reach)
-      && checkInContentPhrase(job)
+      (Object.hasOwn(REACH_LABELS, job.reach) || (job.channel === "check_in" && job.reach === "app_only" && job.message_id))
+      && (job.channel !== "check_in" || job.message_id !== null)
+      && job.disposition !== "dismissed"
+      && (checkInContentPhrase(job) || (job.channel === "check_in" && job.message_id))
       && !(job.insight_id && reflectionIds.has(String(job.insight_id)))
     ))
     .map((job) => ({
       kind: "check-in",
       id: String(job.id),
       when: reachedAt(job),
-      phrase: checkInContentPhrase(job),
+      phrase: checkInContentPhrase(job) || I18n.t("checkInWaiting"),
       lead: channelLabel(job.channel),
-      statusKey: REACH_LABELS[job.reach],
+      statusKey: REACH_LABELS[job.reach] || "waitedNotSent",
       opened: job.reach === "opened",
       source: job,
     }));
@@ -9665,13 +9648,21 @@ function renderPastCheckIns(jobs, options = {}) {
         entry.disabled = true;
         try {
           if (item.kind === "reflection") {
-            await discussPastReflection(item.source);
+            if (item.source.delivery_session_id) await discussPastReflection(item.source);
+            else await previewCheckIn({ insight_id: item.id, rendered_text: item.phrase },
+              item.lead, () => discussPastReflection(item.source));
           } else {
-            await discussPastCheckIn(item.source);
+            const job = item.source;
+            await previewCheckIn({
+              id: job.channel === "check_in" ? job.message_id : null,
+              job_id: job.id, channel: job.channel, disposition: job.disposition,
+              about: job.about, context: cleanCheckInSnippet(job), message: item.phrase,
+            }, item.lead);
           }
         } catch (error) {
-          entry.disabled = false;
           window.Toast?.reportFailure?.(error);
+        } finally {
+          entry.disabled = false;
         }
       });
       group.appendChild(entry);
@@ -9787,7 +9778,7 @@ function renderUpcoming(jobs, upcoming = null) {
 }
 
 const { confirmPushTest, renderPushState, syncPushIfGranted } = MemorySurface.bindPushSettings(api);
-const { renderWaiting, loadSection, whenCardVisible } = MemorySurface.bindCheckIns(api, reflectionActionHandlers());
+const { loadWaiting, loadSection, previewCheckIn, previewDuringCall } = MemorySurface.bindCheckIns(api, reflectionActionHandlers());
 
 // Cadence is one control with three states, not an on/off switch beside a
 // frequency: a disabled channel has no rhythm, so "off" belongs on the same axis
@@ -9878,15 +9869,11 @@ async function loadProactivity(current = workspaceReadGuard()) {
   const results = await Promise.allSettled([
     loadSection(["proactivity-channels"], "/api/proactivity",
       settings => renderProactivity(settings.channels || []), current),
-    loadSection(["in-app-outreach"], "/api/proactivity/in-app?consume=false", outreach => {
-      const jobId = pendingCheckInJobId;
-      const card = renderWaiting(outreach, jobId);
-      if (card) whenCardVisible(card, () => {
-        if (!current() || pendingCheckInJobId !== jobId) return;
-        pendingCheckInJobId = null;
-        reportOpened(jobId);
-      });
-    }, current),
+    loadWaiting(pendingCheckInJobId, current, jobId => {
+      if (!current() || pendingCheckInJobId !== jobId) return;
+      pendingCheckInJobId = null;
+      reportOpened(jobId);
+    }),
     loadSection(["digest-list"], "/api/proactivity/digests", renderDigests, current),
     loadSection(["upcoming-check-in", "past-check-ins"], "/api/proactivity/jobs", ledger => {
       renderUpcoming(ledger.jobs || [], ledger.upcoming);
@@ -11268,6 +11255,21 @@ let routePending = true;
 
 function openCheckIn(jobId) {
   pendingCheckInJobId = jobId;
+  if (jobId && (isActiveChannel() || pc?.connectionState === "connected")) {
+    const hash = location.hash;
+    const current = workspaceReadGuard();
+    routePending = true;
+    void previewDuringCall(jobId, channelLabel("check_in"),
+      () => current() && pendingCheckInJobId === jobId && location.hash === hash, shown => {
+        if (location.hash !== hash) return;
+        if (shown) reportOpened(jobId);
+        routePending = false;
+        history.replaceState(history.state, "", location.href.split("#")[0]);
+      }).then(acted => {
+        if (acted && pendingCheckInJobId === jobId) pendingCheckInJobId = null;
+      });
+    return;
+  }
   setWorkspaceVisible(true, false);
   MemorySurface.select("outreach", { focus: false });
 }
@@ -11297,6 +11299,7 @@ function routeHash() {
     pendingModelJobId = null;
     const params = new URLSearchParams(query);
     openCheckIn(params.get("job"));
+    if (routePending) return;
     if (params.get("test") === "confirmed") confirmPushTest();
   }
   history.replaceState(history.state, "", location.href.split("#")[0]);
@@ -11310,7 +11313,7 @@ function resumeRoutes() {
   }
   const before = latestWorkspaceLoad;
   if (routePending) routeHash();
-  if (latestWorkspaceLoad === before && !workspace.hidden && !workspaceLoaded) void loadWorkspace();
+  if (!routePending && latestWorkspaceLoad === before && !workspace.hidden && !workspaceLoaded) void loadWorkspace();
 }
 
 window.addEventListener("hashchange", routeHash);

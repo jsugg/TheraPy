@@ -813,6 +813,16 @@ def test_supported_owner_schema_checks_all_record_tables_before_enrollment(tmp_p
         assert not reader.execute("SELECT 1 FROM sqlite_schema WHERE name='data_control'").fetchone()
 
 
+def test_knowledge_ten_enrolls_before_check_in_action_columns_are_migrated(
+    tmp_path: Path, ownership: DataDirOwnership, legacy_owner_layout: tuple[DataSovereignty, str],
+) -> None:
+    service, _ = legacy_owner_layout
+    with sqlite3.connect(service.db_path) as writer:
+        for column in ("disposition", "snoozed_until", "discussed_session_id"):
+            writer.execute(f"ALTER TABLE in_app_messages DROP COLUMN {column}")
+    assert operations.DataOperations(tmp_path).initialize(ownership, boot_id=BOOT).phase == "BOOT"
+
+
 @pytest.mark.parametrize("withdrawal_column", [False, True], ids=["original", "with-withdrawal"])
 def test_knowledge_seven_enrolls_with_or_without_purge_withdrawal_column(
     tmp_path: Path, ownership: DataDirOwnership, legacy_owner_layout: tuple[DataSovereignty, str],

@@ -327,9 +327,10 @@ def test_in_app_messages_hides_queued_grounded_and_topical_check_ins_when_blocke
     store = MemoryStore(tmp_path)
     sid = store.create_session()
     store.add_turn(sid, "user", "text", "en", "Talked about marathon prep today.")
+    store.add_turn(sid, "user", "text", "en", "I want to start slowly.")
+    store.add_turn(sid, "user", "text", "en", "Weekends work best.")
     store.end_session(sid, summary="Discussed marathon training plan.")
-    with sqlite3.connect(store.db_path) as db, db:
-        db.execute("UPDATE sessions SET title = ? WHERE id = ?", ("Marathon training plan", sid))
+    store.set_auto_title(sid, "Marathon training plan")
 
     service = ProactivityService(tmp_path, model=model, push_sender=_discard_push)
     _enable_channel(service, "check_in", topic=None)
@@ -611,14 +612,16 @@ def test_jobs_ledger_and_get_job_redact_hidden_reflection_and_muted_grounding(
     assert job_after["message"] is None
     listed = next(j for j in service.jobs() if j["id"] == job_id)
     assert listed["message"] is None
+    assert listed.get("message_id") is None
 
     # 2. Memory/session-grounded check-in ALREADY pushed to phone, then topic muted -> hidden!
     store = MemoryStore(tmp_path)
     sid = store.create_session()
     store.add_turn(sid, "user", "text", "en", "Talked about marathon prep today.")
+    store.add_turn(sid, "user", "text", "en", "I want to start slowly.")
+    store.add_turn(sid, "user", "text", "en", "Weekends work best.")
     store.end_session(sid, summary="Discussed marathon training plan.")
-    with sqlite3.connect(store.db_path) as db, db:
-        db.execute("UPDATE sessions SET title = ? WHERE id = ?", ("Marathon training plan", sid))
+    store.set_auto_title(sid, "Marathon training plan")
 
     grounded_job_id = service.enqueue(
         "check_in", now + timedelta(minutes=5), idempotency_key="pushed-grounded-mute"
@@ -635,7 +638,9 @@ def test_jobs_ledger_and_get_job_redact_hidden_reflection_and_muted_grounding(
     grounded_after = service.get_job(grounded_job_id)
     assert grounded_after is not None
     assert grounded_after["message"] is None
+    assert grounded_after.get("message_id") is None
     assert "grounding" not in grounded_after["payload"]
+    assert service.in_app_messages(job_id=grounded_job_id) == []
 
 
 def test_mixed_digest_hides_withdrawn_entry_in_digests_and_jobs_and_hides_card_when_empty(

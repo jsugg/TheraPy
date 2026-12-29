@@ -48,7 +48,7 @@
       translatingMemories: "Translating…", translatedMemories: "AI translation · Check the original before saving.",
       protectedMemories: "Protected items stay in their original language.",
       translationFailed: "Couldn’t translate. The originals are still here.",
-      checkInWaiting: "Just checking in to see how you are.",
+      checkInWaiting: "Just checking in — how are you doing today?",
       checkInWaitingAbout: "Just checking in to see how you are. Want to talk about {topic}?",
       greetingWaiting: "One observation is waiting for your take: {statement}",
       digestWaiting: "Your written digest is ready, further down this page.",
@@ -105,7 +105,7 @@
       translatingMemories: "Traduzindo…", translatedMemories: "Tradução por IA · Confira o original antes de salvar.",
       protectedMemories: "Os itens protegidos ficam no idioma original.",
       translationFailed: "Não foi possível traduzir. Os originais continuam aqui.",
-      checkInWaiting: "Passando para saber como você está.",
+      checkInWaiting: "Passei para saber de você. Como você está hoje?",
       checkInWaitingAbout: "Passando para saber como você está. Quer falar sobre {topic}?",
       greetingWaiting: "Uma observação espera a sua opinião: {statement}",
       digestWaiting: "Seu resumo escrito está pronto, mais abaixo nesta página.",
@@ -162,7 +162,7 @@
       translatingMemories: "Traduciendo…", translatedMemories: "Traducción por IA · Comprueba el original antes de guardar.",
       protectedMemories: "Los elementos protegidos se muestran en el idioma original.",
       translationFailed: "No se pudo traducir. Aún puedes ver los originales.",
-      checkInWaiting: "Paso a ver cómo estás.",
+      checkInWaiting: "Paso a saludarte. ¿Cómo estás hoy?",
       checkInWaitingAbout: "Paso a ver cómo estás. ¿Quieres hablar sobre {topic}?",
       greetingWaiting: "Una observación espera tu opinión: {statement}",
       digestWaiting: "Tu resumen escrito está listo, más abajo en esta página.",
@@ -705,6 +705,152 @@
     document.addEventListener("therapy:uncovered", revealPendingCard);
     document.addEventListener("visibilitychange", revealPendingCard);
 
+
+    function choices(message) {
+      const anchored = message.about || message.context || message.rendered_text;
+      const options = [{ id: "talk", label: I18n.t(anchored ? "checkInTalk" : "checkInStart") }];
+      if (message.insight_id || message.disposition === "acted") return options;
+      if (message.id) {
+        options.push({ id: "snooze", label: I18n.t("reflectionNotNow") },
+          { id: "dismiss", label: I18n.t("checkInSkip") });
+      }
+      if (anchored) options.push({ id: "mute", label: I18n.t("checkInMute") });
+      return options;
+    }
+
+    async function act(message, action) {
+      const account = window.TherapyAccountGate?.accountId;
+      const headers = accountHeaders();
+      if (action === "talk") {
+        const path = message.insight_id
+          ? `/api/insights/${encodeURIComponent(message.insight_id)}/discuss`
+          : `/api/proactivity/jobs/${encodeURIComponent(message.job_id)}/discuss`;
+        const result = await api(path, {
+          method: "POST", headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify({ persona: window.Companion?.current?.() || "luna", language: I18n.locale() }),
+        });
+        if (account === window.TherapyAccountGate?.accountId) await reflectionHandlers.onDiscuss(result);
+        return;
+      }
+      if (action === "mute") {
+        await api("/api/proactivity/topics/suppress", {
+          method: "POST", headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify({ topic: message.about || message.context }),
+        });
+        if (account !== window.TherapyAccountGate?.accountId) return;
+        action = "dismiss";
+      }
+      if (message.id) {
+        await api(`/api/proactivity/in-app/${encodeURIComponent(message.id)}/${action}`, { method: "POST", headers });
+      }
+      if (account !== window.TherapyAccountGate?.accountId) return;
+      if (action === "snooze") Toast.show({ message: I18n.t("checkInDeferred") });
+      await reflectionHandlers.onDone();
+    }
+
+    function actionButtons(message) {
+      const bar = document.createElement("div");
+      bar.className = "check-in-actions";
+      for (const { id, label } of choices(message)) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.dataset.action = id;
+        if (id === "talk") button.className = "primary";
+        button.textContent = label;
+        button.addEventListener("click", async () => {
+          for (const other of bar.children) other.disabled = true;
+          bar.setAttribute("aria-busy", "true");
+          button.textContent = label + "…";
+          try {
+            await act(message, id);
+          } catch (error) {
+            if (error.status === 404) {
+              bar.closest(".outreach-message").textContent = I18n.t("checkInUnavailable");
+              return;
+            }
+            button.textContent = I18n.t("tryAgainNow");
+            for (const other of bar.children) other.disabled = false;
+          } finally {
+            bar.removeAttribute("aria-busy");
+          }
+        });
+        bar.append(button);
+      }
+      return bar;
+    }
+
+    async function previewCheckIn(message, title, onTalk) {
+      const account = window.TherapyAccountGate?.accountId;
+      previewing = true;
+      const choice = await Sheet.open({
+        title, subtitle: message.rendered_text || waitingText(message),
+        options: choices(message), cancelLabel: I18n.t("close"),
+      });
+      previewing = false;
+      if (!choice || account !== window.TherapyAccountGate?.accountId) return;
+      if (choice === "talk" && onTalk) await onTalk();
+      else await act(message, choice);
+      return true;
+    }
+
+    let previewing = false;
+    let held = null;
+    let deferred = null;
+    const mic = document.getElementById("mic");
+    mic.addEventListener("pointerdown", event => {
+      if (event.isPrimary && event.button === 0) held = event.pointerId;
+    });
+    mic.addEventListener("keydown", event => {
+      if (event.key === " " || event.key === "Enter") held = event.key;
+    });
+    function release(event) {
+      if (event.type === "blur" ? typeof held !== "string" : held !== (event.key ?? event.pointerId)) return;
+      held = null;
+      deferred?.();
+      deferred = null;
+    }
+    for (const type of ["keyup", "pointerup", "pointercancel", "lostpointercapture", "blur"]) {
+      mic.addEventListener(type, release);
+    }
+
+    async function exactMessage(jobId) {
+      const message = await api(`/api/proactivity/jobs/${encodeURIComponent(jobId)}/message`, {
+        headers: accountHeaders(),
+      });
+      return message.job_id === jobId ? message : null;
+    }
+
+    async function previewDuringCall(jobId, title, current, ready) {
+      const busy = () => Sheet.isOpen() || document.querySelector("dialog:modal");
+      const later = () => {
+        Toast.show({ message: I18n.t("checkInInReflections") });
+        ready(false);
+      };
+      if (busy()) return later();
+      const account = window.TherapyAccountGate?.accountId;
+      let shown = false;
+      try {
+        const message = await exactMessage(jobId);
+        if (!current()) return;
+        if (held !== null) await new Promise(resolve => {
+          deferred?.();
+          deferred = resolve;
+        });
+        if (!current()) return;
+        if (busy() || !message) return later();
+        const result = previewCheckIn(message, title);
+        shown = Sheet.isOpen();
+        if (shown) ready(true);
+        return await result;
+      } catch (error) {
+        if (account !== window.TherapyAccountGate?.accountId || (!shown && !current())) return;
+        if (error.status === 404) {
+          Toast.show({ message: I18n.t("checkInUnavailable") });
+          ready(false);
+        } else later();
+      }
+    }
+
     function clearWaiting() {
       pendingReceipt = null;
       observer?.disconnect();
@@ -714,10 +860,45 @@
     }
     document.addEventListener("therapy:account-changed", () => {
       clearWaiting();
+      if (previewing) Sheet.close();
       reported.clear();
     });
 
+    function loadWaiting(jobId, current, opened) {
+      let shown = false;
+      let reportedOpen = false;
+      function paint(outreach) {
+        if (!current()) return;
+        const card = renderWaiting(outreach, jobId);
+        if (card && !reportedOpen) {
+          shown = true;
+          whenCardVisible(card, () => {
+            reportedOpen = true;
+            opened(jobId);
+          });
+        }
+      }
+      const exact = jobId && exactMessage(jobId).then(message => {
+        if (message && !shown) paint({ messages: [message] });
+        return { message };
+      }, error => ({ error }));
+      return loadSection(["in-app-outreach"], "/api/proactivity/in-app?consume=false", async outreach => {
+        if (exact && !outreach.messages?.some(message => message.job_id === jobId)) {
+          const { message, error } = await exact;
+          if (error && error.status !== 404) throw error;
+          if (message) outreach.messages = [message, ...(outreach.messages || [])];
+        }
+        paint(outreach);
+      }, current, () => loadWaiting(jobId, current, opened));
+    }
+
     function renderWaiting({ messages = [], devices = 0 }, jobId) {
+      const selected = jobId && messages.find(message => message.job_id === jobId);
+      if (selected) messages = [selected, ...messages.filter(message => message !== selected)];
+      const insights = document.getElementById("pending-insights").parentElement;
+      if (jobId) insights.before(root);
+      else insights.after(root);
+      const previous = root.querySelector(".check-in-hero");
       clearWaiting();
       let target = null;
       observer = new IntersectionObserver((entries, source) => {
@@ -728,10 +909,18 @@
         syncSeenTimers();
       }, { threshold: 0.5 });
       root.replaceChildren(...messages.map((message) => {
+        if (message === selected && previous?.dataset.messageId === message.id) {
+          target = previous;
+          observer.observe(previous);
+          return previous;
+        }
         const card = document.createElement("div");
         card.className = "outreach-message";
         card.dataset.messageId = message.id;
-        if (jobId && message.job_id === jobId) target = card;
+        if (jobId && message.job_id === jobId) {
+          target = card;
+          card.classList.add("check-in-hero");
+        }
         const text = document.createElement("p");
         text.className = "reflection-text";
         text.textContent = message.rendered_text || waitingText(message);
@@ -745,6 +934,7 @@
             quotes: message.quotes || [],
           }, { api, ...reflectionHandlers }));
         }
+        if (message.channel === "check_in" && !message.insight_id) card.append(actionButtons(message));
         if (!message.notified && message.channel !== "greeting") {
           const note = document.createElement("p");
           note.className = "outreach-note";
@@ -754,10 +944,11 @@
         observer.observe(card);
         return card;
       }));
+      if (jobId && !target) root.prepend(I18n.t("checkInUnavailable"));
       return target;
     }
 
-    async function loadSection(ids, path, paint, current) {
+    async function loadSection(ids, path, paint, current, reload) {
       if (!current()) return false;
       const roots = ids.map(id => document.getElementById(id));
       if (roots.includes(root)) clearWaiting();
@@ -765,7 +956,7 @@
       try {
         const data = await api(path, { headers: accountHeaders() });
         if (!current()) return false;
-        paint(data);
+        await paint(data);
         return true;
       } catch {
         if (!current()) return false;
@@ -773,13 +964,14 @@
           const retry = document.createElement("button");
           retry.type = "button";
           retry.textContent = I18n.t("tryAgainNow");
-          retry.addEventListener("click", () => loadSection(ids, path, paint, current));
+          if (container.querySelector(".check-in-hero")) continue;
+          retry.addEventListener("click", reload || (() => loadSection(ids, path, paint, current)));
           container.replaceChildren(I18n.t("outreachLoadFailed") + " — ", retry);
         }
         return false;
       }
     }
-    return { renderWaiting, loadSection, whenCardVisible };
+    return { loadWaiting, loadSection, previewCheckIn, previewDuringCall };
   }
 
   function bindPushSettings(api) {
