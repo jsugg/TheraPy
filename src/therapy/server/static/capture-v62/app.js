@@ -9746,7 +9746,7 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
     { id: "reflections", label: I18n.t("reachingOut"), description: I18n.t("reflectionsDesc"), group: "" },
     {
       id: "notifications",
-      label: I18n.t("notifications"),
+      label: I18n.t("proactiveReflections"),
       value: I18n.t(PUSH_STATE_KEYS[push]),
       badge: { on: "positive", blocked: "warn", "home-screen": "accent" }[push] || "muted",
       // The badge is push on this device: the line under it says what that means for check-ins.
@@ -11857,6 +11857,11 @@ for (const type of [...NODE_TYPES, ...EDGE_TYPES]) {
   option.value = type;
   $("graph-type").appendChild(option);
 }
+// The same filter as tapping a star, for anyone the map is only a picture to.
+$("graph-type").addEventListener("change", () => {
+  setTypeFilter($("graph-type").value);
+  void loadWorkspace();
+});
 // The status select is sr-only — the visible control is the chip row below — so
 // its options only need a valid value to hold; the label reads in words too.
 for (const status of CLAIM_STATUSES) {

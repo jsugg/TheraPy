@@ -386,7 +386,7 @@ def test_the_notifications_row_opens_a_screen_that_is_only_notifications(app: Ap
     page.wait_for_timeout(600)
 
     title = page.locator("#model-workspace .workspace-header h2")
-    expect(title).to_have_text("Notifications")
+    expect(title).to_have_text("Notifications and schedule")
     expect(title).to_be_focused()
     expect(page.locator("#model-close")).to_have_attribute("aria-label", "Close")
     for gone in ("#memory-tabs", "#pending-insights", "#in-app-outreach", "#upcoming-check-in", "#past-check-ins",
@@ -401,11 +401,11 @@ def test_the_notifications_row_opens_a_screen_that_is_only_notifications(app: Ap
 @pytest.mark.parametrize(
     ("locale", "words"),
     [
-        ("en", ["Reflections", "Reflections to answer, digests and past check-ins.", "Notifications",
+        ("en", ["Reflections", "Reflections to answer, digests and past check-ins.", "Notifications and schedule",
                 "Push is off, so check-ins wait until you open the app."]),
-        ("es", ["Reflexiones", "Reflexiones por responder, resúmenes y mensajes anteriores.", "Notificaciones",
+        ("es", ["Reflexiones", "Reflexiones por responder, resúmenes y mensajes anteriores.", "Notificaciones y horarios",
                 "Las notificaciones están desactivadas, así que los mensajes esperan a que abras la app."]),
-        ("pt", ["Reflexões", "Reflexões para responder, resumos e mensagens anteriores.", "Notificações",
+        ("pt", ["Reflexões", "Reflexões para responder, resumos e mensagens anteriores.", "Notificações e horários",
                 "As notificações estão desligadas, então as mensagens esperam você abrir o app."]),
     ],
 )
@@ -996,11 +996,12 @@ def test_the_digest_reads_as_headings_and_lists_not_typed_bullets(app: AppHarnes
     assert app.page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
 
 
-@pytest.mark.parametrize(("locale", "size"), [("en", (320, 568)), ("pt", (320, 568)), ("es", (390, 844)), ("en", (390, 844))])
-def test_a_menu_that_scrolls_shows_the_start_of_what_is_below(
+@pytest.mark.parametrize(("locale", "size"), [("en", (320, 568)), ("pt", (320, 568)), ("es", (390, 844)), ("pt", (390, 844))])
+def test_a_menu_that_scrolls_says_so_without_giving_up_its_height(
     app: AppHarness, locale: str, size: tuple[int, int]
 ) -> None:
-    """Ending exactly on a group's last row made the menu look finished with most of it unseen."""
+    """Ending exactly on a group's last row made the menu look finished; cutting a whole row
+    away to show a peek cost a quarter of a small screen. A mark above Close says there is more."""
     page = app.page
     page.set_viewport_size({"width": size[0], "height": size[1]})
     stub_check_ins(app)
@@ -1009,20 +1010,27 @@ def test_a_menu_that_scrolls_shows_the_start_of_what_is_below(
     expect(page.locator(f"{SHEET} button[data-id='memory']")).to_be_visible()
     page.wait_for_timeout(500)
 
-    cut = page.evaluate(
-        """() => {
-          const sheet = document.querySelector('.sheet.show');
-          const edge = sheet.querySelector('.opt.ghost').getBoundingClientRect().top;
-          const rows = [...sheet.querySelectorAll('.opt:not(.ghost)')].map((row) => row.getBoundingClientRect());
-          const labels = [...sheet.querySelectorAll('.opt-group-label')].map((label) => label.getBoundingClientRect());
-          return { scrolls: sheet.scrollHeight > sheet.clientHeight + 1,
-            peeks: rows.filter((rect) => rect.top < edge - 6 && rect.bottom > edge + 6).length,
-            sliced: labels.filter((rect) => rect.top < edge - 0.5 && rect.bottom > edge + 0.5).length };
-        }"""
-    )
+    read = """() => {
+      const sheet = document.querySelector('.sheet.show');
+      const close = sheet.querySelector('.opt.ghost');
+      const edge = close.getBoundingClientRect().top;
+      const mark = getComputedStyle(close, '::before');
+      const labels = [...sheet.querySelectorAll('.opt-group-label')].map((label) => label.getBoundingClientRect());
+      const tallest = Math.min(innerHeight * 0.88, 768);
+      return { scrolls: sheet.scrollHeight > sheet.clientHeight + 1,
+        mark: mark.content !== 'none' && mark.display !== 'none' && parseFloat(mark.opacity) > 0.5,
+        given: Math.round(tallest - sheet.getBoundingClientRect().height),
+        sliced: labels.filter((rect) => rect.top < edge - 0.5 && rect.bottom > edge + 0.5).length };
+    }"""
+    cut = page.evaluate(read)
     assert cut["scrolls"], f"the fixture no longer scrolls: {cut}"
-    assert cut["peeks"] == 1, f"nothing shows above Close to say the menu goes on: {cut}"
+    assert cut["mark"], f"nothing above Close says the menu goes on: {cut}"
     assert cut["sliced"] == 0, f"a group heading is cut through its letters: {cut}"
+    assert cut["given"] <= 64, f"the menu gave up {cut['given']}px of a small screen: {cut}"
+
+    page.evaluate("() => { const s = document.querySelector('.sheet.show'); s.scrollTop = s.scrollHeight; }")
+    page.wait_for_timeout(250)
+    assert not page.evaluate(read)["mark"], "the mark still says there is more at the end of the menu"
 
 
 def test_the_reflections_tab_folds_the_notification_settings_away(app: AppHarness) -> None:
@@ -1301,3 +1309,64 @@ def test_account_actions_sit_in_the_same_place_whatever_the_address_length(app: 
     assert places[0][:2] == places[1][:2] and places[0][1], f"Disable moves with the address: {places}"
     assert all(place[2] >= 44 for place in places), places
     assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
+
+
+def test_memories_can_be_filtered_by_type_with_an_ordinary_control(app: AppHarness) -> None:
+    """The map of types is a picture to many people and to every screen reader before it was a group."""
+    _speak(app, "es", 390)
+    stub_check_ins(app)
+    kinds = ["goal", "goal", "person", "value"]
+    app.api["/api/graph"] = {
+        **app.api["/api/graph"],
+        "nodes": [{"id": index, "type": kind, "statement": f"Recuerdo {index}", "status": "observation",
+                   "confidence": 0.8, "last_seen": "2026-12-20T10:00:00+00:00", "evidence": []}
+                  for index, kind in enumerate(kinds)],
+    }
+    page = app.page
+    asked: list[str] = []
+    page.on("request", lambda request: asked.append(request.url) if "/api/graph" in request.url else None)
+    page.evaluate("() => { setWorkspaceVisible(true); MemorySurface.select('memories'); }")
+    control = page.locator("#graph-type")
+    expect(control).to_be_visible()
+    expect(page.locator("label:has(#graph-type) > span")).to_have_text("Tipo")
+    assert control.get_attribute("aria-hidden") is None and control.get_attribute("tabindex") is None
+    expect(control.locator("option").first).to_have_text("Todos los tipos")
+    box = control.bounding_box()
+    assert box and box["height"] >= 44, box
+
+    control.select_option("goal")
+    page.wait_for_function("() => document.querySelector('#graph-type-active .filter-chip')")
+    assert any("type=goal" in url for url in asked), asked
+    expect(page.locator("#model-graph .graph-cluster[data-type='goal']")).to_have_attribute("aria-pressed", "true")
+    page.locator("#graph-type-active .filter-chip").click()
+    expect(control).to_have_value("")
+    assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
+
+
+def test_your_data_puts_what_a_person_controls_before_the_reading_sources(app: AppHarness) -> None:
+    _speak(app, "en", 390)
+    stub_check_ins(app)
+    open_check_ins(app)
+    app.page.evaluate("() => MemorySurface.select('data')")
+
+    order = app.page.locator("[data-memory-panel='data'] > section > h3").all_inner_texts()
+    assert order == ["What's stored", "Limits", "Export", "Import", "Research corpus", "Delete"], order
+
+
+def test_a_mouse_drag_on_the_desktop_menu_does_not_close_it(app: AppHarness) -> None:
+    """Selecting a description's words with the mouse is not a swipe."""
+    page = app.page
+    page.set_viewport_size({"width": 1280, "height": 800})
+    page.locator("#more").click()
+    title = page.locator(f"{SHEET} h3")
+    expect(title).to_be_visible()
+    page.wait_for_timeout(400)
+    box = title.bounding_box()
+    assert box
+    page.mouse.move(box["x"] + 5, box["y"] + 5)
+    page.mouse.down()
+    page.mouse.move(box["x"] + 5, box["y"] + 160, steps=6)
+    page.mouse.up()
+    page.wait_for_timeout(500)
+
+    expect(page.locator(SHEET)).to_be_visible()

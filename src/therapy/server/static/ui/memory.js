@@ -1376,7 +1376,8 @@
     const heading = workspace.querySelector(".workspace-header h2");
     // Notifications is the Reflections tab shown as its settings alone, under its own name.
     const view = options.view === "notifications" && value === "outreach" ? "notifications" : "";
-    heading.dataset.i18n = view || { memories: "memory", outreach: "reachingOut", data: "yourData" }[value];
+    heading.dataset.i18n = view ? "proactiveReflections"
+      : { memories: "memory", outreach: "reachingOut", data: "yourData" }[value];
     heading.textContent = I18n.t(heading.dataset.i18n);
     workspace.dataset.tab = value;
     workspace.dataset.view = view;

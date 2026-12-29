@@ -104,6 +104,7 @@
     elements.scrim.classList.add("show");
     elements.sheet.classList.add("show");
     snapAboveCancel();
+    markScroll();
     if (crisis) showAboveCrisis();
     const field = elements.sheet.querySelector("[data-sheet-input]");
     if (field && entry.draft !== undefined) {
@@ -130,17 +131,24 @@
         ? row.parentElement.previousElementSibling : null;
       return label?.classList.contains("opt-group-label") ? label : null;
     };
-    const rows = [...sheet.querySelectorAll(".opt:not(.ghost)")];
-    let cut = rows.find((row) => row.getBoundingClientRect().bottom > edge + 0.5);
-    const peek = 10;
-    // A heading's letters cannot peek, and a sheet that ends on a group's last row looks finished:
-    // where a group would start under Cancel, the row before it is the one that peeks.
-    if (cut && lead(cut) && cut.getBoundingClientRect().top > edge - peek) cut = rows[rows.indexOf(cut) - 1];
+    const cut = [...sheet.querySelectorAll(".opt:not(.ghost)")]
+      .find((row) => row.getBoundingClientRect().bottom > edge + 0.5);
     // On a screen too short for even one row, keep the cut rather than hide it.
-    if (!cut || cut === rows[0]) return;
-    const top = cut.getBoundingClientRect().top;
+    if (!cut || cut === sheet.querySelector(".opt:not(.ghost)")) return;
+    // A row's ground can peek; a heading's letters cannot, so a heading goes under whole.
+    // The mark above Cancel is what says there is more, so no row is given up to say it.
+    const label = lead(cut);
+    const peek = label ? 0 : 10;
+    const top = (label || cut).getBoundingClientRect().top;
     // Shortening the sheet moves its rows down against Cancel by the same amount.
     if (top < edge - peek) sheet.style.maxHeight = `${sheet.offsetHeight - (edge - peek - top)}px`;
+  }
+
+  // Whether rows have passed under the title, and whether any are left under Cancel.
+  function markScroll() {
+    const sheet = elements.sheet;
+    sheet.classList.toggle("scrolled", sheet.scrollTop > 0);
+    sheet.classList.toggle("at-end", sheet.scrollTop + sheet.clientHeight >= sheet.scrollHeight - 2);
   }
 
   function showAboveCrisis() {
@@ -288,7 +296,7 @@
     elements.subtitle = subtitle;
 
     scrim.addEventListener("click", close);
-    sheet.addEventListener("scroll", () => sheet.classList.toggle("scrolled", sheet.scrollTop > 0), { passive: true });
+    sheet.addEventListener("scroll", markScroll, { passive: true });
     if ("PointerEvent" in window) setupSwipe();
   }
 
@@ -644,6 +652,8 @@
   function startDrag(event) {
     if (!state.current || !event.isPrimary || event.button !== 0) return;
     if (event.target instanceof Element && event.target.closest("button")) return;
+    // A mouse selects words; it does not swipe.
+    if (event.pointerType === "mouse") return;
     // On a scrolled sheet a downward drag on its rows scrolls it back; only the pinned head dismisses.
     if (elements.sheet.scrollTop > 0 && !(event.target instanceof Element && event.target.closest(".sheet-head"))) return;
 

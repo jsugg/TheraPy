@@ -387,7 +387,8 @@
           </section>
 
           <form id="graph-filters" class="filter-row" data-i18n-aria="memoryFilters">
-            <select id="graph-type" class="sr-only" aria-hidden="true" tabindex="-1"><option value="">All</option></select>
+            <label class="type-filter"><span data-i18n="type">Type</span>
+              <select id="graph-type"><option value="" data-i18n="allTypes">All types</option></select></label>
             <select id="graph-status" class="sr-only" aria-hidden="true" tabindex="-1"><option value="">All</option></select>
             <div id="graph-type-active" class="active-filter" hidden></div>
             <div id="graph-status-chips" class="filter-chips" role="group" data-i18n-aria="status"></div>
@@ -449,17 +450,6 @@
             <div id="stored-counts" class="stored-counts"></div>
           </section>
 
-          <section class="workspace-card" aria-labelledby="research-heading">
-            <h3 id="research-heading" data-i18n="researchCorpus">Research corpus</h3>
-            <form id="research-upload" class="filter-row">
-              <label><span data-i18n="localSource">Local source</span>
-                <span class="file-button" data-i18n="chooseFile">Choose file</span> <input id="research-file" type="file"
-                accept=".pdf,.png,.jpg,.jpeg,.webp,.html,.htm,.md,.txt" required></label>
-              <button type="submit" data-i18n="importLocally" disabled>Import locally</button>
-            </form>
-            <div id="research-documents"></div>
-          </section>
-
           <section class="workspace-card" aria-labelledby="boundaries-heading">
             <h3 id="boundaries-heading" data-i18n="limitsTitle">Limits</h3>
             <p data-i18n="limitsDesc">Rules the companion keeps. Exclude a topic from memories and summaries, or tell the companion never to raise it first. Past chats stay in History until you delete them.</p>
@@ -491,6 +481,17 @@
               </label>
               <button id="data-restore" type="button" data-i18n="restoreEverything" disabled>Restore everything</button>
             </div>
+          </section>
+
+          <section class="workspace-card" aria-labelledby="research-heading">
+            <h3 id="research-heading" data-i18n="researchCorpus">Research corpus</h3>
+            <form id="research-upload" class="filter-row">
+              <label><span data-i18n="localSource">Local source</span>
+                <span class="file-button" data-i18n="chooseFile">Choose file</span> <input id="research-file" type="file"
+                accept=".pdf,.png,.jpg,.jpeg,.webp,.html,.htm,.md,.txt" required></label>
+              <button type="submit" data-i18n="importLocally" disabled>Import locally</button>
+            </form>
+            <div id="research-documents"></div>
           </section>
 
           <section class="workspace-card danger-zone" id="delete-card" aria-labelledby="data-heading">
