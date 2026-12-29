@@ -112,7 +112,7 @@ Return ONLY a JSON object:
     {{"kind": "text", "text": " you said "}},
     {{"kind": "quote", "evidence_id": "<id>", "text": "<exact verbatim quote>", "language": "<lang>"}}
   ],
-  "opening_question": "<1-2 warm sentences referencing the exact quotes and asking one open question>"
+  "opening_question": "<1-2 warm, natural spoken sentences in the companion's voice — never glue multiple verbatim quotes together mechanically and never ask a cold template question like 'when you look at those two together, what do you notice?'>"
 }}
 Rules:
 - Put NO quotation marks inside any "text" segment; quotes come ONLY from "quote" segments.
@@ -201,6 +201,25 @@ def render_reflection(payload: ReflectionPayload, *, now: datetime | None = None
     # Collapse accidental double spaces while preserving intentional paragraph breaks.
     lines = [" ".join(line.split()) for line in rendered.splitlines()]
     return "\n".join(lines).strip()
+
+
+_LEGACY_MECHANICAL_OPENING_RE = re.compile(
+    r"(?:"
+    r"Cuando miras esas dos cosas juntas,\s*¿qué notas\?"
+    r"|When you look at those two together,\s*what do you notice\?"
+    r"|Quando você olha para essas duas coisas juntas,\s*o que percebe\?"
+    r"|Cuando vuelves a mirar eso,\s*¿qué te llama la atención\?"
+    r"|When you look back at that,\s*what stands out to you\?"
+    r"|Quando você olha para isso de novo,\s*o que chama sua atenção\?"
+    r"|\",\s*(?:y antes|and earlier|e antes)\s+\""
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_legacy_mechanical_opening(text: str | None) -> bool:
+    """Return True when an opening string uses the retired glued-quotes template."""
+    return isinstance(text, str) and bool(_LEGACY_MECHANICAL_OPENING_RE.search(text))
 
 
 def render_opening_question(payload: ReflectionPayload) -> str:
@@ -560,24 +579,19 @@ def build_deterministic_reflection(
                 }
             )
 
-    second_quote = earlier[0]["text"] if earlier else (related_quote["text"] if related_quote else None)
+    theme_hint = (rationale or "").strip() or newest["text"].strip()
+    theme_hint = re.sub(r"^(?:the\s+user|user)\s+", "", theme_hint, flags=re.IGNORECASE).rstrip(".?!")
     if lang == "es":
         opening = (
-            f'Dijiste "{newest["text"]}", y antes "{second_quote}". Cuando miras esas dos cosas juntas, ¿qué notas?'
-            if second_quote
-            else f'Dijiste "{newest["text"]}". Cuando vuelves a mirar eso, ¿qué te llama la atención?'
+            f"Estuve pensando en lo que me contaste sobre {theme_hint}. ¿Cómo lo sientes hoy?"
         )
     elif lang == "pt":
         opening = (
-            f'Você disse "{newest["text"]}", e antes "{second_quote}". Quando você olha para essas duas coisas juntas, o que percebe?'
-            if second_quote
-            else f'Você disse "{newest["text"]}". Quando você olha para isso de novo, o que chama sua atenção?'
+            f"Lembrei do que você compartilhou sobre {theme_hint}. Como isso está para você hoje?"
         )
     else:
         opening = (
-            f'You said "{newest["text"]}", and earlier "{second_quote}". When you look at those two together, what do you notice?'
-            if second_quote
-            else f'You said "{newest["text"]}". When you look back at that, what stands out to you?'
+            f"I remembered what you shared about {theme_hint}. How is that sitting with you today?"
         )
 
     used_quotes = list(selected)
