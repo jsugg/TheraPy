@@ -460,6 +460,10 @@ def test_a_failure_is_told_only_from_these_places_and_the_banner_only_at_the_end
     }""")
     assert early == [], "the banner stands while the app has not given up"
 
+    assert_client_failure_registry()
+
+
+def assert_client_failure_registry() -> None:
     texts = _fault_texts()
     assert len(texts) > 50, "the texts were not found"
     differs: list[str] = []
