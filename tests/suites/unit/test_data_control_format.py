@@ -332,3 +332,95 @@ def test_rollback_checks_extension_storage_before_launch(tmp_path: Path, monkeyp
     monkeypatch.setattr("subprocess.call", unexpected)
     with pytest.raises(ControlFormatError, match="extension columns"):
         launch_rollback(tmp_path, ["rollback"], executable_format=None, extension_checks=(refuse,))
+
+
+@pytest.mark.parametrize("member", [False, True])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_rollback_never_assumes_launcher_support_for_a_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, member: bool, legacy: bool
+) -> None:
+    from therapy.control_format import ControlFormatError, launch_rollback
+    from therapy.memory import MemoryStore
+
+    directory = tmp_path / "accounts" / "guest" if member else tmp_path
+    store = MemoryStore(directory)
+    store.create_session()
+    store.invalidate_connections()
+    db = sqlite3.connect(store.db_path)
+    with db:
+        db.execute("CREATE TABLE IF NOT EXISTS schema_migrations(component TEXT PRIMARY KEY, version INTEGER, applied_at TEXT)")
+        db.execute("INSERT OR REPLACE INTO schema_migrations VALUES ('knowledge', 10, 'today')")
+    db.close()
+    if legacy:
+        store.db_path.rename(directory / "therapy.db")
+    called: list[object] = []
+
+    def launch(command: object) -> int:
+        called.append(command)
+        return 0
+
+    monkeypatch.setattr("subprocess.call", launch)
+    with pytest.raises(ControlFormatError):
+        launch_rollback(tmp_path, ["unknown-target"], executable_format=0)
+    for memory, knowledge, reason in (
+        (1, 9, "knowledge"), (0, 10, "memory"), (True, 10, "memory"),
+        (1, None, "knowledge"), (-1, 10, "memory"),
+    ):
+        with pytest.raises(ControlFormatError, match=reason):
+            launch_rollback(
+                tmp_path, ["old-target"], executable_format=0,
+                target_memory_version=memory, target_knowledge_version=knowledge,
+            )
+    assert called == []
+    assert launch_rollback(
+        tmp_path, ["compatible"], executable_format=0,
+        target_memory_version=1, target_knowledge_version=10,
+    ) == 0
+    assert called == [["compatible"]]
+
+
+def test_legacy_only_future_schema_is_not_admitted(tmp_path: Path) -> None:
+    from therapy.control_format import ControlFormatError, check_compatibility
+    from therapy.server.supervision import check_read_only_compatibility
+
+    with sqlite3.connect(tmp_path / "therapy.db") as db:
+        db.execute("PRAGMA user_version=999")
+    db.close()
+    assert not check_read_only_compatibility(tmp_path).compatible
+    with pytest.raises(ControlFormatError, match="memory"):
+        check_compatibility(tmp_path)
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_closed_wal_rollback_preflight_never_creates_sidecars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_only: bool
+) -> None:
+    from therapy.control_format import launch_rollback
+    from therapy.memory import MemoryStore
+    from therapy.observability.journal import JournalStore
+    from therapy.server.supervision import check_read_only_compatibility
+
+    store = MemoryStore(tmp_path)
+    store.create_session()
+    store.invalidate_connections()
+    journal = tmp_path / "interaction-journal.sqlite3"
+    monkeypatch.setenv("THERAPY_INTERACTION_JOURNAL", str(journal))
+    JournalStore(journal).close()
+    for path in (store.db_path, journal):
+        db = sqlite3.connect(path)
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        db.close()
+        assert not Path(str(path) + "-wal").exists()
+    before = image(tmp_path)
+    if read_only:
+        tmp_path.chmod(0o500)
+    try:
+        assert check_read_only_compatibility(tmp_path).compatible
+        assert image(tmp_path) == before
+        assert launch_rollback(
+            tmp_path, ["true"], executable_format=0,
+            target_memory_version=1, target_knowledge_version=10,
+        ) == 0
+        assert image(tmp_path) == before
+    finally:
+        tmp_path.chmod(0o700)

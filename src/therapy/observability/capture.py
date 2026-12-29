@@ -23,7 +23,7 @@ import functools
 import logging
 import sqlite3
 import time
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -1145,6 +1145,7 @@ class CaptureRuntime:
     monitor: asyncio.Task[None] | None = None
     stall_watch: asyncio.Task[None] | None = None
     beacon: SupervisorChannel | None = None
+    _shutdown_exporter: Callable[[], None] | None = None
 
     async def start_maintenance(self, config: ObservabilityConfig) -> None:
         """Restart paused work without reopening the journal or its supervisor channel."""
@@ -1160,6 +1161,7 @@ class CaptureRuntime:
                 worker = ExportWorker(self.store, exporter)
                 await worker.start()
                 self.worker = worker
+                self._shutdown_exporter = exporter.shutdown
 
         if state().enabled:
             self.monitor = asyncio.create_task(
@@ -1186,7 +1188,12 @@ class CaptureRuntime:
                 await asyncio.wait_for(task, min(2.0, timeout))
         if self.worker is not None:
             worker, self.worker = self.worker, None
-            await worker.close(timeout)
+            try:
+                await worker.close(timeout)
+            finally:
+                shutdown, self._shutdown_exporter = self._shutdown_exporter, None
+                if shutdown is not None:
+                    shutdown()
 
     async def flush(self) -> None:
         """Flush any queued journal writes without closing the writer."""
@@ -1198,22 +1205,14 @@ class CaptureRuntime:
         import contextlib
 
         set_capture_service(None)
-        for task in (self.monitor, self.stall_watch):
-            if task is None:
-                continue
-            task.cancel()
-            # CancelledError is a BaseException, so suppressing Exception lets
-            # the cancellation we just asked for escape into our own caller —
-            # which is the app's shutdown, taking the rest of it with it.
+        await self.stop_maintenance(timeout)
+        if self.stall_watch is not None:
+            self.stall_watch.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
-                await asyncio.wait_for(task, 2.0)
-        self.monitor = None
-        self.stall_watch = None
+                await asyncio.wait_for(self.stall_watch, 2.0)
+            self.stall_watch = None
         if self.beacon is not None:
             self.beacon.close()
-        if self.worker is not None:
-            await self.worker.close(timeout)
-            self.worker = None
         if self.writer is not None:
             try:
                 await self.writer.flush()
