@@ -12,9 +12,30 @@ if TYPE_CHECKING:
 
 MAX_CACHE_BREAKPOINTS: Final = 4
 _CACHEABLE_RETENTION: Final = frozenset({"standard", "zero_retention_cache_approved"})
-_MID_CONVERSATION_SYSTEM_RE: Final = re.compile(
-    r"(?:^|/)claude-(?:opus|sonnet|haiku)-([5-9]|\d{2,})(?:[.-]|$)"
+# Official Messages API mid-conversation `role: "system"` support:
+# https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages
+# Supported: Opus 4.8+, Opus 5+, Sonnet 5.5+, Haiku 5.5+, Fable 5+, Mythos 5+
+# (explicitly excludes Sonnet 5 / 5.0, Haiku 5 / 5.0, and Opus <= 4.7).
+_CLAUDE_FAMILY_VERSION_RE: Final = re.compile(
+    r"(?:^|[/.])claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:[.-](\d{1,2})(?=$|[-.@:]))?(?=$|[-.@:])"
 )
+_MID_CONVERSATION_SYSTEM_MIN_VERSION: Final[dict[str, tuple[int, int]]] = {
+    "opus": (4, 8),
+    "sonnet": (5, 5),
+    "haiku": (5, 5),
+    "fable": (5, 0),
+    "mythos": (5, 0),
+}
+
+
+def _model_supports_mid_conversation_system(model: str) -> bool:
+    match = _CLAUDE_FAMILY_VERSION_RE.search(model.strip().lower())
+    if match is None:
+        return False
+    family = match.group(1)
+    major = int(match.group(2))
+    minor = int(match.group(3)) if match.group(3) is not None else 0
+    return (major, minor) >= _MID_CONVERSATION_SYSTEM_MIN_VERSION[family]
 
 
 def anthropic_prompt_cache_allowed(route: LLMRoute | None) -> bool:
@@ -40,7 +61,7 @@ def anthropic_prompt_cache_allowed(route: LLMRoute | None) -> bool:
 def _supports_mid_conversation_system(
     payload: Mapping[str, object], route: LLMRoute | None,
 ) -> bool:
-    """Mid-conversation `role: 'system'` is supported on Claude 5+ (not Claude 4.x)."""
+    """Whether the target Claude model supports mid-conversation `role: 'system'`."""
     from therapy.dialogue.dispatch import active_admitted_provider
 
     identity = active_admitted_provider.get()
@@ -52,7 +73,7 @@ def _supports_mid_conversation_system(
     )
     for candidate in candidates:
         if isinstance(candidate, str) and candidate.strip():
-            return _MID_CONVERSATION_SYSTEM_RE.search(candidate.strip().lower()) is not None
+            return _model_supports_mid_conversation_system(candidate)
     return False
 
 
@@ -116,6 +137,7 @@ def anthropic_request_with_cache(
     if allowed and blocks and blocks[0]["text"]:
         from therapy.knowledge.context import (
             RECENT_MARKER,
+            has_recent_clock_line,
             split_recent_conversations_block,
         )
         from therapy.perception.ser_adapter import align_context_lines_for_trailing_note
@@ -146,7 +168,7 @@ def anthropic_request_with_cache(
             and len(blocks) == 2
             and str(blocks[1]["text"]).startswith(RECENT_MARKER)
             and blocks[1].get("cache_control") is not None
-            and "It is now " not in str(blocks[1]["text"])
+            and not has_recent_clock_line(str(blocks[1]["text"]))
         )
         if history_cache and stable_recent is not None and can_use_trailing_system and ends_with_user:
             recent_block: dict[str, object] = {"type": "text", "text": stable_recent}

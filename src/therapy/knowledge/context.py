@@ -83,6 +83,11 @@ def _context_stage(stage: ContextStage) -> Generator[None, None, None]:
 MEMORY_MARKER = "# Longitudinal context (refreshed per turn)"
 RECENT_MARKER = "# Other conversations with this user, newest first"
 _RECENT_CLOCK_PREFIX = "It is now "
+_RECENT_CLOCK_SUFFIX = (
+    " for the user. Use this to place dates. "
+    "Do not remark on the hour unless the user does."
+)
+_LINE_BREAK_RE = re.compile(r"[\r\n\u0085\u2028\u2029]+")
 _RECENT_FOOTER = (
     "Use this whenever the user refers to an earlier conversation, by order, date or subject. "
     "When the user opens a new conversation generically (for example a brief greeting) and the "
@@ -191,6 +196,11 @@ _SEMANTIC_BASELINE_ANCHORS: tuple[str, ...] = (
 )
 
 
+def _require_int_in_range(value: object, low: int, high: int, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise ValueError(f"{name} must be an int between {low} and {high}")
+
+
 @dataclass(frozen=True, slots=True)
 class ContextBudget:
     """Strict per-turn memory limits."""
@@ -215,60 +225,80 @@ class ContextBudget:
             raise ValueError("max_episodes must be between 0 and 10")
         if not 100 <= self.max_tokens <= 4_000:
             raise ValueError("max_tokens must be between 100 and 4000")
-        if not 500 <= self.recent_chars <= 12_000:
-            raise ValueError("recent_chars must be between 500 and 12000")
-        if not 200 <= self.recent_chars_local <= 4_000:
-            raise ValueError("recent_chars_local must be between 200 and 4000")
+        _require_int_in_range(self.recent_chars, 500, 12_000, "recent_chars")
+        _require_int_in_range(self.recent_chars_local, 200, 4_000, "recent_chars_local")
+
+
+def _single_line(text: str) -> str:
+    """Collapse embedded line breaks so stored text cannot forge prompt structure."""
+    return _LINE_BREAK_RE.sub(" ", text).strip()
+
+
+def _is_recent_clock_line(line: str) -> bool:
+    return line.startswith(_RECENT_CLOCK_PREFIX) and line.endswith(_RECENT_CLOCK_SUFFIX)
+
+
+def has_recent_clock_line(text: str) -> bool:
+    """Whether a `RECENT_MARKER` block still carries the generated per-minute clock line."""
+    lines = text.splitlines()
+    return len(lines) >= 2 and lines[0] == RECENT_MARKER and _is_recent_clock_line(lines[1])
 
 
 def split_recent_conversations_block(text: str) -> tuple[str | None, str]:
     """Separate the session-stable `RECENT_MARKER` body from volatile per-turn notes and clock.
 
-    Returns `(stable_recent, remaining)` where `stable_recent` omits the per-minute
-    `It is now ...` clock line (so it can sit in a cached system block without
-    invalidating every minute) and `remaining` retains all other notes plus the
-    extracted clock line. Returns `(None, text)` when no `RECENT_MARKER` section exists.
+    Returns `(stable_recent, remaining)` where `stable_recent` omits the generated
+    per-minute `It is now ...` clock line immediately following `RECENT_MARKER` (so it
+    can sit in a cached system block without invalidating every minute) and `remaining`
+    retains all other notes plus the extracted clock line. Returns `(None, text)` when
+    no structurally valid `RECENT_MARKER` section exists.
     """
-    footer_idx = text.rfind(_RECENT_FOOTER)
-    marker_idx = -1
-    if footer_idx >= 0:
-        search_end = footer_idx
-        while search_end >= 0:
-            candidate = text.rfind(RECENT_MARKER, 0, search_end)
-            if candidate < 0:
-                break
-            if candidate == 0 or text[candidate - 1] == "\n":
-                marker_idx = candidate
-                break
-            search_end = candidate
-    if marker_idx >= 0:
-        end_idx = footer_idx + len(_RECENT_FOOTER)
+    lines = text.splitlines()
+
+    def _is_valid_header(idx: int, limit: int) -> bool:
+        if lines[idx] != RECENT_MARKER:
+            return False
+        if idx > 0 and lines[idx - 1].strip() != "":
+            return False
+        if idx + 2 < limit and _is_recent_clock_line(lines[idx + 1]) and lines[idx + 2].startswith("1. "):
+            return True
+        return idx + 1 < limit and lines[idx + 1].startswith("1. ")
+
+    footer_line = next((idx for idx in range(len(lines) - 1, -1, -1) if lines[idx] == _RECENT_FOOTER), -1)
+    header_line = -1
+    if footer_line >= 0:
+        header_line = next(
+            (idx for idx in range(footer_line - 1, -1, -1) if _is_valid_header(idx, footer_line)),
+            -1,
+        )
+        end_line = footer_line + 1
     else:
-        marker_idx = text.find(RECENT_MARKER)
-        while marker_idx > 0 and text[marker_idx - 1] != "\n":
-            marker_idx = text.find(RECENT_MARKER, marker_idx + 1)
-        if marker_idx < 0:
-            return None, text
-        blank_idx = text.find("\n\n", marker_idx)
-        end_idx = blank_idx if blank_idx >= 0 else len(text)
-    recent_chunk = text[marker_idx:end_idx]
-    stable_lines: list[str] = []
-    clock_lines: list[str] = []
-    for line in recent_chunk.splitlines():
-        if line.startswith(_RECENT_CLOCK_PREFIX) and " for the user." in line:
-            clock_lines.append(line)
-        else:
-            stable_lines.append(line)
+        header_line = next(
+            (idx for idx in range(len(lines)) if _is_valid_header(idx, len(lines))),
+            -1,
+        )
+        end_line = next(
+            (idx for idx in range(header_line + 1, len(lines)) if lines[idx].strip() == ""),
+            len(lines),
+        ) if header_line >= 0 else -1
+    if header_line < 0:
+        return None, text
+    if header_line + 1 < end_line and _is_recent_clock_line(lines[header_line + 1]):
+        clock_line = lines[header_line + 1]
+        stable_lines = [lines[header_line], *lines[header_line + 2 : end_line]]
+    else:
+        clock_line = ""
+        stable_lines = lines[header_line:end_line]
     stable_recent = "\n".join(stable_lines).strip()
     if not stable_recent or stable_recent == RECENT_MARKER:
         return None, text
-    before = text[:marker_idx].strip()
+    before = "\n".join(lines[:header_line]).strip()
     if before == MEMORY_MARKER:
         before = ""
     elif before.endswith(f"\n{MEMORY_MARKER}"):
         before = before[: -len(MEMORY_MARKER)].rstrip()
-    after = text[end_idx:].strip()
-    remaining_parts = [part for part in (before, "\n".join(clock_lines).strip(), after) if part]
+    after = "\n".join(lines[end_line:]).strip()
+    remaining_parts = [part for part in (before, clock_line, after) if part]
     return stable_recent, "\n\n".join(remaining_parts)
 
 
@@ -303,7 +333,7 @@ class _PastConversations:
         return f"{self.local(stamp):%A %d %B %Y, %H:%M}"
 
     def heading(self, row: sqlite3.Row) -> str:
-        title = str(row["title"] or "").strip()
+        title = _single_line(str(row["title"] or ""))
         if not title or row["id"] not in self.shareable or not self.current(title, _ended(row)):
             return self.when(row["started_at"])
         return f'{self.when(row["started_at"])} "{title[:80]}"'
@@ -312,10 +342,10 @@ class _PastConversations:
         """What may be told of it: None when withheld, empty when nothing is written yet."""
         if row["id"] not in self.shareable:
             return None
-        return " ".join(
+        return _single_line(" ".join(
             sentence for sentence in re.split(r"(?<=[.!?])\s+", str(row["summary"] or "").strip())
             if self.current(sentence, _ended(row))
-        )[:_SUMMARY_CHARS]
+        ))[:_SUMMARY_CHARS]
 
 
 def _ended(row: sqlite3.Row) -> str:
@@ -1370,8 +1400,12 @@ class ContextAssembler:
         if local:
             return self.budget.recent_chars_local
         raw = os.getenv("THERAPY_RECENT_CONVERSATIONS_MAX_CHARS", "").strip()
-        if raw.isdigit():
-            return max(500, min(self.budget.recent_chars, int(raw)))
+        if raw.isascii() and raw.isdigit():
+            try:
+                value = int(raw)
+            except ValueError:
+                return self.budget.recent_chars
+            return max(500, min(self.budget.recent_chars, value))
         return self.budget.recent_chars
 
     def _recent_conversations(
@@ -1387,20 +1421,21 @@ class ContextAssembler:
         with self._connect() as db:
             spoken = {
                 row["id"]: " / ".join(
-                    text for text, stamp in db.execute(
+                    cleaned
+                    for text, stamp in db.execute(
                         """SELECT text, ts FROM (SELECT id, text, ts FROM turns
                                WHERE session_id = ? AND role = 'user' AND text != ''
                                ORDER BY id DESC LIMIT 8) ORDER BY id""",
                         (row["id"],),
-                    ) if past.current(text, stamp)
+                    )
+                    if past.current(text, stamp) and (cleaned := _single_line(text))
                 )
                 for row in past.rows[:_ALWAYS_SUMMARISED]
                 if not row["summary"] and row["id"] in past.shareable
             }
         lines = [
             RECENT_MARKER,
-            f"{_RECENT_CLOCK_PREFIX}{past.when(_utc_now())} for the user. Use this to place dates. "
-            "Do not remark on the hour unless the user does.",
+            f"{_RECENT_CLOCK_PREFIX}{past.when(_utc_now())}{_RECENT_CLOCK_SUFFIX}",
         ]
         room = self._effective_recent_chars(local=local)
         clip = room // _ALWAYS_SUMMARISED if local else min(_SUMMARY_CHARS, room // _ALWAYS_SUMMARISED)
@@ -2453,6 +2488,7 @@ __all__ = [
     "MEMORY_MARKER",
     "RECENT_MARKER",
     "TurnContext",
+    "has_recent_clock_line",
     "replace_longitudinal_context",
     "split_recent_conversations_block",
 ]
