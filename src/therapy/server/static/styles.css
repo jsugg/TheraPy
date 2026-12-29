@@ -314,7 +314,7 @@ body {
   border-radius: 1rem; margin-top: 1rem; padding: 1rem;
 }
 /* Buttons step up one surface from the card they sit on. */
-.workspace-card button:not(.danger-outline):not(.filter-chip):not(.confirm):not(.icon-button):not(.check-in-entry-action):not(.settings-toggle) {
+.workspace-card button:not(.danger-outline):not(.filter-chip):not(.confirm):not(.icon-button):not(.check-in-entry-action) {
   background: var(--quiet-button, var(--ink-200));
   /* The same edge as an unchosen chip: 3:1 against the card in both appearances. */
   border-color: color-mix(in srgb, var(--text-low) 70%, var(--ink-100));
@@ -1414,6 +1414,7 @@ html[data-voice-debug="true"] .voice-status-dots { display: none; }
 
 /* A card that holds one line saying it is empty ends where the line does. */
 :is(#pending-insights, #upcoming-check-in, #past-check-ins) > p:only-child:not([class]) { margin: .5rem 0 0; color: var(--text-mid); }
+#pending-insights .reflections-more { width: 100%; margin-top: .75rem; }
 .reflections-later { margin: 1rem 0 .5rem; color: var(--text-mid); font: 600 var(--t-meta)/1.3 var(--font-body); }
 .reflection-status {
   margin: 0 0 0.25rem;
@@ -1689,21 +1690,35 @@ button.toggle[aria-pressed="false"] { opacity: 0.44; }
 /* An off switch is an outline with a quiet knob: the weight belongs to on. It holds 3:1 against a
    row at rest and against the lighter row under a pointer. */
 :root { --switch-off: var(--text-low); }
-/* The way to the schedule, under the line that promises it. */
+/* Reflections holds no settings: this row, under the line that promises them, opens their screen. */
 #reflections-schedule {
-  display: inline-flex;
+  display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+  width: 100%;
   min-height: 2.75rem;
-  margin: -.75rem 0 .25rem;
-  padding: 0;
-  border: 0;
-  background: none;
+  margin: 0 0 .25rem;
+  padding: .5rem .875rem;
+  border: 1px solid color-mix(in srgb, var(--text-low) 70%, var(--ink-100));
+  border-radius: .75rem;
+  background: transparent;
+  color: var(--text-hi);
+  font: inherit;
+  font-weight: 500;
+  text-align: start;
   box-shadow: none;
-  color: var(--accent);
-  font-weight: 600;
-  text-decoration: underline;
-  text-underline-offset: .2em;
 }
+#reflections-schedule::after {
+  content: "";
+  flex: none;
+  width: 1rem;
+  height: 1rem;
+  background: var(--text-mid);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 6 6 6-6 6'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+/* While that screen was opened from the tab, its Back is the one that returns there. */
+.workspace[data-return] .workspace-header [data-more-back] { display: none; }
 .consequence { margin: 0.5rem 0 0; color: var(--text-low); font-size: 0.85rem; }
 .check-in-group { margin-top: 0.75rem; }
 .check-in-group h4 { margin: 0 0 0.35rem; font-size: 0.8rem; color: var(--text-low); }
@@ -4244,46 +4259,10 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 /* A count of memories says nothing about reflections or data. */
 .workspace[data-tab]:not([data-tab="memories"]) #model-subtitle { display: none; }
 .digest-card:has(#digest-list:empty) { display: none; }
-/* In the Reflections tab the settings are one row that opens in place. */
-.workspace:not([data-view="notifications"]) .notification-settings:not([data-open]) > :not(h3) { display: none; }
-.workspace-card .notification-settings h3,
-.notification-settings h3 { margin: 0; }
-/* The same disclosure row as "things to confirm": outlined, its words clear of the edge. */
-.workspace-card .settings-toggle {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: .75rem;
-  width: 100%;
-  min-height: 2.75rem;
-  padding: .5rem .875rem;
-  border: 1px solid color-mix(in srgb, var(--text-low) 70%, var(--ink-100));
-  border-radius: .75rem;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-align: start;
-  box-shadow: none;
-  cursor: pointer;
-}
-/* Folded, the row stands by itself: a card around one row would be a box in a box. */
-.workspace:not([data-view="notifications"]) .notification-settings:not([data-open]) {
-  padding: 0;
-  border: 0;
-  background: none;
-  box-shadow: none;
-}
-.settings-toggle::after {
-  content: "";
-  flex: none;
-  width: 1.125rem;
-  height: 1.125rem;
-  background: var(--text-mid);
-  mask: var(--select-arrow) center / contain no-repeat;
-  transition: transform var(--dur) var(--ease);
-}
-.settings-toggle[aria-expanded="true"]::after { transform: rotate(180deg); }
-.notification-settings[data-open] h3 { margin-bottom: .5rem; }
+/* In the Reflections tab the settings are not shown: they have a screen of their own. Their card
+   appears here only when its list of schedules failed to load, with its retry. */
+.workspace:not([data-view="notifications"]) .notification-settings:not([data-open]) { display: none; }
+.notification-settings h3 { margin: 0 0 .5rem; }
 /* Said while a schedule is on: there is no Save button, and "Saved" is gone in a second and a half. */
 .notification-settings > .autosave-hint { color: var(--text-mid); font-size: var(--t-meta); }
 .notification-settings:not(:has(.filter-chip[aria-pressed="true"]:not([data-cadence="off"]))) > .autosave-hint { display: none; }

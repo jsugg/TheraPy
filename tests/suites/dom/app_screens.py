@@ -275,10 +275,8 @@ def memory(page: Page) -> None:
 
 def check_ins(page: Page) -> None:
     _workspace(page, "outreach")
-    # The notification settings are one folded row in this tab; open it, as a person would.
-    fold = page.locator(".notification-settings .settings-toggle")
-    if fold.count() and fold.get_attribute("aria-expanded") != "true":
-        fold.click()
+    # The settings have a screen of their own; shown in the tab here, the way a failed load shows them.
+    page.evaluate("() => document.querySelector('.notification-settings')?.setAttribute('data-open', '')")
     expect(page.locator(".channel-settings").first).to_be_visible()
 
 

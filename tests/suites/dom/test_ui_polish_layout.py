@@ -1096,8 +1096,8 @@ def test_memory_forms_draw_app_fields_not_browser_controls(app: AppHarness) -> N
     app.api["/api/proactivity/jobs"] = {"jobs": []}
     page = _open_memory(app, 360)
     page.click("#memory-tab-outreach")
-    # The notification settings are one folded row in this tab; open it, as a person would.
-    page.click(".notification-settings .settings-toggle")
+    # The settings have a screen of their own; shown in the tab here, the way a failed load shows them.
+    page.evaluate("() => document.querySelector('.notification-settings').setAttribute('data-open', '')")
     page.wait_for_selector(".channel-settings select")
     fields = page.evaluate(
         """() => [...document.querySelectorAll(
@@ -1500,8 +1500,8 @@ def test_selects_draw_the_apps_chevron(app: AppHarness) -> None:
     app.api["/api/proactivity/jobs"] = {"jobs": []}
     page = _open_memory(app, 360)
     page.click("#memory-tab-outreach")
-    # The notification settings are one folded row in this tab; open it, as a person would.
-    page.click(".notification-settings .settings-toggle")
+    # The settings have a screen of their own; shown in the tab here, the way a failed load shows them.
+    page.evaluate("() => document.querySelector('.notification-settings').setAttribute('data-open', '')")
     page.wait_for_selector(".channel-settings select")
     look = page.evaluate(
         "() => { const s = getComputedStyle(document.querySelector('.channel-settings select'));"

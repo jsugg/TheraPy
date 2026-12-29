@@ -1051,10 +1051,10 @@
       return target;
     }
 
-    // What sits inside the folded notification settings and has to be seen opens the fold.
+    // Reflections shows no settings, but a list of schedules that did not load is not a silent
+    // failure: its card is shown there with its retry.
     function showSettings(inside) {
-      const fold = inside?.closest(".notification-settings")?.querySelector(".settings-toggle");
-      if (fold?.getAttribute("aria-expanded") === "false") fold.click();
+      inside?.closest(".notification-settings")?.setAttribute("data-open", "");
     }
 
     async function loadSection(ids, path, paint, current, reload) {
@@ -1151,9 +1151,8 @@
     function confirmPushTest() {
       resetTestState();
       setTestStatus("pushTestConfirmed", "ok");
-      // The result is said inside the notification settings, folded in the Reflections tab.
-      const fold = panel.closest(".notification-settings")?.querySelector(".settings-toggle");
-      if (fold?.getAttribute("aria-expanded") === "false") fold.click();
+      // The result is said among the notification settings, which have a screen of their own.
+      select("outreach", { view: "notifications", focus: false });
     }
 
     function setTestStatus(key, tone = "") {
@@ -1658,17 +1657,37 @@
       tab.addEventListener("click", () => select(tab.dataset.memoryTab));
       tab.addEventListener("keydown", onTabKeydown);
     }
-    // In the Reflections tab the notification settings are one row that opens in place.
-    const fold = document.querySelector(".notification-settings .settings-toggle");
-    fold?.addEventListener("click", () => {
-      const open = fold.getAttribute("aria-expanded") !== "true";
-      fold.setAttribute("aria-expanded", String(open));
-      fold.closest(".notification-settings").toggleAttribute("data-open", open);
-    });
-    document.getElementById("reflections-schedule")?.addEventListener("click", () => {
-      if (fold.getAttribute("aria-expanded") !== "true") fold.click();
-      fold.focus({ preventScroll: true });
-      fold.scrollIntoView({ block: "start" });
+    // Reflections holds no settings: its one control opens their screen, and that screen's Back
+    // comes back to the tab, where the person was.
+    const schedule = document.getElementById("reflections-schedule");
+    schedule?.addEventListener("click", () => {
+      const workspace = document.getElementById("model-workspace");
+      const from = workspace.scrollTop;
+      select("outreach", { view: "notifications", focus: false });
+      const back = document.createElement("button");
+      back.type = "button";
+      back.id = "reflections-return";
+      back.className = "more-back-btn";
+      const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      icon.setAttribute("class", "icon");
+      icon.setAttribute("aria-hidden", "true");
+      const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+      use.setAttribute("href", "#i-back");
+      icon.append(use);
+      const label = document.createElement("span");
+      label.className = "more-back-label";
+      label.textContent = I18n.t("back");
+      back.append(icon, label);
+      back.addEventListener("click", () => {
+        select("outreach", { focus: false });
+        workspace.scrollTop = from;
+        schedule.focus({ preventScroll: true });
+      });
+      const header = workspace.querySelector(".workspace-header");
+      header.prepend(back);
+      workspace.dataset.return = "outreach";
+      workspace.scrollTop = 0;
+      header.querySelector("h2").focus({ preventScroll: true });
     });
     controls.className = "memory-translation";
     controls.hidden = true;
@@ -1707,6 +1726,9 @@
     }
     for (const panel of panels) panel.hidden = panel.dataset.memoryPanel !== value;
     const workspace = document.getElementById("model-workspace");
+    // A way back to Reflections belongs to the one visit that put it there.
+    document.getElementById("reflections-return")?.remove();
+    delete workspace.dataset.return;
     const heading = workspace.querySelector(".workspace-header h2");
     // Notifications is the Reflections tab shown as its settings alone, under its own name.
     const view = options.view === "notifications" && value === "outreach" ? "notifications" : "";

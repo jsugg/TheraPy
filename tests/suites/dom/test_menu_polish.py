@@ -437,16 +437,39 @@ def test_reflections_has_its_own_row_and_crisis_help_leads_the_menu(
     assert page.evaluate("() => document.querySelector('.content-shell, #model-workspace').scrollTop") == 0
 
 
-def test_the_reflections_tab_reads_what_arrived_before_the_settings(app: AppHarness) -> None:
-    _speak(app, "en", 390)
-    stub_check_ins(app)
-    open_check_ins(app)
+def _busy_reflections(app: AppHarness, locale: str = "en") -> None:
+    from tests.suites.dom.test_check_ins import _job
+
+    _speak(app, locale, 390)
+    sent = [_job(id=f"sent-{n}", state="delivered", topic=f"Topic {n}", delivered_at=f"2026-12-{n + 1:02d}T12:00")
+            for n in range(24)]
+    upcoming = _job(id="soon", state="pending", topic="sleep", due_at="2026-12-30T16:00", delivered_at=None)
+    stub_check_ins(app, messages=[_waiting(id=f"m{n}", job_id=f"j{n}") for n in range(5)],
+                   jobs=[upcoming, *sent], devices=1)
+    app.api["/api/graph"] = {
+        **app.api["/api/graph"],
+        "pending_insights": [
+            _reflection(id=f"ins-{n}", state="shown", delivered_at=datetime.now(UTC).isoformat()) for n in range(5)
+        ],
+    }
+    app.api["/api/proactivity/digests"] = {"digests": [{
+        "period_start": "2026-12-21", "period_end": "2026-12-28", "content": "Reflection digest\n• Late calls.",
+    }]}
+    app.page.evaluate("() => { setWorkspaceVisible(true); MemorySurface.select('outreach'); }")
+    expect(app.page.locator("#past-check-ins .check-in-entry").first).to_be_visible()
+
+
+def test_reflections_reads_in_the_order_of_what_needs_a_person_first(app: AppHarness) -> None:
+    """What waits for an answer, what waited, what is coming, then the digest and the history.
+    Coming up is short, dated and has actions: it does not belong under a whole digest."""
+    _busy_reflections(app)
 
     tops = app.page.evaluate(
-        """() => ['insights-heading', 'upcoming-check-in-heading', 'past-check-ins-heading', 'proactivity-heading']
+        """() => ['check-ins-intro', 'reflections-schedule', 'insights-heading', 'in-app-outreach',
+                  'upcoming-check-in-heading', 'digest-heading', 'past-check-ins-heading']
           .map((id) => Math.round(document.getElementById(id).getBoundingClientRect().top))"""
     )
-    assert tops == sorted(tops), f"the settings come before what was sent: {tops}"
+    assert tops == sorted(tops), tops
 
 
 @pytest.mark.parametrize(
@@ -1051,41 +1074,97 @@ def test_a_menu_that_scrolls_says_so_without_giving_up_its_height(
     assert not page.evaluate(read)["mark"], "the mark still says there is more at the end of the menu"
 
 
-def test_the_reflections_tab_folds_the_notification_settings_away(app: AppHarness) -> None:
-    """The settings have their own screen; here they are one row that opens in place."""
-    _speak(app, "en", 390)
-    stub_check_ins(app)
+@pytest.mark.parametrize(
+    ("locale", "words", "tab"),
+    [("en", "Notifications and schedule", "Reflections"), ("es", "Notificaciones y horarios", "Reflexiones"),
+     ("pt", "Notificações e horários", "Reflexões")],
+)
+def test_reflections_holds_no_settings_and_one_control_opens_their_screen(
+    app: AppHarness, locale: str, words: str, tab: str
+) -> None:
+    """Owner, 2026-12-29: the folded settings stood after what waits, what is coming and what was
+    sent, and "that list will be large". Decided by the panel (Opus, Sol, Neon): the tab holds no
+    settings; one control under the line that promises them opens the screen the menu opens."""
+    _busy_reflections(app, locale)
     page = app.page
-    page.evaluate("() => { setWorkspaceVisible(true); MemorySurface.select('outreach'); }")
-    toggle = page.locator(".notification-settings .settings-toggle")
-    expect(toggle).to_have_text("Notifications and schedule")
-    expect(toggle).to_have_attribute("aria-expanded", "false")
-    expect(page.locator("#push-panel")).to_be_hidden()
-    expect(page.locator("#proactivity-channels")).to_be_hidden()
-    box = toggle.bounding_box()
-    assert box and box["height"] >= 44, box
-    # An outlined row with its words clear of the edge, standing by itself: not a filled pill inside a card.
-    paint = toggle.evaluate(
-        "el => { const s = getComputedStyle(el), card = getComputedStyle(el.closest('.notification-settings'));"
-        " return [s.backgroundColor, s.borderTopWidth, parseFloat(s.paddingLeft) >= 12, card.backgroundColor,"
-        " parseFloat(card.paddingLeft)]; }"
-    )
-    assert paint == ["rgba(0, 0, 0, 0)", "1px", True, "rgba(0, 0, 0, 0)", 0], paint
-    assert min(page.evaluate(_EDGE_CONTRAST, ".notification-settings .settings-toggle")) >= 3
+    control = page.locator("#memory-panel-outreach #reflections-schedule")
+    expect(control).to_have_text(words)
+    expect(control).to_be_in_viewport()
+    box = control.bounding_box()
+    assert box and box["height"] >= 44 and box["x"] >= 0 and box["x"] + box["width"] <= 390, box
+    expect(page.locator(".notification-settings")).to_be_hidden()
+    expect(page.locator(".settings-toggle")).to_have_count(0)
 
-    toggle.click()
-    expect(toggle).to_have_attribute("aria-expanded", "true")
+    control.click()
+    title = page.locator("#model-workspace .workspace-header h2")
+    expect(title).to_have_text(words)
     expect(page.locator("#push-panel")).to_be_visible()
     expect(page.locator("#proactivity-channels form").first).to_be_visible()
-    toggle.click()
-    expect(page.locator("#push-panel")).to_be_hidden()
+    expect(page.locator("#pending-insights")).to_be_hidden()
+    expect(page.locator("#memory-tabs")).to_be_hidden()
 
-    # The Notifications screen shows them whole, whatever the tab was left as.
-    page.evaluate("() => setWorkspaceVisible(false)")
+    back = page.locator("#model-workspace .workspace-header #reflections-return")
+    expect(back).to_be_visible()
+    size = back.bounding_box()
+    assert size and size["height"] >= 44, size
+    back.click()
+    expect(title).to_have_text(tab)
+    expect(page.locator("#memory-tab-outreach")).to_have_attribute("aria-selected", "true")
+    expect(page.locator("#pending-insights")).to_be_visible()
+    expect(page.locator(".notification-settings")).to_be_hidden()
+    expect(back).to_have_count(0)
+    expect(control).to_be_focused()
+    assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
+
+
+def test_from_the_menu_reflections_then_its_settings_back_steps_one_screen_at_a_time(app: AppHarness) -> None:
+    stub_check_ins(app)
+    page = app.page
     page.locator("#more").click()
-    page.locator(f"{SHEET} button[data-id='notifications']").click()
+    page.locator(f"{SHEET} button[data-id='reflections']").click()
+    page.locator("#reflections-schedule").click()
     expect(page.locator("#push-panel")).to_be_visible()
-    expect(page.locator(".notification-settings .settings-toggle")).to_be_hidden()
+    # One Back on screen, and it goes to the tab this screen was opened from, not past it to the menu.
+    expect(page.locator("#model-workspace .workspace-header button:visible").filter(has_text="Back")).to_have_count(1)
+    page.locator("#reflections-return").click()
+    expect(page.locator("#pending-insights")).to_be_visible()
+
+    page.locator("#model-workspace [data-more-back]").click()
+    expect(page.locator(f"{SHEET} button[data-id='reflections']")).to_be_focused()
+
+
+def test_a_schedule_switched_off_on_its_screen_is_gone_from_coming_up_on_return(app: AppHarness) -> None:
+    """The edit happens on another screen now: what it changes must be true when the person comes back."""
+    from tests.suites.dom.test_check_ins import _channel, _job
+
+    _speak(app, "en", 390)
+    soon = _job(id="soon", state="pending", topic="sleep", due_at="2026-12-30T16:00", delivered_at=None)
+    stub_check_ins(app, channels=[_channel(channel="check_in", enabled=True, frequency="daily")], jobs=[soon])
+    page = app.page
+    page.evaluate("() => { setWorkspaceVisible(true); MemorySurface.select('outreach'); }")
+    expect(page.locator("#upcoming-check-in .upcoming-when")).to_be_visible()
+
+    page.locator("#reflections-schedule").click()
+    app.api["/api/proactivity/check_in"] = {"channel": _channel(channel="check_in", enabled=False)}
+    app.api["/api/proactivity/jobs"] = {"jobs": []}
+    page.locator("#proactivity-channels .filter-chip[data-cadence='off']").click()
+    expect(page.locator("#proactivity-channels [role='status']")).to_have_text("Saved")
+    page.locator("#reflections-return").click()
+
+    expect(page.locator("#upcoming-check-in")).to_have_text("Nothing is scheduled right now.")
+
+
+def test_settings_that_did_not_load_still_say_so_in_reflections(app: AppHarness) -> None:
+    """The tab shows no settings, but a schedule list that failed to load is not a silent failure."""
+    _speak(app, "en", 390)
+    stub_check_ins(app)
+    app.break_endpoint("/api/proactivity", 500)
+    page = app.page
+    page.evaluate("() => { setWorkspaceVisible(true); MemorySurface.select('outreach'); }")
+
+    retry = page.locator("#proactivity-channels button")
+    expect(retry).to_have_text("Try again")
+    expect(retry).to_be_visible()
 
 
 def test_things_to_confirm_come_before_the_map_of_memories(app: AppHarness) -> None:
@@ -1611,43 +1690,6 @@ def test_a_choice_shows_in_the_menu_before_the_server_answers(app: AppHarness) -
     expect(page.locator(".toast .msg")).to_have_text("That action did not finish. Try again.")
     expect(row.locator(".ov")).to_have_text("Normal")
     expect(page.locator(f"{SHEET} #sheet-title")).to_have_text("More")
-
-
-@pytest.mark.parametrize(
-    ("locale", "words"),
-    [("en", "Change the schedule"), ("es", "Cambiar los horarios"), ("pt", "Alterar os horários")],
-)
-def test_reflections_puts_the_way_to_the_schedule_under_the_line_that_promises_it(
-    app: AppHarness, locale: str, words: str
-) -> None:
-    """ "You decide when, and how often" sat a whole tab away from the row where that is decided."""
-    _speak(app, locale, 390)
-    stub_check_ins(app)
-    page = app.page
-    page.evaluate("() => { setWorkspaceVisible(true); MemorySurface.select('outreach'); }")
-    link = page.locator("#memory-panel-outreach #reflections-schedule")
-    expect(link).to_have_text(words)
-    order = page.evaluate(
-        "() => { const top = (id) => document.getElementById(id).getBoundingClientRect().top;"
-        " return top('check-ins-intro') < top('reflections-schedule')"
-        " && top('reflections-schedule') < top('insights-heading'); }"
-    )
-    assert order, "the link is not between the introduction and the first card"
-    box = link.bounding_box()
-    assert box and box["height"] >= 44, box
-
-    link.click()
-    toggle = page.locator(".notification-settings .settings-toggle")
-    expect(toggle).to_have_attribute("aria-expanded", "true")
-    expect(toggle).to_be_focused()
-    expect(page.locator("#push-panel")).to_be_in_viewport()
-
-    # The Notifications screen is the schedule: no link to itself.
-    page.evaluate("() => setWorkspaceVisible(false)")
-    page.locator("#more").click()
-    page.locator(f"{SHEET} button[data-id='notifications']").click()
-    expect(page.locator("#push-panel")).to_be_visible()
-    expect(link).to_be_hidden()
 
 
 _SWITCH_PAINT = """(id) => {
@@ -2435,3 +2477,76 @@ def test_revoke_and_disable_have_an_edge_that_can_be_seen(app: AppHarness, theme
 
     edges = page.evaluate(_EDGE_CONTRAST, ".owner-action")
     assert edges and min(edges) >= 3, f"account actions are outlined at {edges}"
+
+
+@pytest.mark.parametrize(("locale", "more"), [("en", "Show 3 more"), ("es", "Mostrar 3 más"), ("pt", "Mostrar mais 3")])
+def test_reflections_waiting_for_an_answer_show_two_and_fold_the_rest(app: AppHarness, locale: str, more: str) -> None:
+    """Panel decision after the owner's "that list will be large": each card is a third of a phone
+    screen, and this was the one list on the tab with no limit."""
+    _busy_reflections(app, locale)
+    page = app.page
+    cards = page.locator("#pending-insights .reflection-card")
+    expect(cards).to_have_count(5)
+    assert cards.evaluate_all("cards => cards.map((card) => card.offsetParent !== null)") == [True, True, False, False, False]
+    button = page.locator("#pending-insights .reflections-more")
+    expect(button).to_have_text(more)
+    box = button.bounding_box()
+    assert box and box["height"] >= 44, box
+
+    button.click()
+    assert cards.evaluate_all("cards => cards.every((card) => card.offsetParent !== null)")
+    expect(button).to_have_count(0)
+    assert page.evaluate("() => document.activeElement.classList.contains('reflection-card')")
+
+
+def test_two_reflections_waiting_are_shown_as_they_were(app: AppHarness) -> None:
+    _speak(app, "en", 390)
+    stub_check_ins(app)
+    app.api["/api/graph"] = {
+        **app.api["/api/graph"],
+        "pending_insights": [_reflection(id="ins-1", state="shown"), _reflection(id="ins-2", state="snoozed")],
+    }
+    open_check_ins(app)
+
+    expect(app.page.locator("#pending-insights .reflection-card:visible")).to_have_count(2)
+    expect(app.page.locator("#pending-insights .reflections-more")).to_have_count(0)
+
+
+def test_a_failed_save_puts_its_switch_back_even_while_another_setting_is_saving(app: AppHarness) -> None:
+    """Past chats switched on, its save still out; voice speed changed; the first save fails. The
+    switch stayed on, on a setting that decides what the companion may look through."""
+    app.api["/api/preferences"] = {
+        "voice_speed": 1, "reading_comfort": "normal", "memory_search": "off",
+        "tts_speed_supported": True, "memory_search_supported": True,
+    }
+    app.reopen()
+    page = app.page
+    held: list[Route] = []
+
+    def hold(route: Route) -> None:
+        if route.request.method == "PATCH":
+            held.append(route)
+        else:
+            route.fallback()
+
+    page.route("**/api/preferences", hold)
+    page.locator("#more").click()
+    switch = page.locator(f"{SHEET} button[data-id='memory-search']")
+    switch.click()
+    expect(switch).to_have_attribute("aria-checked", "true")
+    page.locator(f"{SHEET} button[data-id='voice-speed']").click()
+    page.locator(f"{SHEET} button[data-id='1.15']").click()
+    expect(page.locator(f"{SHEET} button[data-id='voice-speed'] .ov")).to_have_text("Faster")
+    assert len(held) == 2
+
+    held[0].fulfill(status=500, content_type="application/json", body="{}")
+    expect(page.locator(".toast .msg")).to_have_text("That action did not finish. Try again.")
+    expect(switch).to_have_attribute("aria-checked", "false")
+    held[1].fulfill(json={
+        "voice_speed": 1.15, "reading_comfort": "normal", "memory_search": "off",
+        "tts_speed_supported": True, "memory_search_supported": True,
+    })
+    page.wait_for_timeout(200)
+    expect(switch).to_have_attribute("aria-checked", "false")
+    expect(page.locator(f"{SHEET} button[data-id='voice-speed'] .ov")).to_have_text("Faster")
+    assert page.evaluate("() => ConversationSettings.rows('', { switches: true }).find((row) => row.id === 'memory-search').on") is False

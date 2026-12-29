@@ -23,6 +23,7 @@
   let preferences = { voice_speed: 1, reading_comfort: "normal", memory_search: "off" };
   const supported = { voice_speed: true, memory_search: true };
   let revision = 0;
+  const saveTurns = new Map();
 
   // Navigation stack and browser history controller for the More menu.
   // Depth 0 = chat, depth 1 = More sheet, depth 2 = sub-sheet, workspace, or dialog opened from More.
@@ -460,6 +461,10 @@
 
   function accept(data, version = revision) {
     if (version !== revision || !data) return;
+    apply(data);
+  }
+
+  function apply(data) {
     for (const [field, labels] of Object.entries(LABELS)) {
       if (Object.hasOwn(labels, data[field])) preferences[field] = data[field];
     }
@@ -554,6 +559,9 @@
   // The menu shows the new value at once; the save follows, and a failed one puts the old value back.
   function save(id, field, choice, current, api) {
     const version = ++revision;
+    // Which save of this one setting is the newest: its failure is undone whatever else is saving.
+    const turn = (saveTurns.get(field) || 0) + 1;
+    saveTurns.set(field, turn);
     const number = (value) => (field === "voice_speed" ? Number(value) : value);
     accept({ [field]: number(choice) }, version);
     void api("/api/preferences", {
@@ -563,7 +571,7 @@
       accept(data, version);
       if (field === "voice_timing") document.dispatchEvent(new Event("therapy:voice-timing"));
     }, () => {
-      accept({ [field]: number(current) }, version);
+      if (saveTurns.get(field) === turn) apply({ [field]: number(current) });
       Toast.show({ message: I18n.t("requestFailed"), duration: 6000, noticeKey: "request-failed" });
       const row = menuSheetOpen && document.querySelector(`.sheet.show .opt[data-id="${id}"]`);
       if (!row) return;

@@ -10722,6 +10722,21 @@ function renderInsights(insights) {
     item.appendChild(controls); root.appendChild(item);
   }
   if (!pending.length) root.appendChild(memoryText("p", "noReflections"));
+  // Past two, the reflections not yet answered wait behind one button, as waiting messages do:
+  // each card is a third of a phone screen, and the list grows.
+  const rest = [...root.querySelectorAll('.reflection-card:not([data-state="snoozed"])')].slice(2);
+  if (rest.length) {
+    for (const card of rest) card.hidden = true;
+    const more = textElement("button", I18n.t("showMoreWaiting", { count: rest.length }), "reflections-more");
+    more.type = "button";
+    more.addEventListener("click", () => {
+      for (const card of rest) card.hidden = false;
+      more.remove();
+      rest[0].tabIndex = -1;
+      rest[0].focus();
+    });
+    rest[0].before(more);
+  }
 }
 
 // The stored kind is unchanged; only how it reads. Someone setting a limit about
