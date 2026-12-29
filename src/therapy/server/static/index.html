@@ -408,8 +408,12 @@
             <div id="pending-insights"></div>
           </section>
           <div id="in-app-outreach" aria-live="polite"></div>
+          <section class="workspace-card digest-card" aria-labelledby="digest-heading">
+            <h3 id="digest-heading" data-i18n="channel_digest">Digest</h3>
+            <div id="digest-list"></div>
+          </section>
           <section class="workspace-card" aria-labelledby="proactivity-heading">
-            <h3 id="proactivity-heading" data-i18n="proactiveReflections">Proactive reflections</h3>
+            <h3 id="proactivity-heading" tabindex="-1" data-i18n="proactiveReflections">Proactive reflections</h3>
             <p data-i18n="proactivityPrivacy">Each channel stays off until you turn it on. Times use your saved timezone.</p>
             <div id="push-panel" class="push-panel" data-state="off">
               <div class="push-head">
@@ -426,7 +430,6 @@
               <p id="push-test-status" class="push-test-status" role="status" aria-live="polite" hidden></p>
             </div>
             <div id="proactivity-channels"></div>
-            <div id="digest-list"></div>
           </section>
           <section class="workspace-card" aria-labelledby="upcoming-check-in-heading">
             <h3 id="upcoming-check-in-heading" data-i18n="upcomingCheckIn">Coming up</h3>
@@ -449,7 +452,8 @@
           <section class="workspace-card" aria-labelledby="research-heading">
             <h3 id="research-heading" data-i18n="researchCorpus">Research corpus</h3>
             <form id="research-upload" class="filter-row">
-              <label><span data-i18n="localSource">Local source</span> <input id="research-file" type="file"
+              <label><span data-i18n="localSource">Local source</span>
+                <span class="file-button" data-i18n="chooseFile">Choose file</span> <input id="research-file" type="file"
                 accept=".pdf,.png,.jpg,.jpeg,.webp,.html,.htm,.md,.txt" required></label>
               <button type="submit" data-i18n="importLocally" disabled>Import locally</button>
             </form>
@@ -482,6 +486,7 @@
             <p data-i18n="importDesc">Loads a previous export, replacing what's here now — it swaps your data, it does not merge.</p>
             <div class="filter-row">
               <label><span data-i18n="restoreCompleteExport">Restore a complete export</span>
+                <span class="file-button" data-i18n="chooseFile">Choose file</span>
                 <input id="data-restore-file" type="file" accept="application/json,.json">
               </label>
               <button id="data-restore" type="button" data-i18n="restoreEverything" disabled>Restore everything</button>

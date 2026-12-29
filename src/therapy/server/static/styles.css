@@ -3960,7 +3960,7 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 }
 
 /* Blocked has one way forward: check again once it is allowed. */
-.push-panel:is([data-state="blocked"], [data-state="unsupported"]) #push-subscribe { display: none; }
+.push-panel:is([data-state="on"], [data-state="blocked"], [data-state="unsupported"]) #push-subscribe { display: none; }
 .workspace-card .push-panel #push-recheck {
   border-color: var(--ink-400);
   background: transparent;
@@ -3972,8 +3972,29 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 .sheet.scrolls .opt.ghost { box-shadow: 0 -1px 0 var(--ink-300), 0 -.625rem .625rem -.25rem var(--ink-100); }
 
 
-/* The picker shows the chosen file's name in the app's type, not the browser's "No file chosen". */
-.workspace input[type="file"] { color: transparent; }
+/* The picker shows the chosen file's name in the app's type, not the browser's "No file chosen",
+   and its button in the app's language, not the browser's. The input stays for the keyboard. */
+.workspace label:has(> input[type="file"]) { position: relative; }
+.workspace label > input[type="file"] { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.workspace .file-button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.75rem;
+  margin-inline-end: .75rem;
+  padding: 0 1rem;
+  border: 1px solid var(--ink-400);
+  border-radius: 999px;
+  background: var(--quiet-button, var(--ink-200));
+  color: var(--text-hi);
+  cursor: pointer;
+}
+.workspace label:has(> input[type="file"]:focus-visible) .file-button {
+  outline: 2px solid var(--accent-glow);
+  outline-offset: 2px;
+}
+/* A count of memories says nothing about reflections or data. */
+.workspace[data-tab]:not([data-tab="memories"]) #model-subtitle { display: none; }
+.digest-card:has(#digest-list:empty) { display: none; }
 .workspace label:has(> input[type="file"])::after {
   content: attr(data-file);
   color: var(--text-mid);

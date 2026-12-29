@@ -1314,7 +1314,10 @@
     });
 
     return {
-      renderPushState, syncPushIfGranted, knownPushState: () => browserProblem() || state, PUSH_STATE_KEYS,
+      renderPushState, syncPushIfGranted, // Never asked means off: there is nothing to look up before saying so.
+      knownPushState: () => browserProblem()
+        || (state === "unknown" && Notification.permission === "default" ? "off" : state),
+      PUSH_STATE_KEYS,
     };
   }
 
@@ -1362,6 +1365,11 @@
       tab.tabIndex = active ? 0 : -1;
     }
     for (const panel of panels) panel.hidden = panel.dataset.memoryPanel !== value;
+    const workspace = document.getElementById("model-workspace");
+    const heading = workspace.querySelector(".workspace-header h2");
+    heading.dataset.i18n = { memories: "memory", outreach: "reachingOut", data: "yourData" }[value];
+    heading.textContent = I18n.t(heading.dataset.i18n);
+    workspace.dataset.tab = value;
     if (value === "memories") translateVisit();
     if (options.focus !== false) selected.focus();
     return true;

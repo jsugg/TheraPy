@@ -2204,6 +2204,7 @@ function setHistoryVisible(open) {
 
 let workspaceFromMore = false;
 
+let workspaceLoading = Promise.resolve();
 function setWorkspaceVisible(open, visit = true) {
   if (!open) flushSettingsAutosave();
   workspace.hidden = !open;
@@ -2230,7 +2231,7 @@ function setWorkspaceVisible(open, visit = true) {
   $("composer").hidden = open;
   if (open) {
     workspaceTries.stop();
-    void loadWorkspace(visit);
+    workspaceLoading = loadWorkspace(visit);
   }
 }
 
@@ -9744,8 +9745,8 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
     {
       id: "notifications",
       label: I18n.t("notifications"),
-      value: I18n.t(push === "off" ? "pushTurnOn" : PUSH_STATE_KEYS[push]),
-      badge: { off: "accent", on: "positive", blocked: "warn", "home-screen": "accent" }[push] || "muted",
+      value: I18n.t(PUSH_STATE_KEYS[push]),
+      badge: { on: "positive", blocked: "warn", "home-screen": "accent" }[push] || "muted",
       description: I18n.t("notificationsDesc"),
       group: "",
     },
@@ -9891,11 +9892,7 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
   }
   const launch = (id, fn, opts) => (nav?.launchSection ? nav.launchSection(id, fn, opts) : fn());
   if (choice === "notifications") {
-    await launch("notifications", () => {
-      openPushSettings();
-      // Off and offerable: the tap that chose the row asks for permission at once.
-      if (push === "off") $("push-subscribe")?.click();
-    });
+    await launch("notifications", openPushSettings);
     return;
   }
   const openWorkspace = (tab) => () => {
@@ -10915,7 +10912,9 @@ async function loadResearchDocuments() {
   for (const source of payload.documents || []) {
     const item = document.createElement("article"); item.className = "model-item";
     item.append(textElement("strong", source.title || source.filename || source.ref));
-    item.append(textElement("p", `${source.format || "text"} · ${source.status || "indexed"} · ${I18n.plural("reviews", source.review_count || 0)}`, "meta"));
+    const format = source.format || "text";
+    const formatLabel = { pdf: "PDF", html: "HTML", markdown: "Markdown" }[format] || I18n.t(`sourceFormat_${format}`);
+    item.append(textElement("p", `${formatLabel} · ${I18n.t(`sourceStatus_${source.status || "indexed"}`)} · ${I18n.plural("reviews", source.review_count || 0)}`, "meta"));
     const actions = document.createElement("div"); actions.className = "item-actions";
     actions.append(actionButton(I18n.t("previewCorrect"), async () => {
       const detail = (await api(`/api/research/${source.id}`)).document;
@@ -11298,9 +11297,21 @@ const { renderWaiting } = MemorySurface.bindCheckIns(api, reflectionActionHandle
 function openPushSettings() {
   setWorkspaceVisible(true);
   window.MemorySurface?.select("outreach", { focus: false });
-  const panel = $("push-panel");
-  panel?.scrollIntoView({ block: "start" });
-  $("push-subscribe")?.focus({ preventScroll: true });
+  const heading = $("proactivity-heading");
+  const card = heading.closest("section");
+  // Turn on when it can be pressed; the card's name when push is already on, blocked or still loading.
+  const land = () => {
+    card.scrollIntoView({ block: "start" });
+    const button = $("push-subscribe");
+    (button.disabled || !button.offsetParent ? heading : button).focus({ preventScroll: true });
+  };
+  land();
+  // What loads above the card pushes it down; it is put back once the page has settled.
+  void workspaceLoading.finally(() => {
+    const focused = document.activeElement;
+    if (workspace.hidden || card.closest("[hidden]")) return;
+    if (focused === document.body || card.contains(focused)) land();
+  });
 }
 
 // Cadence is one control with three states, not an on/off switch beside a
@@ -11440,7 +11451,7 @@ function renderProactivity(channels) {
     const dayField = settingField(I18n.t("day"), day);
     dayField.className = "day-field";
     dayField.dataset.daily = I18n.t("everyDay");
-    const topic = document.createElement("input"); topic.maxLength = 500; topic.value = channel.topic || ""; topic.placeholder = I18n.t("optionalTopic");
+    const topic = document.createElement("input"); topic.maxLength = 500; topic.value = channel.topic || ""; topic.placeholder = I18n.t(channel.channel === "check_in" ? "optionalTopic" : "optionalTopicAny");
     // A label around three buttons hands any click on its caption to Off.
     const cadenceField = document.createElement("fieldset"); cadenceField.className = "cadence-field";
     cadenceField.append(textElement("legend", I18n.t("cadence")), cadence);
@@ -11497,6 +11508,16 @@ function renderProactivity(channels) {
   }
 }
 
+// "2026-12-21" is a calendar day, not midnight UTC: read as local it stays the same day everywhere.
+function digestPeriod(digest) {
+  const day = (iso) => new Date(...iso.split("-").map((part, index) => Number(part) - (index === 1 ? 1 : 0)));
+  const [start, end] = [day(digest.period_start), day(digest.period_end)];
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+    return `${digest.period_start} – ${digest.period_end}`;
+  }
+  return new Intl.DateTimeFormat(I18n.locale(), { dateStyle: "medium" }).formatRange(start, end);
+}
+
 async function loadProactivity() {
   const [settings, outreach, digests, ledger] = await Promise.all([
     api("/api/proactivity"),
@@ -11512,7 +11533,7 @@ async function loadProactivity() {
   const digestRoot = $("digest-list"); digestRoot.replaceChildren();
   for (const digest of digests.digests || []) {
     const article = document.createElement("article"); article.className = "model-item";
-    article.append(textElement("strong", `${digest.period_start} – ${digest.period_end}`));
+    article.append(textElement("strong", digestPeriod(digest)));
     const content = textElement("pre", MemorySurface.digestText(digest.content)); article.appendChild(content);
     digestRoot.appendChild(article);
   }

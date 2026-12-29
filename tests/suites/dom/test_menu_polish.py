@@ -8,7 +8,14 @@ import pytest
 from playwright.sync_api import expect
 
 from tests.suites.dom.harness import AppHarness
-from tests.suites.dom.test_check_ins import _reflection, _speak, open_check_ins, stub_check_ins
+from tests.suites.dom.test_check_ins import (
+    _fake_push_subscription,
+    _reflection,
+    _speak,
+    _waiting,
+    open_check_ins,
+    stub_check_ins,
+)
 
 pytestmark = pytest.mark.dom
 
@@ -272,3 +279,205 @@ def test_the_desktop_menu_stands_whole_groups_side_by_side(
     assert len(state["tops"]) == 1, f"the columns' first blocks start at different heights: {state}"
     if height >= 900:
         assert state["scrolls"] <= 0, f"the menu scrolls on a full desktop window: {state}"
+
+
+@pytest.mark.parametrize(("locale", "word"), [("en", "Off"), ("es", "Apagadas"), ("pt", "Desligadas")])
+def test_notifications_never_asked_for_say_off_from_the_first_look(
+    app: AppHarness, locale: str, word: str
+) -> None:
+    """Before Memory was ever opened the badge said "Settings", which is no state at all."""
+    page = app.page
+    page.add_init_script(
+        "Object.defineProperty(Notification, 'permission', { configurable: true, get: () => 'default' });"
+    )
+    app.reopen()
+    page.evaluate("locale => I18n.setLocale(locale)", locale)
+    page.locator("#more").click()
+
+    badge = page.locator(f"{SHEET} button[data-id='notifications'] .ov")
+    expect(badge).to_have_text(word)
+    expect(badge).to_have_attribute("data-badge", "muted")
+
+
+def test_opening_notifications_asks_the_browser_for_nothing_until_i_press_turn_on(app: AppHarness) -> None:
+    """The row opens the settings; the permission prompt belongs to the button that names it."""
+    page = app.page
+    page.add_init_script(
+        """Object.defineProperty(Notification, 'permission', { configurable: true, get: () => 'default' });
+        window.__asked = 0;
+        Notification.requestPermission = async () => { window.__asked += 1; return 'default'; };"""
+    )
+    stub_check_ins(app)
+    app.reopen()
+    _fake_push_subscription(app, subscribed=False)
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='notifications']").click()
+    expect(page.locator("#proactivity-channels form").first).to_be_visible()
+    page.wait_for_timeout(400)
+
+    assert page.evaluate("() => window.__asked") == 0
+    turn_on = page.locator("#push-subscribe")
+    expect(turn_on).to_have_text("Turn on push notifications")
+    expect(turn_on).to_be_focused()
+    turn_on.click()
+    page.wait_for_function("() => window.__asked === 1")
+
+
+@pytest.mark.parametrize(
+    ("locale", "titles"),
+    [
+        ("en", {"memories": "Memory", "outreach": "Reflections", "data": "Your data"}),
+        ("es", {"memories": "Memoria", "outreach": "Reflexiones", "data": "Tus datos"}),
+        ("pt", {"memories": "Memória", "outreach": "Reflexões", "data": "Seus dados"}),
+    ],
+)
+def test_the_workspace_is_titled_after_the_tab_it_shows(
+    app: AppHarness, locale: str, titles: dict[str, str]
+) -> None:
+    """The count of memories belongs to Memory, not to Reflections or Your data."""
+    _speak(app, locale, 390)
+    stub_check_ins(app)
+    open_check_ins(app)
+    page = app.page
+    expect(page.locator("#model-subtitle")).not_to_be_empty()
+
+    for tab, title in titles.items():
+        page.evaluate("tab => MemorySurface.select(tab)", tab)
+        expect(page.locator("#model-workspace .workspace-header h2")).to_have_text(title)
+        assert page.locator("#model-subtitle").is_visible() == (tab == "memories"), tab
+    page.evaluate("() => I18n.setLocale('en')")
+    expect(page.locator("#model-workspace .workspace-header h2")).to_have_text("Your data")
+
+
+def test_the_notifications_row_lands_on_the_card_named_for_it(app: AppHarness) -> None:
+    """Reflections and waiting messages load above the settings after the row is tapped;
+    the card the row promised still ends at the top of the screen."""
+    _speak(app, "en", 390)
+    stub_check_ins(
+        app,
+        messages=[_waiting(id=f"m{index}") for index in range(6)],
+        reflections=[],
+    )
+    app.api["/api/graph"] = {
+        **app.api["/api/graph"],
+        "pending_insights": [_reflection(id=f"ins-{index}", state="shown") for index in range(3)],
+    }
+    _fake_push_subscription(app, subscribed=True)
+    page = app.page
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='notifications']").click()
+    expect(page.locator("#proactivity-channels form").first).to_be_visible()
+    expect(page.locator("#in-app-outreach > *")).to_have_count(6)
+    page.wait_for_timeout(600)
+
+    heading = page.locator("#proactivity-heading")
+    expect(heading).to_have_text("Notifications and schedule")
+    top = heading.bounding_box()
+    assert top and 0 <= top["y"] <= 160, f"the settings card is not where the row left me: {top}"
+
+
+@pytest.mark.parametrize(
+    ("locale", "heading", "month"), [("en", "Digest", "Dec"), ("es", "Resumen", "dic"), ("pt", "Resumo", "dez")],
+)
+def test_the_digest_has_its_own_card_above_the_settings_with_dates_a_person_reads(
+    app: AppHarness, locale: str, heading: str, month: str
+) -> None:
+    _speak(app, locale, 390)
+    stub_check_ins(app)
+    app.api["/api/proactivity/digests"] = {"digests": [{
+        "period_start": "2026-12-21", "period_end": "2026-12-28",
+        "content": "Reflection digest\n• Late calls.\n\nSuggested reading\n• Nothing new this week.",
+    }]}
+    open_check_ins(app)
+    page = app.page
+
+    card = page.locator("section.workspace-card:has(#digest-list)")
+    expect(card.locator("h3")).to_have_text(heading)
+    period = card.locator("#digest-list strong").inner_text()
+    assert "2026-12" not in period and "21" in period and "28" in period and month in period, period
+    settings = page.locator("section.workspace-card:has(#push-panel)")
+    assert card.bounding_box()["y"] < settings.bounding_box()["y"]  # type: ignore[index]
+    expect(settings.locator("#digest-list")).to_have_count(0)
+
+
+def test_an_account_with_no_digest_shows_no_empty_digest_card(app: AppHarness) -> None:
+    _speak(app, "en", 390)
+    stub_check_ins(app)
+    open_check_ins(app)
+
+    expect(app.page.locator("section.workspace-card:has(#digest-list)")).to_be_hidden()
+
+
+def test_push_that_is_on_says_so_once(app: AppHarness) -> None:
+    """The pill and the sentence say it; a greyed button saying it a third time is gone."""
+    _speak(app, "en", 390)
+    stub_check_ins(app)
+    _fake_push_subscription(app, subscribed=True)
+    open_check_ins(app)
+    page = app.page
+
+    expect(page.locator("#push-state")).to_have_text("On")
+    expect(page.locator("#push-consequence")).to_be_visible()
+    expect(page.locator("#push-subscribe")).to_be_hidden()
+    expect(page.locator("#push-test")).to_be_visible()
+    expect(page.locator("#push-unsubscribe")).to_be_visible()
+
+
+@pytest.mark.parametrize(
+    ("locale", "button", "meta"),
+    [
+        ("en", "Choose file", "PDF · indexed · 2 reviews"),
+        ("es", "Elegir archivo", "PDF · indexada · 2 revisiones"),
+        ("pt", "Escolher arquivo", "PDF · indexada · 2 revisões"),
+    ],
+)
+def test_your_data_speaks_the_app_language_all_the_way_down(
+    app: AppHarness, locale: str, button: str, meta: str
+) -> None:
+    """The browser's own "Choose File" and the server's "pdf · indexed" were English in every language."""
+    _speak(app, locale, 320)
+    stub_check_ins(app)
+    app.api["/api/research"] = {"documents": [
+        {"id": 1, "title": "Sleep basics", "format": "pdf", "status": "indexed", "review_count": 2},
+    ]}
+    open_check_ins(app)
+    page = app.page
+    page.evaluate("() => MemorySurface.select('data')")
+
+    expect(page.locator("#research-documents .meta")).to_have_text(meta)
+    for field in ("research-file", "data-restore-file"):
+        label = page.locator(f"label:has(#{field})")
+        expect(label.locator(".file-button")).to_have_text(button)
+        native = page.locator(f"#{field}").bounding_box()
+        assert native is None or native["width"] <= 1, f"the browser's own button still shows: {native}"
+        box = label.locator(".file-button").bounding_box()
+        assert box and box["height"] >= 44, box
+    with page.expect_file_chooser() as chooser:
+        page.locator("label:has(#research-file) .file-button").click()
+    chooser.value.set_files({"name": "notes.txt", "mimeType": "text/plain", "buffer": b"hello"})
+    expect(page.locator("label:has(#research-file)")).to_have_attribute("data-file", "notes.txt")
+    assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
+
+
+def test_only_the_check_in_asks_for_a_check_in_topic(app: AppHarness) -> None:
+    from tests.suites.dom.test_check_ins import _channel
+
+    _speak(app, "en", 390)
+    stub_check_ins(app, channels=[
+        _channel(channel=name, enabled=True, frequency="daily") for name in ("check_in", "greeting", "digest")
+    ])
+    open_check_ins(app)
+
+    hints = app.page.locator("#proactivity-channels input[maxlength='500']").evaluate_all(
+        "inputs => inputs.map((input) => input.placeholder)"
+    )
+    assert hints == ["Optional check-in topic", "Optional topic", "Optional topic"]
+
+
+def test_spanish_text_spacing_agrees_with_its_noun(app: AppHarness) -> None:
+    page = app.page
+    page.evaluate("() => I18n.setLocale('es')")
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='reading-comfort']").click()
+
+    expect(page.locator(f"{SHEET} button[data-id='spacious'] .ot")).to_have_text("Amplio")
