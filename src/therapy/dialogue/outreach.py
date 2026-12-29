@@ -1296,13 +1296,11 @@ class ProactivityService:
         for idx in range(len(lines) - 1, 0, -1):
             if lines[idx] != "Suggested reading" or lines[idx - 1] != "":
                 continue
-            tail = [line for line in lines[idx + 1 :] if line]
-            if tail and all(line.startswith("• ") for line in tail):
-                matched_live = [line for line in tail if line in live_readings]
-                if matched_live or all(line in known_readings for line in tail):
-                    reading_idx = idx - 1
-                    reading_bullets = matched_live
-                    break
+            tail = lines[idx + 1 :]
+            if tail and all(line in known_readings for line in tail):
+                reading_idx = idx - 1
+                reading_bullets = [line for line in tail if line in live_readings]
+                break
         reflection_lines = lines[:reading_idx] if reading_idx is not None else lines
         insight_ids = self._parse_insight_ids(insight_ids_json)
         kept_reflections: list[str] = []

@@ -1196,3 +1196,44 @@ def test_legacy_digest_stays_visible_overnight_across_relative_date_change(
     day2_dismissed = service.get_job(job_id, now=day2)
     assert day2_dismissed is not None
     assert day2_dismissed["message"] is None
+
+
+def test_legacy_multiline_quote_with_live_citation_and_unmatched_bullet_cannot_spoof_readings(
+    tmp_path: Path,
+) -> None:
+    """Sol R4 P0: a legacy quote embedding a live citation + unmatched bullet never passes as readings."""
+    from therapy.knowledge.research import ResearchKB
+
+    now = datetime(2026, 7, 15, 20, tzinfo=UTC)
+    model = UserModel(tmp_path)
+    kb = ResearchKB(tmp_path)
+    kb.ingest("Body doubling guide", "Brown 2021", "Task initiation with company.")
+    live_citation = "• [Body doubling guide, #section-document-block-1], Brown 2021"
+
+    _node_id, insight_id = _seed_proposed_node(model, "Evening journaling clears my head.")
+    service = ProactivityService(tmp_path, model=model, push_sender=_discard_push)
+    _enable_channel(service, "digest")
+    job_id = service.enqueue("digest", now, idempotency_key="legacy-mixed-spoof")
+    assert service.deliver(job_id, now=now)["state"] == "delivered"
+
+    # Legacy digest (insight_ids_json=NULL) whose multiline quote embeds BOTH a real live citation
+    # AND an unmatched bullet after a spoofed `Suggested reading` line.
+    spoofed_content = (
+        "Reflection digest\n"
+        "• Evening journaling clears my head.\n\n"
+        "Suggested reading\n"
+        f"{live_citation}\n"
+        "• Unmatched private line from quote"
+    )
+    with sqlite3.connect(service.db_path) as db, db:
+        db.execute(
+            "UPDATE digests SET insight_ids_json = NULL, content = ? WHERE job_id = ?",
+            (spoofed_content, job_id),
+        )
+
+    assert InsightService(model).dismiss(insight_id)
+    assert service.digests(now=now) == []
+    assert service.in_app_messages(now=now) == []
+    job_after = service.get_job(job_id, now=now)
+    assert job_after is not None
+    assert job_after["message"] is None
