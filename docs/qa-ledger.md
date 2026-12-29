@@ -2,6 +2,16 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-29: A notification tap went nowhere and Reflections reopened blank
+
+The worker waited for reporting before routing and could reload a live call. The page spent the link behind the lock and waited for the graph and every outreach request before showing a card. An account change also discarded a pending load without replacing it.
+
+`ui-offline-shell.test.cjs` stalls both reports and checks warm acknowledgements and cold fallback URLs. `test_one_unlock_per_launch.py` follows a job through the installed shell and PIN with the graph down. `test_push_resilience.py` checks the card before its open receipt, same-session focus, late account responses, independent retries and phone layouts in both bundles. In review, tap a real notification on locked Android and iOS installations, then during a live call. Check the intended card after one unlock, uninterrupted audio, and a usable retry when one section fails.
+
+## 2026-12-29: Hands-free speech split into separate recordings under load
+
+A 950 ms request deadline and a second timer cut off resumed speech even when Smart Turn answered in 965–1,167 ms. `test_hands_free_smart_turn_keeps_one_recording.py` checks the published samples across a 1.8 s pause with delayed, unavailable and missing answers on both detectors. `capture_smart_turn_endpoint.mjs` checks the frame deadline and original cut in each timing mode. In review, resume speech under load, check for one intact recording, and verify that a busy or cancelled native check cannot queue duplicate work over WebSocket and HTTP.
+
 ## 2026-12-29: Hold-to-talk queued a second answer behind the first voice
 
 The next press began 461 ms after release. The first reply spoke over the hold, and the second waited 19.2 s for audio while TTFA reported 418 ms. Heartbeats were counted only in metrics, so the trace cannot establish whether they arrived. Reasserting push mode during a live press reproduced a cancelled heartbeat timer.

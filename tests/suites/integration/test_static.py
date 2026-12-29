@@ -499,7 +499,7 @@ def test_i18n_calls_substitute_every_placeholder(static_dir: Path) -> None:
 @pytest.mark.parametrize(
     ("script", "v62_only"),
     [
-        ("app.js", ("audio_capture_backend", "audio_capture_dropout")),
+        ("app.js", ("audio_capture_backend", "audio_capture_dropout", "voice_turn_check")),
         ("capture-v62/app.js", ()),
     ],
 )

@@ -61,13 +61,16 @@ def test_registered_service_worker_telemetry_handles_push_and_notification_click
     click = worker.evaluate(
         """async () => {
           const result = {
-            closed: false, navigated: null, focused: false, telemetry: [],
+            closed: false, navigated: null, focused: false, telemetry: [], routes: [],
           };
           const client = {
             url: self.location.origin + "/",
             navigate: async (url) => { result.navigated = url; return client; },
             focus: async () => { result.focused = true; },
-            postMessage: (message) => { result.telemetry.push(message); },
+            postMessage: (message) => {
+              if (message.type === "open_hash") result.routes.push(message.hash);
+              else result.telemetry.push(message);
+            },
           };
           Object.defineProperty(self.clients, "matchAll", {
             configurable: true, value: async () => [client],
@@ -87,6 +90,7 @@ def test_registered_service_worker_telemetry_handles_push_and_notification_click
     )
     assert click["closed"] is True
     assert click["focused"] is True
+    assert click["routes"] == ["#model"]
     assert click["navigated"].endswith("/#model")
     assert click["telemetry"] == [
         {

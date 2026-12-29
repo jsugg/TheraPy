@@ -3,7 +3,7 @@ import {OrderedDispatch} from "./ordered-dispatch.js";
 import {pcmDigest} from "./capture-pcm.js";
 import {wasReleased} from "./recovery-store.js";
 
-export const SMART_TURN_TIMEOUT_MS = 950;
+export const SMART_TURN_TIMEOUT_MS = 1500;
 
 function captureModeOf(mode) {
   if (mode === "auto" || mode === "hands-free" || mode === "hands_free") return "hands_free";
@@ -32,6 +32,9 @@ export async function turnDecisionWithProvenance(checkTurn, pcm, timeoutMs = SMA
     if (inBand) {
       const result = await Promise.resolve().then(() => inBand(signal)).catch(() => null);
       if (isModelTurnCheck(result)) return result;
+      if (result && result.provenance !== "incomplete") {
+        return failedTurnCheck(result.provenance === "unavailable" ? "unavailable" : "error");
+      }
     }
     if (signal.aborted) return failedTurnCheck("abort");
     try {
@@ -40,7 +43,7 @@ export async function turnDecisionWithProvenance(checkTurn, pcm, timeoutMs = SMA
       if (result === "commit" || result === "extend") {
         return {decision: result, probability: null, provenance: "legacy"};
       }
-      if (["timeout", "abort", "offline", "error"].includes(result?.provenance)) {
+      if (["timeout", "abort", "offline", "error", "unavailable"].includes(result?.provenance)) {
         return failedTurnCheck(result.provenance);
       }
       return failedTurnCheck("error");
@@ -83,6 +86,7 @@ export class CaptureRuntime {
   #meterPolicy = null;
   #checkTurn;
   #turnChecks = new Map();
+  #breaker = {failures: 0, retryAt: 0, trial: false};
   #closed = false;
 
   constructor({store, legacy, route, onEffect, resolutionBudgetMs = 25_000, post = null, stream = null,
@@ -265,7 +269,12 @@ export class CaptureRuntime {
     for (const graph of this.#graphs) graph.input({type: "meter-policy", ...policy});
   }
 
+  resetTurnChecks() {
+    this.#breaker = {failures: 0, retryAt: 0, trial: false};
+  }
+
   setPeer(peer) {
+    if (peer && peer.lease !== this.#peer?.lease) this.resetTurnChecks();
     if (peer?.lease !== this.#peer?.lease) this.#clearBackpressureRetry();
     this.#peer = peer;
     this.#dispatch.setPeer(peer);
@@ -440,12 +449,31 @@ export class CaptureRuntime {
         break;
       case "sealed": this.#jobs.delete(effect.id); break;
       case "turn-check": void this.#answerTurnCheck(graph, effect); break;
-      case "turn-check-cancel": this.#turnChecks.get(graph)?.get(effect.checkId)?.abort(); break;
+      case "turn-check-cancel": this.#turnChecks.get(graph)?.get(effect.checkId)?.abort(effect.expired ? "timeout" : "abort"); break;
     }
     this.#onEffect(effect);
   }
 
-  async #answerTurnCheck(graph, {id, checkId, pcm, timeoutMs, streamSpan}) {
+  async #answerTurnCheck(graph, effect) {
+    const {id, checkId} = effect;
+    const started = performance.now();
+    const breaker = this.#breaker;
+    let result = failedTurnCheck("circuit_open");
+    if (!breaker.trial && started >= breaker.retryAt) {
+      breaker.trial = breaker.failures >= 2;
+      result = await this.#requestTurnCheck(graph, effect);
+      breaker.trial = false;
+      if (breaker === this.#breaker) {
+        if (result.provenance === "model" || result.provenance === "legacy") this.resetTurnChecks();
+        else if (result.provenance !== "abort" && ++breaker.failures >= 2) breaker.retryAt = performance.now() + 15_000;
+      }
+    }
+    if (!this.#graphs.has(graph)) return;
+    graph.answerTurnCheck({type: "turn-check-result", id, checkId, ...result});
+    this.#onEffect({type: "turn-check-finished", provenance: result.provenance, durationMs: performance.now() - started});
+  }
+
+  async #requestTurnCheck(graph, {id, checkId, pcm, timeoutMs, streamSpan}) {
     const checks = this.#turnChecks.get(graph) ?? new Map();
     this.#turnChecks.set(graph, checks);
     const request = new AbortController();
@@ -454,8 +482,7 @@ export class CaptureRuntime {
     const result = await turnDecisionWithProvenance(this.#checkTurn, pcm, timeoutMs, request, {inBand});
     checks.delete(checkId);
     if (!checks.size) this.#turnChecks.delete(graph);
-    if (!this.#graphs.has(graph)) return;
-    graph.answerTurnCheck({type: "turn-check-result", id, checkId, ...result});
+    return request.signal.reason === "timeout" ? failedTurnCheck("timeout") : result;
   }
 
   #releaseCard(id) {

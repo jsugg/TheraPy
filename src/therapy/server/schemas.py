@@ -326,6 +326,7 @@ class ClientTelemetryEvent(APIRequest):
         "audio_capture_graph",
         "audio_capture_backend",
         "audio_capture_dropout",
+        "voice_turn_check",
     ]
     outcome: Literal[
         "success",
@@ -426,6 +427,15 @@ class ClientTelemetryEvent(APIRequest):
     context_rate_hz: int | None = Field(default=None, ge=8000, le=192000)
 
     dropout_count: int | None = Field(default=None, ge=1, le=10_000)
+    provenance: Literal[
+        "model", "legacy", "timeout", "offline", "abort", "unavailable", "error", "circuit_open"
+    ] | None = None
+
+    @model_validator(mode="after")
+    def require_turn_check_provenance(self) -> "ClientTelemetryEvent":
+        if (self.name == "voice_turn_check") != (self.provenance is not None):
+            raise ValueError("provenance belongs to voice_turn_check")
+        return self
 
     @model_validator(mode="after")
     def require_capture_dropout_count(self) -> "ClientTelemetryEvent":

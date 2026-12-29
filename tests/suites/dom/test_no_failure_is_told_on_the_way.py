@@ -343,6 +343,7 @@ _FAULT_TEXTS: dict[str, dict[str, tuple[str, str]]] = {
         "openCelebration": (_OWN, "requestFailed"),
     },
     "ui/memory.js": {
+        "loadSection": ("retry just the unavailable Reflections section", "tryAgainNow"),
         "PUSH_STATE_KEYS": (
             _NO_FAULT, "pushStateBlocked pushStateUnavailable pushStateUnavailable pushStateUnavailable",
         ),

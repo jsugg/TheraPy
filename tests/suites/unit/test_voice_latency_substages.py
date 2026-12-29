@@ -354,7 +354,7 @@ def test_scribe_batch_times_all_windows_and_authorizations(events: Any) -> None:
         async with scribe_server(reply=reply) as server:
             client = scribe.ScribeSTT(CANARY, url=server.url, clock=lambda: now, connect=connect)
             result = await client.transcribe(
-                b"\x01\x10" * (26 * scribe.RATE), authorize_send=authorize, turn_id=TURN,
+                b"\x01\x10" * (26 * scribe.RATE), authorize_send=authorize, turn_id=TURN, attempt_id=OTHER,
             )
             assert result.text == f"{CANARY} {CANARY}"
             assert len(server.connections[0].commits) == 2
@@ -367,6 +367,9 @@ def test_scribe_batch_times_all_windows_and_authorizations(events: Any) -> None:
     assert len(rows) == 1
     row = rows[0]
     assert row["turn_id"] == TURN
+    assert row["attempt_id"] == OTHER
+    assert row["piece_count"] == 2
+    assert row["pcm_bytes"] == 26 * scribe.RATE * 2
     assert row["auth_checks_count"] == 261
     assert row["auth_checks_ms"] == 522
     assert row["commit_wait_ms"] == 50
@@ -394,6 +397,8 @@ def test_batch_authorization_failure_is_timed_without_sending_or_resting(events:
 
     asyncio.run(run())
     [row] = events("voice.scribe_timing")
+    assert row["attempt_id"]
+    assert row["pcm_bytes"] == row["piece_count"] == 0
     assert (row["turn_id"], row["outcome"], row["auth_checks_count"]) == (TURN, "failed", 1)
 
 
