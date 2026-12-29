@@ -254,11 +254,45 @@ def transcript_cache(request: Request) -> JSONResponse:
                          "account_id": account.account_id}, headers=headers)
 
 
-def _me_body(account: SignedIn, *, locked: bool) -> dict[str, object]:
+def _is_personal_device(account: SignedIn, request: Request | None) -> bool | None:
+    if request is None:
+        return None
+    extensions = get_extensions()
+    if not extensions:
+        return None
+    installation = get_installation_id(request)
+    event = SessionTransition(
+        installation_id=installation,
+        account_id=account.account_id,
+        session_id=account.session_id,
+    )
+    return not any(
+        extension.personal_device is None or not extension.personal_device(event)
+        for extension in extensions
+    )
+
+
+def _account_completed_turns(account: SignedIn) -> int:
+    directory = account.data_dir or Path(os.environ.get("THERAPY_DATA_DIR", "data"))
+    path = database_path(directory)
+    if not path.is_file():
+        return 0
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            row = db.execute("SELECT COUNT(*) FROM turns WHERE role = 'assistant'").fetchone()
+            return int(row[0]) if row is not None else 0
+    except sqlite3.Error:
+        return 0
+
+
+def _me_body(
+    account: SignedIn, *, locked: bool, request: Request | None = None
+) -> dict[str, object]:
     catalog = catalog_for()
     pin_set, _ = catalog.unlock_methods(account.account_id)
     passkeys = [b64url(raw) for raw in catalog.passkey_ids(account.account_id)]
-    return {
+    personal_device = _is_personal_device(account, request)
+    body: dict[str, object] = {
         "mode": "required",
         "signed_in": True,
         "account_id": account.account_id,
@@ -271,21 +305,26 @@ def _me_body(account: SignedIn, *, locked: bool) -> dict[str, object]:
         "recently_unlocked": account.recently_unlocked and not locked,
         "lock_after_seconds": lock_after_seconds(),
     }
+    if personal_device is not None:
+        body["personal_device"] = personal_device
+        if personal_device and not pin_set and not passkeys:
+            body["completed_turns"] = _account_completed_turns(account)
+    return body
 
 
 @router.get("/me")
-def me() -> JSONResponse:
+def me(request: Request) -> JSONResponse:
     account = current_account.get()
     if account is None:
         return JSONResponse({"detail": "signed_out"}, status_code=401)
     return JSONResponse(
-        _me_body(account, locked=account.locked),
+        _me_body(account, locked=account.locked, request=request),
         headers={"cache-control": "no-store"},
     )
 
 
 @router.post("/presence")
-def presence(body: Presence) -> JSONResponse:
+def presence(request: Request, body: Presence) -> JSONResponse:
     """The app went to the background or came back; the answer says if it is locked."""
     account = _signed_in()
     unlocked = catalog_for().presence(
@@ -296,7 +335,7 @@ def presence(body: Presence) -> JSONResponse:
         seq=body.seq,
     )
     return JSONResponse(
-        _me_body(account, locked=not unlocked), headers={"cache-control": "no-store"}
+        _me_body(account, locked=not unlocked, request=request), headers={"cache-control": "no-store"}
     )
 
 

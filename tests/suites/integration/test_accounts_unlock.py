@@ -493,3 +493,41 @@ def test_transcript_cache_key_requires_an_unlocked_personal_device(
         Extension(personal_device=lambda event: False),
     ))
     assert accounts.member.get(url).json().get("key") is None
+
+
+def test_me_reports_personal_device_and_completed_turns_for_deferred_lock_offer(
+    accounts: Accounts, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.memory.store import MemoryStore
+
+    # Shared device: personal_device=False (lock offer stays immediate, no turn count needed).
+    monkeypatch.setattr("therapy.accounts.routes.get_extensions", lambda: (
+        Extension(personal_device=lambda event: False),
+    ))
+    shared_me = accounts.member.get("/api/auth/me").json()
+    assert shared_me["personal_device"] is False
+    assert "completed_turns" not in shared_me
+
+    # Confirmed personal device without a lock: reports personal_device=True and assistant turn count.
+    monkeypatch.setattr("therapy.accounts.routes.get_extensions", lambda: (
+        Extension(personal_device=lambda event: True),
+    ))
+    personal_me = accounts.member.get("/api/auth/me").json()
+    assert personal_me["personal_device"] is True
+    assert personal_me["completed_turns"] == 0
+
+    store = MemoryStore(accounts.member_root)
+    sid = store.create_session(persona="luna")
+    store.add_turn(sid, "user", "text", "en", "First hello")
+    store.add_turn(sid, "assistant", "text", "en", "First reply")
+    assert accounts.member.get("/api/auth/me").json()["completed_turns"] == 1
+    store.add_turn(sid, "user", "text", "en", "Second hello")
+    store.add_turn(sid, "assistant", "text", "en", "Second reply")
+    assert accounts.member.get("/api/auth/me").json()["completed_turns"] == 2
+
+    # Once a lock exists, completed_turns is omitted.
+    _locked_with_pin(accounts.member, "2468")
+    assert accounts.member.post("/api/auth/unlock/pin", json={"pin": "2468"}).status_code == 200
+    locked_me = accounts.member.get("/api/auth/me").json()
+    assert locked_me["personal_device"] is True
+    assert "completed_turns" not in locked_me

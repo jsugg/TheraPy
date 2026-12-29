@@ -65,9 +65,11 @@ class FakeServer:
     challenge: str = ""
     credential: tuple[bytes, bytes, int] | None = None
     refused_changes: list[str] = field(default_factory=list[str])
+    personal_device: bool | None = None
+    completed_turns: int | None = None
 
     def me(self) -> dict[str, object]:
-        return {
+        body: dict[str, object] = {
             "mode": "required",
             "signed_in": True,
             "locked": self.locked,
@@ -76,6 +78,11 @@ class FakeServer:
             "recently_unlocked": self.recently_unlocked,
             "lock_after_seconds": 300,
         }
+        if self.personal_device is not None:
+            body["personal_device"] = self.personal_device
+        if self.completed_turns is not None:
+            body["completed_turns"] = self.completed_turns
+        return body
 
     def handle(self, route: Route) -> None:
         request = route.request
@@ -680,3 +687,59 @@ def test_sign_out_warns_before_erasing_unsent_audio_and_keeps_device_preferences
     assert page.evaluate("sessionStorage.getItem('cleared')") == "one"
     assert page.evaluate("localStorage.getItem('acct:one:replyLanguage')") is None
     assert page.evaluate("localStorage.getItem('uiLanguage')") == locale
+
+
+@pytest.mark.parametrize("width", [320, 390, 414])
+def test_personal_device_defers_first_lock_offer_until_after_turn_two(
+    static_page: Page, width: int,
+) -> None:
+    """Decision 03: confirmed personal devices defer #therapy-lock-offer until after Turn 2,
+    keeping the chat unobstructed on arrival and surfacing the offer after two completed turns."""
+    page = static_page
+    page.set_viewport_size({"width": width, "height": 760})
+    server = FakeServer(personal_device=True, completed_turns=0)
+    _open(page, server, _GATE + '<script src="/capture-v62/turn.js"></script>')
+
+    # Immediate arrival on personal device: no lock offer yet, chat visible.
+    expect(page.locator("#therapy-lock-offer")).to_have_count(0)
+    expect(page.locator("#app")).to_be_visible()
+
+    # Turn 1 completes: still deferred.
+    page.evaluate("() => { Turn.send(); Turn.complete(); }")
+    page.wait_for_timeout(120)
+    expect(page.locator("#therapy-lock-offer")).to_have_count(0)
+
+    # Turn 2 completes: offer appears and fits cleanly inside viewport without horizontal overflow.
+    page.evaluate("() => { Turn.send(); Turn.complete(); }")
+    offer = page.locator("#therapy-lock-offer")
+    expect(offer).to_be_visible()
+    overflow = offer.evaluate("el => el.scrollWidth - el.clientWidth")
+    assert overflow <= 0, f"lock offer overflow at {width}px: {overflow}px"
+    page.locator("#therapy-lock-offer-later").click()
+    expect(offer).to_have_count(0)
+
+
+def test_shared_device_and_marked_shared_show_lock_offer_immediately(static_page: Page) -> None:
+    """Decision 03: shared devices stay strictly immediate, and marking a personal device
+    shared mid-session immediately releases a deferred lock offer."""
+    page = static_page
+    _open(page, FakeServer(personal_device=False, completed_turns=0))
+    expect(page.locator("#therapy-lock-offer")).to_be_visible()
+    page.locator("#therapy-lock-offer-later").click()
+    expect(page.locator("#therapy-lock-offer")).to_have_count(0)
+
+    # Fresh session on personal device: deferred initially, then marking shared releases offer.
+    page.evaluate("() => localStorage.clear()")
+    _open(page, FakeServer(personal_device=True, completed_turns=0))
+    expect(page.locator("#therapy-lock-offer")).to_have_count(0)
+    page.evaluate("() => document.dispatchEvent(new CustomEvent('therapy:device-sharing', { detail: { shared: true } }))")
+    expect(page.locator("#therapy-lock-offer")).to_be_visible()
+
+
+def test_personal_device_with_two_server_turns_shows_lock_offer_on_reopen(
+    static_page: Page,
+) -> None:
+    """Once the account already has >= 2 completed turns on the server, reopening on a personal
+    device without a lock shows the offer immediately without needing two more turns."""
+    _open(static_page, FakeServer(personal_device=True, completed_turns=2))
+    expect(static_page.locator("#therapy-lock-offer")).to_be_visible()

@@ -256,6 +256,9 @@
 
   const OFFER_LATER_KEY = "therapy.lock.offer.later";
   const OFFER_LATER_MS = 30 * 24 * 3600 * 1000;
+  const PERSONAL_OFFER_AFTER_TURNS = 2;
+  let deferredPersonalOffer = false;
+  let completedTurns = 0;
   const HEARTBEAT_MS = 60 * 1000;
   const USE_REPORT_MS = 30 * 1000;
   const RESUME_TIMEOUT_MS = 3500;
@@ -1244,10 +1247,23 @@
     done?.();
   }
 
-  // An account without a lock is offered one. After a PIN or a sign-in, so is a device that has
-  // no unlock of its own although the account is locked already.
+  // An account without a lock is offered one. On a confirmed personal device with fewer than
+  // two completed turns, defer the first lock offer until after Turn 2 (shared devices stay
+  // immediate). After a PIN or sign-in, also offer a device-local unlock if none exists here.
+  function shouldDeferFirstOffer(account = state) {
+    if (!account || hasLock(account)) return false;
+    if (account.personal_device !== true) return false;
+    const serverTurns = Number.isFinite(account.completed_turns) ? account.completed_turns : 0;
+    return Math.max(serverTurns, completedTurns) < PERSONAL_OFFER_AFTER_TURNS;
+  }
+
   async function showOffer() {
     const first = !hasLock();
+    if (first && shouldDeferFirstOffer()) {
+      deferredPersonalOffer = true;
+      return;
+    }
+    deferredPersonalOffer = false;
     proved = false;
     await readerKnown;
     if (!first && (deviceChoice() !== null || (state.pin_set && !reader))) return;
@@ -1268,12 +1284,32 @@
     children.push(button("therapy-lock-offer-later", t("later"), later, "is-quiet"));
     afterCrisis(() => {
       if (first) {
-        if (!hasLock()) openSheet("therapy-lock-offer", t(title), children);
+        if (!hasLock() && !shouldDeferFirstOffer()) openSheet("therapy-lock-offer", t(title), children);
       } else if (!sheet && !document.querySelector("dialog:modal")) {
         openSheet("therapy-device-offer", t(title), withCrisisButton(children), false, later);
       }
     });
   }
+
+  function maybeReleaseDeferredOffer() {
+    if (!deferredPersonalOffer || !state || state.locked || hasLock()) return;
+    if (document.visibilityState !== "visible" || document.documentElement.classList.contains(COVERED)) return;
+    if (shouldDeferFirstOffer()) return;
+    deferredPersonalOffer = false;
+    void showOffer();
+  }
+
+  document.addEventListener("therapy:turn-complete", () => {
+    completedTurns += 1;
+    maybeReleaseDeferredOffer();
+  });
+
+  document.addEventListener("therapy:device-sharing", (event) => {
+    if (!state) return;
+    const shared = event?.detail?.shared === true;
+    state = Object.assign({}, state, { personal_device: !shared });
+    if (shared) maybeReleaseDeferredOffer();
+  });
 
   async function apply(body) {
     if (accountTransition) return;
@@ -1406,6 +1442,7 @@
       void apply(state);
       return;
     }
+    if (visible) maybeReleaseDeferredOffer();
     void report(visible, visible);
   });
 
@@ -1544,6 +1581,8 @@
     gate.owner = false;
     stopHeartbeat();
     state = null;
+    deferredPersonalOffer = false;
+    completedTurns = 0;
     try { localStorage.removeItem(OFFER_LATER_KEY); } catch (_) { /* no storage */ }
     document.dispatchEvent(new CustomEvent("therapy:signed-out", { detail: { accountId } }));
     tabs?.postMessage("signed-out");

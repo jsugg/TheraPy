@@ -4275,7 +4275,7 @@ def graph(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if source is not None:
-        if source not in {"conversation", "distilled", "user-stated", "inferred"}:
+        if source not in {"conversation", "distilled", "user-stated", "inferred", "ser"}:
             raise HTTPException(status_code=422, detail="Unknown claim source")
         nodes = [node for node in nodes if node["source"] == source]
         edges = [edge for edge in edges if edge["source"] == source]
