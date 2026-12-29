@@ -11695,7 +11695,9 @@ document.addEventListener("visibilitychange", reportVisibleModel);
 
 function canReadWorkspace() {
   return !document.documentElement.classList.contains("therapy-covered")
-    && (!window.TherapyAccountGate || window.TherapyAccountGate.accountId !== undefined);
+    && (!window.TherapyAccountGate
+      || window.TherapyAccountGate.accountId !== undefined
+      || window.TherapyAccountGate.settled === true);
 }
 
 function workspaceReadGuard() {
