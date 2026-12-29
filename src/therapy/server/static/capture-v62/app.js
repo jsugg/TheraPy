@@ -9769,7 +9769,7 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       badge: { on: "positive", blocked: "warn", "home-screen": "accent" }[push] || "muted",
       // The badge is push on this device: the line under it says what that means for check-ins.
       description: I18n.t({
-        on: "pushOnConsequence", off: "pushOffConsequence", blocked: "notificationsBlockedDesc",
+        on: "menuPushOn", off: "menuPushOff", blocked: "notificationsBlockedDesc",
       }[push] || "notificationsDesc"),
       group: "",
     },
@@ -9789,7 +9789,6 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       description: I18n.t("conversationStyleDesc"),
       group: conversation,
     },
-    ...setting("memory-search", conversation),
     ...(peerConnectionId || resumableSessionId ? [{
       id: "end",
       label: I18n.t("endConversation"),
@@ -9859,6 +9858,8 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       value: I18n.t(window.TherapyAccountGate.deviceUnlock() ? "soundOn" : "soundOff"),
       group: account,
     }] : []),
+    // What the companion may look through sits with what it may keep.
+    ...setting("memory-search", account),
     { id: "your-data", label: I18n.t("yourData"), description: I18n.t("yourDataDesc"), group: account },
     ...(window.TherapyAccountGate?.owner === true && window.OwnerAccounts ? [{
       id: "owner-accounts",

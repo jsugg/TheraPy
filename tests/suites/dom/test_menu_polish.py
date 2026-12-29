@@ -147,10 +147,11 @@ def test_the_menu_groups_each_setting_where_someone_would_look_for_it(
     rows = [[row for row in ids if row != "seasonal-portraits"] for _, ids in groups]
     assert rows == [
         ["crisis", "reflections", "notifications", "memory"],
-        ["language", "style", "memory-search"],
+        ["language", "style"],
         ["interface", "appearance", "reading-comfort", "companion-animal"],
         ["voice-mode", "voice", "voice-speed", "sound", "haptic"],
-        ["profile", "device-unlock", "your-data", "owner-accounts"],
+        # What the companion may look through sits with what it may keep.
+        ["profile", "device-unlock", "memory-search", "your-data", "owner-accounts"],
         ["debug"],
         # Leaving is the last thing in the menu, in a block of its own.
         ["sign-out"],
@@ -192,11 +193,11 @@ def test_memory_and_your_data_each_open_their_own_tab(app: AppHarness, row: str,
     ("locale", "words"),
     [
         ("en", ["Memories", "What Luna and Nico remember about you.", "Your data",
-                "What's stored, limits, export, sources and deletion.", "Close"]),
+                "What's stored, limits, export, import, sources and deletion.", "Close"]),
         ("es", ["Recuerdos", "Lo que Luna y Nico recuerdan sobre ti.", "Tus datos",
-                "Qué se guarda, límites, exportación, fuentes y eliminación.", "Cerrar"]),
+                "Qué se guarda, límites, exportación, importación, fuentes y eliminación.", "Cerrar"]),
         ("pt", ["Memórias", "O que Luna e Nico lembram sobre você.", "Seus dados",
-                "O que fica guardado, limites, exportação, fontes e exclusão.", "Fechar"]),
+                "O que fica guardado, limites, exportação, importação, fontes e exclusão.", "Fechar"]),
     ],
 )
 def test_the_menu_says_what_memory_and_your_data_hold_and_closes_with_close(
@@ -405,11 +406,11 @@ def test_the_notifications_row_opens_a_screen_that_is_only_notifications(app: Ap
     ("locale", "words"),
     [
         ("en", ["Reflections", "Reflections to answer, digests and past check-ins.", "Notifications and schedule",
-                "Push is off, so check-ins wait until you open the app."]),
+                "Check-ins wait until you open the app."]),
         ("es", ["Reflexiones", "Reflexiones por responder, resúmenes y mensajes anteriores.", "Notificaciones y horarios",
-                "Las notificaciones están desactivadas, así que los mensajes esperan a que abras la app."]),
+                "Los mensajes esperan a que abras la app."]),
         ("pt", ["Reflexões", "Reflexões para responder, resumos e mensagens anteriores.", "Notificações e horários",
-                "As notificações estão desligadas, então as mensagens esperam você abrir o app."]),
+                "As mensagens esperam você abrir o app."]),
     ],
 )
 def test_reflections_has_its_own_row_and_crisis_help_leads_the_menu(
@@ -2253,3 +2254,79 @@ def test_a_selected_message_gets_its_own_explanation_back_when_the_group_shrinks
     expect(page.locator("#in-app-outreach > .outreach-note")).to_have_count(0)
     expect(hero).to_be_visible()
     expect(hero.locator(".outreach-note")).to_have_text("No notification was sent for this one. It waited for you here.")
+
+
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_a_tab_that_is_not_chosen_still_has_an_edge(app: AppHarness, theme: str) -> None:
+    """In the dark the two unchosen tabs had an outline too faint to see: they read as switched off."""
+    _speak(app, "en", 390)
+    stub_check_ins(app)
+    app.page.evaluate("theme => { document.documentElement.dataset.theme = theme; }", theme)
+    open_check_ins(app)
+
+    edges = app.page.evaluate(_EDGE_CONTRAST, ".memory-tabs button[aria-selected='false']")
+    assert len(edges) == 2 and min(edges) >= 3, f"unchosen tabs are outlined at {edges}"
+
+
+@pytest.mark.parametrize(
+    ("locale", "word"), [("en", "Conversations"), ("es", "Conversaciones"), ("pt", "Conversas")]
+)
+def test_limits_names_the_list_of_chats_as_the_app_does(app: AppHarness, locale: str, word: str) -> None:
+    """ "Past chats stay in History": no screen in the app is called History."""
+    said = app.page.evaluate("locale => { I18n.setLocale(locale); return I18n.t('limitsDesc'); }", locale)
+    assert word in said and not any(old in said for old in ("History", "Historial", "Histórico")), said
+
+
+def test_the_two_stored_rows_end_in_arrows_of_one_size(app: AppHarness) -> None:
+    from tests.suites.dom.test_your_data import _open_data_panel, _stub_workspace
+
+    _stub_workspace(app, claims=68, conversations=14)
+    app.page.set_viewport_size({"width": 390, "height": 844})
+    app.page.evaluate("() => I18n.setLocale('es')")
+    _open_data_panel(app)
+    app.page.wait_for_function("() => document.querySelectorAll('#stored-counts button').length >= 2")
+
+    widths = app.page.evaluate(
+        "() => [...document.querySelectorAll('#stored-counts button')]"
+        ".map((row) => Math.round(parseFloat(getComputedStyle(row, '::after').width)))"
+    )
+    assert len(set(widths)) == 1 and widths[0] >= 12, widths
+
+
+@pytest.mark.parametrize("locale", ["pt", "es", "en"])
+def test_on_a_small_phone_the_push_badge_sits_under_the_title_it_would_squeeze(app: AppHarness, locale: str) -> None:
+    """At 320px "Push bloqueado" beside "Notificações e horários" broke the title over two lines."""
+    page = app.page
+    page.add_init_script(
+        "Object.defineProperty(Notification, 'permission', { configurable: true, get: () => 'denied' });"
+    )
+    app.reopen()
+    page.set_viewport_size({"width": 320, "height": 568})
+    page.evaluate("locale => I18n.setLocale(locale)", locale)
+    page.locator("#more").click()
+    row = page.locator(f"{SHEET} button[data-id='notifications']")
+    expect(row.locator(".ov.badge")).to_be_visible()
+
+    place = row.evaluate(
+        """(row) => { const title = row.querySelector('.ot'), badge = row.querySelector('.ov');
+          const t = title.getBoundingClientRect(), b = badge.getBoundingClientRect();
+          const range = document.createRange(); range.selectNodeContents(title);
+          return { lines: range.getClientRects().length, under: Math.round(b.top - t.bottom),
+            level: Math.round(b.left - t.left), badge: badge.textContent }; }"""
+    )
+    assert place["lines"] == 1, f"the title is on {place['lines']} lines: {place}"
+    assert place["under"] >= 0 and place["level"] == 0, f"the badge is not under the title: {place}"
+    assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
+
+
+def test_check_again_has_the_edge_the_other_push_buttons_have(app: AppHarness) -> None:
+    """Send test notification and Turn off were given an outline that can be seen; Check again,
+    which a blocked browser shows in their place, was left at 1.45:1 in the dark."""
+    _speak(app, "en", 390)
+    stub_check_ins(app)
+    open_check_ins(app)
+
+    edges = app.page.evaluate(
+        "() => ['push-recheck', 'push-test'].map((id) => getComputedStyle(document.getElementById(id)).borderTopColor)"
+    )
+    assert edges[0] == edges[1], edges
