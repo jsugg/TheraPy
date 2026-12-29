@@ -1232,10 +1232,10 @@ class ProactivityService:
         return [str(item) for item in cast(list[object], loaded) if item]
 
     @staticmethod
-    def _live_reading_bullets(
+    def _reading_bullet_sets(
         connection: sqlite3.Connection, blocked: Sequence[str]
-    ) -> set[str]:
-        """Return currently authorized `Suggested reading` bullet lines from active research blocks."""
+    ) -> tuple[set[str], set[str]]:
+        """Return `(live_bullets, known_bullets)` for `Suggested reading` lines."""
         from therapy.knowledge.research import (
             _citation,  # pyright: ignore[reportPrivateUsage]
         )
@@ -1243,15 +1243,16 @@ class ProactivityService:
         try:
             rows = connection.execute(
                 """
-                SELECT d.source_title, d.source_ref, b.text, b.page, b.heading, b.anchor
+                SELECT d.corpus_state, d.source_title, d.source_ref,
+                       b.text, b.page, b.heading, b.anchor, b.needs_review
                 FROM research_documents AS d
                 JOIN research_blocks AS b ON b.doc_id = d.id
-                WHERE d.corpus_state = 'active' AND b.needs_review = 0
                 """
             ).fetchall()
         except sqlite3.OperationalError:
-            return set()
-        allowed: set[str] = set()
+            return set(), set()
+        live: set[str] = set()
+        known: set[str] = set()
         for row in rows:
             title = str(row["source_title"] or "")
             source_ref = str(row["source_ref"] or "")
@@ -1259,17 +1260,20 @@ class ProactivityService:
             page = int(row["page"]) if isinstance(row["page"], int) else None
             anchor = str(row["anchor"] or "")
             text = str(row["text"] or "")
+            citation = _citation(title, page, heading, anchor)
+            bullet = f"• {_single_digest_line(f'{citation}, {source_ref}')}"
+            known.add(bullet)
+            if str(row["corpus_state"] or "") != "active" or int(row["needs_review"] or 0) != 0:
+                continue
             if any(
                 _matches(part, blocked)
                 for part in (title, source_ref, heading or "", text)
                 if part
             ):
                 continue
-            citation = _citation(title, page, heading, anchor)
-            bullet = f"• {_single_digest_line(f'{citation}, {source_ref}')}"
             if not _matches(bullet.removeprefix("• "), blocked):
-                allowed.add(bullet)
-        return allowed
+                live.add(bullet)
+        return live, known
 
     def _live_digest_content(
         self,
@@ -1280,22 +1284,25 @@ class ProactivityService:
         topic: str | None,
         blocked: Sequence[str],
         now: datetime,
+        created_at: object = None,
     ) -> tuple[str | None, list[str]]:
         """Filter stored digest prose against live permissions and boundaries."""
         if topic and _matches(topic, blocked):
             return None, []
         lines = content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-        live_readings = self._live_reading_bullets(connection, blocked)
+        live_readings, known_readings = self._reading_bullet_sets(connection, blocked)
         reading_idx: int | None = None
         reading_bullets: list[str] = []
         for idx in range(len(lines) - 1, 0, -1):
             if lines[idx] != "Suggested reading" or lines[idx - 1] != "":
                 continue
             tail = [line for line in lines[idx + 1 :] if line]
-            if tail and all(line.startswith("• ") and line in live_readings for line in tail):
-                reading_idx = idx - 1
-                reading_bullets = tail
-                break
+            if tail and all(line.startswith("• ") for line in tail):
+                matched_live = [line for line in tail if line in live_readings]
+                if matched_live or all(line in known_readings for line in tail):
+                    reading_idx = idx - 1
+                    reading_bullets = matched_live
+                    break
         reflection_lines = lines[:reading_idx] if reading_idx is not None else lines
         insight_ids = self._parse_insight_ids(insight_ids_json)
         kept_reflections: list[str] = []
@@ -1328,11 +1335,18 @@ class ProactivityService:
                 elif reflection_entries:
                     reflection_entries[-1] = f"{reflection_entries[-1]}\n{line}"
             if reflection_entries:
-                live_map, _, live_snapshots = self._live_insights_with_snapshots(
+                created_dt: datetime | None = None
+                if isinstance(created_at, str) and created_at.strip():
+                    try:
+                        created_dt = _parse_datetime(created_at)
+                    except ValueError:
+                        created_dt = None
+                live_map, _, live_snapshots, live_at_created = self._live_insights_with_snapshots(
                     connection,
                     blocked=blocked,
                     topic=topic,
                     now=now,
+                    render_at=created_dt,
                     include_all_shown=True,
                     include_confirmed=True,
                     limit=None,
@@ -1345,6 +1359,10 @@ class ProactivityService:
                     if snap:
                         authorized_texts.add(snap)
                         authorized_texts.add(_single_digest_line(snap))
+                    rendered_orig = live_at_created.get(iid)
+                    if rendered_orig:
+                        authorized_texts.add(rendered_orig)
+                        authorized_texts.add(_single_digest_line(rendered_orig))
                 for entry in reflection_entries:
                     cleaned = entry.strip()
                     flat = _single_digest_line(cleaned)
@@ -1376,6 +1394,7 @@ class ProactivityService:
         msg_insight_id = item.pop("msg_insight_id", None)
         digest_content = item.pop("digest_content", None)
         digest_insight_ids = item.pop("digest_insight_ids", None)
+        digest_created_at = item.pop("digest_created_at", None)
         item["insight_id"] = msg_insight_id
         item["message"] = msg_text if msg_text is not None else digest_content
         job = self._job(item)
@@ -1404,6 +1423,7 @@ class ProactivityService:
                     topic=raw_topic,
                     blocked=blocked,
                     now=now,
+                    created_at=digest_created_at,
                 )
                 job["message"] = filtered_digest
             else:
@@ -1464,7 +1484,10 @@ class ProactivityService:
                     ORDER BY d.rowid DESC LIMIT 1) AS digest_content,
                    (SELECT d.insight_ids_json FROM digests d
                     WHERE d.job_id = j.id
-                    ORDER BY d.rowid DESC LIMIT 1) AS digest_insight_ids
+                    ORDER BY d.rowid DESC LIMIT 1) AS digest_insight_ids,
+                   (SELECT d.created_at FROM digests d
+                    WHERE d.job_id = j.id
+                    ORDER BY d.rowid DESC LIMIT 1) AS digest_created_at
             FROM proactivity_jobs j
             WHERE j.id = ?
         """
@@ -1499,7 +1522,10 @@ class ProactivityService:
                     ORDER BY d.rowid DESC LIMIT 1) AS digest_content,
                    (SELECT d.insight_ids_json FROM digests d
                     WHERE d.job_id = j.id
-                    ORDER BY d.rowid DESC LIMIT 1) AS digest_insight_ids
+                    ORDER BY d.rowid DESC LIMIT 1) AS digest_insight_ids,
+                   (SELECT d.created_at FROM digests d
+                    WHERE d.job_id = j.id
+                    ORDER BY d.rowid DESC LIMIT 1) AS digest_created_at
             FROM proactivity_jobs j
         """
         params: tuple[str, ...] = ()
@@ -1778,7 +1804,7 @@ class ProactivityService:
         include_confirmed: bool = False,
         limit: int | None = 5,
     ) -> tuple[dict[str, str], set[str]]:
-        statements, rendered_ids, _ = self._live_insights_with_snapshots(
+        statements, rendered_ids, _, _ = self._live_insights_with_snapshots(
             connection,
             blocked=blocked,
             topic=topic,
@@ -1798,12 +1824,13 @@ class ProactivityService:
         blocked: Sequence[str],
         topic: str | None,
         now: datetime,
+        render_at: datetime | None = None,
         include_shown_ids: Collection[str] = (),
         include_all_shown: bool = False,
         only_insight_ids: Collection[str] | None = None,
         include_confirmed: bool = False,
         limit: int | None = 5,
-    ) -> tuple[dict[str, str], set[str], dict[str, str]]:
+    ) -> tuple[dict[str, str], set[str], dict[str, str], dict[str, str]]:
         """Return live, permission-authorized reflections from the current SQLite snapshot."""
         from therapy.knowledge.reflection_writer import (
             ReflectionPayload,
@@ -1812,7 +1839,7 @@ class ProactivityService:
         )
 
         if only_insight_ids is not None and not only_insight_ids:
-            return {}, set(), {}
+            return {}, set(), {}, {}
         now_iso = _iso(now)
         state_clauses = [
             "p.state IN ('queued', 'delivered')",
@@ -1833,7 +1860,7 @@ class ProactivityService:
         if only_insight_ids is not None:
             only_list = sorted({str(iid) for iid in only_insight_ids if iid})
             if not only_list:
-                return {}, set(), {}
+                return {}, set(), {}, {}
             placeholders = ",".join("?" for _ in only_list)
             id_clause = f"AND p.id IN ({placeholders})"
             params.extend(only_list)
@@ -1912,6 +1939,7 @@ class ProactivityService:
         statements: dict[str, str] = {}
         rendered_ids: set[str] = set()
         snapshots: dict[str, str] = {}
+        rendered_at_time: dict[str, str] = {}
         for row in ordered_rows:
             check_texts: list[object] = [row["statement_snapshot"], row["src"], row["dst"]]
             for col in ("node_id", "src_id", "dst_id"):
@@ -1923,27 +1951,36 @@ class ProactivityService:
                 continue
             raw_payload = row["note_payload_json"]
             rendered: str | None = None
+            rendered_orig: str | None = None
             if isinstance(raw_payload, str) and raw_payload.strip():
                 try:
                     loaded = json.loads(raw_payload)
                     if isinstance(loaded, dict):
-                        rendered = render_reflection(cast(ReflectionPayload, loaded), now=now)
+                        payload_obj = cast(ReflectionPayload, loaded)
+                        rendered = render_reflection(payload_obj, now=now)
+                        if render_at is not None:
+                            rendered_orig = render_reflection(payload_obj, now=render_at)
                 except json.JSONDecodeError:
                     rendered = None
+                    rendered_orig = None
             iid = str(row["id"])
             snap = str(row["statement_snapshot"])
             if rendered:
                 if _matches(rendered, blocked):
                     continue
+                if rendered_orig and _matches(rendered_orig, blocked):
+                    continue
                 statements[iid] = rendered
                 rendered_ids.add(iid)
                 snapshots[iid] = snap
+                if rendered_orig:
+                    rendered_at_time[iid] = rendered_orig
             else:
                 statements[iid] = snap
                 snapshots[iid] = snap
             if limit is not None and (topic or len(statements) == limit):
                 break
-        return statements, rendered_ids, snapshots
+        return statements, rendered_ids, snapshots, rendered_at_time
 
     def _live_content(
         self,
@@ -2030,7 +2067,7 @@ class ProactivityService:
             return insight_id in live
         if channel == DIGEST and job_id is not None:
             digest_row = connection.execute(
-                "SELECT content, insight_ids_json FROM digests WHERE job_id = ? ORDER BY rowid DESC LIMIT 1",
+                "SELECT content, insight_ids_json, created_at FROM digests WHERE job_id = ? ORDER BY rowid DESC LIMIT 1",
                 (job_id,),
             ).fetchone()
             if digest_row is None:
@@ -2042,6 +2079,7 @@ class ProactivityService:
                 topic=topic,
                 blocked=blocked,
                 now=now,
+                created_at=digest_row["created_at"],
             )
             return filtered_content is not None
         # Memory/session-grounded check-ins are NEVER exempted from topic mutes or boundaries.
@@ -3188,6 +3226,7 @@ class ProactivityService:
                     topic=raw_topic,
                     blocked=blocked,
                     now=current,
+                    created_at=item.get("created_at"),
                 )
                 if filtered_content is None:
                     continue

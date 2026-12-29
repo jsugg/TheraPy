@@ -1063,3 +1063,136 @@ def test_overlapping_concurrent_deliveries_keep_independent_live_admission_clock
     assert sent_by_job.get(job_b) == 1, (
         "job_b's live admission clock was clobbered when earlier-started job_a exited!"
     )
+
+
+def test_blocking_one_suggested_reading_preserves_other_authorized_reading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sol R3 P0 #1: blocking one suggested reading keeps other authorized readings visible."""
+    from tests.suites.unit.test_research_digest import ConceptEmbedder
+    from therapy.knowledge import research
+    from therapy.knowledge.research import ResearchKB
+
+    backend = ConceptEmbedder()
+
+    def _backend(_dir: Path) -> ConceptEmbedder:
+        return backend
+
+    monkeypatch.setattr(research, "backend_for", _backend)
+
+    now = datetime(2026, 7, 15, 20, tzinfo=UTC)
+    model = UserModel(tmp_path)
+    model.add_user_statement("pattern", "Starting a task is easier alongside someone.")
+    kb = ResearchKB(tmp_path)
+    kb.ingest("Body doubling guide", "Brown 2021", "Task initiation with company.")
+    kb.ingest("Checklist handbook", "Silva 2022", "Task initiation with checklists.")
+
+    service = ProactivityService(tmp_path, model=model, push_sender=_discard_push)
+    _enable_channel(service, "digest")
+    job_id = service.enqueue(
+        "digest", now, idempotency_key="two-readings", payload={"period": "2026-W29"}
+    )
+    assert service.deliver(job_id, now=now)["state"] == "delivered"
+    initial = str(service.digests(now=now)[0]["content"])
+    assert "Body doubling guide" in initial
+    assert "Checklist handbook" in initial
+
+    # Block ONLY one reading source: the other reading and the notice MUST survive!
+    model.add_boundary("never_initiate", "Body doubling")
+    after_digests = service.digests(now=now)
+    assert len(after_digests) == 1
+    after_content = str(after_digests[0]["content"])
+    assert "Body doubling guide" not in after_content
+    assert "Checklist handbook" in after_content
+    assert len(service.in_app_messages(now=now)) == 1
+    job_after = service.get_job(job_id, now=now)
+    assert job_after is not None
+    assert "Checklist handbook" in str(job_after["message"] or "")
+    assert "Body doubling guide" not in str(job_after["message"] or "")
+
+    # Blocking the second reading as well hides the digest cleanly.
+    model.add_boundary("never_initiate", "Checklist handbook")
+    assert service.digests(now=now) == []
+    assert service.in_app_messages(now=now) == []
+
+
+def test_legacy_digest_stays_visible_overnight_across_relative_date_change(
+    tmp_path: Path,
+) -> None:
+    """Sol R3 P0 #2: legacy digests rendered as 'Earlier today' remain visible the next day."""
+    import json as _json
+
+    from therapy.knowledge.reflection_writer import ReflectionPayload, render_reflection
+
+    day1 = datetime(2026, 7, 15, 18, 0, tzinfo=UTC)
+    day2 = day1 + timedelta(days=1)
+    quote_ts = (day1 - timedelta(hours=2)).isoformat()
+    model = UserModel(tmp_path)
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    with sqlite3.connect(store.db_path) as db, db:
+        db.execute("UPDATE sessions SET started_at = ? WHERE id = ?", (quote_ts, sid))
+    node_id: int | None = None
+    for index in range(3):
+        node_id = model.upsert_node(
+            "pattern",
+            "Morning stretches keep my shoulders loose.",
+            quotes=[
+                {
+                    "text": f"Quote {index}: stretching helped today",
+                    "language": "en",
+                    "session_id": sid,
+                }
+            ],
+            session_id=sid if index == 0 else f"other-{index}",
+        )
+    assert node_id is not None
+    with sqlite3.connect(store.db_path) as db, db:
+        db.execute(
+            "UPDATE claim_evidence SET observed_at = ? WHERE claim_kind = 'node' AND claim_id = ?",
+            (quote_ts, node_id),
+        )
+    assert model.propose(node_id)
+    insights = InsightService(model)
+    insights.sync_proposals()
+    insights.ensure_reflection_payloads()
+    rec = insights.list()[0]
+    insight_id = str(rec["id"])
+    with sqlite3.connect(store.db_path) as db:
+        raw_payload = str(
+            db.execute(
+                "SELECT note_payload_json FROM pending_insights WHERE id = ?",
+                (insight_id,),
+            ).fetchone()[0]
+        )
+    payload_obj = cast(ReflectionPayload, _json.loads(raw_payload))
+    assert "Earlier today" in render_reflection(payload_obj, now=day1)
+    assert "Yesterday" in render_reflection(payload_obj, now=day2)
+
+    service = ProactivityService(tmp_path, model=model, push_sender=_discard_push)
+    _enable_channel(service, "digest")
+    job_id = service.enqueue("digest", day1, idempotency_key="legacy-overnight")
+    assert service.deliver(job_id, now=day1)["state"] == "delivered"
+    with sqlite3.connect(service.db_path) as db, db:
+        db.execute("UPDATE digests SET insight_ids_json = NULL WHERE job_id = ?", (job_id,))
+
+    day1_digests = service.digests(now=day1)
+    assert len(day1_digests) == 1
+    assert "Earlier today" in str(day1_digests[0]["content"])
+
+    # Next day, without any permission change, the legacy digest MUST still be visible!
+    day2_digests = service.digests(now=day2)
+    assert len(day2_digests) == 1
+    assert "Earlier today" in str(day2_digests[0]["content"])
+    assert len(service.in_app_messages(now=day2)) == 1
+    day2_job = service.get_job(job_id, now=day2)
+    assert day2_job is not None
+    assert "Earlier today" in str(day2_job["message"] or "")
+
+    # Dismissing the reflection on day 2 STILL immediately hides it!
+    assert insights.dismiss(insight_id)
+    assert service.digests(now=day2) == []
+    assert service.in_app_messages(now=day2) == []
+    day2_dismissed = service.get_job(job_id, now=day2)
+    assert day2_dismissed is not None
+    assert day2_dismissed["message"] is None
