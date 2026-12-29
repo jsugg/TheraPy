@@ -1306,6 +1306,97 @@ def test_a_model_takes_its_name_only_whole(tmp_path: Path) -> None:
     assert {path.name: path.read_bytes() for path in model.parent.iterdir()} == {"model.onnx": b"weights"}
 
 
+def test_account_workspace_changes_only_prioritize_the_browser_plan(tmp_path: Path) -> None:
+    for path in (
+        "src/therapy/accounts/routes.py",
+        "src/therapy/server/static/app.js",
+        "src/therapy/server/static/capture-v62/app.js",
+        "src/therapy/server/static/ui/account-gate.js",
+        "src/therapy/server/static/ui/memory.js",
+        "tests/suites/dom/test_your_data.py",
+        "tests/suites/dom/test_review_queue.py",
+    ):
+        out = tmp_path / "outputs"
+        out.write_text("", encoding="utf-8")
+        with patch.object(ci_shard_tests, "detect_changed_files", return_value=(["docs/x.md", path], "ok")):
+            assert ci_shard_tests.main(["changes", "--github-output", str(out)]) == 0
+        assert out.read_text().splitlines() == ["run_tests=true", "account_workspace=true"]
+    with patch.object(ci_shard_tests, "detect_changed_files", return_value=(["other/app.js"], "ok")):
+        out.write_text("", encoding="utf-8")
+        assert ci_shard_tests.main(["changes", "--github-output", str(out)]) == 0
+        assert out.read_text().splitlines() == ["run_tests=true"]
+
+    plans = [step for step in _ci_steps("static") if "ci_shard_tests.py plan-all" in str(step.get("run"))]
+    assert len(plans) == 2
+    for step in plans:
+        env = cast(dict[str, str], step.get("env", {}))
+        if "tests/suites/dom" in str(step["run"]):
+            assert env["CI_ACCOUNT_WORKSPACE_FIRST"] == "${{ steps.changes.outputs.account_workspace }}"
+        else:
+            assert "CI_ACCOUNT_WORKSPACE_FIRST" not in env
+
+
+def test_account_workspace_priorities_preserve_the_balanced_plan(tmp_path: Path) -> None:
+    targets = [
+        f"tests/suites/dom/test_{name}.py"
+        for name in ("landing_tail", "review_queue", "memory_translations", "delete_data_and_account")
+    ]
+    nodes = ci_shard_tests.collect_nodeids(targets)
+    shards, _, _ = ci_shard_tests.build_shard_plan(nodes, 3)
+    for active in ("", "true"):
+        with patch.dict(os.environ, CI_ACCOUNT_WORKSPACE_FIRST=active), patch.object(
+            ci_shard_tests, "collect_nodeids", return_value=nodes,
+        ):
+            assert ci_shard_tests.main(["plan-all", "--shards", "3", "--out-dir", str(tmp_path), *targets]) == 0
+        assert json.loads((tmp_path / "expected-nodeids.json").read_text()) == nodes
+        priorities: list[str] = []
+        for index, shard in enumerate(shards, 1):
+            data = json.loads((tmp_path / f"manifest-{index}.json").read_text())
+            assert data["nodeids"] == shard
+            assert data["files"] == ci_shard_tests.manifest_files(shard)
+            assert set(data.get("priority_nodeids", [])) <= set(shard)
+            priorities.extend(data.get("priority_nodeids", []))
+        if active:
+            assert len(priorities) == 5
+            assert set(ci_shard_tests.manifest_files(priorities)) == set(targets)
+            assert {node.partition("[")[2].removesuffix("]") for node in priorities} == {
+                "owner", "therapy:account-changed", "chromium-account", "webkit-v62-en-owner",
+                "chromium-v61-data-delete-/api/data-DELETE EVERYTHING-en",
+            }
+        else:
+            assert not priorities
+
+
+def test_priority_cases_run_first_and_report_failures_without_stopping_the_shard(tmp_path: Path) -> None:
+    (tmp_path / "test_order.py").write_text(
+        "from pathlib import Path\n"
+        "import pytest\n"
+        "@pytest.mark.parametrize('n', range(6))\n"
+        "def test_case(n):\n"
+        "    with Path(__file__).with_name('order').open('a') as f: print(n, file=f)\n"
+        "    assert n != 2\n",
+        encoding="utf-8",
+    )
+    nodes = [f"test_order.py::test_case[{n}]" for n in range(5)]
+    manifest = tmp_path / "manifest.json"
+    report = tmp_path / "report.json"
+    manifest.write_text(json.dumps({"nodeids": nodes, "priority_nodeids": [nodes[4], nodes[2]]}))
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", str(tmp_path / "test_order.py"), f"--rootdir={tmp_path}",
+         "-p", "tests.conftest", "-p", "no:cacheprovider", "-q",
+         f"--ci-shard-file={manifest}", f"--ci-shard-report={report}"],
+        cwd=REPO_ROOT, env={**os.environ, "PYTHONPATH": f"{REPO_ROOT}:{REPO_ROOT / 'src'}"},
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert (tmp_path / "order").read_text().split() == ["2", "4", "0", "1", "3"]
+    assert result.stdout.index(f"ci-shard: failed {nodes[2]}") < result.stdout.index("FAILURES")
+    data = json.loads(report.read_text())
+    assert data["selected"] == data["executed"] == 5
+    assert set(data["node_outcomes"]) == set(nodes)
+    assert data["node_outcomes"][nodes[2]]["outcome"] == "failed"
+
+
 def test_ci_runs_every_browser_test_one_at_a_time() -> None:
     workflow = _ci_workflow()
     makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
@@ -1428,7 +1519,9 @@ def test_a_void_test_runs_once_more_by_itself(
     )
     nodeids = [f"test_sound.py::test_sound[{n}]" for n in range(20)]
     manifest, artifacts = tmp_path / "manifest-1.json", tmp_path / "artifacts"
-    manifest.write_text(json.dumps({"shard_index": 1, "shard_count": 1, "nodeids": nodeids}), encoding="utf-8")
+    manifest.write_text(json.dumps({
+        "shard_index": 1, "shard_count": 1, "nodeids": nodeids, "priority_nodeids": [nodeids[0]],
+    }), encoding="utf-8")
     report, summary = artifacts / "shard-report-1.json", tmp_path / "summary.md"
     res = subprocess.run(
         [
@@ -1442,6 +1535,7 @@ def test_a_void_test_runs_once_more_by_itself(
         capture_output=True, text=True, check=False,
     )
     assert res.returncode == exit_code, res.stdout + res.stderr
+    assert f"ci-shard: failed {nodeids[0]}" not in res.stdout, "the first result was a certified void"
     ran = (tmp_path / "runs").read_text(encoding="utf-8").split()
     assert ran[20:] == ["0"] * reruns, "only the void test runs again, once"
     if "red" not in first:
