@@ -2066,9 +2066,10 @@ def test_a_crisis_call_link_says_whom_it_calls_when_read_by_itself(app: AppHarne
     dialog = page.locator("#crisis-resources")
     expect(dialog.locator("#crisis-contacts a[href^='tel:']")).to_have_count(2)
 
-    expect(dialog.get_by_role("link", name="CVV crisis support: 188", exact=True)).to_have_attribute("href", "tel:188")
-    # The number is still what is seen and pressed.
-    expect(dialog.get_by_role("link", name="188")).to_have_text("188")
+    # Its name stays the number that is seen and pressed; whom it calls is its description.
+    link = dialog.get_by_role("link", name="188", exact=True)
+    expect(link).to_have_attribute("href", "tel:188")
+    expect(link).to_have_accessible_description("CVV crisis support")
 
 
 def _five_waiting(app: AppHarness, locale: str = "en") -> None:

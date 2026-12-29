@@ -253,8 +253,10 @@
         const number = document.createElement("a");
         number.href = "tel:" + dial;
         number.textContent = value;
-        // Read by itself, in a list of links, the number says whom it calls.
-        number.setAttribute("aria-label", `${label}: ${value}`);
+        // Its name stays the number; whom it calls is said with it, as its description.
+        const name = item.querySelector(".crisis-contact-name");
+        name.id = `crisis-contact-${contacts.children.length}`;
+        number.setAttribute("aria-describedby", name.id);
         item.append(number);
       } else {
         const number = document.createElement("span");
