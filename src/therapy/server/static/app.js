@@ -9390,6 +9390,9 @@ const REACH_LABELS = { opened: "checkInOpened", sent: "checkInSent", seen: "chec
 
 const LEGACY_CHECK_IN_BOILERPLATE = "A gentle check-in is here whenever it would be useful.";
 const LEGACY_CHECK_IN_ABOUT_RE = /^A gentle check-in about .+ is here whenever useful\.$/;
+const PAST_CHECK_IN_RECENT_LIMIT = 7;
+const PAST_CHECK_IN_PAGE_SIZE = 14;
+let pastCheckInState = { jobs: [], full: false, page: 1 };
 
 function cleanCheckInSnippet(job) {
   const raw = typeof job.message === "string" ? job.message.trim() : "";
@@ -9398,40 +9401,145 @@ function cleanCheckInSnippet(job) {
   return raw;
 }
 
-function renderPastCheckIns(jobs) {
-  const root = $("past-check-ins"); root.replaceChildren();
-  const reachedAt = (job) => (job.reach === "seen" ? (job.seen_at || job.opened_at || job.delivered_at) : job.delivered_at);
-  const sent = jobs
-    .filter((job) => Object.hasOwn(REACH_LABELS, job.reach))
-    .sort((a, b) => Date.parse(reachedAt(b)) - Date.parse(reachedAt(a)));
-  if (!sent.length) root.appendChild(textElement("p", I18n.t("noPastCheckIns")));
-  let previous = "";
-  let group = null;
-  for (const job of sent) {
-    const key = window.DateGroups.group(reachedAt(job));
-    if (key !== previous) {
-      previous = key;
-      group = document.createElement("section"); group.className = "check-in-group";
-      group.appendChild(textElement("h4", I18n.t(key)));
-      root.appendChild(group);
-    }
-    const label = channelLabel(job.channel);
-    const entry = textElement(
-      "div",
-      job.about ? I18n.t("checkInAbout", { channel: label, topic: job.about }) : label,
-      "check-in-entry",
-    );
-    const status = textElement("span", I18n.t(REACH_LABELS[job.reach]), "check-in-status");
-    status.dataset.opened = String(job.reach === "opened");
-    entry.appendChild(status);
-    const snippetText = cleanCheckInSnippet(job);
-    if (snippetText) {
-      entry.appendChild(textElement("p", snippetText, "check-in-snippet"));
-    }
-    group.appendChild(entry);
+function checkInContentPhrase(job) {
+  const snippet = cleanCheckInSnippet(job);
+  if (snippet) return snippet;
+  const about = typeof job.about === "string" ? job.about.trim() : "";
+  return about;
+}
+
+async function discussPastCheckIn(job) {
+  const persona = window.Companion?.current?.() || "luna";
+  const result = await api(`/api/proactivity/jobs/${encodeURIComponent(job.id)}/discuss`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ persona, language: I18n.locale() }),
+  });
+  setWorkspaceVisible(false);
+  if (result?.session_id) {
+    document.dispatchEvent(new CustomEvent("therapy:session-open", {
+      detail: { sessionId: result.session_id },
+    }));
   }
-  const kept = jobs.filter((job) => job.reach === "app_only").length;
+}
+
+function renderPastCheckIns(jobs, options = {}) {
+  const root = $("past-check-ins"); root.replaceChildren();
+  if (Array.isArray(jobs)) pastCheckInState.jobs = jobs;
+  if (typeof options.full === "boolean") pastCheckInState.full = options.full;
+  if (typeof options.page === "number") pastCheckInState.page = options.page;
+  const allJobs = pastCheckInState.jobs;
+  const reachedAt = (job) => (job.reach === "seen" ? (job.seen_at || job.opened_at || job.delivered_at) : job.delivered_at);
+  const sent = allJobs
+    .filter((job) => Object.hasOwn(REACH_LABELS, job.reach) && checkInContentPhrase(job))
+    .sort((a, b) => Date.parse(reachedAt(b)) - Date.parse(reachedAt(a)));
+  if (!sent.length) {
+    root.appendChild(textElement("p", I18n.t("noPastCheckIns")));
+  } else {
+    const total = sent.length;
+    const totalPages = Math.max(1, Math.ceil(total / PAST_CHECK_IN_PAGE_SIZE));
+    if (pastCheckInState.full) {
+      pastCheckInState.page = Math.min(Math.max(1, pastCheckInState.page), totalPages);
+    } else {
+      pastCheckInState.page = 1;
+    }
+    const visible = pastCheckInState.full
+      ? sent.slice(
+        (pastCheckInState.page - 1) * PAST_CHECK_IN_PAGE_SIZE,
+        pastCheckInState.page * PAST_CHECK_IN_PAGE_SIZE,
+      )
+      : sent.slice(0, PAST_CHECK_IN_RECENT_LIMIT);
+
+    let previous = "";
+    let group = null;
+    for (const job of visible) {
+      const when = reachedAt(job);
+      const key = window.DateGroups.group(when);
+      if (key !== previous) {
+        previous = key;
+        group = document.createElement("section"); group.className = "check-in-group";
+        group.appendChild(textElement("h4", I18n.t(key)));
+        root.appendChild(group);
+      }
+      const phrase = checkInContentPhrase(job);
+      const entry = document.createElement("button");
+      entry.type = "button";
+      entry.className = "check-in-entry check-in-entry-action";
+      entry.dataset.jobId = String(job.id);
+      entry.setAttribute("aria-label", `${phrase} — ${I18n.t("checkInDiscussPrompt")}`);
+      const snippet = textElement("span", phrase, "check-in-snippet");
+      const meta = document.createElement("span");
+      meta.className = "check-in-meta";
+      const timeText = window.DateGroups.formatEntryTime?.(when, I18n.locale()) || "";
+      const metaParts = [channelLabel(job.channel)];
+      if (timeText) metaParts.push(timeText);
+      const metaHead = textElement("span", metaParts.join(" · "), "check-in-meta-lead");
+      const status = textElement("span", I18n.t(REACH_LABELS[job.reach]), "check-in-status");
+      status.dataset.opened = String(job.reach === "opened");
+      meta.append(metaHead, status);
+      entry.append(snippet, meta);
+      entry.addEventListener("click", async () => {
+        if (entry.disabled) return;
+        entry.disabled = true;
+        try {
+          await discussPastCheckIn(job);
+        } catch (error) {
+          entry.disabled = false;
+          window.Toast?.reportFailure?.(error);
+        }
+      });
+      group.appendChild(entry);
+    }
+
+    if (total > PAST_CHECK_IN_RECENT_LIMIT) {
+      const footer = document.createElement("div");
+      footer.className = "check-in-history-controls";
+      if (!pastCheckInState.full) {
+        const seeAll = textElement(
+          "button",
+          I18n.t("checkInHistorySeeAll", { count: total }),
+          "check-in-history-toggle",
+        );
+        seeAll.type = "button";
+        seeAll.addEventListener("click", () => renderPastCheckIns(null, { full: true, page: 1 }));
+        footer.appendChild(seeAll);
+      } else {
+        const back = textElement("button", I18n.t("checkInHistoryBackToRecent"), "check-in-history-toggle");
+        back.type = "button";
+        back.addEventListener("click", () => renderPastCheckIns(null, { full: false, page: 1 }));
+        footer.appendChild(back);
+        if (totalPages > 1) {
+          const pager = document.createElement("div");
+          pager.className = "check-in-history-pager";
+          const prev = textElement("button", I18n.t("checkInHistoryPrev"), "check-in-page-btn");
+          prev.type = "button";
+          prev.dataset.dir = "prev";
+          prev.disabled = pastCheckInState.page <= 1;
+          prev.addEventListener("click", () => renderPastCheckIns(null, { full: true, page: pastCheckInState.page - 1 }));
+          const indicator = textElement(
+            "span",
+            I18n.t("checkInHistoryPage", { page: pastCheckInState.page, total: totalPages }),
+            "check-in-page-indicator",
+          );
+          const next = textElement("button", I18n.t("checkInHistoryNext"), "check-in-page-btn");
+          next.type = "button";
+          next.dataset.dir = "next";
+          next.disabled = pastCheckInState.page >= totalPages;
+          next.addEventListener("click", () => renderPastCheckIns(null, { full: true, page: pastCheckInState.page + 1 }));
+          pager.append(prev, indicator, next);
+          footer.appendChild(pager);
+        }
+      }
+      root.appendChild(footer);
+    }
+  }
+  const kept = allJobs.filter((job) => job.reach === "app_only").length;
   if (kept) root.appendChild(textElement("p", I18n.plural("checkInsKept", kept), "check-ins-kept"));
+}
+
+function upcomingDayLabel(weekdayKey) {
+  const day = I18n.t(weekdayKey);
+  return I18n.locale() === "en" ? day : day.toLocaleLowerCase(I18n.locale());
 }
 
 // The next scheduled contact, said in words with the two controls the section
@@ -9451,7 +9559,7 @@ function renderUpcoming(jobs, upcoming = null) {
   }
   const when = window.DateGroups.whenInWords(next.due_at);
   const phrase = when
-    ? I18n.t("upcomingWhen", { day: I18n.t(when.weekday), part: I18n.t(when.daypart) })
+    ? I18n.t("upcomingWhen", { day: upcomingDayLabel(when.weekday), part: I18n.t(when.daypart) })
     : I18n.t("upcomingSoon");
   const label = channelLabel(next.channel);
   const detail = next.about
@@ -9572,7 +9680,7 @@ async function loadProactivity() {
   ]);
   renderProactivity(settings.channels || []);
   renderUpcoming(ledger.jobs || [], ledger.upcoming);
-  renderPastCheckIns(ledger.jobs || []);
+  renderPastCheckIns(ledger.jobs || [], { full: false, page: 1 });
   renderWaiting(outreach);
   const digestRoot = $("digest-list"); digestRoot.replaceChildren();
   for (const digest of digests.digests || []) {

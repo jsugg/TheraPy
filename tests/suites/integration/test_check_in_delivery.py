@@ -1229,3 +1229,60 @@ def test_next_scheduled_reports_upcoming_window_for_enabled_channels(
         2026, 7, 16, 8, 0, tzinfo=UTC
     )
     assert shifted["about"] == "Morning walks"
+
+
+def test_discuss_proactivity_job_starts_localized_conversation_and_rejects_empty_rows(
+    client: HttpTestClient, data_dir: Path, push: _PushService
+) -> None:
+    """POST /api/proactivity/jobs/{id}/discuss starts a grounded session and marks opened."""
+    service = ProactivityService(data_dir, push_sender=push)
+    _configure(service, topic=None)
+    delivered_ts = "2026-12-27T11:30:05.000000+00:00"
+    push_result = json.dumps({"push_subscriptions": 1, "devices": ["d1"], "in_app": 1})
+
+    with sqlite3.connect(service.db_path) as db:
+        db.execute(
+            "INSERT INTO proactivity_jobs (id, channel, due_at, idempotency_key, topic, "
+            "payload_json, state, attempt_count, result_json, created_at, updated_at, delivered_at, opened_at) "
+            "VALUES ('job-grounded', 'check_in', ?, 'k-grounded', NULL, ?, 'delivered', 1, ?, ?, ?, ?, NULL)",
+            (
+                delivered_ts,
+                json.dumps({"grounding": "Saudade de voltar ao esporte"}),
+                push_result,
+                delivered_ts,
+                delivered_ts,
+                delivered_ts,
+            ),
+        )
+        db.execute(
+            "INSERT INTO proactivity_jobs (id, channel, due_at, idempotency_key, topic, "
+            "payload_json, state, attempt_count, result_json, created_at, updated_at, delivered_at, opened_at) "
+            "VALUES ('job-empty', 'check_in', ?, 'k-empty', NULL, '{}', 'delivered', 1, ?, ?, ?, ?, NULL)",
+            (delivered_ts, push_result, delivered_ts, delivered_ts, delivered_ts),
+        )
+
+    # Empty/boilerplate check-in returns 400; missing job returns 404.
+    assert client.post("/api/proactivity/jobs/missing/discuss").status_code == 404
+    assert client.post("/api/proactivity/jobs/job-empty/discuss").status_code == 400
+
+    # Grounded check-in opens a session in the requested persona/language and marks opened.
+    resp = client.post(
+        "/api/proactivity/jobs/job-grounded/discuss",
+        json={"persona": "nico", "language": "pt"},
+    )
+    assert resp.status_code == 200
+    body = cast(dict[str, object], resp.json())
+    session_id = str(body["session_id"])
+    opening = cast(dict[str, object], body["opening_turn"])
+    assert opening["language"] == "pt"
+    assert "Saudade de voltar ao esporte" in str(opening["text"])
+
+    session_resp = client.get(f"/api/sessions/{session_id}")
+    assert session_resp.status_code == 200
+    session_body = cast(dict[str, object], session_resp.json())
+    session_meta = cast(dict[str, object], session_body["session"])
+    assert session_meta["persona"] == "nico"
+    updated = service.get_job("job-grounded")
+    assert updated is not None
+    assert updated["reach"] == "opened"
+

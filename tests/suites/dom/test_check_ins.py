@@ -995,10 +995,15 @@ def test_history_says_how_each_check_in_reached_the_person(
         app,
         jobs=[
             _job(id="a", topic="Acompanhamento", about=None, reach="opened",
+                 message="Voltar a correr essa semana",
                  delivered_at="2026-07-20T18:00", opened_at="2026-07-20T18:05"),
-            _job(id="b", topic=None, reach="sent", delivered_at="2026-07-19T18:00"),
+            _job(id="b", topic="Sleep", about="Sleep", reach="sent", delivered_at="2026-07-19T18:00"),
             _job(id="c", topic=None, reach="seen", state="failed", delivered_at=None,
+                 message="Conversa sobre trabalho",
                  opened_at="2026-07-18T09:00"),
+            # Legacy contentless row: omitted from content-only history.
+            _job(id="legacy-empty", topic=None, about=None, reach="sent",
+                 delivered_at="2026-07-17T18:00", message=None),
         ],
         messages=[_waiting(about="Sono", notified=True)],
         devices=1,
@@ -1007,8 +1012,9 @@ def test_history_says_how_each_check_in_reached_the_person(
 
     expect(app.page.locator(_CARDS)).to_have_text(str(words["about"]))
     expect(app.page.locator(_PAST_STATUS)).to_have_text(list(words["statuses"]))
-    entries = app.page.locator("#past-check-ins .check-in-entry").all_text_contents()
-    assert entries == [f"{words['name']}{status}" for status in words["statuses"]]
+    snippets = app.page.locator("#past-check-ins .check-in-snippet").all_text_contents()
+    assert snippets == ["Voltar a correr essa semana", "Sleep", "Conversa sobre trabalho"]
+    expect(app.page.locator("#past-check-ins .check-in-entry")).to_have_count(3)
     expect(app.page.locator(".check-ins-kept")).to_have_count(0)
     _assert_each_part_fits(app, "#in-app-outreach", _CARDS, "#past-check-ins")
     app.screenshot(f"check-ins-history-{locale}-{width}px", _PAST_CARD)
@@ -1110,7 +1116,7 @@ def test_greeting_and_digest_speak_the_app_language(app: AppHarness) -> None:
 def test_past_check_in_shows_message_snippet_hides_boilerplate_and_fits_phone_widths(
     app: AppHarness, width: int
 ) -> None:
-    """Entries in 'What's been sent' show real phrases, hide boilerplate, and fit 320-414 px."""
+    """Content-only history omits empty/boilerplate rows, shows grounded phrases, and fits 320-414 px."""
     _speak(app, "en", width)
     stub_check_ins(
         app,
@@ -1149,16 +1155,163 @@ def test_past_check_in_shows_message_snippet_hides_boilerplate_and_fits_phone_wi
     )
     open_check_ins(app)
 
+    entries = app.page.locator("#past-check-ins .check-in-entry")
+    expect(entries).to_have_count(2)
     snippets = app.page.locator("#past-check-ins .check-in-snippet")
-    expect(snippets).to_have_count(1)
+    expect(snippets).to_have_count(2)
     expect(snippets.nth(0)).to_have_text("Saudade de voltar ao esporte")
+    expect(snippets.nth(1)).to_have_text("Sleep")
     history = app.page.locator("#past-check-ins").text_content() or ""
     assert "whenever it would be useful" not in history
     assert "whenever useful" not in history
     expect(app.page.locator(_PAST_STATUS).nth(0)).to_have_text("Seen in the app")
-    expect(app.page.locator(_PAST_STATUS).nth(1)).to_have_text("Seen in the app")
-    expect(app.page.locator(_PAST_STATUS).nth(2)).to_have_text("Sent")
+    expect(app.page.locator(_PAST_STATUS).nth(1)).to_have_text("Sent")
     _assert_each_part_fits(app, "#past-check-ins")
+
+
+@pytest.mark.parametrize("width", [320, 414])
+def test_past_check_in_history_shows_recent_7_and_pages_full_history_by_14(
+    app: AppHarness, width: int
+) -> None:
+    """History caps initial view at 7 recent content items and pages full history 14/page."""
+    _speak(app, "en", width)
+    jobs = [
+        _job(
+            id=f"c-{idx:02d}",
+            topic=None,
+            about=None,
+            reach="sent",
+            delivered_at=f"2026-07-{idx:02d}T10:00:00Z",
+            message=f"Check-in topic number {idx}",
+        )
+        for idx in range(1, 21)  # 20 grounded items
+    ] + [
+        _job(
+            id=f"empty-{idx}",
+            topic=None,
+            about=None,
+            reach="sent",
+            delivered_at=f"2026-07-2{idx}T10:00:00Z",
+            message=None,
+        )
+        for idx in range(1, 4)  # 3 legacy boilerplate/empty rows must be omitted
+    ]
+    stub_check_ins(app, jobs=jobs)
+    open_check_ins(app)
+
+    entries = app.page.locator("#past-check-ins .check-in-entry")
+    expect(entries).to_have_count(7)
+    expect(app.page.locator("#past-check-ins .check-in-snippet").first).to_have_text("Check-in topic number 20")
+    expect(app.page.locator("#past-check-ins .check-in-snippet").last).to_have_text("Check-in topic number 14")
+    toggle = app.page.locator("#past-check-ins .check-in-history-toggle")
+    expect(toggle).to_have_text("See full history (20)")
+    _assert_each_part_fits(app, "#past-check-ins")
+
+    # Open full history: page 1 shows 14 items (20..7).
+    toggle.click()
+    expect(entries).to_have_count(14)
+    expect(app.page.locator("#past-check-ins .check-in-snippet").first).to_have_text("Check-in topic number 20")
+    expect(app.page.locator("#past-check-ins .check-in-snippet").last).to_have_text("Check-in topic number 7")
+    expect(app.page.locator("#past-check-ins .check-in-page-indicator")).to_have_text("Page 1 of 2")
+    expect(app.page.locator('#past-check-ins .check-in-page-btn[data-dir="prev"]')).to_be_disabled()
+    expect(app.page.locator('#past-check-ins .check-in-page-btn[data-dir="next"]')).to_be_enabled()
+    _assert_each_part_fits(app, "#past-check-ins")
+
+    # Page 2 shows remaining 6 items (6..1).
+    app.page.locator('#past-check-ins .check-in-page-btn[data-dir="next"]').click()
+    expect(entries).to_have_count(6)
+    expect(app.page.locator("#past-check-ins .check-in-snippet").first).to_have_text("Check-in topic number 6")
+    expect(app.page.locator("#past-check-ins .check-in-snippet").last).to_have_text("Check-in topic number 1")
+    expect(app.page.locator("#past-check-ins .check-in-page-indicator")).to_have_text("Page 2 of 2")
+    expect(app.page.locator('#past-check-ins .check-in-page-btn[data-dir="next"]')).to_be_disabled()
+    _assert_each_part_fits(app, "#past-check-ins")
+
+    # Back to recent 7 collapses again.
+    app.page.locator("#past-check-ins .check-in-history-toggle").click()
+    expect(entries).to_have_count(7)
+
+
+def test_tapping_a_past_check_in_starts_a_conversation_about_its_topic(app: AppHarness) -> None:
+    """Each content-carrying past check-in is actionable and opens a conversation on tap."""
+    _speak(app, "pt", 390)
+    stub_check_ins(
+        app,
+        jobs=[
+            _job(
+                id="job-run",
+                topic=None,
+                about=None,
+                reach="sent",
+                delivered_at="2026-07-20T10:00:00Z",
+                message="Saudade de voltar ao esporte",
+            ),
+        ],
+    )
+    app.api["/api/proactivity/jobs/job-run/discuss"] = {
+        "session_id": "sess-check-in-1",
+        "opening_turn": {
+            "id": 1,
+            "session_id": "sess-check-in-1",
+            "role": "assistant",
+            "modality": "text",
+            "language": "pt",
+            "text": "Sobre o acompanhamento de Saudade de voltar ao esporte: como você está com isso?",
+        },
+    }
+    app.api["/api/sessions/sess-check-in-1"] = {
+        "session": {"id": "sess-check-in-1", "persona": "luna", "title": "Saudade de voltar ao esporte"},
+        "turns": [
+            {
+                "id": 1,
+                "session_id": "sess-check-in-1",
+                "role": "assistant",
+                "modality": "text",
+                "language": "pt",
+                "text": "Sobre o acompanhamento de Saudade de voltar ao esporte: como você está com isso?",
+            },
+        ],
+    }
+    open_check_ins(app)
+    entry = app.page.locator('#past-check-ins .check-in-entry-action[data-job-id="job-run"]')
+    expect(entry).to_be_visible()
+    with app.page.expect_request("**/api/proactivity/jobs/job-run/discuss") as req:
+        entry.click()
+    assert req.value.method == "POST"
+    expect(app.page.locator("#workspace")).to_be_hidden()
+    expect(app.page.locator("#chat")).to_contain_text("Saudade de voltar ao esporte")
+
+
+@pytest.mark.parametrize(
+    ("locale", "expected_fragment", "forbidden_fragment"),
+    [
+        ("es", "Probablemente el martes por la", "el Martes"),
+        ("pt", "Provavelmente terça-feira", "Terça-feira"),
+        ("en", "Probably Tuesday", "tuesday"),
+    ],
+)
+def test_upcoming_weekday_casing_follows_language_rules(
+    app: AppHarness, locale: str, expected_fragment: str, forbidden_fragment: str
+) -> None:
+    """Spanish and Portuguese weekdays stay lowercase mid-sentence; English stays capitalized."""
+    _speak(app, locale, 390)
+    stub_check_ins(app, jobs=[])
+    # 2026-12-29 is a Tuesday.
+    app.api["/api/proactivity/jobs"] = {
+        "jobs": [],
+        "upcoming": {
+            "channel": "check_in",
+            "due_at": "2026-12-29T12:00:00+00:00",
+            "topic": None,
+            "about": None,
+            "scheduled": True,
+        },
+    }
+    open_check_ins(app)
+    when = app.page.locator(f"{_UPCOMING} .upcoming-when")
+    expect(when).to_be_visible()
+    text = when.text_content() or ""
+    assert expected_fragment in text, f"expected {expected_fragment!r} in {text!r}"
+    assert forbidden_fragment not in text, f"unexpected {forbidden_fragment!r} in {text!r}"
 
 
 @pytest.mark.parametrize("width", _PHONES)

@@ -11,7 +11,9 @@
   // where their check-ins are scheduled, not where the laptop happens to be.
   let timezone = "";
 
-  window.DateGroups = Object.freeze({ group, dayDifference, whenInWords, setTimezone, timezone: () => timezone });
+  window.DateGroups = Object.freeze({
+    group, dayDifference, whenInWords, formatEntryTime, setTimezone, timezone: () => timezone,
+  });
 
   function setTimezone(zone) {
     const next = String(zone || "");
@@ -99,5 +101,28 @@
     }).formatToParts(date);
     const hour = parts.find((part) => part.type === "hour");
     return hour ? Number(hour.value) % 24 : 0;
+  }
+
+  // Compact localized day/time for one past check-in entry in the stored zone:
+  // Today/Yesterday rows carry the clock time ("10:00 AM"); older rows carry
+  // short weekday + day + clock time ("Sat, Dec 26 · 10:00 AM" / "sáb, 26 dic · 10:00").
+  function formatEntryTime(value, locale = "en") {
+    const date = new Date(value);
+    if (!Number.isFinite(date.getTime())) return "";
+    const lang = locale === "pt" ? "pt-BR" : (locale === "es" ? "es" : "en");
+    const zone = timezone || undefined;
+    const days = dayDifference(date);
+    try {
+      const time = new Intl.DateTimeFormat(lang, {
+        timeZone: zone, hour: "numeric", minute: "2-digit",
+      }).format(date);
+      if (days <= 1) return time;
+      const dayPart = new Intl.DateTimeFormat(lang, {
+        timeZone: zone, weekday: "short", month: "short", day: "numeric",
+      }).format(date);
+      return `${dayPart} · ${time}`;
+    } catch {
+      return "";
+    }
   }
 })();

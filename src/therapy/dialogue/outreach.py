@@ -1173,6 +1173,28 @@ class ProactivityService:
             topic=settings["topic"],
         )
 
+    def get_job(self, job_id: str) -> OutreachJob | None:
+        """Return one observable job ledger record by ID, or None if missing."""
+        query = """
+            SELECT j.*,
+                   (SELECT m.seen_at FROM in_app_messages m
+                    WHERE m.job_id = j.id AND m.seen_at IS NOT NULL
+                    ORDER BY m.rowid DESC LIMIT 1) AS seen_at,
+                   COALESCE(
+                       (SELECT m.message FROM in_app_messages m
+                        WHERE m.job_id = j.id
+                        ORDER BY m.rowid DESC LIMIT 1),
+                       (SELECT d.content FROM digests d
+                        WHERE d.job_id = j.id
+                        ORDER BY d.rowid DESC LIMIT 1)
+                   ) AS message
+            FROM proactivity_jobs j
+            WHERE j.id = ?
+        """
+        with self._connect() as connection:
+            row = connection.execute(query, (job_id,)).fetchone()
+        return None if row is None else self._job(row)
+
     def jobs(self, *, state: JobState | None = None) -> list[OutreachJob]:
         """Return observable job ledger records."""
         query = """

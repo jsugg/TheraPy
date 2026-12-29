@@ -4997,6 +4997,21 @@ def suppress_proactivity_job(job_id: str) -> dict[str, object]:
     return {"job": job}
 
 
+class DiscussCheckInRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    persona: str | None = None
+    language: str | None = None
+
+
+def _check_in_opening(topic: str, language: str) -> str:
+    if language == "es":
+        return f"Sobre el seguimiento de {topic}: ¿cómo vas con eso?"
+    if language == "pt":
+        return f"Sobre o acompanhamento de {topic}: como você está com isso?"
+    return f"Checking back in on {topic} — how is that sitting with you?"
+
+
 @app.post("/api/proactivity/jobs/{job_id}/opened")
 def mark_proactivity_job_opened(job_id: str) -> dict[str, object]:
     """Record that a delivered outreach contact was opened."""
@@ -5004,6 +5019,40 @@ def mark_proactivity_job_opened(job_id: str) -> dict[str, object]:
     if job is None:
         raise HTTPException(status_code=404, detail="No delivered contact to open")
     return {"job": job}
+
+
+@app.post("/api/proactivity/jobs/{job_id}/discuss")
+def discuss_proactivity_job(
+    job_id: str, body: DiscussCheckInRequest | None = None
+) -> dict[str, object]:
+    """Open a new conversation grounded in a delivered check-in's topic/phrase."""
+    service = proactivity_service()
+    job = service.get_job(job_id)
+    if job is None or job["reach"] not in {"opened", "sent", "seen"}:
+        raise HTTPException(status_code=404, detail="No sent check-in to discuss")
+    topic = (job["message"] or job["about"] or "").strip()
+    if not topic:
+        raise HTTPException(status_code=400, detail="Check-in has no topic to discuss")
+    store = _store()
+    req_persona = body.persona if body and body.persona in {"luna", "nico"} else None
+    persona = req_persona or "luna"
+    req_lang = body.language if body and body.language in {"en", "es", "pt"} else None
+    language = req_lang or store.usual_user_language() or "en"
+    opening_text = _check_in_opening(topic, language)
+    session_id = store.create_session(persona=persona)
+    turn_id = store.add_turn(session_id, "assistant", "text", language, opening_text)
+    service.mark_opened(job_id)
+    return {
+        "session_id": session_id,
+        "opening_turn": {
+            "id": turn_id,
+            "session_id": session_id,
+            "role": "assistant",
+            "modality": "text",
+            "language": language,
+            "text": opening_text,
+        },
+    }
 
 
 @app.post("/api/proactivity/topics/suppress")
