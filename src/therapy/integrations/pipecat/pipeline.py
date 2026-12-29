@@ -20699,9 +20699,36 @@ def _signed_thought_adapter() -> type[AnthropicLLMAdapter]:
                 if not isinstance(text := item.get("content"), str):
                     break
                 leading_system.append(text)
-            separate = 1 < len(leading_system) < len(messages)
+            tail_messages: list[LLMContextMessage] = list(messages[len(leading_system):])
+            if (
+                os.getenv("THERAPY_ANTHROPIC_HISTORY_CACHE") == "1"
+                and not system_instruction
+                and leading_system
+                and tail_messages
+            ):
+                from therapy.knowledge.context import split_recent_conversations_block
+
+                hoisted_tail: list[LLMContextMessage] = []
+                hoisted_recent = False
+                for item in tail_messages:
+                    if (
+                        not hoisted_recent
+                        and isinstance(item, dict)
+                        and item.get("role") == "system"
+                        and isinstance(content := item.get("content"), str)
+                    ):
+                        stable_recent, remaining = split_recent_conversations_block(content)
+                        if stable_recent is not None:
+                            leading_system.append(stable_recent)
+                            hoisted_recent = True
+                            if remaining:
+                                hoisted_tail.append(cast("LLMContextMessage", {**item, "content": remaining}))
+                            continue
+                    hoisted_tail.append(item)
+                tail_messages = hoisted_tail
+            separate = len(leading_system) > 1 and bool(tail_messages)
             converted = self._from_universal_context_messages(
-                [messages[0], *messages[len(leading_system):]] if separate else messages,
+                [messages[0], *tail_messages] if separate else messages,
                 system_instruction=system_instruction,
             )
             system = self._resolve_system_instruction(
@@ -20860,7 +20887,20 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                 tried: set[tuple[str, str]] = set()
                 active_api_call = api_call
                 while True:
-                    active_params = anthropic_request_with_cache(params, self._active_route)
+                    # Drop dangling thinking-only assistant turns (e.g., interrupted before speaking)
+                    # before cache-breakpoint placement so Stage 1D-2 can still cache prior history.
+                    raw_messages = params.get("messages")
+                    prepared_params: Mapping[str, object] = (
+                        {
+                            **params,
+                            "messages": _clean_anthropic_messages(
+                                [dict(cast("Mapping[str, object]", m)) for m in cast("list[object]", raw_messages) if isinstance(m, Mapping)]
+                            ),
+                        }
+                        if isinstance(raw_messages, list)
+                        else params
+                    )
+                    active_params = anthropic_request_with_cache(prepared_params, self._active_route)
                     thinking_cfg = active_params.get("thinking")
                     is_adaptive = (
                         isinstance(thinking_cfg, dict)

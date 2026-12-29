@@ -165,6 +165,11 @@ def pcm16_to_float32(pcm16: bytes) -> npt.NDArray[np.float32]:
     ).astype(np.float32)
 
 
+_OK_PREFIX = "Voice-tone estimate for the user's next message,"
+_OK_TRAILING_PREFIX = "Voice-tone estimate for the user's latest message,"
+_MISSING_TRAILING_PREFIX = "No voice-tone estimate for the user's latest message: "
+
+
 def context_line(reading: Reading) -> str:
     """The sentence given to the model, never a statement of how the person feels."""
     if reading.status == "ok":
@@ -172,12 +177,17 @@ def context_line(reading: Reading) -> str:
         if phrase is None:
             return _PREFIX + _UNUSABLE
         return (
-            "Voice-tone estimate for the user's next message, made automatically from "
+            f"{_OK_PREFIX} made automatically from "
             "the sound of their voice; it is weak and often wrong, and not a fact about "
             f"how the person feels: their voice may sound {phrase}. Do not tell them what "
             "they feel and do not act on this alone; use it only alongside what they say."
         )
     return _PREFIX + _REASONS.get(reading.status, _UNUSABLE)
+
+
+def align_context_lines_for_trailing_note(text: str) -> str:
+    """Align SER forward-looking wording when placed in a trailing note after `messages[-1]`."""
+    return text.replace(_OK_PREFIX, _OK_TRAILING_PREFIX).replace(_PREFIX, _MISSING_TRAILING_PREFIX)
 
 
 def late_carryover_line(reading: Reading) -> str | None:

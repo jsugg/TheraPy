@@ -82,6 +82,16 @@ def _context_stage(stage: ContextStage) -> Generator[None, None, None]:
 
 MEMORY_MARKER = "# Longitudinal context (refreshed per turn)"
 RECENT_MARKER = "# Other conversations with this user, newest first"
+_RECENT_CLOCK_PREFIX = "It is now "
+_RECENT_FOOTER = (
+    "Use this whenever the user refers to an earlier conversation, by order, date or subject. "
+    "When the user opens a new conversation generically (for example a brief greeting) and the "
+    "most recent conversation left an important open thread or resonant moment (not covered by "
+    "any Limit), use your judgment: you may gently offer once to pick it back up while giving "
+    "them an easy out to talk about something else today. If they open with a fresh topic or "
+    "the last conversation felt complete, start from a clean slate and follow their lead. "
+    "Where only a title is listed, say that is all you have and never guess what was said."
+)
 _ALWAYS_SUMMARISED = 2
 _RECENT_LISTED = 20
 _RECENT_LISTED_LOCAL = 5
@@ -205,6 +215,61 @@ class ContextBudget:
             raise ValueError("max_episodes must be between 0 and 10")
         if not 100 <= self.max_tokens <= 4_000:
             raise ValueError("max_tokens must be between 100 and 4000")
+        if not 500 <= self.recent_chars <= 12_000:
+            raise ValueError("recent_chars must be between 500 and 12000")
+        if not 200 <= self.recent_chars_local <= 4_000:
+            raise ValueError("recent_chars_local must be between 200 and 4000")
+
+
+def split_recent_conversations_block(text: str) -> tuple[str | None, str]:
+    """Separate the session-stable `RECENT_MARKER` body from volatile per-turn notes and clock.
+
+    Returns `(stable_recent, remaining)` where `stable_recent` omits the per-minute
+    `It is now ...` clock line (so it can sit in a cached system block without
+    invalidating every minute) and `remaining` retains all other notes plus the
+    extracted clock line. Returns `(None, text)` when no `RECENT_MARKER` section exists.
+    """
+    footer_idx = text.rfind(_RECENT_FOOTER)
+    marker_idx = -1
+    if footer_idx >= 0:
+        search_end = footer_idx
+        while search_end >= 0:
+            candidate = text.rfind(RECENT_MARKER, 0, search_end)
+            if candidate < 0:
+                break
+            if candidate == 0 or text[candidate - 1] == "\n":
+                marker_idx = candidate
+                break
+            search_end = candidate
+    if marker_idx >= 0:
+        end_idx = footer_idx + len(_RECENT_FOOTER)
+    else:
+        marker_idx = text.find(RECENT_MARKER)
+        while marker_idx > 0 and text[marker_idx - 1] != "\n":
+            marker_idx = text.find(RECENT_MARKER, marker_idx + 1)
+        if marker_idx < 0:
+            return None, text
+        blank_idx = text.find("\n\n", marker_idx)
+        end_idx = blank_idx if blank_idx >= 0 else len(text)
+    recent_chunk = text[marker_idx:end_idx]
+    stable_lines: list[str] = []
+    clock_lines: list[str] = []
+    for line in recent_chunk.splitlines():
+        if line.startswith(_RECENT_CLOCK_PREFIX) and " for the user." in line:
+            clock_lines.append(line)
+        else:
+            stable_lines.append(line)
+    stable_recent = "\n".join(stable_lines).strip()
+    if not stable_recent or stable_recent == RECENT_MARKER:
+        return None, text
+    before = text[:marker_idx].strip()
+    if before == MEMORY_MARKER:
+        before = ""
+    elif before.endswith(f"\n{MEMORY_MARKER}"):
+        before = before[: -len(MEMORY_MARKER)].rstrip()
+    after = text[end_idx:].strip()
+    remaining_parts = [part for part in (before, "\n".join(clock_lines).strip(), after) if part]
+    return stable_recent, "\n\n".join(remaining_parts)
 
 
 def _utc_now() -> str:
@@ -1301,6 +1366,14 @@ class ContextAssembler:
             str(sid) for sid, text in lines if sid in sessions and boundary_matches(pattern, text)
         }
 
+    def _effective_recent_chars(self, *, local: bool) -> int:
+        if local:
+            return self.budget.recent_chars_local
+        raw = os.getenv("THERAPY_RECENT_CONVERSATIONS_MAX_CHARS", "").strip()
+        if raw.isdigit():
+            return max(500, min(self.budget.recent_chars, int(raw)))
+        return self.budget.recent_chars
+
     def _recent_conversations(
         self, topic: str, session_id: str, generation: str
     ) -> str | None:
@@ -1326,11 +1399,11 @@ class ContextAssembler:
             }
         lines = [
             RECENT_MARKER,
-            f"It is now {past.when(_utc_now())} for the user. Use this to place dates. "
+            f"{_RECENT_CLOCK_PREFIX}{past.when(_utc_now())} for the user. Use this to place dates. "
             "Do not remark on the hour unless the user does.",
         ]
-        room = self.budget.recent_chars_local if local else self.budget.recent_chars
-        clip = room // _ALWAYS_SUMMARISED if local else _SUMMARY_CHARS
+        room = self._effective_recent_chars(local=local)
+        clip = room // _ALWAYS_SUMMARISED if local else min(_SUMMARY_CHARS, room // _ALWAYS_SUMMARISED)
         for position, row in enumerate(past.rows, 1):
             head = f"{position}. {past.heading(row)}"
             summary = past.summary(row)
@@ -1345,15 +1418,7 @@ class ContextAssembler:
                 detail = ""
             room -= len(head) + len(detail)
             lines.append(head + detail if position <= _ALWAYS_SUMMARISED or room >= 0 else head)
-        lines.append(
-            "Use this whenever the user refers to an earlier conversation, by order, date or subject. "
-            "When the user opens a new conversation generically (for example a brief greeting) and the "
-            "most recent conversation left an important open thread or resonant moment (not covered by "
-            "any Limit), use your judgment: you may gently offer once to pick it back up while giving "
-            "them an easy out to talk about something else today. If they open with a fresh topic or "
-            "the last conversation felt complete, start from a clean slate and follow their lead. "
-            "Where only a title is listed, say that is all you have and never guess what was said."
-        )
+        lines.append(_RECENT_FOOTER)
         return "\n".join(lines)
 
     def _read_session_excerpt(
@@ -2386,6 +2451,8 @@ __all__ = [
     "ContextBudget",
     "EpisodicContext",
     "MEMORY_MARKER",
+    "RECENT_MARKER",
     "TurnContext",
     "replace_longitudinal_context",
+    "split_recent_conversations_block",
 ]

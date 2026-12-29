@@ -228,16 +228,11 @@ def _provider_matches(provider: object, identity: ProviderIdentity) -> bool:
     return bool(normalized) and any(normalized == _provider_slug(name) for name in names)
 
 
-def _anthropic_thinking_payload(
+def _resolved_anthropic_model(
     route: LLMRoute | None, *, model: str | None = None,
-) -> dict[str, object]:
-    thinking = (
-        route.thinking_mode
-        if route is not None
-        else os.getenv("THERAPY_LLM_THINKING_MODE", "off")
-    )
+) -> str:
     identity = active_admitted_provider.get()
-    resolved_model = (
+    return (
         (route.model_revision or route.model)
         if route is not None
         else (
@@ -248,6 +243,17 @@ def _anthropic_thinking_payload(
             or ""
         )
     )
+
+
+def _anthropic_thinking_payload(
+    route: LLMRoute | None, *, model: str | None = None,
+) -> dict[str, object]:
+    thinking = (
+        route.thinking_mode
+        if route is not None
+        else os.getenv("THERAPY_LLM_THINKING_MODE", "off")
+    )
+    resolved_model = _resolved_anthropic_model(route, model=model)
     if resolved_model and llm_defaults.anthropic_thinking_always_on(resolved_model):
         extra: dict[str, object] = {"thinking": {"type": "adaptive"}}
         if thinking != "adaptive":
@@ -1134,11 +1140,13 @@ async def messages_with_metadata(
     )
     if not key:
         raise InferenceRouteUnavailable("credential_unavailable")
+    resolved_model = _resolved_anthropic_model(route)
     payload: dict[str, object] = {
+        **({"model": resolved_model} if resolved_model else {}),
         "system": system,
         "messages": messages,
         "max_tokens": max_tokens,
-        **_anthropic_thinking_payload(route),
+        **_anthropic_thinking_payload(route, model=resolved_model or None),
     }
     headers = {
         "x-api-key": key,
@@ -1184,12 +1192,14 @@ async def stream_messages_with_metadata(
     )
     if not key:
         raise InferenceRouteUnavailable("credential_unavailable")
+    resolved_model = _resolved_anthropic_model(route)
     payload: dict[str, object] = {
+        **({"model": resolved_model} if resolved_model else {}),
         "system": system,
         "messages": messages,
         "max_tokens": max_tokens,
         "stream": True,
-        **_anthropic_thinking_payload(route),
+        **_anthropic_thinking_payload(route, model=resolved_model or None),
     }
     headers = {
         "x-api-key": key,
