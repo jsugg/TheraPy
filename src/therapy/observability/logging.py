@@ -345,6 +345,7 @@ _ALLOWED_EVENT_FIELDS: Final = frozenset(
         "cause",
         "replaced_by_pc_id",
         "turn_id",
+        "execution_id",
         "session_id",
         # Which answer a push announced. The landing id is minted here like
         # `pc_id`; the stored turn ids are this store's integers; the client
@@ -630,6 +631,7 @@ def emit_event(
     http_route: str | None = None,
     http_status: int | None = None,
     turn_id: str | None = None,
+    execution_id: str | None = None,
     session_id: str | None = None,
     landing_id: str | None = None,
     assistant_turn_ids: Sequence[int] | None = None,
@@ -987,6 +989,8 @@ def emit_event(
         extra["capture_mode"] = capture_mode
     if streaming_mode in REPLY_STREAMING_MODES:
         extra["streaming_mode"] = streaming_mode
+    if execution_id:
+        extra["execution_id"] = execution_id
     if turn_id:
         try:
             extra["turn_id"] = str(uuid.UUID(turn_id))

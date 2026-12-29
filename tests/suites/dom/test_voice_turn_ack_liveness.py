@@ -219,7 +219,7 @@ def test_the_ack_deadline_starts_only_after_end_reaches_channel_send(
 
     _advance_past_ack_deadline(app)
 
-    assert _audio_turns(app) == first_transmission * 2
+    assert _audio_turns(app) == first_transmission + as_replayed(first_transmission)
 
 
 def test_automatic_resends_end_in_words_and_the_turn_is_not_dropped(

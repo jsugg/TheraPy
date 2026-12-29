@@ -248,7 +248,7 @@ def test_pausing_a_message_and_playing_it_again_resumes_where_it_paused(
 
 
 @pytest.mark.parametrize("input_", ["pointer", " "])
-def test_pressing_talk_silences_live_speech_until_talk_lets_go(
+def test_pressing_talk_silences_live_speech_until_the_next_reply(
     app: AppHarness, input_: str
 ) -> None:
     live_conversation(app)
@@ -266,11 +266,12 @@ def test_pressing_talk_silences_live_speech_until_talk_lets_go(
 
     release(app, input_)
     finish_talk(app)
-    app.page.wait_for_function("() => !document.getElementById('bot-audio').muted")
-    assert bot_audio(app) == {"muted": False, "paused": False}
-
+    app.page.wait_for_function("() => !talkSilencesReplies")
+    app.page.evaluate("() => Companion.onMicMode('push')")
+    assert bot_audio(app) == {"muted": True, "paused": False}
     app.receive({"type": "presence", "state": "listening"})
     speak(app, 32)
+    assert bot_audio(app) == {"muted": False, "paused": False}
 
 
 def test_playing_a_reply_talk_cut_off_resumes_where_luna_stopped(
@@ -314,7 +315,7 @@ def test_playing_a_reply_talk_cut_off_resumes_where_luna_stopped(
     )
 
 
-def test_a_held_press_keeps_live_speech_silent_until_release(
+def test_a_held_press_keeps_interrupted_speech_silent_until_the_next_reply(
     app: AppHarness,
 ) -> None:
     live_conversation(app)
@@ -331,6 +332,10 @@ def test_a_held_press_keeps_live_speech_silent_until_release(
         release(app, "pointer")
 
     expect(mic).to_have_attribute("aria-pressed", "false")
+    app.page.wait_for_function("() => !talkSilencesReplies")
+    assert bot_audio(app) == {"muted": True, "paused": False}
+    app.receive({"type": "presence", "state": "listening"})
+    speak(app, 42)
     app.page.wait_for_function("() => !document.getElementById('bot-audio').muted")
 
 
@@ -480,3 +485,18 @@ def test_a_play_tap_on_a_stalled_load_loads_again_from_where_luna_stopped(
     assert cast(float, resumed["time"]) >= resume_at - 0.05, (
         f"the reply restarted at {resumed['time']}s, not where Luna stopped at {resume_at}s"
     )
+
+
+def test_silent_manual_release_restores_playback_only_for_its_own_press(app: AppHarness) -> None:
+    live_conversation(app)
+    speak(app, 41)
+    app.page.evaluate("""() => {
+        userSpeakingBegan("first", "manual");
+        userSpeakingEnded("first", "endpoint");
+        userSpeakingBegan("second", "manual");
+        userSpeakingEnded("second", "endpoint");
+        applyGraphEffect(captureGraph, {type: "not-recorded", id: "first"});
+    }""")
+    assert bot_audio(app) == {"muted": True, "paused": False}
+    app.page.evaluate('() => applyGraphEffect(captureGraph, {type: "not-recorded", id: "second"})')
+    assert bot_audio(app) == {"muted": False, "paused": False}

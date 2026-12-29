@@ -2344,7 +2344,7 @@ function restoreRepliesAfterTalk() {
 
 function applySpeaker() {
   const on = speakerOverride;
-  botAudio.muted = !on || talkSilencesReplies || pauseSilencesReply || handsFreeSilencesReply;
+  botAudio.muted = !on || talkSilencesReplies || pauseSilencesReply || silencingTurnId !== null;
   markLivePlayoutInaudible();
   const button = $("speaker");
   button.setAttribute("aria-pressed", String(on));
@@ -2435,14 +2435,14 @@ let activeLivePlayout = null;
 // The reply playing when the owner started speaking again is silenced. Not
 // `talkSilencesReplies`: in hands-free the mic stays pressed, so that one would
 // never be restored.
-let handsFreeSilencesReply = false;
+let silencingTurnId = null;
 // When the live reply now playing started, while one is.
 let liveReplyStartedAt = null;
 // Durable voice notices that came due while the owner was speaking again.
 const voiceNoticesDeferred = new Map();
 
 function livePlayoutInaudible() {
-  return !speakerOverride || talkSilencesReplies || pauseSilencesReply || handsFreeSilencesReply
+  return !speakerOverride || talkSilencesReplies || pauseSilencesReply || silencingTurnId !== null
     || botAudio.muted || botAudio.volume === 0 || botAudio.paused
     || botAudio.srcObject?.getAudioTracks().some(track => track.muted);
 }
@@ -2549,8 +2549,8 @@ function userSpeakingBegan(turnId, captureMode = "hands_free") {
   sendUserSpeaking(true, "onset");
   // A reply still awaited is superseded, not failed: what it waited for goes on.
   cancelTtfaWait();
-  if (captureMode === "hands_free" && liveReplyStartedAt !== null) {
-    handsFreeSilencesReply = true;
+  if (liveReplyStartedAt !== null) {
+    silencingTurnId = userSpeaking.turnId;
     applySpeaker();
     clearInterval(replyDuckRamp);
     replyDuckRamp = null;
@@ -2559,11 +2559,15 @@ function userSpeakingBegan(turnId, captureMode = "hands_free") {
 }
 
 function userSpeakingEnded(turnId, reason) {
-  if (!userSpeaking || userSpeaking.turnId !== turnId) return;
+  if (!userSpeaking || userSpeaking.turnId !== turnId) {
+    if (reason === "cancelled" && silencingTurnId === turnId) restoreReplyAfterHandsFree();
+    return;
+  }
   clearInterval(userSpeaking.timer);
   sendUserSpeaking(false, reason);
+  const manual = userSpeaking.captureMode === "manual";
   userSpeaking = null;
-  restoreReplyAfterHandsFree();
+  if (!manual || reason !== "endpoint") restoreReplyAfterHandsFree();
   for (const [noticeTurnId, show] of voiceNoticesDeferred) {
     voiceNoticesDeferred.delete(noticeTurnId);
     const notice = durableVoiceNotices.get(noticeTurnId);
@@ -2574,8 +2578,8 @@ function userSpeakingEnded(turnId, reason) {
 }
 
 function restoreReplyAfterHandsFree() {
-  if (!handsFreeSilencesReply) return;
-  handsFreeSilencesReply = false;
+  if (silencingTurnId === null) return;
+  silencingTurnId = null;
   applySpeaker();
 }
 
@@ -2586,8 +2590,12 @@ function noteLivePresence(state) {
   }
   if (liveReplyStartedAt !== null) return;
   liveReplyStartedAt = performance.now();
-  // The next reply has begun: it is heard.
-  restoreReplyAfterHandsFree();
+  if (userSpeaking?.captureMode === "manual") {
+    silencingTurnId = userSpeaking.turnId;
+    applySpeaker();
+  } else {
+    restoreReplyAfterHandsFree();
+  }
 }
 
 function validIceConfig(config) {
@@ -12370,7 +12378,7 @@ if (window.Companion) {
     let policyChanged = pushToTalk !== nextPushToTalk;
     pushToTalk = nextPushToTalk;
     window.VoiceDock?.setHandsFree?.(!pushToTalk);
-    if (pushToTalk) {
+    if (pushToTalk && policyChanged && userSpeaking?.captureMode !== "manual") {
       userSpeakingEnded(userSpeaking?.turnId, "cancelled");
       restoreReplyAfterHandsFree();
     }
