@@ -500,10 +500,6 @@ async function mostRecentOpenConversation() {
 const arrivalPatience = Reconnect.patience();
 
 async function refreshConnectLabel({ autoResume = false } = {}) {
-  if (autoResume && !canReadWorkspace()) {
-    arrivalPending = true;
-    return;
-  }
   const switchSequence = conversationSwitchSequence;
   try {
     const state = autoResume ? await fetchTranscriptTail("/api/resumable", {arrival: true})
@@ -537,7 +533,10 @@ async function refreshConnectLabel({ autoResume = false } = {}) {
       }
     }
   } catch (error) {
-    if (!Reconnect.mayPass(error)) return;
+    if (!Reconnect.mayPass(error)) {
+      if (autoResume && (error.status === 423 || error.status === 401)) arrivalPending = true;
+      return;
+    }
     console.error("[resumable session probe failed]", error);
     telemetry.enqueue({ name: "signaling_state", outcome: "error" });
     // Only a label waits on it. Opening the app waits on it for the conversation to land in.
@@ -11705,7 +11704,10 @@ function workspaceReadGuard() {
     && canReadWorkspace();
 }
 
+let lastAccountId = window.TherapyAccountGate?.accountId;
 document.addEventListener("therapy:account-changed", () => {
+  const previousAccountId = lastAccountId;
+  lastAccountId = window.TherapyAccountGate?.accountId;
   ++latestWorkspaceLoad;
   workspaceLoaded = false;
   pendingCheckInJobId = null;
@@ -11718,7 +11720,7 @@ document.addEventListener("therapy:account-changed", () => {
   delete $("stored-counts").dataset.conversationCount;
   collapseReviewQueue();
   $("review-queue-wrap").hidden = true;
-  resumeRoutes();
+  if (lastAccountId !== undefined && lastAccountId !== previousAccountId) resumeRoutes();
 });
 
 const workspaceTries = Reconnect.patience();
@@ -11726,6 +11728,7 @@ const workspaceTries = Reconnect.patience();
 async function loadWorkspace(opening = false, previous = null) {
   workspaceLoaded = false;
   if (!canReadWorkspace()) return;
+  lastAccountId = window.TherapyAccountGate?.accountId;
   const params = new URLSearchParams();
   const type = $("graph-type").value;
   if (NODE_TYPES.includes(type)) params.set("node_type", type);
@@ -13701,7 +13704,7 @@ prelaunchAudioService();
 mountRebuildDock();
 resumeAudioCaptureGraph();
 
-let arrivalPending = true;
+let arrivalPending = false;
 let routePending = true;
 
 function openCheckIn(jobId) {
@@ -13769,6 +13772,8 @@ function resumeRoutes() {
 
 window.addEventListener("hashchange", routeHash);
 document.addEventListener("therapy:uncovered", resumeRoutes);
+if (window.TherapyAccountGate && lastAccountId === undefined) arrivalPending = true;
+else void refreshConnectLabel({ autoResume: true });
 resumeRoutes();
 
 // AC-1: resolve the static TURN config at boot, not inside the budgeted connect
