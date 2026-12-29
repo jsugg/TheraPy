@@ -2824,6 +2824,8 @@ class UserFloorLease:
         now = self._now()
         if self._key is not None and self._key[0] == turn_id and seq < self._key[1]:
             return False
+        if not manual:
+            self.manual_ended_at = 0.0
         if manual and turn_id != self._manual_turn:
             self._manual_turn = turn_id
             self._manual_until = now + _MAX_MANUAL_TURN_S
@@ -8106,6 +8108,10 @@ class _ReplyLedger:
                 return True
             turn_id = self._delivery_turn_by_gen.get(generation)
             return turn_id is not None and turn_id in self._downstream
+
+    def pending_context_turns(self) -> tuple[int, ...]:
+        with self._lock:
+            return tuple(sorted(self._downstream.union(self._handing_on.values())))
 
     def has_pending_context_delivery(self) -> bool:
         """True while any committed reply is still handing on or travelling downstream to context."""
@@ -13610,6 +13616,7 @@ class BotTextRelay(FrameProcessor):
         synthesis_handed_on: Callable[[_SynthesisExecutionFrame], None] | None = None,
         *,
         initial_tts_language: str = DEFAULT_LANGUAGE,
+        barged_in: Callable[[int], bool] = lambda _turn: False,
         on_reply_language: Callable[[str], None] = lambda _language: None,
         hold_for_the_floor: Callable[[int, _StagedReply], bool] | None = None,
         may_stream_capture: Callable[[str | None], bool] = lambda _capture: True,
@@ -13679,6 +13686,7 @@ class BotTextRelay(FrameProcessor):
         #: Tells whoever finishes the reply downstream that one is on its way,
         #: before it is queued, so it is never nobody's between here and there.
         self._answer_handed_on = answer_handed_on
+        self._barged_in = barged_in
         self._parked_answer_handed_on = parked_answer_handed_on
         self._synthesis_handed_on = synthesis_handed_on
         self._may_stream = may_stream
@@ -15501,6 +15509,8 @@ class BotTextRelay(FrameProcessor):
         parked: _ParkedReply | None = None
         if isinstance(persisted, _ParkedReply):
             parked, persisted = persisted, None
+        if persisted is not None and self._barged_in(persisted.id):
+            persisted = replace(persisted, expects_audio=False, synthesis_id=None, audio_claim=None)
         # The recording decision governs every completed reply.
         expects_audio = (
             persisted.expects_audio
@@ -17481,6 +17491,9 @@ class TTFAMonitor(FrameProcessor):
             _reply_timing("first_pcm_sent", elapsed_ms=self._turn_clock.elapsed_ms(), timing=self._reply_timing)
         if isinstance(frame, UserStoppedSpeakingFrame) and direction == FrameDirection.DOWNSTREAM:
             self._waiting_for = frame.client_turn_ids if isinstance(frame, _SchedulerReplayTurnStoppedFrame) else ids
+            if not self._waiting_for and self._execution is not None:
+                # Without recording IDs only a subsequent reply start can identify the answer.
+                self._reply_unheard = False
             self._turn_started_at = clock.now()
         elif isinstance(frame, (CancelFrame, EndFrame)):
             # The pipeline itself is going away, so nobody is waiting on the
@@ -18059,9 +18072,10 @@ class AssistantVoiceArchiver(FrameProcessor):
     def on_air_execution(self) -> str | None:
         return self._on_air_execution
 
-    def preempt_audio(self) -> None:
+    def preempt_audio(self, *handoff: str) -> None:
         """Silence late PCM while the interruption travels through the worker."""
         for execution_id in (
+            *handoff,
             *self._pending_transcripts,
             *(execution.execution_id for execution in self._execution_queue),
             *(context.execution.execution_id for context in self._contexts.values()),
@@ -23825,6 +23839,26 @@ async def run_bot(
         # A reply past its first sentence has no stored turn yet: it is talked over
         # as it is, and committed as what it released once its stream is cut.
         streaming = bot_text_relay.streaming_released or assistant_voice_archiver.streaming_voice
+        # The store can own a whole answer before its transcript reaches the archiver.
+        unheard: set[int] = set()
+        if user_floor.manual and not streaming:
+            known = {reply for reply, _ in subjects}
+            for reply in reply_ledger.pending_context_turns():
+                if reply in known or reply in barged_in_replies:
+                    continue
+                active = active_reply_recoveries.get(reply)
+                execution = assistant_synthesis_ids.get(reply)
+                if active is None or not active[1].on_its_way or execution is None:
+                    continue
+                recovery = active[0]
+                if turn_id in recovery.client_turn_ids:
+                    continue
+                unheard.add(reply)
+                subjects.append((reply, recovery.text))
+                assistant_voice_archiver.preempt_audio(execution)
+                _release_off_the_loop(
+                    "therapy-barge-in-settlement", _settle_barged_in, ((reply, recovery.claim_token),),
+                )
         if not subjects and not streaming:
             return None
         heard_ms = _barge_in_heard_ms(
@@ -23843,7 +23877,7 @@ async def run_bot(
             if played is not None:
                 return _BargedInReply(reply, words, played[0], heard_words=played[1])
             # Only the first was playing; those queued behind it were never heard.
-            return _BargedInReply(reply, words, heard_ms if index == 0 else 0)
+            return _BargedInReply(reply, words, heard_ms if index == 0 and reply not in unheard else 0)
 
         barge_ins.note(
             turn_id,
@@ -25239,6 +25273,7 @@ async def run_bot(
         pc_id=webrtc_connection.pc_id,
         clock=turn_clock,
         answer_handed_on=lambda: assistant_voice_archiver.expect_answer(),
+        barged_in=barged_in_replies.__contains__,
         parked_answer_handed_on=lambda generation: note_parked_answer(generation),
         # Off by default: a reply is held whole until its canonical text commits.
         # Where the flag allows its capture, it is voiced from its first sentence

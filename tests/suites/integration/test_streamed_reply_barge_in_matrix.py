@@ -364,7 +364,21 @@ def _run_cell(
         "synthesizing_written": S1.strip() if streamed else WHOLE,
         "committed_tail": S3.strip(),
     }.get(window)
-    if held_text is not None and (streamed or window in _AT_THE_VOICE):
+    if interference == "handoff":
+        committed, release_handoff = asyncio.Event(), asyncio.Event()
+        record = pipeline.BotTextRelay._record  # pyright: ignore[reportPrivateUsage]
+
+        async def delay_handoff(self: Any, text: str, frame: LLMFullResponseEndFrame) -> Any:
+            result = await record(self, text, frame)
+            if not committed.is_set():
+                assert isinstance(result, pipeline.PersistedVoiceTurn)
+                committed.set()
+                await release_handoff.wait()
+            return result
+
+        monkeypatch.setattr(pipeline.BotTextRelay, "_record", delay_handoff)
+        holds["voice"] = (committed, release_handoff)
+    elif held_text is not None and (streamed or window in _AT_THE_VOICE):
         at_voice, let_go = asyncio.Event(), asyncio.Event()
         real = streaming._StreamingTestTTS.process_frame  # pyright: ignore[reportPrivateUsage]
 
@@ -380,7 +394,7 @@ def _run_cell(
         monkeypatch.setattr(streaming._StreamingTestTTS, "process_frame", process_frame)  # pyright: ignore[reportPrivateUsage]
         holds["voice"] = (at_voice, let_go)
 
-    if source == "manual" and not streamed and window == "synthesizing_written":
+    if source == "manual" and not streamed and window == "synthesizing_written" and not interference:
         queue = pipeline.PipelineWorker.queue_frames
 
         async def delayed_cut(self: Any, frames: Any, *args: Any, **kwargs: Any) -> None:
@@ -556,6 +570,8 @@ def _run_cell(
                 not streamed or window not in ("gap_short", "gap_long")
             ):
                 await _until(lambda: _played() >= outcome.played_at_barge_ms + 500, "the owed audio played")
+        if interference == "handoff":
+            await asyncio.sleep(0.7)
         outcome.played_settled_ms = _played()
         outcome.voiced_settled = voiced(scene)
         released = time.monotonic()
@@ -581,6 +597,10 @@ def _run_cell(
         first_replies = _reply_texts(turn)
         assert len(first_replies) == len(set(first_replies)), first_replies
         if source == "manual" and window in _AT_THE_VOICE:
+            if interference == "handoff":
+                assert (outcome.played_settled_ms, outcome.told_assistant, outcome.told_notes) == (
+                    0, [], [pipeline._UNHEARD_CUT_OFF_NOTE],  # pyright: ignore[reportPrivateUsage]
+                )
             assert not played
             assert first_pcm == []
         if source == "manual":
@@ -1407,11 +1427,11 @@ def test_manual_continuation_cuts_paced_speech_once_and_credits_played_words(
 
 
 @pytest.mark.usefixtures("fixed_session_artifacts")
-@pytest.mark.parametrize("mode", ["ptt", "off"])
+@pytest.mark.parametrize(("mode", "delay"), [("ptt", None), ("off", None), ("off", "handoff")])
 def test_manual_continuation_after_commit_answers_both_without_playing_the_old_reply(
-    monkeypatch: pytest.MonkeyPatch, data_dir: Path, mode: str,
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, mode: str, delay: str | None,
 ) -> None:
-    outcome = _run_cell(monkeypatch, mode, "manual", "manual", "synthesizing_written")
+    outcome = _run_cell(monkeypatch, mode, "manual", "manual", "synthesizing_written", interference=delay)
     assert outcome.played_settled_ms == 0
     assert outcome.told_users == 2
     assert outcome.told_assistant == []

@@ -777,7 +777,8 @@ def test_recovered_voice_reply_preserves_recording_id_and_capture_mode(
     assert rows[0]["capture_mode"] == "hands_free"
 
 
-def test_old_pcm_cannot_close_a_new_recordings_clock(events: Any) -> None:
+@pytest.mark.parametrize("named", [True, False])
+def test_old_pcm_cannot_close_a_new_recordings_clock(events: Any, named: bool) -> None:
     async def run() -> None:
         clock = pipeline.TurnClock()
         monitor = pipeline.TTFAMonitor(clock)
@@ -798,10 +799,12 @@ def test_old_pcm_cannot_close_a_new_recordings_clock(events: Any) -> None:
             await monitor.process_frame(frame, DOWN)
 
         await start(TURN, "old")
-        await pcm(TURN, "old")
+        if named:
+            await pcm(TURN, "old")
         clock.start()
         stop = pipeline.UserStoppedSpeakingFrame()
-        stop.metadata["therapy.client_turn_ids"] = (OTHER,)
+        if named:
+            stop.metadata["therapy.client_turn_ids"] = (OTHER,)
         await monitor.process_frame(stop, DOWN)
         await pcm(TURN, "old")
         assert events("turn.ttfa") == []
@@ -811,13 +814,13 @@ def test_old_pcm_cannot_close_a_new_recordings_clock(events: Any) -> None:
         await pcm(OTHER, "old")
         await pcm(TURN, "new")
         assert events("turn.ttfa") == []
-        assert [r["turn_id"] for r in events()] == [TURN]
+        assert [r["turn_id"] for r in events()] == ([TURN] if named else [])
         await pcm(OTHER, "new")
         assert clock.opened_at is None
         await pcm(OTHER, "new")
 
     asyncio.run(run())
-    assert [r["turn_id"] for r in events()] == [TURN, OTHER]
+    assert [r["turn_id"] for r in events()] == ([TURN, OTHER] if named else [OTHER])
     assert [(r["turn_id"], r["execution_id"]) for r in events("turn.ttfa")] == [(OTHER, "new")]
 
 

@@ -485,3 +485,18 @@ def test_a_play_tap_on_a_stalled_load_loads_again_from_where_luna_stopped(
     assert cast(float, resumed["time"]) >= resume_at - 0.05, (
         f"the reply restarted at {resumed['time']}s, not where Luna stopped at {resume_at}s"
     )
+
+
+def test_silent_manual_release_restores_playback_only_for_its_own_press(app: AppHarness) -> None:
+    live_conversation(app)
+    speak(app, 41)
+    app.page.evaluate("""() => {
+        userSpeakingBegan("first", "manual");
+        userSpeakingEnded("first", "endpoint");
+        userSpeakingBegan("second", "manual");
+        userSpeakingEnded("second", "endpoint");
+        applyGraphEffect(captureGraph, {type: "not-recorded", id: "first"});
+    }""")
+    assert bot_audio(app) == {"muted": True, "paused": False}
+    app.page.evaluate('() => applyGraphEffect(captureGraph, {type: "not-recorded", id: "second"})')
+    assert bot_audio(app) == {"muted": False, "paused": False}

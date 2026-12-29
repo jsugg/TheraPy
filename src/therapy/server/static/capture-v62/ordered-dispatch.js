@@ -41,7 +41,7 @@ function frame(row, phase, seq, pcm = null) {
     Object.assign(message, row.onset);
   }
   // Backpressure can delay the first begin past release on the same live peer.
-  if (phase === "begin") message.live = row.live && !row.intent && (!row.finished || row.liveManual === true);
+  if (phase === "begin") message.live = row.live && !row.intent && (row.captureMode === "manual" ? row.liveManual === true : !row.finished);
   if (pcm) {
     const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
     let binary = "";
@@ -127,7 +127,9 @@ export class OrderedDispatch {
   reserve({id, owner, session, onset, captureMode, accountId, ownerGeneration, live = true}) {
     if (this.#settled.has(id) || this.#rows.has(id) || this.#rows.size >= MAX_UNRESOLVED) return false;
     const ordinal = this.#joined ? ++this.#ordinal : 0;
-    this.#rows.set(id, {...record({id, owner, session, ordinal, onset, captureMode, live}), accountId, ownerGeneration});
+    const row = {...record({id, owner, session, ordinal, onset, captureMode, live}), accountId, ownerGeneration};
+    row.liveManual = this.#eligible(row) && this.#peer.channel.readyState === "open";
+    this.#rows.set(id, row);
     this.pump();
     return true;
   }
@@ -213,7 +215,7 @@ export class OrderedDispatch {
     if (!row || row.intent) return false;
     row.captureMode ??= validCaptureMode(captureMode);
     row.live = true;
-    row.liveManual = row.captureMode === "manual" && this.#eligible(row)
+    row.liveManual &&= row.captureMode === "manual" && this.#eligible(row)
       && this.#peer.channel.readyState === "open";
     row.provisionStream = provisionStream;
     this.pump();

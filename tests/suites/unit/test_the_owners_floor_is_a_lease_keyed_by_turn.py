@@ -154,3 +154,18 @@ def test_live_manual_renewals_outlast_the_chain_but_not_the_recording_limit() ->
     clock.now += pipeline.USER_FLOOR_TTL_S
     assert floor.lapsed()
     assert park.chain_expired()
+
+
+def test_hands_free_reacquisition_preserves_the_original_chain_cap() -> None:
+    clock = _Clock()
+    floor = UserFloorLease(now=clock)
+    park = FloorHoldPark(now=clock, user_floor=floor)
+    park.hold(1)
+    clock.now += pipeline.FLOOR_HOLD_CHAIN_CAP_S - 1
+    assert floor.acquire("manual", 1, manual=True)
+    assert floor.release("manual", 2, "endpoint")
+    assert floor.acquire("hands_free", 1)
+    clock.now += 1
+    assert park.chain_expired()
+    assert floor.release("hands_free", 2, "endpoint")
+    assert park.chain_expired()

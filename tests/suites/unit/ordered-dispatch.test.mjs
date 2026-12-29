@@ -558,3 +558,17 @@ test("a manual hold delayed by another upload is live only on its original peer"
     assert.equal(retry.sent[0].live, false);
   }
 });
+
+test("a manual release before late admission cannot interrupt a replacement peer", () => {
+  const dispatch = new OrderedDispatch();
+  dispatch.join({v62: [], legacy: []});
+  dispatch.setPeer(peer("first"));
+  dispatch.reserve({id: "turn", ...route, live: false});
+  dispatch.setPeer(null);
+  dispatch.released("turn");
+  const next = peer("second");
+  dispatch.setPeer(next);
+  dispatch.admit("turn", "manual");
+  assert.equal(dispatch.publish(intent("manual")), true);
+  assert.equal(next.sent.find(m => m.phase === "begin").live, false);
+});
