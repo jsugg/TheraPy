@@ -16,7 +16,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
-from typing import Literal, Protocol, TypedDict, cast
+from typing import Literal, NotRequired, Protocol, TypedDict, cast
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -190,6 +190,8 @@ class OutreachJob(TypedDict):
     opened_at: str | None
     #: When the in-app card for this contact was actually viewed on screen.
     seen_at: str | None
+    message_id: NotRequired[str | None]
+    disposition: NotRequired[str | None]
     #: The delivered message snippet (from in_app_messages / digest), if any.
     message: str | None
     #: Linked pending_insights ID when this job delivered a reflection, if any.
@@ -298,7 +300,7 @@ def _extract_grounding(raw_payload: object) -> str | None:
     return None
 
 
-def _clean_job_message(
+def clean_job_message(
     raw: object,
     *,
     about: str | None = None,
@@ -318,6 +320,18 @@ def _clean_job_message(
     if not first_line or first_line == _LEGACY_CHECK_IN_BOILERPLATE:
         return None
     return _clip_phrase(first_line, limit=160)
+
+
+def _waiting_message(item: dict[str, object], now: datetime) -> bool:
+    if item["channel"] != CHECK_IN or item.get("insight_id"):
+        return item["state"] == "queued"
+    if _parse_datetime(str(item["created_at"])) < now - timedelta(hours=72):
+        return False
+    until = item["snoozed_until"]
+    return item["disposition"] is None or (
+        item["disposition"] == "snoozed" and isinstance(until, str)
+        and _parse_datetime(until) <= now
+    )
 
 
 def _notified(result: object) -> bool:
@@ -756,7 +770,7 @@ class ProactivityService:
         item["insight_id"] = item.get("insight_id")
         job = cast(OutreachJob, item)
         job["about"] = _about(job["topic"])
-        job["message"] = _clean_job_message(
+        job["message"] = clean_job_message(
             raw_message, about=job["about"], grounding=_extract_grounding(payload)
         )
         job["reach"] = _reach(job)
@@ -1401,6 +1415,7 @@ class ProactivityService:
         grounding = _extract_grounding(job["payload"])
 
         def _clear_grounding() -> None:
+            job["message_id"] = None
             job["payload"].pop("grounding", None)
             job["payload"].pop("grounding_source", None)
 
@@ -1461,6 +1476,7 @@ class ProactivityService:
             job["message"] and _matches(job["message"], active_terms)
         ):
             job["message"] = None
+            job["message_id"] = None
         return job
 
     def get_job(self, job_id: str, *, now: datetime | None = None) -> OutreachJob | None:
@@ -1468,6 +1484,8 @@ class ProactivityService:
         current = (now or _utc_now()).astimezone(UTC)
         query = """
             SELECT j.*,
+                   (SELECT m.id FROM in_app_messages m WHERE m.job_id = j.id) AS message_id,
+                   (SELECT m.disposition FROM in_app_messages m WHERE m.job_id = j.id) AS disposition,
                    (SELECT m.seen_at FROM in_app_messages m
                     WHERE m.job_id = j.id AND m.seen_at IS NOT NULL
                     ORDER BY m.rowid DESC LIMIT 1) AS seen_at,
@@ -1506,6 +1524,8 @@ class ProactivityService:
         current = (now or _utc_now()).astimezone(UTC)
         query = """
             SELECT j.*,
+                   (SELECT m.id FROM in_app_messages m WHERE m.job_id = j.id) AS message_id,
+                   (SELECT m.disposition FROM in_app_messages m WHERE m.job_id = j.id) AS disposition,
                    (SELECT m.seen_at FROM in_app_messages m
                     WHERE m.job_id = j.id AND m.seen_at IS NOT NULL
                     ORDER BY m.rowid DESC LIMIT 1) AS seen_at,
@@ -2285,6 +2305,10 @@ class ProactivityService:
                 return (
                     self._subscribed(connection, subscription_id)
                     and self._authorized_topic(connection, job, check_at) is not None
+                    and connection.execute(
+                        "SELECT 1 FROM in_app_messages WHERE job_id = ? "
+                        "AND seen_at IS NULL AND disposition IS NULL", (job["id"],),
+                    ).fetchone() is not None
                 )
 
         def accepted(subscription_id: str) -> None:
@@ -2426,13 +2450,7 @@ class ProactivityService:
         blocked: list[str],
         now: datetime,
     ) -> tuple[str, str] | None:
-        """Pick a boundary-safe 1-line phrase from recent sessions or active memory.
-
-        Prefers recent summarized, non-deleted, non-crisis conversation titles
-        (already written in the user's own language), falling back to eligible
-        active memory nodes when no summarized session exists. Rotates away from
-        recently used check-in phrases whenever another eligible candidate exists.
-        """
+        """Rotate within the strongest available source, preferring active memory."""
         from therapy.knowledge.crisis import active_account_id, recent_crisis_moments
 
         recent_rows = connection.execute(
@@ -2474,51 +2492,13 @@ class ProactivityService:
         except Exception:
             pass
 
-        # 1. Recent summarized, non-deleted, non-crisis conversations.
-        session_candidates: list[str] = []
-        seen_session_phrases: set[str] = set()
-        try:
-            session_rows = connection.execute(
-                """
-                SELECT s.id, s.title, s.recap, s.summary
-                FROM sessions s
-                WHERE s.id NOT IN (SELECT id FROM session_deletions)
-                  AND s.summary IS NOT NULL
-                  AND trim(COALESCE(s.title, '')) != ''
-                ORDER BY COALESCE(s.ended_at, s.started_at) DESC, s.rowid DESC
-                LIMIT 20
-                """
-            ).fetchall()
-        except sqlite3.OperationalError:
-            session_rows = []
-
-        for row in session_rows:
-            if str(row["id"]) in crisis_sessions:
-                continue
-            title = _clip_phrase(str(row["title"] or ""), limit=120)
-            if not title or title.endswith("?") or _about(title) is None:
-                continue
-            check_texts = [title, row["recap"], row["summary"]]
-            if any(_matches(str(text), blocked) for text in check_texts if text):
-                continue
-            key = title.casefold()
-            if key in seen_session_phrases:
-                continue
-            seen_session_phrases.add(key)
-            session_candidates.append(title)
-
-        for phrase in session_candidates:
-            if phrase.casefold() not in recent_phrases:
-                return phrase, "session"
-        if session_candidates:
-            return session_candidates[0], "session"
-
-        # 2. Eligible active memory nodes (when no summarized session is available).
         node_rows = connection.execute(
             """
             SELECT statement, status, type
             FROM nodes
             WHERE status IN ('confirmed', 'proposed', 'observation')
+              AND type IN ('goal', 'thread', 'pattern')
+              AND last_seen >= :cutoff
               AND never_initiate = 0
               AND COALESCE(sensitivity, 'normal') != 'crisis'
               AND (revalidation_due_at IS NULL OR revalidation_due_at > :now)
@@ -2527,15 +2507,13 @@ class ProactivityService:
               CASE type
                 WHEN 'goal' THEN 0
                 WHEN 'thread' THEN 1
-                WHEN 'preference' THEN 2
-                WHEN 'strategy' THEN 3
-                WHEN 'pattern' THEN 4
+                WHEN 'pattern' THEN 2
                 ELSE 5
               END,
               last_seen DESC, id DESC
             LIMIT 25
             """,
-            {"now": _iso(now)},
+            {"now": _iso(now), "cutoff": _iso(now - timedelta(days=14))},
         ).fetchall()
         node_candidates: list[str] = []
         seen_node_phrases: set[str] = set()
@@ -2557,6 +2535,65 @@ class ProactivityService:
                 return phrase, "memory"
         if node_candidates:
             return node_candidates[0], "memory"
+
+        session_candidates: list[str] = []
+        seen_session_phrases: set[str] = set()
+        try:
+            session_rows = connection.execute(
+                """
+                SELECT s.id, s.title, s.recap, s.summary,
+                       (SELECT t.text FROM turns t WHERE t.session_id = s.id AND t.role = 'user'
+                        ORDER BY t.id LIMIT 1) AS first_text
+                FROM sessions s
+                WHERE s.id NOT IN (SELECT id FROM session_deletions)
+                  AND s.summary IS NOT NULL AND s.title_source = 'auto'
+                  AND COALESCE(s.ended_at, s.started_at) >= ?
+                  AND (SELECT COUNT(*) FROM turns t
+                       WHERE t.session_id = s.id AND t.role = 'user') >= 3
+                  AND trim(COALESCE(s.title, '')) != ''
+                ORDER BY COALESCE(s.ended_at, s.started_at) DESC, s.rowid DESC
+                LIMIT 20
+                """, (_iso(now - timedelta(days=7)),)
+            ).fetchall()
+        except sqlite3.OperationalError:
+            session_rows = []
+
+        for row in session_rows:
+            if str(row["id"]) in crisis_sessions:
+                continue
+            raw = " ".join(str(row["title"]).split())
+            opening = " ".join(str(row["first_text"]).split()).casefold()
+            if (
+                not _about(raw) or "?" in raw or "¿" in raw
+                or opening.startswith(raw.casefold().rstrip(".…"))
+                or re.search(
+                    r"^(?:hey|hi|hello|hola|olá|oi|buen[ao]s?|bom dia|boa (?:tarde|noite))\b"
+                    r"|\b(?:tests?|testing|testes?|testando|prueba[s]?|probando|"
+                    r"microphone|micrófono|microfone|thera[ -]?py app|voice check|audio check|"
+                    r"how (?:this|the) app works|c[oó]mo funciona (?:la|o|el) (?:app|aplicaci[oó]n|aplicativo)|"
+                    r"can you hear me|me (?:escuchas|oyes)|consegue me ouvir)\b",
+                    raw, re.IGNORECASE,
+                )
+            ):
+                continue
+            title = _clip_phrase(raw, limit=120)
+            if not title:
+                continue
+            check_texts = [title, row["recap"], row["summary"]]
+            if any(_matches(str(text), blocked) for text in check_texts if text):
+                continue
+            key = title.casefold()
+            if key in seen_session_phrases:
+                continue
+            seen_session_phrases.add(key)
+            session_candidates.append(title)
+
+        for phrase in session_candidates:
+            if phrase.casefold() not in recent_phrases:
+                return phrase, "session"
+        if session_candidates:
+            return session_candidates[0], "session"
+
         return None
 
     def _deliver_content(self, job: OutreachJob, now: datetime) -> dict[str, object]:
@@ -2574,7 +2611,7 @@ class ProactivityService:
                         return {"suppressed": "nothing_due"}
                     connection.execute(
                         "UPDATE in_app_messages SET message = ?, insight_id = NULL "
-                        "WHERE job_id = ? AND state = 'queued'",
+                        "WHERE job_id = ? AND state = 'queued' AND disposition IS NULL",
                         (message, job["id"]),
                     )
                     self._local_message(connection, job, message)
@@ -2595,11 +2632,12 @@ class ProactivityService:
                     if blocked is None:
                         return {"suppressed": "nothing_due"}
                     existing_msg = connection.execute(
-                        "SELECT id, message, state, insight_id FROM in_app_messages "
+                        "SELECT id, message, state, insight_id, disposition FROM in_app_messages "
                         "WHERE job_id = ? ORDER BY rowid DESC LIMIT 1",
                         (job["id"],),
                     ).fetchone()
-                    if existing_msg is not None and existing_msg["state"] == "queued":
+                    if (existing_msg is not None and existing_msg["state"] == "queued"
+                            and existing_msg["disposition"] is None):
                         still_live = self._in_app_message_allowed(
                             connection,
                             channel=job["channel"],
@@ -2677,7 +2715,7 @@ class ProactivityService:
             reached = cast(list[str], devices) if isinstance(devices, list) else []
             with self._connect() as connection:
                 seen_row = connection.execute(
-                    "SELECT 1 FROM in_app_messages WHERE job_id = ? AND seen_at IS NOT NULL LIMIT 1",
+                    "SELECT 1 FROM in_app_messages WHERE job_id = ? AND (seen_at IS NOT NULL OR disposition IS NOT NULL) LIMIT 1",
                     (job["id"],),
                 ).fetchone()
             already_seen = seen_row is not None
@@ -2846,21 +2884,25 @@ class ProactivityService:
                 # Waiting out quiet hours or retrying after a topic change: adopt
                 # the live topic and retire any stale queued card/grounding from
                 # the previous topic before recreating the card.
+                with self._connect() as connection, connection:
+                    changed = connection.execute(
+                        "UPDATE proactivity_jobs SET topic = ?, "
+                        "payload_json = json_remove(COALESCE(payload_json, '{}'), '$.grounding', '$.grounding_source') "
+                        "WHERE id = ? AND NOT EXISTS (SELECT 1 FROM in_app_messages "
+                        "WHERE job_id = proactivity_jobs.id AND disposition IS NOT NULL)",
+                        (settings["topic"], job_id),
+                    ).rowcount
+                    if changed:
+                        connection.execute(
+                            "DELETE FROM in_app_messages WHERE job_id = ? AND state = 'queued' AND disposition IS NULL",
+                            (job_id,),
+                        )
+                if not changed:
+                    return self._finish(job_id, "delivered", {"in_app": 1}, current)
                 job["topic"] = settings["topic"]
                 job["about"] = _about(job["topic"])
                 job["payload"].pop("grounding", None)
                 job["payload"].pop("grounding_source", None)
-                with self._connect() as connection, connection:
-                    connection.execute(
-                        "UPDATE proactivity_jobs SET topic = ?, "
-                        "payload_json = json_remove(COALESCE(payload_json, '{}'), '$.grounding', '$.grounding_source') "
-                        "WHERE id = ?",
-                        (job["topic"], job_id),
-                    )
-                    connection.execute(
-                        "DELETE FROM in_app_messages WHERE job_id = ? AND state = 'queued'",
-                        (job_id,),
-                    )
             boundaries = (
                 self.model.never_initiate_topics() + self.model.never_store_topics()
             )
@@ -3075,7 +3117,8 @@ class ProactivityService:
         return len(rows)
 
     def in_app_messages(
-        self, *, consume: bool = False, now: datetime | None = None
+        self, *, consume: bool = False, now: datetime | None = None, job_id: str | None = None,
+        transaction: sqlite3.Connection | None = None,
     ) -> list[dict[str, object]]:
         """Return what waits in the app: the newest per channel and topic.
 
@@ -3088,8 +3131,8 @@ class ProactivityService:
         )
 
         now_dt = (now or _utc_now()).astimezone(UTC)
-        with self._connect() as connection:
-            with connection:
+        with (self._connect() if transaction is None else nullcontext(transaction)) as connection:
+            with connection if transaction is None else nullcontext():
                 blocked = self._blocked_terms(connection)
                 never_store = self._never_store_terms(connection)
                 rows = connection.execute(
@@ -3099,8 +3142,10 @@ class ProactivityService:
                     FROM in_app_messages m
                     JOIN proactivity_jobs j ON j.id = m.job_id
                     LEFT JOIN pending_insights p ON p.id = m.insight_id
+                    WHERE :job IS NULL OR (m.job_id = :job AND m.channel = 'check_in'
+                                          AND m.disposition IS NOT 'dismissed')
                     ORDER BY m.created_at, m.rowid
-                    """
+                    """, {"job": job_id},
                 ).fetchall()
                 newest: dict[tuple[str, str], tuple[dict[str, object], str | None]] = {}
                 for row in rows:
@@ -3146,7 +3191,7 @@ class ProactivityService:
                 waiting = [
                     item
                     for item, raw_topic in newest.values()
-                    if item["state"] == "queued"
+                    if (job_id is not None or _waiting_message(item, now_dt))
                     and self._in_app_message_allowed(
                         connection,
                         channel=str(item["channel"]),
@@ -3163,11 +3208,26 @@ class ProactivityService:
                 ]
                 if consume:
                     connection.executemany(
-                        "UPDATE in_app_messages SET state = 'seen', seen_at = ? "
+                        "UPDATE in_app_messages SET state = 'seen', seen_at = COALESCE(seen_at, ?) "
                         "WHERE id = ?",
                         [(_iso(_utc_now()), item["id"]) for item in waiting],
                     )
         return waiting
+
+    def defer_check_in(self, message_id: str, *, dismiss: bool) -> bool:
+        until = None if dismiss else _iso(_utc_now() + timedelta(hours=24))
+        with self._connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT job_id FROM in_app_messages WHERE id = ?", (message_id,)).fetchone()
+            if row is None or not self.in_app_messages(job_id=row["job_id"], transaction=connection):
+                return False
+            changed = connection.execute(
+                "UPDATE in_app_messages SET disposition = ?, snoozed_until = ? "
+                "WHERE id = ? AND channel = 'check_in' AND insight_id IS NULL "
+                "AND (disposition IS NULL OR disposition = 'snoozed')",
+                ("dismissed" if dismiss else "snoozed", until, message_id),
+            )
+            return changed.rowcount == 1
 
     def mark_seen(self, message_id: str, *, now: datetime | None = None) -> bool:
         """Record that a waiting message was genuinely viewed on the person's screen."""

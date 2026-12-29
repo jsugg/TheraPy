@@ -2702,6 +2702,50 @@ class MemoryStore:
                 continue
             return session_id
 
+    def open_check_in(
+        self, job_id: str, persona: str, language: str, text: str,
+        *, allowed: Callable[[sqlite3.Connection], bool],
+    ) -> tuple[str, int, tuple[str, str, str] | None] | None:
+        """Claim the delivered message and its opening together, before audio synthesis."""
+        with self._connect() as connection, _voice_write(connection, enforce_process=False):
+            row = connection.execute(
+                "SELECT discussed_session_id FROM in_app_messages "
+                "WHERE job_id = ? AND channel = 'check_in' AND insight_id IS NULL "
+                "AND disposition IS NOT 'dismissed'", (job_id,),
+            ).fetchone()
+            if row is None or not allowed(connection):
+                return None
+            if session_id := row["discussed_session_id"]:
+                opening = connection.execute(
+                    "SELECT t.id, t.language, t.text, s.persona FROM turns t "
+                    "JOIN sessions s ON s.id = t.session_id WHERE s.id = ? ORDER BY t.id LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+                if opening is None:
+                    return None
+                return session_id, opening["id"], (opening["persona"], opening["language"], opening["text"])
+
+            session_id = uuid.uuid4().hex
+            now = _utc_now()
+            connection.execute(
+                "INSERT INTO sessions (id, started_at, persona) VALUES (?, ?, ?)",
+                (session_id, now, persona_for(persona).id),
+            )
+            opening = connection.execute(
+                "INSERT INTO turns (session_id, ts, role, modality, language, text, presentation_seq) "
+                "VALUES (?, ?, 'assistant', 'voice', ?, ?, ?) RETURNING id",
+                (session_id, now, language, text, _next_presentation_seq(connection, session_id)),
+            ).fetchone()
+            assert opening is not None
+            turn_id = int(opening["id"])
+            _queue_answer_display(connection, session_id, turn_id)
+            _record_birthday_wish(connection, text)
+            connection.execute(
+                "UPDATE in_app_messages SET disposition = 'acted', snoozed_until = NULL, "
+                "discussed_session_id = ? WHERE job_id = ?", (session_id, job_id),
+            )
+            return session_id, turn_id, None
+
     @_traced_storage("memory", "ensure_session")
     def ensure_session(
         self, session_id: str, persona: str | None = None, *, lease_g: int = 0
@@ -5745,7 +5789,10 @@ class MemoryStore:
                 and not _matches_never_store_tx(connection, text)
                 and not _matches_never_store_tx(connection, title)
             ):
-                connection.execute("UPDATE sessions SET title = ? WHERE id = ? AND title IS NULL", (title, session_id))
+                connection.execute(
+                    "UPDATE sessions SET title = ?, title_source = 'provisional' WHERE id = ? AND title IS NULL",
+                    (title, session_id),
+                )
             turn_id = cast(int, row["id"])
             if seal_current:
                 _advance_observation_turn_watermark(connection, turn_id)
@@ -5950,7 +5997,7 @@ class MemoryStore:
                         and not _matches_never_store_tx(connection, provisional)
                     ):
                         connection.execute(
-                            "UPDATE sessions SET title = ? "
+                            "UPDATE sessions SET title = ?, title_source = 'provisional' "
                             "WHERE id = ? AND title IS NULL",
                             (provisional, session_id),
                         )
@@ -6437,7 +6484,7 @@ class MemoryStore:
                         )
                     return
                 connection.execute(
-                    "UPDATE sessions SET title = ? "
+                    "UPDATE sessions SET title = ?, title_source = 'auto' "
                     "WHERE id = ? AND title_source <> 'user' "
                     "AND (? IS NULL OR lease_g = ?)",
                     (title, session_id, lease_g, lease_g),

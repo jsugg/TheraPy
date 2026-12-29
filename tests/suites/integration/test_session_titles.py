@@ -85,7 +85,7 @@ class TestTitleIsWrittenFromTheOpeningLine:
 
         row = _titles(store, session_id)
         assert row["title"] == "Voltei a tocar guitarra ao fim da tarde e"
-        assert row["title_source"] == "auto"
+        assert row["title_source"] == "provisional"
 
     def test_an_assistant_turn_never_names_a_session(self, data_dir: Path) -> None:
         """The reported bug, at the storage layer.
@@ -221,7 +221,7 @@ class TestManualOverrideOutlivesEveryGeneration:
         store = MemoryStore()
         session_id = store.create_session()
         store.add_turn(session_id, "user", "text", "pt", OPENING)
-        assert _titles(store, session_id)["title_source"] == "auto"
+        assert _titles(store, session_id)["title_source"] == "provisional"
 
         assert store.set_title(session_id, "A minha guitarra") is True
 
@@ -279,3 +279,13 @@ class TestManualOverrideOutlivesEveryGeneration:
         # The finalizer's `if title:` guard is what stops the write; the row
         # is untouched either way.
         assert _titles(store, session_id)["title"] == provisional
+
+
+def test_http_acceptance_labels_opening_fragment_as_provisional(data_dir: Path) -> None:
+    store = MemoryStore(data_dir)
+    sid, *_ = store.accept_http_turn(
+        None, OPENING, "pt", submission_id=None, expected_generation=store.transcript_generation()
+    )
+    assert _titles(store, sid)["title_source"] == "provisional"
+    store.set_auto_title(sid, "Voltar à música")
+    assert _titles(store, sid)["title_source"] == "auto"

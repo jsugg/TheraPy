@@ -12,7 +12,11 @@ import pytest
 from playwright.sync_api import Browser, expect, sync_playwright
 
 from tests.suites.dom.harness import ORIGIN, AppHarness, wait_for_client
-from tests.suites.dom.test_check_ins import open_check_ins, stub_check_ins
+from tests.suites.dom.test_check_ins import (
+    assert_check_in_card_layout,
+    open_check_ins,
+    stub_check_ins,
+)
 from tests.utils import current_chrome
 
 pytestmark = pytest.mark.dom
@@ -811,6 +815,7 @@ def test_locked_check_in_survives_until_unlock_and_opens_only_the_rendered_job(
     stub_check_ins(device, messages=[_waiting(message_id="other"), _waiting(message_id="target", job_id="a+b")])
     opened = "/api/proactivity/jobs/a%2Bb/opened"
     device.api[opened] = {}
+    device.api["/api/proactivity/jobs/a%2Bb/message"] = _waiting(message_id="target", job_id="a+b")
     page.add_init_script("""window.TherapyAccountGate = {settled: false};
         window.routes = [];
         const send = window.fetch;
@@ -1100,6 +1105,8 @@ def test_delayed_receipt_follows_the_visible_tab(device: AppHarness, model: bool
     path = "/api/proactivity/jobs" if model else "/api/proactivity/in-app"
     panel, other = ("memories", "outreach") if model else ("outreach", "memories")
     device.hang(path)
+    if not model:
+        device.hang("/api/proactivity/jobs/j1/message")
     device.api["/api/proactivity/jobs/j1/opened"] = {}
     page.evaluate("""() => {
         window.opened = [];
@@ -1112,6 +1119,8 @@ def test_delayed_receipt_follows_the_visible_tab(device: AppHarness, model: bool
     with page.expect_request("**" + path + "*"):
         _tap(device, "open_hash", "#model" if model else "#check-ins", "j1")
     page.locator(f'[data-memory-tab="{other}"]').click()
+    if not model:
+        device.answer_held("/api/proactivity/jobs/j1/message", _waiting("Family"))
     device.answer_held(path, {"jobs": [{"id": "j1", "channel": "digest"}]} if model else {
         "messages": [_waiting("Family")],
     })
@@ -1151,3 +1160,14 @@ def test_legacy_home_tab_opens_memories_in_a_fresh_document(device: AppHarness) 
     destination = opened.value
     expect(destination.locator('[data-memory-panel="memories"]')).to_be_visible(timeout=3000)
     assert destination is not page
+
+
+@pytest.mark.parametrize(("locale", "actions", "start"), [
+    ("en", ["Talk about this", "Not now", "Skip this one", "Not this topic"], "Start talking"),
+    ("es", ["Hablar de esto", "Ahora no", "Omitir este", "No este tema"], "Empezar a hablar"),
+    ("pt", ["Falar sobre isso", "Agora não", "Pular este", "Não este tema"], "Começar a falar"),
+])
+def test_check_in_card_choices_fit_and_read_in_order(
+    device: AppHarness, locale: str, actions: list[str], start: str,
+) -> None:
+    assert_check_in_card_layout(device, locale, actions, start)

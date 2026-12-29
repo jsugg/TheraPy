@@ -1565,6 +1565,14 @@ def migrate_database(db_path: Path, *, create_backup: bool = True) -> Path | Non
                     connection.execute("BEGIN IMMEDIATE")
                     if "withdrawn_at" not in _columns(connection, "privacy_purge_events"):
                         connection.execute("ALTER TABLE privacy_purge_events ADD COLUMN withdrawn_at TEXT")
+            actions = ("disposition", "snoozed_until", "discussed_session_id")
+            if not set(actions) <= _columns(connection, "in_app_messages"):
+                with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    existing = _columns(connection, "in_app_messages")
+                    for name in actions:
+                        if name not in existing:
+                            connection.execute(f"ALTER TABLE in_app_messages ADD COLUMN {name} TEXT")
             _migrate_research_block_columns(connection)
             record_metric("therapy_schema_version", current, {"component": "knowledge"})
             return backup

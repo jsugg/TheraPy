@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import random
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -180,7 +180,8 @@ def test_without_an_allowed_device_it_waits_and_is_not_sent(
 
     assert service.mark_seen(str(message["id"]))
     assert service.jobs()[0]["reach"] == "seen"
-    assert service.in_app_messages() == []
+    [reopened] = service.in_app_messages()
+    assert (reopened["id"], reopened["state"], reopened["disposition"]) == (message["id"], "seen", None)
 
 
 @pytest.mark.parametrize("status", [404, 410])
@@ -261,7 +262,8 @@ def test_two_days_leave_one_waiting_card(
     assert [m["job_id"] for m in waiting] == [service.jobs()[-1]["id"]]
 
     assert service.mark_seen(str(waiting[0]["id"]))
-    assert service.in_app_messages() == [], "the replaced card came back"
+    assert [m["job_id"] for m in service.in_app_messages()] == [waiting[0]["job_id"]]
+    assert service.in_app_messages()[0]["state"] == "seen"
 
 
 def test_different_topics_keep_their_own_card(service: ProactivityService) -> None:
@@ -867,8 +869,9 @@ def test_a_check_in_arrives_at_the_local_time_after_landing(trip: _Trip) -> None
 
 
 def test_old_rows_are_neither_sent_nor_called_sent(
-    tmp_path: Path, push: _PushService
+    tmp_path: Path, push: _PushService, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr("therapy.dialogue.outreach._utc_now", lambda: DUE)
     before = ProactivityService(tmp_path, push_sender=push)
     _configure(before, topic="Acompanhamento")
     _allow(before)
@@ -951,8 +954,9 @@ def test_a_greeting_and_a_digest_without_a_device_are_not_called_sent(
 
 
 def test_the_api_tells_waiting_from_seen(
-    client: HttpTestClient, data_dir: Path
+    client: HttpTestClient, data_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr("therapy.dialogue.outreach._utc_now", lambda: DUE)
     service = ProactivityService(data_dir)
     _old_check_in(service, DUE - timedelta(days=1), "Acompanhamento")
     _old_check_in(service, DUE, "Acompanhamento")
@@ -1010,21 +1014,22 @@ def test_daily_check_in_without_topic_grounds_in_recent_session_and_rotates(
     from therapy.memory.store import MemoryStore
 
     store = MemoryStore(service.data_dir)
-    s_blocked = store.create_session(persona="nico")
-    store.end_session(s_blocked, summary="Discussed workplace conflict.")
-    store.set_title(s_blocked, "Conflito no trabalho")
-    s_older = store.create_session(persona="nico")
-    store.end_session(s_older, summary="Talked about heat and tomorrow's presentation.")
-    store.set_title(s_older, "Calor e apresentação de amanhã")
-    s_latest = store.create_session(persona="nico")
-    store.end_session(s_latest, summary="Missed going out for a run and doing sports.")
-    store.set_title(s_latest, "Saudade de voltar ao esporte")
-    s_deleted = store.create_session(persona="nico")
-    store.end_session(s_deleted, summary="Deleted conversation.")
-    store.set_title(s_deleted, "Conversa apagada")
+
+    def summarized(summary: str, title: str) -> str:
+        sid = store.create_session(persona="nico")
+        for text in ("Aconteceu uma coisa", "Vou explicar", "Quero tentar de novo"):
+            store.add_turn(sid, "user", "voice", "pt", text)
+        store.end_session(sid, summary=summary)
+        store.set_auto_title(sid, title)
+        return sid
+
+    summarized("Discussed workplace conflict.", "Conflito no trabalho")
+    summarized("Talked about heat and tomorrow's presentation.", "Calor e apresentação de amanhã")
+    summarized("Missed going out for a run and doing sports.", "Saudade de voltar ao esporte")
+    s_deleted = summarized("Deleted conversation.", "Conversa apagada")
     store.delete_session(s_deleted)
     s_greeting = store.create_session(persona="nico")
-    store.set_title(s_greeting, "Hola, Nico. ¿Cómo estás?")
+    store.set_auto_title(s_greeting, "Hola, Nico. ¿Cómo estás?")
 
     service.model.add_boundary("never_initiate", "trabalho")
     _configure(service, topic=None)
@@ -1231,7 +1236,7 @@ def test_next_scheduled_reports_upcoming_window_for_enabled_channels(
     assert shifted["about"] == "Morning walks"
 
 
-def test_discuss_proactivity_job_starts_localized_conversation_and_rejects_empty_rows(
+def test_discuss_proactivity_job_starts_localized_conversation_including_open_check_ins(
     client: HttpTestClient, data_dir: Path, push: _PushService
 ) -> None:
     """POST /api/proactivity/jobs/{id}/discuss starts a grounded session and marks opened."""
@@ -1261,9 +1266,15 @@ def test_discuss_proactivity_job_starts_localized_conversation_and_rejects_empty
             (delivered_ts, push_result, delivered_ts, delivered_ts, delivered_ts),
         )
 
-    # Empty/boilerplate check-in returns 400; missing job returns 404.
+        db.execute(
+            "INSERT INTO in_app_messages (id, job_id, channel, message, created_at) "
+            "SELECT id, id, channel, '', created_at FROM proactivity_jobs"
+        )
+
     assert client.post("/api/proactivity/jobs/missing/discuss").status_code == 404
-    assert client.post("/api/proactivity/jobs/job-empty/discuss").status_code == 400
+    empty = client.post("/api/proactivity/jobs/job-empty/discuss", json={"language": "pt"})
+    assert empty.status_code == 200
+    assert "como você está" in empty.text.lower()
 
     # Grounded check-in opens a session in the requested persona/language and marks opened.
     resp = client.post(
@@ -1557,6 +1568,11 @@ def test_discuss_endpoints_start_voice_conversation_with_natural_opening_and_aud
             (delivered_ts, delivered_ts, legacy_mechanical_payload, delivered_ts, delivered_ts),
         )
 
+        db.execute(
+            "INSERT INTO in_app_messages (id, job_id, channel, message, created_at) "
+            "VALUES ('m-voice-1', 'job-voice-1', 'check_in', '', ?)", (delivered_ts,)
+        )
+
     # Stub TTS synthesis helper with 0.25s of 24 kHz PCM so we prove real WAV archiving without network.
     fake_pcm = b"\x10\x00\x20\x00" * 3000
 
@@ -1593,4 +1609,435 @@ def test_discuss_endpoints_start_voice_conversation_with_natural_opening_and_aud
     assert iaudio.content[:4] == b"RIFF"
 
 
+def test_check_in_upgrade_preserves_legacy_rows_and_seen_constraint(
+    service: ProactivityService,
+) -> None:
+    from therapy.knowledge.schema import migrate_database
 
+    _old_check_in(service, DUE, TOPIC)
+    additions = {"disposition", "snoozed_until", "discussed_session_id"}
+    with sqlite3.connect(service.db_path) as db:
+        for column in additions & {r[1] for r in db.execute("PRAGMA table_info(in_app_messages)")}:
+            db.execute(f"ALTER TABLE in_app_messages DROP COLUMN {column}")
+    for _ in range(2):
+        migrate_database(service.db_path)
+    with sqlite3.connect(service.db_path) as db:
+        columns = {r[1] for r in db.execute("PRAGMA table_info(in_app_messages)")}
+        assert additions <= columns
+        assert db.execute(
+            "SELECT state, disposition, snoozed_until, discussed_session_id FROM in_app_messages"
+        ).fetchall() == [("queued", None, None, None)]
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute("UPDATE in_app_messages SET state = 'snoozed'")
+
+
+def test_seen_check_in_remains_actionable_until_snoozed_dismissed_or_expired(
+    client: HttpTestClient, data_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.dialogue import outreach
+
+    now = DUE
+    monkeypatch.setattr(outreach, "_utc_now", lambda: now)
+    service = ProactivityService(data_dir)
+    _old_check_in(service, DUE, TOPIC)
+    path = "/api/proactivity/in-app/message-2026-07-15"
+    exact = "/api/proactivity/jobs/job-2026-07-15/message"
+    assert client.get("/api/proactivity/in-app?consume=true").status_code == 200
+    assert client.post(path + "/seen").status_code == 200
+    assert [m["state"] for m in service.in_app_messages()] == ["seen"]
+    assert client.post(path + "/snooze").status_code == 200
+    assert client.post(path + "/seen").status_code == 200
+    assert not service.in_app_messages(consume=True)
+    now += timedelta(hours=23, minutes=59)
+    assert not service.in_app_messages()
+    response = client.get(exact)
+    assert response.status_code == 200
+    assert cast(dict[str, object], response.json())["disposition"] == "snoozed"
+    now += timedelta(minutes=1)
+    assert [m["job_id"] for m in service.in_app_messages()] == ["job-2026-07-15"]
+    now += timedelta(hours=49)
+    assert not service.in_app_messages()
+    assert client.get(exact).status_code == 200
+    _old_check_in(service, now, TOPIC)
+    assert len(service.in_app_messages()) == 1
+    latest = "/api/proactivity/in-app/message-2026-07-18"
+    assert client.post(latest + "/dismiss").status_code == 200
+    assert client.post(latest + "/seen").status_code == 200
+    assert not service.in_app_messages()
+    assert client.get("/api/proactivity/jobs/job-2026-07-18/message").status_code == 404
+    assert client.post("/api/proactivity/jobs/job-2026-07-18/discuss").status_code == 404
+
+
+def test_snooze_stops_push_retry_before_seen(
+    client: HttpTestClient, data_dir: Path, push: _PushService,
+) -> None:
+    service = ProactivityService(data_dir, push_sender=push)
+    _configure(service)
+    _allow(service)
+    push.status = 500
+    service.tick(now=DUE)
+    msg = service.in_app_messages()[0]
+    assert client.post(f"/api/proactivity/in-app/{msg['id']}/snooze").status_code == 200
+    push.status = 201
+    service.tick(now=DUE + timedelta(minutes=5))
+    assert push.attempts == 1
+    assert not push.accepted
+
+
+def test_open_check_in_commits_once_before_audio_and_survives_repeated_taps(
+    client: HttpTestClient, data_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.server import app as app_mod
+
+    service = ProactivityService(data_dir)
+    _configure(service, topic=None)
+    service.tick(now=DUE)
+    job = service.jobs()[0]
+    assert job["reach"] == "app_only"
+    path = f"/api/proactivity/jobs/{job['id']}/discuss"
+    calls: list[str] = []
+
+    async def synth(text: str, **kwargs: object) -> tuple[bytes, int]:
+        with sqlite3.connect(service.db_path) as db:
+            assert db.execute(
+                "SELECT m.disposition, t.text FROM in_app_messages m "
+                "JOIN sessions s ON s.id = m.discussed_session_id "
+                "JOIN turns t ON t.session_id = s.id"
+            ).fetchall() == [("acted", text)]
+        calls.append(text)
+        assert len(calls) == 1
+        return bytes(4800), 24000
+
+    monkeypatch.setattr(app_mod, "_synthesize_opening_pcm", synth)
+    first = client.post(path, json={"language": "es"})
+    assert first.status_code == 200, first.text
+    second = client.post(path, json={"language": "pt"})
+    assert second.status_code == 200
+    assert second.json() == first.json()
+    assert cast(dict[str, dict[str, object]], first.json())["opening_turn"]["has_audio"] is True
+    assert len(calls) == 1
+    assert "cómo estás" in calls[0].lower()
+    assert service.in_app_messages() == []
+    with sqlite3.connect(service.db_path) as db:
+        assert db.execute("SELECT count(*) FROM sessions").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM turns").fetchone() == (1,)
+        db.execute("DELETE FROM in_app_messages")
+    assert client.post(path).status_code == 404
+    assert client.get(f"/api/proactivity/jobs/{job['id']}/message").status_code == 404
+
+
+@pytest.mark.parametrize(("title", "count", "age"), [
+    ("Hola, Nico. ¿Cómo estás? Bien", 3, 0),
+    ("Hello Luna", 3, 0),
+    ("How this app works", 4, 0),
+    ("Você consegue me ouvir", 3, 0),
+    ("Hola, soy Nico", 3, 0),
+    ("Teste de microfone", 4, 0),
+    ("Testing the app", 3, 0),
+    ("I started running", 3, 0),
+    ("Running with friends", 2, 0),
+    ("Running with friends", 3, 8),
+])
+def test_no_junk_grounding(service: ProactivityService, title: str, count: int, age: int) -> None:
+    from therapy.memory.store import MemoryStore
+
+    store = MemoryStore(service.data_dir)
+    sid = store.create_session()
+    for text in ("I started running outdoors", "I enjoy the quiet", "Friends joined", "Great")[:count]:
+        store.add_turn(sid, "user", "voice", "en", text)
+    store.set_auto_title(sid, title)
+    store.end_session(sid, summary="Discussed running.")
+    _configure(service, topic=None)
+    service.tick(now=datetime.now(UTC).replace(hour=18, minute=1) + timedelta(days=age))
+    assert service.jobs()[-1]["message"] is None
+
+
+def test_recent_memory_beats_substantive_session_and_expires(service: ProactivityService) -> None:
+    from therapy.memory.store import MemoryStore
+
+    store = MemoryStore(service.data_dir)
+    sid = store.create_session()
+    for text in ("I started running outdoors", "I enjoy the quiet", "Friends joined"):
+        store.add_turn(sid, "user", "voice", "en", text)
+    store.set_auto_title(sid, "Running with friends")
+    store.end_session(sid, summary="Discussed running.")
+    service.model.upsert_node("goal", "Return to painting", session_id=sid, evidence_key="paint")
+    _configure(service, topic=None)
+    now = datetime.now(UTC).replace(hour=18, minute=1)
+    service.tick(now=now)
+    assert service.jobs()[-1]["message"] == "Return to painting"
+    service.tick(now=now + timedelta(days=16))
+    assert service.jobs()[-1]["message"] is None
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_check_in_snapshot_round_trip(tmp_path: Path, legacy: bool) -> None:
+    from therapy.data import DataSovereignty
+
+    source = DataSovereignty(tmp_path / "source")
+    service = ProactivityService(tmp_path / "source")
+    _old_check_in(service, DUE, TOPIC)
+    snapshot = source.export_snapshot()
+    tables = cast(dict[str, list[dict[str, object]]], snapshot["tables"])
+    row = tables["in_app_messages"][0]
+    extra = {"disposition": "snoozed", "snoozed_until": DUE.isoformat(), "discussed_session_id": None}
+    assert extra.keys() <= row.keys()
+    if legacy:
+        for key in extra:
+            del row[key]
+    else:
+        row.update(extra)
+    target = DataSovereignty(tmp_path / "target")
+    target.restore_snapshot(snapshot)
+    restored = cast(dict[str, list[dict[str, object]]], target.export_snapshot()["tables"])
+    assert restored["in_app_messages"] == [{**dict.fromkeys(extra), **row}]
+
+
+def test_grounded_check_in_mute_prevents_repeat(service: ProactivityService) -> None:
+    _configure(service, topic=None)
+    service.model.upsert_node(
+        "goal", "The user wants to return to painting.", session_id="s", evidence_key="paint"
+    )
+    service.tick(now=DUE)
+    assert service.jobs()[-1]["message"] == "Return to painting"
+    service.suppress_topic("Return to painting")
+    service.tick(now=DUE + timedelta(days=1))
+    assert service.jobs()[-1]["message"] is None
+
+
+@pytest.mark.parametrize("channel", ["push", "digest"])
+def test_no_anchor_no_unsolicited_contact(
+    service: ProactivityService, push: _PushService, channel: Channel,
+) -> None:
+    _configure(service, channel, topic=None)
+    _allow(service)
+    job_id = service.enqueue(channel, DUE, idempotency_key="empty")
+    job = service.deliver(job_id, now=DUE)
+    assert job["state"] == "suppressed"
+    assert (job["result"] or {})["reason"] == "nothing_due"
+    assert push.attempts == 0
+    assert not service.digests()
+
+
+def test_check_in_already_waiting_during_push_retry_can_be_discussed(
+    client: HttpTestClient, data_dir: Path, push: _PushService,
+) -> None:
+    service = ProactivityService(data_dir, push_sender=push)
+    _configure(service)
+    _allow(service)
+    push.status = 500
+    service.tick(now=DUE)
+    job = service.jobs()[0]
+    assert job["state"] == "retry"
+    assert service.in_app_messages()[0]["job_id"] == job["id"]
+    response = client.post(f"/api/proactivity/jobs/{job['id']}/discuss")
+    assert response.status_code == 200
+    service.tick(now=DUE + timedelta(minutes=5))
+    assert push.attempts == 1
+
+
+def test_muted_grounding_cannot_replace_a_snoozed_message_on_push_retry(
+    service: ProactivityService, push: _PushService,
+) -> None:
+    _configure(service, topic=None)
+    _allow(service)
+    service.model.upsert_node(
+        "goal", "The user wants to return to painting.", session_id="s", evidence_key="paint",
+    )
+    push.status = 500
+    service.tick(now=DUE)
+    [msg] = service.in_app_messages()
+    assert msg["context"] == "Return to painting"
+    assert service.defer_check_in(str(msg["id"]), dismiss=False)
+    service.suppress_topic("Return to painting", now=DUE)
+    push.status = 201
+    service.tick(now=DUE + timedelta(minutes=5))
+    assert push.attempts == 1
+    assert service.in_app_messages() == []
+    with sqlite3.connect(service.db_path) as db:
+        assert db.execute("SELECT id, disposition FROM in_app_messages").fetchall() == [(msg["id"], "snoozed")]
+
+
+def test_withdrawal_while_authoring_does_not_commit_a_stale_opening(
+    client: HttpTestClient, data_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.server import app as app_mod
+
+    service = ProactivityService(data_dir)
+    _configure(service, topic="Painting")
+    service.tick(now=DUE)
+    [job] = service.jobs()
+
+    async def withdraw(theme: str, **kwargs: object) -> str:
+        service.suppress_topic(theme)
+        return "How is painting going?"
+
+    monkeypatch.setattr(app_mod, "_author_spoken_opening", withdraw)
+    assert client.post(f"/api/proactivity/jobs/{job['id']}/discuss").status_code == 404
+    with sqlite3.connect(service.db_path) as db:
+        assert db.execute("SELECT COUNT(*) FROM sessions").fetchone() == (0,)
+
+
+def test_interrupted_opening_audio_retries_the_saved_voice_once(
+    client: HttpTestClient, data_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.server import app as app_mod
+
+    service = ProactivityService(data_dir)
+    _configure(service, topic=None)
+    service.tick(now=DUE)
+    path = f"/api/proactivity/jobs/{service.jobs()[0]['id']}/discuss"
+    calls: list[tuple[str, str, str]] = []
+
+    async def synth(text: str, *, persona: str, language: str, **kwargs: object) -> tuple[bytes, int] | None:
+        calls.append((text, persona, language))
+        return None if len(calls) == 1 else (bytes(4800), 24000)
+
+    monkeypatch.setattr(app_mod, "_synthesize_opening_pcm", synth)
+    first = cast(dict[str, object], client.post(path, json={"persona": "nico", "language": "es"}).json())
+    opening = cast(dict[str, object], first["opening_turn"])
+    assert opening["has_audio"] is False
+    retry = cast(dict[str, object], client.post(path, json={"persona": "luna", "language": "pt"}).json())
+    turn = cast(dict[str, object], retry["opening_turn"])
+    assert retry["session_id"] == first["session_id"]
+    assert turn["id"] == opening["id"]
+    assert turn["has_audio"] is True
+    assert client.get(f"/api/sessions/{retry['session_id']}/turns/{turn['id']}/audio").content[:4] == b"RIFF"
+    assert client.post(path).json() == retry
+    assert calls == [(opening["text"], "nico", "es")] * 2
+
+
+@pytest.mark.parametrize("edit", [False, True])
+def test_overlapping_discussions_share_one_opening_even_on_topic_edit_during_retry(
+    client: HttpTestClient, data_dir: Path, push: _PushService, monkeypatch: pytest.MonkeyPatch, edit: bool,
+) -> None:
+    from therapy.server import app as app_mod
+
+    service = ProactivityService(data_dir, push_sender=push)
+    _configure(service, topic=None)
+    _allow(service)
+    push.status = 500
+    service.tick(now=DUE)
+    [msg] = service.in_app_messages()
+    job_id = str(msg["job_id"])
+    overlap: list[dict[str, object]] = []
+    calls = 0
+
+    async def synth(text: str, **kwargs: object) -> tuple[bytes, int]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            if edit:
+                _configure(service, topic="Evening walks")
+                push.status = 201
+                service.tick(now=DUE + timedelta(minutes=5))
+            overlap.append(await app_mod.discuss_proactivity_job(job_id))
+        return bytes(4800), 24000
+
+    monkeypatch.setattr(app_mod, "_synthesize_opening_pcm", synth)
+    first = cast(dict[str, object], client.post(f"/api/proactivity/jobs/{job_id}/discuss").json())
+    assert overlap[0]["session_id"] == first["session_id"]
+    assert cast(dict[str, object], overlap[0]["opening_turn"])["id"] == cast(dict[str, object], first["opening_turn"])["id"]
+    assert push.attempts == 1
+    with sqlite3.connect(service.db_path) as db:
+        assert db.execute("SELECT id, disposition, discussed_session_id FROM in_app_messages").fetchall() == [
+            (msg["id"], "acted", first["session_id"])
+        ]
+        assert db.execute("SELECT count(*) FROM sessions").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM turns").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("dismiss", [False, True])
+def test_topic_edit_during_retry_respects_card_action(
+    service: ProactivityService, push: _PushService, dismiss: bool,
+) -> None:
+    _allow(service)
+    push.status = 500
+    service.tick(now=DUE)
+    [msg] = service.in_app_messages()
+    assert service.defer_check_in(str(msg["id"]), dismiss=dismiss)
+    _configure(service, topic="Evening walks")
+    push.status = 201
+    service.tick(now=DUE + timedelta(minutes=5))
+    assert push.attempts == 1
+    with sqlite3.connect(service.db_path) as db:
+        assert db.execute(
+            "SELECT m.id, m.disposition, j.topic FROM in_app_messages m JOIN proactivity_jobs j ON m.job_id=j.id"
+        ).fetchall() == [(msg["id"], "dismissed" if dismiss else "snoozed", TOPIC)]
+
+
+@pytest.mark.parametrize("action", ["snooze", "dismiss"])
+def test_withdrawn_card_action_is_rejected(client: HttpTestClient, data_dir: Path, action: str) -> None:
+    service = ProactivityService(data_dir)
+    _configure(service, topic="Painting")
+    service.tick(now=DUE)
+    [msg] = service.in_app_messages()
+    service.model.add_boundary("never_store", "Painting")
+    assert client.get(f"/api/proactivity/jobs/{msg['job_id']}/message").status_code == 404
+    assert client.post(f"/api/proactivity/in-app/{msg['id']}/{action}").status_code == 404
+    with sqlite3.connect(service.db_path) as db:
+        assert db.execute("SELECT disposition, snoozed_until FROM in_app_messages").fetchall() == [(None, None)]
+
+
+@pytest.mark.parametrize("change", ["withdraw", "replace"])
+def test_discuss_rechecks_at_claim(client: HttpTestClient, data_dir: Path, change: str) -> None:
+    from unittest.mock import patch
+
+    from therapy.memory.store import MemoryStore
+
+    service = ProactivityService(data_dir)
+    _configure(service, topic="Painting")
+    service.tick(now=DUE)
+    [msg] = service.in_app_messages()
+    original = MemoryStore.open_check_in
+
+    def interleave(
+        store: MemoryStore, job_id: str, persona: str, language: str, text: str,
+        *, allowed: Callable[[sqlite3.Connection], bool],
+    ) -> object:
+        if change == "withdraw":
+            service.model.add_boundary("never_store", "Painting")
+        else:
+            with sqlite3.connect(service.db_path) as db:
+                db.execute("UPDATE in_app_messages SET id = 'replacement'")
+        return original(store, job_id, persona, language, text, allowed=allowed)
+
+    with patch.object(MemoryStore, "open_check_in", autospec=True, side_effect=interleave):
+        assert client.post(f"/api/proactivity/jobs/{msg['job_id']}/discuss").status_code == 404
+    with sqlite3.connect(service.db_path) as db:
+        assert db.execute("SELECT disposition FROM in_app_messages").fetchall() == [(None,)]
+        assert db.execute("SELECT count(*) FROM sessions").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM turns").fetchone() == (0,)
+
+
+def test_discuss_uses_the_replacement_card(
+    client: HttpTestClient, data_dir: Path, push: _PushService, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.server import app as app_mod
+
+    service = ProactivityService(data_dir, push_sender=push)
+    _configure(service, topic="Painting")
+    _allow(service)
+    push.status = 500
+    service.tick(now=DUE)
+    [old] = service.in_app_messages()
+    read = app_mod.check_in_message
+
+    def replace_before_read(job_id: str) -> dict[str, object]:
+        _configure(service, topic="Evening walks")
+        push.status = 201
+        service.tick(now=DUE + timedelta(minutes=5))
+        current = read(job_id)
+        assert current["id"] != old["id"]
+        return current
+
+    monkeypatch.setattr(app_mod, "check_in_message", replace_before_read)
+    result = client.post(f"/api/proactivity/jobs/{old['job_id']}/discuss")
+    assert result.status_code == 200
+    with sqlite3.connect(service.db_path) as db:
+        [(text,)] = db.execute(
+            "SELECT t.text FROM in_app_messages m JOIN turns t ON t.session_id = m.discussed_session_id "
+            "WHERE m.disposition = 'acted'"
+        ).fetchall()
+    assert "Evening walks" in text
+    assert "Painting" not in text
