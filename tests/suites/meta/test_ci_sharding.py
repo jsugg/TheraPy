@@ -83,7 +83,7 @@ def test_explorer_nodes_distribute_across_all_four_shards() -> None:
         assert len(field_damage) == 1
 
 
-def test_heavy_node_split_files_are_fixture_safe_and_spread_across_eight_shards() -> None:
+def test_heavy_node_split_files_are_fixture_safe_and_spread_across_shards(tmp_path: Path) -> None:
     expected_heavy = {
         "tests/suites/integration/test_streamed_reply_barge_in_matrix.py",
         "tests/suites/integration/test_memory_wave1_contracts.py",
@@ -108,6 +108,20 @@ def test_heavy_node_split_files_are_fixture_safe_and_spread_across_eight_shards(
     assert sum(len(shard) for shard in shards) == len(barge_in)
     counts = [len(shard) for shard in shards]
     assert max(counts) - min(counts) <= 2, counts
+
+    cache = tmp_path / "node-timings.json"
+    cold = ci_shard_tests.build_shards(barge_in, 10, timings=ci_shard_tests.load_timings(cache))
+    cache.write_text("{invalid", encoding="utf-8")
+    assert ci_shard_tests.build_shards(barge_in, 10, timings=ci_shard_tests.load_timings(cache)) == cold
+    timings = {node: 11.0 + i % 3 for i, node in enumerate(barge_in)}
+    cache.write_text(json.dumps(timings), encoding="utf-8")
+    warm, loads, _ = ci_shard_tests.build_shard_plan(barge_in, 10, timings=ci_shard_tests.load_timings(cache))
+    assert sum(loads) == sum(timings.values())
+    assert max(loads) - min(loads) <= max(timings.values())
+    for plan in (cold, warm):
+        assert len(plan) == 10
+        assert all(plan)
+        assert sorted(node for shard in plan for node in shard) == sorted(barge_in)
 
 
 def test_path_filter_classifies_docs_vs_code_and_fails_closed(tmp_path: Path) -> None:
@@ -1304,7 +1318,7 @@ def test_ci_runs_every_browser_test_one_at_a_time() -> None:
     assert markers == realtime.group(1).replace(" and realtime_audio", "")
 
     dom_job = cast(dict[str, dict[str, object]], workflow["jobs"])["dom"]
-    assert dom_job["needs"] == ["static"]
+    assert dom_job["needs"] == ["static", "pyright", "sharding"]
     assert dom_job["if"] == "needs.static.outputs.run_tests == 'true'"
     strategy = cast(dict[str, object], dom_job["strategy"])
     assert strategy["fail-fast"] is False
@@ -1496,9 +1510,25 @@ def test_a_browser_shard_reports_its_whole_manifest_and_keeps_other_timings(tmp_
         aggregate()
 
 
+def test_early_contracts_run_before_the_shard_plans() -> None:
+    steps = _ci_steps("static")
+    check = _named_step("static", "Check route policies and client failure messages")
+    assert "if" not in check
+    assert not check.get("continue-on-error")
+    assert str(check["run"]).split() == [
+        "uv", "run", "--locked", "python", "-m", "pytest", "-q", "-p", "no:cacheprovider",
+        "tests/suites/integration/test_route_policy.py::test_manifest_matches_every_fastapi_operation",
+        "tests/suites/meta/test_client_failure_registry.py",
+    ]
+    assert steps.index(check) < next(i for i, step in enumerate(steps) if step.get("id") == "changes")
+    plans = [i for i, step in enumerate(steps) if "ci_shard_tests.py plan-all" in str(step.get("run", ""))]
+    assert len(plans) == 2
+    assert steps.index(check) < min(plans)
+
+
 def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() -> None:
     jobs = cast(dict[str, dict[str, object]], _ci_workflow()["jobs"])
-    assert {"static", "test", "dom", "quality"} <= set(jobs)
+    assert {"static", "pyright", "sharding", "test", "dom", "quality"} <= set(jobs)
 
     # All third-party actions must be pinned to 40-hex commit SHAs.
     sha_pin = re.compile(r"^[^@]+@[0-9a-f]{40}$")
@@ -1508,7 +1538,19 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
                 uses = str(step["uses"])
                 assert sha_pin.fullmatch(uses), f"unpinned action in {job_name}: {uses}"
 
-    # Static job must run this regression suite, detect changes, and plan all 8 shards once.
+    for job in ("static", "pyright", "sharding"):
+        assert "needs" not in jobs[job]
+        assert "if" not in jobs[job]
+        assert "continue-on-error" not in jobs[job]
+    for job, command in (
+        ("pyright", "uv run --locked pyright --warnings"),
+        ("sharding", "uv run --locked python -m pytest tests/suites/meta/test_ci_sharding.py -p no:cacheprovider -q"),
+    ):
+        check = next(step for step in _ci_steps(job) if step.get("run") == command)
+        assert "if" not in check
+        assert "continue-on-error" not in check
+
+    # Only preparation detects changes and publishes the shard plans.
     static_job = jobs["static"]
     static_outputs = cast(dict[str, object], static_job["outputs"])
     assert static_outputs["run_tests"] == "${{ steps.changes.outputs.run_tests }}"
@@ -1518,10 +1560,6 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
         if str(step.get("uses", "")).startswith("actions/checkout@")
     )
     assert cast(dict[str, object], static_checkout["with"]).get("fetch-depth") == 0
-    assert any(
-        "tests/suites/meta/test_ci_sharding.py" in str(step.get("run", ""))
-        for step in static_steps
-    )
     changes_step = next(
         step for step in static_steps
         if step.get("id") == "changes"
@@ -1533,7 +1571,7 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
         and "tests/suites/unit" in str(step["run"])
     )
     assert plan_all_step.get("if") == "steps.changes.outputs.run_tests == 'true'"
-    assert "--shards 8" in str(plan_all_step["run"])
+    assert "--shards 10 " in str(plan_all_step["run"])
     assert "--timings" in str(plan_all_step["run"])
     assert any(
         str(step.get("uses", "")).startswith("actions/cache/restore@")
@@ -1548,13 +1586,13 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
     )
 
     test_job = jobs["test"]
-    assert test_job.get("needs") in (["static"], "static")
+    assert test_job["needs"] == ["static", "pyright", "sharding"]
     assert test_job.get("if") == "needs.static.outputs.run_tests == 'true'"
     assert test_job.get("timeout-minutes") == 60
     strategy = cast(dict[str, object], test_job["strategy"])
     assert strategy["fail-fast"] is False
     matrix = cast(dict[str, object], strategy["matrix"])
-    assert matrix["shard"] == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert matrix["shard"] == list(range(1, 11))
     test_steps = cast(list[dict[str, object]], test_job["steps"])
     assert not any(
         "/usr/share/dotnet" in str(step.get("run", ""))
@@ -1586,50 +1624,59 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
     assert f"--ci-shard-file={expected_manifest}" in run_script
     assert "tests/suites/unit tests/suites/integration" not in run_script
 
-    upload_step = next(
-        step for step in test_steps
-        if str(step.get("uses", "")).startswith("actions/upload-artifact@")
-    )
-    assert upload_step.get("if") == "always()"
-    assert cast(dict[str, object], upload_step["with"])["include-hidden-files"] is True
+    for job in ("test", "dom"):
+        upload = next(
+            step for step in _ci_steps(job)
+            if str(step.get("uses", "")).startswith("actions/upload-artifact@")
+        )
+        assert upload.get("if") == "always()"
+        options = cast(dict[str, object], upload["with"])
+        assert options["overwrite"] is True
+        if job == "test":
+            assert options["include-hidden-files"] is True
 
     quality_job = jobs["quality"]
-    assert quality_job["name"] == "Lint, types, and tests"
-    assert set(cast(list[str], quality_job["needs"])) == {"static", "test", "dom"}
+    assert quality_job["name"] == (
+        "${{ github.event_name == 'pull_request' && github.event.pull_request.draft "
+        "&& 'Draft checks (no test shards)' || 'Lint, types, and tests' }}"
+    )
+    assert set(cast(list[str], quality_job["needs"])) == {"static", "pyright", "sharding", "test", "dom"}
     # Never let a failed upstream job skip the required combined check.
     assert quality_job.get("if") == "always()"
+    assert "continue-on-error" not in quality_job
     quality_steps = cast(list[dict[str, object]], quality_job["steps"])
     first_step = quality_steps[0]
+    assert "if" not in first_step
+    assert "continue-on-error" not in first_step
     first_env = cast(dict[str, object], first_step["env"])
     assert first_env["STATIC_RESULT"] == "${{ needs.static.result }}"
+    assert first_env["PYRIGHT_RESULT"] == "${{ needs.pyright.result }}"
+    assert first_env["SHARDING_RESULT"] == "${{ needs.sharding.result }}"
     assert first_env["TEST_RESULT"] == "${{ needs.test.result }}"
     assert first_env["DOM_RESULT"] == "${{ needs.dom.result }}"
     assert first_env["RUN_TESTS"] == "${{ needs.static.outputs.run_tests }}"
 
-    # Execute the actual gate shell script across every (static, test, dom, run_tests) combination.
     gate_script = str(first_step["run"])
     statuses = ("success", "failure", "cancelled", "skipped")
-    for static_res, test_res, dom_res, run_tests in itertools.product(
-        statuses, statuses, statuses, ("true", "false", ""),
-    ):
-        proc = subprocess.run(
-            ["bash", "-euo", "pipefail", "-c", gate_script],
-            env={
-                **os.environ,
-                "STATIC_RESULT": static_res,
-                "TEST_RESULT": test_res,
-                "DOM_RESULT": dom_res,
-                "RUN_TESTS": run_tests,
-            },
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+    cases = list(itertools.product(statuses, statuses, statuses, statuses, statuses, ("true", "false", "")))
+    # Keep each real gate invocation isolated without starting 3,072 Bash interpreters.
+    proc = subprocess.run(
+        ["bash", "-uo", "pipefail", "-c", (
+            "while IFS='|' read -r STATIC_RESULT PYRIGHT_RESULT SHARDING_RESULT TEST_RESULT DOM_RESULT RUN_TESTS; do\n"
+            f"  (set -e\n{gate_script}\n  ) >&2\n"
+            '  echo "$?"\n'
+            "done"
+        )],
+        input="".join("|".join(case) + "\n" for case in cases),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    for case, rc in zip(cases, proc.stdout.splitlines(), strict=True):
+        static, pyright, sharding, test, dom, run_tests = case
         required = {"true": "success", "false": "skipped"}.get(run_tests)
-        allowed = static_res == "success" and test_res == dom_res == required
-        assert (proc.returncode == 0) is allowed, (
-            static_res, test_res, dom_res, run_tests, proc.stdout, proc.stderr,
-        )
+        allowed = static == pyright == sharding == "success" and test == dom == required
+        assert (rc == "0") is allowed, (case, rc)
 
     for step in quality_steps[1:]:
         assert step.get("if") == "needs.static.outputs.run_tests == 'true'", (
@@ -1665,10 +1712,12 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
         step for step in quality_steps
         if "ci_shard_tests.py aggregate" in str(step.get("run", ""))
     )
+    assert "continue-on-error" not in aggregate_step
     agg_script = str(aggregate_step["run"])
-    assert "--shards 8" in agg_script
+    assert "--shards 10 " in agg_script
     assert "--expected-plan .local/ci-plan/expected-nodeids.json" in agg_script
     assert "--require-coverage-core sysmon" in agg_script
+    assert "--no-coverage" not in agg_script
     assert "--write-timings .local/ci-timings/node-timings.json" in agg_script
     assert "--cov-min" not in agg_script
     assert any(
@@ -1702,7 +1751,7 @@ def test_draft_pull_requests_skip_test_shards_until_marked_ready(tmp_path: Path)
     workflow = cast(dict[object, object], yaml.safe_load(workflow_text))
     # PyYAML reads the bare `on` key as the boolean True.
     triggers = cast(dict[str, dict[str, object]], workflow[True])
-    assert {"opened", "synchronize", "reopened", "ready_for_review"} <= set(
+    assert {"opened", "synchronize", "reopened", "converted_to_draft", "ready_for_review"} <= set(
         cast(list[str], triggers["pull_request"]["types"]),
     )
     assert triggers["push"] == {"branches": ["main"]}
@@ -1851,7 +1900,7 @@ def test_every_apt_step_of_the_test_jobs_fails_over_and_cannot_hang_the_job() ->
         ("quality", "Install native collection libraries"): (5, 90),
     }
     attempts = 1 + len(ci_apt.FALLBACK_MIRRORS)
-    for job in ("static", "test", "dom", "quality"):
+    for job in ("static", "pyright", "sharding", "test", "dom", "quality"):
         for step in _ci_steps(job):
             if "apt-get" in str(step.get("run", "")):
                 assert (job, str(step["name"])) in expected, (job, step["name"])
@@ -1963,7 +2012,7 @@ def test_a_browser_shard_restores_the_browsers_and_cannot_hang_installing_them()
 
 def test_the_dom_job_keeps_the_host_runner_the_audio_priority_and_the_models() -> None:
     jobs = cast(dict[str, dict[str, object]], _ci_workflow()["jobs"])
-    for job in ("static", "test", "dom", "quality"):
+    for job in ("static", "pyright", "sharding", "test", "dom", "quality"):
         assert jobs[job]["runs-on"] == "ubuntu-24.04"
     assert "container" not in jobs["dom"]
     run = str(_named_step("dom", "Run browser shard ${{ matrix.shard }}/9")["run"])

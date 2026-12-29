@@ -108,7 +108,7 @@ _WARM_FIELDS = ("models", "workers", "voice", "inference")
 
 #: The image's own `CMD` (`Dockerfile`): the PID-1 supervisor, which starts the
 #: server with its shipped default command.
-_SUPERVISOR_COMMAND = ("uv", "run", "--frozen", "python", "scripts/watchdog.py")
+_SUPERVISOR_COMMAND = ("/app/.venv/bin/python", "scripts/watchdog.py")
 
 #: The marked-process inspector, run by the container's interpreter from this
 #: checkout's bytes staged under the scratch root, not from whichever tree the

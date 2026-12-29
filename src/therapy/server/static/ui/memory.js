@@ -18,6 +18,7 @@
 
   I18n.extend({
     en: {
+      outreachLoading: "Loading…", outreachLoadFailed: "Couldn’t load",
       observationCount_one: "{count} observation", observationCount_other: "{count} observations",
       connectionCount_one: "{count} connection", connectionCount_other: "{count} connections",
       confirmedCount_one: "{count} confirmed", confirmedCount_other: "{count} confirmed",
@@ -47,7 +48,7 @@
       translatingMemories: "Translating…", translatedMemories: "AI translation · Check the original before saving.",
       protectedMemories: "Protected items stay in their original language.",
       translationFailed: "Couldn’t translate. The originals are still here.",
-      checkInWaiting: "Just checking in to see how you are.",
+      checkInWaiting: "Just checking in — how are you doing today?",
       checkInWaitingAbout: "Just checking in to see how you are. Want to talk about {topic}?",
       greetingWaiting: "One observation is waiting for your take: {statement}",
       digestWaiting: "Your written digest is ready, further down this page.",
@@ -77,6 +78,7 @@
       mutedThemesHeading: "Muted reflection topics",
     },
     pt: {
+      outreachLoading: "Carregando…", outreachLoadFailed: "Não foi possível carregar",
       observationCount_one: "{count} observação", observationCount_other: "{count} observações",
       connectionCount_one: "{count} conexão", connectionCount_other: "{count} conexões",
       confirmedCount_one: "{count} confirmação", confirmedCount_other: "{count} confirmações",
@@ -106,7 +108,7 @@
       translatingMemories: "Traduzindo…", translatedMemories: "Tradução por IA · Confira o original antes de salvar.",
       protectedMemories: "Os itens protegidos ficam no idioma original.",
       translationFailed: "Não foi possível traduzir. Os originais continuam aqui.",
-      checkInWaiting: "Passando para saber como você está.",
+      checkInWaiting: "Passei para saber de você. Como você está hoje?",
       checkInWaitingAbout: "Passando para saber como você está. Quer falar sobre {topic}?",
       greetingWaiting: "Uma observação espera a sua opinião: {statement}",
       digestWaiting: "Seu resumo escrito está pronto, mais abaixo nesta página.",
@@ -136,6 +138,7 @@
       mutedThemesHeading: "Temas silenciados",
     },
     es: {
+      outreachLoading: "Cargando…", outreachLoadFailed: "No se pudo cargar",
       observationCount_one: "{count} observación", observationCount_other: "{count} observaciones",
       connectionCount_one: "{count} conexión", connectionCount_other: "{count} conexiones",
       confirmedCount_one: "{count} confirmación", confirmedCount_other: "{count} confirmaciones",
@@ -165,7 +168,7 @@
       translatingMemories: "Traduciendo…", translatedMemories: "Traducción por IA · Comprueba el original antes de guardar.",
       protectedMemories: "Los elementos protegidos se muestran en el idioma original.",
       translationFailed: "No se pudo traducir. Aún puedes ver los originales.",
-      checkInWaiting: "Paso a ver cómo estás.",
+      checkInWaiting: "Paso a saludarte. ¿Cómo estás hoy?",
       checkInWaitingAbout: "Paso a ver cómo estás. ¿Quieres hablar sobre {topic}?",
       greetingWaiting: "Una observación espera tu opinión: {statement}",
       digestWaiting: "Tu resumen escrito está listo, más abajo en esta página.",
@@ -643,6 +646,7 @@
     const dwellTimers = new Map();
     const reported = new Set();
     let observer = null;
+    let pendingReceipt = null;
 
     function isVisibleAndUncovered() {
       return document.visibilityState === "visible"
@@ -668,6 +672,12 @@
         cancelAllDwells();
         return;
       }
+      if (pendingReceipt && onScreen.has(pendingReceipt.card.dataset.messageId)
+          && pendingReceipt.card.getClientRects().length) {
+        const { opened } = pendingReceipt;
+        pendingReceipt = null;
+        opened();
+      }
       for (const id of [...dwellTimers.keys()]) {
         if (!onScreen.has(id)) cancelDwell(id);
       }
@@ -690,20 +700,277 @@
     document.addEventListener("therapy:covered", cancelAllDwells);
     document.addEventListener("therapy:uncovered", syncSeenTimers);
 
-    function renderWaiting({ messages = [], devices = 0 }) {
+    function whenCardVisible(card, opened) {
+      pendingReceipt = { card, opened };
+      revealPendingCard();
+    }
+
+    function revealPendingCard() {
+      if (pendingReceipt && isVisibleAndUncovered() && pendingReceipt.card.getClientRects().length) {
+        pendingReceipt.card.scrollIntoView({ block: "nearest" });
+      }
+    }
+    document.addEventListener("therapy:memory-tab", revealPendingCard);
+    document.addEventListener("therapy:uncovered", revealPendingCard);
+    document.addEventListener("visibilitychange", revealPendingCard);
+
+
+    function choices(message) {
+      const anchored = message.about || message.context || message.rendered_text;
+      const options = [{ id: "talk", label: I18n.t(anchored ? "checkInTalk" : "checkInStart") }];
+      if (message.insight_id || message.disposition === "acted") return options;
+      if (message.id) {
+        options.push({ id: "snooze", label: I18n.t("reflectionNotNow") },
+          { id: "dismiss", label: I18n.t("checkInSkip") });
+      }
+      if (anchored) options.push({ id: "mute", label: I18n.t("checkInMute") });
+      return options;
+    }
+
+    async function act(message, action) {
+      const account = window.TherapyAccountGate?.accountId;
+      const headers = accountHeaders();
+      if (action === "talk") {
+        const path = message.insight_id
+          ? `/api/insights/${encodeURIComponent(message.insight_id)}/discuss`
+          : `/api/proactivity/jobs/${encodeURIComponent(message.job_id)}/discuss`;
+        const result = await api(path, {
+          method: "POST", headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify({ persona: window.Companion?.current?.() || "luna", language: I18n.locale() }),
+        });
+        if (account === window.TherapyAccountGate?.accountId) await reflectionHandlers.onDiscuss(result);
+        return;
+      }
+      if (action === "mute") {
+        await api("/api/proactivity/topics/suppress", {
+          method: "POST", headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify({ topic: message.about || message.context }),
+        });
+        if (account !== window.TherapyAccountGate?.accountId) return;
+      }
+      if (message.id) {
+        const path = action === "mute" ? "dismiss" : action;
+        try {
+          await api(`/api/proactivity/in-app/${encodeURIComponent(message.id)}/${path}`, { method: "POST", headers });
+        } catch (error) {
+          // A successful topic mute can itself withdraw this card.
+          if (action !== "mute" || error.status !== 404) throw error;
+        }
+      }
+      if (account !== window.TherapyAccountGate?.accountId) return;
+      if (action === "snooze") Toast.show({ message: I18n.t("checkInDeferred") });
+      await reflectionHandlers.onDone();
+    }
+
+    function actionButtons(message) {
+      const bar = document.createElement("div");
+      bar.className = "check-in-actions";
+      for (const { id, label } of choices(message)) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.dataset.action = id;
+        if (id === "talk") button.className = "primary";
+        button.textContent = label;
+        button.addEventListener("click", async () => {
+          for (const other of bar.children) other.disabled = true;
+          bar.setAttribute("aria-busy", "true");
+          button.textContent = label + "…";
+          try {
+            await act(message, id);
+          } catch (error) {
+            if (error.status === 404) {
+              bar.closest(".outreach-message").textContent = I18n.t("checkInUnavailable");
+              return;
+            }
+            button.textContent = I18n.t("tryAgainNow");
+            for (const other of bar.children) other.disabled = false;
+          } finally {
+            bar.removeAttribute("aria-busy");
+          }
+        });
+        bar.append(button);
+      }
+      return bar;
+    }
+
+    async function previewCheckIn(message, title, onTalk) {
+      const account = window.TherapyAccountGate?.accountId;
+      let retry = null;
+      while (account === window.TherapyAccountGate?.accountId) {
+        const options = choices(message);
+        const failed = options.find(option => option.id === retry);
+        if (failed) failed.label += " — " + I18n.t("tryAgainNow");
+        previewing = true;
+        const choice = await Sheet.open({
+          title, subtitle: message.rendered_text || waitingText(message),
+          options, cancelLabel: I18n.t("close"),
+        }, { focusId: retry });
+        previewing = false;
+        if (!choice || account !== window.TherapyAccountGate?.accountId) return;
+        try {
+          if (choice === "talk" && onTalk) await onTalk();
+          else await act(message, choice);
+          return true;
+        } catch (error) {
+          if (account !== window.TherapyAccountGate?.accountId) return;
+          if (error.status === 404) {
+            Toast.show({ message: I18n.t("checkInUnavailable") });
+            return;
+          }
+          if (held.size && !await waitForRelease()) return;
+          if (!isVisibleAndUncovered() || previewBusy()) throw error;
+          retry = choice;
+        }
+      }
+    }
+
+    const previewBusy = () => Sheet.isOpen() || document.querySelector("dialog:modal");
+    let previewing = false;
+    const held = new Set();
+    let deferred = null;
+    const mic = document.getElementById("mic");
+    window.addEventListener("pointerdown", event => {
+      if (event.isPrimary && event.button === 0 && event.target instanceof Node && mic?.contains(event.target)) {
+        held.add(event.pointerId);
+      }
+    }, true);
+    mic.addEventListener("keydown", event => {
+      if (event.key === " " || event.key === "Enter") held.add(event.key);
+    });
+    function waitForRelease() {
+      return new Promise(resolve => {
+        deferred?.(false);
+        deferred = resolve;
+      });
+    }
+    function release(event) {
+      if (event.type === "blur") {
+        held.delete(" ");
+        held.delete("Enter");
+      } else held.delete(event.key ?? event.pointerId);
+      if (held.size) return;
+      deferred?.(true);
+      deferred = null;
+    }
+    for (const type of ["pointerup", "pointercancel"]) window.addEventListener(type, release, true);
+    for (const type of ["keyup", "lostpointercapture", "blur"]) {
+      mic.addEventListener(type, release);
+    }
+
+    async function exactMessage(jobId) {
+      const message = await api(`/api/proactivity/jobs/${encodeURIComponent(jobId)}/message`, {
+        headers: accountHeaders(),
+      });
+      return message.job_id === jobId ? message : null;
+    }
+
+    async function previewDuringCall(jobId, title, current, ready) {
+      const later = () => {
+        Toast.show({ message: I18n.t("checkInInReflections") });
+        ready(false);
+      };
+      if (previewBusy()) return later();
+      const account = window.TherapyAccountGate?.accountId;
+      let shown = false;
+      try {
+        const message = await exactMessage(jobId);
+        if (!current()) return;
+        if (held.size && !await waitForRelease()) return;
+        if (!current()) return;
+        if (previewBusy() || !message) return later();
+        const result = previewCheckIn(message, title);
+        shown = Sheet.isOpen();
+        if (shown) ready(true);
+        return await result;
+      } catch (error) {
+        if (account !== window.TherapyAccountGate?.accountId || (!shown && !current())) return;
+        if (error.status === 404) {
+          Toast.show({ message: I18n.t("checkInUnavailable") });
+          ready(false);
+        } else later();
+      }
+    }
+
+    function clearWaiting() {
+      pendingReceipt = null;
       observer?.disconnect();
       cancelAllDwells();
+      observer = null;
       onScreen.clear();
-      observer = new IntersectionObserver((entries) => {
+    }
+    document.addEventListener("therapy:account-changed", () => {
+      clearWaiting();
+      if (previewing) Sheet.close();
+      reported.clear();
+    });
+
+    function loadWaiting(jobId, current, opened) {
+      let shown = false;
+      let reportedOpen = false;
+      let withdrawn = false;
+      let inbox;
+      function paint(outreach) {
+        if (!current()) return;
+        if (withdrawn) outreach.messages = (outreach.messages || []).filter(message => message.job_id !== jobId);
+        const card = renderWaiting(outreach, jobId);
+        if (card && !reportedOpen) {
+          shown = true;
+          whenCardVisible(card, () => {
+            reportedOpen = true;
+            opened(jobId);
+          });
+        }
+      }
+      const exact = jobId && exactMessage(jobId).then(message => {
+        if (message && !shown) paint({ messages: [message] });
+        return { message };
+      }, error => {
+        if (error.status === 404) {
+          withdrawn = true;
+          paint(inbox || { messages: [] });
+        }
+        return { error };
+      });
+      return loadSection(["in-app-outreach"], "/api/proactivity/in-app?consume=false", async outreach => {
+        inbox = outreach;
+        if (exact && !outreach.messages?.some(message => message.job_id === jobId)) {
+          const { message, error } = await exact;
+          if (error && error.status !== 404) throw error;
+          if (message) outreach.messages = [message, ...(outreach.messages || [])];
+        }
+        paint(outreach);
+      }, current, () => loadWaiting(jobId, current, opened));
+    }
+
+    function renderWaiting({ messages = [], devices = 0 }, jobId) {
+      const selected = jobId && messages.find(message => message.job_id === jobId);
+      if (selected) messages = [selected, ...messages.filter(message => message !== selected)];
+      const insights = document.getElementById("pending-insights").parentElement;
+      if (jobId) insights.before(root);
+      else insights.after(root);
+      const previous = root.querySelector(".check-in-hero");
+      clearWaiting();
+      let target = null;
+      observer = new IntersectionObserver((entries, source) => {
+        if (source !== observer) return;
         for (const entry of entries) {
           onScreen[entry.isIntersecting ? "add" : "delete"](entry.target.dataset.messageId);
         }
         syncSeenTimers();
       }, { threshold: 0.5 });
       root.replaceChildren(...messages.map((message) => {
+        if (message === selected && previous?.dataset.messageId === message.id) {
+          target = previous;
+          observer.observe(previous);
+          return previous;
+        }
         const card = document.createElement("div");
         card.className = "outreach-message";
         card.dataset.messageId = message.id;
+        if (jobId && message.job_id === jobId) {
+          target = card;
+          card.classList.add("check-in-hero");
+        }
         const text = document.createElement("p");
         text.className = "reflection-text";
         text.textContent = message.rendered_text || waitingText(message);
@@ -717,6 +984,7 @@
             quotes: message.quotes || [],
           }, { api, ...reflectionHandlers }));
         }
+        if (message.channel === "check_in" && !message.insight_id) card.append(actionButtons(message));
         if (!message.notified && message.channel !== "greeting") {
           const note = document.createElement("p");
           note.className = "outreach-note";
@@ -726,8 +994,47 @@
         observer.observe(card);
         return card;
       }));
+      if (jobId && !target) {
+        const unavailable = document.createElement("p");
+        unavailable.className = "check-in-unavailable";
+        unavailable.textContent = I18n.t("checkInUnavailable");
+        root.prepend(unavailable);
+      }
+      return target;
     }
-    return { renderWaiting };
+
+    // What sits inside the folded notification settings and has to be seen opens the fold.
+    function showSettings(inside) {
+      const fold = inside?.closest(".notification-settings")?.querySelector(".settings-toggle");
+      if (fold?.getAttribute("aria-expanded") === "false") fold.click();
+    }
+
+    async function loadSection(ids, path, paint, current, reload) {
+      if (!current()) return false;
+      const roots = ids.map(id => document.getElementById(id));
+      if (roots.includes(root)) clearWaiting();
+      for (const container of roots) container.textContent = I18n.t("outreachLoading");
+      try {
+        const data = await api(path, { headers: accountHeaders() });
+        if (!current()) return false;
+        await paint(data);
+        return true;
+      } catch {
+        if (!current()) return false;
+        for (const container of roots) {
+          const retry = document.createElement("button");
+          retry.type = "button";
+          retry.textContent = I18n.t("tryAgainNow");
+          if (container.querySelector(".check-in-hero")) continue;
+          retry.addEventListener("click", reload || (() => loadSection(ids, path, paint, current)));
+          if (!container.querySelector(".check-in-unavailable")) container.replaceChildren();
+          container.append(I18n.t("outreachLoadFailed") + " — ", retry);
+          showSettings(container);
+        }
+        return false;
+      }
+    }
+    return { loadWaiting, loadSection, previewCheckIn, previewDuringCall };
   }
 
   function bindPushSettings(api) {
@@ -764,7 +1071,6 @@
     let pendingTest = false;
     let postTestTimer = null;
     let deferredVerifyListener = null;
-    let deferredRevealListener = null;
     let syncInFlight = null;
     let renderInFlight = null;
     let lastDiagnosticOutcome = null;
@@ -781,19 +1087,11 @@
       }
     }
 
-    function clearDeferredReveal() {
-      if (deferredRevealListener) {
-        document.removeEventListener("therapy:uncovered", deferredRevealListener);
-        deferredRevealListener = null;
-      }
-    }
-
     function resetTestState({ clearStatus = true } = {}) {
       ++testToken;
       testing = false;
       pendingTest = false;
       clearPostTestTimer();
-      clearDeferredReveal();
       remove.disabled = removing;
       if (testButton) {
         testButton.disabled = state !== "on" || removing;
@@ -802,26 +1100,12 @@
       if (clearStatus) setTestStatus("");
     }
 
-    function revealCheckIns() {
-      const workspace = document.getElementById("model-workspace");
-      const panelEl = document.querySelector('[data-memory-panel="outreach"]');
-      const visible = Boolean(workspace && !workspace.hidden && panelEl && !panelEl.hidden);
-      if (visible) return;
-      clearDeferredReveal();
-      const open = () => {
-        deferredRevealListener = null;
-        if (location.hash === "#check-ins") {
-          window.dispatchEvent(new HashChangeEvent("hashchange"));
-        } else {
-          location.hash = "#check-ins";
-        }
-      };
-      if (document.documentElement.classList.contains("therapy-covered")) {
-        deferredRevealListener = open;
-        document.addEventListener("therapy:uncovered", open, { once: true });
-      } else {
-        open();
-      }
+    function confirmPushTest() {
+      resetTestState();
+      setTestStatus("pushTestConfirmed", "ok");
+      // The result is said inside the notification settings, folded in the Reflections tab.
+      const fold = panel.closest(".notification-settings")?.querySelector(".settings-toggle");
+      if (fold?.getAttribute("aria-expanded") === "false") fold.click();
     }
 
     function setTestStatus(key, tone = "") {
@@ -950,13 +1234,15 @@
       }
     }
 
-    async function renderPushState({ allowAutoHeal = true } = {}) {
+    async function renderPushState({ allowAutoHeal = true, isCurrent = () => true } = {}) {
       if (saving) return;
       if (syncInFlight) {
         try { await syncInFlight; } catch { /* handled inside sync */ }
         if (saving) return;
       }
+      if (!isCurrent()) return;
       const current = ++revision;
+      const active = () => revision === current && isCurrent();
       prepared = null;
       const problem = browserProblem();
       if (problem) {
@@ -974,11 +1260,12 @@
           ]);
           const applicationServerKey = urlBase64ToUint8Array(key.public_key);
           if (applicationServerKey.length !== 65 || applicationServerKey[0] !== 4) throw new Error();
-          if (revision !== current) return;
+          if (!active()) return;
           async function prepare(worker) {
             try {
               if (!worker) worker = await window.AppUpdate.ensureRegistration();
               const subscription = await worker.pushManager.getSubscription();
+              if (!active()) return;
               // One left by another account, or from before all data was deleted,
               // only works with the key it was made for.
               const madeFor = subscription?.options?.applicationServerKey;
@@ -986,17 +1273,17 @@
               // The server may have lost this device, and "On" promises it has not.
               if (subscription && !foreign) {
                 await register(subscription);
-                if (revision !== current) return;
+                if (!active()) return;
                 setPushWanted(true);
                 lastDiagnosticOutcome = null;
                 prepared = { registration: worker, applicationServerKey, foreign: null };
                 paint(browserProblem() || "on");
                 return;
               }
-              if (revision !== current) return;
+              if (!active()) return;
               if (allowAutoHeal && Notification.permission === "granted" && pushWantedState() === "1") {
                 const healed = await autoHeal(worker, applicationServerKey, foreign ? subscription : null, current);
-                if (healed.status === "stale" || revision !== current) return;
+                if (healed.status === "stale" || !active()) return;
                 if (healed.status === "healed") {
                   prepared = { registration: worker, applicationServerKey, foreign: null };
                   paint(browserProblem() || "on");
@@ -1010,7 +1297,7 @@
               prepared = { registration: worker, applicationServerKey, foreign: foreign && subscription };
               paint(browserProblem() || "off");
             } catch {
-              if (revision === current) paint(browserProblem() || "device");
+              if (active()) paint(browserProblem() || "device");
             }
           }
           if (registration?.pushManager && registration.active?.state === "activated") {
@@ -1021,7 +1308,7 @@
             void prepare();
           }
         } catch {
-          if (revision === current) paint(browserProblem() || "server");
+          if (active()) paint(browserProblem() || "server");
         }
       })();
       renderInFlight = run;
@@ -1194,7 +1481,6 @@
       if (testing || saving || removing || state !== "on") return;
       const currentTest = ++testToken;
       clearPostTestTimer();
-      clearDeferredReveal();
       pendingTest = false;
       testing = true;
       testButton.disabled = true;
@@ -1259,13 +1545,7 @@
       if (state === "device") void renderPushState();
     });
     navigator.serviceWorker?.addEventListener("message", (event) => {
-      if (event.data?.type === "push_test_confirmed") {
-        event.ports?.[0]?.postMessage(true);
-        pendingTest = false;
-        clearPostTestTimer();
-        setTestStatus("pushTestConfirmed", "ok");
-        revealCheckIns();
-      } else if (event.data?.type === "push_test_received" && pendingTest) {
+      if (event.data?.type === "push_test_received" && pendingTest) {
         void verifyAfterTest(testToken);
       }
     });
@@ -1314,7 +1594,8 @@
     });
 
     return {
-      renderPushState, syncPushIfGranted, // Never asked means off: there is nothing to look up before saying so.
+      renderPushState, syncPushIfGranted, confirmPushTest,
+      // Never asked means off: there is nothing to look up before saying so.
       knownPushState: () => browserProblem()
         || (state === "unknown" && Notification.permission === "default" ? "off" : state),
       PUSH_STATE_KEYS,
@@ -1392,6 +1673,7 @@
     close.setAttribute("aria-label", I18n.t(close.dataset.i18nAria));
     if (value === "memories") translateVisit();
     if (options.focus !== false) selected.focus();
+    document.dispatchEvent(new Event("therapy:memory-tab"));
     return true;
   }
 

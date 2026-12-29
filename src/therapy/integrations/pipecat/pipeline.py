@@ -432,10 +432,13 @@ from therapy.perception.stt import (
 )
 from therapy.speech import espeak_copies
 from therapy.speech.chunking import (
+    HARD_CAP_CHARS,
+    MAX_CHUNK_CHARS,
     MIN_PARAGRAPH_CHARS,
     MIN_TAIL_CHARS,
     SINGLE_CHUNK_MAX_CHARS,
     chunk_elevenlabs_text,
+    tts_tail_coalesce_enabled,
 )
 from therapy.speech.providers import (
     ElevenLabsProvider,
@@ -554,6 +557,7 @@ type _VoiceCaptureMode = Literal["manual", "hands_free"]
 #: Response frame metadata: a reply voiced as it is written, its words entering the
 #: context once, at its end, as the canonical turn the stream committed.
 _STREAMED_REPLY: Final = "therapy.streamed_reply"
+_EXECUTION_ID: Final = "therapy.execution_id"
 #: End frame metadata: why a released stream ended short of the model's end.
 _STREAM_INTERRUPTED_REASON: Final = "therapy.stream_interrupted_reason"
 #: End frame metadata: the words a streamed reply committed, for the context.
@@ -2224,6 +2228,7 @@ class _ReplayAwareLLMUserAggregator(LLMUserAggregator):
         cast(_LLMUserAggregatorInitializer, initializer)(self, context, params=params)
         self._input_provenance: _HeldTurnProvenance = "live"
         self._named_fragments: dict[_RecordingIdentity, None] = {}
+        self._stop_turn_ids: tuple[str, ...] = ()
         self._aggregation_draft: ContextVar[tuple[_RecordingIdentity, ...] | None] = (
             ContextVar("voice_aggregation_draft", default=None)
         )
@@ -2258,6 +2263,8 @@ class _ReplayAwareLLMUserAggregator(LLMUserAggregator):
         # Pipecat just appended the aggregate, synchronously before calling
         # push_context_frame. Consume that exact slot before any downstream await.
         self._aggregation_draft.set(None)
+        # Pipecat resets the fragments before it broadcasts the turn stop.
+        self._stop_turn_ids = tuple(turn for turn, _claim in recordings)
         self._context.get_messages().pop()
         if recordings:
             return _NamedVoiceContextFrame(self._context, recordings)
@@ -2292,8 +2299,10 @@ class _ReplayAwareLLMUserAggregator(LLMUserAggregator):
         if self._input_provenance == "scheduler":
             if frame_cls is UserStartedSpeakingFrame:
                 boundary_cls = _SchedulerReplayTurnStartedFrame
+                self._stop_turn_ids = ()
             elif frame_cls is UserStoppedSpeakingFrame:
                 boundary_cls = _SchedulerReplayTurnStoppedFrame
+                kwargs["client_turn_ids"] = self._stop_turn_ids
         broadcaster: object = vars(FrameProcessor).get("broadcast_frame")
         if not callable(broadcaster):
             raise TypeError("Pipecat frame broadcaster is not callable")
@@ -2734,6 +2743,7 @@ class TurnHoldLease:
 
 #: The owner's hold on the floor lapses this long after the page last said they speak.
 USER_FLOOR_TTL_S: Final = 5.0
+_MAX_MANUAL_TURN_S: Final = 600
 #: Once they finish, how long their recording has to reach the store before a reply
 #: held for it goes ahead alone.
 USER_FLOOR_HANDOFF_S: Final = 2.5
@@ -2748,7 +2758,7 @@ type UserFloorRelease = Literal["endpoint", "cancelled", "lifecycle"]
 
 
 class UserFloorLease:
-    """The owner holding the floor in hands-free: a reply not yet recorded waits while
+    """The owner holding the floor: a reply not yet recorded waits while
     they speak, so that one reply answers all they said.
 
     A lease, never a latch (as `TurnHoldLease`): it lapses `ttl_s` after the page last
@@ -2761,6 +2771,7 @@ class UserFloorLease:
         *,
         ttl_s: float = USER_FLOOR_TTL_S,
         handoff_s: float = USER_FLOOR_HANDOFF_S,
+        execution: Callable[[], str | None] = lambda: None,
         now: Callable[[], float] = time.monotonic,
     ) -> None:
         self._ttl_s = ttl_s
@@ -2771,6 +2782,20 @@ class UserFloorLease:
         self._since = 0.0
         self._handoff: tuple[str, float] | None = None
         self._stored: str | None = None
+        self._execution = execution
+        self._manual_turn: str | None = None
+        self._manual_until = 0.0
+        self.manual_ended_at = 0.0
+
+    @property
+    def manual(self) -> bool:
+        return self._manual_turn is not None and self._manual_turn == self.turn_id
+
+    def _trace(self, event: str, turn_id: str, outcome: str) -> None:
+        emit_event(
+            f"voice.floor_{event}", component="voice", operation="floor", outcome=outcome,
+            turn_id=turn_id, execution_id=self._execution(),
+        )
 
     @property
     def turn_id(self) -> str | None:
@@ -2796,23 +2821,37 @@ class UserFloorLease:
         """How long the floor has been held without a break."""
         return self._now() - self._since if self.active else 0.0
 
-    def acquire(self, turn_id: str, seq: int) -> bool:
+    def acquire(self, turn_id: str, seq: int, *, manual: bool = False) -> bool:
         """Taken, or renewed, for this message of `turn_id`; False for one older than
         the message that holds it."""
         now = self._now()
         if self._key is not None and self._key[0] == turn_id and seq < self._key[1]:
             return False
+        if not manual:
+            self.manual_ended_at = 0.0
+        if manual and turn_id != self._manual_turn:
+            self._manual_turn = turn_id
+            self._manual_until = now + _MAX_MANUAL_TURN_S
+        if turn_id == self._manual_turn and now >= self._manual_until:
+            return False
         if not self.active:
             self._since = now
+        renewal = self.turn_id == turn_id
         self._key = (turn_id, seq)
         self._until = now + self._ttl_s
+        if turn_id == self._manual_turn:
+            self._until = min(self._until, self._manual_until)
         self._handoff = None
+        self._trace("refresh" if renewal else "acquire", turn_id, "accepted")
         return True
 
     def refresh(self, turn_id: str) -> None:
         """Its recording still arriving: renewed for the turn that holds the floor."""
         if self.active and self._key is not None and self._key[0] == turn_id:
             self._until = self._now() + self._ttl_s
+            if turn_id == self._manual_turn:
+                self._until = min(self._until, self._manual_until)
+            self._trace("refresh", turn_id, "received")
 
     def release(
         self, turn_id: str, seq: int | None, reason: UserFloorRelease
@@ -2822,6 +2861,9 @@ class UserFloorLease:
             return False
         if seq is not None and seq < self._key[1]:
             return False
+        if self.manual and reason == "endpoint":
+            self.manual_ended_at = self._now()
+        self._trace("release", turn_id, reason)
         self._key = None
         self._handoff = (
             (turn_id, self._now() + self._handoff_s)
@@ -2840,12 +2882,15 @@ class UserFloorLease:
     def lapsed(self) -> bool:
         """Whether the floor ran out unreleased since last asked: forgotten if so."""
         if self._key is not None and not self.active:
+            self._trace("lapse", self._key[0], "expired")
             self._key = None
             return True
         return False
 
     def let_go(self) -> None:
         """Nobody holds the floor any more (typed words, the owner gone, teardown)."""
+        if self._key is not None:
+            self._trace("release", self._key[0], "lifecycle")
         self._key = None
         self._handoff = None
 
@@ -5452,7 +5497,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         self._first_audio_reported = False
         self._execution_queue: deque[_SynthesisExecutionFrame] = deque()
         self._execution_contexts: dict[str, str] = {}
-        self._context_executions: dict[str, str] = {}
+        self._context_executions: dict[str, _SynthesisExecutionFrame] = {}
         self._context_consumers: dict[str, asyncio.Task[bool]] = {}
         self._context_native_work: dict[str, _ContextNativeWork] = {}
         #: Synthesis requests delegated to the inference service, per context,
@@ -5469,9 +5514,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         self._phase_pushes: set[asyncio.Task[None]] = set()
         #: Per context, the audio its delegated requests delivered (D2 runway).
         self._context_runways: dict[str, _ContextRunway] = {}
-        #: The reply turn each execution speaks, and since when each reply's
-        #: words show on screen (D2 tier 0).
-        self._execution_turns: dict[str, int] = {}
+        #: Since when each reply's words show on screen (D2 tier 0).
         self._words_shown_at: OrderedDict[int, float] = OrderedDict()
         #: Contexts whose first provider audio was reported (`tts_headers`).
         self._timed_contexts: set[str] = set()
@@ -5688,6 +5731,9 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
     ) -> None:
         if context_id and self._speech_context_is_aborted(context_id) and not self.audio_context_available(context_id):
             return
+        if context_id and isinstance(frame, TTSAudioRawFrame) and frame.audio:
+            if execution := self._context_executions.get(context_id):
+                execution.note_first_bytes()
         await super().append_to_audio_context(context_id, cast(Frame | None, frame))
 
     def _active_speech_context_ids(self) -> set[str]:
@@ -5734,9 +5780,17 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         self._execution_queue = kept
         return dropped_ids
 
+    def stop_paced_speech(self) -> None:
+        """Wake synthesis now. Pipecat flushes the serialized audio at the interruption."""
+        for context_id in self._context_executions:
+            if abort := self._speech_aborts.get(context_id):
+                abort.set()
+
     def _abort_active_speech_contexts(self, interruption: Frame | None = None) -> None:
         self._interruption_epoch += 1
         self._advance_canonical_epoch(interruption)
+        for execution in (*self._execution_queue, *self._context_executions.values()):
+            execution.trace("tts_cancel")
         for ctx_id in self._active_speech_context_ids():
             self._interrupted_contexts.add(ctx_id)
             self._speech_cutoffs.add(ctx_id)
@@ -6185,7 +6239,6 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
             self._cancelled_contexts.clear()
             self._abandoned_contexts.clear()
             self._context_runways.clear()
-            self._execution_turns.clear()
             self._context_speeds.clear()
             self._context_previous_text.clear()
             self._speech_cutoffs.clear()
@@ -6384,10 +6437,8 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
 
     def _shown_at(self, context_id: str) -> float | None:
         """Since when the words of the reply this context speaks show, if they do."""
-        execution_id = self._context_executions.get(context_id)
-        turn_id = (
-            None if execution_id is None else self._execution_turns.get(execution_id)
-        )
+        execution = self._context_executions.get(context_id)
+        turn_id = execution.turn_id if execution is not None else None
         return None if turn_id is None else self._words_shown_at.get(turn_id)
 
     def _due_in_ms(self, context_id: str) -> float:
@@ -6791,6 +6842,28 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                                         raise SpeechProviderError(speech.name, "empty_audio")
                                     if chunk_spoke:
                                         self._context_previous_text[context_id] = chunk_text
+                                        if (
+                                            chunk_idx == len(el_chunks) - 1
+                                            and tts_tail_coalesce_enabled()
+                                        ):
+                                            now_mono = time.monotonic()
+                                            remaining_s = runway.remaining_ms(now_mono) / 1000.0
+                                            lead_s = max(0.0, self._elevenlabs_pacing_lead_s)
+                                            execution = self._context_executions.get(
+                                                context_id
+                                            )
+                                            await self.push_frame(
+                                                _ElevenLabsRunwayHintFrame(
+                                                    execution_id=(
+                                                        None
+                                                        if execution is None
+                                                        else execution.execution_id
+                                                    ),
+                                                    flush_at=now_mono
+                                                    + max(0.0, remaining_s - lead_s),
+                                                ),
+                                                FrameDirection.UPSTREAM,
+                                            )
                             except _SpeechAborted:
                                 return
                         else:
@@ -7085,10 +7158,8 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         if (not _is_standalone_tts(context_id)
                 and context_id not in self._context_executions and self._execution_queue):
             execution = self._execution_queue.popleft()
-            self._context_executions[context_id] = execution.execution_id
+            self._context_executions[context_id] = execution
             self._execution_contexts[execution.execution_id] = context_id
-            if execution.turn_id is not None:
-                self._execution_turns[execution.execution_id] = execution.turn_id
         consumer = asyncio.create_task(
             super().tts_process_generator(context_id, generator),
             name=f"therapy-tts-context-{context_id}",
@@ -7117,10 +7188,9 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
     async def on_audio_context_completed(self, context_id: str) -> None:
         """Forget execution ownership after Pipecat removes its audio context."""
         self._discard_context_ttfb_metrics(context_id)
-        execution_id = self._context_executions.pop(context_id, None)
-        if execution_id is not None:
-            self._execution_contexts.pop(execution_id, None)
-            self._execution_turns.pop(execution_id, None)
+        execution = self._context_executions.pop(context_id, None)
+        if execution is not None:
+            self._execution_contexts.pop(execution.execution_id, None)
         self._context_runways.pop(context_id, None)
         self._context_speeds.pop(context_id, None)
         self._speech_aborts.pop(context_id, None)
@@ -8064,6 +8134,10 @@ class _ReplyLedger:
             turn_id = self._delivery_turn_by_gen.get(generation)
             return turn_id is not None and turn_id in self._downstream
 
+    def pending_context_turns(self) -> tuple[int, ...]:
+        with self._lock:
+            return tuple(sorted(self._downstream.union(self._handing_on.values())))
+
     def has_pending_context_delivery(self) -> bool:
         """True while any committed reply is still handing on or travelling downstream to context."""
         with self._lock:
@@ -8777,11 +8851,13 @@ class FloorHoldPark:
 
     def __init__(
         self, *, now: Callable[[], float] = time.monotonic, capped: bool = True,
+        user_floor: UserFloorLease | None = None,
     ) -> None:
         self._now = now
         #: Whether a chain is cut at its caps: with everything already stored, the
         #: caller bounds the wait and cutting would only split the message.
         self._capped = capped
+        self._user_floor = user_floor
         self._snapshots: dict[int, _ReplyRequestFrame] = {}
         self._held: _HeldReply | None = None
         #: The owner went on speaking: a held reply's words are withdrawn.
@@ -8809,11 +8885,15 @@ class FloorHoldPark:
 
     def chain_expired(self) -> bool:
         """The chain has waited as long as one may: its reply goes ahead."""
-        return (
-            self._capped
-            and self._chain_started is not None
-            and self._now() - self._chain_started >= FLOOR_HOLD_CHAIN_CAP_S
-        )
+        if not self._capped or self._chain_started is None:
+            return False
+        started = self._chain_started
+        if self._user_floor is not None:
+            if self._user_floor.manual:
+                return False
+            # Give the released recording its normal upload and recognition window.
+            started = max(started, self._user_floor.manual_ended_at)
+        return self._now() - started >= FLOOR_HOLD_CHAIN_CAP_S
 
     def may_hold(self, generation: int) -> bool:
         """Whether `generation` may be held: the one held, or one more in the chain."""
@@ -8887,6 +8967,20 @@ class _SynthesisExecutionFrame(ControlFrame):
     language: str | None = None
     reply_to_voice_turn_ids: tuple[str, ...] = ()
     presentation_seq: int | None = None
+    first_bytes: bool = False
+
+    def trace(self, event: str) -> None:
+        ids = self.reply_to_voice_turn_ids
+        emit_event(
+            f"voice.{event}", component="voice", operation="tts", outcome="reached",
+            turn_id=ids[-1] if ids else self.client_turn_id, turn_ids=ids,
+            execution_id=self.execution_id, stored_turn_id=self.turn_id, session_id=self.session_id,
+        )
+
+    def note_first_bytes(self) -> None:
+        if not self.first_bytes:
+            self.first_bytes = True
+            self.trace("tts_first_bytes")
 
 
 @dataclass
@@ -11537,7 +11631,9 @@ class _ForegroundReplyFinalizer(FrameProcessor):
         """The held reply the request admitted last took over, if it took one."""
         return self._taken_from_the_floor
 
-    async def park_for_floor_hold(self) -> int | None:
+    async def park_for_floor_hold(
+        self, withdraw_unheard: Callable[[int], bool] | None = None,
+    ) -> int | None:
         """The owner goes on speaking before this reply is recorded: stop it short of
         its record and hold what it owes, its claims kept, for the request that answers
         all they said. Its generation, or None when no reply here may be held."""
@@ -11550,10 +11646,12 @@ class _ForegroundReplyFinalizer(FrameProcessor):
             if (
                 not self._active
                 or generation is None
-                or self._released(generation)
                 or not self._may_hold(generation)
                 or not floor.may_hold(generation)
             ):
+                return None
+            released = self._released(generation)
+            if released and (withdraw_unheard is None or not withdraw_unheard(generation)):
                 return None
             self._request = None
             self._active = False
@@ -11571,6 +11669,8 @@ class _ForegroundReplyFinalizer(FrameProcessor):
             floor.go_on()
         if stop is not None:
             await self._stop_provider(*stop)
+        if released:
+            await self.push_frame(_BargeInInterruptionFrame())
         await self.push_frame(_WithdrawnFloorReplyFrame())
         _reply_timing("floor_hold_parked", capture_mode=self.reply_capture_mode)
         return generation
@@ -13350,6 +13450,9 @@ class _ReplyStreamHandle:
     safety_action: bool = False
     reserved_ready: bool = False
     gated: bool = False
+    #: Prefix whose TTS frame was actually pushed downstream (ungated streams).
+    #: On barge-in/cut, finalization never persists an appended segment whose TTS frame was suppressed.
+    voiced_text: str | None = None
 
     @property
     def called_off(self) -> bool:
@@ -13498,6 +13601,30 @@ def _judge_reply_language(text: str, *, expected: str, pinned: str | None) -> tu
     return actual, actual not in LANGUAGE_ENUM or (pinned is not None and actual != pinned)
 
 
+#: Conservative fallback speaking rate used by BotTextRelay to bound post-S1
+#: coalescing before ElevenLabs TTS reports exact PCM runway via _ElevenLabsRunwayHintFrame.
+_COALESCE_FALLBACK_CHARS_PER_S: Final = 22.0
+
+
+@dataclass
+class _ElevenLabsRunwayHintFrame(ControlFrame):
+    """Upstream runway hint from ElevenLabs TTS so BotTextRelay flushes buffered
+    post-S1 text before queued playback audio runs dry."""
+
+    execution_id: str | None
+    flush_at: float
+
+
+@dataclass
+class _CoalesceRunwayDueFrame(ControlFrame):
+    """Self-queued frame serializing a runway-due post-S1 flush onto BotTextRelay's
+    normal frame-processing loop (zero concurrent access to `_parts` / `_spoken_chars`)."""
+
+    reply_sequence: int
+    execution_id: str | None
+    timer_token: int
+
+
 class BotTextRelay(FrameProcessor):
     """Relay only replies in TheraPy's supported output languages.
 
@@ -13541,6 +13668,7 @@ class BotTextRelay(FrameProcessor):
         synthesis_handed_on: Callable[[_SynthesisExecutionFrame], None] | None = None,
         *,
         initial_tts_language: str = DEFAULT_LANGUAGE,
+        barged_in: Callable[[int], bool] = lambda _turn: False,
         on_reply_language: Callable[[str], None] = lambda _language: None,
         hold_for_the_floor: Callable[[int, _StagedReply], bool] | None = None,
         may_stream_capture: Callable[[str | None], bool] = lambda _capture: True,
@@ -13610,6 +13738,7 @@ class BotTextRelay(FrameProcessor):
         #: Tells whoever finishes the reply downstream that one is on its way,
         #: before it is queued, so it is never nobody's between here and there.
         self._answer_handed_on = answer_handed_on
+        self._barged_in = barged_in
         self._parked_answer_handed_on = parked_answer_handed_on
         self._synthesis_handed_on = synthesis_handed_on
         self._may_stream = may_stream
@@ -13644,6 +13773,10 @@ class BotTextRelay(FrameProcessor):
         #: tail's duration can be reported server-side. Cleared with the rest of
         #: the reply in `_begin_reply`.
         self._tts_started_at: float | None = None
+        self._coalesce_flush_at: float | None = None
+        self._coalesce_runway_due: bool = False
+        self._coalesce_timer: asyncio.Task[None] | None = None
+        self._coalesce_timer_token: int = 0
         #: Set when that opening sentence was in a language I cannot speak.
         #: Nothing more goes out; the end of the reply says so instead.
         self._withheld = False
@@ -13720,6 +13853,7 @@ class BotTextRelay(FrameProcessor):
         return stream.committed
 
     def note_stream_barge_in(self) -> None:
+        self._cancel_coalesce_timer()
         stream = self._pending_gated_stream or self._stream
         if stream is not None:
             stream.barge_in_pending = True
@@ -13728,6 +13862,19 @@ class BotTextRelay(FrameProcessor):
         for stream in (self._closing_stream, self._stream, self._committing):
             if stream is not None and stream.committed is not None and stream.committed.id == turn_id:
                 stream.barge_in_pending = True
+
+    def withdraw_unheard_opening(self, generation: int) -> bool:
+        """Keep the request on the floor while the interruption withdraws its stream."""
+        stream = self._pending_gated_stream or self._stream
+        if (
+            stream is None or stream.generation != generation or not stream.released
+            or self._stream_played_audio is None or self._stream_played_audio(stream.execution_id)
+        ):
+            return False
+        stream.cancelled.set()
+        stream.end_reported = True  # Its parked generation still owns the request and its claims.
+        self._called_off = stream
+        return True
 
     def cancel_pending_reservation(self) -> bool:
         """The owner took the floor: an opening whose reservation is still in the store
@@ -13986,8 +14133,89 @@ class BotTextRelay(FrameProcessor):
         await self.push_frame(replay)
         _count_data_channel("transcript", "sent")
 
+    def _cancel_coalesce_timer(self) -> None:
+        self._coalesce_timer_token += 1
+        timer, self._coalesce_timer = self._coalesce_timer, None
+        if timer is not None and not timer.done():
+            timer.cancel()
+        self._coalesce_flush_at = None
+        self._coalesce_runway_due = False
+
+    def _arm_coalesce_deadline(
+        self,
+        flush_at: float,
+        direction: FrameDirection,
+    ) -> None:
+        """Schedule (or tighten) a proactive runway flush before queued TTS audio runs dry."""
+        if self._tearing_down or self._dropping:
+            return
+        self._coalesce_timer_token += 1
+        token = self._coalesce_timer_token
+        timer, self._coalesce_timer = self._coalesce_timer, None
+        if timer is not None and not timer.done():
+            timer.cancel()
+        self._coalesce_flush_at = flush_at
+        delay = max(0.0, flush_at - time.monotonic())
+        seq = self._reply_sequence
+        stream = self._stream
+        self._coalesce_runway_due = delay <= 0.0
+        self._coalesce_timer = asyncio.create_task(
+            self._run_coalesce_timer(delay, seq, stream, token, direction),
+            name="therapy-tts-coalesce-runway",
+        )
+
+    def _arm_coalesce_fallback(
+        self,
+        released_text: str,
+        direction: FrameDirection,
+    ) -> None:
+        est_audio_s = len(released_text.strip()) / _COALESCE_FALLBACK_CHARS_PER_S
+        budget_s = max(0.0, est_audio_s - _ELEVENLABS_PACING_LEAD_S)
+        self._arm_coalesce_deadline(time.monotonic() + budget_s, direction)
+
+    async def _run_coalesce_timer(
+        self,
+        delay: float,
+        expected_seq: int,
+        expected_stream: _ReplyStreamHandle | None,
+        timer_token: int,
+        direction: FrameDirection,
+    ) -> None:
+        try:
+            if delay > 0.0:
+                await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        if (
+            self._tearing_down
+            or self._dropping
+            or self._coalesce_timer_token != timer_token
+            or self._reply_sequence != expected_seq
+            or self._stream is not expected_stream
+        ):
+            return
+        if expected_stream is not None and (
+            expected_stream.closed
+            or expected_stream.cut_reason is not None
+            or expected_stream.barge_in_pending
+        ):
+            return
+        self._coalesce_runway_due = True
+        with suppress(Exception):
+            await self.queue_frame(
+                _CoalesceRunwayDueFrame(
+                    reply_sequence=expected_seq,
+                    execution_id=(
+                        None if expected_stream is None else expected_stream.execution_id
+                    ),
+                    timer_token=timer_token,
+                ),
+                direction,
+            )
+
     def _begin_reply(self) -> None:
         """Forget the last reply completely before taking in the next one."""
+        self._cancel_coalesce_timer()
         self._reply_timing = None
         self._timed_boundary = False
         self._parts = []
@@ -14196,6 +14424,8 @@ class BotTextRelay(FrameProcessor):
         if prepared is not None:
             segment.metadata[_PRE_SYNTHESIZED_PCM] = prepared
         await self.push_frame(segment, direction)
+        if stream is not None and not gated:
+            stream.voiced_text = opening
         if gated:
             assert stream is not None
             if stream is not self._pending_gated_stream or stream.closed or stream.barge_in_pending:
@@ -14216,6 +14446,12 @@ class BotTextRelay(FrameProcessor):
             outcome="started",
         )
         self._tts_started_at = clock.now()
+        if (
+            not gated
+            and self._speech_boundary is not None
+            and tts_tail_coalesce_enabled()
+        ):
+            self._arm_coalesce_fallback(opening, direction)
 
     async def _voice_gated_segment(self, frame: LLMTextFrame, direction: FrameDirection) -> None:
         segment = frame.text.strip()
@@ -14258,7 +14494,124 @@ class BotTextRelay(FrameProcessor):
         await self.push_frame(output, direction)
         self._on_stream_progress()
 
-    async def _voice_onward(self, direction: FrameDirection) -> None:
+    @staticmethod
+    def _trailing_sentence_end(pending: str, spoken: int) -> int:
+        """When runway is due, recognize a clean sentence ending at end-of-buffer
+        without waiting for a following token, while preserving abbreviation/number guards."""
+        stripped_right = pending[spoken:].rstrip()
+        if not stripped_right:
+            return spoken
+        core = stripped_right.rstrip("\"'”’»)]}")
+        if not core or core[-1] not in SENTENCE_ENDING_PUNCTUATION:
+            return spoken
+        if core.endswith(".") and _period_runs_on(core, " A"):
+            return spoken
+        return spoken + len(stripped_right)
+
+    @staticmethod
+    def _whitespace_cut(pending: str, spoken: int, limit: int) -> int:
+        """Return the last whitespace boundary within `limit` chars past `spoken`
+        (or hard-cut at `limit` only if an unspaced token exceeds `limit`), never
+        splitting an incomplete trailing word."""
+        rest = pending[spoken:]
+        leading_ws = len(rest) - len(rest.lstrip())
+        start = spoken + leading_ws
+        window = pending[start : start + limit + 1]
+        if not window.strip():
+            return spoken
+        for idx in range(len(window) - 1, -1, -1):
+            if window[idx].isspace() and window[:idx].strip():
+                return start + idx
+        if len(pending) - start >= limit:
+            return start + limit
+        return spoken
+
+    @staticmethod
+    def _coalesced_tail_cut(
+        pending: str, spoken: int, *, runway_due: bool = False
+    ) -> int:
+        """Return a safe post-S1 cut when either playback runway is due or buffered
+        text reaches MAX_CHUNK_CHARS while preserving cohesive chunks (>= MIN_TAIL_CHARS)
+        and handling unpunctuated long tails cleanly. Returns `spoken` to keep accumulating."""
+        tail_stripped = pending[spoken:].strip()
+        tail_len = len(tail_stripped)
+        if tail_len == 0:
+            return spoken
+
+        if runway_due:
+            trailing_end = BotTextRelay._trailing_sentence_end(pending, spoken)
+            if (
+                trailing_end > spoken
+                and len(pending[spoken:trailing_end].strip()) <= MAX_CHUNK_CHARS
+            ):
+                return trailing_end
+            best_cut = spoken
+            first_cut = 0
+            cursor = spoken
+            while True:
+                end, next_cursor = _sentence_end(pending, cursor, first=True)
+                if end <= spoken:
+                    break
+                if first_cut == 0:
+                    first_cut = end
+                chunk_len = len(pending[spoken:end].strip())
+                if chunk_len <= MAX_CHUNK_CHARS:
+                    best_cut = end
+                elif best_cut == spoken:
+                    best_cut = first_cut
+                    break
+                if next_cursor <= cursor:
+                    break
+                cursor = next_cursor
+            if best_cut > spoken:
+                return best_cut
+            if (
+                trailing_end > spoken
+                and len(pending[spoken:trailing_end].strip()) <= HARD_CAP_CHARS
+            ):
+                return trailing_end
+            # Runway exhaustion is imminent and no sentence boundary exists yet: flush
+            # complete whitespace-delimited words (>= MIN_TAIL_CHARS) so playback never starves.
+            if tail_len >= MIN_TAIL_CHARS:
+                cut = BotTextRelay._whitespace_cut(pending, spoken, MAX_CHUNK_CHARS)
+                if cut > spoken:
+                    return cut
+            return spoken
+
+        if tail_len < MAX_CHUNK_CHARS:
+            return spoken
+        best_cut = spoken
+        first_valid_over = 0
+        cursor = spoken
+        while True:
+            end, next_cursor = _sentence_end(pending, cursor, first=True)
+            if end <= spoken:
+                break
+            chunk_len = len(pending[spoken:end].strip())
+            rem_len = len(pending[end:].strip())
+            if rem_len >= MIN_TAIL_CHARS:
+                if MIN_TAIL_CHARS <= chunk_len <= MAX_CHUNK_CHARS:
+                    best_cut = end
+                elif chunk_len > MAX_CHUNK_CHARS and first_valid_over == 0:
+                    first_valid_over = end
+            if next_cursor <= cursor:
+                break
+            cursor = next_cursor
+        if best_cut > spoken:
+            return best_cut
+        if first_valid_over > spoken and len(pending[spoken:first_valid_over].strip()) <= HARD_CAP_CHARS:
+            return first_valid_over
+        # Unpunctuated (or over-HARD_CAP) long tail: cut cleanly on whitespace while
+        # leaving >= MIN_TAIL_CHARS behind so it never stalls until EOF or orphans the tail.
+        if tail_len >= MAX_CHUNK_CHARS + MIN_TAIL_CHARS:
+            cut = BotTextRelay._whitespace_cut(pending, spoken, MAX_CHUNK_CHARS)
+            if cut > spoken and len(pending[cut:].strip()) >= MIN_TAIL_CHARS:
+                return cut
+        return spoken
+
+    async def _voice_onward(
+        self, direction: FrameDirection, *, flush: bool = False
+    ) -> None:
         """Hand on what has arrived past what was said: committed first, a whole sentence
         at a time, for a reserved stream; as it comes, for one with nothing reserved.
         Sent as everything not yet said rather than as the newest piece alone, because
@@ -14266,28 +14619,58 @@ class BotTextRelay(FrameProcessor):
         of it have to stay apart."""
         pending = "".join(self._parts)
         stream = self._stream
+        coalesce = self._speech_boundary is not None and tts_tail_coalesce_enabled()
+        runway_due = self._coalesce_runway_due or (
+            self._coalesce_flush_at is not None
+            and time.monotonic() >= self._coalesce_flush_at
+        )
         if stream is None:
-            unsaid = pending[self._spoken_chars :]
-            self._spoken_chars = len(pending)
+            if coalesce and not flush:
+                cut = self._coalesced_tail_cut(
+                    pending, self._spoken_chars, runway_due=runway_due
+                )
+                if cut <= self._spoken_chars:
+                    return
+                unsaid = pending[self._spoken_chars : cut]
+                self._spoken_chars = cut
+            else:
+                unsaid = pending[self._spoken_chars :]
+                self._spoken_chars = len(pending)
         else:
-            if stream.closed:
+            if stream.closed or stream.cut_reason is not None or stream.barge_in_pending:
                 return
-            cut = self._sentence_ends.last(pending, self._spoken_chars)
+            cut = (
+                self._coalesced_tail_cut(
+                    pending, self._spoken_chars, runway_due=runway_due
+                )
+                if coalesce
+                else self._sentence_ends.last(pending, self._spoken_chars)
+            )
             if cut <= self._spoken_chars:
                 return
             unsaid = pending[self._spoken_chars : cut]
             if not await self._commit_segment(stream, unsaid, direction):
                 return
+            if stream.closed or stream.cut_reason is not None or stream.barge_in_pending:
+                return
             self._spoken_chars = cut
         if not unsaid:
             return
         await self._set_tts_language(self._reply_language or DEFAULT_LANGUAGE, direction)
+        if stream is not None and (
+            stream.closed or stream.cut_reason is not None or stream.barge_in_pending
+        ):
+            return
         segment = LLMTextFrame(text=unsaid)
         if stream is not None:
             segment.metadata[_STREAMED_SEGMENT] = True
         await self.push_frame(segment, direction)
         if stream is not None:
+            if not stream.gated:
+                stream.voiced_text = pending[: self._spoken_chars]
             self._on_stream_progress()
+        if coalesce and not flush:
+            self._arm_coalesce_fallback(unsaid, direction)
 
     async def _commit_segment(
         self, stream: _ReplyStreamHandle, text: str, direction: FrameDirection
@@ -14306,6 +14689,7 @@ class BotTextRelay(FrameProcessor):
     async def _lose_stream(self, stream: _ReplyStreamHandle, direction: FrameDirection) -> None:
         """Its lease was taken over: another publisher committed what it had, so its
         voice stops here and nothing more of it is said."""
+        self._cancel_coalesce_timer()
         stream.closed = True
         if stream.renewal is not None:
             stream.renewal.cancel()
@@ -14412,7 +14796,12 @@ class BotTextRelay(FrameProcessor):
         stream.finalized = True
         publisher = self._reply_streams
         assert publisher is not None
-        text = stream.stream.committed_text if final_text is None else final_text
+        if final_text is not None:
+            text = final_text
+        elif not stream.gated and stream.voiced_text is not None:
+            text = stream.voiced_text
+        else:
+            text = stream.stream.committed_text
         stream.committed = publisher.finalize(
             stream.stream,
             final_text=text,
@@ -14469,6 +14858,7 @@ class BotTextRelay(FrameProcessor):
                 raise
 
     async def _cut_stream(self, reason: str, direction: FrameDirection) -> None:
+        self._cancel_coalesce_timer()
         pending = self._pending_gated_stream
         active = self._stream
         if pending is not None or (
@@ -14656,10 +15046,12 @@ class BotTextRelay(FrameProcessor):
                     self._called_off = None
 
     async def cleanup(self) -> None:
+        self._cancel_coalesce_timer()
         await self._withdraw_stream()
         await super().cleanup()
 
     async def _end_stream(self, frame: LLMFullResponseEndFrame, direction: FrameDirection) -> None:
+        self._cancel_coalesce_timer()
         stream = self._stream
         assert stream is not None
         if stream.generation is None:
@@ -14735,60 +15127,86 @@ class BotTextRelay(FrameProcessor):
             end = stream.final_end
             assert end is not None
             tail_suppressed = False
+            pre_tail_text = (
+                stream.voiced_text
+                if not stream.gated and stream.voiced_text is not None
+                else (
+                    stream.stream.committed_text
+                    if stream.stream is not None
+                    else stream.opening.strip()
+                )
+            )
             if tail and reason is None and not self._tearing_down:
-                try:
-                    committed = await run_in_thread(
-                        WorkloadClass.REALTIME, self._append_stream, stream, tail
-                    )
-                except Exception as error:
-                    emit_event(
-                        "voice.reply_stream",
-                        severity=logging.ERROR,
-                        component="voice",
-                        operation="append",
-                        outcome="error",
-                        error_type=type(error).__name__,
-                        owned_failure=True,
-                        pc_id=self._pc_id,
-                    )
-                    await self._withdraw_uncommitted_stream(stream)
-                    if not self._tearing_down:
-                        await self.push_frame(
-                            _CancelSynthesisFrame(execution_id=stream.execution_id),
-                            direction,
-                        )
-                        end.skip_tts = True
-                        await self.push_frame(end, direction)
-                    return
-                if self._tearing_down:
-                    return
-                if not committed:
-                    await self._lose_stream(stream, direction)
-                    if not self._tearing_down:
-                        end.skip_tts = True
-                        await self.push_frame(end, direction)
-                    return
-                if stream.cut_reason is None and not stream.barge_in_pending:
-                    await self._set_tts_language(
-                        self._reply_language or DEFAULT_LANGUAGE, direction
-                    )
-                if (
-                    not self._tearing_down
-                    and stream.cut_reason is None
-                    and not stream.barge_in_pending
-                ):
-                    segment = LLMTextFrame(text=tail)
-                    segment.metadata[_STREAMED_SEGMENT] = True
-                    await self.push_frame(segment, direction)
-                elif not self._tearing_down:
+                if stream.cut_reason is not None or stream.barge_in_pending:
                     tail_suppressed = True
+                else:
+                    try:
+                        committed = await run_in_thread(
+                            WorkloadClass.REALTIME, self._append_stream, stream, tail
+                        )
+                    except Exception as error:
+                        emit_event(
+                            "voice.reply_stream",
+                            severity=logging.ERROR,
+                            component="voice",
+                            operation="append",
+                            outcome="error",
+                            error_type=type(error).__name__,
+                            owned_failure=True,
+                            pc_id=self._pc_id,
+                        )
+                        await self._withdraw_uncommitted_stream(stream)
+                        if not self._tearing_down:
+                            await self.push_frame(
+                                _CancelSynthesisFrame(execution_id=stream.execution_id),
+                                direction,
+                            )
+                            end.skip_tts = True
+                            await self.push_frame(end, direction)
+                        return
+                    if self._tearing_down:
+                        return
+                    if not committed:
+                        await self._lose_stream(stream, direction)
+                        if not self._tearing_down:
+                            end.skip_tts = True
+                            await self.push_frame(end, direction)
+                        return
+                    if stream.cut_reason is None and not stream.barge_in_pending:
+                        await self._set_tts_language(
+                            self._reply_language or DEFAULT_LANGUAGE, direction
+                        )
+                    if (
+                        not self._tearing_down
+                        and stream.cut_reason is None
+                        and not stream.barge_in_pending
+                    ):
+                        segment = LLMTextFrame(text=tail)
+                        segment.metadata[_STREAMED_SEGMENT] = True
+                        await self.push_frame(segment, direction)
+                        if not stream.gated:
+                            stream.voiced_text = (
+                                stream.voiced_text if stream.voiced_text is not None else stream.opening
+                            ) + tail
+                    elif not self._tearing_down:
+                        tail_suppressed = True
             if self._tearing_down:
                 return
             finalize_reason = reason
-            if tail_suppressed and finalize_reason is None:
-                finalize_reason = (
-                    "barge_in" if stream.barge_in_pending else (stream.cut_reason or "error")
-                )
+            if tail_suppressed:
+                # Never persist an unsynthesized buffered tail to SQLite when barge-in
+                # or an interruption suppressed its TTS frame.
+                final_text = pre_tail_text
+                if finalize_reason is None:
+                    finalize_reason = (
+                        "barge_in" if stream.barge_in_pending else (stream.cut_reason or "error")
+                    )
+            elif (
+                not stream.gated
+                and stream.voiced_text is not None
+                and (stream.barge_in_pending or stream.cut_reason is not None)
+            ):
+                final_text = stream.voiced_text
             if stream.finalizing is None:
                 if stream.reserving is not None:
                     with suppress(Exception):
@@ -15001,7 +15419,8 @@ class BotTextRelay(FrameProcessor):
                 self._parked_answer_handed_on(generation)
         _count_data_channel("transcript", "sent")
         _record_reply_words_sent(text)
-        await self._voice_onward(direction)
+        self._cancel_coalesce_timer()
+        await self._voice_onward(direction, flush=True)
         await self.push_frame(frame, direction)
         if self._tts_started_at is not None:
             duration_s = clock.measure(self._tts_started_at)
@@ -15019,6 +15438,43 @@ class BotTextRelay(FrameProcessor):
         self._begin_reply()
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        if (
+            isinstance(frame, _ElevenLabsRunwayHintFrame)
+            and direction == FrameDirection.UPSTREAM
+        ):
+            stream = self._stream
+            if (
+                stream is not None
+                and not stream.closed
+                and not stream.gated
+                and (frame.execution_id is None or frame.execution_id == stream.execution_id)
+            ) or (stream is None and self._speaking):
+                self._arm_coalesce_deadline(frame.flush_at, FrameDirection.DOWNSTREAM)
+            return
+        if (
+            isinstance(frame, _CoalesceRunwayDueFrame)
+            and direction == FrameDirection.DOWNSTREAM
+        ):
+            stream = self._stream
+            if (
+                not self._tearing_down
+                and not self._dropping
+                and frame.timer_token == self._coalesce_timer_token
+                and self._reply_sequence == frame.reply_sequence
+                and (
+                    (
+                        stream is not None
+                        and not stream.closed
+                        and stream.cut_reason is None
+                        and not stream.barge_in_pending
+                        and stream.execution_id == frame.execution_id
+                    )
+                    or (stream is None and self._speaking and frame.execution_id is None)
+                )
+            ):
+                self._coalesce_runway_due = True
+                await self._voice_onward(direction)
+            return
         if (
             isinstance(frame, LLMFullResponseEndFrame)
             and direction == FrameDirection.DOWNSTREAM
@@ -15419,6 +15875,8 @@ class BotTextRelay(FrameProcessor):
         parked: _ParkedReply | None = None
         if isinstance(persisted, _ParkedReply):
             parked, persisted = persisted, None
+        if persisted is not None and self._barged_in(persisted.id):
+            persisted = replace(persisted, expects_audio=False, synthesis_id=None, audio_claim=None)
         # The recording decision governs every completed reply.
         expects_audio = (
             persisted.expects_audio
@@ -15590,6 +16048,8 @@ class BotTextRelay(FrameProcessor):
                 await self.push_frame(frame, direction)
                 return
             if buffered_start is not None:
+                if execution is not None:
+                    buffered_start.metadata[_EXECUTION_ID] = execution.execution_id
                 await self.push_frame(buffered_start, direction)
             if self._canonical_is_interrupted(canonical_key):
                 if execution is not None:
@@ -16517,7 +16977,7 @@ _HELD_TURN_TRAILING_REMAINDER_SILENCE = b"\x00" * (
 # leave runs into it, short enough that one connection cannot grow the process
 # without limit. A turn that reaches it is refused outright rather than
 # truncated: half a message answered as if it were whole is worse than none.
-_HELD_TURN_MAX_BYTES = _HELD_TURN_RATE * 2 * 600
+_HELD_TURN_MAX_BYTES = _HELD_TURN_RATE * 2 * _MAX_MANUAL_TURN_S
 # The client sends ~0.375 s an message; this leaves generous room above that
 # while keeping any single message far from a size worth worrying about.
 _HELD_TURN_MAX_CHUNK_BYTES = 64 * 1024
@@ -16665,6 +17125,8 @@ class _SchedulerReplayTurnStartedFrame(UserStartedSpeakingFrame):
 @dataclass
 class _SchedulerReplayTurnStoppedFrame(UserStoppedSpeakingFrame):
     """A generated turn stop caused by scheduler replay."""
+
+    client_turn_ids: tuple[str, ...] = ()
 
     provenance: Literal["scheduler"] = "scheduler"
 
@@ -17369,6 +17831,8 @@ class TTFAMonitor(FrameProcessor):
         self._cold = True
         #: A reply started and none of its audio has passed yet.
         self._reply_unheard = False
+        self._execution: str | None = None
+        self._waiting_for: tuple[str, ...] = ()
         self._reply_timing: _ReplyTiming | None = None
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
@@ -17376,10 +17840,26 @@ class TTFAMonitor(FrameProcessor):
         if isinstance(frame, LLMFullResponseStartFrame) and direction == FrameDirection.DOWNSTREAM:
             self._reply_unheard = True
             self._reply_timing = frame.metadata.get(_REPLY_TIMING)
-        elif isinstance(frame, TTSAudioRawFrame) and frame.audio and self._reply_unheard:
+            self._execution = frame.metadata.get(_EXECUTION_ID) or frame.metadata.get(_STREAMED_REPLY)
+        ids = frame.metadata.get("therapy.client_turn_ids", ())
+        matching_audio = (
+            isinstance(frame, TTSAudioRawFrame) and bool(frame.audio)
+            and direction == FrameDirection.DOWNSTREAM
+            and (self._execution is not None or frame.context_id is None)
+            and not _is_standalone_tts(frame.context_id)
+            and frame.metadata.get(_EXECUTION_ID) == self._execution
+            and (self._execution is None or self._reply_timing is None
+                 or all(turn in ids for turn in self._reply_timing.turn_ids))
+        )
+        first_pcm = matching_audio and self._reply_unheard
+        if first_pcm:
             self._reply_unheard = False
             _reply_timing("first_pcm_sent", elapsed_ms=self._turn_clock.elapsed_ms(), timing=self._reply_timing)
-        if isinstance(frame, UserStoppedSpeakingFrame):
+        if isinstance(frame, UserStoppedSpeakingFrame) and direction == FrameDirection.DOWNSTREAM:
+            self._waiting_for = frame.client_turn_ids if isinstance(frame, _SchedulerReplayTurnStoppedFrame) else ids
+            if not self._waiting_for and self._execution is not None:
+                # Without recording IDs only a subsequent reply start can identify the answer.
+                self._reply_unheard = False
             self._turn_started_at = clock.now()
         elif isinstance(frame, (CancelFrame, EndFrame)):
             # The pipeline itself is going away, so nobody is waiting on the
@@ -17401,12 +17881,18 @@ class TTFAMonitor(FrameProcessor):
             # lets go when the audio reaches the peer, and a turn older than
             # `_A_TURN_CANNOT_TAKE_THIS_LONG_S` is dropped on the next mark.
             self._turn_clock.abandon()
-        elif isinstance(frame, TTSAudioRawFrame) and self._turn_started_at is not None:
+            self._turn_started_at = None
+        elif (
+            matching_audio and self._turn_started_at is not None
+            and all(turn in ids for turn in self._waiting_for)
+            and (self._execution is None or first_pcm)
+        ):
             ttfa = clock.measure(self._turn_started_at)
             self._turn_started_at = None
             # The reply is audible: everything since the opening sentence went
             # out was synthesis, and this is the first sample of it.
             self._turn_clock.mark("tts")
+            frame.metadata[_TURN_OPENED_AT] = self._turn_clock.opened_at
             from therapy.observability.telemetry import record_metric
 
             # The span marks the boundary and gives the event a trace to sit
@@ -17437,6 +17923,7 @@ class TTFAMonitor(FrameProcessor):
                         operation="turn",
                         outcome="success",
                         duration_ms=ttfa * 1000,
+                        turn_id=ids[-1] if ids else None, execution_id=self._execution,
                     )
                 self._cold = False
         await self.push_frame(frame, direction)
@@ -17486,6 +17973,7 @@ class _SynthesisBuffer:
     keep_partial_audio: bool = False
     text_only: bool = False
     live_speaking_sent: bool = False
+    dequeued: bool = False
 
 
 @dataclass(slots=True)
@@ -17946,6 +18434,20 @@ class AssistantVoiceArchiver(FrameProcessor):
             return None
         return turn_id, words
 
+    @property
+    def on_air_execution(self) -> str | None:
+        return self._on_air_execution
+
+    def preempt_audio(self, *handoff: str) -> None:
+        """Silence late PCM while the interruption travels through the worker."""
+        for execution_id in (
+            *handoff,
+            *self._pending_transcripts,
+            *(execution.execution_id for execution in self._execution_queue),
+            *(context.execution.execution_id for context in self._contexts.values()),
+        ):
+            self._cancelled_executions.add(execution_id)
+
     def barge_in_subjects(self, *, on_air: bool) -> tuple[tuple[int, str], ...]:
         """The stored replies (turn, words) the owner would talk over now: each I am
         voicing, and, while the bot is `on_air`, the one last handed to the output (a
@@ -18174,6 +18676,14 @@ class AssistantVoiceArchiver(FrameProcessor):
                     context.execution
                 ):
                     return
+                if context.execution.execution_id in self._cancelled_executions:
+                    return
+                frame.metadata[_EXECUTION_ID] = context.execution.execution_id
+                frame.metadata["therapy.client_turn_ids"] = context.execution.reply_to_voice_turn_ids
+                if frame.audio and not context.dequeued:
+                    context.dequeued = True
+                    context.execution.note_first_bytes()
+                    context.execution.trace("audio_dequeue")
                 await self._note_playout_samples(context, frame)
                 await self._note_live_speaking(context, frame)
                 if not self._discards_audio(context):
@@ -19533,7 +20043,10 @@ class TurnStateRelay(FrameProcessor):
             await self._emit("answering")
         elif isinstance(frame, ErrorFrame):
             await self._emit("failed", _turn_failure_reason(self._state))
-        elif isinstance(frame, TTSAudioRawFrame):
+        elif (
+            isinstance(frame, TTSAudioRawFrame)
+            and frame.metadata.get(_TURN_OPENED_AT) == self._turn_clock.opened_at
+        ):
             # The turn's last landmark: from the TTFA monitor just upstream to
             # here is the audio's own last hop before the transport hands it to
             # the peer. Marking `output` closes the turn, so the rest of the
@@ -20699,9 +21212,36 @@ def _signed_thought_adapter() -> type[AnthropicLLMAdapter]:
                 if not isinstance(text := item.get("content"), str):
                     break
                 leading_system.append(text)
-            separate = 1 < len(leading_system) < len(messages)
+            tail_messages: list[LLMContextMessage] = list(messages[len(leading_system):])
+            if (
+                os.getenv("THERAPY_ANTHROPIC_HISTORY_CACHE") == "1"
+                and not system_instruction
+                and leading_system
+                and tail_messages
+            ):
+                from therapy.knowledge.context import split_recent_conversations_block
+
+                hoisted_tail: list[LLMContextMessage] = []
+                hoisted_recent = False
+                for item in tail_messages:
+                    if (
+                        not hoisted_recent
+                        and isinstance(item, dict)
+                        and item.get("role") == "system"
+                        and isinstance(content := item.get("content"), str)
+                    ):
+                        stable_recent, remaining = split_recent_conversations_block(content)
+                        if stable_recent is not None:
+                            leading_system.append(stable_recent)
+                            hoisted_recent = True
+                            if remaining:
+                                hoisted_tail.append(cast("LLMContextMessage", {**item, "content": remaining}))
+                            continue
+                    hoisted_tail.append(item)
+                tail_messages = hoisted_tail
+            separate = len(leading_system) > 1 and bool(tail_messages)
             converted = self._from_universal_context_messages(
-                [messages[0], *messages[len(leading_system):]] if separate else messages,
+                [messages[0], *tail_messages] if separate else messages,
                 system_instruction=system_instruction,
             )
             system = self._resolve_system_instruction(
@@ -20860,7 +21400,20 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                 tried: set[tuple[str, str]] = set()
                 active_api_call = api_call
                 while True:
-                    active_params = anthropic_request_with_cache(params, self._active_route)
+                    # Drop dangling thinking-only assistant turns (e.g., interrupted before speaking)
+                    # before cache-breakpoint placement so Stage 1D-2 can still cache prior history.
+                    raw_messages = params.get("messages")
+                    prepared_params: Mapping[str, object] = (
+                        {
+                            **params,
+                            "messages": _clean_anthropic_messages(
+                                [dict(cast("Mapping[str, object]", m)) for m in cast("list[object]", raw_messages) if isinstance(m, Mapping)]
+                            ),
+                        }
+                        if isinstance(raw_messages, list)
+                        else params
+                    )
+                    active_params = anthropic_request_with_cache(prepared_params, self._active_route)
                     thinking_cfg = active_params.get("thinking")
                     is_adaptive = (
                         isinstance(thinking_cfg, dict)
@@ -23652,6 +24205,26 @@ async def run_bot(
         # A reply past its first sentence has no stored turn yet: it is talked over
         # as it is, and committed as what it released once its stream is cut.
         streaming = bot_text_relay.streaming_released or assistant_voice_archiver.streaming_voice
+        # The store can own a whole answer before its transcript reaches the archiver.
+        unheard: set[int] = set()
+        if user_floor.manual and not streaming:
+            known = {reply for reply, _ in subjects}
+            for reply in reply_ledger.pending_context_turns():
+                if reply in known or reply in barged_in_replies:
+                    continue
+                active = active_reply_recoveries.get(reply)
+                execution = assistant_synthesis_ids.get(reply)
+                if active is None or not active[1].on_its_way or execution is None:
+                    continue
+                recovery = active[0]
+                if turn_id in recovery.client_turn_ids:
+                    continue
+                unheard.add(reply)
+                subjects.append((reply, recovery.text))
+                assistant_voice_archiver.preempt_audio(execution)
+                _release_off_the_loop(
+                    "therapy-barge-in-settlement", _settle_barged_in, ((reply, recovery.claim_token),),
+                )
         if not subjects and not streaming:
             return None
         heard_ms = _barge_in_heard_ms(
@@ -23670,7 +24243,7 @@ async def run_bot(
             if played is not None:
                 return _BargedInReply(reply, words, played[0], heard_words=played[1])
             # Only the first was playing; those queued behind it were never heard.
-            return _BargedInReply(reply, words, heard_ms if index == 0 else 0)
+            return _BargedInReply(reply, words, heard_ms if index == 0 and reply not in unheard else 0)
 
         barge_ins.note(
             turn_id,
@@ -24760,6 +25333,7 @@ async def run_bot(
     # Always measure received audio — received-vs-decoded is the transport-vs-VAD triage.
     stages: list[FrameProcessor] = [transport.input(), InputAudioProbe()]
     def _note_voice_handed_on(execution: _SynthesisExecutionFrame) -> None:
+        execution.trace("tts_admit")
         if execution.turn_id is None or execution.claim_token is None:
             return
         active = active_reply_recoveries.get(execution.turn_id)
@@ -24781,11 +25355,13 @@ async def run_bot(
             )
             claim_scope.voice_handed_on(execution.execution_id, healthy_predecessors=predecessors)
 
-    #: The owner holding the floor in hands-free, and the reply not yet recorded that
+    #: The owner holding the floor, and the reply not yet recorded that
     #: waits for them (owner decision 2026-12-10: what they say in pieces is answered
     #: once, as one).
-    user_floor = UserFloorLease()
-    floor_hold = FloorHoldPark(capped=not recovering)
+    user_floor = UserFloorLease(
+        execution=lambda: bot_text_relay.active_stream_execution_id or assistant_voice_archiver.on_air_execution,
+    )
+    floor_hold = FloorHoldPark(capped=not recovering, user_floor=user_floor)
     floor_watch: asyncio.Task[None] | None = None
     floor_wakeup = asyncio.Event()
     #: Typed messages on their way to their request, which takes a held reply over:
@@ -24804,6 +25380,23 @@ async def run_bot(
 
     async def _after_the_record(persisted: PersistedVoiceTurn | None, requested_voice: str | None) -> None:
         if persisted is not None:
+            # A manual onset can race the store thread before it registers the
+            # committed reply. Recheck here, before the relay can admit its voice.
+            owner = user_floor.turn_id or user_floor.awaiting_handoff
+            active = active_reply_recoveries.get(persisted.id)
+            if (
+                owner is not None and capture_modes.get(owner) == "manual"
+                and owner not in persisted.reply_to_voice_turn_ids
+                and persisted.id not in barged_in_replies
+                and active is not None and active[1].on_its_way
+                and persisted.audio_claim is not None
+            ):
+                barged_in_replies.add(persisted.id)
+                barging_turns.add(owner)
+                barge_ins.note(owner, (_BargedInReply(persisted.id, active[0].text, 0),))
+                _release_off_the_loop(
+                    "therapy-barge-in-settlement", _settle_barged_in, ((persisted.id, persisted.audio_claim),),
+                )
             answered_here.update(persisted.reply_to_voice_turn_ids)
             floor_hold.chain_ended()
             if requested_voice is not None:
@@ -25063,6 +25656,7 @@ async def run_bot(
         pc_id=webrtc_connection.pc_id,
         clock=turn_clock,
         answer_handed_on=lambda: assistant_voice_archiver.expect_answer(),
+        barged_in=barged_in_replies.__contains__,
         parked_answer_handed_on=lambda generation: note_parked_answer(generation),
         # Off by default: a reply is held whole until its canonical text commits.
         # Where the flag allows its capture, it is voiced from its first sentence
@@ -28263,6 +28857,28 @@ async def run_bot(
             capture_mode=raw_mode if isinstance(raw_mode, str) else None,
         )
 
+    async def _manual_floor_taken(turn_id: str, heard_ms: object) -> None:
+        if turn_id in barging_turns or floor_hold.held is not None:
+            return
+
+        def stop_voice() -> None:
+            assistant_voice_archiver.preempt_audio()
+            if isinstance(tts, _SharedVoiceKokoroTTSService):
+                tts.stop_paced_speech()
+
+        def withdraw(generation: int) -> bool:
+            if not bot_text_relay.withdraw_unheard_opening(generation):
+                return False
+            stop_voice()
+            return True
+
+        parked = await foreground_reply_finalizer.park_for_floor_hold(withdraw)
+        if parked is not None:
+            _held_for_the_floor(parked)
+        elif (barge := _a_barge_in(turn_id, heard_ms)) is not None:
+            stop_voice()
+            await worker.queue_frames([barge])
+
     async def _dispatch_app_message(message_value: object) -> None:
         nonlocal crisis_country, durable_acceptance_negotiated, display_receipts_negotiated
         nonlocal active_style, active_style_user_set
@@ -28387,7 +29003,7 @@ async def run_bot(
                 _count_app_message("answer_shown", "rejected")
             return
 
-        # Hands-free: the owner is speaking, sent beside the recording rather than
+        # The owner is speaking, sent beside the recording rather than
         # behind it, renewed while they go on. A reply not yet recorded waits for them.
         if message.get("type") == "user_speaking":
             speaking_turn, speaking_seq = message.get("turn_id"), message.get("seq")
@@ -28400,7 +29016,11 @@ async def run_bot(
                 _count_app_message("user_speaking", "rejected")
                 return
             if message.get("active") is True:
-                taken = user_floor.acquire(speaking_turn, speaking_seq)
+                taken = user_floor.acquire(
+                    speaking_turn, speaking_seq, manual=message.get("capture_mode") == "manual",
+                )
+                if taken and user_floor.manual and floor_hold.held is not None:
+                    _held_for_the_floor(floor_hold.held.generation)
                 # An opening still being reserved is called off, never voiced over them.
                 called_off = taken and bot_text_relay.cancel_pending_reservation()
                 if taken:
@@ -28410,8 +29030,9 @@ async def run_bot(
                         "manual" if speaking_mode == "manual" else "hands_free",
                     )
                 _count_app_message("user_speaking", "accepted" if taken else "duplicate")
-                # A reply still being written waits for them instead (`_keep_the_floor`).
-                if (
+                if taken and user_floor.manual:
+                    await _manual_floor_taken(speaking_turn, message.get("client_heard_ms"))
+                elif (
                     taken
                     and floor_hold.held is None
                     and (
@@ -28529,16 +29150,14 @@ async def run_bot(
                     if user_floor.turn_id == turn_ref:
                         user_floor.refresh(turn_ref)
                     else:
-                        user_floor.acquire(turn_ref, 0)
+                        user_floor.acquire(turn_ref, 0, manual=message.get("capture_mode") == "manual")
                     _watch_the_floor()
-                # The owner went on before this reply was recorded: it waits, held,
-                # its words withdrawn, for the request that answers both (cut off
-                # instead, it waited for this very message, which waited for it:
-                # both silent until its deadline, and the first answered with its
-                # apology).
-                held_for_the_floor = False
-                if a_new_turn and message.get("live") is not False:
                     bot_text_relay.cancel_pending_reservation()
+                    if user_floor.manual:
+                        await _manual_floor_taken(turn_ref, None)
+                        _count_app_message("audio_turn", "accepted")
+                        return
+                held_for_the_floor = False
                 if (
                     a_new_turn
                     and message.get("live") is not False

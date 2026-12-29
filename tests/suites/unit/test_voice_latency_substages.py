@@ -248,7 +248,10 @@ def test_native_grouped_opening_held_to_eof_keeps_the_original_clock_and_members
             await relay.process_frame(LLMTextFrame("Oh. Yes. Tell me more about it."), DOWN)
             await relay.process_frame(LLMFullResponseEndFrame(), DOWN)
             await monitor.process_frame(start, DOWN)
-            await monitor.process_frame(TTSAudioRawFrame(b"ab", 24000, 1), DOWN)
+            pcm = TTSAudioRawFrame(b"ab", 24000, 1)
+            pcm.metadata[pipeline._EXECUTION_ID] = start.metadata[pipeline._EXECUTION_ID]
+            pcm.metadata["therapy.client_turn_ids"] = (TURN, OTHER)
+            await monitor.process_frame(pcm, DOWN)
         finally:
             await finalizer.close()
 
@@ -351,7 +354,7 @@ def test_scribe_batch_times_all_windows_and_authorizations(events: Any) -> None:
         async with scribe_server(reply=reply) as server:
             client = scribe.ScribeSTT(CANARY, url=server.url, clock=lambda: now, connect=connect)
             result = await client.transcribe(
-                b"\x01\x10" * (26 * scribe.RATE), authorize_send=authorize, turn_id=TURN,
+                b"\x01\x10" * (26 * scribe.RATE), authorize_send=authorize, turn_id=TURN, attempt_id=OTHER,
             )
             assert result.text == f"{CANARY} {CANARY}"
             assert len(server.connections[0].commits) == 2
@@ -364,6 +367,9 @@ def test_scribe_batch_times_all_windows_and_authorizations(events: Any) -> None:
     assert len(rows) == 1
     row = rows[0]
     assert row["turn_id"] == TURN
+    assert row["attempt_id"] == OTHER
+    assert row["piece_count"] == 2
+    assert row["pcm_bytes"] == 26 * scribe.RATE * 2
     assert row["auth_checks_count"] == 261
     assert row["auth_checks_ms"] == 522
     assert row["commit_wait_ms"] == 50
@@ -391,6 +397,8 @@ def test_batch_authorization_failure_is_timed_without_sending_or_resting(events:
 
     asyncio.run(run())
     [row] = events("voice.scribe_timing")
+    assert row["attempt_id"]
+    assert row["pcm_bytes"] == row["piece_count"] == 0
     assert (row["turn_id"], row["outcome"], row["auth_checks_count"]) == (TURN, "failed", 1)
 
 
@@ -772,3 +780,68 @@ def test_recovered_voice_reply_preserves_recording_id_and_capture_mode(
     assert len(rows) == 1
     assert rows[0]["turn_id"] == TURN
     assert rows[0]["capture_mode"] == "hands_free"
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_old_pcm_cannot_close_a_new_recordings_clock(events: Any, named: bool) -> None:
+    async def run() -> None:
+        clock = pipeline.TurnClock()
+        monitor = pipeline.TTFAMonitor(clock)
+        relay = pipeline.TurnStateRelay("pc", clock=clock)
+        relay.push_frame = AsyncMock()
+        monitor.push_frame = AsyncMock(side_effect=relay.process_frame)
+
+        async def start(turn: str, execution: str) -> None:
+            frame = LLMFullResponseStartFrame()
+            frame.metadata[pipeline._REPLY_TIMING] = pipeline._ReplyTiming(1, (turn,), "manual", "native")
+            frame.metadata[pipeline._STREAMED_REPLY] = execution
+            await monitor.process_frame(frame, DOWN)
+
+        async def pcm(turn: str, execution: str) -> None:
+            frame = TTSAudioRawFrame(b"ab", 24000, 1, context_id=execution)
+            frame.metadata["therapy.execution_id"] = execution
+            frame.metadata["therapy.client_turn_ids"] = (turn,)
+            await monitor.process_frame(frame, DOWN)
+
+        await start(TURN, "old")
+        if named:
+            await pcm(TURN, "old")
+        clock.start()
+        stop = pipeline.UserStoppedSpeakingFrame()
+        if named:
+            stop.metadata["therapy.client_turn_ids"] = (OTHER,)
+        await monitor.process_frame(stop, DOWN)
+        await pcm(TURN, "old")
+        assert events("turn.ttfa") == []
+        assert clock.opened_at is not None
+        await start(OTHER, "new")
+        await pcm(TURN, "old")
+        await pcm(OTHER, "old")
+        await pcm(TURN, "new")
+        assert events("turn.ttfa") == []
+        assert [r["turn_id"] for r in events()] == ([TURN] if named else [])
+        await pcm(OTHER, "new")
+        assert clock.opened_at is None
+        await pcm(OTHER, "new")
+
+    asyncio.run(run())
+    assert [r["turn_id"] for r in events()] == ([TURN, OTHER] if named else [OTHER])
+    assert [(r["turn_id"], r["execution_id"]) for r in events("turn.ttfa")] == [(OTHER, "new")]
+
+
+def test_floor_lifecycle_records_turn_and_execution_once_per_transition(events: Any) -> None:
+    now = 0.0
+    floor = pipeline.UserFloorLease(now=lambda: now, execution=lambda: "current")
+    floor.acquire(TURN, 1, manual=True)
+    floor.acquire(TURN, 2, manual=True)
+    now += pipeline.USER_FLOOR_TTL_S
+    assert floor.lapsed()
+    assert not floor.lapsed()
+    floor.acquire(OTHER, 1, manual=True)
+    floor.release(OTHER, 2, "endpoint")
+    for event, turns in (
+        ("acquire", [TURN, OTHER]), ("refresh", [TURN]), ("lapse", [TURN]), ("release", [OTHER]),
+    ):
+        rows = events("voice.floor_" + event)
+        assert [row["turn_id"] for row in rows] == turns
+        assert all(row["execution_id"] == "current" for row in rows)

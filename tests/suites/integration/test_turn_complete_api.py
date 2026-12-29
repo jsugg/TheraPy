@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from starlette.types import Message, Scope
 from tests.suites.integration import test_accounts_api
 from tests.suites.integration.test_accounts_api import Accounts
 from tests.suites.unit.test_smart_turn_endpoint import COMPLETE, INCOMPLETE
+from tests.utils.broad_log import capture_broad_log
 from tests.utils.type_contracts import HttpTestClient
 from therapy.integrations.pipecat import pipeline
 from therapy.server.app import app
@@ -159,7 +161,13 @@ def test_an_interrupted_upload_ends_quietly(client: HttpTestClient, scored: list
     async def send(message: Message) -> None:
         sent.append(message)
 
-    asyncio.run(app(scope, receive, send))
+    with capture_broad_log() as stream:
+        asyncio.run(app(scope, receive, send))
+    [row] = _timings(stream.getvalue())
+    assert row["status"] == 499
+    assert row["body_bytes"] == 2
+    assert float(row["body_read_ms"]) >= 0
+    assert row["infer_ms"] == 0
     assert [message["status"] for message in sent if message["type"] == "http.response.start"] == [499]
     assert scored == []
 
@@ -183,3 +191,43 @@ def test_with_accounts_only_a_signed_in_unlocked_account_is_answered(
     assert accounts.owner.post("/api/auth/lock").status_code == 200
     assert _ask(accounts.owner, b"\0\0").status_code == 423
     assert scored == [b"\0\0"]
+
+
+def _timings(lines: str) -> list[dict[str, str | float]]:
+    return [row for line in lines.splitlines() if (row := json.loads(line))["event.name"] == "voice.turn_check"]
+
+
+def test_turn_check_timing(client: HttpTestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    def predict(pcm: bytes) -> tuple[bool, float]:
+        if pcm == bytes(2):
+            raise RuntimeError("onnx")
+        return False, 0.1
+
+    monkeypatch.setattr(pipeline, "predict_turn_completion", predict)
+    with capture_broad_log() as stream:
+        assert _ask(client, b"\x01\0").status_code == 200
+        assert _ask(client, bytes(2)).status_code == 503
+    rows = _timings(stream.getvalue())
+    assert [(r["status"], r["decision"]) for r in rows] == [(200, "extend"), (503, "unavailable")]
+    for row in rows:
+        assert row["body_bytes"] == 2
+        for field in ("body_read_ms", "queue_wait_ms", "voice_timing_read_ms", "infer_ms"):
+            assert float(row[field]) > 0
+
+
+def test_pause_worker_reads_each_accounts_current_timing(
+    accounts: Accounts, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    heard: list[str] = []
+
+    def predict(_pcm: bytes, *, timing: str = "normal") -> tuple[bool, float]:
+        heard.append(timing)
+        return True, 0.9
+
+    monkeypatch.setattr(pipeline, "predict_turn_completion", predict)
+    assert accounts.member.patch("/api/preferences", json={"voice_timing": "patient"}).status_code == 200
+    assert _ask(accounts.member, bytes(2)).status_code == 200
+    assert _ask(accounts.owner, bytes(2)).status_code == 200
+    assert accounts.member.patch("/api/preferences", json={"voice_timing": "extra_patient"}).status_code == 200
+    assert _ask(accounts.member, bytes(2)).status_code == 200
+    assert heard == ["patient", "normal", "extra_patient"]

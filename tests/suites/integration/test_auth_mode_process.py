@@ -19,7 +19,7 @@ import pytest
 pytestmark = pytest.mark.integration
 ROOT = Path(__file__).resolve().parents[3]
 SERVER = (sys.executable, "-m", "therapy.server")
-WATCHDOG = ("uv", "run", "--frozen", "python", "scripts/watchdog.py")
+WATCHDOG = (sys.executable, "scripts/watchdog.py")
 REJECTED_MODES = (
     "require",
     "requred",

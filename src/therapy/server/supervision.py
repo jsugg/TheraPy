@@ -27,14 +27,18 @@ from typing import Final, cast
 from therapy.accounts.catalog import CATALOG_NAME
 from therapy.accounts.scope import auth_required
 from therapy.control_format import (
-    FORMAT_MARKER,
     SUPPORTED_CONTROL_FORMAT,
+    ControlFormatError,
+    ControlFormatUnavailable,
+    StoreVersions,
     check_compatibility,
+    check_store_versions,
+    existing_store_path,
+    read_only_probe,
 )
-from therapy.database import database_path
 from therapy.extensions import get_extensions
 from therapy.inference.protocol import PROTOCOL_VERSION as INFERENCE_PROTOCOL_VERSION
-from therapy.observability.config import ObservabilityConfig
+from therapy.observability.config import interaction_journal_path
 from therapy.observability.journal import JOURNAL_SCHEMA_VERSION
 
 API_ENVELOPE_VERSION: Final[int] = 1
@@ -264,15 +268,25 @@ def manifests_compatible(
     return CompatibilityResult(compatible=True)
 
 
-def _open_ro(path: Path, *, busy_timeout_ms: int = 2000) -> sqlite3.Connection:
-    conn = sqlite3.connect(
-        f"file:{path}?mode=ro",
-        uri=True,
-        isolation_level=None,
-        timeout=busy_timeout_ms / 1000,
-    )
-    conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
-    return conn
+def _check_db_ro(
+    path: Path, check: Callable[[sqlite3.Connection], CompatibilityResult],
+) -> CompatibilityResult:
+    if not path.exists():
+        return CompatibilityResult(compatible=True)
+    try:
+        return read_only_probe(path, check)
+    except (ControlFormatUnavailable, sqlite3.OperationalError) as exc:
+        return CompatibilityResult(
+            compatible=False,
+            reason="database_busy_or_unreadable",
+            details={"path": str(path), "error": str(exc)},
+        )
+    except (ControlFormatError, sqlite3.Error) as exc:
+        return CompatibilityResult(
+            compatible=False,
+            reason="migration_requires_cold_restart",
+            details={"path": str(path), "error": str(exc)},
+        )
 
 
 def _table_names(conn: sqlite3.Connection) -> set[str]:
@@ -291,19 +305,10 @@ def _column_names(conn: sqlite3.Connection, table: str) -> set[str]:
     }
 
 
-def _check_memory_db_ro(db_path: Path) -> CompatibilityResult:
-    if not db_path.exists():
-        return CompatibilityResult(compatible=True)
-    try:
-        conn = _open_ro(db_path)
-    except sqlite3.OperationalError as exc:
-        return CompatibilityResult(
-            compatible=False,
-            reason="database_busy_or_unreadable",
-            details={"path": str(db_path), "error": str(exc)},
-        )
-    try:
+def _check_memory_db_ro(db_path: Path, target: StoreVersions | None) -> CompatibilityResult:
+    def check(conn: sqlite3.Connection) -> CompatibilityResult:
         tables = _table_names(conn)
+        check_store_versions(conn, tables, target)
         missing_tables = sorted(_REQUIRED_MEMORY_TABLES - tables)
         if missing_tables:
             return CompatibilityResult(
@@ -328,22 +333,12 @@ def _check_memory_db_ro(db_path: Path) -> CompatibilityResult:
                 },
             )
         return CompatibilityResult(compatible=True)
-    finally:
-        conn.close()
+
+    return _check_db_ro(db_path, check)
 
 
 def _check_journal_db_ro(journal_path: Path) -> CompatibilityResult:
-    if not journal_path.exists():
-        return CompatibilityResult(compatible=True)
-    try:
-        conn = _open_ro(journal_path)
-    except sqlite3.OperationalError as exc:
-        return CompatibilityResult(
-            compatible=False,
-            reason="database_busy_or_unreadable",
-            details={"path": str(journal_path), "error": str(exc)},
-        )
-    try:
+    def check(conn: sqlite3.Connection) -> CompatibilityResult:
         tables = _table_names(conn)
         if "interactions" not in tables or "journal_metadata" not in tables:
             return CompatibilityResult(
@@ -373,22 +368,12 @@ def _check_journal_db_ro(journal_path: Path) -> CompatibilityResult:
                 },
             )
         return CompatibilityResult(compatible=True)
-    finally:
-        conn.close()
+
+    return _check_db_ro(journal_path, check)
 
 
 def _check_catalog_db_ro(catalog_path: Path) -> CompatibilityResult:
-    if not catalog_path.exists():
-        return CompatibilityResult(compatible=True)
-    try:
-        conn = _open_ro(catalog_path)
-    except sqlite3.OperationalError as exc:
-        return CompatibilityResult(
-            compatible=False,
-            reason="database_busy_or_unreadable",
-            details={"path": str(catalog_path), "error": str(exc)},
-        )
-    try:
+    def check(conn: sqlite3.Connection) -> CompatibilityResult:
         tables = _table_names(conn)
         missing = sorted(_REQUIRED_CATALOG_TABLES - tables)
         if missing:
@@ -398,22 +383,26 @@ def _check_catalog_db_ro(catalog_path: Path) -> CompatibilityResult:
                 details={"path": str(catalog_path), "missing_tables": missing},
             )
         return CompatibilityResult(compatible=True)
-    finally:
-        conn.close()
+
+    return _check_db_ro(catalog_path, check)
 
 
 def check_read_only_compatibility(
     data_dir: Path,
     *,
     journal_path: Path | None = None,
+    supported: int = SUPPORTED_CONTROL_FORMAT,
+    target: StoreVersions | None = None,
+    extension_checks: tuple[Callable[[Path], None], ...] = (),
 ) -> CompatibilityResult:
     """Verify owner, member, catalog, and journal DBs strictly read-only.
 
     Never creates directories, never opens write transactions, and never runs DDL.
     """
     try:
-        if (data_dir / FORMAT_MARKER).exists():
-            check_compatibility(data_dir)
+        check_compatibility(data_dir, supported=supported)
+        for check in extension_checks:
+            check(data_dir)
     except Exception as exc:
         return CompatibilityResult(
             compatible=False,
@@ -421,11 +410,11 @@ def check_read_only_compatibility(
             details={"control_format_error": str(exc)},
         )
 
-    owner_check = _check_memory_db_ro(database_path(data_dir))
+    owner_check = _check_memory_db_ro(existing_store_path(data_dir), target)
     if not owner_check.compatible:
         return owner_check
 
-    j_path = journal_path or ObservabilityConfig.from_env().journal_path
+    j_path = journal_path or interaction_journal_path(data_dir)
     journal_check = _check_journal_db_ro(j_path)
     if not journal_check.compatible:
         return journal_check
@@ -436,26 +425,22 @@ def check_read_only_compatibility(
         catalog_check = _check_catalog_db_ro(catalog_path)
         if not catalog_check.compatible:
             return catalog_check
-        if accounts_dir.is_dir():
-            for child in sorted(accounts_dir.iterdir()):
-                if child.is_dir():
-                    member_check = _check_memory_db_ro(database_path(child))
-                    if not member_check.compatible:
-                        return member_check
-
+    if accounts_dir.is_dir():
+        for child in sorted(accounts_dir.iterdir()):
+            if child.is_dir():
+                member_check = _check_memory_db_ro(existing_store_path(child), target)
+                if not member_check.compatible:
+                    return member_check
     return CompatibilityResult(compatible=True, details={"manifest": current_manifest().to_dict()})
 
 
 def data_control_operation_active(data_dir: Path) -> bool:
     """Strictly read-only check of whether `data_control.active_operation` is held."""
-    db_path = database_path(data_dir)
+    db_path = existing_store_path(data_dir)
     if not db_path.exists():
         return False
-    try:
-        conn = _open_ro(db_path)
-    except sqlite3.OperationalError:
-        return True
-    try:
+
+    def active(conn: sqlite3.Connection) -> bool:
         tables = _table_names(conn)
         if "data_control" not in tables:
             return False
@@ -463,8 +448,11 @@ def data_control_operation_active(data_dir: Path) -> bool:
             "SELECT active_operation FROM data_control WHERE id = 1"
         ).fetchone()
         return row is not None and row[0] is not None
-    finally:
-        conn.close()
+
+    try:
+        return read_only_probe(db_path, active)
+    except (ControlFormatUnavailable, sqlite3.Error):
+        return True
 
 
 def env_boot_id() -> str | None:

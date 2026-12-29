@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import shutil
 import signal
 import sqlite3
@@ -23,13 +24,14 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import (
     AbstractContextManager,
     asynccontextmanager,
     contextmanager,
     suppress,
 )
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from functools import lru_cache, partial, wraps
@@ -49,7 +51,7 @@ from typing import (
     runtime_checkable,
 )
 
-from therapy.control_format import check_compatibility
+from therapy.control_format import check_compatibility, supported_memory_version
 from therapy.knowledge.schema import TombstoneKeyUnavailable
 
 if TYPE_CHECKING:
@@ -346,14 +348,21 @@ class _ServingHandles:
     """Active per-serving handles controlled by lifespan and external supervision."""
 
     app: FastAPI | None = None
+    drain: "_DeploymentDrain | None" = None
     capture_runtime: "CaptureRuntime | None" = None
     archive_quality: "ArchiveQualityService | None" = None
+    retiring_archive: "ArchiveQualityService | None" = None
     scheduler: "ProactivityScheduler | None" = None
     scheduler_task: asyncio.Task[None] | None = None
     catch_up_task: asyncio.Task[list[str]] | None = None
     erase_recovery_task: asyncio.Task[None] | None = None
     detach_streaming_stt: "StreamingSttWatcher | None" = None
     detach_live_scribe: "LiveScribeWatcher | None" = None
+
+    def archive_closing(self) -> bool:
+        if self.retiring_archive is not None and self.retiring_archive.is_stopped:
+            self.retiring_archive = None
+        return self.retiring_archive is not None
 
 
 _serving_handles: _ServingHandles | None = None
@@ -1340,13 +1349,22 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             from therapy.dialogue.llm_transport import close_llm_clients
 
             try:
-                await close_llm_clients()
+                from therapy.speech.providers import close_elevenlabs_transports
+
+                try:
+                    await close_llm_clients()
+                finally:
+                    await close_elevenlabs_transports()
             finally:
                 pipeline_mod = sys.modules.get("therapy.integrations.pipecat.pipeline")
                 drain_tts = getattr(pipeline_mod, "drain_tts_usage_reports", None)
                 if callable(drain_tts):
                     await cast(Callable[[], Awaitable[None]], drain_tts)()
                 await reader.close()
+                if _pause_lane.cache_info().currsize:
+                    executor, _ = _pause_lane()
+                    await asyncio.to_thread(executor.shutdown, cancel_futures=True)
+                    _pause_lane.cache_clear()
         finally:
             _let_go_of_the_data_dir()
 
@@ -1601,7 +1619,8 @@ async def _serving(app: FastAPI) -> AsyncGenerator[None]:
         emit_event(
             "app.ready", component="server", operation="lifecycle", outcome="success"
         )
-        yield
+        async with _deployment_control(handles):
+            yield
     finally:
         # Shutdown order: scheduler -> finalizers/gateway ->
         # journal/exporter flush (bounded) -> OTel. Never waits indefinitely.
@@ -2233,6 +2252,98 @@ class _ApiBodyBoundMiddleware:
         )(scope, receive, send)
 
 
+_DRAIN_TTL_S = 60.0
+_DRAIN_JOIN_S = 5.0
+
+
+class _DeploymentDrain:
+    """Serialize local cutover requests and automatically undo an abandoned drain."""
+
+    def __init__(self) -> None:
+        self.token = secrets.token_urlsafe(32)
+        self.lock = asyncio.Lock()
+        self.expiry: asyncio.Task[None] | None = None
+
+    def renew(self) -> None:
+        if self.expiry is not None:
+            self.expiry.cancel()
+        self.expiry = asyncio.create_task(self.expire(), name="therapy-drain-expiry")
+
+    async def expire(self) -> None:
+        await asyncio.sleep(_DRAIN_TTL_S)
+        async with self.lock:
+            if self.expiry is asyncio.current_task():
+                self.expiry = None
+                await resume_active_boot()
+
+    async def control(self, request: Request) -> JSONResponse:
+        peer = request.client
+        local = (peer is None and bool(os.environ.get("THERAPY_UDS", "").strip())) or (
+            peer is not None and peer.host in {"127.0.0.1", "::1"}
+        )
+        if (
+            not local or "forwarded" in request.headers or "x-forwarded-for" in request.headers
+            or not secrets.compare_digest(
+                request.headers.get("authorization", "").encode(), f"Bearer {self.token}".encode()
+            )
+        ):
+            return JSONResponse({}, status_code=403)
+        async with self.lock:
+            if request.method == "POST":
+                if SUPERVISION.draining or SUPERVISION.external_drain_active:
+                    return _drain_conflict_response()
+                prepared = False
+                try:
+                    async with asyncio.timeout(30):
+                        await enter_drain_boot(SUPERVISION.route_epoch)
+                        prepared = await prepare_drain_boot(join_timeout_s=_DRAIN_JOIN_S)
+                finally:
+                    if not prepared:
+                        await resume_active_boot()
+                if not prepared:
+                    return _drain_conflict_response()
+                self.renew()
+            elif request.method == "PUT":
+                if self.expiry is None:
+                    return _drain_conflict_response()
+                self.renew()
+            elif request.method == "DELETE":
+                if self.expiry is not None:
+                    self.expiry.cancel()
+                    self.expiry = None
+                    await resume_active_boot()
+            elif request.method != "GET":
+                return JSONResponse({}, status_code=405)
+            return JSONResponse(
+                {"draining": SUPERVISION.draining, **quiescence_snapshot().to_dict()},
+                headers={"Cache-Control": "no-store"},
+            )
+
+
+@asynccontextmanager
+async def _deployment_control(handles: _ServingHandles) -> AsyncGenerator[None]:
+    if SUPERVISION.boot_id is not None or SUPERVISION.standby:
+        yield
+        return
+    drain = _DeploymentDrain()
+    path = Path(f"/tmp/therapy-drain-{os.getpid()}.token")
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as token:
+        token.write(drain.token.encode())
+    os.replace(token.name, path)
+    handles.drain = drain
+    try:
+        yield
+    finally:
+        handles.drain = None
+        path.unlink(missing_ok=True)
+        if drain.expiry is not None:
+            drain.expiry.cancel()
+            with suppress(asyncio.CancelledError):
+                await drain.expiry
+            SUPERVISION.draining = False
+            voice_stream_hub.fence_new_turns(True)
+
+
 class _InFlightHttpMiddleware:
     """Track active HTTP requests for external-supervision quiescence."""
 
@@ -2243,6 +2354,12 @@ class _InFlightHttpMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        path = scope["path"]
+        drain = _serving_handles.drain if _serving_handles else None
+        if path == "/_deploy/drain":
+            response = await drain.control(Request(scope)) if drain else JSONResponse({}, status_code=403)
+            await response(scope, receive, send)
+            return
         SUPERVISION.enter_http()
         try:
             await self.app(scope, receive, send)
@@ -2250,6 +2367,36 @@ class _InFlightHttpMiddleware:
             SUPERVISION.leave_http()
 
 
+class _DrainAdmissionMiddleware:
+    """Fence new work after account checks, keeping disconnect and destructive guards reachable."""
+
+    def __init__(self, app: "ASGIApp") -> None:
+        self.app = app
+
+    async def __call__(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
+        if (
+            scope["type"] == "http" and SUPERVISION.draining
+            and _serving_handles is not None and _serving_handles.drain is not None
+            and scope["method"] not in {"GET", "HEAD", "OPTIONS"}
+        ):
+            path = scope["path"]
+            if (
+                not path.startswith(("/api/auth/", "/_shell/"))
+                and path not in {"/api/session/bootstrap", "/health", "/ready"}
+                and (scope["method"], path) not in {
+                    ("POST", "/api/voice/disconnect"),
+                    ("POST", "/api/data/restore"),
+                    ("DELETE", "/api/data"),
+                }
+            ):
+                await JSONResponse(
+                    {"detail": {"reason": "warming"}}, status_code=503, headers={"Retry-After": "5"}
+                )(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_DrainAdmissionMiddleware)
 app.add_middleware(AccountMiddleware)
 app.add_middleware(limits.ExpensiveRouteGuard, limits=lambda: _expensive_limits)
 app.add_middleware(_ApiBodyBoundMiddleware)
@@ -2654,7 +2801,7 @@ def ready() -> dict[str, object]:
             checks["db"] = "ready"
             version = int(row[0]) if row else -1
             # Frozen enum: known versions only, never an arbitrary number.
-            checks["schema"] = f"v{version}" if 0 <= version <= 16 else "unknown"
+            checks["schema"] = f"v{version}" if supported_memory_version(version) else "unknown"
         finally:
             connection.close()
     except sqlite3.Error:
@@ -2686,7 +2833,9 @@ def ready() -> dict[str, object]:
     from therapy.observability.telemetry import state as telemetry_state
 
     last_tick = outreach.last_scheduler_tick()
-    if last_tick is None:
+    if SUPERVISION.draining:
+        checks["scheduler"] = "draining"
+    elif last_tick is None:
         checks["scheduler"] = "starting"
     else:
         checks["scheduler"] = "ready" if time.time() - last_tick < 150 else "degraded"
@@ -3329,51 +3478,118 @@ async def add_voice_candidate(
     return {"attached": attached}
 
 
+@lru_cache(maxsize=1)
+def _pause_lane() -> tuple[ThreadPoolExecutor, asyncio.BoundedSemaphore]:
+    return ThreadPoolExecutor(max_workers=1, thread_name_prefix="smart-turn"), asyncio.BoundedSemaphore(1)
+
+
+@dataclass
+class _PauseTiming:
+    queue_wait_ms: float | None = 0
+    voice_timing_read_ms: float | None = 0
+    infer_ms: float | None = 0
+
+
+def _pause_ms(start: float) -> float | None:
+    from therapy.observability import clock
+
+    elapsed = clock.measure(start)
+    if elapsed is None:
+        clock.record_clock_refusal()
+        return None
+    return elapsed * 1000
+
+
 async def _predict_voice_pause(
-    pcm: bytes, *, mulaw: bool = False, compand: bool = False,
+    pcm: bytes, *, mulaw: bool = False, compand: bool = False, stats: _PauseTiming | None = None,
 ) -> tuple[bool, float]:
     from therapy.integrations.pipecat import pipeline
-    from therapy.observability.model import WorkloadClass
-    from therapy.observability.telemetry import run_in_thread
+    from therapy.observability import clock
+
+    phases = stats or _PauseTiming()
+    executor, slot = _pause_lane()
+    queued = clock.now()
 
     def predict() -> tuple[bool, float]:
+        phases.queue_wait_ms = _pause_ms(queued)
         audio = pipeline.encode_mulaw_pcm16(pcm) if compand else pcm
         if mulaw or compand:
             audio = pipeline.decode_mulaw_pcm16(audio)
-        timing = _store().get_voice_timing()
-        if timing == "normal":
-            return pipeline.predict_turn_completion(audio)
-        return pipeline.predict_turn_completion(audio, timing=timing)
+        reading = clock.now()
+        try:
+            timing = _store().get_voice_timing()
+        finally:
+            phases.voice_timing_read_ms = _pause_ms(reading)
+        inferring = clock.now()
+        try:
+            if timing == "normal":
+                return pipeline.predict_turn_completion(audio)
+            return pipeline.predict_turn_completion(audio, timing=timing)
+        finally:
+            phases.infer_ms = _pause_ms(inferring)
 
-    return await run_in_thread(WorkloadClass.REALTIME, predict)
+    try:
+        async with asyncio.timeout(0.150):
+            await slot.acquire()
+    except TimeoutError:
+        phases.queue_wait_ms = _pause_ms(queued)
+        raise
+    try:
+        future = asyncio.get_running_loop().run_in_executor(executor, copy_context().run, predict)
+    except BaseException:
+        slot.release()
+        raise
+    # Disconnect cancels the waiter, not the native call that owns the slot.
+    future.add_done_callback(lambda _: slot.release())
+    return await asyncio.shield(future)
 
 
 @app.post(_TURN_CHECK_PATH, response_model=dict[str, str | float])
 async def voice_turn_complete(request: Request) -> dict[str, str | float] | Response:
-    """Whether a hands-free pause ends the owner's thought, by Smart Turn v3.2.
+    """Judge a hands-free pause from up to 8 s of 16 kHz mono PCM16 or G.711 µ-law."""
+    from therapy.observability import clock
+    from therapy.observability.logging import emit_event
 
-    The body is up to 8 s of 16 kHz mono audio in PCM16 or G.711 µ-law.
-    The page asks at each pause and ends the turn on anything but a timely
-    `"extend"`, so a refusal or an error here never holds a recording open.
-    """
-    media_type = _turn_check_media_type(request.headers.get("content-type", ""))
-    mulaw = media_type == _TURN_CHECK_MULAW
-    if not mulaw and media_type != "application/octet-stream":
-        raise HTTPException(status_code=415, detail="Expected application/octet-stream or audio/pcmu")
+    stats = _PauseTiming()
+    body = bytearray()
+    body_read_ms = 0.0
+    status = 499
+    decision = "unavailable"
     try:
-        pcm = await request.body()
-    except ClientDisconnect:
-        return Response(status_code=499)
-    if len(pcm) > _turn_check_body_limit(media_type):
-        raise HTTPException(status_code=413, detail="More than 8 s of audio")
-    if not pcm or (not mulaw and len(pcm) % 2):
-        raise HTTPException(status_code=400, detail="Expected audio" if mulaw else "Expected 16-bit PCM")
-
-    try:
-        complete, probability = await _predict_voice_pause(pcm, mulaw=mulaw)
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail="Turn check unavailable") from exc
-    return {"decision": "commit" if complete else "extend", "probability": probability}
+        media_type = _turn_check_media_type(request.headers.get("content-type", ""))
+        mulaw = media_type == _TURN_CHECK_MULAW
+        if not mulaw and media_type != "application/octet-stream":
+            raise HTTPException(status_code=415, detail="Expected application/octet-stream or audio/pcmu")
+        reading = clock.now()
+        try:
+            async for chunk in request.stream():
+                body.extend(chunk)
+                if len(body) > _turn_check_body_limit(media_type):
+                    raise HTTPException(status_code=413, detail="More than 8 s of audio")
+        except ClientDisconnect:
+            return Response(status_code=499)
+        finally:
+            body_read_ms = _pause_ms(reading)
+        if not body or (not mulaw and len(body) % 2):
+            raise HTTPException(status_code=400, detail="Expected audio" if mulaw else "Expected 16-bit PCM")
+        try:
+            complete, probability = await _predict_voice_pause(bytes(body), mulaw=mulaw, stats=stats)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="Turn check unavailable") from exc
+        status = 200
+        decision = "commit" if complete else "extend"
+        return {"decision": decision, "probability": probability}
+    except HTTPException as exc:
+        status = exc.status_code
+        raise
+    finally:
+        emit_event(
+            "voice.turn_check", component="voice", operation="voice_turn_complete",
+            outcome="success" if status == 200 else "cancelled" if status == 499 else "failed",
+            http_route=_TURN_CHECK_PATH, status=status, decision=decision, body_bytes=len(body),
+            body_read_ms=body_read_ms, queue_wait_ms=stats.queue_wait_ms, infer_ms=stats.infer_ms,
+            voice_timing_read_ms=stats.voice_timing_read_ms,
+        )
 
 
 @app.post("/api/voice/disconnect")
@@ -4835,21 +5051,25 @@ async def _create_voice_opening_session(
     """Create a session with a voice opening turn and archived spoken WAV audio."""
     session_id = store.create_session(persona=persona)
     turn_id = store.add_turn(session_id, "assistant", "voice", language, opening_text)
-    has_audio = False
-    audio_duration_ms: int | None = None
-    peaks: str | None = None
-    synthesized = await _synthesize_opening_pcm(
-        opening_text,
-        persona=persona,
-        language=language,
-        account_id=account_id,
-        data_dir=store.data_dir,
+    return await _voice_opening_result(
+        store, session_id, turn_id, opening_text, persona, language, account_id,
     )
-    if synthesized is not None:
-        pcm, sample_rate = synthesized
-        has_audio = store.set_turn_audio(session_id, turn_id, pcm, sample_rate=sample_rate)
-        if has_audio:
-            audio_duration_ms, peaks = store.turn_audio_metadata(session_id, turn_id)
+
+
+async def _voice_opening_result(
+    store: MemoryStore, session_id: str, turn_id: int, opening_text: str,
+    persona: str, language: str, account_id: str,
+) -> tuple[str, dict[str, object]]:
+    if store.turn_audio_path(session_id, turn_id) is None:
+        synthesized = await _synthesize_opening_pcm(
+            opening_text, persona=persona, language=language,
+            account_id=account_id, data_dir=store.data_dir,
+        )
+        if synthesized is not None:
+            pcm, sample_rate = synthesized
+            store.set_turn_audio(session_id, turn_id, pcm, sample_rate=sample_rate)
+    has_audio = store.turn_audio_path(session_id, turn_id) is not None
+    audio_duration_ms, peaks = store.turn_audio_metadata(session_id, turn_id) if has_audio else (None, None)
     opening_turn: dict[str, object] = {
         "id": turn_id,
         "session_id": session_id,
@@ -5244,6 +5464,14 @@ def mark_proactivity_job_opened(job_id: str) -> dict[str, object]:
     return {"job": job}
 
 
+@app.get("/api/proactivity/jobs/{job_id}/message")
+def check_in_message(job_id: str) -> dict[str, object]:
+    messages = proactivity_service().in_app_messages(job_id=job_id)
+    if not messages:
+        raise HTTPException(status_code=404, detail="Check-in unavailable")
+    return messages[0]
+
+
 @app.post("/api/proactivity/jobs/{job_id}/discuss")
 async def discuss_proactivity_job(
     job_id: str, body: DiscussCheckInRequest | None = None
@@ -5251,10 +5479,18 @@ async def discuss_proactivity_job(
     """Open a new voice conversation grounded in a delivered check-in's topic/phrase."""
     service = proactivity_service()
     job = service.get_job(job_id)
-    if job is None or job["reach"] not in {"opened", "sent", "seen"}:
+    if job is None or (job["channel"] != "check_in" and job["reach"] not in {"opened", "sent", "seen"}):
         raise HTTPException(status_code=404, detail="No sent check-in to discuss")
-    topic = (job["message"] or job["about"] or "").strip()
-    if not topic:
+    message = check_in_message(job_id) if job["channel"] == "check_in" else None
+    check_in = message is not None and not message.get("insight_id")
+    if message is not None:
+        from therapy.dialogue.outreach import clean_job_message
+
+        about = str(message.get("about") or "")
+        topic = clean_job_message(message["message"], about=about, grounding=message.get("context")) or about
+    else:
+        topic = (job["message"] or job["about"] or "").strip()
+    if not check_in and not topic:
         raise HTTPException(status_code=400, detail="Check-in has no topic to discuss")
     store = _store()
     account = current_account.get()
@@ -5263,16 +5499,41 @@ async def discuss_proactivity_job(
     persona = req_persona or "luna"
     req_lang = body.language if body and body.language in {"en", "es", "pt"} else None
     language = req_lang or store.usual_user_language() or "en"
-    opening_text = await _author_spoken_opening(
-        topic, persona=persona, language=language, account_id=account_id
-    )
-    session_id, opening_turn = await _create_voice_opening_session(
-        store,
-        persona=persona,
-        language=language,
-        opening_text=opening_text,
-        account_id=account_id,
-    )
+    opening_text = ""
+    if not message or not message.get("discussed_session_id"):
+        if topic:
+            opening_text = await _author_spoken_opening(
+                topic, persona=persona, language=language, account_id=account_id
+            )
+            if message is not None and not check_in:
+                latest = check_in_message(job_id)
+                if any(latest.get(k) != message.get(k) for k in ("id", "about", "context", "message")):
+                    raise HTTPException(status_code=404, detail="Check-in unavailable")
+        else:
+            opening_text = {
+                "es": "Hola. ¿Cómo estás hoy?",
+                "pt": "Oi. Como você está hoje?",
+            }.get(language, "Hey. How are you doing today?")
+    if check_in and message is not None:
+        def allowed(connection: sqlite3.Connection) -> bool:
+            live = service.in_app_messages(job_id=job_id, transaction=connection)
+            return bool(live) and all(
+                live[0].get(key) == message.get(key) for key in ("id", "about", "context", "message")
+            )
+
+        claimed = store.open_check_in(job_id, persona, language, opening_text, allowed=allowed)
+        if claimed is None:
+            raise HTTPException(status_code=404, detail="Check-in unavailable")
+        session_id, turn_id, previous = claimed
+        if previous is not None:
+            persona, language, opening_text = previous
+        session_id, opening_turn = await _voice_opening_result(
+            store, session_id, turn_id, opening_text, persona, language, account_id,
+        )
+    else:
+        session_id, opening_turn = await _create_voice_opening_session(
+            store, persona=persona, language=language, opening_text=opening_text, account_id=account_id,
+        )
     service.mark_opened(job_id)
     return {
         "session_id": session_id,
@@ -5338,6 +5599,20 @@ def in_app_outreach(consume: bool = True) -> dict[str, object]:
         "messages": service.in_app_messages(consume=consume),
         "devices": service.device_count(),
     }
+
+
+@app.post("/api/proactivity/in-app/{message_id}/snooze")
+def snooze_check_in(message_id: str) -> dict[str, str]:
+    if not proactivity_service().defer_check_in(message_id, dismiss=False):
+        raise HTTPException(status_code=404, detail="Check-in unavailable")
+    return {"snoozed": message_id}
+
+
+@app.post("/api/proactivity/in-app/{message_id}/dismiss")
+def dismiss_check_in(message_id: str) -> dict[str, str]:
+    if not proactivity_service().defer_check_in(message_id, dismiss=True):
+        raise HTTPException(status_code=404, detail="Check-in unavailable")
+    return {"dismissed": message_id}
 
 
 @app.post("/api/proactivity/in-app/{message_id}/seen")
@@ -6145,7 +6420,7 @@ async def delete_account(
                 status_code=409, detail="A data restore upload is still in progress"
             )
         account_id = account.account_id
-        if SUPERVISION.is_externally_resident_account(account_id):
+        if SUPERVISION.draining or SUPERVISION.is_externally_resident_account(account_id):
             return _drain_conflict_response()
         token = _freeze_for_destructive_operation(account_id)
         if not await _hold_destructive_freeze(
@@ -6163,7 +6438,7 @@ async def remove_account(
     del body
     with _audit("remove_account", "accounts"):
         await asyncio.to_thread(_check_removable, account_id)
-        if SUPERVISION.is_externally_resident_account(account_id):
+        if SUPERVISION.draining or SUPERVISION.is_externally_resident_account(account_id):
             return _drain_conflict_response()
         token = _freeze_for_destructive_operation(account_id)
         if not await _hold_destructive_freeze(
@@ -6694,6 +6969,13 @@ async def _ingest_client_telemetry(request: Request) -> dict[str, str]:
             record_metric(
                 "therapy_client_capture_dropout_packets_total", event.dropout_count
             )
+        elif event.name == "voice_turn_check":
+            from therapy.observability.logging import emit_event
+
+            emit_event(
+                "client_voice_turn_check", component="voice", operation="client_telemetry",
+                outcome=event.outcome, provenance=event.provenance, duration_ms=event.duration_ms,
+            )
         elif event.name == "audio_capture_backend":
             from therapy.observability.logging import emit_event
 
@@ -7147,7 +7429,7 @@ def quiescence_snapshot() -> QuiescenceSnapshot:
         active_peers=counts["active_peers"],
         active_workers=active_workers,
         pending_recoveries=counts["pending_recoveries"],
-        pending_closings=counts["pending_closings"],
+        pending_closings=counts["pending_closings"] + int(handles is not None and handles.archive_closing()),
         pending_finalizers=1 if finalization_pending() else 0,
         open_stream_turns=voice_stream_hub.active_count,
         active_stt_watchers=stt_watchers,
@@ -7195,12 +7477,16 @@ async def prepare_drain_boot(*, join_timeout_s: float = 5.0) -> bool:
     handles = _serving_handles
     stopped_ok = True
     if handles is not None:
+        # A timed-out observer may still commit its last measurement. Keep the replacement running.
+        if handles.archive_closing():
+            return False
         if handles.scheduler is not None:
             ok = await handles.scheduler.stop_and_join(
                 handles.scheduler_task, timeout=join_timeout_s
             )
-            stopped_ok = stopped_ok and ok
             handles.scheduler = None
+            if not ok:
+                return False
             handles.scheduler_task = None
         try:
             proactivity_service().set_delivery_enabled(False)
@@ -7222,9 +7508,10 @@ async def prepare_drain_boot(*, join_timeout_s: float = 5.0) -> bool:
             ok = await asyncio.to_thread(
                 handles.archive_quality.stop_and_join, timeout=join_timeout_s
             )
-            stopped_ok = stopped_ok and ok
-            if ok:
-                handles.archive_quality = None
+            if not ok:
+                handles.retiring_archive = handles.archive_quality
+                stopped_ok = False
+            handles.archive_quality = None
         if handles.capture_runtime is not None:
             await handles.capture_runtime.stop_maintenance(timeout=join_timeout_s)
     gateway = _voice_gateway
@@ -7346,11 +7633,31 @@ async def resume_active_boot(*, mint_fresh_epoch: bool = False) -> None:
                     ArchiveQualityService,
                     Path(os.environ.get("THERAPY_DATA_DIR", "data")),
                 )
+        if handles.capture_runtime is not None:
+            from therapy.observability.config import ObservabilityConfig
+
+            await handles.capture_runtime.start_maintenance(ObservabilityConfig.from_env())
+        if auth_required() and handles.erase_recovery_task is None:
+            handles.erase_recovery_task = asyncio.create_task(
+                _finish_interrupted_erases(), name="therapy-erase-recovery"
+            )
+        if handles.catch_up_task is None:
+            handles.catch_up_task = asyncio.create_task(
+                _catch_up_on_finalization(), name="therapy-finalizer-catch-up"
+            )
         proactivity_service().set_delivery_enabled(True)
         if handles.scheduler is None:
-            handles.scheduler = ProactivityScheduler(_EveryAccountsOutreach())
+            previous = handles.scheduler_task
+            scheduler = handles.scheduler = ProactivityScheduler(_EveryAccountsOutreach())
+
+            async def restart_scheduler() -> None:
+                # A timed-out join leaves the claimed check-in running in its thread.
+                if previous is not None:
+                    await previous
+                await scheduler.run()
+
             handles.scheduler_task = asyncio.create_task(
-                handles.scheduler.run(), name="therapy-proactivity"
+                restart_scheduler(), name="therapy-proactivity"
             )
         for extension in get_extensions():
             if extension.resume_active is not None and handles.app is not None:

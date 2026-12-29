@@ -11,7 +11,7 @@ from typing import Final, cast
 
 import pytest
 
-from tests.suites.dom.harness import AppHarness
+from tests.suites.dom.harness import LANE_CAPTURE_KIND, AppHarness
 from tests.suites.dom.ramp_microphone import WAIT_MS, go_live
 
 pytestmark = pytest.mark.dom
@@ -23,7 +23,7 @@ def _floor(app: AppHarness) -> dict[str, object]:
     return cast(
         "dict[str, object]",
         app.page.evaluate(
-            """() => ({speaking: userSpeaking?.turnId ?? null, silenced: handsFreeSilencesReply,
+            """() => ({speaking: userSpeaking?.turnId ?? null, silenced: silencingTurnId !== null,
               muted: botAudio.muted, volume: botAudio.volume, startedAt: liveReplyStartedAt})"""
         ),
     )
@@ -36,7 +36,7 @@ def _user_speaking(app: AppHarness) -> list[dict[str, object]]:
 def _live(app: AppHarness) -> None:
     """Live, the owner's onsets driven directly: the fake device's own sound would
     open hands-free turns of its own."""
-    go_live(app)
+    go_live(app, LANE_CAPTURE_KIND)
 
 
 def test_a_dropped_peer_leaves_no_reply_muted(app: AppHarness) -> None:

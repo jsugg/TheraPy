@@ -1395,3 +1395,64 @@ def test_never_store_names_unverified_originals_before_saving(
     payload = cast(dict[str, object], raw_payload)
     assert payload["expected_approval_token"] == "current-preview"
     assert payload["expected_unverified_research_documents"] == 2
+
+
+@pytest.mark.parametrize("width", [320, 414])
+@pytest.mark.parametrize(
+    ("lang", "expected_snippet"),
+    [
+        ("en", "Memories you forgot after that backup may return"),
+        ("es", "Los recuerdos que borraste después de esa copia pueden volver"),
+        ("pt", "Memórias que você apagou depois desse backup podem voltar"),
+    ],
+)
+def test_restore_confirmation_warns_forgotten_memories_may_return_at_mobile_widths(
+    app: AppHarness, width: int, lang: str, expected_snippet: str
+) -> None:
+    """Decision 01: restore card & confirmation dialog explicitly warn forgotten memories may return."""
+    app.page.set_viewport_size({"width": width, "height": 740})
+    _stub_workspace(app, claims=1, conversations=1)
+    app.page.evaluate(f"() => {{ localStorage.setItem('therapy.lang', '{lang}'); I18n.setLocale('{lang}'); }}")
+    _open_data_panel(app)
+
+    # Import card prose carries the warning before the user even taps Restore.
+    import_prose = app.page.evaluate(
+        """() => {
+            const card = document.getElementById('data-restore').closest('.workspace-card');
+            return [...card.querySelectorAll('p')].map((p) => (p.textContent || '').trim()).join(' ');
+        }"""
+    )
+    assert expected_snippet in import_prose
+
+    # Select a dummy JSON export and open the confirmation dialog.
+    app.page.locator("#data-restore-file").set_input_files(
+        {"name": "backup.json", "mimeType": "application/json", "buffer": b"{}"}
+    )
+    app.page.click("#data-restore")
+    sheet = app.page.locator(".sheet[role='dialog']").first
+    subtitle = sheet.locator(".sub")
+    subtitle.wait_for(state="visible", timeout=3_000)
+    subtitle_text = subtitle.inner_text()
+    assert expected_snippet in subtitle_text
+    # The word to type is in the person's language where the shell has one.
+    assert app.page.evaluate("() => I18n.t('phraseRestore')").replace("phraseRestore", "RESTORE") in subtitle_text
+
+    # Mobile containment at 320 and 414 px: every visible dialog child stays inside the dialog.
+    overflow = app.page.evaluate(
+        """() => {
+            const dialog = document.querySelector(".sheet[role='dialog']");
+            if (!dialog) return { missing: true };
+            const rect = dialog.getBoundingClientRect();
+            const kids = [...dialog.querySelectorAll("button, p, h2, h3, input, label")];
+            const out = kids.filter((el) => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && (r.right > rect.right + 1 || r.left < rect.left - 1);
+            }).length;
+            return {
+                missing: false,
+                dialogOverflow: rect.right > window.innerWidth + 1 || rect.left < -1,
+                childOverflow: out,
+            };
+        }"""
+    )
+    assert overflow == {"missing": False, "dialogOverflow": False, "childOverflow": 0}

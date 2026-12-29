@@ -64,7 +64,7 @@ not the error name (`micPermissionState()`).
 Guard: `reconnect.js` (pauses `[500,1000,2000,4000,5000]`, for as long as the app
 is visible) + `transport.js`. An outage of ours, or a voice message nobody answers
 for, is told only when the app gives up: a try that began once the server had the
-time for one whole repair of itself (205 s, `Reconnect.SERVER_REPAIR_MS`) has failed
+time for one whole repair of itself (210 s, `Reconnect.SERVER_REPAIR_MS`) has failed
 too, and nothing is left to try. Until then the small "reconnecting" sign and the
 message's dots are all there is to see.
 

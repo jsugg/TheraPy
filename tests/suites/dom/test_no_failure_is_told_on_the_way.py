@@ -292,7 +292,10 @@ _FAULT_TEXTS: dict[str, dict[str, tuple[str, str]]] = {
             _PERSON, "settleRejectedAudioTurn showAudioTurnNoSoundNotice voiceCaptureMemoryOnly",
         ),
         "chooseConversationStyle": (_OWN, "requestFailed"),
-        "openMoreSheet": (_OWN, "requestFailed"),
+        "openMoreSheet": (_OWN, "notificationsBlockedDesc requestFailed"),
+        "act": (_OWN, "requestFailed"),
+        # A never-remember rule and a muted topic are each removed with the same warning and undo.
+        "renderBoundaries": (_OWN, "removeBoundaryDesc removeBoundaryDesc reportFailure reportFailure"),
     },
     "app.js": {
         **_CLIENTS,
@@ -340,9 +343,12 @@ _FAULT_TEXTS: dict[str, dict[str, tuple[str, str]]] = {
     "ui/profile.js": {
         "profileForm": (_OWN, "requestFailed"),
         "choose": (_OWN, "requestFailed"),
-        "openCelebration": (_OWN, "requestFailed"),
+        "celebration": (_OWN, "requestFailed"),
     },
     "ui/memory.js": {
+        "actionButtons": (_OWN, "tryAgainNow"),
+        "previewCheckIn": (_OWN, "tryAgainNow"),
+        "loadSection": ("retry just the unavailable Reflections section", "tryAgainNow"),
         "PUSH_STATE_KEYS": (
             _NO_FAULT, "pushStateBlocked pushStateUnavailable pushStateUnavailable pushStateUnavailable",
         ),
@@ -360,7 +366,7 @@ _FAULT_TEXTS: dict[str, dict[str, tuple[str, str]]] = {
     },
     "ui/conversation-settings.js": {
         "FIXED": (_NO_FAULT, "memorySearchUnavailable voiceSpeedUnavailable"),
-        "choose": (_OWN, "requestFailed"),
+        "save": (_OWN, "requestFailed"),
     },
     "ui/owner-accounts.js": {"run": (_OWN, "requestFailed")},
     "ui/toast.js": {
@@ -460,6 +466,10 @@ def test_a_failure_is_told_only_from_these_places_and_the_banner_only_at_the_end
     }""")
     assert early == [], "the banner stands while the app has not given up"
 
+    assert_client_failure_registry()
+
+
+def assert_client_failure_registry() -> None:
     texts = _fault_texts()
     assert len(texts) > 50, "the texts were not found"
     differs: list[str] = []

@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 import pytest
 from playwright.sync_api import Request, Route
 
+from scripts import watchdog
 from tests.suites.dom.harness import (
     CAPTURE_KIND_PARAMS,
     WORKLET_ONLY,
@@ -2388,8 +2389,11 @@ def _seconds_since(app: AppHarness, wall_ms: float) -> float:
     return float(app.page.evaluate("(then) => (Date.now() - then) / 1000", wall_ms))
 
 
-#: Told by a look that begins 205 s after it was first drawn, 19 s later at most, and fails.
-#: A clock started again 29 s in or later tells past this.
+_SERVER_REPAIR_S = (
+    watchdog.DEFAULT_FAILURES * (watchdog.DEFAULT_INTERVAL + watchdog.DEFAULT_TIMEOUT)
+    + watchdog.STOP_TIMEOUT + watchdog.DEFAULT_GRACE
+)
+# Allow the next status check to start and time out. Resetting the clock at 29 s would miss this bound.
 _TOLD_BY_S = 235
 
 
@@ -2409,7 +2413,7 @@ def test_a_late_durable_ack_keeps_the_clock_of_my_messages_first_render(
     app.let_the_tries_run_out()
 
     assert accepted["pending"], "the accepted message was not shown as still working"
-    assert 205 <= _seconds_since(app, drawn) <= _TOLD_BY_S, _seconds_since(app, drawn)
+    assert _SERVER_REPAIR_S <= _seconds_since(app, drawn) <= _TOLD_BY_S, _seconds_since(app, drawn)
     assert _bubble_state(app)["retry"], "its retryable state offered no retry"
 
 
@@ -2524,7 +2528,7 @@ def test_a_reconnects_history_keeps_the_clock_of_my_messages_first_render(
     )
     assert _bubble_state(app)["pending"]
     app.let_the_tries_run_out()
-    assert 205 <= _seconds_since(app, drawn) <= _TOLD_BY_S, _seconds_since(app, drawn)
+    assert _SERVER_REPAIR_S <= _seconds_since(app, drawn) <= _TOLD_BY_S, _seconds_since(app, drawn)
 
 
 def test_another_sessions_history_never_settles_my_message(app: AppHarness) -> None:
@@ -2695,7 +2699,7 @@ def test_a_reloads_history_keeps_the_earlier_of_my_first_render_and_the_servers_
     )
     assert _bubble_state(app)["pending"]
     app.let_the_tries_run_out()
-    assert 205 <= _seconds_since(app, drawn) <= _TOLD_BY_S, _seconds_since(app, drawn)
+    assert _SERVER_REPAIR_S <= _seconds_since(app, drawn) <= _TOLD_BY_S, _seconds_since(app, drawn)
 
 
 @pytest.mark.fake_clock
@@ -2766,7 +2770,7 @@ def test_a_reload_after_a_late_ack_keeps_my_messages_first_render_clock(
     )
     assert _bubble_state(app)["pending"], "it was not waiting after the reload"
     app.let_the_tries_run_out()
-    assert 205 <= _seconds_since(app, drawn) <= _TOLD_BY_S, _seconds_since(app, drawn)
+    assert _SERVER_REPAIR_S <= _seconds_since(app, drawn) <= _TOLD_BY_S, _seconds_since(app, drawn)
 
 
 _SPY_RETAINED = """() => {

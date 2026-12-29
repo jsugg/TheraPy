@@ -345,6 +345,7 @@ _ALLOWED_EVENT_FIELDS: Final = frozenset(
         "cause",
         "replaced_by_pc_id",
         "turn_id",
+        "execution_id",
         "session_id",
         # Which answer a push announced. The landing id is minted here like
         # `pc_id`; the stored turn ids are this store's integers; the client
@@ -403,6 +404,17 @@ _ALLOWED_EVENT_FIELDS: Final = frozenset(
         "auth_checks_count",
         "commit_wait_ms",
         "ws_close_ms",
+        "piece_count",
+        "pcm_bytes",
+        "attempt_id",
+        "body_read_ms",
+        "queue_wait_ms",
+        "infer_ms",
+        "voice_timing_read_ms",
+        "body_bytes",
+        "decision",
+        "status",
+        "provenance",
         "capture_mode",
         "streaming_mode",
     }
@@ -619,6 +631,7 @@ def emit_event(
     http_route: str | None = None,
     http_status: int | None = None,
     turn_id: str | None = None,
+    execution_id: str | None = None,
     session_id: str | None = None,
     landing_id: str | None = None,
     assistant_turn_ids: Sequence[int] | None = None,
@@ -678,6 +691,17 @@ def emit_event(
     auth_checks_count: int | None = None,
     commit_wait_ms: float | None = None,
     ws_close_ms: float | None = None,
+    piece_count: int | None = None,
+    pcm_bytes: int | None = None,
+    attempt_id: str | None = None,
+    body_read_ms: float | None = None,
+    queue_wait_ms: float | None = None,
+    infer_ms: float | None = None,
+    voice_timing_read_ms: float | None = None,
+    body_bytes: int | None = None,
+    decision: str | None = None,
+    status: int | None = None,
+    provenance: str | None = None,
     capture_mode: str | None = None,
     streaming_mode: str | None = None,
 ) -> None:
@@ -934,10 +958,39 @@ def emit_event(
         extra["commit_wait_ms"] = round(commit_wait_ms, 3)
     if ws_close_ms is not None:
         extra["ws_close_ms"] = round(ws_close_ms, 3)
+    if piece_count is not None:
+        extra["piece_count"] = piece_count
+    if pcm_bytes is not None:
+        extra["pcm_bytes"] = pcm_bytes
+    if attempt_id:
+        try:
+            uuid.UUID(attempt_id)
+        except ValueError:
+            pass
+        else:
+            extra["attempt_id"] = attempt_id
+    if body_read_ms is not None:
+        extra["body_read_ms"] = round(body_read_ms, 3)
+    if queue_wait_ms is not None:
+        extra["queue_wait_ms"] = round(queue_wait_ms, 3)
+    if infer_ms is not None:
+        extra["infer_ms"] = round(infer_ms, 3)
+    if voice_timing_read_ms is not None:
+        extra["voice_timing_read_ms"] = round(voice_timing_read_ms, 3)
+    if body_bytes is not None:
+        extra["body_bytes"] = body_bytes
+    if decision in ("commit", "extend", "unavailable"):
+        extra["decision"] = decision
+    if status is not None:
+        extra["status"] = status
+    if provenance in ("model", "legacy", "timeout", "offline", "abort", "unavailable", "error", "circuit_open"):
+        extra["provenance"] = provenance
     if capture_mode in REPLY_CAPTURE_MODES:
         extra["capture_mode"] = capture_mode
     if streaming_mode in REPLY_STREAMING_MODES:
         extra["streaming_mode"] = streaming_mode
+    if execution_id:
+        extra["execution_id"] = execution_id
     if turn_id:
         try:
             extra["turn_id"] = str(uuid.UUID(turn_id))

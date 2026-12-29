@@ -2,7 +2,7 @@ name: CI
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, converted_to_draft, ready_for_review]
   push:
     branches: [main]
 
@@ -24,7 +24,7 @@ env:
 
 jobs:
   static:
-    name: Docs, lint, and types
+    name: Preparation
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -58,11 +58,11 @@ jobs:
       - name: Ruff
         run: uv run --locked ruff check .
 
-      - name: Strict Pyright
-        run: uv run --locked pyright --warnings
-
-      - name: Verify CI sharding and coverage gates
-        run: uv run --locked python -m pytest tests/suites/meta/test_ci_sharding.py -p no:cacheprovider -q
+      - name: Check route policies and client failure messages
+        run: >-
+          uv run --locked python -m pytest -q -p no:cacheprovider
+          tests/suites/integration/test_route_policy.py::test_manifest_matches_every_fastapi_operation
+          tests/suites/meta/test_client_failure_registry.py
 
       # A pull request tests its merge with main, so merging it onto an unmoved
       # main gives a tree that already passed. Only runs of this repository count:
@@ -154,11 +154,11 @@ jobs:
             ci-test-timings-v1-main-
             ci-test-timings-v1-
 
-      - name: Plan all 8 test shards
+      - name: Plan all 10 test shards
         if: steps.changes.outputs.run_tests == 'true'
         run: |
           uv run --locked python tests/scripts/ci_shard_tests.py plan-all \
-            --shards 8 \
+            --shards 10 \
             --out-dir .local/ci-plan \
             --timings .local/ci-timings/node-timings.json \
             tests/suites/unit tests/suites/integration
@@ -222,16 +222,52 @@ jobs:
           path: .local/ci-plan/
           retention-days: 7
 
+  pyright:
+    name: Pyright
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          version: "0.13.9"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Strict Pyright
+        run: uv run --locked pyright --warnings
+
+  sharding:
+    name: Sharding validation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          version: "0.13.9"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Verify CI sharding and coverage gates
+        run: uv run --locked python -m pytest tests/suites/meta/test_ci_sharding.py -p no:cacheprovider -q
+
   test:
-    name: Tests (shard ${{ matrix.shard }}/8)
-    needs: [static]
+    name: Tests (shard ${{ matrix.shard }}/10)
+    needs: [static, pyright, sharding]
     if: needs.static.outputs.run_tests == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -269,7 +305,7 @@ jobs:
           key: test-models-${{ hashFiles('tests/scripts/fetch_test_models.py') }}
           fail-on-cache-miss: true
 
-      - name: Run shard ${{ matrix.shard }}/8 with sysmon coverage and disk telemetry
+      - name: Run shard ${{ matrix.shard }}/10 with sysmon coverage and disk telemetry
         env:
           THERAPY_DATA_DIR: ${{ runner.temp }}/therapy-data
           # The hub otherwise asks its server for a newer model at every load.
@@ -304,7 +340,7 @@ jobs:
 
   dom:
     name: Browser tests (shard ${{ matrix.shard }}/9)
-    needs: [static]
+    needs: [static, pyright, sharding]
     if: needs.static.outputs.run_tests == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -390,22 +426,25 @@ jobs:
           retention-days: 7
 
   quality:
-    name: Lint, types, and tests
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'Draft checks (no test shards)' || 'Lint, types, and tests' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    needs: [static, test, dom]
+    needs: [static, pyright, sharding, test, dom]
     if: always()
     steps:
-      - name: Require static and required test shards to succeed
+      - name: Require preparation, Pyright, sharding validation and required test shards to succeed
         env:
           STATIC_RESULT: ${{ needs.static.result }}
+          PYRIGHT_RESULT: ${{ needs.pyright.result }}
+          SHARDING_RESULT: ${{ needs.sharding.result }}
           TEST_RESULT: ${{ needs.test.result }}
           DOM_RESULT: ${{ needs.dom.result }}
           RUN_TESTS: ${{ needs.static.outputs.run_tests }}
         run: |
           echo "static=${STATIC_RESULT} test=${TEST_RESULT} dom=${DOM_RESULT} run_tests=${RUN_TESTS}"
-          if [ "${STATIC_RESULT}" != "success" ]; then
-            echo "Failing combined gate because static did not succeed." >&2
+          echo "pyright=${PYRIGHT_RESULT} sharding=${SHARDING_RESULT}"
+          if [ "${STATIC_RESULT}" != "success" ] || [ "${PYRIGHT_RESULT}" != "success" ] || [ "${SHARDING_RESULT}" != "success" ]; then
+            echo "Failing combined gate because a prerequisite did not succeed." >&2
             exit 1
           fi
           case "${RUN_TESTS}" in
@@ -474,7 +513,7 @@ jobs:
         if: needs.static.outputs.run_tests == 'true'
         run: |
           uv run --locked python tests/scripts/ci_shard_tests.py aggregate \
-            --shards 8 \
+            --shards 10 \
             --artifacts-dir .local/ci-artifacts \
             --expected-plan .local/ci-plan/expected-nodeids.json \
             --require-coverage-core sysmon \

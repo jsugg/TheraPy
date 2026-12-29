@@ -755,6 +755,7 @@ def test_a_manual_http_posted_second_turn_keeps_the_floor_past_ttl_and_coalesces
     completes the floor handoff cleanly so one reply answers both turns in order.
     """
     del data_dir
+    monkeypatch.setattr(pipeline, "FLOOR_HOLD_CHAIN_CAP_S", 1.0)
     observed_modes: list[tuple[str, str | None]] = []
     real_stream_check = pipeline.reply_streams_for
 
@@ -830,3 +831,5 @@ def test_a_manual_http_posted_second_turn_keeps_the_floor_past_ttl_and_coalesces
     assert len(_replies(scene)) == 1, _replies(scene)
     assert any(mode == "ptt" and cap == "manual" for mode, cap in observed_modes), observed_modes
     assert all(cap != "hands_free" for _, cap in observed_modes), observed_modes
+    for event in ("floor_acquire", "floor_refresh", "floor_release", "tts_admit", "tts_first_bytes", "audio_dequeue"):
+        assert any(f"voice.{event} " in line and scene.second in line for line in scene.timeline), scene.timeline

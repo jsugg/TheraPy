@@ -113,6 +113,7 @@ function rig(rate, {loadVad = () => silero, smartTurn = true, endpoint = 'normal
       send({type: 'policy', id: open, granted: true});
     },
     async feed(pcm, {realTime = false} = {}) {
+      const start = {atSample: input.length, atMs: performance.now()};
       for (const value of pcm) pending.push(value);
       while (pending.length >= 128) {
         const batch = Int16Array.from(pending.splice(0, 128));
@@ -124,7 +125,12 @@ function rig(rate, {loadVad = () => silero, smartTurn = true, endpoint = 'normal
         await runner?.idle?.();
         await settle();
         page();
-        if (realTime) await sleep(128 * 1000 / rate);
+        if (realTime) {
+          // Pace by sample position so processing time does not accumulate between microphone batches.
+          const anchor = checks.at(-1) ?? start;
+          const next = anchor.atMs + (input.length + 128 - anchor.atSample) * 1000 / rate;
+          if (next > performance.now()) await sleep(Math.ceil(next - performance.now()));
+        }
       }
       await runner?.idle?.();
       await settle();
@@ -303,9 +309,9 @@ async function scriptedTurn(options, {quietMs = 7000, realTime = false} = {}) {
   return r;
 }
 
-test('a 650 ms response keeps a 1.8 s thinking pause inside one recording', async () => {
+for (const latency of [650, 965, 1167]) test(`a ${latency} ms response keeps a 1.8 s thinking pause inside one recording`, async () => {
   const probs = [...VOICED, ...run(0, 56), ...run(0.9, 20), ...run(0, 80)];
-  const r = rig(16000, {loadVad: scripted(probs), lag: Math.ceil(650 / 8),
+  const r = rig(16000, {loadVad: scripted(probs), lag: Math.ceil(latency / 8),
     simulateRequestTimeout: true, answer: (_check, index) => index === 0 ? 'extend' : 'commit'});
   assert.equal(await r.ready(), 'ready');
   await r.feed(tone(16000, VOICED.length * 32));
@@ -380,6 +386,30 @@ for (const [name, [endpointMs]] of Object.entries(POLICIES)) {
   });
 }
 
+for (const [endpoint, [base, cap]] of Object.entries(POLICIES)) {
+  test(`${endpoint}: failed and pending checks wait for captured quiet, preserving the original cut`, async () => {
+    const fallback = Math.min(base + 800, cap);
+    for (const provenance of ['offline', 'unavailable', 'timeout', 'error', null]) {
+      const r = await scriptedTurn({endpoint, lag: provenance === 'error' ? Math.ceil((base - 250) / 8) : 2,
+        answer: () => provenance && {decision: 'commit', provenance}}, {quietMs: fallback + 200});
+      const [cut] = r.detector('endpoint');
+      assert.equal(cut?.atSample, LAST_VOICE + frames(fallback), provenance);
+      assert.equal(cut.sample, LAST_VOICE + frames(base));
+      assert.equal(r.checks[0].timeoutMs, fallback - 500);
+      if (provenance === null) assert.equal(r.effects.find(e => e.type === 'turn-check-cancel')?.expired, true);
+      r.close();
+    }
+  });
+}
+
+test('a delayed page cannot force an endpoint while microphone frames are paused', async () => {
+  const r = await scriptedTurn({answer: () => null}, {quietMs: 1300});
+  await sleep(320);
+  assert.equal(r.detector('endpoint').length, 0);
+  await r.feed(silence(16000, 800));
+  assert.equal(r.detector('endpoint')[0].atSample, LAST_VOICE + frames(2000));
+});
+
 test('a check the page never answers fails open to the pause within its bound', async () => {
   const reference = await scriptedTurn({smartTurn: false});
   const [unchecked] = reference.detector('endpoint');
@@ -387,6 +417,8 @@ test('a check the page never answers fails open to the pause within its bound', 
   assert.equal(r.checks.length, 1);
   const endpoints = r.detector('endpoint');
   assert.equal(endpoints.length, 1, 'a hung check held the recording open');
+  assert.equal(SMART_TURN_TIMEOUT_MS, 1500);
+  assert.equal(endpoints[0].atSample, LAST_VOICE + frames(2000));
   const waited = endpoints[0].atMs - r.checks[0].atMs;
   assert.ok(waited >= SMART_TURN_TIMEOUT_MS && waited <= SMART_TURN_TIMEOUT_MS + 200, `failed open after ${waited} ms`);
   assert.equal(endpoints[0].sample, unchecked.sample);
@@ -440,6 +472,21 @@ test('a stale "commit" for a pause the owner spoke through never cuts the resume
   const turns = await r.finish();
   assert.equal(turns.length, 1);
   assertLossless(r, turns[0]);
+});
+
+test('skipped circuit-open probes preserve the ninth pause and the remaining network budget', async () => {
+  const pause = [...run(0, 45), ...run(0.9, 10)];
+  const probs = [...VOICED, ...Array(10).fill(pause).flat(), ...run(0, 100)];
+  const r = rig(16000, {loadVad: scripted(probs), answer: (_, i) =>
+    i < 2 ? {provenance: 'unavailable'} : i < 9 ? {provenance: 'circuit_open'} : 'extend'});
+  assert.equal(await r.ready(), 'ready');
+  await r.feed(tone(16000, (VOICED.length + 10 * pause.length) * 32));
+  assert.equal(r.detector('endpoint').length, 0);
+  assert.equal(r.checks.length, 10);
+  assert.ok(r.checks.every(c => c.id === 'T1'));
+  await r.feed(silence(16000, 3400));
+  const [turn] = await r.finish();
+  assertLossless(r, turn);
 });
 
 test('each pause of one monologue asks again, up to eight, then the static timer ends it', async () => {
@@ -557,7 +604,10 @@ test('a streamed probe names the exact last-voice sample and retains byte-identi
   }
 });
 
-test('native relay stall padding cannot defeat the 700 ms early-commit floor', async () => {
+test('native relay stall padding cannot defeat the 700 ms early-commit floor', () => markedPause(false));
+test('a degraded pause needs two seconds of captured quiet despite 300 ms of relay padding', () => markedPause(true));
+
+async function markedPause(degraded) {
   const MOD = 2 ** 24;
   const tag = index => (index % MOD + 1) / MOD;
   const effects = [];
@@ -568,12 +618,10 @@ test('native relay stall padding cannot defeat the 700 ms early-commit floor', a
   let open = null;
   let seenOnsets = 0;
   let seenEndpoints = 0;
-  // 6 voiced frames (onset + speech), 20 quiet frames (640 ms < 700 ms), then 2 blocks (64 ms) of
-  // WebAudio stall padding (render timestamp jumps to 704 ms >= 700 ms while captured quiet stays 640 ms),
-  // followed by 1 quiet frame (672 ms < 700 ms), then 10 voiced frames of resumed speech, then 30 quiet frames.
-  const quietBeforeResume = 21; // 21 * 32 ms = 672 ms of real captured quiet (< 700 ms)
-  const stallPadding = 512; // 32 ms of WebAudio stall padding stripped by NativeFrameAssembler
-  const probs = [...VOICED, ...run(0, quietBeforeResume), ...run(0.9, 10), ...run(0, 35)];
+  const quietBeforeResume = degraded ? 55 : 21;
+  const stallPadding = degraded ? 4800 : 512;
+  const probs = [...VOICED, ...run(0, quietBeforeResume), ...run(0.9, 10), ...run(0, 70)];
+  const answer = degraded ? {provenance: 'unavailable', decision: 'commit'} : confidentCommit;
   const core = createCaptureCore({
     host: 'test',
     loadVad: () => {
@@ -586,7 +634,6 @@ test('native relay stall padding cannot defeat the 700 ms early-commit floor', a
         effects.push(message.effect);
         if (message.effect.type === 'turn-check') {
           checks.push(message.effect);
-          // Deliver confident model commit immediately (within 2 chunks, well before 700 ms).
           queued.push({check: message.effect, due: 1});
         }
       }
@@ -606,7 +653,7 @@ test('native relay stall padding cannot defeat the 700 ms early-commit floor', a
   const send = event => core.receive({...event, revision: ++revision});
   const stepPage = () => {
     for (const item of queued) if (item.due-- === 0) {
-      core.receive({type: 'turn-check-result', id: item.check.id, checkId: item.check.checkId, ...confidentCommit});
+      core.receive({type: 'turn-check-result', id: item.check.id, checkId: item.check.checkId, ...answer});
     }
     queued.splice(0, queued.length, ...queued.filter(item => item.due >= 0));
     const onsets = effects.filter(e => e.type === 'detector' && e.edge === 'onset');
@@ -660,25 +707,25 @@ test('native relay stall padding cannot defeat the 700 ms early-commit floor', a
 
   try {
     await pushMarked(VOICED.length * VAD_FRAME, {voicedTone: true});
-    // 20 frames (640 ms) quiet, then 32 ms stall padding, then 1 frame (32 ms) quiet =>
-    // render clock elapsed = 704 ms (>= 700 ms), captured quiet = 672 ms (< 700 ms)!
-    await pushMarked(20 * VAD_FRAME);
+    await pushMarked((quietBeforeResume - 1) * VAD_FRAME);
     await pushMarked(stallPadding, {padding: true});
-    await pushMarked(1 * VAD_FRAME);
-    const earlyEndpoints = effects.filter(e => e.type === 'detector' && e.edge === 'endpoint');
-    assert.equal(earlyEndpoints.length, 0, 'stall padding caused early commit before 700 ms of real microphone silence');
-    // Speech resumes before 700 ms of captured quiet, then finishes with > 700 ms quiet.
+    await pushMarked(VAD_FRAME);
+    assert.equal(checks.length, 1);
+    assert.equal(effects.filter(e => e.edge === 'endpoint').length, 0,
+      'stall padding counted as captured microphone silence');
     await pushMarked(10 * VAD_FRAME, {voicedTone: true});
-    await pushMarked(30 * VAD_FRAME);
+    await pushMarked((degraded ? 62 : 21) * VAD_FRAME);
+    assert.equal(effects.filter(e => e.edge === 'endpoint').length, 0);
+    await pushMarked(VAD_FRAME);
     const finalEndpoints = effects.filter(e => e.type === 'detector' && e.edge === 'endpoint');
     assert.equal(finalEndpoints.length, 1);
     const resumedLastVoice = (VOICED.length + quietBeforeResume + 10) * VAD_FRAME;
-    assert.equal(finalEndpoints[0].sample, resumedLastVoice + frames(700));
+    assert.equal(finalEndpoints[0].sample, resumedLastVoice + frames(degraded ? 1200 : 700));
   } finally {
     controller.close();
     core.receive({type: 'detach', source: 1});
   }
-});
+}
 
 test('turn decision preserves model confidence and failure provenance through one budget', async () => {
   const {turnDecisionWithProvenance} = await import('../../../src/therapy/server/static/capture-v62/capture-runtime.js');
@@ -714,4 +761,35 @@ test('turn decision preserves model confidence and failure provenance through on
     {decision: 'commit', probability: null, provenance: 'error'});
   const offline = {decision: 'commit', probability: null, provenance: 'offline'};
   assert.deepEqual(await turnDecisionWithProvenance(() => offline, pcm), offline);
+});
+
+test('resuming before a held HTTP deadline records abort even when the deadline then passes', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const {turnDecisionWithProvenance} = await import('../../../src/therapy/server/static/capture-v62/capture-runtime.js');
+  const controller = new AbortController();
+  let started = false;
+  const pending = turnDecisionWithProvenance(() => {
+    started = true;
+    return new Promise(() => {});
+  }, new ArrayBuffer(2), 1500, controller);
+  await settle();
+  assert.ok(started);
+  t.mock.timers.tick(1499);
+  controller.abort('abort');
+  t.mock.timers.tick(1);
+  assert.equal((await pending).provenance, 'abort');
+});
+
+test('late circuit-open results refund probes even after speech resumes', async () => {
+  const pause = [...run(0, 16), ...run(0.9, 10)];
+  const probs = [...VOICED, ...Array(8).fill(pause).flat(), ...run(0, 47), ...run(0.9, 10), ...run(0, 100)];
+  const r = rig(16000, {loadVad: scripted(probs), lag: 8, answer: () => ({provenance: 'circuit_open'})});
+  assert.equal(await r.ready(), 'ready');
+  await r.feed(tone(16000, (VOICED.length + 8 * pause.length + 57) * 32));
+  assert.equal(r.effects.filter(e => e.type === 'turn-check-cancel').length, 8);
+  assert.equal(r.detector('endpoint').length, 0);
+  assert.equal(r.checks.length, 9);
+  await r.feed(silence(16000, 3400));
+  const [turn] = await r.finish();
+  assertLossless(r, turn);
 });

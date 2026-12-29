@@ -56,7 +56,7 @@ from tests.utils.page_waits import BROWSER_COMMAND_TIMEOUT_S, wait_for_async_pre
 
 pytestmark = pytest.mark.e2e
 
-# The app gives the server SERVER_REPAIR_MS (ui/reconnect.js, 205s) before it gives up on a
+# The app gives the server SERVER_REPAIR_MS (ui/reconnect.js, 210s) before it gives up on a
 # turn, then a new connection and two more tries on it. A placeholder still on screen after
 # that has nobody looking after it.
 AC5_TOLD_WITHIN_MS = 280_000

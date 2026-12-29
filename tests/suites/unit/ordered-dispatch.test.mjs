@@ -83,6 +83,7 @@ for (const captureMode of ["hands_free", "manual", undefined]) {
     for (const {sent} of [first, replacement]) {
       assert.deepEqual(sent.map(frame => frame.phase), ["begin", "chunk", "end"]);
       assert.equal(sent[0].capture_mode, captureMode);
+      assert.equal(sent[0].live, false);
       assert.equal(Object.hasOwn(sent[0], "capture_mode"), captureMode !== undefined);
     }
   });
@@ -534,4 +535,115 @@ test("pause checks use only the active provisional turn's streamed range", async
   } finally {
     h.stop();
   }
+});
+
+test("a manual hold delayed by another upload is live only on its original peer", () => {
+  for (const reconnect of [false, true]) {
+    const dispatch = new OrderedDispatch();
+    const first = peer("first");
+    dispatch.join({v62: [], legacy: []});
+    dispatch.setPeer(first);
+    first.channel.bufferedAmount = 5 * 1024 * 1024;
+    dispatch.reserve({id: "turn", ...route, live: false});
+    dispatch.admit("turn", "manual");
+    dispatch.released("turn");
+    const current = reconnect ? peer("second") : first;
+    if (reconnect) dispatch.setPeer(current);
+    first.channel.bufferedAmount = 0;
+    assert.equal(dispatch.publish(intent("manual")), true);
+    const begin = current.sent.find(m => m.turn_id === "turn" && m.phase === "begin");
+    assert.equal(begin.live, !reconnect);
+    const retry = peer("retry");
+    dispatch.setPeer(retry);
+    assert.equal(retry.sent[0].live, false);
+  }
+});
+
+test("a manual release before late admission cannot interrupt a replacement peer", () => {
+  const dispatch = new OrderedDispatch();
+  dispatch.join({v62: [], legacy: []});
+  dispatch.setPeer(peer("first"));
+  dispatch.reserve({id: "turn", ...route, live: false});
+  dispatch.setPeer(null);
+  dispatch.released("turn");
+  const next = peer("second");
+  dispatch.setPeer(next);
+  dispatch.admit("turn", "manual");
+  assert.equal(dispatch.publish(intent("manual")), true);
+  assert.equal(next.sent.find(m => m.phase === "begin").live, false);
+});
+
+test("a manual hold replayed on a replacement peer while still held stays live", () => {
+  const dispatch = new OrderedDispatch();
+  const first = peer("first");
+  dispatch.join({v62: [], legacy: []});
+  dispatch.setPeer(first);
+  dispatch.reserve({id: "turn", ...route, captureMode: "manual", live: true});
+  dispatch.admit("turn", "manual");
+  assert.equal(first.sent.find(m => m.phase === "begin")?.live, true);
+  const second = peer("second");
+  dispatch.setPeer(second);
+  assert.equal(second.sent.find(m => m.phase === "begin")?.live, true);
+});
+
+test("turn checks back off after two failures, ignore aborts and admit one recovery trial", async t => {
+  const {CaptureRuntime} = await import("../../../src/therapy/server/static/capture-v62/capture-runtime.js");
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  let attempts = 0;
+  let answer = () => ({provenance: "error"});
+  const runtime = new CaptureRuntime({
+    store: {storageState: "never-opened", subscribe: () => () => {}}, legacy: [], route: () => route,
+    checkTurn: () => { attempts++; return answer(); }, onEffect() {},
+  });
+  t.after(() => runtime.close());
+  const results = [];
+  const worker = new EventTarget();
+  worker.postMessage = event => { if (event.type === "turn-check-result") results.push(event.provenance); };
+  worker.terminate = () => {};
+  runtime.graph({worker, timers: {start: () => 0, clear() {}}, requestFrame() {}});
+  assert.ok(await runtime.ready);
+  const emit = effect => worker.dispatchEvent(new MessageEvent("message", {data: {type: "effect", effect}}));
+  let checkId = 0;
+  const probe = async () => {
+    emit({type: "turn-check", id: "turn", checkId: ++checkId, pcm: new ArrayBuffer(2)});
+    await tick();
+  };
+  const cancel = async (id = checkId, expired = false) => {
+    emit({type: "turn-check-cancel", checkId: id, expired});
+    await tick();
+  };
+  await probe();
+  answer = () => new Promise(() => {});
+  await probe();
+  await cancel();
+  answer = () => ({provenance: "unavailable"});
+  await probe();
+  now = 14999;
+  await probe();
+  assert.equal(attempts, 3);
+  assert.deepEqual(results, ["error", "abort", "unavailable", "circuit_open"]);
+  now++;
+  answer = () => new Promise(() => {});
+  await probe();
+  await probe();
+  assert.equal(attempts, 4);
+  await cancel(checkId - 1);
+  answer = () => "extend";
+  await probe();
+  assert.equal(results.at(-1), "legacy");
+  answer = () => ({provenance: "offline"});
+  await probe();
+  await probe();
+  await probe();
+  assert.equal(attempts, 7);
+  runtime.setPeer(peer("reconnected"));
+  await probe();
+  assert.equal(attempts, 8);
+  answer = () => new Promise(() => {});
+  await probe();
+  await cancel(checkId, true);
+  assert.equal(results.at(-1), "timeout");
+  await probe();
+  assert.equal(attempts, 9);
 });

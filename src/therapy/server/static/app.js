@@ -238,20 +238,19 @@ document.addEventListener("visibilitychange", () => {
 });
 navigator.serviceWorker?.addEventListener("message", (event) => {
   if (event.data?.type === "telemetry") telemetry.enqueue(event.data.event);
-  if (event.data?.type === "open_hash" && location.pathname === "/") {
-    const hash = event.data.hash;
-    if (typeof hash !== "string" || !/^#[^\s]{1,512}$/.test(hash)) return;
-    if (location.hash === hash) window.dispatchEvent(new HashChangeEvent("hashchange"));
-    else location.hash = hash;
-    event.ports?.[0]?.postMessage(true);
-  }
-  if (event.data?.type === "open_answer") {
-    const hash = event.data.hash;
-    if (typeof hash !== "string" || !hash.startsWith("#session/")) return;
-    if (location.hash === hash) openConversationNamedInTheHash();
-    else location.hash = hash;
-    event.ports[0]?.postMessage(true);
-  }
+  if (location.pathname !== "/") return;
+  const { type, hash, jobId } = event.data || {};
+  let route;
+  if (type === "push_test_confirmed") route = "#check-ins?test=confirmed";
+  else if (type === "open_answer" && typeof hash === "string" && hash.startsWith("#session/")) route = hash;
+  else if (type === "open_hash" && typeof hash === "string" && /^#[^\s]{1,512}$/.test(hash)) {
+    route = hash === "#check-ins" && jobId ? `#check-ins?job=${encodeURIComponent(jobId)}` : hash;
+  } else return;
+  pendingModelJobId = route === "#model" ? jobId : null;
+  // Save the whole destination in the URL before acknowledging, even behind sign-in.
+  if (location.hash === route) window.dispatchEvent(new HashChangeEvent("hashchange"));
+  else location.hash = route;
+  event.ports?.[0]?.postMessage(route === "#model" ? route : true);
 });
 
 const NODE_TYPES = [
@@ -421,7 +420,10 @@ async function refreshConnectLabel({ autoResume = false } = {}) {
       }
     }
   } catch (error) {
-    if (error?.reported || error?.name === "AbortError") return;
+    if (!Reconnect.mayPass(error)) {
+      if (autoResume && (error.status === 423 || error.status === 401)) arrivalPending = true;
+      return;
+    }
     console.error("[resumable session probe failed]", error);
     telemetry.enqueue({ name: "signaling_state", outcome: "error" });
     // Only a label waits on it. Opening the app waits on it for the conversation to land in.
@@ -9398,8 +9400,10 @@ async function openResearchEditor(draft) {
   await refreshResearchEditor();
 }
 
-async function loadResearchDocuments() {
+async function loadResearchDocuments(current = workspaceReadGuard()) {
+  if (!current()) return;
   const payload = await api("/api/research");
+  if (!current()) return;
   const root = $("research-documents"); root.replaceChildren();
   for (const source of payload.documents || []) {
     const item = document.createElement("article"); item.className = "model-item";
@@ -9513,25 +9517,6 @@ function reflectionLeadLabel(reflection) {
   return label;
 }
 
-async function discussPastCheckIn(job) {
-  const persona = window.Companion?.current?.() || "luna";
-  const result = await api(`/api/proactivity/jobs/${encodeURIComponent(job.id)}/discuss`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ persona, language: I18n.locale() }),
-  });
-  setWorkspaceVisible(false);
-  if (result?.session_id) {
-    document.dispatchEvent(new CustomEvent("therapy:session-open", {
-      detail: {
-        sessionId: result.session_id,
-        startVoice: true,
-        autoPlayTurnId: result?.opening_turn?.has_audio ? result.opening_turn.id : null,
-      },
-    }));
-  }
-}
-
 async function discussPastReflection(reflection) {
   if (typeof reflection?.delivery_session_id === "string" && reflection.delivery_session_id.trim()) {
     setWorkspaceVisible(false);
@@ -9567,7 +9552,7 @@ function renderPastCheckIns(jobs, options = {}) {
   if (Array.isArray(options.reflections)) {
     pastCheckInState.reflections = options.reflections;
   } else if (Array.isArray(jobs) && options.reflections === undefined) {
-    pastCheckInState.reflections = Array.isArray(graphPayload.pending_insights) ? graphPayload.pending_insights : [];
+    pastCheckInState.reflections = Array.isArray(graphPayload?.pending_insights) ? graphPayload.pending_insights : [];
   }
   if (typeof options.full === "boolean") pastCheckInState.full = options.full;
   if (typeof options.page === "number") pastCheckInState.page = options.page;
@@ -9590,17 +9575,20 @@ function renderPastCheckIns(jobs, options = {}) {
   const reflectionIds = new Set(reflectionItems.map((item) => item.id));
   const jobItems = allJobs
     .filter((job) => (
-      Object.hasOwn(REACH_LABELS, job.reach)
-      && checkInContentPhrase(job)
+      (Object.hasOwn(REACH_LABELS, job.reach) || (job.channel === "check_in" && job.message_id
+        && (job.reach === "app_only" || job.disposition === "snoozed")))
+      && (job.channel !== "check_in" || job.message_id !== null)
+      && job.disposition !== "dismissed"
+      && (checkInContentPhrase(job) || (job.channel === "check_in" && job.message_id))
       && !(job.insight_id && reflectionIds.has(String(job.insight_id)))
     ))
     .map((job) => ({
       kind: "check-in",
       id: String(job.id),
-      when: reachedAt(job),
-      phrase: checkInContentPhrase(job),
+      when: reachedAt(job) || job.created_at,
+      phrase: checkInContentPhrase(job) || I18n.t("checkInWaiting"),
       lead: channelLabel(job.channel),
-      statusKey: REACH_LABELS[job.reach],
+      statusKey: REACH_LABELS[job.reach] || "waitedNotSent",
       opened: job.reach === "opened",
       source: job,
     }));
@@ -9659,13 +9647,21 @@ function renderPastCheckIns(jobs, options = {}) {
         entry.disabled = true;
         try {
           if (item.kind === "reflection") {
-            await discussPastReflection(item.source);
+            if (item.source.delivery_session_id) await discussPastReflection(item.source);
+            else await previewCheckIn({ insight_id: item.id, rendered_text: item.phrase },
+              item.lead, () => discussPastReflection(item.source));
           } else {
-            await discussPastCheckIn(item.source);
+            const job = item.source;
+            await previewCheckIn({
+              id: job.channel === "check_in" ? job.message_id : null,
+              job_id: job.id, channel: job.channel, disposition: job.disposition,
+              about: job.about, context: cleanCheckInSnippet(job), message: item.phrase,
+            }, item.lead);
           }
         } catch (error) {
-          entry.disabled = false;
           window.Toast?.reportFailure?.(error);
+        } finally {
+          entry.disabled = false;
         }
       });
       group.appendChild(entry);
@@ -9780,8 +9776,8 @@ function renderUpcoming(jobs, upcoming = null) {
   root.appendChild(actions);
 }
 
-const { renderPushState, syncPushIfGranted } = MemorySurface.bindPushSettings(api);
-const { renderWaiting } = MemorySurface.bindCheckIns(api, reflectionActionHandlers());
+const { confirmPushTest, renderPushState, syncPushIfGranted } = MemorySurface.bindPushSettings(api);
+const { loadWaiting, loadSection, previewCheckIn, previewDuringCall } = MemorySurface.bindCheckIns(api, reflectionActionHandlers());
 
 // Cadence is one control with three states, not an on/off switch beside a
 // frequency: a disabled channel has no rhythm, so "off" belongs on the same axis
@@ -9861,18 +9857,34 @@ function renderProactivity(channels) {
   }
 }
 
-async function loadProactivity() {
-  const [settings, outreach, digests, ledger] = await Promise.all([
-    api("/api/proactivity"),
-    api("/api/proactivity/in-app?consume=false"),
-    api("/api/proactivity/digests"),
-    api("/api/proactivity/jobs"),
-    renderPushState(),
+function reportOpened(jobId) {
+  void api(`/api/proactivity/jobs/${encodeURIComponent(jobId)}/opened`, {
+    method: "POST", headers: MemorySurface.accountHeaders(),
+  }).catch(() => {});
+}
+
+async function loadProactivity(current = workspaceReadGuard()) {
+  if (!current()) return false;
+  const results = await Promise.allSettled([
+    loadSection(["proactivity-channels"], "/api/proactivity",
+      settings => renderProactivity(settings.channels || []), current),
+    loadWaiting(pendingCheckInJobId, current, jobId => {
+      if (!current() || pendingCheckInJobId !== jobId) return;
+      pendingCheckInJobId = null;
+      reportOpened(jobId);
+    }),
+    loadSection(["digest-list"], "/api/proactivity/digests", renderDigests, current),
+    loadSection(["upcoming-check-in", "past-check-ins"], "/api/proactivity/jobs", ledger => {
+      renderUpcoming(ledger.jobs || [], ledger.upcoming);
+      renderPastCheckIns(ledger.jobs || [], { reflections: ledger.reflections, full: false, page: 1 });
+      reportVisibleModel();
+    }, current),
+    renderPushState({ isCurrent: current }),
   ]);
-  renderProactivity(settings.channels || []);
-  renderUpcoming(ledger.jobs || [], ledger.upcoming);
-  renderPastCheckIns(ledger.jobs || [], { reflections: ledger.reflections, full: false, page: 1 });
-  renderWaiting(outreach);
+  return results.every(result => result.status === "fulfilled" && result.value !== false);
+}
+
+function renderDigests(digests) {
   const digestRoot = $("digest-list"); digestRoot.replaceChildren();
   for (const digest of digests.digests || []) {
     const article = document.createElement("article"); article.className = "model-item";
@@ -10014,22 +10026,59 @@ function openConversationList() {
 // `graphPayload`; the older ones still finish, and still count, but stay quiet.
 let workspaceLoadsInFlight = 0;
 let latestWorkspaceLoad = 0;
+let workspaceLoaded = false;
+let pendingCheckInJobId = null;
+let pendingModelJobId = null;
 
+function reportVisibleModel() {
+  if (!pendingModelJobId || !canReadWorkspace() || workspace.hidden || $("memory-panel-memories").hidden
+      || document.visibilityState !== "visible" || !pastCheckInState.jobs.some(job => job.id === pendingModelJobId)) return;
+  reportOpened(pendingModelJobId);
+  pendingModelJobId = null;
+}
+document.addEventListener("therapy:memory-tab", reportVisibleModel);
+document.addEventListener("therapy:uncovered", reportVisibleModel);
+document.addEventListener("visibilitychange", reportVisibleModel);
+
+function canReadWorkspace() {
+  return !document.documentElement.classList.contains("therapy-covered")
+    && (!window.TherapyAccountGate
+      || window.TherapyAccountGate.accountId !== undefined
+      || window.TherapyAccountGate.settled === true);
+}
+
+function workspaceReadGuard() {
+  const load = latestWorkspaceLoad;
+  const accountId = window.TherapyAccountGate?.accountId;
+  return () => load === latestWorkspaceLoad && accountId === window.TherapyAccountGate?.accountId
+    && canReadWorkspace();
+}
+
+let lastAccountId = window.TherapyAccountGate?.accountId;
 document.addEventListener("therapy:account-changed", () => {
+  const previousAccountId = lastAccountId;
+  lastAccountId = window.TherapyAccountGate?.accountId;
   ++latestWorkspaceLoad;
+  workspaceLoaded = false;
+  pendingCheckInJobId = null;
+  workspaceTries.stop();
   graphPayload = { nodes: [], edges: [], boundaries: [], pending_insights: [] };
   pastCheckInState = { jobs: [], reflections: [], full: false, page: 1 };
   for (const id of ["model-nodes", "model-edges", "pending-insights", "stored-counts", "model-graph",
-                    "model-subtitle", "boundary-list", "past-check-ins"]) $(id).replaceChildren();
+                    "model-subtitle", "boundary-list", "past-check-ins", "research-documents",
+                    "proactivity-channels", "upcoming-check-in", "in-app-outreach", "digest-list"]) $(id).replaceChildren();
   delete $("stored-counts").dataset.conversationCount;
   collapseReviewQueue();
   $("review-queue-wrap").hidden = true;
+  if (lastAccountId !== undefined && lastAccountId !== previousAccountId) resumeRoutes();
 });
 
 const workspaceTries = Reconnect.patience();
 
-// `shown`: what is on screen already, when only what follows it could not be read.
-async function loadWorkspace(opening = false, shown = null) {
+async function loadWorkspace(opening = false, previous = null) {
+  workspaceLoaded = false;
+  if (!canReadWorkspace()) return;
+  lastAccountId = window.TherapyAccountGate?.accountId;
   const params = new URLSearchParams();
   const type = $("graph-type").value;
   if (NODE_TYPES.includes(type)) params.set("node_type", type);
@@ -10043,35 +10092,36 @@ async function loadWorkspace(opening = false, shown = null) {
   // transcript and the conversations list, so there is one answer to "is this
   // ready" rather than three.
   const rebuilding = [$("model-nodes"), $("model-edges")];
-  const load = ++latestWorkspaceLoad;
-  if (!shown) MemorySurface.clearTranslations();
+  if (!previous) ++latestWorkspaceLoad;
+  const current = workspaceReadGuard();
+  if (!previous) MemorySurface.clearTranslations();
   workspaceLoadsInFlight += 1;
   for (const list of rebuilding) list.setAttribute("aria-busy", "true");
+  let results;
   try {
-    if (!shown) {
-      const payload = await api(`/api/graph?${params}`, { headers: MemorySurface.accountHeaders() });
-      if (load !== latestWorkspaceLoad) return;
+    const graph = () => api(`/api/graph?${params}`, { headers: MemorySurface.accountHeaders() }).then(payload => {
+      if (!current()) return;
       graphPayload = payload;
       MemorySurface.setClaims(payload, api, drawGraph, claimRelationship, opening === true);
       renderMemoryStat(graphPayload);
       renderGraphList(graphPayload); drawGraph(graphPayload);
       renderInsights(graphPayload.pending_insights || []);
       renderBoundaries(graphPayload.boundaries || [], graphPayload.muted_themes || []);
-      shown = payload;
-    }
-    const [, , sessions] = await Promise.all([
-      loadResearchDocuments(), loadProactivity(), api("/api/sessions"),
-    ]);
-    // Checked again: a newer load can have started during those three calls,
-    // and the counts are drawn from `graphPayload`, which that newer load owns.
-    if (load !== latestWorkspaceLoad) return;
-    renderStoredCounts(graphPayload, (sessions.sessions || []).length);
+    });
+    const reads = [graph, () => loadResearchDocuments(current), () => loadProactivity(current), () => api("/api/sessions")];
+    results = await Promise.allSettled(reads.map((read, index) =>
+      previous?.[index].status === "fulfilled" ? previous[index].value : read()));
+    if (!current()) return;
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+    const [, , outreach, sessions] = results;
+    renderStoredCounts(graphPayload, (sessions.value.sessions || []).length);
+    workspaceLoaded = outreach.value;
     if (workspaceTries.stop()) setStatus("");
   } catch (error) {
-    if (load !== latestWorkspaceLoad || workspace.hidden) return;
+    if (!current() || workspace.hidden) return;
     console.error("[memory page read failed]", error);
     const told = !Reconnect.mayPass(error) || workspaceTries.failed(() => {
-      if (load === latestWorkspaceLoad && !workspace.hidden) void loadWorkspace(opening, shown);
+      if (current() && !workspace.hidden) void loadWorkspace(opening, results);
     });
     if (told) setStatus(`error: ${error.message}`);
   } finally {
@@ -11205,30 +11255,77 @@ if (!window.CrisisResources) {
 }
 window.addEventListener("focus", () => { void reportTimezone(); });
 
-// A notification routes through the same conversation-open event as history.
-function openConversationNamedInTheHash() {
-  const named = /^#session\/(.+)$/.exec(location.hash);
-  if (!named) return;
-  document.dispatchEvent(
-    new CustomEvent("therapy:session-open", { detail: { sessionId: named[1] } }),
-  );
-}
-window.addEventListener("hashchange", openConversationNamedInTheHash);
-// An initial session route supersedes the startup resume probe.
-void refreshConnectLabel({ autoResume: true });
-openConversationNamedInTheHash();
-if (location.hash === "#model") setWorkspaceVisible(true, false);
+let arrivalPending = false;
+let routePending = true;
 
-// A tapped check-in opens its card. The hash is spent at once: a second tap on
-// the same address would not fire another hashchange.
-function openCheckInsNamedInTheHash() {
-  if (location.hash !== "#check-ins") return;
-  history.replaceState(history.state, "", location.href.split("#")[0]);
+function openCheckIn(jobId) {
+  pendingCheckInJobId = jobId;
+  if (jobId && (isActiveChannel() || pc?.connectionState === "connected")) {
+    const hash = location.hash;
+    const current = workspaceReadGuard();
+    routePending = true;
+    void previewDuringCall(jobId, channelLabel("check_in"),
+      () => current() && pendingCheckInJobId === jobId && location.hash === hash, shown => {
+        if (location.hash !== hash) return;
+        if (shown) reportOpened(jobId);
+        routePending = false;
+        history.replaceState(history.state, "", location.href.split("#")[0]);
+      }).then(acted => {
+        if (acted && pendingCheckInJobId === jobId) pendingCheckInJobId = null;
+      });
+    return;
+  }
   setWorkspaceVisible(true, false);
   MemorySurface.select("outreach", { focus: false });
 }
-window.addEventListener("hashchange", openCheckInsNamedInTheHash);
-openCheckInsNamedInTheHash();
+
+function routeHash() {
+  routePending = !canReadWorkspace();
+  if (routePending) return;
+  const named = /^#session\/(.+)$/.exec(location.hash);
+  if (named) {
+    const sessionId = named[1];
+    if (sessionId === openSessionId && (peerConnectionId || pc || connectionAttempt)) {
+      setHistoryVisible(false);
+      setWorkspaceVisible(false);
+      scrollTranscriptToLatest();
+    } else {
+      document.dispatchEvent(new CustomEvent("therapy:session-open", { detail: { sessionId } }));
+    }
+    return;
+  }
+  const [hash, query] = location.hash.split("?");
+  if (hash !== "#check-ins" && hash !== "#model") return;
+  if (hash === "#model") {
+    pendingCheckInJobId = null;
+    setWorkspaceVisible(true, false);
+    MemorySurface.select("memories", { focus: false });
+  } else {
+    pendingModelJobId = null;
+    const params = new URLSearchParams(query);
+    openCheckIn(params.get("job"));
+    if (routePending) return;
+    if (params.get("test") === "confirmed") confirmPushTest();
+  }
+  history.replaceState(history.state, "", location.href.split("#")[0]);
+}
+
+function resumeRoutes() {
+  if (!canReadWorkspace()) return;
+  if (arrivalPending) {
+    arrivalPending = false;
+    void refreshConnectLabel({ autoResume: true });
+  }
+  const before = latestWorkspaceLoad;
+  if (routePending) routeHash();
+  if (!routePending && latestWorkspaceLoad === before && !workspace.hidden && !workspaceLoaded) void loadWorkspace();
+}
+
+window.addEventListener("hashchange", routeHash);
+document.addEventListener("therapy:uncovered", resumeRoutes);
+if (window.TherapyAccountGate && lastAccountId === undefined) arrivalPending = true;
+else void refreshConnectLabel({ autoResume: true });
+resumeRoutes();
 
 // AC-1: resolve the static TURN config at boot, not inside the budgeted connect
 // segment, so co-loaded warm pipelines can't inflate create -> negotiate.

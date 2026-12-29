@@ -47,6 +47,7 @@ dependencies = [
   # code cannot blind it. Runtime, not dev: it ships in the image the supervisor
   # runs in. A static binary in a wheel for every platform used here.
   "py-spy>=0.4.2,<0.5",
+  "regex>=2026.6.28",
   "uvicorn[standard]>=0.30,<1.0",
   "pyjwt[crypto]>=2.10,<3",
 ]
@@ -79,7 +80,6 @@ dev = [
   # 16.1.0 the container already installs and changes nothing there.
   "av>=14,<17",
   "markdown-it-py>=4.0,<5",
-  "regex>=2026.6.28",
 ]
 
 [build-system]

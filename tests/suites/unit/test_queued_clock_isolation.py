@@ -337,7 +337,7 @@ def test_a_packet_is_only_checked_as_the_mode_it_declares(tmp_path: Path) -> Non
 # --- plugin selection --------------------------------------------------------
 
 _MARKER = "queued-voice-fault-abc123"
-_COMMAND = ["uv", "run", "--frozen", "python", "scripts/watchdog.py"]
+_COMMAND = ["/app/.venv/bin/python", "scripts/watchdog.py"]
 _FAULT_ENV = {
     "THERAPY_E2E_STALL_FAULT": "1",
     "THERAPY_INFERENCE_HANG_SYNTHESIS_S": "90",

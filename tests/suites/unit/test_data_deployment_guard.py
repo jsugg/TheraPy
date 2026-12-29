@@ -58,7 +58,7 @@ def test_deployment_refuses_the_actual_unguarded_target(tmp_path: Path, monkeypa
 
 def test_unmarked_deployment_preserves_command_and_health(tmp_path: Path) -> None:
     observed: list[tuple[str, list[str]]] = []
-    command = ["uv", "run", "--frozen", "python", "scripts/watchdog.py"]
+    command = ["/app/.venv/bin/python", "scripts/watchdog.py"]
     def execute(program: str, arguments: list[str]) -> int:
         observed.append((program, arguments))
         return 23
@@ -66,7 +66,7 @@ def test_unmarked_deployment_preserves_command_and_health(tmp_path: Path) -> Non
     plain_health = health()
     plain_start = execute(command[0], command)
     assert deployment_launch(command, tmp_path, execute) == plain_start
-    assert observed == [("uv", command), ("uv", command)]
+    assert observed == [(command[0], command), (command[0], command)]
     assert health() == plain_health
     config: dict[str, Any] = yaml.safe_load((ROOT / "compose.yaml").read_text())["services"]["therapy"]
     assert config["healthcheck"]["test"] == ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=8).status == 200 else 1)"]

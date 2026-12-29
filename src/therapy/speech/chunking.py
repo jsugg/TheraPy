@@ -10,7 +10,9 @@ sentence-boundary splitting only when a single paragraph exceeds `420` chars.
 
 from __future__ import annotations
 
+import os
 import re
+from collections.abc import Mapping
 from typing import Final
 
 SINGLE_CHUNK_MAX_CHARS: Final = 300
@@ -19,6 +21,14 @@ MAX_CHUNK_CHARS: Final = 420
 FALLBACK_TARGET_CHARS: Final = 285
 MIN_TAIL_CHARS: Final = 100
 HARD_CAP_CHARS: Final = 900
+TTS_TAIL_COALESCE_ENV: Final = "THERAPY_TTS_TAIL_COALESCE"
+_TRUTHY_ENV: Final = frozenset({"1", "true", "yes", "on"})
+
+
+def tts_tail_coalesce_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when post-S1 TTS tail coalescing is explicitly enabled."""
+    source = os.environ if env is None else env
+    return source.get(TTS_TAIL_COALESCE_ENV, "").strip().lower() in _TRUTHY_ENV
 
 _PARAGRAPH_BREAK: Final = re.compile(r"\n[ \t]*\n+")
 _TERMINAL_PUNCT: Final = frozenset(".?!…")
