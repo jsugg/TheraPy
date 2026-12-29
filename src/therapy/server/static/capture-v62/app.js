@@ -9835,13 +9835,14 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       description: I18n.t("ownerAccountsDesc"),
       group: account,
     }] : []),
-    ...(signedIn ? [{ id: "sign-out", label: I18n.t("signOut"), group: account }] : []),
     {
       id: "debug",
       label: I18n.t("debugNotices"),
       value: I18n.t(voiceDebugOn() ? "soundOn" : "soundOff"),
       group: I18n.t("menuGroupAdvanced"),
     },
+    // Leaving comes last, in a block of its own.
+    ...(signedIn ? [{ id: "sign-out", label: I18n.t("signOut"), group: "" }] : []),
   ];
   if (window.AppUpdate?.isAvailable()) {
     options.unshift({

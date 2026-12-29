@@ -265,11 +265,16 @@
     subtitle.className = "sub";
     subtitle.hidden = true;
 
-    sheet.append(grab, backButton, title, subtitle);
+    // The handle, Back and the title stay put while a long sheet scrolls under them.
+    const head = document.createElement("div");
+    head.className = "sheet-head";
+    head.append(grab, backButton, title);
+    sheet.append(head, subtitle);
     document.body.append(scrim, sheet);
 
     elements.scrim = scrim;
     elements.sheet = sheet;
+    elements.head = head;
     elements.grab = grab;
     elements.back = backButton;
     elements.backLabel = backLabel;
@@ -282,14 +287,7 @@
 
   function buildContent(config) {
     for (const child of [...elements.sheet.children]) {
-      if (
-        child !== elements.grab
-        && child !== elements.back
-        && child !== elements.title
-        && child !== elements.subtitle
-      ) {
-        child.remove();
-      }
+      if (child !== elements.head && child !== elements.subtitle) child.remove();
     }
 
     const hasBack = Object.hasOwn(config, "backLabel") && config.backLabel.length > 0;
@@ -311,10 +309,18 @@
     let group = null;
     // Groups share one box of their own, which a wide screen lays out in columns.
     let groups = null;
+    // One answer out of several is a radio group, named by the sheet's title.
+    let choices = null;
+    if (radioOptions) {
+      choices = document.createElement("div");
+      choices.setAttribute("role", "radiogroup");
+      choices.setAttribute("aria-labelledby", "sheet-title");
+      elements.sheet.appendChild(choices);
+    }
     for (const option of config.options) {
       const button = buildOption(option, radioOptions);
       if (!Object.hasOwn(option, "group")) {
-        elements.sheet.appendChild(button);
+        (choices || elements.sheet).appendChild(button);
         group = null;
         groups = null;
         continue;
@@ -416,7 +422,7 @@
     }
 
     if (radioOptions) {
-      button.setAttribute("role", "menuitemradio");
+      button.setAttribute("role", "radio");
       button.setAttribute("aria-checked", String(option.selected === true));
     }
     if (option.selected === true) button.appendChild(buildCheck());
@@ -475,6 +481,16 @@
       if (!elements.sheet.contains(event.target)) return;
       event.preventDefault();
       close();
+      return;
+    }
+    const steps = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1, Home: 0, End: 0 };
+    if (Object.hasOwn(steps, event.key) && active?.getAttribute("role") === "radio") {
+      // The arrows walk the answers; only Enter, Space or a tap chooses one.
+      const radios = focusableElements().filter((control) => control.getAttribute("role") === "radio");
+      const at = event.key === "Home" ? 0 : event.key === "End" ? radios.length - 1
+        : (radios.indexOf(active) + steps[event.key] + radios.length) % radios.length;
+      event.preventDefault();
+      radios[at]?.focus();
       return;
     }
     if (event.key !== "Tab") return;

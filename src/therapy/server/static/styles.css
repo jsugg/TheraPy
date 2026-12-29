@@ -2295,7 +2295,7 @@ html.sessions-open { overflow: hidden; }
     bottom: auto;
     translate: 0 -50%;
     max-height: min(calc(100dvh - 2rem), 48rem);
-    padding-block: 1.125rem;
+    padding-block: 0 1.125rem;
     border-radius: 1.375rem;
     box-shadow: var(--edge-2), var(--shadow);
     opacity: 0;
@@ -2304,6 +2304,7 @@ html.sessions-open { overflow: hidden; }
   }
   .sessions-docked .sheet.show { opacity: 1; transform: none; }
   .sessions-docked .sheet .grab { display: none; }
+  .sessions-docked .sheet-head { padding-top: 1.125rem; }
   .sessions-docked .toast { left: calc(var(--rail) + 1rem); max-width: var(--measure); }
 }
 .sessions-head {
@@ -2738,7 +2739,7 @@ html.sheet-open { overflow: hidden; }
   z-index: 1001;
   max-height: min(88dvh, 48rem);
   overflow-y: auto;
-  padding: 0.625rem max(1.125rem, var(--safe-r)) calc(1.125rem + var(--safe-b))
+  padding: 0 max(1.125rem, var(--safe-r)) calc(1.125rem + var(--safe-b))
     max(1.125rem, var(--safe-l));
   border: 0;
   border-radius: 1.375rem 1.375rem 0 0;
@@ -2748,8 +2749,8 @@ html.sheet-open { overflow: hidden; }
   transform: translateY(102%);
   transition: transform var(--dur) var(--ease);
   touch-action: pan-y;
-  /* A row reached by keyboard scrolls clear of the pinned Cancel. */
-  scroll-padding-block-end: 4.25rem;
+  /* A row reached by keyboard scrolls clear of the pinned Cancel and the pinned title. */
+  scroll-padding-block: 7rem 4.25rem;
 }
 
 .sheet.show { transform: none; }
@@ -2808,7 +2809,16 @@ html.sheet-open { overflow: hidden; }
   word-break: break-word;
   max-width: 100%;
 }
-.sheet h3:has(+ .sub[hidden]) { margin-bottom: 0.875rem; }
+.sheet-head:has(+ .sub[hidden]) h3 { margin-bottom: 0.875rem; }
+/* The handle, Back and the title hold the top of a long sheet; rows pass under them. */
+.sheet-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flow-root;
+  padding-top: 0.625rem;
+  background: var(--ink-100);
+}
 .sheet .sub {
   margin: 0 0 0.875rem;
   color: var(--text-mid);
@@ -3563,8 +3573,9 @@ html.focus-active {
   background: var(--ink-200);
   box-shadow: var(--edge-1);
 }
-.owner-text { display: grid; flex: 1 1 8rem; min-width: 0; gap: 0.125rem; }
-.owner-label { overflow-wrap: anywhere; }
+/* An address keeps its line: the action drops below it before the address breaks. */
+.owner-text { display: grid; flex: 1 1 auto; min-width: 0; gap: 0.125rem; }
+.owner-label { overflow-wrap: break-word; }
 .owner-meta { color: var(--text-mid); font-size: var(--t-meta); overflow-wrap: anywhere; }
 .owner-row[data-status="accountDisabled"] .owner-status,
 .owner-row[data-status="accountErasing"] .owner-status { color: var(--warn); }
@@ -3597,7 +3608,11 @@ dialog .profile-form { display: grid; gap: 1.25rem; margin: 0; text-align: start
   text-align: start;
   box-shadow: none;
 }
-.profile-form select { padding-inline: 0.5rem; }
+.profile-form select {
+  appearance: none;
+  padding-inline: 0.5rem 2.25rem;
+  background: var(--ink-200) var(--select-arrow) no-repeat right .8rem center / 1.125rem;
+}
 .profile-form :is(input, select):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .profile-form [aria-invalid="true"] { border-color: var(--warn); }
 .profile-form .profile-message { margin: 0; color: var(--warn); font-size: var(--t-body); }

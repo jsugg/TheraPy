@@ -67,9 +67,9 @@ def _turn_debug_notices_on(app: AppHarness) -> None:
     sheet.get_by_role("button", name="Debug notices").click()
     expect(sheet.get_by_text(_text(app, "debugNoticesDesc"))).to_be_visible()
     expect(
-        sheet.get_by_role("menuitemradio", name="Off", exact=True)
+        sheet.get_by_role("radio", name="Off", exact=True)
     ).to_have_attribute("aria-checked", "true")
-    sheet.get_by_role("menuitemradio", name="On", exact=True).click()
+    sheet.get_by_role("radio", name="On", exact=True).click()
     # Picking a sub-sheet option returns to the parent More sheet with the updated value.
     expect(sheet.locator("button.opt[data-id='debug'] .ov")).to_have_text("On")
     app.page.keyboard.press("Escape")

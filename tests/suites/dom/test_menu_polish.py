@@ -127,9 +127,9 @@ def _signed_in_owner(app: AppHarness) -> None:
 @pytest.mark.parametrize(
     ("locale", "labels"),
     [
-        ("en", ["", "Conversation", "Voice", "Look and language", "Privacy and account", "Advanced"]),
-        ("es", ["", "Conversación", "Voz", "Aspecto e idioma", "Privacidad y cuenta", "Avanzado"]),
-        ("pt", ["", "Conversa", "Voz", "Aparência e idioma", "Privacidade e conta", "Avançado"]),
+        ("en", ["", "Conversation", "Voice", "Look and language", "Privacy and account", "Advanced", ""]),
+        ("es", ["", "Conversación", "Voz", "Aspecto e idioma", "Privacidad y cuenta", "Avanzado", ""]),
+        ("pt", ["", "Conversa", "Voz", "Aparência e idioma", "Privacidade e conta", "Avançado", ""]),
     ],
 )
 def test_the_menu_groups_each_setting_where_someone_would_look_for_it(
@@ -149,11 +149,13 @@ def test_the_menu_groups_each_setting_where_someone_would_look_for_it(
         ["language", "style", "memory-search"],
         ["voice-mode", "voice", "voice-speed", "sound", "haptic"],
         ["interface", "appearance", "reading-comfort", "companion-animal", "birthday-celebration"],
-        ["profile", "device-unlock", "your-data", "owner-accounts", "sign-out"],
+        ["profile", "device-unlock", "your-data", "owner-accounts"],
         ["debug"],
+        # Leaving is the last thing in the menu, in a block of its own.
+        ["sign-out"],
     ]
     visible = [heading.inner_text() for heading in app.page.locator(f"{SHEET} .opt-group-label").all()]
-    assert [text.casefold() for text in visible] == [label.casefold() for label in labels[1:]]
+    assert [text.casefold() for text in visible] == [label.casefold() for label in labels[1:-1]]
 
 
 def test_ending_a_conversation_sits_with_the_conversation_rows(app: AppHarness) -> None:
@@ -481,3 +483,131 @@ def test_spanish_text_spacing_agrees_with_its_noun(app: AppHarness) -> None:
     page.locator(f"{SHEET} button[data-id='reading-comfort']").click()
 
     expect(page.locator(f"{SHEET} button[data-id='spacious'] .ot")).to_have_text("Amplio")
+
+
+_HEAD = """() => {
+  const sheet = document.querySelector('.sheet.show');
+  sheet.scrollTop = sheet.scrollHeight;
+  const box = sheet.getBoundingClientRect();
+  const shown = (el) => {
+    const rect = el.getBoundingClientRect();
+    const top = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    return rect.top >= box.top - 0.5 && rect.bottom <= box.bottom && (top === el || el.contains(top));
+  };
+  const title = sheet.querySelector('h3');
+  const back = sheet.querySelector('.sheet-back');
+  const headBottom = title.getBoundingClientRect().bottom;
+  // A heading the pinned title is passing over shows whole or not at all.
+  const sliced = [...sheet.querySelectorAll('.opt-group-label')].filter((label) => {
+    const rect = label.getBoundingClientRect();
+    const mid = document.elementFromPoint(rect.left + 4, rect.top + rect.height / 2);
+    return rect.top < headBottom && rect.bottom > box.top && mid === label;
+  }).map((label) => label.textContent);
+  return { scrolled: sheet.scrollTop, title: shown(title), back: back.hidden || shown(back), sliced };
+}"""
+
+
+@pytest.mark.parametrize(("locale", "row"), [("es", None), ("pt", "voice"), ("en", "language")])
+def test_a_long_sheet_keeps_its_title_and_back_in_reach_on_a_small_phone(
+    app: AppHarness, locale: str, row: str | None
+) -> None:
+    _signed_in_owner(app)
+    page = app.page
+    page.set_viewport_size({"width": 320, "height": 568})
+    page.evaluate("locale => I18n.setLocale(locale)", locale)
+    page.locator("#more").click()
+    expect(page.locator(f"{SHEET} button[data-id='memory']")).to_be_visible()
+    if row:
+        page.locator(f"{SHEET} button[data-id='{row}']").click()
+        expect(page.locator(f"{SHEET} .sheet-back")).to_be_visible()
+    page.wait_for_timeout(400)
+
+    state = page.evaluate(_HEAD)
+
+    assert state["scrolled"] > 0 or row == "language", f"the fixture no longer scrolls: {state}"
+    assert state["title"] and state["back"], f"the title or Back scrolled away: {state}"
+    assert state["sliced"] == [], f"a group heading is cut by the sheet's top edge: {state}"
+
+
+def test_a_choice_sheet_is_a_group_of_radios_the_arrow_keys_walk(app: AppHarness) -> None:
+    page = app.page
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='voice']").click()
+    group = page.locator(f"{SHEET} [role='radiogroup']")
+    expect(group).to_have_count(1)
+    assert page.evaluate(
+        "() => document.getElementById(document.querySelector('.sheet.show [role=radiogroup]')"
+        ".getAttribute('aria-labelledby')).textContent"
+    ) == "Pause before sending"
+    radios = group.get_by_role("radio")
+    expect(radios).to_have_count(4)
+    checked = group.get_by_role("radio", checked=True)
+    expect(checked).to_have_count(1)
+    expect(checked).to_be_focused()
+    start = page.evaluate("() => document.activeElement.dataset.id")
+    ids = radios.evaluate_all("rows => rows.map((row) => row.dataset.id)")
+
+    page.keyboard.press("ArrowDown")
+    assert page.evaluate("() => document.activeElement.dataset.id") == ids[(ids.index(start) + 1) % 4]
+    page.keyboard.press("ArrowUp")
+    page.keyboard.press("ArrowUp")
+    assert page.evaluate("() => document.activeElement.dataset.id") == ids[(ids.index(start) - 1) % 4]
+    page.keyboard.press("End")
+    assert page.evaluate("() => document.activeElement.dataset.id") == ids[-1]
+    page.keyboard.press("Home")
+    assert page.evaluate("() => document.activeElement.dataset.id") == ids[0]
+    # Walking the choices chooses nothing: the sheet is still open on the same answer.
+    expect(group.get_by_role("radio", checked=True)).to_have_attribute("data-id", start)
+
+
+def test_the_menu_itself_is_not_a_radio_group(app: AppHarness) -> None:
+    app.page.locator("#more").click()
+    expect(app.page.locator(f"{SHEET} button[data-id='memory']")).to_be_visible()
+
+    expect(app.page.locator(f"{SHEET} [role='radiogroup'], {SHEET} [role='radio']")).to_have_count(0)
+
+
+@pytest.mark.parametrize("width", [320, 360, 390])
+def test_an_email_address_stays_whole_in_the_accounts_list(app: AppHarness, width: int) -> None:
+    from tests.suites.dom.test_owner_invites_and_accounts import _signed_in
+
+    app.page.set_viewport_size({"width": width, "height": 700})
+    server = _signed_in(app, owner=True)
+    server.accounts = [
+        {**server.accounts[0], "id": "acct_lucia", "emails": ["lucia.ribeiro@example.com"], "owner": False},
+    ]
+    page = app.page
+    page.evaluate("() => I18n.setLocale('es')")
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='owner-accounts']").click()
+    row = page.locator("[data-account-id='acct_lucia']")
+    expect(row).to_be_visible()
+
+    shape = row.evaluate(
+        """(row) => {
+          const label = row.querySelector('.owner-label');
+          const range = document.createRange();
+          range.selectNodeContents(label);
+          const box = row.getBoundingClientRect();
+          const action = row.querySelector('.owner-action').getBoundingClientRect();
+          return { lines: new Set([...range.getClientRects()].map((rect) => Math.round(rect.top))).size,
+            inside: action.left >= box.left && action.right <= box.right + 0.5, action: action.height };
+        }"""
+    )
+    assert shape["lines"] == 1, f"the address is broken across lines: {shape}"
+    assert shape["inside"] and shape["action"] >= 44, shape
+    assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
+
+
+def test_the_birth_month_field_wears_the_apps_arrow(app: AppHarness) -> None:
+    page = app.page
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='profile']").click()
+    select = page.locator(".profile-form select").first
+    expect(select).to_be_visible()
+
+    style = select.evaluate(
+        "el => { const s = getComputedStyle(el); return [s.appearance, s.backgroundImage.includes('svg'),"
+        " parseFloat(s.paddingInlineEnd)]; }"
+    )
+    assert style[0] == "none" and style[1] and style[2] >= 32, style
