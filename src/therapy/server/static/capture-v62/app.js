@@ -9755,7 +9755,7 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       }[push] || "notificationsDesc"),
       group: "",
     },
-    { id: "memory", label: I18n.t("memory"), description: I18n.t("memoryDesc"), group: "" },
+    { id: "memory", label: I18n.t("memories"), description: I18n.t("memoryDesc"), group: "" },
     {
       id: "language",
       label: I18n.t("replyLanguage"),

@@ -191,11 +191,11 @@ def test_memory_and_your_data_each_open_their_own_tab(app: AppHarness, row: str,
 @pytest.mark.parametrize(
     ("locale", "words"),
     [
-        ("en", ["Memory", "What Luna and Nico remember about you.", "Your data",
+        ("en", ["Memories", "What Luna and Nico remember about you.", "Your data",
                 "What's stored, sources, limits, export and deletion.", "Close"]),
-        ("es", ["Memoria", "Lo que Luna y Nico recuerdan sobre ti.", "Tus datos",
+        ("es", ["Recuerdos", "Lo que Luna y Nico recuerdan sobre ti.", "Tus datos",
                 "Qué se guarda, fuentes, límites, exportación y eliminación.", "Cerrar"]),
-        ("pt", ["Memória", "O que Luna e Nico lembram sobre você.", "Seus dados",
+        ("pt", ["Memórias", "O que Luna e Nico lembram sobre você.", "Seus dados",
                 "O que fica guardado, fontes, limites, exportação e exclusão.", "Fechar"]),
     ],
 )
@@ -343,9 +343,9 @@ def test_opening_notifications_asks_the_browser_for_nothing_until_i_press_turn_o
 @pytest.mark.parametrize(
     ("locale", "titles"),
     [
-        ("en", {"memories": "Memory", "outreach": "Reflections", "data": "Your data"}),
-        ("es", {"memories": "Memoria", "outreach": "Reflexiones", "data": "Tus datos"}),
-        ("pt", {"memories": "Memória", "outreach": "Reflexões", "data": "Seus dados"}),
+        ("en", {"memories": "Memories", "outreach": "Reflections", "data": "Your data"}),
+        ("es", {"memories": "Recuerdos", "outreach": "Reflexiones", "data": "Tus datos"}),
+        ("pt", {"memories": "Memórias", "outreach": "Reflexões", "data": "Seus dados"}),
     ],
 )
 def test_the_workspace_is_titled_after_the_tab_it_shows(
@@ -1560,3 +1560,128 @@ def test_tab_reaches_a_group_of_answers_once_and_the_arrows_walk_it(app: AppHarn
     page.keyboard.press("ArrowDown")
     assert page.evaluate("() => document.activeElement.getAttribute('role')") == "radio"
     assert page.evaluate("() => document.activeElement.dataset.id") != start
+
+
+
+def test_a_choice_shows_in_the_menu_before_the_server_answers(app: AppHarness) -> None:
+    """The menu stayed away until the save came back: on a slow line, a wait with nothing on screen."""
+    app.api["/api/preferences"] = {
+        "voice_timing": "normal", "voice_speed": 1, "reading_comfort": "normal", "memory_search": "off",
+        "tts_speed_supported": True, "memory_search_supported": True,
+    }
+    app.reopen()
+    page = app.page
+    held: list[Route] = []
+
+    def hold(route: Route) -> None:
+        if route.request.method == "PATCH":
+            held.append(route)
+        else:
+            route.fallback()
+
+    page.route("**/api/preferences", hold)
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='voice-speed']").click()
+    page.locator(f"{SHEET} button[data-id='1.15']").click()
+
+    row = page.locator(f"{SHEET} button[data-id='voice-speed']")
+    expect(row.locator(".ov")).to_have_text("Faster")
+    expect(row).to_be_focused()
+    assert len(held) == 1, "the save has not been answered yet"
+
+    # A save that fails puts the old value back where the person is looking, and says so.
+    held[0].fulfill(status=500, content_type="application/json", body="{}")
+    expect(page.locator(".toast .msg")).to_have_text("That action did not finish. Try again.")
+    expect(row.locator(".ov")).to_have_text("Normal")
+    expect(page.locator(f"{SHEET} #sheet-title")).to_have_text("More")
+
+
+@pytest.mark.parametrize(
+    ("locale", "words"),
+    [("en", "Change the schedule"), ("es", "Cambiar los horarios"), ("pt", "Alterar os horários")],
+)
+def test_reflections_puts_the_way_to_the_schedule_under_the_line_that_promises_it(
+    app: AppHarness, locale: str, words: str
+) -> None:
+    """ "You decide when, and how often" sat a whole tab away from the row where that is decided."""
+    _speak(app, locale, 390)
+    stub_check_ins(app)
+    page = app.page
+    page.evaluate("() => { setWorkspaceVisible(true); MemorySurface.select('outreach'); }")
+    link = page.locator("#memory-panel-outreach #reflections-schedule")
+    expect(link).to_have_text(words)
+    order = page.evaluate(
+        "() => { const top = (id) => document.getElementById(id).getBoundingClientRect().top;"
+        " return top('check-ins-intro') < top('reflections-schedule')"
+        " && top('reflections-schedule') < top('insights-heading'); }"
+    )
+    assert order, "the link is not between the introduction and the first card"
+    box = link.bounding_box()
+    assert box and box["height"] >= 44, box
+
+    link.click()
+    toggle = page.locator(".notification-settings .settings-toggle")
+    expect(toggle).to_have_attribute("aria-expanded", "true")
+    expect(toggle).to_be_focused()
+    expect(page.locator("#push-panel")).to_be_in_viewport()
+
+    # The Notifications screen is the schedule: no link to itself.
+    page.evaluate("() => setWorkspaceVisible(false)")
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='notifications']").click()
+    expect(page.locator("#push-panel")).to_be_visible()
+    expect(link).to_be_hidden()
+
+
+_SWITCH_PAINT = """(id) => {
+  const paint = (color) => { const c = document.createElement('canvas').getContext('2d');
+    c.fillStyle = color; c.fillRect(0, 0, 1, 1); return [...c.getImageData(0, 0, 1, 1).data]; };
+  const light = (rgb) => { const [r, g, b] = rgb.slice(0, 3).map((v) => { v /= 255;
+    return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+  const row = document.querySelector(`.sheet.show button[data-id='${id}']`);
+  let under = [0, 0, 0, 255];
+  for (let at = row; at; at = at.parentElement) {
+    const rgba = paint(getComputedStyle(at).backgroundColor); if (rgba[3] === 255) { under = rgba; break; } }
+  const track = getComputedStyle(row, '::after');
+  const against = (color) => { const a = light(paint(color)), b = light(under);
+    return Math.round(((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)) * 100) / 100; };
+  const knob = /(?:rgba?|color)\\([^)]+\\)/.exec(track.backgroundImage)[0];
+  return { fill: paint(track.backgroundColor)[3], edge: against(track.borderTopColor), knob: against(knob),
+    heavy: knob === getComputedStyle(row).color };
+}"""
+
+
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_a_switch_that_is_off_is_an_empty_outline_not_a_dark_slab(app: AppHarness, theme: str) -> None:
+    """Off was the heaviest thing in the light menu: a near-black knob on a dark grey track."""
+    page = app.page
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.evaluate("theme => { document.documentElement.dataset.theme = theme; }", theme)
+    page.locator("#more").click()
+    switch = page.locator(f"{SHEET} button[data-id='sound']")
+    switch.scroll_into_view_if_needed()
+
+    off = page.evaluate(_SWITCH_PAINT, "sound")
+    assert off["fill"] == 0 and not off["heavy"], f"an off track is filled or its knob is text-coloured: {off}"
+    assert off["edge"] >= 3 and off["knob"] >= 3, f"an off switch cannot be made out: {off}"
+
+    switch.click()
+    expect(switch).to_have_attribute("aria-checked", "true")
+    page.wait_for_timeout(600)
+    on = page.evaluate(_SWITCH_PAINT, "sound")
+    assert on["fill"] == 255 and on["edge"] >= 3, f"an on track is not filled: {on}"
+
+
+@pytest.mark.parametrize("locale", ["en", "es", "pt"])
+def test_the_desktop_menu_shows_every_row_at_once_in_each_language(app: AppHarness, locale: str) -> None:
+    """Spanish alone scrolled at 1440x900: its longer lines pushed the last rows under Close."""
+    _signed_in_owner(app)
+    page = app.page
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.evaluate("locale => I18n.setLocale(locale)", locale)
+    page.locator("#more").click()
+    expect(page.locator(f"{SHEET} button[data-id='crisis']")).to_be_visible()
+    page.wait_for_timeout(600)
+
+    spill = page.evaluate("() => { const s = document.querySelector('.sheet.show'); return s.scrollHeight - s.clientHeight; }")
+    assert spill <= 0, f"the {locale} menu scrolls by {spill}px"

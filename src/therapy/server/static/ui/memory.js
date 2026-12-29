@@ -126,7 +126,7 @@
       reflectionSnoozedToast: "Tudo bem. Vai ficar em Reflexões quando você quiser.",
       reflectionConfirmedToast: "Bom saber. Vou manter isso em mente.",
       reflectionSeeHowNoted: "Ver como anotei",
-      reflectionSnoozedUntil: "Adiado até {date}",
+      reflectionSnoozedUntil: "Adiada até {date}",
       reflectionOffered_today: "Mostrada hoje",
       reflectionOffered_yesterday: "Mostrada ontem",
       reflectionOffered_thisWeek: "Mostrada esta semana",
@@ -185,7 +185,7 @@
       reflectionSnoozedToast: "De acuerdo. Quedará en Reflexiones cuando quieras verlo.",
       reflectionConfirmedToast: "Gracias por decírmelo. Lo tendré en cuenta.",
       reflectionSeeHowNoted: "Ver cómo lo anoté",
-      reflectionSnoozedUntil: "Pospuesto hasta {date}",
+      reflectionSnoozedUntil: "Pospuesta hasta {date}",
       reflectionOffered_today: "Mostrada hoy",
       reflectionOffered_yesterday: "Mostrada ayer",
       reflectionOffered_thisWeek: "Mostrada esta semana",
@@ -1336,6 +1336,11 @@
       fold.setAttribute("aria-expanded", String(open));
       fold.closest(".notification-settings").toggleAttribute("data-open", open);
     });
+    document.getElementById("reflections-schedule")?.addEventListener("click", () => {
+      if (fold.getAttribute("aria-expanded") !== "true") fold.click();
+      fold.focus({ preventScroll: true });
+      fold.scrollIntoView({ block: "start" });
+    });
     controls.className = "memory-translation";
     controls.hidden = true;
     toggle.type = "button";
@@ -1377,7 +1382,7 @@
     // Notifications is the Reflections tab shown as its settings alone, under its own name.
     const view = options.view === "notifications" && value === "outreach" ? "notifications" : "";
     heading.dataset.i18n = view ? "proactiveReflections"
-      : { memories: "memory", outreach: "reachingOut", data: "yourData" }[value];
+      : { memories: "memories", outreach: "reachingOut", data: "yourData" }[value];
     heading.textContent = I18n.t(heading.dataset.i18n);
     workspace.dataset.tab = value;
     workspace.dataset.view = view;

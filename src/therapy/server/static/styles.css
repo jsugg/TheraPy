@@ -1666,6 +1666,23 @@ button.toggle[aria-pressed="false"] { opacity: 0.44; }
 }
 
 .panel-intro { margin: 0 0 0.75rem; color: var(--text-hi); font-size: 0.95rem; }
+/* An off switch is an outline with a quiet knob: the weight belongs to on. */
+:root { --switch-off: color-mix(in srgb, var(--text-low) 70%, var(--ink-100)); }
+/* The way to the schedule, under the line that promises it. */
+#reflections-schedule {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.75rem;
+  margin: -.75rem 0 .25rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: .2em;
+}
 .consequence { margin: 0.5rem 0 0; color: var(--text-low); font-size: 0.85rem; }
 .check-in-group { margin-top: 0.75rem; }
 .check-in-group h4 { margin: 0 0 0.35rem; font-size: 0.8rem; color: var(--text-low); }
@@ -2321,7 +2338,7 @@ html.sessions-open { overflow: hidden; }
     top: 50%;
     bottom: auto;
     translate: 0 -50%;
-    max-height: min(calc(100dvh - 2rem), 48rem);
+    max-height: min(calc(100dvh - 2rem), 52rem);
     padding-block: 0 1.125rem;
     border-radius: 1.375rem;
     box-shadow: var(--edge-2), var(--shadow);
@@ -3698,11 +3715,14 @@ dialog .profile-form { display: grid; gap: 1.25rem; margin: 0; text-align: start
   width: 2.75rem;
   height: 1.625rem;
   border-radius: 999px;
-  background: radial-gradient(circle at .8125rem 50%, var(--text-hi) .5625rem, transparent .625rem) var(--ink-400);
-  transition: background-color var(--dur) var(--ease);
+  box-sizing: border-box;
+  border: .09375rem solid var(--switch-off);
+  background: radial-gradient(circle at .8125rem 50%, var(--switch-off) .5rem, transparent .5625rem) border-box transparent;
+  transition: background-color var(--dur) var(--ease), border-color var(--dur) var(--ease);
 }
 .profile-switch[aria-checked="true"]::after {
-  background: radial-gradient(circle at 1.9375rem 50%, var(--accent-ink) .5625rem, transparent .625rem) var(--accent);
+  border-color: var(--accent);
+  background: radial-gradient(circle at 1.9375rem 50%, var(--accent-ink) .5625rem, transparent .625rem) border-box var(--accent);
 }
 
 /* Push leads the check-ins card: its state in a pill, its one action under it. */
@@ -4004,12 +4024,15 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
   width: 2.75rem;
   height: 1.625rem;
   border-radius: 999px;
-  background: radial-gradient(circle at .8125rem 50%, var(--text-hi) .5625rem, transparent .625rem) var(--ink-400);
+  box-sizing: border-box;
+  border: .09375rem solid var(--switch-off);
+  background: radial-gradient(circle at .8125rem 50%, var(--switch-off) .5rem, transparent .5625rem) border-box transparent;
   mask: none;
-  transition: background-color var(--dur) var(--ease);
+  transition: background-color var(--dur) var(--ease), border-color var(--dur) var(--ease);
 }
 .sheet .opt-group .opt.switch[aria-checked="true"]::after {
-  background: radial-gradient(circle at 1.9375rem 50%, var(--accent-ink) .5625rem, transparent .625rem) var(--accent);
+  border-color: var(--accent);
+  background: radial-gradient(circle at 1.9375rem 50%, var(--accent-ink) .5625rem, transparent .625rem) border-box var(--accent);
 }
 .sheet .opt-group .opt[aria-disabled="true"] .ov:not(.badge) { color: var(--text-mid); }
 @media (hover: hover) {
@@ -4229,7 +4252,7 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 .channel-settings[data-cadence="off"] .channel-state { display: none; }
 .channel-settings .channel-about { grid-column: 1 / -1; margin: 0; color: var(--text-mid); font-size: var(--t-meta); }
 /* Notifications on its own: the settings card without the tabs or what arrived around it. */
-.workspace[data-view="notifications"] :is(#memory-tabs, #model-subtitle, #proactivity-heading) { display: none; }
+.workspace[data-view="notifications"] :is(#memory-tabs, #model-subtitle, #proactivity-heading, #reflections-schedule) { display: none; }
 .workspace[data-view="notifications"] [data-memory-panel="outreach"] > :not(.notification-settings) { display: none; }
 .workspace label:has(> input[type="file"])::after {
   content: attr(data-file);

@@ -395,7 +395,7 @@
     more.type = "button";
     more.className = "sheet-more";
     more.tabIndex = -1;
-    more.setAttribute("aria-hidden", "true");
+    more.setAttribute("aria-label", window.I18n?.t?.("moreBelow") || "Show more");
     more.addEventListener("click", () => {
       elements.sheet.scrollBy({ top: elements.sheet.clientHeight * 0.6, behavior: "smooth" });
     });

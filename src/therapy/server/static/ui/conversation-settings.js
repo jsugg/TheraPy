@@ -545,17 +545,21 @@
     if (choice === current) return "selected";
     if (supported[field] === false) return "selected";
     const version = ++revision;
-    try {
-      const value = field === "voice_speed" ? Number(choice) : choice;
-      const data = await api("/api/preferences", {
-        method: "PATCH", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ [field]: value }),
-      });
+    const number = (value) => (field === "voice_speed" ? Number(value) : value);
+    // The menu comes back with the new value at once; the save follows, and a failed one puts the old value back.
+    accept({ [field]: number(choice) }, version);
+    void api("/api/preferences", {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ [field]: number(choice) }),
+    }).then((data) => {
       accept(data, version);
       if (field === "voice_timing") document.dispatchEvent(new Event("therapy:voice-timing"));
-    } catch {
+    }, () => {
+      accept({ [field]: number(current) }, version);
       Toast.show({ message: I18n.t("requestFailed"), duration: 6000, noticeKey: "request-failed" });
-    }
+      const shown = menuSheetOpen && document.querySelector(`.sheet.show .opt[data-id="${id}"] .ov`);
+      if (shown) shown.textContent = I18n.t(LABELS[field][selected(field)]);
+    });
     return "selected";
   }
 
