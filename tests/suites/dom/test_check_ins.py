@@ -1111,9 +1111,9 @@ def test_greeting_and_digest_speak_the_app_language(app: AppHarness) -> None:
         "Uma observação espera a sua opinião: Reuniões tarde cansam.",
         "Seu resumo escrito está pronto, mais abaixo nesta página.",
     ])
-    expect(app.page.locator("#digest-list pre")).to_have_text(
-        "Resumo das reflexões\n• Reuniões tarde cansam.\n\nSugestões de leitura\n• Livro, p. 3"
-    )
+    digest = app.page.locator("#digest-list .digest-body")
+    expect(digest.locator("h4")).to_have_text(["Resumo das reflexões", "Sugestões de leitura"])
+    expect(digest.locator("li")).to_have_text(["Reuniões tarde cansam.", "Livro, p. 3"])
 
 
 @pytest.mark.parametrize("width", _PHONES)

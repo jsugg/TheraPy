@@ -190,9 +190,12 @@ def test_memory_and_your_data_each_open_their_own_tab(app: AppHarness, row: str,
 @pytest.mark.parametrize(
     ("locale", "words"),
     [
-        ("en", ["Memory", "What Luna and Nico remember about you.", "Your data", "Export, limits and deletion.", "Close"]),
-        ("es", ["Memoria", "Lo que Luna y Nico recuerdan sobre ti.", "Tus datos", "Exportar, límites y eliminación.", "Cerrar"]),
-        ("pt", ["Memória", "O que Luna e Nico lembram sobre você.", "Seus dados", "Exportação, limites e exclusão.", "Fechar"]),
+        ("en", ["Memory", "What Luna and Nico remember about you.", "Your data",
+                "What's stored, sources, limits, export and deletion.", "Close"]),
+        ("es", ["Memoria", "Lo que Luna y Nico recuerdan sobre ti.", "Tus datos",
+                "Qué se guarda, fuentes, límites, exportación y eliminación.", "Cerrar"]),
+        ("pt", ["Memória", "O que Luna e Nico lembram sobre você.", "Seus dados",
+                "O que fica guardado, fontes, limites, exportação e exclusão.", "Fechar"]),
     ],
 )
 def test_the_menu_says_what_memory_and_your_data_hold_and_closes_with_close(
@@ -868,3 +871,114 @@ def test_the_sheets_drag_handle_can_be_seen_in_both_appearances(app: AppHarness,
         }"""
     )
     assert ratio >= 3, f"the handle is {ratio:.2f}:1 against its sheet"
+
+
+@pytest.mark.parametrize(
+    ("locale", "phrase"), [("en", "DELETE EVERYTHING"), ("es", "BORRAR TODO"), ("pt", "APAGAR TUDO")],
+)
+def test_deleting_everything_asks_for_words_in_my_language_and_waits_for_them(
+    app: AppHarness, locale: str, phrase: str
+) -> None:
+    """A wrong phrase used to close the sheet as if the data were gone."""
+    _speak(app, locale, 390)
+    stub_check_ins(app)
+    app.api["/api/data"] = {"deleted": True}
+    open_check_ins(app)
+    page = app.page
+    page.evaluate("() => MemorySurface.select('data')")
+    sent: list[object] = []
+    page.on("request", lambda request: sent.append(request.post_data_json) if request.method == "DELETE" else None)
+
+    page.locator("#data-delete").click()
+    sheet = page.locator(SHEET)
+    expect(sheet.locator(".sub")).to_contain_text(phrase)
+    delete = sheet.locator("[data-id='save']")
+    field = sheet.locator("[data-sheet-input]")
+    expect(delete).to_have_attribute("aria-disabled", "true")
+    expect(field).to_have_attribute("placeholder", phrase)
+    field.fill("DELETE")
+    delete.dispatch_event("click")
+    page.wait_for_timeout(300)
+    expect(sheet).to_be_visible()
+    assert sent == []
+
+    field.fill(f"  {phrase.lower()} ")
+    expect(delete).to_have_attribute("aria-disabled", "false")
+    with page.expect_request(lambda request: request.method == "DELETE" and request.url.endswith("/api/data")):
+        delete.click()
+    assert sent == [{"confirmation": "DELETE EVERYTHING"}]
+
+
+def test_switching_an_account_off_or_revoking_a_link_takes_a_second_press(app: AppHarness) -> None:
+    from tests.suites.dom.test_owner_invites_and_accounts import _signed_in
+
+    server = _signed_in(app, owner=True)
+    page = app.page
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='owner-accounts']").click()
+    friend = page.locator("[data-account-id='acct_friend']")
+    expect(friend).to_be_visible()
+
+    disable = friend.locator(".owner-action")
+    disable.click()
+    expect(disable).to_have_text("Press again to disable")
+    assert not [call for call in server.calls if call.endswith("/disable")]
+    expect(friend.locator(".owner-status")).to_have_text("Active")
+    page.locator("#owner-accounts h2").click()
+    disable.blur()
+    expect(disable).to_have_text("Disable")
+
+    invite = page.locator(".owner-invites .owner-row").first
+    revoke = invite.locator(".owner-action")
+    revoke.click()
+    expect(revoke).to_have_text("Press again to revoke")
+    assert not [call for call in server.calls if call.startswith("DELETE")]
+    revoke.click()
+    page.wait_for_function("count => document.querySelectorAll('.owner-invites .owner-row').length < count", arg=1)
+    assert [call for call in server.calls if call.startswith("DELETE")]
+    # The list is redrawn; the keyboard is not left on a button that no longer exists.
+    expect(page.locator("#owner-accounts .owner-create")).to_be_focused()
+
+    disable = page.locator("[data-account-id='acct_friend'] .owner-action")
+    disable.click()
+    disable.click()
+    enable = page.locator("[data-account-id='acct_friend'] .owner-action")
+    expect(enable).to_have_text("Enable")
+    expect(enable).to_be_focused()
+
+
+def test_the_most_patient_pause_says_it_waits_the_longest(app: AppHarness) -> None:
+    page = app.page
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='voice']").click()
+
+    expect(page.locator(f"{SHEET} button[data-id='extra_patient'] .od")).to_have_text(
+        "Waits the longest, for long silences."
+    )
+
+
+def test_the_digest_reads_as_headings_and_lists_not_typed_bullets(app: AppHarness) -> None:
+    _speak(app, "es", 320)
+    stub_check_ins(app)
+    app.api["/api/proactivity/digests"] = {"digests": [{
+        "period_start": "2026-12-21", "period_end": "2026-12-28",
+        "content": "Reflection digest\n• Las llamadas tarde y el poco sueño aparecieron cuatro noches seguidas.\n"
+                   "• El domingo pesó menos.\n\nSuggested reading\n• Nada nuevo esta semana.",
+    }]}
+    open_check_ins(app)
+    body = app.page.locator("#digest-list .digest-body")
+
+    expect(body.locator("h4")).to_have_text(["Resumen de reflexiones", "Lecturas sugeridas"])
+    expect(body.locator("li")).to_have_text([
+        "Las llamadas tarde y el poco sueño aparecieron cuatro noches seguidas.", "El domingo pesó menos.",
+        "Nada nuevo esta semana.",
+    ])
+    assert "•" not in body.inner_text()
+    # A wrapped line hangs under its own words, not under the bullet.
+    first = body.locator("li").first
+    lines = first.evaluate(
+        "el => { const range = document.createRange(); range.selectNodeContents(el);"
+        " return [...new Set([...range.getClientRects()].map((rect) => Math.round(rect.left)))]; }"
+    )
+    assert len(lines) == 1, f"wrapped lines start at different edges: {lines}"
+    assert app.page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")

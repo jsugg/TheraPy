@@ -33,6 +33,30 @@
     return node;
   }
 
+  // Switching someone off, or ending a link already sent, takes a second press that says so.
+  function guarded(label, again, onClick, className) {
+    const node = element("button", { type: "button", class: className, text: label });
+    let armed = 0;
+    const rest = () => {
+      clearTimeout(armed);
+      armed = 0;
+      node.textContent = label;
+      delete node.dataset.armed;
+    };
+    node.addEventListener("click", () => {
+      if (armed) {
+        rest();
+        void run(node, onClick);
+        return;
+      }
+      node.textContent = again;
+      node.dataset.armed = "";
+      armed = setTimeout(rest, 5000);
+    });
+    node.addEventListener("blur", rest);
+    return node;
+  }
+
   function button(label, onClick, className = "") {
     const node = element("button", { type: "button", class: className, text: label });
     node.addEventListener("click", () => { void run(node, onClick); });
@@ -184,7 +208,7 @@
         element("span", { class: "owner-label", text: I18n.t("inviteExpires", { date: day(row.expires_at) }) }),
         element("span", { class: "owner-meta", text: I18n.t("inviteCreated", { date: day(row.created_at) }) }),
       ]),
-      button(I18n.t("revokeInvite"), () => revoke(row.id), "owner-action"),
+      guarded(I18n.t("revokeInvite"), I18n.t("revokeInviteAgain"), () => revoke(row.id), "owner-action"),
     ])));
   }
 
@@ -195,6 +219,8 @@
       renderLatest();
     }
     await refresh();
+    // The pressed button went with its row.
+    dialog.querySelector(".owner-create").focus();
   }
 
   function renderAccounts(rows) {
@@ -216,11 +242,10 @@
       ]);
       if (!row.erase) {
         const action = row.disabled ? "enable" : "disable";
-        item.append(button(
-          I18n.t(row.disabled ? "enableAccount" : "disableAccount"),
-          () => switchAccount(row.id, action),
-          "owner-action",
-        ));
+        const flip = () => switchAccount(row.id, action);
+        item.append(row.disabled
+          ? button(I18n.t("enableAccount"), flip, "owner-action")
+          : guarded(I18n.t("disableAccount"), I18n.t("disableAccountAgain"), flip, "owner-action"));
       }
       return item;
     }));
@@ -229,5 +254,7 @@
   async function switchAccount(id, action) {
     await call("POST", `/api/auth/accounts/${encodeURIComponent(id)}/${action}`);
     await refresh();
+    // The row was redrawn: its new button takes the place of the one that was pressed.
+    dialog.querySelector(`[data-account-id="${CSS.escape(id)}"] .owner-action`)?.focus();
   }
 })();

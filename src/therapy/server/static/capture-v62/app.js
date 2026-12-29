@@ -11526,6 +11526,24 @@ function digestPeriod(digest) {
   return new Intl.DateTimeFormat(I18n.locale(), { dateStyle: "medium" }).formatRange(start, end);
 }
 
+// The server writes the digest as plain lines: a heading, then "• " bullets. Shown as headings and
+// lists, so a wrapped line hangs under its own words.
+function digestBody(text) {
+  const body = document.createElement("div"); body.className = "digest-body";
+  const headings = new Set([I18n.t("digestHeading"), I18n.t("digestReading")]);
+  let list = null;
+  for (const line of text.split("\n").map((part) => part.trim()).filter(Boolean)) {
+    if (line.startsWith("•")) {
+      if (!list) { list = document.createElement("ul"); body.append(list); }
+      list.append(textElement("li", line.slice(1).trim()));
+      continue;
+    }
+    list = null;
+    body.append(textElement(headings.has(line) ? "h4" : "p", line));
+  }
+  return body;
+}
+
 async function loadProactivity() {
   const [settings, outreach, digests, ledger] = await Promise.all([
     api("/api/proactivity"),
@@ -11542,7 +11560,7 @@ async function loadProactivity() {
   for (const digest of digests.digests || []) {
     const article = document.createElement("article"); article.className = "model-item";
     article.append(textElement("strong", digestPeriod(digest)));
-    const content = textElement("pre", MemorySurface.digestText(digest.content)); article.appendChild(content);
+    article.appendChild(digestBody(MemorySurface.digestText(digest.content)));
     digestRoot.appendChild(article);
   }
 }
@@ -12060,8 +12078,9 @@ $("data-restore").addEventListener("click", async () => {
     label: I18n.t("confirmation"),
     saveLabel: I18n.t("continue"),
     cancelLabel: I18n.t("cancel"),
+    expect: I18n.t("phraseRestore"),
   });
-  if (confirmation !== "RESTORE") return;
+  if (confirmation === null) return;
   clearDestructiveError("data-restore");
   const body = new FormData(); body.append("file", file);
   try {
@@ -12074,16 +12093,18 @@ $("data-restore").addEventListener("click", async () => {
   syncRestoreButton();
   location.reload();
 });
-function confirmDeletion(buttonId, title, subtitle, path, phrase, onDeleted) {
+// The person types the words in their language; the server is sent its own.
+function confirmDeletion(buttonId, title, subtitle, path, typed, confirmation, onDeleted) {
   $(buttonId)?.addEventListener("click", async () => {
-    const confirmation = await Sheet.text({
+    const answer = await Sheet.text({
       title: I18n.t(title),
       subtitle: I18n.t(subtitle),
       label: I18n.t("confirmation"),
       saveLabel: I18n.t("delete"),
       cancelLabel: I18n.t("cancel"),
+      expect: I18n.t(typed),
     });
-    if (confirmation !== phrase) return;
+    if (answer === null) return;
     clearDestructiveError(buttonId);
     try {
       await afterVoiceStops(path, {
@@ -12099,9 +12120,9 @@ function confirmDeletion(buttonId, title, subtitle, path, phrase, onDeleted) {
   });
 }
 confirmDeletion("data-delete", "deleteAllQuestion", "deleteAllDesc",
-  "/api/data", "DELETE EVERYTHING", () => location.reload());
+  "/api/data", "phraseDeleteAll", "DELETE EVERYTHING", () => location.reload());
 confirmDeletion("account-delete", "deleteAccountQuestion", "deleteAccountDesc",
-  "/api/auth/account", "DELETE MY ACCOUNT", () => location.replace("/signin.html"));
+  "/api/auth/account", "phraseDeleteAccount", "DELETE MY ACCOUNT", () => location.replace("/signin.html"));
 
 $("speaker").addEventListener("click", () => {
   speakerOverride = !speakerOverride;

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import cast
 
 import pytest
@@ -25,6 +26,11 @@ _ACCOUNT_RETURN = {
     "en": "You will be signed out and will need a new invite to return.",
     "es": "Se cerrará tu sesión y necesitarás una nueva invitación para volver.",
     "pt": "Sua sessão será encerrada e você precisará de um novo convite para voltar.",
+}
+# What the person types in the production shell; the server is always sent the English words.
+_TYPED = {
+    "DELETE EVERYTHING": {"en": "DELETE EVERYTHING", "es": "BORRAR TODO", "pt": "APAGAR TUDO"},
+    "DELETE MY ACCOUNT": {"en": "DELETE MY ACCOUNT", "es": "ELIMINAR MI CUENTA", "pt": "EXCLUIR MINHA CONTA"},
 }
 _WIDTHS = (320, 375, 390, 414, 1280)
 _RECORDINGS = """async () => {
@@ -148,20 +154,31 @@ def test_guest_confirms_data_wipe_or_account_removal(
     expect(dialog).to_be_visible()
     assert "\u2014" not in dialog.inner_text()
     subtitle = dialog.locator(".sub").inner_text()
-    assert phrase in subtitle
+    legacy = bool(os.getenv("THERAPY_DOM_CAPTURE_V61"))
+    typed = phrase if legacy else _TYPED[phrase][locale]
+    assert typed in subtitle
     if action == "data-delete":
         assert _COPY[locale][2] in subtitle
     else:
         assert _ACCOUNT_RETURN[locale] in subtitle
     field = dialog.locator("[data-sheet-input]")
     field.fill("DELETE")
-    dialog.locator('[data-id="save"]').click()
-    expect(dialog).to_be_hidden()
+    if legacy:
+        dialog.locator('[data-id="save"]').click()
+        expect(dialog).to_be_hidden()
+    else:
+        # The wrong words leave the sheet open and its action off, instead of closing as if done.
+        expect(dialog.locator('[data-id="save"]')).to_have_attribute("aria-disabled", "true")
+        dialog.locator('[data-id="save"]').dispatch_event("click")
+        page.wait_for_timeout(300)
+        expect(dialog).to_be_visible()
+        dialog.locator(".opt.ghost").click()
+        expect(dialog).to_be_hidden()
     assert operations == []
 
     app.api["/api/auth/me"]["recently_unlocked"] = True
     page.locator(f"#{action}").click()
-    field.fill(phrase)
+    field.fill(typed)
     page.evaluate(_RECORD)
     assert page.evaluate(_RECORDINGS) == 1
     destination = "**/signin.html" if action == "account-delete" else ORIGIN

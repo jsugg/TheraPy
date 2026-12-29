@@ -44,6 +44,7 @@
     };
     if (Number.isInteger(config.maxLength)) input.maxLength = config.maxLength;
     if (config.readOnly === true) input.readOnly = true;
+    if (typeof config.expect === "string") input.expect = config.expect;
     return enqueue({
       title: config.title,
       subtitle: config.subtitle || "",
@@ -105,7 +106,10 @@
     snapAboveCancel();
     if (crisis) showAboveCrisis();
     const field = elements.sheet.querySelector("[data-sheet-input]");
-    if (field && entry.draft !== undefined) field.value = entry.draft;
+    if (field && entry.draft !== undefined) {
+      field.value = entry.draft;
+      field.dispatchEvent(new Event("input"));
+    }
     const focusedOption = entry.focusId ? optionById(entry.focusId) : null;
     (focusableElements()[entry.focusIndex] || field || focusedOption || firstOption())?.focus();
   }
@@ -350,6 +354,19 @@
       group.appendChild(button);
     }
 
+    // A typed confirmation: its action stays off until the words match, however they are cased.
+    const expected = config.input?.expect;
+    if (expected) {
+      const field = elements.sheet.querySelector("[data-sheet-input]");
+      const save = elements.sheet.querySelector('.opt[data-id="save"]');
+      const sync = () => save.setAttribute("aria-disabled", String(
+        field.value.trim().toLocaleUpperCase() !== expected.toLocaleUpperCase(),
+      ));
+      field.addEventListener("input", sync);
+      field.placeholder = expected;
+      sync();
+    }
+
     const cancel = document.createElement("button");
     cancel.type = "button";
     cancel.className = "opt ghost";
@@ -430,7 +447,7 @@
     if (option.selected === true) button.appendChild(buildCheck());
 
     button.addEventListener("click", () => {
-      if (option.disabled !== true) settle(option.id);
+      if (option.disabled !== true && button.getAttribute("aria-disabled") !== "true") settle(option.id);
     });
     return button;
   }

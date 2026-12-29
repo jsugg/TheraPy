@@ -539,6 +539,10 @@ button.confirm:hover { border-color: var(--positive); }
 .outreach-message p { margin: 0; }
 .outreach-message .outreach-note { margin-top: .35rem; font-size: .85rem; }
 #digest-list pre { white-space: pre-wrap; font: inherit; overflow-x: auto; }
+.digest-body h4 { margin: .875rem 0 .25rem; font-size: 1rem; font-weight: 600; }
+.digest-body ul { margin: 0; padding-inline-start: 1.25rem; }
+.digest-body li { margin-block: .25rem; overflow-wrap: anywhere; }
+.digest-body p { margin: .5rem 0 0; }
 #model-detail, #crisis-resources {
   width: min(42rem, calc(100% - 2rem)); max-height: 85vh; overflow: auto;
   border: 0; border-radius: 1rem;
@@ -3587,6 +3591,7 @@ html.focus-active {
 .owner-row[data-status="accountDisabled"] .owner-status,
 .owner-row[data-status="accountErasing"] .owner-status { color: var(--warn); }
 .owner-action { flex: none; max-width: 100%; background: var(--ink-100); color: var(--text-hi); }
+.owner-action[data-armed] { border-color: var(--danger); color: var(--danger); }
 .owner-accounts button:disabled { opacity: 0.6; cursor: progress; }
 
 /* Name and birthday (ui/profile.js): the first opening and the Profile section. */
