@@ -1329,6 +1329,13 @@
       tab.addEventListener("click", () => select(tab.dataset.memoryTab));
       tab.addEventListener("keydown", onTabKeydown);
     }
+    // In the Reflections tab the notification settings are one row that opens in place.
+    const fold = document.querySelector(".notification-settings .settings-toggle");
+    fold?.addEventListener("click", () => {
+      const open = fold.getAttribute("aria-expanded") !== "true";
+      fold.setAttribute("aria-expanded", String(open));
+      fold.closest(".notification-settings").toggleAttribute("data-open", open);
+    });
     controls.className = "memory-translation";
     controls.hidden = true;
     toggle.type = "button";
@@ -1373,6 +1380,10 @@
     heading.textContent = I18n.t(heading.dataset.i18n);
     workspace.dataset.tab = value;
     workspace.dataset.view = view;
+    // The close button names what it closes.
+    const close = document.getElementById("model-close");
+    close.dataset.i18nAria = view ? "close" : "closeMemory";
+    close.setAttribute("aria-label", I18n.t(close.dataset.i18nAria));
     if (value === "memories") translateVisit();
     if (options.focus !== false) selected.focus();
     return true;

@@ -130,14 +130,15 @@
         ? row.parentElement.previousElementSibling : null;
       return label?.classList.contains("opt-group-label") ? label : null;
     };
-    const cut = [...sheet.querySelectorAll(".opt:not(.ghost)")]
-      .find((row) => row.getBoundingClientRect().bottom > edge + 0.5);
+    const rows = [...sheet.querySelectorAll(".opt:not(.ghost)")];
+    let cut = rows.find((row) => row.getBoundingClientRect().bottom > edge + 0.5);
+    const peek = 10;
+    // A heading's letters cannot peek, and a sheet that ends on a group's last row looks finished:
+    // where a group would start under Cancel, the row before it is the one that peeks.
+    if (cut && lead(cut) && cut.getBoundingClientRect().top > edge - peek) cut = rows[rows.indexOf(cut) - 1];
     // On a screen too short for even one row, keep the cut rather than hide it.
-    if (!cut || cut === sheet.querySelector(".opt:not(.ghost)")) return;
-    // A row's ground can peek; a heading's letters cannot, so a heading goes under whole.
-    const label = lead(cut);
-    const peek = label ? 0 : 10;
-    const top = (label || cut).getBoundingClientRect().top;
+    if (!cut || cut === rows[0]) return;
+    const top = cut.getBoundingClientRect().top;
     // Shortening the sheet moves its rows down against Cancel by the same amount.
     if (top < edge - peek) sheet.style.maxHeight = `${sheet.offsetHeight - (edge - peek - top)}px`;
   }

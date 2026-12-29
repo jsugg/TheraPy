@@ -161,6 +161,10 @@ def open_check_ins(app: AppHarness) -> None:
     app.page.evaluate("() => setWorkspaceVisible(true)")
     app.page.evaluate("() => window.MemorySurface.select('outreach')")
     app.page.wait_for_selector(f"{OUTREACH_PANEL}:not([hidden])")
+    # The notification settings are folded into one row here; open it, as a person would.
+    fold = app.page.locator(".notification-settings .settings-toggle")
+    if fold.count() and fold.is_visible() and fold.get_attribute("aria-expanded") != "true":
+        fold.click()
     # `state="attached"`: the model lists carry the signal but belong to another
     # tab, so on the check-ins tab they are present and hidden. The default
     # `state="visible"` waits for a visibility this panel never grants.

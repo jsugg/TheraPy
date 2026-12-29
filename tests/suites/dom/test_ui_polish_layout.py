@@ -1091,6 +1091,8 @@ def test_memory_forms_draw_app_fields_not_browser_controls(app: AppHarness) -> N
     app.api["/api/proactivity/jobs"] = {"jobs": []}
     page = _open_memory(app, 360)
     page.click("#memory-tab-outreach")
+    # The notification settings are one folded row in this tab; open it, as a person would.
+    page.click(".notification-settings .settings-toggle")
     page.wait_for_selector(".channel-settings select")
     fields = page.evaluate(
         """() => [...document.querySelectorAll(
@@ -1493,6 +1495,8 @@ def test_selects_draw_the_apps_chevron(app: AppHarness) -> None:
     app.api["/api/proactivity/jobs"] = {"jobs": []}
     page = _open_memory(app, 360)
     page.click("#memory-tab-outreach")
+    # The notification settings are one folded row in this tab; open it, as a person would.
+    page.click(".notification-settings .settings-toggle")
     page.wait_for_selector(".channel-settings select")
     look = page.evaluate(
         "() => { const s = getComputedStyle(document.querySelector('.channel-settings select'));"
@@ -2109,9 +2113,11 @@ def test_a_desktop_menu_opens_as_a_dialog_and_a_phone_menu_as_a_sheet(
         )
         assert found["corner"] > 0, found
         assert found["grab"] == "none", found
+        # The room above the title and beside it, wherever the padding is declared.
         pads = page.evaluate(
-            """() => { const s = getComputedStyle(document.querySelector('.sheet'));
-              return [parseFloat(s.paddingTop), parseFloat(s.paddingLeft)]; }"""
+            """() => { const s = document.querySelector('.sheet').getBoundingClientRect();
+              const t = document.querySelector('.sheet h3').getBoundingClientRect();
+              return [Math.round(t.top - s.top), Math.round(t.left - s.left)]; }"""
         )
         assert pads[0] >= pads[1], f"the dialog's top is tighter than its sides: {pads}"
     else:

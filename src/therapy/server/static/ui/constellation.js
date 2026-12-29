@@ -89,6 +89,14 @@
       );
     });
     svg.appendChild(orbit);
+    // A long name near an edge is moved in until all of it shows.
+    for (const label of orbit.querySelectorAll(".graph-label")) {
+      let box;
+      try { box = label.getBBox(); } catch { continue; }
+      if (!box.width) continue;
+      const shift = box.x < 6 ? 6 - box.x : Math.min(0, 714 - (box.x + box.width));
+      if (shift) label.setAttribute("x", Number(label.getAttribute("x")) + shift);
+    }
   }
 
   function renderClaims(svg, type, nodes) {

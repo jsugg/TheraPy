@@ -639,11 +639,11 @@ button.confirm:hover { border-color: var(--positive); }
   align-items: center;
   justify-content: center;
   gap: .375rem;
-  min-width: 5.25rem;
-  min-height: 2.75rem;
-  padding-inline: .875rem;
+  /* Sized by its padding, not a minimum: a number taken out of the layout must be able to reach zero. */
+  padding: .6875rem 1.25rem;
   border-radius: 999px;
   font-size: 1.0625rem;
+  line-height: 1.375rem;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
@@ -4067,6 +4067,38 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 /* A count of memories says nothing about reflections or data. */
 .workspace[data-tab]:not([data-tab="memories"]) #model-subtitle { display: none; }
 .digest-card:has(#digest-list:empty) { display: none; }
+/* In the Reflections tab the settings are one row that opens in place. */
+.workspace:not([data-view="notifications"]) .notification-settings:not([data-open]) > :not(h3) { display: none; }
+.workspace-card .notification-settings h3,
+.notification-settings h3 { margin: 0; }
+.workspace-card .settings-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+  width: 100%;
+  min-height: 2.75rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  box-shadow: none;
+  cursor: pointer;
+}
+.settings-toggle::after {
+  content: "";
+  flex: none;
+  width: 1.125rem;
+  height: 1.125rem;
+  background: var(--text-mid);
+  mask: var(--select-arrow) center / contain no-repeat;
+  transition: transform var(--dur) var(--ease);
+}
+.settings-toggle[aria-expanded="true"]::after { transform: rotate(180deg); }
+.notification-settings[data-open] h3 { margin-bottom: .5rem; }
+.channel-settings .channel-about { grid-column: 1 / -1; margin: 0; color: var(--text-mid); font-size: var(--t-meta); }
 /* Notifications on its own: the settings card without the tabs or what arrived around it. */
 .workspace[data-view="notifications"] :is(#memory-tabs, #model-subtitle, #proactivity-heading) { display: none; }
 .workspace[data-view="notifications"] [data-memory-panel="outreach"] > :not(.notification-settings) { display: none; }

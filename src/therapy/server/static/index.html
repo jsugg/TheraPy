@@ -371,13 +371,6 @@
               <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
             </button>
           </p>
-          <section class="constellation-card" aria-labelledby="graph-heading">
-            <h3 id="graph-heading" class="sr-only" data-i18n="sharedMemoryConstellation">Shared memory constellation</h3>
-            <svg id="model-graph" class="model-graph" viewBox="0 0 720 300"
-                 role="img" data-i18n-aria="sharedMemoryConstellation"></svg>
-            <p id="graph-hint" class="graph-hint" data-i18n="tapStarToFilter">Choose a type to filter</p>
-          </section>
-
           <!-- The page's highest-value action: expands in place to confirm or
                reject, instead of sending you off to re-filter the list. -->
           <div id="review-queue-wrap" class="review-queue-wrap" hidden>
@@ -385,6 +378,13 @@
                     aria-expanded="false" aria-controls="review-queue-list"></button>
             <div id="review-queue-list" class="review-queue-list" hidden></div>
           </div>
+
+          <section class="constellation-card" aria-labelledby="graph-heading">
+            <h3 id="graph-heading" class="sr-only" data-i18n="sharedMemoryConstellation">Shared memory constellation</h3>
+            <svg id="model-graph" class="model-graph" viewBox="0 0 720 300"
+                 role="group" data-i18n-aria="sharedMemoryConstellation"></svg>
+            <p id="graph-hint" class="graph-hint" data-i18n="tapStarToFilter">Choose a type to filter</p>
+          </section>
 
           <form id="graph-filters" class="filter-row" data-i18n-aria="memoryFilters">
             <select id="graph-type" class="sr-only" aria-hidden="true" tabindex="-1"><option value="">All</option></select>
@@ -421,7 +421,7 @@
             <div id="past-check-ins"></div>
           </section>
           <section class="workspace-card notification-settings" aria-labelledby="proactivity-heading">
-            <h3 id="proactivity-heading" tabindex="-1" data-i18n="proactiveReflections">Proactive reflections</h3>
+            <h3 id="proactivity-heading"><button type="button" class="settings-toggle" aria-expanded="false" data-i18n="proactiveReflections">Proactive reflections</button></h3>
             <p data-i18n="proactivityPrivacy">Each channel stays off until you turn it on. Times use your saved timezone.</p>
             <div id="push-panel" class="push-panel" data-state="off">
               <div class="push-head">

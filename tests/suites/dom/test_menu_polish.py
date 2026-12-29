@@ -145,7 +145,7 @@ def test_the_menu_groups_each_setting_where_someone_would_look_for_it(
     assert [label for label, _ in groups] == labels
     rows = [[row for row in ids if row != "seasonal-portraits"] for _, ids in groups]
     assert rows == [
-        ["reflections", "memory", "crisis", "notifications"],
+        ["crisis", "reflections", "notifications", "memory"],
         ["language", "style", "memory-search"],
         ["voice-mode", "voice", "voice-speed", "sound", "haptic"],
         ["interface", "appearance", "reading-comfort", "companion-animal"],
@@ -379,6 +379,7 @@ def test_the_notifications_row_opens_a_screen_that_is_only_notifications(app: Ap
     title = page.locator("#model-workspace .workspace-header h2")
     expect(title).to_have_text("Notifications")
     expect(title).to_be_focused()
+    expect(page.locator("#model-close")).to_have_attribute("aria-label", "Close")
     for gone in ("#memory-tabs", "#pending-insights", "#in-app-outreach", "#upcoming-check-in", "#past-check-ins",
                  "#model-subtitle"):
         expect(page.locator(gone)).to_be_hidden()
@@ -391,29 +392,31 @@ def test_the_notifications_row_opens_a_screen_that_is_only_notifications(app: Ap
 @pytest.mark.parametrize(
     ("locale", "words"),
     [
-        ("en", ["Reflections", "Check-ins, digests and what's been sent.", "Notifications",
-                "When check-ins reach you, and how often."]),
-        ("es", ["Reflexiones", "Mensajes, resúmenes y lo que se ha enviado.", "Notificaciones",
-                "Cuándo te llegan los mensajes y con qué frecuencia."]),
-        ("pt", ["Reflexões", "Mensagens, resumos e o que foi enviado.", "Notificações",
-                "Quando as mensagens chegam e com que frequência."]),
+        ("en", ["Reflections", "Reflections to answer, digests and past check-ins.", "Notifications",
+                "Push is off, so check-ins wait until you open the app."]),
+        ("es", ["Reflexiones", "Reflexiones por responder, resúmenes y mensajes anteriores.", "Notificaciones",
+                "Las notificaciones están desactivadas, así que los mensajes esperan a que abras la app."]),
+        ("pt", ["Reflexões", "Reflexões para responder, resumos e mensagens anteriores.", "Notificações",
+                "As notificações estão desligadas, então as mensagens esperam você abrir o app."]),
     ],
 )
-def test_reflections_has_its_own_row_and_crisis_help_stays_in_sight_on_a_small_phone(
+def test_reflections_has_its_own_row_and_crisis_help_leads_the_menu(
     app: AppHarness, locale: str, words: list[str]
 ) -> None:
     page = app.page
     page.set_viewport_size({"width": 320, "height": 568})
+    page.add_init_script(
+        "Object.defineProperty(Notification, 'permission', { configurable: true, get: () => 'default' });"
+    )
     stub_check_ins(app)
+    app.reopen()
     page.evaluate("locale => I18n.setLocale(locale)", locale)
     page.locator("#more").click()
-    rows = {row: page.locator(f"{SHEET} button[data-id='{row}']") for row in ("reflections", "notifications", "crisis")}
+    rows = {row: page.locator(f"{SHEET} button[data-id='{row}']") for row in ("reflections", "notifications")}
 
     assert [rows["reflections"].locator(".ot").inner_text(), rows["reflections"].locator(".od").inner_text(),
             rows["notifications"].locator(".ot").inner_text(), rows["notifications"].locator(".od").inner_text()] == words
-    crisis = rows["crisis"].bounding_box()
-    close = page.locator(f"{SHEET} .opt.ghost").bounding_box()
-    assert crisis and close and crisis["y"] + crisis["height"] <= close["y"] + 0.5, "Crisis resources needs a scroll"
+    assert page.locator(f"{SHEET} .opt").first.get_attribute("data-id") == "crisis"
 
     rows["reflections"].click()
     expect(page.locator("#model-workspace .workspace-header h2")).to_have_text(words[0])
@@ -982,3 +985,113 @@ def test_the_digest_reads_as_headings_and_lists_not_typed_bullets(app: AppHarnes
     )
     assert len(lines) == 1, f"wrapped lines start at different edges: {lines}"
     assert app.page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
+
+
+@pytest.mark.parametrize(("locale", "size"), [("en", (320, 568)), ("pt", (320, 568)), ("es", (390, 844)), ("en", (390, 844))])
+def test_a_menu_that_scrolls_shows_the_start_of_what_is_below(
+    app: AppHarness, locale: str, size: tuple[int, int]
+) -> None:
+    """Ending exactly on a group's last row made the menu look finished with most of it unseen."""
+    page = app.page
+    page.set_viewport_size({"width": size[0], "height": size[1]})
+    stub_check_ins(app)
+    page.evaluate("locale => I18n.setLocale(locale)", locale)
+    page.locator("#more").click()
+    expect(page.locator(f"{SHEET} button[data-id='memory']")).to_be_visible()
+    page.wait_for_timeout(500)
+
+    cut = page.evaluate(
+        """() => {
+          const sheet = document.querySelector('.sheet.show');
+          const edge = sheet.querySelector('.opt.ghost').getBoundingClientRect().top;
+          const rows = [...sheet.querySelectorAll('.opt:not(.ghost)')].map((row) => row.getBoundingClientRect());
+          const labels = [...sheet.querySelectorAll('.opt-group-label')].map((label) => label.getBoundingClientRect());
+          return { scrolls: sheet.scrollHeight > sheet.clientHeight + 1,
+            peeks: rows.filter((rect) => rect.top < edge - 6 && rect.bottom > edge + 6).length,
+            sliced: labels.filter((rect) => rect.top < edge - 0.5 && rect.bottom > edge + 0.5).length };
+        }"""
+    )
+    assert cut["scrolls"], f"the fixture no longer scrolls: {cut}"
+    assert cut["peeks"] == 1, f"nothing shows above Close to say the menu goes on: {cut}"
+    assert cut["sliced"] == 0, f"a group heading is cut through its letters: {cut}"
+
+
+def test_the_reflections_tab_folds_the_notification_settings_away(app: AppHarness) -> None:
+    """The settings have their own screen; here they are one row that opens in place."""
+    _speak(app, "en", 390)
+    stub_check_ins(app)
+    page = app.page
+    page.evaluate("() => { setWorkspaceVisible(true); MemorySurface.select('outreach'); }")
+    toggle = page.locator(".notification-settings .settings-toggle")
+    expect(toggle).to_have_text("Notifications and schedule")
+    expect(toggle).to_have_attribute("aria-expanded", "false")
+    expect(page.locator("#push-panel")).to_be_hidden()
+    expect(page.locator("#proactivity-channels")).to_be_hidden()
+    box = toggle.bounding_box()
+    assert box and box["height"] >= 44, box
+
+    toggle.click()
+    expect(toggle).to_have_attribute("aria-expanded", "true")
+    expect(page.locator("#push-panel")).to_be_visible()
+    expect(page.locator("#proactivity-channels form").first).to_be_visible()
+    toggle.click()
+    expect(page.locator("#push-panel")).to_be_hidden()
+
+    # The Notifications screen shows them whole, whatever the tab was left as.
+    page.evaluate("() => setWorkspaceVisible(false)")
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='notifications']").click()
+    expect(page.locator("#push-panel")).to_be_visible()
+    expect(page.locator(".notification-settings .settings-toggle")).to_be_hidden()
+
+
+def test_things_to_confirm_come_before_the_map_of_memories(app: AppHarness) -> None:
+    _speak(app, "en", 390)
+    stub_check_ins(app)
+    app.api["/api/graph"] = {
+        **app.api["/api/graph"],
+        "nodes": [
+            {"id": index, "type": kind, "statement": f"Memory {index}", "status": "proposed" if index < 2 else "observation",
+             "confidence": 0.8, "last_seen": "2026-12-20T10:00:00+00:00", "evidence": []}
+            for index, kind in enumerate(
+                ["thought_record", "identity_fact", "preference", "strategy", "goal", "person", "value", "pattern",
+                 "strength", "boundary", "thread", "routine"]
+            )
+        ],
+    }
+    page = app.page
+    page.evaluate("() => { setWorkspaceVisible(true); MemorySurface.select('memories'); }")
+    queue = page.locator("#review-queue")
+    expect(queue).to_be_visible()
+
+    tops = page.evaluate(
+        "() => ['review-queue', 'model-graph'].map((id) => document.getElementById(id).getBoundingClientRect().top)"
+    )
+    assert tops[0] < tops[1], f"the map comes before what needs an answer: {tops}"
+    # Every type's name stays inside the map, and the types are buttons a screen reader can reach.
+    outside = page.evaluate(
+        """() => { const box = document.getElementById('model-graph').getBoundingClientRect();
+          return [...document.querySelectorAll('#model-graph .graph-label')].filter((label) => {
+            const rect = label.getBoundingClientRect();
+            return rect.left < box.left - 0.5 || rect.right > box.right + 0.5; }).map((label) => label.textContent); }"""
+    )
+    assert outside == [], f"type names run off the map: {outside}"
+    assert page.locator("#model-graph").get_attribute("role") == "group"
+    expect(page.locator("#model-graph").get_by_role("button", name="thought record, 1")).to_be_visible()
+
+
+def test_each_channel_says_what_it_sends(app: AppHarness) -> None:
+    from tests.suites.dom.test_check_ins import _channel
+
+    _speak(app, "en", 390)
+    stub_check_ins(app, channels=[
+        _channel(channel=name, enabled=True, frequency="daily") for name in ("check_in", "greeting", "digest")
+    ])
+    open_check_ins(app)
+
+    expect(app.page.locator("#proactivity-channels .channel-about")).to_have_text([
+        "Asks how you are, about a topic if you set one.",
+        "Offers one thing it noticed, for your opinion.",
+        "A written summary of what came up.",
+    ])
+    expect(app.page.locator(".notification-settings")).not_to_contain_text("saved timezone")

@@ -9742,17 +9742,20 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
   const settings = new Map(window.ConversationSettings.rows("").map((row) => [row.id, row]));
   const setting = (id, group) => (settings.has(id) ? [{ ...settings.get(id), group }] : []);
   const options = [
-    { id: "reflections", label: I18n.t("reachingOut"), description: I18n.t("reflectionsDesc"), group: "" },
-    { id: "memory", label: I18n.t("memory"), description: I18n.t("memoryDesc"), group: "" },
     { id: "crisis", label: I18n.t("crisisResources"), description: I18n.t("crisisResourcesDesc"), group: "" },
+    { id: "reflections", label: I18n.t("reachingOut"), description: I18n.t("reflectionsDesc"), group: "" },
     {
       id: "notifications",
       label: I18n.t("notifications"),
       value: I18n.t(PUSH_STATE_KEYS[push]),
       badge: { on: "positive", blocked: "warn", "home-screen": "accent" }[push] || "muted",
-      description: I18n.t("notificationsDesc"),
+      // The badge is push on this device: the line under it says what that means for check-ins.
+      description: I18n.t({
+        on: "pushOnConsequence", off: "pushOffConsequence", blocked: "notificationsBlockedDesc",
+      }[push] || "notificationsDesc"),
       group: "",
     },
+    { id: "memory", label: I18n.t("memory"), description: I18n.t("memoryDesc"), group: "" },
     {
       id: "language",
       label: I18n.t("replyLanguage"),
@@ -11318,7 +11321,8 @@ function openPushSettings() {
   void workspaceLoading.finally(() => {
     const focused = document.activeElement;
     if (workspace.hidden || workspace.dataset.view !== "notifications") return;
-    if (focused === document.body || workspace.contains(focused)) land();
+    // Only if the person has not moved on from where they were put.
+    if (focused === document.body || focused === title || focused === $("push-subscribe")) land();
   });
 }
 
@@ -11447,6 +11451,9 @@ function renderProactivity(channels) {
     title.append(textElement("h4", channelLabel(channel.channel)), state);
     head.append(title, status);
     form.appendChild(head);
+    // What the channel sends, for the three a person schedules here.
+    const about = { check_in: "channelAbout_check_in", greeting: "channelAbout_greeting", digest: "channelAbout_digest" }[channel.channel];
+    if (about) form.appendChild(textElement("p", I18n.t(about), "channel-about"));
     const cadence = cadenceControl(channel);
     const timezone = timezoneSelect(channel.timezone);
     const quietStart = document.createElement("input"); quietStart.type = "time"; quietStart.value = channel.quiet_start;
