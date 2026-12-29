@@ -12,9 +12,30 @@ if TYPE_CHECKING:
 
 MAX_CACHE_BREAKPOINTS: Final = 4
 _CACHEABLE_RETENTION: Final = frozenset({"standard", "zero_retention_cache_approved"})
-_MID_CONVERSATION_SYSTEM_RE: Final = re.compile(
-    r"(?:^|/)claude-(?:opus|sonnet|haiku)-([5-9]|\d{2,})(?:[.-]|$)"
+# Official Messages API mid-conversation `role: "system"` support:
+# https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages
+# Supported: Opus 4.8+, Opus 5+, Sonnet 5.5+, Haiku 5.5+, Fable 5+, Mythos 5+
+# (explicitly excludes Sonnet 5 / 5.0, Haiku 5 / 5.0, and Opus <= 4.7).
+_CLAUDE_FAMILY_VERSION_RE: Final = re.compile(
+    r"(?:^|[/.])claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:[.-](\d{1,2})(?=$|[-.@:]))?(?=$|[-.@:])"
 )
+_MID_CONVERSATION_SYSTEM_MIN_VERSION: Final[dict[str, tuple[int, int]]] = {
+    "opus": (4, 8),
+    "sonnet": (5, 5),
+    "haiku": (5, 5),
+    "fable": (5, 0),
+    "mythos": (5, 0),
+}
+
+
+def _model_supports_mid_conversation_system(model: str) -> bool:
+    match = _CLAUDE_FAMILY_VERSION_RE.search(model.strip().lower())
+    if match is None:
+        return False
+    family = match.group(1)
+    major = int(match.group(2))
+    minor = int(match.group(3)) if match.group(3) is not None else 0
+    return (major, minor) >= _MID_CONVERSATION_SYSTEM_MIN_VERSION[family]
 
 
 def anthropic_prompt_cache_allowed(route: LLMRoute | None) -> bool:
@@ -40,15 +61,19 @@ def anthropic_prompt_cache_allowed(route: LLMRoute | None) -> bool:
 def _supports_mid_conversation_system(
     payload: Mapping[str, object], route: LLMRoute | None,
 ) -> bool:
-    """Mid-conversation `role: 'system'` is supported on Claude 5+ (not Claude 4.x)."""
+    """Whether the target Claude model supports mid-conversation `role: 'system'`."""
+    from therapy.dialogue.dispatch import active_admitted_provider
+
+    identity = active_admitted_provider.get()
     candidates = (
         payload.get("model"),
         route.model_revision if route is not None else None,
         route.model if route is not None else None,
+        identity.resolved_model_revision if identity is not None else None,
     )
     for candidate in candidates:
         if isinstance(candidate, str) and candidate.strip():
-            return _MID_CONVERSATION_SYSTEM_RE.search(candidate.strip().lower()) is not None
+            return _model_supports_mid_conversation_system(candidate)
     return False
 
 
@@ -110,24 +135,62 @@ def anthropic_request_with_cache(
     blocks = _system_blocks(system)
     required: list[dict[str, object]] = []
     if allowed and blocks and blocks[0]["text"]:
+        from therapy.knowledge.context import (
+            RECENT_MARKER,
+            has_recent_clock_line,
+            split_recent_conversations_block,
+        )
+        from therapy.perception.ser_adapter import align_context_lines_for_trailing_note
+
         stable = blocks[0]
         required.append(stable)
         dynamic = "\n\n".join(str(block["text"]) for block in blocks[1:])
         request["system"] = [stable]
-        can_use_trailing_system = not dynamic.strip() or _supports_mid_conversation_system(
+        history_cache = os.getenv("THERAPY_ANTHROPIC_HISTORY_CACHE") == "1"
+        ends_with_user = bool(messages) and _ends_with_user_turn(messages[-1])
+        stable_recent, volatile_dynamic = (
+            split_recent_conversations_block(dynamic) if history_cache and dynamic.strip() else (None, dynamic)
+        )
+        can_use_trailing_system = not volatile_dynamic.strip() or _supports_mid_conversation_system(
             request, route,
         )
         rolling = (
             _history_tail(messages[-2])
-            if os.getenv("THERAPY_ANTHROPIC_HISTORY_CACHE") == "1"
+            if history_cache
             and can_use_trailing_system
-            and len(messages) >= 2 and _ends_with_user_turn(messages[-1])
+            and len(messages) >= 2 and ends_with_user
             else None
         )
-        if rolling is not None:
+        # Preserve an already-cached `RECENT_MARKER` block in `system[1]` across tool follow-ups
+        # (where `_ends_with_user_turn` is False) and repeated calls.
+        already_cached_recent = (
+            history_cache
+            and len(blocks) == 2
+            and str(blocks[1]["text"]).startswith(RECENT_MARKER)
+            and blocks[1].get("cache_control") is not None
+            and not has_recent_clock_line(str(blocks[1]["text"]))
+        )
+        if history_cache and stable_recent is not None and can_use_trailing_system and ends_with_user:
+            recent_block: dict[str, object] = {"type": "text", "text": stable_recent}
+            request["system"] = [stable, recent_block]
+            required.append(recent_block)
+            if rolling is not None:
+                required.append(rolling)
+            if volatile_dynamic.strip():
+                messages.append({
+                    "role": "system",
+                    "content": align_context_lines_for_trailing_note(volatile_dynamic),
+                })
+        elif rolling is not None:
             required.append(rolling)
             if dynamic.strip():
-                messages.append({"role": "system", "content": dynamic})
+                messages.append({
+                    "role": "system",
+                    "content": align_context_lines_for_trailing_note(dynamic),
+                })
+        elif already_cached_recent:
+            request["system"] = [stable, blocks[1]]
+            required.append(blocks[1])
         elif dynamic.strip():
             request["system"] = [stable, {"type": "text", "text": dynamic}]
     elif blocks is not None:
@@ -161,17 +224,23 @@ def _ends_with_user_turn(message: Mapping[str, object]) -> bool:
 
 def _history_tail(message: dict[str, object]) -> dict[str, object] | None:
     content = message.get("content")
-    if isinstance(content, str) and content:
+    if isinstance(content, str):
+        if not content.strip():
+            return None
         blocks: list[object] = [{"type": "text", "text": content}]
     elif isinstance(content, list) and content:
         blocks = cast("list[object]", content)
     else:
         return None
-    tail = blocks[-1]
-    if not isinstance(tail, dict):
-        return None
-    block = cast("dict[str, object]", tail)
-    if block.get("type") in {"thinking", "redacted_thinking"}:
-        return None
-    message["content"] = blocks
-    return block
+    for candidate in reversed(blocks):
+        if not isinstance(candidate, dict):
+            continue
+        block = cast("dict[str, object]", candidate)
+        block_type = block.get("type")
+        if block_type in {"thinking", "redacted_thinking"}:
+            continue
+        if block_type == "text" and not str(block.get("text") or "").strip():
+            continue
+        message["content"] = blocks
+        return block
+    return None
