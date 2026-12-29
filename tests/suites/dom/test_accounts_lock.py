@@ -831,3 +831,86 @@ def test_second_tab_releases_deferred_offer_when_marked_shared_or_foregrounded(
             tab3.close()
     finally:
         other.close()
+
+
+def test_foreground_refresh_neither_double_counts_turn_one_nor_erases_turn_two_or_fails_on_503(
+    static_page: Page,
+) -> None:
+    """Sol R2 regressions:
+    1. Turn 1 counted by /api/auth/me on foreground refresh BEFORE the local Turn.complete()
+       arrives must NOT double-count Turn 1 as Turn 2.
+    2. An older /api/auth/me response (completed_turns=1) arriving AFTER Turn 2 while the
+       offer waits behind a modal must NOT erase Turn 2 when the modal closes.
+    3. Completing Turn 2 while hidden and returning with /api/auth/me returning 503 must
+       still release the due lock offer from the local count."""
+    page = static_page
+    html = (
+        _GATE
+        + '<dialog id="other-modal"><button id="close-other" type="button">Close</button></dialog>'
+        + '<script src="/capture-v62/turn.js"></script>'
+    )
+
+    # Case 1: Initial load at 0 turns. User sends Turn 1, goes hidden, server persists Turn 1
+    # (completed_turns=1), user returns (foreground refresh sees 1), THEN Turn.complete() arrives
+    # for Turn 1 -> total must stay 1 (still deferred), NOT 2!
+    server = FakeServer(personal_device=True, completed_turns=0)
+    _open(page, server, html)
+    expect(page.locator("#therapy-lock-offer")).to_have_count(0)
+    page.evaluate("() => window.__setHidden(true)")
+    server.completed_turns = 1
+    page.evaluate("() => window.__setHidden(false)")
+    page.wait_for_timeout(120)
+    page.evaluate("() => { Turn.send(); Turn.complete(); }")
+    page.wait_for_timeout(120)
+    expect(page.locator("#therapy-lock-offer")).to_have_count(0)
+
+    # Case 2: Open modal, start a delayed foreground refresh (returning stale completed_turns=1),
+    # complete Turn 2 locally while modal is open, let stale refresh resolve, then close modal ->
+    # offer MUST still appear!
+    held_me: list[Route] = []
+
+    def _intercept_me(route: Route) -> None:
+        if route.request.url.split("localhost", 1)[1].split("?", 1)[0] == "/api/auth/me":
+            held_me.append(route)
+            return
+        server.handle(route)
+
+    page.unroute("**/api/auth/**")
+    page.route("**/api/auth/**", _intercept_me)
+    page.evaluate("""() => {
+      const dlg = document.getElementById('other-modal');
+      document.getElementById('close-other').addEventListener('click', () => dlg.close());
+      dlg.showModal();
+    }""")
+    page.evaluate("() => window.__setHidden(true)")
+    page.evaluate("() => window.__setHidden(false)")
+    _until(page, lambda: len(held_me) >= 1)
+    # Turn 2 completes locally while modal is open and stale refresh is in flight.
+    page.evaluate("() => { Turn.send(); Turn.complete(); }")
+    held_me.pop(0).fulfill(
+        status=200,
+        content_type="application/json",
+        body=json.dumps({**server.me(), "completed_turns": 1}),
+    )
+    page.wait_for_timeout(100)
+    expect(page.locator("#therapy-lock-offer")).to_have_count(0)
+    page.locator("#close-other").click()
+    expect(page.locator("#therapy-lock-offer")).to_be_visible()
+    page.locator("#therapy-lock-offer-later").click()
+    expect(page.locator("#therapy-lock-offer")).to_have_count(0)
+
+    # Case 3: Fresh page (0 turns), hidden during Turn 1 & Turn 2, /api/auth/me returns 503 on
+    # foreground return -> due offer must STILL open from the local turn count.
+    page2 = static_page.context.new_page()
+    try:
+        page2.add_init_script("localStorage.clear();")
+        server3 = FakeServer(personal_device=True, completed_turns=0)
+        _open(page2, server3, html)
+        expect(page2.locator("#therapy-lock-offer")).to_have_count(0)
+        page2.evaluate("() => window.__setHidden(true)")
+        page2.evaluate("() => { Turn.send(); Turn.complete(); Turn.send(); Turn.complete(); }")
+        server3.unreachable = True
+        page2.evaluate("() => window.__setHidden(false)")
+        expect(page2.locator("#therapy-lock-offer")).to_be_visible()
+    finally:
+        page2.close()

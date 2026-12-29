@@ -258,6 +258,8 @@
   const OFFER_LATER_MS = 30 * 24 * 3600 * 1000;
   const PERSONAL_OFFER_AFTER_TURNS = 2;
   let deferredPersonalOffer = false;
+  let baseServerTurns = null;
+  let maxServerTurns = 0;
   let completedTurns = 0;
   const HEARTBEAT_MS = 60 * 1000;
   const USE_REPORT_MS = 30 * 1000;
@@ -1277,11 +1279,22 @@
     attempt();
   }
 
+  function noteServerTurns(account = state) {
+    if (!account || !Number.isFinite(account.completed_turns)) return;
+    if (baseServerTurns === null) baseServerTurns = account.completed_turns;
+    if (account.completed_turns > maxServerTurns) maxServerTurns = account.completed_turns;
+  }
+
+  function effectiveCompletedTurns(account = state) {
+    const reported = account && Number.isFinite(account.completed_turns) ? account.completed_turns : 0;
+    const base = baseServerTurns ?? reported;
+    return Math.max(maxServerTurns, reported, base + completedTurns);
+  }
+
   function shouldDeferFirstOffer(account = state) {
     if (!account || hasLock(account)) return false;
     if (account.personal_device !== true) return false;
-    const serverTurns = Number.isFinite(account.completed_turns) ? account.completed_turns : 0;
-    return serverTurns + completedTurns < PERSONAL_OFFER_AFTER_TURNS;
+    return effectiveCompletedTurns(account) < PERSONAL_OFFER_AFTER_TURNS;
   }
 
   async function showOffer() {
@@ -1355,6 +1368,7 @@
     if (typeof body.owner_generation === "string") gate.ownerGeneration = body.owner_generation;
     if (typeof body.account_id === "string" && body.account_id && !confirmAccount(body.account_id)) return;
     state = body;
+    noteServerTurns(body);
     const deleteAccount = document.getElementById("account-delete");
     if (deleteAccount) {
       deleteAccount.hidden = !(state.mode === "required" && state.signed_in && state.owner === false);
@@ -1482,7 +1496,8 @@
       return;
     }
     if (visible && deferredPersonalOffer && !hasLock() && state && !state.locked) {
-      void refresh();
+      maybeReleaseDeferredOffer();
+      if (deferredPersonalOffer) void refresh();
     } else if (visible) {
       maybeReleaseDeferredOffer();
     }
@@ -1493,10 +1508,12 @@
   async function refresh() {
     const epoch = lockEpoch;
     const response = await api("GET", "/api/auth/me", undefined, { timeouts: [HEARTBEAT_TIMEOUT_MS] }).catch(() => null);
-    if (!response?.ok) return;
+    if (!response?.ok) {
+      maybeReleaseDeferredOffer();
+      return;
+    }
     const body = await response.json();
     if (state && epoch === lockEpoch) {
-      if (Number.isFinite(body.completed_turns)) completedTurns = 0;
       await apply(body);
       maybeReleaseDeferredOffer();
     }
@@ -1635,6 +1652,8 @@
     state = null;
     deferredPersonalOffer = false;
     offerWaitingForModal = false;
+    baseServerTurns = null;
+    maxServerTurns = 0;
     completedTurns = 0;
     try { localStorage.removeItem(OFFER_LATER_KEY); } catch (_) { /* no storage */ }
     document.dispatchEvent(new CustomEvent("therapy:signed-out", { detail: { accountId } }));
