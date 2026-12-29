@@ -2,7 +2,7 @@ name: CI
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, converted_to_draft, ready_for_review]
   push:
     branches: [main]
 
@@ -57,6 +57,12 @@ jobs:
 
       - name: Ruff
         run: uv run --locked ruff check .
+
+      - name: Check route policies and client failure messages
+        run: >-
+          uv run --locked python -m pytest -q -p no:cacheprovider
+          tests/suites/integration/test_route_policy.py::test_manifest_matches_every_fastapi_operation
+          tests/suites/meta/test_client_failure_registry.py
 
       - name: Strict Pyright
         run: uv run --locked pyright --warnings
@@ -390,7 +396,7 @@ jobs:
           retention-days: 7
 
   quality:
-    name: Lint, types, and tests
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'Draft checks (no test shards)' || 'Lint, types, and tests' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     needs: [static, test, dom]

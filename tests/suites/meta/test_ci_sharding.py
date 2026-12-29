@@ -1494,6 +1494,19 @@ def test_a_browser_shard_reports_its_whole_manifest_and_keeps_other_timings(tmp_
         aggregate()
 
 
+def test_early_contracts_run_before_the_shard_plans() -> None:
+    steps = _ci_steps("static")
+    check = _named_step("static", "Check route policies and client failure messages")
+    assert "if" not in check
+    assert not check.get("continue-on-error")
+    assert str(check["run"]).split() == [
+        "uv", "run", "--locked", "python", "-m", "pytest", "-q", "-p", "no:cacheprovider",
+        "tests/suites/integration/test_route_policy.py::test_manifest_matches_every_fastapi_operation",
+        "tests/suites/meta/test_client_failure_registry.py",
+    ]
+    assert steps.index(check) < next(i for i, step in enumerate(steps) if step.get("id") == "changes")
+
+
 def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() -> None:
     jobs = cast(dict[str, dict[str, object]], _ci_workflow()["jobs"])
     assert {"static", "test", "dom", "quality"} <= set(jobs)
@@ -1592,7 +1605,10 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
     assert cast(dict[str, object], upload_step["with"])["include-hidden-files"] is True
 
     quality_job = jobs["quality"]
-    assert quality_job["name"] == "Lint, types, and tests"
+    assert quality_job["name"] == (
+        "${{ github.event_name == 'pull_request' && github.event.pull_request.draft "
+        "&& 'Draft checks (no test shards)' || 'Lint, types, and tests' }}"
+    )
     assert set(cast(list[str], quality_job["needs"])) == {"static", "test", "dom"}
     # Never let a failed upstream job skip the required combined check.
     assert quality_job.get("if") == "always()"
@@ -1700,7 +1716,7 @@ def test_draft_pull_requests_skip_test_shards_until_marked_ready(tmp_path: Path)
     workflow = cast(dict[object, object], yaml.safe_load(workflow_text))
     # PyYAML reads the bare `on` key as the boolean True.
     triggers = cast(dict[str, dict[str, object]], workflow[True])
-    assert {"opened", "synchronize", "reopened", "ready_for_review"} <= set(
+    assert {"opened", "synchronize", "reopened", "converted_to_draft", "ready_for_review"} <= set(
         cast(list[str], triggers["pull_request"]["types"]),
     )
     assert triggers["push"] == {"branches": ["main"]}
