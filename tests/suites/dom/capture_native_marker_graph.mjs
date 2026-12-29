@@ -15,7 +15,7 @@ class Track extends EventTarget {
   stop() { this.stops=(this.stops??0)+1; this.readyState='ended'; }
   getSettings() { return {latency:.01}; }
 }
-async function fixture(t) {
+async function fixture(t, {deferOpening = false} = {}) {
   const saved={document:globalThis.document,window:globalThis.window,AudioWorkletNode:globalThis.AudioWorkletNode,
     MediaStream:globalThis.MediaStream,MediaStreamAudioDestinationNode:globalThis.MediaStreamAudioDestinationNode};
   globalThis.document=new EventTarget(); globalThis.window=new EventTarget();
@@ -38,11 +38,12 @@ async function fixture(t) {
     route:()=>({owner:'owner',session:'session'}),admit:()=>true,publish:()=>true,onEffect:()=>{},
     timers:{start:()=>0,clear:()=>{}}});
   await graph.renderReady;
-  graph.attach(new MediaStream([new Track()]));
+  graph.attach(new MediaStream([new Track()]), deferOpening
+    ? {microphoneDeliveredUs:(performance.timeOrigin+elapsed)*1000} : {});
   const attached=worker.messages.find(e=>e.type==='attach');
   const emitBlock=first => graph.renderNode.port.emit({type:'render-frame',epoch:attached.frameEpoch,
     sourceEpoch:attached.sourceEpoch,firstFrame:first,rawFirstFrame:first,endFrame:first+128,length:128,present:true});
-  emitBlock(16000);
+  if (!deferOpening) emitBlock(16000);
   elapsed=100;
   const now=()=>(performance.timeOrigin+elapsed)*1000;
   const arm=()=>graph.input({type:'arm',id:'A',mode:'hold',pressUs:now(),deliveredUs:now()});
@@ -85,3 +86,29 @@ test('native end retains its drain until the turn proof or backstop', async t =>
     assert.equal(f.context.inputs[0].track.stops,1,'the microphone is stopped exactly once');
   } finally { f.done(); }
 });
+
+for (const retire of ['close', 'release-source']) {
+  test(`a queued native opening still pairs with its delivery mark after ${retire}`, async t => {
+    const f = await fixture(t, {deferOpening:true});
+    try {
+      const port = f.graph.renderNode.port;
+      f.graph.freezeInput(f.now());
+      const marks = port.messages.filter(message => message.frameMark).map(message => message.frameMark);
+      assert.equal(marks.length, 2);
+      if (retire === 'close') f.graph.close();
+      else f.worker.emit({type:'effect', effect:{type:'release-source', source:f.attached.source}});
+      assert.equal(f.context.inputs[0].track.readyState, 'ended');
+      // The worklet posted its block and receipt in order before retirement reached its port.
+      f.emitBlock(2304);
+      for (const mark of marks) port.emit({type:'frame-mark', ...mark, frame:2304});
+      const mappings = performance.getEntriesByName('capture.frame_mapping')
+        .map(entry => entry.detail).filter(row => row.epoch === f.attached.frameEpoch);
+      assert.deepEqual(mappings.map(row => row.type), ['microphone-delivery', 'interrupt']);
+      for (const mapping of mappings) {
+        assert.equal(mapping.mappingValid, true, JSON.stringify(mapping));
+        assert.deepEqual([mapping.frameLow, mapping.frameHigh], [2304, 2304]);
+      }
+      assert.equal(f.worker.messages.some(message => message.type === 'native-block'), false);
+    } finally { f.done(); }
+  });
+}

@@ -16,6 +16,7 @@ import pytest
 from playwright.sync_api import Route
 
 from tests.suites.dom.harness import AppHarness
+from tests.suites.dom.ramp_microphone import wire_turns
 from tests.suites.dom.test_voice_turn_terminal_disposition import (
     _capture_turn,  # pyright: ignore[reportPrivateUsage]
 )
@@ -138,6 +139,8 @@ def test_a_server_that_never_finishes_starting_is_told_all_the_same(app: AppHarn
     assert app.banner_visible
 
 
+@pytest.mark.realtime_audio
+@pytest.mark.usefixtures("speaking_microphone")
 @pytest.mark.parametrize("words_first", [True, False], ids=["words-first", "together"])
 def test_a_reply_that_lands_while_i_have_no_place_is_shown(app: AppHarness, words_first: bool) -> None:
     """No channel brings it, so the page has to ask. The server recognises my message, and only
@@ -146,6 +149,7 @@ def test_a_reply_that_lands_while_i_have_no_place_is_shown(app: AppHarness, word
     Mutation: stop asking once the words are here -> RED, a message that is never answered.
     """
     turn_id = _capture_turn(app, session_id="session-durable")
+    assert any(wire_turns(app)[turn_id]), "the posted voice message was silent"
     app.page.evaluate("""(turn) => {
         window.__reads = 0;
         window.__server = {words: false, reply: false};
@@ -187,6 +191,8 @@ def test_a_reply_that_lands_while_i_have_no_place_is_shown(app: AppHarness, word
     assert app.page.evaluate("() => window.__reads") == asked, "still asking after the answer"
 
 
+@pytest.mark.realtime_audio
+@pytest.mark.usefixtures("speaking_microphone")
 @pytest.mark.parametrize("older", ["voice", "text"])
 @pytest.mark.parametrize("server", ["lists-it", "does-not-list-it-yet", "has-its-words"])
 def test_my_waiting_message_stays_below_the_older_ones_when_i_come_back_to_it(
@@ -200,6 +206,7 @@ def test_my_waiting_message_stays_below_the_older_ones_when_i_come_back_to_it(
     without a place for a later one -> RED with older typed messages.
     """
     turn_id = _capture_turn(app, session_id="session-durable")
+    assert any(wire_turns(app)[turn_id]), "the posted voice message was silent"
     app.page.evaluate("""([turn, server, older]) => {
         const row = {session_id: "session-durable", modality: "voice", language: "en"};
         const intake = {session_id: "session-durable", revision: 1};
