@@ -39,3 +39,18 @@ def test_compose_publishes_isolated_test_servers_on_ipv4_loopback() -> None:
 
     assert "127.0.0.1:8100-8120:8100-8120" in ports
     assert "8100-8120:8100-8120" not in ports
+
+
+def test_startup_uses_built_environment() -> None:
+    import shlex
+    import sys
+    import tomllib
+
+    from scripts.watchdog import DEFAULT_CMD
+
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    assert 'CMD ["/app/.venv/bin/python", "scripts/watchdog.py"]' in dockerfile
+    assert shlex.split(DEFAULT_CMD) == [sys.executable, "-m", "therapy.server"]
+    assert dockerfile.index("RUN /app/.venv/bin/playwright install --with-deps chrome") < dockerfile.index("COPY . .")
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    assert "regex>=2026.6.28" in project["project"]["dependencies"]

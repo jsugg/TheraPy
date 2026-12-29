@@ -15,10 +15,12 @@ their own, and are watched and dumped the same way.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -45,13 +47,13 @@ from therapy.voice.workers.settings import voice_worker_count
 
 # `-m therapy.server` bootstraps JSON logging + the owned OTel provider
 # BEFORE the FastAPI app imports.
-DEFAULT_CMD = "uv run --no-dev python -m therapy.server"
+DEFAULT_CMD = shlex.join([sys.executable, "-m", "therapy.server"])
 DEFAULT_URL = "http://127.0.0.1:8000/health"
 DEFAULT_INTERVAL = 15.0
 DEFAULT_TIMEOUT = 10.0
 DEFAULT_FAILURES = 3
 DEFAULT_GRACE = 120.0
-STOP_TIMEOUT = 10.0
+STOP_TIMEOUT = 15.0  # Leave five seconds of the Compose stop grace for the watchdog.
 LOOP_SLEEP = 0.05
 
 _SignalHandler = (
@@ -157,6 +159,16 @@ def _exit_code(returncode: int | None) -> int:
 def probe(url: str, timeout: float) -> bool:
     """Return True iff one HTTP GET receives status 200."""
     try:
+        uds = os.environ.get("WATCHDOG_UDS", "").strip() or os.environ.get("THERAPY_UDS", "").strip()
+        if uds:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(timeout)
+                sock.connect(uds)
+                connection = http.client.HTTPConnection("localhost", timeout=timeout)
+                connection.sock = sock
+                connection.request("GET", "/health")
+                with connection.getresponse() as response:
+                    return response.status == 200
         with urllib.request.urlopen(url, timeout=timeout) as response:
             return response.status == 200
     except Exception:

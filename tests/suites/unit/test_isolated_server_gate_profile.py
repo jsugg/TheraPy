@@ -442,7 +442,7 @@ def test_supervised_launch_uses_the_shipped_command_without_a_bare_image_check(
         isolated_server._serve_isolated(_server_data(tmp_path), supervised=True)
     ) as server:
         next(server)
-    assert spawn.argv[-5:] == ["uv", "run", "--frozen", "python", "scripts/watchdog.py"]
+    assert spawn.argv[-2:] == ["/app/.venv/bin/python", "scripts/watchdog.py"]
     assert spawn.calls == ["spawn"]
 
 

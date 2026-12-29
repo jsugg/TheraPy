@@ -27,14 +27,15 @@ from typing import Final, cast
 from therapy.accounts.catalog import CATALOG_NAME
 from therapy.accounts.scope import auth_required
 from therapy.control_format import (
-    FORMAT_MARKER,
     SUPPORTED_CONTROL_FORMAT,
+    ControlFormatError,
     check_compatibility,
+    check_store_versions,
 )
 from therapy.database import database_path
 from therapy.extensions import get_extensions
 from therapy.inference.protocol import PROTOCOL_VERSION as INFERENCE_PROTOCOL_VERSION
-from therapy.observability.config import ObservabilityConfig
+from therapy.observability.config import interaction_journal_path
 from therapy.observability.journal import JOURNAL_SCHEMA_VERSION
 
 API_ENVELOPE_VERSION: Final[int] = 1
@@ -266,7 +267,7 @@ def manifests_compatible(
 
 def _open_ro(path: Path, *, busy_timeout_ms: int = 2000) -> sqlite3.Connection:
     conn = sqlite3.connect(
-        f"file:{path}?mode=ro",
+        f"{path.resolve().as_uri()}?mode=ro",
         uri=True,
         isolation_level=None,
         timeout=busy_timeout_ms / 1000,
@@ -304,6 +305,7 @@ def _check_memory_db_ro(db_path: Path) -> CompatibilityResult:
         )
     try:
         tables = _table_names(conn)
+        check_store_versions(conn, tables)
         missing_tables = sorted(_REQUIRED_MEMORY_TABLES - tables)
         if missing_tables:
             return CompatibilityResult(
@@ -328,6 +330,12 @@ def _check_memory_db_ro(db_path: Path) -> CompatibilityResult:
                 },
             )
         return CompatibilityResult(compatible=True)
+    except (ControlFormatError, sqlite3.Error) as exc:
+        return CompatibilityResult(
+            compatible=False,
+            reason="migration_requires_cold_restart",
+            details={"path": str(db_path), "error": str(exc)},
+        )
     finally:
         conn.close()
 
@@ -406,14 +414,17 @@ def check_read_only_compatibility(
     data_dir: Path,
     *,
     journal_path: Path | None = None,
+    supported: int = SUPPORTED_CONTROL_FORMAT,
+    extension_checks: tuple[Callable[[Path], None], ...] = (),
 ) -> CompatibilityResult:
     """Verify owner, member, catalog, and journal DBs strictly read-only.
 
     Never creates directories, never opens write transactions, and never runs DDL.
     """
     try:
-        if (data_dir / FORMAT_MARKER).exists():
-            check_compatibility(data_dir)
+        check_compatibility(data_dir, supported=supported)
+        for check in extension_checks:
+            check(data_dir)
     except Exception as exc:
         return CompatibilityResult(
             compatible=False,
@@ -425,7 +436,7 @@ def check_read_only_compatibility(
     if not owner_check.compatible:
         return owner_check
 
-    j_path = journal_path or ObservabilityConfig.from_env().journal_path
+    j_path = journal_path or interaction_journal_path(data_dir)
     journal_check = _check_journal_db_ro(j_path)
     if not journal_check.compatible:
         return journal_check
@@ -436,13 +447,12 @@ def check_read_only_compatibility(
         catalog_check = _check_catalog_db_ro(catalog_path)
         if not catalog_check.compatible:
             return catalog_check
-        if accounts_dir.is_dir():
-            for child in sorted(accounts_dir.iterdir()):
-                if child.is_dir():
-                    member_check = _check_memory_db_ro(database_path(child))
-                    if not member_check.compatible:
-                        return member_check
-
+    if accounts_dir.is_dir():
+        for child in sorted(accounts_dir.iterdir()):
+            if child.is_dir():
+                member_check = _check_memory_db_ro(database_path(child))
+                if not member_check.compatible:
+                    return member_check
     return CompatibilityResult(compatible=True, details={"manifest": current_manifest().to_dict()})
 
 

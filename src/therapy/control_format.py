@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 import subprocess
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 from typing import cast
@@ -62,16 +63,47 @@ def check_compatibility(root: Path | None = None, *, supported: int = SUPPORTED_
     return version
 
 
+def supported_memory_version(version: int) -> bool:
+    from therapy.memory.store import (
+        _SCHEMA_VERSION,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    return 0 <= version <= _SCHEMA_VERSION
+
+
+def check_store_versions(reader: sqlite3.Connection, tables: set[str]) -> None:
+    from therapy.knowledge.schema import SCHEMA_COMPONENT, SCHEMA_VERSION
+
+    version = reader.execute("PRAGMA user_version").fetchone()[0]
+    if not supported_memory_version(version):
+        raise ControlFormatError(f"Unsupported memory schema version {version}")
+    if "schema_migrations" in tables:
+        row = reader.execute(
+            "SELECT version FROM schema_migrations WHERE component=?", (SCHEMA_COMPONENT,)
+        ).fetchone()
+        if row is not None and (type(row[0]) is not int or not 0 <= row[0] <= SCHEMA_VERSION):
+            raise ControlFormatError(f"Unsupported knowledge schema version {row[0]}")
+
+
 def launch_rollback(
     root: Path, command: list[str], *, executable_format: int | None,
     active_root: Path | None = None, executable_revision: str | None = None,
     supported_writer_revisions: frozenset[str] = frozenset(),
+    extension_checks: tuple[Callable[[Path], None], ...] = (),
 ) -> int:
     if active_root is not None and root.resolve() != active_root.resolve():
         raise ControlFormatError("Rollback requires the canonical active root")
     version = check_compatibility(root, supported=0 if executable_format is None else executable_format)
     if version and (active_root is None or executable_revision not in supported_writer_revisions):
         raise ControlFormatError("Rollback writer revision is below or unverified for the supported floor")
+    from therapy.server.supervision import check_read_only_compatibility
+
+    result = check_read_only_compatibility(
+        root, supported=0 if executable_format is None else executable_format,
+        extension_checks=extension_checks,
+    )
+    if not result.compatible:
+        raise ControlFormatError(f"Rollback incompatible: {result.details}")
     return subprocess.call(command)
 
 
@@ -107,6 +139,7 @@ def _read_database_format(active: Path, *, immutable: bool) -> int:
     try:
         with closing(sqlite3.connect(uri, uri=True, timeout=sqlite_timeout(30.0))) as reader:
             names = {row[0] for row in reader.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+            check_store_versions(reader, names)
             if "schema_migrations" not in names:
                 if "data_control" in names:
                     raise ControlFormatError("Missing data control format migration record")
