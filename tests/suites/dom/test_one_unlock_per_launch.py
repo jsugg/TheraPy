@@ -323,3 +323,28 @@ def test_a_lock_from_another_window_during_the_refresh_is_not_lost(
     glow.evaluate("glow => glow.play()")
     expect(page.locator("#therapy-lock")).to_be_visible()
     expect(page.locator("#mic")).to_be_hidden()
+
+
+def test_installed_check_in_waits_for_the_pin_and_opens_on_the_first_unlock(
+    phone: BrowserContext, origin: Origin,
+) -> None:
+    page = phone.new_page()
+    page.route("**/api/graph*", lambda route: route.fulfill(status=503))
+    page.route("**/api/proactivity/in-app*", lambda route: route.fulfill(json={
+        "messages": [{"channel": "check_in", "id": "card", "job_id": "one", "about": "The move"}],
+    }))
+    page.on("domcontentloaded", lambda shown: origin.documents.append(shown.url))
+    page.goto(origin.url + "?launch=installed#check-ins?job=one")
+    expect(page.locator("#therapy-lock")).to_be_visible()
+    wait_for_client(page)
+    assert page.evaluate("location.hash") == "#check-ins?job=one"
+    expect(page.locator("#model-workspace")).to_be_hidden()
+    with page.expect_request("**/api/proactivity/jobs/one/opened", timeout=5000):
+        pin = page.locator("#therapy-lock-pin input")
+        pin.fill("1234")
+        pin.press("Enter")
+    expect(page.locator(".outreach-message")).to_contain_text("The move")
+    expect(page.locator(".outreach-message")).to_be_in_viewport()
+    assert len(origin.documents) == 1
+    assert origin.unlocks == 1
+    assert page.evaluate("location.search + location.hash") == "?launch=installed"

@@ -79,6 +79,7 @@ function postTelemetry(event) {
     .then((clients) => {
       if (clients.length === 0) {
         return fetch("/api/telemetry/client", {
+          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ schema_version: 1, events: [event] }),
@@ -526,14 +527,15 @@ self.addEventListener("push", (event) => {
   })());
 });
 
-async function openHashInWindow(client, type, hash) {
+async function openHashInWindow(client, type, hash, jobId) {
   const { port1, port2 } = new MessageChannel();
   let timeout;
   try {
     return await new Promise((resolve) => {
       timeout = setTimeout(() => resolve(false), 250);
-      port1.onmessage = () => resolve(true);
-      client.postMessage({ type, hash }, [port2]);
+      // Old pages acknowledge every hash, but only route Memories at startup.
+      port1.onmessage = event => resolve(hash !== "#model" || event.data === "#model");
+      client.postMessage({ type, hash, jobId }, [port2]);
     });
   } catch {
     return false;
@@ -551,30 +553,30 @@ self.addEventListener("notificationclick", (event) => {
   );
   const jobId = event.notification.data?.job_id;
   const isPushTest = event.notification.data?.push_test === true;
-  waitUntilWithTelemetry(event, (async () => {
-    await postTelemetry({ name: "push_lifecycle", outcome: "clicked" })
-      .catch(() => {});
-    // The open signal: a tap is the one honest proof the contact was seen, so
-    // report it before routing. Best-effort — a missed ping just leaves the
-    // ledger silent, never wrong.
-    if (jobId) {
-      await fetch(
-        `/api/proactivity/jobs/${encodeURIComponent(jobId)}/opened`,
-        { method: "POST", keepalive: true },
-      ).catch(() => {});
-    }
+  const hash = target.hash;
+  const reflection = hash === "#check-ins" || hash === "#model";
+  if (isPushTest) target.hash = "#check-ins?test=confirmed";
+  else if (hash === "#check-ins" && jobId) target.hash = `#check-ins?job=${encodeURIComponent(jobId)}`;
+
+  const route = (async () => {
     const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    for (const client of clients) {
+    const app = reflection && clients.find(client => new URL(client.url).pathname === "/");
+    for (const client of app ? [app, ...clients.filter(other => other !== app)] : clients) {
       const current = new URL(client.url);
       if (current.origin !== self.location.origin || !("focus" in client)) continue;
-      if (isPushTest && await openHashInWindow(client, "push_test_confirmed", target.hash)) {
+      if (current.pathname === "/" && isPushTest && await openHashInWindow(client, "push_test_confirmed", hash)) {
         return client.focus();
       }
       // A WindowClient can still report its URL from before a hash change.
       const extensionHash = event.notification.data?.hash;
-      if (current.pathname === "/" && extensionHash === target.hash
-          && await openHashInWindow(client, "open_hash", target.hash)) {
+      // Older tabs only handle the exact #check-ins hash on a warm tap.
+      if (current.pathname === "/" && !isPushTest && (reflection || extensionHash === hash)
+          && await openHashInWindow(client, "open_hash", hash, jobId)) {
         return client.focus();
+      }
+      // WebKit can keep the old document on a fragment-only navigation.
+      if (hash === "#model" && !isPushTest && current.pathname === "/" && current.search === target.search) {
+        return self.clients.openWindow(target.href);
       }
       const installedHome = current.pathname === "/" && current.search === "?launch=installed";
       if (current.pathname === target.pathname
@@ -587,7 +589,16 @@ self.addEventListener("notificationclick", (event) => {
       if (navigated) return navigated.focus();
     }
     return self.clients.openWindow(target.href);
-  })());
+  })();
+
+  // Old pages rely on the worker's receipt. Neither report may delay the tap.
+  waitUntilWithTelemetry(event, Promise.all([
+    route,
+    postTelemetry({ name: "push_lifecycle", outcome: "clicked" }).catch(() => {}),
+    jobId && fetch(`/api/proactivity/jobs/${encodeURIComponent(jobId)}/opened`, {
+      method: "POST", keepalive: true, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    }).catch(() => {}),
+  ]));
 });
 
 function urlBase64ToUint8Array(value) {

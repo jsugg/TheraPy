@@ -11,7 +11,7 @@ from typing import cast
 import pytest
 from playwright.sync_api import Browser, expect, sync_playwright
 
-from tests.suites.dom.harness import AppHarness, wait_for_client
+from tests.suites.dom.harness import ORIGIN, AppHarness, wait_for_client
 from tests.suites.dom.test_check_ins import open_check_ins, stub_check_ins
 from tests.utils import current_chrome
 
@@ -773,3 +773,381 @@ def test_dismissed_healthy_push_test_does_not_block_later_unlock_auto_heal(
         timeout=3000,
     )
     assert _push_lifecycle_outcomes(device) == ["auto_healed"]
+
+
+def _waiting(about: str = "", *, message_id: str = "m1", job_id: str = "j1") -> dict[str, object]:
+    return {"channel": "check_in", "about": about, "id": message_id, "job_id": job_id, "notified": True}
+
+
+def _tap(app: AppHarness, kind: str, fragment: str, job: str | None = None) -> str:
+    return str(app.page.evaluate(
+        """([type, hash, jobId]) => new Promise(resolve => {
+            const {port1, port2} = new MessageChannel();
+            port1.onmessage = e => resolve(e.data === (hash === "#model" ? hash : true) ? saved : "no ack");
+            setTimeout(() => resolve("timeout"), 1000);
+            const post = port2.postMessage.bind(port2);
+            let saved;
+            port2.postMessage = value => { saved = location.hash; post(value); };
+            navigator.serviceWorker.dispatchEvent(new MessageEvent("message", {
+                data: {type, hash, jobId}, ports: [port2],
+            }));
+        })""",
+        [kind, fragment, job],
+    ))
+
+
+def _unlock(app: AppHarness) -> None:
+    app.page.evaluate("""() => {
+        document.documentElement.classList.remove("therapy-covered");
+        document.dispatchEvent(new Event("therapy:uncovered"));
+    }""")
+
+
+@pytest.mark.parametrize("cold", [True, False])
+def test_locked_check_in_survives_until_unlock_and_opens_only_the_rendered_job(
+    device: AppHarness, cold: bool,
+) -> None:
+    page = device.page
+    stub_check_ins(device, messages=[_waiting(message_id="other"), _waiting(message_id="target", job_id="a+b")])
+    opened = "/api/proactivity/jobs/a%2Bb/opened"
+    device.api[opened] = {}
+    page.add_init_script("""window.TherapyAccountGate = {settled: false};
+        window.routes = [];
+        const send = window.fetch;
+        window.fetch = (url, options) => {
+            if (/^\\/api\\/(graph|research|proactivity|resumable)/.test(url)) {
+                routes.push([url, options?.method, document.querySelector('[data-message-id="target"]') != null]);
+            }
+            return send(url, options);
+        };
+        document.addEventListener("readystatechange", () => {
+            if (document.readyState === "interactive") document.documentElement.classList.add("therapy-covered");
+        });""")
+    fragment = "#check-ins?job=a%2Bb"
+    page.wait_for_load_state("networkidle")
+    page.goto(ORIGIN + "?launch=installed" + (fragment if cold else ""))
+    wait_for_client(page)
+    if not cold:
+        assert _tap(device, "open_hash", "#check-ins", "a+b") == fragment
+    assert page.evaluate("location.hash") == fragment
+    expect(page.locator("#model-workspace")).to_be_hidden()
+    _unlock(device)
+    assert page.evaluate("routes") == []
+    assert page.evaluate("location.hash") == fragment
+    with page.expect_request("**/jobs/*/opened", timeout=2000):
+        page.evaluate("""() => {
+            TherapyAccountGate.accountId = "owner";
+            document.dispatchEvent(new Event("therapy:account-changed"));
+        }""")
+    expect(page.locator('[data-message-id="target"]')).to_be_in_viewport()
+    assert page.evaluate("routes.filter(([path]) => path.endsWith('/opened'))") == [[opened, "POST", True]]
+    assert page.evaluate("[location.search, location.hash]") == ["?launch=installed", ""]
+
+
+def test_deferred_test_confirmation_and_model_hashchange_leave_extension_routes_alone(device: AppHarness) -> None:
+    page = device.page
+    page.evaluate("document.documentElement.classList.add('therapy-covered')")
+    assert _tap(device, "push_test_confirmed", "#check-ins") == "#check-ins?test=confirmed"
+    status = page.locator("#push-test-status")
+    expect(status).to_be_hidden()
+    expect(status).to_have_text("")
+    _unlock(device)
+    expect(status).to_be_visible(timeout=1500)
+    expect(status).to_contain_text("working on this device")
+    page.evaluate("() => { setWorkspaceVisible(false); location.hash = '#model'; }")
+    expect(page.locator('[data-memory-panel="memories"]')).to_be_visible(timeout=1500)
+    page.evaluate("() => { setWorkspaceVisible(false); }")
+    assert _tap(device, "open_hash", "#care-visit") == "#care-visit"
+    expect(page.locator("#model-workspace")).to_be_hidden()
+    assert page.evaluate("location.hash") == "#care-visit"
+
+
+def test_locked_answer_focus_never_restarts_the_current_call(device: AppHarness) -> None:
+    page = device.page
+    page.evaluate("""() => {
+        document.documentElement.classList.add("therapy-covered");
+        setOpenSession("live");
+        peerConnectionId = "ongoing";
+        window.calls = [];
+        hangUpTheLivePeer = async () => calls.push("hangup");
+        readConversation = async () => calls.push("restart");
+        window.Sessions?.close();
+        document.getElementById("model-workspace").hidden = false;
+    }""")
+    assert _tap(device, "open_answer", "#session/live") == "#session/live"
+    assert page.evaluate("calls") == []
+    _unlock(device)
+    expect(page.locator("#model-workspace")).to_be_hidden(timeout=1000)
+    assert page.evaluate("calls") == []
+
+
+def test_waiting_card_and_local_retry_do_not_wait_for_graph_or_other_sections(device: AppHarness) -> None:
+    page = device.page
+    stub_check_ins(device, messages=[_waiting("Family")])
+    device.hang("/api/graph")
+    device.hang("/api/proactivity/digests")
+    device.break_endpoint("/api/proactivity/jobs", 423)
+    page.evaluate("() => { location.hash = '#check-ins'; }")
+    card = page.locator(".outreach-message")
+    expect(card).to_contain_text("Family", timeout=1500)
+    expect(page.locator("#digest-list")).to_contain_text("Loading")
+    retry = page.locator("#upcoming-check-in button")
+    expect(retry).to_have_text("Try again")
+    device.repair_endpoint("/api/proactivity/jobs")
+    device.hang("/api/proactivity/in-app")
+    retry.click()
+    expect(page.locator("#upcoming-check-in")).to_contain_text("Nothing")
+    expect(card).to_contain_text("Family")
+    assert "/api/proactivity/in-app" not in device.held
+
+
+def _hold_first_inbox(device: AppHarness) -> None:
+    page = device.page
+    device.hang("/api/proactivity/in-app")
+    with page.expect_request("**/proactivity/in-app*"):
+        page.evaluate("() => { location.hash = '#check-ins'; }")
+    for _ in range(100):
+        if "/api/proactivity/in-app" in device.held:
+            break
+        page.wait_for_timeout(10)
+    assert "/api/proactivity/in-app" in device.held
+    device.hung.discard("/api/proactivity/in-app")
+
+
+def test_account_switch_clears_outreach_and_discards_a_late_response(device: AppHarness) -> None:
+    page = device.page
+    stub_check_ins(device, messages=[_waiting("New account")])
+    _hold_first_inbox(device)
+    assert page.evaluate("""() => {
+        window.TherapyAccountGate = {accountId: undefined};
+        const roots = ["proactivity-channels", "upcoming-check-in", "in-app-outreach", "digest-list",
+                       "past-check-ins"].map(id => document.getElementById(id));
+        for (const root of roots) root.textContent = "Old account";
+        document.dispatchEvent(new Event("therapy:account-changed"));
+        return roots.some(root => root.textContent !== "");
+    }""") is False
+    page.evaluate("""() => {
+        TherapyAccountGate.accountId = "new";
+        document.dispatchEvent(new Event("therapy:account-changed"));
+    }""")
+    card = page.locator(".outreach-message")
+    expect(card).to_contain_text("New account", timeout=1500)
+    device.answer_held("/api/proactivity/in-app", {"messages": [_waiting("Old account")]})
+    page.wait_for_function("workspaceLoadsInFlight === 0")
+    expect(card).to_contain_text("New account")
+
+
+def test_unlock_retries_failed_open_workspace_and_ignores_missing_job(device: AppHarness) -> None:
+    page = device.page
+    stub_check_ins(device, messages=[_waiting("Other job")])
+    page.evaluate("""() => {
+        const send = window.fetch;
+        window.openedJobs = [];
+        window.fetch = (url, opts) => {
+            if (String(url).endsWith("/opened")) openedJobs.push(url);
+            return send(url, opts);
+        };
+    }""")
+    device.break_endpoint("/api/proactivity/in-app", 423)
+    page.evaluate("() => { location.hash = '#check-ins?job=absent'; }")
+    expect(page.locator("#in-app-outreach button")).to_be_visible(timeout=1500)
+    page.wait_for_function("workspaceLoadsInFlight === 0")
+    device.repair_endpoint("/api/proactivity/in-app")
+    _unlock(device)
+    expect(page.locator(".outreach-message")).to_contain_text("Other job", timeout=1500)
+    assert page.evaluate("openedJobs") == []
+
+
+def test_reflections_loading_and_retry_fit_each_section_at_phone_widths(device: AppHarness) -> None:
+    page = device.page
+    for path in ("", "/in-app", "/jobs", "/digests"):
+        device.break_endpoint("/api/proactivity" + path)
+    roots = ("#in-app-outreach", "#proactivity-channels", "#upcoming-check-in", "#past-check-ins", "#digest-list")
+    for locale, error, label in [
+        ("en", "Couldn’t load", "Try again"),
+        ("es", "No se pudo cargar", "Reintentar"),
+        ("pt", "Não foi possível carregar", "Tentar de novo"),
+    ]:
+        page.evaluate("lang => { I18n.setLocale(lang); location.hash = '#check-ins'; }", locale)
+        expect(page.locator("#in-app-outreach button")).to_have_text(label, timeout=1500)
+        page.wait_for_function("workspaceLoadsInFlight === 0")
+        for width in (320, 360, 390, 414, 1280):
+            page.set_viewport_size({"width": width, "height": 844})
+            problems = page.evaluate("""([roots, error, label]) => roots.filter(selector => {
+                const box = document.querySelector(selector);
+                const button = box.querySelector("button");
+                if (box.textContent !== error + " — " + label || !button) return true;
+                const outer = box.getBoundingClientRect();
+                const inner = button.getBoundingClientRect();
+                return outer.left < 0 || outer.right > innerWidth || box.scrollWidth > box.clientWidth + 1
+                    || inner.left < outer.left - 1 || inner.right > outer.right + 1
+                    || inner.top < outer.top - 1 || inner.bottom > outer.bottom + 1
+                    || inner.width < 44 || inner.height < 44 || button.scrollWidth > button.clientWidth + 1;
+            })""", [roots, error, label])
+            assert problems == [], (locale, width, problems)
+
+
+@pytest.mark.parametrize("change", ["load", "account"])
+def test_superseded_outreach_cannot_paint_even_before_account_notification(
+    device: AppHarness, change: str,
+) -> None:
+    page = device.page
+    stub_check_ins(device, messages=[_waiting("Current")])
+    _hold_first_inbox(device)
+    if change == "load":
+        page.evaluate("() => loadWorkspace()")
+    else:
+        page.evaluate("""() => {
+            window.TherapyAccountGate = {accountId: "other"};
+            document.querySelector('#in-app-outreach').textContent = "Current";
+        }""")
+    device.answer_held("/api/proactivity/in-app", {"messages": [_waiting("Stale")]})
+    page.wait_for_function("workspaceLoadsInFlight === 0")
+    expect(page.locator("#in-app-outreach")).to_contain_text("Current", timeout=500)
+
+
+def test_locked_resume_does_not_retry_a_423_or_display_a_connection_failure(device: AppHarness) -> None:
+    device.break_endpoint("/api/resumable", 423)
+    assert device.page.evaluate("""async () => {
+        let retries = 0;
+        const failed = arrivalPatience.failed;
+        arrivalPatience.failed = () => { retries++; return true; };
+        await refreshConnectLabel({autoResume: true});
+        arrivalPatience.failed = failed;
+        return retries;
+    }""") == 0
+    device.repair_endpoint("/api/resumable")
+    device.api["/api/resumable"] = {"session_id": "resumed", "landing": None}
+    with device.page.expect_request("**/api/resumable", timeout=1600):
+        _unlock(device)
+    device.page.wait_for_function("resumableSessionId === 'resumed'", timeout=1600)
+    assert device.page.evaluate("arrivalPending") is False
+
+
+def test_locked_plain_check_in_preserves_sign_in_return_route(device: AppHarness) -> None:
+    page = device.page
+    assert page.evaluate("""() => {
+        document.documentElement.classList.add("therapy-covered");
+        history.replaceState(null, "", "/?launch=installed#check-ins");
+        dispatchEvent(new HashChangeEvent("hashchange"));
+        return location.search + location.hash;
+    }""") == "?launch=installed#check-ins"
+    expect(page.locator("#model-workspace")).to_be_hidden()
+    _unlock(device)
+    expect(page.locator('[data-memory-panel="outreach"]')).to_be_visible(timeout=1500)
+
+
+def test_warm_digest_waits_for_unlock_and_keeps_model_route(device: AppHarness) -> None:
+    page = device.page
+    path = "/api/proactivity/jobs/digest/opened"
+    device.api[path] = {}
+    device.api["/api/proactivity/jobs"] = {"jobs": [{"id": "digest", "channel": "digest"}]}
+    page.evaluate("""() => {
+        document.documentElement.classList.add("therapy-covered");
+        window.receipts = [];
+        const send = window.fetch;
+        window.fetch = (url, opts) => {
+            if (String(url).endsWith("/opened")) receipts.push([url, opts.method,
+                !document.querySelector('[data-memory-panel="memories"]').hidden]);
+            return send(url, opts);
+        };
+    }""")
+    assert _tap(device, "open_hash", "#model", "digest") == "#model"
+    assert page.evaluate("receipts") == []
+    _unlock(device)
+    expect(page.locator('[data-memory-panel="memories"]')).to_be_visible()
+    page.wait_for_function("workspaceLoadsInFlight === 0")
+    assert page.evaluate("receipts") == [[path, "POST", True]]
+
+
+def test_graph_retry_keeps_visible_card_and_its_controls(device: AppHarness) -> None:
+    page = device.page
+    stub_check_ins(device, messages=[_waiting("Family")])
+    device.break_endpoint("/api/graph", 503)
+    page.evaluate("location.hash = '#check-ins'")
+    card = page.locator(".outreach-message")
+    expect(card).to_contain_text("Family")
+    page.wait_for_function("workspaceLoadsInFlight === 0")
+    card.evaluate("node => window.originalCard = node")
+    device.hang("/api/proactivity/in-app")
+    device.repair_endpoint("/api/graph")
+    with page.expect_response("**/api/graph*", timeout=4000):
+        device.let_attempts_run(6)
+    assert page.evaluate("originalCard.isConnected")
+    assert "/api/proactivity/in-app" not in device.held
+    expect(card).to_contain_text("Family")
+
+
+def test_pending_care_route_preserves_unlock_recovery(device: AppHarness) -> None:
+    page = device.page
+    stub_check_ins(device, messages=[_waiting("Family")])
+    device.break_endpoint("/api/proactivity/in-app", 423)
+    page.evaluate("location.hash = '#check-ins'")
+    expect(page.locator("#in-app-outreach button")).to_be_visible()
+    page.wait_for_function("workspaceLoadsInFlight === 0")
+    device.repair_endpoint("/api/proactivity/in-app")
+    page.evaluate("document.documentElement.classList.add('therapy-covered')")
+    assert _tap(device, "open_hash", "#care-alert/42") == "#care-alert/42"
+    page.wait_for_function("routePending")
+    _unlock(device)
+    expect(page.locator(".outreach-message")).to_contain_text("Family", timeout=1800)
+    assert page.evaluate("location.hash") == "#care-alert/42"
+
+
+@pytest.mark.parametrize("model", [True, False])
+def test_delayed_receipt_follows_the_visible_tab(device: AppHarness, model: bool) -> None:
+    page = device.page
+    path = "/api/proactivity/jobs" if model else "/api/proactivity/in-app"
+    panel, other = ("memories", "outreach") if model else ("outreach", "memories")
+    device.hang(path)
+    device.api["/api/proactivity/jobs/j1/opened"] = {}
+    page.evaluate("""() => {
+        window.opened = [];
+        const send = window.fetch;
+        window.fetch = (url, options) => {
+            if (String(url).endsWith('/opened')) opened.push(url);
+            return send(url, options);
+        };
+    }""")
+    with page.expect_request("**" + path + "*"):
+        _tap(device, "open_hash", "#model" if model else "#check-ins", "j1")
+    page.locator(f'[data-memory-tab="{other}"]').click()
+    device.answer_held(path, {"jobs": [{"id": "j1", "channel": "digest"}]} if model else {
+        "messages": [_waiting("Family")],
+    })
+    page.wait_for_function("workspaceLoadsInFlight === 0")
+    assert page.evaluate("opened") == []
+    with page.expect_request("**/jobs/j1/opened", timeout=2000):
+        page.locator(f'[data-memory-tab="{panel}"]').click()
+    if not model:
+        expect(page.locator(".outreach-message")).to_be_in_viewport()
+    assert page.evaluate("opened") == ["/api/proactivity/jobs/j1/opened"]
+
+
+def test_legacy_home_tab_opens_memories_in_a_fresh_document(device: AppHarness) -> None:
+    page = device.page
+    worker = Path(__file__).parents[3] / "src/therapy/server/static/sw.js"
+    assert page.evaluate("location.pathname + location.search") == "/"
+    # The deployed page accepts any hash but visits Memories only at startup.
+    with page.expect_popup(timeout=3000) as opened:
+        page.evaluate("""async source => {
+            window.addEventListener("hashchange", e => e.stopImmediatePropagation(), true);
+            const client = {
+                url: location.href, focus() {},
+                postMessage(data, ports) {
+                    if (data.type !== "open_hash") return;
+                    location.hash = data.hash;
+                    ports[0].postMessage(true);
+                },
+                async navigate(url) { location.assign(url); return client; },
+            };
+            const clients = {matchAll: async () => [client], openWindow: url => { window.open(url); }};
+            const handlers = {};
+            new Function("self", source)({location, clients, addEventListener: (k, fn) => handlers[k] = fn});
+            await new Promise(resolve => handlers.notificationclick({
+                notification: {close() {}, data: {url: "/#model"}}, waitUntil: resolve,
+            }));
+        }""", worker.read_text())
+    destination = opened.value
+    expect(destination.locator('[data-memory-panel="memories"]')).to_be_visible(timeout=3000)
+    assert destination is not page
