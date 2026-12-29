@@ -1024,3 +1024,16 @@ def test_push_lifecycle_rejects_unlisted_or_misrouted_outcomes(
     """Unknown push_lifecycle outcomes and push-only outcomes on other events are refused."""
     response = client.post("/api/telemetry/client", json=_batch([event]))
     assert response.status_code == 422, response.text
+
+
+def test_client_turn_check_provenance(client: HttpTestClient, enabled: pytest.MonkeyPatch) -> None:
+    import json
+
+    sources = ["model", "legacy", "timeout", "offline", "abort", "unavailable", "error", "circuit_open"]
+    events = [{"name": "voice_turn_check", "provenance": source} for source in sources]
+    with capture_broad_log() as stream:
+        assert client.post("/api/telemetry/client", json=_batch(events)).status_code == 200
+    assert [row["provenance"] for line in stream.getvalue().splitlines()
+            if (row := json.loads(line))["event.name"] == "client_voice_turn_check"] == sources
+    for bad in ({"provenance": "other"}, {"name": "shell_fetch"}, {"provenance": None}):
+        assert client.post("/api/telemetry/client", json=_batch([{**events[0], **bad}])).status_code == 422

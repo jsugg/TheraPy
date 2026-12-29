@@ -113,6 +113,7 @@ function rig(rate, {loadVad = () => silero, smartTurn = true, endpoint = 'normal
       send({type: 'policy', id: open, granted: true});
     },
     async feed(pcm, {realTime = false} = {}) {
+      const start = {atSample: input.length, atMs: performance.now()};
       for (const value of pcm) pending.push(value);
       while (pending.length >= 128) {
         const batch = Int16Array.from(pending.splice(0, 128));
@@ -124,7 +125,12 @@ function rig(rate, {loadVad = () => silero, smartTurn = true, endpoint = 'normal
         await runner?.idle?.();
         await settle();
         page();
-        if (realTime) await sleep(128 * 1000 / rate);
+        if (realTime) {
+          // Pace by sample position so processing time does not accumulate between microphone batches.
+          const anchor = checks.at(-1) ?? start;
+          const next = anchor.atMs + (input.length + 128 - anchor.atSample) * 1000 / rate;
+          if (next > performance.now()) await sleep(Math.ceil(next - performance.now()));
+        }
       }
       await runner?.idle?.();
       await settle();
@@ -303,9 +309,9 @@ async function scriptedTurn(options, {quietMs = 7000, realTime = false} = {}) {
   return r;
 }
 
-test('a 650 ms response keeps a 1.8 s thinking pause inside one recording', async () => {
+for (const latency of [650, 965, 1167]) test(`a ${latency} ms response keeps a 1.8 s thinking pause inside one recording`, async () => {
   const probs = [...VOICED, ...run(0, 56), ...run(0.9, 20), ...run(0, 80)];
-  const r = rig(16000, {loadVad: scripted(probs), lag: Math.ceil(650 / 8),
+  const r = rig(16000, {loadVad: scripted(probs), lag: Math.ceil(latency / 8),
     simulateRequestTimeout: true, answer: (_check, index) => index === 0 ? 'extend' : 'commit'});
   assert.equal(await r.ready(), 'ready');
   await r.feed(tone(16000, VOICED.length * 32));
@@ -380,6 +386,30 @@ for (const [name, [endpointMs]] of Object.entries(POLICIES)) {
   });
 }
 
+for (const [endpoint, [base, cap]] of Object.entries(POLICIES)) {
+  test(`${endpoint}: failed and pending checks wait for captured quiet, preserving the original cut`, async () => {
+    const fallback = Math.min(base + 800, cap);
+    for (const provenance of ['offline', 'unavailable', 'timeout', 'error', null]) {
+      const r = await scriptedTurn({endpoint, lag: provenance === 'error' ? Math.ceil((base - 250) / 8) : 2,
+        answer: () => provenance && {decision: 'commit', provenance}}, {quietMs: fallback + 200});
+      const [cut] = r.detector('endpoint');
+      assert.equal(cut?.atSample, LAST_VOICE + frames(fallback), provenance);
+      assert.equal(cut.sample, LAST_VOICE + frames(base));
+      assert.equal(r.checks[0].timeoutMs, fallback - 500);
+      if (provenance === null) assert.equal(r.effects.find(e => e.type === 'turn-check-cancel')?.expired, true);
+      r.close();
+    }
+  });
+}
+
+test('a delayed page cannot force an endpoint while microphone frames are paused', async () => {
+  const r = await scriptedTurn({answer: () => null}, {quietMs: 1300});
+  await sleep(320);
+  assert.equal(r.detector('endpoint').length, 0);
+  await r.feed(silence(16000, 800));
+  assert.equal(r.detector('endpoint')[0].atSample, LAST_VOICE + frames(2000));
+});
+
 test('a check the page never answers fails open to the pause within its bound', async () => {
   const reference = await scriptedTurn({smartTurn: false});
   const [unchecked] = reference.detector('endpoint');
@@ -387,6 +417,8 @@ test('a check the page never answers fails open to the pause within its bound', 
   assert.equal(r.checks.length, 1);
   const endpoints = r.detector('endpoint');
   assert.equal(endpoints.length, 1, 'a hung check held the recording open');
+  assert.equal(SMART_TURN_TIMEOUT_MS, 1500);
+  assert.equal(endpoints[0].atSample, LAST_VOICE + frames(2000));
   const waited = endpoints[0].atMs - r.checks[0].atMs;
   assert.ok(waited >= SMART_TURN_TIMEOUT_MS && waited <= SMART_TURN_TIMEOUT_MS + 200, `failed open after ${waited} ms`);
   assert.equal(endpoints[0].sample, unchecked.sample);

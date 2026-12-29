@@ -6,10 +6,13 @@ import asyncio
 import json
 import struct
 import subprocess
+import threading
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException, Request
+from starlette.types import Message
 
 from tests.suites.unit.test_voice_stream_meta import (
     _Accepts,  # pyright: ignore[reportPrivateUsage]
@@ -229,3 +232,54 @@ def test_live_node_spooled_pause_and_http_feed_the_same_pcm_to_smart_turn(
     expected = pipeline.decode_mulaw_pcm16(pipeline.encode_mulaw_pcm16(raw))
     assert expected != raw
     assert seen == [(expected, "patient"), (expected, "patient")]
+
+
+def test_cancelled_pause_holds_the_only_native_slot_across_http_and_ws(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = MemoryStore(tmp_path)
+    started, release = threading.Event(), threading.Event()
+    threads: list[str] = []
+
+    def predict(_pcm: bytes) -> tuple[bool, float]:
+        threads.append(threading.current_thread().name)
+        if len(threads) == 1:
+            started.set()
+            assert release.wait(5)
+        return True, 0.8
+
+    monkeypatch.setattr(app_module, "_store", lambda: store)
+    monkeypatch.setattr(pipeline, "predict_turn_completion", predict)
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b"\x01\x00"}
+
+    def request() -> Request:
+        return Request({"type": "http", "headers": [(b"content-type", b"application/octet-stream")]}, receive)
+
+    async def scenario(peer: _Peer) -> None:
+        await peer.begin("turn", uuid4().hex)
+        peer.frame(0, 0, speech(1600))
+        first = asyncio.create_task(app_module.voice_turn_complete(request()))
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            async with asyncio.timeout(1):
+                before = asyncio.get_running_loop().time()
+                with pytest.raises(HTTPException) as busy:
+                    await app_module.voice_turn_complete(request())
+                assert busy.value.status_code == 503
+                assert 0.13 <= asyncio.get_running_loop().time() - before < 0.5
+                _pause(peer, "turn", 1)
+                assert (await peer.next("turn_pause_result"))["status"] == "unavailable"
+            assert len(threads) == 1
+            assert threads[0].startswith("smart-turn")
+        finally:
+            release.set()
+        _pause(peer, "turn", 2)
+        assert (await peer.next("turn_pause_result"))["decision"] == "commit"
+        assert threads == [threads[0]] * 2
+
+    _drive(stream_ingest.IngestHub(_Accepts(), check_pause=app_module.voice_stream_hub.check_pause), scenario)

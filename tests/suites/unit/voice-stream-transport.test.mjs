@@ -585,9 +585,9 @@ test("pause checks require the socket capability, admission and a sent frontier"
   }
 });
 
-test("incomplete results and disconnect immediately fall back to the original HTTP PCM", async () => {
+test("only incomplete or unsendable checks fall back to the original HTTP PCM", async () => {
   const {turnDecisionWithProvenance} = await import("../../../src/therapy/server/static/capture-v62/capture-runtime.js");
-  for (const outcome of ["incomplete", "unavailable", "disconnect"]) {
+  for (const outcome of ["incomplete", "unavailable", "disconnect", "timeout"]) {
     const h = await harness();
     h.transport.negotiate(caps);
     const socket = h.hello(undefined, pauseCaps);
@@ -605,11 +605,16 @@ test("incomplete results and disconnect immediately fall back to the original HT
       const pending = h.transport.pauseCheck(meta.id, 3, pauseSpan, signal);
       assert.ok(pending);
       if (outcome === "disconnect") socket.drop(1001);
-      else socket.say(pauseResult(3, outcome));
+      else if (outcome !== "timeout") socket.say(pauseResult(3, outcome));
       return pending;
     }});
-    assert.deepEqual(await result, model);
-    assert.equal(uploads, 1);
+    if (outcome === "unavailable" || outcome === "timeout") {
+      assert.deepEqual(await result, {decision: "commit", probability: null, provenance: outcome});
+      assert.equal(uploads, 0);
+    } else {
+      assert.deepEqual(await result, model);
+      assert.equal(uploads, 1);
+    }
     h.transport.stop();
   }
 });

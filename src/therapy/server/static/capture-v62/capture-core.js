@@ -130,7 +130,6 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
   // Keep 600 ms before confirmed onset (covers 320 ms barge-in onset + pre-roll) without uploading
   // seconds of pre-speech room silence on short turns.
   const TURN_CHECK_PREROLL_SAMPLES = Math.round(0.6 * TURN_CHECK_RATE);
-  const TURN_CHECK_GRACE_MS = 250;
   const TURN_CHECK_LIMIT = 8;
   const ledger = new TurnLedger();
   const readers = new Map();
@@ -442,11 +441,10 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       if (candidate?.ducked) duck(false);
       candidate = null;
     };
-    const dropHold = () => {
+    const dropHold = (expired = false) => {
       if (!hold) return;
-      clearTimeout(hold.timer);
       if (turnChecks.delete(hold.checkId)) {
-        postEffect({type: "turn-check-cancel", checkId: hold.checkId});
+        postEffect({type: "turn-check-cancel", checkId: hold.checkId, expired});
       }
       hold = null;
     };
@@ -502,7 +500,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       return true;
     };
 
-    const probe = (nativeUs) => {
+    const probe = (timeoutMs) => {
       const id = heard && checks < TURN_CHECK_LIMIT ? handsFreeTurn(source) : null;
       if (id === null) return;
       let streamSpan;
@@ -530,18 +528,17 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       pcm ??= turnAudio();
       if (!pcm.byteLength) return;
       checks++;
-      const check = {checkId: ++turnCheckId, boundary: null, decision: null, timer: null};
+      const check = {checkId: ++turnCheckId, boundary: null, decision: null};
       hold = check;
       turnChecks.set(check.checkId, ({decision, probability, provenance = "legacy"}) => {
-        clearTimeout(check.timer);
         turnChecks.delete(check.checkId);
-        check.decision = decision === "extend" ? "extend" : "commit";
+        if (provenance !== "model" && provenance !== "legacy") return;
+        check.decision = decision;
         check.probability = probability;
-        check.provenance = decision === check.decision ? provenance : "error";
-        if (check.boundary && check.decision === "commit") endpoint(...check.boundary);
+        check.provenance = provenance;
+        if (check.boundary && decision === "commit") endpoint(...check.boundary);
         else commitEarly(check);
       });
-      const timeoutMs = Math.max(0, endpointUs - (nativeUs - lastVoiceUs)) / 1000 + TURN_CHECK_GRACE_MS;
       post({type: "effect", effect: {type: "turn-check", id, checkId: check.checkId, source, pcm, timeoutMs,
         ...(streamSpan && {streamSpan})}}, [pcm]);
     };
@@ -554,19 +551,21 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         return;
       }
       const probeUs = Math.max(0, Math.min(500_000, endpointUs - 200_000));
-      if (!hold && quietFor(nativeUs, rate, probeUs)) probe(nativeUs);
+      const fallbackEndpointUs = Math.min(endpointCapUs, endpointUs + 800_000);
+      if (!hold && quietFor(nativeUs, rate, probeUs)) probe((fallbackEndpointUs - probeUs) / 1000);
       if (hold) {
         hold.quiet = [nativeUs, sample, rate];
         if (commitEarly(hold)) return;
       }
       if (!quietFor(nativeUs, rate)) return;
-      if (!hold || hold.decision === "commit") {
-        endpoint(...(hold?.boundary ?? [nativeUs, sample]));
-      } else if (quietFor(nativeUs, rate, Math.max(endpointUs, endpointCapUs))) {
-        endpoint(...(hold.boundary ?? [nativeUs, sample]));
-      } else if (!hold.boundary) {
-        hold.boundary = [nativeUs, sample];
-        if (hold.decision === null) hold.timer = setTimeout(() => endpoint(nativeUs, sample), TURN_CHECK_GRACE_MS);
+      if (!hold) return endpoint(nativeUs, sample);
+      hold.boundary ??= [nativeUs, sample];
+      if (hold.decision === "commit" || quietFor(nativeUs, rate, endpointCapUs)) {
+        endpoint(...hold.boundary);
+      } else if (hold.decision !== "extend" && quietFor(nativeUs, rate, fallbackEndpointUs)) {
+        const boundary = hold.boundary;
+        dropHold(true);
+        endpoint(...boundary);
       }
     };
     // One voiced window or frame of a candidate turn; it opens once enough of them hold.

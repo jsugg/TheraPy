@@ -334,7 +334,7 @@ export class VoiceStreamTransport {
     if (message.type === "audio_turn_ack") this.#ack(turn, message);
     if (message.type === "turn_pause_result" && turn.pauseCheck?.checkId === message.check_id) {
       this.#settlePauseCheck(turn, message.status === "ok"
-        ? {decision: message.decision, probability: message.probability, provenance: "model"} : null);
+        ? {decision: message.decision, probability: message.probability, provenance: "model"} : {provenance: message.status});
     }
   }
 

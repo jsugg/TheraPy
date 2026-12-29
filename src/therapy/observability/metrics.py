@@ -274,6 +274,7 @@ _CLIENT_EVENT_NAMES = (
     "audio_capture_graph",
     "audio_capture_backend",
     "audio_capture_dropout",
+    "voice_turn_check",
 )
 _CLIENT_OUTCOMES = (
     "success",

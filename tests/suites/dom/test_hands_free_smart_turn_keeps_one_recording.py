@@ -2,8 +2,8 @@
 
 Speech, 1.8 s of silence and more speech are played into the shipped capture-v62 page. The
 server's `/api/voice/turn-complete` answers each pause; with "extend" then "commit" the owner
-sends one voice message holding both halves sample for sample. When the check answers 500 or
-not at all, the page ends the turn at the base silence boundary or after at most 250 ms of grace.
+sends one voice message holding both halves sample for sample. A failed check keeps the same
+pause intact and ends a longer silence after two seconds.
 Both detectors run: Silero (`neural_vad`) and the energy detector it falls back to.
 """
 
@@ -72,7 +72,7 @@ window.fetch = async (url, options) => {
       type: options?.headers?.["Content-Type"]});
     const response = await fetched(url, options);
     if (response.ok && (await response.clone().json()).decision === "extend") {
-      await new Promise(resolve => setTimeout(resolve, 650));
+      await new Promise(resolve => setTimeout(resolve, 1167));
     }
     return response;
   }
@@ -131,7 +131,7 @@ def _answer(answers: list[str | int | None], held: list[Route]):
     return answer
 
 
-def _speak(app: AppHarness, answers: list[str | int | None], vad: str) -> tuple[dict[str, list[int]], _Seen]:
+def _speak(app: AppHarness, answers: list[str | int | None], vad: str, *, long_pause: bool = False) -> tuple[dict[str, list[int]], _Seen]:
     held: list[Route] = []
     app.page.route("**/api/voice/turn-complete", _answer(answers, held))
     uploaded = _uploads(app)
@@ -146,7 +146,8 @@ def _speak(app: AppHarness, answers: list[str | int | None], vad: str) -> tuple[
     p.click("#hands-free")
     p.wait_for_function("() => __edges.some(e => e.state !== undefined)", timeout=30_000)
     assert p.evaluate("() => __edges.filter(e => e.state).map(e => e.state)") == [vad]
-    p.evaluate("pcm => __playPcm(pcm)", _SAID + [0] * (_RATE * 3))
+    said = _SAID[:_FIRST] + [0] * _RATE + _SAID[_FIRST:] if long_pause else _SAID
+    p.evaluate("pcm => __playPcm(pcm)", said + [0] * (_RATE * 3))
     p.wait_for_function("() => Turn.state !== 'capturing'", timeout=10_000)
     # The server accepts each message, which lets the page send the next one.
     turns: dict[str, list[int]] = {}
@@ -189,13 +190,17 @@ _DETECTORS = [pytest.param("ready", marks=pytest.mark.neural_vad, id="silero"), 
 
 
 @pytest.mark.parametrize("vad", _DETECTORS)
-def test_extend_then_commit_sends_the_whole_thought_as_one_message(app: AppHarness, vad: str) -> None:
-    turns, seen = _speak(app, ["extend", "commit"], vad)
+@pytest.mark.parametrize("answer", ["extend", 503, None], ids=["late-extend", "unavailable", "no-answer"])
+def test_whole_thought_stays_one_message(app: AppHarness, vad: str, answer: str | int | None) -> None:
+    turns, seen = _speak(app, [answer, "commit"], vad)
 
     assert len(turns) == 1, ({turn: len(pcm) for turn, pcm in turns.items()}, seen)
     (pcm,) = turns.values()
     assert _at(pcm, _SAID) is not None, "the message lost, changed or padded samples of what was said"
     assert len(seen["checks"]) == 2, seen
+    app.page.evaluate("() => window.telemetry.flush()")
+    sources = [e["provenance"] for e in app.telemetry_events if e["name"] == "voice_turn_check"]
+    assert sources == [{503: "unavailable", None: "abort", "extend": "model"}[answer], "model"]
     for check in seen["checks"]:
         assert check["type"] == "audio/pcmu"
         assert 0 < check["bytes"] <= 6 * _RATE
@@ -206,12 +211,12 @@ def test_extend_then_commit_sends_the_whole_thought_as_one_message(app: AppHarne
 def test_a_check_that_fails_ends_the_turn_at_the_pause_within_its_bound(
     app: AppHarness, vad: str, failure: int | None
 ) -> None:
-    turns, seen = _speak(app, [failure, "commit"], vad)
+    turns, seen = _speak(app, [failure, "commit"], vad, long_pause=True)
 
     first_check = seen["checks"][0]["at"]
     first_endpoint = next(e["at"] for e in seen["edges"] if e["edge"] == "endpoint")
     waited = first_endpoint - first_check
-    expected_ms = 950 if failure is None else 700
+    expected_ms = 1500
     assert expected_ms - 100 <= waited <= expected_ms + 150, (
         f"the turn ended {waited:.0f} ms after the check was sent"
     )

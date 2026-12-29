@@ -1,6 +1,7 @@
 services:
   therapy:
     build: .
+    cpu_shares: 2048
     entrypoint: ["/app/.venv/bin/python", "/opt/therapy-format-guard/data_control_entrypoint.py"]
     command: ["/app/.venv/bin/python", "scripts/watchdog.py"]
     # Reap orphaned Chromium/WebRTC subprocesses from browser smoke tests.

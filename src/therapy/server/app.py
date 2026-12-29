@@ -24,13 +24,14 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import (
     AbstractContextManager,
     asynccontextmanager,
     contextmanager,
     suppress,
 )
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from functools import lru_cache, partial, wraps
@@ -1360,6 +1361,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                 if callable(drain_tts):
                     await cast(Callable[[], Awaitable[None]], drain_tts)()
                 await reader.close()
+                if _pause_lane.cache_info().currsize:
+                    executor, _ = _pause_lane()
+                    await asyncio.to_thread(executor.shutdown, cancel_futures=True)
+                    _pause_lane.cache_clear()
         finally:
             _let_go_of_the_data_dir()
 
@@ -3473,51 +3478,118 @@ async def add_voice_candidate(
     return {"attached": attached}
 
 
+@lru_cache(maxsize=1)
+def _pause_lane() -> tuple[ThreadPoolExecutor, asyncio.BoundedSemaphore]:
+    return ThreadPoolExecutor(max_workers=1, thread_name_prefix="smart-turn"), asyncio.BoundedSemaphore(1)
+
+
+@dataclass
+class _PauseTiming:
+    queue_wait_ms: float | None = 0
+    voice_timing_read_ms: float | None = 0
+    infer_ms: float | None = 0
+
+
+def _pause_ms(start: float) -> float | None:
+    from therapy.observability import clock
+
+    elapsed = clock.measure(start)
+    if elapsed is None:
+        clock.record_clock_refusal()
+        return None
+    return elapsed * 1000
+
+
 async def _predict_voice_pause(
-    pcm: bytes, *, mulaw: bool = False, compand: bool = False,
+    pcm: bytes, *, mulaw: bool = False, compand: bool = False, stats: _PauseTiming | None = None,
 ) -> tuple[bool, float]:
     from therapy.integrations.pipecat import pipeline
-    from therapy.observability.model import WorkloadClass
-    from therapy.observability.telemetry import run_in_thread
+    from therapy.observability import clock
+
+    phases = stats or _PauseTiming()
+    executor, slot = _pause_lane()
+    queued = clock.now()
 
     def predict() -> tuple[bool, float]:
+        phases.queue_wait_ms = _pause_ms(queued)
         audio = pipeline.encode_mulaw_pcm16(pcm) if compand else pcm
         if mulaw or compand:
             audio = pipeline.decode_mulaw_pcm16(audio)
-        timing = _store().get_voice_timing()
-        if timing == "normal":
-            return pipeline.predict_turn_completion(audio)
-        return pipeline.predict_turn_completion(audio, timing=timing)
+        reading = clock.now()
+        try:
+            timing = _store().get_voice_timing()
+        finally:
+            phases.voice_timing_read_ms = _pause_ms(reading)
+        inferring = clock.now()
+        try:
+            if timing == "normal":
+                return pipeline.predict_turn_completion(audio)
+            return pipeline.predict_turn_completion(audio, timing=timing)
+        finally:
+            phases.infer_ms = _pause_ms(inferring)
 
-    return await run_in_thread(WorkloadClass.REALTIME, predict)
+    try:
+        async with asyncio.timeout(0.150):
+            await slot.acquire()
+    except TimeoutError:
+        phases.queue_wait_ms = _pause_ms(queued)
+        raise
+    try:
+        future = asyncio.get_running_loop().run_in_executor(executor, copy_context().run, predict)
+    except BaseException:
+        slot.release()
+        raise
+    # Disconnect cancels the waiter, not the native call that owns the slot.
+    future.add_done_callback(lambda _: slot.release())
+    return await asyncio.shield(future)
 
 
 @app.post(_TURN_CHECK_PATH, response_model=dict[str, str | float])
 async def voice_turn_complete(request: Request) -> dict[str, str | float] | Response:
-    """Whether a hands-free pause ends the owner's thought, by Smart Turn v3.2.
+    """Judge a hands-free pause from up to 8 s of 16 kHz mono PCM16 or G.711 µ-law."""
+    from therapy.observability import clock
+    from therapy.observability.logging import emit_event
 
-    The body is up to 8 s of 16 kHz mono audio in PCM16 or G.711 µ-law.
-    The page asks at each pause and ends the turn on anything but a timely
-    `"extend"`, so a refusal or an error here never holds a recording open.
-    """
-    media_type = _turn_check_media_type(request.headers.get("content-type", ""))
-    mulaw = media_type == _TURN_CHECK_MULAW
-    if not mulaw and media_type != "application/octet-stream":
-        raise HTTPException(status_code=415, detail="Expected application/octet-stream or audio/pcmu")
+    stats = _PauseTiming()
+    body = bytearray()
+    body_read_ms = 0.0
+    status = 499
+    decision = "unavailable"
     try:
-        pcm = await request.body()
-    except ClientDisconnect:
-        return Response(status_code=499)
-    if len(pcm) > _turn_check_body_limit(media_type):
-        raise HTTPException(status_code=413, detail="More than 8 s of audio")
-    if not pcm or (not mulaw and len(pcm) % 2):
-        raise HTTPException(status_code=400, detail="Expected audio" if mulaw else "Expected 16-bit PCM")
-
-    try:
-        complete, probability = await _predict_voice_pause(pcm, mulaw=mulaw)
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail="Turn check unavailable") from exc
-    return {"decision": "commit" if complete else "extend", "probability": probability}
+        media_type = _turn_check_media_type(request.headers.get("content-type", ""))
+        mulaw = media_type == _TURN_CHECK_MULAW
+        if not mulaw and media_type != "application/octet-stream":
+            raise HTTPException(status_code=415, detail="Expected application/octet-stream or audio/pcmu")
+        reading = clock.now()
+        try:
+            async for chunk in request.stream():
+                body.extend(chunk)
+                if len(body) > _turn_check_body_limit(media_type):
+                    raise HTTPException(status_code=413, detail="More than 8 s of audio")
+        except ClientDisconnect:
+            return Response(status_code=499)
+        finally:
+            body_read_ms = _pause_ms(reading)
+        if not body or (not mulaw and len(body) % 2):
+            raise HTTPException(status_code=400, detail="Expected audio" if mulaw else "Expected 16-bit PCM")
+        try:
+            complete, probability = await _predict_voice_pause(bytes(body), mulaw=mulaw, stats=stats)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="Turn check unavailable") from exc
+        status = 200
+        decision = "commit" if complete else "extend"
+        return {"decision": decision, "probability": probability}
+    except HTTPException as exc:
+        status = exc.status_code
+        raise
+    finally:
+        emit_event(
+            "voice.turn_check", component="voice", operation="voice_turn_complete",
+            outcome="success" if status == 200 else "cancelled" if status == 499 else "failed",
+            http_route=_TURN_CHECK_PATH, status=status, decision=decision, body_bytes=len(body),
+            body_read_ms=body_read_ms, queue_wait_ms=stats.queue_wait_ms, infer_ms=stats.infer_ms,
+            voice_timing_read_ms=stats.voice_timing_read_ms,
+        )
 
 
 @app.post("/api/voice/disconnect")
@@ -6837,6 +6909,13 @@ async def _ingest_client_telemetry(request: Request) -> dict[str, str]:
         elif event.name == "audio_capture_dropout" and event.dropout_count is not None:
             record_metric(
                 "therapy_client_capture_dropout_packets_total", event.dropout_count
+            )
+        elif event.name == "voice_turn_check":
+            from therapy.observability.logging import emit_event
+
+            emit_event(
+                "client_voice_turn_check", component="voice", operation="client_telemetry",
+                outcome=event.outcome, provenance=event.provenance, duration_ms=event.duration_ms,
             )
         elif event.name == "audio_capture_backend":
             from therapy.observability.logging import emit_event
