@@ -366,6 +366,9 @@ HTTP_ROUTE_MANIFEST: list[RoutePolicy] = [
         "POST", "/api/proactivity/jobs/{job_id}/discuss", "discuss_proactivity_job"
     ),
     RoutePolicy(
+        "GET", "/api/proactivity/jobs/{job_id}/message", "check_in_message"
+    ),
+    RoutePolicy(
         "POST", "/api/proactivity/topics/suppress", "suppress_proactivity_topic"
     ),
     RoutePolicy("GET", "/api/push/public-key", "push_public_key"),
@@ -381,6 +384,16 @@ HTTP_ROUTE_MANIFEST: list[RoutePolicy] = [
         "POST",
         "/api/proactivity/in-app/{message_id}/seen",
         "mark_in_app_outreach_seen",
+    ),
+    RoutePolicy(
+        "POST",
+        "/api/proactivity/in-app/{message_id}/snooze",
+        "snooze_check_in",
+    ),
+    RoutePolicy(
+        "POST",
+        "/api/proactivity/in-app/{message_id}/dismiss",
+        "dismiss_check_in",
     ),
     RoutePolicy("GET", "/api/proactivity/digests", "proactivity_digests"),
     RoutePolicy("GET", "/api/data/destructive-readiness", "destructive_readiness"),
