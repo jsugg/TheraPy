@@ -9742,6 +9742,9 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
   const settings = new Map(window.ConversationSettings.rows("").map((row) => [row.id, row]));
   const setting = (id, group) => (settings.has(id) ? [{ ...settings.get(id), group }] : []);
   const options = [
+    { id: "reflections", label: I18n.t("reachingOut"), description: I18n.t("reflectionsDesc"), group: "" },
+    { id: "memory", label: I18n.t("memory"), description: I18n.t("memoryDesc"), group: "" },
+    { id: "crisis", label: I18n.t("crisisResources"), description: I18n.t("crisisResourcesDesc"), group: "" },
     {
       id: "notifications",
       label: I18n.t("notifications"),
@@ -9750,8 +9753,6 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       description: I18n.t("notificationsDesc"),
       group: "",
     },
-    { id: "memory", label: I18n.t("memory"), description: I18n.t("memoryDesc"), group: "" },
-    { id: "crisis", label: I18n.t("crisisResources"), description: I18n.t("crisisResourcesDesc"), group: "" },
     {
       id: "language",
       label: I18n.t("replyLanguage"),
@@ -9897,8 +9898,9 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
   }
   const openWorkspace = (tab) => () => {
     setWorkspaceVisible(true);
-    window.MemorySurface?.select(tab, { focus: false });
+    window.MemorySurface?.select(tab);
   };
+  if (choice === "reflections") { await launch("reflections", openWorkspace("outreach")); return; }
   if (choice === "memory") { await launch("memory", openWorkspace("memories")); return; }
   if (choice === "your-data") { await launch("your-data", openWorkspace("data")); return; }
   if (choice === "crisis") { await launch("crisis", () => openCrisisResources()); return; }
@@ -11303,21 +11305,20 @@ const { renderWaiting } = MemorySurface.bindCheckIns(api, reflectionActionHandle
 // Push lives at the top of check-ins; the menu row goes straight to it.
 function openPushSettings() {
   setWorkspaceVisible(true);
-  window.MemorySurface?.select("outreach", { focus: false });
-  const heading = $("proactivity-heading");
-  const card = heading.closest("section");
-  // Turn on when it can be pressed; the card's name when push is already on, blocked or still loading.
+  window.MemorySurface?.select("outreach", { focus: false, view: "notifications" });
+  const title = workspace.querySelector(".workspace-header h2");
+  // Turn on when it can be pressed; the screen's name when push is already on, blocked or still loading.
   const land = () => {
-    card.scrollIntoView({ block: "start" });
+    title.scrollIntoView({ block: "start" });
     const button = $("push-subscribe");
-    (button.disabled || !button.offsetParent ? heading : button).focus({ preventScroll: true });
+    (button.disabled || !button.offsetParent ? title : button).focus({ preventScroll: true });
   };
   land();
-  // What loads above the card pushes it down; it is put back once the page has settled.
+  // The push state arrives with the page: the right control is found again once it has.
   void workspaceLoading.finally(() => {
     const focused = document.activeElement;
-    if (workspace.hidden || card.closest("[hidden]")) return;
-    if (focused === document.body || card.contains(focused)) land();
+    if (workspace.hidden || workspace.dataset.view !== "notifications") return;
+    if (focused === document.body || workspace.contains(focused)) land();
   });
 }
 

@@ -613,6 +613,8 @@ button.confirm:hover { border-color: var(--positive); }
   text-decoration: none;
 }
 #crisis-country-status { color: var(--text-mid); font-size: var(--t-meta); }
+#crisis-country-now { margin: 0 0 .5rem; color: var(--text-mid); font-size: var(--t-meta); }
+#crisis-country-now:empty { display: none; }
 #crisis-contacts { display: grid; gap: .5rem; margin-block: .25rem .875rem; padding: 0; list-style: none; }
 #crisis-contacts li {
   display: flex;
@@ -2765,7 +2767,7 @@ html.sheet-open { overflow: hidden; }
   height: 0.25rem;
   margin: 0.125rem auto 0.875rem;
   border-radius: 999px;
-  background: var(--ink-400);
+  background: color-mix(in srgb, var(--text-low) 70%, var(--ink-100));
 }
 .more-back-btn {
   display: inline-flex;
@@ -2822,6 +2824,8 @@ html.sheet-open { overflow: hidden; }
   padding-top: 0.625rem;
   background: var(--ink-100);
 }
+/* Once rows pass under it, the title ends on a hairline, as Cancel begins on one. */
+.sheet.scrolled .sheet-head { box-shadow: 0 1px 0 var(--ink-300); }
 .sheet .sub {
   margin: 0 0 0.875rem;
   color: var(--text-mid);
@@ -3856,15 +3860,15 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
   /* Whole groups stand side by side, so each one reads top to bottom. */
   .sheet:has(.opt-group) { max-width: 46rem; }
   .sessions-docked .sheet:has(.opt-group) { max-width: min(46rem, calc(100vw - var(--rail) - 2rem)); }
-  .sheet .opt-groups { columns: 2; column-gap: 1rem; }
+  .sheet .opt-groups { columns: 2; column-gap: 1rem; margin-bottom: .75rem; }
   .sheet .opt-group { margin-bottom: .375rem; break-inside: avoid; }
   /* The first block has no heading: it starts level with the blocks beside it, a heading's height down. */
   .sheet .opt-groups > .opt-group:first-child { margin-top: 1.4375rem; }
   .sheet .opt-group .opt { min-height: 2.75rem; padding-block: .375rem; align-content: center; }
 }
 @media (min-width: 80rem) {
-  .sheet:has(.opt-group) { max-width: 58rem; }
-  .sessions-docked .sheet:has(.opt-group) { max-width: min(58rem, calc(100vw - var(--rail) - 2rem)); }
+  .sheet:has(.opt-group) { max-width: 66rem; }
+  .sessions-docked .sheet:has(.opt-group) { max-width: min(66rem, calc(100vw - var(--rail) - 2rem)); }
   .sheet .opt-groups { columns: 3; }
 }
 
@@ -4040,6 +4044,7 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 .workspace label > input[type="file"] { position: absolute; width: 1px; height: 1px; opacity: 0; }
 .workspace .file-button {
   display: inline-flex;
+  justify-self: start;
   align-items: center;
   min-height: 2.75rem;
   margin-inline-end: .75rem;
@@ -4057,6 +4062,9 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 /* A count of memories says nothing about reflections or data. */
 .workspace[data-tab]:not([data-tab="memories"]) #model-subtitle { display: none; }
 .digest-card:has(#digest-list:empty) { display: none; }
+/* Notifications on its own: the settings card without the tabs or what arrived around it. */
+.workspace[data-view="notifications"] :is(#memory-tabs, #model-subtitle, #proactivity-heading) { display: none; }
+.workspace[data-view="notifications"] [data-memory-panel="outreach"] > :not(.notification-settings) { display: none; }
 .workspace label:has(> input[type="file"])::after {
   content: attr(data-file);
   color: var(--text-mid);

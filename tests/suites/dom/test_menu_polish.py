@@ -145,7 +145,7 @@ def test_the_menu_groups_each_setting_where_someone_would_look_for_it(
     assert [label for label, _ in groups] == labels
     rows = [[row for row in ids if row != "seasonal-portraits"] for _, ids in groups]
     assert rows == [
-        ["notifications", "memory", "crisis"],
+        ["reflections", "memory", "crisis", "notifications"],
         ["language", "style", "memory-search"],
         ["voice-mode", "voice", "voice-speed", "sound", "haptic"],
         ["interface", "appearance", "reading-comfort", "companion-animal"],
@@ -182,6 +182,7 @@ def test_memory_and_your_data_each_open_their_own_tab(app: AppHarness, row: str,
 
     expect(page.locator(f"[data-memory-panel='{tab}']")).to_be_visible()
     expect(page.locator(f"[data-memory-tab='{tab}']")).to_have_attribute("aria-selected", "true")
+    expect(page.locator(f"[data-memory-tab='{tab}']")).to_be_focused()
     page.locator("#model-workspace [data-more-back]").click()
     expect(page.locator(f"{SHEET} button[data-id='{row}']")).to_be_focused()
 
@@ -252,7 +253,8 @@ _DESKTOP_MENU = """() => {
     const rect = group.getBoundingClientRect();
     tops[Math.round(rect.left)] = Math.min(tops[Math.round(rect.left)] ?? Infinity, Math.round(rect.top));
   }
-  return { groups, hidden, offCentre, tops: [...new Set(Object.values(tops))], sideways: sheet.scrollWidth - sheet.clientWidth, scrolls: sheet.scrollHeight - sheet.clientHeight,
+  const floor = Math.max(...[...sheet.querySelectorAll('.opt-group')].map((group) => group.getBoundingClientRect().bottom));
+  return { groups, hidden, offCentre, tops: [...new Set(Object.values(tops))], breath: Math.round(cancel.top - floor), sideways: sheet.scrollWidth - sheet.clientWidth, scrolls: sheet.scrollHeight - sheet.clientHeight,
     margin: Math.round(Math.min(box.left - (document.querySelector('.sessions-panel')?.getBoundingClientRect().right || 0),
       innerWidth - box.right)), cancel: Math.round(cancel.width) };
 }"""
@@ -281,6 +283,7 @@ def test_the_desktop_menu_stands_whole_groups_side_by_side(
     assert len(state["tops"]) == 1, f"the columns' first blocks start at different heights: {state}"
     if height >= 900:
         assert state["scrolls"] <= 0, f"the menu scrolls on a full desktop window: {state}"
+        assert state["breath"] >= 12, f"Close sits against the column above it: {state}"
 
 
 @pytest.mark.parametrize(("locale", "word"), [("en", "Off"), ("es", "Desactivadas"), ("pt", "Desligadas")])
@@ -351,9 +354,8 @@ def test_the_workspace_is_titled_after_the_tab_it_shows(
     expect(page.locator("#model-workspace .workspace-header h2")).to_have_text("Your data")
 
 
-def test_the_notifications_row_lands_on_the_card_named_for_it(app: AppHarness) -> None:
-    """Reflections and waiting messages load above the settings after the row is tapped;
-    the card the row promised still ends at the top of the screen."""
+def test_the_notifications_row_opens_a_screen_that_is_only_notifications(app: AppHarness) -> None:
+    """Reflections and waiting messages are not in the way, whatever loads after the tap."""
     _speak(app, "en", 390)
     stub_check_ins(
         app,
@@ -369,13 +371,64 @@ def test_the_notifications_row_lands_on_the_card_named_for_it(app: AppHarness) -
     page.locator("#more").click()
     page.locator(f"{SHEET} button[data-id='notifications']").click()
     expect(page.locator("#proactivity-channels form").first).to_be_visible()
-    expect(page.locator("#in-app-outreach > *")).to_have_count(6)
     page.wait_for_timeout(600)
 
-    heading = page.locator("#proactivity-heading")
-    expect(heading).to_have_text("Notifications and schedule")
-    top = heading.bounding_box()
-    assert top and 0 <= top["y"] <= 160, f"the settings card is not where the row left me: {top}"
+    title = page.locator("#model-workspace .workspace-header h2")
+    expect(title).to_have_text("Notifications")
+    expect(title).to_be_focused()
+    for gone in ("#memory-tabs", "#pending-insights", "#in-app-outreach", "#upcoming-check-in", "#past-check-ins",
+                 "#model-subtitle"):
+        expect(page.locator(gone)).to_be_hidden()
+    panel = page.locator("#push-panel").bounding_box()
+    assert panel and panel["y"] <= 260, f"the push settings are not at the top of their screen: {panel}"
+    page.locator("#model-workspace [data-more-back]").click()
+    expect(page.locator(f"{SHEET} button[data-id='notifications']")).to_be_focused()
+
+
+@pytest.mark.parametrize(
+    ("locale", "words"),
+    [
+        ("en", ["Reflections", "Check-ins, digests and what's been sent.", "Notifications",
+                "When check-ins reach you, and how often."]),
+        ("es", ["Reflexiones", "Mensajes, resúmenes y lo que se ha enviado.", "Notificaciones",
+                "Cuándo te llegan los mensajes y con qué frecuencia."]),
+        ("pt", ["Reflexões", "Mensagens, resumos e o que foi enviado.", "Notificações",
+                "Quando as mensagens chegam e com que frequência."]),
+    ],
+)
+def test_reflections_has_its_own_row_and_crisis_help_stays_in_sight_on_a_small_phone(
+    app: AppHarness, locale: str, words: list[str]
+) -> None:
+    page = app.page
+    page.set_viewport_size({"width": 320, "height": 568})
+    stub_check_ins(app)
+    page.evaluate("locale => I18n.setLocale(locale)", locale)
+    page.locator("#more").click()
+    rows = {row: page.locator(f"{SHEET} button[data-id='{row}']") for row in ("reflections", "notifications", "crisis")}
+
+    assert [rows["reflections"].locator(".ot").inner_text(), rows["reflections"].locator(".od").inner_text(),
+            rows["notifications"].locator(".ot").inner_text(), rows["notifications"].locator(".od").inner_text()] == words
+    crisis = rows["crisis"].bounding_box()
+    close = page.locator(f"{SHEET} .opt.ghost").bounding_box()
+    assert crisis and close and crisis["y"] + crisis["height"] <= close["y"] + 0.5, "Crisis resources needs a scroll"
+
+    rows["reflections"].click()
+    expect(page.locator("#model-workspace .workspace-header h2")).to_have_text(words[0])
+    expect(page.locator("[data-memory-tab='outreach']")).to_be_focused()
+    expect(page.locator("#memory-tabs")).to_be_visible()
+    assert page.evaluate("() => document.querySelector('.content-shell, #model-workspace').scrollTop") == 0
+
+
+def test_the_reflections_tab_reads_what_arrived_before_the_settings(app: AppHarness) -> None:
+    _speak(app, "en", 390)
+    stub_check_ins(app)
+    open_check_ins(app)
+
+    tops = app.page.evaluate(
+        """() => ['insights-heading', 'upcoming-check-in-heading', 'past-check-ins-heading', 'proactivity-heading']
+          .map((id) => Math.round(document.getElementById(id).getBoundingClientRect().top))"""
+    )
+    assert tops == sorted(tops), f"the settings come before what was sent: {tops}"
 
 
 @pytest.mark.parametrize(
@@ -454,6 +507,11 @@ def test_your_data_speaks_the_app_language_all_the_way_down(
         assert native is None or native["width"] <= 1, f"the browser's own button still shows: {native}"
         box = label.locator(".file-button").bounding_box()
         assert box and box["height"] >= 44, box
+        words = label.locator(".file-button").evaluate(
+            "el => { const range = document.createRange(); range.selectNodeContents(el);"
+            " return range.getBoundingClientRect().width; }"
+        )
+        assert box["width"] <= words + 40, f"the button stretches past its words: {box['width']} for {words}"
     with page.expect_file_chooser() as chooser:
         page.locator("label:has(#research-file) .file-button").click()
     chooser.value.set_files({"name": "notes.txt", "mimeType": "text/plain", "buffer": b"hello"})
@@ -503,7 +561,8 @@ _HEAD = """() => {
     const mid = document.elementFromPoint(rect.left + 4, rect.top + rect.height / 2);
     return rect.top < headBottom && rect.bottom > box.top && mid === label;
   }).map((label) => label.textContent);
-  return { scrolled: sheet.scrollTop, title: shown(title), back: back.hidden || shown(back), sliced };
+  const line = getComputedStyle(sheet.querySelector('.sheet-head')).boxShadow;
+  return { scrolled: sheet.scrollTop, title: shown(title), back: back.hidden || shown(back), sliced, line };
 }"""
 
 
@@ -521,12 +580,18 @@ def test_a_long_sheet_keeps_its_title_and_back_in_reach_on_a_small_phone(
         page.locator(f"{SHEET} button[data-id='{row}']").click()
         expect(page.locator(f"{SHEET} .sheet-back")).to_be_visible()
     page.wait_for_timeout(400)
+    resting = page.evaluate("() => getComputedStyle(document.querySelector('.sheet.show .sheet-head')).boxShadow")
 
     state = page.evaluate(_HEAD)
+    page.wait_for_timeout(100)
+    state["line"] = page.evaluate("() => getComputedStyle(document.querySelector('.sheet.show .sheet-head')).boxShadow")
 
     assert state["scrolled"] > 0 or row == "language", f"the fixture no longer scrolls: {state}"
     assert state["title"] and state["back"], f"the title or Back scrolled away: {state}"
     assert state["sliced"] == [], f"a group heading is cut by the sheet's top edge: {state}"
+    assert resting == "none", f"a sheet at rest draws a line under its title: {resting}"
+    if state["scrolled"] > 0:
+        assert state["line"] != "none", "rows pass under the title with nothing to mark its edge"
 
 
 def test_a_choice_sheet_is_a_group_of_radios_the_arrow_keys_walk(app: AppHarness) -> None:
@@ -760,3 +825,46 @@ def test_the_push_panel_and_the_first_channel_do_not_read_as_one_double_border(a
           - document.getElementById('push-panel').getBoundingClientRect().bottom"""
     )
     assert gap >= 12, f"the channel's rule sits {gap}px under the push panel"
+
+
+@pytest.mark.parametrize(("locale", "line"), [("en", "Country: Brazil"), ("es", "País: Brasil"), ("pt", "País: Brasil")])
+def test_crisis_numbers_say_which_country_they_are_for_before_the_numbers(
+    app: AppHarness, locale: str, line: str
+) -> None:
+    page = app.page
+    page.set_viewport_size({"width": 320, "height": 568})
+    app.api["/api/crisis-resources"] = _BRAZIL
+    page.evaluate("locale => I18n.setLocale(locale)", locale)
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='crisis']").click()
+    expect(page.locator("#crisis-contacts a[href^='tel:']")).to_have_count(2)
+
+    country = page.locator("#crisis-country-now")
+    expect(country).to_have_text(line)
+    named, first = country.bounding_box(), page.locator("#crisis-contacts li").first.bounding_box()
+    assert named and first and named["y"] + named["height"] <= first["y"] + 0.5, (named, first)
+    page.evaluate("() => I18n.setLocale('en')")
+    expect(country).to_have_text("Country: Brazil")
+
+
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_the_sheets_drag_handle_can_be_seen_in_both_appearances(app: AppHarness, theme: str) -> None:
+    page = app.page
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.evaluate("theme => { document.documentElement.dataset.theme = theme; }", theme)
+    page.locator("#more").click()
+    expect(page.locator(f"{SHEET} .grab")).to_be_visible()
+
+    ratio = page.evaluate(
+        """() => {
+          const paint = (color) => { const c = document.createElement('canvas').getContext('2d');
+            c.fillStyle = color; c.fillRect(0, 0, 1, 1); return [...c.getImageData(0, 0, 1, 1).data].slice(0, 3); };
+          const light = (rgb) => { const [r, g, b] = rgb.map((v) => { v /= 255;
+            return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+          const sheet = document.querySelector('.sheet.show');
+          const a = light(paint(getComputedStyle(sheet.querySelector('.grab')).backgroundColor));
+          const b = light(paint(getComputedStyle(sheet).backgroundColor));
+          return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+        }"""
+    )
+    assert ratio >= 3, f"the handle is {ratio:.2f}:1 against its sheet"

@@ -93,6 +93,7 @@
     buildContent(entry.config);
     // One element shows every sheet in turn; the next one starts at its title.
     elements.sheet.scrollTop = 0;
+    elements.sheet.classList.remove("scrolled");
     state.current = entry;
 
     elements.scrim.hidden = false;
@@ -282,6 +283,7 @@
     elements.subtitle = subtitle;
 
     scrim.addEventListener("click", close);
+    sheet.addEventListener("scroll", () => sheet.classList.toggle("scrolled", sheet.scrollTop > 0), { passive: true });
     if ("PointerEvent" in window) setupSwipe();
   }
 

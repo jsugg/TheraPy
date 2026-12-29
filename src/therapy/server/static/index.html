@@ -347,7 +347,7 @@
     <div class="content-shell">
       <section id="model-workspace" class="workspace" data-i18n-aria="memory" hidden>
         <header class="workspace-header">
-          <h2 data-i18n="memory">Memory</h2>
+          <h2 tabindex="-1" data-i18n="memory">Memory</h2>
           <button id="model-close" class="icon-button" type="button" data-i18n-aria="closeMemory">
             <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
           </button>
@@ -412,7 +412,15 @@
             <h3 id="digest-heading" data-i18n="channel_digest">Digest</h3>
             <div id="digest-list"></div>
           </section>
-          <section class="workspace-card" aria-labelledby="proactivity-heading">
+          <section class="workspace-card" aria-labelledby="upcoming-check-in-heading">
+            <h3 id="upcoming-check-in-heading" data-i18n="upcomingCheckIn">Coming up</h3>
+            <div id="upcoming-check-in" aria-live="polite"></div>
+          </section>
+          <section class="workspace-card" aria-labelledby="past-check-ins-heading">
+            <h3 id="past-check-ins-heading" data-i18n="pastCheckIns">What's been sent</h3>
+            <div id="past-check-ins"></div>
+          </section>
+          <section class="workspace-card notification-settings" aria-labelledby="proactivity-heading">
             <h3 id="proactivity-heading" tabindex="-1" data-i18n="proactiveReflections">Proactive reflections</h3>
             <p data-i18n="proactivityPrivacy">Each channel stays off until you turn it on. Times use your saved timezone.</p>
             <div id="push-panel" class="push-panel" data-state="off">
@@ -430,14 +438,6 @@
               <p id="push-test-status" class="push-test-status" role="status" aria-live="polite" hidden></p>
             </div>
             <div id="proactivity-channels"></div>
-          </section>
-          <section class="workspace-card" aria-labelledby="upcoming-check-in-heading">
-            <h3 id="upcoming-check-in-heading" data-i18n="upcomingCheckIn">Coming up</h3>
-            <div id="upcoming-check-in" aria-live="polite"></div>
-          </section>
-          <section class="workspace-card" aria-labelledby="past-check-ins-heading">
-            <h3 id="past-check-ins-heading" data-i18n="pastCheckIns">What's been sent</h3>
-            <div id="past-check-ins"></div>
           </section>
         </section>
 
@@ -625,6 +625,7 @@
         </button>
       </form>
     </header>
+    <p id="crisis-country-now"></p>
     <ul id="crisis-contacts"></ul>
     <p id="crisis-deployment-text"></p>
     <div id="crisis-secondary-slot"></div>

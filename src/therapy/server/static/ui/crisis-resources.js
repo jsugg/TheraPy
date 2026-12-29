@@ -23,6 +23,7 @@
   const dialog = document.getElementById("crisis-resources");
   const picker = document.getElementById("crisis-country");
   const contacts = document.getElementById("crisis-contacts");
+  const countryNow = document.getElementById("crisis-country-now");
   const fallback = document.getElementById("crisis-fallback");
   const localEmergency = document.getElementById("crisis-local-emergency");
   const regionalEmergency = document.getElementById("crisis-regional-emergency");
@@ -106,6 +107,21 @@
     status.textContent = key ? I18n.t(key) : "";
   }
 
+  // Whose numbers these are, said before the numbers themselves.
+  let namedLocation = null;
+  function nameCountry(location = namedLocation) {
+    namedLocation = location;
+    if (!countryNow) return;
+    let place = "";
+    if (location && contacts.childElementCount) {
+      try {
+        place = location === "CA-NU" ? I18n.t("crisisNunavut")
+          : new Intl.DisplayNames([I18n.locale()], { type: "region" }).of(location);
+      } catch { place = location; }
+    }
+    countryNow.textContent = place ? I18n.t("crisisCountryNow", { country: place }) : "";
+  }
+
   function setEmergencyGuidance(guidance) {
     if (localEmergency) localEmergency.hidden = Boolean(guidance);
     if (regionalEmergency) regionalEmergency.textContent = guidance || "";
@@ -116,6 +132,7 @@
     if (!usingOffline && (displayedSnapshot && snapshotLocation(displayedSnapshot)) !== country) {
       displayedSnapshot = undefined;
       contacts.replaceChildren();
+      nameCountry(null);
       deploymentText.textContent = "";
       setEmergencyGuidance(null);
       fallback.hidden = false;
@@ -244,6 +261,7 @@
       }
       contacts.append(item);
     }
+    nameCountry(location);
     setEmergencyGuidance(generic ? null : emergencyGuidance(data));
     fallback.hidden = !(generic || data.directory);
     deploymentText.textContent = contacts.childElementCount || !fallback.hidden ? "" : data.resources;
@@ -295,6 +313,7 @@
       item.append(link);
       contacts.append(item);
     }
+    nameCountry(location);
     setEmergencyGuidance(location === "CA-NU" ? bundle.nunavutGuidance[language] : null);
     fallback.hidden = contacts.childElementCount > 0 && location !== "CA-NU";
   }
@@ -335,6 +354,7 @@
       Array.from(contacts.children).forEach((item, index) => {
         item.firstChild.textContent = contactLabel(data, data.contacts[index]);
       });
+      nameCountry();
       if (regionalEmergency?.textContent) setEmergencyGuidance(emergencyGuidance(data));
     }
     showStatus(statusMessage);
