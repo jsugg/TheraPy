@@ -946,3 +946,108 @@ test("notificationclick on push_test confirms in open window without navigating 
   assert.equal(navigated, 0);
   assert.ok(received.some((msg) => msg.type === "push_test_confirmed"));
 });
+
+test("a cold check-in opens before either reporting request finishes", async () => {
+  const routes = [], requests = [], timeouts = [];
+  let release;
+  const stalled = new Promise(resolve => { release = resolve; });
+  const probe = worker({
+    openWindow: async url => routes.push(url),
+    AbortSignal: { timeout(ms) { timeouts.push(ms); return AbortSignal.timeout(ms); } },
+    fetch: (url, options) => {
+      requests.push([url, options.signal]);
+      return stalled;
+    },
+  });
+  const clicked = probe.event("notificationclick", {
+    notification: { close() {}, data: { url: "/#check-ins", job_id: "a+b" } },
+  });
+  await new Promise(setImmediate);
+  try {
+    assert.deepEqual(routes, ["https://example.test/#check-ins?job=a%2Bb"]);
+    assert.deepEqual(requests.map(([url]) => url).sort(),
+      ["/api/proactivity/jobs/a%2Bb/opened", "/api/telemetry/client"]);
+    assert.ok(requests.every(([, signal]) => signal instanceof AbortSignal));
+    assert.ok(timeouts.length >= 2 && timeouts.every(ms => ms > 0 && ms <= 8000));
+  } finally {
+    release(asset());
+    await clicked;
+  }
+});
+
+for (const hash of ["#check-ins", "#model"]) {
+  test(`a warm ${hash} tap keeps a live installed window and sends the job separately`, async () => {
+    const events = [];
+    const client = {
+      url: "https://example.test/?launch=installed",
+      focus() { events.push("focus"); },
+      navigate(url) { events.push(url); return Promise.resolve(client); },
+      postMessage(data, ports) {
+        if (data.type !== "open_hash") return;
+        events.push([data.hash, data.jobId]);
+        ports[0].postMessage(true);
+      },
+    };
+    const probe = worker({ clients: [client] });
+    await probe.event("notificationclick", {
+      notification: { close() {}, data: { url: "/" + hash, job_id: "j1" } },
+    });
+    assert.deepEqual(events, [[hash, "j1"], "focus"]);
+  });
+}
+
+test("only an unacknowledged check-in navigates, carrying the job in the fragment", async () => {
+  const events = [];
+  const client = {
+    url: "https://example.test/",
+    focus() { events.push("focus"); },
+    navigate(url) { events.push(url); return Promise.resolve(client); },
+    postMessage(data) { if (data.type === "open_hash") events.push(data.hash); },
+  };
+  const probe = worker({ clients: [client] });
+  const clicked = probe.event("notificationclick", {
+    notification: { close() {}, data: { url: "/#check-ins", job_id: "j1" } },
+  });
+  await new Promise(setImmediate);
+  assert.deepEqual(events, ["#check-ins"]);
+  probe.timers.at(-1)();
+  await clicked;
+  assert.deepEqual(events, ["#check-ins", "https://example.test/#check-ins?job=j1", "focus"]);
+});
+
+test("a cold test notification carries its confirmation through unlock", async () => {
+  const urls = [];
+  const probe = worker({ openWindow: async url => urls.push(url) });
+  await probe.event("notificationclick", {
+    notification: { close() {}, data: { url: "/#check-ins", push_test: true } },
+  });
+  assert.deepEqual(urls, ["https://example.test/#check-ins?test=confirmed"]);
+});
+
+test("a cold digest retains its model destination", async () => {
+  const urls = [];
+  const probe = worker({ openWindow: async url => urls.push(url) });
+  await probe.event("notificationclick", {
+    notification: { close() {}, data: { url: "/#model", job_id: "digest" } },
+  });
+  assert.deepEqual(urls, ["https://example.test/#model"]);
+});
+
+test("a sign-in document does not take a tap away from an open app window", async () => {
+  const events = [];
+  const client = {
+    url: "https://example.test/",
+    focus() { events.push("focus"); },
+    navigate(url) { events.push(url); return Promise.resolve(client); },
+    postMessage(data, ports) {
+      if (data.type !== "open_hash") return;
+      events.push(data.hash);
+      ports[0].postMessage(true);
+    },
+  };
+  const probe = worker({ clients: [{ ...client, url: "https://example.test/signin.html" }, client] });
+  await probe.event("notificationclick", {
+    notification: { close() {}, data: { url: "/#model" } },
+  });
+  assert.deepEqual(events, ["#model", "focus"]);
+});
