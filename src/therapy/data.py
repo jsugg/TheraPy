@@ -1839,10 +1839,11 @@ class DataSovereignty:
                     matched_edge_ids.add(eid)
 
         # Decision 01 (Restore wins with explicit warning): claims retained from the
-        # restored archive supersede conflicting live deletion tombstones so restored
-        # memories do not land in a split-brain state where a live claim is also
-        # tombstoned. Hard `never_store` rules still filter matching claims above, and
-        # non-conflicting post-backup tombstones stay preserved.
+        # restored archive supersede conflicting deletion tombstones (both archived
+        # and live/recovery-source) so restored memories do not land in a split-brain
+        # state where an active claim is also tombstoned. Hard `never_store` rules
+        # still filter matching claims above, and non-conflicting tombstones stay
+        # preserved.
         restored_claim_tombstones: set[tuple[str, str]] = set()
         if effective_key is not None:
             for nid, node in nodes_by_id.items():
@@ -1883,6 +1884,14 @@ class DataSovereignty:
                 stmt_sig = f"{base_sig}:{normalize_statement(str(edge.get('statement', '')))}"
                 for sig in (stmt_sig, base_sig):
                     restored_claim_tombstones.add(("edge", tombstone_digest(effective_key, sig)))
+
+        if restored_claim_tombstones:
+            filtered["tombstones"] = [
+                row
+                for row in filtered["tombstones"]
+                if (str(row.get("claim_kind", "")), str(row.get("digest", "")))
+                not in restored_claim_tombstones
+            ]
 
         # Preserve non-conflicting deletion tombstones keyed by the same tombstone key.
         tombstone_rows = filtered["tombstones"]
@@ -1979,6 +1988,12 @@ class DataSovereignty:
             drop_where("node_aliases", lambda r: r.get("node_id") in matched_node_ids)
         if matched_edge_ids:
             drop_where("edges", lambda r: r.get("id") in matched_edge_ids)
+        dropped_insight_ids: set[str] = {
+            str(row.get("id"))
+            for row in filtered["pending_insights"]
+            if matches_any(row.get("statement_snapshot"))
+            or matches_any(row.get("note_payload_json"))
+        }
         if matched_node_ids or matched_edge_ids:
             def matched_claim(r: dict[str, object]) -> bool:
                 return (
@@ -1988,23 +2003,74 @@ class DataSovereignty:
 
             drop_where("claim_evidence", matched_claim)
             drop_where("lifecycle_events", matched_claim)
-            drop_where("pending_insights", matched_claim)
-            dropped_insight_ids = {
+            dropped_insight_ids.update(
                 str(row.get("id"))
-                for row in tables["pending_insights"]
+                for row in filtered["pending_insights"]
                 if matched_claim(row)
-            }
-            if dropped_insight_ids:
-                drop_where(
-                    "insight_history",
-                    lambda r: str(r.get("insight_id")) in dropped_insight_ids,
-                )
+            )
             matched_node_strs = {str(nid) for nid in matched_node_ids}
             drop_where(
                 "semantic_embeddings",
                 lambda r: r.get("entity_kind") == "node"
                 and str(r.get("entity_id")) in matched_node_strs,
             )
+
+        if dropped_insight_ids:
+            drop_where(
+                "pending_insights",
+                lambda r: str(r.get("id")) in dropped_insight_ids,
+            )
+            drop_where(
+                "insight_history",
+                lambda r: str(r.get("insight_id")) in dropped_insight_ids,
+            )
+
+        # Filter stored outreach tables matching active `never_store` rules or dropped insights.
+        dropped_job_ids: set[str] = {
+            str(row.get("id"))
+            for row in filtered["proactivity_jobs"]
+            if matches_any(row.get("topic")) or matches_any(row.get("payload_json"))
+        }
+
+        def _digest_matches_never_store(row: dict[str, object]) -> bool:
+            if str(row.get("job_id") or "") in dropped_job_ids:
+                return True
+            if matches_any(row.get("content")):
+                return True
+            raw_ids = row.get("insight_ids_json")
+            if isinstance(raw_ids, str) and raw_ids.strip() and dropped_insight_ids:
+                try:
+                    loaded = cast(object, json.loads(raw_ids))
+                    if isinstance(loaded, list) and any(
+                        str(item) in dropped_insight_ids
+                        for item in cast(list[object], loaded)
+                    ):
+                        return True
+                except json.JSONDecodeError:
+                    pass
+            return False
+
+        dropped_digest_job_ids: set[str] = {
+            str(row.get("job_id") or "")
+            for row in filtered["digests"]
+            if _digest_matches_never_store(row) and row.get("job_id")
+        }
+        drop_where(
+            "in_app_messages",
+            lambda r: str(r.get("insight_id") or "") in dropped_insight_ids
+            or str(r.get("job_id") or "") in dropped_job_ids
+            or str(r.get("job_id") or "") in dropped_digest_job_ids
+            or matches_any(r.get("message")),
+        )
+        drop_where("digests", _digest_matches_never_store)
+        if dropped_job_ids:
+            drop_where(
+                "proactivity_jobs",
+                lambda r: str(r.get("id") or "") in dropped_job_ids,
+            )
+        for row in filtered["proactivity_settings"]:
+            if matches_any(row.get("topic")):
+                row["topic"] = None
 
         drop_where("observation_inbox", lambda r: matches_any(r.get("text")))
 

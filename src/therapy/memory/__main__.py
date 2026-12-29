@@ -42,9 +42,28 @@ def _parser() -> argparse.ArgumentParser:
     export = commands.add_parser("export", help="export all owner data and corpus")
     export.add_argument("--output", type=Path)
 
-    restore = commands.add_parser("restore", help="restore a complete owner export")
+    restore = commands.add_parser(
+        "restore",
+        help=(
+            "restore a complete owner export (replaces current local data; "
+            "memories forgotten after that backup may return while active "
+            "never-store rules still apply)"
+        ),
+        description=(
+            "Restore a complete owner export, replacing all current local data. "
+            "Memories forgotten after that backup may return, while active "
+            "never-store rules still apply."
+        ),
+    )
     restore.add_argument("--input", type=Path, required=True)
-    restore.add_argument("--yes", action="store_true")
+    restore.add_argument(
+        "--yes",
+        action="store_true",
+        help=(
+            "confirm replacing current local data (including returning "
+            "memories forgotten after that backup)"
+        ),
+    )
 
     delete = commands.add_parser("delete", help="delete all owner data and corpus")
     delete.add_argument("--yes", action="store_true")
@@ -373,7 +392,12 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "restore":
             if not args.yes:
-                print("Refusing destructive restore without --yes.", file=sys.stderr)
+                print(
+                    "Refusing destructive restore without --yes. Restoring an older "
+                    "backup replaces all current local data; memories forgotten after "
+                    "that backup may return, while active never-store rules still apply.",
+                    file=sys.stderr,
+                )
                 return 2
             snapshot_value: object = json.loads(args.input.read_text(encoding="utf-8"))
             if not isinstance(snapshot_value, dict):

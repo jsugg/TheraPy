@@ -462,10 +462,28 @@ def test_decision01_restore_wins_clears_conflicting_live_tombstones_and_keeps_ne
     node_c = model.add_user_statement("pattern", f"Discussed salary {canary}.")
     assert node_c is not None
 
+    if not omit_tombstone_key:
+        # Seed both an unrelated pre-backup tombstone (creating `tombstone.key` in the archive)
+        # AND an archived compatible-type tombstone (`thread`) for Node A while Node A (`pattern`)
+        # remains active in the archive (P1 #3 + P2 #8).
+        pre_deleted = model.add_user_statement("pattern", "Pre-backup deleted note.")
+        assert pre_deleted is not None
+        assert model.delete_node(pre_deleted)
+        archived_compat = model.add_user_statement("thread", "Morning walks calm my nerves.")
+        assert archived_compat is not None
+        assert model.delete_node(archived_compat)
+
     snapshot = sovereignty.export_snapshot()
-    if omit_tombstone_key:
-        raw_files = snapshot["files"]
-        assert isinstance(raw_files, list)
+    raw_files = snapshot["files"]
+    assert isinstance(raw_files, list)
+    has_archive_key = any(
+        isinstance(entry, dict)
+        and cast(dict[str, object], entry).get("path") == TOMBSTONE_KEY_FILE
+        for entry in cast(list[object], raw_files)
+    )
+    if not omit_tombstone_key:
+        assert has_archive_key, "fixture must actually include tombstone.key when not omitted"
+    else:
         snapshot["files"] = [
             entry
             for entry in cast(list[object], raw_files)
@@ -480,11 +498,11 @@ def test_decision01_restore_wins_clears_conflicting_live_tombstones_and_keeps_ne
     node_d = model.add_user_statement("pattern", "Post-backup deleted note.")
     assert node_d is not None
     assert model.delete_node(node_d)
-    # 3. Also add a compatible-type live tombstone for Node A's statement (`thread` resolves onto `pattern`).
-    compatible_node = model.add_user_statement("thread", "Morning walks calm my nerves.")
-    assert compatible_node is not None
-    assert model.delete_node(compatible_node)
-    # 4. Optionally add a hard `never_store` boundary after the backup.
+    if omit_tombstone_key:
+        live_compat = model.add_user_statement("thread", "Morning walks calm my nerves.")
+        assert live_compat is not None
+        assert model.delete_node(live_compat)
+    # 3. Optionally add a hard `never_store` boundary after the backup.
     if with_never_store_rule:
         model.add_boundary("never_store", "salary")
 
@@ -550,3 +568,296 @@ def test_decision01_restore_wins_clears_conflicting_live_tombstones_and_keeps_ne
         assert canary.encode("utf-8") not in sovereignty.db_path.read_bytes()
     else:
         assert f"Discussed salary {canary}." in restored_statements
+    if not omit_tombstone_key:
+        # Unrelated pre-backup archived tombstone also survived restore.
+        assert (
+            restored_model.upsert_node("pattern", "Pre-backup deleted note.", session_id="s-after")
+            is None
+        )
+
+
+def test_jobs_ledger_and_get_job_redact_hidden_reflection_and_muted_grounding(
+    tmp_path: Path,
+) -> None:
+    """P0 #1 + P0 #2: jobs ledger and already-pushed memory-grounded cards enforce live privacy."""
+    now = datetime.now(UTC)
+    model = UserModel(tmp_path)
+    node_id, _insight_id = _seed_proposed_node(model, "Evening walks ease tension.")
+    sent: list[str] = []
+
+    def accept_push(
+        _subscription: dict[str, object],
+        payload: str,
+        *,
+        urgency: str = "normal",
+        ttl: int = 0,
+    ) -> None:
+        del urgency, ttl
+        sent.append(payload)
+
+    service = ProactivityService(tmp_path, model=model, push_sender=accept_push)
+    service.subscribe("https://push.example/phone", "key-1", "auth-1")
+    _enable_channel(service, "check_in", topic=None)
+
+    # 1. Insight-backed check-in pushed, then muted -> hidden in BOTH in_app_messages and jobs ledger.
+    job_id = service.enqueue("check_in", now, idempotency_key="ledger-hide-insight")
+    assert service.deliver(job_id, now=now)["state"] == "delivered"
+    assert len(sent) == 1
+    assert model.edit_node(node_id, never_initiate=True)
+    assert service.in_app_messages() == []
+    job_after = service.get_job(job_id)
+    assert job_after is not None
+    assert job_after["message"] is None
+    listed = next(j for j in service.jobs() if j["id"] == job_id)
+    assert listed["message"] is None
+
+    # 2. Memory/session-grounded check-in ALREADY pushed to phone, then topic muted -> hidden!
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    store.add_turn(sid, "user", "text", "en", "Talked about marathon prep today.")
+    store.end_session(sid, summary="Discussed marathon training plan.")
+    with sqlite3.connect(store.db_path) as db, db:
+        db.execute("UPDATE sessions SET title = ? WHERE id = ?", ("Marathon training plan", sid))
+
+    grounded_job_id = service.enqueue(
+        "check_in", now + timedelta(minutes=5), idempotency_key="pushed-grounded-mute"
+    )
+    assert service.deliver(grounded_job_id, now=now + timedelta(minutes=5))["state"] == "delivered"
+    assert len(sent) == 2
+    assert any(
+        m["notified"] is True and "marathon" in str(m["message"]).casefold()
+        for m in service.in_app_messages()
+    )
+
+    service.suppress_topic("marathon")
+    assert service.in_app_messages() == []
+    grounded_after = service.get_job(grounded_job_id)
+    assert grounded_after is not None
+    assert grounded_after["message"] is None
+    assert "grounding" not in grounded_after["payload"]
+
+
+def test_mixed_digest_hides_withdrawn_entry_in_digests_and_jobs_and_hides_card_when_empty(
+    tmp_path: Path,
+) -> None:
+    """P0 #1: withdrawing one entry from a mixed digest removes its prose from digests & jobs."""
+    now = datetime.now(UTC)
+    model = UserModel(tmp_path)
+    node_a, _ins_a = _seed_proposed_node(model, "Secret coffee ritual calms mornings.")
+    node_b, _ins_b = _seed_proposed_node(model, "Evening stretches help sleep.")
+    sent: list[str] = []
+
+    def withdraw_a_after_first_device(
+        _subscription: dict[str, object],
+        payload: str,
+        *,
+        urgency: str = "normal",
+        ttl: int = 0,
+    ) -> None:
+        del urgency, ttl
+        sent.append(payload)
+        if len(sent) == 1:
+            assert model.edit_node(node_a, never_initiate=True)
+
+    service = ProactivityService(
+        tmp_path, model=model, push_sender=withdraw_a_after_first_device
+    )
+    service.subscribe("https://push.example/phone", "key-1", "auth-1")
+    service.subscribe("https://push.example/tablet", "key-2", "auth-2")
+    _enable_channel(service, "digest")
+    _enable_channel(service, "push")
+
+    job_id = service.enqueue("digest", now, idempotency_key="mixed-digest-privacy")
+    assert service.deliver(job_id, now=now)["state"] == "delivered"
+    # Entry B stayed live, so device 2 still received the digest notification.
+    assert len(sent) == 2
+
+    # Reading digests or jobs ledger MUST NOT expose withdrawn entry A, while keeping live B!
+    digests = service.digests()
+    assert len(digests) == 1
+    content = str(digests[0]["content"])
+    assert "Secret coffee ritual" not in content
+    assert "Evening stretches help sleep." in content
+    job = service.get_job(job_id)
+    assert job is not None
+    assert "Secret coffee ritual" not in str(job["message"] or "")
+    assert "Evening stretches help sleep." in str(job["message"] or "")
+
+    # Withdrawing entry B as well hides the digest, jobs prose, AND queued digest notice card!
+    assert model.edit_node(node_b, never_initiate=True)
+    assert service.digests() == []
+    job_empty = service.get_job(job_id)
+    assert job_empty is not None
+    assert job_empty["message"] is None
+    assert service.in_app_messages() == []
+
+
+def test_restore_filters_stored_digests_and_outreach_under_active_never_store(
+    tmp_path: Path,
+) -> None:
+    """P0 #1: restoring under active `never_store` drops matching digests, messages, and jobs."""
+    now = datetime.now(UTC)
+    data_dir = tmp_path / "restore-outreach"
+    sovereignty = DataSovereignty(data_dir)
+    model = UserModel(data_dir)
+    canary = "SALARY_DIGEST_CANARY_7771"
+    _seed_proposed_node(model, f"Discussed salary {canary} during review.")
+    service = ProactivityService(data_dir, model=model, push_sender=_discard_push)
+    _enable_channel(service, "digest")
+    _enable_channel(service, "check_in", topic=f"Salary {canary} prep")
+    d_job = service.enqueue("digest", now, idempotency_key="digest-canary")
+    assert service.deliver(d_job, now=now)["state"] == "delivered"
+    assert len(service.digests()) == 1
+    c_job = service.enqueue(
+        "check_in", now, idempotency_key="checkin-canary", topic=f"Salary {canary} prep"
+    )
+    assert service.deliver(c_job, now=now)["state"] == "delivered"
+
+    snapshot = sovereignty.export_snapshot()
+
+    # Add hard `never_store: "salary"` on live DB before restoring the older backup.
+    model.add_boundary("never_store", "salary")
+    sovereignty.restore_snapshot(snapshot)
+
+    restored_service = ProactivityService(data_dir, push_sender=_discard_push)
+    assert restored_service.digests() == []
+    assert restored_service.in_app_messages() == []
+    assert all(canary not in str(j.get("message") or "") for j in restored_service.jobs())
+    assert restored_service.channel_settings("check_in")["topic"] is None
+    sovereignty.store.checkpoint()
+    assert canary.encode("utf-8") not in sovereignty.db_path.read_bytes()
+
+
+def test_check_in_retry_after_topic_change_replaces_stale_queued_card(tmp_path: Path) -> None:
+    """P1 #4: changing check-in topic before retry updates the queued card instead of leaving old text."""
+    now = datetime.now(UTC)
+    attempts = 0
+
+    def flaky_push(
+        _subscription: dict[str, object],
+        _payload: str,
+        *,
+        urgency: str = "normal",
+        ttl: int = 0,
+    ) -> None:
+        nonlocal attempts
+        del urgency, ttl
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("transient 503")
+
+    service = ProactivityService(tmp_path, push_sender=flaky_push)
+    service.subscribe("https://push.example/phone", "key-1", "auth-1")
+    _enable_channel(service, "check_in", topic="Café routine")
+
+    job_id = service.enqueue("check_in", now, idempotency_key="retry-topic-swap", topic="Café routine")
+    first = service.deliver(job_id, now=now)
+    assert first["state"] == "retry"
+    assert "Café routine" in str(service.in_app_messages()[0]["message"])
+
+    _enable_channel(service, "check_in", topic="Evening walks")
+    retry_at = datetime.fromisoformat(str(first["next_attempt_at"]))
+    second = service.deliver(job_id, now=retry_at)
+    assert second["state"] == "delivered"
+    waiting = service.in_app_messages()
+    assert len(waiting) == 1
+    assert "Evening walks" in str(waiting[0]["message"])
+    assert "Café routine" not in str(waiting[0]["message"])
+    job_after = service.get_job(job_id)
+    assert job_after is not None
+    assert job_after["about"] == "Evening walks"
+    assert "Café routine" not in str(job_after["message"] or "")
+
+
+def test_suppress_topic_normalized_immediately_cancels_pending_jobs(tmp_path: Path) -> None:
+    """P1 #5: muting `cafe` immediately retires pending `Café routine` jobs from the ledger."""
+    now = datetime(2026, 7, 15, 12, tzinfo=UTC)
+    service = ProactivityService(tmp_path, push_sender=_discard_push)
+    _enable_channel(service, "check_in", topic="Café routine")
+    job_id = service.enqueue(
+        "check_in", now + timedelta(hours=2), idempotency_key="norm-mute", topic="Café routine"
+    )
+    assert service.jobs(state="pending")[0]["id"] == job_id
+
+    cancelled = service.suppress_topic("cafe", now=now)
+    assert cancelled == 1
+    assert service.jobs(state="pending") == []
+    job = service.get_job(job_id)
+    assert job is not None
+    assert job["state"] == "suppressed"
+
+
+def test_per_device_push_admission_rereads_clock_between_devices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 #6: per-device admission checks revalidation deadline against live clock, not dispatch time."""
+    from therapy.dialogue import outreach as outreach_mod
+
+    t0 = datetime(2026, 7, 15, 12, 0, tzinfo=UTC)
+    clock_now = [t0]
+    monkeypatch.setattr(outreach_mod, "_utc_now", lambda: clock_now[0])
+
+    model = UserModel(tmp_path)
+    node_id, _insight_id = _seed_proposed_node(model, "Short naps recharge afternoon focus.")
+    sent: list[str] = []
+
+    def advance_clock_on_first_device(
+        _subscription: dict[str, object],
+        payload: str,
+        *,
+        urgency: str = "normal",
+        ttl: int = 0,
+    ) -> None:
+        del urgency, ttl
+        sent.append(payload)
+        clock_now[0] = t0 + timedelta(hours=1)
+
+    service = ProactivityService(
+        tmp_path, model=model, push_sender=advance_clock_on_first_device
+    )
+    with sqlite3.connect(service.db_path) as db, db:
+        db.execute(
+            "UPDATE nodes SET revalidation_due_at = ? WHERE id = ?",
+            ((t0 + timedelta(minutes=30)).isoformat(), node_id),
+        )
+    service.subscribe("https://push.example/phone", "key-1", "auth-1")
+    service.subscribe("https://push.example/tablet", "key-2", "auth-2")
+    _enable_channel(service, "push", schedule_time="15:00")
+
+    job_id = service.enqueue("push", t0, idempotency_key="clock-drift-push")
+    assert service.deliver(job_id)["state"] == "delivered"
+    assert len(sent) == 1, "second device must not be notified after claim expired mid-dispatch"
+
+    # Also verify `tick()` with now=None does not freeze the per-device admission clock.
+    clock_now[0] = t0
+    sent.clear()
+    service.enqueue("push", t0, idempotency_key="clock-drift-tick")
+    assert service.tick() >= 1
+    assert len(sent) == 1, "tick() must also re-read clock per device before notifying tablet"
+
+
+def test_cli_restore_warns_about_returning_forgotten_memories(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 #7: CLI restore help and refusal explicitly state Decision 01 warning."""
+    from therapy.memory.__main__ import main as memory_cli_main
+
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path))
+    dummy_archive = tmp_path / "export.json"
+    dummy_archive.write_text("{}", encoding="utf-8")
+
+    # 1. Missing --yes refusal includes explicit Decision 01 warning.
+    rc = memory_cli_main(["restore", "--input", str(dummy_archive)])
+    assert rc == 2
+    err = " ".join(capsys.readouterr().err.split()).casefold()
+    assert "refusing destructive restore without --yes." in err
+    assert "memories forgotten after that backup may return" in err
+    assert "never-store rules still apply" in err
+
+    # 2. `restore --help` includes explicit Decision 01 warning.
+    with pytest.raises(SystemExit) as exc_info:
+        memory_cli_main(["restore", "--help"])
+    assert exc_info.value.code == 0
+    help_out = " ".join(capsys.readouterr().out.split()).casefold()
+    assert "memories forgotten after that backup may return" in help_out
+    assert "never-store rules still apply" in help_out
