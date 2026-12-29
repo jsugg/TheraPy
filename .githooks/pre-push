@@ -1,5 +1,5 @@
 #!/bin/sh
-# TheraPy pre-push: attribution, lint and strict types. The tests, including the
+# TheraPy pre-push: attribution, lint, capture clock and strict types. The tests, including the
 # browser lane and the coverage floor, run on every pull request in CI. Before a
 # push, run the tests your change touches. `make check` runs the container suite.
 # Bypass in emergencies: git push --no-verify
@@ -65,4 +65,5 @@ if [ "$fail" -ne 0 ]; then
 fi
 
 make lint
+node --test tests/suites/dom/capture_native_marker_graph.mjs
 make typecheck-host

@@ -1512,14 +1512,24 @@ def test_a_browser_shard_reports_its_whole_manifest_and_keeps_other_timings(tmp_
 
 def test_early_contracts_run_before_the_shard_plans() -> None:
     steps = _ci_steps("static")
-    check = _named_step("static", "Check route policies and client failure messages")
+    check = _named_step("static", "Run smoke tests")
     assert "if" not in check
     assert not check.get("continue-on-error")
-    assert str(check["run"]).split() == [
-        "uv", "run", "--locked", "python", "-m", "pytest", "-q", "-p", "no:cacheprovider",
+    assert check["run"] == "make test-smoke"
+    makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
+    recipe = makefile.split("\ntest-smoke:", 1)[1].split("\n\n", 1)[0].split("\n", 1)[1]
+    assert recipe.replace("\\\n", " ").split() == [
+        "$(PY)", "-m", "pytest", "-q", "-p", "no:cacheprovider",
+        "tests/suites/dom/test_capture_native_source_marker.py::test_native_marker_graph",
+        "tests/suites/unit/test_account_unlock.py::test_the_right_pin_unlocks_and_marks_the_unlock_time",
         "tests/suites/integration/test_route_policy.py::test_manifest_matches_every_fastapi_operation",
+        "tests/suites/integration/test_static.py::test_every_locale_defines_every_string",
         "tests/suites/meta/test_client_failure_registry.py",
     ]
+    if (REPO_ROOT / ".git").exists():
+        hook = (REPO_ROOT / ".githooks/pre-push").read_text(encoding="utf-8").splitlines()
+        clock = "node --test tests/suites/dom/capture_native_marker_graph.mjs"
+        assert hook.index("make lint") < hook.index(clock) < hook.index("make typecheck-host")
     assert steps.index(check) < next(i for i, step in enumerate(steps) if step.get("id") == "changes")
     plans = [i for i, step in enumerate(steps) if "ci_shard_tests.py plan-all" in str(step.get("run", ""))]
     assert len(plans) == 2
