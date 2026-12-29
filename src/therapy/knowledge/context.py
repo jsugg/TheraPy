@@ -24,6 +24,9 @@ import numpy as np
 from therapy import extensions
 from therapy.database import open_database_path
 from therapy.knowledge.embeddings import (
+    MODEL_NAME as E5_MODEL_NAME,
+)
+from therapy.knowledge.embeddings import (
     EmbeddingBackend,
     backend_for,
     cosine_similarity,
@@ -188,11 +191,19 @@ class RecallTrace:
 
 
 PROPOSED_INSIGHT_SEMANTIC_THRESHOLD = 0.80
-PROPOSED_INSIGHT_SEMANTIC_MARGIN = 0.04
+SEMANTIC_CONTRASTIVE_MARGIN = 0.07
+PROPOSED_INSIGHT_SEMANTIC_MARGIN = SEMANTIC_CONTRASTIVE_MARGIN
+#: Multilingual neutral query-space anchors for anisotropic models (e.g.
+#: `intfloat/multilingual-e5-small`). Embedded via `embed_query` so query-vs-doc
+#: similarities share the exact same asymmetric cone as live turn queries.
 _SEMANTIC_BASELINE_ANCHORS: tuple[str, ...] = (
     "What is the capital of France?",
     "How do I calculate the area of a rectangle?",
     "What is the boiling point of water in Celsius?",
+    "Qual é a capital da França?",
+    "Como calcular a área de um retângulo?",
+    "¿Cuál es la capital de Francia?",
+    "¿Cómo calcular el área de un rectángulo?",
 )
 
 
@@ -211,6 +222,7 @@ class ContextBudget:
     max_tokens: int = 1_200
     node_threshold: float = 0.46
     episode_threshold: float = 0.52
+    contrastive_margin: float = SEMANTIC_CONTRASTIVE_MARGIN
     #: Room for earlier conversations. Real summaries run to about 500 characters, so
     #: this holds the last twenty. A local model rereads them on every turn, slowly.
     recent_chars: int = 12_000
@@ -1581,16 +1593,21 @@ class ContextAssembler:
             return {}
         scored = sorted(
             (
-                (cosine_similarity(target, vectors[cid]), sid, group)
+                (cosine_similarity(target, vectors[cid]), cid, sid, group)
                 for cid, sid, _, group in chunks
                 if cid in vectors
             ),
             key=lambda item: -item[0],
         )
         hits: dict[str, list[tuple[str, int, str]]] = {}
-        for score, sid, group in scored:
+        apply_contrastive = self._uses_anisotropic_embedder()
+        for score, cid, sid, group in scored:
             if score < self.budget.episode_threshold:
                 break
+            if apply_contrastive and not self._passes_contrastive_lift(
+                score, vectors[cid], margin=self.budget.contrastive_margin
+            ):
+                continue
             if sid in hits:
                 continue
             hits[sid] = [(role, tid, txt[:300]) for role, tid, txt in group]
@@ -1669,9 +1686,23 @@ class ContextAssembler:
                         target = self.embedder.embed_query(query)
                         near = {sid: cosine_similarity(target, vector) for sid, vector in vectors.items()}
                     except InferenceUnavailable:
+                        vectors = {}
                         near = {}
+                    apply_contrastive = self._uses_anisotropic_embedder()
                     ranked = sorted(
-                        (sid for sid, score in near.items() if score >= self.budget.episode_threshold),
+                        (
+                            sid
+                            for sid, score in near.items()
+                            if score >= self.budget.episode_threshold
+                            and (
+                                not apply_contrastive
+                                or self._passes_contrastive_lift(
+                                    score,
+                                    vectors[sid],
+                                    margin=self.budget.contrastive_margin,
+                                )
+                            )
+                        ),
                         key=lambda sid: -near[sid],
                     )[:3]
                 # The embedder may take a second, and the user may delete or withhold meanwhile.
@@ -1755,6 +1786,44 @@ class ContextAssembler:
             {sid for _, _, sid in rows if sid is not None} | forgotten,
         )
 
+    def _uses_anisotropic_embedder(self) -> bool:
+        """Return True when the active embedder uses multilingual-e5-small."""
+        name = getattr(getattr(self.embedder, "metadata", None), "name", "")
+        return isinstance(name, str) and (
+            name == E5_MODEL_NAME or "multilingual-e5" in name.casefold()
+        )
+
+    def _semantic_anchor_vectors(self) -> list[np.ndarray]:
+        """Embed and cache neutral EN/PT/ES anchors in query space."""
+        cached = self._semantic_anchor_cache
+        if cached is not None and cached[0] is self.embedder:
+            return cached[1]
+        try:
+            anchor_vecs = [
+                self.embedder.embed_query(anchor) for anchor in _SEMANTIC_BASELINE_ANCHORS
+            ]
+        except Exception:
+            return []
+        self._semantic_anchor_cache = (self.embedder, anchor_vecs)
+        return anchor_vecs
+
+    def _passes_contrastive_lift(
+        self,
+        similarity: float,
+        doc_vector: np.ndarray,
+        *,
+        margin: float,
+    ) -> bool:
+        """Require `similarity - max(cos(anchor_q, doc_vector)) >= margin`."""
+        if margin <= 0.0:
+            return True
+        anchor_vecs = self._semantic_anchor_vectors()
+        valid_anchors = [a for a in anchor_vecs if a.size == doc_vector.size]
+        if not valid_anchors:
+            return True
+        max_anchor_sim = max(cosine_similarity(a, doc_vector) for a in valid_anchors)
+        return (similarity - max_anchor_sim) >= margin
+
     def _semantic_adjacent_proposed_ids(
         self,
         cue: RecallCue,
@@ -1796,18 +1865,7 @@ class ContextAssembler:
             node_vecs = self._vectors(
                 "node", [(str(node["id"]), node["statement"]) for node in proposed_nodes]
             )
-            anchor_vecs: list[np.ndarray] = []
-            cached = self._semantic_anchor_cache
-            if cached is not None and cached[0] is self.embedder:
-                anchor_vecs = cached[1]
-            else:
-                try:
-                    anchor_vecs = self.embedder.embed_documents(
-                        list(_SEMANTIC_BASELINE_ANCHORS)
-                    )
-                    self._semantic_anchor_cache = (self.embedder, anchor_vecs)
-                except Exception:
-                    anchor_vecs = []
+            margin = max(PROPOSED_INSIGHT_SEMANTIC_MARGIN, self.budget.contrastive_margin)
             for node in proposed_nodes:
                 vec = node_vecs.get(str(node["id"]))
                 if (
@@ -1819,16 +1877,8 @@ class ContextAssembler:
                 sim = cosine_similarity(query, vec)
                 if sim < threshold:
                     continue
-                if anchor_vecs:
-                    valid_anchors = [
-                        a for a in anchor_vecs if a.size == vec.size
-                    ]
-                    if valid_anchors:
-                        baseline = sum(
-                            cosine_similarity(a, vec) for a in valid_anchors
-                        ) / len(valid_anchors)
-                        if sim - baseline < PROPOSED_INSIGHT_SEMANTIC_MARGIN:
-                            continue
+                if not self._passes_contrastive_lift(sim, vec, margin=margin):
+                    continue
                 matched.add(("node", node["id"]))
         return matched
 
