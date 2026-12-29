@@ -756,6 +756,10 @@
           body: JSON.stringify({ topic: message.about || message.context }),
         });
         if (account !== window.TherapyAccountGate?.accountId) return;
+        // A standing rule, set from a card: said as it is when set under Coming up.
+        window.Toast?.show({
+          message: I18n.t("topicMuted", { topic: message.about || message.context }), duration: 6000,
+        });
       }
       if (message.id) {
         const path = action === "mute" ? "dismiss" : action;
@@ -965,6 +969,12 @@
       const waited = (message) => !message.notified && message.channel !== "greeting";
       const many = messages.length > 2;
       const sayOnce = many && messages.every(waited);
+      const ownNote = () => {
+        const note = document.createElement("p");
+        note.className = "outreach-note";
+        note.textContent = I18n.t(devices ? "waitedNotSent" : "waitedNoDevice");
+        return note;
+      };
       observer = new IntersectionObserver((entries, source) => {
         if (source !== observer) return;
         for (const entry of entries) {
@@ -975,6 +985,11 @@
       root.replaceChildren(...messages.map((message) => {
         if (message === selected && previous?.dataset.messageId === message.id) {
           target = previous;
+          // Kept as it stands, it may have lost its own line to a group that has since shrunk,
+          // or carry one written before the inbox said whether a device has notifications on.
+          previous.hidden = false;
+          previous.querySelector(".outreach-note")?.remove();
+          if (waited(message) && !sayOnce) previous.append(ownNote());
           observer.observe(previous);
           return previous;
         }
@@ -999,12 +1014,7 @@
           }, { api, ...reflectionHandlers }));
         }
         if (message.channel === "check_in" && !message.insight_id) card.append(actionButtons(message));
-        if (waited(message) && !sayOnce) {
-          const note = document.createElement("p");
-          note.className = "outreach-note";
-          note.textContent = I18n.t(devices ? "waitedNotSent" : "waitedNoDevice");
-          card.append(note);
-        }
+        if (waited(message) && !sayOnce) card.append(ownNote());
         observer.observe(card);
         return card;
       }));

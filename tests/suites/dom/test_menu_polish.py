@@ -2182,3 +2182,74 @@ def test_the_reply_language_row_names_the_language_as_its_sheet_does(app: AppHar
     page.locator("#more").click()
 
     expect(page.locator(f"{SHEET} button[data-id='language'] .ov")).to_have_text(name)
+
+
+@pytest.mark.parametrize("locale", ["en", "es", "pt"])
+def test_skip_and_mute_are_called_the_same_on_a_waiting_card_and_under_coming_up(app: AppHarness, locale: str) -> None:
+    """One tab, one pair of actions, two pairs of names: "Omitir este / No este tema" on a message
+    that waited and "Saltar este / Este tema no" under Coming up."""
+    names = app.page.evaluate(
+        "locale => { I18n.setLocale(locale);"
+        " return ['checkInSkip', 'skipThisOne', 'checkInMute', 'notThisTopic'].map((key) => I18n.t(key)); }",
+        locale,
+    )
+    assert names[0] == names[1] and names[2] == names[3], names
+
+
+@pytest.mark.parametrize(
+    ("locale", "words"),
+    [
+        ("en", "Changes here save as you make them."),
+        ("es", "Los cambios se guardan a medida que los haces."),
+        ("pt", "As alterações são salvas à medida que você as faz."),
+    ],
+)
+def test_the_schedules_say_that_they_save_by_themselves(app: AppHarness, locale: str, words: str) -> None:
+    """No Save button and a "Saved" that fades in a second and a half: nothing said that an edit was kept."""
+    from tests.suites.dom.test_check_ins import _channel
+
+    _speak(app, locale, 390)
+    stub_check_ins(app, channels=[_channel(channel="check_in", enabled=True, frequency="daily")])
+    open_check_ins(app)
+
+    expect(app.page.locator(".notification-settings .autosave-hint")).to_have_text(words)
+    expect(app.page.locator(".notification-settings .autosave-hint")).to_be_visible()
+
+
+def test_muting_a_topic_from_a_waiting_message_says_what_it_did_too(app: AppHarness) -> None:
+    """Under Coming up the mute said what it did and where to undo it; on a message that waited,
+    the same standing rule was set without a word."""
+    _speak(app, "en", 390)
+    stub_check_ins(app, messages=[_waiting(about="Running")])
+    app.api["/api/proactivity/topics/suppress"] = {"cancelled": 1}
+    app.api["/api/proactivity/in-app/m1/dismiss"] = {"dismissed": "m1"}
+    open_check_ins(app)
+    app.api["/api/proactivity/in-app"] = {"messages": []}
+    app.page.locator("#in-app-outreach .outreach-message").get_by_role("button", name="Not this topic").click()
+
+    expect(app.page.locator(".toast .msg")).to_have_text(
+        "Got it. I won't bring up “Running” first. You can undo this in Your data, under Limits."
+    )
+
+
+def test_a_selected_message_gets_its_own_explanation_back_when_the_group_shrinks(app: AppHarness) -> None:
+    """Three waiting messages say once why they waited. When one goes and the selected card is
+    kept as it stands, that card has to say it again: the shared line is gone."""
+    _speak(app, "en", 390)
+    three = [_waiting(id=f"m{n}", job_id=f"j{n}", about=f"Topic {n}") for n in range(3)]
+    stub_check_ins(app, messages=three, devices=1)
+    app.api["/api/proactivity/jobs/j0/message"] = three[0]
+    open_check_ins(app)
+    page = app.page
+    page.evaluate("() => { loadWaiting('j0', () => true, () => {}); }")
+    hero = page.locator("#in-app-outreach .outreach-message.check-in-hero[data-message-id='m0']")
+    expect(hero).to_be_visible()
+    expect(page.locator("#in-app-outreach > .outreach-note")).to_have_count(1)
+    expect(hero.locator(".outreach-note")).to_have_count(0)
+
+    app.api["/api/proactivity/in-app"] = {"messages": three[:2], "devices": 1}
+    page.evaluate("() => { loadWaiting('j0', () => true, () => {}); }")
+    expect(page.locator("#in-app-outreach .outreach-message")).to_have_count(2)
+    expect(page.locator("#in-app-outreach > .outreach-note")).to_have_count(0)
+    expect(hero).to_be_visible()
+    expect(hero.locator(".outreach-note")).to_have_text("No notification was sent for this one. It waited for you here.")

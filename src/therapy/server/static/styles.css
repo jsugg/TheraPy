@@ -4272,6 +4272,9 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 }
 .settings-toggle[aria-expanded="true"]::after { transform: rotate(180deg); }
 .notification-settings[data-open] h3 { margin-bottom: .5rem; }
+/* Said while a schedule is on: there is no Save button, and "Saved" is gone in a second and a half. */
+.notification-settings > .autosave-hint { color: var(--text-mid); font-size: var(--t-meta); }
+.notification-settings:not(:has(.filter-chip[aria-pressed="true"]:not([data-cadence="off"]))) > .autosave-hint { display: none; }
 /* "Nothing is sent until you choose how often" is true only while every schedule is off. */
 .notification-settings:has(.filter-chip[aria-pressed="true"]:not([data-cadence="off"])) > p[data-i18n="proactivityPrivacy"] { display: none; }
 /* Off is said by the chosen chip; the heading does not say it again. */
