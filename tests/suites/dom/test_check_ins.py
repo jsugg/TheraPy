@@ -1008,7 +1008,7 @@ def test_history_says_how_each_check_in_reached_the_person(
     )
     open_check_ins(app)
 
-    expect(app.page.locator(_CARDS)).to_have_text(str(words["about"]))
+    expect(app.page.locator(f"{_CARDS} p:first-child")).to_have_text(str(words["about"]))
     expect(app.page.locator(_PAST_STATUS)).to_have_text(list(words["statuses"]))
     snippets = app.page.locator("#past-check-ins .check-in-snippet").all_text_contents()
     assert snippets == ["Voltar a correr essa semana", "Sleep", "Conversa sobre trabalho"]

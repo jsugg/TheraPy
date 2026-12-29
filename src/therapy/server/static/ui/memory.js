@@ -820,9 +820,11 @@
     const held = new Set();
     let deferred = null;
     const mic = document.getElementById("mic");
-    mic.addEventListener("pointerdown", event => {
-      if (event.isPrimary && event.button === 0) held.add(event.pointerId);
-    });
+    window.addEventListener("pointerdown", event => {
+      if (event.isPrimary && event.button === 0 && event.target instanceof Node && mic?.contains(event.target)) {
+        held.add(event.pointerId);
+      }
+    }, true);
     mic.addEventListener("keydown", event => {
       if (event.key === " " || event.key === "Enter") held.add(event.key);
     });
