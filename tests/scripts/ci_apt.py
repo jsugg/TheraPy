@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tomllib
 from collections.abc import Callable, Sequence
+from functools import partial
 from pathlib import Path
 from typing import cast
 
@@ -117,19 +118,23 @@ def _rewrite_system_mirrors(mirror: str) -> list[Path]:
     return changed
 
 
-def run_attempt(command: Sequence[str], timeout_s: int) -> int:
+def run_attempt(command: Sequence[str], timeout_s: int, *, privileged_children: bool = False) -> int:
     """Run `command` with its output on ours; on a timeout, kill all it started."""
     process = subprocess.Popen(list(command), start_new_session=True)
     try:
         return process.wait(timeout=timeout_s)
     except subprocess.TimeoutExpired:
+        if process.pid <= 1:
+            raise
         try:
             os.killpg(process.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        if os.geteuid() != 0:
+        except ProcessLookupError:
+            privileged_children = False
+        except PermissionError:
+            privileged_children = True
+        if privileged_children and os.geteuid() != 0:
             subprocess.run(
-                ["sudo", "-n", "kill", "-KILL", f"-{process.pid}"],
+                ["sudo", "-n", "kill", "-KILL", "--", f"-{process.pid}"],
                 check=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -138,11 +143,15 @@ def run_attempt(command: Sequence[str], timeout_s: int) -> int:
         raise
 
 
+# Signaling the shell can succeed while its root-owned apt children survive.
+_run_apt_attempt = partial(run_attempt, privileged_children=True)
+
+
 def run_with_mirror_failover(
     command: Sequence[str],
     *,
     per_attempt_timeout_s: int,
-    run_attempt: Callable[[Sequence[str], int], int] = run_attempt,
+    run_attempt: Callable[[Sequence[str], int], int] = _run_apt_attempt,
     write_conf: Callable[[], None] = write_apt_resilience_conf,
     recover: Callable[[], None] = recover_apt,
     rewrite: Callable[[str], list[Path]] = _rewrite_system_mirrors,

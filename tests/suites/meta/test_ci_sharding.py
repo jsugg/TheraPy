@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from pathlib import Path
 from typing import cast
+from unittest.mock import patch
 
 import coverage
 import pytest
@@ -2166,10 +2168,11 @@ def test_apt_fails_the_step_when_every_mirror_fails() -> None:
 def test_a_stalled_apt_attempt_is_killed_with_everything_it_started(tmp_path: Path) -> None:
     pid_file = tmp_path / "child.pid"
     started = time.monotonic()
-    with pytest.raises(subprocess.TimeoutExpired):
+    with patch.object(ci_apt.subprocess, "run") as privileged, pytest.raises(subprocess.TimeoutExpired):
         ci_apt.run_attempt(
             ["bash", "-c", f"sleep 60 & echo $! > {pid_file}; wait"], timeout_s=1,
         )
+    privileged.assert_not_called()
     assert time.monotonic() - started < 30
     child = int(pid_file.read_text(encoding="utf-8"))
     for _ in range(50):
@@ -2210,39 +2213,48 @@ def test_recovery_clears_partial_lists_and_finishes_interrupted_installs(
     assert kill_idx < partial_idx < dpkg_idx
 
 
-def test_stalled_root_child_kill_handles_permission_error_via_sudo(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    killed: list[list[str]] = []
+@pytest.mark.parametrize("denied", [True, False])
+def test_stalled_apt_group_with_privileged_children_targets_only_its_session(denied: bool) -> None:
+    command = ["sudo", "apt-get", "update"]
+    with (
+        patch.object(ci_apt.subprocess, "Popen") as popen,
+        patch.object(ci_apt.os, "killpg") as killpg,
+        patch.object(ci_apt.os, "geteuid", return_value=1001),
+        patch.object(ci_apt.subprocess, "run") as privileged,
+    ):
+        popen.return_value.pid = 1433574
+        popen.return_value.wait.side_effect = [subprocess.TimeoutExpired(command, 1), -9]
+        if denied:
+            killpg.side_effect = PermissionError
+            with pytest.raises(subprocess.TimeoutExpired):
+                ci_apt.run_attempt(command, 1)
+        else:
+            with patch.object(ci_apt, "FALLBACK_MIRRORS", ()):
+                code = ci_apt.run_with_mirror_failover(
+                    command, per_attempt_timeout_s=1, write_conf=lambda: None,
+                )
+            assert code == ci_apt.TIMEOUT_EXIT_CODE
+    popen.assert_called_once_with(command, start_new_session=True)
+    killpg.assert_called_once_with(1433574, signal.SIGKILL)
+    privileged.assert_called_once_with(
+        ["sudo", "-n", "kill", "-KILL", "--", "-1433574"],
+        check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
 
-    class _FakeProcess:
-        pid = 424242
 
-        def wait(self, timeout: int | None = None) -> int:
-            if timeout is not None:
-                raise subprocess.TimeoutExpired(["sudo", "apt-get"], timeout)
-            return -9
-
-    def fake_popen(*_args: object, **_kwargs: object) -> _FakeProcess:
-        return _FakeProcess()
-
-    def deny_killpg(_pid: int, _sig: int) -> None:
-        raise PermissionError
-
-    def record_run(
-        cmd: Sequence[str], **_kwargs: object,
-    ) -> subprocess.CompletedProcess[str]:
-        killed.append(list(cmd))
-        return subprocess.CompletedProcess(list(cmd), 0)
-
-    monkeypatch.setattr(ci_apt.subprocess, "Popen", fake_popen)
-    monkeypatch.setattr(ci_apt.os, "killpg", deny_killpg)
-    monkeypatch.setattr(ci_apt.os, "geteuid", lambda: 1001)
-    monkeypatch.setattr(ci_apt.subprocess, "run", record_run)
-
-    with pytest.raises(subprocess.TimeoutExpired):
-        ci_apt.run_attempt(["sudo", "apt-get", "update"], timeout_s=1)
-    assert ["sudo", "-n", "kill", "-KILL", "-424242"] in killed
+@pytest.mark.parametrize("pid", [0, 1])
+def test_apt_timeout_rejects_special_signal_targets(pid: int) -> None:
+    with (
+        patch.object(ci_apt.subprocess, "Popen") as popen,
+        patch.object(ci_apt.os, "killpg") as killpg,
+        patch.object(ci_apt.subprocess, "run") as privileged,
+    ):
+        popen.return_value.pid = pid
+        popen.return_value.wait.side_effect = [subprocess.TimeoutExpired(["bash"], 1), -9]
+        with pytest.raises(subprocess.TimeoutExpired):
+            ci_apt.run_attempt(["bash"], 1)
+    killpg.assert_not_called()
+    privileged.assert_not_called()
 
 
 def test_the_run_command_hands_what_follows_the_dashes_to_the_failover(
