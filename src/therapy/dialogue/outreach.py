@@ -13,6 +13,7 @@ import sqlite3
 import time as time_module
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 from typing import Literal, Protocol, TypedDict, cast
@@ -63,6 +64,14 @@ _MAX_ATTEMPTS = 3
 _WEBPUSH_TIMEOUT_SECONDS = 25
 _WEBPUSH_TTL_SECONDS = 3_600
 _GREETING_LEAD = "One observation is waiting for your take: "
+_DIGEST_LINE_BREAK_RE = re.compile(r"[\r\n\v\f\x1c-\x1e\u0085\u2028\u2029]+")
+_ADMISSION_CLOCK: ContextVar[Callable[[], datetime] | None] = ContextVar(
+    "proactivity_admission_clock", default=None
+)
+
+
+def _single_digest_line(text: str) -> str:
+    return _DIGEST_LINE_BREAK_RE.sub(" ", text).strip()
 # The channel names the page shows in its three languages. As a topic they say nothing.
 _FEATURE_NAMES = frozenset(
     "check-in check-ins checkin checkins seguimiento seguimientos acompanhamento "
@@ -657,7 +666,6 @@ class ProactivityService:
             data_dir or os.getenv("THERAPY_DATA_DIR", str(_DEFAULT_DATA_DIR))
         )
         self._delivery_enabled = not standby
-        self._admission_clock: Callable[[], datetime] | None = None
         self.db_path = open_database_path(self.data_dir)
         if not standby:
             self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -1195,19 +1203,21 @@ class ProactivityService:
     def _using_admission_clock(
         self, explicit_now: datetime | None
     ) -> Generator[None, None, None]:
-        previous = self._admission_clock
-        if explicit_now is not None:
-            fixed = explicit_now.astimezone(UTC)
-            self._admission_clock = lambda: fixed
-        else:
-            self._admission_clock = lambda: _utc_now().astimezone(UTC)
+        def _clock() -> datetime:
+            if explicit_now is not None:
+                return explicit_now.astimezone(UTC)
+            return _utc_now().astimezone(UTC)
+
+        token = _ADMISSION_CLOCK.set(_clock)
         try:
             yield
         finally:
-            self._admission_clock = previous
+            _ADMISSION_CLOCK.reset(token)
 
-    def _current_admission_now(self, fallback: datetime) -> datetime:
-        return self._admission_clock() if self._admission_clock is not None else fallback
+    @staticmethod
+    def _current_admission_now(fallback: datetime) -> datetime:
+        clock = _ADMISSION_CLOCK.get()
+        return clock() if clock is not None else fallback
 
     @staticmethod
     def _parse_insight_ids(raw: object) -> list[str]:
@@ -1220,6 +1230,46 @@ class ProactivityService:
         if not isinstance(loaded, list):
             return []
         return [str(item) for item in cast(list[object], loaded) if item]
+
+    @staticmethod
+    def _live_reading_bullets(
+        connection: sqlite3.Connection, blocked: Sequence[str]
+    ) -> set[str]:
+        """Return currently authorized `Suggested reading` bullet lines from active research blocks."""
+        from therapy.knowledge.research import (
+            _citation,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        try:
+            rows = connection.execute(
+                """
+                SELECT d.source_title, d.source_ref, b.text, b.page, b.heading, b.anchor
+                FROM research_documents AS d
+                JOIN research_blocks AS b ON b.doc_id = d.id
+                WHERE d.corpus_state = 'active' AND b.needs_review = 0
+                """
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return set()
+        allowed: set[str] = set()
+        for row in rows:
+            title = str(row["source_title"] or "")
+            source_ref = str(row["source_ref"] or "")
+            heading = str(row["heading"]) if row["heading"] is not None else None
+            page = int(row["page"]) if isinstance(row["page"], int) else None
+            anchor = str(row["anchor"] or "")
+            text = str(row["text"] or "")
+            if any(
+                _matches(part, blocked)
+                for part in (title, source_ref, heading or "", text)
+                if part
+            ):
+                continue
+            citation = _citation(title, page, heading, anchor)
+            bullet = f"• {_single_digest_line(f'{citation}, {source_ref}')}"
+            if not _matches(bullet.removeprefix("• "), blocked):
+                allowed.add(bullet)
+        return allowed
 
     def _live_digest_content(
         self,
@@ -1234,24 +1284,19 @@ class ProactivityService:
         """Filter stored digest prose against live permissions and boundaries."""
         if topic and _matches(topic, blocked):
             return None, []
-        lines = content.splitlines()
+        lines = content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        live_readings = self._live_reading_bullets(connection, blocked)
         reading_idx: int | None = None
-        for idx, line in enumerate(lines):
-            if line == "Suggested reading":
-                reading_idx = idx
+        reading_bullets: list[str] = []
+        for idx in range(len(lines) - 1, 0, -1):
+            if lines[idx] != "Suggested reading" or lines[idx - 1] != "":
+                continue
+            tail = [line for line in lines[idx + 1 :] if line]
+            if tail and all(line.startswith("• ") and line in live_readings for line in tail):
+                reading_idx = idx - 1
+                reading_bullets = tail
                 break
-        if reading_idx is not None:
-            reflection_part = lines[:reading_idx]
-            reading_part = lines[reading_idx + 1 :]
-        else:
-            reflection_part = lines
-            reading_part = []
-        reflection_bullets = [line for line in reflection_part if line.startswith("• ")]
-        reading_bullets = [
-            line
-            for line in reading_part
-            if line.startswith("• ") and not _matches(line.removeprefix("• "), blocked)
-        ]
+        reflection_lines = lines[:reading_idx] if reading_idx is not None else lines
         insight_ids = self._parse_insight_ids(insight_ids_json)
         kept_reflections: list[str] = []
         kept_insight_ids: list[str] = []
@@ -1266,22 +1311,50 @@ class ProactivityService:
                 include_confirmed=True,
                 limit=None,
             )
-            if len(reflection_bullets) == len(insight_ids):
-                for iid, bullet in zip(insight_ids, reflection_bullets, strict=True):
-                    if iid in live_map and not _matches(bullet.removeprefix("• "), blocked):
-                        kept_reflections.append(bullet)
-                        kept_insight_ids.append(iid)
-            else:
-                for iid in insight_ids:
-                    if iid in live_map and not _matches(live_map[iid], blocked):
-                        kept_reflections.append(f"• {live_map[iid]}")
-                        kept_insight_ids.append(iid)
+            for iid in insight_ids:
+                if iid not in live_map:
+                    continue
+                rendered = _single_digest_line(live_map[iid])
+                if rendered and not _matches(rendered, blocked):
+                    kept_reflections.append(f"• {rendered}")
+                    kept_insight_ids.append(iid)
         else:
-            kept_reflections = [
-                line
-                for line in reflection_bullets
-                if not _matches(line.removeprefix("• "), blocked)
-            ]
+            reflection_entries: list[str] = []
+            for line in reflection_lines:
+                if line == "Reflection digest" and not reflection_entries:
+                    continue
+                if line.startswith("• "):
+                    reflection_entries.append(line.removeprefix("• "))
+                elif reflection_entries:
+                    reflection_entries[-1] = f"{reflection_entries[-1]}\n{line}"
+            if reflection_entries:
+                live_map, _, live_snapshots = self._live_insights_with_snapshots(
+                    connection,
+                    blocked=blocked,
+                    topic=topic,
+                    now=now,
+                    include_all_shown=True,
+                    include_confirmed=True,
+                    limit=None,
+                )
+                authorized_texts: set[str] = set()
+                for iid, text in live_map.items():
+                    authorized_texts.add(text)
+                    authorized_texts.add(_single_digest_line(text))
+                    snap = live_snapshots.get(iid)
+                    if snap:
+                        authorized_texts.add(snap)
+                        authorized_texts.add(_single_digest_line(snap))
+                for entry in reflection_entries:
+                    cleaned = entry.strip()
+                    flat = _single_digest_line(cleaned)
+                    if (
+                        flat
+                        and (cleaned in authorized_texts or flat in authorized_texts)
+                        and not _matches(cleaned, blocked)
+                        and not _matches(flat, blocked)
+                    ):
+                        kept_reflections.append(f"• {flat}")
         if not kept_reflections and not reading_bullets:
             return None, []
         out_lines = ["Reflection digest", *kept_reflections]
@@ -1333,7 +1406,7 @@ class ProactivityService:
                     now=now,
                 )
                 job["message"] = filtered_digest
-            elif job["message"] and _matches(job["message"], never_store):
+            else:
                 job["message"] = None
             return job
 
@@ -1700,10 +1773,37 @@ class ProactivityService:
         topic: str | None,
         now: datetime,
         include_shown_ids: Collection[str] = (),
+        include_all_shown: bool = False,
         only_insight_ids: Collection[str] | None = None,
         include_confirmed: bool = False,
         limit: int | None = 5,
     ) -> tuple[dict[str, str], set[str]]:
+        statements, rendered_ids, _ = self._live_insights_with_snapshots(
+            connection,
+            blocked=blocked,
+            topic=topic,
+            now=now,
+            include_shown_ids=include_shown_ids,
+            include_all_shown=include_all_shown,
+            only_insight_ids=only_insight_ids,
+            include_confirmed=include_confirmed,
+            limit=limit,
+        )
+        return statements, rendered_ids
+
+    def _live_insights_with_snapshots(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        blocked: Sequence[str],
+        topic: str | None,
+        now: datetime,
+        include_shown_ids: Collection[str] = (),
+        include_all_shown: bool = False,
+        only_insight_ids: Collection[str] | None = None,
+        include_confirmed: bool = False,
+        limit: int | None = 5,
+    ) -> tuple[dict[str, str], set[str], dict[str, str]]:
         """Return live, permission-authorized reflections from the current SQLite snapshot."""
         from therapy.knowledge.reflection_writer import (
             ReflectionPayload,
@@ -1712,24 +1812,28 @@ class ProactivityService:
         )
 
         if only_insight_ids is not None and not only_insight_ids:
-            return {}, set()
+            return {}, set(), {}
         now_iso = _iso(now)
         state_clauses = [
             "p.state IN ('queued', 'delivered')",
             "(p.state = 'snoozed' AND p.snoozed_until <= ?)",
         ]
         params: list[object] = [now_iso]
-        shown_list = sorted({str(iid) for iid in include_shown_ids if iid})
-        if shown_list:
-            placeholders = ",".join("?" for _ in shown_list)
+        if include_all_shown:
             allowed_shown = "('shown', 'confirmed')" if include_confirmed else "('shown')"
-            state_clauses.append(f"(p.state IN {allowed_shown} AND p.id IN ({placeholders}))")
-            params.extend(shown_list)
+            state_clauses.append(f"p.state IN {allowed_shown}")
+        else:
+            shown_list = sorted({str(iid) for iid in include_shown_ids if iid})
+            if shown_list:
+                placeholders = ",".join("?" for _ in shown_list)
+                allowed_shown = "('shown', 'confirmed')" if include_confirmed else "('shown')"
+                state_clauses.append(f"(p.state IN {allowed_shown} AND p.id IN ({placeholders}))")
+                params.extend(shown_list)
         id_clause = ""
         if only_insight_ids is not None:
             only_list = sorted({str(iid) for iid in only_insight_ids if iid})
             if not only_list:
-                return {}, set()
+                return {}, set(), {}
             placeholders = ",".join("?" for _ in only_list)
             id_clause = f"AND p.id IN ({placeholders})"
             params.extend(only_list)
@@ -1807,6 +1911,7 @@ class ProactivityService:
         ordered_rows = sorted(rows, key=_row_priority)
         statements: dict[str, str] = {}
         rendered_ids: set[str] = set()
+        snapshots: dict[str, str] = {}
         for row in ordered_rows:
             check_texts: list[object] = [row["statement_snapshot"], row["src"], row["dst"]]
             for col in ("node_id", "src_id", "dst_id"):
@@ -1825,16 +1930,20 @@ class ProactivityService:
                         rendered = render_reflection(cast(ReflectionPayload, loaded), now=now)
                 except json.JSONDecodeError:
                     rendered = None
+            iid = str(row["id"])
+            snap = str(row["statement_snapshot"])
             if rendered:
                 if _matches(rendered, blocked):
                     continue
-                statements[str(row["id"])] = rendered
-                rendered_ids.add(str(row["id"]))
+                statements[iid] = rendered
+                rendered_ids.add(iid)
+                snapshots[iid] = snap
             else:
-                statements[str(row["id"])] = str(row["statement_snapshot"])
+                statements[iid] = snap
+                snapshots[iid] = snap
             if limit is not None and (topic or len(statements) == limit):
                 break
-        return statements, rendered_ids
+        return statements, rendered_ids, snapshots
 
     def _live_content(
         self,
@@ -2248,11 +2357,13 @@ class ProactivityService:
         period = str(job["payload"].get("period", ""))
         days = 1 if period.count("-") == 2 else 7
         period_start = period_end - timedelta(days=days)
-        lines = ["Reflection digest"] + [f"• {statement}" for statement in statements]
+        lines = ["Reflection digest"] + [
+            f"• {_single_digest_line(statement)}" for statement in statements
+        ]
         if readings:
             lines += ["", "Suggested reading"]
             lines += [
-                f"• {reading['citation']}, {reading['source_ref']}"
+                f"• {_single_digest_line(f'{reading['citation']}, {reading['source_ref']}')}"
                 for reading in readings
             ]
         content = "\n".join(lines)

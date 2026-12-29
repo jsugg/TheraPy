@@ -2050,19 +2050,22 @@ class DataSovereignty:
                     pass
             return False
 
-        dropped_digest_job_ids: set[str] = {
+        drop_where("digests", _digest_matches_never_store)
+        surviving_digest_job_ids: set[str] = {
             str(row.get("job_id") or "")
             for row in filtered["digests"]
-            if _digest_matches_never_store(row) and row.get("job_id")
+            if row.get("job_id")
         }
         drop_where(
             "in_app_messages",
             lambda r: str(r.get("insight_id") or "") in dropped_insight_ids
             or str(r.get("job_id") or "") in dropped_job_ids
-            or str(r.get("job_id") or "") in dropped_digest_job_ids
+            or (
+                r.get("channel") == "digest"
+                and str(r.get("job_id") or "") not in surviving_digest_job_ids
+            )
             or matches_any(r.get("message")),
         )
-        drop_where("digests", _digest_matches_never_store)
         if dropped_job_ids:
             drop_where(
                 "proactivity_jobs",

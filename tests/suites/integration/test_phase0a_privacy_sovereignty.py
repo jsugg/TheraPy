@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal, cast
@@ -861,3 +862,204 @@ def test_cli_restore_warns_about_returning_forgotten_memories(
     help_out = " ".join(capsys.readouterr().out.split()).casefold()
     assert "memories forgotten after that backup may return" in help_out
     assert "never-store rules still apply" in help_out
+
+
+def test_legacy_digest_without_insight_ids_hides_dismissed_reflection_and_notice(
+    tmp_path: Path,
+) -> None:
+    """Sol R2 P0 #1a: dismissing a reflection hides it in legacy digests lacking insight_ids_json."""
+    now = datetime.now(UTC)
+    model = UserModel(tmp_path)
+    _node_id, insight_id = _seed_proposed_node(model, "Quiet walks settle racing thoughts.")
+    service = ProactivityService(tmp_path, model=model, push_sender=_discard_push)
+    _enable_channel(service, "digest")
+
+    job_id = service.enqueue("digest", now, idempotency_key="legacy-digest-dismiss")
+    assert service.deliver(job_id, now=now)["state"] == "delivered"
+    # Simulate a legacy digest row stored before `insight_ids_json` existed.
+    with sqlite3.connect(service.db_path) as db, db:
+        db.execute("UPDATE digests SET insight_ids_json = NULL WHERE job_id = ?", (job_id,))
+
+    assert len(service.digests()) == 1
+    assert len(service.in_app_messages()) == 1
+
+    assert InsightService(model).dismiss(insight_id)
+    assert service.digests() == []
+    assert service.in_app_messages() == []
+    job_after = service.get_job(job_id)
+    assert job_after is not None
+    assert job_after["message"] is None
+
+
+def test_multiline_digest_quote_cannot_spoof_suggested_reading_after_withdrawal(
+    tmp_path: Path,
+) -> None:
+    """Sol R2 P0 #1b: multiline quote containing `Suggested reading\\n• ...` cannot survive withdrawal."""
+    now = datetime.now(UTC)
+    model = UserModel(tmp_path)
+    spoof_quote = "I wrote down:\n\nSuggested reading\n• Spoofed secret bullet"
+    node_id: int | None = None
+    for index in range(3):
+        node_id = model.upsert_node(
+            "pattern",
+            "Journaling before bed helps.",
+            quotes=[{"text": spoof_quote, "language": "en", "session_id": f"mq-{index}"}],
+            session_id=f"mq-{index}",
+        )
+    assert node_id is not None
+    assert model.propose(node_id)
+    insights = InsightService(model)
+    insights.sync_proposals()
+    insights.ensure_reflection_payloads()
+    insight_id = str(insights.list()[0]["id"])
+
+    service = ProactivityService(tmp_path, model=model, push_sender=_discard_push)
+    _enable_channel(service, "digest")
+    job_id = service.enqueue("digest", now, idempotency_key="multiline-spoof-digest")
+    assert service.deliver(job_id, now=now)["state"] == "delivered"
+
+    # Also test pre-existing unflattened stored content written before this patch.
+    with sqlite3.connect(service.db_path) as db, db:
+        db.execute(
+            "UPDATE digests SET content = ? WHERE job_id = ?",
+            (f"Reflection digest\n• {spoof_quote}", job_id),
+        )
+
+    assert insights.dismiss(insight_id)
+    assert service.digests() == []
+    assert service.in_app_messages() == []
+    job_after = service.get_job(job_id)
+    assert job_after is not None
+    assert job_after["message"] is None
+
+
+def test_already_orphaned_digest_notice_cleared_on_session_delete_and_restore(
+    tmp_path: Path,
+) -> None:
+    """Sol R2 P0 #1c: orphaned digest notices vanish on session delete, get_job(), and restore."""
+    now = datetime.now(UTC)
+    data_dir = tmp_path / "orphan-digest"
+    sovereignty = DataSovereignty(data_dir)
+    model = UserModel(data_dir)
+    _node_id, _insight_id = _seed_proposed_node(model, "Evening walks help me decompress.")
+    service = ProactivityService(data_dir, model=model, push_sender=_discard_push)
+    _enable_channel(service, "digest")
+    job_id = service.enqueue("digest", now, idempotency_key="orphan-digest-job")
+    assert service.deliver(job_id, now=now)["state"] == "delivered"
+    assert len(service.digests()) == 1
+
+    # 1. Deleting source session removes BOTH the digest and its paired in-app notice.
+    model.delete_session_evidence("s-0", remove_derived=False)
+    assert service.digests() == []
+    assert service.in_app_messages() == []
+    job_deleted = service.get_job(job_id)
+    assert job_deleted is not None
+    assert job_deleted["message"] is None
+
+    # 2. Even if an older archive already contained an orphaned digest notice (no digest row),
+    # restoring under an active `never_store` rule scrubs it from SQLite and get_job() returns None.
+    with sqlite3.connect(service.db_path) as db, db:
+        db.execute(
+            "INSERT INTO in_app_messages (id, job_id, channel, message, state, created_at) "
+            "VALUES ('orphan-notice-1', ?, 'digest', 'A written reflection digest is ready when you want it.', 'queued', ?)",
+            (job_id, now.isoformat()),
+        )
+    # Before restore, get_job() already refuses to report a missing digest as ready.
+    orphan_job_before = service.get_job(job_id)
+    assert orphan_job_before is not None
+    assert orphan_job_before["message"] is None
+
+    snapshot = sovereignty.export_snapshot()
+    model.add_boundary("never_store", "salary")
+    sovereignty.restore_snapshot(snapshot)
+
+    with sqlite3.connect(sovereignty.db_path) as db:
+        remaining_notices = db.execute(
+            "SELECT id FROM in_app_messages WHERE channel = 'digest'"
+        ).fetchall()
+    assert remaining_notices == []
+    restored_service = ProactivityService(data_dir, push_sender=_discard_push)
+    restored_job = restored_service.get_job(job_id)
+    assert restored_job is not None
+    assert restored_job["message"] is None
+    assert restored_service.in_app_messages() == []
+
+
+def test_overlapping_concurrent_deliveries_keep_independent_live_admission_clocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sol R2 P1 #6: overlapping deliver() calls on two threads never clobber admission clocks."""
+    from therapy.dialogue import outreach as outreach_mod
+
+    t0 = datetime(2026, 7, 15, 12, 0, tzinfo=UTC)
+    clock_now = [t0]
+    monkeypatch.setattr(outreach_mod, "_utc_now", lambda: clock_now[0])
+
+    model = UserModel(tmp_path)
+    node_id, _insight_id = _seed_proposed_node(model, "Short naps recharge afternoon focus.")
+
+    a_entered = threading.Event()
+    b_entered = threading.Event()
+    a_exited = threading.Event()
+    sent_by_job: dict[str, int] = {}
+    lock = threading.Lock()
+
+    def overlapping_sender(
+        _subscription: dict[str, object],
+        payload: str,
+        *,
+        urgency: str = "normal",
+        ttl: int = 0,
+    ) -> None:
+        del urgency, ttl
+        import json as _json
+
+        jid = str(_json.loads(payload).get("job_id") or "")
+        with lock:
+            sent_by_job[jid] = sent_by_job.get(jid, 0) + 1
+            count = sent_by_job[jid]
+        if jid == job_a and count == 1:
+            # A entered first; hold until B also enters its delivery context, then let A finish & exit first!
+            a_entered.set()
+            assert b_entered.wait(timeout=5.0)
+        elif jid == job_b and count == 1:
+            # B entered second; signal A to finish and exit, then advance clock before B's device 2 check!
+            b_entered.set()
+            assert a_exited.wait(timeout=5.0)
+            clock_now[0] = t0 + timedelta(hours=1)
+
+    service = ProactivityService(tmp_path, model=model, push_sender=overlapping_sender)
+    with sqlite3.connect(service.db_path) as db, db:
+        db.execute(
+            "UPDATE nodes SET revalidation_due_at = ? WHERE id = ?",
+            ((t0 + timedelta(minutes=30)).isoformat(), node_id),
+        )
+    service.subscribe("https://push.example/phone", "key-1", "auth-1")
+    service.subscribe("https://push.example/tablet", "key-2", "auth-2")
+    _enable_channel(service, "push", schedule_time="15:00")
+
+    job_a = service.enqueue("push", t0, idempotency_key="overlap-a")
+    job_b = service.enqueue("push", t0, idempotency_key="overlap-b")
+
+    errors: list[BaseException] = []
+
+    def run_a() -> None:
+        try:
+            service.deliver(job_a)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            a_exited.set()
+
+    thread_a = threading.Thread(target=run_a)
+    thread_a.start()
+    try:
+        assert a_entered.wait(timeout=5.0)
+        service.deliver(job_b)
+    finally:
+        thread_a.join(timeout=10.0)
+
+    assert not errors, errors
+    assert sent_by_job.get(job_b) == 1, (
+        "job_b's live admission clock was clobbered when earlier-started job_a exited!"
+    )
