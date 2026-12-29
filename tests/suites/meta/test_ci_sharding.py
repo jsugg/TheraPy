@@ -81,7 +81,7 @@ def test_explorer_nodes_distribute_across_all_four_shards() -> None:
         assert len(field_damage) == 1
 
 
-def test_heavy_node_split_files_are_fixture_safe_and_spread_across_eight_shards() -> None:
+def test_heavy_node_split_files_are_fixture_safe_and_spread_across_shards(tmp_path: Path) -> None:
     expected_heavy = {
         "tests/suites/integration/test_streamed_reply_barge_in_matrix.py",
         "tests/suites/integration/test_memory_wave1_contracts.py",
@@ -106,6 +106,20 @@ def test_heavy_node_split_files_are_fixture_safe_and_spread_across_eight_shards(
     assert sum(len(shard) for shard in shards) == len(barge_in)
     counts = [len(shard) for shard in shards]
     assert max(counts) - min(counts) <= 2, counts
+
+    cache = tmp_path / "node-timings.json"
+    cold = ci_shard_tests.build_shards(barge_in, 10, timings=ci_shard_tests.load_timings(cache))
+    cache.write_text("{invalid", encoding="utf-8")
+    assert ci_shard_tests.build_shards(barge_in, 10, timings=ci_shard_tests.load_timings(cache)) == cold
+    timings = {node: 11.0 + i % 3 for i, node in enumerate(barge_in)}
+    cache.write_text(json.dumps(timings), encoding="utf-8")
+    warm, loads, _ = ci_shard_tests.build_shard_plan(barge_in, 10, timings=ci_shard_tests.load_timings(cache))
+    assert sum(loads) == sum(timings.values())
+    assert max(loads) - min(loads) <= max(timings.values())
+    for plan in (cold, warm):
+        assert len(plan) == 10
+        assert all(plan)
+        assert sorted(node for shard in plan for node in shard) == sorted(barge_in)
 
 
 def test_path_filter_classifies_docs_vs_code_and_fails_closed(tmp_path: Path) -> None:
@@ -1552,7 +1566,7 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
         and "tests/suites/unit" in str(step["run"])
     )
     assert plan_all_step.get("if") == "steps.changes.outputs.run_tests == 'true'"
-    assert "--shards 8" in str(plan_all_step["run"])
+    assert "--shards 10 " in str(plan_all_step["run"])
     assert "--timings" in str(plan_all_step["run"])
     assert any(
         str(step.get("uses", "")).startswith("actions/cache/restore@")
@@ -1573,7 +1587,7 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
     strategy = cast(dict[str, object], test_job["strategy"])
     assert strategy["fail-fast"] is False
     matrix = cast(dict[str, object], strategy["matrix"])
-    assert matrix["shard"] == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert matrix["shard"] == list(range(1, 11))
     test_steps = cast(list[dict[str, object]], test_job["steps"])
     assert not any(
         "/usr/share/dotnet" in str(step.get("run", ""))
@@ -1691,7 +1705,7 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
         if "ci_shard_tests.py aggregate" in str(step.get("run", ""))
     )
     agg_script = str(aggregate_step["run"])
-    assert "--shards 8" in agg_script
+    assert "--shards 10 " in agg_script
     assert "--expected-plan .local/ci-plan/expected-nodeids.json" in agg_script
     assert "--require-coverage-core sysmon" in agg_script
     assert "--write-timings .local/ci-timings/node-timings.json" in agg_script
