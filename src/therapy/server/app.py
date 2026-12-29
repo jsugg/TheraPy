@@ -5411,7 +5411,13 @@ async def discuss_proactivity_job(
         raise HTTPException(status_code=404, detail="No sent check-in to discuss")
     message = check_in_message(job_id) if job["channel"] == "check_in" else None
     check_in = message is not None and not message.get("insight_id")
-    topic = (job["message"] or job["about"] or "").strip()
+    if message is not None:
+        from therapy.dialogue.outreach import clean_job_message
+
+        about = str(message.get("about") or "")
+        topic = clean_job_message(message["message"], about=about, grounding=message.get("context")) or about
+    else:
+        topic = (job["message"] or job["about"] or "").strip()
     if not check_in and not topic:
         raise HTTPException(status_code=400, detail="Check-in has no topic to discuss")
     store = _store()

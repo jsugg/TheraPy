@@ -300,7 +300,7 @@ def _extract_grounding(raw_payload: object) -> str | None:
     return None
 
 
-def _clean_job_message(
+def clean_job_message(
     raw: object,
     *,
     about: str | None = None,
@@ -770,7 +770,7 @@ class ProactivityService:
         item["insight_id"] = item.get("insight_id")
         job = cast(OutreachJob, item)
         job["about"] = _about(job["topic"])
-        job["message"] = _clean_job_message(
+        job["message"] = clean_job_message(
             raw_message, about=job["about"], grounding=_extract_grounding(payload)
         )
         job["reach"] = _reach(job)

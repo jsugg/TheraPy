@@ -1869,7 +1869,7 @@ def test_exact_check_in_outside_waiting_list_and_withdrawal(app: AppHarness) -> 
     expect(app.page.locator("#in-app-outreach")).not_to_contain_text("Running")
 
 
-@pytest.mark.parametrize("press", ["keyboard", "pointer", "pointer-space", "space-pointer", "space-enter"])
+@pytest.mark.parametrize("press", ["keyboard", "pointer", "pointer-space", "space-pointer", "space-outside", "space-enter"])
 def test_tap_during_call_waits_for_release_without_dropping_peer(app: AppHarness, press: str) -> None:
     from tests.suites.dom.ramp_microphone import open_ramp_microphone
     from tests.suites.dom.scheduled_render_ramp import simulate_default_audio_rate
@@ -1892,7 +1892,7 @@ def test_tap_during_call_waits_for_release_without_dropping_peer(app: AppHarness
     else:
         app.page.keyboard.down("Space")
     expect(mic).to_have_attribute("aria-pressed", "true")
-    if press == "space-pointer":
+    if press in {"space-pointer", "space-outside"}:
         app.page.mouse.down()
     elif press == "pointer-space":
         app.page.keyboard.down("Space")
@@ -1902,7 +1902,9 @@ def test_tap_during_call_waits_for_release_without_dropping_peer(app: AppHarness
     app.page.wait_for_timeout(350)
     expect(mic).to_be_focused()
     expect(app.page.locator(".sheet.show")).to_have_count(0)
-    if press == "space-pointer":
+    if press in {"space-pointer", "space-outside"}:
+        if press == "space-outside":
+            app.page.mouse.move(5, 5)
         app.page.mouse.up()
     elif press == "pointer-space":
         app.page.keyboard.up("Space")
@@ -2035,7 +2037,8 @@ def test_failed_call_preview_action_keeps_the_check_in_accessible(app: AppHarnes
     expect(app.page.locator(_CARDS)).to_contain_text("Guitar")
 
 
-def test_withdrawn_link_during_stalled_inbox_cannot_be_revived(app: AppHarness) -> None:
+@pytest.mark.parametrize("inbox_result", ["stale", "unavailable"])
+def test_withdrawn_link_during_stalled_inbox_cannot_be_revived(app: AppHarness, inbox_result: str) -> None:
     _speak(app, "en", 360)
     stub_check_ins(app)
     app.hang("/api/proactivity/in-app")
@@ -2044,7 +2047,11 @@ def test_withdrawn_link_during_stalled_inbox_cannot_be_revived(app: AppHarness) 
         app.page.evaluate("location.hash = '#check-ins?job=j1'")
     inbox = app.page.locator("#in-app-outreach")
     expect(inbox).to_contain_text("This check-in is no longer available", timeout=1500)
-    app.answer_held("/api/proactivity/in-app", {"messages": [_waiting(about="Guitar")]})
+    if inbox_result == "unavailable":
+        [route] = app.held.pop("/api/proactivity/in-app")
+        route.fulfill(status=503, json={})
+    else:
+        app.answer_held("/api/proactivity/in-app", {"messages": [_waiting(about="Guitar")]})
     app.page.wait_for_function("workspaceLoadsInFlight === 0")
     expect(inbox).to_contain_text("This check-in is no longer available")
     expect(inbox).not_to_contain_text("Guitar")
@@ -2095,3 +2102,43 @@ def test_topic_mute_completes_if_it_already_withdrew_the_card(app: AppHarness) -
     with app.page.expect_request("**/topics/suppress"):
         app.page.locator(_CARDS).get_by_role("button", name="Not this topic").click()
     expect(app.page.locator(_CARDS)).to_have_count(0, timeout=1500)
+
+
+@pytest.mark.parametrize("action", ["snooze", "dismiss", "talk"])
+def test_failed_action_during_hold_reopens_retry_after_release(app: AppHarness, action: str) -> None:
+    from tests.suites.dom.ramp_microphone import open_ramp_microphone
+    from tests.suites.dom.scheduled_render_ramp import simulate_default_audio_rate
+
+    simulate_default_audio_rate(app, 16_000)
+    open_ramp_microphone(app, "worklet", in_capture_context=True)
+    _speak(app, "en", 390)
+    stub_check_ins(app)
+    app.api["/api/proactivity/jobs/j1/message"] = _waiting(about="Guitar")
+    app.api["/api/proactivity/jobs/j1/opened"] = {}
+    path = "/api/proactivity/jobs/j1/discuss" if action == "talk" else f"/api/proactivity/in-app/m1/{action}"
+    app.hang(path)
+    app.start_conversation()
+    app.drive("connected")
+    app.open_channel()
+    peer = app.peer_id()
+    app.page.evaluate("location.hash = '#check-ins?job=j1'")
+    sheet = app.page.locator(".sheet.show")
+    button = sheet.locator(f'[data-id="{action}"]')
+    with app.page.expect_request("**" + path):
+        button.click()
+    mic = app.page.locator("#mic")
+    mic.focus()
+    app.page.keyboard.down("Space")
+    expect(mic).to_have_attribute("aria-pressed", "true")
+    with app.page.expect_response("**" + path):
+        [route] = app.held.pop(path)
+        route.fulfill(status=503, json={})
+    app.page.wait_for_timeout(150)
+    expect(mic).to_be_focused()
+    expect(mic).to_have_attribute("aria-pressed", "true")
+    expect(sheet).to_have_count(0)
+    app.page.keyboard.up("Space")
+    expect(button).to_contain_text("Try again", timeout=1800)
+    expect(sheet).to_contain_text("Guitar")
+    expect(button).to_be_focused()
+    assert app.peer_id() == peer

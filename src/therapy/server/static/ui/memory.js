@@ -808,7 +808,8 @@
             Toast.show({ message: I18n.t("checkInUnavailable") });
             return;
           }
-          if (!isVisibleAndUncovered() || held.size || previewBusy()) throw error;
+          if (held.size && !await waitForRelease()) return;
+          if (!isVisibleAndUncovered() || previewBusy()) throw error;
           retry = choice;
         }
       }
@@ -825,16 +826,23 @@
     mic.addEventListener("keydown", event => {
       if (event.key === " " || event.key === "Enter") held.add(event.key);
     });
+    function waitForRelease() {
+      return new Promise(resolve => {
+        deferred?.(false);
+        deferred = resolve;
+      });
+    }
     function release(event) {
       if (event.type === "blur") {
         held.delete(" ");
         held.delete("Enter");
       } else held.delete(event.key ?? event.pointerId);
       if (held.size) return;
-      deferred?.();
+      deferred?.(true);
       deferred = null;
     }
-    for (const type of ["keyup", "pointerup", "pointercancel", "lostpointercapture", "blur"]) {
+    for (const type of ["pointerup", "pointercancel"]) window.addEventListener(type, release, true);
+    for (const type of ["keyup", "lostpointercapture", "blur"]) {
       mic.addEventListener(type, release);
     }
 
@@ -856,10 +864,7 @@
       try {
         const message = await exactMessage(jobId);
         if (!current()) return;
-        if (held.size) await new Promise(resolve => {
-          deferred?.();
-          deferred = resolve;
-        });
+        if (held.size && !await waitForRelease()) return;
         if (!current()) return;
         if (previewBusy() || !message) return later();
         const result = previewCheckIn(message, title);
@@ -978,7 +983,12 @@
         observer.observe(card);
         return card;
       }));
-      if (jobId && !target) root.prepend(I18n.t("checkInUnavailable"));
+      if (jobId && !target) {
+        const unavailable = document.createElement("p");
+        unavailable.className = "check-in-unavailable";
+        unavailable.textContent = I18n.t("checkInUnavailable");
+        root.prepend(unavailable);
+      }
       return target;
     }
 
@@ -1000,7 +1010,8 @@
           retry.textContent = I18n.t("tryAgainNow");
           if (container.querySelector(".check-in-hero")) continue;
           retry.addEventListener("click", reload || (() => loadSection(ids, path, paint, current)));
-          container.replaceChildren(I18n.t("outreachLoadFailed") + " — ", retry);
+          if (!container.querySelector(".check-in-unavailable")) container.replaceChildren();
+          container.append(I18n.t("outreachLoadFailed") + " — ", retry);
         }
         return false;
       }

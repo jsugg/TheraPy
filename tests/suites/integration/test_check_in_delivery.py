@@ -2008,3 +2008,36 @@ def test_discuss_rechecks_at_claim(client: HttpTestClient, data_dir: Path, chang
         assert db.execute("SELECT disposition FROM in_app_messages").fetchall() == [(None,)]
         assert db.execute("SELECT count(*) FROM sessions").fetchone() == (0,)
         assert db.execute("SELECT count(*) FROM turns").fetchone() == (0,)
+
+
+def test_discuss_uses_the_replacement_card(
+    client: HttpTestClient, data_dir: Path, push: _PushService, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.server import app as app_mod
+
+    service = ProactivityService(data_dir, push_sender=push)
+    _configure(service, topic="Painting")
+    _allow(service)
+    push.status = 500
+    service.tick(now=DUE)
+    [old] = service.in_app_messages()
+    read = app_mod.check_in_message
+
+    def replace_before_read(job_id: str) -> dict[str, object]:
+        _configure(service, topic="Evening walks")
+        push.status = 201
+        service.tick(now=DUE + timedelta(minutes=5))
+        current = read(job_id)
+        assert current["id"] != old["id"]
+        return current
+
+    monkeypatch.setattr(app_mod, "check_in_message", replace_before_read)
+    result = client.post(f"/api/proactivity/jobs/{old['job_id']}/discuss")
+    assert result.status_code == 200
+    with sqlite3.connect(service.db_path) as db:
+        [(text,)] = db.execute(
+            "SELECT t.text FROM in_app_messages m JOIN turns t ON t.session_id = m.discussed_session_id "
+            "WHERE m.disposition = 'acted'"
+        ).fetchall()
+    assert "Evening walks" in text
+    assert "Painting" not in text
