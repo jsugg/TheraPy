@@ -134,18 +134,23 @@ export class VoiceStreamTransport {
     const promise = new Promise(resolve => { pending = {checkId, resolve}; });
     turn.pauseCheck = pending;
     const onAbort = () => {
-      if (turn.pauseCheck === pending) this.#settlePauseCheck(turn, null);
+      if (turn.pauseCheck === pending) {
+        turn.pauseCheck = null;
+        pending.resolve(null);
+      }
     };
     signal?.addEventListener("abort", onAbort, {once: true});
-    if (!this.#send(encodeText({type: "turn_pause_check", turn_id: id, check_id: checkId,
-      first_sample: firstSample, end_sample: endSample}))) onAbort();
+    pending.sent = this.#send(encodeText({type: "turn_pause_check", turn_id: id, check_id: checkId,
+      first_sample: firstSample, end_sample: endSample}));
+    if (!pending.sent) onAbort();
     return promise.finally(() => signal?.removeEventListener("abort", onAbort));
   }
 
   #settlePauseCheck(turn, result) {
     const pending = turn.pauseCheck;
     turn.pauseCheck = null;
-    pending?.resolve(result);
+    // A sent check may still be running after the socket or turn goes away.
+    pending?.resolve(result ?? (pending.sent ? {provenance: "unavailable"} : null));
   }
 
   #append(turn, pcm) {

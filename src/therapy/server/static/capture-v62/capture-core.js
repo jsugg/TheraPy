@@ -461,8 +461,13 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       if (heard) heard.floor = heard.total;
       edge("endpoint", nativeUs, sample);
     };
-    const quietFor = (nativeUs, rate, spanUs = endpointUs) => Math.round(nativeUs * rate / 1_000_000)
-      - Math.round(lastVoiceUs * rate / 1_000_000) >= Math.ceil(spanUs * rate / 1_000_000);
+    const quietFor = (nativeUs, sample, rate, spanUs = endpointUs) => {
+      // The relay strips render padding. Only captured samples count as silence.
+      const quiet = Number.isSafeInteger(sample) && Number.isSafeInteger(lastVoiceSample)
+        ? sample - lastVoiceSample
+        : Math.round(nativeUs * rate / SECOND_US) - Math.round(lastVoiceUs * rate / SECOND_US);
+      return quiet >= Math.ceil(spanUs * rate / SECOND_US);
+    };
     // The check's read-only 16 kHz copy of this source; the recorded PCM never passes through here.
     const keepTurnAudio = (channel, rate, readThroughUs) => {
       if (!handsFree || !smartTurn) {
@@ -493,9 +498,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         || check.provenance !== "model" || check.decision !== "commit"
         || !Number.isFinite(check.probability) || check.probability < earlyCommitThreshold) return false;
       const [nativeUs, sample, rate] = check.quiet;
-      if (!quietFor(nativeUs, rate, 700_000)) return false;
-      if (Number.isSafeInteger(sample) && Number.isSafeInteger(lastVoiceSample)
-        && sample - lastVoiceSample < Math.ceil(700_000 * rate / SECOND_US)) return false;
+      if (!quietFor(nativeUs, sample, rate, 700_000)) return false;
       endpoint(nativeUs, sample);
       return true;
     };
@@ -532,6 +535,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       hold = check;
       turnChecks.set(check.checkId, ({decision, probability, provenance = "legacy"}) => {
         turnChecks.delete(check.checkId);
+        if (provenance === "circuit_open") checks--;
         if (provenance !== "model" && provenance !== "legacy") return;
         check.decision = decision;
         check.probability = probability;
@@ -552,17 +556,17 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       }
       const probeUs = Math.max(0, Math.min(500_000, endpointUs - 200_000));
       const fallbackEndpointUs = Math.min(endpointCapUs, endpointUs + 800_000);
-      if (!hold && quietFor(nativeUs, rate, probeUs)) probe((fallbackEndpointUs - probeUs) / 1000);
+      if (!hold && quietFor(nativeUs, sample, rate, probeUs)) probe((fallbackEndpointUs - probeUs) / 1000);
       if (hold) {
         hold.quiet = [nativeUs, sample, rate];
         if (commitEarly(hold)) return;
       }
-      if (!quietFor(nativeUs, rate)) return;
+      if (!quietFor(nativeUs, sample, rate)) return;
       if (!hold) return endpoint(nativeUs, sample);
       hold.boundary ??= [nativeUs, sample];
-      if (hold.decision === "commit" || quietFor(nativeUs, rate, endpointCapUs)) {
+      if (hold.decision === "commit" || quietFor(nativeUs, sample, rate, endpointCapUs)) {
         endpoint(...hold.boundary);
-      } else if (hold.decision !== "extend" && quietFor(nativeUs, rate, fallbackEndpointUs)) {
+      } else if (hold.decision !== "extend" && quietFor(nativeUs, sample, rate, fallbackEndpointUs)) {
         const boundary = hold.boundary;
         dropHold(true);
         endpoint(...boundary);
