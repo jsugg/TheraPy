@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import shutil
 import signal
 import sqlite3
@@ -49,7 +50,7 @@ from typing import (
     runtime_checkable,
 )
 
-from therapy.control_format import check_compatibility
+from therapy.control_format import check_compatibility, supported_memory_version
 from therapy.knowledge.schema import TombstoneKeyUnavailable
 
 if TYPE_CHECKING:
@@ -346,14 +347,21 @@ class _ServingHandles:
     """Active per-serving handles controlled by lifespan and external supervision."""
 
     app: FastAPI | None = None
+    drain: "_DeploymentDrain | None" = None
     capture_runtime: "CaptureRuntime | None" = None
     archive_quality: "ArchiveQualityService | None" = None
+    retiring_archive: "ArchiveQualityService | None" = None
     scheduler: "ProactivityScheduler | None" = None
     scheduler_task: asyncio.Task[None] | None = None
     catch_up_task: asyncio.Task[list[str]] | None = None
     erase_recovery_task: asyncio.Task[None] | None = None
     detach_streaming_stt: "StreamingSttWatcher | None" = None
     detach_live_scribe: "LiveScribeWatcher | None" = None
+
+    def archive_closing(self) -> bool:
+        if self.retiring_archive is not None and self.retiring_archive.is_stopped:
+            self.retiring_archive = None
+        return self.retiring_archive is not None
 
 
 _serving_handles: _ServingHandles | None = None
@@ -1340,7 +1348,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             from therapy.dialogue.llm_transport import close_llm_clients
 
             try:
-                await close_llm_clients()
+                from therapy.speech.providers import close_elevenlabs_transports
+
+                try:
+                    await close_llm_clients()
+                finally:
+                    await close_elevenlabs_transports()
             finally:
                 pipeline_mod = sys.modules.get("therapy.integrations.pipecat.pipeline")
                 drain_tts = getattr(pipeline_mod, "drain_tts_usage_reports", None)
@@ -1601,7 +1614,8 @@ async def _serving(app: FastAPI) -> AsyncGenerator[None]:
         emit_event(
             "app.ready", component="server", operation="lifecycle", outcome="success"
         )
-        yield
+        async with _deployment_control(handles):
+            yield
     finally:
         # Shutdown order: scheduler -> finalizers/gateway ->
         # journal/exporter flush (bounded) -> OTel. Never waits indefinitely.
@@ -2233,6 +2247,98 @@ class _ApiBodyBoundMiddleware:
         )(scope, receive, send)
 
 
+_DRAIN_TTL_S = 60.0
+_DRAIN_JOIN_S = 5.0
+
+
+class _DeploymentDrain:
+    """Serialize local cutover requests and automatically undo an abandoned drain."""
+
+    def __init__(self) -> None:
+        self.token = secrets.token_urlsafe(32)
+        self.lock = asyncio.Lock()
+        self.expiry: asyncio.Task[None] | None = None
+
+    def renew(self) -> None:
+        if self.expiry is not None:
+            self.expiry.cancel()
+        self.expiry = asyncio.create_task(self.expire(), name="therapy-drain-expiry")
+
+    async def expire(self) -> None:
+        await asyncio.sleep(_DRAIN_TTL_S)
+        async with self.lock:
+            if self.expiry is asyncio.current_task():
+                self.expiry = None
+                await resume_active_boot()
+
+    async def control(self, request: Request) -> JSONResponse:
+        peer = request.client
+        local = (peer is None and bool(os.environ.get("THERAPY_UDS", "").strip())) or (
+            peer is not None and peer.host in {"127.0.0.1", "::1"}
+        )
+        if (
+            not local or "forwarded" in request.headers or "x-forwarded-for" in request.headers
+            or not secrets.compare_digest(
+                request.headers.get("authorization", "").encode(), f"Bearer {self.token}".encode()
+            )
+        ):
+            return JSONResponse({}, status_code=403)
+        async with self.lock:
+            if request.method == "POST":
+                if SUPERVISION.draining or SUPERVISION.external_drain_active:
+                    return _drain_conflict_response()
+                prepared = False
+                try:
+                    async with asyncio.timeout(30):
+                        await enter_drain_boot(SUPERVISION.route_epoch)
+                        prepared = await prepare_drain_boot(join_timeout_s=_DRAIN_JOIN_S)
+                finally:
+                    if not prepared:
+                        await resume_active_boot()
+                if not prepared:
+                    return _drain_conflict_response()
+                self.renew()
+            elif request.method == "PUT":
+                if self.expiry is None:
+                    return _drain_conflict_response()
+                self.renew()
+            elif request.method == "DELETE":
+                if self.expiry is not None:
+                    self.expiry.cancel()
+                    self.expiry = None
+                    await resume_active_boot()
+            elif request.method != "GET":
+                return JSONResponse({}, status_code=405)
+            return JSONResponse(
+                {"draining": SUPERVISION.draining, **quiescence_snapshot().to_dict()},
+                headers={"Cache-Control": "no-store"},
+            )
+
+
+@asynccontextmanager
+async def _deployment_control(handles: _ServingHandles) -> AsyncGenerator[None]:
+    if SUPERVISION.boot_id is not None or SUPERVISION.standby:
+        yield
+        return
+    drain = _DeploymentDrain()
+    path = Path(f"/tmp/therapy-drain-{os.getpid()}.token")
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as token:
+        token.write(drain.token.encode())
+    os.replace(token.name, path)
+    handles.drain = drain
+    try:
+        yield
+    finally:
+        handles.drain = None
+        path.unlink(missing_ok=True)
+        if drain.expiry is not None:
+            drain.expiry.cancel()
+            with suppress(asyncio.CancelledError):
+                await drain.expiry
+            SUPERVISION.draining = False
+            voice_stream_hub.fence_new_turns(True)
+
+
 class _InFlightHttpMiddleware:
     """Track active HTTP requests for external-supervision quiescence."""
 
@@ -2243,6 +2349,12 @@ class _InFlightHttpMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        path = scope["path"]
+        drain = _serving_handles.drain if _serving_handles else None
+        if path == "/_deploy/drain":
+            response = await drain.control(Request(scope)) if drain else JSONResponse({}, status_code=403)
+            await response(scope, receive, send)
+            return
         SUPERVISION.enter_http()
         try:
             await self.app(scope, receive, send)
@@ -2250,6 +2362,36 @@ class _InFlightHttpMiddleware:
             SUPERVISION.leave_http()
 
 
+class _DrainAdmissionMiddleware:
+    """Fence new work after account checks, keeping disconnect and destructive guards reachable."""
+
+    def __init__(self, app: "ASGIApp") -> None:
+        self.app = app
+
+    async def __call__(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
+        if (
+            scope["type"] == "http" and SUPERVISION.draining
+            and _serving_handles is not None and _serving_handles.drain is not None
+            and scope["method"] not in {"GET", "HEAD", "OPTIONS"}
+        ):
+            path = scope["path"]
+            if (
+                not path.startswith(("/api/auth/", "/_shell/"))
+                and path not in {"/api/session/bootstrap", "/health", "/ready"}
+                and (scope["method"], path) not in {
+                    ("POST", "/api/voice/disconnect"),
+                    ("POST", "/api/data/restore"),
+                    ("DELETE", "/api/data"),
+                }
+            ):
+                await JSONResponse(
+                    {"detail": {"reason": "warming"}}, status_code=503, headers={"Retry-After": "5"}
+                )(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_DrainAdmissionMiddleware)
 app.add_middleware(AccountMiddleware)
 app.add_middleware(limits.ExpensiveRouteGuard, limits=lambda: _expensive_limits)
 app.add_middleware(_ApiBodyBoundMiddleware)
@@ -2654,7 +2796,7 @@ def ready() -> dict[str, object]:
             checks["db"] = "ready"
             version = int(row[0]) if row else -1
             # Frozen enum: known versions only, never an arbitrary number.
-            checks["schema"] = f"v{version}" if 0 <= version <= 16 else "unknown"
+            checks["schema"] = f"v{version}" if supported_memory_version(version) else "unknown"
         finally:
             connection.close()
     except sqlite3.Error:
@@ -2686,7 +2828,9 @@ def ready() -> dict[str, object]:
     from therapy.observability.telemetry import state as telemetry_state
 
     last_tick = outreach.last_scheduler_tick()
-    if last_tick is None:
+    if SUPERVISION.draining:
+        checks["scheduler"] = "draining"
+    elif last_tick is None:
         checks["scheduler"] = "starting"
     else:
         checks["scheduler"] = "ready" if time.time() - last_tick < 150 else "degraded"
@@ -6145,7 +6289,7 @@ async def delete_account(
                 status_code=409, detail="A data restore upload is still in progress"
             )
         account_id = account.account_id
-        if SUPERVISION.is_externally_resident_account(account_id):
+        if SUPERVISION.draining or SUPERVISION.is_externally_resident_account(account_id):
             return _drain_conflict_response()
         token = _freeze_for_destructive_operation(account_id)
         if not await _hold_destructive_freeze(
@@ -6163,7 +6307,7 @@ async def remove_account(
     del body
     with _audit("remove_account", "accounts"):
         await asyncio.to_thread(_check_removable, account_id)
-        if SUPERVISION.is_externally_resident_account(account_id):
+        if SUPERVISION.draining or SUPERVISION.is_externally_resident_account(account_id):
             return _drain_conflict_response()
         token = _freeze_for_destructive_operation(account_id)
         if not await _hold_destructive_freeze(
@@ -7147,7 +7291,7 @@ def quiescence_snapshot() -> QuiescenceSnapshot:
         active_peers=counts["active_peers"],
         active_workers=active_workers,
         pending_recoveries=counts["pending_recoveries"],
-        pending_closings=counts["pending_closings"],
+        pending_closings=counts["pending_closings"] + int(handles is not None and handles.archive_closing()),
         pending_finalizers=1 if finalization_pending() else 0,
         open_stream_turns=voice_stream_hub.active_count,
         active_stt_watchers=stt_watchers,
@@ -7195,12 +7339,16 @@ async def prepare_drain_boot(*, join_timeout_s: float = 5.0) -> bool:
     handles = _serving_handles
     stopped_ok = True
     if handles is not None:
+        # A timed-out observer may still commit its last measurement. Keep the replacement running.
+        if handles.archive_closing():
+            return False
         if handles.scheduler is not None:
             ok = await handles.scheduler.stop_and_join(
                 handles.scheduler_task, timeout=join_timeout_s
             )
-            stopped_ok = stopped_ok and ok
             handles.scheduler = None
+            if not ok:
+                return False
             handles.scheduler_task = None
         try:
             proactivity_service().set_delivery_enabled(False)
@@ -7222,9 +7370,10 @@ async def prepare_drain_boot(*, join_timeout_s: float = 5.0) -> bool:
             ok = await asyncio.to_thread(
                 handles.archive_quality.stop_and_join, timeout=join_timeout_s
             )
-            stopped_ok = stopped_ok and ok
-            if ok:
-                handles.archive_quality = None
+            if not ok:
+                handles.retiring_archive = handles.archive_quality
+                stopped_ok = False
+            handles.archive_quality = None
         if handles.capture_runtime is not None:
             await handles.capture_runtime.stop_maintenance(timeout=join_timeout_s)
     gateway = _voice_gateway
@@ -7346,11 +7495,31 @@ async def resume_active_boot(*, mint_fresh_epoch: bool = False) -> None:
                     ArchiveQualityService,
                     Path(os.environ.get("THERAPY_DATA_DIR", "data")),
                 )
+        if handles.capture_runtime is not None:
+            from therapy.observability.config import ObservabilityConfig
+
+            await handles.capture_runtime.start_maintenance(ObservabilityConfig.from_env())
+        if auth_required() and handles.erase_recovery_task is None:
+            handles.erase_recovery_task = asyncio.create_task(
+                _finish_interrupted_erases(), name="therapy-erase-recovery"
+            )
+        if handles.catch_up_task is None:
+            handles.catch_up_task = asyncio.create_task(
+                _catch_up_on_finalization(), name="therapy-finalizer-catch-up"
+            )
         proactivity_service().set_delivery_enabled(True)
         if handles.scheduler is None:
-            handles.scheduler = ProactivityScheduler(_EveryAccountsOutreach())
+            previous = handles.scheduler_task
+            scheduler = handles.scheduler = ProactivityScheduler(_EveryAccountsOutreach())
+
+            async def restart_scheduler() -> None:
+                # A timed-out join leaves the claimed check-in running in its thread.
+                if previous is not None:
+                    await previous
+                await scheduler.run()
+
             handles.scheduler_task = asyncio.create_task(
-                handles.scheduler.run(), name="therapy-proactivity"
+                restart_scheduler(), name="therapy-proactivity"
             )
         for extension in get_extensions():
             if extension.resume_active is not None and handles.app is not None:

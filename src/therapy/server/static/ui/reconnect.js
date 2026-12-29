@@ -31,8 +31,8 @@
    * goes over the channel, by post, and over a new connection.
    *
    * The longest repair is the watchdog's (scripts/watchdog.py): three checks of 15 and 10 s
-   * to notice a server that hangs, 10 s to stop it, 120 s for the new one to start. */
-  const SERVER_REPAIR_MS = 205000;
+   * to notice a server that hangs, 15 s to stop it, 120 s for the new one to start. */
+  const SERVER_REPAIR_MS = 210000;
 
   // An attempt has failed once nothing about it moved for this long. Longer than
   // the server holds a peer that never connects (PENDING_PEER_BUDGET_S, 12 s), so

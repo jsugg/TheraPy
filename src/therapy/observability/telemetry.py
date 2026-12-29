@@ -1403,6 +1403,12 @@ class PhoenixInteractionExporter:
             endpoint=f"{endpoint}/v1/traces", timeout=timeout
         )
 
+    def shutdown(self) -> None:
+        try:
+            self._provider.shutdown()
+        finally:
+            self._exporter.shutdown()
+
     async def export(self, interaction: LoadedInteraction) -> str | None:
         return await run_in_thread(
             WorkloadClass.BACKGROUND, self._export_sync, interaction

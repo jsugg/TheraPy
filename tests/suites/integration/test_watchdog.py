@@ -6,6 +6,7 @@ import socket
 import sys
 import threading
 from collections.abc import Callable
+from pathlib import Path
 from typing import Protocol, cast
 
 import pytest
@@ -242,3 +243,35 @@ def test_watchdog_plain_fallback_survives_broken_json(
     )
 
     assert capsys.readouterr().out == "[watchdog] watchdog.emitter.failure\n"
+
+
+@pytest.mark.parametrize("variable", ["THERAPY_UDS", "WATCHDOG_UDS"])
+@pytest.mark.parametrize("status", [200, 503])
+def test_watchdog_probes_unix_listener(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, variable: str, status: int
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("THERAPY_UDS", "absent.sock")
+    monkeypatch.setenv(variable, "app.sock")
+    received: list[bytes] = []
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind("app.sock")
+        server.listen()
+        server.settimeout(1)
+
+        def respond() -> None:
+            try:
+                conn, _ = server.accept()
+            except TimeoutError:
+                return
+            with conn:
+                received.append(conn.recv(4096).splitlines()[0])
+                conn.sendall(f"HTTP/1.1 {status} Test\r\nContent-Length: 0\r\n\r\n".encode())
+
+        thread = threading.Thread(target=respond)
+        thread.start()
+        result = probe("http://127.0.0.1:1/health", timeout=1)
+        thread.join()
+    assert received == [b"GET /health HTTP/1.1"]
+    assert result is (status == 200)
+    assert not probe(watchdog_module.DEFAULT_URL, timeout=0.1)
