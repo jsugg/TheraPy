@@ -312,7 +312,7 @@ body {
   border-radius: 1rem; margin-top: 1rem; padding: 1rem;
 }
 /* Buttons step up one surface from the card they sit on. */
-.workspace-card button:not(.danger-outline):not(.filter-chip):not(.confirm):not(.icon-button):not(.check-in-entry-action) {
+.workspace-card button:not(.danger-outline):not(.filter-chip):not(.confirm):not(.icon-button):not(.check-in-entry-action):not(.settings-toggle) {
   background: var(--quiet-button, var(--ink-200));
   border-color: var(--ink-400);
 }
@@ -328,7 +328,8 @@ body {
   scrollbar-width: none;
 }
 .filter-chips::-webkit-scrollbar { display: none; }
-.filter-chip { flex: 0 0 auto; min-height: 2.75rem; padding: .45rem .75rem; border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--text-hi); }
+/* An unchosen chip is still a control: its outline holds 3:1 against the card in the dark too. */
+.filter-chip { flex: 0 0 auto; min-height: 2.75rem; padding: .45rem .75rem; border: 1px solid color-mix(in srgb, var(--text-low) 70%, var(--ink-100)); border-radius: 999px; background: transparent; color: var(--text-hi); }
 :where(:root[data-theme="light"]) :is(.filter-chip, .memory-tabs button) { border-color: #777670; }
 /* Chosen reads as a raised, outlined chip: the page's one accent fill is its tab. */
 .filter-chip[aria-pressed="true"] { border-color: var(--text-hi); background: var(--ink-300); }
@@ -1675,14 +1676,29 @@ button.toggle[aria-pressed="false"] { opacity: 0.44; }
   width: 100%;
   min-height: 2.75rem;
   padding: 0.6rem 0.25rem;
+  position: relative;
+  padding-inline-end: 1.75rem;
   border: 0;
   border-top: 1px solid var(--ink-400);
-  border-radius: 0.4rem;
+  /* Square, so the rule above it runs straight to both ends. */
+  border-radius: 0;
   background: transparent;
   color: inherit;
   font: inherit;
   text-align: left;
   cursor: pointer;
+}
+/* Each entry opens its conversation. */
+.check-in-entry-action::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  right: .25rem;
+  width: 1rem;
+  height: 1rem;
+  transform: translateY(-50%);
+  background: var(--text-low);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 6 6 6-6 6'/%3E%3C/svg%3E") center / contain no-repeat;
 }
 .check-in-entry-action:hover,
 .check-in-entry-action:focus-visible {
@@ -2808,8 +2824,9 @@ html.sheet-open { overflow: hidden; }
     box-shadow: none;
   }
 }
+/* The arrow starts where the title starts: the button's padding and the icon's own inset are taken back. */
 .sheet .sheet-back {
-  margin: 0 0 0.25rem;
+  margin: 0 0 0.25rem -0.75rem;
 }
 .sheet h3 {
   margin: 0 0 0.1875rem;
@@ -2827,6 +2844,8 @@ html.sheet-open { overflow: hidden; }
   display: flow-root;
   padding-top: 0.625rem;
   background: var(--ink-100);
+  /* The head is the handle: a drag that starts on it is the sheet's, not the browser's scroll. */
+  touch-action: none;
 }
 /* Once rows pass under it, the title ends on a hairline, as Cancel begins on one. */
 .sheet.scrolled .sheet-head { box-shadow: 0 1px 0 var(--ink-300); }
@@ -2925,6 +2944,8 @@ html.sheet-open { overflow: hidden; }
 .sheet .opt[aria-checked="true"] .od { color: var(--text-mid); }
 .sheet .opt:focus-visible { outline-offset: -2px; }
 .sheet .opt .check {
+  /* Flex, so the mark adds no line of its own to the row it sits in. */
+  display: flex;
   grid-row: 1 / span 2;
   grid-column: 2;
   align-self: center;
@@ -3592,6 +3613,11 @@ html.focus-active {
 .owner-row[data-status="accountErasing"] .owner-status { color: var(--warn); }
 .owner-action { flex: none; max-width: 100%; background: var(--ink-100); color: var(--text-hi); }
 .owner-action[data-armed] { border-color: var(--danger); color: var(--danger); }
+/* On a phone the action always sits under its row's words, so it does not move with an address's length. */
+@media (max-width: 30rem) {
+  .owner-row { flex-direction: column; align-items: flex-start; }
+  .owner-row .owner-text { width: 100%; }
+}
 .owner-accounts button:disabled { opacity: 0.6; cursor: progress; }
 
 /* Name and birthday (ui/profile.js): the first opening and the Profile section. */
@@ -3861,14 +3887,26 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 }
 .sheet .opt-group .opt + .opt { border-top: 1px solid var(--ink-300); }
 @media (min-width: 60rem) {
-  .sheet .opt-group-label { margin: .625rem .25rem .25rem; break-after: avoid; }
+  /* The gap sits under each block, not over each heading, so every column starts level. */
+  .sheet .opt-group-label { margin: 0 .25rem .25rem; break-after: avoid; }
   /* Whole groups stand side by side, so each one reads top to bottom. */
   .sheet:has(.opt-group) { max-width: 46rem; }
   .sessions-docked .sheet:has(.opt-group) { max-width: min(46rem, calc(100vw - var(--rail) - 2rem)); }
   .sheet .opt-groups { columns: 2; column-gap: 1rem; margin-bottom: .75rem; }
-  .sheet .opt-group { margin-bottom: .375rem; break-inside: avoid; }
-  /* The first block has no heading: it starts level with the blocks beside it, a heading's height down. */
-  .sheet .opt-groups > .opt-group:first-child { margin-top: 1.4375rem; }
+  .sheet .opt-group { margin-bottom: 1rem; break-inside: avoid; }
+  /* The places lead the menu as one strip across its top; the settings stand in columns below. */
+  .sheet .opt-groups > .opt-group:first-child {
+    column-span: all;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
+    margin-bottom: .625rem;
+  }
+  .sheet .opt-groups > .opt-group:first-child .opt {
+    align-content: start;
+    padding-block: .625rem;
+    border-top: 0;
+    box-shadow: -1px 0 0 var(--ink-300), 0 -1px 0 var(--ink-300);
+  }
   .sheet .opt-group .opt { min-height: 2.75rem; padding-block: .375rem; align-content: center; }
 }
 @media (min-width: 80rem) {
@@ -4071,6 +4109,7 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 .workspace:not([data-view="notifications"]) .notification-settings:not([data-open]) > :not(h3) { display: none; }
 .workspace-card .notification-settings h3,
 .notification-settings h3 { margin: 0; }
+/* The same disclosure row as "things to confirm": outlined, its words clear of the edge. */
 .workspace-card .settings-toggle {
   display: flex;
   align-items: center;
@@ -4078,14 +4117,22 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
   gap: .75rem;
   width: 100%;
   min-height: 2.75rem;
-  padding: 0;
-  border: 0;
+  padding: .5rem .875rem;
+  border: 1px solid color-mix(in srgb, var(--text-low) 70%, var(--ink-100));
+  border-radius: .75rem;
   background: transparent;
   color: inherit;
   font: inherit;
   text-align: start;
   box-shadow: none;
   cursor: pointer;
+}
+/* Folded, the row stands by itself: a card around one row would be a box in a box. */
+.workspace:not([data-view="notifications"]) .notification-settings:not([data-open]) {
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
 }
 .settings-toggle::after {
   content: "";
@@ -4098,6 +4145,8 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 }
 .settings-toggle[aria-expanded="true"]::after { transform: rotate(180deg); }
 .notification-settings[data-open] h3 { margin-bottom: .5rem; }
+/* Off is said by the chosen chip; the heading does not say it again. */
+.channel-settings[data-cadence="off"] .channel-state { display: none; }
 .channel-settings .channel-about { grid-column: 1 / -1; margin: 0; color: var(--text-mid); font-size: var(--t-meta); }
 /* Notifications on its own: the settings card without the tabs or what arrived around it. */
 .workspace[data-view="notifications"] :is(#memory-tabs, #model-subtitle, #proactivity-heading) { display: none; }

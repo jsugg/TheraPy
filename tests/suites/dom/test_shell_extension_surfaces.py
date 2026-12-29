@@ -354,17 +354,17 @@ def test_open_voice_speed_picker_does_not_save_after_speed_becomes_unavailable(a
 
 _PAST_CHATS = {
     "en": (
-        "Search past chats", "Off", "On",
+        "Use past chats", "Off", "On",
         "Lets your companion look through earlier chats on its own when you mention them.",
         "Searching past chats isn't available here.",
     ),
     "es": (
-        "Buscar en chats anteriores", "Desactivado", "Activado",
+        "Usar chats anteriores", "Desactivado", "Activado",
         "Tu compañía puede buscar por su cuenta en chats anteriores cuando los mencionas.",
         "La búsqueda en chats anteriores no está disponible aquí.",
     ),
     "pt": (
-        "Buscar em conversas anteriores", "Desligado", "Ligado",
+        "Usar conversas anteriores", "Desligado", "Ligado",
         "Permite que sua companhia procure sozinha em conversas anteriores quando você as menciona.",
         "A busca em conversas anteriores não está disponível aqui.",
     ),

@@ -66,7 +66,7 @@ def _felt(vibes: list[object]) -> list[object]:
 def _turn_haptic_on_from_the_menu(app: AppHarness) -> list[object]:
     app.page.locator("#more").click()
     sheet = app.page.locator(".sheet.show")
-    sheet.get_by_role("button", name="Haptic feedback").click()
+    sheet.get_by_role("button", name="Recording vibration").click()
     expect(
         sheet.get_by_text("A brief vibration when you press and release to talk.")
     ).to_be_visible()

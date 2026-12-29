@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 from playwright.sync_api import Route, expect
@@ -236,7 +237,12 @@ _DESKTOP_MENU = """() => {
   const sheet = document.querySelector('.sheet.show');
   const box = sheet.getBoundingClientRect();
   const cancel = sheet.querySelector('.opt.ghost').getBoundingClientRect();
-  const groups = [...sheet.querySelectorAll('.opt-group')].map((group) => ({
+  const all = [...sheet.querySelectorAll('.opt-group')];
+  // The first block is a strip across the top; the rest stand in columns.
+  const lead = [...all[0].querySelectorAll('.opt')].map((row) => row.getBoundingClientRect());
+  const strip = { lefts: new Set(lead.map((rect) => Math.round(rect.left))).size, rows: lead.length,
+    spans: Math.round(all[0].getBoundingClientRect().width), of: Math.round(all[0].parentElement.getBoundingClientRect().width) };
+  const groups = all.slice(1).map((group) => ({
     name: group.dataset.group,
     lefts: [...new Set([...group.querySelectorAll('.opt')].map((row) => Math.round(row.getBoundingClientRect().left)))],
   }));
@@ -252,12 +258,12 @@ _DESKTOP_MENU = """() => {
   const offCentre = [...sheet.querySelectorAll('.opt-group .opt:not(:has(.od))')]
     .filter((row) => Math.abs(middle(row.querySelector('.ot')) - middle(row)) > 1.5).map((row) => row.dataset.id);
   const tops = {};
-  for (const group of sheet.querySelectorAll('.opt-group')) {
+  for (const group of all.slice(1, -1)) {
     const rect = group.getBoundingClientRect();
     tops[Math.round(rect.left)] = Math.min(tops[Math.round(rect.left)] ?? Infinity, Math.round(rect.top));
   }
   const floor = Math.max(...[...sheet.querySelectorAll('.opt-group')].map((group) => group.getBoundingClientRect().bottom));
-  return { groups, hidden, offCentre, tops: [...new Set(Object.values(tops))], breath: Math.round(cancel.top - floor), sideways: sheet.scrollWidth - sheet.clientWidth, scrolls: sheet.scrollHeight - sheet.clientHeight,
+  return { groups, strip, hidden, offCentre, tops: [...new Set(Object.values(tops))], breath: Math.round(cancel.top - floor), sideways: sheet.scrollWidth - sheet.clientWidth, scrolls: sheet.scrollHeight - sheet.clientHeight,
     margin: Math.round(Math.min(box.left - (document.querySelector('.sessions-panel')?.getBoundingClientRect().right || 0),
       innerWidth - box.right)), cancel: Math.round(cancel.width) };
 }"""
@@ -281,6 +287,9 @@ def test_the_desktop_menu_stands_whole_groups_side_by_side(
     assert state["sideways"] <= 0, state
     assert all(len(group["lefts"]) == 1 for group in state["groups"]), f"a group is split across columns: {state}"
     assert len({group["lefts"][0] for group in state["groups"]}) == columns, state
+    assert state["strip"]["lefts"] >= 2 and state["strip"]["spans"] == state["strip"]["of"], (
+        f"the places do not lead the menu as a strip: {state}"
+    )
     assert state["margin"] >= 8, f"the menu touches the edge of its space: {state}"
     assert state["offCentre"] == [], f"one-line rows whose title sits off the row's middle: {state}"
     assert len(state["tops"]) == 1, f"the columns' first blocks start at different heights: {state}"
@@ -1029,6 +1038,14 @@ def test_the_reflections_tab_folds_the_notification_settings_away(app: AppHarnes
     expect(page.locator("#proactivity-channels")).to_be_hidden()
     box = toggle.bounding_box()
     assert box and box["height"] >= 44, box
+    # An outlined row with its words clear of the edge, standing by itself: not a filled pill inside a card.
+    paint = toggle.evaluate(
+        "el => { const s = getComputedStyle(el), card = getComputedStyle(el.closest('.notification-settings'));"
+        " return [s.backgroundColor, s.borderTopWidth, parseFloat(s.paddingLeft) >= 12, card.backgroundColor,"
+        " parseFloat(card.paddingLeft)]; }"
+    )
+    assert paint == ["rgba(0, 0, 0, 0)", "1px", True, "rgba(0, 0, 0, 0)", 0], paint
+    assert min(page.evaluate(_EDGE_CONTRAST, ".notification-settings .settings-toggle")) >= 3
 
     toggle.click()
     expect(toggle).to_have_attribute("aria-expanded", "true")
@@ -1095,3 +1112,192 @@ def test_each_channel_says_what_it_sends(app: AppHarness) -> None:
         "A written summary of what came up.",
     ])
     expect(app.page.locator(".notification-settings")).not_to_contain_text("saved timezone")
+
+
+@pytest.mark.parametrize(
+    ("locale", "labels"),
+    [
+        ("en", ["Use past chats", "Recording vibration", "Unlock with fingerprint or face"]),
+        ("es", ["Usar chats anteriores", "Vibración al grabar", "Desbloquear con huella o cara"]),
+        ("pt", ["Usar conversas anteriores", "Vibração ao gravar", "Desbloquear com digital ou rosto"]),
+    ],
+)
+def test_three_rows_say_what_they_do_not_what_they_are_made_of(
+    app: AppHarness, locale: str, labels: list[str]
+) -> None:
+    """ "Search past chats" read as a search box; it is a permission for the companion."""
+    app.api["/api/preferences"] = {
+        "voice_speed": 1, "reading_comfort": "normal", "memory_search": "off",
+        "tts_speed_supported": True, "memory_search_supported": True,
+    }
+    app.reopen()
+    page = app.page
+    page.evaluate("() => { window.TherapyAccountGate = { ...(window.TherapyAccountGate || {}), deviceUnlock: () => false }; }")
+    page.evaluate("locale => I18n.setLocale(locale)", locale)
+    page.locator("#more").click()
+
+    shown = [page.locator(f"{SHEET} button[data-id='{row}'] .ot").inner_text()
+             for row in ("memory-search", "haptic", "device-unlock")]
+    assert shown == labels
+
+
+@pytest.mark.parametrize(
+    ("locale", "auto"),
+    [("en", "Replies in the language you speak."), ("es", "Responde en el idioma en que hablas."),
+     ("pt", "Responde no idioma em que você fala.")],
+)
+def test_the_reply_language_sheet_says_what_auto_does_and_names_languages_in_themselves(
+    app: AppHarness, locale: str, auto: str
+) -> None:
+    page = app.page
+    page.evaluate("locale => I18n.setLocale(locale)", locale)
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='language']").click()
+
+    expect(page.locator(f"{SHEET} button[data-id='auto'] .od")).to_have_text(auto)
+    names = [page.locator(f"{SHEET} button[data-id='{code}'] .ot").inner_text() for code in ("es", "en", "pt")]
+    assert names == ["Español", "English", "Português"]
+
+
+def test_back_starts_where_the_sheets_title_starts(app: AppHarness) -> None:
+    page = app.page
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='appearance']").click()
+    expect(page.locator(f"{SHEET} .sheet-back")).to_be_visible()
+    page.wait_for_timeout(400)
+
+    edges = page.evaluate(
+        """() => { const sheet = document.querySelector('.sheet.show');
+          const glyph = sheet.querySelector('.sheet-back svg use').getBoundingClientRect();
+          const back = sheet.querySelector('.sheet-back').getBoundingClientRect();
+          return [Math.round(glyph.left), Math.round(sheet.querySelector('h3').getBoundingClientRect().left),
+                  Math.round(back.left - sheet.getBoundingClientRect().left), Math.round(back.height)]; }"""
+    )
+    assert abs(edges[0] - edges[1]) <= 2, f"Back's arrow is {edges[0] - edges[1]}px off the title's edge"
+    assert edges[2] >= 0 and edges[3] >= 44, f"Back left the sheet or shrank: {edges}"
+
+
+def test_a_sent_message_looks_like_something_to_open_and_is_ruled_straight(app: AppHarness) -> None:
+    from tests.suites.dom.test_check_ins import _job
+
+    _speak(app, "en", 390)
+    stub_check_ins(app, jobs=[
+        _job(id=f"j{index}", state="delivered", session_id=f"s{index}", message=f"How did day {index} go?")
+        for index in range(3)
+    ])
+    open_check_ins(app)
+    rows = app.page.locator("#past-check-ins .check-in-entry-action")
+    expect(rows.first).to_be_visible()
+
+    looks = rows.evaluate_all(
+        """rows => rows.map((row) => { const after = getComputedStyle(row, '::after');
+          const style = getComputedStyle(row);
+          return [after.content !== 'none' && parseFloat(after.width) >= 12, parseFloat(style.borderTopLeftRadius),
+                  parseFloat(style.paddingRight) >= 24]; })"""
+    )
+    assert looks and all(look == [True, 0, True] for look in looks), looks
+
+
+def test_a_scrolled_sheet_is_scrolled_by_a_drag_on_its_rows_not_closed(app: AppHarness) -> None:
+    """Only the pinned head, or a sheet at its top, turns a downward drag into a dismissal."""
+    page = app.page
+    page.set_viewport_size({"width": 390, "height": 700})
+    page.locator("#more").click()
+    expect(page.locator(f"{SHEET} button[data-id='memory']")).to_be_visible()
+    page.wait_for_timeout(400)
+
+    drag = """async ([selector, scrolled]) => {
+      const sheet = document.querySelector('.sheet.show');
+      sheet.scrollTop = scrolled ? 200 : 0;
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      const target = [...sheet.querySelectorAll(selector)].find((el) => {
+        const rect = el.getBoundingClientRect();
+        return el.closest('.sheet-head')
+          || (rect.top > sheet.getBoundingClientRect().top + 70 && rect.bottom < innerHeight - 90); });
+      const rect = target.getBoundingClientRect();
+      const at = (type, dy) => target.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true,
+        pointerId: 7, pointerType: 'touch', isPrimary: true, button: 0, clientX: rect.left + 8, clientY: rect.top + 4 + dy }));
+      sheet.setPointerCapture = () => {};
+      at('pointerdown', 0); at('pointermove', 60); at('pointermove', 120); at('pointerup', 120);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      return Boolean(document.querySelector('.sheet.show'));
+    }"""
+    assert page.evaluate(drag, [".opt-group-label", True]), "a drag on a scrolled sheet's heading closed the menu"
+    assert not page.evaluate(drag, [".sheet-head h3", True]), "the pinned head no longer dismisses"
+
+
+_EDGE_CONTRAST = """(selector) => {
+  const paint = (color) => { const c = document.createElement('canvas').getContext('2d');
+    c.fillStyle = color; c.fillRect(0, 0, 1, 1); return [...c.getImageData(0, 0, 1, 1).data]; };
+  const light = (rgb) => { const [r, g, b] = rgb.slice(0, 3).map((v) => { v /= 255;
+    return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+  const ground = (el) => { for (let at = el; at; at = at.parentElement) {
+      const rgba = paint(getComputedStyle(at).backgroundColor); if (rgba[3] === 255) return rgba; } return [0, 0, 0, 255]; };
+  return [...document.querySelectorAll(selector)].filter((el) => el.offsetParent).map((el) => {
+    // A translucent outline is what it looks like over its ground, not its nominal colour.
+    const under = ground(el.parentElement), edge = paint(getComputedStyle(el).borderTopColor);
+    const seen = edge.slice(0, 3).map((value, at) => (value * edge[3] + under[at] * (255 - edge[3])) / 255);
+    const a = light(seen), b = light(under);
+    return Math.round(((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)) * 100) / 100; });
+}"""
+
+
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_an_unchosen_chip_still_looks_like_something_to_press(app: AppHarness, theme: str) -> None:
+    """Off and Weekly beside a filled Daily were outlined at 1.23:1 in the dark."""
+    from tests.suites.dom.test_check_ins import _channel
+
+    _speak(app, "en", 390)
+    stub_check_ins(app, channels=[_channel(channel="check_in", enabled=True, frequency="daily")])
+    app.api["/api/graph"] = {
+        **app.api["/api/graph"],
+        "nodes": [{"id": 1, "type": "goal", "statement": "Sleep earlier", "status": "observation", "confidence": 0.8,
+                   "last_seen": "2026-12-20T10:00:00+00:00", "evidence": []}],
+    }
+    app.page.evaluate("theme => { document.documentElement.dataset.theme = theme; }", theme)
+    open_check_ins(app)
+
+    edges = app.page.evaluate(_EDGE_CONTRAST, "#proactivity-channels .filter-chip[aria-pressed='false']")
+    assert len(edges) == 2 and min(edges) >= 3, f"unchosen cadence outlines against their card: {edges}"
+    app.page.evaluate("() => MemorySurface.select('memories')")
+    status = app.page.evaluate(_EDGE_CONTRAST, "#graph-status-chips .filter-chip[aria-pressed='false']")
+    assert status and min(status) >= 3, f"unchosen status outlines: {status}"
+
+
+def test_the_chosen_answer_is_no_taller_than_the_others(app: AppHarness) -> None:
+    page = app.page
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='appearance']").click()
+    expect(page.locator(f"{SHEET} [role='radio']")).to_have_count(2)
+
+    heights = page.locator(f"{SHEET} [role='radio']").evaluate_all(
+        "rows => rows.map((row) => row.getBoundingClientRect().height)"
+    )
+    assert abs(heights[0] - heights[1]) <= 0.5, f"the check mark stretches its row: {heights}"
+
+
+def test_account_actions_sit_in_the_same_place_whatever_the_address_length(app: AppHarness) -> None:
+    from tests.suites.dom.test_owner_invites_and_accounts import _signed_in
+
+    app.page.set_viewport_size({"width": 390, "height": 800})
+    server = _signed_in(app, owner=True)
+    base = server.accounts[0]
+    server.accounts = [
+        {**base, "id": "acct_short", "emails": ["ivan@example.org"], "owner": False},
+        {**base, "id": "acct_long", "emails": ["diego.fernandez.alvarez@a-rather-long-domain.example"], "owner": False},
+    ]
+    page = app.page
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='owner-accounts']").click()
+    expect(page.locator("[data-account-id='acct_long']")).to_be_visible()
+
+    places = page.locator(".owner-people .owner-row").evaluate_all(
+        """rows => rows.map((row) => { const box = row.getBoundingClientRect();
+          const action = row.querySelector('.owner-action').getBoundingClientRect();
+          const text = row.querySelector('.owner-text').getBoundingClientRect();
+          return [Math.round(action.left - box.left), action.top >= text.bottom - 0.5, Math.round(action.height)]; })"""
+    )
+    assert places[0][:2] == places[1][:2] and places[0][1], f"Disable moves with the address: {places}"
+    assert all(place[2] >= 44 for place in places), places
+    assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")

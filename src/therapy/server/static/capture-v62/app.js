@@ -10135,11 +10135,12 @@ async function openConversationStyleSheet() {
 }
 
 async function openLanguageSheet() {
+  // Each language in its own name, as the app-language sheet lists them.
   const choices = [
     ["", I18n.t("automatic")],
-    ["es", I18n.t("spanish")],
-    ["en", I18n.t("english")],
-    ["pt", I18n.t("portuguese")],
+    ["es", "Español"],
+    ["en", "English"],
+    ["pt", "Português"],
   ];
   const { choice, outcome } = await openMoreSubSheet({
     title: I18n.t("replyLanguage"),
@@ -10147,6 +10148,7 @@ async function openLanguageSheet() {
     options: choices.map(([id, label]) => ({
       id: id || "auto",
       label,
+      ...(id ? {} : { description: I18n.t("replyAutoDesc") }),
       selected: langSelect.value === id,
     })),
     cancelLabel: I18n.t("cancel"),

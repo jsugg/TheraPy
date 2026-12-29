@@ -644,6 +644,8 @@
   function startDrag(event) {
     if (!state.current || !event.isPrimary || event.button !== 0) return;
     if (event.target instanceof Element && event.target.closest("button")) return;
+    // On a scrolled sheet a downward drag on its rows scrolls it back; only the pinned head dismisses.
+    if (elements.sheet.scrollTop > 0 && !(event.target instanceof Element && event.target.closest(".sheet-head"))) return;
 
     state.drag = {
       pointerId: event.pointerId,
