@@ -353,6 +353,14 @@ def test_path1_three_sentence_staging_turn_coalesces_s2_and_orphan_s3_with_zero_
     assert on_reqs[1].get("previous_text", "").strip() == s1
     assert on_played == on_archived
     assert len(on_played) > 0
+    # P2-2: Verify actual played & archived audio waveform is non-silent (RMS > 0, no all-zero gaps)
+    samples = np.frombuffer(on_played, dtype=np.int16).astype(np.float64)
+    rms = float(np.sqrt(np.mean(samples * samples)))
+    assert rms > 400.0
+    # Check 20ms windows have no inserted dead silence
+    win = int(0.02 * PCM_SAMPLE_RATE)
+    for start_i in range(0, len(samples) - win + 1, win):
+        assert float(np.max(np.abs(samples[start_i : start_i + win]))) > 100.0
 
 
 def test_path1_medium_long_tail_splits_via_chunk_elevenlabs_text_with_real_next_text(
@@ -501,8 +509,9 @@ def test_path1_barge_in_during_s1_cancels_buffered_tail_without_wasting_tts_call
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """User barge-in during S1 while S2+S3 are coalescing must cancel immediately:
-    zero post-S1 ElevenLabs HTTP calls, zero wasted credits, and DB stores ONLY S1."""
+    """User barge-in during S1 while S2 has already finished streaming (coalescing ON)
+    must cancel immediately: zero post-S1 ElevenLabs HTTP calls and DB stores ONLY S1.
+    With coalescing OFF, S2 would already have been committed mid-stream."""
     monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv(TTS_TAIL_COALESCE_ENV, "1")
 
@@ -516,8 +525,8 @@ def test_path1_barge_in_during_s1_cancels_buffered_tail_without_wasting_tts_call
         if idx == 0:
             s1_called.set()
 
-    recorder = _ElevenLabsRecorder(duration_s=0.30, on_request=on_req)
-    tts = _make_elevenlabs_tts(monkeypatch, recorder, pacing_lead_s=0.05)
+    recorder = _ElevenLabsRecorder(duration_s=1.50, on_request=on_req)
+    tts = _make_elevenlabs_tts(monkeypatch, recorder, pacing_lead_s=0.30)
     store, session_id, streams = _seed_stream_store(tmp_path)
     relay = pipeline.BotTextRelay(
         get_language=lambda: "pt",
@@ -529,10 +538,11 @@ def test_path1_barge_in_during_s1_cancels_buffered_tail_without_wasting_tts_call
     async def drive(worker: PipelineWorker) -> None:
         start = LLMFullResponseStartFrame()
         start.metadata[pipeline._REPLY_GENERATION] = 1
-        await worker.queue_frames(
-            [start, LLMTextFrame(text=s1 + " " + s2 + " " + s3)]
-        )
+        # Stream incrementally so S2 completes BEFORE barge-in (under flag=0 S2 commits!)
+        await worker.queue_frames([start, LLMTextFrame(text=s1 + " " + s2[:10])])
         await asyncio.wait_for(s1_called.wait(), timeout=3.0)
+        await worker.queue_frames([LLMTextFrame(text=s2[10:] + " " + s3[:6])])
+        await asyncio.sleep(0.08)
         await worker.queue_frames([InterruptionFrame()])
         end = LLMFullResponseEndFrame()
         end.metadata[pipeline._REPLY_GENERATION] = 1
@@ -546,6 +556,260 @@ def test_path1_barge_in_during_s1_cancels_buffered_tail_without_wasting_tts_call
     asst = _assistant_turns(store, session_id)
     assert len(asst) == 1
     assert asst[0]["text"].strip() == s1
+
+
+def test_path1_short_s1_flushes_s2_before_runway_starvation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Reproduces Sol P0-1a: S1 produces 1.2s of PCM with production 0.90s pacing lead
+    while S2 arrives early and S3 stalls until t=2.0s. BotTextRelay MUST flush S2
+    proactively before S1's playback runway expires (zero audible dropout)."""
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv(TTS_TAIL_COALESCE_ENV, "1")
+
+    s1 = "Parece que voce carregou muitas cobrancas nessa semana."
+    s2 = "Quando o dia termina sem respiro, a mente continua em alerta o tempo inteiro."
+    s3 = "O que pesou hoje?"
+
+    s1_called = asyncio.Event()
+    s2_called = asyncio.Event()
+
+    def on_req(idx: int, _body: dict[str, Any]) -> None:
+        if idx == 0:
+            s1_called.set()
+        elif idx == 1:
+            s2_called.set()
+
+    # Exact Sol probe geometry: 1.2s PCM for S1 with production 0.90s pacing lead
+    recorder = _ElevenLabsRecorder(duration_s=1.20, on_request=on_req)
+    tts = _make_elevenlabs_tts(monkeypatch, recorder, pacing_lead_s=0.90)
+    _store, _session_id, streams = _seed_stream_store(tmp_path)
+    relay = pipeline.BotTextRelay(
+        get_language=lambda: "pt",
+        speech_boundary=tts.speech_boundary,
+        reply_streams=streams,
+    )
+    capture = _AudioCapture()
+
+    async def drive(worker: PipelineWorker) -> None:
+        start = LLMFullResponseStartFrame()
+        start.metadata[pipeline._REPLY_GENERATION] = 1
+        await worker.queue_frames([start, LLMTextFrame(text=s1 + " " + s2[:12])])
+        await asyncio.wait_for(s1_called.wait(), timeout=3.0)
+        # S2 finishes early, then LLM stalls for 1.5s before S3 + EOF
+        await worker.queue_frames([LLMTextFrame(text=s2[12:] + " " + s3[:6])])
+        # S2 MUST flush proactively before S1's 1.2s audio finishes (well under 0.90s!)
+        await asyncio.wait_for(s2_called.wait(), timeout=0.95)
+        await asyncio.sleep(0.15)
+        await worker.queue_frames([LLMTextFrame(text=s3[6:])])
+        end = LLMFullResponseEndFrame()
+        end.metadata[pipeline._REPLY_GENERATION] = 1
+        await worker.queue_frames([end])
+        await asyncio.sleep(0.15)
+        await worker.queue_frame(EndFrame())
+
+    _run(_run_pipeline([relay, tts, capture], drive))
+    assert len(recorder.requests) >= 2
+    s1_to_s2_s = recorder.timestamps[1] - recorder.timestamps[0]
+    # Must dispatch well before S1's 1.2s audio expires (no 816ms audible gap!)
+    assert s1_to_s2_s < 0.85, f"S2 waited {s1_to_s2_s:.3f}s after 1.2s S1 (audible gap!)"
+
+
+def test_path1_unpunctuated_long_tail_flushes_pre_eof_without_runway_starvation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Reproduces Sol P0-1b: a 1,158-char unpunctuated post-S1 tail must produce
+    bounded pre-EOF whitespace cuts (<= MAX_CHUNK_CHARS) instead of buffering until EOF."""
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv(TTS_TAIL_COALESCE_ENV, "1")
+
+    s1 = "Vou pensar nisso com voce em voz alta agora mesmo sem pressa."
+    unpunctuated_tail = "Respirando " + " ".join(
+        ["devagar e observando cada pensamento com calma"] * 24
+    )
+    assert len(unpunctuated_tail) >= 1100
+    assert "." not in unpunctuated_tail
+
+    pre_eof_flushed = asyncio.Event()
+
+    def on_req(idx: int, _body: dict[str, Any]) -> None:
+        if idx == 1:
+            pre_eof_flushed.set()
+
+    recorder = _ElevenLabsRecorder(duration_s=0.10, on_request=on_req)
+    tts = _make_elevenlabs_tts(monkeypatch, recorder, pacing_lead_s=0.05)
+    _store, _session_id, streams = _seed_stream_store(tmp_path)
+    relay = pipeline.BotTextRelay(
+        get_language=lambda: "pt",
+        speech_boundary=tts.speech_boundary,
+        reply_streams=streams,
+    )
+    capture = _AudioCapture()
+
+    async def drive(worker: PipelineWorker) -> None:
+        start = LLMFullResponseStartFrame()
+        start.metadata[pipeline._REPLY_GENERATION] = 1
+        await worker.queue_frames(
+            [
+                start,
+                LLMTextFrame(text=s1 + " " + unpunctuated_tail[:40]),
+                LLMTextFrame(text=unpunctuated_tail[40:700]),
+            ]
+        )
+        # Must flush a bounded chunk BEFORE EOF arrives!
+        await asyncio.wait_for(pre_eof_flushed.wait(), timeout=2.0)
+        await worker.queue_frames([LLMTextFrame(text=unpunctuated_tail[700:])])
+        end = LLMFullResponseEndFrame()
+        end.metadata[pipeline._REPLY_GENERATION] = 1
+        await worker.queue_frames([end])
+        deadline = time.monotonic() + 5.0
+        while len(recorder.requests) < 3 and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        await worker.queue_frame(EndFrame())
+
+    _run(_run_pipeline([relay, tts, capture], drive))
+    assert len(recorder.requests) >= 3
+    for req in recorder.requests[1:]:
+        assert len(req["text"].strip()) <= MAX_CHUNK_CHARS
+
+
+def test_path1_short_51ch_sentence_before_426ch_sentence_not_split_as_microchunk(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Reproduces Sol P2-1: a 51-char S2 followed by a 426-char S3 must NOT peel off
+    the 51-char S2 as a tiny standalone call."""
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv(TTS_TAIL_COALESCE_ENV, "1")
+
+    s1 = "Faz muito sentido voce compartilhar isso comigo agora neste momento."
+    s2_short = "Eu estou aqui escutando cada detalhe com muita calma."  # 53 chars
+    s3_long = (
+        "Quando tudo parece acontecer ao mesmo tempo durante a semana e voce tenta manter "
+        "o controle de cada responsabilidade em casa e no trabalho sem pedir ajuda para "
+        "ninguem por perto, o cansaco vai se acumulando em camadas bem silenciosas ate "
+        "que um pequeno imprevisto no fim do dia transborda toda a paciencia que voce "
+        "vinha segurando com tanto esforco desde segunda de manha sem conseguir descansar "
+        "um unico minuto direito hoje."
+    )  # 426 chars
+    assert 45 <= len(s2_short) < 60
+    assert len(s3_long) > MAX_CHUNK_CHARS
+
+    recorder = _ElevenLabsRecorder(duration_s=1.00)
+    tts = _make_elevenlabs_tts(monkeypatch, recorder, pacing_lead_s=0.10)
+    _store, _session_id, streams = _seed_stream_store(tmp_path)
+    relay = pipeline.BotTextRelay(
+        get_language=lambda: "pt",
+        speech_boundary=tts.speech_boundary,
+        reply_streams=streams,
+    )
+    capture = _AudioCapture()
+
+    async def drive(worker: PipelineWorker) -> None:
+        start = LLMFullResponseStartFrame()
+        start.metadata[pipeline._REPLY_GENERATION] = 1
+        await worker.queue_frames(
+            [
+                start,
+                LLMTextFrame(text=s1 + " " + s2_short[:10]),
+                LLMTextFrame(text=s2_short[10:] + " " + s3_long),
+            ]
+        )
+        end = LLMFullResponseEndFrame()
+        end.metadata[pipeline._REPLY_GENERATION] = 1
+        await worker.queue_frames([end])
+        deadline = time.monotonic() + 5.0
+        while len(recorder.requests) < 2 and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.15)
+        await worker.queue_frame(EndFrame())
+
+    _run(_run_pipeline([relay, tts, capture], drive))
+    post_s1 = recorder.requests[1:]
+    assert len(post_s1) >= 1
+    assert all(len(r["text"].strip()) >= MIN_TAIL_CHARS for r in post_s1)
+
+
+def test_path1_barge_in_during_eof_append_never_saves_unsynthesized_tail_to_sqlite(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Reproduces Sol P1-2: if barge-in arrives while EOF is appending the buffered tail,
+    the tail frame is suppressed from ElevenLabs AND SQLite must persist ONLY S1
+    (never committing unsynthesized S2+S3 with interrupted_reason='barge_in')."""
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv(TTS_TAIL_COALESCE_ENV, "1")
+
+    s1 = "Parece que voce carregou muitas cobrancas ao mesmo tempo nessa semana inteira."
+    s2 = "Quando o dia termina sem um respiro de verdade, a mente continua em alerta."
+    s3 = "O que mais pesou hoje?"
+
+    import threading
+
+    s1_called = asyncio.Event()
+    append_entered = threading.Event()
+    append_release = threading.Event()
+
+    def on_req(idx: int, _body: dict[str, Any]) -> None:
+        if idx == 0:
+            s1_called.set()
+
+    recorder = _ElevenLabsRecorder(duration_s=1.00, on_request=on_req)
+    tts = _make_elevenlabs_tts(monkeypatch, recorder, pacing_lead_s=0.10)
+    store, session_id, streams = _seed_stream_store(tmp_path)
+
+    real_append = streams.append
+
+    def gated_append(active: Any, text: str) -> Any:
+        append_entered.set()
+        assert append_release.wait(5.0)
+        return real_append(active, text)
+
+    streams.append = gated_append  # type: ignore[method-assign]
+
+    relay = pipeline.BotTextRelay(
+        get_language=lambda: "pt",
+        speech_boundary=tts.speech_boundary,
+        reply_streams=streams,
+    )
+    capture = _AudioCapture()
+
+    async def drive(worker: PipelineWorker) -> None:
+        start = LLMFullResponseStartFrame()
+        start.metadata[pipeline._REPLY_GENERATION] = 1
+        await worker.queue_frames(
+            [
+                start,
+                LLMTextFrame(text=s1 + " " + s2[:12]),
+            ]
+        )
+        await asyncio.wait_for(s1_called.wait(), timeout=3.0)
+        await worker.queue_frames([LLMTextFrame(text=s2[12:] + " " + s3)])
+        end = LLMFullResponseEndFrame()
+        end.metadata[pipeline._REPLY_GENERATION] = 1
+        await worker.queue_frames([end])
+        # Wait until EOF close has entered append on the worker thread, then fire barge-in!
+        deadline = time.monotonic() + 3.0
+        while not append_entered.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert append_entered.is_set()
+        relay.note_stream_barge_in()
+        await worker.queue_frames([InterruptionFrame()])
+        append_release.set()
+        await asyncio.sleep(0.25)
+        await worker.queue_frame(EndFrame())
+
+    _run(_run_pipeline([relay, tts, capture], drive))
+    # Only S1 ever reached ElevenLabs
+    assert len(recorder.requests) == 1
+    assert recorder.requests[0]["text"].strip() == s1
+    # SQLite MUST store ONLY S1 (never unsynthesized S2+S3!)
+    asst = _assistant_turns(store, session_id)
+    assert len(asst) == 1
+    assert asst[0]["text"].strip() == s1
+    assert asst[0]["interrupted_reason"] == "barge_in"
 
 
 def test_path1_kokoro_primary_keeps_sentence_streaming_unchanged_even_with_flag_on(

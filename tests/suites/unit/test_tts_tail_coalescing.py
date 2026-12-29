@@ -438,3 +438,67 @@ def test_prefix_g2_orphan_discard_detects_policy_drift_and_truncates_safely(
     assert complete.truncated is True
     assert complete.reason == "policy_changed"
     assert complete.text == s1
+
+
+def test_prefix_g2_orphan_coalescing_does_not_bypass_pinned_language_enforcement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reproduces Sol P1-3: a 164-char Portuguese S2 followed by a 69-char English S3
+    must NOT coalesce and bypass per-segment pinned-language enforcement; the English
+    ending must still be rejected and truncated cleanly at S2."""
+    monkeypatch.setenv(TTS_TAIL_COALESCE_ENV, "1")
+
+    s1 = "Eu entendo como essa semana foi pesada para voce em tantos momentos."
+    s2 = (
+        "Quando voce acumula esse cansaco por dias seguidos no trabalho, a cabeca continua "
+        "rodando sem parar e qualquer pequena cobranca no fim da tarde ja parece pesada."
+    )  # 164 chars PT
+    s3 = "Let me know if you want to explore this further in our next session."  # 68 chars EN (< 100)
+    assert 150 <= len(s2) <= 175
+    assert 60 <= len(s3) < MIN_TAIL_CHARS
+
+    from therapy.dialogue.language_choice import SUPPORTED_LANGUAGES, label_language
+
+    confirmed: list[tuple[str, int, bool]] = []
+
+    async def confirm_release(text: str, seg_index: int) -> bool:
+        actual = label_language(text, fallback="pt")
+        ok = actual in SUPPORTED_LANGUAGES and actual == "pt"
+        confirmed.append((text, seg_index, ok))
+        return ok
+
+    async def synthesize(req: SpeculativeTTSRequest) -> bytes:
+        return b"pcm:" + req.text.encode()
+
+    dispatch = _resolve_prefix_g2(monkeypatch)
+
+    async def stream_attempt(_dispatch: ReplyDispatch) -> AsyncIterator[str]:
+        yield s1 + " "
+        yield s2 + " "
+        yield s3
+
+    async def run() -> list[EgressEvent]:
+        gate = EgressHoldbackGate(
+            dispatch=dispatch,
+            stream_attempt=stream_attempt,
+            refresh=lambda: dispatch,
+            check_runtime=lambda: _runtime(),
+            synthesize_speculative=synthesize,
+            tts_is_zdr_or_local=True,
+            confirm_release=confirm_release,
+            deadline=asyncio.get_running_loop().time() + 5.0,
+        )
+        return [event async for event in gate.run()]
+
+    events = asyncio.run(run())
+    releases = [e for e in events if isinstance(e, ReleaseSegment)]
+    [complete] = [e for e in events if isinstance(e, ReleaseComplete)]
+
+    # English ending must NEVER be released; reply truncates cleanly at PT S2!
+    assert [r.text for r in releases] == [s1, s2]
+    assert all("Let me know" not in r.text for r in releases)
+    assert complete.truncated is True
+    assert complete.reason == "policy_changed"
+    assert complete.text == f"{s1} {s2}"
+    assert confirmed[-1] == (s3, 2, False)
+
