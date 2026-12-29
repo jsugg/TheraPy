@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import random
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -1696,9 +1696,8 @@ def test_open_check_in_commits_once_before_audio_and_survives_repeated_taps(
     assert job["reach"] == "app_only"
     path = f"/api/proactivity/jobs/{job['id']}/discuss"
     calls: list[str] = []
-    overlapping: list[dict[str, object]] = []
 
-    async def synth(text: str, **kwargs: object) -> None:
+    async def synth(text: str, **kwargs: object) -> tuple[bytes, int]:
         with sqlite3.connect(service.db_path) as db:
             assert db.execute(
                 "SELECT m.disposition, t.text FROM in_app_messages m "
@@ -1707,7 +1706,7 @@ def test_open_check_in_commits_once_before_audio_and_survives_repeated_taps(
             ).fetchall() == [("acted", text)]
         calls.append(text)
         assert len(calls) == 1
-        overlapping.append(await app_mod.discuss_proactivity_job(job["id"]))
+        return bytes(4800), 24000
 
     monkeypatch.setattr(app_mod, "_synthesize_opening_pcm", synth)
     first = client.post(path, json={"language": "es"})
@@ -1715,7 +1714,7 @@ def test_open_check_in_commits_once_before_audio_and_survives_repeated_taps(
     second = client.post(path, json={"language": "pt"})
     assert second.status_code == 200
     assert second.json() == first.json()
-    assert overlapping == [first.json()]
+    assert cast(dict[str, dict[str, object]], first.json())["opening_turn"]["has_audio"] is True
     assert len(calls) == 1
     assert "cómo estás" in calls[0].lower()
     assert service.in_app_messages() == []
@@ -1877,3 +1876,135 @@ def test_withdrawal_while_authoring_does_not_commit_a_stale_opening(
     assert client.post(f"/api/proactivity/jobs/{job['id']}/discuss").status_code == 404
     with sqlite3.connect(service.db_path) as db:
         assert db.execute("SELECT COUNT(*) FROM sessions").fetchone() == (0,)
+
+
+def test_interrupted_opening_audio_retries_the_saved_voice_once(
+    client: HttpTestClient, data_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.server import app as app_mod
+
+    service = ProactivityService(data_dir)
+    _configure(service, topic=None)
+    service.tick(now=DUE)
+    path = f"/api/proactivity/jobs/{service.jobs()[0]['id']}/discuss"
+    calls: list[tuple[str, str, str]] = []
+
+    async def synth(text: str, *, persona: str, language: str, **kwargs: object) -> tuple[bytes, int] | None:
+        calls.append((text, persona, language))
+        return None if len(calls) == 1 else (bytes(4800), 24000)
+
+    monkeypatch.setattr(app_mod, "_synthesize_opening_pcm", synth)
+    first = cast(dict[str, object], client.post(path, json={"persona": "nico", "language": "es"}).json())
+    opening = cast(dict[str, object], first["opening_turn"])
+    assert opening["has_audio"] is False
+    retry = cast(dict[str, object], client.post(path, json={"persona": "luna", "language": "pt"}).json())
+    turn = cast(dict[str, object], retry["opening_turn"])
+    assert retry["session_id"] == first["session_id"]
+    assert turn["id"] == opening["id"]
+    assert turn["has_audio"] is True
+    assert client.get(f"/api/sessions/{retry['session_id']}/turns/{turn['id']}/audio").content[:4] == b"RIFF"
+    assert client.post(path).json() == retry
+    assert calls == [(opening["text"], "nico", "es")] * 2
+
+
+@pytest.mark.parametrize("edit", [False, True])
+def test_overlapping_discussions_share_one_opening_even_on_topic_edit_during_retry(
+    client: HttpTestClient, data_dir: Path, push: _PushService, monkeypatch: pytest.MonkeyPatch, edit: bool,
+) -> None:
+    from therapy.server import app as app_mod
+
+    service = ProactivityService(data_dir, push_sender=push)
+    _configure(service, topic=None)
+    _allow(service)
+    push.status = 500
+    service.tick(now=DUE)
+    [msg] = service.in_app_messages()
+    job_id = str(msg["job_id"])
+    overlap: list[dict[str, object]] = []
+    calls = 0
+
+    async def synth(text: str, **kwargs: object) -> tuple[bytes, int]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            if edit:
+                _configure(service, topic="Evening walks")
+                push.status = 201
+                service.tick(now=DUE + timedelta(minutes=5))
+            overlap.append(await app_mod.discuss_proactivity_job(job_id))
+        return bytes(4800), 24000
+
+    monkeypatch.setattr(app_mod, "_synthesize_opening_pcm", synth)
+    first = cast(dict[str, object], client.post(f"/api/proactivity/jobs/{job_id}/discuss").json())
+    assert overlap[0]["session_id"] == first["session_id"]
+    assert cast(dict[str, object], overlap[0]["opening_turn"])["id"] == cast(dict[str, object], first["opening_turn"])["id"]
+    assert push.attempts == 1
+    with sqlite3.connect(service.db_path) as db:
+        assert db.execute("SELECT id, disposition, discussed_session_id FROM in_app_messages").fetchall() == [
+            (msg["id"], "acted", first["session_id"])
+        ]
+        assert db.execute("SELECT count(*) FROM sessions").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM turns").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("dismiss", [False, True])
+def test_topic_edit_during_retry_respects_card_action(
+    service: ProactivityService, push: _PushService, dismiss: bool,
+) -> None:
+    _allow(service)
+    push.status = 500
+    service.tick(now=DUE)
+    [msg] = service.in_app_messages()
+    assert service.defer_check_in(str(msg["id"]), dismiss=dismiss)
+    _configure(service, topic="Evening walks")
+    push.status = 201
+    service.tick(now=DUE + timedelta(minutes=5))
+    assert push.attempts == 1
+    with sqlite3.connect(service.db_path) as db:
+        assert db.execute(
+            "SELECT m.id, m.disposition, j.topic FROM in_app_messages m JOIN proactivity_jobs j ON m.job_id=j.id"
+        ).fetchall() == [(msg["id"], "dismissed" if dismiss else "snoozed", TOPIC)]
+
+
+@pytest.mark.parametrize("action", ["snooze", "dismiss"])
+def test_withdrawn_card_action_is_rejected(client: HttpTestClient, data_dir: Path, action: str) -> None:
+    service = ProactivityService(data_dir)
+    _configure(service, topic="Painting")
+    service.tick(now=DUE)
+    [msg] = service.in_app_messages()
+    service.model.add_boundary("never_store", "Painting")
+    assert client.get(f"/api/proactivity/jobs/{msg['job_id']}/message").status_code == 404
+    assert client.post(f"/api/proactivity/in-app/{msg['id']}/{action}").status_code == 404
+    with sqlite3.connect(service.db_path) as db:
+        assert db.execute("SELECT disposition, snoozed_until FROM in_app_messages").fetchall() == [(None, None)]
+
+
+@pytest.mark.parametrize("change", ["withdraw", "replace"])
+def test_discuss_rechecks_at_claim(client: HttpTestClient, data_dir: Path, change: str) -> None:
+    from unittest.mock import patch
+
+    from therapy.memory.store import MemoryStore
+
+    service = ProactivityService(data_dir)
+    _configure(service, topic="Painting")
+    service.tick(now=DUE)
+    [msg] = service.in_app_messages()
+    original = MemoryStore.open_check_in
+
+    def interleave(
+        store: MemoryStore, job_id: str, persona: str, language: str, text: str,
+        *, allowed: Callable[[sqlite3.Connection], bool],
+    ) -> object:
+        if change == "withdraw":
+            service.model.add_boundary("never_store", "Painting")
+        else:
+            with sqlite3.connect(service.db_path) as db:
+                db.execute("UPDATE in_app_messages SET id = 'replacement'")
+        return original(store, job_id, persona, language, text, allowed=allowed)
+
+    with patch.object(MemoryStore, "open_check_in", autospec=True, side_effect=interleave):
+        assert client.post(f"/api/proactivity/jobs/{msg['job_id']}/discuss").status_code == 404
+    with sqlite3.connect(service.db_path) as db:
+        assert db.execute("SELECT disposition FROM in_app_messages").fetchall() == [(None,)]
+        assert db.execute("SELECT count(*) FROM sessions").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM turns").fetchone() == (0,)

@@ -4980,15 +4980,15 @@ async def _create_voice_opening_session(
     session_id = store.create_session(persona=persona)
     turn_id = store.add_turn(session_id, "assistant", "voice", language, opening_text)
     return await _voice_opening_result(
-        store, session_id, turn_id, opening_text, persona, language, account_id, synthesize=True,
+        store, session_id, turn_id, opening_text, persona, language, account_id,
     )
 
 
 async def _voice_opening_result(
     store: MemoryStore, session_id: str, turn_id: int, opening_text: str,
-    persona: str, language: str, account_id: str, *, synthesize: bool,
+    persona: str, language: str, account_id: str,
 ) -> tuple[str, dict[str, object]]:
-    if synthesize:
+    if store.turn_audio_path(session_id, turn_id) is None:
         synthesized = await _synthesize_opening_pcm(
             opening_text, persona=persona, language=language,
             account_id=account_id, data_dir=store.data_dir,
@@ -5427,7 +5427,7 @@ async def discuss_proactivity_job(
             opening_text = await _author_spoken_opening(
                 topic, persona=persona, language=language, account_id=account_id
             )
-            if message is not None:
+            if message is not None and not check_in:
                 latest = check_in_message(job_id)
                 if any(latest.get(k) != message.get(k) for k in ("id", "about", "context", "message")):
                     raise HTTPException(status_code=404, detail="Check-in unavailable")
@@ -5436,16 +5436,21 @@ async def discuss_proactivity_job(
                 "es": "Hola. ¿Cómo estás hoy?",
                 "pt": "Oi. Como você está hoje?",
             }.get(language, "Hey. How are you doing today?")
-    if check_in:
-        claimed = store.open_check_in(job_id, persona, language, opening_text)
+    if check_in and message is not None:
+        def allowed(connection: sqlite3.Connection) -> bool:
+            live = service.in_app_messages(job_id=job_id, transaction=connection)
+            return bool(live) and all(
+                live[0].get(key) == message.get(key) for key in ("id", "about", "context", "message")
+            )
+
+        claimed = store.open_check_in(job_id, persona, language, opening_text, allowed=allowed)
         if claimed is None:
             raise HTTPException(status_code=404, detail="Check-in unavailable")
         session_id, turn_id, previous = claimed
         if previous is not None:
-            language, opening_text = previous
+            persona, language, opening_text = previous
         session_id, opening_turn = await _voice_opening_result(
             store, session_id, turn_id, opening_text, persona, language, account_id,
-            synthesize=previous is None,
         )
     else:
         session_id, opening_turn = await _create_voice_opening_session(

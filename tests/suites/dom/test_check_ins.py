@@ -1869,7 +1869,7 @@ def test_exact_check_in_outside_waiting_list_and_withdrawal(app: AppHarness) -> 
     expect(app.page.locator("#in-app-outreach")).not_to_contain_text("Running")
 
 
-@pytest.mark.parametrize("press", ["keyboard", "pointer"])
+@pytest.mark.parametrize("press", ["keyboard", "pointer", "pointer-space", "space-pointer", "space-enter"])
 def test_tap_during_call_waits_for_release_without_dropping_peer(app: AppHarness, press: str) -> None:
     from tests.suites.dom.ramp_microphone import open_ramp_microphone
     from tests.suites.dom.scheduled_render_ramp import simulate_default_audio_rate
@@ -1885,18 +1885,35 @@ def test_tap_during_call_waits_for_release_without_dropping_peer(app: AppHarness
     app.open_channel()
     peer = app.peer_id()
     mic = app.page.locator("#mic")
+    mic.hover()
     mic.focus()
-    if press == "pointer":
-        mic.hover()
+    if press.startswith("pointer"):
         app.page.mouse.down()
     else:
         app.page.keyboard.down("Space")
     expect(mic).to_have_attribute("aria-pressed", "true")
+    if press == "space-pointer":
+        app.page.mouse.down()
+    elif press == "pointer-space":
+        app.page.keyboard.down("Space")
+    elif press == "space-enter":
+        app.page.keyboard.down("Enter")
     app.page.evaluate("location.hash = '#check-ins?job=j1'")
     app.page.wait_for_timeout(350)
     expect(mic).to_be_focused()
     expect(app.page.locator(".sheet.show")).to_have_count(0)
-    if press == "pointer":
+    if press == "space-pointer":
+        app.page.mouse.up()
+    elif press == "pointer-space":
+        app.page.keyboard.up("Space")
+    elif press == "space-enter":
+        app.page.keyboard.up("Enter")
+    if "-" in press:
+        app.page.wait_for_timeout(100)
+        expect(app.page.locator(".sheet.show")).to_have_count(0, timeout=500)
+        expect(mic).to_be_focused()
+        expect(mic).to_have_attribute("aria-pressed", "true")
+    if press.startswith("pointer"):
         app.page.mouse.up()
     else:
         app.page.keyboard.up("Space")
@@ -2010,6 +2027,71 @@ def test_failed_call_preview_action_keeps_the_check_in_accessible(app: AppHarnes
     app.open_channel()
     app.page.evaluate("location.hash = '#check-ins?job=j1'")
     app.page.locator('.sheet.show [data-id="snooze"]').click()
-    expect(app.page.get_by_text("Your check-in is in Reflections.")).to_be_visible(timeout=1800)
+    sheet = app.page.locator(".sheet.show")
+    expect(sheet.locator('[data-id="snooze"]')).to_contain_text("Try again", timeout=1800)
+    expect(sheet).to_contain_text("Guitar")
+    sheet.get_by_role("button", name="Close").click()
     open_check_ins(app)
     expect(app.page.locator(_CARDS)).to_contain_text("Guitar")
+
+
+def test_withdrawn_link_during_stalled_inbox_cannot_be_revived(app: AppHarness) -> None:
+    _speak(app, "en", 360)
+    stub_check_ins(app)
+    app.hang("/api/proactivity/in-app")
+    app.break_endpoint("/api/proactivity/jobs/j1/message", 404)
+    with app.page.expect_response("**/jobs/j1/message"):
+        app.page.evaluate("location.hash = '#check-ins?job=j1'")
+    inbox = app.page.locator("#in-app-outreach")
+    expect(inbox).to_contain_text("This check-in is no longer available", timeout=1500)
+    app.answer_held("/api/proactivity/in-app", {"messages": [_waiting(about="Guitar")]})
+    app.page.wait_for_function("workspaceLoadsInFlight === 0")
+    expect(inbox).to_contain_text("This check-in is no longer available")
+    expect(inbox).not_to_contain_text("Guitar")
+
+
+def test_snoozed_before_push_retry_is_available_in_history(app: AppHarness) -> None:
+    _speak(app, "en", 320)
+    stub_check_ins(app, jobs=[_job(
+        state="retry", message_id="m1", disposition="snoozed", topic="Guitar",
+        reach=None, delivered_at=None, result=None,
+    )])
+    open_check_ins(app)
+    entry = app.page.locator('#past-check-ins [data-job-id="j1"]')
+    expect(entry).to_contain_text("Guitar", timeout=1500)
+    entry.click()
+    sheet = app.page.locator(".sheet.show")
+    expect(sheet).to_contain_text("Guitar")
+    expect(sheet.get_by_role("button", name="Talk about this")).to_be_visible()
+
+
+def test_failed_history_preview_retries_the_same_action(app: AppHarness) -> None:
+    _speak(app, "en", 320)
+    stub_check_ins(app, jobs=[_job(message_id="m1", topic="Guitar")])
+    path = "/api/proactivity/in-app/m1/snooze"
+    app.break_endpoint(path)
+    open_check_ins(app)
+    app.page.locator('#past-check-ins [data-job-id="j1"]').click()
+    sheet = app.page.locator(".sheet.show")
+    action = sheet.locator('[data-id="snooze"]')
+    action.click()
+    expect(action).to_contain_text("Try again", timeout=1800)
+    expect(sheet).to_contain_text("Guitar")
+    app.repair_endpoint(path)
+    app.api[path] = {}
+    with app.page.expect_request("**" + path) as request:
+        action.click()
+    assert request.value.method == "POST"
+    expect(sheet).to_have_count(0)
+
+
+def test_topic_mute_completes_if_it_already_withdrew_the_card(app: AppHarness) -> None:
+    _speak(app, "en", 320)
+    stub_check_ins(app, messages=[_waiting(about="Running")])
+    app.api["/api/proactivity/topics/suppress"] = {"cancelled": 1}
+    app.break_endpoint("/api/proactivity/in-app/m1/dismiss", 404)
+    open_check_ins(app)
+    app.api["/api/proactivity/in-app"] = {"messages": []}
+    with app.page.expect_request("**/topics/suppress"):
+        app.page.locator(_CARDS).get_by_role("button", name="Not this topic").click()
+    expect(app.page.locator(_CARDS)).to_have_count(0, timeout=1500)

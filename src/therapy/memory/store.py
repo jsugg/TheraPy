@@ -2704,7 +2704,8 @@ class MemoryStore:
 
     def open_check_in(
         self, job_id: str, persona: str, language: str, text: str,
-    ) -> tuple[str, int, tuple[str, str] | None] | None:
+        *, allowed: Callable[[sqlite3.Connection], bool],
+    ) -> tuple[str, int, tuple[str, str, str] | None] | None:
         """Claim the delivered message and its opening together, before audio synthesis."""
         with self._connect() as connection, _voice_write(connection, enforce_process=False):
             row = connection.execute(
@@ -2712,16 +2713,17 @@ class MemoryStore:
                 "WHERE job_id = ? AND channel = 'check_in' AND insight_id IS NULL "
                 "AND disposition IS NOT 'dismissed'", (job_id,),
             ).fetchone()
-            if row is None:
+            if row is None or not allowed(connection):
                 return None
             if session_id := row["discussed_session_id"]:
                 opening = connection.execute(
-                    "SELECT id, language, text FROM turns WHERE session_id = ? ORDER BY id LIMIT 1",
+                    "SELECT t.id, t.language, t.text, s.persona FROM turns t "
+                    "JOIN sessions s ON s.id = t.session_id WHERE s.id = ? ORDER BY t.id LIMIT 1",
                     (session_id,),
                 ).fetchone()
                 if opening is None:
                     return None
-                return session_id, opening["id"], (opening["language"], opening["text"])
+                return session_id, opening["id"], (opening["persona"], opening["language"], opening["text"])
 
             session_id = uuid.uuid4().hex
             now = _utc_now()

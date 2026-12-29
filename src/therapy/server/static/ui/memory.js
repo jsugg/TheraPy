@@ -738,10 +738,15 @@
           body: JSON.stringify({ topic: message.about || message.context }),
         });
         if (account !== window.TherapyAccountGate?.accountId) return;
-        action = "dismiss";
       }
       if (message.id) {
-        await api(`/api/proactivity/in-app/${encodeURIComponent(message.id)}/${action}`, { method: "POST", headers });
+        const path = action === "mute" ? "dismiss" : action;
+        try {
+          await api(`/api/proactivity/in-app/${encodeURIComponent(message.id)}/${path}`, { method: "POST", headers });
+        } catch (error) {
+          // A successful topic mute can itself withdraw this card.
+          if (action !== "mute" || error.status !== 404) throw error;
+        }
       }
       if (account !== window.TherapyAccountGate?.accountId) return;
       if (action === "snooze") Toast.show({ message: I18n.t("checkInDeferred") });
@@ -781,31 +786,51 @@
 
     async function previewCheckIn(message, title, onTalk) {
       const account = window.TherapyAccountGate?.accountId;
-      previewing = true;
-      const choice = await Sheet.open({
-        title, subtitle: message.rendered_text || waitingText(message),
-        options: choices(message), cancelLabel: I18n.t("close"),
-      });
-      previewing = false;
-      if (!choice || account !== window.TherapyAccountGate?.accountId) return;
-      if (choice === "talk" && onTalk) await onTalk();
-      else await act(message, choice);
-      return true;
+      let retry = null;
+      while (account === window.TherapyAccountGate?.accountId) {
+        const options = choices(message);
+        const failed = options.find(option => option.id === retry);
+        if (failed) failed.label += " — " + I18n.t("tryAgainNow");
+        previewing = true;
+        const choice = await Sheet.open({
+          title, subtitle: message.rendered_text || waitingText(message),
+          options, cancelLabel: I18n.t("close"),
+        }, { focusId: retry });
+        previewing = false;
+        if (!choice || account !== window.TherapyAccountGate?.accountId) return;
+        try {
+          if (choice === "talk" && onTalk) await onTalk();
+          else await act(message, choice);
+          return true;
+        } catch (error) {
+          if (account !== window.TherapyAccountGate?.accountId) return;
+          if (error.status === 404) {
+            Toast.show({ message: I18n.t("checkInUnavailable") });
+            return;
+          }
+          if (!isVisibleAndUncovered() || held.size || previewBusy()) throw error;
+          retry = choice;
+        }
+      }
     }
 
+    const previewBusy = () => Sheet.isOpen() || document.querySelector("dialog:modal");
     let previewing = false;
-    let held = null;
+    const held = new Set();
     let deferred = null;
     const mic = document.getElementById("mic");
     mic.addEventListener("pointerdown", event => {
-      if (event.isPrimary && event.button === 0) held = event.pointerId;
+      if (event.isPrimary && event.button === 0) held.add(event.pointerId);
     });
     mic.addEventListener("keydown", event => {
-      if (event.key === " " || event.key === "Enter") held = event.key;
+      if (event.key === " " || event.key === "Enter") held.add(event.key);
     });
     function release(event) {
-      if (event.type === "blur" ? typeof held !== "string" : held !== (event.key ?? event.pointerId)) return;
-      held = null;
+      if (event.type === "blur") {
+        held.delete(" ");
+        held.delete("Enter");
+      } else held.delete(event.key ?? event.pointerId);
+      if (held.size) return;
       deferred?.();
       deferred = null;
     }
@@ -821,23 +846,22 @@
     }
 
     async function previewDuringCall(jobId, title, current, ready) {
-      const busy = () => Sheet.isOpen() || document.querySelector("dialog:modal");
       const later = () => {
         Toast.show({ message: I18n.t("checkInInReflections") });
         ready(false);
       };
-      if (busy()) return later();
+      if (previewBusy()) return later();
       const account = window.TherapyAccountGate?.accountId;
       let shown = false;
       try {
         const message = await exactMessage(jobId);
         if (!current()) return;
-        if (held !== null) await new Promise(resolve => {
+        if (held.size) await new Promise(resolve => {
           deferred?.();
           deferred = resolve;
         });
         if (!current()) return;
-        if (busy() || !message) return later();
+        if (previewBusy() || !message) return later();
         const result = previewCheckIn(message, title);
         shown = Sheet.isOpen();
         if (shown) ready(true);
@@ -867,8 +891,11 @@
     function loadWaiting(jobId, current, opened) {
       let shown = false;
       let reportedOpen = false;
+      let withdrawn = false;
+      let inbox;
       function paint(outreach) {
         if (!current()) return;
+        if (withdrawn) outreach.messages = (outreach.messages || []).filter(message => message.job_id !== jobId);
         const card = renderWaiting(outreach, jobId);
         if (card && !reportedOpen) {
           shown = true;
@@ -881,8 +908,15 @@
       const exact = jobId && exactMessage(jobId).then(message => {
         if (message && !shown) paint({ messages: [message] });
         return { message };
-      }, error => ({ error }));
+      }, error => {
+        if (error.status === 404) {
+          withdrawn = true;
+          paint(inbox || { messages: [] });
+        }
+        return { error };
+      });
       return loadSection(["in-app-outreach"], "/api/proactivity/in-app?consume=false", async outreach => {
+        inbox = outreach;
         if (exact && !outreach.messages?.some(message => message.job_id === jobId)) {
           const { message, error } = await exact;
           if (error && error.status !== 404) throw error;

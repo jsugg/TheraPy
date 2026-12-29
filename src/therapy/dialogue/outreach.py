@@ -2884,21 +2884,25 @@ class ProactivityService:
                 # Waiting out quiet hours or retrying after a topic change: adopt
                 # the live topic and retire any stale queued card/grounding from
                 # the previous topic before recreating the card.
+                with self._connect() as connection, connection:
+                    changed = connection.execute(
+                        "UPDATE proactivity_jobs SET topic = ?, "
+                        "payload_json = json_remove(COALESCE(payload_json, '{}'), '$.grounding', '$.grounding_source') "
+                        "WHERE id = ? AND NOT EXISTS (SELECT 1 FROM in_app_messages "
+                        "WHERE job_id = proactivity_jobs.id AND disposition IS NOT NULL)",
+                        (settings["topic"], job_id),
+                    ).rowcount
+                    if changed:
+                        connection.execute(
+                            "DELETE FROM in_app_messages WHERE job_id = ? AND state = 'queued' AND disposition IS NULL",
+                            (job_id,),
+                        )
+                if not changed:
+                    return self._finish(job_id, "delivered", {"in_app": 1}, current)
                 job["topic"] = settings["topic"]
                 job["about"] = _about(job["topic"])
                 job["payload"].pop("grounding", None)
                 job["payload"].pop("grounding_source", None)
-                with self._connect() as connection, connection:
-                    connection.execute(
-                        "UPDATE proactivity_jobs SET topic = ?, "
-                        "payload_json = json_remove(COALESCE(payload_json, '{}'), '$.grounding', '$.grounding_source') "
-                        "WHERE id = ?",
-                        (job["topic"], job_id),
-                    )
-                    connection.execute(
-                        "DELETE FROM in_app_messages WHERE job_id = ? AND state = 'queued'",
-                        (job_id,),
-                    )
             boundaries = (
                 self.model.never_initiate_topics() + self.model.never_store_topics()
             )
@@ -3114,6 +3118,7 @@ class ProactivityService:
 
     def in_app_messages(
         self, *, consume: bool = False, now: datetime | None = None, job_id: str | None = None,
+        transaction: sqlite3.Connection | None = None,
     ) -> list[dict[str, object]]:
         """Return what waits in the app: the newest per channel and topic.
 
@@ -3126,8 +3131,8 @@ class ProactivityService:
         )
 
         now_dt = (now or _utc_now()).astimezone(UTC)
-        with self._connect() as connection:
-            with connection:
+        with (self._connect() if transaction is None else nullcontext(transaction)) as connection:
+            with connection if transaction is None else nullcontext():
                 blocked = self._blocked_terms(connection)
                 never_store = self._never_store_terms(connection)
                 rows = connection.execute(
@@ -3212,6 +3217,10 @@ class ProactivityService:
     def defer_check_in(self, message_id: str, *, dismiss: bool) -> bool:
         until = None if dismiss else _iso(_utc_now() + timedelta(hours=24))
         with self._connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT job_id FROM in_app_messages WHERE id = ?", (message_id,)).fetchone()
+            if row is None or not self.in_app_messages(job_id=row["job_id"], transaction=connection):
+                return False
             changed = connection.execute(
                 "UPDATE in_app_messages SET disposition = ?, snoozed_until = ? "
                 "WHERE id = ? AND channel = 'check_in' AND insight_id IS NULL "

@@ -6,7 +6,7 @@ Defects that reached the owner, the test added for each one, and the review chec
 
 A 1.5-second view counted as completion. A notification could point at a different card on reopening, and a first-turn greeting could become tomorrow’s topic.
 
-In review, open the exact check-in after unlock, leave it, then reopen Reflections. Try Talk twice during synthesis, defer for a day during a push retry, skip one card and mute a topic. Tap during a held call and verify the mic keeps focus until release. Check every button inside its own card at 320–414 px in English, Spanish and Portuguese.
+In review, open the exact check-in after unlock, leave it, then reopen Reflections. Try Talk twice during synthesis and after an interrupted opening. Check for one conversation and a playable retry in the original voice. Withdraw the topic just before claiming it. Snooze before a failed push retries, change the topic and reopen the original card from history. Hold the mic with overlapping keys and pointer presses. Verify focus stays on the mic through the last release, then fail and retry a sheet action. Check every button inside its own card at 320–414 px in English, Spanish and Portuguese.
 
 `test_check_ins.py` and `test_push_resilience.py` exercise both bundles. `test_check_in_delivery.py`, `test_session_titles.py`, `test_phase0a_privacy_sovereignty.py` and `test_data_operations.py` check the spoken opening, single saved conversation, live boundaries, source priority, legacy enrollment and snapshot restore.
 

@@ -11084,7 +11084,8 @@ function renderPastCheckIns(jobs, options = {}) {
   const reflectionIds = new Set(reflectionItems.map((item) => item.id));
   const jobItems = allJobs
     .filter((job) => (
-      (Object.hasOwn(REACH_LABELS, job.reach) || (job.channel === "check_in" && job.reach === "app_only" && job.message_id))
+      (Object.hasOwn(REACH_LABELS, job.reach) || (job.channel === "check_in" && job.message_id
+        && (job.reach === "app_only" || job.disposition === "snoozed")))
       && (job.channel !== "check_in" || job.message_id !== null)
       && job.disposition !== "dismissed"
       && (checkInContentPhrase(job) || (job.channel === "check_in" && job.message_id))
@@ -11093,7 +11094,7 @@ function renderPastCheckIns(jobs, options = {}) {
     .map((job) => ({
       kind: "check-in",
       id: String(job.id),
-      when: reachedAt(job),
+      when: reachedAt(job) || job.created_at,
       phrase: checkInContentPhrase(job) || I18n.t("checkInWaiting"),
       lead: channelLabel(job.channel),
       statusKey: REACH_LABELS[job.reach] || "waitedNotSent",

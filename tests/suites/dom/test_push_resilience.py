@@ -815,6 +815,7 @@ def test_locked_check_in_survives_until_unlock_and_opens_only_the_rendered_job(
     stub_check_ins(device, messages=[_waiting(message_id="other"), _waiting(message_id="target", job_id="a+b")])
     opened = "/api/proactivity/jobs/a%2Bb/opened"
     device.api[opened] = {}
+    device.api["/api/proactivity/jobs/a%2Bb/message"] = _waiting(message_id="target", job_id="a+b")
     page.add_init_script("""window.TherapyAccountGate = {settled: false};
         window.routes = [];
         const send = window.fetch;
@@ -1104,6 +1105,8 @@ def test_delayed_receipt_follows_the_visible_tab(device: AppHarness, model: bool
     path = "/api/proactivity/jobs" if model else "/api/proactivity/in-app"
     panel, other = ("memories", "outreach") if model else ("outreach", "memories")
     device.hang(path)
+    if not model:
+        device.hang("/api/proactivity/jobs/j1/message")
     device.api["/api/proactivity/jobs/j1/opened"] = {}
     page.evaluate("""() => {
         window.opened = [];
@@ -1116,6 +1119,8 @@ def test_delayed_receipt_follows_the_visible_tab(device: AppHarness, model: bool
     with page.expect_request("**" + path + "*"):
         _tap(device, "open_hash", "#model" if model else "#check-ins", "j1")
     page.locator(f'[data-memory-tab="{other}"]').click()
+    if not model:
+        device.answer_held("/api/proactivity/jobs/j1/message", _waiting("Family"))
     device.answer_held(path, {"jobs": [{"id": "j1", "channel": "digest"}]} if model else {
         "messages": [_waiting("Family")],
     })
