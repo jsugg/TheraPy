@@ -275,7 +275,7 @@ navigator.serviceWorker?.addEventListener("message", (event) => {
   // Save the whole destination in the URL before acknowledging, even behind sign-in.
   if (location.hash === route) window.dispatchEvent(new HashChangeEvent("hashchange"));
   else location.hash = route;
-  event.ports?.[0]?.postMessage(true);
+  event.ports?.[0]?.postMessage(route === "#model" ? route : true);
 });
 
 const NODE_TYPES = [
@@ -11295,7 +11295,7 @@ function renderUpcoming(jobs, upcoming = null) {
 }
 
 const { confirmPushTest, renderPushState, syncPushIfGranted, knownPushState, PUSH_STATE_KEYS } = MemorySurface.bindPushSettings(api);
-const { renderWaiting, loadSection } = MemorySurface.bindCheckIns(api, reflectionActionHandlers());
+const { renderWaiting, loadSection, whenCardVisible } = MemorySurface.bindCheckIns(api, reflectionActionHandlers());
 
 // Push lives at the top of check-ins; the menu row goes straight to it.
 function openPushSettings() {
@@ -11517,19 +11517,17 @@ async function loadProactivity(current = workspaceReadGuard()) {
     loadSection(["in-app-outreach"], "/api/proactivity/in-app?consume=false", outreach => {
       const jobId = pendingCheckInJobId;
       const card = renderWaiting(outreach, jobId);
-      if (!card || workspace.hidden || $("memory-panel-outreach").hidden) return;
-      pendingCheckInJobId = null;
-      card.scrollIntoView({ block: "nearest" });
-      reportOpened(jobId);
+      if (card) whenCardVisible(card, () => {
+        if (!current() || pendingCheckInJobId !== jobId) return;
+        pendingCheckInJobId = null;
+        reportOpened(jobId);
+      });
     }, current),
     loadSection(["digest-list"], "/api/proactivity/digests", renderDigests, current),
     loadSection(["upcoming-check-in", "past-check-ins"], "/api/proactivity/jobs", ledger => {
       renderUpcoming(ledger.jobs || [], ledger.upcoming);
       renderPastCheckIns(ledger.jobs || [], { reflections: ledger.reflections, full: false, page: 1 });
-      if (pendingModelJobId && !workspace.hidden && ledger.jobs?.some(job => job.id === pendingModelJobId)) {
-        reportOpened(pendingModelJobId);
-        pendingModelJobId = null;
-      }
+      reportVisibleModel();
     }, current),
     renderPushState({ isCurrent: current }),
   ]);
@@ -11698,6 +11696,16 @@ let workspaceLoaded = false;
 let pendingCheckInJobId = null;
 let pendingModelJobId = null;
 
+function reportVisibleModel() {
+  if (!pendingModelJobId || !canReadWorkspace() || workspace.hidden || $("memory-panel-memories").hidden
+      || document.visibilityState !== "visible" || !pastCheckInState.jobs.some(job => job.id === pendingModelJobId)) return;
+  reportOpened(pendingModelJobId);
+  pendingModelJobId = null;
+}
+document.addEventListener("therapy:memory-tab", reportVisibleModel);
+document.addEventListener("therapy:uncovered", reportVisibleModel);
+document.addEventListener("visibilitychange", reportVisibleModel);
+
 function canReadWorkspace() {
   return !document.documentElement.classList.contains("therapy-covered")
     && (!window.TherapyAccountGate || window.TherapyAccountGate.accountId !== undefined);
@@ -11728,8 +11736,7 @@ document.addEventListener("therapy:account-changed", () => {
 
 const workspaceTries = Reconnect.patience();
 
-// `shown`: what is on screen already, when only what follows it could not be read.
-async function loadWorkspace(opening = false, shown = null) {
+async function loadWorkspace(opening = false, previous = null) {
   workspaceLoaded = false;
   if (!canReadWorkspace()) return;
   const params = new URLSearchParams();
@@ -11745,13 +11752,14 @@ async function loadWorkspace(opening = false, shown = null) {
   // transcript and the conversations list, so there is one answer to "is this
   // ready" rather than three.
   const rebuilding = [$("model-nodes"), $("model-edges")];
-  ++latestWorkspaceLoad;
+  if (!previous) ++latestWorkspaceLoad;
   const current = workspaceReadGuard();
-  if (!shown) MemorySurface.clearTranslations();
+  if (!previous) MemorySurface.clearTranslations();
   workspaceLoadsInFlight += 1;
   for (const list of rebuilding) list.setAttribute("aria-busy", "true");
+  let results;
   try {
-    const graph = shown || api(`/api/graph?${params}`, { headers: MemorySurface.accountHeaders() }).then(payload => {
+    const graph = () => api(`/api/graph?${params}`, { headers: MemorySurface.accountHeaders() }).then(payload => {
       if (!current()) return;
       graphPayload = payload;
       MemorySurface.setClaims(payload, api, drawGraph, claimRelationship, opening === true);
@@ -11759,11 +11767,10 @@ async function loadWorkspace(opening = false, shown = null) {
       renderGraphList(graphPayload); drawGraph(graphPayload);
       renderInsights(graphPayload.pending_insights || []);
       renderBoundaries(graphPayload.boundaries || [], graphPayload.muted_themes || []);
-      shown = payload;
     });
-    const results = await Promise.allSettled([
-      graph, loadResearchDocuments(current), loadProactivity(current), api("/api/sessions"),
-    ]);
+    const reads = [graph, () => loadResearchDocuments(current), () => loadProactivity(current), () => api("/api/sessions")];
+    results = await Promise.allSettled(reads.map((read, index) =>
+      previous?.[index].status === "fulfilled" ? previous[index].value : read()));
     if (!current()) return;
     for (const result of results) if (result.status === "rejected") throw result.reason;
     const [, , outreach, sessions] = results;
@@ -11774,7 +11781,7 @@ async function loadWorkspace(opening = false, shown = null) {
     if (!current() || workspace.hidden) return;
     console.error("[memory page read failed]", error);
     const told = !Reconnect.mayPass(error) || workspaceTries.failed(() => {
-      if (current() && !workspace.hidden) void loadWorkspace(opening, shown);
+      if (current() && !workspace.hidden) void loadWorkspace(opening, results);
     });
     if (told) setStatus(`error: ${error.message}`);
   } finally {
@@ -13752,8 +13759,9 @@ function resumeRoutes() {
     arrivalPending = false;
     void refreshConnectLabel({ autoResume: true });
   }
+  const before = latestWorkspaceLoad;
   if (routePending) routeHash();
-  else if (!workspace.hidden && !workspaceLoaded) void loadWorkspace();
+  if (latestWorkspaceLoad === before && !workspace.hidden && !workspaceLoaded) void loadWorkspace();
 }
 
 window.addEventListener("hashchange", routeHash);

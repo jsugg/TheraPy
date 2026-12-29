@@ -637,6 +637,7 @@
     const dwellTimers = new Map();
     const reported = new Set();
     let observer = null;
+    let pendingReceipt = null;
 
     function isVisibleAndUncovered() {
       return document.visibilityState === "visible"
@@ -662,6 +663,12 @@
         cancelAllDwells();
         return;
       }
+      if (pendingReceipt && onScreen.has(pendingReceipt.card.dataset.messageId)
+          && pendingReceipt.card.getClientRects().length) {
+        const { opened } = pendingReceipt;
+        pendingReceipt = null;
+        opened();
+      }
       for (const id of [...dwellTimers.keys()]) {
         if (!onScreen.has(id)) cancelDwell(id);
       }
@@ -684,7 +691,22 @@
     document.addEventListener("therapy:covered", cancelAllDwells);
     document.addEventListener("therapy:uncovered", syncSeenTimers);
 
+    function whenCardVisible(card, opened) {
+      pendingReceipt = { card, opened };
+      revealPendingCard();
+    }
+
+    function revealPendingCard() {
+      if (pendingReceipt && isVisibleAndUncovered() && pendingReceipt.card.getClientRects().length) {
+        pendingReceipt.card.scrollIntoView({ block: "nearest" });
+      }
+    }
+    document.addEventListener("therapy:memory-tab", revealPendingCard);
+    document.addEventListener("therapy:uncovered", revealPendingCard);
+    document.addEventListener("visibilitychange", revealPendingCard);
+
     function clearWaiting() {
+      pendingReceipt = null;
       observer?.disconnect();
       cancelAllDwells();
       observer = null;
@@ -757,7 +779,7 @@
         return false;
       }
     }
-    return { renderWaiting, loadSection };
+    return { renderWaiting, loadSection, whenCardVisible };
   }
 
   function bindPushSettings(api) {
@@ -1364,6 +1386,7 @@
     for (const panel of panels) panel.hidden = panel.dataset.memoryPanel !== value;
     if (value === "memories") translateVisit();
     if (options.focus !== false) selected.focus();
+    document.dispatchEvent(new Event("therapy:memory-tab"));
     return true;
   }
 

@@ -783,7 +783,7 @@ def _tap(app: AppHarness, kind: str, fragment: str, job: str | None = None) -> s
     return str(app.page.evaluate(
         """([type, hash, jobId]) => new Promise(resolve => {
             const {port1, port2} = new MessageChannel();
-            port1.onmessage = e => resolve(e.data ? saved : "no ack");
+            port1.onmessage = e => resolve(e.data === (hash === "#model" ? hash : true) ? saved : "no ack");
             setTimeout(() => resolve("timeout"), 1000);
             const post = port2.postMessage.bind(port2);
             let saved;
@@ -1052,3 +1052,67 @@ def test_warm_digest_waits_for_unlock_and_keeps_model_route(device: AppHarness) 
     expect(page.locator('[data-memory-panel="memories"]')).to_be_visible()
     page.wait_for_function("workspaceLoadsInFlight === 0")
     assert page.evaluate("receipts") == [[path, "POST", True]]
+
+
+def test_graph_retry_keeps_visible_card_and_its_controls(device: AppHarness) -> None:
+    page = device.page
+    stub_check_ins(device, messages=[_waiting("Family")])
+    device.break_endpoint("/api/graph", 503)
+    page.evaluate("location.hash = '#check-ins'")
+    card = page.locator(".outreach-message")
+    expect(card).to_contain_text("Family")
+    page.wait_for_function("workspaceLoadsInFlight === 0")
+    card.evaluate("node => window.originalCard = node")
+    device.hang("/api/proactivity/in-app")
+    device.repair_endpoint("/api/graph")
+    with page.expect_response("**/api/graph*", timeout=4000):
+        device.let_attempts_run(6)
+    assert page.evaluate("originalCard.isConnected")
+    assert "/api/proactivity/in-app" not in device.held
+    expect(card).to_contain_text("Family")
+
+
+def test_pending_care_route_preserves_unlock_recovery(device: AppHarness) -> None:
+    page = device.page
+    stub_check_ins(device, messages=[_waiting("Family")])
+    device.break_endpoint("/api/proactivity/in-app", 423)
+    page.evaluate("location.hash = '#check-ins'")
+    expect(page.locator("#in-app-outreach button")).to_be_visible()
+    page.wait_for_function("workspaceLoadsInFlight === 0")
+    device.repair_endpoint("/api/proactivity/in-app")
+    page.evaluate("document.documentElement.classList.add('therapy-covered')")
+    assert _tap(device, "open_hash", "#care-alert/42") == "#care-alert/42"
+    page.wait_for_function("routePending")
+    _unlock(device)
+    expect(page.locator(".outreach-message")).to_contain_text("Family", timeout=1800)
+    assert page.evaluate("location.hash") == "#care-alert/42"
+
+
+@pytest.mark.parametrize("model", [True, False])
+def test_delayed_receipt_follows_the_visible_tab(device: AppHarness, model: bool) -> None:
+    page = device.page
+    path = "/api/proactivity/jobs" if model else "/api/proactivity/in-app"
+    panel, other = ("memories", "outreach") if model else ("outreach", "memories")
+    device.hang(path)
+    device.api["/api/proactivity/jobs/j1/opened"] = {}
+    page.evaluate("""() => {
+        window.opened = [];
+        const send = window.fetch;
+        window.fetch = (url, options) => {
+            if (String(url).endsWith('/opened')) opened.push(url);
+            return send(url, options);
+        };
+    }""")
+    with page.expect_request("**" + path + "*"):
+        _tap(device, "open_hash", "#model" if model else "#check-ins", "j1")
+    page.locator(f'[data-memory-tab="{other}"]').click()
+    device.answer_held(path, {"jobs": [{"id": "j1", "channel": "digest"}]} if model else {
+        "messages": [_waiting("Family")],
+    })
+    page.wait_for_function("workspaceLoadsInFlight === 0")
+    assert page.evaluate("opened") == []
+    with page.expect_request("**/jobs/j1/opened", timeout=2000):
+        page.locator(f'[data-memory-tab="{panel}"]').click()
+    if not model:
+        expect(page.locator(".outreach-message")).to_be_in_viewport()
+    assert page.evaluate("opened") == ["/api/proactivity/jobs/j1/opened"]

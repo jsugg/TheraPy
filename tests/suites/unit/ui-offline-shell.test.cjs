@@ -985,7 +985,7 @@ for (const hash of ["#check-ins", "#model"]) {
       postMessage(data, ports) {
         if (data.type !== "open_hash") return;
         events.push([data.hash, data.jobId]);
-        ports[0].postMessage(true);
+        ports[0].postMessage(hash === "#model" ? hash : true);
       },
     };
     const probe = worker({ clients: [client] });
@@ -1042,7 +1042,7 @@ test("a sign-in document does not take a tap away from an open app window", asyn
     postMessage(data, ports) {
       if (data.type !== "open_hash") return;
       events.push(data.hash);
-      ports[0].postMessage(true);
+      ports[0].postMessage(data.hash);
     },
   };
   const probe = worker({ clients: [{ ...client, url: "https://example.test/signin.html" }, client] });
@@ -1050,4 +1050,20 @@ test("a sign-in document does not take a tap away from an open app window", asyn
     notification: { close() {}, data: { url: "/#model" } },
   });
   assert.deepEqual(events, ["#model", "focus"]);
+});
+
+test("legacy generic ack cannot swallow a warm Memories tap", async () => {
+  const events = [];
+  const client = {
+    url: "https://example.test/?launch=installed",
+    focus() { events.push("focus"); },
+    navigate(url) { events.push(url); return Promise.resolve(client); },
+    postMessage(data, ports) {
+      if (data.type === "open_hash") ports[0].postMessage(true);
+    },
+  };
+  await worker({ clients: [client] }).event("notificationclick", {
+    notification: { close() {}, data: { url: "/#model", job_id: "digest" } },
+  });
+  assert.deepEqual(events, ["https://example.test/#model", "focus"]);
 });

@@ -533,7 +533,8 @@ async function openHashInWindow(client, type, hash, jobId) {
   try {
     return await new Promise((resolve) => {
       timeout = setTimeout(() => resolve(false), 250);
-      port1.onmessage = () => resolve(true);
+      // Old pages acknowledge every hash, but only route Memories at startup.
+      port1.onmessage = event => resolve(hash !== "#model" || event.data === "#model");
       client.postMessage({ type, hash, jobId }, [port2]);
     });
   } catch {
