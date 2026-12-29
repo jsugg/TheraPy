@@ -574,6 +574,10 @@ self.addEventListener("notificationclick", (event) => {
           && await openHashInWindow(client, "open_hash", hash, jobId)) {
         return client.focus();
       }
+      // WebKit can keep the old document on a fragment-only navigation.
+      if (hash === "#model" && !isPushTest && current.pathname === "/" && current.search === target.search) {
+        return self.clients.openWindow(target.href);
+      }
       const installedHome = current.pathname === "/" && current.search === "?launch=installed";
       if (current.pathname === target.pathname
           && (current.search === target.search || (installedHome && !target.search))

@@ -1067,3 +1067,21 @@ test("legacy generic ack cannot swallow a warm Memories tap", async () => {
   });
   assert.deepEqual(events, ["https://example.test/#model", "focus"]);
 });
+
+test("a legacy home tab needs a new document for the startup-only Memories route", async () => {
+  const events = [];
+  const client = {
+    url: "https://example.test/",
+    postMessage(data, ports) {
+      if (data.type !== "open_hash") return;
+      client.url += data.hash;
+      ports[0].postMessage(true);
+    },
+    focus() { events.push("focus"); },
+    async navigate(url) { events.push(["navigate", url]); return client; },
+  };
+  await worker({clients: [client], openWindow: async url => events.push(["open", url])}).event("notificationclick", {
+    notification: { close() {}, data: { url: "/#model", job_id: "digest" } },
+  });
+  assert.deepEqual(events, [["open", "https://example.test/#model"]]);
+});

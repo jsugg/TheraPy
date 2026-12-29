@@ -1116,3 +1116,32 @@ def test_delayed_receipt_follows_the_visible_tab(device: AppHarness, model: bool
     if not model:
         expect(page.locator(".outreach-message")).to_be_in_viewport()
     assert page.evaluate("opened") == ["/api/proactivity/jobs/j1/opened"]
+
+
+def test_legacy_home_tab_opens_memories_in_a_fresh_document(device: AppHarness) -> None:
+    page = device.page
+    worker = Path(__file__).parents[3] / "src/therapy/server/static/sw.js"
+    assert page.evaluate("location.pathname + location.search") == "/"
+    # The deployed page accepts any hash but visits Memories only at startup.
+    with page.expect_popup(timeout=3000) as opened:
+        page.evaluate("""async source => {
+            window.addEventListener("hashchange", e => e.stopImmediatePropagation(), true);
+            const client = {
+                url: location.href, focus() {},
+                postMessage(data, ports) {
+                    if (data.type !== "open_hash") return;
+                    location.hash = data.hash;
+                    ports[0].postMessage(true);
+                },
+                async navigate(url) { location.assign(url); return client; },
+            };
+            const clients = {matchAll: async () => [client], openWindow: url => { window.open(url); }};
+            const handlers = {};
+            new Function("self", source)({location, clients, addEventListener: (k, fn) => handlers[k] = fn});
+            await new Promise(resolve => handlers.notificationclick({
+                notification: {close() {}, data: {url: "/#model"}}, waitUntil: resolve,
+            }));
+        }""", worker.read_text())
+    destination = opened.value
+    expect(destination.locator('[data-memory-panel="memories"]')).to_be_visible(timeout=3000)
+    assert destination is not page
