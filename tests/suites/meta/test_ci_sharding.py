@@ -1528,7 +1528,7 @@ def test_early_contracts_run_before_the_shard_plans() -> None:
     ]
     if (REPO_ROOT / ".git").exists():
         hook = (REPO_ROOT / ".githooks/pre-push").read_text(encoding="utf-8").splitlines()
-        clock = "node --test tests/suites/dom/capture_native_marker_graph.mjs"
+        clock = "uv run --locked python tests/suites/dom/test_capture_native_source_marker.py"
         assert hook.index("make lint") < hook.index(clock) < hook.index("make typecheck-host")
     assert steps.index(check) < next(i for i, step in enumerate(steps) if step.get("id") == "changes")
     plans = [i for i, step in enumerate(steps) if "ci_shard_tests.py plan-all" in str(step.get("run", ""))]

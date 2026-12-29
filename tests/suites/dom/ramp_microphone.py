@@ -662,7 +662,7 @@ def void_a_lost_block(app: AppHarness, failure: Exception) -> None:
             starts = gestures["arm"]["rampIndex"] + 1 + FRAME_SAMPLES
         if "release" in gestures and starts <= gestures["release"]["rampIndex"] <= ends:
             ends = gestures["release"]["rampIndex"]
-        released = turn["disposition"] == "unsent-incomplete"
+        released = "release" in gestures or turn["disposition"] == "unsent-incomplete"
         declare_void(
             "stimulus",
             "the test microphone lost a block",

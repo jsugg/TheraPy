@@ -64,6 +64,10 @@ if [ "$fail" -ne 0 ]; then
   exit 1
 fi
 
+# GUI Git clients may start without uv's user install directory.
+if ! command -v uv >/dev/null && [ -x "$HOME/.local/bin/uv" ]; then
+  export PATH="$PATH:$HOME/.local/bin"
+fi
 make lint
-node --test tests/suites/dom/capture_native_marker_graph.mjs
+uv run --locked python tests/suites/dom/test_capture_native_source_marker.py
 make typecheck-host
