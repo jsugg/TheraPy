@@ -477,6 +477,8 @@
     if (radioOptions) {
       button.setAttribute("role", "radio");
       button.setAttribute("aria-checked", String(option.selected === true));
+      // One Tab stop for the group, on the chosen answer; the arrows reach the rest.
+      button.tabIndex = option.selected === true ? 0 : -1;
     }
     if (option.selected === true) button.appendChild(buildCheck());
     // A switch is thrown where it stands: the sheet stays open and the row shows its new state.
@@ -548,7 +550,7 @@
     const steps = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1, Home: 0, End: 0 };
     if (Object.hasOwn(steps, event.key) && active?.getAttribute("role") === "radio") {
       // The arrows walk the answers; only Enter, Space or a tap chooses one.
-      const radios = focusableElements().filter((control) => control.getAttribute("role") === "radio");
+      const radios = [...elements.sheet.querySelectorAll('[role="radio"]:not([aria-disabled="true"])')];
       const at = event.key === "Home" ? 0 : event.key === "End" ? radios.length - 1
         : (radios.indexOf(active) + steps[event.key] + radios.length) % radios.length;
       event.preventDefault();
@@ -615,7 +617,7 @@
   }
 
   function firstOption() {
-    return elements.sheet.querySelector('button.opt[aria-checked="true"]')
+    return elements.sheet.querySelector('button.opt[role="radio"][aria-checked="true"]')
       || elements.sheet.querySelector('button.opt:not(.ghost):not([aria-disabled="true"])');
   }
 

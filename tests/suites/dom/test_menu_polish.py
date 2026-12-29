@@ -496,13 +496,13 @@ def test_push_that_is_on_says_so_once(app: AppHarness) -> None:
 @pytest.mark.parametrize(
     ("locale", "button", "meta"),
     [
-        ("en", "Choose file", "PDF · indexed · 2 reviews"),
-        ("es", "Elegir archivo", "PDF · indexada · 2 revisiones"),
-        ("pt", "Escolher arquivo", "PDF · indexada · 2 revisões"),
+        ("en", ["Choose a source file", "Choose a backup file"], "PDF · indexed · 2 reviews"),
+        ("es", ["Elegir un archivo fuente", "Elegir una copia de seguridad"], "PDF · indexada · 2 revisiones"),
+        ("pt", ["Escolher um arquivo de fonte", "Escolher um backup"], "PDF · indexada · 2 revisões"),
     ],
 )
 def test_your_data_speaks_the_app_language_all_the_way_down(
-    app: AppHarness, locale: str, button: str, meta: str
+    app: AppHarness, locale: str, button: list[str], meta: str
 ) -> None:
     """The browser's own "Choose File" and the server's "pdf · indexed" were English in every language."""
     _speak(app, locale, 320)
@@ -515,9 +515,9 @@ def test_your_data_speaks_the_app_language_all_the_way_down(
     page.evaluate("() => MemorySurface.select('data')")
 
     expect(page.locator("#research-documents .meta")).to_have_text(meta)
-    for field in ("research-file", "data-restore-file"):
+    for field, words in zip(("research-file", "data-restore-file"), button, strict=True):
         label = page.locator(f"label:has(#{field})")
-        expect(label.locator(".file-button")).to_have_text(button)
+        expect(label.locator(".file-button")).to_have_text(words)
         native = page.locator(f"#{field}").bounding_box()
         assert native is None or native["width"] <= 1, f"the browser's own button still shows: {native}"
         box = label.locator(".file-button").bounding_box()
@@ -1021,6 +1021,7 @@ def test_a_menu_that_scrolls_says_so_without_giving_up_its_height(
       return { scrolls: sheet.scrollHeight > sheet.clientHeight + 1,
         mark: getComputedStyle(more).display !== 'none' && mark.content !== 'none' && parseFloat(mark.width) >= 20,
         on: Math.round(more.getBoundingClientRect().top + more.getBoundingClientRect().height / 2 - edge),
+        size: [Math.round(more.getBoundingClientRect().width), Math.round(more.getBoundingClientRect().height)],
         top: sheet.scrollTop,
         given: Math.round(tallest - sheet.getBoundingClientRect().height),
         sliced: labels.filter((rect) => rect.top < edge - 0.5 && rect.bottom > edge + 0.5).length };
@@ -1032,6 +1033,7 @@ def test_a_menu_that_scrolls_says_so_without_giving_up_its_height(
     assert cut["given"] <= 64, f"the menu gave up {cut['given']}px of a small screen: {cut}"
 
     assert abs(cut["on"]) <= 1, f"the mark is not on Close's edge: {cut}"
+    assert min(cut["size"]) >= 44, f"the mark is a small target: {cut}"
     # The mark is a control of its own: pressing it shows the next rows, and the menu stays open.
     page.locator(f"{SHEET} .sheet-more").click()
     page.wait_for_function("before => document.querySelector('.sheet.show')?.scrollTop > before", arg=cut["top"])
@@ -1459,3 +1461,102 @@ def test_a_rows_description_reads_easily_in_the_dark(app: AppHarness) -> None:
           return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05); }"""
     )
     assert ratio >= 6.5, f"descriptions carry the menu's meaning at {ratio:.2f}:1"
+
+
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_a_quiet_button_in_a_card_still_has_an_edge_that_can_be_seen(app: AppHarness, theme: str) -> None:
+    """Not now, Send test notification, Decline: outlined at 1.6:1 in the dark."""
+    _speak(app, "en", 390)
+    stub_check_ins(app)
+    app.api["/api/graph"] = {
+        **app.api["/api/graph"],
+        "pending_insights": [_reflection(id="ins-1", state="shown")],
+    }
+    _fake_push_subscription(app, subscribed=True)
+    app.page.evaluate("theme => { document.documentElement.dataset.theme = theme; }", theme)
+    open_check_ins(app)
+
+    for selector in ("#pending-insights .item-actions button:not(.confirm):not(.danger)", "#push-test", "#push-unsubscribe"):
+        edges = app.page.evaluate(_EDGE_CONTRAST, selector)
+        assert edges and min(edges) >= 3, f"{selector} is outlined at {edges} against its card"
+
+
+@pytest.mark.parametrize(
+    ("locale", "about"),
+    [
+        ("en", "More room between lines in messages, transcripts and notes."),
+        ("es", "Más espacio entre líneas en mensajes, transcripciones y notas."),
+        ("pt", "Mais espaço entre as linhas em mensagens, transcrições e notas."),
+    ],
+)
+def test_text_spacing_says_what_it_changes(app: AppHarness, locale: str, about: str) -> None:
+    page = app.page
+    page.evaluate("locale => I18n.setLocale(locale)", locale)
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='reading-comfort']").click()
+
+    expect(page.locator(f"{SHEET} .sub")).to_have_text(about)
+
+
+def test_the_first_card_of_reflections_is_not_a_third_reflections_heading(app: AppHarness) -> None:
+    _speak(app, "en", 390)
+    stub_check_ins(app)
+    open_check_ins(app)
+
+    expect(app.page.locator("#model-workspace .workspace-header h2")).to_have_text("Reflections")
+    expect(app.page.locator("#insights-heading")).to_have_text("Waiting for your answer")
+    app.page.evaluate("() => I18n.setLocale('es')")
+    expect(app.page.locator("#insights-heading")).to_have_text("Esperan tu respuesta")
+    app.page.evaluate("() => I18n.setLocale('pt')")
+    expect(app.page.locator("#insights-heading")).to_have_text("Esperando sua resposta")
+
+
+def test_an_armed_account_action_is_said_aloud(app: AppHarness) -> None:
+    from tests.suites.dom.test_owner_invites_and_accounts import _signed_in
+
+    _signed_in(app, owner=True)
+    page = app.page
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='owner-accounts']").click()
+    disable = page.locator("[data-account-id='acct_friend'] .owner-action")
+    expect(disable).to_be_visible()
+    status = page.locator("#owner-accounts .owner-live")
+    expect(status).to_have_attribute("role", "status")
+    before = disable.bounding_box()
+
+    disable.click()
+    expect(status).to_have_text("Press again to disable")
+    after = disable.bounding_box()
+    assert before and after and abs(after["y"] - before["y"]) < 1, "arming the button moved it under the finger"
+    disable.blur()
+    expect(status).to_have_text("")
+
+
+def test_the_two_file_buttons_say_which_file_each_wants(app: AppHarness) -> None:
+    _speak(app, "en", 390)
+    stub_check_ins(app)
+    open_check_ins(app)
+    app.page.evaluate("() => MemorySurface.select('data')")
+
+    expect(app.page.locator("label:has(#research-file) .file-button")).to_have_text("Choose a source file")
+    expect(app.page.locator("label:has(#data-restore-file) .file-button")).to_have_text("Choose a backup file")
+
+
+def test_tab_reaches_a_group_of_answers_once_and_the_arrows_walk_it(app: AppHarness) -> None:
+    page = app.page
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='voice']").click()
+    radios = page.locator(f"{SHEET} [role='radio']")
+    expect(radios).to_have_count(4)
+
+    stops = radios.evaluate_all("rows => rows.map((row) => row.tabIndex)")
+    checked = radios.evaluate_all("rows => rows.map((row) => row.getAttribute('aria-checked') === 'true')")
+    assert stops == [0 if on else -1 for on in checked], f"every answer is its own Tab stop: {stops}"
+    start = page.evaluate("() => document.activeElement.dataset.id")
+    page.keyboard.press("Tab")
+    assert page.evaluate("() => document.activeElement.getAttribute('role')") != "radio"
+    page.keyboard.press("Shift+Tab")
+    assert page.evaluate("() => document.activeElement.dataset.id") == start
+    page.keyboard.press("ArrowDown")
+    assert page.evaluate("() => document.activeElement.getAttribute('role')") == "radio"
+    assert page.evaluate("() => document.activeElement.dataset.id") != start

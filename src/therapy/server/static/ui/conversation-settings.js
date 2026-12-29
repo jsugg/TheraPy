@@ -12,7 +12,7 @@
   const controls = [
     { id: "voice", field: "voice_timing", label: "voiceTiming", description: "voiceTimingDesc" },
     { id: "voice-speed", field: "voice_speed", label: "voiceSpeed" },
-    { id: "reading-comfort", field: "reading_comfort", label: "readingComfort" },
+    { id: "reading-comfort", field: "reading_comfort", label: "readingComfort", about: "readingComfortDesc" },
     { id: "memory-search", field: "memory_search", label: "memorySearch", description: "memorySearchDesc" },
   ];
   const FIXED = {
@@ -527,7 +527,9 @@
     }
     const control = controls.find((entry) => entry.id === id);
     if (!control) return "cancel";
-    const { field, label, description } = control;
+    const { field, label } = control;
+    // `about` is said in the sheet only: the menu row has no line to spare for it.
+    const description = control.description || control.about;
     if (supported[field] === false) return "back";
     const current = String(selected(field));
     const { choice, outcome } = await openSectionSheet({

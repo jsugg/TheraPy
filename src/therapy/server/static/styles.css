@@ -314,7 +314,8 @@ body {
 /* Buttons step up one surface from the card they sit on. */
 .workspace-card button:not(.danger-outline):not(.filter-chip):not(.confirm):not(.icon-button):not(.check-in-entry-action):not(.settings-toggle) {
   background: var(--quiet-button, var(--ink-200));
-  border-color: var(--ink-400);
+  /* The same edge as an unchosen chip: 3:1 against the card in both appearances. */
+  border-color: color-mix(in srgb, var(--text-low) 70%, var(--ink-100));
 }
 .filter-row { display: flex; align-items: end; flex-wrap: wrap; gap: .75rem; margin: 1rem 0; }
 .chip-filter { min-width: 100%; margin: 0; padding: 0; border: 0; }
@@ -3940,6 +3941,15 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 .sheet .opt .ov.badge[data-badge="accent"] { background: var(--accent); color: var(--accent-ink); }
 .sheet .opt .ov.badge[data-badge="positive"] { background: var(--positive); color: var(--positive-ink); }
 .sheet .opt .ov.badge[data-badge="warn"] { background: color-mix(in srgb, var(--warn) 22%, var(--ink-200)); }
+/* A neutral state carries the same dot here as on the screen it opens. */
+.sheet .opt .ov.badge[data-badge="muted"] { display: inline-flex; align-items: center; gap: .375rem; }
+.sheet .opt .ov.badge[data-badge="muted"]::before {
+  content: "";
+  width: .4375rem;
+  height: .4375rem;
+  border-radius: 50%;
+  background: var(--text-low);
+}
 /* With the value on the title's line, a description takes the row's full width. */
 .sheet .opt:not(.persona, :has(.check)) .od { grid-column: 1 / -1; }
 
@@ -4064,7 +4074,7 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
   flex: 0 1 auto;
   max-width: 100%;
   white-space: normal;
-  border-color: var(--ink-400);
+  border-color: color-mix(in srgb, var(--text-low) 70%, var(--ink-100));
   background: transparent;
   color: var(--text-hi);
   font-size: var(--t-meta);
@@ -4117,9 +4127,9 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
   width: 2.75rem;
   /* It takes no room of its own (its height is given back as margin): a sheet that fits must not be
      made to scroll by its own mark. */
-  height: 1.375rem;
+  height: 2.75rem;
   min-height: 0;
-  margin: -1.375rem auto 0;
+  margin: -2.75rem auto 0;
   padding: 0;
   border: 0;
   background: none;
@@ -4130,7 +4140,7 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 .sheet-more::after {
   content: "";
   position: absolute;
-  top: 0;
+  top: .6875rem;
   left: 50%;
   width: 1.375rem;
   height: 1.375rem;

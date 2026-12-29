@@ -38,6 +38,7 @@
     const node = element("button", { type: "button", class: className, text: label });
     let armed = 0;
     const rest = () => {
+      if (armed) aloud("");
       clearTimeout(armed);
       armed = 0;
       node.textContent = label;
@@ -51,6 +52,8 @@
       }
       node.textContent = again;
       node.dataset.armed = "";
+      // Said aloud too: the changed words on a focused button are not always announced.
+      aloud(again);
       armed = setTimeout(rest, 5000);
     });
     node.addEventListener("blur", rest);
@@ -80,6 +83,11 @@
     dialog?.querySelector(".owner-message")?.replaceChildren(text);
   }
 
+  // For a screen reader only: nothing on screen moves under a finger about to press again.
+  function aloud(text) {
+    dialog?.querySelector(".owner-live")?.replaceChildren(text);
+  }
+
   function day(iso) {
     return new Intl.DateTimeFormat(window.I18n.locale(), { dateStyle: "medium" }).format(new Date(iso));
   }
@@ -101,6 +109,7 @@
       create,
       element("div", { class: "owner-invite", hidden: "" }),
       element("p", { class: "owner-message", role: "status" }),
+      element("p", { class: "owner-live sr-only", role: "status" }),
       element("section", { "aria-labelledby": "owner-invites-title" }, [
         element("h3", { id: "owner-invites-title", text: I18n.t("pendingInvites") }),
         element("ul", { class: "owner-list owner-invites" }),
