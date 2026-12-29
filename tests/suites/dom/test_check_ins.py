@@ -1635,3 +1635,172 @@ def test_upcoming_check_in_label_does_not_split_across_hyphen_on_phone(
     )
     assert line_count == 1, f"expected 'Check-in' on 1 line at edge width (viewport {width}px), got {line_count} rects"
 
+
+@pytest.mark.parametrize("width", [320, 414])
+def test_tapping_in_conversation_reflection_jumps_to_original_session_and_turn(
+    app: AppHarness, width: int
+) -> None:
+    """In-conversation reflections display the spoken turn text and jump to that existing session & turn."""
+    _speak(app, "es", width)
+    spoken = (
+        "Un día entero, entonces. Estos días ha salido varias veces, casi con las "
+        "mismas palabras: descansar, dormir y tocar la guitarra sin plan."
+    )
+    stub_check_ins(
+        app,
+        jobs=[],
+        reflections=[
+            _reflection(
+                id="ins-nico-151",
+                state="confirmed",
+                delivered_at="2026-12-26T03:56:50Z",
+                rendered_text='Hace 4 días dijiste "But yeah, I miss guitar". Eso me recordó dos momentos.',
+                delivery_session_id="sess-nico-1",
+                delivery_turn_id=151,
+                delivery_persona="nico",
+                delivery_text=spoken,
+            ),
+        ],
+    )
+    app.api["/api/sessions/sess-nico-1"] = {
+        "session": {"id": "sess-nico-1", "persona": "nico", "title": "Necesidad de un día a solas"},
+        "turns": [
+            {"id": 150, "session_id": "sess-nico-1", "role": "user", "modality": "voice", "language": "es", "text": "Sí, por lo menos un día entero sin compromisos."},
+            {"id": 151, "session_id": "sess-nico-1", "role": "assistant", "modality": "voice", "language": "es", "text": spoken, "has_audio": True, "audio_duration_ms": 8400},
+        ],
+    }
+    discuss_calls: list[str] = []
+    app.page.on("request", lambda req: discuss_calls.append(req.url) if "/discuss" in req.url else None)
+
+    open_check_ins(app)
+
+    snippet = app.page.locator("#past-check-ins .check-in-snippet").first
+    expect(snippet).to_have_text(spoken)
+    assert "Hace 4 días dijiste" not in (app.page.locator("#past-check-ins").text_content() or "")
+    lead = app.page.locator("#past-check-ins .check-in-meta-lead").first
+    expect(lead).to_contain_text("Nico")
+    # Status must not carry a stray leading CSS middot that dangles when wrapping on phones.
+    before_content = app.page.evaluate(
+        "() => getComputedStyle(document.querySelector('#past-check-ins .check-in-status'), '::before').content"
+    )
+    assert before_content in ("none", '""', "normal"), f"unexpected ::before on status: {before_content!r}"
+    _assert_each_part_fits(app, "#past-check-ins")
+
+    entry = app.page.locator('#past-check-ins .check-in-entry-action[data-reflection-id="ins-nico-151"]')
+    with app.page.expect_request("**/api/sessions/sess-nico-1*"):
+        entry.click()
+
+    expect(app.page.locator("#workspace")).to_be_hidden()
+    target_bubble = app.page.locator('#chat .msg[data-turn-id="151"]')
+    expect(target_bubble).to_be_visible()
+    expect(target_bubble).to_contain_text("Un día entero, entonces.")
+    expect(target_bubble.locator("button.play-button")).to_be_visible()
+    assert discuss_calls == [], f"must not create a new /discuss session for an in-conversation reflection: {discuss_calls}"
+
+
+@pytest.mark.parametrize(
+    ("locale", "width", "menu_label", "hold_label", "hands_free_label"),
+    [
+        ("en", 320, "Voice mode", "Hold to talk", "Hands-free"),
+        ("es", 390, "Modo de voz", "Mantener para hablar", "Manos libres"),
+        ("pt", 414, "Modo de voz", "Segurar para falar", "Mãos livres"),
+    ],
+)
+def test_preferred_voice_mode_in_more_menu_defaults_to_hold_to_talk_and_persists(
+    app: AppHarness,
+    locale: str,
+    width: int,
+    menu_label: str,
+    hold_label: str,
+    hands_free_label: str,
+) -> None:
+    """More menu exposes Voice mode (default Hold to talk), lets user pick Hands-free, and persists."""
+    _speak(app, locale, width)
+    stub_check_ins(app)
+    app.page.evaluate("() => localStorage.removeItem('therapy.voiceMode')")
+    app.page.click("#more")
+    row = app.page.locator('.sheet.show .opt[data-id="voice-mode"]')
+    expect(row).to_be_visible()
+    expect(row).to_contain_text(menu_label)
+    expect(row).to_contain_text(hold_label)
+    row.click()
+
+    hf_opt = app.page.locator('.sheet.show .opt[data-id="hands-free"]')
+    expect(hf_opt).to_be_visible()
+    expect(hf_opt).to_contain_text(hands_free_label)
+    hf_opt.click()
+
+    assert app.page.evaluate("() => localStorage.getItem('therapy.voiceMode')") == "hands-free"
+    # More menu reopens automatically with updated value.
+    row_after = app.page.locator('.sheet.show .opt[data-id="voice-mode"]')
+    expect(row_after).to_be_visible()
+    expect(row_after).to_contain_text(hands_free_label)
+
+
+def test_tapping_standalone_check_in_uses_preferred_voice_mode(app: AppHarness) -> None:
+    """New check-in conversations open as voice in Hold to talk by default, or Hands-free when preferred."""
+    _speak(app, "pt", 390)
+    stub_check_ins(
+        app,
+        jobs=[
+            _job(
+                id="job-voice-mode",
+                topic=None,
+                about=None,
+                reach="sent",
+                delivered_at="2026-07-20T10:00:00Z",
+                message="Saudade de voltar ao esporte",
+            ),
+        ],
+    )
+    app.api["/api/proactivity/jobs/job-voice-mode/discuss"] = {
+        "session_id": "sess-voice-check-in",
+        "opening_turn": {
+            "id": 11,
+            "session_id": "sess-voice-check-in",
+            "role": "assistant",
+            "modality": "voice",
+            "language": "pt",
+            "text": "Oi! Lembrei que você queria voltar ao esporte — como tem sido isso?",
+            "has_audio": True,
+            "audio_duration_ms": 4200,
+        },
+    }
+    app.api["/api/sessions/sess-voice-check-in"] = {
+        "session": {"id": "sess-voice-check-in", "persona": "luna", "title": "Voltar ao esporte"},
+        "turns": [
+            {
+                "id": 11,
+                "session_id": "sess-voice-check-in",
+                "role": "assistant",
+                "modality": "voice",
+                "language": "pt",
+                "text": "Oi! Lembrei que você queria voltar ao esporte — como tem sido isso?",
+                "has_audio": True,
+                "audio_duration_ms": 4200,
+            },
+        ],
+    }
+
+    # 1. Default mode (hold-to-talk): opens chat with voice bubble ready and hands-free OFF.
+    app.page.evaluate("() => localStorage.removeItem('therapy.voiceMode')")
+    open_check_ins(app)
+    app.page.locator('#past-check-ins .check-in-entry-action[data-job-id="job-voice-mode"]').click()
+    expect(app.page.locator("#workspace")).to_be_hidden()
+    bubble = app.page.locator('#chat .msg[data-turn-id="11"]')
+    expect(bubble).to_be_visible()
+    expect(bubble.locator("button.play-button")).to_be_visible()
+    assert app.page.locator("#hands-free").get_attribute("aria-pressed") == "false"
+    assert not app.page.locator("#composer").evaluate("el => el.classList.contains('typing')")
+
+    # 2. Hands-free preferred: tapping opens session and activates hands-free mode.
+    app.page.evaluate("() => localStorage.setItem('therapy.voiceMode', 'hands-free')")
+    open_check_ins(app)
+    app.page.locator('#past-check-ins .check-in-entry-action[data-job-id="job-voice-mode"]').click()
+    expect(app.page.locator("#workspace")).to_be_hidden()
+    app.page.wait_for_function(
+        "() => document.getElementById('hands-free')?.getAttribute('aria-pressed') === 'true'"
+    )
+    expect(app.page.locator("#focus-mode")).to_be_visible()
+
+

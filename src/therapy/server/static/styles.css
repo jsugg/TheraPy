@@ -312,7 +312,7 @@ body {
   border-radius: 1rem; margin-top: 1rem; padding: 1rem;
 }
 /* Buttons step up one surface from the card they sit on. */
-.workspace-card button:not(.danger-outline):not(.filter-chip):not(.confirm):not(.icon-button) {
+.workspace-card button:not(.danger-outline):not(.filter-chip):not(.confirm):not(.icon-button):not(.check-in-entry-action) {
   background: var(--quiet-button, var(--ink-200));
   border-color: var(--ink-400);
 }
@@ -1647,16 +1647,28 @@ button.toggle[aria-pressed="false"] { opacity: 0.44; }
 .check-in-meta {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
-  gap: 0.25rem 0.35rem;
+  align-items: center;
+  gap: 0.3rem 0.45rem;
   color: var(--muted);
   font-size: 0.8rem;
   line-height: 1.3;
   max-width: 100%;
 }
 .check-in-meta-lead { overflow-wrap: anywhere; }
-.check-in-status { color: var(--muted); font-size: 0.8rem; white-space: nowrap; }
-.check-in-status::before { content: "· "; }
+.check-in-status {
+  display: inline-block;
+  padding: 0.08rem 0.45rem;
+  border-radius: 999px;
+  background: var(--ink-200);
+  color: var(--muted);
+  font-size: 0.76rem;
+  white-space: nowrap;
+}
+.msg-focus-flash {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  transition: outline-color 0.6s ease;
+}
 .check-in-snippet {
   display: -webkit-box;
   margin: 0;

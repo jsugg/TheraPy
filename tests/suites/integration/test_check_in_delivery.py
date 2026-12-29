@@ -1398,3 +1398,199 @@ def test_proactivity_jobs_includes_offered_reflections_and_links_insight_id(
     assert after["state"] == "confirmed"
 
 
+def test_proactivity_jobs_enriches_in_conversation_reflection_with_delivery_turn_and_persona(
+    client: HttpTestClient, data_dir: Path, push: _PushService
+) -> None:
+    """In-conversation reflections expose delivery_session_id, delivery_turn_id, persona, and spoken turn text."""
+    from therapy.knowledge.user_model import UserModel
+    from therapy.memory.store import MemoryStore
+
+    store = MemoryStore(data_dir)
+    UserModel(data_dir)
+    service = ProactivityService(data_dir, push_sender=push)
+    _configure(service, topic=None)
+
+    sid = store.create_session(persona="nico")
+    spoken_text = (
+        "Un día entero, entonces. Estos días ha salido varias veces: descansar, "
+        "dormir y tocar la guitarra sin plan."
+    )
+    turn_id = store.add_turn(sid, "assistant", "voice", "es", spoken_text)
+    now_ts = "2026-12-26T03:56:50.000000+00:00"
+    legacy_payload = json.dumps(
+        {
+            "version": 1,
+            "claim_kind": "node",
+            "claim_id": 4,
+            "claim_ids": [4],
+            "evidence_ids": [],
+            "language": "es",
+            "persona": "luna",
+            "priority_kind": "struggle",
+            "segments": [
+                {
+                    "kind": "text",
+                    "text": 'Hace 4 días dijiste "me time". Eso me recordó dos momentos anteriores.',
+                }
+            ],
+            "opening_question": 'Dijiste "me time", y antes "descansar". Cuando miras esas dos cosas juntas, ¿qué notas?',
+            "quotes": [],
+        },
+        ensure_ascii=False,
+    )
+    with sqlite3.connect(service.db_path) as db:
+        db.execute(
+            "INSERT INTO pending_insights ("
+            "id, claim_kind, claim_id, proposal_event_id, statement_snapshot, "
+            "evidence_snapshot_json, proposed_at, state, delivery_token, "
+            "delivery_session_id, delivery_turn_id, delivered_at, snoozed_until, "
+            "snooze_count, resolved_at, note_payload_json, created_at, updated_at"
+            ") VALUES (?, 'node', 4, 4, 'unstructured rest and guitar', '{}', ?, 'confirmed', "
+            "NULL, ?, ?, ?, NULL, 0, ?, ?, ?, ?)",
+            ("ins-in-chat", now_ts, sid, turn_id, now_ts, now_ts, legacy_payload, now_ts, now_ts),
+        )
+        db.execute(
+            "INSERT INTO pending_insights ("
+            "id, claim_kind, claim_id, proposal_event_id, statement_snapshot, "
+            "evidence_snapshot_json, proposed_at, state, delivery_token, "
+            "delivery_session_id, delivery_turn_id, delivered_at, snoozed_until, "
+            "snooze_count, resolved_at, note_payload_json, created_at, updated_at"
+            ") VALUES (?, 'node', 5, 5, 'morning walks', '{}', ?, 'confirmed', "
+            "NULL, 'deleted-session-id', 999, ?, NULL, 0, ?, ?, ?, ?)",
+            ("ins-orphan-sess", now_ts, now_ts, now_ts, legacy_payload, now_ts, now_ts),
+        )
+
+    resp = client.get("/api/proactivity/jobs")
+    assert resp.status_code == 200
+    reflections = cast(list[dict[str, object]], cast(dict[str, object], resp.json())["reflections"])
+    by_id = {str(r["id"]): r for r in reflections}
+
+    in_chat = by_id["ins-in-chat"]
+    assert in_chat["delivery_session_id"] == sid
+    assert in_chat["delivery_turn_id"] == turn_id
+    assert in_chat["delivery_persona"] == "nico"
+    assert in_chat["delivery_text"] == spoken_text
+
+    # Deleted session falls back cleanly so the client starts a new voice conversation instead of 404ing.
+    orphan = by_id["ins-orphan-sess"]
+    assert orphan["delivery_session_id"] is None
+    assert orphan["delivery_turn_id"] is None
+
+
+def test_discuss_endpoints_start_voice_conversation_with_natural_opening_and_audio(
+    client: HttpTestClient, data_dir: Path, push: _PushService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both /discuss endpoints store modality='voice', synthesize WAV audio, and never emit mechanical glued quotes."""
+    from therapy.knowledge.reflection_writer import build_deterministic_reflection
+    from therapy.knowledge.user_model import UserModel
+    from therapy.server import app as app_mod
+
+    UserModel(data_dir)
+    service = ProactivityService(data_dir, push_sender=push)
+    _configure(service, topic=None)
+    delivered_ts = "2026-12-27T11:30:05.000000+00:00"
+    push_result = json.dumps({"push_subscriptions": 1, "devices": ["d1"], "in_app": 1})
+
+    # Verify build_deterministic_reflection never emits the old glued-quotes mechanical question.
+    sample_evidence = [
+        {"id": "e1", "quote_text": "I miss playing guitar on weekends.", "language": "en", "observed_at": "2026-12-25T10:00:00+00:00"},
+        {"id": "e2", "quote_text": "I just want a quiet day alone.", "language": "en", "observed_at": "2026-12-24T10:00:00+00:00"},
+    ]
+    for lang in ("en", "es", "pt"):
+        built = build_deterministic_reflection(
+            claim_kind="node",
+            claim_id=10,
+            node_type="preference",
+            evidence=sample_evidence,
+            language=lang,
+            persona="luna",
+            rationale="wanting a quiet weekend to rest and play guitar",
+        )
+        assert built is not None
+        oq = built["opening_question"]
+        assert "Cuando miras esas dos cosas juntas" not in oq
+        assert "When you look at those two together" not in oq
+        assert "Quando você olha para essas duas coisas juntas" not in oq
+        assert '", y antes "' not in oq
+        assert '", and earlier "' not in oq
+        assert '", e antes "' not in oq
+
+    legacy_mechanical_payload = json.dumps(
+        {
+            "version": 1,
+            "claim_kind": "node",
+            "claim_id": 4,
+            "claim_ids": [4],
+            "evidence_ids": [],
+            "language": "es",
+            "persona": "luna",
+            "priority_kind": "struggle",
+            "segments": [{"kind": "text", "text": "Descansar y tocar la guitarra."}],
+            "opening_question": 'Dijiste "I miss guitar", y antes "descansar". Cuando miras esas dos cosas juntas, ¿qué notas?',
+            "quotes": [{"evidence_id": "e1", "text": "I miss guitar", "language": "en", "observed_at": delivered_ts}],
+            "rationale": "necesitar un fin de semana tranquilo para descansar y tocar la guitarra",
+        },
+        ensure_ascii=False,
+    )
+    with sqlite3.connect(service.db_path) as db:
+        db.execute(
+            "INSERT INTO proactivity_jobs (id, channel, due_at, idempotency_key, topic, "
+            "payload_json, state, attempt_count, result_json, created_at, updated_at, delivered_at, opened_at) "
+            "VALUES ('job-voice-1', 'check_in', ?, 'k-voice-1', NULL, ?, 'delivered', 1, ?, ?, ?, ?, NULL)",
+            (
+                delivered_ts,
+                json.dumps({"grounding": "Saudade de voltar ao esporte"}),
+                push_result,
+                delivered_ts,
+                delivered_ts,
+                delivered_ts,
+            ),
+        )
+        db.execute(
+            "INSERT INTO pending_insights ("
+            "id, claim_kind, claim_id, proposal_event_id, statement_snapshot, "
+            "evidence_snapshot_json, proposed_at, state, delivery_token, "
+            "delivery_session_id, delivery_turn_id, delivered_at, snoozed_until, "
+            "snooze_count, resolved_at, note_payload_json, created_at, updated_at"
+            ") VALUES ('ins-voice-1', 'node', 4, 4, 'unstructured rest and guitar', '{}', ?, 'shown', "
+            "NULL, NULL, NULL, ?, NULL, 0, NULL, ?, ?, ?)",
+            (delivered_ts, delivered_ts, legacy_mechanical_payload, delivered_ts, delivered_ts),
+        )
+
+    # Stub TTS synthesis helper with 0.25s of 24 kHz PCM so we prove real WAV archiving without network.
+    fake_pcm = b"\x10\x00\x20\x00" * 3000
+
+    async def _fake_synth(
+        text: str, *, persona: str, language: str, account_id: str, data_dir: Path
+    ) -> tuple[bytes, int]:
+        assert text.strip()
+        return fake_pcm, 24000
+
+    monkeypatch.setattr(app_mod, "_synthesize_opening_pcm", _fake_synth)
+
+    # 1. Check-in discuss starts a voice turn with archived WAV audio.
+    r_job = client.post("/api/proactivity/jobs/job-voice-1/discuss", json={"persona": "nico", "language": "pt"})
+    assert r_job.status_code == 200
+    jbody = cast(dict[str, object], r_job.json())
+    jturn = cast(dict[str, object], jbody["opening_turn"])
+    assert jturn["modality"] == "voice"
+    assert jturn["has_audio"] is True
+    jaudio = client.get(f"/api/sessions/{jbody['session_id']}/turns/{jturn['id']}/audio")
+    assert jaudio.status_code == 200
+    assert jaudio.content[:4] == b"RIFF"
+
+    # 2. Standalone reflection discuss starts a voice turn, archives WAV audio, and strips legacy mechanical opener.
+    r_ins = client.post("/api/insights/ins-voice-1/discuss", json={"persona": "luna", "language": "es"})
+    assert r_ins.status_code == 200
+    ibody = cast(dict[str, object], r_ins.json())
+    iturn = cast(dict[str, object], ibody["opening_turn"])
+    assert iturn["modality"] == "voice"
+    assert iturn["has_audio"] is True
+    assert "Cuando miras esas dos cosas juntas" not in str(iturn["text"])
+    assert '", y antes "' not in str(iturn["text"])
+    iaudio = client.get(f"/api/sessions/{ibody['session_id']}/turns/{iturn['id']}/audio")
+    assert iaudio.status_code == 200
+    assert iaudio.content[:4] == b"RIFF"
+
+
+

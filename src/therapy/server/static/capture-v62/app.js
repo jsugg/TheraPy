@@ -943,7 +943,11 @@ function reflectionActionHandlers(extra = {}) {
       setWorkspaceVisible(false);
       if (result?.session_id) {
         document.dispatchEvent(new CustomEvent("therapy:session-open", {
-          detail: { sessionId: result.session_id },
+          detail: {
+            sessionId: result.session_id,
+            startVoice: true,
+            autoPlayTurnId: result?.opening_turn?.has_audio ? result.opening_turn.id : null,
+          },
         }));
       }
     },
@@ -2083,7 +2087,7 @@ function transcriptWasRead() {
 
 // Opening a conversation is reading it. No peer, no microphone, no presence
 // change — connecting is what saying something does, and only then.
-async function readConversation(sessionId, {keptPermit = null, landing = null, again = false} = {}) {
+async function readConversation(sessionId, { keptPermit = null, landing = null, again = false, focusTurnId = null, startVoice = false, autoPlayTurnId = null } = {}) {
   if (typeof sessionId !== "string" || !sessionId) return;
   const sequence = ++conversationReadSequence;
   const sameSession = sessionId === openSessionId;
@@ -2137,7 +2141,33 @@ async function readConversation(sessionId, {keptPermit = null, landing = null, a
     renderKeptPublications();
     reconcileDurableVoiceIntakeHistory(detail.voice_intakes || []);
     landInKeptConversation(sessionId, keptPermit);
-    returnToReadingPlace(place);
+    if (focusTurnId != null) {
+      const target = chat.querySelector(`.msg[data-turn-id="${CSS.escape(String(focusTurnId))}"]`);
+      if (target) {
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+        target.classList.add("msg-focus-flash");
+        setTimeout(() => target.classList.remove("msg-focus-flash"), 1800);
+      } else {
+        returnToReadingPlace(place);
+      }
+    } else {
+      returnToReadingPlace(place);
+    }
+    if (startVoice) {
+      $("composer")?.classList.remove("typing");
+      if (autoPlayTurnId != null && speakerOverride) {
+        const playSelector = `.msg[data-turn-id="${CSS.escape(String(autoPlayTurnId))}"] button.play-button`;
+        requestAnimationFrame(() => {
+          if (openSessionId !== sessionId) return;
+          const playBtn = chat.querySelector(playSelector);
+          if (playBtn instanceof HTMLButtonElement && !playBtn.disabled) playBtn.click();
+        });
+      }
+      if (preferredVoiceMode() === "hands-free") {
+        const hfBtn = $("hands-free");
+        if (hfBtn && hfBtn.getAttribute("aria-pressed") !== "true") hfBtn.click();
+      }
+    }
   } catch (error) {
     if (sequence !== conversationReadSequence) return;
     if (error?.name === "AbortError") {
@@ -9675,6 +9705,24 @@ async function api(path, options = {}) {
   return payload;
 }
 
+const PREFERRED_VOICE_MODE_KEY = "therapy.voiceMode";
+
+function preferredVoiceMode() {
+  try {
+    return localStorage.getItem(PREFERRED_VOICE_MODE_KEY) === "hands-free"
+      ? "hands-free"
+      : "hold-to-talk";
+  } catch {
+    return "hold-to-talk";
+  }
+}
+
+function setPreferredVoiceMode(mode) {
+  const next = mode === "hands-free" ? "hands-free" : "hold-to-talk";
+  try { localStorage.setItem(PREFERRED_VOICE_MODE_KEY, next); } catch { /* Storage unavailable. */ }
+  return next;
+}
+
 async function openMoreSheet({ focusId = null, returning = false } = {}) {
   const sheet = globalThis.Sheet;
   if (!sheet?.open) {
@@ -9723,6 +9771,12 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       group: conversation,
     },
     ...window.ConversationSettings.rows(conversation),
+    {
+      id: "voice-mode",
+      label: I18n.t("voiceMode"),
+      value: I18n.t(preferredVoiceMode() === "hands-free" ? "voiceModeHandsFree" : "voiceModeHold"),
+      group: conversation,
+    },
     {
       id: "sound",
       label: I18n.t("recordingSound"),
@@ -9854,6 +9908,7 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
   if (choice === "style") { await launch("style", openConversationStyleSheet, { isSubSheet: true }); return; }
   if (choice === "interface") { await launch("interface", openInterfaceLanguageSheet, { isSubSheet: true }); return; }
   if (choice === "appearance") { await launch("appearance", openAppearanceSheet, { isSubSheet: true }); return; }
+  if (choice === "voice-mode") { await launch("voice-mode", openVoiceModeSheet, { isSubSheet: true }); return; }
   if (choice === "sound") { await launch("sound", openRecordingSoundSheet, { isSubSheet: true }); return; }
   if (choice === "haptic") { await launch("haptic", openRecordingHapticSheet, { isSubSheet: true }); return; }
   if (choice === "device-unlock") { await launch("device-unlock", openDeviceUnlockSheet, { isSubSheet: true }); return; }
@@ -9935,6 +9990,32 @@ async function openMoreSubSheet(config) {
   }
   const choice = await Sheet.open(config);
   return { choice, outcome: choice === null ? "cancel" : "selected" };
+}
+
+async function openVoiceModeSheet() {
+  const current = preferredVoiceMode();
+  const { choice, outcome } = await openMoreSubSheet({
+    title: I18n.t("voiceMode"),
+    subtitle: I18n.t("voiceModeDesc"),
+    options: [
+      {
+        id: "hold-to-talk",
+        label: I18n.t("voiceModeHold"),
+        description: I18n.t("voiceModeHoldDesc"),
+        selected: current === "hold-to-talk",
+      },
+      {
+        id: "hands-free",
+        label: I18n.t("voiceModeHandsFree"),
+        description: I18n.t("voiceModeHandsFreeDesc"),
+        selected: current === "hands-free",
+      },
+    ],
+    cancelLabel: I18n.t("cancel"),
+  });
+  if (outcome !== "selected" || choice === null) return outcome;
+  setPreferredVoiceMode(choice);
+  return outcome;
 }
 
 async function openRecordingSoundSheet() {
@@ -10206,13 +10287,16 @@ document.addEventListener("therapy:session-open", (event) => {
   const sessionId = event.detail?.sessionId;
   if (typeof sessionId !== "string") return;
   const keptPermit = event.detail?.deliverKept === true ? {session: sessionId} : null;
+  const focusTurnId = event.detail?.focusTurnId ?? null;
+  const startVoice = event.detail?.startVoice === true;
+  const autoPlayTurnId = event.detail?.autoPlayTurnId ?? null;
   keptOpen = keptPermit;
   if (sessionId !== openSessionId) revokeConversationIntent();
   setHistoryVisible(false);
   void runConversationSwitch(() => {
     resumableSessionId = null;
     conversationLeftForNew = null;
-    return readConversation(sessionId, {keptPermit});
+    return readConversation(sessionId, { keptPermit, focusTurnId, startVoice, autoPlayTurnId });
   }, { targetSessionId: sessionId });
 });
 document.addEventListener("therapy:session-deleted", (event) => {
@@ -10923,9 +11007,19 @@ function checkInContentPhrase(job) {
 }
 
 function reflectionHistoryPhrase(reflection) {
+  const spoken = typeof reflection?.delivery_text === "string" ? reflection.delivery_text.trim() : "";
+  if (spoken) return spoken;
   const rendered = typeof reflection?.rendered_text === "string" ? reflection.rendered_text.trim() : "";
   if (rendered) return rendered;
   return typeof reflection?.statement_snapshot === "string" ? reflection.statement_snapshot.trim() : "";
+}
+
+function reflectionLeadLabel(reflection) {
+  const label = I18n.t("reflectionLabel");
+  const persona = typeof reflection?.delivery_persona === "string" ? reflection.delivery_persona.trim().toLowerCase() : "";
+  if (persona === "nico") return `Nico · ${label}`;
+  if (persona === "luna") return `Luna · ${label}`;
+  return label;
 }
 
 async function discussPastCheckIn(job) {
@@ -10938,20 +11032,40 @@ async function discussPastCheckIn(job) {
   setWorkspaceVisible(false);
   if (result?.session_id) {
     document.dispatchEvent(new CustomEvent("therapy:session-open", {
-      detail: { sessionId: result.session_id },
+      detail: {
+        sessionId: result.session_id,
+        startVoice: true,
+        autoPlayTurnId: result?.opening_turn?.has_audio ? result.opening_turn.id : null,
+      },
     }));
   }
 }
 
 async function discussPastReflection(reflection) {
+  if (typeof reflection?.delivery_session_id === "string" && reflection.delivery_session_id.trim()) {
+    setWorkspaceVisible(false);
+    document.dispatchEvent(new CustomEvent("therapy:session-open", {
+      detail: {
+        sessionId: reflection.delivery_session_id.trim(),
+        focusTurnId: reflection.delivery_turn_id ?? null,
+      },
+    }));
+    return;
+  }
+  const persona = window.Companion?.current?.() || "luna";
   const result = await api(`/api/insights/${encodeURIComponent(reflection.id)}/discuss`, {
     method: "POST",
-    headers: MemorySurface.accountHeaders(),
+    headers: { ...MemorySurface.accountHeaders(), "Content-Type": "application/json" },
+    body: JSON.stringify({ persona, language: I18n.locale() }),
   });
   setWorkspaceVisible(false);
   if (result?.session_id) {
     document.dispatchEvent(new CustomEvent("therapy:session-open", {
-      detail: { sessionId: result.session_id },
+      detail: {
+        sessionId: result.session_id,
+        startVoice: true,
+        autoPlayTurnId: result?.opening_turn?.has_audio ? result.opening_turn.id : null,
+      },
     }));
   }
 }
@@ -10976,9 +11090,10 @@ function renderPastCheckIns(jobs, options = {}) {
       id: String(item.id),
       when: item.delivered_at,
       phrase: reflectionHistoryPhrase(item),
-      lead: I18n.t("reflectionLabel"),
+      lead: reflectionLeadLabel(item),
       statusKey: REFLECTION_HISTORY_LABELS[item.state],
       opened: item.state === "confirmed",
+      promptKey: item.delivery_session_id ? "checkInOpenConversationPrompt" : "checkInDiscussPrompt",
       source: item,
     }));
   const reflectionIds = new Set(reflectionItems.map((item) => item.id));
@@ -11036,7 +11151,7 @@ function renderPastCheckIns(jobs, options = {}) {
       } else {
         entry.dataset.jobId = item.id;
       }
-      entry.setAttribute("aria-label", `${item.phrase} — ${I18n.t("checkInDiscussPrompt")}`);
+      entry.setAttribute("aria-label", `${item.phrase} — ${I18n.t(item.promptKey || "checkInDiscussPrompt")}`);
       const snippet = textElement("span", item.phrase, "check-in-snippet");
       const meta = document.createElement("span");
       meta.className = "check-in-meta";

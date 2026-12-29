@@ -577,15 +577,22 @@
           await onDone?.("discuss", reflection);
           return;
         }
-        const headers = accountHeaders();
+        const headers = { ...accountHeaders(), "Content-Type": "application/json" };
+        const persona = window.Companion?.current?.() || "luna";
         const result = await api(`/api/insights/${encodeURIComponent(reflection.id)}/discuss`, {
-          method: "POST", headers,
+          method: "POST",
+          headers,
+          body: JSON.stringify({ persona, language: I18n.locale() }),
         });
         if (onDiscuss) {
           await onDiscuss(result);
         } else if (result?.session_id) {
           document.dispatchEvent(new CustomEvent("therapy:session-open", {
-            detail: { sessionId: result.session_id },
+            detail: {
+              sessionId: result.session_id,
+              startVoice: true,
+              autoPlayTurnId: result?.opening_turn?.has_audio ? result.opening_turn.id : null,
+            },
           }));
         }
         await onDone?.("discuss", reflection);

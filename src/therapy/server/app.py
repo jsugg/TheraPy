@@ -4316,7 +4316,37 @@ async def translate_memory(body: MemoryTranslation) -> JSONResponse:
     )
 
 
-def _client_reflection(record: Mapping[str, object]) -> dict[str, object]:
+def _client_reflection(
+    record: Mapping[str, object],
+    *,
+    store: MemoryStore | None = None,
+) -> dict[str, object]:
+    delivery_session_id: str | None = None
+    delivery_turn_id: int | None = None
+    delivery_persona: str | None = None
+    delivery_text: str | None = None
+    raw_sid = record.get("delivery_session_id")
+    raw_tid = record.get("delivery_turn_id")
+    if store is not None and isinstance(raw_sid, str) and raw_sid.strip():
+        turn_id_int = raw_tid if isinstance(raw_tid, int) and not isinstance(raw_tid, bool) else None
+        with store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+            sess_row = conn.execute(
+                "SELECT id, persona FROM sessions WHERE id = ?", (raw_sid,)
+            ).fetchone()
+            if sess_row is not None:
+                delivery_session_id = str(sess_row["id"])
+                persona_val = sess_row["persona"]
+                delivery_persona = str(persona_val) if persona_val else None
+                if turn_id_int is not None:
+                    turn_row = conn.execute(
+                        "SELECT id, text FROM turns WHERE id = ? AND session_id = ?",
+                        (turn_id_int, delivery_session_id),
+                    ).fetchone()
+                    if turn_row is not None:
+                        delivery_turn_id = int(turn_row["id"])
+                        text_val = turn_row["text"]
+                        if isinstance(text_val, str) and text_val.strip():
+                            delivery_text = text_val.strip()
     return {
         "id": record["id"],
         "claim_kind": record["claim_kind"],
@@ -4328,6 +4358,10 @@ def _client_reflection(record: Mapping[str, object]) -> dict[str, object]:
         "snoozed_until": record.get("snoozed_until"),
         "delivered_at": record.get("delivered_at"),
         "priority_kind": record.get("priority_kind", "struggle"),
+        "delivery_session_id": delivery_session_id,
+        "delivery_turn_id": delivery_turn_id,
+        "delivery_persona": delivery_persona,
+        "delivery_text": delivery_text,
     }
 
 
@@ -4664,38 +4698,225 @@ def snooze_insight(insight_id: str, body: InsightSnoozeRequest) -> dict[str, obj
     }
 
 
+_VOICE_OPENING_PROMPT = """You are {persona_name}, a warm, attentive voice companion starting a spoken check-in conversation in {lang_name}.
+Speak directly to the user in 1 to 2 brief, natural sentences that sound great spoken aloud.
+Rules:
+- Be warm, grounded, and human — never stiff, clinical, or mechanical.
+- NEVER paste or glue multiple verbatim quotes together, and NEVER use quotation marks around past transcripts.
+- NEVER ask a canned template question like "When you look at those two together, what do you notice?".
+- No markdown, no bullet points, no stage directions, no emoji. Plain spoken prose only."""
+
+
+def _natural_fallback_opening(topic: str, language: str) -> str:
+    clean = re.sub(r"^(?:the\s+user|user)\s+", "", topic.strip(), flags=re.IGNORECASE).rstrip(".?!")
+    if language == "es":
+        return f"Hola. Me acordé de lo que comentaste sobre {clean} — ¿cómo te sientes con eso hoy?"
+    if language == "pt":
+        return f"Oi. Lembrei do que você comentou sobre {clean} — como você está com isso hoje?"
+    return f"Hey. I remembered what came up around {clean} — how has that been feeling lately?"
+
+
+async def _author_spoken_opening(
+    theme: str,
+    *,
+    persona: str,
+    language: str,
+    account_id: str,
+    session_id: str | None = None,
+) -> str:
+    """Author a warm, spoken-ready companion opening via LLM, with a natural fallback."""
+    from therapy.knowledge.reflection_writer import is_legacy_mechanical_opening
+
+    fallback = _natural_fallback_opening(theme, language)
+    if os.getenv("THERAPY_TEST_MODE") == "1":
+        return fallback
+    from therapy.dialogue.reply_framing import answer_body
+    from therapy.memory.summarizer import complete
+    from therapy.observability.model import InteractionOperation
+
+    lang_name = {"es": "Spanish", "pt": "Brazilian Portuguese", "en": "English"}.get(
+        language, "English"
+    )
+    persona_name = "Nico" if persona == "nico" else "Luna"
+    system = _VOICE_OPENING_PROMPT.format(persona_name=persona_name, lang_name=lang_name)
+    user = f"Topic or theme the user tapped to talk about: {theme}"
+    try:
+        raw = await asyncio.wait_for(
+            complete(
+                system,
+                user,
+                max_tokens=160,
+                operation=InteractionOperation.SUMMARY,
+                session_id=session_id,
+                account_id=account_id,
+            ),
+            timeout=10.0,
+        )
+        cleaned = " ".join(answer_body(raw).split()).strip()
+        if cleaned and len(cleaned) <= 400 and not is_legacy_mechanical_opening(cleaned):
+            return cleaned
+    except Exception:
+        pass
+    return fallback
+
+
+async def _synthesize_opening_pcm(
+    text: str,
+    *,
+    persona: str,
+    language: str,
+    account_id: str,
+    data_dir: Path,
+) -> tuple[bytes, int] | None:
+    """Synthesize spoken opening PCM via the account's resolved TTS provider."""
+    if os.getenv("THERAPY_TEST_MODE") == "1" or not text.strip():
+        return None
+    from therapy.extensions import TTSUsageReport, worker_policies
+    from therapy.inference_routing import report_tts_usage, resolve_tts
+    from therapy.speech.providers import elevenlabs_usage, provider_for_route
+
+    owner = canonical_account_id(account_id, data_dir)
+    try:
+        route = resolve_tts(owner)
+        provider = provider_for_route(route)
+    except Exception:
+        return None
+    voice = provider.voice_for(language, persona)
+    has_recorder = any(policy.record_tts_usage is not None for policy in worker_policies())
+    attempt_id = uuid.uuid4().hex
+
+    def _on_usage(characters: int, cost_units: float | None, request_id: str | None) -> None:
+        if not has_recorder or route is None:
+            return
+        try:
+            report_tts_usage(
+                TTSUsageReport(
+                    account_id=owner,
+                    attempt_id=attempt_id,
+                    provider=provider.name,
+                    model=route.model or "",
+                    credential_ref=route.credential_ref or "",
+                    route_id=route.route_id,
+                    route_stamp=route.route_stamp,
+                    characters=characters,
+                    provider_cost_units=cost_units,
+                    provider_request_id=request_id,
+                )
+            )
+        except Exception:
+            pass
+
+    def _run_sync() -> bytes:
+        with elevenlabs_usage(_on_usage if has_recorder else None):
+            return provider.synthesize(text, voice=voice, language=language, speed=1.0)
+
+    try:
+        pcm = await asyncio.wait_for(asyncio.to_thread(_run_sync), timeout=15.0)
+    except Exception:
+        return None
+    finally:
+        try:
+            await provider.aclose()
+        except Exception:
+            pass
+    if not pcm:
+        return None
+    return pcm, provider.sample_rate
+
+
+async def _create_voice_opening_session(
+    store: MemoryStore,
+    *,
+    persona: str,
+    language: str,
+    opening_text: str,
+    account_id: str,
+) -> tuple[str, dict[str, object]]:
+    """Create a session with a voice opening turn and archived spoken WAV audio."""
+    session_id = store.create_session(persona=persona)
+    turn_id = store.add_turn(session_id, "assistant", "voice", language, opening_text)
+    has_audio = False
+    audio_duration_ms: int | None = None
+    peaks: str | None = None
+    synthesized = await _synthesize_opening_pcm(
+        opening_text,
+        persona=persona,
+        language=language,
+        account_id=account_id,
+        data_dir=store.data_dir,
+    )
+    if synthesized is not None:
+        pcm, sample_rate = synthesized
+        has_audio = store.set_turn_audio(session_id, turn_id, pcm, sample_rate=sample_rate)
+        if has_audio:
+            audio_duration_ms, peaks = store.turn_audio_metadata(session_id, turn_id)
+    opening_turn: dict[str, object] = {
+        "id": turn_id,
+        "session_id": session_id,
+        "role": "assistant",
+        "modality": "voice",
+        "language": language,
+        "text": opening_text,
+        "has_audio": has_audio,
+    }
+    if audio_duration_ms is not None:
+        opening_turn["audio_duration_ms"] = audio_duration_ms
+    if peaks is not None:
+        opening_turn["peaks"] = peaks
+    return session_id, opening_turn
+
+
+class DiscussCheckInRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    persona: str | None = None
+    language: str | None = None
+
+
 @app.post("/api/insights/{insight_id}/discuss", dependencies=[Depends(_memory_account)])
-def discuss_insight(insight_id: str) -> dict[str, object]:
-    """'Not sure, let's talk about it': open a new conversation started by the companion."""
+async def discuss_insight(
+    insight_id: str, body: DiscussCheckInRequest | None = None
+) -> dict[str, object]:
+    """'Not sure, let's talk about it': open a new voice conversation started by the companion."""
+    from therapy.knowledge.reflection_writer import is_legacy_mechanical_opening
+
     service = _insights()
     service.ensure_reflection_payloads()
     rec = service.get(insight_id)
     if rec is None:
         raise HTTPException(status_code=404, detail="Insight not found")
-    opening_text = rec.get("opening_question")
-    if not isinstance(opening_text, str) or not opening_text.strip():
-        quotes = rec.get("quotes") or []
-        if quotes:
-            opening_text = f'You said "{quotes[0]}". When you look back at that, what do you notice?'
-        else:
-            opening_text = f"I noticed something around {rec['statement_snapshot']}. What stands out to you when you look at it?"
-    payload = rec.get("note_payload")
-    language = str(payload.get("language", "en")) if isinstance(payload, dict) else "en"
-    persona = str(payload.get("persona", "luna")) if isinstance(payload, dict) else "luna"
     store = _store()
-    session_id = store.create_session(persona=persona)
-    turn_id = store.add_turn(session_id, "assistant", "text", language, opening_text)
+    account = current_account.get()
+    account_id = account.account_id if account else DEFAULT_ACCOUNT_ID
+    payload = rec.get("note_payload")
+    payload_lang = str(payload.get("language", "")) if isinstance(payload, dict) else ""
+    payload_persona = str(payload.get("persona", "")) if isinstance(payload, dict) else ""
+    req_lang = body.language if body and body.language in {"en", "es", "pt"} else None
+    language = req_lang or (payload_lang if payload_lang in {"en", "es", "pt"} else None) or store.usual_user_language() or "en"
+    req_persona = body.persona if body and body.persona in {"luna", "nico"} else None
+    persona = req_persona or (payload_persona if payload_persona in {"luna", "nico"} else None) or "luna"
+
+    raw_opening = rec.get("opening_question")
+    if isinstance(raw_opening, str) and raw_opening.strip() and not is_legacy_mechanical_opening(raw_opening):
+        opening_text = raw_opening.strip()
+    else:
+        rationale = str(payload.get("rationale", "")).strip() if isinstance(payload, dict) else ""
+        theme = rationale or str(rec["statement_snapshot"]).strip()
+        opening_text = await _author_spoken_opening(
+            theme, persona=persona, language=language, account_id=account_id
+        )
+
+    session_id, opening_turn = await _create_voice_opening_session(
+        store,
+        persona=persona,
+        language=language,
+        opening_text=opening_text,
+        account_id=account_id,
+    )
     updated = service.record_discussion_started(insight_id, session_id)
     return {
         "session_id": session_id,
-        "opening_turn": {
-            "id": turn_id,
-            "session_id": session_id,
-            "role": "assistant",
-            "modality": "text",
-            "language": language,
-            "text": opening_text,
-        },
+        "opening_turn": opening_turn,
         "insight": updated,
     }
 
@@ -4990,10 +5211,11 @@ _REFLECTION_HISTORY_STATES: frozenset[str] = frozenset(
 def proactivity_jobs() -> dict[str, object]:
     """Return the observable persistent outreach ledger, offered reflections, and next window."""
     service = proactivity_service()
+    store = _store()
     insights = _insights()
     insights.ensure_reflection_payloads()
     reflections = [
-        _client_reflection(record)
+        _client_reflection(record, store=store)
         for record in insights.list()
         if record.get("state") in _REFLECTION_HISTORY_STATES and record.get("delivered_at")
     ]
@@ -5013,21 +5235,6 @@ def suppress_proactivity_job(job_id: str) -> dict[str, object]:
     return {"job": job}
 
 
-class DiscussCheckInRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    persona: str | None = None
-    language: str | None = None
-
-
-def _check_in_opening(topic: str, language: str) -> str:
-    if language == "es":
-        return f"Sobre el seguimiento de {topic}: ¿cómo vas con eso?"
-    if language == "pt":
-        return f"Sobre o acompanhamento de {topic}: como você está com isso?"
-    return f"Checking back in on {topic} — how is that sitting with you?"
-
-
 @app.post("/api/proactivity/jobs/{job_id}/opened")
 def mark_proactivity_job_opened(job_id: str) -> dict[str, object]:
     """Record that a delivered outreach contact was opened."""
@@ -5038,10 +5245,10 @@ def mark_proactivity_job_opened(job_id: str) -> dict[str, object]:
 
 
 @app.post("/api/proactivity/jobs/{job_id}/discuss")
-def discuss_proactivity_job(
+async def discuss_proactivity_job(
     job_id: str, body: DiscussCheckInRequest | None = None
 ) -> dict[str, object]:
-    """Open a new conversation grounded in a delivered check-in's topic/phrase."""
+    """Open a new voice conversation grounded in a delivered check-in's topic/phrase."""
     service = proactivity_service()
     job = service.get_job(job_id)
     if job is None or job["reach"] not in {"opened", "sent", "seen"}:
@@ -5050,24 +5257,26 @@ def discuss_proactivity_job(
     if not topic:
         raise HTTPException(status_code=400, detail="Check-in has no topic to discuss")
     store = _store()
+    account = current_account.get()
+    account_id = account.account_id if account else DEFAULT_ACCOUNT_ID
     req_persona = body.persona if body and body.persona in {"luna", "nico"} else None
     persona = req_persona or "luna"
     req_lang = body.language if body and body.language in {"en", "es", "pt"} else None
     language = req_lang or store.usual_user_language() or "en"
-    opening_text = _check_in_opening(topic, language)
-    session_id = store.create_session(persona=persona)
-    turn_id = store.add_turn(session_id, "assistant", "text", language, opening_text)
+    opening_text = await _author_spoken_opening(
+        topic, persona=persona, language=language, account_id=account_id
+    )
+    session_id, opening_turn = await _create_voice_opening_session(
+        store,
+        persona=persona,
+        language=language,
+        opening_text=opening_text,
+        account_id=account_id,
+    )
     service.mark_opened(job_id)
     return {
         "session_id": session_id,
-        "opening_turn": {
-            "id": turn_id,
-            "session_id": session_id,
-            "role": "assistant",
-            "modality": "text",
-            "language": language,
-            "text": opening_text,
-        },
+        "opening_turn": opening_turn,
     }
 
 
