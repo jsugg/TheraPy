@@ -350,12 +350,18 @@ class _ServingHandles:
     drain: "_DeploymentDrain | None" = None
     capture_runtime: "CaptureRuntime | None" = None
     archive_quality: "ArchiveQualityService | None" = None
+    retiring_archive: "ArchiveQualityService | None" = None
     scheduler: "ProactivityScheduler | None" = None
     scheduler_task: asyncio.Task[None] | None = None
     catch_up_task: asyncio.Task[list[str]] | None = None
     erase_recovery_task: asyncio.Task[None] | None = None
     detach_streaming_stt: "StreamingSttWatcher | None" = None
     detach_live_scribe: "LiveScribeWatcher | None" = None
+
+    def archive_closing(self) -> bool:
+        if self.retiring_archive is not None and self.retiring_archive.is_stopped:
+            self.retiring_archive = None
+        return self.retiring_archive is not None
 
 
 _serving_handles: _ServingHandles | None = None
@@ -7285,7 +7291,7 @@ def quiescence_snapshot() -> QuiescenceSnapshot:
         active_peers=counts["active_peers"],
         active_workers=active_workers,
         pending_recoveries=counts["pending_recoveries"],
-        pending_closings=counts["pending_closings"],
+        pending_closings=counts["pending_closings"] + int(handles is not None and handles.archive_closing()),
         pending_finalizers=1 if finalization_pending() else 0,
         open_stream_turns=voice_stream_hub.active_count,
         active_stt_watchers=stt_watchers,
@@ -7333,6 +7339,9 @@ async def prepare_drain_boot(*, join_timeout_s: float = 5.0) -> bool:
     handles = _serving_handles
     stopped_ok = True
     if handles is not None:
+        # A timed-out observer may still commit its last measurement. Keep the replacement running.
+        if handles.archive_closing():
+            return False
         if handles.scheduler is not None:
             ok = await handles.scheduler.stop_and_join(
                 handles.scheduler_task, timeout=join_timeout_s
@@ -7361,7 +7370,9 @@ async def prepare_drain_boot(*, join_timeout_s: float = 5.0) -> bool:
             ok = await asyncio.to_thread(
                 handles.archive_quality.stop_and_join, timeout=join_timeout_s
             )
-            stopped_ok = stopped_ok and ok
+            if not ok:
+                handles.retiring_archive = handles.archive_quality
+                stopped_ok = False
             handles.archive_quality = None
         if handles.capture_runtime is not None:
             await handles.capture_runtime.stop_maintenance(timeout=join_timeout_s)

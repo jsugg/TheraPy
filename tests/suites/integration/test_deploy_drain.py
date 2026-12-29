@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock, Mock
@@ -204,6 +204,10 @@ def test_drain_keeps_an_open_voice_stream_and_refuses_a_new_turn(
         assert not running.delete(CONTROL).json()["draining"]
         ws.send_json(dict(begin, turn_id="retry", slot=2))
         assert ws.receive_json()["acked_samples"] == 0
+    portal = cast(TestClient, running).portal
+    assert portal
+    for turn_id in ("active", "retry"):
+        portal.call(server.voice_stream_hub.discard, "a" * 32, turn_id)
 
 
 def test_main_closes_both_provider_pools(
@@ -373,14 +377,13 @@ def test_drain_preserves_account_and_destructive_responses(
 
 
 def test_timed_out_archive_scan_is_replaced_on_abort(
-    running: HttpTestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    running: HttpTestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, wait_until: Callable[..., None]
 ) -> None:
-    from therapy.database import database_path
-    from therapy.observability.audio_quality import (
-        Archive,
-        ArchiveQualityService,
-        observe_archived_audio,
-    )
+    import sqlite3
+    from contextlib import closing
+
+    from therapy.memory import MemoryStore
+    from therapy.observability import audio_quality
 
     authorize(running)
     handles = server._serving_handles  # pyright: ignore[reportPrivateUsage]
@@ -394,23 +397,43 @@ def test_timed_out_archive_scan_is_replaced_on_abort(
         close()
         retired.set()
 
-    def scan(observer: ArchiveQualityService, _archive: Archive) -> None:
-        if observer is original:
-            blocked.set()
-            release.wait(10)
-        else:
-            replacement.set()
+    def hold_before_commit(*_args: object) -> None:
+        blocked.set()
+        release.wait(15)
+
+    def replacement_scan(*_args: object) -> None:
+        replacement.set()
+
+    store = MemoryStore(tmp_path)
+
+    def state() -> str:
+        with closing(sqlite3.connect(store.db_path)) as db:
+            return db.execute("SELECT state FROM archived_audio_quality WHERE turn_id=?", (turn,)).fetchone()[0]
 
     monkeypatch.setattr(original, "close_descriptors", closed)
-    monkeypatch.setattr(ArchiveQualityService, "_scan", scan)
+    monkeypatch.setattr(audio_quality, "_publish_measurement", hold_before_commit)
     monkeypatch.setattr(server, "_DRAIN_JOIN_S", 0.1)
-    observe_archived_audio((database_path(tmp_path), tmp_path), wake_root=tmp_path)
+    turn = store.add_turn(store.create_session(), "user", "voice", "en", "held", audio=b"\x90\x01" * 800)
     try:
         assert blocked.wait(3)
+        # Only the retired observer may finish this row.
+        monkeypatch.setattr(audio_quality.ArchiveQualityService, "_scan", replacement_scan)
         assert running.post(CONTROL).status_code == 409
         assert not running.get(CONTROL).json()["draining"]
+        assert replacement.wait(3)
+        assert handles.archive_quality is not original
+        retry = running.post(CONTROL)
+        assert state() == "pending"
+        assert retry.status_code == 409, retry.text
+        status = running.get(CONTROL).json()
+        assert status["pending_closings"] == 1
+        assert not status["is_quiescent"]
     finally:
         release.set()
-    assert replacement.wait(3)
-    assert handles.archive_quality is not original
     assert retired.wait(3)
+    wait_until(lambda: original.is_stopped)
+    assert state() == "analyzed"
+    status = running.post(CONTROL).json()
+    assert status["draining"]
+    assert status["pending_closings"] == 0
+    assert status["is_quiescent"], str(status)
