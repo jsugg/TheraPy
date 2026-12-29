@@ -13370,6 +13370,9 @@ class _ReplyStreamHandle:
     safety_action: bool = False
     reserved_ready: bool = False
     gated: bool = False
+    #: Prefix whose TTS frame was actually pushed downstream (ungated streams).
+    #: On barge-in/cut, finalization never persists an appended segment whose TTS frame was suppressed.
+    voiced_text: str | None = None
 
     @property
     def called_off(self) -> bool:
@@ -13539,6 +13542,7 @@ class _CoalesceRunwayDueFrame(ControlFrame):
 
     reply_sequence: int
     execution_id: str | None
+    timer_token: int
 
 
 class BotTextRelay(FrameProcessor):
@@ -13690,6 +13694,7 @@ class BotTextRelay(FrameProcessor):
         self._coalesce_flush_at: float | None = None
         self._coalesce_runway_due: bool = False
         self._coalesce_timer: asyncio.Task[None] | None = None
+        self._coalesce_timer_token: int = 0
         #: Set when that opening sentence was in a language I cannot speak.
         #: Nothing more goes out; the end of the reply says so instead.
         self._withheld = False
@@ -14034,6 +14039,7 @@ class BotTextRelay(FrameProcessor):
         _count_data_channel("transcript", "sent")
 
     def _cancel_coalesce_timer(self) -> None:
+        self._coalesce_timer_token += 1
         timer, self._coalesce_timer = self._coalesce_timer, None
         if timer is not None and not timer.done():
             timer.cancel()
@@ -14048,6 +14054,8 @@ class BotTextRelay(FrameProcessor):
         """Schedule (or tighten) a proactive runway flush before queued TTS audio runs dry."""
         if self._tearing_down or self._dropping:
             return
+        self._coalesce_timer_token += 1
+        token = self._coalesce_timer_token
         timer, self._coalesce_timer = self._coalesce_timer, None
         if timer is not None and not timer.done():
             timer.cancel()
@@ -14057,7 +14065,7 @@ class BotTextRelay(FrameProcessor):
         stream = self._stream
         self._coalesce_runway_due = delay <= 0.0
         self._coalesce_timer = asyncio.create_task(
-            self._run_coalesce_timer(delay, seq, stream, direction),
+            self._run_coalesce_timer(delay, seq, stream, token, direction),
             name="therapy-tts-coalesce-runway",
         )
 
@@ -14075,6 +14083,7 @@ class BotTextRelay(FrameProcessor):
         delay: float,
         expected_seq: int,
         expected_stream: _ReplyStreamHandle | None,
+        timer_token: int,
         direction: FrameDirection,
     ) -> None:
         try:
@@ -14085,6 +14094,7 @@ class BotTextRelay(FrameProcessor):
         if (
             self._tearing_down
             or self._dropping
+            or self._coalesce_timer_token != timer_token
             or self._reply_sequence != expected_seq
             or self._stream is not expected_stream
         ):
@@ -14103,6 +14113,7 @@ class BotTextRelay(FrameProcessor):
                     execution_id=(
                         None if expected_stream is None else expected_stream.execution_id
                     ),
+                    timer_token=timer_token,
                 ),
                 direction,
             )
@@ -14318,6 +14329,8 @@ class BotTextRelay(FrameProcessor):
         if prepared is not None:
             segment.metadata[_PRE_SYNTHESIZED_PCM] = prepared
         await self.push_frame(segment, direction)
+        if stream is not None and not gated:
+            stream.voiced_text = opening
         if gated:
             assert stream is not None
             if stream is not self._pending_gated_stream or stream.closed or stream.barge_in_pending:
@@ -14387,9 +14400,24 @@ class BotTextRelay(FrameProcessor):
         self._on_stream_progress()
 
     @staticmethod
+    def _trailing_sentence_end(pending: str, spoken: int) -> int:
+        """When runway is due, recognize a clean sentence ending at end-of-buffer
+        without waiting for a following token, while preserving abbreviation/number guards."""
+        stripped_right = pending[spoken:].rstrip()
+        if not stripped_right:
+            return spoken
+        core = stripped_right.rstrip("\"'”’»)]}")
+        if not core or core[-1] not in SENTENCE_ENDING_PUNCTUATION:
+            return spoken
+        if core.endswith(".") and _period_runs_on(core, " A"):
+            return spoken
+        return spoken + len(stripped_right)
+
+    @staticmethod
     def _whitespace_cut(pending: str, spoken: int, limit: int) -> int:
         """Return the last whitespace boundary within `limit` chars past `spoken`
-        (or hard-cut at `limit` if no whitespace exists), never splitting mid-word."""
+        (or hard-cut at `limit` only if an unspaced token exceeds `limit`), never
+        splitting an incomplete trailing word."""
         rest = pending[spoken:]
         leading_ws = len(rest) - len(rest.lstrip())
         start = spoken + leading_ws
@@ -14399,7 +14427,9 @@ class BotTextRelay(FrameProcessor):
         for idx in range(len(window) - 1, -1, -1):
             if window[idx].isspace() and window[:idx].strip():
                 return start + idx
-        return min(len(pending), start + limit)
+        if len(pending) - start >= limit:
+            return start + limit
+        return spoken
 
     @staticmethod
     def _coalesced_tail_cut(
@@ -14414,6 +14444,12 @@ class BotTextRelay(FrameProcessor):
             return spoken
 
         if runway_due:
+            trailing_end = BotTextRelay._trailing_sentence_end(pending, spoken)
+            if (
+                trailing_end > spoken
+                and len(pending[spoken:trailing_end].strip()) <= MAX_CHUNK_CHARS
+            ):
+                return trailing_end
             best_cut = spoken
             first_cut = 0
             cursor = spoken
@@ -14434,12 +14470,16 @@ class BotTextRelay(FrameProcessor):
                 cursor = next_cursor
             if best_cut > spoken:
                 return best_cut
-            # Runway is due and no sentence boundary arrived yet: only whitespace-cut
-            # if the unpunctuated buffer itself is very long (>= MAX_CHUNK_CHARS) so
-            # ordinary in-progress sentences are never split right before their last word.
-            if tail_len >= MAX_CHUNK_CHARS:
+            if (
+                trailing_end > spoken
+                and len(pending[spoken:trailing_end].strip()) <= HARD_CAP_CHARS
+            ):
+                return trailing_end
+            # Runway exhaustion is imminent and no sentence boundary exists yet: flush
+            # complete whitespace-delimited words (>= MIN_TAIL_CHARS) so playback never starves.
+            if tail_len >= MIN_TAIL_CHARS:
                 cut = BotTextRelay._whitespace_cut(pending, spoken, MAX_CHUNK_CHARS)
-                if cut > spoken and len(pending[cut:].strip()) >= MIN_TAIL_CHARS:
+                if cut > spoken:
                     return cut
             return spoken
 
@@ -14531,6 +14571,8 @@ class BotTextRelay(FrameProcessor):
             segment.metadata[_STREAMED_SEGMENT] = True
         await self.push_frame(segment, direction)
         if stream is not None:
+            if not stream.gated:
+                stream.voiced_text = pending[: self._spoken_chars]
             self._on_stream_progress()
         if coalesce and not flush:
             self._arm_coalesce_fallback(unsaid, direction)
@@ -14659,7 +14701,12 @@ class BotTextRelay(FrameProcessor):
         stream.finalized = True
         publisher = self._reply_streams
         assert publisher is not None
-        text = stream.stream.committed_text if final_text is None else final_text
+        if final_text is not None:
+            text = final_text
+        elif not stream.gated and stream.voiced_text is not None:
+            text = stream.voiced_text
+        else:
+            text = stream.stream.committed_text
         stream.committed = publisher.finalize(
             stream.stream,
             final_text=text,
@@ -14986,9 +15033,13 @@ class BotTextRelay(FrameProcessor):
             assert end is not None
             tail_suppressed = False
             pre_tail_text = (
-                stream.stream.committed_text
-                if stream.stream is not None
-                else stream.opening.strip()
+                stream.voiced_text
+                if not stream.gated and stream.voiced_text is not None
+                else (
+                    stream.stream.committed_text
+                    if stream.stream is not None
+                    else stream.opening.strip()
+                )
             )
             if tail and reason is None and not self._tearing_down:
                 if stream.cut_reason is not None or stream.barge_in_pending:
@@ -15038,6 +15089,10 @@ class BotTextRelay(FrameProcessor):
                         segment = LLMTextFrame(text=tail)
                         segment.metadata[_STREAMED_SEGMENT] = True
                         await self.push_frame(segment, direction)
+                        if not stream.gated:
+                            stream.voiced_text = (
+                                stream.voiced_text if stream.voiced_text is not None else stream.opening
+                            ) + tail
                     elif not self._tearing_down:
                         tail_suppressed = True
             if self._tearing_down:
@@ -15051,6 +15106,12 @@ class BotTextRelay(FrameProcessor):
                     finalize_reason = (
                         "barge_in" if stream.barge_in_pending else (stream.cut_reason or "error")
                     )
+            elif (
+                not stream.gated
+                and stream.voiced_text is not None
+                and (stream.barge_in_pending or stream.cut_reason is not None)
+            ):
+                final_text = stream.voiced_text
             if stream.finalizing is None:
                 if stream.reserving is not None:
                     with suppress(Exception):
@@ -15303,6 +15364,7 @@ class BotTextRelay(FrameProcessor):
             if (
                 not self._tearing_down
                 and not self._dropping
+                and frame.timer_token == self._coalesce_timer_token
                 and self._reply_sequence == frame.reply_sequence
                 and (
                     (
