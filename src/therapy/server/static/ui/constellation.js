@@ -52,7 +52,7 @@
   }
 
   function clusterPosition(index, count) {
-    if (count < 10) {
+    if (count < 7) {
       const angle = -Math.PI / 2 + (2 * Math.PI * index) / count;
       return [CENTER_X + Math.cos(angle) * 230, CENTER_Y + Math.sin(angle) * 105];
     }

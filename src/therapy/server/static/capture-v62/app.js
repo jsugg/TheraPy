@@ -9703,6 +9703,12 @@ document.addEventListener("therapy:crisis-country", () => {
   window.CrisisResources?.announce?.(channel);
 });
 $("model-close").addEventListener("click", () => setWorkspaceVisible(false));
+// Escape leaves the screen as its close button does, once nothing opened over it is left to take the key.
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || event.defaultPrevented || workspace.hidden) return;
+  if (document.querySelector(".sheet.show, dialog[open]")) return;
+  $("model-close").click();
+});
 
 async function api(path, options = {}) {
   const send = path === "/api/turn" ? fetchWithCrisisCountry : fetch;
@@ -9789,6 +9795,7 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       description: I18n.t("conversationStyleDesc"),
       group: conversation,
     },
+    ...setting("memory-search", conversation),
     ...(peerConnectionId || resumableSessionId ? [{
       id: "end",
       label: I18n.t("endConversation"),
@@ -9858,8 +9865,6 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       value: I18n.t(window.TherapyAccountGate.deviceUnlock() ? "soundOn" : "soundOff"),
       group: account,
     }] : []),
-    // What the companion may look through sits with what it may keep.
-    ...setting("memory-search", account),
     { id: "your-data", label: I18n.t("yourData"), description: I18n.t("yourDataDesc"), group: account },
     ...(window.TherapyAccountGate?.owner === true && window.OwnerAccounts ? [{
       id: "owner-accounts",
@@ -10078,8 +10083,10 @@ async function openCompanionAnimalSheet() {
   const { choice, outcome } = await openMoreSubSheet({
     title: I18n.t("companionAnimal"),
     options: [
-      { id: "cats", label: I18n.t("companionCats"), selected: animal === "cats" },
-      { id: "dogs", label: I18n.t("companionDogs"), selected: animal === "dogs" },
+      { id: "cats", label: I18n.t("companionCats"), selected: animal === "cats",
+        avatar: window.Companion.animalPortrait("cats") },
+      { id: "dogs", label: I18n.t("companionDogs"), selected: animal === "dogs",
+        avatar: window.Companion.animalPortrait("dogs") },
     ],
     cancelLabel: I18n.t("cancel"),
   });

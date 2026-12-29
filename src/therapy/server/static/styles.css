@@ -3663,7 +3663,13 @@ html.focus-active {
 .owner-meta { color: var(--text-mid); font-size: var(--t-meta); overflow-wrap: anywhere; }
 .owner-row[data-status="accountDisabled"] .owner-status,
 .owner-row[data-status="accountErasing"] .owner-status { color: var(--warn); }
-.owner-action { flex: none; max-width: 100%; background: var(--ink-100); color: var(--text-hi); }
+.owner-action {
+  flex: none;
+  max-width: 100%;
+  border-color: color-mix(in srgb, var(--text-low) 70%, var(--ink-100));
+  background: var(--ink-100);
+  color: var(--text-hi);
+}
 .owner-action[data-armed] { border-color: var(--danger); color: var(--danger); }
 /* On a phone the action always sits under its row's words, so it does not move with an address's length. */
 @media (max-width: 30rem) {

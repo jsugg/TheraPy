@@ -142,6 +142,9 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     setSeasonalPortraits,
     companionAnimal,
     setCompanionAnimal,
+    // The current companion as a cat or as a dog, for the sheet that chooses between the two.
+    animalPortrait: (animal) => avatarUrl(state.avatarId,
+      `portrait-sm${animal === "dogs" && PACKS_WITH_DOGS.includes(state.avatarId) ? "-dog" : ""}.webp`),
     setBirthdayWeek(week) {
       birthdayWeek = week;
       refreshSeasonalPortraits();

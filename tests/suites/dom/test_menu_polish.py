@@ -147,11 +147,10 @@ def test_the_menu_groups_each_setting_where_someone_would_look_for_it(
     rows = [[row for row in ids if row != "seasonal-portraits"] for _, ids in groups]
     assert rows == [
         ["crisis", "reflections", "notifications", "memory"],
-        ["language", "style"],
+        ["language", "style", "memory-search"],
         ["interface", "appearance", "reading-comfort", "companion-animal"],
         ["voice-mode", "voice", "voice-speed", "sound", "haptic"],
-        # What the companion may look through sits with what it may keep.
-        ["profile", "device-unlock", "memory-search", "your-data", "owner-accounts"],
+        ["profile", "device-unlock", "your-data", "owner-accounts"],
         ["debug"],
         # Leaving is the last thing in the menu, in a block of its own.
         ["sign-out"],
@@ -406,7 +405,7 @@ def test_the_notifications_row_opens_a_screen_that_is_only_notifications(app: Ap
     ("locale", "words"),
     [
         ("en", ["Reflections", "Reflections to answer, digests and past check-ins.", "Notifications and schedule",
-                "Check-ins wait until you open the app."]),
+                "Messages wait until you open the app."]),
         ("es", ["Reflexiones", "Reflexiones por responder, resúmenes y mensajes anteriores.", "Notificaciones y horarios",
                 "Los mensajes esperan a que abras la app."]),
         ("pt", ["Reflexões", "Reflexões para responder, resumos e mensagens anteriores.", "Notificações e horários",
@@ -1695,9 +1694,14 @@ def test_a_switch_that_is_off_is_an_empty_outline_not_a_dark_slab(app: AppHarnes
     assert on["fill"] == 255 and on["edge"] >= 3, f"an on track is not filled: {on}"
 
 
+@pytest.mark.parametrize("push", ["default", "denied"])
 @pytest.mark.parametrize("locale", ["en", "es", "pt"])
-def test_the_desktop_menu_shows_every_row_at_once_in_each_language(app: AppHarness, locale: str) -> None:
-    """Spanish alone scrolled at 1440x900: its longer lines pushed the last rows under Close."""
+def test_the_desktop_menu_shows_every_row_at_once_in_each_language(app: AppHarness, locale: str, push: str) -> None:
+    """Spanish alone scrolled at 1440x900: its longer lines pushed the last rows under Close. With
+    push blocked the Notifications cell is at its tallest, and Sign out went under the fold again."""
+    app.page.add_init_script(
+        f"Object.defineProperty(Notification, 'permission', {{ configurable: true, get: () => '{push}' }});"
+    )
     _signed_in_owner(app)
     page = app.page
     page.set_viewport_size({"width": 1440, "height": 900})
@@ -2275,6 +2279,9 @@ def test_limits_names_the_list_of_chats_as_the_app_does(app: AppHarness, locale:
     """ "Past chats stay in History": no screen in the app is called History."""
     said = app.page.evaluate("locale => { I18n.setLocale(locale); return I18n.t('limitsDesc'); }", locale)
     assert word in said and not any(old in said for old in ("History", "Historial", "Histórico")), said
+    # Nor does any other line send a person to a History that is not there.
+    source = app.page.evaluate("() => fetch('/capture-v62/i18n.js').then((response) => response.text())")
+    assert not any(old in source for old in ("in History", "el Historial", "no Histórico"))
 
 
 def test_the_two_stored_rows_end_in_arrows_of_one_size(app: AppHarness) -> None:
@@ -2330,3 +2337,100 @@ def test_check_again_has_the_edge_the_other_push_buttons_have(app: AppHarness) -
         "() => ['push-recheck', 'push-test'].map((id) => getComputedStyle(document.getElementById(id)).borderTopColor)"
     )
     assert edges[0] == edges[1], edges
+
+
+def test_escape_leaves_the_memory_screen_as_its_close_button_does(app: AppHarness) -> None:
+    """Every sheet and dialog closed on Escape; the screen behind Memories, Reflections and Your data did not."""
+    stub_check_ins(app)
+    page = app.page
+    page.set_viewport_size({"width": 1280, "height": 800})
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='memory']").click()
+    workspace = page.locator("#model-workspace")
+    expect(workspace).to_be_visible()
+
+    # A sheet opened over the screen takes Escape for itself.
+    page.evaluate("() => { void Sheet.open({ title: 'Over', cancelLabel: 'Cancel', options: [{ id: 'a', label: 'A' }] }); }")
+    expect(page.locator(SHEET)).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.locator(SHEET)).to_have_count(0)
+    expect(workspace).to_be_visible()
+
+    page.keyboard.press("Escape")
+    expect(workspace).to_be_hidden()
+    expect(page.locator(SHEET)).to_have_count(0)
+
+
+def test_cats_or_dogs_is_chosen_looking_at_the_two_faces(app: AppHarness) -> None:
+    """ "Cats" and "Dogs" were two words: nothing showed what the companion would look like as either."""
+    page = app.page
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='companion-animal']").click()
+    cats = page.locator(f"{SHEET} button[data-id='cats'] img")
+    dogs = page.locator(f"{SHEET} button[data-id='dogs'] img")
+    expect(cats).to_be_visible()
+    expect(dogs).to_be_visible()
+
+    assert cats.get_attribute("src").endswith("/portrait-sm.webp"), cats.get_attribute("src")
+    assert dogs.get_attribute("src").endswith("/portrait-sm-dog.webp"), dogs.get_attribute("src")
+    page.wait_for_function(
+        "() => [...document.querySelectorAll('.sheet.show .opt img')].every((img) => img.complete && img.naturalWidth > 0)"
+    )
+    sizes = page.evaluate(
+        "() => [...document.querySelectorAll('.sheet.show .opt img')].map((img) => [img.offsetWidth, img.offsetHeight])"
+    )
+    assert sizes == [[44, 44], [44, 44]], sizes
+    expect(page.locator(f"{SHEET} button[data-id='cats'] .ot")).to_have_text("Cats")
+
+
+_STAR_CLASHES = """() => {
+  const stars = [...document.querySelectorAll('#model-graph .graph-cluster')].map((star) => ({
+    type: star.dataset.type,
+    disc: star.querySelector('circle:not(.graph-hit)').getBoundingClientRect(),
+    label: star.querySelector('.graph-label').getBoundingClientRect(),
+  }));
+  const hit = (a, b) => a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1;
+  const clashes = [];
+  for (const a of stars) for (const b of stars) {
+    if (a === b) continue;
+    if (hit(a.label, b.disc)) clashes.push(`${a.type} label on ${b.type} star`);
+    if (a.type < b.type && hit(a.label, b.label)) clashes.push(`${a.type} label on ${b.type} label`);
+  }
+  return [stars.length, clashes];
+}"""
+
+
+@pytest.mark.parametrize("kinds", [5, 6, 7, 8, 9])
+@pytest.mark.parametrize("locale", ["pt", "es", "en"])
+def test_on_a_phone_no_star_wears_its_name_across_another(app: AppHarness, locale: str, kinds: int) -> None:
+    """With seven to nine types on the round orbit, the names along its sides ran into the next
+    star: "ponto forte" on "valor", "padrão" on the star under it."""
+    types = ["strength", "value", "identity_fact", "person", "pattern", "topic", "goal", "boundary", "strategy"][:kinds]
+    _speak(app, locale, 390)
+    stub_check_ins(app)
+    app.api["/api/graph"] = {
+        **app.api["/api/graph"],
+        "nodes": [{"id": index, "type": kind, "statement": f"Memory {index}", "status": "observation",
+                   "confidence": 0.8, "last_seen": "2026-12-20T10:00:00+00:00", "evidence": []}
+                  for index, kind in enumerate(types)],
+    }
+    page = app.page
+    page.evaluate("() => { setWorkspaceVisible(true); MemorySurface.select('memories'); }")
+    page.wait_for_function("count => document.querySelectorAll('#model-graph .graph-cluster').length === count", arg=kinds)
+
+    count, clashes = page.evaluate(_STAR_CLASHES)
+    assert count == kinds and clashes == [], clashes
+
+
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_revoke_and_disable_have_an_edge_that_can_be_seen(app: AppHarness, theme: str) -> None:
+    """Their words were clear and their outline was not: in the dark they read as loose text."""
+    _signed_in_owner(app)
+    page = app.page
+    page.evaluate("theme => { document.documentElement.dataset.theme = theme; }", theme)
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='owner-accounts']").click()
+    expect(page.locator("[data-account-id='acct_friend']")).to_be_visible()
+
+    edges = page.evaluate(_EDGE_CONTRAST, ".owner-action")
+    assert edges and min(edges) >= 3, f"account actions are outlined at {edges}"

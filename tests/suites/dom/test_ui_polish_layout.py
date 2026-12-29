@@ -1798,7 +1798,8 @@ def test_the_lock_offer_promises_only_what_it_offers(
 
 @pytest.mark.parametrize(
     ("locale", "reply", "app_name"),
-    [("en", "English", "English"), ("es", "Inglés", "Español")],
+    # The reply-language sheet names each language in itself, so its row does too.
+    [("en", "English", "English"), ("es", "English", "Español")],
 )
 def test_more_names_languages_as_its_sheets_do(
     app: AppHarness, locale: str, reply: str, app_name: str
