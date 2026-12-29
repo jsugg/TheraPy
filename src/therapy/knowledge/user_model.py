@@ -5927,7 +5927,7 @@ class UserModel:
                             pass
                         try:
                             for dig_row in connection.execute(
-                                "SELECT id, insight_ids_json FROM digests WHERE insight_ids_json IS NOT NULL"
+                                "SELECT id, job_id, insight_ids_json FROM digests WHERE insight_ids_json IS NOT NULL"
                             ).fetchall():
                                 dig_ids = cast(object, json.loads(str(dig_row["insight_ids_json"] or "[]")))
                                 if isinstance(dig_ids, list) and any(
@@ -5936,6 +5936,11 @@ class UserModel:
                                     connection.execute(
                                         "DELETE FROM digests WHERE id = ?", (dig_row["id"],)
                                     )
+                                    if dig_row["job_id"] is not None:
+                                        connection.execute(
+                                            "DELETE FROM in_app_messages WHERE job_id = ? AND channel = 'digest'",
+                                            (dig_row["job_id"],),
+                                        )
                         except sqlite3.OperationalError:
                             pass
                 connection.execute(
