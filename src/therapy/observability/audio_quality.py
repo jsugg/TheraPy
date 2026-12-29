@@ -176,12 +176,18 @@ class ArchiveQualityService:
                     with suppress(FileNotFoundError, OSError):
                         if os.path.samestat(os.fstat(self._reader), self.wake_path.lstat()):
                             self.wake_path.unlink()
-            if stopped:
+            if self._finished.is_set():
                 self.close_descriptors()
         return stopped
 
     def close(self) -> None:
         self.stop_and_join()
+
+    def _finish(self) -> None:
+        with _IO:
+            self._finished.set()
+            if _SERVICES.get(self.root) is not self:
+                self.close_descriptors()
 
     def _start_worker(self) -> None:
         while not self._stopping.is_set():
@@ -196,7 +202,7 @@ class ArchiveQualityService:
                 self._stopping.wait(0.25)
             else:
                 return
-        self._finished.set()
+        self._finish()
 
     def _run(self) -> None:
         try:
@@ -205,7 +211,7 @@ class ArchiveQualityService:
                 if not self._stopping.is_set():
                     os.read(self._reader, 65536)
         finally:
-            self._finished.set()
+            self._finish()
 
     def _drain_wake(self) -> None:
         roots = [self.root]

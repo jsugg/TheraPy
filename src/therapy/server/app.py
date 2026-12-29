@@ -2349,16 +2349,6 @@ class _InFlightHttpMiddleware:
             response = await drain.control(Request(scope)) if drain else JSONResponse({}, status_code=403)
             await response(scope, receive, send)
             return
-        if (
-            drain is not None and SUPERVISION.draining
-            and scope["method"] not in {"GET", "HEAD", "OPTIONS"}
-            and not path.startswith(("/api/auth/", "/_shell/"))
-            and path not in {"/api/session/bootstrap", "/health", "/ready"}
-        ):
-            await JSONResponse(
-                {"detail": {"reason": "warming"}}, status_code=503, headers={"Retry-After": "5"}
-            )(scope, receive, send)
-            return
         SUPERVISION.enter_http()
         try:
             await self.app(scope, receive, send)
@@ -2366,6 +2356,36 @@ class _InFlightHttpMiddleware:
             SUPERVISION.leave_http()
 
 
+class _DrainAdmissionMiddleware:
+    """Fence new work after account checks, keeping disconnect and destructive guards reachable."""
+
+    def __init__(self, app: "ASGIApp") -> None:
+        self.app = app
+
+    async def __call__(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
+        if (
+            scope["type"] == "http" and SUPERVISION.draining
+            and _serving_handles is not None and _serving_handles.drain is not None
+            and scope["method"] not in {"GET", "HEAD", "OPTIONS"}
+        ):
+            path = scope["path"]
+            if (
+                not path.startswith(("/api/auth/", "/_shell/"))
+                and path not in {"/api/session/bootstrap", "/health", "/ready"}
+                and (scope["method"], path) not in {
+                    ("POST", "/api/voice/disconnect"),
+                    ("POST", "/api/data/restore"),
+                    ("DELETE", "/api/data"),
+                }
+            ):
+                await JSONResponse(
+                    {"detail": {"reason": "warming"}}, status_code=503, headers={"Retry-After": "5"}
+                )(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_DrainAdmissionMiddleware)
 app.add_middleware(AccountMiddleware)
 app.add_middleware(limits.ExpensiveRouteGuard, limits=lambda: _expensive_limits)
 app.add_middleware(_ApiBodyBoundMiddleware)
@@ -6263,7 +6283,7 @@ async def delete_account(
                 status_code=409, detail="A data restore upload is still in progress"
             )
         account_id = account.account_id
-        if SUPERVISION.is_externally_resident_account(account_id):
+        if SUPERVISION.draining or SUPERVISION.is_externally_resident_account(account_id):
             return _drain_conflict_response()
         token = _freeze_for_destructive_operation(account_id)
         if not await _hold_destructive_freeze(
@@ -6281,7 +6301,7 @@ async def remove_account(
     del body
     with _audit("remove_account", "accounts"):
         await asyncio.to_thread(_check_removable, account_id)
-        if SUPERVISION.is_externally_resident_account(account_id):
+        if SUPERVISION.draining or SUPERVISION.is_externally_resident_account(account_id):
             return _drain_conflict_response()
         token = _freeze_for_destructive_operation(account_id)
         if not await _hold_destructive_freeze(
@@ -7342,8 +7362,7 @@ async def prepare_drain_boot(*, join_timeout_s: float = 5.0) -> bool:
                 handles.archive_quality.stop_and_join, timeout=join_timeout_s
             )
             stopped_ok = stopped_ok and ok
-            if ok:
-                handles.archive_quality = None
+            handles.archive_quality = None
         if handles.capture_runtime is not None:
             await handles.capture_runtime.stop_maintenance(timeout=join_timeout_s)
     gateway = _voice_gateway

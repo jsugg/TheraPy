@@ -8,7 +8,7 @@ import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -65,13 +65,15 @@ def test_only_local_control_can_freeze_mutations(running: HttpTestClient) -> Non
         running.get("/api/data/destructive-readiness").json()["code"]
         == "drain_in_progress"
     )
+    destructive = running.request("DELETE", "/api/data", json={"confirmation": "DELETE EVERYTHING"})
+    assert destructive.status_code == 409
+    assert destructive.json()["code"] == "drain_in_progress"
     for method, path in (
         ("POST", "/api/offer"),
         ("POST", "/api/turn"),
         ("POST", "/api/sessions/s/voice-turns/t"),
         ("POST", "/api/proactivity/jobs/job/discuss"),
         ("POST", "/api/insights/insight/discuss"),
-        ("DELETE", "/api/data"),
         ("PATCH", "/api/profile"),
     ):
         response = running.request(method, path)
@@ -276,6 +278,22 @@ def test_explicit_abort_restarts_export_on_the_existing_journal(
     monkeypatch.setenv("THERAPY_VOICE_WORKERS", "1")
     monkeypatch.setenv("THERAPY_INTERACTION_BACKEND", "phoenix")
     monkeypatch.setenv("THERAPY_OTLP_RESTRICTED_ENDPOINT", "http://127.0.0.1:1")
+    from therapy.observability import telemetry
+    from therapy.observability.config import ObservabilityConfig
+
+    shutdowns: list[Mock] = []
+    make_exporter = telemetry.make_interaction_exporter
+
+    def track(config: ObservabilityConfig) -> telemetry.PhoenixInteractionExporter:
+        exporter = make_exporter(config)
+        assert exporter
+        for resource in (exporter._provider, exporter._exporter):  # pyright: ignore[reportPrivateUsage]
+            shutdown = Mock(wraps=resource.shutdown)
+            monkeypatch.setattr(resource, "shutdown", shutdown)
+            shutdowns.append(shutdown)
+        return exporter
+
+    monkeypatch.setattr(telemetry, "make_interaction_exporter", track)
     with TestClient(server.app, client=("::1", 8000)) as raw:
         client = cast(HttpTestClient, raw)
         authorize(client)
@@ -288,7 +306,111 @@ def test_explicit_abort_restarts_export_on_the_existing_journal(
         assert store
         assert client.post(CONTROL).json()["draining"]
         assert capture.worker is None
+        assert [stop.call_count for stop in shutdowns] == [1, 1]
         assert not client.delete(CONTROL).json()["draining"]
         assert capture.worker is not None
         assert capture.worker is not worker
         assert capture.store is store
+    assert [stop.call_count for stop in shutdowns] == [1, 1, 1, 1]
+
+
+def test_drain_forwards_owner_departure_and_pending_replies(
+    running: HttpTestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.suites.integration.test_offer_api import FakeVoiceGateway
+
+    gateway = FakeVoiceGateway()
+    monkeypatch.setitem(server.app.dependency_overrides, server.get_voice_gateway, lambda: gateway)
+    authorize(running)
+    assert running.post(CONTROL).json()["draining"]
+    response = running.post(
+        "/api/voice/disconnect?owner_left=true&pc_id=peer&pending_turn=one&pending_turn=two"
+    )
+    assert response.json() == {"disconnected": True}
+    assert gateway.disconnected == ["peer"]
+    assert gateway.owner_left == [True]
+    assert gateway.pending_turn_ids == [("one", "two")]
+
+
+@pytest.mark.parametrize("case", ["signed_out", "cross_site", "owner", "member", "remove", "restore", "delete"])
+def test_drain_preserves_account_and_destructive_responses(
+    running: HttpTestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str
+) -> None:
+    from tests.suites.integration.test_accounts_api import (
+        _accounts,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.utils.accounts_mode import accounts_required
+
+    with accounts_required(monkeypatch):
+        accounts = _accounts(tmp_path, running)
+        authorize(running)
+        assert running.post(CONTROL).json()["draining"]
+        if case == "signed_out":
+            response = accounts.anonymous.post("/api/turn")
+            assert response.status_code == 401
+            assert response.json()["detail"] == "signed_out"
+        elif case == "cross_site":
+            response = accounts.owner.post("/api/turn", headers={"Sec-Fetch-Site": "cross-site"})
+            assert response.status_code == 403
+            assert response.json()["detail"] == "cross_site"
+        elif case == "owner":
+            response = accounts.owner.post("/api/turn")
+            assert response.status_code == 503
+            assert response.json() == {"detail": {"reason": "warming"}}
+        else:
+            if case == "restore":
+                response = accounts.owner.post("/api/data/restore")
+            elif case == "member":
+                response = accounts.member.request(
+                    "DELETE", "/api/auth/account", json={"confirmation": "DELETE MY ACCOUNT"}
+                )
+            else:
+                path = "/api/data" if case == "delete" else f"/api/auth/accounts/{accounts.member_root.name}"
+                response = accounts.owner.request("DELETE", path, json={"confirmation": "DELETE EVERYTHING"})
+            assert response.status_code == 409, response.text
+            assert response.json()["code"] == "drain_in_progress"
+        assert not running.delete(CONTROL).json()["draining"]
+
+
+def test_timed_out_archive_scan_is_replaced_on_abort(
+    running: HttpTestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from therapy.database import database_path
+    from therapy.observability.audio_quality import (
+        Archive,
+        ArchiveQualityService,
+        observe_archived_audio,
+    )
+
+    authorize(running)
+    handles = server._serving_handles  # pyright: ignore[reportPrivateUsage]
+    assert handles
+    original = handles.archive_quality
+    assert original
+    blocked, release, replacement, retired = (threading.Event() for _ in range(4))
+    close = original.close_descriptors
+
+    def closed() -> None:
+        close()
+        retired.set()
+
+    def scan(observer: ArchiveQualityService, _archive: Archive) -> None:
+        if observer is original:
+            blocked.set()
+            release.wait(10)
+        else:
+            replacement.set()
+
+    monkeypatch.setattr(original, "close_descriptors", closed)
+    monkeypatch.setattr(ArchiveQualityService, "_scan", scan)
+    monkeypatch.setattr(server, "_DRAIN_JOIN_S", 0.1)
+    observe_archived_audio((database_path(tmp_path), tmp_path), wake_root=tmp_path)
+    try:
+        assert blocked.wait(3)
+        assert running.post(CONTROL).status_code == 409
+        assert not running.get(CONTROL).json()["draining"]
+    finally:
+        release.set()
+    assert replacement.wait(3)
+    assert handles.archive_quality is not original
+    assert retired.wait(3)
