@@ -1016,6 +1016,12 @@ def test_locked_resume_does_not_retry_a_423_or_display_a_connection_failure(devi
         arrivalPatience.failed = failed;
         return retries;
     }""") == 0
+    device.repair_endpoint("/api/resumable")
+    device.api["/api/resumable"] = {"session_id": "resumed", "landing": None}
+    with device.page.expect_request("**/api/resumable", timeout=1600):
+        _unlock(device)
+    device.page.wait_for_function("resumableSessionId === 'resumed'", timeout=1600)
+    assert device.page.evaluate("arrivalPending") is False
 
 
 def test_locked_plain_check_in_preserves_sign_in_return_route(device: AppHarness) -> None:
