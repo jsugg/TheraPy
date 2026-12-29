@@ -432,10 +432,12 @@ from therapy.perception.stt import (
 )
 from therapy.speech import espeak_copies
 from therapy.speech.chunking import (
+    MAX_CHUNK_CHARS,
     MIN_PARAGRAPH_CHARS,
     MIN_TAIL_CHARS,
     SINGLE_CHUNK_MAX_CHARS,
     chunk_elevenlabs_text,
+    tts_tail_coalesce_enabled,
 )
 from therapy.speech.providers import (
     ElevenLabsProvider,
@@ -14258,7 +14260,38 @@ class BotTextRelay(FrameProcessor):
         await self.push_frame(output, direction)
         self._on_stream_progress()
 
-    async def _voice_onward(self, direction: FrameDirection) -> None:
+    @staticmethod
+    def _coalesced_tail_cut(pending: str, spoken: int) -> int:
+        """Return a safe post-S1 sentence cut once buffered text reaches MAX_CHUNK_CHARS
+        while leaving at least MIN_TAIL_CHARS behind so no mid-stream flush creates a
+        short closing orphan. Returns `spoken` when the relay should keep accumulating."""
+        if len(pending[spoken:].strip()) < MAX_CHUNK_CHARS:
+            return spoken
+        best_cut = spoken
+        first_cut = 0
+        cursor = spoken
+        while True:
+            end, next_cursor = _sentence_end(pending, cursor, first=True)
+            if end <= spoken:
+                break
+            if first_cut == 0:
+                first_cut = end
+            chunk_len = len(pending[spoken:end].strip())
+            rem_len = len(pending[end:].strip())
+            if rem_len >= MIN_TAIL_CHARS:
+                if chunk_len <= MAX_CHUNK_CHARS:
+                    best_cut = end
+                elif best_cut == spoken:
+                    best_cut = first_cut
+                    break
+            if next_cursor <= cursor:
+                break
+            cursor = next_cursor
+        return best_cut
+
+    async def _voice_onward(
+        self, direction: FrameDirection, *, flush: bool = False
+    ) -> None:
         """Hand on what has arrived past what was said: committed first, a whole sentence
         at a time, for a reserved stream; as it comes, for one with nothing reserved.
         Sent as everything not yet said rather than as the newest piece alone, because
@@ -14266,13 +14299,25 @@ class BotTextRelay(FrameProcessor):
         of it have to stay apart."""
         pending = "".join(self._parts)
         stream = self._stream
+        coalesce = self._speech_boundary is not None and tts_tail_coalesce_enabled()
         if stream is None:
-            unsaid = pending[self._spoken_chars :]
-            self._spoken_chars = len(pending)
+            if coalesce and not flush:
+                cut = self._coalesced_tail_cut(pending, self._spoken_chars)
+                if cut <= self._spoken_chars:
+                    return
+                unsaid = pending[self._spoken_chars : cut]
+                self._spoken_chars = cut
+            else:
+                unsaid = pending[self._spoken_chars :]
+                self._spoken_chars = len(pending)
         else:
             if stream.closed:
                 return
-            cut = self._sentence_ends.last(pending, self._spoken_chars)
+            cut = (
+                self._coalesced_tail_cut(pending, self._spoken_chars)
+                if coalesce
+                else self._sentence_ends.last(pending, self._spoken_chars)
+            )
             if cut <= self._spoken_chars:
                 return
             unsaid = pending[self._spoken_chars : cut]
@@ -15001,7 +15046,7 @@ class BotTextRelay(FrameProcessor):
                 self._parked_answer_handed_on(generation)
         _count_data_channel("transcript", "sent")
         _record_reply_words_sent(text)
-        await self._voice_onward(direction)
+        await self._voice_onward(direction, flush=True)
         await self.push_frame(frame, direction)
         if self._tts_started_at is not None:
             duration_s = clock.measure(self._tts_started_at)
