@@ -288,3 +288,47 @@ def test_exhausted_legacy_lock_budget_is_temporary_unavailability_not_damage(tmp
         check_compatibility(tmp_path)
     assert observed == [30.0]
     assert image(tmp_path) == before
+
+
+@pytest.mark.parametrize("member", [False, True])
+@pytest.mark.parametrize("component", ["memory", "knowledge"])
+def test_future_store_versions_fence_overlap_and_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, component: str, member: bool
+) -> None:
+    from therapy.control_format import ControlFormatError, launch_rollback
+    from therapy.memory import MemoryStore
+    from therapy.server.supervision import check_read_only_compatibility
+
+    store = MemoryStore(tmp_path / "accounts" / "member" if member else tmp_path)
+    store.create_session()
+    store.invalidate_connections()
+    def unexpected(_command: object) -> NoReturn:
+        pytest.fail("launched incompatible rollback")
+
+    monkeypatch.setattr("subprocess.call", unexpected)
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        if component == "memory":
+            db.execute("PRAGMA user_version=2")
+        else:
+            db.execute("CREATE TABLE IF NOT EXISTS schema_migrations(component TEXT PRIMARY KEY, version INTEGER, applied_at TEXT)")
+            db.execute("INSERT OR REPLACE INTO schema_migrations VALUES ('knowledge', 999, 'today')")
+        db.commit()
+        assert not check_read_only_compatibility(tmp_path).compatible
+        with pytest.raises(ControlFormatError, match=component):
+            launch_rollback(tmp_path, ["rollback"], executable_format=None)
+
+
+def test_rollback_checks_extension_storage_before_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from therapy.control_format import ControlFormatError, launch_rollback
+
+    def refuse(root: Path) -> None:
+        assert root == tmp_path
+        raise ControlFormatError("unsupported extension columns")
+
+    def unexpected(_command: object) -> NoReturn:
+        pytest.fail("launched incompatible rollback")
+
+    monkeypatch.setattr("subprocess.call", unexpected)
+    with pytest.raises(ControlFormatError, match="extension columns"):
+        launch_rollback(tmp_path, ["rollback"], executable_format=None, extension_checks=(refuse,))

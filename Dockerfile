@@ -23,12 +23,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY pyproject.toml uv.lock ./
-# The dev group is installed on purpose: this image is the supported test bed,
-# not a slim production artifact (compose bind-mounts ./tests into it and the
-# container half of `make test` runs here). Building --no-dev used to leave
-# pytest/ruff/pyright present only as a side effect of the playwright step
-# below, which pulls the full group because it omits --no-dev -- so the test
-# tooling was undeclared and one `uv sync --no-dev` away from vanishing.
+# The test container uses the dev group too.
 RUN uv sync --frozen --no-install-project --extra emotion
 
 # Pin both the NLTK data commit and the punkt_tab SHA-256 in its package index.
@@ -39,20 +34,16 @@ RUN /app/.venv/bin/python -m zipfile -e /tmp/punkt_tab.zip "$NLTK_DATA/tokenizer
     && rm /tmp/punkt_tab.zip \
     && /app/.venv/bin/python -c 'import nltk, os; nltk.data.path[:] = [os.environ["NLTK_DATA"]]; assert nltk.sent_tokenize("Dr. Smith left. She returned.") == ["Dr. Smith left.", "She returned."]'
 
+# Real Google Chrome: Chromium has no Google API keys, so FCM/Web Push
+# registration fails (AC-8a/8b).
+RUN /app/.venv/bin/playwright install --with-deps chrome
+
 COPY . .
 RUN uv sync --frozen --extra emotion
 # Keep the built manifest identity outside Compose's live manifest mounts.
 RUN sha256sum pyproject.toml uv.lock > /usr/local/share/therapy-image-manifests.sha256
 
-# Real Google Chrome: Chromium has no Google API keys, so FCM/Web Push
-# registration fails (AC-8a/8b).
-RUN uv run --frozen playwright install --with-deps chrome
-
 EXPOSE 8000
 # The watchdog supervises uvicorn: restarts it on crash AND on a hung event
 # loop (health probe failures) — docker restart policies only cover exits.
-# --frozen, not --locked: the server must boot from the lock as-is. pyproject
-# and uv.lock are bind-mounted read-only, and a staleness check here would
-# take the SUT down over a lock a developer had not regenerated yet. The
-# check targets in the Makefile use --locked, where a loud failure is wanted.
-CMD ["uv", "run", "--frozen", "python", "scripts/watchdog.py"]
+CMD ["/app/.venv/bin/python", "scripts/watchdog.py"]

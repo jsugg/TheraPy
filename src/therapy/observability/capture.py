@@ -1146,6 +1146,35 @@ class CaptureRuntime:
     stall_watch: asyncio.Task[None] | None = None
     beacon: SupervisorChannel | None = None
 
+    async def start_maintenance(self, config: ObservabilityConfig) -> None:
+        """Restart paused work without reopening the journal or its supervisor channel."""
+        from therapy.observability.telemetry import make_interaction_exporter, state
+
+        if self.monitor is not None:
+            return
+        if self.store is not None and config.interaction_backend != "journal":
+            from therapy.observability.exporters import ExportWorker
+
+            exporter = make_interaction_exporter(config)
+            if exporter is not None:
+                worker = ExportWorker(self.store, exporter)
+                await worker.start()
+                self.worker = worker
+
+        if state().enabled:
+            self.monitor = asyncio.create_task(
+                _health_monitor(
+                    self.store,
+                    retention_days=config.retention_days,
+                    ack_backend=config.interaction_backend if config.interaction_backend != "journal" else None,
+                ),
+                name="observability-health",
+            )
+        else:
+            self.monitor = asyncio.create_task(
+                _product_wal_maintenance(), name="observability-product-wal"
+            )
+
     async def stop_maintenance(self, timeout: float = 5.0) -> None:
         """Stop background exporter and health monitor while keeping the writer open."""
         import contextlib
@@ -1277,26 +1306,13 @@ async def start_capture(
     if not recover or not start_maintenance:
         return CaptureRuntime(store=store, writer=writer, service=service)
 
-    # Selected-backend export: asynchronous, ACK-gated, retryable.
-    # A backend outage rolls back to journal-only, never capture-off.
-    worker = None
-    if store is not None and config.interaction_backend != "journal":
-        from therapy.observability.exporters import ExportWorker
-        from therapy.observability.telemetry import make_interaction_exporter
-
-        exporter = make_interaction_exporter(config)
-        if exporter is not None:
-            worker = ExportWorker(store, exporter)
-            await worker.start()
-
-    monitor = stall_watch = None
-    import asyncio as _asyncio
-
+    runtime = CaptureRuntime(store=store, writer=writer, service=service)
+    await runtime.start_maintenance(config)
     from therapy.observability.telemetry import state as telemetry_state
 
     # The supervisor dumps a stalled loop whatever the telemetry state, so its
     # heartbeat cannot wait on telemetry being exported.
-    beacon = _open_supervisor_channel()
+    beacon = runtime.beacon = _open_supervisor_channel()
     poll_s = config.stall_poll_ms / 1000
     if telemetry_state().enabled:
         # `_health_monitor` records that the loop was late; this
@@ -1304,7 +1320,7 @@ async def start_capture(
         # than being started on suspicion, because a stall is only attributable
         # while it is happening — anything on the loop learns of one strictly
         # after the frame responsible has returned.
-        stall_watch = _asyncio.create_task(
+        runtime.stall_watch = asyncio.create_task(
             _stall_watch(
                 threshold_s=config.stall_threshold_ms / 1000,
                 poll_s=poll_s,
@@ -1312,41 +1328,14 @@ async def start_capture(
             ),
             name="observability-stall-watch",
         )
-        monitor = _asyncio.create_task(
-            _health_monitor(
-                store,
-                retention_days=config.retention_days,
-                ack_backend=(
-                    config.interaction_backend
-                    if config.interaction_backend != "journal"
-                    else None
-                ),
-            ),
-            name="observability-health",
-        )
-    else:
-        monitor = _asyncio.create_task(
-            _product_wal_maintenance(),
-            name="observability-product-wal",
-        )
-        if beacon is not None:
-            from therapy.observability.stalls import publish_loop_heartbeat
+    elif beacon is not None:
+        from therapy.observability.stalls import publish_loop_heartbeat
 
-            # The watch's own cadence, so a supervised server beats alike either way.
-            stall_watch = _asyncio.create_task(
-                publish_loop_heartbeat(beacon, poll_s / 2),
-                name="observability-loop-heartbeat",
-            )
-
-    return CaptureRuntime(
-        store=store,
-        writer=writer,
-        service=service,
-        worker=worker,
-        monitor=monitor,
-        stall_watch=stall_watch,
-        beacon=beacon,
-    )
+        runtime.stall_watch = asyncio.create_task(
+            publish_loop_heartbeat(beacon, poll_s / 2),
+            name="observability-loop-heartbeat",
+        )
+    return runtime
 
 
 def stream_event_from_delta(
