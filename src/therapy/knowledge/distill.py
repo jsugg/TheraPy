@@ -71,7 +71,9 @@ MAX_CANDIDATES = 100
 MAX_QUOTES_PER_CANDIDATE = 10
 MAX_EXTRACTION_ATTEMPTS = 3
 MAX_SPLIT_DEPTH = 2
-RESOLUTION_SHORTLIST_LIMIT = 8
+RESOLUTION_ACTIVE_SHORTLIST_LIMIT = 12
+RESOLUTION_REJECTED_SHORTLIST_LIMIT = 4
+RESOLUTION_SHORTLIST_LIMIT = RESOLUTION_ACTIVE_SHORTLIST_LIMIT
 NON_REFLECTION_NODE_TYPES: frozenset[str] = frozenset({"identity_fact", "person", "boundary"})
 
 type RawCandidate = dict[str, object]
@@ -82,6 +84,7 @@ type ResolutionOutcome = Literal[
     "exact",
     "merged",
     "new",
+    "rejected_quote_gate",
     "dropped_rejected",
     "dropped_changed",
     "embedder_unavailable",
@@ -1405,24 +1408,46 @@ async def _default_resolve_candidates(
         return {}
 
 
+def _shortlist_entry(row: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "id": int(cast(int, row["id"])),
+        "type": str(row["type"]),
+        "statement": str(row["statement"]),
+        "status": str(row["status"]),
+        "first_seen": str(row["first_seen"]),
+    }
+
+
 def _shortlist_targets(
     candidate_statement: str,
     existing: Sequence[Mapping[str, object]],
     *,
     embedder: EmbeddingBackend | None,
     data_dir: object,
+    rejected_ids: frozenset[int] = frozenset(),
 ) -> list[dict[str, object]] | None:
-    if len(existing) <= RESOLUTION_SHORTLIST_LIMIT:
-        return [
-            {
-                "id": int(cast(int, row["id"])),
-                "type": str(row["type"]),
-                "statement": str(row["statement"]),
-                "status": str(row["status"]),
-                "first_seen": str(row["first_seen"]),
-            }
-            for row in existing
-        ]
+    """Select bounded resolution targets with disjoint active and rejected budgets.
+
+    Active targets (up to `RESOLUTION_ACTIVE_SHORTLIST_LIMIT`) and rejected
+    guard targets (up to `RESOLUTION_REJECTED_SHORTLIST_LIMIT`) are ranked in
+    separate pools so rejected rows cannot crowd out active merges and busy
+    active graphs cannot crowd out rejected-claim resurrection guards.
+    """
+    active_rows: list[Mapping[str, object]] = []
+    rejected_rows: list[Mapping[str, object]] = []
+    for row in existing:
+        row_id = int(cast(int, row["id"]))
+        if row_id in rejected_ids or str(row["status"]) == "rejected":
+            rejected_rows.append(row)
+        else:
+            active_rows.append(row)
+
+    if (
+        len(active_rows) <= RESOLUTION_ACTIVE_SHORTLIST_LIMIT
+        and len(rejected_rows) <= RESOLUTION_REJECTED_SHORTLIST_LIMIT
+    ):
+        return [_shortlist_entry(row) for row in existing]
+
     from pathlib import Path
 
     from therapy.inference.client import InferenceUnavailable
@@ -1435,24 +1460,25 @@ def _shortlist_targets(
         return None
     if len(vectors) != len(texts):
         return None
+
     cand_vec = vectors[0]
-    scored = sorted(
-        (
-            (cosine_similarity(cand_vec, vec), idx, row)
-            for idx, (row, vec) in enumerate(zip(existing, vectors[1:], strict=True))
-        ),
-        key=lambda item: (-item[0], item[1]),
-    )[:RESOLUTION_SHORTLIST_LIMIT]
-    return [
-        {
-            "id": int(cast(int, row["id"])),
-            "type": str(row["type"]),
-            "statement": str(row["statement"]),
-            "status": str(row["status"]),
-            "first_seen": str(row["first_seen"]),
-        }
-        for _, _, row in scored
+    scored_active: list[tuple[float, int, Mapping[str, object]]] = []
+    scored_rejected: list[tuple[float, int, Mapping[str, object]]] = []
+    for idx, (row, vec) in enumerate(zip(existing, vectors[1:], strict=True)):
+        row_id = int(cast(int, row["id"]))
+        item = (cosine_similarity(cand_vec, vec), idx, row)
+        if row_id in rejected_ids or str(row["status"]) == "rejected":
+            scored_rejected.append(item)
+        else:
+            scored_active.append(item)
+
+    scored_active.sort(key=lambda item: (-item[0], item[1]))
+    scored_rejected.sort(key=lambda item: (-item[0], item[1]))
+    selected = [
+        *scored_active[:RESOLUTION_ACTIVE_SHORTLIST_LIMIT],
+        *scored_rejected[:RESOLUTION_REJECTED_SHORTLIST_LIMIT],
     ]
+    return [_shortlist_entry(row) for _, _, row in selected]
 
 
 def _quotes_support_target(
@@ -1501,6 +1527,7 @@ async def _resolve_candidates(
     model.revalidate_stale()
     user_only = [turn for turn in turns if turn.get("role") == "user"]
     existing_by_group: dict[tuple[str, ...], list[dict[str, object]]] = {}
+    rejected_ids_by_group: dict[tuple[str, ...], frozenset[int]] = {}
     batch_items: list[dict[str, object]] = []
     shortlist_maps: dict[int, dict[int, dict[str, object]]] = {}
 
@@ -1517,12 +1544,17 @@ async def _resolve_candidates(
         node_type = candidate["type"]
         group_key = compatible_resolution_types(node_type)
         if group_key not in existing_by_group:
-            existing_by_group[group_key] = model.resolution_candidates(node_type)
+            rows = model.resolution_candidates(node_type)
+            existing_by_group[group_key] = rows
+            rejected_ids_by_group[group_key] = frozenset(
+                int(cast(int, row["id"])) for row in rows if _is_rejected_row(row)
+            )
         existing = existing_by_group[group_key]
+        rejected_ids = rejected_ids_by_group[group_key]
         cand_key = normalize_statement(candidate["statement"])
         exact_rows = [row for row in existing if str(row["statement_key"]) == cand_key]
         if exact_rows:
-            if any(_is_rejected_row(row) for row in exact_rows):
+            if any(int(cast(int, row["id"])) in rejected_ids for row in exact_rows):
                 candidate["resolution_dropped"] = "dropped_rejected"
                 _record_resolution("dropped_rejected")
                 continue
@@ -1555,6 +1587,7 @@ async def _resolve_candidates(
             existing,
             embedder=embedder,
             data_dir=model.data_dir,
+            rejected_ids=rejected_ids,
         )
         if shortlist is None:
             _record_resolution("embedder_unavailable")
@@ -1637,6 +1670,10 @@ async def _resolve_candidates(
                     break
             if resolved:
                 continue
+            if opposite_ids:
+                candidate["opposite_target_ids"] = opposite_ids
+            _record_resolution("rejected_quote_gate")
+            continue
         if opposite_ids:
             candidate["opposite_target_ids"] = opposite_ids
         _record_resolution("new")
