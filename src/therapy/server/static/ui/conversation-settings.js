@@ -7,6 +7,8 @@
     reading_comfort: { normal: "voiceNormal", spacious: "readingSpacious" },
     memory_search: { off: "soundOff", on: "soundOn" },
   };
+  // The order a sheet lists them in. An object lists "1" before "0.85", and On comes first everywhere else.
+  const ORDER = { voice_speed: ["0.85", "1", "1.15"], memory_search: ["on", "off"] };
   const controls = [
     { id: "voice", field: "voice_timing", label: "voiceTiming", description: "voiceTimingDesc" },
     { id: "voice-speed", field: "voice_speed", label: "voiceSpeed" },
@@ -529,7 +531,7 @@
     const { choice, outcome } = await openSectionSheet({
       title: I18n.t(label),
       ...(description ? { subtitle: I18n.t(description) } : {}),
-      options: Object.entries(LABELS[field]).map(([value, key]) => ({
+      options: (ORDER[field] || Object.keys(LABELS[field])).map((value) => [value, LABELS[field][value]]).map(([value, key]) => ({
         id: value, label: I18n.t(key), selected: value === current,
         ...(field === "voice_timing" ? { description: I18n.t(key + "Desc") } : {}),
       })),

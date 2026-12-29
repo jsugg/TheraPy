@@ -193,6 +193,20 @@
     return data.translations?.[I18n.locale()]?.labels?.[contact.value] || contact.label;
   }
 
+  // A row per contact: its name, then the number as the thing to press. The
+  // separator stays in the text for anyone reading it aloud or copying it.
+  function contactRow(label) {
+    const item = document.createElement("li");
+    const name = document.createElement("span");
+    name.className = "crisis-contact-name";
+    name.textContent = label;
+    const separator = document.createElement("span");
+    separator.className = "sr-only";
+    separator.textContent = " · ";
+    item.append(name, separator);
+    return item;
+  }
+
   function emergencyGuidance(data) {
     return data.translations?.[I18n.locale()]?.emergency_guidance ?? data.emergency_guidance;
   }
@@ -215,8 +229,7 @@
     contacts.replaceChildren();
     for (const contact of generic ? [] : data.contacts) {
       const { value } = contact;
-      const item = document.createElement("li");
-      item.textContent = contactLabel(data, contact) + " · ";
+      const item = contactRow(contactLabel(data, contact));
       const dial = vettedDialNumber(vetted, value) ?? (configuredDialable ? normalizeDialNumber(value) : null);
       if (dial) {
         const number = document.createElement("a");
@@ -224,7 +237,10 @@
         number.textContent = value;
         item.append(number);
       } else {
-        item.append(value);
+        const number = document.createElement("span");
+        number.className = "crisis-contact-number";
+        number.textContent = value;
+        item.append(number);
       }
       contacts.append(item);
     }
@@ -271,9 +287,8 @@
     offlinePicker.replaceChildren(new Option(I18n.t("crisisCountryChoose"), ""), ...locations);
     offlinePicker.value = location || "";
     for (const entry of bundle?.contacts[location] ?? []) {
-      const item = document.createElement("li");
       const label = language === "en" ? entry.label : entry["label_" + language];
-      item.textContent = (label || entry.label) + " · ";
+      const item = contactRow(label || entry.label);
       const link = document.createElement("a");
       link.href = "tel:" + normalizeDialNumber(entry.value);
       link.textContent = entry.value;
@@ -318,7 +333,7 @@
     if (data) {
       renderCountryOptions(data, picker.value);
       Array.from(contacts.children).forEach((item, index) => {
-        item.firstChild.textContent = contactLabel(data, data.contacts[index]) + " · ";
+        item.firstChild.textContent = contactLabel(data, data.contacts[index]);
       });
       if (regionalEmergency?.textContent) setEmergencyGuidance(emergencyGuidance(data));
     }

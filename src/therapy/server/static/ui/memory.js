@@ -68,7 +68,10 @@
       reflectionConfirmedToast: "Good to know. I'll keep it in mind.",
       reflectionSeeHowNoted: "See how I noted it",
       reflectionSnoozedUntil: "Snoozed until {date}",
-      reflectionOfferedWhen: "Offered {when}",
+      reflectionOffered_today: "Offered today",
+      reflectionOffered_yesterday: "Offered yesterday",
+      reflectionOffered_thisWeek: "Offered this week",
+      reflectionOffered_earlier: "Offered earlier",
       reflectionOffered: "Offered",
       mutedThemeEntry: "Never raise first: {quotes}",
       mutedThemesHeading: "Muted reflection topics",
@@ -124,7 +127,10 @@
       reflectionConfirmedToast: "Bom saber. Vou manter isso em mente.",
       reflectionSeeHowNoted: "Ver como anotei",
       reflectionSnoozedUntil: "Adiado até {date}",
-      reflectionOfferedWhen: "Mostrada {when}",
+      reflectionOffered_today: "Mostrada hoje",
+      reflectionOffered_yesterday: "Mostrada ontem",
+      reflectionOffered_thisWeek: "Mostrada esta semana",
+      reflectionOffered_earlier: "Mostrada há algum tempo",
       reflectionOffered: "Mostrada",
       mutedThemeEntry: "Nunca puxar primeiro: {quotes}",
       mutedThemesHeading: "Temas silenciados",
@@ -180,7 +186,10 @@
       reflectionConfirmedToast: "Gracias por decírmelo. Lo tendré en cuenta.",
       reflectionSeeHowNoted: "Ver cómo lo anoté",
       reflectionSnoozedUntil: "Pospuesto hasta {date}",
-      reflectionOfferedWhen: "Mostrada {when}",
+      reflectionOffered_today: "Mostrada hoy",
+      reflectionOffered_yesterday: "Mostrada ayer",
+      reflectionOffered_thisWeek: "Mostrada esta semana",
+      reflectionOffered_earlier: "Mostrada hace un tiempo",
       reflectionOffered: "Mostrada",
       mutedThemeEntry: "No sacar primero: {quotes}",
       mutedThemesHeading: "Temas silenciados",
@@ -486,7 +495,7 @@
     }
     if (insight?.delivered_at) {
       const when = window.DateGroups?.group?.(insight.delivered_at);
-      if (when) return I18n.t("reflectionOfferedWhen", { when });
+      if (when) return I18n.t(`reflectionOffered_${when}`);
     }
     return I18n.t("reflectionOffered");
   }

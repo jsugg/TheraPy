@@ -9734,9 +9734,12 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
   if (nav && !run) return;
   const push = knownPushState();
   const conversation = I18n.t("menuGroupConversation");
-  const app = I18n.t("menuGroupApp");
+  const voice = I18n.t("menuGroupVoice");
+  const look = I18n.t("menuGroupApp");
   const account = I18n.t("menuGroupAccount");
   const signedIn = window.TherapyAccountGate?.signedIn === true;
+  const settings = new Map(window.ConversationSettings.rows("").map((row) => [row.id, row]));
+  const setting = (id, group) => (settings.has(id) ? [{ ...settings.get(id), group }] : []);
   const options = [
     {
       id: "notifications",
@@ -9746,14 +9749,8 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       description: I18n.t("notificationsDesc"),
       group: "",
     },
-    {
-      id: "memory",
-      label: I18n.t("memory"),
-      group: "",
-    },
+    { id: "memory", label: I18n.t("memory"), description: I18n.t("memoryDesc"), group: "" },
     { id: "crisis", label: I18n.t("crisisResources"), description: I18n.t("crisisResourcesDesc"), group: "" },
-    // Without accounts there is no Account group to hold it.
-    ...(signedIn ? [] : [window.TherapyProfile.row("profile", "")]),
     {
       id: "language",
       label: I18n.t("replyLanguage"),
@@ -9770,63 +9767,80 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       description: I18n.t("conversationStyleDesc"),
       group: conversation,
     },
-    ...window.ConversationSettings.rows(conversation),
+    ...setting("memory-search", conversation),
+    ...(peerConnectionId || resumableSessionId ? [{
+      id: "end",
+      label: I18n.t("endConversation"),
+      description: I18n.t("endConversationDesc"),
+      group: conversation,
+    }] : []),
     {
       id: "voice-mode",
       label: I18n.t("voiceMode"),
       value: I18n.t(preferredVoiceMode() === "hands-free" ? "voiceModeHandsFree" : "voiceModeHold"),
-      group: conversation,
+      group: voice,
     },
+    ...setting("voice", voice),
+    ...setting("voice-speed", voice),
     {
       id: "sound",
       label: I18n.t("recordingSound"),
       value: I18n.t(window.Cues?.sound === true ? "soundOn" : "soundOff"),
-      group: conversation,
+      group: voice,
     },
     {
       id: "haptic",
       label: I18n.t("recordingHaptic"),
       value: I18n.t(window.Cues?.haptic === true ? "soundOn" : "soundOff"),
-      group: conversation,
+      group: voice,
     },
     {
       id: "interface",
       label: I18n.t("appLanguage"),
       value: { es: "Español", en: "English", pt: "Português" }[I18n.locale()],
-      group: app,
+      group: look,
     },
-    ...((window.TherapyAccountGate?.deviceUnlock?.() ?? null) !== null ? [{
-      id: "device-unlock",
-      label: I18n.t("deviceUnlock"),
-      value: I18n.t(window.TherapyAccountGate.deviceUnlock() ? "soundOn" : "soundOff"),
-      group: app,
-    }] : []),
     {
       id: "appearance",
       label: I18n.t("appearance"),
       value: I18n.t(window.Appearance.mode === "light" ? "appearanceLight" : "appearanceDark"),
-      group: app,
+      group: look,
     },
-    {
-      id: "debug",
-      label: I18n.t("debugNotices"),
-      value: I18n.t(voiceDebugOn() ? "soundOn" : "soundOff"),
-      group: app,
-    },
+    ...setting("reading-comfort", look),
     {
       id: "companion-animal",
       label: I18n.t("companionAnimal"),
       value: I18n.t(window.Companion?.companionAnimal?.() === "dogs" ? "companionDogs" : "companionCats"),
-      group: app,
+      group: look,
     },
     ...(window.Companion?.isHolidayWindow?.() ? [{
       id: "seasonal-portraits",
       label: I18n.t("seasonalPortraits"),
       value: I18n.t(window.Companion.seasonalPortraitsEnabled() ? "soundOn" : "soundOff"),
-      group: app,
+      group: look,
     }] : []),
-    window.TherapyProfile.row("birthday-celebration", app),
-    ...(signedIn ? [window.TherapyProfile.row("profile", account)] : []),
+    window.TherapyProfile.row("birthday-celebration", look),
+    window.TherapyProfile.row("profile", account),
+    ...((window.TherapyAccountGate?.deviceUnlock?.() ?? null) !== null ? [{
+      id: "device-unlock",
+      label: I18n.t("deviceUnlock"),
+      value: I18n.t(window.TherapyAccountGate.deviceUnlock() ? "soundOn" : "soundOff"),
+      group: account,
+    }] : []),
+    { id: "your-data", label: I18n.t("yourData"), description: I18n.t("yourDataDesc"), group: account },
+    ...(window.TherapyAccountGate?.owner === true && window.OwnerAccounts ? [{
+      id: "owner-accounts",
+      label: I18n.t("ownerAccounts"),
+      description: I18n.t("ownerAccountsDesc"),
+      group: account,
+    }] : []),
+    ...(signedIn ? [{ id: "sign-out", label: I18n.t("signOut"), group: account }] : []),
+    {
+      id: "debug",
+      label: I18n.t("debugNotices"),
+      value: I18n.t(voiceDebugOn() ? "soundOn" : "soundOff"),
+      group: I18n.t("menuGroupAdvanced"),
+    },
   ];
   if (window.AppUpdate?.isAvailable()) {
     options.unshift({
@@ -9837,29 +9851,12 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       group: "",
     });
   }
-  if (peerConnectionId || resumableSessionId) {
-    options.push({
-      id: "end",
-      label: I18n.t("endConversation"),
-      description: I18n.t("endConversationDesc"),
-      group: account,
-    });
-  }
-  if (window.TherapyAccountGate?.owner === true && window.OwnerAccounts) {
-    options.push({
-      id: "owner-accounts",
-      label: I18n.t("ownerAccounts"),
-      description: I18n.t("ownerAccountsDesc"),
-      group: account,
-    });
-  }
-  if (window.TherapyAccountGate?.signedIn) options.push({ id: "sign-out", label: I18n.t("signOut"), group: account });
   options.push(...window.ConversationSettings.extensionRows());
   const choice = await sheet.open(
     {
       title: I18n.t("more"),
       options,
-      cancelLabel: I18n.t("cancel"),
+      cancelLabel: I18n.t("close"),
     },
     { focusReturn: moreButton, focusId },
   );
@@ -9901,7 +9898,12 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
     });
     return;
   }
-  if (choice === "memory") { await launch("memory", () => setWorkspaceVisible(true)); return; }
+  const openWorkspace = (tab) => () => {
+    setWorkspaceVisible(true);
+    window.MemorySurface?.select(tab, { focus: false });
+  };
+  if (choice === "memory") { await launch("memory", openWorkspace("memories")); return; }
+  if (choice === "your-data") { await launch("your-data", openWorkspace("data")); return; }
   if (choice === "crisis") { await launch("crisis", () => openCrisisResources()); return; }
   if (choice === "owner-accounts") { await launch("owner-accounts", () => window.OwnerAccounts.open()); return; }
   if (choice === "language") { await launch("language", openLanguageSheet, { isSubSheet: true }); return; }

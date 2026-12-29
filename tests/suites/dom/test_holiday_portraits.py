@@ -34,19 +34,19 @@ LOCALE_COPY: dict[str, dict[str, str]] = {
         "label": "Seasonal portraits",
         "on": "On",
         "off": "Off",
-        "app_group": "App",
+        "app_group": "Look and language",
     },
     "pt": {
         "label": "Retratos sazonais",
         "on": "Ligado",
         "off": "Desligado",
-        "app_group": "App",
+        "app_group": "Aparência e idioma",
     },
     "es": {
         "label": "Retratos de temporada",
         "on": "Activado",
         "off": "Desactivado",
-        "app_group": "App",
+        "app_group": "Aspecto e idioma",
     },
 }
 

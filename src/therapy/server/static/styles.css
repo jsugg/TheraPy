@@ -610,8 +610,43 @@ button.confirm:hover { border-color: var(--positive); }
   text-decoration: none;
 }
 #crisis-country-status { color: var(--text-mid); font-size: var(--t-meta); }
-#crisis-contacts { padding-inline-start: 1.4rem; }
-#crisis-contacts li { margin-block: .4rem; overflow-wrap: anywhere; }
+#crisis-contacts { display: grid; gap: .5rem; margin-block: .25rem .875rem; padding: 0; list-style: none; }
+#crisis-contacts li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+  min-height: 3.5rem;
+  padding: .375rem .375rem .375rem .875rem;
+  border-radius: .875rem;
+  background: var(--ink-200);
+  box-shadow: var(--edge-1);
+  overflow-wrap: anywhere;
+}
+#crisis-contacts .crisis-contact-name { min-width: 0; font-weight: 500; line-height: 1.35; }
+#crisis-contacts :is(a, .crisis-contact-number) {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .375rem;
+  min-width: 5.25rem;
+  min-height: 2.75rem;
+  padding-inline: .875rem;
+  border-radius: 999px;
+  font-size: 1.0625rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+#crisis-contacts a { background: var(--accent); color: var(--accent-ink); text-decoration: none; }
+#crisis-contacts a::before {
+  content: "";
+  width: 1rem;
+  height: 1rem;
+  background: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+#crisis-contacts .crisis-contact-number { box-shadow: inset 0 0 0 1px var(--ink-400); }
 #crisis-resources :empty:not(svg) { margin-block: 0; }
 
 @media (max-width: 720px) {
@@ -2714,7 +2749,7 @@ html.sheet-open { overflow: hidden; }
   transition: transform var(--dur) var(--ease);
   touch-action: pan-y;
   /* A row reached by keyboard scrolls clear of the pinned Cancel. */
-  scroll-padding-block-end: 3.5rem;
+  scroll-padding-block-end: 4.25rem;
 }
 
 .sheet.show { transform: none; }
@@ -3755,19 +3790,20 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 }
 .sheet .opt-group .opt + .opt { border-top: 1px solid var(--ink-300); }
 @media (min-width: 60rem) {
-  .sheet .opt-group-label { margin: .625rem .25rem .25rem; }
-  /* Two columns, so the whole menu shows without scrolling. The gap draws the hairlines. */
-  .sheet:has(.opt-group) { max-width: 50rem; }
-  .sheet .opt-group {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 1px;
-    margin-bottom: .375rem;
-    background: var(--ink-300);
-  }
-  .sheet .opt-group .opt { min-height: 2.75rem; padding-block: .375rem; }
-  .sheet .opt-group .opt + .opt { border-top: 0; }
-  .sheet .opt-group .opt:last-child:nth-child(odd) { grid-column: 1 / -1; }
+  .sheet .opt-group-label { margin: .625rem .25rem .25rem; break-after: avoid; }
+  /* Whole groups stand side by side, so each one reads top to bottom. */
+  .sheet:has(.opt-group) { max-width: 46rem; }
+  .sessions-docked .sheet:has(.opt-group) { max-width: min(46rem, calc(100vw - var(--rail) - 2rem)); }
+  .sheet .opt-groups { columns: 2; column-gap: 1rem; }
+  .sheet .opt-group { margin-bottom: .375rem; break-inside: avoid; }
+  /* The first block has no heading: it starts level with the blocks beside it, a heading's height down. */
+  .sheet .opt-groups > .opt-group:first-child { margin-top: 1.4375rem; }
+  .sheet .opt-group .opt { min-height: 2.75rem; padding-block: .375rem; align-content: center; }
+}
+@media (min-width: 80rem) {
+  .sheet:has(.opt-group) { max-width: 58rem; }
+  .sessions-docked .sheet:has(.opt-group) { max-width: min(58rem, calc(100vw - var(--rail) - 2rem)); }
+  .sheet .opt-groups { columns: 3; }
 }
 
 /* A value that is also a call to act reads as a badge, not as grey text. */

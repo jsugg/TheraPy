@@ -746,7 +746,7 @@ def test_more_shows_what_each_setting_is_set_to(app: AppHarness) -> None:
     for name in (
         "Reply language",
         "App language",
-        "Voice timing",
+        "Pause before sending",
         "Recording sound",
         "Haptic feedback",
     ):

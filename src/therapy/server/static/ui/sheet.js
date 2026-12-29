@@ -91,6 +91,8 @@
     resetDrag();
     entry.focusReturn ??= document.activeElement;
     buildContent(entry.config);
+    // One element shows every sheet in turn; the next one starts at its title.
+    elements.sheet.scrollTop = 0;
     state.current = entry;
 
     elements.scrim.hidden = false;
@@ -307,14 +309,22 @@
     // Options that name a group share one rounded block, headed by the group's
     // name when it has one; the rest stand alone as before.
     let group = null;
+    // Groups share one box of their own, which a wide screen lays out in columns.
+    let groups = null;
     for (const option of config.options) {
       const button = buildOption(option, radioOptions);
       if (!Object.hasOwn(option, "group")) {
         elements.sheet.appendChild(button);
         group = null;
+        groups = null;
         continue;
       }
       if (!group || group.dataset.group !== option.group) {
+        if (!groups) {
+          groups = document.createElement("div");
+          groups.className = "opt-groups";
+          elements.sheet.appendChild(groups);
+        }
         group = document.createElement("div");
         group.className = "opt-group";
         group.dataset.group = option.group;
@@ -325,9 +335,9 @@
           label.textContent = option.group;
           label.setAttribute("aria-hidden", "true");
           group.setAttribute("aria-label", option.group);
-          elements.sheet.appendChild(label);
+          groups.appendChild(label);
         }
-        elements.sheet.appendChild(group);
+        groups.appendChild(group);
       }
       group.appendChild(button);
     }

@@ -51,9 +51,9 @@ pytestmark = pytest.mark.dom
 
 ROW = '.sheet.show button.opt[data-id="companion-animal"]'
 COPY = {
-    "en": ("Your companion", "Cats", "Dogs"),
-    "es": ("Tu compañía", "Gatos", "Perros"),
-    "pt": ("Sua companhia", "Gatos", "Cachorros"),
+    "en": ("Companion portraits", "Cats", "Dogs"),
+    "es": ("Retratos de tu compañía", "Gatos", "Perros"),
+    "pt": ("Retratos da sua companhia", "Gatos", "Cachorros"),
 }
 CAT, DOG = (255, 0, 255), (0, 255, 0)
 # Each portrait with the element it has to stay inside.
@@ -203,7 +203,8 @@ def test_choosing_dogs_changes_every_portrait_at_once_and_is_remembered(app: App
     expect(row.locator(".ov")).to_have_text(cats)
     expect(row.locator(".od")).to_have_count(0)
     if not os.getenv("THERAPY_DOM_CAPTURE_V61"):
-        assert row.evaluate("el => el.closest('.opt-group')?.dataset.group") == "App"
+        group = {"en": "Look and language", "es": "Aspecto e idioma", "pt": "Aparência e idioma"}[locale]
+        assert row.evaluate("el => el.closest('.opt-group')?.dataset.group") == group
     for width in VIEWPORT_WIDTHS:
         page.set_viewport_size({"width": width, "height": 844})
         _assert_sheet_rows_contained(page, ROW)
