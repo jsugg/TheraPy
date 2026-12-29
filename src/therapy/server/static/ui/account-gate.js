@@ -1250,11 +1250,38 @@
   // An account without a lock is offered one. On a confirmed personal device with fewer than
   // two completed turns, defer the first lock offer until after Turn 2 (shared devices stay
   // immediate). After a PIN or sign-in, also offer a device-local unlock if none exists here.
+  function afterModals(show, onAbort) {
+    const epoch = lockEpoch;
+    const attempt = () => {
+      if (epoch !== lockEpoch || document.documentElement.classList.contains(COVERED)) {
+        onAbort?.();
+        return;
+      }
+      const modal = document.querySelector("dialog:modal");
+      if (modal) {
+        let done = false;
+        const next = () => {
+          if (done) return;
+          done = true;
+          modal.removeEventListener("close", next);
+          observer.disconnect();
+          attempt();
+        };
+        const observer = new MutationObserver(() => {
+          if (!modal.isConnected || !modal.open) next();
+        });
+        observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["open"] });
+        modal.addEventListener("close", next, { once: true });
+      } else show();
+    };
+    attempt();
+  }
+
   function shouldDeferFirstOffer(account = state) {
     if (!account || hasLock(account)) return false;
     if (account.personal_device !== true) return false;
     const serverTurns = Number.isFinite(account.completed_turns) ? account.completed_turns : 0;
-    return Math.max(serverTurns, completedTurns) < PERSONAL_OFFER_AFTER_TURNS;
+    return serverTurns + completedTurns < PERSONAL_OFFER_AFTER_TURNS;
   }
 
   async function showOffer() {
@@ -1263,6 +1290,7 @@
       deferredPersonalOffer = true;
       return;
     }
+    if (first && offerWaitingForModal) return;
     deferredPersonalOffer = false;
     proved = false;
     await readerKnown;
@@ -1282,14 +1310,22 @@
     if (reader) children.push(button("therapy-lock-offer-passkey", t("offer_passkey"), registerPasskey, "is-primary"));
     if (!state.pin_set) children.push(pinForm("therapy-lock-offer-pin", !reader));
     children.push(button("therapy-lock-offer-later", t("later"), later, "is-quiet"));
-    afterCrisis(() => {
+    if (first) offerWaitingForModal = true;
+    afterModals(() => {
       if (first) {
-        if (!hasLock() && !shouldDeferFirstOffer()) openSheet("therapy-lock-offer", t(title), children);
+        offerWaitingForModal = false;
+        if (!hasLock() && !shouldDeferFirstOffer() && !sheet && !document.querySelector("dialog:modal")) {
+          openSheet("therapy-lock-offer", t(title), children);
+        }
       } else if (!sheet && !document.querySelector("dialog:modal")) {
         openSheet("therapy-device-offer", t(title), withCrisisButton(children), false, later);
       }
+    }, () => {
+      if (first) offerWaitingForModal = false;
     });
   }
+
+  let offerWaitingForModal = false;
 
   function maybeReleaseDeferredOffer() {
     if (!deferredPersonalOffer || !state || state.locked || hasLock()) return;
@@ -1308,7 +1344,10 @@
     if (!state) return;
     const shared = event?.detail?.shared === true;
     state = Object.assign({}, state, { personal_device: !shared });
-    if (shared) maybeReleaseDeferredOffer();
+    if (shared) {
+      tabs?.postMessage("device-shared");
+      maybeReleaseDeferredOffer();
+    }
   });
 
   async function apply(body) {
@@ -1442,23 +1481,36 @@
       void apply(state);
       return;
     }
-    if (visible) maybeReleaseDeferredOffer();
+    if (visible && deferredPersonalOffer && !hasLock() && state && !state.locked) {
+      void refresh();
+    } else if (visible) {
+      maybeReleaseDeferredOffer();
+    }
     void report(visible, visible);
   });
 
-  // Another window of this browser set a lock up or took one away.
+  // Another window of this browser set a lock up, changed device sharing, or took one away.
   async function refresh() {
     const epoch = lockEpoch;
     const response = await api("GET", "/api/auth/me", undefined, { timeouts: [HEARTBEAT_TIMEOUT_MS] }).catch(() => null);
     if (!response?.ok) return;
     const body = await response.json();
-    if (state && epoch === lockEpoch) await apply(body);
+    if (state && epoch === lockEpoch) {
+      if (Number.isFinite(body.completed_turns)) completedTurns = 0;
+      await apply(body);
+      maybeReleaseDeferredOffer();
+    }
   }
 
   if (tabs) {
     tabs.addEventListener("message", (event) => {
       if (event.data === "signed-out") return signIn();
       if (event.data === "locks-changed") return void refresh();
+      if (event.data === "device-shared") {
+        if (state) state = Object.assign({}, state, { personal_device: false });
+        maybeReleaseDeferredOffer();
+        return void refresh();
+      }
       if (event.data !== "locked") return;
       if (!state) {
         lockedElsewhere = true;
@@ -1582,6 +1634,7 @@
     stopHeartbeat();
     state = null;
     deferredPersonalOffer = false;
+    offerWaitingForModal = false;
     completedTurns = 0;
     try { localStorage.removeItem(OFFER_LATER_KEY); } catch (_) { /* no storage */ }
     document.dispatchEvent(new CustomEvent("therapy:signed-out", { detail: { accountId } }));
