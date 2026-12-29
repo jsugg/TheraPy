@@ -31,8 +31,12 @@ import numpy.typing as npt
 from therapy.memory.store import EmotionRecording
 from therapy.observability import clock, telemetry
 from therapy.observability.telemetry import broad_span
+from therapy.perception.ser_switch import PROMPT_NOTES_SWITCH as PROMPT_NOTES_SWITCH
 from therapy.perception.ser_switch import SWITCH as SWITCH
 from therapy.perception.ser_switch import emotion_enabled as emotion_enabled
+from therapy.perception.ser_switch import (
+    emotion_prompt_notes_enabled as emotion_prompt_notes_enabled,
+)
 
 CHILD_SCRIPT = Path(__file__).with_name("ser_child.py")
 SAMPLE_RATE_HZ = 16_000
@@ -666,7 +670,7 @@ class EmotionReadings:
         """Consume at most one late ok reading from an earlier turn in the same session."""
         with self._lock:
             held = self._late_carryover.pop(session_id, None)
-            if held is None:
+            if held is None or not emotion_prompt_notes_enabled():
                 return None
             source_turn_id, reading = held
             if source_turn_id >= before_turn_id or reading.status != "ok":
@@ -703,7 +707,7 @@ class EmotionReadings:
 
     def _record_late_carryover(self, anchor: object, reading: Reading) -> None:
         """Hold the newest late ok reading (K=1) per session; caller holds self._lock."""
-        if reading.status != "ok":
+        if reading.status != "ok" or not emotion_prompt_notes_enabled():
             return
         session_id = getattr(anchor, "session_id", None)
         turn_id = getattr(anchor, "turn_id", None)
