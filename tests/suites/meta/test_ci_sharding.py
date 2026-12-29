@@ -1638,8 +1638,11 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
     assert set(cast(list[str], quality_job["needs"])) == {"static", "pyright", "sharding", "test", "dom"}
     # Never let a failed upstream job skip the required combined check.
     assert quality_job.get("if") == "always()"
+    assert "continue-on-error" not in quality_job
     quality_steps = cast(list[dict[str, object]], quality_job["steps"])
     first_step = quality_steps[0]
+    assert "if" not in first_step
+    assert "continue-on-error" not in first_step
     first_env = cast(dict[str, object], first_step["env"])
     assert first_env["STATIC_RESULT"] == "${{ needs.static.result }}"
     assert first_env["PYRIGHT_RESULT"] == "${{ needs.pyright.result }}"
@@ -1704,10 +1707,12 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
         step for step in quality_steps
         if "ci_shard_tests.py aggregate" in str(step.get("run", ""))
     )
+    assert "continue-on-error" not in aggregate_step
     agg_script = str(aggregate_step["run"])
     assert "--shards 10 " in agg_script
     assert "--expected-plan .local/ci-plan/expected-nodeids.json" in agg_script
     assert "--require-coverage-core sysmon" in agg_script
+    assert "--no-coverage" not in agg_script
     assert "--write-timings .local/ci-timings/node-timings.json" in agg_script
     assert "--cov-min" not in agg_script
     assert any(
