@@ -18,6 +18,7 @@
 
   I18n.extend({
     en: {
+      outreachLoading: "Loading…", outreachLoadFailed: "Couldn’t load",
       observationCount_one: "{count} observation", observationCount_other: "{count} observations",
       connectionCount_one: "{count} connection", connectionCount_other: "{count} connections",
       confirmedCount_one: "{count} confirmed", confirmedCount_other: "{count} confirmed",
@@ -74,6 +75,7 @@
       mutedThemesHeading: "Muted reflection topics",
     },
     pt: {
+      outreachLoading: "Carregando…", outreachLoadFailed: "Não foi possível carregar",
       observationCount_one: "{count} observação", observationCount_other: "{count} observações",
       connectionCount_one: "{count} conexão", connectionCount_other: "{count} conexões",
       confirmedCount_one: "{count} confirmação", confirmedCount_other: "{count} confirmações",
@@ -130,6 +132,7 @@
       mutedThemesHeading: "Temas silenciados",
     },
     es: {
+      outreachLoading: "Cargando…", outreachLoadFailed: "No se pudo cargar",
       observationCount_one: "{count} observación", observationCount_other: "{count} observaciones",
       connectionCount_one: "{count} conexión", connectionCount_other: "{count} conexiones",
       confirmedCount_one: "{count} confirmación", confirmedCount_other: "{count} confirmaciones",
@@ -634,6 +637,7 @@
     const dwellTimers = new Map();
     const reported = new Set();
     let observer = null;
+    let pendingReceipt = null;
 
     function isVisibleAndUncovered() {
       return document.visibilityState === "visible"
@@ -659,6 +663,12 @@
         cancelAllDwells();
         return;
       }
+      if (pendingReceipt && onScreen.has(pendingReceipt.card.dataset.messageId)
+          && pendingReceipt.card.getClientRects().length) {
+        const { opened } = pendingReceipt;
+        pendingReceipt = null;
+        opened();
+      }
       for (const id of [...dwellTimers.keys()]) {
         if (!onScreen.has(id)) cancelDwell(id);
       }
@@ -681,11 +691,37 @@
     document.addEventListener("therapy:covered", cancelAllDwells);
     document.addEventListener("therapy:uncovered", syncSeenTimers);
 
-    function renderWaiting({ messages = [], devices = 0 }) {
+    function whenCardVisible(card, opened) {
+      pendingReceipt = { card, opened };
+      revealPendingCard();
+    }
+
+    function revealPendingCard() {
+      if (pendingReceipt && isVisibleAndUncovered() && pendingReceipt.card.getClientRects().length) {
+        pendingReceipt.card.scrollIntoView({ block: "nearest" });
+      }
+    }
+    document.addEventListener("therapy:memory-tab", revealPendingCard);
+    document.addEventListener("therapy:uncovered", revealPendingCard);
+    document.addEventListener("visibilitychange", revealPendingCard);
+
+    function clearWaiting() {
+      pendingReceipt = null;
       observer?.disconnect();
       cancelAllDwells();
+      observer = null;
       onScreen.clear();
-      observer = new IntersectionObserver((entries) => {
+    }
+    document.addEventListener("therapy:account-changed", () => {
+      clearWaiting();
+      reported.clear();
+    });
+
+    function renderWaiting({ messages = [], devices = 0 }, jobId) {
+      clearWaiting();
+      let target = null;
+      observer = new IntersectionObserver((entries, source) => {
+        if (source !== observer) return;
         for (const entry of entries) {
           onScreen[entry.isIntersecting ? "add" : "delete"](entry.target.dataset.messageId);
         }
@@ -695,6 +731,7 @@
         const card = document.createElement("div");
         card.className = "outreach-message";
         card.dataset.messageId = message.id;
+        if (jobId && message.job_id === jobId) target = card;
         const text = document.createElement("p");
         text.className = "reflection-text";
         text.textContent = message.rendered_text || waitingText(message);
@@ -717,8 +754,32 @@
         observer.observe(card);
         return card;
       }));
+      return target;
     }
-    return { renderWaiting };
+
+    async function loadSection(ids, path, paint, current) {
+      if (!current()) return false;
+      const roots = ids.map(id => document.getElementById(id));
+      if (roots.includes(root)) clearWaiting();
+      for (const container of roots) container.textContent = I18n.t("outreachLoading");
+      try {
+        const data = await api(path, { headers: accountHeaders() });
+        if (!current()) return false;
+        paint(data);
+        return true;
+      } catch {
+        if (!current()) return false;
+        for (const container of roots) {
+          const retry = document.createElement("button");
+          retry.type = "button";
+          retry.textContent = I18n.t("tryAgainNow");
+          retry.addEventListener("click", () => loadSection(ids, path, paint, current));
+          container.replaceChildren(I18n.t("outreachLoadFailed") + " — ", retry);
+        }
+        return false;
+      }
+    }
+    return { renderWaiting, loadSection, whenCardVisible };
   }
 
   function bindPushSettings(api) {
@@ -755,7 +816,6 @@
     let pendingTest = false;
     let postTestTimer = null;
     let deferredVerifyListener = null;
-    let deferredRevealListener = null;
     let syncInFlight = null;
     let renderInFlight = null;
     let lastDiagnosticOutcome = null;
@@ -772,19 +832,11 @@
       }
     }
 
-    function clearDeferredReveal() {
-      if (deferredRevealListener) {
-        document.removeEventListener("therapy:uncovered", deferredRevealListener);
-        deferredRevealListener = null;
-      }
-    }
-
     function resetTestState({ clearStatus = true } = {}) {
       ++testToken;
       testing = false;
       pendingTest = false;
       clearPostTestTimer();
-      clearDeferredReveal();
       remove.disabled = removing;
       if (testButton) {
         testButton.disabled = state !== "on" || removing;
@@ -793,26 +845,9 @@
       if (clearStatus) setTestStatus("");
     }
 
-    function revealCheckIns() {
-      const workspace = document.getElementById("model-workspace");
-      const panelEl = document.querySelector('[data-memory-panel="outreach"]');
-      const visible = Boolean(workspace && !workspace.hidden && panelEl && !panelEl.hidden);
-      if (visible) return;
-      clearDeferredReveal();
-      const open = () => {
-        deferredRevealListener = null;
-        if (location.hash === "#check-ins") {
-          window.dispatchEvent(new HashChangeEvent("hashchange"));
-        } else {
-          location.hash = "#check-ins";
-        }
-      };
-      if (document.documentElement.classList.contains("therapy-covered")) {
-        deferredRevealListener = open;
-        document.addEventListener("therapy:uncovered", open, { once: true });
-      } else {
-        open();
-      }
+    function confirmPushTest() {
+      resetTestState();
+      setTestStatus("pushTestConfirmed", "ok");
     }
 
     function setTestStatus(key, tone = "") {
@@ -941,13 +976,15 @@
       }
     }
 
-    async function renderPushState({ allowAutoHeal = true } = {}) {
+    async function renderPushState({ allowAutoHeal = true, isCurrent = () => true } = {}) {
       if (saving) return;
       if (syncInFlight) {
         try { await syncInFlight; } catch { /* handled inside sync */ }
         if (saving) return;
       }
+      if (!isCurrent()) return;
       const current = ++revision;
+      const active = () => revision === current && isCurrent();
       prepared = null;
       const problem = browserProblem();
       if (problem) {
@@ -965,11 +1002,12 @@
           ]);
           const applicationServerKey = urlBase64ToUint8Array(key.public_key);
           if (applicationServerKey.length !== 65 || applicationServerKey[0] !== 4) throw new Error();
-          if (revision !== current) return;
+          if (!active()) return;
           async function prepare(worker) {
             try {
               if (!worker) worker = await window.AppUpdate.ensureRegistration();
               const subscription = await worker.pushManager.getSubscription();
+              if (!active()) return;
               // One left by another account, or from before all data was deleted,
               // only works with the key it was made for.
               const madeFor = subscription?.options?.applicationServerKey;
@@ -977,17 +1015,17 @@
               // The server may have lost this device, and "On" promises it has not.
               if (subscription && !foreign) {
                 await register(subscription);
-                if (revision !== current) return;
+                if (!active()) return;
                 setPushWanted(true);
                 lastDiagnosticOutcome = null;
                 prepared = { registration: worker, applicationServerKey, foreign: null };
                 paint(browserProblem() || "on");
                 return;
               }
-              if (revision !== current) return;
+              if (!active()) return;
               if (allowAutoHeal && Notification.permission === "granted" && pushWantedState() === "1") {
                 const healed = await autoHeal(worker, applicationServerKey, foreign ? subscription : null, current);
-                if (healed.status === "stale" || revision !== current) return;
+                if (healed.status === "stale" || !active()) return;
                 if (healed.status === "healed") {
                   prepared = { registration: worker, applicationServerKey, foreign: null };
                   paint(browserProblem() || "on");
@@ -1001,7 +1039,7 @@
               prepared = { registration: worker, applicationServerKey, foreign: foreign && subscription };
               paint(browserProblem() || "off");
             } catch {
-              if (revision === current) paint(browserProblem() || "device");
+              if (active()) paint(browserProblem() || "device");
             }
           }
           if (registration?.pushManager && registration.active?.state === "activated") {
@@ -1012,7 +1050,7 @@
             void prepare();
           }
         } catch {
-          if (revision === current) paint(browserProblem() || "server");
+          if (active()) paint(browserProblem() || "server");
         }
       })();
       renderInFlight = run;
@@ -1185,7 +1223,6 @@
       if (testing || saving || removing || state !== "on") return;
       const currentTest = ++testToken;
       clearPostTestTimer();
-      clearDeferredReveal();
       pendingTest = false;
       testing = true;
       testButton.disabled = true;
@@ -1250,13 +1287,7 @@
       if (state === "device") void renderPushState();
     });
     navigator.serviceWorker?.addEventListener("message", (event) => {
-      if (event.data?.type === "push_test_confirmed") {
-        event.ports?.[0]?.postMessage(true);
-        pendingTest = false;
-        clearPostTestTimer();
-        setTestStatus("pushTestConfirmed", "ok");
-        revealCheckIns();
-      } else if (event.data?.type === "push_test_received" && pendingTest) {
+      if (event.data?.type === "push_test_received" && pendingTest) {
         void verifyAfterTest(testToken);
       }
     });
@@ -1305,7 +1336,7 @@
     });
 
     return {
-      renderPushState, syncPushIfGranted, knownPushState: () => browserProblem() || state, PUSH_STATE_KEYS,
+      renderPushState, syncPushIfGranted, confirmPushTest, knownPushState: () => browserProblem() || state, PUSH_STATE_KEYS,
     };
   }
 
@@ -1355,6 +1386,7 @@
     for (const panel of panels) panel.hidden = panel.dataset.memoryPanel !== value;
     if (value === "memories") translateVisit();
     if (options.focus !== false) selected.focus();
+    document.dispatchEvent(new Event("therapy:memory-tab"));
     return true;
   }
 

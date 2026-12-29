@@ -38,6 +38,7 @@ from therapy.dialogue.dispatch import (
     reply_qualifiers,
     unavailable_reply,
 )
+from therapy.dialogue.language_choice import SUPPORTED_LANGUAGES, label_language
 from therapy.extensions import (
     InferenceRouteUnavailable,
     ProviderQuotaOrAuthError,
@@ -45,6 +46,8 @@ from therapy.extensions import (
     TTSUsageDisposition,
 )
 from therapy.observability.context import reply_milestone, reply_timing_scope
+from therapy.perception.stt import DEFAULT_LANGUAGE, clamp_language
+from therapy.speech.chunking import MIN_TAIL_CHARS, tts_tail_coalesce_enabled
 
 MAX_SPECULATIVE_CHARS = 350
 _PREFIX_CHECK_STRIDE_CHARS = 80
@@ -2580,7 +2583,42 @@ class EgressHoldbackGate:
             if whole_approved:
                 s2_stable = True
                 s2_dispatch: ReplyDispatch | None = refreshed_post
+                orphan_remainder = (
+                    tail_text[len(s2_text) :].strip()
+                    if s2_text is not None and tail_text.startswith(s2_text)
+                    else ""
+                )
+                coalesce_orphan = False
                 if (
+                    tts_tail_coalesce_enabled()
+                    and s2_slot is not None
+                    and not s2_slot.settled
+                    and 0 < len(orphan_remainder) < MIN_TAIL_CHARS
+                ):
+                    # Preserve per-segment language enforcement: never coalesce an orphan
+                    # remainder whose detected language diverges from S1 or runtime language.
+                    runtime_lang = clamp_language(runtime_post.language, DEFAULT_LANGUAGE)
+                    s1_lang = label_language(s1_text, fallback=runtime_lang)
+                    remainder_lang = label_language(orphan_remainder, fallback=s1_lang)
+                    remainder_confident = label_language(orphan_remainder, fallback="")
+                    coalesce_orphan = (
+                        remainder_lang in SUPPORTED_LANGUAGES
+                        and remainder_lang == s1_lang
+                        and (not remainder_confident or remainder_confident == runtime_lang)
+                    )
+                if coalesce_orphan and s2_slot is not None:
+                    discard = await self._discard_slot(s2_slot, "orphan_tail_coalesced")
+                    s2_slot = None
+                    if discard is not None:
+                        yield discard
+                    stable_txt, refreshed_txt, runtime_txt = await self._policy_is_stable(
+                        dispatch, 1,
+                    )
+                    s2_stable = (
+                        stable_txt and runtime_txt.policy_revision == s1_policy_revision
+                    )
+                    s2_dispatch = refreshed_txt
+                elif (
                     s2_slot is not None
                     and not s2_slot.settled
                     and s2_text is not None

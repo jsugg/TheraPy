@@ -11,8 +11,9 @@ import os
 import re
 import sqlite3
 import time as time_module
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 from typing import Literal, Protocol, TypedDict, cast
@@ -21,7 +22,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from therapy.control_format import check_compatibility
 from therapy.database import open_database_path, owner_key_directory, sqlite_timeout
-from therapy.dialogue.proactive import CHANNELS, CHECK_IN, GREETING, PUSH
+from therapy.dialogue.proactive import CHANNELS, CHECK_IN, DIGEST, GREETING, PUSH
 from therapy.knowledge.research import ReadingSuggestion, ResearchKB
 from therapy.knowledge.schema import migrate_database
 from therapy.knowledge.user_model import UserModel, boundary_matches
@@ -63,6 +64,14 @@ _MAX_ATTEMPTS = 3
 _WEBPUSH_TIMEOUT_SECONDS = 25
 _WEBPUSH_TTL_SECONDS = 3_600
 _GREETING_LEAD = "One observation is waiting for your take: "
+_DIGEST_LINE_BREAK_RE = re.compile(r"[\r\n\v\f\x1c-\x1e\u0085\u2028\u2029]+")
+_ADMISSION_CLOCK: ContextVar[Callable[[], datetime] | None] = ContextVar(
+    "proactivity_admission_clock", default=None
+)
+
+
+def _single_digest_line(text: str) -> str:
+    return _DIGEST_LINE_BREAK_RE.sub(" ", text).strip()
 # The channel names the page shows in its three languages. As a topic they say nothing.
 _FEATURE_NAMES = frozenset(
     "check-in check-ins checkin checkins seguimiento seguimientos acompanhamento "
@@ -223,7 +232,7 @@ def _timezone(value: str) -> ZoneInfo:
         raise ValueError(f"Unknown IANA timezone: {value!r}") from exc
 
 
-def _matches(topic: str, boundaries: list[str]) -> bool:
+def _matches(topic: str, boundaries: Sequence[str]) -> bool:
     folded = topic.casefold()
     return any(
         boundary.casefold() in folded or boundary_matches(boundary, topic)
@@ -735,7 +744,7 @@ class ProactivityService:
         return cast(ChannelSettings, item)
 
     @staticmethod
-    def _job(row: sqlite3.Row) -> OutreachJob:
+    def _job(row: sqlite3.Row | Mapping[str, object]) -> OutreachJob:
         item = dict(row)
         payload = json.loads(str(item.pop("payload_json")))
         item["payload"] = payload
@@ -1146,8 +1155,21 @@ class ProactivityService:
                 """,
                 (msg_id, job_id, message, stamp),
             )
-        # Respect opt-in push promise: push ONLY if the person turned push on!
+        # Respect opt-in push promise: push ONLY if the person turned push on,
+        # re-checking subscription and push consent before each device.
         if self.channel_settings(PUSH)["enabled"] and self._subscriptions():
+            def caring_admitted(subscription_id: str | None) -> bool:
+                if not self._delivery_enabled:
+                    return False
+                with self._connect() as connection, connection:
+                    connection.execute("BEGIN")
+                    if not self._subscribed(connection, subscription_id):
+                        return False
+                    push_row = connection.execute(
+                        "SELECT enabled FROM proactivity_settings WHERE channel = 'push'"
+                    ).fetchone()
+                    return bool(push_row and push_row["enabled"])
+
             self._deliver_to_devices(
                 json.dumps(
                     {
@@ -1157,6 +1179,7 @@ class ProactivityService:
                     }
                 ),
                 urgency="normal",
+                admitted=caring_admitted,
             )
         return msg_id
 
@@ -1176,8 +1199,273 @@ class ProactivityService:
             topic=settings["topic"],
         )
 
-    def get_job(self, job_id: str) -> OutreachJob | None:
+    @contextmanager
+    def _using_admission_clock(
+        self, explicit_now: datetime | None
+    ) -> Generator[None, None, None]:
+        def _clock() -> datetime:
+            if explicit_now is not None:
+                return explicit_now.astimezone(UTC)
+            return _utc_now().astimezone(UTC)
+
+        token = _ADMISSION_CLOCK.set(_clock)
+        try:
+            yield
+        finally:
+            _ADMISSION_CLOCK.reset(token)
+
+    @staticmethod
+    def _current_admission_now(fallback: datetime) -> datetime:
+        clock = _ADMISSION_CLOCK.get()
+        return clock() if clock is not None else fallback
+
+    @staticmethod
+    def _parse_insight_ids(raw: object) -> list[str]:
+        if not isinstance(raw, str) or not raw.strip():
+            return []
+        try:
+            loaded = cast(object, json.loads(raw))
+        except json.JSONDecodeError:
+            return []
+        if not isinstance(loaded, list):
+            return []
+        return [str(item) for item in cast(list[object], loaded) if item]
+
+    @staticmethod
+    def _reading_bullet_sets(
+        connection: sqlite3.Connection, blocked: Sequence[str]
+    ) -> tuple[set[str], set[str]]:
+        """Return `(live_bullets, known_bullets)` for `Suggested reading` lines."""
+        from therapy.knowledge.research import (
+            _citation,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        try:
+            rows = connection.execute(
+                """
+                SELECT d.corpus_state, d.source_title, d.source_ref,
+                       b.text, b.page, b.heading, b.anchor, b.needs_review
+                FROM research_documents AS d
+                JOIN research_blocks AS b ON b.doc_id = d.id
+                """
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return set(), set()
+        live: set[str] = set()
+        known: set[str] = set()
+        for row in rows:
+            title = str(row["source_title"] or "")
+            source_ref = str(row["source_ref"] or "")
+            heading = str(row["heading"]) if row["heading"] is not None else None
+            page = int(row["page"]) if isinstance(row["page"], int) else None
+            anchor = str(row["anchor"] or "")
+            text = str(row["text"] or "")
+            citation = _citation(title, page, heading, anchor)
+            bullet = f"• {_single_digest_line(f'{citation}, {source_ref}')}"
+            known.add(bullet)
+            if str(row["corpus_state"] or "") != "active" or int(row["needs_review"] or 0) != 0:
+                continue
+            if any(
+                _matches(part, blocked)
+                for part in (title, source_ref, heading or "", text)
+                if part
+            ):
+                continue
+            if not _matches(bullet.removeprefix("• "), blocked):
+                live.add(bullet)
+        return live, known
+
+    def _live_digest_content(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        content: str,
+        insight_ids_json: object,
+        topic: str | None,
+        blocked: Sequence[str],
+        now: datetime,
+        created_at: object = None,
+    ) -> tuple[str | None, list[str]]:
+        """Filter stored digest prose against live permissions and boundaries."""
+        if topic and _matches(topic, blocked):
+            return None, []
+        lines = content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        live_readings, known_readings = self._reading_bullet_sets(connection, blocked)
+        reading_idx: int | None = None
+        reading_bullets: list[str] = []
+        for idx in range(len(lines) - 1, 0, -1):
+            if lines[idx] != "Suggested reading" or lines[idx - 1] != "":
+                continue
+            tail = lines[idx + 1 :]
+            if tail and all(line in known_readings for line in tail):
+                reading_idx = idx - 1
+                reading_bullets = [line for line in tail if line in live_readings]
+                break
+        reflection_lines = lines[:reading_idx] if reading_idx is not None else lines
+        insight_ids = self._parse_insight_ids(insight_ids_json)
+        kept_reflections: list[str] = []
+        kept_insight_ids: list[str] = []
+        if insight_ids:
+            live_map, _ = self._live_insights(
+                connection,
+                blocked=blocked,
+                topic=topic,
+                now=now,
+                include_shown_ids=insight_ids,
+                only_insight_ids=insight_ids,
+                include_confirmed=True,
+                limit=None,
+            )
+            for iid in insight_ids:
+                if iid not in live_map:
+                    continue
+                rendered = _single_digest_line(live_map[iid])
+                if rendered and not _matches(rendered, blocked):
+                    kept_reflections.append(f"• {rendered}")
+                    kept_insight_ids.append(iid)
+        else:
+            reflection_entries: list[str] = []
+            for line in reflection_lines:
+                if line == "Reflection digest" and not reflection_entries:
+                    continue
+                if line.startswith("• "):
+                    reflection_entries.append(line.removeprefix("• "))
+                elif reflection_entries:
+                    reflection_entries[-1] = f"{reflection_entries[-1]}\n{line}"
+            if reflection_entries:
+                created_dt: datetime | None = None
+                if isinstance(created_at, str) and created_at.strip():
+                    try:
+                        created_dt = _parse_datetime(created_at)
+                    except ValueError:
+                        created_dt = None
+                live_map, _, live_snapshots, live_at_created = self._live_insights_with_snapshots(
+                    connection,
+                    blocked=blocked,
+                    topic=topic,
+                    now=now,
+                    render_at=created_dt,
+                    include_all_shown=True,
+                    include_confirmed=True,
+                    limit=None,
+                )
+                authorized_texts: set[str] = set()
+                for iid, text in live_map.items():
+                    authorized_texts.add(text)
+                    authorized_texts.add(_single_digest_line(text))
+                    snap = live_snapshots.get(iid)
+                    if snap:
+                        authorized_texts.add(snap)
+                        authorized_texts.add(_single_digest_line(snap))
+                    rendered_orig = live_at_created.get(iid)
+                    if rendered_orig:
+                        authorized_texts.add(rendered_orig)
+                        authorized_texts.add(_single_digest_line(rendered_orig))
+                for entry in reflection_entries:
+                    cleaned = entry.strip()
+                    flat = _single_digest_line(cleaned)
+                    if (
+                        flat
+                        and (cleaned in authorized_texts or flat in authorized_texts)
+                        and not _matches(cleaned, blocked)
+                        and not _matches(flat, blocked)
+                    ):
+                        kept_reflections.append(f"• {flat}")
+        if not kept_reflections and not reading_bullets:
+            return None, []
+        out_lines = ["Reflection digest", *kept_reflections]
+        if reading_bullets:
+            out_lines += ["", "Suggested reading", *reading_bullets]
+        return "\n".join(out_lines), kept_insight_ids
+
+    def _sanitize_job(
+        self,
+        connection: sqlite3.Connection,
+        row: sqlite3.Row,
+        *,
+        blocked: Sequence[str],
+        never_store: Sequence[str],
+        now: datetime,
+    ) -> OutreachJob:
+        item = dict(row)
+        msg_text = item.pop("msg_text", None)
+        msg_insight_id = item.pop("msg_insight_id", None)
+        digest_content = item.pop("digest_content", None)
+        digest_insight_ids = item.pop("digest_insight_ids", None)
+        digest_created_at = item.pop("digest_created_at", None)
+        item["insight_id"] = msg_insight_id
+        item["message"] = msg_text if msg_text is not None else digest_content
+        job = self._job(item)
+        notified = _notified(job["result"])
+        raw_topic = job["topic"]
+        grounding = _extract_grounding(job["payload"])
+
+        def _clear_grounding() -> None:
+            job["payload"].pop("grounding", None)
+            job["payload"].pop("grounding_source", None)
+
+        if raw_topic and _matches(raw_topic, never_store):
+            job["topic"] = None
+            job["about"] = None
+            job["message"] = None
+            job["insight_id"] = None
+            _clear_grounding()
+            return job
+
+        if job["channel"] == DIGEST or (digest_content is not None and msg_insight_id is None):
+            if digest_content is not None:
+                filtered_digest, _ = self._live_digest_content(
+                    connection,
+                    content=str(digest_content),
+                    insight_ids_json=digest_insight_ids,
+                    topic=raw_topic,
+                    blocked=blocked,
+                    now=now,
+                    created_at=digest_created_at,
+                )
+                job["message"] = filtered_digest
+            else:
+                job["message"] = None
+            return job
+
+        if msg_insight_id is not None:
+            allowed = self._in_app_message_allowed(
+                connection,
+                channel=job["channel"],
+                job_id=job["id"],
+                insight_id=str(msg_insight_id),
+                topic=raw_topic,
+                grounding=grounding,
+                message=str(msg_text or ""),
+                blocked=blocked,
+                never_store=never_store,
+                notified=notified,
+                include_confirmed=True,
+                now=now,
+            )
+            if not allowed:
+                job["message"] = None
+                _clear_grounding()
+            return job
+
+        if grounding is not None:
+            if _matches(grounding, blocked) or (
+                job["message"] and _matches(job["message"], blocked)
+            ):
+                job["message"] = None
+                _clear_grounding()
+            return job
+
+        active_terms = never_store if notified else blocked
+        if (raw_topic and _matches(raw_topic, active_terms)) or (
+            job["message"] and _matches(job["message"], active_terms)
+        ):
+            job["message"] = None
+        return job
+
+    def get_job(self, job_id: str, *, now: datetime | None = None) -> OutreachJob | None:
         """Return one observable job ledger record by ID, or None if missing."""
+        current = (now or _utc_now()).astimezone(UTC)
         query = """
             SELECT j.*,
                    (SELECT m.seen_at FROM in_app_messages m
@@ -1185,24 +1473,37 @@ class ProactivityService:
                     ORDER BY m.rowid DESC LIMIT 1) AS seen_at,
                    (SELECT m.insight_id FROM in_app_messages m
                     WHERE m.job_id = j.id AND m.insight_id IS NOT NULL
-                    ORDER BY m.rowid DESC LIMIT 1) AS insight_id,
-                   COALESCE(
-                       (SELECT m.message FROM in_app_messages m
-                        WHERE m.job_id = j.id
-                        ORDER BY m.rowid DESC LIMIT 1),
-                       (SELECT d.content FROM digests d
-                        WHERE d.job_id = j.id
-                        ORDER BY d.rowid DESC LIMIT 1)
-                   ) AS message
+                    ORDER BY m.rowid DESC LIMIT 1) AS msg_insight_id,
+                   (SELECT m.message FROM in_app_messages m
+                    WHERE m.job_id = j.id
+                    ORDER BY m.rowid DESC LIMIT 1) AS msg_text,
+                   (SELECT d.content FROM digests d
+                    WHERE d.job_id = j.id
+                    ORDER BY d.rowid DESC LIMIT 1) AS digest_content,
+                   (SELECT d.insight_ids_json FROM digests d
+                    WHERE d.job_id = j.id
+                    ORDER BY d.rowid DESC LIMIT 1) AS digest_insight_ids,
+                   (SELECT d.created_at FROM digests d
+                    WHERE d.job_id = j.id
+                    ORDER BY d.rowid DESC LIMIT 1) AS digest_created_at
             FROM proactivity_jobs j
             WHERE j.id = ?
         """
         with self._connect() as connection:
             row = connection.execute(query, (job_id,)).fetchone()
-        return None if row is None else self._job(row)
+            if row is None:
+                return None
+            blocked = self._blocked_terms(connection)
+            never_store = self._never_store_terms(connection)
+            return self._sanitize_job(
+                connection, row, blocked=blocked, never_store=never_store, now=current
+            )
 
-    def jobs(self, *, state: JobState | None = None) -> list[OutreachJob]:
+    def jobs(
+        self, *, state: JobState | None = None, now: datetime | None = None
+    ) -> list[OutreachJob]:
         """Return observable job ledger records."""
+        current = (now or _utc_now()).astimezone(UTC)
         query = """
             SELECT j.*,
                    (SELECT m.seen_at FROM in_app_messages m
@@ -1210,15 +1511,19 @@ class ProactivityService:
                     ORDER BY m.rowid DESC LIMIT 1) AS seen_at,
                    (SELECT m.insight_id FROM in_app_messages m
                     WHERE m.job_id = j.id AND m.insight_id IS NOT NULL
-                    ORDER BY m.rowid DESC LIMIT 1) AS insight_id,
-                   COALESCE(
-                       (SELECT m.message FROM in_app_messages m
-                        WHERE m.job_id = j.id
-                        ORDER BY m.rowid DESC LIMIT 1),
-                       (SELECT d.content FROM digests d
-                        WHERE d.job_id = j.id
-                        ORDER BY d.rowid DESC LIMIT 1)
-                   ) AS message
+                    ORDER BY m.rowid DESC LIMIT 1) AS msg_insight_id,
+                   (SELECT m.message FROM in_app_messages m
+                    WHERE m.job_id = j.id
+                    ORDER BY m.rowid DESC LIMIT 1) AS msg_text,
+                   (SELECT d.content FROM digests d
+                    WHERE d.job_id = j.id
+                    ORDER BY d.rowid DESC LIMIT 1) AS digest_content,
+                   (SELECT d.insight_ids_json FROM digests d
+                    WHERE d.job_id = j.id
+                    ORDER BY d.rowid DESC LIMIT 1) AS digest_insight_ids,
+                   (SELECT d.created_at FROM digests d
+                    WHERE d.job_id = j.id
+                    ORDER BY d.rowid DESC LIMIT 1) AS digest_created_at
             FROM proactivity_jobs j
         """
         params: tuple[str, ...] = ()
@@ -1228,7 +1533,14 @@ class ProactivityService:
         query += " ORDER BY j.due_at, j.id"
         with self._connect() as connection:
             rows = connection.execute(query, params).fetchall()
-        return [self._job(row) for row in rows]
+            blocked = self._blocked_terms(connection)
+            never_store = self._never_store_terms(connection)
+            return [
+                self._sanitize_job(
+                    connection, row, blocked=blocked, never_store=never_store, now=current
+                )
+                for row in rows
+            ]
 
     @staticmethod
     def _next_scheduled_due(settings: ChannelSettings, now: datetime) -> datetime:
@@ -1262,29 +1574,7 @@ class ProactivityService:
         current = (now or _utc_now()).astimezone(UTC)
         channels = self.settings()
         with self._connect() as connection:
-            blocked = [
-                str(row[0])
-                for row in connection.execute(
-                    "SELECT value FROM boundaries UNION SELECT topic FROM outreach_topic_suppressions"
-                )
-            ]
-            has_waiting_reflection = (
-                connection.execute(
-                    """
-                    SELECT 1
-                    FROM pending_insights p
-                    LEFT JOIN nodes n ON p.claim_kind = 'node' AND n.id = p.claim_id
-                    LEFT JOIN edges e ON p.claim_kind = 'edge' AND e.id = p.claim_id
-                    WHERE (p.state IN ('queued', 'delivered')
-                           OR (p.state = 'snoozed' AND p.snoozed_until <= :now))
-                      AND ((n.status = 'proposed' AND n.never_initiate = 0)
-                           OR e.status = 'proposed')
-                    LIMIT 1
-                    """,
-                    {"now": _iso(current)},
-                ).fetchone()
-                is not None
-            )
+            blocked = self._blocked_terms(connection)
             guaranteed: list[tuple[datetime, int, dict[str, object]]] = []
             fallback: list[tuple[datetime, int, dict[str, object]]] = []
             for settings in channels:
@@ -1315,10 +1605,20 @@ class ProactivityService:
                     "scheduled": True,
                 }
                 priority = 0 if channel == CHECK_IN else 1
-                if channel == CHECK_IN or has_waiting_reflection:
+                if channel == CHECK_IN:
                     guaranteed.append((due, priority, entry))
                 else:
-                    fallback.append((due, priority, entry))
+                    live_statements, _ = self._live_insights(
+                        connection,
+                        blocked=blocked,
+                        topic=topic,
+                        now=current,
+                        limit=1,
+                    )
+                    if live_statements:
+                        guaranteed.append((due, priority, entry))
+                    else:
+                        fallback.append((due, priority, entry))
         pool = guaranteed or fallback
         if not pool:
             return None
@@ -1373,13 +1673,7 @@ class ProactivityService:
         """Report whether this topic is muted from proactive outreach."""
         if not topic:
             return False
-        with self._connect() as connection:
-            row = connection.execute(
-                "SELECT 1 FROM outreach_topic_suppressions "
-                "WHERE lower(topic) = lower(?) LIMIT 1",
-                (topic,),
-            ).fetchone()
-        return row is not None
+        return _matches(topic, self.suppressed_topics())
 
     def suppress_topic(self, topic: str, *, now: datetime | None = None) -> int:
         """Mute a proactive topic and retire its upcoming jobs.
@@ -1398,28 +1692,33 @@ class ProactivityService:
                     "(topic, created_at) VALUES (?, ?)",
                     (normalized, _iso(current)),
                 )
-                cancelled = connection.execute(
+                pending_rows = connection.execute(
                     """
-                    SELECT id, channel FROM proactivity_jobs
+                    SELECT id, channel, topic FROM proactivity_jobs
                     WHERE state IN ('pending','retry') AND topic IS NOT NULL
-                      AND lower(topic) = lower(?)
-                    """,
-                    (normalized,),
+                    """
                 ).fetchall()
-                connection.execute(
-                    """
-                    UPDATE proactivity_jobs SET state = 'suppressed',
-                        result_json = json_patch(COALESCE(result_json, '{}'), ?),
-                        next_attempt_at = NULL, updated_at = ?
-                    WHERE state IN ('pending','retry') AND topic IS NOT NULL
-                      AND lower(topic) = lower(?)
-                    """,
-                    (
-                        _outcome({"reason": "topic_suppressed"}),
-                        _iso(current),
-                        normalized,
-                    ),
-                )
+                cancelled = [
+                    row
+                    for row in pending_rows
+                    if _matches(str(row["topic"]), [normalized])
+                ]
+                if cancelled:
+                    cancelled_ids = [str(row["id"]) for row in cancelled]
+                    placeholders = ",".join("?" for _ in cancelled_ids)
+                    connection.execute(
+                        f"""
+                        UPDATE proactivity_jobs SET state = 'suppressed',
+                            result_json = json_patch(COALESCE(result_json, '{{}}'), ?),
+                            next_attempt_at = NULL, updated_at = ?
+                        WHERE id IN ({placeholders})
+                        """,
+                        (
+                            _outcome({"reason": "topic_suppressed"}),
+                            _iso(current),
+                            *cancelled_ids,
+                        ),
+                    )
         for row in cancelled:
             _record_job("suppressed", row["channel"])
             _record_suppression("topic_suppressed", row["channel"])
@@ -1465,6 +1764,15 @@ class ProactivityService:
             _record_job("opened", opened["channel"])
         return opened
 
+    @staticmethod
+    def _blocked_terms(connection: sqlite3.Connection) -> list[str]:
+        return [
+            str(row[0])
+            for row in connection.execute(
+                "SELECT value FROM boundaries UNION SELECT topic FROM outreach_topic_suppressions"
+            )
+        ]
+
     def _authorized_topic(
         self, connection: sqlite3.Connection, job: OutreachJob, now: datetime,
     ) -> list[str] | None:
@@ -1478,61 +1786,137 @@ class ProactivityService:
             or _quiet(self._settings(settings), now)[0]
         ):
             return None
-        blocked = [
-            str(row[0])
-            for row in connection.execute(
-                "SELECT value FROM boundaries UNION SELECT topic FROM outreach_topic_suppressions"
-            )
-        ]
+        blocked = self._blocked_terms(connection)
         return None if job["topic"] and _matches(job["topic"], blocked) else blocked
 
-    def _live_content(
+    def _live_insights(
         self,
         connection: sqlite3.Connection,
-        job: OutreachJob,
+        *,
+        blocked: Sequence[str],
+        topic: str | None,
         now: datetime,
-        readings: list[ReadingSuggestion],
-    ) -> tuple[dict[str, str], list[ReadingSuggestion], set[str]]:
-        """Read permissions and content from the same snapshot as the local write or push admission."""
+        include_shown_ids: Collection[str] = (),
+        include_all_shown: bool = False,
+        only_insight_ids: Collection[str] | None = None,
+        include_confirmed: bool = False,
+        limit: int | None = 5,
+    ) -> tuple[dict[str, str], set[str]]:
+        statements, rendered_ids, _, _ = self._live_insights_with_snapshots(
+            connection,
+            blocked=blocked,
+            topic=topic,
+            now=now,
+            include_shown_ids=include_shown_ids,
+            include_all_shown=include_all_shown,
+            only_insight_ids=only_insight_ids,
+            include_confirmed=include_confirmed,
+            limit=limit,
+        )
+        return statements, rendered_ids
+
+    def _live_insights_with_snapshots(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        blocked: Sequence[str],
+        topic: str | None,
+        now: datetime,
+        render_at: datetime | None = None,
+        include_shown_ids: Collection[str] = (),
+        include_all_shown: bool = False,
+        only_insight_ids: Collection[str] | None = None,
+        include_confirmed: bool = False,
+        limit: int | None = 5,
+    ) -> tuple[dict[str, str], set[str], dict[str, str], dict[str, str]]:
+        """Return live, permission-authorized reflections from the current SQLite snapshot."""
         from therapy.knowledge.reflection_writer import (
             ReflectionPayload,
             is_positive_reflection,
             render_reflection,
         )
 
-        blocked = self._authorized_topic(connection, job, now)
-        if blocked is None:
-            return {}, [], set()
-        topic = job["topic"]
+        if only_insight_ids is not None and not only_insight_ids:
+            return {}, set(), {}, {}
+        now_iso = _iso(now)
+        state_clauses = [
+            "p.state IN ('queued', 'delivered')",
+            "(p.state = 'snoozed' AND p.snoozed_until <= ?)",
+        ]
+        params: list[object] = [now_iso]
+        if include_all_shown:
+            allowed_shown = "('shown', 'confirmed')" if include_confirmed else "('shown')"
+            state_clauses.append(f"p.state IN {allowed_shown}")
+        else:
+            shown_list = sorted({str(iid) for iid in include_shown_ids if iid})
+            if shown_list:
+                placeholders = ",".join("?" for _ in shown_list)
+                allowed_shown = "('shown', 'confirmed')" if include_confirmed else "('shown')"
+                state_clauses.append(f"(p.state IN {allowed_shown} AND p.id IN ({placeholders}))")
+                params.extend(shown_list)
+        id_clause = ""
+        if only_insight_ids is not None:
+            only_list = sorted({str(iid) for iid in only_insight_ids if iid})
+            if not only_list:
+                return {}, set(), {}, {}
+            placeholders = ",".join("?" for _ in only_list)
+            id_clause = f"AND p.id IN ({placeholders})"
+            params.extend(only_list)
+        claim_statuses = "('proposed', 'confirmed')" if include_confirmed else "('proposed')"
+        params.extend([now_iso, now_iso, now_iso, now_iso])
         rows = connection.execute(
-            """
+            f"""
             SELECT p.id, p.statement_snapshot, p.note_payload_json, p.claim_kind,
-                   n.type AS node_type, e.type AS edge_type,
-                   src.statement AS src, dst.statement AS dst
+                   n.id AS node_id, n.type AS node_type, e.type AS edge_type,
+                   src.id AS src_id, src.statement AS src,
+                   dst.id AS dst_id, dst.statement AS dst
             FROM pending_insights p
             LEFT JOIN nodes n ON p.claim_kind = 'node' AND n.id = p.claim_id
             LEFT JOIN edges e ON p.claim_kind = 'edge' AND e.id = p.claim_id
             LEFT JOIN nodes src ON src.id = e.src
             LEFT JOIN nodes dst ON dst.id = e.dst
-            WHERE (p.state IN ('queued', 'delivered') OR
-                   (p.state = 'snoozed' AND p.snoozed_until <= :now))
+            WHERE ({' OR '.join(state_clauses)})
+              {id_clause}
               AND (
-                (n.status = 'proposed' AND n.never_initiate = 0
+                (n.status IN {claim_statuses} AND n.never_initiate = 0
+                 AND COALESCE(n.sensitivity, 'normal') != 'crisis'
                  AND n.statement = p.statement_snapshot
-                 AND (n.revalidation_due_at IS NULL OR n.revalidation_due_at > :now))
+                 AND (n.revalidation_due_at IS NULL OR n.revalidation_due_at > ?))
                 OR
-                (e.status = 'proposed' AND e.statement = p.statement_snapshot
-                 AND (e.revalidation_due_at IS NULL OR e.revalidation_due_at > :now)
+                (e.status IN {claim_statuses} AND e.statement = p.statement_snapshot
+                 AND (e.revalidation_due_at IS NULL OR e.revalidation_due_at > ?)
                  AND src.status IN ('observation','proposed','confirmed')
                  AND dst.status IN ('observation','proposed','confirmed')
                  AND src.never_initiate = 0 AND dst.never_initiate = 0
-                 AND (src.revalidation_due_at IS NULL OR src.revalidation_due_at > :now)
-                 AND (dst.revalidation_due_at IS NULL OR dst.revalidation_due_at > :now))
+                 AND COALESCE(src.sensitivity, 'normal') != 'crisis'
+                 AND COALESCE(dst.sensitivity, 'normal') != 'crisis'
+                 AND (src.revalidation_due_at IS NULL OR src.revalidation_due_at > ?)
+                 AND (dst.revalidation_due_at IS NULL OR dst.revalidation_due_at > ?))
               )
             ORDER BY p.proposed_at, p.id
             """,
-            {"now": _iso(now)},
+            tuple(params),
         ).fetchall()
+
+        aliases_by_node: dict[int, list[str]] = {}
+        if blocked and rows:
+            candidate_node_ids = sorted(
+                {
+                    int(row[col])
+                    for row in rows
+                    for col in ("node_id", "src_id", "dst_id")
+                    if row[col] is not None
+                }
+            )
+            if candidate_node_ids:
+                placeholders = ",".join("?" for _ in candidate_node_ids)
+                for alias_row in connection.execute(
+                    f"SELECT node_id, alias FROM node_aliases WHERE node_id IN ({placeholders})",
+                    tuple(candidate_node_ids),
+                ).fetchall():
+                    aliases_by_node.setdefault(int(alias_row["node_id"]), []).append(
+                        str(alias_row["alias"])
+                    )
 
         def _row_priority(row: sqlite3.Row) -> int:
             raw_payload = row["note_payload_json"]
@@ -1552,30 +1936,74 @@ class ProactivityService:
         ordered_rows = sorted(rows, key=_row_priority)
         statements: dict[str, str] = {}
         rendered_ids: set[str] = set()
+        snapshots: dict[str, str] = {}
+        rendered_at_time: dict[str, str] = {}
         for row in ordered_rows:
-            check_texts = [row["statement_snapshot"], row["src"], row["dst"]]
+            check_texts: list[object] = [row["statement_snapshot"], row["src"], row["dst"]]
+            for col in ("node_id", "src_id", "dst_id"):
+                if row[col] is not None:
+                    check_texts.extend(aliases_by_node.get(int(row[col]), ()))
             if any(_matches(str(text), blocked) for text in check_texts if text):
                 continue
             if topic and not boundary_matches(topic, str(row["statement_snapshot"])):
                 continue
             raw_payload = row["note_payload_json"]
             rendered: str | None = None
+            rendered_orig: str | None = None
             if isinstance(raw_payload, str) and raw_payload.strip():
                 try:
                     loaded = json.loads(raw_payload)
                     if isinstance(loaded, dict):
-                        rendered = render_reflection(cast(ReflectionPayload, loaded), now=now)
+                        payload_obj = cast(ReflectionPayload, loaded)
+                        rendered = render_reflection(payload_obj, now=now)
+                        if render_at is not None:
+                            rendered_orig = render_reflection(payload_obj, now=render_at)
                 except json.JSONDecodeError:
                     rendered = None
+                    rendered_orig = None
+            iid = str(row["id"])
+            snap = str(row["statement_snapshot"])
             if rendered:
                 if _matches(rendered, blocked):
                     continue
-                statements[str(row["id"])] = rendered
-                rendered_ids.add(str(row["id"]))
+                if rendered_orig and _matches(rendered_orig, blocked):
+                    continue
+                statements[iid] = rendered
+                rendered_ids.add(iid)
+                snapshots[iid] = snap
+                if rendered_orig:
+                    rendered_at_time[iid] = rendered_orig
             else:
-                statements[str(row["id"])] = str(row["statement_snapshot"])
-            if topic or len(statements) == 5:
+                statements[iid] = snap
+                snapshots[iid] = snap
+            if limit is not None and (topic or len(statements) == limit):
                 break
+        return statements, rendered_ids, snapshots, rendered_at_time
+
+    def _live_content(
+        self,
+        connection: sqlite3.Connection,
+        job: OutreachJob,
+        now: datetime,
+        readings: list[ReadingSuggestion],
+        *,
+        include_shown_ids: Collection[str] = (),
+        only_insight_ids: Collection[str] | None = None,
+    ) -> tuple[dict[str, str], list[ReadingSuggestion], set[str]]:
+        """Read permissions and content from the same snapshot as the local write or push admission."""
+        blocked = self._authorized_topic(connection, job, now)
+        if blocked is None:
+            return {}, [], set()
+        topic = job["topic"]
+        statements, rendered_ids = self._live_insights(
+            connection,
+            blocked=blocked,
+            topic=topic,
+            now=now,
+            include_shown_ids=include_shown_ids,
+            only_insight_ids=only_insight_ids,
+            limit=None if only_insight_ids is not None else 5,
+        )
         current = (
             [
                 reading
@@ -1594,6 +2022,79 @@ class ProactivityService:
             else []
         )
         return statements, current, rendered_ids
+
+    @staticmethod
+    def _never_store_terms(connection: sqlite3.Connection) -> list[str]:
+        return [
+            str(row[0])
+            for row in connection.execute(
+                "SELECT value FROM boundaries WHERE kind = 'never_store'"
+            )
+        ]
+
+    def _in_app_message_allowed(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        channel: str | None = None,
+        job_id: str | None = None,
+        insight_id: str | None,
+        topic: str | None,
+        grounding: str | None,
+        message: str,
+        blocked: Sequence[str],
+        never_store: Sequence[str],
+        notified: bool,
+        include_confirmed: bool = False,
+        now: datetime,
+    ) -> bool:
+        """Check whether a queued in-app outreach card still respects live permissions and boundaries."""
+        if insight_id:
+            if topic and _matches(topic, blocked):
+                return False
+            live, _ = self._live_insights(
+                connection,
+                blocked=blocked,
+                topic=topic,
+                now=now,
+                include_shown_ids=(insight_id,),
+                only_insight_ids=(insight_id,),
+                include_confirmed=include_confirmed,
+                limit=None,
+            )
+            return insight_id in live
+        if channel == DIGEST and job_id is not None:
+            digest_row = connection.execute(
+                "SELECT content, insight_ids_json, created_at FROM digests WHERE job_id = ? ORDER BY rowid DESC LIMIT 1",
+                (job_id,),
+            ).fetchone()
+            if digest_row is None:
+                return False
+            filtered_content, _ = self._live_digest_content(
+                connection,
+                content=str(digest_row["content"] or ""),
+                insight_ids_json=digest_row["insight_ids_json"],
+                topic=topic,
+                blocked=blocked,
+                now=now,
+                created_at=digest_row["created_at"],
+            )
+            return filtered_content is not None
+        # Memory/session-grounded check-ins are NEVER exempted from topic mutes or boundaries.
+        if grounding:
+            if topic and _matches(topic, blocked):
+                return False
+            if _matches(grounding, blocked):
+                return False
+            if message and _matches(message, blocked):
+                return False
+            return True
+        active_terms = never_store if notified else blocked
+        if topic and _matches(topic, active_terms):
+            return False
+        if message and _matches(message, active_terms):
+            return False
+        return True
 
     def _subscriptions(self) -> list[tuple[str, dict[str, object]]]:
         with self._connect() as connection:
@@ -1724,6 +2225,7 @@ class ProactivityService:
         readings: list[ReadingSuggestion] | None = None,
     ) -> int:
         def admitted(subscription_id: str | None) -> bool:
+            check_at = self._current_admission_now(now)
             with self._connect() as connection, connection:
                 connection.execute("BEGIN")
                 if not self._subscribed(connection, subscription_id):
@@ -1736,35 +2238,22 @@ class ProactivityService:
                 if (
                     not settings["enabled"]
                     or (settings["topic"] and settings["topic"] != job["topic"])
-                    or _quiet(settings, now)[0]
+                    or _quiet(settings, check_at)[0]
                 ):
                     return False
-                statements, current, _ = self._live_content(
-                    connection, job, now, readings or []
-                )
                 if digest is not None:
-                    if current or statements.items() & digest.items():
-                        return True
-                    # A digest that just marked its reflections `shown` still passes if
-                    # any of those reflections remain live (not deleted/muted/rejected).
-                    for insight_id in digest:
-                        row = connection.execute(
-                            """
-                            SELECT p.claim_kind, p.claim_id, n.status AS n_status, n.never_initiate AS n_ni,
-                                   e.status AS e_status
-                            FROM pending_insights p
-                            LEFT JOIN nodes n ON p.claim_kind = 'node' AND n.id = p.claim_id
-                            LEFT JOIN edges e ON p.claim_kind = 'edge' AND e.id = p.claim_id
-                            WHERE p.id = ? AND p.state = 'shown'
-                            """,
-                            (insight_id,),
-                        ).fetchone()
-                        if row is not None and (
-                            (row["claim_kind"] == "node" and row["n_status"] == "proposed" and not row["n_ni"])
-                            or (row["claim_kind"] == "edge" and row["e_status"] == "proposed")
-                        ):
-                            return True
-                    return False
+                    statements, current, _ = self._live_content(
+                        connection,
+                        job,
+                        check_at,
+                        readings or [],
+                        include_shown_ids=tuple(digest),
+                        only_insight_ids=tuple(digest),
+                    )
+                    return bool(current or (statements.items() & digest.items()))
+                statements, _, _ = self._live_content(
+                    connection, job, check_at, readings or []
+                )
                 return bool(statements)
 
         return self._deliver_to_devices(digest_payload(job["id"]), admitted=admitted)
@@ -1790,11 +2279,12 @@ class ProactivityService:
         def admitted(subscription_id: str | None) -> bool:
             if subscription_id in reached:
                 return False
+            check_at = self._current_admission_now(now)
             with self._connect() as connection, connection:
                 connection.execute("BEGIN")
                 return (
                     self._subscribed(connection, subscription_id)
-                    and self._authorized_topic(connection, job, now) is not None
+                    and self._authorized_topic(connection, job, check_at) is not None
                 )
 
         def accepted(subscription_id: str) -> None:
@@ -1903,11 +2393,13 @@ class ProactivityService:
         period = str(job["payload"].get("period", ""))
         days = 1 if period.count("-") == 2 else 7
         period_start = period_end - timedelta(days=days)
-        lines = ["Reflection digest"] + [f"• {statement}" for statement in statements]
+        lines = ["Reflection digest"] + [
+            f"• {_single_digest_line(statement)}" for statement in statements
+        ]
         if readings:
             lines += ["", "Suggested reading"]
             lines += [
-                f"• {reading['citation']}, {reading['source_ref']}"
+                f"• {_single_digest_line(f'{reading['citation']}, {reading['source_ref']}')}"
                 for reading in readings
             ]
         content = "\n".join(lines)
@@ -2080,6 +2572,11 @@ class ProactivityService:
                     connection.execute("BEGIN IMMEDIATE")
                     if self._authorized_topic(connection, job, now) is None:
                         return {"suppressed": "nothing_due"}
+                    connection.execute(
+                        "UPDATE in_app_messages SET message = ?, insight_id = NULL "
+                        "WHERE job_id = ? AND state = 'queued'",
+                        (message, job["id"]),
+                    )
                     self._local_message(connection, job, message)
             else:
                 if reflections_on_hold(
@@ -2098,9 +2595,36 @@ class ProactivityService:
                     if blocked is None:
                         return {"suppressed": "nothing_due"}
                     existing_msg = connection.execute(
-                        "SELECT 1 FROM in_app_messages WHERE job_id = ? LIMIT 1",
+                        "SELECT id, message, state, insight_id FROM in_app_messages "
+                        "WHERE job_id = ? ORDER BY rowid DESC LIMIT 1",
                         (job["id"],),
                     ).fetchone()
+                    if existing_msg is not None and existing_msg["state"] == "queued":
+                        still_live = self._in_app_message_allowed(
+                            connection,
+                            channel=job["channel"],
+                            job_id=job["id"],
+                            insight_id=str(existing_msg["insight_id"]) if existing_msg["insight_id"] else None,
+                            topic=job["topic"],
+                            grounding=_extract_grounding(job["payload"]),
+                            message=str(existing_msg["message"] or ""),
+                            blocked=blocked,
+                            never_store=self._never_store_terms(connection),
+                            notified=_notified(job["result"]),
+                            now=now,
+                        )
+                        if not still_live:
+                            connection.execute(
+                                "DELETE FROM in_app_messages WHERE id = ?",
+                                (existing_msg["id"],),
+                            )
+                            connection.execute(
+                                "UPDATE proactivity_jobs "
+                                "SET payload_json = json_remove(COALESCE(payload_json, '{}'), '$.grounding', '$.grounding_source') "
+                                "WHERE id = ?",
+                                (job["id"],),
+                            )
+                            existing_msg = None
                     if existing_msg is None:
                         statements, _, _ = self._live_content(
                             connection, job, now, []
@@ -2221,6 +2745,22 @@ class ProactivityService:
                         """,
                         (stamp, stamp, first_id),
                     )
+                else:
+                    # Wake an expired snooze that just became eligible so subsequent
+                    # live reads do not re-hide it under an earlier wall clock while
+                    # still honoring any new snooze applied after delivery.
+                    stamp = _iso(now)
+                    connection.execute(
+                        """
+                        UPDATE pending_insights
+                        SET state = 'delivered',
+                            delivered_at = COALESCE(delivered_at, ?),
+                            snoozed_until = NULL,
+                            updated_at = ?
+                        WHERE id = ? AND state = 'snoozed' AND snoozed_until <= ?
+                        """,
+                        (stamp, stamp, first_id, stamp),
+                    )
                 return {"in_app": 1}
 
             self._digest(
@@ -2232,19 +2772,33 @@ class ProactivityService:
                 insight_ids=list(statements.keys()),
             )
             shown_ids = [iid for iid in statements if iid in rendered_ids]
-            if shown_ids:
+            woken_ids = [iid for iid in statements if iid not in rendered_ids]
+            if shown_ids or woken_ids:
                 stamp = _iso(now)
-                connection.executemany(
-                    """
-                    UPDATE pending_insights
-                    SET state = 'shown',
-                        delivered_at = COALESCE(delivered_at, ?),
-                        snoozed_until = NULL,
-                        updated_at = ?
-                    WHERE id = ? AND state IN ('queued', 'delivered', 'snoozed')
-                    """,
-                    [(stamp, stamp, iid) for iid in shown_ids],
-                )
+                if shown_ids:
+                    connection.executemany(
+                        """
+                        UPDATE pending_insights
+                        SET state = 'shown',
+                            delivered_at = COALESCE(delivered_at, ?),
+                            snoozed_until = NULL,
+                            updated_at = ?
+                        WHERE id = ? AND state IN ('queued', 'delivered', 'snoozed')
+                        """,
+                        [(stamp, stamp, iid) for iid in shown_ids],
+                    )
+                if woken_ids:
+                    connection.executemany(
+                        """
+                        UPDATE pending_insights
+                        SET state = 'delivered',
+                            delivered_at = COALESCE(delivered_at, ?),
+                            snoozed_until = NULL,
+                            updated_at = ?
+                        WHERE id = ? AND state = 'snoozed' AND snoozed_until <= ?
+                        """,
+                        [(stamp, stamp, iid, stamp) for iid in woken_ids],
+                    )
             self._local_message(
                 connection,
                 job,
@@ -2289,15 +2843,27 @@ class ProactivityService:
         with _proactivity_span("guards"):
             settings = self.channel_settings(job["channel"])
             if job["channel"] == CHECK_IN and settings["topic"] != job["topic"]:
-                # Waiting out quiet hours, it takes the topic chosen meanwhile.
+                # Waiting out quiet hours or retrying after a topic change: adopt
+                # the live topic and retire any stale queued card/grounding from
+                # the previous topic before recreating the card.
                 job["topic"] = settings["topic"]
                 job["about"] = _about(job["topic"])
+                job["payload"].pop("grounding", None)
+                job["payload"].pop("grounding_source", None)
                 with self._connect() as connection, connection:
                     connection.execute(
-                        "UPDATE proactivity_jobs SET topic = ? WHERE id = ?",
+                        "UPDATE proactivity_jobs SET topic = ?, "
+                        "payload_json = json_remove(COALESCE(payload_json, '{}'), '$.grounding', '$.grounding_source') "
+                        "WHERE id = ?",
                         (job["topic"], job_id),
                     )
-            boundaries = self.model.never_initiate_topics()
+                    connection.execute(
+                        "DELETE FROM in_app_messages WHERE job_id = ? AND state = 'queued'",
+                        (job_id,),
+                    )
+            boundaries = (
+                self.model.never_initiate_topics() + self.model.never_store_topics()
+            )
             quiet, allowed_at = _quiet(settings, current)
             if not settings["enabled"]:
                 return self._finish(
@@ -2314,7 +2880,7 @@ class ProactivityService:
             if quiet and allowed_at is not None:
                 return self._postpone(job_id, allowed_at, current)
         try:
-            with _proactivity_span("delivery"):
+            with _proactivity_span("delivery"), self._using_admission_clock(now):
                 result = self._deliver_content(job, current)
             if "suppressed" in result:
                 return self._finish(
@@ -2505,10 +3071,12 @@ class ProactivityService:
             if span is not None:
                 span.set_attribute("count", len(rows))
             for row in rows:
-                self.deliver(str(row["id"]), now=current)
+                self.deliver(str(row["id"]), now=now)
         return len(rows)
 
-    def in_app_messages(self, *, consume: bool = False) -> list[dict[str, object]]:
+    def in_app_messages(
+        self, *, consume: bool = False, now: datetime | None = None
+    ) -> list[dict[str, object]]:
         """Return what waits in the app: the newest per channel and topic.
 
         `consume` serves pages opened before `mark_seen` existed. They ask for it
@@ -2519,9 +3087,11 @@ class ProactivityService:
             render_reflection,
         )
 
-        now_dt = _utc_now()
+        now_dt = (now or _utc_now()).astimezone(UTC)
         with self._connect() as connection:
             with connection:
+                blocked = self._blocked_terms(connection)
+                never_store = self._never_store_terms(connection)
                 rows = connection.execute(
                     """
                     SELECT m.*, j.topic, j.payload_json, j.result_json,
@@ -2532,10 +3102,12 @@ class ProactivityService:
                     ORDER BY m.created_at, m.rowid
                     """
                 ).fetchall()
-                newest: dict[tuple[str, str], dict[str, object]] = {}
+                newest: dict[tuple[str, str], tuple[dict[str, object], str | None]] = {}
                 for row in rows:
                     item = dict(row)
-                    about = _about(item.pop("topic"))
+                    raw_topic_val = item.pop("topic")
+                    raw_topic = str(raw_topic_val) if raw_topic_val else None
+                    about = _about(raw_topic)
                     raw_job_payload = item.pop("payload_json", None)
                     result = item.pop("result_json")
                     raw_payload = item.pop("note_payload_json", None)
@@ -2570,9 +3142,24 @@ class ProactivityService:
                         item["insight_state"] = insight_state
                     key = (str(item["channel"]), (about or "").casefold())
                     newest.pop(key, None)
-                    newest[key] = item
+                    newest[key] = (item, raw_topic)
                 waiting = [
-                    item for item in newest.values() if item["state"] == "queued"
+                    item
+                    for item, raw_topic in newest.values()
+                    if item["state"] == "queued"
+                    and self._in_app_message_allowed(
+                        connection,
+                        channel=str(item["channel"]),
+                        job_id=str(item["job_id"]),
+                        insight_id=str(item["insight_id"]) if item.get("insight_id") else None,
+                        topic=raw_topic,
+                        grounding=str(item["context"]) if item.get("context") else None,
+                        message=str(item["message"] or ""),
+                        blocked=blocked,
+                        never_store=never_store,
+                        notified=bool(item.get("notified")),
+                        now=now_dt,
+                    )
                 ]
                 if consume:
                     connection.executemany(
@@ -2612,13 +3199,42 @@ class ProactivityService:
         """Return how many devices currently accept notifications."""
         return len(self._subscriptions())
 
-    def digests(self) -> list[dict[str, object]]:
-        """Return owner-local written digests, newest first."""
+    def digests(self, *, now: datetime | None = None) -> list[dict[str, object]]:
+        """Return owner-local written digests filtered by live permissions, newest first."""
+        current = (now or _utc_now()).astimezone(UTC)
         with self._connect() as connection:
+            blocked = self._blocked_terms(connection)
             rows = connection.execute(
-                "SELECT * FROM digests ORDER BY created_at DESC"
+                """
+                SELECT d.*, j.topic AS job_topic
+                FROM digests d
+                LEFT JOIN proactivity_jobs j ON j.id = d.job_id
+                ORDER BY d.created_at DESC
+                """
             ).fetchall()
-        return [dict(row) for row in rows]
+            visible: list[dict[str, object]] = []
+            for row in rows:
+                item = dict(row)
+                raw_topic_val = item.pop("job_topic", None)
+                raw_topic = str(raw_topic_val) if raw_topic_val else None
+                filtered_content, kept_ids = self._live_digest_content(
+                    connection,
+                    content=str(item.get("content") or ""),
+                    insight_ids_json=item.get("insight_ids_json"),
+                    topic=raw_topic,
+                    blocked=blocked,
+                    now=current,
+                    created_at=item.get("created_at"),
+                )
+                if filtered_content is None:
+                    continue
+                item["content"] = filtered_content
+                if item.get("insight_ids_json") is not None:
+                    item["insight_ids_json"] = (
+                        json.dumps(kept_ids, separators=(",", ":")) if kept_ids else None
+                    )
+                visible.append(item)
+        return visible
 
     def export_all(self) -> dict[str, object]:
         """Export settings, ledger, subscriptions, messages, and digests."""
