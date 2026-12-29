@@ -154,11 +154,11 @@ jobs:
             ci-test-timings-v1-main-
             ci-test-timings-v1-
 
-      - name: Plan all 8 test shards
+      - name: Plan all 10 test shards
         if: steps.changes.outputs.run_tests == 'true'
         run: |
           uv run --locked python tests/scripts/ci_shard_tests.py plan-all \
-            --shards 8 \
+            --shards 10 \
             --out-dir .local/ci-plan \
             --timings .local/ci-timings/node-timings.json \
             tests/suites/unit tests/suites/integration
@@ -259,7 +259,7 @@ jobs:
         run: uv run --locked python -m pytest tests/suites/meta/test_ci_sharding.py -p no:cacheprovider -q
 
   test:
-    name: Tests (shard ${{ matrix.shard }}/8)
+    name: Tests (shard ${{ matrix.shard }}/10)
     needs: [static, pyright, sharding]
     if: needs.static.outputs.run_tests == 'true'
     runs-on: ubuntu-24.04
@@ -267,7 +267,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -305,7 +305,7 @@ jobs:
           key: test-models-${{ hashFiles('tests/scripts/fetch_test_models.py') }}
           fail-on-cache-miss: true
 
-      - name: Run shard ${{ matrix.shard }}/8 with sysmon coverage and disk telemetry
+      - name: Run shard ${{ matrix.shard }}/10 with sysmon coverage and disk telemetry
         env:
           THERAPY_DATA_DIR: ${{ runner.temp }}/therapy-data
           # The hub otherwise asks its server for a newer model at every load.
@@ -513,7 +513,7 @@ jobs:
         if: needs.static.outputs.run_tests == 'true'
         run: |
           uv run --locked python tests/scripts/ci_shard_tests.py aggregate \
-            --shards 8 \
+            --shards 10 \
             --artifacts-dir .local/ci-artifacts \
             --expected-plan .local/ci-plan/expected-nodeids.json \
             --require-coverage-core sysmon \
