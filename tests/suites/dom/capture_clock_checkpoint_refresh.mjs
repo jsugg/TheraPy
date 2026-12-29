@@ -42,15 +42,18 @@ function setupNativeRelay(t, {clockTimeoutMs = 5_000} = {}) {
   };
   send({type: 'enable-checkpoints'});
 
-  const attach = source => {
+  const attach = (source, {holdCounter = false} = {}) => {
     const frameEpoch = 'f';
     const sourceEpoch = `source-${source}`;
     let raw, input, rendered = 0, rawFrames = 0;
     const written = [];
+    const pendingCounterReplies = [];
     const counter = new MessageChannel();
     counter.port1.onmessage = ({data}) => {
       const receipt = data === 'snapshot' ? {count: 0, total: rawFrames, live: true} : 0;
-      counter.port1.postMessage(receipt);
+      const reply = () => counter.port1.postMessage(receipt);
+      if (holdCounter) pendingCounterReplies.push(reply);
+      else reply();
     };
     t.after(() => { counter.port1.close(); counter.port2.close(); });
     send({
@@ -128,7 +131,15 @@ function setupNativeRelay(t, {clockTimeoutMs = 5_000} = {}) {
       send({type: 'policy', id, granted: true});
     };
 
-    return {source, sourceEpoch, pushAndRender, armHold, bracket: (id, frame) => ({...mark(id, frame), sourceEpoch})};
+    const flushCounter = async () => {
+      while (pendingCounterReplies.length) {
+        pendingCounterReplies.shift()();
+        await settle();
+        await settle();
+      }
+    };
+
+    return {source, sourceEpoch, pushAndRender, armHold, flushCounter, bracket: (id, frame) => ({...mark(id, frame), sourceEpoch})};
   };
 
   const checkpointsFor = id => effects.filter(e => e.type === 'checkpoint' && e.id === id);
@@ -303,7 +314,98 @@ for (const [mode, label] of [
     assert.equal(
       c.checkpointsFor(id).length,
       1,
-      `${mode}d turn must not receive a late clock-triggered checkpoint refresh`
+      `${label} turn must not receive a late clock-triggered checkpoint refresh`
     );
   });
 }
+
+test('discard-counter receipt arriving after clock proof refreshes unsafe checkpoint before 300ms', async t => {
+  const c = setupNativeRelay(t);
+  const relay = c.attach(1, {holdCounter: true});
+  relay.armHold('T-counter', 0);
+  await relay.pushAndRender(SOUND_512, TICKS_BASE);
+  await relay.pushAndRender(SOUND_512, TICKS_BASE + 32_000);
+  await c.advance(100);
+
+  const first = c.checkpointsFor('T-counter');
+  assert.equal(first.length, 1);
+  assert.equal(first[0].safe, null);
+  c.send({type: 'checkpoint-ack', id: 'T-counter', checkpointRevision: first[0].revision, committed: true});
+  await settle();
+
+  // Clock proves first, while counter receipt has not arrived yet.
+  await c.advance(20);
+  c.proveClock(1);
+  await settle();
+  // Must NOT emit a wasted unsafe revision 2 while counter coverage is still missing.
+  assert.equal(c.checkpointsFor('T-counter').length, 1);
+
+  // Valid discard-counter receipt arrives at 150ms (well before 300ms unload & 2000ms timer).
+  await c.advance(30);
+  await relay.flushCounter();
+
+  const afterCounter = c.checkpointsFor('T-counter');
+  assert.equal(afterCounter.length, 2, 'counter receipt after clock proof must immediately emit safe checkpoint');
+  assert.equal(afterCounter[1].revision, 2);
+  assert.ok(afterCounter[1].safe && afterCounter[1].safe.end > afterCounter[1].safe.first, afterCounter[1]);
+  assert.equal(afterCounter[1].retryProved, true);
+});
+
+test('counter receipt arriving while unsafe revision 1 is in flight after clock proof refreshes on ack', async t => {
+  const c = setupNativeRelay(t);
+  const relay = c.attach(1, {holdCounter: true});
+  relay.armHold('T-counter-inflight', 0);
+  await relay.pushAndRender(SOUND_512, TICKS_BASE);
+  await relay.pushAndRender(SOUND_512, TICKS_BASE + 32_000);
+  await c.advance(100);
+
+  const first = c.checkpointsFor('T-counter-inflight');
+  assert.equal(first.length, 1);
+  assert.equal(first[0].safe, null);
+
+  // Clock proves while rev 1 write is still in flight and counter receipt is still pending.
+  await c.advance(20);
+  c.proveClock(1);
+  await settle();
+  assert.equal(c.checkpointsFor('T-counter-inflight').length, 1);
+
+  // Ack arrives before counter receipt: must still wait for counter without emitting unsafe rev 2.
+  c.send({type: 'checkpoint-ack', id: 'T-counter-inflight', checkpointRevision: first[0].revision, committed: true});
+  await settle();
+  assert.equal(c.checkpointsFor('T-counter-inflight').length, 1);
+
+  // Valid counter receipt arrives before 300ms unload: must immediately emit safe rev 2.
+  await c.advance(30);
+  await relay.flushCounter();
+  const after = c.checkpointsFor('T-counter-inflight');
+  assert.equal(after.length, 2);
+  assert.equal(after[1].revision, 2);
+  assert.equal(after[1].retryProved, true);
+});
+
+test('first checkpoint emitted already clock-proved but awaiting counter refreshes on counter receipt', async t => {
+  const c = setupNativeRelay(t);
+  const relay = c.attach(1, {holdCounter: true});
+  relay.armHold('T-counter-only', 0);
+  await relay.pushAndRender(SOUND_512, TICKS_BASE);
+  await relay.pushAndRender(SOUND_512, TICKS_BASE + 32_000);
+  // Clock proves BEFORE first checkpoint fires at 100ms, while counter receipt is still held.
+  c.proveClock(1);
+  await c.advance(100);
+
+  const first = c.checkpointsFor('T-counter-only');
+  assert.equal(first.length, 1);
+  assert.equal(first[0].safe, null, 'rev 1 must be unsafe while counter receipt is missing');
+
+  // Counter arrives while rev 1 is still in flight, then ack arrives -> rev 2 refreshes safe.
+  await c.advance(20);
+  await relay.flushCounter();
+  assert.equal(c.checkpointsFor('T-counter-only').length, 1);
+
+  c.send({type: 'checkpoint-ack', id: 'T-counter-only', checkpointRevision: first[0].revision, committed: true});
+  await settle();
+  const after = c.checkpointsFor('T-counter-only');
+  assert.equal(after.length, 2);
+  assert.equal(after[1].revision, 2);
+  assert.equal(after[1].retryProved, true);
+});

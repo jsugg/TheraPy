@@ -1248,6 +1248,40 @@ export class TurnLedger {
     return rawClockBounds(raw) ? "proved" : "rejected";
   }
 
+  nativeRelayCheckpointProofState(id) {
+    const row = this.#rows.get(id);
+    const source = row?.source;
+    if (!row || !source?.render || !source.raw || !source.epoch || !source.frames.length) return "none";
+    if (released(row) || !row.granted || !row.session || !row.promoted || row.interruptedUs !== null) return "none";
+    if (source.raw.clockRejected || source.raw.tailFenced) return "none";
+    if (![...this.#rows.values()].every(other => other === row || other.source !== source)) return "none";
+    const prior = row.writing ?? row.checkpoint;
+    if (prior?.safe) return "proved";
+    let range = this.#range(row);
+    if (!range) return "none";
+    range = nativeCopyRange(row, {...range, end: range.end ?? source.count});
+    if ((row.checkpoint && row.checkpoint.end < range.first) || range.first >= range.end) return "none";
+    const first = row.checkpoint?.end ?? Math.max(source.frontier, source.frames[0].first, range.first);
+    const available = Math.min(source.count, range.end ?? source.count);
+    const maxSamples = Math.ceil(source.rate * MAX_CHECKPOINT_US / SECOND_US);
+    let end = Math.max(first, Math.min(available, first + maxSamples));
+    if (!row.checkpoint && !hasSound(source, first, end)) {
+      const at = firstHeard(source, first, available);
+      if (at < 0) return "none";
+      end = Math.min(available, at + maxSamples);
+    }
+    if (!row.checkpoint && end <= first) return "none";
+    const start = Math.max(row.checkpoint?.first ?? first, range.first);
+    if (end <= start) return "none";
+    const endFrame = frameAt(source, end - 1) + 1;
+    const stampState = source.stampProof.state(frameAt(source, start), endFrame);
+    const failure = this.#renderProofFailure(row, {first: start, end, endFrame}, stampState);
+    if (!failure) return "ready";
+    if (failure === "unproved_capture" && !rawClockBounds(source.raw)) return "pending";
+    if (failure === "producer_drop" && !rawCounterCovers(source, end)) return "pending";
+    return "none";
+  }
+
   hasPublicationProposal(id) { return this.#rows.get(id)?.proposal?.revision === this.#revision; }
 
   idleDrainSource(id) {
