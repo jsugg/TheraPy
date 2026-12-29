@@ -10895,12 +10895,18 @@ function channelLabel(channel) {
 // the notification was tapped, or its card was on screen. The rest only waited in
 // the app; it is counted below the list and never called sent.
 const REACH_LABELS = { opened: "checkInOpened", sent: "checkInSent", seen: "checkInSeen" };
+const REFLECTION_HISTORY_LABELS = {
+  confirmed: "checkInReflectionConfirmed",
+  delivered: "checkInReflectionOffered",
+  shown: "checkInReflectionOffered",
+  snoozed: "checkInReflectionSnoozed",
+};
 
 const LEGACY_CHECK_IN_BOILERPLATE = "A gentle check-in is here whenever it would be useful.";
 const LEGACY_CHECK_IN_ABOUT_RE = /^A gentle check-in about .+ is here whenever useful\.$/;
 const PAST_CHECK_IN_RECENT_LIMIT = 7;
 const PAST_CHECK_IN_PAGE_SIZE = 14;
-let pastCheckInState = { jobs: [], full: false, page: 1 };
+let pastCheckInState = { jobs: [], reflections: [], full: false, page: 1 };
 
 function cleanCheckInSnippet(job) {
   const raw = typeof job.message === "string" ? job.message.trim() : "";
@@ -10914,6 +10920,12 @@ function checkInContentPhrase(job) {
   if (snippet) return snippet;
   const about = typeof job.about === "string" ? job.about.trim() : "";
   return about;
+}
+
+function reflectionHistoryPhrase(reflection) {
+  const rendered = typeof reflection?.rendered_text === "string" ? reflection.rendered_text.trim() : "";
+  if (rendered) return rendered;
+  return typeof reflection?.statement_snapshot === "string" ? reflection.statement_snapshot.trim() : "";
 }
 
 async function discussPastCheckIn(job) {
@@ -10931,16 +10943,63 @@ async function discussPastCheckIn(job) {
   }
 }
 
+async function discussPastReflection(reflection) {
+  const result = await api(`/api/insights/${encodeURIComponent(reflection.id)}/discuss`, {
+    method: "POST",
+    headers: MemorySurface.accountHeaders(),
+  });
+  setWorkspaceVisible(false);
+  if (result?.session_id) {
+    document.dispatchEvent(new CustomEvent("therapy:session-open", {
+      detail: { sessionId: result.session_id },
+    }));
+  }
+}
+
 function renderPastCheckIns(jobs, options = {}) {
   const root = $("past-check-ins"); root.replaceChildren();
   if (Array.isArray(jobs)) pastCheckInState.jobs = jobs;
+  if (Array.isArray(options.reflections)) {
+    pastCheckInState.reflections = options.reflections;
+  } else if (Array.isArray(jobs) && options.reflections === undefined) {
+    pastCheckInState.reflections = Array.isArray(graphPayload.pending_insights) ? graphPayload.pending_insights : [];
+  }
   if (typeof options.full === "boolean") pastCheckInState.full = options.full;
   if (typeof options.page === "number") pastCheckInState.page = options.page;
   const allJobs = pastCheckInState.jobs;
+  const allReflections = pastCheckInState.reflections;
   const reachedAt = (job) => (job.reach === "seen" ? (job.seen_at || job.opened_at || job.delivered_at) : job.delivered_at);
-  const sent = allJobs
-    .filter((job) => Object.hasOwn(REACH_LABELS, job.reach) && checkInContentPhrase(job))
-    .sort((a, b) => Date.parse(reachedAt(b)) - Date.parse(reachedAt(a)));
+  const reflectionItems = allReflections
+    .filter((item) => Object.hasOwn(REFLECTION_HISTORY_LABELS, item?.state) && item.delivered_at && reflectionHistoryPhrase(item))
+    .map((item) => ({
+      kind: "reflection",
+      id: String(item.id),
+      when: item.delivered_at,
+      phrase: reflectionHistoryPhrase(item),
+      lead: I18n.t("reflectionLabel"),
+      statusKey: REFLECTION_HISTORY_LABELS[item.state],
+      opened: item.state === "confirmed",
+      source: item,
+    }));
+  const reflectionIds = new Set(reflectionItems.map((item) => item.id));
+  const jobItems = allJobs
+    .filter((job) => (
+      Object.hasOwn(REACH_LABELS, job.reach)
+      && checkInContentPhrase(job)
+      && !(job.insight_id && reflectionIds.has(String(job.insight_id)))
+    ))
+    .map((job) => ({
+      kind: "check-in",
+      id: String(job.id),
+      when: reachedAt(job),
+      phrase: checkInContentPhrase(job),
+      lead: channelLabel(job.channel),
+      statusKey: REACH_LABELS[job.reach],
+      opened: job.reach === "opened",
+      source: job,
+    }));
+  const sent = [...jobItems, ...reflectionItems]
+    .sort((a, b) => Date.parse(b.when) - Date.parse(a.when));
   if (!sent.length) {
     root.appendChild(textElement("p", I18n.t("noPastCheckIns")));
   } else {
@@ -10960,37 +11019,44 @@ function renderPastCheckIns(jobs, options = {}) {
 
     let previous = "";
     let group = null;
-    for (const job of visible) {
-      const when = reachedAt(job);
-      const key = window.DateGroups.group(when);
+    for (const item of visible) {
+      const key = window.DateGroups.group(item.when);
       if (key !== previous) {
         previous = key;
         group = document.createElement("section"); group.className = "check-in-group";
         group.appendChild(textElement("h4", I18n.t(key)));
         root.appendChild(group);
       }
-      const phrase = checkInContentPhrase(job);
       const entry = document.createElement("button");
       entry.type = "button";
       entry.className = "check-in-entry check-in-entry-action";
-      entry.dataset.jobId = String(job.id);
-      entry.setAttribute("aria-label", `${phrase} — ${I18n.t("checkInDiscussPrompt")}`);
-      const snippet = textElement("span", phrase, "check-in-snippet");
+      entry.dataset.entryKind = item.kind;
+      if (item.kind === "reflection") {
+        entry.dataset.reflectionId = item.id;
+      } else {
+        entry.dataset.jobId = item.id;
+      }
+      entry.setAttribute("aria-label", `${item.phrase} — ${I18n.t("checkInDiscussPrompt")}`);
+      const snippet = textElement("span", item.phrase, "check-in-snippet");
       const meta = document.createElement("span");
       meta.className = "check-in-meta";
-      const timeText = window.DateGroups.formatEntryTime?.(when, I18n.locale()) || "";
-      const metaParts = [channelLabel(job.channel)];
+      const timeText = window.DateGroups.formatEntryTime?.(item.when, I18n.locale()) || "";
+      const metaParts = [item.lead];
       if (timeText) metaParts.push(timeText);
       const metaHead = textElement("span", metaParts.join(" · "), "check-in-meta-lead");
-      const status = textElement("span", I18n.t(REACH_LABELS[job.reach]), "check-in-status");
-      status.dataset.opened = String(job.reach === "opened");
+      const status = textElement("span", I18n.t(item.statusKey), "check-in-status");
+      status.dataset.opened = String(item.opened);
       meta.append(metaHead, status);
       entry.append(snippet, meta);
       entry.addEventListener("click", async () => {
         if (entry.disabled) return;
         entry.disabled = true;
         try {
-          await discussPastCheckIn(job);
+          if (item.kind === "reflection") {
+            await discussPastReflection(item.source);
+          } else {
+            await discussPastCheckIn(item.source);
+          }
         } catch (error) {
           entry.disabled = false;
           window.Toast?.reportFailure?.(error);
@@ -11073,7 +11139,18 @@ function renderUpcoming(jobs, upcoming = null) {
   const detail = next.about
     ? I18n.t("checkInAbout", { channel: label, topic: next.about })
     : label;
-  root.appendChild(textElement("p", `${phrase} — ${detail}`, "upcoming-when"));
+  const upcomingLine = document.createElement("p");
+  upcomingLine.className = "upcoming-when";
+  upcomingLine.append(`${phrase} — `);
+  const labelAt = detail.indexOf(label);
+  if (labelAt >= 0) {
+    if (labelAt > 0) upcomingLine.append(detail.slice(0, labelAt));
+    upcomingLine.append(textElement("span", label, "upcoming-channel"));
+    if (labelAt + label.length < detail.length) upcomingLine.append(detail.slice(labelAt + label.length));
+  } else {
+    upcomingLine.append(detail);
+  }
+  root.appendChild(upcomingLine);
 
   if (!pending) return;
 
@@ -11280,7 +11357,7 @@ function renderProactivity(channels) {
       channel.frequency = frequency;
       api("/api/proactivity/jobs").then((ledger) => {
         renderUpcoming(ledger.jobs || [], ledger.upcoming);
-        renderPastCheckIns(ledger.jobs || []);
+        renderPastCheckIns(ledger.jobs || [], { reflections: ledger.reflections });
       }).catch((error) => console.warn("[check-in ledger refresh failed]", error));
     }, status);
     cadence.addEventListener("click", (event) => {
@@ -11313,7 +11390,7 @@ async function loadProactivity() {
   ]);
   renderProactivity(settings.channels || []);
   renderUpcoming(ledger.jobs || [], ledger.upcoming);
-  renderPastCheckIns(ledger.jobs || [], { full: false, page: 1 });
+  renderPastCheckIns(ledger.jobs || [], { reflections: ledger.reflections, full: false, page: 1 });
   renderWaiting(outreach);
   const digestRoot = $("digest-list"); digestRoot.replaceChildren();
   for (const digest of digests.digests || []) {
@@ -11476,8 +11553,9 @@ let latestWorkspaceLoad = 0;
 document.addEventListener("therapy:account-changed", () => {
   ++latestWorkspaceLoad;
   graphPayload = { nodes: [], edges: [], boundaries: [], pending_insights: [] };
+  pastCheckInState = { jobs: [], reflections: [], full: false, page: 1 };
   for (const id of ["model-nodes", "model-edges", "pending-insights", "stored-counts", "model-graph",
-                    "model-subtitle", "boundary-list"]) $(id).replaceChildren();
+                    "model-subtitle", "boundary-list", "past-check-ins"]) $(id).replaceChildren();
   delete $("stored-counts").dataset.conversationCount;
   collapseReviewQueue();
   $("review-queue-wrap").hidden = true;

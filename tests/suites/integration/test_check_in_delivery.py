@@ -1286,3 +1286,115 @@ def test_discuss_proactivity_job_starts_localized_conversation_and_rejects_empty
     assert updated is not None
     assert updated["reach"] == "opened"
 
+
+def test_proactivity_jobs_includes_offered_reflections_and_links_insight_id(
+    client: HttpTestClient, data_dir: Path, push: _PushService
+) -> None:
+    """GET /api/proactivity/jobs returns offered non-muted reflections and links job insight_id."""
+    from therapy.knowledge.insight import InsightService
+    from therapy.knowledge.user_model import UserModel
+
+    model = UserModel(data_dir)
+    insights = InsightService(model)
+    service = ProactivityService(data_dir, model=model, push_sender=push)
+    _configure(service, topic=None)
+
+    def _insert_insight(
+        insight_id: str,
+        node_id: int,
+        statement: str,
+        state: str,
+        delivered_at: str | None,
+    ) -> None:
+        now_ts = "2026-12-26T03:56:50.000000+00:00"
+        payload = json.dumps(
+            {
+                "version": 1,
+                "claim_kind": "node",
+                "claim_id": node_id,
+                "claim_ids": [node_id],
+                "evidence_ids": [],
+                "language": "es",
+                "persona": "luna",
+                "priority_kind": "struggle",
+                "segments": [{"kind": "text", "text": f"Reflexión sobre {statement}"}],
+                "opening_question": f"¿Cómo ves hoy lo de {statement}?",
+                "quotes": [],
+                "related_edge_type": None,
+                "related_claim_id": None,
+                "rationale": statement,
+            },
+            ensure_ascii=False,
+        )
+        with sqlite3.connect(service.db_path) as db:
+            db.execute(
+                "INSERT INTO pending_insights ("
+                "id, claim_kind, claim_id, proposal_event_id, statement_snapshot, "
+                "evidence_snapshot_json, proposed_at, state, delivery_token, "
+                "delivery_session_id, delivery_turn_id, delivered_at, snoozed_until, "
+                "snooze_count, resolved_at, note_payload_json, created_at, updated_at"
+                ") VALUES (?, 'node', ?, ?, ?, '{}', ?, ?, NULL, NULL, NULL, ?, NULL, 0, ?, ?, ?, ?)",
+                (
+                    insight_id,
+                    node_id,
+                    node_id,
+                    statement,
+                    now_ts,
+                    state,
+                    delivered_at,
+                    now_ts if state in {"confirmed", "rejected", "dismissed"} else None,
+                    payload,
+                    now_ts,
+                    now_ts,
+                ),
+            )
+
+    _insert_insight("ins-confirmed", 101, "descansar con la guitarra", "confirmed", "2026-12-26T03:56:50+00:00")
+    _insert_insight("ins-shown", 102, "volver al deporte", "shown", "2026-12-27T11:30:05+00:00")
+    _insert_insight("ins-snoozed", 103, "dormir mejor", "snoozed", "2026-12-27T15:00:00+00:00")
+    _insert_insight("ins-queued", 104, "no ofrecida aún", "queued", None)
+    _insert_insight("ins-dismissed", 105, "tema silenciado", "dismissed", "2026-12-25T10:00:00+00:00")
+    _insert_insight("ins-rejected", 106, "tema rechazado", "rejected", "2026-12-25T09:00:00+00:00")
+
+    delivered_ts = "2026-12-27T11:30:05.000000+00:00"
+    push_result = json.dumps({"push_subscriptions": 1, "devices": ["d1"], "in_app": 1})
+    with sqlite3.connect(service.db_path) as db:
+        db.execute(
+            "INSERT INTO proactivity_jobs (id, channel, due_at, idempotency_key, topic, "
+            "payload_json, state, attempt_count, result_json, created_at, updated_at, delivered_at, opened_at) "
+            "VALUES ('job-linked', 'check_in', ?, 'k-linked', NULL, '{}', 'delivered', 1, ?, ?, ?, ?, NULL)",
+            (delivered_ts, push_result, delivered_ts, delivered_ts, delivered_ts),
+        )
+        db.execute(
+            "INSERT INTO in_app_messages (id, job_id, channel, message, state, created_at, seen_at, insight_id) "
+            "VALUES ('msg-linked', 'job-linked', 'check_in', 'Reflexión sobre volver al deporte', "
+            "'seen', ?, ?, 'ins-shown')",
+            (delivered_ts, delivered_ts),
+        )
+
+    resp = client.get("/api/proactivity/jobs")
+    assert resp.status_code == 200
+    body = cast(dict[str, object], resp.json())
+    assert "reflections" in body, body
+    reflections = cast(list[dict[str, object]], body["reflections"])
+    by_id = {str(r["id"]): r for r in reflections}
+    assert set(by_id) == {"ins-confirmed", "ins-shown", "ins-snoozed"}, by_id
+    assert by_id["ins-confirmed"]["state"] == "confirmed"
+    assert "descansar con la guitarra" in str(by_id["ins-confirmed"]["rendered_text"])
+
+    jobs = cast(list[dict[str, object]], body["jobs"])
+    linked = next(j for j in jobs if j["id"] == "job-linked")
+    assert linked["insight_id"] == "ins-shown"
+
+    # Tapping a confirmed reflection opens a discussion and keeps state == confirmed.
+    discuss = client.post("/api/insights/ins-confirmed/discuss")
+    assert discuss.status_code == 200
+    discuss_body = cast(dict[str, object], discuss.json())
+    assert "descansar con la guitarra" in str(
+        cast(dict[str, object], discuss_body["opening_turn"])["text"]
+    )
+    after = insights.get("ins-confirmed")
+    assert after is not None
+    assert after["state"] == "confirmed"
+
+
