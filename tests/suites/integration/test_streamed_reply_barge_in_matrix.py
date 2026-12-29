@@ -92,6 +92,13 @@ def _spoken_samples(text: str) -> np.ndarray[Any, np.dtype[np.float32]]:
     return np.resize(values, len(streaming._spoken_pcm(text.strip())) // 2)  # pyright: ignore[reportPrivateUsage]
 
 
+def _queues_barge_in(frames: object) -> bool:
+    return isinstance(frames, list) and any(
+        isinstance(frame, pipeline._BargeInInterruptionFrame)  # pyright: ignore[reportPrivateUsage]
+        for frame in cast(list[Frame], frames)
+    )
+
+
 def _run_cell(
     monkeypatch: pytest.MonkeyPatch, mode: str, capture: str, source: str, window: str,
     *, provider: str | None = None, data_dir: Path | None = None,
@@ -106,6 +113,29 @@ def _run_cell(
         monkeypatch.setenv("THERAPY_DATA_DIR", str(data_dir))
     turn = f"first-{uuid.uuid4().hex}"
     later = f"later-{turn}"
+    manual_words = ("I had a long day.", "I want to talk about work.")
+    first_pcm: list[tuple[float, str]] = []
+    played = bytearray()
+    stopped: list[tuple[str, ...]] = []
+    if source == "manual":
+        process = pipeline.TTFAMonitor.process_frame
+
+        async def observe_stop(self: Any, frame: Frame, direction: FrameDirection) -> None:
+            if direction == FrameDirection.DOWNSTREAM and isinstance(
+                frame, pipeline._SchedulerReplayTurnStoppedFrame  # pyright: ignore[reportPrivateUsage]
+            ):
+                stopped.append(frame.client_turn_ids)
+            await process(self, frame, direction)
+
+        monkeypatch.setattr(pipeline.TTFAMonitor, "process_frame", observe_stop)
+        emit = pipeline.emit_event
+
+        def record_timing(name: str, **fields: Any) -> None:
+            if fields.get("stage") == "first_pcm_sent":
+                first_pcm.append((time.monotonic(), fields.get("turn_id") or fields["turn_ids"][-1]))
+            emit(name, **fields)
+
+        monkeypatch.setattr(pipeline, "emit_event", record_timing)
     second = asyncio.Event()
     next_reply = asyncio.Event()
     relay: list[pipeline.BotTextRelay] = []
@@ -144,6 +174,7 @@ def _run_cell(
     s1, s2 = _spoken(S1), _spoken(S2)
     heard_point = {
         "s1_playing": 1500,
+        "runway": 1500,
         "gap_short": s1,
         "gap_long": s1,
         "s2_playing": s1 + 1500,
@@ -156,7 +187,10 @@ def _run_cell(
     async def write_audio_frame(self: Any, frame: Frame) -> bool:
         if heard_point is not None and isinstance(frame, TTSAudioRawFrame) and self.played_ms() >= heard_point:
             await resume_audio.wait()
-        return await write_audio(self, frame)
+        written = await write_audio(self, frame)
+        if source == "manual" and isinstance(frame, TTSAudioRawFrame) and written:
+            played.extend(frame.audio)
+        return written
 
     async def observe_presence(
         self: pipeline.PresenceRelay, frame: Frame, direction: FrameDirection,
@@ -346,9 +380,27 @@ def _run_cell(
         monkeypatch.setattr(streaming._StreamingTestTTS, "process_frame", process_frame)  # pyright: ignore[reportPrivateUsage]
         holds["voice"] = (at_voice, let_go)
 
+    if source == "manual" and not streamed and window == "synthesizing_written":
+        queue = pipeline.PipelineWorker.queue_frames
+
+        async def delayed_cut(self: Any, frames: Any, *args: Any, **kwargs: Any) -> None:
+            if _queues_barge_in(frames):
+                # The provider finishes before the worker can deliver the interruption.
+                holds["voice"][1].set()
+                await asyncio.sleep(0.1)
+            await queue(self, frames, *args, **kwargs)
+
+        monkeypatch.setattr(pipeline.PipelineWorker, "queue_frames", delayed_cut)
+
     async def talk_over(scene: Any) -> None:
         if source == "typed":
             await scene.handler(scene.transport, {"type": "user_text", "text": _TYPED}, "test-client")
+        elif source == "manual":
+            await scene.handler(scene.transport, {
+                "type": "user_speaking", "turn_id": later, "capture_mode": "manual",
+                "active": True, "reason": "onset", "seq": 1, "client_heard_ms": 0,
+            }, "test-client")
+            await _start_recording(scene, later, "manual", live=True, close=False)
         elif source == "replay":
             await scene.handler(scene.transport, {
                 "type": "audio_turn", "phase": "begin", "seq": 0, "rate": 16_000,
@@ -387,6 +439,8 @@ def _run_cell(
         if not streamed:
             scene.gate.set()
             second.set()
+        elif window == "runway":
+            scene.gate.set()
         elif window not in ("s1_playing", "gap_short", "gap_long"):
             await _until(lambda: _played() >= s1, "S1 played")
             await _until(lambda: stopped_at_ms >= s1, "presence stopped between segments")
@@ -462,7 +516,7 @@ def _run_cell(
                 holds["reserve"][1].set()
             if source == "typed" and (window in _UNVOICED or (streamed and window in _RELEASED)):
                 await _until(lambda: len(scene.requests) >= 2, "the typed turn taking the reply over")
-            elif source in ("audio_turn", "user_speaking"):
+            elif source in ("audio_turn", "user_speaking", "manual"):
                 if "transcript" in holds:
                     holds["transcript"][1].set()
                 if "barge_at_relay" in holds:
@@ -480,7 +534,7 @@ def _run_cell(
                     await _until(interrupted.is_set, "the interruption reached the output")
                 if interference == "error":
                     await relay[0].queue_frame(ErrorFrame(error="provider disconnected"))
-                if streamed and window in _RELEASED:
+                if streamed and window in _RELEASED and (source, window) != ("manual", "synthesizing"):
                     await _until(lambda: bool(streaming._stored_assistant(turn)), "the cut committed")  # pyright: ignore[reportPrivateUsage]
         finally:
             release_all(scene)
@@ -504,11 +558,12 @@ def _run_cell(
                 await _until(lambda: _played() >= outcome.played_at_barge_ms + 500, "the owed audio played")
         outcome.played_settled_ms = _played()
         outcome.voiced_settled = voiced(scene)
+        released = time.monotonic()
         if source == "typed":
             await _until(lambda: len(scene.requests) >= 2, "the next request", 20.0)
             request = scene.requests[1]
         else:
-            request = await streaming._finish_recording(scene, later, "audio_turn" if source == "replay" else source)  # pyright: ignore[reportPrivateUsage]
+            request = await streaming._finish_recording(scene, later, "audio_turn" if source in ("replay", "manual") else source)  # pyright: ignore[reportPrivateUsage]
         outcome.told_assistant = streaming._told(request, "assistant")  # pyright: ignore[reportPrivateUsage]
         outcome.told_users = len(streaming._told(request, "user"))  # pyright: ignore[reportPrivateUsage]
         outcome.told_notes = [
@@ -525,7 +580,20 @@ def _run_cell(
 
         first_replies = _reply_texts(turn)
         assert len(first_replies) == len(set(first_replies)), first_replies
+        if source == "manual" and window in _AT_THE_VOICE:
+            assert not played
+            assert first_pcm == []
+        if source == "manual":
+            assert streaming._told(request, "user") == list(manual_words)  # pyright: ignore[reportPrivateUsage]
         next_reply.set()
+        if source == "manual":
+            await _until(lambda: any(key == later for _, key in first_pcm), "Turn 2 first PCM", 4.0)
+            assert next(at for at, key in first_pcm if key == later) - released < 4.0
+            assert stopped == [(turn,), (later,)]
+            if window in _AT_THE_VOICE:
+                expected = streaming._spoken_pcm(streaming._LATER_REPLY)  # pyright: ignore[reportPrivateUsage]
+                await _until(lambda: len(played) >= len(expected), "the new reply audible")
+                assert played == expected
         await _until(
             lambda: any(
                 row["text"] == streaming._LATER_REPLY  # pyright: ignore[reportPrivateUsage]
@@ -558,6 +626,7 @@ def _run_cell(
         monkeypatch, mode, script,
         words=[S1 + streaming._S2_HEAD, _S2_REST + _S3_HEAD, second, S3.removeprefix(_S3_HEAD)],  # pyright: ignore[reportPrivateUsage]
         later_words=[streaming._LATER_REPLY], later_gate=next_reply, paced=True,  # pyright: ignore[reportPrivateUsage]
+        user_words=manual_words if source == "manual" else "Tell me about my week.",
         after_cancel=late_frames,
         hold_opening=window == "before_release",
         voice=None if production is None else production.service,
@@ -612,6 +681,7 @@ _UNVOICED: Final = frozenset({"before_release", *_RESERVING})
 _AT_THE_VOICE: Final = frozenset({"synthesizing", "synthesizing_written"})
 #: The words a streamed reply had released, while its model still wrote.
 _RELEASED: Final = {
+    "runway": (S1 + S2).strip(),
     "synthesizing": S1.strip(), "s1_playing": S1.strip(), "gap_short": S1.strip(),
     "gap_long": S1.strip(), "s2_playing": (S1 + S2).strip(),
 }
@@ -1280,3 +1350,70 @@ def test_follow_up_keeps_interrupted_reply_when_settlement_or_handoff_lags(
         WHOLE,
         streaming._LATER_REPLY,  # pyright: ignore[reportPrivateUsage]
     ]
+
+
+@pytest.mark.usefixtures("fixed_session_artifacts")
+def test_manual_continuation_during_synthesis_withdraws_the_unheard_opening(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+) -> None:
+    outcome = _run_cell(monkeypatch, "ptt", "manual", "manual", "synthesizing")
+    assert outcome.played_settled_ms == 0
+    assert outcome.told_users == 2
+    assert outcome.told_assistant == outcome.told_notes == []
+    assert [row[0] for row in outcome.stored] == [streaming._LATER_REPLY]  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.usefixtures("fixed_session_artifacts")
+def test_manual_continuation_cuts_paced_speech_once_and_credits_played_words(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+) -> None:
+    voice = pipeline._SharedVoiceKokoroTTSService  # pyright: ignore[reportPrivateUsage]
+    wait = voice._wait_for_elevenlabs_runway  # pyright: ignore[reportPrivateUsage]
+    waits: list[asyncio.Event] = []
+    queue = pipeline.PipelineWorker.queue_frames
+
+    async def enqueue(self: Any, frames: Any, *args: Any, **kwargs: Any) -> None:
+        if _queues_barge_in(frames):
+            assert waits
+            assert waits[0].is_set(), "runway still waiting behind the worker queue"
+        await queue(self, frames, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline.PipelineWorker, "queue_frames", enqueue)
+
+    async def paced(self: Any, context_id: str, runway: Any, abort: asyncio.Event) -> bool:
+        if not waits:
+            runway.played_until = time.monotonic() + 12.3
+            waits.append(abort)
+        return await wait(self, context_id, runway, abort)
+
+    monkeypatch.setattr(voice, "_wait_for_elevenlabs_runway", paced)
+    cancellations: list[dict[str, Any]] = []
+    emit = pipeline.emit_event
+
+    def record(name: str, **fields: Any) -> None:
+        if name == "voice.tts_cancel":
+            cancellations.append(fields)
+        emit(name, **fields)
+
+    monkeypatch.setattr(pipeline, "emit_event", record)
+    outcome = _run_cell(
+        monkeypatch, "ptt", "manual", "manual", "runway", provider="elevenlabs", data_dir=data_dir,
+    )
+    assert waits
+    _check_voice_barge_in("ptt", "manual", "runway", outcome)
+    assert len(cancellations) == 1
+    assert cancellations[0]["execution_id"]
+    assert cancellations[0]["turn_id"]
+
+
+@pytest.mark.usefixtures("fixed_session_artifacts")
+@pytest.mark.parametrize("mode", ["ptt", "off"])
+def test_manual_continuation_after_commit_answers_both_without_playing_the_old_reply(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, mode: str,
+) -> None:
+    outcome = _run_cell(monkeypatch, mode, "manual", "manual", "synthesizing_written")
+    assert outcome.played_settled_ms == 0
+    assert outcome.told_users == 2
+    assert outcome.told_assistant == []
+    assert outcome.told_notes == [pipeline._UNHEARD_CUT_OFF_NOTE]  # pyright: ignore[reportPrivateUsage]
+    assert outcome.stored[-1][0] == streaming._LATER_REPLY  # pyright: ignore[reportPrivateUsage]

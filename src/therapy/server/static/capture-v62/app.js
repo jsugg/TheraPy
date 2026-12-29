@@ -2542,7 +2542,7 @@ function userSpeakingBegan(turnId, captureMode = "hands_free") {
   sendUserSpeaking(true, "onset");
   // A reply still awaited is superseded, not failed: what it waited for goes on.
   cancelTtfaWait();
-  if (captureMode === "hands_free" && liveReplyStartedAt !== null) {
+  if (liveReplyStartedAt !== null) {
     handsFreeSilencesReply = true;
     applySpeaker();
     clearInterval(replyDuckRamp);
@@ -2555,8 +2555,9 @@ function userSpeakingEnded(turnId, reason) {
   if (!userSpeaking || userSpeaking.turnId !== turnId) return;
   clearInterval(userSpeaking.timer);
   sendUserSpeaking(false, reason);
+  const manual = userSpeaking.captureMode === "manual";
   userSpeaking = null;
-  restoreReplyAfterHandsFree();
+  if (!manual || reason !== "endpoint") restoreReplyAfterHandsFree();
   for (const [noticeTurnId, show] of voiceNoticesDeferred) {
     voiceNoticesDeferred.delete(noticeTurnId);
     const notice = durableVoiceNotices.get(noticeTurnId);
@@ -2579,8 +2580,12 @@ function noteLivePresence(state) {
   }
   if (liveReplyStartedAt !== null) return;
   liveReplyStartedAt = performance.now();
-  // The next reply has begun: it is heard.
-  restoreReplyAfterHandsFree();
+  if (userSpeaking?.captureMode === "manual") {
+    handsFreeSilencesReply = true;
+    applySpeaker();
+  } else {
+    restoreReplyAfterHandsFree();
+  }
 }
 
 function validIceConfig(config) {
@@ -12300,7 +12305,7 @@ if (window.Companion) {
     let policyChanged = pushToTalk !== nextPushToTalk;
     pushToTalk = nextPushToTalk;
     window.VoiceDock?.setHandsFree?.(!pushToTalk);
-    if (pushToTalk) {
+    if (pushToTalk && policyChanged && userSpeaking?.captureMode !== "manual") {
       userSpeakingEnded(userSpeaking?.turnId, "cancelled");
       restoreReplyAfterHandsFree();
     }

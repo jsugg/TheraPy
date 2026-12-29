@@ -346,6 +346,7 @@ def test_capture_v62_runtime_emits_capture_mode_across_live_reconnect_and_reload
         assert begin["type"] == "audio_turn", (key, begin)
         assert begin["phase"] == "begin", (key, begin)
         assert begin.get("capture_mode") == "manual", (key, begin)
+        assert begin["live"] is (key in ("pttHoldLive", "pttKeyHoldLive")), (key, begin)
         assert pipeline.reply_streams_for("ptt", begin.get("capture_mode")) is True, (key, begin)
         assert pipeline.reply_streams_for("on", begin.get("capture_mode")) is True, (key, begin)
 
@@ -517,6 +518,8 @@ def test_manual_ptt_hold_renews_user_speaking_floor_with_manual_capture_mode(
         "() => window.__rtc.channel().sent.some((raw) => JSON.parse(raw).phase === 'begin')",
         timeout=8_000,
     )
+    # A repeated push-mode notification must not cancel a press already in that mode.
+    app.page.evaluate("() => Companion.onMicMode('push')")
     # Hold past one heartbeat interval (2000 ms) so renewal is observed on the wire.
     app.page.wait_for_timeout(2500)
     app.page.mouse.up()

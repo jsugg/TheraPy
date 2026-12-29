@@ -40,9 +40,8 @@ function frame(row, phase, seq, pcm = null) {
     if (captureMode) message.capture_mode = captureMode;
     Object.assign(message, row.onset);
   }
-  // Whether the recording is still going on as its begin goes out: a finished one does not
-  // interrupt the reply the server is speaking.
-  if (phase === "begin") message.live = !(row.finished || row.intent);
+  // Backpressure can delay the first begin past release on the same live peer.
+  if (phase === "begin") message.live = row.live && !row.intent && (!row.finished || row.liveManual === true);
   if (pcm) {
     const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
     let binary = "";
@@ -214,6 +213,8 @@ export class OrderedDispatch {
     if (!row || row.intent) return false;
     row.captureMode ??= validCaptureMode(captureMode);
     row.live = true;
+    row.liveManual = row.captureMode === "manual" && this.#eligible(row)
+      && this.#peer.channel.readyState === "open";
     row.provisionStream = provisionStream;
     this.pump();
     return true;
@@ -248,6 +249,7 @@ export class OrderedDispatch {
       for (const row of this.#rows.values()) {
         // A post in flight is not waited on: the new channel carries the turn now.
         const posting = this.#abortPost(row) && !row.failed;
+        row.liveManual = false;
         if (row.streamLease) row.streamLease = null;
         if (!peer || row.session && peer.session !== row.session) this.#endStreamBarrier(row);
         if (!row.legacy && (row.attempts.size || posting) && !row.intent?.manualOnly
@@ -735,6 +737,7 @@ export class OrderedDispatch {
     if (!row.session) return false;
     const lease = this.#peer.lease;
     if (!this.#send(frame(row, "begin", 0), lease)) return false;
+    row.liveManual = false;
     this.#slot = {row, lease, phase: "metadata", offset: 0, seq: 1};
     return true;
   }

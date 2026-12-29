@@ -83,6 +83,7 @@ for (const captureMode of ["hands_free", "manual", undefined]) {
     for (const {sent} of [first, replacement]) {
       assert.deepEqual(sent.map(frame => frame.phase), ["begin", "chunk", "end"]);
       assert.equal(sent[0].capture_mode, captureMode);
+      assert.equal(sent[0].live, false);
       assert.equal(Object.hasOwn(sent[0], "capture_mode"), captureMode !== undefined);
     }
   });
@@ -533,5 +534,27 @@ test("pause checks use only the active provisional turn's streamed range", async
     assert.equal(h.dispatch.pauseCheck(id, 3, span), null);
   } finally {
     h.stop();
+  }
+});
+
+test("a manual hold delayed by another upload is live only on its original peer", () => {
+  for (const reconnect of [false, true]) {
+    const dispatch = new OrderedDispatch();
+    const first = peer("first");
+    dispatch.join({v62: [], legacy: []});
+    dispatch.setPeer(first);
+    first.channel.bufferedAmount = 5 * 1024 * 1024;
+    dispatch.reserve({id: "turn", ...route, live: false});
+    dispatch.admit("turn", "manual");
+    dispatch.released("turn");
+    const current = reconnect ? peer("second") : first;
+    if (reconnect) dispatch.setPeer(current);
+    first.channel.bufferedAmount = 0;
+    assert.equal(dispatch.publish(intent("manual")), true);
+    const begin = current.sent.find(m => m.turn_id === "turn" && m.phase === "begin");
+    assert.equal(begin.live, !reconnect);
+    const retry = peer("retry");
+    dispatch.setPeer(retry);
+    assert.equal(retry.sent[0].live, false);
   }
 });

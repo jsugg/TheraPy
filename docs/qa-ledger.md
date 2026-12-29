@@ -2,6 +2,12 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-29: Hold-to-talk queued a second answer behind the first voice
+
+The next press began 461 ms after release. The first reply spoke over the hold, and the second waited 19.2 s for audio while TTFA reported 418 ms. Heartbeats were counted only in metrics, so the trace cannot establish whether they arrived. Reasserting push mode during a live press reproduced a cancelled heartbeat timer.
+
+Review a manual HTTP hold past the 45 s chain limit, a delayed live begin and an offline replay. Interrupt both before first PCM and during paced playback. Let the provider finish before the worker processes the cut. Verify the recording IDs survive aggregation at both turn stops. Check the actual output, both user turns in the next request, the words credited as heard, silence until the new reply, and the recording and execution IDs on first audio. The regressions cover the worklet and speaker in `test_capture_v62_capture_mode.py` and `test_talk_silences_playback.py`, dispatch in `ordered-dispatch.test.mjs`, and the pipeline in `test_a_reply_waits_while_the_owner_holds_the_floor.py`, `test_the_owners_floor_is_a_lease_keyed_by_turn.py`, `test_streamed_reply_barge_in_matrix.py` and `test_voice_latency_substages.py`.
+
 ## 2026-12-29: A CI timeout test stopped unrelated services on netcup
 
 The local timeout test ran privileged cleanup even after killing its own children. With procps-ng 4.0.4 the undelimited group argument was parsed as a host-wide signal. The real child test now intercepts and rejects sudo. The mocked timeout tests check the exact group argument after `--`, both mixed-UID and permission-denied cleanup, and rejection of groups 0 and 1. Review privileged subprocess calls against the target utility’s argument parsing and isolate them in tests.
