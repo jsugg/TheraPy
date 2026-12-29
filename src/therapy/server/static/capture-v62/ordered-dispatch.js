@@ -41,7 +41,7 @@ function frame(row, phase, seq, pcm = null) {
     Object.assign(message, row.onset);
   }
   // Backpressure can delay the first begin past release on the same live peer.
-  if (phase === "begin") message.live = row.live && !row.intent && (row.captureMode === "manual" ? row.liveManual === true : !row.finished);
+  if (phase === "begin") message.live = row.live && !row.intent && (!row.finished || (row.captureMode === "manual" && row.liveManual === true));
   if (pcm) {
     const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
     let binary = "";

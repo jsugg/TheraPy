@@ -573,6 +573,19 @@ test("a manual release before late admission cannot interrupt a replacement peer
   assert.equal(next.sent.find(m => m.phase === "begin").live, false);
 });
 
+test("a manual hold replayed on a replacement peer while still held stays live", () => {
+  const dispatch = new OrderedDispatch();
+  const first = peer("first");
+  dispatch.join({v62: [], legacy: []});
+  dispatch.setPeer(first);
+  dispatch.reserve({id: "turn", ...route, captureMode: "manual", live: true});
+  dispatch.admit("turn", "manual");
+  assert.equal(first.sent.find(m => m.phase === "begin")?.live, true);
+  const second = peer("second");
+  dispatch.setPeer(second);
+  assert.equal(second.sent.find(m => m.phase === "begin")?.live, true);
+});
+
 test("turn checks back off after two failures, ignore aborts and admit one recovery trial", async t => {
   const {CaptureRuntime} = await import("../../../src/therapy/server/static/capture-v62/capture-runtime.js");
   let now = 0;
