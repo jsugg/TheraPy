@@ -321,6 +321,22 @@ class FastEmbedBackend:
             vector = next(iter(model.embed([f"query: {text}"])))
             return self._validated(vector)
 
+    def embed_queries(self, texts: list[str]) -> list[np.ndarray]:
+        """Embed a batch of queries with E5-required task prefix in one ONNX call."""
+        if not texts:
+            return []
+        if any(not text.strip() for text in texts):
+            raise ValueError("query text must not be empty")
+        cache: EmbeddingCache = "warm" if self.weights_in_hand() else "cold"
+        with _embedding_batch(
+            cache,
+            item_count=len(texts),
+            character_count=sum(map(len, texts)),
+        ):
+            model = self._load()
+            vectors = list(model.embed([f"query: {text}" for text in texts]))
+            return [self._validated(vector) for vector in vectors]
+
     def _validated(self, value: object) -> np.ndarray:
         return _unit_vector(value)
 
@@ -721,7 +737,14 @@ def prewarm_embeddings(data_dir: Path | None = None) -> None:
     Beside an inference service the weights are already read, by it; this
     asks it once, so a recall lane that cannot answer is known at startup.
     """
-    backend_for(data_dir).warm()
+    backend = backend_for(data_dir)
+    backend.warm()
+    try:
+        from therapy.knowledge.context import warm_semantic_anchors
+
+        warm_semantic_anchors(embedder=backend)
+    except Exception:
+        pass
 
 
 def cosine_similarity(left: np.ndarray, right: np.ndarray) -> float:

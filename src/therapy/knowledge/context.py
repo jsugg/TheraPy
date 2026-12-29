@@ -12,11 +12,14 @@ import json
 import os
 import re
 import sqlite3
-from collections.abc import Generator, Iterable, Mapping, Sequence
+import threading
+import weakref
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
-from typing import Any, Literal, NotRequired, TypedDict
+from pathlib import Path
+from typing import Any, Literal, NotRequired, TypedDict, cast
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -28,8 +31,13 @@ from therapy.knowledge.embeddings import (
 )
 from therapy.knowledge.embeddings import (
     EmbeddingBackend,
+    FastEmbedBackend,
+    InferenceEmbeddingBackend,
+    WorkerEmbeddingBackend,
     backend_for,
     cosine_similarity,
+    recall_deadline,
+    recall_priority,
 )
 from therapy.knowledge.insight import DeliveredInsight, InsightRecord, InsightService
 from therapy.knowledge.relevance import RecallCue
@@ -191,20 +199,185 @@ class RecallTrace:
 
 
 PROPOSED_INSIGHT_SEMANTIC_THRESHOLD = 0.80
+PROPOSED_INSIGHT_SEMANTIC_MARGIN = 0.04
 SEMANTIC_CONTRASTIVE_MARGIN = 0.07
-PROPOSED_INSIGHT_SEMANTIC_MARGIN = SEMANTIC_CONTRASTIVE_MARGIN
-#: Multilingual neutral query-space anchors for anisotropic models (e.g.
-#: `intfloat/multilingual-e5-small`). Embedded via `embed_query` so query-vs-doc
-#: similarities share the exact same asymmetric cone as live turn queries.
+#: Exclude any query-space anchor whose cosine to the live query sits at least
+#: this far above the median anchor similarity (prevents anchor-topic blind spots).
+_ANCHOR_TOPIC_EXCLUSION_GAP = 0.065
+_LEGACY_SEMANTIC_BASELINE_ANCHORS: tuple[str, ...] = (
+    "What is the capital of France?",
+    "How do I calculate the area of a rectangle?",
+    "What is the boiling point of water in Celsius?",
+)
+#: Symmetric EN/PT/ES neutral query-space anchors (3 topics x 3 languages) for
+#: anisotropic models (`intfloat/multilingual-e5-small`). Embedded via query
+#: prefix so query-vs-doc similarities share the exact asymmetric cone of live
+#: queries, while leaving 6 off-topic anchors across all 3 languages if any
+#: live query matches one of the 3 anchor topics.
 _SEMANTIC_BASELINE_ANCHORS: tuple[str, ...] = (
     "What is the capital of France?",
     "How do I calculate the area of a rectangle?",
     "What is the boiling point of water in Celsius?",
     "Qual é a capital da França?",
     "Como calcular a área de um retângulo?",
+    "Qual é o ponto de ebulição da água em Celsius?",
     "¿Cuál es la capital de Francia?",
     "¿Cómo calcular el área de un rectángulo?",
+    "¿Cuál es el punto de ebullición del agua en Celsius?",
 )
+
+_PRODUCTION_E5_BACKENDS = (
+    FastEmbedBackend,
+    WorkerEmbeddingBackend,
+    InferenceEmbeddingBackend,
+)
+_ANCHOR_CACHE_LOCK = threading.Lock()
+_SHARED_E5_ANCHOR_CACHE: dict[tuple[str, str, int], tuple[np.ndarray, ...]] = {}
+_INSTANCE_ANCHOR_CACHE: weakref.WeakKeyDictionary[
+    object, dict[bool, tuple[np.ndarray, ...]]
+] = weakref.WeakKeyDictionary()
+_ANCHOR_FILL_LOCKS: dict[object, threading.Lock] = {}
+
+
+def _is_valid_vector(vec: object, dim: int | None = None) -> bool:
+    if not isinstance(vec, np.ndarray):
+        return False
+    arr = cast(np.ndarray[Any, Any], vec)
+    if arr.ndim != 1 or arr.size == 0:
+        return False
+    if dim is not None and arr.size != dim:
+        return False
+    if not bool(np.isfinite(arr).all()):
+        return False
+    return float(np.linalg.norm(arr)) > 0.0
+
+
+def _valid_anchor_vectors(
+    raw: Sequence[object], *, dim: int | None = None
+) -> tuple[np.ndarray, ...]:
+    valid: list[np.ndarray] = []
+    expected_dim = dim
+    for item in raw:
+        if not _is_valid_vector(item, expected_dim):
+            continue
+        arr = cast(np.ndarray, item)
+        if expected_dim is None:
+            expected_dim = int(arr.size)
+        valid.append(arr)
+    return tuple(valid)
+
+
+def _uses_anisotropic_embedder(embedder: EmbeddingBackend) -> bool:
+    """Return True when the active embedder uses multilingual-e5-small."""
+    name = getattr(getattr(embedder, "metadata", None), "name", "")
+    return isinstance(name, str) and (
+        name == E5_MODEL_NAME or "multilingual-e5" in name.casefold()
+    )
+
+
+def _production_anchor_key(embedder: EmbeddingBackend) -> tuple[str, str, int] | None:
+    if not isinstance(embedder, _PRODUCTION_E5_BACKENDS):
+        return None
+    meta = getattr(embedder, "metadata", None)
+    name = getattr(meta, "name", None)
+    rev = getattr(meta, "revision", None)
+    dim = getattr(meta, "dimension", None)
+    if isinstance(name, str) and isinstance(rev, str) and isinstance(dim, int):
+        return (name, rev, dim)
+    return None
+
+
+def _read_cached_anchors(
+    embedder: EmbeddingBackend, *, query_space: bool
+) -> tuple[np.ndarray, ...] | None:
+    with _ANCHOR_CACHE_LOCK:
+        if query_space and (prod_key := _production_anchor_key(embedder)) is not None:
+            return _SHARED_E5_ANCHOR_CACHE.get(prod_key)
+        per_instance = _INSTANCE_ANCHOR_CACHE.get(embedder)
+        if per_instance is not None:
+            return per_instance.get(query_space)
+        return None
+
+
+def _write_cached_anchors(
+    embedder: EmbeddingBackend, *, query_space: bool, vectors: tuple[np.ndarray, ...]
+) -> None:
+    with _ANCHOR_CACHE_LOCK:
+        if query_space and (prod_key := _production_anchor_key(embedder)) is not None:
+            _SHARED_E5_ANCHOR_CACHE[prod_key] = vectors
+            return
+        per_instance = _INSTANCE_ANCHOR_CACHE.get(embedder)
+        if per_instance is None:
+            per_instance = {}
+            _INSTANCE_ANCHOR_CACHE[embedder] = per_instance
+        per_instance[query_space] = vectors
+
+
+def _fill_lock_for(embedder: EmbeddingBackend, *, query_space: bool) -> threading.Lock:
+    prod_key = _production_anchor_key(embedder) if query_space else None
+    lock_key: object = ("prod", prod_key) if prod_key is not None else ("inst", id(embedder), query_space)
+    with _ANCHOR_CACHE_LOCK:
+        lock = _ANCHOR_FILL_LOCKS.get(lock_key)
+        if lock is None:
+            if len(_ANCHOR_FILL_LOCKS) > 512:
+                _ANCHOR_FILL_LOCKS.clear()
+            lock = threading.Lock()
+            _ANCHOR_FILL_LOCKS[lock_key] = lock
+        return lock
+
+
+def _embed_anchors(embedder: EmbeddingBackend, *, query_space: bool) -> tuple[np.ndarray, ...]:
+    meta = getattr(embedder, "metadata", None)
+    raw_dim = getattr(meta, "dimension", None)
+    expected_dim = raw_dim if isinstance(raw_dim, int) and raw_dim > 0 else None
+    if query_space:
+        batch_fn = getattr(embedder, "embed_queries", None)
+        if callable(batch_fn):
+            raw = cast(Callable[[list[str]], Sequence[object]], batch_fn)(
+                list(_SEMANTIC_BASELINE_ANCHORS)
+            )
+        else:
+            raw = [embedder.embed_query(anchor) for anchor in _SEMANTIC_BASELINE_ANCHORS]
+    else:
+        raw = embedder.embed_documents(list(_LEGACY_SEMANTIC_BASELINE_ANCHORS))
+    return _valid_anchor_vectors(raw, dim=expected_dim)
+
+
+def _get_or_fill_anchors(
+    embedder: EmbeddingBackend, *, query_space: bool
+) -> tuple[np.ndarray, ...]:
+    cached = _read_cached_anchors(embedder, query_space=query_space)
+    if cached is not None:
+        return cached
+    fill_lock = _fill_lock_for(embedder, query_space=query_space)
+    with fill_lock:
+        cached = _read_cached_anchors(embedder, query_space=query_space)
+        if cached is not None:
+            return cached
+        try:
+            vectors = _embed_anchors(embedder, query_space=query_space)
+        except Exception:
+            return ()
+        if not vectors:
+            return ()
+        _write_cached_anchors(embedder, query_space=query_space, vectors=vectors)
+        return vectors
+
+
+def warm_semantic_anchors(
+    embedder: EmbeddingBackend | None = None,
+    data_dir: Path | None = None,
+    *,
+    timeout_s: float = 2.0,
+) -> tuple[np.ndarray, ...]:
+    """Pre-embed and cache query-space neutral anchors outside live recall."""
+    if embedder is None and os.environ.get("THERAPY_TEST_MODE") == "1":
+        return ()
+    target = embedder or backend_for(data_dir)
+    if not _uses_anisotropic_embedder(target):
+        return ()
+    with recall_priority("background"), recall_deadline(timeout_s):
+        return _get_or_fill_anchors(target, query_space=True)
 
 
 def _require_int_in_range(value: object, low: int, high: int, name: str) -> None:
@@ -388,7 +561,6 @@ class ContextAssembler:
         self.insights = insight_service or InsightService(model)
         self.research = research or ResearchKB(model.data_dir, embedder=self.embedder)
         self._db_path = open_database_path(model.data_dir)
-        self._semantic_anchor_cache: tuple[EmbeddingBackend, list[np.ndarray]] | None = None
         #: Whether a local model answers, set by whoever resolves the route. Recall never does.
         self.local_model = os.environ.get("THERAPY_LLM") == "ollama" and all(
             policy.resolve_llm is None for policy in extensions.worker_policies()
@@ -1601,11 +1773,19 @@ class ContextAssembler:
         )
         hits: dict[str, list[tuple[str, int, str]]] = {}
         apply_contrastive = self._uses_anisotropic_embedder()
+        anchor_vecs = (
+            self._resolve_semantic_anchors(query_space=True) if apply_contrastive else ()
+        )
         for score, cid, sid, group in scored:
             if score < self.budget.episode_threshold:
                 break
             if apply_contrastive and not self._passes_contrastive_lift(
-                score, vectors[cid], margin=self.budget.contrastive_margin
+                score,
+                vectors[cid],
+                query_vector=target,
+                anchor_vecs=anchor_vecs,
+                margin=self.budget.contrastive_margin,
+                use_max=True,
             ):
                 continue
             if sid in hits:
@@ -1679,6 +1859,7 @@ class ContextAssembler:
                         quotes.setdefault(csid, []).extend(csnips)
                     ranked = list(chunk_hits)
                 if not ranked:
+                    target: np.ndarray | None = None
                     try:
                         vectors = self._vectors("episode", [
                             (sid, str(row["summary"])) for sid, row in rows.items() if past.summary(row)
@@ -1689,6 +1870,11 @@ class ContextAssembler:
                         vectors = {}
                         near = {}
                     apply_contrastive = self._uses_anisotropic_embedder()
+                    anchor_vecs = (
+                        self._resolve_semantic_anchors(query_space=True)
+                        if apply_contrastive and near
+                        else ()
+                    )
                     ranked = sorted(
                         (
                             sid
@@ -1699,7 +1885,10 @@ class ContextAssembler:
                                 or self._passes_contrastive_lift(
                                     score,
                                     vectors[sid],
+                                    query_vector=target,
+                                    anchor_vecs=anchor_vecs,
                                     margin=self.budget.contrastive_margin,
+                                    use_max=True,
                                 )
                             )
                         ),
@@ -1788,41 +1977,56 @@ class ContextAssembler:
 
     def _uses_anisotropic_embedder(self) -> bool:
         """Return True when the active embedder uses multilingual-e5-small."""
-        name = getattr(getattr(self.embedder, "metadata", None), "name", "")
-        return isinstance(name, str) and (
-            name == E5_MODEL_NAME or "multilingual-e5" in name.casefold()
-        )
+        return _uses_anisotropic_embedder(self.embedder)
 
-    def _semantic_anchor_vectors(self) -> list[np.ndarray]:
-        """Embed and cache neutral EN/PT/ES anchors in query space."""
-        cached = self._semantic_anchor_cache
-        if cached is not None and cached[0] is self.embedder:
-            return cached[1]
-        try:
-            anchor_vecs = [
-                self.embedder.embed_query(anchor) for anchor in _SEMANTIC_BASELINE_ANCHORS
-            ]
-        except Exception:
-            return []
-        self._semantic_anchor_cache = (self.embedder, anchor_vecs)
-        return anchor_vecs
+    def _resolve_semantic_anchors(self, *, query_space: bool) -> tuple[np.ndarray, ...]:
+        """Resolve validated neutral anchors once per recall via shared/instance cache."""
+        return _get_or_fill_anchors(self.embedder, query_space=query_space)
 
+    @staticmethod
     def _passes_contrastive_lift(
-        self,
         similarity: float,
         doc_vector: np.ndarray,
         *,
+        query_vector: np.ndarray | None,
+        anchor_vecs: Sequence[np.ndarray],
         margin: float,
+        use_max: bool,
     ) -> bool:
-        """Require `similarity - max(cos(anchor_q, doc_vector)) >= margin`."""
-        if margin <= 0.0:
+        """Verify `similarity - baseline(anchors, doc_vector) >= margin`.
+
+        For anisotropic models (`use_max=True`), anchors on the live query's own
+        topic (including cross-language translations) are excluded in query space
+        via `(cos(q, a) - median(cos(q, anchors))) >= _ANCHOR_TOPIC_EXCLUSION_GAP`
+        before taking the worst-case (`max`) off-topic anchor baseline.
+        """
+        if margin <= 0.0 or not anchor_vecs:
             return True
-        anchor_vecs = self._semantic_anchor_vectors()
-        valid_anchors = [a for a in anchor_vecs if a.size == doc_vector.size]
+        if not _is_valid_vector(doc_vector):
+            return False
+        dim = int(doc_vector.size)
+        valid_anchors = _valid_anchor_vectors(anchor_vecs, dim=dim)
         if not valid_anchors:
             return True
-        max_anchor_sim = max(cosine_similarity(a, doc_vector) for a in valid_anchors)
-        return (similarity - max_anchor_sim) >= margin
+        if use_max:
+            active_anchors: Sequence[np.ndarray] = valid_anchors
+            if query_vector is not None and _is_valid_vector(query_vector, dim):
+                q_sims = [cosine_similarity(query_vector, a) for a in valid_anchors]
+                med_q = sorted(q_sims)[len(q_sims) // 2]
+                off_topic = [
+                    a
+                    for a, qs in zip(valid_anchors, q_sims, strict=True)
+                    if (qs - med_q) < _ANCHOR_TOPIC_EXCLUSION_GAP
+                ]
+                if not off_topic:
+                    return True
+                active_anchors = off_topic
+            baseline = max(cosine_similarity(a, doc_vector) for a in active_anchors)
+        else:
+            baseline = sum(cosine_similarity(a, doc_vector) for a in valid_anchors) / len(
+                valid_anchors
+            )
+        return (similarity - baseline) >= margin
 
     def _semantic_adjacent_proposed_ids(
         self,
@@ -1865,7 +2069,13 @@ class ContextAssembler:
             node_vecs = self._vectors(
                 "node", [(str(node["id"]), node["statement"]) for node in proposed_nodes]
             )
-            margin = max(PROPOSED_INSIGHT_SEMANTIC_MARGIN, self.budget.contrastive_margin)
+            anisotropic = self._uses_anisotropic_embedder()
+            anchor_vecs = self._resolve_semantic_anchors(query_space=anisotropic)
+            margin = (
+                max(PROPOSED_INSIGHT_SEMANTIC_MARGIN, self.budget.contrastive_margin)
+                if anisotropic
+                else PROPOSED_INSIGHT_SEMANTIC_MARGIN
+            )
             for node in proposed_nodes:
                 vec = node_vecs.get(str(node["id"]))
                 if (
@@ -1877,7 +2087,14 @@ class ContextAssembler:
                 sim = cosine_similarity(query, vec)
                 if sim < threshold:
                     continue
-                if not self._passes_contrastive_lift(sim, vec, margin=margin):
+                if not self._passes_contrastive_lift(
+                    sim,
+                    vec,
+                    query_vector=query if anisotropic else None,
+                    anchor_vecs=anchor_vecs,
+                    margin=margin,
+                    use_max=anisotropic,
+                ):
                     continue
                 matched.add(("node", node["id"]))
         return matched
