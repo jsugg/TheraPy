@@ -128,9 +128,9 @@ def _signed_in_owner(app: AppHarness) -> None:
 @pytest.mark.parametrize(
     ("locale", "labels"),
     [
-        ("en", ["", "Conversation", "Voice", "Look and language", "Privacy and account", "Advanced", ""]),
-        ("es", ["", "Conversación", "Voz", "Aspecto e idioma", "Privacidad y cuenta", "Avanzado", ""]),
-        ("pt", ["", "Conversa", "Voz", "Aparência e idioma", "Privacidade e conta", "Avançado", ""]),
+        ("en", ["", "Conversation", "Look and language", "Voice", "Privacy and account", "Advanced", ""]),
+        ("es", ["", "Conversación", "Aspecto e idioma", "Voz", "Privacidad y cuenta", "Avanzado", ""]),
+        ("pt", ["", "Conversa", "Aparência e idioma", "Voz", "Privacidade e conta", "Avançado", ""]),
     ],
 )
 def test_the_menu_groups_each_setting_where_someone_would_look_for_it(
@@ -148,8 +148,8 @@ def test_the_menu_groups_each_setting_where_someone_would_look_for_it(
     assert rows == [
         ["crisis", "reflections", "notifications", "memory"],
         ["language", "style", "memory-search"],
-        ["voice-mode", "voice", "voice-speed", "sound", "haptic"],
         ["interface", "appearance", "reading-comfort", "companion-animal"],
+        ["voice-mode", "voice", "voice-speed", "sound", "haptic"],
         ["profile", "device-unlock", "your-data", "owner-accounts"],
         ["debug"],
         # Leaving is the last thing in the menu, in a block of its own.
@@ -214,7 +214,7 @@ def test_the_menu_says_what_memory_and_your_data_hold_and_closes_with_close(
 
 @pytest.mark.parametrize(
     ("row", "order"),
-    [("voice-speed", ["0.85", "1", "1.15"]), ("memory-search", ["on", "off"]), ("sound", ["on", "off"])],
+    [("voice-speed", ["0.85", "1", "1.15"]), ("memory-search", ["on", "off"])],
 )
 def test_choices_run_in_the_order_someone_expects(app: AppHarness, row: str, order: list[str]) -> None:
     """Slower before normal before faster, and On before Off on every on/off sheet."""
@@ -1014,11 +1014,14 @@ def test_a_menu_that_scrolls_says_so_without_giving_up_its_height(
       const sheet = document.querySelector('.sheet.show');
       const close = sheet.querySelector('.opt.ghost');
       const edge = close.getBoundingClientRect().top;
-      const mark = getComputedStyle(close, '::before');
+      const more = sheet.querySelector('.sheet-more');
+      const mark = getComputedStyle(more, '::before');
       const labels = [...sheet.querySelectorAll('.opt-group-label')].map((label) => label.getBoundingClientRect());
       const tallest = Math.min(innerHeight * 0.88, 768);
       return { scrolls: sheet.scrollHeight > sheet.clientHeight + 1,
-        mark: mark.content !== 'none' && mark.display !== 'none' && parseFloat(mark.opacity) > 0.5,
+        mark: getComputedStyle(more).display !== 'none' && mark.content !== 'none' && parseFloat(mark.width) >= 20,
+        on: Math.round(more.getBoundingClientRect().top + more.getBoundingClientRect().height / 2 - edge),
+        top: sheet.scrollTop,
         given: Math.round(tallest - sheet.getBoundingClientRect().height),
         sliced: labels.filter((rect) => rect.top < edge - 0.5 && rect.bottom > edge + 0.5).length };
     }"""
@@ -1027,6 +1030,12 @@ def test_a_menu_that_scrolls_says_so_without_giving_up_its_height(
     assert cut["mark"], f"nothing above Close says the menu goes on: {cut}"
     assert cut["sliced"] == 0, f"a group heading is cut through its letters: {cut}"
     assert cut["given"] <= 64, f"the menu gave up {cut['given']}px of a small screen: {cut}"
+
+    assert abs(cut["on"]) <= 1, f"the mark is not on Close's edge: {cut}"
+    # The mark is a control of its own: pressing it shows the next rows, and the menu stays open.
+    page.locator(f"{SHEET} .sheet-more").click()
+    page.wait_for_function("before => document.querySelector('.sheet.show')?.scrollTop > before", arg=cut["top"])
+    expect(page.locator(SHEET)).to_be_visible()
 
     page.evaluate("() => { const s = document.querySelector('.sheet.show'); s.scrollTop = s.scrollHeight; }")
     page.wait_for_timeout(250)
@@ -1370,3 +1379,83 @@ def test_a_mouse_drag_on_the_desktop_menu_does_not_close_it(app: AppHarness) -> 
     page.wait_for_timeout(500)
 
     expect(page.locator(SHEET)).to_be_visible()
+
+
+@pytest.mark.parametrize(
+    ("row", "probe", "about"),
+    [
+        ("sound", "() => window.Cues.sound === true", "A soft tone when a turn starts and ends."),
+        ("haptic", "() => window.Cues.haptic === true", "A brief vibration when you press and release to talk."),
+        ("debug", "() => voiceDebugOn()", "Shows every voice message status in words"),
+    ],
+)
+def test_an_on_off_setting_is_switched_in_the_menu_itself(app: AppHarness, row: str, probe: str, about: str) -> None:
+    """Opening a sheet to choose between On and Off was three steps for one."""
+    page = app.page
+    page.set_viewport_size({"width": 320, "height": 568})
+    page.locator("#more").click()
+    switch = page.locator(f"{SHEET} button[data-id='{row}']")
+    switch.scroll_into_view_if_needed()
+    expect(switch).to_have_attribute("role", "switch")
+    expect(switch).to_have_attribute("aria-checked", "false")
+    expect(switch.locator(".od")).to_contain_text(about)
+    box = switch.bounding_box()
+    assert box and box["height"] >= 44, box
+
+    switch.click()
+    expect(switch).to_have_attribute("aria-checked", "true")
+    expect(page.locator(f"{SHEET} #sheet-title")).to_have_text("More")
+    expect(page.locator(f"{SHEET} .sheet-back")).to_be_hidden()
+    expect(switch).to_be_focused()
+    assert page.evaluate(probe) is True
+    switch.press("Enter")
+    expect(switch).to_have_attribute("aria-checked", "false")
+    assert page.evaluate(probe) is False
+    assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
+
+
+def test_a_badge_keeps_its_distance_from_the_rows_title(app: AppHarness) -> None:
+    """On desktop in Portuguese "Bloqueadas" touched the last letter of the title beside it."""
+    page = app.page
+    page.add_init_script(
+        "Object.defineProperty(Notification, 'permission', { configurable: true, get: () => 'denied' });"
+    )
+    app.reopen()
+    for size in ((1440, 900), (1280, 800), (320, 568)):
+        page.set_viewport_size({"width": size[0], "height": size[1]})
+        page.evaluate("() => I18n.setLocale('pt')")
+        page.locator("#more").click()
+        row = page.locator(f"{SHEET} button[data-id='notifications']")
+        expect(row.locator(".ov")).to_have_text("Bloqueadas")
+        # However long the badge, the title keeps the width its longest word needs.
+        row.locator(".ov").evaluate("el => { el.textContent = 'Instale primeiro'; }")  # the longest real badge
+        fits = row.locator(".ot").evaluate("el => [el.scrollWidth, el.clientWidth]")
+        assert fits[0] <= fits[1] + 1, f"the title is squeezed by its badge at {size[0]}px: {fits}"
+        row.locator(".ov").evaluate("el => { el.textContent = 'Bloqueadas'; }")
+        gap = row.evaluate(
+            """row => { const range = document.createRange(); range.selectNodeContents(row.querySelector('.ot'));
+              const words = [...range.getClientRects()], badge = row.querySelector('.ov').getBoundingClientRect();
+              const beside = words.filter((rect) => rect.bottom > badge.top && rect.top < badge.bottom);
+              return beside.length ? Math.round(badge.left - Math.max(...beside.map((rect) => rect.right))) : 99; }"""
+        )
+        assert gap >= 8, f"the badge sits {gap}px from the title at {size[0]}px"
+        page.keyboard.press("Escape")
+        expect(page.locator(SHEET)).to_have_count(0)
+
+
+def test_a_rows_description_reads_easily_in_the_dark(app: AppHarness) -> None:
+    page = app.page
+    page.evaluate("() => { document.documentElement.dataset.theme = 'dark'; }")
+    page.locator("#more").click()
+    expect(page.locator(f"{SHEET} button[data-id='memory'] .od")).to_be_visible()
+
+    ratio = page.evaluate(
+        """() => { const paint = (color) => { const c = document.createElement('canvas').getContext('2d');
+            c.fillStyle = color; c.fillRect(0, 0, 1, 1); return [...c.getImageData(0, 0, 1, 1).data].slice(0, 3); };
+          const light = (rgb) => { const [r, g, b] = rgb.map((v) => { v /= 255;
+            return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+          const row = document.querySelector(".sheet.show button[data-id='memory']");
+          const a = light(paint(getComputedStyle(row.querySelector('.od')).color)), b = light(paint(getComputedStyle(row).backgroundColor));
+          return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05); }"""
+    )
+    assert ratio >= 6.5, f"descriptions carry the menu's meaning at {ratio:.2f}:1"

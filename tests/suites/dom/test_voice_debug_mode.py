@@ -64,14 +64,12 @@ def _text(app: AppHarness, key: str) -> str:
 def _turn_debug_notices_on(app: AppHarness) -> None:
     app.page.locator("#more").click()
     sheet = app.page.locator(".sheet.show")
-    sheet.get_by_role("button", name="Debug notices").click()
+    switch = sheet.get_by_role("switch", name="Debug notices")
     expect(sheet.get_by_text(_text(app, "debugNoticesDesc"))).to_be_visible()
-    expect(
-        sheet.get_by_role("radio", name="Off", exact=True)
-    ).to_have_attribute("aria-checked", "true")
-    sheet.get_by_role("radio", name="On", exact=True).click()
-    # Picking a sub-sheet option returns to the parent More sheet with the updated value.
-    expect(sheet.locator("button.opt[data-id='debug'] .ov")).to_have_text("On")
+    expect(switch).to_have_attribute("aria-checked", "false")
+    # The setting is switched in the menu itself, which stays open and shows the new state.
+    switch.click()
+    expect(switch).to_have_attribute("aria-checked", "true")
     app.page.keyboard.press("Escape")
     expect(app.page.locator(".sheet.show")).to_have_count(0)
 

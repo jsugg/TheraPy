@@ -149,6 +149,17 @@
     const sheet = elements.sheet;
     sheet.classList.toggle("scrolled", sheet.scrollTop > 0);
     sheet.classList.toggle("at-end", sheet.scrollTop + sheet.clientHeight >= sheet.scrollHeight - 2);
+    const cancel = sheet.querySelector(".opt.ghost");
+    // The mark rides on Cancel's top edge, wherever a language or a safe area puts it.
+    const more = sheet.querySelector(".sheet-more");
+    if (cancel && more && !sheet.classList.contains("at-end")) {
+      const up = sheet.getBoundingClientRect().bottom - cancel.getBoundingClientRect().top;
+      sheet.style.setProperty("--cancel-top", `${up}px`);
+      // Where the browser measures a sticky offset from differs with scroll padding: correct by what is seen.
+      const mark = more.getBoundingClientRect();
+      const off = mark.top + mark.height / 2 - cancel.getBoundingClientRect().top;
+      if (Math.abs(off) > 0.5) sheet.style.setProperty("--cancel-top", `${up + off}px`);
+    }
   }
 
   function showAboveCrisis() {
@@ -233,6 +244,9 @@
       }
       if (Object.hasOwn(option, "disabled") && typeof option.disabled !== "boolean") {
         throw new TypeError("Invalid sheet option state");
+      }
+      if (Object.hasOwn(option, "toggle") && typeof option.toggle !== "function") {
+        throw new TypeError("Invalid sheet option switch");
       }
     }
   }
@@ -376,6 +390,17 @@
       sync();
     }
 
+    // What says there is more below, as a control of its own: pressing it shows the next rows.
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "sheet-more";
+    more.tabIndex = -1;
+    more.setAttribute("aria-hidden", "true");
+    more.addEventListener("click", () => {
+      elements.sheet.scrollBy({ top: elements.sheet.clientHeight * 0.6, behavior: "smooth" });
+    });
+    elements.sheet.appendChild(more);
+
     const cancel = document.createElement("button");
     cancel.type = "button";
     cancel.className = "opt ghost";
@@ -454,9 +479,18 @@
       button.setAttribute("aria-checked", String(option.selected === true));
     }
     if (option.selected === true) button.appendChild(buildCheck());
+    // A switch is thrown where it stands: the sheet stays open and the row shows its new state.
+    const switched = Object.hasOwn(option, "toggle");
+    if (switched) {
+      button.classList.add("switch");
+      button.setAttribute("role", "switch");
+      button.setAttribute("aria-checked", String(option.on === true));
+    }
 
-    button.addEventListener("click", () => {
-      if (option.disabled !== true && button.getAttribute("aria-disabled") !== "true") settle(option.id);
+    button.addEventListener("click", async () => {
+      if (option.disabled === true || button.getAttribute("aria-disabled") === "true") return;
+      if (!switched) return settle(option.id);
+      button.setAttribute("aria-checked", String((await option.toggle()) === true));
     });
     return button;
   }

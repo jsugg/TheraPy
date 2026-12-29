@@ -747,13 +747,18 @@ def test_more_shows_what_each_setting_is_set_to(app: AppHarness) -> None:
         "Reply language",
         "App language",
         "Pause before sending",
-        "Recording sound",
-        "Haptic feedback",
     ):
         row = next(row for row in rows if row[0] == name)
         assert row[1], f"{name} hides its current value: {rows}"
         assert row[2] >= -1, f"{name}'s value is not in its own column: {rows}"
         assert row[3] <= 8, f"{name}'s value is not on its title's line: {rows}"
+    # An on/off setting shows what it is set to as the switch it is thrown with.
+    for name in ("Recording sound", "Recording vibration"):
+        switch = page.locator(".sheet .opt", has=page.locator(".ot", has_text=name))
+        assert switch.get_attribute("role") == "switch", f"{name} does not show its state"
+        assert switch.get_attribute("aria-checked") in {"true", "false"}, name
+        track = switch.evaluate("el => { const s = getComputedStyle(el, '::after'); return [parseFloat(s.width), s.content]; }")
+        assert track[0] >= 40 and track[1] != "none", f"{name} has no visible switch: {track}"
 
 
 def test_the_landing_portrait_sits_in_the_middle_of_the_free_space(

@@ -2825,10 +2825,13 @@ html.sheet-open { overflow: hidden; }
     box-shadow: none;
   }
 }
-/* The arrow starts where the title starts: the button's padding and the icon's own inset are taken back. */
+/* The arrow starts where the title starts, with the button still inside its head: the button gives up
+   its leading padding and the icon its own inset. */
 .sheet .sheet-back {
-  margin: 0 0 0.25rem -0.75rem;
+  margin: 0 0 0.25rem;
+  padding-inline-start: 0;
 }
+.sheet .sheet-back .icon { margin-inline-start: -0.375rem; }
 .sheet h3 {
   margin: 0 0 0.1875rem;
   font: 500 var(--t-title)/1.2 var(--font-display);
@@ -2891,7 +2894,7 @@ html.sheet-open { overflow: hidden; }
 .sheet .opt .od {
   grid-column: 1;
   margin-top: 0.1875rem;
-  color: var(--text-low);
+  color: var(--text-mid);
   font-size: var(--t-meta);
   line-height: 1.45;
   text-wrap: pretty;
@@ -3908,6 +3911,13 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
     border-top: 0;
     box-shadow: -1px 0 0 var(--ink-300), 0 -1px 0 var(--ink-300);
   }
+  /* A strip's cell is narrow: its badge sits under the title, which keeps the width its words need. */
+  .sheet .opt-groups > .opt-group:first-child .opt .ov.badge {
+    grid-row: 2;
+    grid-column: 1;
+    justify-self: start;
+    margin: .25rem 0 0;
+  }
   .sheet .opt-group .opt { min-height: 2.75rem; padding-block: .375rem; align-content: center; }
 }
 @media (min-width: 80rem) {
@@ -3918,6 +3928,8 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 
 /* A value that is also a call to act reads as a badge, not as grey text. */
 .sheet .opt .ov.badge {
+  /* Its own padding replaces the value's gutter, so the gutter is a margin here. */
+  margin-inline-start: .75rem;
   padding: .1875rem .625rem;
   border-radius: 999px;
   background: var(--ink-300);
@@ -3975,6 +3987,20 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 /* A row that cannot change now opens nothing: no chevron, no hover, a quieter value. */
 .sheet .opt[aria-disabled="true"] { cursor: default; }
 .sheet .opt-group .opt[aria-disabled="true"]::after { display: none; }
+/* A switch row ends in its track and knob, where other rows end in a chevron. */
+.sheet .opt-group .opt.switch { padding-inline-end: 4.25rem; }
+.sheet .opt-group .opt.switch::after {
+  right: .875rem;
+  width: 2.75rem;
+  height: 1.625rem;
+  border-radius: 999px;
+  background: radial-gradient(circle at .8125rem 50%, var(--text-hi) .5625rem, transparent .625rem) var(--ink-400);
+  mask: none;
+  transition: background-color var(--dur) var(--ease);
+}
+.sheet .opt-group .opt.switch[aria-checked="true"]::after {
+  background: radial-gradient(circle at 1.9375rem 50%, var(--accent-ink) .5625rem, transparent .625rem) var(--accent);
+}
 .sheet .opt-group .opt[aria-disabled="true"] .ov:not(.badge) { color: var(--text-mid); }
 @media (hover: hover) {
   .sheet .opt[aria-disabled="true"]:hover { background: var(--ink-200); }
@@ -4080,17 +4106,42 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 
 /* A scrolling sheet ends on a hairline above Cancel, not a fade. */
 .sheet.scrolls .opt.ghost { box-shadow: 0 -1px 0 var(--ink-300), 0 -.625rem .625rem -.25rem var(--ink-100); }
-/* While rows are left under Cancel, a small arrow on its edge says so; at the end it goes. */
-.sheet.scrolls:not(.at-end) .opt.ghost::before,
-.sheet.scrolls:not(.at-end) .opt.ghost::after {
+/* While rows are left under Cancel, a small arrow on its edge says so; at the end it goes. It is a
+   control of its own, not part of Cancel: pressing it shows the next rows. */
+.sheet-more { display: none; }
+.sheet.scrolls:not(.at-end) .sheet-more {
+  display: block;
+  position: sticky;
+  bottom: var(--cancel-top, 4.1875rem);
+  z-index: 2;
+  width: 2.75rem;
+  /* It takes no room of its own (its height is given back as margin): a sheet that fits must not be
+     made to scroll by its own mark. */
+  height: 1.375rem;
+  min-height: 0;
+  margin: -1.375rem auto 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  cursor: pointer;
+}
+.sheet-more::before,
+.sheet-more::after {
   content: "";
   position: absolute;
-  top: -.6875rem;
+  top: 0;
   left: 50%;
   width: 1.375rem;
   height: 1.375rem;
   translate: -50% 0;
   border-radius: 50%;
+}
+/* A disc of the sheet's own colour breaks the hairline; the arrow is drawn on it. */
+.sheet-more::before { background: var(--ink-100); box-shadow: 0 0 0 1px var(--ink-300); }
+.sheet-more::after {
+  background: var(--text-mid);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") center / 1rem no-repeat;
 }
 /* A disc of the sheet's own colour breaks the hairline; the arrow is drawn on it. */
 .sheet.scrolls:not(.at-end) .opt.ghost::before { background: var(--ink-100); box-shadow: 0 0 0 1px var(--ink-300); }

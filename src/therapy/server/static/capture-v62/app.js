@@ -9780,26 +9780,6 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       group: conversation,
     }] : []),
     {
-      id: "voice-mode",
-      label: I18n.t("voiceMode"),
-      value: I18n.t(preferredVoiceMode() === "hands-free" ? "voiceModeHandsFree" : "voiceModeHold"),
-      group: voice,
-    },
-    ...setting("voice", voice),
-    ...setting("voice-speed", voice),
-    {
-      id: "sound",
-      label: I18n.t("recordingSound"),
-      value: I18n.t(window.Cues?.sound === true ? "soundOn" : "soundOff"),
-      group: voice,
-    },
-    {
-      id: "haptic",
-      label: I18n.t("recordingHaptic"),
-      value: I18n.t(window.Cues?.haptic === true ? "soundOn" : "soundOff"),
-      group: voice,
-    },
-    {
       id: "interface",
       label: I18n.t("appLanguage"),
       value: { es: "Español", en: "English", pt: "Português" }[I18n.locale()],
@@ -9824,6 +9804,36 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       value: I18n.t(window.Companion.seasonalPortraitsEnabled() ? "soundOn" : "soundOff"),
       group: look,
     }] : []),
+    {
+      id: "voice-mode",
+      label: I18n.t("voiceMode"),
+      value: I18n.t(preferredVoiceMode() === "hands-free" ? "voiceModeHandsFree" : "voiceModeHold"),
+      group: voice,
+    },
+    ...setting("voice", voice),
+    ...setting("voice-speed", voice),
+    // On or off is switched here, in the row: no sheet to open for a choice of two.
+    {
+      id: "sound",
+      label: I18n.t("recordingSound"),
+      description: I18n.t("recordingSoundDesc"),
+      on: window.Cues?.sound === true,
+      toggle: () => (window.Cues.sound = !window.Cues.sound),
+      group: voice,
+    },
+    {
+      id: "haptic",
+      label: I18n.t("recordingHaptic"),
+      description: I18n.t("recordingHapticDesc"),
+      on: window.Cues?.haptic === true,
+      toggle: () => {
+        window.Cues.haptic = !window.Cues.haptic;
+        // A preview, so the owner feels at once whether this phone can buzz.
+        if (window.Cues.haptic) window.Cues.buzzPreview();
+        return window.Cues.haptic;
+      },
+      group: voice,
+    },
     window.TherapyProfile.row("profile", account),
     ...((window.TherapyAccountGate?.deviceUnlock?.() ?? null) !== null ? [{
       id: "device-unlock",
@@ -9841,7 +9851,12 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
     {
       id: "debug",
       label: I18n.t("debugNotices"),
-      value: I18n.t(voiceDebugOn() ? "soundOn" : "soundOff"),
+      description: I18n.t("debugNoticesDesc"),
+      on: voiceDebugOn(),
+      toggle: () => {
+        setVoiceDebugNotices(!voiceDebugOn());
+        return voiceDebugOn();
+      },
       group: I18n.t("menuGroupAdvanced"),
     },
     // Leaving comes last, in a block of its own.
@@ -9913,10 +9928,7 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
   if (choice === "interface") { await launch("interface", openInterfaceLanguageSheet, { isSubSheet: true }); return; }
   if (choice === "appearance") { await launch("appearance", openAppearanceSheet, { isSubSheet: true }); return; }
   if (choice === "voice-mode") { await launch("voice-mode", openVoiceModeSheet, { isSubSheet: true }); return; }
-  if (choice === "sound") { await launch("sound", openRecordingSoundSheet, { isSubSheet: true }); return; }
-  if (choice === "haptic") { await launch("haptic", openRecordingHapticSheet, { isSubSheet: true }); return; }
   if (choice === "device-unlock") { await launch("device-unlock", openDeviceUnlockSheet, { isSubSheet: true }); return; }
-  if (choice === "debug") { await launch("debug", openDebugNoticesSheet, { isSubSheet: true }); return; }
   if (choice === "companion-animal") {
     await launch("companion-animal", openCompanionAnimalSheet, { isSubSheet: true });
     return;
@@ -10022,40 +10034,6 @@ async function openVoiceModeSheet() {
   return outcome;
 }
 
-async function openRecordingSoundSheet() {
-  const on = window.Cues?.sound === true;
-  const { choice, outcome } = await openMoreSubSheet({
-    title: I18n.t("recordingSound"),
-    subtitle: I18n.t("recordingSoundDesc"),
-    options: [
-      { id: "on", label: I18n.t("soundOn"), selected: on },
-      { id: "off", label: I18n.t("soundOff"), selected: !on },
-    ],
-    cancelLabel: I18n.t("cancel"),
-  });
-  if (outcome !== "selected" || choice === null || !window.Cues) return outcome;
-  window.Cues.sound = choice === "on";
-  return outcome;
-}
-
-async function openRecordingHapticSheet() {
-  const on = window.Cues?.haptic === true;
-  const { choice, outcome } = await openMoreSubSheet({
-    title: I18n.t("recordingHaptic"),
-    subtitle: I18n.t("recordingHapticDesc"),
-    options: [
-      { id: "on", label: I18n.t("soundOn"), selected: on },
-      { id: "off", label: I18n.t("soundOff"), selected: !on },
-    ],
-    cancelLabel: I18n.t("cancel"),
-  });
-  if (outcome !== "selected" || choice === null || !window.Cues) return outcome;
-  window.Cues.haptic = choice === "on";
-  // A preview, so the owner feels at once whether this phone can buzz.
-  if (choice === "on") window.Cues.buzzPreview();
-  return outcome;
-}
-
 async function openDeviceUnlockSheet() {
   const gate = window.TherapyAccountGate;
   const on = gate.deviceUnlock() === true;
@@ -10073,21 +10051,6 @@ async function openDeviceUnlockSheet() {
   // The gate has a question of its own on the screen, so the menu does not come back over it.
   window.TherapyMore?.exit?.();
   return "cancel";
-}
-
-async function openDebugNoticesSheet() {
-  const on = voiceDebugOn();
-  const { choice, outcome } = await openMoreSubSheet({
-    title: I18n.t("debugNotices"),
-    subtitle: I18n.t("debugNoticesDesc"),
-    options: [
-      { id: "on", label: I18n.t("soundOn"), selected: on },
-      { id: "off", label: I18n.t("soundOff"), selected: !on },
-    ],
-    cancelLabel: I18n.t("cancel"),
-  });
-  if (outcome === "selected" && choice !== null) setVoiceDebugNotices(choice === "on");
-  return outcome;
 }
 
 async function openCompanionAnimalSheet() {

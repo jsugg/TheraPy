@@ -244,14 +244,17 @@ def test_sub_sheet_selection_returns_to_more_with_updated_value_and_back_and_can
     initial_sound = bool(page.evaluate("() => window.Cues?.sound === true"))
     target_sound = "off" if initial_sound else "on"
     sheet.locator("button.opt[data-id='sound']").click()
-    expect(sheet.locator("[data-more-back]")).to_be_visible()
-    sheet.locator(f"button.opt[data-id='{target_sound}']").click()
+    if LEGACY:
+        expect(sheet.locator("[data-more-back]")).to_be_visible()
+        sheet.locator(f"button.opt[data-id='{target_sound}']").click()
 
     expect(sheet.locator("#sheet-title")).to_have_text("More")
     assert bool(page.evaluate("() => window.Cues?.sound === true")) is (not initial_sound)
     if not LEGACY:
-        expect(sheet.locator("button.opt[data-id='sound'] .ov")).to_have_text(
-            "Off" if target_sound == "off" else "On"
+        # An on/off setting is a switch in More itself: no sheet opens, and the row shows the new state.
+        expect(sheet.locator("[data-more-back]")).to_be_hidden()
+        expect(sheet.locator("button.opt[data-id='sound']")).to_have_attribute(
+            "aria-checked", "false" if target_sound == "off" else "true"
         )
 
     # 3. Open Reply language -> click Back -> returns to More without changing value
@@ -460,7 +463,7 @@ def test_browser_back_pops_one_level_at_a_time_and_cleans_history_without_clobbe
     # 1. Sub-sheet: depth 2 -> Back -> More (depth 1) -> Back -> Chat (depth 0)
     _open_more(page)
     assert page.evaluate("() => location.hash") == "#session=keep-hash"
-    page.locator(".sheet.show button.opt[data-id='sound']").click()
+    page.locator(".sheet.show button.opt[data-id='appearance']").click()
     expect(page.locator(".sheet.show [data-more-back]")).to_be_visible()
     assert page.evaluate("() => location.hash") == "#session=keep-hash"
 
@@ -522,7 +525,7 @@ def test_browser_back_pops_one_level_at_a_time_and_cleans_history_without_clobbe
 
     # Immediately reopen More without waiting for async unwind
     _open_more(page)
-    page.locator(".sheet.show button.opt[data-id='sound']").click()
+    page.locator(".sheet.show button.opt[data-id='appearance']").click()
     expect(page.locator(".sheet.show [data-more-back]")).to_be_visible()
     # Wait one tick for any reconciled pushState before invoking browser Back
     page.wait_for_function("() => history.state?.__therapyMoreNav?.depth === 2")
