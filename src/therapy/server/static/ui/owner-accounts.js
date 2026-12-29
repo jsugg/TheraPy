@@ -127,7 +127,10 @@
     window.TherapyMore?.attachBack?.(dialog, { header: head });
     dialog.showModal();
     create.focus();
-    void run(create, refresh);
+    // The button is off while the lists load, and a browser may blur it: the keyboard goes back in after.
+    void run(create, refresh).then(() => {
+      if (dialog?.open && !dialog.contains(document.activeElement)) create.focus();
+    });
   }
 
   function icon(href) {

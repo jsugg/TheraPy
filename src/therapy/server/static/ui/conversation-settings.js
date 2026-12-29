@@ -482,7 +482,7 @@
     return field === "voice_timing" ? window.VoiceDock?.endpoint() || "normal" : preferences[field];
   }
 
-  function rows(group) {
+  function rows(group, { switches = false } = {}) {
     return controls.map(({ id, field, label, description }) => {
       if (supported[field] === false) {
         return {
@@ -493,7 +493,10 @@
       return {
         id, group, label: I18n.t(label),
         ...(description ? { description: I18n.t(description) } : {}),
-        value: I18n.t(LABELS[field][selected(field)]),
+        // A choice of on or off is a switch in its row, for a caller that can draw one.
+        ...(switches && field === "memory_search"
+          ? { on: selected(field) === "on" }
+          : { value: I18n.t(LABELS[field][selected(field)]) }),
       };
     });
   }
@@ -544,9 +547,14 @@
     if (outcome !== "selected" || choice === null) return outcome;
     if (choice === current) return "selected";
     if (supported[field] === false) return "selected";
+    save(id, field, choice, current, api);
+    return "selected";
+  }
+
+  // The menu shows the new value at once; the save follows, and a failed one puts the old value back.
+  function save(id, field, choice, current, api) {
     const version = ++revision;
     const number = (value) => (field === "voice_speed" ? Number(value) : value);
-    // The menu comes back with the new value at once; the save follows, and a failed one puts the old value back.
     accept({ [field]: number(choice) }, version);
     void api("/api/preferences", {
       method: "PATCH", headers: { "Content-Type": "application/json" },
@@ -557,10 +565,18 @@
     }, () => {
       accept({ [field]: number(current) }, version);
       Toast.show({ message: I18n.t("requestFailed"), duration: 6000, noticeKey: "request-failed" });
-      const shown = menuSheetOpen && document.querySelector(`.sheet.show .opt[data-id="${id}"] .ov`);
-      if (shown) shown.textContent = I18n.t(LABELS[field][selected(field)]);
+      const row = menuSheetOpen && document.querySelector(`.sheet.show .opt[data-id="${id}"]`);
+      if (!row) return;
+      if (row.getAttribute("role") === "switch") row.setAttribute("aria-checked", String(selected(field) === "on"));
+      else if (row.querySelector(".ov")) row.querySelector(".ov").textContent = I18n.t(LABELS[field][selected(field)]);
     });
-    return "selected";
+  }
+
+  function flip(id, api) {
+    const { field } = controls.find((entry) => entry.id === id);
+    const current = selected(field);
+    save(id, field, current === "on" ? "off" : "on", current, api);
+    return selected(field) === "on";
   }
 
   window.TherapyMore = Object.freeze({
@@ -579,6 +595,6 @@
     notifySectionClosed,
   });
   window.ConversationSettings = Object.freeze({
-    accept, load, rows, extensionRows, choose, isControl, revision: () => revision,
+    accept, load, rows, extensionRows, choose, flip, isControl, revision: () => revision,
   });
 })();

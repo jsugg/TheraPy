@@ -9739,7 +9739,8 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
   const look = I18n.t("menuGroupApp");
   const account = I18n.t("menuGroupAccount");
   const signedIn = window.TherapyAccountGate?.signedIn === true;
-  const settings = new Map(window.ConversationSettings.rows("").map((row) => [row.id, row]));
+  const settings = new Map(window.ConversationSettings.rows("", { switches: true }).map((row) => [row.id,
+    Object.hasOwn(row, "on") ? { ...row, toggle: () => window.ConversationSettings.flip(row.id, api) } : row]));
   const setting = (id, group) => (settings.has(id) ? [{ ...settings.get(id), group }] : []);
   const options = [
     { id: "crisis", label: I18n.t("crisisResources"), description: I18n.t("crisisResourcesDesc"), group: "" },
@@ -10668,9 +10669,14 @@ function renderInsights(insights) {
   const pending = insights.filter((item) =>
     ["delivered", "shown", "snoozed"].includes(item.state)
     && (item.delivered_at || item.state === "snoozed")
-  );
+  // What was put off waits below what has not been answered, under its own small heading.
+  ).sort((a, b) => (a.state === "snoozed") - (b.state === "snoozed"));
   for (const insight of pending) {
+    if (insight.state === "snoozed" && !root.querySelector(".reflections-later")) {
+      root.appendChild(textElement("h4", I18n.t("reflectionsLater"), "reflections-later"));
+    }
     const item = document.createElement("article"); item.className = "model-item reflection-card";
+    item.dataset.state = insight.state;
     const status = textElement("p", MemorySurface.formatReflectionStatus(insight), "meta reflection-status");
     item.append(status);
     const candidates = insight.claim_kind === "node" ? graphPayload.nodes : graphPayload.edges;
@@ -11250,19 +11256,27 @@ function renderUpcoming(jobs, upcoming = null) {
   const actions = document.createElement("div"); actions.className = "upcoming-actions";
   const skip = textElement("button", I18n.t("skipThisOne"));
   skip.type = "button"; skip.className = "upcoming-skip";
-  skip.addEventListener("click", async () => {
-    await api(`/api/proactivity/jobs/${encodeURIComponent(pending.id)}/suppress`, { method: "POST" });
-    await loadProactivity();
-  });
   const mute = textElement("button", I18n.t("notThisTopic"));
   mute.type = "button"; mute.className = "upcoming-mute"; mute.disabled = !pending.topic;
-  mute.addEventListener("click", async () => {
-    await api("/api/proactivity/topics/suppress", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ topic: pending.topic }),
-    });
-    await loadProactivity();
+  // One press at a time, and a request that fails says so and gives the buttons back.
+  const act = (button, send, done) => button.addEventListener("click", async () => {
+    skip.disabled = mute.disabled = true;
+    try {
+      await send();
+      done?.();
+      await loadProactivity();
+    } catch {
+      Toast.show({ message: I18n.t("requestFailed"), duration: 6000, noticeKey: "request-failed" });
+      skip.disabled = false;
+      mute.disabled = !pending.topic;
+    }
   });
+  act(skip, () => api(`/api/proactivity/jobs/${encodeURIComponent(pending.id)}/suppress`, { method: "POST" }));
+  // Muting a topic is a standing rule, not one skipped message: it says so, and where to undo it.
+  act(mute, () => api("/api/proactivity/topics/suppress", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ topic: pending.topic }),
+  }), () => Toast.show({ message: I18n.t("topicMuted", { topic: pending.topic }), duration: 6000 }));
   actions.append(skip, mute);
   root.appendChild(actions);
 }
@@ -11364,8 +11378,14 @@ document.addEventListener("visibilitychange", () => {
 
 function settingsAutosave(save, status) {
   let inFlight = false, queued = false, timer = 0, fade = 0;
+  // A save that failed offers itself again, beside the words that say so.
+  const retry = textElement("button", I18n.t("retry"), "autosave-retry");
+  retry.type = "button";
+  retry.addEventListener("click", () => { void run(); });
   const show = (state, key) => {
     clearTimeout(fade);
+    if (state === "error") status.after(retry);
+    else retry.remove();
     status.dataset.state = state;
     status.textContent = I18n.t(key);
     if (state === "saved") fade = setTimeout(() => { status.dataset.state = ""; }, 1500);

@@ -157,7 +157,7 @@
       sheet.style.setProperty("--cancel-top", `${up}px`);
       // Where the browser measures a sticky offset from differs with scroll padding: correct by what is seen.
       const mark = more.getBoundingClientRect();
-      const off = mark.top + mark.height / 2 - cancel.getBoundingClientRect().top;
+      const off = mark.bottom - cancel.getBoundingClientRect().top;
       if (Math.abs(off) > 0.5) sheet.style.setProperty("--cancel-top", `${up + off}px`);
     }
   }
@@ -376,6 +376,11 @@
       }
       group.appendChild(button);
     }
+    // With no answer chosen yet, Tab still has to land in the group: on its first answer.
+    if (radioOptions && !elements.sheet.querySelector('[role="radio"][tabindex="0"]')) {
+      const first = elements.sheet.querySelector('[role="radio"]:not([aria-disabled="true"])');
+      if (first) first.tabIndex = 0;
+    }
 
     // A typed confirmation: its action stays off until the words match, however they are cased.
     const expected = config.input?.expect;
@@ -554,6 +559,8 @@
       const at = event.key === "Home" ? 0 : event.key === "End" ? radios.length - 1
         : (radios.indexOf(active) + steps[event.key] + radios.length) % radios.length;
       event.preventDefault();
+      // The group's one Tab stop goes with the arrows, so Tab leaves from here and comes back here.
+      for (const radio of radios) radio.tabIndex = radio === radios[at] ? 0 : -1;
       radios[at]?.focus();
       return;
     }

@@ -2297,7 +2297,7 @@ def test_the_talk_hint_names_no_single_device(
 def test_the_spanish_vibration_setting_says_presionar(app: AppHarness) -> None:
     app.page.evaluate("window.I18n.setLocale('es')")
     assert app.page.evaluate("() => I18n.t('recordingHapticDesc')") == (
-        "Una vibración breve al presionar y al soltar para hablar. Desactivada por defecto."
+        "Una vibración breve al presionar y al soltar para hablar."
     )
 
 

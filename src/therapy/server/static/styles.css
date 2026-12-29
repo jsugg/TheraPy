@@ -666,6 +666,7 @@ button.confirm:hover { border-color: var(--positive); }
   .filter-row > label { flex: 1 1 9rem; }
   /* A select shows only its chosen line, so it takes the row rather than cut it. */
   .filter-row > label:has(> select) { flex-basis: 100%; }
+  .filter-row > label:has(> select) > select { max-width: none; }
   .channel-settings { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
@@ -1395,6 +1396,9 @@ html[data-voice-debug="true"] .voice-status-dots { display: none; }
   line-height: 1.5;
 }
 
+/* A card that holds one line saying it is empty ends where the line does. */
+:is(#pending-insights, #upcoming-check-in, #past-check-ins) > p:only-child:not([class]) { margin: .5rem 0 0; color: var(--text-mid); }
+.reflections-later { margin: 1rem 0 .5rem; color: var(--text-mid); font: 600 var(--t-meta)/1.3 var(--font-body); }
 .reflection-status {
   margin: 0 0 0.25rem;
   color: var(--text-mid);
@@ -1666,8 +1670,9 @@ button.toggle[aria-pressed="false"] { opacity: 0.44; }
 }
 
 .panel-intro { margin: 0 0 0.75rem; color: var(--text-hi); font-size: 0.95rem; }
-/* An off switch is an outline with a quiet knob: the weight belongs to on. */
-:root { --switch-off: color-mix(in srgb, var(--text-low) 70%, var(--ink-100)); }
+/* An off switch is an outline with a quiet knob: the weight belongs to on. It holds 3:1 against a
+   row at rest and against the lighter row under a pointer. */
+:root { --switch-off: var(--text-low); }
 /* The way to the schedule, under the line that promises it. */
 #reflections-schedule {
   display: inline-flex;
@@ -1796,7 +1801,7 @@ button.toggle[aria-pressed="false"] { opacity: 0.44; }
 }
 .check-ins-kept { margin: 0.75rem 0 0; color: var(--text-low); font-size: 0.85rem; }
 
-.upcoming-when { margin: 0 0 0.6rem; }
+.upcoming-when { margin: 0.5rem 0 0.6rem; }
 .upcoming-channel { white-space: nowrap; }
 .upcoming-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
 .upcoming-actions button { min-width: 0; }
@@ -2835,6 +2840,14 @@ html.sheet-open { overflow: hidden; }
   line-height: 1.4;
   min-width: 0;
 }
+/* On a phone a screen opened from the menu puts Back on a line above its title, as a choice sheet does:
+   beside Back and the close button a title had half the width and broke in two. */
+@media (max-width: 30rem) {
+  header:has(> .more-back-btn) { flex-wrap: wrap; row-gap: .25rem; }
+  header:has(> .more-back-btn) > .more-back-btn { order: 1; margin-inline-end: auto; }
+  header:has(> .more-back-btn) > :is(button, form):not(.more-back-btn) { order: 2; }
+  header:has(> .more-back-btn) > h2 { order: 3; flex: 1 0 100%; }
+}
 @media (hover: hover) {
   .more-back-btn:hover:not(:disabled) {
     border-color: transparent;
@@ -3692,6 +3705,7 @@ dialog .profile-form { display: grid; gap: 1.25rem; margin: 0; text-align: start
 .profile-option p { margin: 0; color: var(--text-mid); font-size: var(--t-meta); }
 .profile-option .profile-option-error { color: var(--warn); }
 .profile-option .profile-option-error:empty { display: none; }
+.profile-option .profile-option-saved { min-height: 1.2em; }
 .profile-switch {
   display: flex;
   align-items: center;
@@ -4163,7 +4177,8 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 .sheet-more::after {
   content: "";
   position: absolute;
-  top: .6875rem;
+  /* The target stands on Cancel's edge and takes none of Cancel; only the disc sits across the line. */
+  bottom: -.6875rem;
   left: 50%;
   width: 1.375rem;
   height: 1.375rem;

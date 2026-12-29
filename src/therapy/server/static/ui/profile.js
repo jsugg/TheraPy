@@ -336,19 +336,23 @@
       "aria-checked": String(profile.celebrate), "aria-describedby": "profile-celebrate-desc",
     }, [element("span", { i18n: "birthdayCelebration" })]);
     const failed = element("p", { class: "profile-option-error", role: "alert" });
+    // This switch saves by itself, under a form that has a Save button: it says that it did.
+    const kept = element("p", { class: "profile-option-saved", role: "status" });
     toggle.addEventListener("click", async () => {
       const wanted = toggle.getAttribute("aria-checked") !== "true";
       toggle.setAttribute("aria-checked", String(wanted));
       failed.textContent = "";
+      kept.textContent = "";
       try {
         await save({ celebrate: wanted });
+        kept.textContent = I18n.t("saved");
       } catch {
         toggle.setAttribute("aria-checked", String(!wanted));
         failed.textContent = I18n.t("requestFailed");
       }
     });
     return element("div", { class: "profile-option" }, [
-      toggle, element("p", { id: "profile-celebrate-desc", i18n: "birthdayCelebrationDesc" }), failed,
+      toggle, element("p", { id: "profile-celebrate-desc", i18n: "birthdayCelebrationDesc" }), kept, failed,
     ]);
   }
 

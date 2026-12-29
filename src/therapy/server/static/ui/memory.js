@@ -1388,7 +1388,7 @@
     workspace.dataset.view = view;
     // The close button names what it closes.
     const close = document.getElementById("model-close");
-    close.dataset.i18nAria = view ? "close" : "closeMemory";
+    close.dataset.i18nAria = value === "memories" ? "closeMemory" : "close";
     close.setAttribute("aria-label", I18n.t(close.dataset.i18nAria));
     if (value === "memories") translateVisit();
     if (options.focus !== false) selected.focus();

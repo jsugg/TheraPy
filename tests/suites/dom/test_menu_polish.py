@@ -192,11 +192,11 @@ def test_memory_and_your_data_each_open_their_own_tab(app: AppHarness, row: str,
     ("locale", "words"),
     [
         ("en", ["Memories", "What Luna and Nico remember about you.", "Your data",
-                "What's stored, sources, limits, export and deletion.", "Close"]),
+                "What's stored, limits, export, sources and deletion.", "Close"]),
         ("es", ["Recuerdos", "Lo que Luna y Nico recuerdan sobre ti.", "Tus datos",
-                "Qué se guarda, fuentes, límites, exportación y eliminación.", "Cerrar"]),
+                "Qué se guarda, límites, exportación, fuentes y eliminación.", "Cerrar"]),
         ("pt", ["Memórias", "O que Luna e Nico lembram sobre você.", "Seus dados",
-                "O que fica guardado, fontes, limites, exportação e exclusão.", "Fechar"]),
+                "O que fica guardado, limites, exportação, fontes e exclusão.", "Fechar"]),
     ],
 )
 def test_the_menu_says_what_memory_and_your_data_hold_and_closes_with_close(
@@ -214,7 +214,7 @@ def test_the_menu_says_what_memory_and_your_data_hold_and_closes_with_close(
 
 @pytest.mark.parametrize(
     ("row", "order"),
-    [("voice-speed", ["0.85", "1", "1.15"]), ("memory-search", ["on", "off"])],
+    [("voice-speed", ["0.85", "1", "1.15"])],
 )
 def test_choices_run_in_the_order_someone_expects(app: AppHarness, row: str, order: list[str]) -> None:
     """Slower before normal before faster, and On before Off on every on/off sheet."""
@@ -767,6 +767,8 @@ def test_the_birthday_celebration_is_set_where_the_birthday_is(app: AppHarness) 
             break
         page.wait_for_timeout(50)
     assert patches == [{"celebrate": False}]
+    # It saves by itself, under a form with a Save button: it says that it did.
+    expect(page.locator("#profile-dialog .profile-option [role='status']")).to_have_text("Saved")
     assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
     assert page.locator("#profile-dialog .profile-form").locator("input, select").count() == 4
 
@@ -1020,7 +1022,8 @@ def test_a_menu_that_scrolls_says_so_without_giving_up_its_height(
       const tallest = Math.min(innerHeight * 0.88, 768);
       return { scrolls: sheet.scrollHeight > sheet.clientHeight + 1,
         mark: getComputedStyle(more).display !== 'none' && mark.content !== 'none' && parseFloat(mark.width) >= 20,
-        on: Math.round(more.getBoundingClientRect().top + more.getBoundingClientRect().height / 2 - edge),
+        on: Math.round(more.getBoundingClientRect().bottom - edge),
+        close: document.elementFromPoint(innerWidth / 2, edge + 14) === close,
         size: [Math.round(more.getBoundingClientRect().width), Math.round(more.getBoundingClientRect().height)],
         top: sheet.scrollTop,
         given: Math.round(tallest - sheet.getBoundingClientRect().height),
@@ -1032,7 +1035,8 @@ def test_a_menu_that_scrolls_says_so_without_giving_up_its_height(
     assert cut["sliced"] == 0, f"a group heading is cut through its letters: {cut}"
     assert cut["given"] <= 64, f"the menu gave up {cut['given']}px of a small screen: {cut}"
 
-    assert abs(cut["on"]) <= 1, f"the mark is not on Close's edge: {cut}"
+    # Its target stands on Close's edge and takes none of Close: a tap on the word still closes.
+    assert abs(cut["on"]) <= 1 and cut["close"], f"the mark's target is not just above Close: {cut}"
     assert min(cut["size"]) >= 44, f"the mark is a small target: {cut}"
     # The mark is a control of its own: pressing it shows the next rows, and the menu stays open.
     page.locator(f"{SHEET} .sheet-more").click()
@@ -1344,6 +1348,9 @@ def test_memories_can_be_filtered_by_type_with_an_ordinary_control(app: AppHarne
     expect(control.locator("option").first).to_have_text("Todos los tipos")
     box = control.bounding_box()
     assert box and box["height"] >= 44, box
+    # On a phone it runs the width of its row, as the tabs and cards around it do.
+    row = page.locator("label:has(#graph-type)").bounding_box()
+    assert row and abs(box["width"] - row["width"]) <= 1, (box, row)
 
     control.select_option("goal")
     page.wait_for_function("() => document.querySelector('#graph-type-active .filter-chip')")
@@ -1559,7 +1566,14 @@ def test_tab_reaches_a_group_of_answers_once_and_the_arrows_walk_it(app: AppHarn
     assert page.evaluate("() => document.activeElement.dataset.id") == start
     page.keyboard.press("ArrowDown")
     assert page.evaluate("() => document.activeElement.getAttribute('role')") == "radio"
-    assert page.evaluate("() => document.activeElement.dataset.id") != start
+    moved = page.evaluate("() => document.activeElement.dataset.id")
+    assert moved != start
+    # The group's one Tab stop goes with the arrows: Tab leaves from where they stopped and comes back to it.
+    assert radios.evaluate_all("rows => rows.filter((row) => row.tabIndex === 0).map((row) => row.dataset.id)") == [moved]
+    page.keyboard.press("Tab")
+    after = page.evaluate("() => document.activeElement.className")
+    page.keyboard.press("Shift+Tab")
+    assert page.evaluate("() => document.activeElement.dataset.id") == moved, f"Tab went to {after} and did not come back"
 
 
 
@@ -1664,6 +1678,11 @@ def test_a_switch_that_is_off_is_an_empty_outline_not_a_dark_slab(app: AppHarnes
     off = page.evaluate(_SWITCH_PAINT, "sound")
     assert off["fill"] == 0 and not off["heavy"], f"an off track is filled or its knob is text-coloured: {off}"
     assert off["edge"] >= 3 and off["knob"] >= 3, f"an off switch cannot be made out: {off}"
+    # Under a pointer the row lightens: the switch still has to be made out against it.
+    switch.hover()
+    page.wait_for_timeout(300)
+    over = page.evaluate(_SWITCH_PAINT, "sound")
+    assert over["edge"] >= 3 and over["knob"] >= 3, f"an off switch fades under the pointer: {over}"
 
     switch.click()
     expect(switch).to_have_attribute("aria-checked", "true")
@@ -1685,3 +1704,300 @@ def test_the_desktop_menu_shows_every_row_at_once_in_each_language(app: AppHarne
 
     spill = page.evaluate("() => { const s = document.querySelector('.sheet.show'); return s.scrollHeight - s.clientHeight; }")
     assert spill <= 0, f"the {locale} menu scrolls by {spill}px"
+
+
+def test_using_past_chats_is_switched_in_its_row_and_a_failed_save_switches_it_back(app: AppHarness) -> None:
+    """On or Off behind a sheet was three steps; the other on/off rows already switch in place."""
+    app.api["/api/preferences"] = {
+        "voice_speed": 1, "reading_comfort": "normal", "memory_search": "off",
+        "tts_speed_supported": True, "memory_search_supported": True,
+    }
+    app.reopen()
+    page = app.page
+    held: list[Route] = []
+
+    def hold(route: Route) -> None:
+        if route.request.method == "PATCH":
+            held.append(route)
+        else:
+            route.fallback()
+
+    page.route("**/api/preferences", hold)
+    page.locator("#more").click()
+    row = page.locator(f"{SHEET} button[data-id='memory-search']")
+    expect(row).to_have_attribute("role", "switch")
+    expect(row).to_have_attribute("aria-checked", "false")
+    expect(row.locator(".ov")).to_have_count(0)
+
+    row.click()
+    expect(row).to_have_attribute("aria-checked", "true")
+    expect(page.locator(f"{SHEET} #sheet-title")).to_have_text("More")
+    assert [route.request.post_data_json for route in held] == [{"memory_search": "on"}]
+
+    held[0].fulfill(status=500, content_type="application/json", body="{}")
+    expect(page.locator(".toast .msg")).to_have_text("That action did not finish. Try again.")
+    expect(row).to_have_attribute("aria-checked", "false")
+
+
+def test_a_schedule_that_did_not_save_offers_to_try_again_where_it_failed(app: AppHarness) -> None:
+    """ "Not saved. Try again." named an action and offered nothing to press but the chip that just failed."""
+    from tests.suites.dom.test_check_ins import _channel
+
+    _speak(app, "en", 320)
+    stub_check_ins(app, channels=[_channel(channel="check_in", enabled=True, frequency="weekly")])
+    page = app.page
+    puts: list[Any] = []
+    failing = [True]
+
+    def put(route: Route) -> None:
+        if route.request.method != "PUT":
+            route.fallback()
+            return
+        puts.append(route.request.post_data_json["frequency"])
+        if failing[0]:
+            route.fulfill(status=500, json={})
+        else:
+            route.fulfill(json={"channel": _channel(channel="check_in")})
+
+    page.route("**/api/proactivity/check_in", put)
+    open_check_ins(app)
+    form = page.locator("#proactivity-channels .channel-settings").first
+    retry = form.get_by_role("button", name="Try again")
+    expect(retry).to_be_hidden()
+
+    form.locator(".filter-chip[data-cadence='daily']").click()
+    expect(form.locator("[role='status']")).to_have_text("Not saved.")
+    expect(retry).to_be_visible()
+    box, card = retry.bounding_box(), form.bounding_box()
+    assert box and card and box["height"] >= 44, box
+    assert box["x"] >= card["x"] and box["x"] + box["width"] <= card["x"] + card["width"], (box, card)
+
+    failing[0] = False
+    retry.click()
+    expect(form.locator("[role='status']")).to_have_text("Saved")
+    expect(retry).to_be_hidden()
+    assert puts == ["daily", "daily"]
+
+
+@pytest.mark.parametrize(
+    ("locale", "words"),
+    [
+        ("en", "Downloads all of your data as one JSON file you can keep or move to another device."),
+        ("es", "Descarga todos tus datos en un archivo JSON que puedes guardar o llevar a otro dispositivo."),
+        ("pt", "Baixa todos os seus dados como um único arquivo JSON que você pode guardar ou levar para outro dispositivo."),
+    ],
+)
+def test_export_says_what_it_downloads_without_pointing_up_the_page(app: AppHarness, locale: str, words: str) -> None:
+    """ "Everything above" stopped being true when the reading sources moved below Export."""
+    assert app.page.evaluate("locale => { I18n.setLocale(locale); return I18n.t('exportDesc'); }", locale) == words
+
+
+def test_a_group_of_answers_with_none_chosen_can_still_be_reached_by_tab(app: AppHarness) -> None:
+    """One Tab stop on the chosen answer left a group with no chosen answer out of the Tab order."""
+    page = app.page
+    page.evaluate(
+        "() => { void Sheet.open({ title: 'Pick one', cancelLabel: 'Cancel', options: ["
+        "{ id: 'a', label: 'A', selected: false }, { id: 'b', label: 'B', selected: false }] }); }"
+    )
+    radios = page.locator(f"{SHEET} [role='radio']")
+    expect(radios).to_have_count(2)
+
+    assert radios.evaluate_all("rows => rows.map((row) => row.tabIndex)") == [0, -1]
+
+
+def test_the_close_button_does_not_call_reflections_or_your_data_memory(app: AppHarness) -> None:
+    stub_check_ins(app)
+    page = app.page
+    page.evaluate("() => setWorkspaceVisible(true)")
+    names = {}
+    for tab in ("memories", "outreach", "data"):
+        page.evaluate("tab => MemorySurface.select(tab)", tab)
+        names[tab] = page.locator("#model-close").get_attribute("aria-label")
+
+    assert names == {"memories": "Close memory", "outreach": "Close", "data": "Close"}
+
+
+@pytest.mark.parametrize(("locale", "later"), [("en", "For later"), ("es", "Para más tarde"), ("pt", "Para depois")])
+def test_a_postponed_reflection_waits_below_the_ones_not_yet_answered(app: AppHarness, locale: str, later: str) -> None:
+    """A reflection put off until Sunday led the "Waiting for your answer" card, as pressing as the rest."""
+    _speak(app, locale, 390)
+    stub_check_ins(app)
+    until = (datetime.now(UTC) + timedelta(days=5)).isoformat()
+    app.api["/api/graph"] = {
+        **app.api["/api/graph"],
+        "pending_insights": [
+            _reflection(id="ins-later", state="snoozed", snoozed_until=until),
+            _reflection(id="ins-now", state="shown", delivered_at=datetime.now(UTC).isoformat()),
+        ],
+    }
+    open_check_ins(app)
+    expect(app.page.locator("#pending-insights .reflection-card")).to_have_count(2)
+
+    order = app.page.evaluate(
+        "() => [...document.querySelectorAll('#pending-insights > *')].map((el) =>"
+        " el.matches('.reflection-card') ? el.querySelector('[data-reflection-id], button')"
+        "?.closest('.reflection-card').dataset.state : el.textContent)"
+    )
+    assert order == ["shown", later, "snoozed"], order
+
+
+def _upcoming(app: AppHarness) -> None:
+    from tests.suites.dom.test_check_ins import _SOON, _channel, _job
+
+    _speak(app, "en", 390)
+    stub_check_ins(
+        app,
+        channels=[_channel(channel="check_in", enabled=True)],
+        jobs=[_job(id="soon", state="pending", topic="work stress", due_at=_SOON, delivered_at=None)],
+    )
+
+
+def test_skipping_a_check_in_cannot_be_pressed_twice_and_a_failure_is_said(app: AppHarness) -> None:
+    """Skip this one and Not this topic sent their request and showed nothing: not that it was
+    under way, and not that it failed."""
+    _upcoming(app)
+    page = app.page
+    held: list[Route] = []
+    page.route("**/api/proactivity/jobs/soon/suppress", lambda route: held.append(route))
+    open_check_ins(app)
+    skip, mute = page.locator(".upcoming-skip"), page.locator(".upcoming-mute")
+    skip.click()
+    expect(skip).to_be_disabled()
+    expect(mute).to_be_disabled()
+    assert len(held) == 1
+
+    held[0].fulfill(status=500, json={})
+    expect(page.locator(".toast .msg")).to_have_text("That action did not finish. Try again.")
+    expect(skip).to_be_enabled()
+    expect(mute).to_be_enabled()
+
+
+def test_muting_a_topic_says_what_it_did_and_where_to_undo_it(app: AppHarness) -> None:
+    """Not this topic changes a standing rule; it looked like skipping one message and said nothing."""
+    _upcoming(app)
+    app.api["/api/proactivity/topics/suppress"] = {"topic": "work stress", "cancelled": 1}
+    open_check_ins(app)
+    app.page.locator(".upcoming-mute").click()
+
+    expect(app.page.locator(".toast .msg")).to_have_text(
+        "Got it. I won't bring up “work stress” first. You can undo this in Your data, under Limits."
+    )
+
+
+def test_an_empty_reflections_card_is_as_tight_below_its_line_as_above_its_heading(app: AppHarness) -> None:
+    """Three cards with one line each stood twice as deep below the line as above the heading."""
+    _speak(app, "pt", 390)
+    stub_check_ins(app)
+    open_check_ins(app)
+    expect(app.page.locator("#past-check-ins > p")).to_be_visible()
+
+    gaps = app.page.evaluate(
+        """() => ['pending-insights', 'upcoming-check-in', 'past-check-ins'].map((id) => {
+          const line = document.querySelector(`#${id} > p:only-child`);
+          const card = line.closest('.workspace-card'), heading = card.querySelector('h3');
+          const box = card.getBoundingClientRect();
+          return [Math.round(heading.getBoundingClientRect().top - box.top),
+                  Math.round(box.bottom - line.getBoundingClientRect().bottom)];
+        })"""
+    )
+    assert all(abs(top - bottom) <= 2 for top, bottom in gaps), gaps
+
+
+@pytest.mark.parametrize("locale", ["en", "es", "pt"])
+def test_a_switch_does_not_also_say_in_words_that_it_starts_off(app: AppHarness, locale: str) -> None:
+    """ "Off by default." under a switch that shows it is off: a line of every narrow row spent on it."""
+    said = app.page.evaluate(
+        "locale => { I18n.setLocale(locale);"
+        " return ['recordingSoundDesc', 'recordingHapticDesc', 'debugNoticesDesc'].map((key) => I18n.t(key)); }",
+        locale,
+    )
+    assert all(line.count(".") == 1 and not any(word in line for word in ("default", "defecto", "padrão"))
+               for line in said), said
+
+
+_HEAD_ROWS = """() => {
+  const back = [...document.querySelectorAll('[data-more-back]')].find((el) => el.offsetParent);
+  const head = back.parentElement, title = head.querySelector('h2');
+  const close = [...head.querySelectorAll('button')].find((el) => el !== back && el.offsetParent);
+  const b = back.getBoundingClientRect(), t = title.getBoundingClientRect(), c = close.getBoundingClientRect();
+  const line = parseFloat(getComputedStyle(title).lineHeight);
+  return { above: Math.round(t.top - b.bottom), lines: Math.round(t.height / line),
+    closeOnBackRow: Math.abs((c.top + c.height / 2) - (b.top + b.height / 2)) <= 2,
+    startsLevel: Math.abs(Math.round(t.left - b.left)) <= 12, title: title.textContent };
+}"""
+
+
+@pytest.mark.parametrize("row", ["crisis", "notifications", "profile", "owner-accounts"])
+def test_on_a_phone_back_stands_above_a_screens_title_as_it_does_on_a_sheet(app: AppHarness, row: str) -> None:
+    """Beside Back and the close button a title had half the width: "Crisis resources" and
+    "Invitaciones y cuentas" broke over two lines at 320px, "Notifications and schedule" at 390px."""
+    _signed_in_owner(app)
+    stub_check_ins(app)
+    page = app.page
+    page.set_viewport_size({"width": 320, "height": 640})
+    page.evaluate("() => I18n.setLocale('es')")
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='{row}']").click()
+    page.wait_for_function("() => [...document.querySelectorAll('[data-more-back]')].some((el) => el.offsetParent)")
+    page.wait_for_timeout(400)
+
+    head = page.evaluate(_HEAD_ROWS)
+    assert head["above"] >= 0 and head["closeOnBackRow"], f"Back is not on a line above the title: {head}"
+    assert head["lines"] == 1 and head["startsLevel"], f"the title does not run the header's width: {head}"
+    assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
+
+
+@pytest.mark.parametrize(
+    ("locale", "words"),
+    [
+        ("en", "Nothing is sent until you choose how often."),
+        ("es", "No se envía nada hasta que elijas con qué frecuencia."),
+        ("pt", "Nada é enviado até você escolher a frequência."),
+    ],
+)
+def test_the_note_above_the_schedules_is_true_when_one_is_already_on(app: AppHarness, locale: str, words: str) -> None:
+    """ "Each channel stays off until you turn it on" stood above channels set to Daily, in a word
+    ("channel") the rest of the app never uses with a person."""
+    assert app.page.evaluate("locale => { I18n.setLocale(locale); return I18n.t('proactivityPrivacy'); }", locale) == words
+
+
+def test_coming_up_leaves_its_heading_room(app: AppHarness) -> None:
+    _upcoming(app)
+    open_check_ins(app)
+    gap = app.page.evaluate(
+        "() => document.querySelector('#upcoming-check-in .upcoming-when').getBoundingClientRect().top"
+        " - document.getElementById('upcoming-check-in-heading').getBoundingClientRect().bottom"
+    )
+    assert gap >= 6, f"the line sits {gap}px under its heading"
+
+
+def test_invites_keeps_the_keyboard_inside_once_its_lists_have_loaded(app: AppHarness) -> None:
+    """Focus was put on Create invite link, which was switched off for the load a moment later:
+    in a browser that blurs a disabled control, the keyboard was left on the page behind."""
+    _signed_in_owner(app)
+    page = app.page
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='owner-accounts']").click()
+    expect(page.locator("[data-account-id='acct_friend']")).to_be_visible()
+    # What a browser that blurs a disabled control leaves behind while the lists load.
+    page.wait_for_timeout(200)
+
+    where = page.evaluate(
+        "() => { const at = document.activeElement, dialog = document.querySelector('dialog[open]');"
+        " return [dialog.contains(at), at.tagName, at.disabled === true]; }"
+    )
+    assert where[0] and not where[2], f"the keyboard is at {where[1]}, outside the screen or on a dead control"
+
+
+@pytest.mark.parametrize(
+    ("locale", "chips"),
+    [("es", ["Desactivada", "Semanal", "Diaria"]), ("pt", ["Desligada", "Semanal", "Diária"])],
+)
+def test_the_three_answers_to_how_often_agree_with_each_other(app: AppHarness, locale: str, chips: list[str]) -> None:
+    """ "Desactivado / Semanal / Diaria": one control, two genders."""
+    _speak(app, locale, 390)
+    stub_check_ins(app)
+    open_check_ins(app)
+
+    shown = app.page.locator("#proactivity-channels .channel-settings").first.locator(".filter-chip").all_text_contents()
+    assert shown == chips
