@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import math
 import os
 import re
 import shutil
@@ -122,6 +123,20 @@ def test_heavy_node_split_files_are_fixture_safe_and_spread_across_shards(tmp_pa
         assert len(plan) == 10
         assert all(plan)
         assert sorted(node for shard in plan for node in shard) == sorted(barge_in)
+
+
+def test_cold_plan_spreads_recovery_cases_until_observed_timings_take_over() -> None:
+    path = "tests/suites/integration/test_a_message_in_parts_is_answered_once_by_recovery.py"
+    nodes = [f"{path}::test_recovery[{i}]" for i in range(28)]
+    shards, loads, split = ci_shard_tests.build_shard_plan(nodes, 10)
+    assert split == {path}
+    assert sorted(node for shard in shards for node in shard) == sorted(nodes)
+    assert all(2 <= len(shard) <= 3 for shard in shards)
+    assert math.isclose(sum(loads), 285)
+
+    _, loads, split = ci_shard_tests.build_shard_plan(nodes, 10, timings={nodes[0]: 0.5})
+    assert not split
+    assert sum(loads) == 14
 
 
 def test_path_filter_classifies_docs_vs_code_and_fails_closed(tmp_path: Path) -> None:

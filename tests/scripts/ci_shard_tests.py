@@ -100,6 +100,7 @@ FILE_WEIGHTS_S: dict[str, float] = {
     "tests/suites/integration/test_voice_turn_pipeline.py": 659.8,
     "tests/suites/integration/test_memory_wave1_contracts.py": 393.0,
     "tests/suites/unit/test_data_operations_explorer_review.py": 357.2,
+    "tests/suites/integration/test_a_message_in_parts_is_answered_once_by_recovery.py": 285.0,
     "tests/suites/integration/test_immediate_memory_wave0.py": 280.0,
     "tests/suites/unit/test_data_operations_explorer_closing.py": 242.7,
     "tests/suites/integration/test_streaming_reply_pipeline.py": 219.0,
