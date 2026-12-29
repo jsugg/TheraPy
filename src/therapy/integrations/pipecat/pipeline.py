@@ -25014,6 +25014,23 @@ async def run_bot(
 
     async def _after_the_record(persisted: PersistedVoiceTurn | None, requested_voice: str | None) -> None:
         if persisted is not None:
+            # A manual onset can race the store thread before it registers the
+            # committed reply. Recheck here, before the relay can admit its voice.
+            owner = user_floor.turn_id or user_floor.awaiting_handoff
+            active = active_reply_recoveries.get(persisted.id)
+            if (
+                owner is not None and capture_modes.get(owner) == "manual"
+                and owner not in persisted.reply_to_voice_turn_ids
+                and persisted.id not in barged_in_replies
+                and active is not None and active[1].on_its_way
+                and persisted.audio_claim is not None
+            ):
+                barged_in_replies.add(persisted.id)
+                barging_turns.add(owner)
+                barge_ins.note(owner, (_BargedInReply(persisted.id, active[0].text, 0),))
+                _release_off_the_loop(
+                    "therapy-barge-in-settlement", _settle_barged_in, ((persisted.id, persisted.audio_claim),),
+                )
             answered_here.update(persisted.reply_to_voice_turn_ids)
             floor_hold.chain_ended()
             if requested_voice is not None:

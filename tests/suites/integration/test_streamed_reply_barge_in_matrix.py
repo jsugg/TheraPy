@@ -364,7 +364,19 @@ def _run_cell(
         "synthesizing_written": S1.strip() if streamed else WHOLE,
         "committed_tail": S3.strip(),
     }.get(window)
-    if interference == "handoff":
+    if interference == "notification":
+        notified, release_notification = threading.Event(), threading.Event()
+        notify = pipeline.wake_assistant_commit
+
+        def delay_notification(commit: pipeline.AssistantTurnCommit) -> None:
+            if not notified.is_set():
+                notified.set()
+                assert release_notification.wait(15)
+            notify(commit)
+
+        monkeypatch.setattr(pipeline, "wake_assistant_commit", delay_notification)
+        holds["voice"] = (notified, release_notification)
+    elif interference == "handoff":
         committed, release_handoff = asyncio.Event(), asyncio.Event()
         record = pipeline.BotTextRelay._record  # pyright: ignore[reportPrivateUsage]
 
@@ -570,7 +582,7 @@ def _run_cell(
                 not streamed or window not in ("gap_short", "gap_long")
             ):
                 await _until(lambda: _played() >= outcome.played_at_barge_ms + 500, "the owed audio played")
-        if interference == "handoff":
+        if interference in ("notification", "handoff"):
             await asyncio.sleep(0.7)
         outcome.played_settled_ms = _played()
         outcome.voiced_settled = voiced(scene)
@@ -597,7 +609,7 @@ def _run_cell(
         first_replies = _reply_texts(turn)
         assert len(first_replies) == len(set(first_replies)), first_replies
         if source == "manual" and window in _AT_THE_VOICE:
-            if interference == "handoff":
+            if interference in ("notification", "handoff"):
                 assert (outcome.played_settled_ms, outcome.told_assistant, outcome.told_notes) == (
                     0, [], [pipeline._UNHEARD_CUT_OFF_NOTE],  # pyright: ignore[reportPrivateUsage]
                 )
@@ -1427,7 +1439,7 @@ def test_manual_continuation_cuts_paced_speech_once_and_credits_played_words(
 
 
 @pytest.mark.usefixtures("fixed_session_artifacts")
-@pytest.mark.parametrize(("mode", "delay"), [("ptt", None), ("off", None), ("off", "handoff")])
+@pytest.mark.parametrize(("mode", "delay"), [("ptt", None), ("off", None), ("off", "handoff"), ("off", "notification")])
 def test_manual_continuation_after_commit_answers_both_without_playing_the_old_reply(
     monkeypatch: pytest.MonkeyPatch, data_dir: Path, mode: str, delay: str | None,
 ) -> None:
