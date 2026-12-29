@@ -1507,6 +1507,9 @@ def test_early_contracts_run_before_the_shard_plans() -> None:
         "tests/suites/meta/test_client_failure_registry.py",
     ]
     assert steps.index(check) < next(i for i, step in enumerate(steps) if step.get("id") == "changes")
+    plans = [i for i, step in enumerate(steps) if "ci_shard_tests.py plan-all" in str(step.get("run", ""))]
+    assert len(plans) == 2
+    assert steps.index(check) < min(plans)
 
 
 def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() -> None:
