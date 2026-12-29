@@ -54,7 +54,7 @@ const telemetry = (() => {
     "webrtc_sample", "sw_lifecycle", "shell_fetch", "cache_fallback",
     "cache_recovery", "push_lifecycle", "transport_state", "transport_probe",
     "audio_turn_undelivered", "audio_capture_graph", "audio_capture_backend",
-    "audio_capture_dropout", "client_ttfa",
+    "audio_capture_dropout", "client_ttfa", "voice_turn_check",
   ]);
   const OUTCOMES = new Set([
     "success", "error", "timeout", "fallback", "recovered", "denied",
@@ -137,6 +137,11 @@ const telemetry = (() => {
     }
     for (const [field, values] of Object.entries(TRANSPORT_PROBE_ENUMS)) {
       if (values.has(raw[field])) event[field] = raw[field];
+    }
+    if (raw.name === "voice_turn_check") {
+      if (!["model", "legacy", "timeout", "offline", "abort", "unavailable", "error", "circuit_open"]
+        .includes(raw.provenance)) return null;
+      event.provenance = raw.provenance;
     }
     if (raw.name === "audio_capture_dropout") {
       const count = raw.dropout_count;
@@ -13175,8 +13180,6 @@ function uploadVoiceTurn({id, session, pcm, persona, accountId = null, signal, o
   return request;
 }
 
-// Whether a hands-free pause ends the thought, from the server's Smart Turn. The runtime bounds
-// the wait and ends the turn on anything but "extend".
 async function askTurnComplete(pcm, signal) {
   if (!navigator.onLine) return {decision: "commit", probability: null, provenance: "offline"};
   const response = await fetch("/api/voice/turn-complete", {
@@ -13190,7 +13193,7 @@ async function askTurnComplete(pcm, signal) {
       return {decision, probability, provenance: "model"};
     }
   }
-  return {decision: "commit", probability: null, provenance: "error"};
+  return {decision: "commit", probability: null, provenance: response.status === 503 ? "unavailable" : "error"};
 }
 
 function keptRecordingSettled({id, session, outcome, captureMode}) {
@@ -13251,7 +13254,7 @@ function initializeCaptureRuntime() {
     resolutionBudgetMs: AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS,
     post: postReleasedTurn,
     stream: new CaptureV62.VoiceStreamTransport({
-      onReady: () => captureRuntime.pump(),
+      onReady: () => { captureRuntime.resetTurnChecks(); captureRuntime.pump(); },
       onOutcome: applyVoiceIntakeOutcome,
     }),
     checkTurn: askTurnComplete,
@@ -13271,7 +13274,10 @@ function initializeCaptureRuntime() {
     if (voiceAccountId() === undefined) voiceOutbox.pause();
     else voiceOutbox.retryNow();
   });
-  window.addEventListener("online", () => voiceOutbox.retryNow());
+  window.addEventListener("online", () => {
+    captureRuntime.resetTurnChecks();
+    voiceOutbox.retryNow();
+  });
 }
 
 // One dock listens at a time. A press the rebuild dock holds stays with it until the press is
@@ -13540,6 +13546,13 @@ function tellCaptureFailure(row, ownsTurn) {
 }
 
 function applyCaptureEffect(effect) {
+  if (effect.type === "turn-check-finished") {
+    const {provenance, durationMs} = effect;
+    const outcome = {model: "success", legacy: "success", timeout: "timeout", offline: "offline",
+      abort: "deactivated", circuit_open: "fallback"}[provenance] ?? "error";
+    telemetry.enqueue({name: "voice_turn_check", outcome, provenance, duration_ms: durationMs});
+    return;
+  }
   const {id, session, type} = effect;
   if (type === "stream-publishing") {
     registerInFlightStreamUpload(id, session, effect.owner);

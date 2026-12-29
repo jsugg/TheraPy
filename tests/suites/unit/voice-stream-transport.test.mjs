@@ -585,9 +585,9 @@ test("pause checks require the socket capability, admission and a sent frontier"
   }
 });
 
-test("incomplete results and disconnect immediately fall back to the original HTTP PCM", async () => {
+test("only incomplete or unsendable checks fall back to the original HTTP PCM", async () => {
   const {turnDecisionWithProvenance} = await import("../../../src/therapy/server/static/capture-v62/capture-runtime.js");
-  for (const outcome of ["incomplete", "unavailable", "disconnect"]) {
+  for (const outcome of ["incomplete", "unsent", "unavailable", "disconnect", "timeout"]) {
     const h = await harness();
     h.transport.negotiate(caps);
     const socket = h.hello(undefined, pauseCaps);
@@ -602,14 +602,23 @@ test("incomplete results and disconnect immediately fall back to the original HT
       uploads++;
       return model;
     }, httpPcm, 100, undefined, {inBand: signal => {
+      if (outcome === "unsent") socket.send = () => { throw new Error("closed before send"); };
       const pending = h.transport.pauseCheck(meta.id, 3, pauseSpan, signal);
+      if (outcome === "unsent") return pending;
+      assert.equal(socket.sent.at(-1).type, "turn_pause_check");
       assert.ok(pending);
       if (outcome === "disconnect") socket.drop(1001);
-      else socket.say(pauseResult(3, outcome));
+      else if (outcome !== "timeout") socket.say(pauseResult(3, outcome));
       return pending;
     }});
-    assert.deepEqual(await result, model);
-    assert.equal(uploads, 1);
+    if (["disconnect", "unavailable", "timeout"].includes(outcome)) {
+      const provenance = outcome === "disconnect" ? "unavailable" : outcome;
+      assert.deepEqual(await result, {decision: "commit", probability: null, provenance});
+      assert.equal(uploads, 0);
+    } else {
+      assert.deepEqual(await result, model);
+      assert.equal(uploads, 1);
+    }
     h.transport.stop();
   }
 });
@@ -630,6 +639,6 @@ test("aborted and abandoned checks resolve without Promise.withResolvers or a se
   assert.equal(await aborted, null);
   const abandoned = h.transport.pauseCheck(meta.id, 2, pauseSpan);
   h.transport.cancel(meta.id);
-  assert.equal(await abandoned, null);
+  assert.deepEqual(await abandoned, {provenance: "unavailable"});
   h.transport.stop();
 });

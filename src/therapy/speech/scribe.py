@@ -896,6 +896,9 @@ class ScribeSTT:
         """
         if silent(pcm):
             return ScribeTranscript("", None, "empty")
+        attempt_id = attempt_id or uuid4().hex
+        pieces = 0
+        session = None
         auth_checks = 0
         auth_ms: float | None = 0.0
         wait_ms: float | None = 0.0
@@ -935,6 +938,7 @@ class ScribeSTT:
                     for window in _windows(pcm):
                         if not silent(window):
                             await session.stream(window, commit=True)
+                            pieces += 1
                             await wait_for_commit(session)
                     result = await session.result()
                 finally:
@@ -946,6 +950,8 @@ class ScribeSTT:
             emit_event(
                 "voice.scribe_timing", component="voice", operation="batch_stt", outcome=outcome,
                 turn_id=turn_id, duration_ms=_batch_ms(started, ended),
+                attempt_id=attempt_id, piece_count=pieces,
+                pcm_bytes=session.attempt.sent_pcm_bytes if session is not None else 0,
                 ws_connect_ms=_batch_ms(started, opened if opened is not None else ended),
                 auth_checks_ms=auth_ms, auth_checks_count=auth_checks, commit_wait_ms=wait_ms,
                 ws_close_ms=_batch_ms(closing, ended) if closing is not None else None,

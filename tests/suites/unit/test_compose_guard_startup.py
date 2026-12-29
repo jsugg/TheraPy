@@ -54,3 +54,8 @@ def test_startup_uses_built_environment() -> None:
     assert dockerfile.index("RUN /app/.venv/bin/playwright install --with-deps chrome") < dockerfile.index("COPY . .")
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())
     assert "regex>=2026.6.28" in project["project"]["dependencies"]
+
+
+def test_voice_service_has_cpu_priority() -> None:
+    service = yaml.safe_load((ROOT / "compose.yaml").read_text())["services"]["therapy"]
+    assert service.get("cpu_shares") == 2048

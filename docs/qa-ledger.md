@@ -8,6 +8,10 @@ The worker waited for reporting before routing and could reload a live call. The
 
 `ui-offline-shell.test.cjs` stalls both reports and checks warm acknowledgements and cold fallback URLs. `test_one_unlock_per_launch.py` follows a job through the installed shell and PIN with the graph down. `test_push_resilience.py` checks the card before its open receipt, same-session focus, late account responses, independent retries and phone layouts in both bundles. In review, tap a real notification on locked Android and iOS installations, then during a live call. Check the intended card after one unlock, uninterrupted audio, and a usable retry when one section fails.
 
+## 2026-12-29: Hands-free speech split into separate recordings under load
+
+A 950 ms request deadline and a second timer cut off resumed speech even when Smart Turn answered in 965–1,167 ms. `test_hands_free_smart_turn_keeps_one_recording.py` checks the published samples across a 1.8 s pause with delayed, unavailable and missing answers on both detectors. `capture_smart_turn_endpoint.mjs` checks the frame deadline and original cut in each timing mode. In review, resume speech under load, check for one intact recording, and verify that a busy or cancelled native check cannot queue duplicate work over WebSocket and HTTP.
+
 ## 2026-12-29: A CI timeout test stopped unrelated services on netcup
 
 The local timeout test ran privileged cleanup even after killing its own children. With procps-ng 4.0.4 the undelimited group argument was parsed as a host-wide signal. The real child test now intercepts and rejects sudo. The mocked timeout tests check the exact group argument after `--`, both mixed-UID and permission-denied cleanup, and rejection of groups 0 and 1. Review privileged subprocess calls against the target utility’s argument parsing and isolate them in tests.
