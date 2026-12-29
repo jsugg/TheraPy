@@ -428,7 +428,11 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
     let neuralFailed = false;
     let heard = null;
     let hold = null;
-    let checks = 0;
+    const checks = new Set();
+    const clearChecks = () => {
+      for (const id of checks) turnChecks.delete(id);
+      checks.clear();
+    };
     const sampleAt = back => render ? ledger.sourceSampleCount(source) - back : undefined;
     const edge = (name, nativeUs, sample) => {
       const effect = {type: "detector", source, edge: name, nativeUs};
@@ -443,7 +447,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
     };
     const dropHold = (expired = false) => {
       if (!hold) return;
-      if (turnChecks.delete(hold.checkId)) {
+      if (turnChecks.has(hold.checkId)) {
         postEffect({type: "turn-check-cancel", checkId: hold.checkId, expired});
       }
       hold = null;
@@ -457,7 +461,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       lastVoiceUs = null;
       lastVoiceSample = null;
       dropHold();
-      checks = 0;
+      clearChecks();
       if (heard) heard.floor = heard.total;
       edge("endpoint", nativeUs, sample);
     };
@@ -504,7 +508,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
     };
 
     const probe = (timeoutMs) => {
-      const id = heard && checks < TURN_CHECK_LIMIT ? handsFreeTurn(source) : null;
+      const id = heard && checks.size < TURN_CHECK_LIMIT ? handsFreeTurn(source) : null;
       if (id === null) return;
       let streamSpan;
       let pcm = null;
@@ -530,12 +534,14 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       }
       pcm ??= turnAudio();
       if (!pcm.byteLength) return;
-      checks++;
       const check = {checkId: ++turnCheckId, boundary: null, decision: null};
+      checks.add(check.checkId);
       hold = check;
       turnChecks.set(check.checkId, ({decision, probability, provenance = "legacy"}) => {
         turnChecks.delete(check.checkId);
-        if (provenance === "circuit_open") checks--;
+        // Speech cancels the decision, but a skipped request still refunds its slot.
+        if (provenance === "circuit_open") checks.delete(check.checkId);
+        if (hold !== check) return;
         if (provenance !== "model" && provenance !== "legacy") return;
         check.decision = decision;
         check.probability = probability;
@@ -738,7 +744,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       lastVoiceUs = null;
       lastVoiceSample = null;
       dropHold();
-      checks = 0;
+      clearChecks();
       endCandidate();
       if (heard) heard.floor = heard.total;
     };

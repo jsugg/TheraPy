@@ -779,3 +779,17 @@ test('resuming before a held HTTP deadline records abort even when the deadline 
   t.mock.timers.tick(1);
   assert.equal((await pending).provenance, 'abort');
 });
+
+test('late circuit-open results refund probes even after speech resumes', async () => {
+  const pause = [...run(0, 16), ...run(0.9, 10)];
+  const probs = [...VOICED, ...Array(8).fill(pause).flat(), ...run(0, 47), ...run(0.9, 10), ...run(0, 100)];
+  const r = rig(16000, {loadVad: scripted(probs), lag: 8, answer: () => ({provenance: 'circuit_open'})});
+  assert.equal(await r.ready(), 'ready');
+  await r.feed(tone(16000, (VOICED.length + 8 * pause.length + 57) * 32));
+  assert.equal(r.effects.filter(e => e.type === 'turn-check-cancel').length, 8);
+  assert.equal(r.detector('endpoint').length, 0);
+  assert.equal(r.checks.length, 9);
+  await r.feed(silence(16000, 3400));
+  const [turn] = await r.finish();
+  assertLossless(r, turn);
+});
