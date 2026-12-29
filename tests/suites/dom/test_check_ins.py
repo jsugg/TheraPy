@@ -104,6 +104,7 @@ def stub_check_ins(
     *,
     channels: list[dict[str, object]] | None = None,
     jobs: list[dict[str, object]] | None = None,
+    reflections: list[dict[str, object]] | None = None,
     messages: list[dict[str, object]] | None = None,
     devices: int = 0,
 ) -> None:
@@ -132,7 +133,10 @@ def stub_check_ins(
         path = f"/api/proactivity/in-app/{message['id']}/seen"
         app.api[path] = {"seen": message["id"]}
     app.api["/api/proactivity/digests"] = {"digests": []}
-    app.api["/api/proactivity/jobs"] = {"jobs": jobs or []}
+    jobs_payload: dict[str, object] = {"jobs": jobs or []}
+    if reflections is not None:
+        jobs_payload["reflections"] = reflections
+    app.api["/api/proactivity/jobs"] = jobs_payload
 
 
 def open_check_ins(app: AppHarness) -> None:
@@ -1375,3 +1379,259 @@ def test_grounded_waiting_check_in_uses_context_phrase_in_app_language(
     expect(app.page.locator(f"{_CARDS} p:first-child")).to_have_text(
         "Passando para saber como você está. Quer falar sobre Saudade de voltar ao esporte?"
     )
+
+
+def _reflection(**overrides: object) -> dict[str, object]:
+    """One offered reflection record, as `/api/proactivity/jobs` returns it."""
+    base: dict[str, object] = {
+        "id": "ins-1",
+        "claim_kind": "node",
+        "claim_id": 4,
+        "state": "confirmed",
+        "statement_snapshot": "Unstructured rest and guitar time.",
+        "rendered_text": "You mentioned missing a quiet weekend resting and playing guitar.",
+        "quotes": ["I miss a little me time, playing the guitar"],
+        "snoozed_until": None,
+        "delivered_at": "2026-07-20T12:00:00Z",
+        "priority_kind": "struggle",
+    }
+    base.update(overrides)
+    return base
+
+
+@pytest.mark.parametrize(
+    ("locale", "width", "expected_label", "expected_confirmed", "expected_offered", "expected_snoozed"),
+    [
+        ("en", 320, "Reflection", "Confirmed", "Offered", "Snoozed"),
+        ("es", 390, "Reflexión", "Confirmada", "Mostrada", "Pospuesta"),
+        ("pt", 414, "Reflexão", "Confirmada", "Mostrada", "Adiada"),
+    ],
+)
+def test_past_check_ins_merges_offered_reflections_dedupes_and_opens_discussion(
+    app: AppHarness,
+    locale: str,
+    width: int,
+    expected_label: str,
+    expected_confirmed: str,
+    expected_offered: str,
+    expected_snoozed: str,
+) -> None:
+    """Offered reflections merge into What's been sent, dedupe linked jobs, and open discussion on tap."""
+    _speak(app, locale, width)
+    stub_check_ins(
+        app,
+        jobs=[
+            _job(
+                id="job-dup",
+                topic=None,
+                about=None,
+                reach="seen",
+                delivered_at="2026-07-19T10:00:00Z",
+                seen_at="2026-07-19T12:00:00Z",
+                message="Should be deduped against ins-shown",
+                insight_id="ins-shown",
+            ),
+            _job(
+                id="job-mid",
+                topic=None,
+                about=None,
+                reach="sent",
+                delivered_at="2026-07-18T10:00:00Z",
+                message="Saudade de voltar ao esporte",
+            ),
+        ],
+        reflections=[
+            _reflection(
+                id="ins-confirmed",
+                state="confirmed",
+                delivered_at="2026-07-20T15:00:00Z",
+                rendered_text="Weekend resting and playing guitar.",
+            ),
+            _reflection(
+                id="ins-shown",
+                state="shown",
+                delivered_at="2026-07-19T10:00:00Z",
+                rendered_text="Returning to sports after a break.",
+            ),
+            _reflection(
+                id="ins-snoozed",
+                state="snoozed",
+                delivered_at="2026-07-17T10:00:00Z",
+                rendered_text="Notice how late work nights affect sleep.",
+            ),
+            # Unoffered / muted / rejected must never leak into What's been sent.
+            _reflection(
+                id="ins-queued",
+                state="queued",
+                delivered_at=None,
+                rendered_text="Secret queued reflection.",
+            ),
+            _reflection(
+                id="ins-dismissed",
+                state="dismissed",
+                delivered_at="2026-07-20T16:00:00Z",
+                rendered_text="Never bring this muted topic up.",
+            ),
+            _reflection(
+                id="ins-rejected",
+                state="rejected",
+                delivered_at="2026-07-20T17:00:00Z",
+                rendered_text="Rejected pattern should stay hidden.",
+            ),
+        ],
+    )
+    app.api["/api/insights/ins-confirmed/discuss"] = {
+        "session_id": "sess-refl-1",
+        "opening_turn": {
+            "id": 1,
+            "session_id": "sess-refl-1",
+            "role": "assistant",
+            "modality": "text",
+            "language": locale,
+            "text": "When you look back at missing a quiet weekend playing guitar, what stands out?",
+        },
+    }
+    app.api["/api/sessions/sess-refl-1"] = {
+        "session": {"id": "sess-refl-1", "persona": "luna", "title": "Guitar weekend"},
+        "turns": [
+            {
+                "id": 1,
+                "session_id": "sess-refl-1",
+                "role": "assistant",
+                "modality": "text",
+                "language": locale,
+                "text": "When you look back at missing a quiet weekend playing guitar, what stands out?",
+            },
+        ],
+    }
+
+    open_check_ins(app)
+
+    entries = app.page.locator("#past-check-ins .check-in-entry")
+    expect(entries).to_have_count(4)
+    snippets = app.page.locator("#past-check-ins .check-in-snippet")
+    expect(snippets.nth(0)).to_have_text("Weekend resting and playing guitar.")
+    expect(snippets.nth(1)).to_have_text("Returning to sports after a break.")
+    expect(snippets.nth(2)).to_have_text("Saudade de voltar ao esporte")
+    expect(snippets.nth(3)).to_have_text("Notice how late work nights affect sleep.")
+
+    history = app.page.locator("#past-check-ins").text_content() or ""
+    assert "Secret queued reflection." not in history
+    assert "Never bring this muted topic up." not in history
+    assert "Rejected pattern should stay hidden." not in history
+    assert "Should be deduped against ins-shown" not in history
+    assert SNAKE_CASE.search(history) is None, history
+
+    leads = app.page.locator("#past-check-ins .check-in-meta-lead")
+    statuses = app.page.locator(_PAST_STATUS)
+    expect(leads.nth(0)).to_contain_text(expected_label)
+    expect(statuses.nth(0)).to_have_text(expected_confirmed)
+    expect(leads.nth(1)).to_contain_text(expected_label)
+    expect(statuses.nth(1)).to_have_text(expected_offered)
+    expect(leads.nth(3)).to_contain_text(expected_label)
+    expect(statuses.nth(3)).to_have_text(expected_snoozed)
+    _assert_each_part_fits(app, "#past-check-ins")
+
+    # Tapping a past reflection starts a discussion via /api/insights/{id}/discuss.
+    refl_btn = app.page.locator('#past-check-ins .check-in-entry-action[data-reflection-id="ins-confirmed"]')
+    expect(refl_btn).to_be_visible()
+    with app.page.expect_request("**/api/insights/ins-confirmed/discuss") as req:
+        refl_btn.click()
+    assert req.value.method == "POST"
+    expect(app.page.locator("#workspace")).to_be_hidden()
+    expect(app.page.locator("#chat")).to_contain_text("playing guitar")
+
+
+def test_past_check_ins_counts_merged_reflections_in_recent_7_and_full_history(
+    app: AppHarness,
+) -> None:
+    """Merged reflections and check-ins share the 7-item cap and full-history count."""
+    _speak(app, "en", 390)
+    jobs = [
+        _job(
+            id=f"c-{idx}",
+            topic=None,
+            about=None,
+            reach="sent",
+            delivered_at=f"2026-07-{idx:02d}T10:00:00Z",
+            message=f"Check-in {idx}",
+        )
+        for idx in range(1, 6)
+    ]
+    reflections = [
+        _reflection(
+            id=f"r-{idx}",
+            state="confirmed",
+            delivered_at=f"2026-07-{idx + 10:02d}T10:00:00Z",
+            rendered_text=f"Reflection note {idx}",
+        )
+        for idx in range(1, 6)
+    ]
+    stub_check_ins(app, jobs=jobs, reflections=reflections)
+    open_check_ins(app)
+
+    expect(app.page.locator("#past-check-ins .check-in-entry")).to_have_count(7)
+    expect(app.page.locator("#past-check-ins .check-in-snippet").first).to_have_text("Reflection note 5")
+    toggle = app.page.locator("#past-check-ins .check-in-history-toggle")
+    expect(toggle).to_have_text("See full history (10)")
+    toggle.click()
+    expect(app.page.locator("#past-check-ins .check-in-entry")).to_have_count(10)
+
+
+@pytest.mark.parametrize("width", [320, 360, 414])
+def test_upcoming_check_in_label_does_not_split_across_hyphen_on_phone(
+    app: AppHarness, width: int
+) -> None:
+    """'Check-in' in Coming up stays on one line instead of breaking into 'Check-' / 'in'."""
+    _speak(app, "en", width)
+    stub_check_ins(app, jobs=[])
+    app.api["/api/proactivity/jobs"] = {
+        "jobs": [],
+        "reflections": [],
+        "upcoming": {
+            "channel": "check_in",
+            "due_at": "2026-12-29T12:00:00+00:00",
+            "topic": None,
+            "about": None,
+            "scheduled": True,
+        },
+    }
+    open_check_ins(app)
+    when = app.page.locator(f"{_UPCOMING} .upcoming-when")
+    expect(when).to_be_visible()
+    expect(when).to_contain_text("Probably Tuesday")
+    expect(when).to_contain_text("Check-in")
+    _assert_each_part_fits(app, _UPCOMING)
+
+    # Probe the exact right-edge width right after "Check-" (matching Android font metrics)
+    # to prove "Check-in" wraps as one unit onto line 2 instead of splitting into "Check-" / "in".
+    line_count = app.page.evaluate(
+        """() => {
+            const p = document.querySelector('#upcoming-check-in .upcoming-when');
+            const fullText = p.textContent || '';
+            const style = getComputedStyle(p);
+            const canvas = document.createElement('canvas').getContext('2d');
+            canvas.font = style.font || `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+            const cutIdx = fullText.indexOf('Check-in') + 'Check-'.length;
+            const edgeWidth = Math.ceil(canvas.measureText(fullText.slice(0, cutIdx)).width) + 4;
+            const prevWidth = p.style.width;
+            p.style.width = `${edgeWidth}px`;
+            const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+            let node;
+            let rects = -1;
+            while ((node = walker.nextNode())) {
+                const idx = node.textContent.indexOf('Check-in');
+                if (idx >= 0) {
+                    const range = document.createRange();
+                    range.setStart(node, idx);
+                    range.setEnd(node, idx + 'Check-in'.length);
+                    rects = range.getClientRects().length;
+                    break;
+                }
+            }
+            p.style.width = prevWidth;
+            return rects;
+        }"""
+    )
+    assert line_count == 1, f"expected 'Check-in' on 1 line at edge width (viewport {width}px), got {line_count} rects"
+

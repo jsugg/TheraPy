@@ -4981,11 +4981,27 @@ def update_proactivity(
     return {"channel": settings}
 
 
+_REFLECTION_HISTORY_STATES: frozenset[str] = frozenset(
+    {"delivered", "shown", "snoozed", "confirmed"}
+)
+
+
 @app.get("/api/proactivity/jobs")
 def proactivity_jobs() -> dict[str, object]:
-    """Return the observable persistent outreach ledger and next scheduled window."""
+    """Return the observable persistent outreach ledger, offered reflections, and next window."""
     service = proactivity_service()
-    return {"jobs": service.jobs(), "upcoming": service.next_scheduled()}
+    insights = _insights()
+    insights.ensure_reflection_payloads()
+    reflections = [
+        _client_reflection(record)
+        for record in insights.list()
+        if record.get("state") in _REFLECTION_HISTORY_STATES and record.get("delivered_at")
+    ]
+    return {
+        "jobs": service.jobs(),
+        "reflections": reflections,
+        "upcoming": service.next_scheduled(),
+    }
 
 
 @app.post("/api/proactivity/jobs/{job_id}/suppress")

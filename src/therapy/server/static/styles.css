@@ -1706,6 +1706,7 @@ button.toggle[aria-pressed="false"] { opacity: 0.44; }
 .check-ins-kept { margin: 0.75rem 0 0; color: var(--text-low); font-size: 0.85rem; }
 
 .upcoming-when { margin: 0 0 0.6rem; }
+.upcoming-channel { white-space: nowrap; }
 .upcoming-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
 .upcoming-actions button { min-width: 0; }
 .upcoming-mute[disabled] { opacity: 0.5; cursor: not-allowed; }

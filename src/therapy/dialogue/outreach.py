@@ -183,6 +183,8 @@ class OutreachJob(TypedDict):
     seen_at: str | None
     #: The delivered message snippet (from in_app_messages / digest), if any.
     message: str | None
+    #: Linked pending_insights ID when this job delivered a reflection, if any.
+    insight_id: str | None
     #: The topic worth naming, or None when it only repeats the channel's name.
     about: str | None
     #: How it reached the person. "app_only" never left the server.
@@ -742,6 +744,7 @@ class ProactivityService:
         item["result"] = decoded_result
         item["seen_at"] = _in_app_seen_at(decoded_result)
         raw_message = item.get("message")
+        item["insight_id"] = item.get("insight_id")
         job = cast(OutreachJob, item)
         job["about"] = _about(job["topic"])
         job["message"] = _clean_job_message(
@@ -1180,6 +1183,9 @@ class ProactivityService:
                    (SELECT m.seen_at FROM in_app_messages m
                     WHERE m.job_id = j.id AND m.seen_at IS NOT NULL
                     ORDER BY m.rowid DESC LIMIT 1) AS seen_at,
+                   (SELECT m.insight_id FROM in_app_messages m
+                    WHERE m.job_id = j.id AND m.insight_id IS NOT NULL
+                    ORDER BY m.rowid DESC LIMIT 1) AS insight_id,
                    COALESCE(
                        (SELECT m.message FROM in_app_messages m
                         WHERE m.job_id = j.id
@@ -1202,6 +1208,9 @@ class ProactivityService:
                    (SELECT m.seen_at FROM in_app_messages m
                     WHERE m.job_id = j.id AND m.seen_at IS NOT NULL
                     ORDER BY m.rowid DESC LIMIT 1) AS seen_at,
+                   (SELECT m.insight_id FROM in_app_messages m
+                    WHERE m.job_id = j.id AND m.insight_id IS NOT NULL
+                    ORDER BY m.rowid DESC LIMIT 1) AS insight_id,
                    COALESCE(
                        (SELECT m.message FROM in_app_messages m
                         WHERE m.job_id = j.id
