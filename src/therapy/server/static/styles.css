@@ -546,6 +546,15 @@ button.confirm:hover { border-color: var(--positive); }
 .check-in-actions button[data-action="dismiss"],
 .check-in-actions button[data-action="mute"] { background: transparent; border-color: transparent; box-shadow: none; }
 .outreach-message .outreach-note { margin-top: .35rem; font-size: .85rem; }
+/* What waited keeps the gap every card keeps; said once for all of them, why it waited leads the group. */
+#in-app-outreach:not(:empty) { margin-top: 1rem; }
+#in-app-outreach > .outreach-note { margin: 0 0 .5rem; color: var(--text-mid); font-size: .85rem; }
+#in-app-outreach > .outreach-more {
+  width: 100%;
+  margin-bottom: .75rem;
+  border-color: color-mix(in srgb, var(--text-low) 70%, var(--ink-100));
+  background: transparent;
+}
 #digest-list pre { white-space: pre-wrap; font: inherit; overflow-x: auto; }
 .digest-body h4 { margin: .875rem 0 .25rem; font-size: 1rem; font-weight: 600; }
 .digest-body ul { margin: 0; padding-inline-start: 1.25rem; }
@@ -4197,12 +4206,6 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
   background: var(--text-mid);
   mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") center / 1rem no-repeat;
 }
-/* A disc of the sheet's own colour breaks the hairline; the arrow is drawn on it. */
-.sheet.scrolls:not(.at-end) .opt.ghost::before { background: var(--ink-100); box-shadow: 0 0 0 1px var(--ink-300); }
-.sheet.scrolls:not(.at-end) .opt.ghost::after {
-  background: var(--text-mid);
-  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") center / 1rem no-repeat;
-}
 
 
 /* The picker shows the chosen file's name in the app's type, not the browser's "No file chosen",
@@ -4269,6 +4272,8 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 }
 .settings-toggle[aria-expanded="true"]::after { transform: rotate(180deg); }
 .notification-settings[data-open] h3 { margin-bottom: .5rem; }
+/* "Nothing is sent until you choose how often" is true only while every schedule is off. */
+.notification-settings:has(.filter-chip[aria-pressed="true"]:not([data-cadence="off"])) > p[data-i18n="proactivityPrivacy"] { display: none; }
 /* Off is said by the chosen chip; the heading does not say it again. */
 .channel-settings[data-cadence="off"] .channel-state { display: none; }
 .channel-settings .channel-about { grid-column: 1 / -1; margin: 0; color: var(--text-mid); font-size: var(--t-meta); }
@@ -4285,6 +4290,11 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 .workspace-card button:disabled:not(.filter-chip) { border-color: transparent; background: var(--ink-100); }
 
 .stored-count { display: inline-flex; align-items: center; gap: .375rem; }
+/* On a phone the counts are rows of one width that start together, each ending in its arrow. */
+@media (max-width: 520px) {
+  .stored-counts { flex-direction: column; }
+  .stored-counts .stored-count { justify-content: space-between; border-radius: .875rem; text-align: start; }
+}
 .stored-count::after {
   content: "";
   width: .875rem;

@@ -298,11 +298,14 @@ def test_the_desktop_menu_stands_whole_groups_side_by_side(
         assert state["breath"] >= 12, f"Close sits against the column above it: {state}"
 
 
-@pytest.mark.parametrize(("locale", "word"), [("en", "Off"), ("es", "Desactivadas"), ("pt", "Desligadas")])
+@pytest.mark.parametrize(
+    ("locale", "word"), [("en", "Push off"), ("es", "Push desactivado"), ("pt", "Push desligado")]
+)
 def test_notifications_never_asked_for_say_off_from_the_first_look(
     app: AppHarness, locale: str, word: str
 ) -> None:
-    """Before Memory was ever opened the badge said "Settings", which is no state at all."""
+    """Before Memory was ever opened the badge said "Settings", which is no state at all. And the
+    row is "Notifications and schedule": a bare "Off" read as the schedule's state, so it names push."""
     page = app.page
     page.add_init_script(
         "Object.defineProperty(Notification, 'permission', { configurable: true, get: () => 'default' });"
@@ -496,9 +499,9 @@ def test_push_that_is_on_says_so_once(app: AppHarness) -> None:
 @pytest.mark.parametrize(
     ("locale", "button", "meta"),
     [
-        ("en", ["Choose a source file", "Choose a backup file"], "PDF · indexed · 2 reviews"),
-        ("es", ["Elegir un archivo fuente", "Elegir una copia de seguridad"], "PDF · indexada · 2 revisiones"),
-        ("pt", ["Escolher um arquivo de fonte", "Escolher um backup"], "PDF · indexada · 2 revisões"),
+        ("en", ["Choose a source file", "Choose a backup file"], "PDF · ready to use · 2 reviews"),
+        ("es", ["Elegir un archivo fuente", "Elegir una copia de seguridad"], "PDF · lista para usar · 2 revisiones"),
+        ("pt", ["Escolher um arquivo de fonte", "Escolher um backup"], "PDF · pronta para usar · 2 revisões"),
     ],
 )
 def test_your_data_speaks_the_app_language_all_the_way_down(
@@ -776,9 +779,9 @@ def test_the_birthday_celebration_is_set_where_the_birthday_is(app: AppHarness) 
 @pytest.mark.parametrize(
     ("locale", "search", "off"),
     [
-        ("es", "Tu compañía puede buscar por su cuenta en chats anteriores cuando los mencionas.", "Desactivadas"),
+        ("es", "Tu compañía puede buscar por su cuenta en chats anteriores cuando los mencionas.", "Push desactivado"),
         ("pt", "Permite que sua companhia procure sozinha em conversas anteriores quando você as menciona.",
-         "Desligadas"),
+         "Push desligado"),
     ],
 )
 def test_one_word_for_the_companion_and_one_for_off_in_each_language(
@@ -1435,7 +1438,7 @@ def test_a_badge_keeps_its_distance_from_the_rows_title(app: AppHarness) -> None
         page.evaluate("() => I18n.setLocale('pt')")
         page.locator("#more").click()
         row = page.locator(f"{SHEET} button[data-id='notifications']")
-        expect(row.locator(".ov")).to_have_text("Bloqueadas")
+        expect(row.locator(".ov")).to_have_text("Push bloqueado")
         # However long the badge, the title keeps the width its longest word needs.
         row.locator(".ov").evaluate("el => { el.textContent = 'Instale primeiro'; }")  # the longest real badge
         fits = row.locator(".ot").evaluate("el => [el.scrollWidth, el.clientWidth]")
@@ -2005,3 +2008,177 @@ def test_the_three_answers_to_how_often_agree_with_each_other(app: AppHarness, l
 
     shown = app.page.locator("#proactivity-channels .channel-settings").first.locator(".filter-chip").all_text_contents()
     assert shown == chips
+
+
+def test_on_a_phone_whats_stored_is_two_rows_that_start_together(app: AppHarness) -> None:
+    """A two-line pill centred over a short one: the same kind of row, in two shapes."""
+    from tests.suites.dom.test_your_data import _open_data_panel, _stub_workspace
+
+    _stub_workspace(app, claims=68, conversations=14)
+    app.page.set_viewport_size({"width": 390, "height": 844})
+    app.page.evaluate("() => I18n.setLocale('es')")
+    _open_data_panel(app)
+    app.page.wait_for_function("() => document.querySelectorAll('#stored-counts button').length >= 2")
+
+    rows = app.page.evaluate(
+        """() => { const wide = document.getElementById('stored-counts').getBoundingClientRect();
+          return [...document.querySelectorAll('#stored-counts button')].map((row) => {
+            const box = row.getBoundingClientRect(), range = document.createRange();
+            range.selectNodeContents(row);
+            const words = range.getBoundingClientRect();
+            return [Math.round(wide.width - box.width), Math.round(words.left - box.left), Math.round(box.height)]; }); }"""
+    )
+    assert all(short <= 1 for short, _, _ in rows), f"rows of different widths: {rows}"
+    assert len({indent for _, indent, _ in rows}) == 1, f"the rows' words start at different places: {rows}"
+    assert all(height >= 44 for _, _, height in rows), rows
+
+
+@pytest.mark.parametrize(("locale", "word"), [("en", "Refresh"), ("es", "Actualizar"), ("pt", "Atualizar")])
+def test_a_reading_source_is_refreshed_not_reindexed(app: AppHarness, locale: str, word: str) -> None:
+    """ "Reindex" and "indexed" are the machine's words for what a person sees as up to date."""
+    assert app.page.evaluate("locale => { I18n.setLocale(locale); return I18n.t('reindex'); }", locale) == word
+
+
+def test_a_device_that_cannot_vibrate_is_not_offered_recording_vibration(app: AppHarness) -> None:
+    """On an iPhone, and in desktop Safari and Firefox, the switch turned on and nothing ever buzzed."""
+    page = app.page
+    page.locator("#more").click()
+    expect(page.locator(f"{SHEET} button[data-id='haptic']")).to_have_count(1)
+    page.locator(f"{SHEET} .opt.ghost").click()
+
+    page.evaluate("() => Object.defineProperty(navigator, 'vibrate', { configurable: true, value: undefined })")
+    page.locator("#more").click()
+    expect(page.locator(f"{SHEET} button[data-id='sound']")).to_have_count(1)
+    expect(page.locator(f"{SHEET} button[data-id='haptic']")).to_have_count(0)
+
+
+def test_a_crisis_call_link_says_whom_it_calls_when_read_by_itself(app: AppHarness) -> None:
+    """In a screen reader's list of links the two were "188" and "192": numbers with nobody behind them."""
+    page = app.page
+    app.api["/api/crisis-resources"] = _BRAZIL
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='crisis']").click()
+    dialog = page.locator("#crisis-resources")
+    expect(dialog.locator("#crisis-contacts a[href^='tel:']")).to_have_count(2)
+
+    expect(dialog.get_by_role("link", name="CVV crisis support: 188", exact=True)).to_have_attribute("href", "tel:188")
+    # The number is still what is seen and pressed.
+    expect(dialog.get_by_role("link", name="188")).to_have_text("188")
+
+
+def _five_waiting(app: AppHarness, locale: str = "en") -> None:
+    _speak(app, locale, 390)
+    stub_check_ins(
+        app,
+        messages=[_waiting(id=f"m{n}", job_id=f"j{n}", about=f"Topic {n}") for n in range(5)],
+        devices=1,
+    )
+    open_check_ins(app)
+
+
+@pytest.mark.parametrize(
+    ("locale", "more", "why"),
+    [
+        ("en", "Show 3 more", "No notification was sent for these. They waited for you here."),
+        ("es", "Mostrar 3 más", "No se envió ninguna notificación para estos mensajes. Te esperaron aquí."),
+        ("pt", "Mostrar mais 3", "Nenhuma notificação foi enviada para estas mensagens. Elas esperaram por você aqui."),
+    ],
+)
+def test_many_waiting_messages_show_the_two_newest_and_say_once_why_they_waited(
+    app: AppHarness, locale: str, more: str, why: str
+) -> None:
+    """Seven messages stood between the reflections and the digest, each one repeating why it waited."""
+    _five_waiting(app, locale)
+    page = app.page
+    cards = page.locator("#in-app-outreach .outreach-message")
+    expect(cards).to_have_count(5)
+    assert cards.evaluate_all("cards => cards.map((card) => card.offsetParent !== null)") == [True, True, False, False, False]
+    expect(page.locator("#in-app-outreach .outreach-note")).to_have_text([why])
+    button = page.locator("#in-app-outreach .outreach-more")
+    expect(button).to_have_text(more)
+    box = button.bounding_box()
+    assert box and box["height"] >= 44, box
+    # Every card keeps what it could do.
+    assert all(count >= 3 for count in cards.evaluate_all("cards => cards.map((card) => card.querySelectorAll('button').length)"))
+
+    button.click()
+    assert cards.evaluate_all("cards => cards.every((card) => card.offsetParent !== null)")
+    expect(button).to_have_count(0)
+    assert page.evaluate("() => document.activeElement.dataset.messageId") == "m2"
+
+
+def test_one_or_two_waiting_messages_stay_as_they_were(app: AppHarness) -> None:
+    _speak(app, "en", 390)
+    stub_check_ins(app, messages=[_waiting(), _waiting(id="m2", job_id="j2")], devices=1)
+    open_check_ins(app)
+    page = app.page
+    expect(page.locator("#in-app-outreach .outreach-message")).to_have_count(2)
+
+    expect(page.locator("#in-app-outreach .outreach-message .outreach-note")).to_have_count(2)
+    expect(page.locator("#in-app-outreach .outreach-more")).to_have_count(0)
+
+
+def test_waiting_messages_keep_the_gap_every_card_keeps(app: AppHarness) -> None:
+    """The first message that waited sat flush against the card above it."""
+    _speak(app, "en", 390)
+    stub_check_ins(app, messages=[_waiting()])
+    app.api["/api/graph"] = {**app.api["/api/graph"], "pending_insights": [_reflection(id="ins-1", state="shown")]}
+    open_check_ins(app)
+    expect(app.page.locator("#in-app-outreach .outreach-message")).to_have_count(1)
+
+    gap = app.page.evaluate(
+        "() => document.getElementById('in-app-outreach').getBoundingClientRect().top"
+        " - document.getElementById('pending-insights').closest('.workspace-card').getBoundingClientRect().bottom"
+    )
+    assert 14 <= gap <= 18, f"the messages start {gap}px under the card above"
+
+
+def test_a_menu_left_open_while_the_phone_is_turned_keeps_its_title_on_screen(app: AppHarness) -> None:
+    """The sheet's height was measured once, when it opened: turned on its side, a tall phone's
+    sheet stood taller than the screen and its title and Back went off the top."""
+    page = app.page
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.evaluate("() => I18n.setLocale('pt')")
+    page.locator("#more").click()
+    expect(page.locator(f"{SHEET} button[data-id='crisis']")).to_be_visible()
+    page.wait_for_timeout(400)
+
+    page.set_viewport_size({"width": 844, "height": 390})
+    page.wait_for_timeout(400)
+    box = page.evaluate(
+        "() => { const sheet = document.querySelector('.sheet.show').getBoundingClientRect();"
+        " const title = document.querySelector('.sheet.show #sheet-title').getBoundingClientRect();"
+        " return [Math.round(sheet.top), Math.round(title.top), Math.round(sheet.bottom), innerHeight]; }"
+    )
+    assert box[0] >= 0 and box[1] >= 0 and box[2] <= box[3] + 1, f"sheet top, title top, sheet bottom, screen: {box}"
+
+
+def test_the_note_that_nothing_is_sent_goes_once_something_is_scheduled(app: AppHarness) -> None:
+    """ "Nothing is sent until you choose how often" stood above a check-in set to Daily."""
+    from tests.suites.dom.test_check_ins import _channel
+
+    _speak(app, "en", 390)
+    stub_check_ins(app, channels=[_channel(channel="check_in", enabled=False)])
+    open_check_ins(app)
+    note = app.page.locator(".notification-settings > p[data-i18n='proactivityPrivacy']")
+    expect(note).to_be_visible()
+
+    app.api["/api/proactivity/check_in"] = {"channel": _channel(channel="check_in", enabled=True)}
+    app.page.locator("#proactivity-channels .filter-chip[data-cadence='daily']").click()
+    expect(note).to_be_hidden()
+    app.page.locator("#proactivity-channels .filter-chip[data-cadence='off']").click()
+    expect(note).to_be_visible()
+
+
+@pytest.mark.parametrize(("code", "name"), [("es", "Español"), ("pt", "Português"), ("en", "English")])
+def test_the_reply_language_row_names_the_language_as_its_sheet_does(app: AppHarness, code: str, name: str) -> None:
+    """The sheet said "Español"; the row that opens it said "Spanish"."""
+    page = app.page
+    page.evaluate(
+        "code => { const select = document.getElementById('lang'); select.value = code;"
+        " select.dispatchEvent(new Event('change')); }",
+        code,
+    )
+    page.locator("#more").click()
+
+    expect(page.locator(f"{SHEET} button[data-id='language'] .ov")).to_have_text(name)

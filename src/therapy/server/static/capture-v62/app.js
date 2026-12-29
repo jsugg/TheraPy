@@ -9763,7 +9763,9 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
     {
       id: "notifications",
       label: I18n.t("proactiveReflections"),
-      value: I18n.t(PUSH_STATE_KEYS[push]),
+      // The row is notifications and their schedule; the badge is push on this device, and says so.
+      value: I18n.t({ on: "pushBadgeOn", off: "pushBadgeOff", blocked: "pushBadgeBlocked" }[push]
+        || PUSH_STATE_KEYS[push]),
       badge: { on: "positive", blocked: "warn", "home-screen": "accent" }[push] || "muted",
       // The badge is push on this device: the line under it says what that means for check-ins.
       description: I18n.t({
@@ -9775,9 +9777,8 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
     {
       id: "language",
       label: I18n.t("replyLanguage"),
-      // Named as the sheets name them, never as a bare code.
-      value: { es: I18n.t("spanish"), en: I18n.t("english"), pt: I18n.t("portuguese") }[langSelect.value]
-        || I18n.t("automatic"),
+      // Named as its sheet names them: each language in itself, never as a bare code.
+      value: { es: "Español", en: "English", pt: "Português" }[langSelect.value] || I18n.t("automatic"),
       group: conversation,
     },
     {
@@ -9837,7 +9838,8 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       toggle: () => (window.Cues.sound = !window.Cues.sound),
       group: voice,
     },
-    {
+    // Only where the browser can vibrate at all: elsewhere the switch would turn on and do nothing.
+    ...(typeof navigator.vibrate === "function" ? [{
       id: "haptic",
       label: I18n.t("recordingHaptic"),
       description: I18n.t("recordingHapticDesc"),
@@ -9849,7 +9851,7 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
         return window.Cues.haptic;
       },
       group: voice,
-    },
+    }] : []),
     window.TherapyProfile.row("profile", account),
     ...((window.TherapyAccountGate?.deviceUnlock?.() ?? null) !== null ? [{
       id: "device-unlock",

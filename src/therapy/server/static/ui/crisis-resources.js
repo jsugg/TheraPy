@@ -246,12 +246,15 @@
     contacts.replaceChildren();
     for (const contact of generic ? [] : data.contacts) {
       const { value } = contact;
-      const item = contactRow(contactLabel(data, contact));
+      const label = contactLabel(data, contact);
+      const item = contactRow(label);
       const dial = vettedDialNumber(vetted, value) ?? (configuredDialable ? normalizeDialNumber(value) : null);
       if (dial) {
         const number = document.createElement("a");
         number.href = "tel:" + dial;
         number.textContent = value;
+        // Read by itself, in a list of links, the number says whom it calls.
+        number.setAttribute("aria-label", `${label}: ${value}`);
         item.append(number);
       } else {
         const number = document.createElement("span");

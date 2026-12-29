@@ -144,6 +144,13 @@
     if (top < edge - peek) sheet.style.maxHeight = `${sheet.offsetHeight - (edge - peek - top)}px`;
   }
 
+  // The height was measured for the screen as it was: a phone turned on its side measures again.
+  window.addEventListener("resize", () => {
+    if (!state.current) return;
+    snapAboveCancel();
+    markScroll();
+  });
+
   // Whether rows have passed under the title, and whether any are left under Cancel.
   function markScroll() {
     const sheet = elements.sheet;

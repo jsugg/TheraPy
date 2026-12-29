@@ -54,6 +54,9 @@
       digestWaiting: "Your written digest is ready, further down this page.",
       waitedNoDevice: "No device has notifications on, so this waited for you here.",
       waitedNotSent: "No notification was sent for this one. It waited for you here.",
+      waitedNoDeviceMany: "No device has notifications on, so these waited for you here.",
+      waitedNotSentMany: "No notification was sent for these. They waited for you here.",
+      showMoreWaiting: "Show {count} more",
       checkInSeen: "Seen in the app",
       checkInsKept_one: "{count} message stayed in the app and was not sent to any device.",
       checkInsKept_other: "{count} messages stayed in the app and were not sent to any device.",
@@ -114,6 +117,9 @@
       digestWaiting: "Seu resumo escrito está pronto, mais abaixo nesta página.",
       waitedNoDevice: "Nenhum aparelho está com as notificações ativadas, então esta mensagem esperou por você aqui.",
       waitedNotSent: "Nenhuma notificação foi enviada desta vez. A mensagem esperou por você aqui.",
+      waitedNoDeviceMany: "Nenhum aparelho está com as notificações ativadas, então estas mensagens esperaram por você aqui.",
+      waitedNotSentMany: "Nenhuma notificação foi enviada para estas mensagens. Elas esperaram por você aqui.",
+      showMoreWaiting: "Mostrar mais {count}",
       checkInSeen: "Visto no app",
       checkInsKept_one: "{count} mensagem ficou só no app e não foi enviada a nenhum aparelho.",
       checkInsKept_other: "{count} mensagens ficaram só no app e não foram enviadas a nenhum aparelho.",
@@ -174,6 +180,9 @@
       digestWaiting: "Tu resumen escrito está listo, más abajo en esta página.",
       waitedNoDevice: "Ningún dispositivo tiene activadas las notificaciones, así que este mensaje te esperó aquí.",
       waitedNotSent: "Esta vez no se envió ninguna notificación. El mensaje te esperó aquí.",
+      waitedNoDeviceMany: "Ningún dispositivo tiene activadas las notificaciones, así que estos mensajes te esperaron aquí.",
+      waitedNotSentMany: "No se envió ninguna notificación para estos mensajes. Te esperaron aquí.",
+      showMoreWaiting: "Mostrar {count} más",
       checkInSeen: "Visto en la app",
       checkInsKept_one: "{count} mensaje se quedó en la app y no se envió a ningún dispositivo.",
       checkInsKept_other: "{count} mensajes se quedaron en la app y no se enviaron a ningún dispositivo.",
@@ -951,6 +960,11 @@
       const previous = root.querySelector(".check-in-hero");
       clearWaiting();
       let target = null;
+      // Past two, the newest two show and the rest wait behind one button; when every one of them
+      // waited unsent, that is said once above them and not under each.
+      const waited = (message) => !message.notified && message.channel !== "greeting";
+      const many = messages.length > 2;
+      const sayOnce = many && messages.every(waited);
       observer = new IntersectionObserver((entries, source) => {
         if (source !== observer) return;
         for (const entry of entries) {
@@ -985,7 +999,7 @@
           }, { api, ...reflectionHandlers }));
         }
         if (message.channel === "check_in" && !message.insight_id) card.append(actionButtons(message));
-        if (!message.notified && message.channel !== "greeting") {
+        if (waited(message) && !sayOnce) {
           const note = document.createElement("p");
           note.className = "outreach-note";
           note.textContent = I18n.t(devices ? "waitedNotSent" : "waitedNoDevice");
@@ -994,6 +1008,30 @@
         observer.observe(card);
         return card;
       }));
+      if (sayOnce) {
+        // A card kept from the last paint may still carry its own.
+        for (const kept of root.querySelectorAll(".outreach-message .outreach-note")) kept.remove();
+        const note = document.createElement("p");
+        note.className = "outreach-note";
+        note.textContent = I18n.t(devices ? "waitedNotSentMany" : "waitedNoDeviceMany");
+        root.prepend(note);
+      }
+      if (many) {
+        const cards = [...root.querySelectorAll(".outreach-message")];
+        const rest = cards.slice(2).filter(card => card !== target);
+        for (const card of rest) card.hidden = true;
+        const more = document.createElement("button");
+        more.type = "button";
+        more.className = "outreach-more";
+        more.textContent = I18n.t("showMoreWaiting", { count: rest.length });
+        more.addEventListener("click", () => {
+          for (const card of rest) card.hidden = false;
+          more.remove();
+          rest[0].tabIndex = -1;
+          rest[0].focus();
+        });
+        if (rest.length) cards[1].after(more);
+      }
       if (jobId && !target) {
         const unavailable = document.createElement("p");
         unavailable.className = "check-in-unavailable";
