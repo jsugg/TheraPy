@@ -10,7 +10,7 @@
   const SAVE_TIMEOUT_MS = 8000;
   const STALE_MS = 60_000;
   const OLDEST_YEARS = 120;
-  const LABELS = { profile: "profile", "birthday-celebration": "birthdayCelebration" };
+  const LABELS = { profile: "profile" };
 
   let profile = null;
   let loadedAt = -Infinity;
@@ -286,7 +286,7 @@
   }
 
   function row(id, group) {
-    const value = id === "profile" ? profile?.name : profile && I18n.t(profile.celebrate ? "soundOn" : "soundOff");
+    const value = profile?.name;
     return {
       id, label: I18n.t(LABELS[id]), ...(value ? { value } : {}), ...(group === undefined ? {} : { group }),
     };
@@ -298,7 +298,7 @@
       Toast.show({ message: I18n.t("requestFailed"), duration: 6000, noticeKey: "request-failed" });
       return "back";
     }
-    return id === "profile" ? openProfile() : openCelebration();
+    return openProfile();
   }
 
   function icon(href) {
@@ -319,7 +319,7 @@
     ]);
     const dialog = element("dialog", {
       id: "profile-dialog", class: "owner-accounts", "aria-labelledby": "profile-title",
-    }, [head, profileForm(() => window.TherapyMore.returnToMore())]);
+    }, [head, profileForm(() => window.TherapyMore.returnToMore()), celebration()]);
     dialog.addEventListener("click", (event) => {
       if (event.target === dialog) dialog.close();
     });
@@ -329,23 +329,27 @@
     dialog.showModal();
   }
 
-  async function openCelebration() {
-    const { choice, outcome } = await window.TherapyMore.openSectionSheet({
-      title: I18n.t("birthdayCelebration"),
-      subtitle: I18n.t("birthdayCelebrationDesc"),
-      options: [
-        { id: "on", label: I18n.t("soundOn"), selected: profile.celebrate },
-        { id: "off", label: I18n.t("soundOff"), selected: !profile.celebrate },
-      ],
-      cancelLabel: I18n.t("cancel"),
+  // The celebration sits with the birthday it celebrates, and saves the moment it is switched.
+  function celebration() {
+    const toggle = element("button", {
+      type: "button", role: "switch", class: "profile-switch",
+      "aria-checked": String(profile.celebrate), "aria-describedby": "profile-celebrate-desc",
+    }, [element("span", { i18n: "birthdayCelebration" })]);
+    const failed = element("p", { class: "profile-option-error", role: "alert" });
+    toggle.addEventListener("click", async () => {
+      const wanted = toggle.getAttribute("aria-checked") !== "true";
+      toggle.setAttribute("aria-checked", String(wanted));
+      failed.textContent = "";
+      try {
+        await save({ celebrate: wanted });
+      } catch {
+        toggle.setAttribute("aria-checked", String(!wanted));
+        failed.textContent = I18n.t("requestFailed");
+      }
     });
-    if (outcome !== "selected" || choice === null) return outcome;
-    try {
-      await save({ celebrate: choice === "on" });
-    } catch {
-      Toast.show({ message: I18n.t("requestFailed"), duration: 6000, noticeKey: "request-failed" });
-    }
-    return outcome;
+    return element("div", { class: "profile-option" }, [
+      toggle, element("p", { id: "profile-celebrate-desc", i18n: "birthdayCelebrationDesc" }), failed,
+    ]);
   }
 
   // ---- Keeping up ---------------------------------------------------------

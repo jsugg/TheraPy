@@ -394,7 +394,9 @@
   async function openSectionSheet(config, options = {}) {
     const fromMore = openedFromMore();
     const sheetConfig = fromMore && !Object.hasOwn(config, "backLabel")
-      ? { ...config, backLabel: window.I18n?.t?.("back") || "Back", backId: window.Sheet?.BACK }
+      // Back goes up a level; the bottom button leaves, and says so as the menu's own does.
+      ? { ...config, backLabel: window.I18n?.t?.("back") || "Back", backId: window.Sheet?.BACK,
+        cancelLabel: window.I18n?.t?.("close") || config.cancelLabel }
       : config;
     const sheetOptions = fromMore && !Object.hasOwn(options, "focusReturn") && menuFocusReturn
       ? { ...options, focusReturn: menuFocusReturn }

@@ -9820,7 +9820,6 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       value: I18n.t(window.Companion.seasonalPortraitsEnabled() ? "soundOn" : "soundOff"),
       group: look,
     }] : []),
-    window.TherapyProfile.row("birthday-celebration", look),
     window.TherapyProfile.row("profile", account),
     ...((window.TherapyAccountGate?.deviceUnlock?.() ?? null) !== null ? [{
       id: "device-unlock",
@@ -10762,11 +10761,18 @@ function renderBoundaries(boundaries, mutedThemes = []) {
         : String(theme.statement || "");
       row.append(textElement("span", I18n.t("mutedThemeEntry", { quotes: quoteLabel })));
       row.append(actionButton(I18n.t("remove"), async () => {
-        await api(
-          `/api/graph/never-initiate/${encodeURIComponent(theme.claim_kind || "node")}/${encodeURIComponent(String(theme.claim_id))}`,
-          { method: "DELETE" },
-        );
-        await loadWorkspace();
+        if (!await confirmSheet(I18n.t("removeBoundaryQuestion"), I18n.t("removeBoundaryDesc"), I18n.t("remove"))) return;
+        Toast.show({
+          message: I18n.t("changePending"), undoLabel: I18n.t("undo"), duration: 5000,
+          onExpire: async () => {
+            await api(
+              `/api/graph/never-initiate/${encodeURIComponent(theme.claim_kind || "node")}/${encodeURIComponent(String(theme.claim_id))}`,
+              { method: "DELETE" },
+            );
+            await loadWorkspace();
+          },
+          onError: Toast.reportFailure,
+        });
       }, "danger"));
       root.appendChild(row);
     }

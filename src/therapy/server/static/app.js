@@ -8416,7 +8416,6 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       label: I18n.t("seasonalPortraits"),
       value: I18n.t(window.Companion.seasonalPortraitsEnabled() ? "soundOn" : "soundOff"),
     }] : []),
-    window.TherapyProfile.row("birthday-celebration"),
     window.TherapyProfile.row("profile"),
   ];
   if (window.AppUpdate?.isAvailable()) {

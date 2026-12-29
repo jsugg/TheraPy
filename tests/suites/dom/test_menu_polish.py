@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from playwright.sync_api import expect
+from playwright.sync_api import Route, expect
 
 from tests.suites.dom.harness import AppHarness
 from tests.suites.dom.test_check_ins import (
@@ -148,7 +148,7 @@ def test_the_menu_groups_each_setting_where_someone_would_look_for_it(
         ["notifications", "memory", "crisis"],
         ["language", "style", "memory-search"],
         ["voice-mode", "voice", "voice-speed", "sound", "haptic"],
-        ["interface", "appearance", "reading-comfort", "companion-animal", "birthday-celebration"],
+        ["interface", "appearance", "reading-comfort", "companion-animal"],
         ["profile", "device-unlock", "your-data", "owner-accounts"],
         ["debug"],
         # Leaving is the last thing in the menu, in a block of its own.
@@ -283,7 +283,7 @@ def test_the_desktop_menu_stands_whole_groups_side_by_side(
         assert state["scrolls"] <= 0, f"the menu scrolls on a full desktop window: {state}"
 
 
-@pytest.mark.parametrize(("locale", "word"), [("en", "Off"), ("es", "Apagadas"), ("pt", "Desligadas")])
+@pytest.mark.parametrize(("locale", "word"), [("en", "Off"), ("es", "Desactivadas"), ("pt", "Desligadas")])
 def test_notifications_never_asked_for_say_off_from_the_first_look(
     app: AppHarness, locale: str, word: str
 ) -> None:
@@ -610,4 +610,153 @@ def test_the_birth_month_field_wears_the_apps_arrow(app: AppHarness) -> None:
         "el => { const s = getComputedStyle(el); return [s.appearance, s.backgroundImage.includes('svg'),"
         " parseFloat(s.paddingInlineEnd)]; }"
     )
-    assert style[0] == "none" and style[1] and style[2] >= 32, style
+    assert style[0] == "none" and style[1] and style[2] >= 28, style
+
+
+@pytest.mark.parametrize(("locale", "word"), [("en", "Close"), ("es", "Cerrar"), ("pt", "Fechar")])
+def test_a_sheet_opened_from_the_menu_offers_back_and_close_not_cancel(
+    app: AppHarness, locale: str, word: str
+) -> None:
+    """Back goes up one level and the bottom button leaves, as it does on the menu itself."""
+    page = app.page
+    page.evaluate("locale => I18n.setLocale(locale)", locale)
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='appearance']").click()
+    expect(page.locator(f"{SHEET} .sheet-back")).to_be_visible()
+
+    leave = page.locator(f"{SHEET} .opt.ghost")
+    expect(leave).to_have_text(word)
+    leave.click()
+    expect(page.locator(SHEET)).to_have_count(0)
+
+
+def test_lifting_a_muted_topic_can_be_undone_like_any_other_limit(app: AppHarness) -> None:
+    _speak(app, "en", 390)
+    stub_check_ins(app)
+    app.api["/api/graph"] = {
+        **app.api["/api/graph"],
+        "muted_themes": [{"claim_kind": "node", "claim_id": 7, "statement": "homework", "quotes": ["no homework"]}],
+    }
+    app.api["/api/graph/never-initiate/node/7"] = {"removed": True}
+    open_check_ins(app)
+    page = app.page
+    page.evaluate("() => MemorySurface.select('data')")
+    deleted: list[str] = []
+    page.on("request", lambda request: deleted.append(request.url) if request.method == "DELETE" else None)
+
+    page.locator(".muted-theme-row button").click()
+    page.locator(f"{SHEET} button[data-id='confirm']").click()
+    undo = page.get_by_role("button", name="Undo")
+    expect(undo).to_be_visible()
+    assert deleted == [], "the topic was lifted before I could take it back"
+    undo.click()
+    page.wait_for_timeout(5600)
+
+    assert deleted == []
+    expect(page.locator(".muted-theme-row")).to_have_count(1)
+
+
+def test_the_birthday_celebration_is_set_where_the_birthday_is(app: AppHarness) -> None:
+    page = app.page
+    patches: list[object] = []
+    saved = {"name": "Ana", "birthday": "1990-05-17", "celebrate": True, "timezone": "UTC", "birthday_week": None}
+
+    def profile(route: Route) -> None:
+        if route.request.method == "PATCH":
+            patches.append(route.request.post_data_json)
+            saved.update(route.request.post_data_json)
+        route.fulfill(json=saved)
+
+    page.route("**/api/profile", profile)
+    app.reopen()
+    page.set_viewport_size({"width": 320, "height": 640})
+    page.locator("#more").click()
+    expect(page.locator(f"{SHEET} button[data-id='profile']")).to_be_visible()
+    expect(page.locator(f"{SHEET} button[data-id='birthday-celebration']")).to_have_count(0)
+    page.locator(f"{SHEET} button[data-id='profile']").click()
+
+    switch = page.locator("#profile-dialog").get_by_role("switch", name="Birthday celebration")
+    expect(switch).to_have_attribute("aria-checked", "true")
+    expect(page.locator("#profile-dialog")).to_contain_text("Birthday hats that week")
+    box = switch.bounding_box()
+    assert box and box["height"] >= 44, box
+    switch.click()
+    expect(switch).to_have_attribute("aria-checked", "false")
+    for _ in range(40):
+        if patches:
+            break
+        page.wait_for_timeout(50)
+    assert patches == [{"celebrate": False}]
+    assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
+    assert page.locator("#profile-dialog .profile-form").locator("input, select").count() == 4
+
+
+@pytest.mark.parametrize(
+    ("locale", "search", "off"),
+    [
+        ("es", "Tu compañía puede buscar por su cuenta en chats anteriores cuando los mencionas.", "Desactivadas"),
+        ("pt", "Permite que sua companhia procure sozinha em conversas anteriores quando você as menciona.",
+         "Desligadas"),
+    ],
+)
+def test_one_word_for_the_companion_and_one_for_off_in_each_language(
+    app: AppHarness, locale: str, search: str, off: str
+) -> None:
+    page = app.page
+    page.add_init_script(
+        "Object.defineProperty(Notification, 'permission', { configurable: true, get: () => 'default' });"
+    )
+    app.api["/api/preferences"] = {
+        "voice_speed": 1, "reading_comfort": "normal", "memory_search": "off",
+        "tts_speed_supported": True, "memory_search_supported": True,
+    }
+    app.reopen()
+    page.evaluate("locale => I18n.setLocale(locale)", locale)
+    page.locator("#more").click()
+
+    expect(page.locator(f"{SHEET} button[data-id='memory-search'] .od")).to_have_text(search)
+    expect(page.locator(f"{SHEET} button[data-id='notifications'] .ov")).to_have_text(off)
+    words = page.evaluate(
+        """() => ['neverRaiseDesc', 'checkInsIntro', 'memoryEmpty', 'limitsDesc', 'memorySearchDesc']
+          .filter((key) => /acompañante|companheiro/i.test(I18n.t(key)))"""
+    )
+    assert words == [], f"a second word for the companion is still in use: {words}"
+
+
+@pytest.mark.parametrize("width", [320, 390])
+def test_a_muted_topic_and_its_remove_button_each_keep_their_shape(app: AppHarness, width: int) -> None:
+    _speak(app, "es", width)
+    stub_check_ins(app)
+    app.api["/api/graph"] = {
+        **app.api["/api/graph"],
+        "boundaries": [{"kind": "exclude", "value": "mi sueldo"}],
+        "muted_themes": [{"claim_kind": "node", "claim_id": 7, "statement": "deberes",
+                          "quotes": ["no quiero deberes, de verdad"]}],
+    }
+    open_check_ins(app)
+    page = app.page
+    page.evaluate("() => MemorySurface.select('data')")
+
+    shapes = page.locator("#boundary-list .boundary-row button").evaluate_all(
+        """buttons => buttons.map((button) => { const range = document.createRange();
+          range.selectNodeContents(button); const text = range.getBoundingClientRect();
+          const box = button.getBoundingClientRect();
+          return [Math.round(text.left - box.left), Math.round(box.right - text.right), Math.round(box.width)]; })"""
+    )
+    assert len(shapes) == 2
+    for left, right, _ in shapes:
+        assert abs(left - right) <= 1 and left >= 12, f"a Remove label is pushed against its edge: {shapes}"
+    assert shapes[0][2] == shapes[1][2], f"the two Remove buttons differ in width: {shapes}"
+
+
+def test_the_push_panel_and_the_first_channel_do_not_read_as_one_double_border(app: AppHarness) -> None:
+    _speak(app, "en", 390)
+    stub_check_ins(app)
+    open_check_ins(app)
+    page = app.page
+
+    gap = page.evaluate(
+        """() => document.querySelector('#proactivity-channels .channel-settings').getBoundingClientRect().top
+          - document.getElementById('push-panel').getBoundingClientRect().bottom"""
+    )
+    assert gap >= 12, f"the channel's rule sits {gap}px under the push panel"

@@ -360,12 +360,12 @@ _PAST_CHATS = {
     ),
     "es": (
         "Buscar en chats anteriores", "Desactivado", "Activado",
-        "Tu acompañante puede buscar por su cuenta en chats anteriores cuando los mencionas.",
+        "Tu compañía puede buscar por su cuenta en chats anteriores cuando los mencionas.",
         "La búsqueda en chats anteriores no está disponible aquí.",
     ),
     "pt": (
         "Buscar em conversas anteriores", "Desligado", "Ligado",
-        "Permite que seu companheiro procure sozinho em conversas anteriores quando você as menciona.",
+        "Permite que sua companhia procure sozinha em conversas anteriores quando você as menciona.",
         "A busca em conversas anteriores não está disponível aqui.",
     ),
 }
