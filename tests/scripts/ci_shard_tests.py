@@ -236,6 +236,23 @@ _CHECK_IN_PATHS = {
     "src/therapy/server/static/ui/memory.js",
     "tests/suites/dom/test_check_ins.py",
 }
+_UNLOAD_MODULE = "tests/suites/dom/test_capture_v62_a_hold_the_page_unloads_during_is_kept.py"
+_DURABILITY_PATHS = {
+    "src/therapy/server/static/capture-v62/app.js",
+    "src/therapy/server/static/capture-v62/capture-core.js",
+    "src/therapy/server/static/capture-v62/capture-graph.js",
+    "src/therapy/server/static/capture-v62/capture-runtime.js",
+    "src/therapy/server/static/capture-v62/capture-session.js",
+    "src/therapy/server/static/capture-v62/frame-clock.js",
+    "src/therapy/server/static/capture-v62/mic-capture-worker.js",
+    "src/therapy/server/static/capture-v62/native-frame-marker.js",
+    "src/therapy/server/static/capture-v62/recovery-store.js",
+    "src/therapy/server/static/capture-v62/turn-ledger.js",
+    _UNLOAD_MODULE,
+    "tests/suites/dom/capture_clock_checkpoint_refresh.mjs",
+    "tests/suites/dom/test_capture_clock_checkpoint_refresh.py",
+    "tests/suites/dom/ramp_microphone.py",
+}
 _WATCHDOG_PATHS = {
     "scripts/watchdog.py",
     "src/therapy/server/static/ui/reconnect.js",
@@ -286,6 +303,8 @@ def _dom_priorities(changed: Sequence[str]) -> list[str]:
         groups.append("layout")
     if _MENU_PATHS.intersection(changed):
         groups.append("menu")
+    if _DURABILITY_PATHS.intersection(changed):
+        groups.append("durability")
     return groups
 
 
@@ -311,6 +330,8 @@ def _priority_nodes(nodeids: Sequence[str], groups: Sequence[str]) -> set[str]:
         })
     if "menu" in groups:
         priority.update((REPO_ROOT / "tests/menu-regressions.txt").read_text(encoding="utf-8").splitlines())
+    if "durability" in groups:
+        priority.update(n for n in nodeids if n.partition("::")[0] == _UNLOAD_MODULE)
     return priority
 
 

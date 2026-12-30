@@ -10,7 +10,7 @@ from typing import cast
 import pytest
 
 from tests.suites.dom.harness import AppHarness
-from tests.suites.dom.ramp_microphone import RAMP_MICROPHONE
+from tests.suites.dom.ramp_microphone import FRAME_SAMPLES, RAMP_MICROPHONE, ramp_span
 
 pytestmark = pytest.mark.dom
 
@@ -104,7 +104,10 @@ def _clock_gate_script(order: str) -> str:
       }} else if (effect.type === "fault") {{
         trace.faults.push({{ source: effect.source ?? null, reason: effect.reason }});
       }} else if (effect.type === "checkpoint") {{
-        trace.checkpoints.push({{ id: effect.id, rev: effect.revision, safe: Boolean(effect.safe) }});
+        trace.checkpoints.push({{
+          id: effect.id, rev: effect.revision, session: effect.session, safe: Boolean(effect.safe),
+          samples: effect.safe ? effect.safe.end - effect.safe.first : 0,
+        }});
       }}
     }});
   }};
@@ -245,3 +248,21 @@ def test_a_hold_whose_relay_clock_proves_around_first_checkpoint_ack_survives_sh
     found = cast("dict[str, list[dict[str, object]]]", app.page.evaluate(_DURABLE, turn_id))
     safe = [c for c in found["checkpoints"] if c["safe"] and c["session"] and not c["released"]]
     assert safe, ("short unload lost safe checkpoint under relay-clock race", trace, found)
+
+    restored = app.page.evaluate("""async id => {
+      const {RecoveryStore} = await import('/capture-v62/recovery-store.js');
+      const store = new RecoveryStore();
+      try {
+        await store.ready;
+        const draft = await store.recoverCheckpoint(id, {strict: true});
+        return {session: draft?.session, granted: draft?.granted, pcm: Array.from(draft?.pcm ?? [])};
+      } finally {
+        store.close();
+      }
+    }""", turn_id)
+    assert restored["session"] == checkpoints[1]["session"]
+    assert restored["granted"] is True
+    assert len(restored["pcm"]) == checkpoints[1]["samples"]
+    first, last, intact = ramp_span(restored["pcm"])
+    assert intact, ("damaged recovered audio", first, last)
+    assert last - first + 1 >= FRAME_SAMPLES, ("too little recovered audio", first, last)
