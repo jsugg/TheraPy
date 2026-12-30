@@ -294,10 +294,13 @@ verify-lanes: ## Collect every lane, record counts, diff against the last run
 	$(PY) tests/scripts/verify_lanes.py $(ARGS)
 
 .PHONY: test-smoke
-test-smoke: ## Browser-free capture, password, PIN, route and client contracts
+test-smoke: ## Browser-free capture, backup, password, PIN, route and client contracts
 	$(PY) -m pytest -q -p no:cacheprovider \
 		tests/suites/dom/test_capture_native_source_marker.py::test_native_marker_graph \
+		tests/suites/dom/test_capture_clock_checkpoint_refresh.py::test_clock_proof_refreshes_unsafe_first_checkpoint_and_guards_edges \
 		tests/suites/unit/test_ordered_dispatch_http.py::test_ordered_dispatch_preserves_capture_mode_on_voice_upload \
+		tests/suites/unit/test_capture_smart_turn_endpoint.py::test_smart_turn_fallback_smoke \
+		tests/suites/unit/test_backup_reader.py::test_reader_export_preserves_every_source_byte_and_job \
 		tests/suites/unit/test_password_policy.py \
 		tests/suites/unit/test_account_unlock.py::test_the_right_pin_unlocks_and_marks_the_unlock_time \
 		tests/suites/integration/test_route_policy.py::test_manifest_matches_every_fastapi_operation \

@@ -75,43 +75,6 @@ def test_baseline_constructor_changes_processing_but_shared_route_services_do_no
         service.model.invalidate_connections()
 
 
-def test_reader_export_preserves_every_source_byte_and_job(data_dir: Path) -> None:
-    service = DataSovereignty(data_dir)
-    seed_jobs(data_dir)
-    with sqlite3.connect(service.db_path) as writer:
-        writer.execute("PRAGMA wal_autocheckpoint=0")
-        writer.execute(
-            "UPDATE proactivity_jobs SET attempt_count=3 WHERE state='processing'"
-        )
-        writer.commit()
-        before = tree_hashes(data_dir)
-        payload = backup.reader_export(data_dir)
-        assert tree_hashes(data_dir) == before
-        exported = json.loads(payload)
-        assert {
-            row["id"]: row["state"] for row in exported["tables"]["proactivity_jobs"]
-        } == {
-            state: state
-            for state in (
-                "pending",
-                "processing",
-                "retry",
-                "delivered",
-                "suppressed",
-                "failed",
-            )
-        }
-        writer.execute(
-            "UPDATE proactivity_jobs SET attempt_count=4 WHERE state='processing'"
-        )
-        writer.commit()
-        assert writer.execute(
-            "SELECT attempt_count FROM proactivity_jobs WHERE id='processing'"
-        ).fetchone() == (4,)
-    service.store.invalidate_connections()
-    service.model.invalidate_connections()
-
-
 def test_recipient_requires_owner_canary_proof_before_real_export(
     tmp_path: Path,
 ) -> None:

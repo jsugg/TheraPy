@@ -1309,7 +1309,16 @@ def test_a_model_takes_its_name_only_whole(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(("file", "expected"), [
     ("app.js", "account voice layout menu"),
-    ("capture-v62/app.js", "account voice layout menu"),
+    ("capture-v62/app.js", "account voice layout menu durability"),
+    ("capture-v62/capture-core.js", "durability"),
+    ("capture-v62/capture-graph.js", "durability"),
+    ("capture-v62/capture-runtime.js", "durability"),
+    ("capture-v62/capture-session.js", "durability"),
+    ("capture-v62/frame-clock.js", "durability"),
+    ("capture-v62/mic-capture-worker.js", "durability"),
+    ("capture-v62/native-frame-marker.js", "durability"),
+    ("capture-v62/recovery-store.js", "durability"),
+    ("capture-v62/turn-ledger.js", "durability"),
     ("index.html", "account voice layout menu"),
     ("ui/tokens.css", "layout menu"),
     ("ui/sheet.js", "layout menu"),
@@ -1336,7 +1345,11 @@ def test_changed_paths_only_prioritize_the_browser_plan(tmp_path: Path) -> None:
         "tests/suites/dom/test_signin_password_reset.py": "registration",
         "tests/suites/dom/test_ui_polish_layout.py": "registration layout",
         "src/therapy/server/static/app.js": "account voice layout menu",
-        "src/therapy/server/static/capture-v62/app.js": "account voice layout menu",
+        "src/therapy/server/static/capture-v62/app.js": "account voice layout menu durability",
+        "tests/suites/dom/test_capture_v62_a_hold_the_page_unloads_during_is_kept.py": "durability",
+        "tests/suites/dom/test_capture_clock_checkpoint_refresh.py": "durability",
+        "tests/suites/dom/capture_clock_checkpoint_refresh.mjs": "durability",
+        "tests/suites/dom/ramp_microphone.py": "durability",
         "src/therapy/server/static/ui/account-gate.js": "account menu",
         "src/therapy/server/static/ui/memory.js": "account voice layout",
         "tests/suites/dom/test_your_data.py": "account",
@@ -1416,11 +1429,20 @@ def test_dom_priorities_preserve_the_balanced_plan(tmp_path: Path) -> None:
     ]
     assert (REPO_ROOT / menu_file).read_text().splitlines() == menu
     targets.extend(ci_shard_tests.manifest_files([*selectors, watchdog, *menu, *sorted(layout | registration)]))
+    unload = "tests/suites/dom/test_capture_v62_a_hold_the_page_unloads_during_is_kept.py"
+    targets.append(unload)
+    durability = {
+        f"{unload}::test_a_hold_the_page_unloads_during_leaves_a_durable_draft[{ms}]"
+        for ms in (300, 2500)
+    } | {
+        f"{unload}::test_a_hold_whose_relay_clock_proves_around_first_checkpoint_ack_survives_short_unload[{order}]"
+        for order in ("after-ack", "before-ack")
+    }
     nodes = ci_shard_tests.collect_nodeids(targets)
     voice_nodes = {n for n in nodes if n in selectors or n.partition("::")[0] == selectors[-1]}
     assert set(selectors[:2]) < voice_nodes
     shards, _, _ = ci_shard_tests.build_shard_plan(nodes, 3)
-    groups = ("account", "registration", "voice", "watchdog", "layout", "menu")
+    groups = ("account", "registration", "voice", "watchdog", "layout", "menu", "durability")
     for active in ("", *groups, " ".join(groups)):
         with patch.dict(os.environ, CI_DOM_PRIORITIES=active), patch.object(
             ci_shard_tests, "collect_nodeids", return_value=nodes,
@@ -1454,6 +1476,8 @@ def test_dom_priorities_preserve_the_balanced_plan(tmp_path: Path) -> None:
             expected.update(layout)
         if "menu" in active:
             expected.update(menu)
+        if "durability" in active:
+            expected.update(durability)
         assert sorted(priorities) == sorted(expected)
 
 
@@ -1705,6 +1729,22 @@ def test_pre_push_dispatch_runs_only_the_held_reconnect_case() -> None:
     assert f"--test-name-pattern=^{case}$" in run.call_args.args[0]
 
 
+def test_smart_turn_smoke_requires_one_named_case_and_keeps_the_full_sweep() -> None:
+    from tests.suites.unit import test_capture_smart_turn_endpoint as endpoint
+
+    case = "Smart Turn fallback keeps both words through 1800 ms and splits at 2100 ms"
+    with patch.object(subprocess, "run") as run:
+        run.return_value.returncode = 0
+        run.return_value.stdout = "ok 1 - capture_smart_turn_endpoint.mjs\n# pass 1\n"
+        with pytest.raises(AssertionError):
+            endpoint.test_smart_turn_fallback_smoke()
+        run.return_value.stdout = f"ok 1 - {case}\n# pass 1\n"
+        endpoint.test_smart_turn_fallback_smoke()
+        assert f"--test-name-pattern=^{case}$" in run.call_args.args[0]
+        endpoint.test_capture_smart_turn_endpoint()
+        assert not any(arg.startswith("--test-name-pattern") for arg in run.call_args.args[0])
+
+
 def test_early_contracts_run_before_the_shard_plans() -> None:
     steps = _ci_steps("static")
     check = _named_step("static", "Run smoke tests")
@@ -1716,7 +1756,11 @@ def test_early_contracts_run_before_the_shard_plans() -> None:
     assert recipe.replace("\\\n", " ").split() == [
         "$(PY)", "-m", "pytest", "-q", "-p", "no:cacheprovider",
         "tests/suites/dom/test_capture_native_source_marker.py::test_native_marker_graph",
+        "tests/suites/dom/test_capture_clock_checkpoint_refresh.py::"
+        "test_clock_proof_refreshes_unsafe_first_checkpoint_and_guards_edges",
         "tests/suites/unit/test_ordered_dispatch_http.py::test_ordered_dispatch_preserves_capture_mode_on_voice_upload",
+        "tests/suites/unit/test_capture_smart_turn_endpoint.py::test_smart_turn_fallback_smoke",
+        "tests/suites/unit/test_backup_reader.py::test_reader_export_preserves_every_source_byte_and_job",
         "tests/suites/unit/test_password_policy.py",
         "tests/suites/unit/test_account_unlock.py::test_the_right_pin_unlocks_and_marks_the_unlock_time",
         "tests/suites/integration/test_route_policy.py::test_manifest_matches_every_fastapi_operation",
