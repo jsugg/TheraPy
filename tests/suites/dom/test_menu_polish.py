@@ -405,11 +405,11 @@ def test_the_notifications_row_opens_a_screen_that_is_only_notifications(app: Ap
     ("locale", "words"),
     [
         ("en", ["Reflections", "Reflections to answer, digests and past check-ins.", "Notifications and schedule",
-                "Messages wait until you open the app."]),
+                "On this device, messages wait until you open the app."]),
         ("es", ["Reflexiones", "Reflexiones por responder, resúmenes y mensajes anteriores.", "Notificaciones y horarios",
-                "Los mensajes esperan a que abras la app."]),
+                "En este dispositivo, los mensajes esperan a que abras la app."]),
         ("pt", ["Reflexões", "Reflexões para responder, resumos e mensagens anteriores.", "Notificações e horários",
-                "As mensagens esperam você abrir o app."]),
+                "Neste aparelho, as mensagens esperam você abrir o app."]),
     ],
 )
 def test_reflections_has_its_own_row_and_crisis_help_leads_the_menu(
@@ -2693,3 +2693,31 @@ def test_each_show_more_says_what_it_shows(app: AppHarness, locale: str, words: 
         "es": ["Mostrar 1 reflexión más", "Mostrar 1 mensaje más"],
         "pt": ["Mostrar mais 1 reflexão", "Mostrar mais 1 mensagem"],
     }[locale]
+
+
+@pytest.mark.parametrize(("locale", "where"), [("en", "this device"), ("es", "este dispositivo"), ("pt", "este aparelho")])
+def test_push_on_or_off_is_said_of_this_device(app: AppHarness, locale: str, where: str) -> None:
+    """Push is a subscription of one browser. "Messages wait until you open the app" read as a
+    promise about the account, to someone who has it on a phone and a laptop."""
+    said = app.page.evaluate(
+        "locale => { I18n.setLocale(locale);"
+        " return ['menuPushOn', 'menuPushOff', 'pushOnConsequence', 'pushOffConsequence'].map((key) => I18n.t(key)); }",
+        locale,
+    )
+    assert all(where in line for line in said), said
+
+
+def test_a_file_button_has_the_corners_of_the_buttons_beside_it(app: AppHarness) -> None:
+    """Choose a source file was a pill; Import locally, under it, a rounded rectangle."""
+    from tests.suites.dom.test_your_data import _open_data_panel, _stub_workspace
+
+    _stub_workspace(app, claims=3, conversations=2)
+    app.page.set_viewport_size({"width": 390, "height": 844})
+    _open_data_panel(app)
+
+    corners = app.page.evaluate(
+        "() => [document.querySelector('label:has(#research-file) .file-button'),"
+        " document.querySelector('#research-upload button[type=submit]')]"
+        ".map((el) => getComputedStyle(el).borderTopLeftRadius)"
+    )
+    assert corners[0] == corners[1], corners

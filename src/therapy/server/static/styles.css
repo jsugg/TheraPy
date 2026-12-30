@@ -4251,7 +4251,7 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
   margin-inline-end: .75rem;
   padding: 0 1rem;
   border: 1px solid var(--ink-400);
-  border-radius: 999px;
+  border-radius: 0.9rem;
   background: var(--quiet-button, var(--ink-200));
   color: var(--text-hi);
   cursor: pointer;

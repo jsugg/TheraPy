@@ -2,6 +2,16 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-29: The schedule settings sat at the end of a tab whose lists keep growing
+
+On the menu polish branch, before release: Reflections folded its notification settings into one row placed after what waits, what is coming and what was sent. The owner saw it in the screenshots: "that list will be large". Every capture had been taken on an account with two reflections, seven messages and 22 sent items, where the row was 3.6 phone screens down; on a real account it moves further every week. A link at the top that jumped to the row hid the distance without removing it.
+
+The tab now holds no settings. One row under the introduction opens their screen, the one the menu opens, and that screen's Back, its own or the phone's, returns to the tab. Reflections waiting for an answer and messages that waited each show the two newest and fold the rest.
+
+`test_reflections_holds_no_settings_and_one_control_opens_their_screen` and `test_reflections_waiting_for_an_answer_show_two_and_fold_the_rest` run on an account with five reflections and five messages waiting and 24 sent. `test_the_phones_back_steps_from_the_settings_to_reflections_and_then_to_the_menu` follows the way back.
+
+In review, load each screen with an account many times busier than the fixture and ask where every control ends up as its lists grow. A control placed after a list that has no limit is a finding.
+
 ## 2026-12-29: A check-in vanished after reading and offered no way to respond
 
 A 1.5-second view counted as completion. A notification could point at a different card on reopening, and a first-turn greeting could become tomorrow’s topic.
