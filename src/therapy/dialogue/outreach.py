@@ -477,16 +477,25 @@ def _half_period(settings: ChannelSettings) -> timedelta:
 
 
 def _chosen_at(
-    settings: ChannelSettings, channels: list[ChannelSettings], now: datetime
+    settings: ChannelSettings,
+    channels: list[ChannelSettings],
+    now: datetime,
+    *,
+    allow_future: bool = True,
 ) -> datetime:
     """When the person chose this time, or the beginning of time if nobody knows.
 
     Until 2026-12-22 a new time zone stamped all four channels alike, so a stamp
-    they share is no choice.
+    they share is no choice. An explicit synthetic `now` in the past
+    (`allow_future=True`) falls back to the beginning of time; a live real-clock
+    tick (`allow_future=False`) keeps `chosen` so an overlapping opt-in or
+    backward clock step never treats an already-passed slot as missed.
     """
     chosen = _parse_datetime(settings["updated_at"])
     shared = [item["updated_at"] for item in channels].count(settings["updated_at"]) > 1
-    return datetime.min.replace(tzinfo=UTC) if shared or chosen > now else chosen
+    if shared or (allow_future and chosen > now):
+        return datetime.min.replace(tzinfo=UTC)
+    return chosen
 
 
 def _quiet(settings: ChannelSettings, now: datetime) -> tuple[bool, datetime | None]:
@@ -898,18 +907,20 @@ class ProactivityService:
         yield
         if not moving:
             return
-        now = _utc_now()
         channels = self.settings()
+        now = _utc_now()
         after = next(item for item in channels if item["channel"] == CHECK_IN)
         if not after["enabled"] or after["updated_at"] != before["updated_at"]:
             return
         passed, period = self._scheduled_due(after, now)
         # Nothing is owed when it had passed at home too before the person chose it.
-        if passed < _chosen_at(after, channels, now) and (
+        if passed < _chosen_at(after, channels, now, allow_future=False) and (
             passed - self._scheduled_due(before, now)[0] < _half_period(after)
         ):
             return
-        self._schedule_check_in(after, passed, period, now, channels, due_at=now)
+        self._schedule_check_in(
+            after, passed, period, now, channels, due_at=now, allow_future=False
+        )
 
     def update_settings(
         self,
@@ -1059,9 +1070,12 @@ class ProactivityService:
 
     def ensure_scheduled(self, now: datetime | None = None) -> int:
         """Materialize the latest due period; uniqueness makes restarts safe."""
-        current = (now or _utc_now()).astimezone(UTC)
         created = 0
+        # Read settings before sampling real wall time so a concurrent opt-in
+        # observed here cannot carry an `updated_at` newer than `current`.
         channels = self.settings()
+        current = (now or _utc_now()).astimezone(UTC)
+        allow_future = now is not None
         for settings in channels:
             if not settings["enabled"] or settings["channel"] == GREETING:
                 continue
@@ -1070,9 +1084,16 @@ class ProactivityService:
             due_at, period = self._scheduled_due(settings, current)
             if settings["channel"] == CHECK_IN:
                 # A time that had passed when the person chose it was not missed.
-                if due_at >= _chosen_at(settings, channels, current):
+                if due_at >= _chosen_at(
+                    settings, channels, current, allow_future=allow_future
+                ):
                     created += self._schedule_check_in(
-                        settings, due_at, period, current, channels
+                        settings,
+                        due_at,
+                        period,
+                        current,
+                        channels,
+                        allow_future=allow_future,
                     )
                 continue
             before = len(self.jobs())
@@ -1095,6 +1116,7 @@ class ProactivityService:
         channels: list[ChannelSettings],
         *,
         due_at: datetime | None = None,
+        allow_future: bool = True,
     ) -> int:
         """Create the check-in of the chosen time `slot` unless its day had one.
 
@@ -1102,7 +1124,11 @@ class ProactivityService:
         two are at least half a period apart, and no route leaves a gap of more
         than one and a half. Only a time chosen since then asks for another.
         """
-        since = max(slot - _half_period(settings), _chosen_at(settings, channels, now))
+        chosen = _chosen_at(settings, channels, now, allow_future=allow_future)
+        since = max(
+            slot - _half_period(settings),
+            chosen if chosen <= now else datetime.min.replace(tzinfo=UTC),
+        )
         key = f"schedule:{CHECK_IN}:{settings['frequency']}:{period}"
         with self._connect() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -3265,9 +3291,9 @@ class ProactivityService:
         """Schedule and deliver a bounded due batch."""
         if not self._delivery_enabled:
             return 0
-        current = (now or _utc_now()).astimezone(UTC)
         try:
-            self.ensure_scheduled(current)
+            self.ensure_scheduled(now)
+            current = (now or _utc_now()).astimezone(UTC)
             with self._connect() as connection:
                 rows = connection.execute(
                     """

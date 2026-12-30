@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import random
 import sqlite3
+import threading
+import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -611,6 +613,74 @@ def test_turning_check_ins_on_leaves_no_card_for_an_earlier_time(
     assert (push.attempts, service.jobs()) == (0, [])
 
     service.tick(now=DUE + timedelta(days=1))
+    assert len(push.accepted) == 1
+
+
+def test_real_clock_tick_overlapping_opt_in_does_not_deliver_passed_check_in(
+    tmp_path: Path, push: _PushService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A live scheduler tick that enters before opt-in commits must not deliver yesterday's slot."""
+    service = ProactivityService(tmp_path, push_sender=push)
+    _allow(service)
+    past = (datetime.now(UTC) - timedelta(hours=3)).strftime("%H:%M")
+
+    tick_entered = threading.Event()
+    opt_in_committed = threading.Event()
+    tick_started_at: list[datetime] = []
+    tick_result: list[int] = []
+    tick_error: list[BaseException] = []
+    original_ensure = service.ensure_scheduled
+
+    def paused_ensure(now: datetime | None = None) -> int:
+        tick_started_at.append(datetime.now(UTC))
+        tick_entered.set()
+        assert opt_in_committed.wait(5), "opt-in did not commit in time"
+        return original_ensure(now)
+
+    monkeypatch.setattr(service, "ensure_scheduled", paused_ensure)
+
+    def run_tick() -> None:
+        try:
+            tick_result.append(service.tick())
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            tick_error.append(exc)
+
+    worker = threading.Thread(target=run_tick)
+    worker.start()
+    try:
+        assert tick_entered.wait(5), "scheduler tick did not reach ensure_scheduled"
+        while datetime.now(UTC) <= tick_started_at[0]:
+            time.sleep(0.001)
+        _configure(service, enabled=True, at=past, topic="planning")
+    finally:
+        opt_in_committed.set()
+        worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert tick_error == []
+    assert tick_result == [0]
+    assert push.attempts == 0
+    assert service.jobs() == []
+    assert service.in_app_messages() == []
+
+
+def test_real_clock_tick_under_backward_clock_skew_does_not_deliver_passed_slot(
+    service: ProactivityService, push: _PushService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A backward wall-clock step after opt-in must not collapse updated_at to datetime.min."""
+    clock = DUE + timedelta(minutes=30)
+    monkeypatch.setattr("therapy.dialogue.outreach._utc_now", lambda: clock)
+    _allow(service)
+    _configure(service, enabled=False)
+    _configure(service)
+
+    clock = DUE + timedelta(minutes=29, seconds=58)
+    assert service.ensure_scheduled() == 0
+    assert service.tick() == 0
+    assert (push.attempts, service.jobs(), service.in_app_messages()) == (0, [], [])
+
+    clock = DUE + timedelta(days=1)
+    assert service.tick() == 1
     assert len(push.accepted) == 1
 
 
