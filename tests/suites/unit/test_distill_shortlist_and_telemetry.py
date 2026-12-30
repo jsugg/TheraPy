@@ -143,7 +143,8 @@ def test_rejected_siblings_cannot_crowd_out_active_observation_in_shortlist(
         active_stmt: [0.85, 0.52, 0.0, 0.0],
     }
     rejected_ids: list[int] = []
-    for i in range(10):
+    # Seed 16 rejected rows + 1 active row = 17 (> 16 combined budget -> enters ranked embedding path!).
+    for i in range(16):
         stmt = f"Rejected related claim {i}"
         nid = model.upsert_node(
             "pattern",
@@ -157,7 +158,7 @@ def test_rejected_siblings_cannot_crowd_out_active_observation_in_shortlist(
             db.execute("UPDATE nodes SET status = 'rejected' WHERE id = ?", (nid,))
         rejected_ids.append(nid)
         # Higher cosine than active_stmt so a flat shortlist would fill entirely with rejected rows.
-        vectors[stmt] = [0.99 - i * 0.005, 0.14 + i * 0.01, 0.0, 0.0]
+        vectors[stmt] = [0.99 - i * 0.004, 0.14 + i * 0.01, 0.0, 0.0]
 
     seen_ids: list[int] = []
 
@@ -212,8 +213,8 @@ def test_active_nodes_cannot_crowd_out_rejected_guard_and_reopen_rejected_claim(
     cand_stmt = "User hates morning routines"
     vectors: dict[str, list[float]] = {cand_stmt: [1.0, 0.0, 0.0, 0.0]}
 
-    # 15 active nodes ranked higher than the rejected node.
-    for i in range(15):
+    # 16 active nodes + 1 rejected node = 17 (>16 combined budget -> enters ranked embedding path!).
+    for i in range(16):
         stmt = f"Active experiential theme {i}"
         nid = model.upsert_node(
             "pattern",
@@ -280,9 +281,10 @@ def test_active_nodes_cannot_crowd_out_rejected_guard_and_reopen_rejected_claim(
     assert _resolution_outcomes(metric_calls) == ["dropped_rejected"]
 
 
-def test_previously_rejected_needs_revalidation_row_uses_rejected_bucket(
+def test_previously_rejected_needs_revalidation_row_uses_rejected_bucket_in_ranked_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Sol R1 P2: Covers the ranked embedding path (`len(existing) > 16`) for historical rejection."""
     monkeypatch.setenv("THERAPY_DISTILL_RESOLVE_CLAIMS", "1")
     store = MemoryStore(tmp_path)
     model = UserModel(tmp_path)
@@ -291,9 +293,9 @@ def test_previously_rejected_needs_revalidation_row_uses_rejected_bucket(
     cand_stmt = "User values quiet mornings"
     vectors: dict[str, list[float]] = {cand_stmt: [1.0, 0.0, 0.0, 0.0]}
 
-    # 12 active nodes plus 1 previously-rejected needs_revalidation node plus 5 rejected nodes.
+    # 14 active nodes + 1 historically-rejected needs_revalidation + 4 rejected = 19 (>16 -> ranked path).
     active_ids: list[int] = []
-    for i in range(RESOLUTION_ACTIVE_SHORTLIST_LIMIT):
+    for i in range(RESOLUTION_ACTIVE_SHORTLIST_LIMIT + 2):
         stmt = f"Active theme {i}"
         nid = model.upsert_node(
             "pattern",
@@ -304,7 +306,9 @@ def test_previously_rejected_needs_revalidation_row_uses_rejected_bucket(
         )
         assert nid is not None
         active_ids.append(nid)
-        vectors[stmt] = [0.80, 0.60, 0.0, 0.0]
+        # Top 12 active have slightly lower cosine than reval_stmt, so if reval_stmt were
+        # mistakenly placed in the active pool it would displace active_ids[11]!
+        vectors[stmt] = [0.92 - i * 0.005, 0.39 + i * 0.005, 0.0, 0.0]
 
     reval_stmt = "Previously rejected now needs_revalidation"
     reval_id = model.upsert_node(
@@ -325,6 +329,22 @@ def test_previously_rejected_needs_revalidation_row_uses_rejected_bucket(
             (reval_id,),
         )
     vectors[reval_stmt] = [0.99, 0.14, 0.0, 0.0]
+
+    plain_rejected_ids: list[int] = []
+    for i in range(RESOLUTION_REJECTED_SHORTLIST_LIMIT):
+        stmt = f"Plain rejected {i}"
+        nid = model.upsert_node(
+            "pattern",
+            stmt,
+            source="conversation",
+            quotes=[{"text": f"pr {i}", "session_id": s1, "language": "en"}],
+            session_id=s1,
+        )
+        assert nid is not None
+        with model._connect() as db, db:  # pyright: ignore[reportPrivateUsage]
+            db.execute("UPDATE nodes SET status = 'rejected' WHERE id = ?", (nid,))
+        plain_rejected_ids.append(nid)
+        vectors[stmt] = [0.80 - i * 0.01, 0.60, 0.0, 0.0]
 
     seen_ids: list[int] = []
 
@@ -355,60 +375,157 @@ def test_previously_rejected_needs_revalidation_row_uses_rejected_bucket(
         )
     )
 
-    # All 12 active nodes PLUS the 1 previously-rejected row fit within 12 active + 4 rejected
-    # without needing to embed or dropping any active node!
-    assert set(active_ids).issubset(set(seen_ids))
+    assert emb.embed_doc_calls == 1
+    # Top 12 active nodes keep all 12 active slots; reval_id sits in the 4-slot rejected bucket
+    # (displacing the lowest plain_rejected_ids[-1], NEVER displacing active_ids[11]).
+    assert set(active_ids[:RESOLUTION_ACTIVE_SHORTLIST_LIMIT]).issubset(set(seen_ids))
     assert reval_id in seen_ids
-    assert emb.embed_doc_calls == 0
+    assert plain_rejected_ids[-1] not in seen_ids
+    assert len(seen_ids) == RESOLUTION_ACTIVE_SHORTLIST_LIMIT + RESOLUTION_REJECTED_SHORTLIST_LIMIT
 
 
-def test_embedder_unavailable_fails_closed_when_rejected_bucket_overflows(
+def test_p1_embedder_outage_never_restores_rejected_paraphrase_in_distill_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, metric_calls: list[MetricCall]
 ) -> None:
+    """Sol R1 P1 #1: Neither <=16 nor >16 rejected rows can be restored under a paraphrase on outage."""
     monkeypatch.setenv("THERAPY_DISTILL_RESOLVE_CLAIMS", "1")
-    store = MemoryStore(tmp_path)
-    model = UserModel(tmp_path)
-    s1, _ = _make_session(store, ["Seed"])
-    for i in range(RESOLUTION_REJECTED_SHORTLIST_LIMIT + 2):
-        nid = model.upsert_node(
+
+    # Case A: 5 rejected rows (<= 16 combined budget) -> unranked fast path reaches resolver
+    # WITHOUT calling the failing embedder, dropping the paraphrase as dropped_rejected.
+    dir_a = tmp_path / "case_a"
+    store_a = MemoryStore(dir_a)
+    model_a = UserModel(dir_a)
+    s1a, _ = _make_session(store_a, ["Seed A"])
+    rej_ids_a: list[int] = []
+    for i in range(5):
+        nid = model_a.upsert_node(
             "pattern",
-            f"Rejected claim {i}",
+            f"User dislikes morning alarm {i}",
             source="conversation",
-            quotes=[{"text": f"rq {i}", "session_id": s1, "language": "en"}],
-            session_id=s1,
+            quotes=[{"text": f"rq {i}", "session_id": s1a, "language": "en"}],
+            session_id=s1a,
         )
         assert nid is not None
-        with model._connect() as db, db:  # pyright: ignore[reportPrivateUsage]
+        with model_a._connect() as db, db:  # pyright: ignore[reportPrivateUsage]
+            db.execute("UPDATE nodes SET status = 'rejected' WHERE id = ?", (nid,))
+        rej_ids_a.append(nid)
+
+    s2a, t2a = _make_session(store_a, ["Waking up to an alarm really bothers me."])
+
+    async def ext_a(_tr: str, _obs: list[str]) -> list[RawCandidate]:
+        return [
+            {
+                "kind": "node",
+                "type": "pattern",
+                "statement": "User is bothered by waking up to alarms",
+                "quotes": [{"text": "Waking up to an alarm really bothers me."}],
+            }
+        ]
+
+    async def res_a(items: Sequence[Mapping[str, object]]) -> dict[int, dict[str, object]]:
+        return {cast(int, items[0]["index"]): {"matches": [rej_ids_a[0]], "opposites": []}}
+
+    asyncio.run(
+        distill_session(
+            model_a, t2a, s2a, extractor=ext_a, resolver=res_a, embedder=_FailingEmbedder()
+        )
+    )
+    assert len(model_a.nodes(include_evidence=False)) == 5
+    assert _resolution_outcomes(metric_calls) == ["dropped_rejected"]
+
+    # Case B: 17 rejected rows (> 16 combined budget) + embedder outage -> fails closed
+    # (records embedder_unavailable and drops candidate instead of restoring a paraphrase!).
+    metric_calls.clear()
+    dir_b = tmp_path / "case_b"
+    store_b = MemoryStore(dir_b)
+    model_b = UserModel(dir_b)
+    s1b, _ = _make_session(store_b, ["Seed B"])
+    for i in range(RESOLUTION_ACTIVE_SHORTLIST_LIMIT + RESOLUTION_REJECTED_SHORTLIST_LIMIT + 1):
+        nid = model_b.upsert_node(
+            "pattern",
+            f"Rejected theme {i}",
+            source="conversation",
+            quotes=[{"text": f"rqb {i}", "session_id": s1b, "language": "en"}],
+            session_id=s1b,
+        )
+        assert nid is not None
+        with model_b._connect() as db, db:  # pyright: ignore[reportPrivateUsage]
             db.execute("UPDATE nodes SET status = 'rejected' WHERE id = ?", (nid,))
 
     resolver_called = False
 
-    async def spy_resolver(items: Sequence[Mapping[str, object]]) -> dict[int, dict[str, object]]:
+    async def spy_res(items: Sequence[Mapping[str, object]]) -> dict[int, dict[str, object]]:
         nonlocal resolver_called
         del items
         resolver_called = True
         return {}
 
-    s2, t2 = _make_session(store, ["Something new."])
-    cand = {
-        "kind": "node",
-        "type": "pattern",
-        "statement": "User tries something new",
-        "quotes": [{"text": "Something new.", "language": "en", "session_id": s2, "turn_id": cast(int, t2[0]["id"])}],
-        "aliases": [],
-        "never_initiate": False,
-    }
+    s2b, t2b = _make_session(store_b, ["Waking up to an alarm really bothers me."])
     asyncio.run(
-        _resolve_candidates(
-            model,
-            [cast(object, cand)],  # type: ignore[list-item]
-            t2,
-            resolver=spy_resolver,
-            embedder=_FailingEmbedder(),
+        distill_session(
+            model_b, t2b, s2b, extractor=ext_a, resolver=spy_res, embedder=_FailingEmbedder()
         )
     )
     assert resolver_called is False
+    assert len(model_b.nodes(include_evidence=False)) == 17
     assert _resolution_outcomes(metric_calls) == ["embedder_unavailable"]
+
+
+def test_p1_concurrent_rejection_during_resolver_await_drops_rejected_not_quote_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, metric_calls: list[MetricCall]
+) -> None:
+    """Sol R1 P1 #2: Rejection during resolver await blocks new-node insert even on quote-gate miss."""
+    monkeypatch.setenv("THERAPY_DISTILL_RESOLVE_CLAIMS", "1")
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+    target_id: int | None = None
+    for idx in range(3):
+        sid, turns = _make_session(store, ["I cannot fall asleep when my mind is racing."])
+        target_id = model.upsert_node(
+            "pattern",
+            "User cannot fall asleep easily at night",
+            source="conversation",
+            quotes=[
+                {
+                    "text": "I cannot fall asleep when my mind is racing.",
+                    "session_id": sid,
+                    "language": "en",
+                    "turn_id": cast(int, turns[0]["id"]),
+                }
+            ],
+            session_id=sid,
+        )
+        del idx
+    assert target_id is not None
+    assert model.propose(target_id)
+
+    s2, t2 = _make_session(store, ["I lie awake for hours every night staring at the ceiling."])
+
+    async def extractor(_transcript: str, _obs: list[str]) -> list[RawCandidate]:
+        return [
+            {
+                "kind": "node",
+                "type": "pattern",
+                "statement": "User lies awake for hours at night",
+                "quotes": [{"text": "I lie awake for hours every night staring at the ceiling."}],
+            }
+        ]
+
+    async def interleaving_resolver(
+        items: Sequence[Mapping[str, object]],
+    ) -> dict[int, dict[str, object]]:
+        # User rejects the proposed target while the LLM resolver call is in flight!
+        assert model.reject_node(target_id)
+        return {cast(int, items[0]["index"]): {"matches": [target_id], "opposites": []}}
+
+    asyncio.run(
+        distill_session(model, t2, s2, extractor=extractor, resolver=interleaving_resolver)
+    )
+
+    # Must NOT miscount as rejected_quote_gate or insert a new node!
+    assert len(model.nodes(include_evidence=False)) == 1
+    assert model.get_node(target_id)["status"] == "rejected"  # type: ignore[index]
+    assert _resolution_outcomes(metric_calls) == ["dropped_rejected"]
 
 
 def test_quote_gate_rejection_emits_distinct_telemetry_outcome(

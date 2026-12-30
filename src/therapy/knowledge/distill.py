@@ -1433,19 +1433,8 @@ def _shortlist_targets(
     separate pools so rejected rows cannot crowd out active merges and busy
     active graphs cannot crowd out rejected-claim resurrection guards.
     """
-    active_rows: list[Mapping[str, object]] = []
-    rejected_rows: list[Mapping[str, object]] = []
-    for row in existing:
-        row_id = int(cast(int, row["id"]))
-        if row_id in rejected_ids or str(row["status"]) == "rejected":
-            rejected_rows.append(row)
-        else:
-            active_rows.append(row)
-
-    if (
-        len(active_rows) <= RESOLUTION_ACTIVE_SHORTLIST_LIMIT
-        and len(rejected_rows) <= RESOLUTION_REJECTED_SHORTLIST_LIMIT
-    ):
+    total_budget = RESOLUTION_ACTIVE_SHORTLIST_LIMIT + RESOLUTION_REJECTED_SHORTLIST_LIMIT
+    if len(existing) <= total_budget:
         return [_shortlist_entry(row) for row in existing]
 
     from pathlib import Path
@@ -1591,6 +1580,8 @@ async def _resolve_candidates(
         )
         if shortlist is None:
             _record_resolution("embedder_unavailable")
+            if rejected_ids:
+                candidate["resolution_dropped"] = "dropped_changed"
             continue
         shortlist_maps[index] = {int(cast(int, row["id"])): row for row in shortlist}
         batch_items.append(
@@ -1624,6 +1615,18 @@ async def _resolve_candidates(
         _record_resolution("error")
         return candidates
 
+    def _is_currently_rejected(mid: int, cached_row: Mapping[str, object]) -> bool:
+        if _is_rejected_row(cached_row):
+            return True
+        live = model.get_node(mid)
+        if live is None:
+            return False
+        live_status = str(live["status"])
+        return live_status == "rejected" or (
+            live_status == "needs_revalidation"
+            and model.node_had_status(mid, "rejected")
+        )
+
     for item in batch_items:
         idx = int(cast(int, item["index"]))
         candidate = cast(ValidatedNode, candidates[idx])
@@ -1653,7 +1656,7 @@ async def _resolve_candidates(
             if isinstance(oid, int) and not isinstance(oid, bool) and oid in allowed
         ]
         if matched_ids:
-            if any(_is_rejected_row(allowed[mid]) for mid in matched_ids):
+            if any(_is_currently_rejected(mid, allowed[mid]) for mid in matched_ids):
                 candidate["resolution_dropped"] = "dropped_rejected"
                 _record_resolution("dropped_rejected")
                 continue
