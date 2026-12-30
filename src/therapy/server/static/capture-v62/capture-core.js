@@ -196,7 +196,8 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       const nativeRate = effect.rate;
       const pcm = normalizePcm(effect.pcm, nativeRate);
       const replyMarks = effect.type === "publication"
-        ? replyRangesFor(effect.source, effect.first, effect.end, nativeRate, effect.first, 0, pcm.length)
+        ? replyRangesFor(effect.source, effect.first, effect.end, nativeRate,
+            effect.first - (effect.coldPrefixSamples ?? 0), 0, pcm.length)
         : undefined;
       effect = {...effect, nativeRate, rate: CAPTURE_RATE, pcm, ...(replyMarks?.length ? {replyMarks} : {})};
     }
