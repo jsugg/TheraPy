@@ -163,7 +163,7 @@ jobs:
       - name: Plan the browser test shards
         if: steps.changes.outputs.run_tests == 'true'
         env:
-          CI_ACCOUNT_WORKSPACE_FIRST: ${{ steps.changes.outputs.account_workspace }}
+          CI_DOM_PRIORITIES: ${{ steps.changes.outputs.dom_priorities }}
         run: |
           uv run --locked python tests/scripts/ci_shard_tests.py plan-all \
             --shards 9 \

@@ -1306,45 +1306,72 @@ def test_a_model_takes_its_name_only_whole(tmp_path: Path) -> None:
     assert {path.name: path.read_bytes() for path in model.parent.iterdir()} == {"model.onnx": b"weights"}
 
 
-def test_account_workspace_changes_only_prioritize_the_browser_plan(tmp_path: Path) -> None:
-    for path in (
-        "src/therapy/accounts/routes.py",
-        "src/therapy/server/static/app.js",
-        "src/therapy/server/static/capture-v62/app.js",
-        "src/therapy/server/static/ui/account-gate.js",
-        "src/therapy/server/static/ui/memory.js",
-        "tests/suites/dom/test_your_data.py",
-        "tests/suites/dom/test_review_queue.py",
-    ):
+def test_changed_paths_only_prioritize_the_browser_plan(tmp_path: Path) -> None:
+    for path, expected in {
+        "src/therapy/accounts/routes.py": "account",
+        "src/therapy/server/static/app.js": "account layout",
+        "src/therapy/server/static/capture-v62/app.js": "account layout",
+        "src/therapy/server/static/ui/account-gate.js": "account",
+        "src/therapy/server/static/ui/memory.js": "account voice layout",
+        "tests/suites/dom/test_your_data.py": "account",
+        "tests/suites/dom/test_review_queue.py": "account",
+        "tests/suites/dom/test_check_ins.py": "voice layout",
+        "src/therapy/dialogue/outreach.py": "voice",
+        "src/therapy/dialogue/proactive.py": "voice",
+        "src/therapy/server/static/ui/dates.js": "voice",
+        "scripts/watchdog.py": "watchdog",
+        "src/therapy/server/static/ui/reconnect.js": "watchdog",
+        "src/therapy/server/static/styles.css": "layout",
+        "other/app.js": "",
+    }.items():
         out = tmp_path / "outputs"
         out.write_text("", encoding="utf-8")
         with patch.object(ci_shard_tests, "detect_changed_files", return_value=(["docs/x.md", path], "ok")):
             assert ci_shard_tests.main(["changes", "--github-output", str(out)]) == 0
-        assert out.read_text().splitlines() == ["run_tests=true", "account_workspace=true"]
-    with patch.object(ci_shard_tests, "detect_changed_files", return_value=(["other/app.js"], "ok")):
-        out.write_text("", encoding="utf-8")
-        assert ci_shard_tests.main(["changes", "--github-output", str(out)]) == 0
-        assert out.read_text().splitlines() == ["run_tests=true"]
+        assert out.read_text().splitlines() == ["run_tests=true"] + (
+            [f"dom_priorities={expected}"] if expected else []
+        ), path
 
     plans = [step for step in _ci_steps("static") if "ci_shard_tests.py plan-all" in str(step.get("run"))]
     assert len(plans) == 2
     for step in plans:
         env = cast(dict[str, str], step.get("env", {}))
         if "tests/suites/dom" in str(step["run"]):
-            assert env["CI_ACCOUNT_WORKSPACE_FIRST"] == "${{ steps.changes.outputs.account_workspace }}"
+            assert env["CI_DOM_PRIORITIES"] == "${{ steps.changes.outputs.dom_priorities }}"
         else:
-            assert "CI_ACCOUNT_WORKSPACE_FIRST" not in env
+            assert "CI_DOM_PRIORITIES" not in env
 
 
-def test_account_workspace_priorities_preserve_the_balanced_plan(tmp_path: Path) -> None:
+def test_dom_priorities_preserve_the_balanced_plan(tmp_path: Path) -> None:
     targets = [
         f"tests/suites/dom/test_{name}.py"
         for name in ("landing_tail", "review_queue", "memory_translations", "delete_data_and_account")
     ]
+    account_files = set(targets)
+    voice = "tests/voice-regressions.txt"
+    assert f"-m pytest -n 0 -q @{voice}" in (REPO_ROOT / "Makefile").read_text()
+    selectors = (REPO_ROOT / voice).read_text().splitlines()
+    assert selectors == [
+        "tests/suites/dom/test_mic_capture_clock.py::test_the_clock_observer_records_failure_before_processor_construction",
+        "tests/suites/dom/test_capture_v62_one_dock_at_a_time.py::"
+        "test_a_hold_whose_graph_fails_before_promotion_and_cannot_be_rebuilt_ends_as_a_capture_failure",
+        "tests/suites/dom/test_a_full_house_is_not_an_outage.py",
+    ]
+    watchdog = (
+        "tests/suites/dom/test_the_app_speaks_only_once_it_gives_up.py::"
+        "test_the_server_is_given_one_whole_repair_of_its_own"
+    )
+    layout = {
+        "tests/suites/dom/test_ui_polish_layout.py::test_the_desktop_menu_fits_without_scrolling",
+        "tests/suites/dom/test_light_mode.py::test_everything_can_be_read_in_light_mode[check-ins]",
+    }
+    targets.extend(ci_shard_tests.manifest_files([*selectors, watchdog, *sorted(layout)]))
     nodes = ci_shard_tests.collect_nodeids(targets)
+    voice_nodes = {n for n in nodes if n in selectors or n.partition("::")[0] == selectors[-1]}
+    assert set(selectors[:2]) < voice_nodes
     shards, _, _ = ci_shard_tests.build_shard_plan(nodes, 3)
-    for active in ("", "true"):
-        with patch.dict(os.environ, CI_ACCOUNT_WORKSPACE_FIRST=active), patch.object(
+    for active in ("", "account", "voice", "watchdog", "layout", "account voice watchdog layout"):
+        with patch.dict(os.environ, CI_DOM_PRIORITIES=active), patch.object(
             ci_shard_tests, "collect_nodeids", return_value=nodes,
         ):
             assert ci_shard_tests.main(["plan-all", "--shards", "3", "--out-dir", str(tmp_path), *targets]) == 0
@@ -1356,15 +1383,23 @@ def test_account_workspace_priorities_preserve_the_balanced_plan(tmp_path: Path)
             assert data["files"] == ci_shard_tests.manifest_files(shard)
             assert set(data.get("priority_nodeids", [])) <= set(shard)
             priorities.extend(data.get("priority_nodeids", []))
-        if active:
-            assert len(priorities) == 5
-            assert set(ci_shard_tests.manifest_files(priorities)) == set(targets)
-            assert {node.partition("[")[2].removesuffix("]") for node in priorities} == {
+        account = {n for n in priorities if n.partition("::")[0] in account_files}
+        expected: set[str] = set()
+        if "account" in active:
+            assert len(account) == 5
+            assert set(ci_shard_tests.manifest_files(sorted(account))) == account_files
+            assert {node.partition("[")[2].removesuffix("]") for node in account} == {
                 "owner", "therapy:account-changed", "chromium-account", "webkit-v62-en-owner",
                 "chromium-v61-data-delete-/api/data-DELETE EVERYTHING-en",
             }
-        else:
-            assert not priorities
+            expected.update(account)
+        if "voice" in active:
+            expected.update(voice_nodes)
+        if "watchdog" in active:
+            expected.add(watchdog)
+        if "layout" in active:
+            expected.update(layout)
+        assert sorted(priorities) == sorted(expected)
 
 
 def test_priority_cases_run_first_and_report_failures_without_stopping_the_shard(tmp_path: Path) -> None:
@@ -1615,6 +1650,7 @@ def test_early_contracts_run_before_the_shard_plans() -> None:
     assert recipe.replace("\\\n", " ").split() == [
         "$(PY)", "-m", "pytest", "-q", "-p", "no:cacheprovider",
         "tests/suites/dom/test_capture_native_source_marker.py::test_native_marker_graph",
+        "tests/suites/unit/test_ordered_dispatch_http.py::test_ordered_dispatch_preserves_capture_mode_on_voice_upload",
         "tests/suites/unit/test_account_unlock.py::test_the_right_pin_unlocks_and_marks_the_unlock_time",
         "tests/suites/integration/test_route_policy.py::test_manifest_matches_every_fastapi_operation",
         "tests/suites/integration/test_static.py::test_every_locale_defines_every_string",
@@ -1623,7 +1659,8 @@ def test_early_contracts_run_before_the_shard_plans() -> None:
     if (REPO_ROOT / ".git").exists():
         hook = (REPO_ROOT / ".githooks/pre-push").read_text(encoding="utf-8").splitlines()
         clock = "uv run --locked python tests/suites/dom/test_capture_native_source_marker.py"
-        assert hook.index("make lint") < hook.index(clock) < hook.index("make typecheck-host")
+        dispatch = "uv run --locked python tests/suites/unit/test_ordered_dispatch_http.py"
+        assert hook.index("make lint") < hook.index(clock) < hook.index(dispatch) < hook.index("make typecheck-host")
     assert steps.index(check) < next(i for i, step in enumerate(steps) if step.get("id") == "changes")
     plans = [i for i, step in enumerate(steps) if "ci_shard_tests.py plan-all" in str(step.get("run", ""))]
     assert len(plans) == 2

@@ -212,6 +212,63 @@ _ACCOUNT_WORKSPACE_PATHS = {
     *(node.partition("::")[0] for node in _ACCOUNT_WORKSPACE_CASES),
 }
 
+_CHECK_IN_PATHS = {
+    "src/therapy/dialogue/outreach.py",
+    "src/therapy/dialogue/proactive.py",
+    "src/therapy/server/static/ui/dates.js",
+    "src/therapy/server/static/ui/memory.js",
+    "tests/suites/dom/test_check_ins.py",
+}
+_WATCHDOG_PATHS = {
+    "scripts/watchdog.py",
+    "src/therapy/server/static/ui/reconnect.js",
+    "tests/suites/dom/test_the_app_speaks_only_once_it_gives_up.py",
+}
+_LAYOUT_PATHS = {
+    "src/therapy/server/static/styles.css",
+    "src/therapy/server/static/index.html",
+    "src/therapy/server/static/app.js",
+    "src/therapy/server/static/capture-v62/app.js",
+    "src/therapy/server/static/ui/memory.js",
+    "tests/suites/dom/test_check_ins.py",
+    "tests/suites/dom/test_light_mode.py",
+    "tests/suites/dom/test_ui_polish_layout.py",
+}
+
+
+def _dom_priorities(changed: Sequence[str]) -> list[str]:
+    groups: list[str] = []
+    if any(path.startswith("src/therapy/accounts/") or path in _ACCOUNT_WORKSPACE_PATHS for path in changed):
+        groups.append("account")
+    if _CHECK_IN_PATHS.intersection(changed):
+        groups.append("voice")
+    if _WATCHDOG_PATHS.intersection(changed):
+        groups.append("watchdog")
+    if _LAYOUT_PATHS.intersection(changed):
+        groups.append("layout")
+    return groups
+
+
+def _priority_nodes(nodeids: Sequence[str], groups: Sequence[str]) -> set[str]:
+    priority: set[str] = set()
+    if "account" in groups:
+        priority.update(_ACCOUNT_WORKSPACE_CASES)
+    if "voice" in groups:
+        # Share the exact cases and whole modules from make test-voice-regressions.
+        selectors = (REPO_ROOT / "tests/voice-regressions.txt").read_text(encoding="utf-8").splitlines()
+        priority.update(n for n in nodeids if n in selectors or n.partition("::")[0] in selectors)
+    if "watchdog" in groups:
+        priority.add(
+            "tests/suites/dom/test_the_app_speaks_only_once_it_gives_up.py::"
+            "test_the_server_is_given_one_whole_repair_of_its_own"
+        )
+    if "layout" in groups:
+        priority.update({
+            "tests/suites/dom/test_ui_polish_layout.py::test_the_desktop_menu_fits_without_scrolling",
+            "tests/suites/dom/test_light_mode.py::test_everything_can_be_read_in_light_mode[check-ins]",
+        })
+    return priority
+
 
 def should_run_tests(
     base_sha: str | None,
@@ -974,11 +1031,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.github_output.parent.mkdir(parents=True, exist_ok=True)
             with args.github_output.open("a", encoding="utf-8") as handle:
                 handle.write(f"run_tests={flag}\n")
-                if any(
-                    path.startswith("src/therapy/accounts/") or path in _ACCOUNT_WORKSPACE_PATHS
-                    for path in changed
-                ):
-                    handle.write("account_workspace=true\n")
+                if groups := _dom_priorities(changed):
+                    handle.write(f"dom_priorities={' '.join(groups)}\n")
         return 0
     if args.command == "passing-run":
         run_id = passing_run(sys.stdin.read(), args.artifact)
@@ -1042,9 +1096,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"(timings={len(timings)}, node_split_files={len(split_files)})",
             flush=True,
         )
-        priority: frozenset[str] = (
-            _ACCOUNT_WORKSPACE_CASES if os.environ.get("CI_ACCOUNT_WORKSPACE_FIRST") == "true" else frozenset()
-        )
+        priority = _priority_nodes(nodeids, os.environ.get("CI_DOM_PRIORITIES", "").split())
         for idx, shard_nodes in enumerate(shards, start=1):
             files = _write_manifest(
                 out_dir / f"manifest-{idx}.json",
