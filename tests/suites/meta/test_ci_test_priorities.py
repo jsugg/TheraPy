@@ -128,7 +128,7 @@ def test_workspace_access_and_memory_review_are_cross_feature_checks(
     data = "tests/suites/dom/test_delete_data_and_account.py"
     queue = "tests/suites/dom/test_review_queue.py"
     translation = "tests/suites/dom/test_memory_translations.py"
-    nodes.update([data, queue, translation])
+    nodes.update(f"{module}::test_example" for module in (data, queue, translation))
     result = priorities.recommend(
         nodes,
         [
@@ -165,3 +165,92 @@ def test_cli_rejects_invalid_revisions(
         priorities.main(["--plan", str(plan), "--base-sha", base, "--head-sha", head])
     assert error.value.code == 2
     assert reason in capsys.readouterr().err
+
+
+def test_exact_cases_use_only_collected_shard_priorities(plan: Path) -> None:
+    unlock = "tests/suites/dom/test_device_unlock.py::test_a_computer_needs_no_mouse"
+    layout = "tests/suites/dom/test_light_mode.py::test_everything_can_be_read_in_light_mode"
+    unload = "tests/suites/dom/test_capture_v62_a_hold_the_page_unloads_during_is_kept.py"
+    short = f"{unload}::test_a_hold_the_page_unloads_during_leaves_a_durable_draft[300]"
+    nodes = [unlock, f"{layout}[check-ins]", f"{layout}[other]", short]
+    (plan / "dom/expected-nodeids.json").write_text(json.dumps(nodes))
+    result = priorities.recommend(
+        priorities.inventory(plan),
+        [
+            "src/therapy/server/static/ui/sheet.js",
+            "src/therapy/server/static/capture-v62/recovery-store.js",
+            "unrelated.py",
+        ],
+    )
+    assert result.get("priority_cases") == {
+        unlock: ["menu"],
+        f"{layout}[check-ins]": ["layout"],
+        short: ["durability"],
+    }
+    assert set(result["priority_files"]) == {ROUTE}
+    assert result["priority_count"] == 5
+    assert result["unmapped_changes"] == ["unrelated.py"]
+    assert result["full_suite_required"] is True
+
+
+@pytest.mark.parametrize("script", ["ordered-dispatch", "voice-stream-transport", "capture-runtime"])
+def test_replay_pair_requires_the_exact_transport_path(plan: Path, script: str) -> None:
+    replay = "tests/suites/dom/test_capture_v62_begin_says_whether_the_recording_is_live.py"
+    held = f"{replay}::test_a_turn_replayed_while_still_held_stays_live"
+    released = f"{replay}::test_a_turn_released_before_its_replay_is_replayed_not_live"
+    other = f"{replay}::test_a_turn_opened_after_its_release_is_not_live"
+    (plan / "dom/expected-nodeids.json").write_text(json.dumps([held, released, other]))
+    nodes = priorities.inventory(plan)
+    source = f"src/therapy/server/static/capture-v62/{script}.js"
+    result = priorities.recommend(nodes, [source])
+    assert result.get("priority_cases") == {held: ["voice replay"], released: ["voice replay"]}
+    assert result["unmapped_changes"] == []
+    assert not priorities.recommend(nodes, [f"other/{script}.js"])["priority_cases"]
+
+
+@pytest.mark.parametrize("source", ["data.py", "backup_source.py"])
+def test_export_reader_does_not_invent_missing_cases(plan: Path, source: str) -> None:
+    reader = "tests/suites/unit/test_backup_reader.py"
+    export = f"{reader}::test_reader_export_preserves_every_source_byte_and_job"
+    change = f"src/therapy/{source}"
+    nodes = priorities.inventory(plan)
+    unavailable = priorities.recommend(nodes, [change])
+    assert unavailable.get("priority_cases") == {}
+    assert unavailable["unmapped_changes"] == [change]
+    nodes.update([export, f"{reader}::test_unrelated"])
+    result = priorities.recommend(nodes, [change])
+    assert result["priority_cases"] == {export: ["backup export"]}
+    assert reader not in result["priority_files"]
+    assert result["priority_count"] == 4
+    changed = priorities.recommend(nodes, [reader])
+    assert changed["priority_cases"] == result["priority_cases"]
+    assert changed["priority_count"] == 5
+
+
+@pytest.mark.parametrize("path", ["app.js", "capture-v62/app.js", "ui/memory.js", "review"])
+def test_duplicate_edit_preserves_locales_without_double_counting(plan: Path, path: str) -> None:
+    queue = "tests/suites/dom/test_review_queue.py"
+    edit = f"{queue}::test_duplicate_edit_keeps_the_draft"
+    variants = [f"{edit}[{notice}]" for notice in ("en-already exists", "es-Ya existe", r"pt-J\xe1 existe")]
+    (plan / "dom/expected-nodeids.json").write_text(json.dumps([*variants, edit + "_other"]))
+    change = queue if path == "review" else f"src/therapy/server/static/{path}"
+    result = priorities.recommend(priorities.inventory(plan), [change])
+    assert result.get("priority_cases") == {case: ["duplicate edit"] for case in variants}
+    whole = path in {"review", "ui/memory.js"}
+    assert (queue in result["priority_files"]) == whole
+    assert result["priority_count"] == (6 if whole else 5)
+
+
+@pytest.mark.parametrize("path", [
+    "src/therapy/server/static/capture-v62/capture-core.js",
+    "tests/suites/unit/capture_smart_turn_endpoint.mjs",
+    "tests/suites/unit/test_capture_smart_turn_endpoint.py",
+])
+def test_smart_turn_advice_distinguishes_smoke_from_the_full_sweep(plan: Path, path: str) -> None:
+    endpoint = "tests/suites/unit/test_capture_smart_turn_endpoint.py"
+    smoke = f"{endpoint}::test_smart_turn_fallback_smoke"
+    nodes = priorities.inventory(plan)
+    nodes.update([smoke, f"{endpoint}::test_capture_smart_turn_endpoint"])
+    report = priorities.recommend(nodes, [path])
+    assert report["priority_cases"] == {smoke: ["Smart Turn fallback"]}
+    assert (endpoint in report["priority_files"]) == (path == endpoint)

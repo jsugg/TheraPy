@@ -1,10 +1,11 @@
-"""Suggest which whole test modules to run first, using a previously collected CI plan.
+"""Suggest test modules and exact cases to run first, using a previously collected CI plan.
 
 Run from the project root with:
     uv run --locked python -m tests.scripts.ci_test_priorities --plan PATH --base-sha SHA
 
 Use a ci-plan artifact from the revision being analyzed. Its inventories have no
-revision stamp. The report never replaces a plan or authorizes skipping tests.
+revision stamp. priority_cases identifies focused checks even within recommended
+modules. priority_count counts their union once. The full suite remains required.
 """
 
 from __future__ import annotations
@@ -17,7 +18,12 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TypedDict, cast
 
-from tests.scripts.ci_shard_tests import detect_changed_files, is_docs_only_path
+from tests.scripts.ci_shard_tests import (
+    _dom_priorities,  # pyright: ignore[reportPrivateUsage]
+    _priority_nodes,  # pyright: ignore[reportPrivateUsage]
+    detect_changed_files,
+    is_docs_only_path,
+)
 
 
 class Priority(TypedDict):
@@ -30,13 +36,14 @@ class Report(TypedDict):
     inventory_counts: dict[str, int]
     priority_count: int
     priority_files: dict[str, Priority]
+    priority_cases: dict[str, list[str]]
     unmapped_changes: list[str]
     missing_tests: list[str]
 
 
-def inventory(plan: Path, e2e: Path | None = None) -> Counter[str]:
-    """Count every parameterization once, without running collection."""
-    files: Counter[str] = Counter()
+def inventory(plan: Path, e2e: Path | None = None) -> set[str]:
+    """Preserve every parameterization without running collection."""
+    nodes: set[str] = set()
     sources = [
         (plan / "expected-nodeids.json", {"unit", "integration"}),
         (plan / "dom/expected-nodeids.json", {"dom"}),
@@ -47,21 +54,19 @@ def inventory(plan: Path, e2e: Path | None = None) -> Counter[str]:
         raw: object = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(raw, list):
             raise ValueError(f"{path}: expected a list of node IDs")
-        seen: set[str] = set()
         suites: set[str] = set()
         for node in cast(list[object], raw):
-            if not isinstance(node, str) or node in seen:
+            if not isinstance(node, str) or node in nodes:
                 raise ValueError(f"{path}: invalid or duplicate node ID {node!r}")
             file, _, name = node.partition("::")
             match = re.fullmatch(r"tests/suites/(\w+)/test_[\w.-]+\.py", file)
             if not match or not name.strip() or match[1] not in required:
                 raise ValueError(f"{path}: unexpected node ID {node!r}")
             suites.add(match[1])
-            seen.add(node)
-            files[file] += 1
+            nodes.add(node)
         if required != suites:
             raise ValueError(f"{path}: missing suites {sorted(required - suites)}")
-    return files
+    return nodes
 
 
 # Exact paths only. The shared app bundles and server entry point span many features.
@@ -164,9 +169,72 @@ FEATURES: dict[str, tuple[set[str], set[str]]] = {
 }
 
 
-def recommend(files: Counter[str], changes: Sequence[str]) -> Report:
+_REPLAY = "tests/suites/dom/test_capture_v62_begin_says_whether_the_recording_is_live.py"
+_REVIEW = "tests/suites/dom/test_review_queue.py"
+_READER = "tests/suites/unit/test_backup_reader.py"
+_ENDPOINT = "tests/suites/unit/test_capture_smart_turn_endpoint.py"
+_CASES = {
+    "Smart Turn fallback": (
+        {
+            "src/therapy/server/static/capture-v62/capture-core.js",
+            "tests/suites/unit/capture_smart_turn_endpoint.mjs",
+            _ENDPOINT,
+        },
+        {f"{_ENDPOINT}::test_smart_turn_fallback_smoke"},
+    ),
+    "voice replay": (
+        {
+            f"src/therapy/server/static/capture-v62/{name}.js"
+            for name in ("ordered-dispatch", "capture-runtime", "voice-stream-transport")
+        },
+        {
+            f"{_REPLAY}::test_a_turn_replayed_while_still_held_stays_live",
+            f"{_REPLAY}::test_a_turn_released_before_its_replay_is_replayed_not_live",
+        },
+    ),
+    "backup export": (
+        {"src/therapy/data.py", "src/therapy/backup_source.py", _READER},
+        {f"{_READER}::test_reader_export_preserves_every_source_byte_and_job"},
+    ),
+    "duplicate edit": (
+        {
+            "src/therapy/server/static/ui/memory.js",
+            "src/therapy/server/static/app.js",
+            "src/therapy/server/static/capture-v62/app.js",
+            _REVIEW,
+        },
+        {f"{_REVIEW}::test_duplicate_edit_keeps_the_draft"},
+    ),
+}
+
+
+def _exact_cases(
+    nodes: set[str], changed: set[str], unmapped: set[str]
+) -> dict[str, list[str]]:
+    triggers: defaultdict[str, set[str]] = defaultdict(set)
+    for path in changed:
+        for group in _dom_priorities([path]):
+            triggers[group].add(path)
+
+    cases: defaultdict[str, set[str]] = defaultdict(set)
+    dom = [node for node in nodes if node.startswith("tests/suites/dom/")]
+    for group, paths in triggers.items():
+        for node in nodes.intersection(_priority_nodes(dom, [group])):
+            cases[node].add(group)
+            unmapped.difference_update(paths)
+    for reason, (paths, functions) in _CASES.items():
+        if changed.intersection(paths):
+            for node in nodes:
+                if node.partition("[")[0] in functions:
+                    cases[node].add(reason)
+                    unmapped.difference_update(paths)
+    return {node: sorted(cases[node]) for node in sorted(cases)}
+
+
+def recommend(nodes: set[str], changes: Sequence[str]) -> Report:
     if not changes:
         raise ValueError("empty diff")
+    files = Counter(node.partition("::")[0] for node in nodes)
     changed = {path for path in changes if not is_docs_only_path(path)}
     reasons: defaultdict[str, set[str]] = defaultdict(set)
     for path in changed.intersection(files):
@@ -197,10 +265,14 @@ def recommend(files: Counter[str], changes: Sequence[str]) -> Report:
         path: Priority(count=files[path], reasons=sorted(reasons[path]))
         for path in sorted(reasons.keys() & files.keys())
     }
+    cases = _exact_cases(nodes, changed, unmapped)
     return Report(
         full_suite_required=True,
         inventory_counts=dict(counts),
-        priority_count=sum(entry["count"] for entry in priority.values()),
+        priority_count=sum(
+            node in cases or node.partition("::")[0] in priority for node in nodes
+        ),
+        priority_cases=cases,
         priority_files=priority,
         unmapped_changes=sorted(unmapped),
         missing_tests=sorted(reasons.keys() - files.keys()),
