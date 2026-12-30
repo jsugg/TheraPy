@@ -125,7 +125,7 @@ export class CaptureRuntime {
       if (this.#closed) return false;
       const durable = available ? await this.#store.publications() : null;
       for (const intent of durable ?? []) {
-        if (!intent.attempted && !intent.explicit && !intent.manualOnly) {
+        if (!intent.attempted && !intent.explicit) {
           intent.resumeReleased = await this.#store.canResumeReleased(intent);
         }
       }

@@ -489,3 +489,29 @@ def test_a_released_turn_waiting_behind_an_unacknowledged_turn_survives_reload(s
         "resumed": {"before": ["A"], "after": ["A", "B"], "pcm": [-5, -6, -7, -8],
                     "restored": ["A", "B"], "pending": ["B"], "cards": []},
     }
+
+
+def test_a_released_recording_past_the_replay_window_stays_available_after_another_reload(static_page: Page) -> None:
+    assert run_capture_runtime(
+        static_page,
+        """
+      await store.checkpoint({type:'checkpoint', id:'B', epoch:'mic', owner:'owner', session:'S',
+        rate:16000, revision:1, pressUs:20, releaseUs:300, granted:true,
+        raw:{first:4, end:6, pcm:Int16Array.of(-5,-6)}});
+      await store.stagePublication({id:'B', owner:'owner', session:'S', ordinal:2,
+        createdAt:Date.now()-25*3600000, revision:2, rate:16000, pcm:Int16Array.of(-5,-6,-7,-8)});
+      store.close();
+      const reload = async () => {
+        const next = new RecoveryStore(STORE_OPTIONS);
+        const kept = [];
+        const client = new CaptureRuntime({store:next, legacy:[], route:()=>({owner:'owner',session:'S'}),
+          onEffect:e=>{if (e.type === 'publication-manual') kept.push(e.id);}});
+        await client.ready;
+        client.setPeer({lease:'two', owner:'owner', session:'S', channel});
+        const [saved] = await next.publications();
+        client.close();next.close();
+        return [kept,saved.manualOnly,Array.from(saved.pcm)];
+      };
+      return [await reload(),await reload(),sent];
+    """,
+    ) == [[["B"], True, [-5, -6, -7, -8]], [["B"], True, [-5, -6, -7, -8]], []]

@@ -657,7 +657,7 @@ export class RecoveryStore {
     }
   }
 
-  async canResumeReleased({id, owner, session, revision, digest}) {
+  async canResumeReleased({id, owner, session, revision, digest, manualOnly}) {
     const database = this.#database;
     if (!database || this.#closed) return false;
     return this.#withLocks(database, [id], () => transaction(database, "readonly",
@@ -668,7 +668,7 @@ export class RecoveryStore {
         return revoked === undefined && !this.#revoked.has(id) && stamp?.granted === true
           && Number.isFinite(stamp.releaseUs) && stamp.owner === owner && stamp.session === session
           && current?.owner === owner && current.session === session && current.revision === revision
-          && current.digest === digest && !current.explicit && !current.manualOnly;
+          && current.digest === digest && !current.explicit && current.manualOnly === manualOnly;
       }), false);
   }
 
