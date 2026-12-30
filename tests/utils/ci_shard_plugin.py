@@ -51,6 +51,7 @@ class _ShardRecorder:
         self.shard_index: int | None = None
         self.shard_count: int | None = None
         self.allowed_nodeids: frozenset[str] | None = None
+        self.priority_nodeids: frozenset[str] = frozenset()
         self.selected = 0
         self.coverage_core: dict[str, str | None] = {"configured": None, "tracer": None}
         self.phases: dict[str, dict[str, float]] = {}
@@ -69,6 +70,12 @@ class _ShardRecorder:
         self.shard_index = int(cast(int, data.get("shard_index", 0))) or None
         self.shard_count = int(cast(int, data.get("shard_count", 0))) or None
         self.allowed_nodeids = frozenset(cast(list[str], nodeids))
+        priority = data.get("priority_nodeids", [])
+        if not isinstance(priority, list) or not all(
+            isinstance(n, str) and n in self.allowed_nodeids for n in cast(list[object], priority)
+        ):
+            raise pytest.UsageError(f"--ci-shard-file has invalid priority_nodeids: {self.shard_file}")
+        self.priority_nodeids = frozenset(cast(list[str], priority))
 
     @pytest.hookimpl(trylast=True)
     def pytest_collection_modifyitems(
@@ -87,6 +94,8 @@ class _ShardRecorder:
             deselected = [item for item in items if item.nodeid not in self.allowed_nodeids]
             if deselected:
                 config.hook.pytest_deselected(items=deselected)
+            if self.priority_nodeids:
+                kept.sort(key=lambda item: item.nodeid not in self.priority_nodeids)
             items[:] = kept
         self.selected = len(items)
         if self.collect_out is not None:
@@ -124,6 +133,12 @@ class _ShardRecorder:
                     self.outcomes[nodeid] = (
                         "xfailed" if getattr(report, "wasxfail", None) is not None else "skipped"
                     )
+
+            if nodeid in self.priority_nodeids and self.outcomes.get(nodeid) in {"failed", "error"}:
+                from tests.utils.gate_void import GATE_VOID_ATTR
+
+                if not any(key == GATE_VOID_ATTR for key, _ in report.user_properties):
+                    print(f"\nci-shard: {self.outcomes[nodeid]} {nodeid}", flush=True)
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:

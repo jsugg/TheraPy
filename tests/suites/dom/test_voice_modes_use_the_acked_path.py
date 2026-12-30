@@ -1014,6 +1014,24 @@ def _assert_a_detected_onset_is_seeded_by_the_lookback(
         """() => (window.__rtc.channel()?.sent || []).map(JSON.parse)
             .some(m=>m.type==='audio_turn' && m.phase==='end' && m.seq>1)""", timeout=12_000,
     )
+    # A slow observation read can outlast the ACK deadline and cause a legitimate resend.
+    transfer = _audio_turns(app)
+    turn_id = _assert_one_complete_turn(transfer, owner_action="the hands-free pre-roll")
+    assert transfer[0]["session_id"] == "test-session"
+    assert transfer[0]["phase"] == "begin"
+    assert transfer[-1]["phase"] == "end"
+    assert [message["seq"] for message in transfer] == list(range(len(transfer)))
+    pcm: list[int] = []
+    for message in transfer[1:-1]:
+        assert message["phase"] == "chunk"
+        chunk = message["pcm"]
+        assert isinstance(chunk, str)
+        assert chunk
+        raw = b64decode(chunk, validate=True)
+        assert len(raw) % 2 == 0
+        pcm.extend(int.from_bytes(raw[i:i + 2], "little", signed=True) for i in range(0, len(raw), 2))
+    app.receive({"type": "audio_turn_ack", "turn_id": turn_id, "status": "accepted",
+                 "acceptance": "durable_audio", "session_id": "test-session"})
     observation: dict[str, Any]=app.page.evaluate("() => __captureInputObservation")
     blocks=[row for row in observation["raw"] if row["sourceEpoch"]==schedule["sourceEpoch"]]
     positions: list[int]=[]
@@ -1051,14 +1069,10 @@ def _assert_a_detected_onset_is_seeded_by_the_lookback(
         assert levels[window-1]<0.045<=levels[window]
     else:
         assert onset-speech_first==width
-    pcm: list[int]=[]
-    for message in _audio_turns(app):
-        if message.get("phase")=="chunk" and isinstance(message.get("pcm"),str):
-            raw=b64decode(cast(str, message["pcm"]))
-            pcm.extend(int.from_bytes(raw[i:i+2],"little",signed=True) for i in range(0,len(raw),2))
     expected=expected_wire_pcm(expected_raw[first:end],rate)
     assert len(pcm)==len(expected), (first,end,len(pcm),len(expected))
     assert np.max(np.abs(np.asarray(pcm,dtype=np.int32)-expected)) <= (0 if rate==16000 else 1)
+    assert [m for m in app.sent_on_every_peer() if m.get("type") == "audio_turn"] == transfer
     assert app.page.evaluate("() => __preRollInput.track.enabled")
     print("PREROLL_INDEPENDENT_ONSET",rate,partial_window,onset,first,end,levels[window-1:window+1],flush=True)
 

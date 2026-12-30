@@ -58,11 +58,8 @@ jobs:
       - name: Ruff
         run: uv run --locked ruff check .
 
-      - name: Check route policies and client failure messages
-        run: >-
-          uv run --locked python -m pytest -q -p no:cacheprovider
-          tests/suites/integration/test_route_policy.py::test_manifest_matches_every_fastapi_operation
-          tests/suites/meta/test_client_failure_registry.py
+      - name: Run smoke tests
+        run: make test-smoke
 
       # A pull request tests its merge with main, so merging it onto an unmoved
       # main gives a tree that already passed. Only runs of this repository count:
@@ -165,6 +162,8 @@ jobs:
 
       - name: Plan the browser test shards
         if: steps.changes.outputs.run_tests == 'true'
+        env:
+          CI_DOM_PRIORITIES: ${{ steps.changes.outputs.dom_priorities }}
         run: |
           uv run --locked python tests/scripts/ci_shard_tests.py plan-all \
             --shards 9 \

@@ -28,6 +28,7 @@ pytestmark = pytest.mark.dom
 # changing it stays a one-line change in one place.
 DELAYS = "() => window.Reconnect.DELAYS_MS"
 
+WaitUntil = Callable[[Callable[[], bool], float], None]
 Failure = Callable[[AppHarness], None]
 
 
@@ -64,7 +65,7 @@ def _retry_lands(app: AppHarness, after: int) -> bool:
 def _wait_until_scheduled(app: AppHarness, count: int) -> None:
     """Wait until the client has arranged its `count`-th attempt."""
     app.page.wait_for_function(
-        "(n) => window.Reconnect.attempts >= n",
+        "(n) => Reconnect.recovering && Reconnect.attempts >= n && connectionAttempt === null",
         arg=count,
         timeout=8000,
     )
@@ -259,21 +260,72 @@ def test_an_attempt_that_is_getting_somewhere_is_never_thrown_away(app: AppHarne
     assert not app.banner_visible
 
 
-@pytest.mark.fake_clock
-def test_an_attempt_asked_for_meanwhile_is_not_replaced_when_the_pause_ends(app: AppHarness) -> None:
-    """I type between two tries and the app reaches out for it. The pause it interrupted is
-    over with it. Mutation: let that pause run on -> RED, the peer being built is replaced."""
-    _live(app)
+def _hold_retry(app: AppHarness, wait_until: WaitUntil) -> None:
     app.break_endpoint("/api/offer")
     app.drive("failed")
     app.let_attempts_run(30)
-    app.repair_endpoint("/api/offer")
     _wait_until_scheduled(app, 6)
+    app.hang("/api/offer")
+    app.repair_endpoint("/api/offer")
+    app.fast_forward(app.page.evaluate("() => Reconnect.DELAYS_MS.at(-1) / 1000"))
+    wait_until(
+        lambda: app.page.evaluate("() => connectionAttempt !== null") and len(app.held.get("/api/offer", [])) == 1,
+        4.0,
+    )
+
+
+def _fresh_pause(app: AppHarness, wait_until: WaitUntil) -> int:
+    """Date.now advances with wall time too. Bound the earliest ordinary retry from before the 503."""
+    _hold_retry(app, wait_until)
+    [offer] = app.held.pop("/api/offer")
+    scheduled, earliest = app.page.evaluate(
+        """() => [Reconnect.attempts, Date.now() + Reconnect.DELAYS_MS.at(-1) * (1 - Reconnect.JITTER)]"""
+    )
+    offer.fulfill(status=503, json={})
+    _wait_until_scheduled(app, scheduled + 1)
+    app.hung.remove("/api/offer")
+    return earliest
+
+
+def _tap_open_microphone(app: AppHarness, *, pending: bool) -> str:
+    # A failed attempt releases an idle track. Reopen only the microphone, without asking for a peer.
+    assert app.page.evaluate("() => requestVoiceMicrophone()")
+    app.page.wait_for_function(
+        """() => micTrack?.readyState === 'live' && captureGraph?.source?.track === micTrack
+            && micInputPolicyReady() && !nativeGesture && captureRuntime.hydrated
+            && captureGraph.ledger?.renderNode
+            && (captureGraph.kind === 'worklet' || typeof MediaStreamTrackGenerator !== 'function'
+                || NativeCaptureClock.forPage().status === 'ready')""",
+        timeout=4000,
+    )
+    turn = app.page.evaluate(
+        """pending => {
+            if (!Reconnect.recovering || (connectionAttempt !== null) !== pending) return null;
+            if (micTrack?.readyState !== 'live' || captureGraph?.source?.track !== micTrack) return null;
+            const detail = {mode: 'tap'};
+            document.dispatchEvent(new CustomEvent('therapy:voice-start', {detail}));
+            return detail.admission === true && Turn.state === 'capturing' && nativeGesture;
+        }""",
+        pending,
+    )
+    assert turn, "the live microphone tap was not admitted in the expected retry state"
+    return turn
+
+
+@pytest.mark.fake_clock
+def test_an_attempt_asked_for_meanwhile_is_not_replaced_when_the_pause_ends(
+    app: AppHarness, wait_until: WaitUntil,
+) -> None:
+    """I type between two tries and the app reaches out for it. The pause it interrupted is
+    over with it. Mutation: let that pause run on -> RED, the peer being built is replaced."""
+    _live(app)
+    earliest = _fresh_pause(app, wait_until)
     tried = _attempts(app)
     app.page.evaluate(
         "() => document.dispatchEvent(new CustomEvent('therapy:text-submit', {detail: {text: 'Are you there?'}}))"
     )
     assert _retry_lands(app, tried), "nothing reached out for the message"
+    assert app.page.evaluate("Date.now()") < earliest, "the message waited for the ordinary retry"
     app.await_connection_attempt()
 
     app.let_attempts_run(8)
@@ -283,31 +335,58 @@ def test_an_attempt_asked_for_meanwhile_is_not_replaced_when_the_pause_ends(app:
 
 @pytest.mark.fake_clock
 @pytest.mark.parametrize("sign", ["network", "microphone", "open-microphone"])
-def test_a_sign_that_it_may_work_now_is_acted_on_at_once(app: AppHarness, sign: str) -> None:
+def test_a_sign_that_it_may_work_now_is_acted_on_at_once(
+    app: AppHarness, sign: str, wait_until: WaitUntil,
+) -> None:
     """The network back, or a press on the microphone, open or not yet, does not wait out the pause."""
     _live(app)
     if sign == "open-microphone":
-        app.page.evaluate("() => { void startVoiceInput(); }")
-        app.page.wait_for_function("() => micTrack?.readyState === 'live'")
-    app.break_endpoint("/api/offer")
-    app.drive("failed")
-    app.let_attempts_run(30)
-    app.repair_endpoint("/api/offer")
+        assert app.page.evaluate("() => startVoiceInput()")
+    earliest = _fresh_pause(app, wait_until)
     if sign == "network":
         app.go_offline()
         app.let_attempts_run(30)
         tried = _attempts(app)
         app.go_offline(False)
     else:
-        _wait_until_scheduled(app, 6)
         tried = _attempts(app)
-        app.page.evaluate(
-            "() => { void startVoiceInput(); }" if sign == "microphone"
-            else "() => document.dispatchEvent(new CustomEvent('therapy:voice-start', {detail: {mode: 'tap'}}))"
-        )
+        if sign == "microphone":
+            app.page.evaluate("() => { void startVoiceInput(); }")
+        else:
+            _tap_open_microphone(app, pending=False)
     app.fast_forward(0.001)
 
     assert _retry_lands(app, tried), f"{sign}: nothing was tried until the pause was over"
+    if sign != "network":
+        assert app.page.evaluate("Date.now()") < earliest, f"{sign}: waited for the ordinary retry"
+
+
+@pytest.mark.fake_clock
+def test_a_microphone_tap_keeps_the_offer_already_in_flight(app: AppHarness, wait_until: WaitUntil) -> None:
+    _live(app)
+    assert app.page.evaluate("() => startVoiceInput()")
+    _hold_retry(app, wait_until)
+    tried = _attempts(app)
+    peer = app.page.evaluate_handle("() => __rtc.latest()")
+    turn = _tap_open_microphone(app, pending=True)
+    assert app.page.evaluate("peer => pc === peer && connectionAttempt !== null", peer), "offer replaced at tap"
+    app.answer_held("/api/offer", {**app.api["/api/offer"], "pc_id": "held-peer"})
+    app.await_connection_attempt()
+    app.open_channel()
+    app.drive("connected")
+    app.page.wait_for_function(
+        "id => nativeRows.get(id)?.policyAdmitted && nativeRows.get(id).sounded", arg=turn, timeout=4000,
+    )
+    app.fast_forward(app.page.evaluate("() => Reconnect.DELAYS_MS.at(-1) / 1000"))
+
+    assert _attempts(app) == tried, "the pending peer was replaced"
+    assert app.page.evaluate(
+        """peer => pc === peer && peerConnectionId === 'held-peer' && pc.connectionState === 'connected'
+            && __rtc.channel().readyState === 'open'""", peer,
+    )
+    assert app.transport == "connected"
+    assert not app.banner_visible
+    assert app.page.evaluate("id => nativeGesture === id && Turn.state === 'capturing'", turn), "capture lost"
 
 
 @pytest.mark.fake_clock
