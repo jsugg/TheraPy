@@ -13,6 +13,7 @@
       messageText: "Message text",
       send: "Send",
       talk: "Hold to talk",
+      talkDesktop: "Click or hold to talk",
       handsFree: "Hands-free",
       voiceReplies: "Voice replies",
       presenceReady: "Ready",
@@ -485,6 +486,7 @@
       messageText: "Texto del mensaje",
       send: "Enviar",
       talk: "Mantén presionado para hablar",
+      talkDesktop: "Haz clic o mantén para hablar",
       handsFree: "Manos libres",
       voiceReplies: "Respuestas de voz",
       presenceReady: "Lista",
@@ -918,6 +920,7 @@
       messageText: "Texto da mensagem",
       send: "Enviar",
       talk: "Mantenha pressionado para falar",
+      talkDesktop: "Clique ou segure para falar",
       handsFree: "Mãos livres",
       voiceReplies: "Respostas por voz",
       presenceReady: "Pronta",
@@ -1400,10 +1403,24 @@
     return true;
   }
 
+  function finePointerMatches() {
+    return typeof window.matchMedia === "function" && window.matchMedia("(pointer: fine)").matches;
+  }
+
+  function applyDesktop(root = document) {
+    const finePointer = finePointerMatches();
+    root.querySelectorAll("[data-i18n][data-i18n-desktop]").forEach((element) => {
+      const next = t(finePointer ? element.dataset.i18nDesktop : element.dataset.i18n);
+      if (element.textContent !== next) element.textContent = next;
+    });
+  }
+
   function apply(root = document) {
     document.documentElement.lang = locale;
+    const finePointer = finePointerMatches();
     root.querySelectorAll("[data-i18n]").forEach((element) => {
-      element.textContent = t(element.dataset.i18n);
+      const key = finePointer && element.dataset.i18nDesktop ? element.dataset.i18nDesktop : element.dataset.i18n;
+      element.textContent = t(key);
     });
     root.querySelectorAll("[data-i18n-aria]").forEach((element) => {
       element.setAttribute("aria-label", t(element.dataset.i18nAria));
@@ -1421,4 +1438,5 @@
   } else {
     apply(document);
   }
+  window.matchMedia?.("(pointer: fine)")?.addEventListener?.("change", () => applyDesktop(document));
 })();

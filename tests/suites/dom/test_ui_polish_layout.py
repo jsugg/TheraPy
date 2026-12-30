@@ -554,7 +554,8 @@ def test_the_landing_says_how_to_start_and_the_bar_holds_still(app: AppHarness) 
     page.set_viewport_size({"width": 360, "height": 800})
     hint = page.locator("#talk-hint")
     expect(hint).to_be_visible()
-    expect(hint).to_have_text("Hold to talk")
+    expect(hint).to_have_text("Click or hold to talk")
+    expect(page.locator("#mic")).to_have_attribute("aria-label", "Hold to talk")
     near = page.evaluate(
         """() => { const h = document.getElementById('talk-hint').getBoundingClientRect();
           const mic = document.getElementById('mic').getBoundingClientRect();
@@ -2277,19 +2278,74 @@ def test_a_chosen_filter_is_not_a_second_accent_fill(app: AppHarness) -> None:
 
 
 @pytest.mark.parametrize(
-    ("locale", "talk"),
+    ("locale", "talk_desktop", "talk_touch"),
     [
-        ("en", "Hold to talk"),
-        ("es", "Mantén presionado para hablar"),
-        ("pt", "Mantenha pressionado para falar"),
+        ("en", "Click or hold to talk", "Hold to talk"),
+        ("es", "Haz clic o mantén para hablar", "Mantén presionado para hablar"),
+        ("pt", "Clique ou segure para falar", "Mantenha pressionado para falar"),
     ],
 )
 def test_the_talk_hint_names_no_single_device(
-    app: AppHarness, locale: str, talk: str
+    app: AppHarness, locale: str, talk_desktop: str, talk_touch: str
 ) -> None:
+    app.page.context.add_init_script("""(() => {
+      const original = window.matchMedia.bind(window);
+      let fine = true;
+      const listeners = [];
+      window.__setFinePointer = (value) => {
+        fine = Boolean(value);
+        for (const fn of listeners) fn({ matches: fine });
+      };
+      window.matchMedia = (q) => {
+        if (q !== '(pointer: fine)') return original(q);
+        return {
+          media: q,
+          get matches() { return fine; },
+          addEventListener(type, fn) { if (type === 'change') listeners.push(fn); },
+          removeEventListener() {},
+        };
+      };
+    })();""")
+    app.reopen()
     page = app.page
+    page.set_viewport_size({"width": 320, "height": 568})
     page.evaluate(f"window.I18n.setLocale('{locale}')")
-    expect(page.locator("#talk-hint")).to_have_text(talk)
+    expect(page.locator("#talk-hint")).to_have_text(talk_desktop)
+    expect(page.locator("#mic")).to_have_attribute("aria-label", talk_touch)
+    fit = page.evaluate("""() => {
+      const hint = document.getElementById('talk-hint');
+      const box = hint.getBoundingClientRect();
+      const parent = hint.parentElement.getBoundingClientRect();
+      return {
+        left: box.left,
+        right: box.right,
+        parentLeft: parent.left,
+        parentRight: parent.right,
+        scrollWidth: hint.scrollWidth,
+        clientWidth: hint.clientWidth,
+      };
+    }""")
+    assert fit["left"] >= fit["parentLeft"] - 0.5, (locale, fit)
+    assert fit["right"] <= fit["parentRight"] + 0.5, (locale, fit)
+    assert fit["scrollWidth"] <= fit["clientWidth"] + 1, (locale, fit)
+    alert_mutations = page.evaluate("""() => {
+      const alert = document.getElementById('microphone-notice-text');
+      alert.dataset.i18n = 'outageMicrophoneUnavailable';
+      alert.textContent = window.I18n.t('outageMicrophoneUnavailable');
+      let mutations = 0;
+      const observer = new MutationObserver(() => { mutations += 1; });
+      observer.observe(alert, { childList: true, characterData: true, subtree: true });
+      window.__setFinePointer(false);
+      const pending = observer.takeRecords();
+      observer.disconnect();
+      return mutations + pending.length;
+    }""")
+    assert alert_mutations == 0, f"pointer change rewrote an unrelated alert ({alert_mutations}x)"
+    expect(page.locator("#talk-hint")).to_have_text(talk_touch)
+    expect(page.locator("#mic")).to_have_attribute("aria-label", talk_touch)
+    page.evaluate("window.__setFinePointer(true)")
+    expect(page.locator("#talk-hint")).to_have_text(talk_desktop)
+    expect(page.locator("#mic")).to_have_attribute("aria-label", talk_touch)
     assert page.locator("#focus-hint").count() == 0
     for key in ("focusMode", "exitFocusMode"):
         label = page.evaluate("k => I18n.t(k)", key)
