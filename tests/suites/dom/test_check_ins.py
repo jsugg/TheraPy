@@ -100,6 +100,7 @@ def stub_check_ins(
     jobs: list[dict[str, object]] | None = None,
     reflections: list[dict[str, object]] | None = None,
     messages: list[dict[str, object]] | None = None,
+    suppressed_topics: list[str] | None = None,
     devices: int = 0,
 ) -> None:
     """Answer every endpoint the workspace loads, so the panel reaches render.
@@ -127,6 +128,7 @@ def stub_check_ins(
         path = f"/api/proactivity/in-app/{message['id']}/seen"
         app.api[path] = {"seen": message["id"]}
     app.api["/api/proactivity/digests"] = {"digests": []}
+    app.api["/api/proactivity/topics/suppressed"] = {"topics": suppressed_topics or []}
     jobs_payload: dict[str, object] = {"jobs": jobs or []}
     if reflections is not None:
         jobs_payload["reflections"] = reflections

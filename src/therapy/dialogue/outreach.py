@@ -1745,6 +1745,35 @@ class ProactivityService:
             _record_job("finalized", row["channel"])
         return len(cancelled)
 
+    def unsuppress_topic(self, topic: str) -> bool:
+        """Allow proactive outreach about a previously muted topic again.
+
+        Removes any matching normalized entry from ``outreach_topic_suppressions``
+        and returns whether at least one stored suppression was removed.
+        """
+        normalized = topic.strip()
+        if not normalized:
+            raise ValueError("topic is empty")
+        target = normalized.casefold()
+        with self._connect() as connection:
+            with connection:
+                rows = connection.execute(
+                    "SELECT topic FROM outreach_topic_suppressions"
+                ).fetchall()
+                matched = [
+                    str(row["topic"])
+                    for row in rows
+                    if str(row["topic"]).strip().casefold() == target
+                ]
+                if not matched:
+                    return False
+                placeholders = ",".join("?" for _ in matched)
+                cursor = connection.execute(
+                    f"DELETE FROM outreach_topic_suppressions WHERE topic IN ({placeholders})",
+                    matched,
+                )
+                return cursor.rowcount > 0
+
     def mark_opened(
         self, job_id: str, *, now: datetime | None = None
     ) -> OutreachJob | None:

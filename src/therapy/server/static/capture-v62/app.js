@@ -11295,23 +11295,47 @@ function renderUpcoming(jobs, upcoming = null) {
   mute.type = "button"; mute.className = "upcoming-mute"; mute.disabled = !pending.topic;
   // One press at a time, and a request that fails says so and gives the buttons back.
   const act = (button, send, done) => button.addEventListener("click", async () => {
+    const account = window.TherapyAccountGate?.accountId;
     skip.disabled = mute.disabled = true;
     try {
       await send();
-      done?.();
+      if (account !== window.TherapyAccountGate?.accountId) return;
+      done?.(account);
       await loadProactivity();
     } catch {
+      if (account !== window.TherapyAccountGate?.accountId) return;
       Toast.show({ message: I18n.t("requestFailed"), duration: 6000, noticeKey: "request-failed" });
       skip.disabled = false;
       mute.disabled = !pending.topic;
     }
   });
-  act(skip, () => api(`/api/proactivity/jobs/${encodeURIComponent(pending.id)}/suppress`, { method: "POST" }));
-  // Muting a topic is a standing rule, not one skipped message: it says so, and where to undo it.
+  act(skip, () => api(`/api/proactivity/jobs/${encodeURIComponent(pending.id)}/suppress`, {
+    method: "POST", headers: MemorySurface.accountHeaders(),
+  }));
+  // Muting a topic is a standing rule, not one skipped message: offer immediate Undo and list it in settings.
+  const mutedTopic = pending.topic;
   act(mute, () => api("/api/proactivity/topics/suppress", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ topic: pending.topic }),
-  }), () => Toast.show({ message: I18n.t("topicMuted", { topic: pending.topic }), duration: 6000 }));
+    method: "POST", headers: { ...MemorySurface.accountHeaders(), "Content-Type": "application/json" },
+    body: JSON.stringify({ topic: mutedTopic }),
+  }), (account) => {
+    const headers = MemorySurface.accountHeaders();
+    Toast.show({
+      message: I18n.t("topicMuted", { topic: mutedTopic }),
+      undoLabel: I18n.t("undo"),
+      duration: 6000,
+      onUndo: async () => {
+        if (account !== window.TherapyAccountGate?.accountId) return;
+        await api("/api/proactivity/topics/unsuppress", {
+          method: "POST", headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify({ topic: mutedTopic }),
+        });
+        if (account !== window.TherapyAccountGate?.accountId) return;
+        Toast.show({ message: I18n.t("topicUnmuted", { topic: mutedTopic }), duration: 5000 });
+        await loadProactivity();
+      },
+      onError: Toast.reportFailure,
+    });
+  });
   actions.append(skip, mute);
   root.appendChild(actions);
 }
@@ -11580,23 +11604,69 @@ function reportOpened(jobId) {
   }).catch(() => {});
 }
 
+function renderMutedTopics(topics) {
+  const section = $("muted-topics-section");
+  const root = $("muted-topics");
+  if (!section || !root) return;
+  const list = Array.isArray(topics) ? topics : [];
+  root.replaceChildren();
+  section.hidden = list.length === 0;
+  list.forEach((topic, index) => {
+    const row = document.createElement("div");
+    row.className = "muted-topic-row";
+    row.setAttribute("role", "listitem");
+    const label = textElement("span", topic, "muted-topic-name");
+    label.id = `muted-topic-${index}`;
+    const allow = textElement("button", I18n.t("allowTopicAgain"), "muted-topic-allow");
+    allow.type = "button";
+    allow.dataset.i18n = "allowTopicAgain";
+    allow.setAttribute("aria-describedby", label.id);
+    allow.addEventListener("click", async () => {
+      const account = window.TherapyAccountGate?.accountId;
+      allow.disabled = true;
+      try {
+        await api("/api/proactivity/topics/unsuppress", {
+          method: "POST",
+          headers: { ...MemorySurface.accountHeaders(), "Content-Type": "application/json" },
+          body: JSON.stringify({ topic }),
+        });
+        if (account !== window.TherapyAccountGate?.accountId) return;
+        Toast.show({ message: I18n.t("topicUnmuted", { topic: topic }), duration: 5000 });
+        await loadProactivity();
+      } catch (error) {
+        if (account !== window.TherapyAccountGate?.accountId) return;
+        Toast.reportFailure(error);
+        allow.disabled = false;
+      }
+    });
+    row.append(label, allow);
+    root.appendChild(row);
+  });
+}
+
+let latestProactivityLoad = 0;
+
 async function loadProactivity(current = workspaceReadGuard()) {
-  if (!current()) return false;
+  const load = ++latestProactivityLoad;
+  const fresh = () => load === latestProactivityLoad && current();
+  if (!fresh()) return false;
   const results = await Promise.allSettled([
     loadSection(["proactivity-channels"], "/api/proactivity",
-      settings => renderProactivity(settings.channels || []), current),
-    loadWaiting(pendingCheckInJobId, current, jobId => {
-      if (!current() || pendingCheckInJobId !== jobId) return;
+      settings => renderProactivity(settings.channels || []), fresh),
+    loadSection(["muted-topics"], "/api/proactivity/topics/suppressed",
+      payload => renderMutedTopics(payload.topics || []), fresh),
+    loadWaiting(pendingCheckInJobId, fresh, jobId => {
+      if (!fresh() || pendingCheckInJobId !== jobId) return;
       pendingCheckInJobId = null;
       reportOpened(jobId);
     }),
-    loadSection(["digest-list"], "/api/proactivity/digests", renderDigests, current),
+    loadSection(["digest-list"], "/api/proactivity/digests", renderDigests, fresh),
     loadSection(["upcoming-check-in", "past-check-ins"], "/api/proactivity/jobs", ledger => {
       renderUpcoming(ledger.jobs || [], ledger.upcoming);
       renderPastCheckIns(ledger.jobs || [], { reflections: ledger.reflections, full: false, page: 1 });
       reportVisibleModel();
-    }, current),
-    renderPushState({ isCurrent: current }),
+    }, fresh),
+    renderPushState({ isCurrent: fresh }),
   ]);
   return results.every(result => result.status === "fulfilled" && result.value !== false);
 }
@@ -11799,7 +11869,9 @@ document.addEventListener("therapy:account-changed", () => {
   pastCheckInState = { jobs: [], reflections: [], full: false, page: 1 };
   for (const id of ["model-nodes", "model-edges", "pending-insights", "stored-counts", "model-graph",
                     "model-subtitle", "boundary-list", "past-check-ins", "research-documents",
-                    "proactivity-channels", "upcoming-check-in", "in-app-outreach", "digest-list"]) $(id).replaceChildren();
+                    "proactivity-channels", "muted-topics", "upcoming-check-in", "in-app-outreach", "digest-list"]) $(id).replaceChildren();
+  $("muted-topics-section").hidden = true;
+  $("muted-topics").removeAttribute("data-load-failed");
   delete $("stored-counts").dataset.conversationCount;
   collapseReviewQueue();
   $("review-queue-wrap").hidden = true;
