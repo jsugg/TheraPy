@@ -1480,11 +1480,55 @@ def test_priority_cases_run_first_and_report_failures_without_stopping_the_shard
     )
     assert result.returncode == 1, result.stdout + result.stderr
     assert (tmp_path / "order").read_text().split() == ["2", "4", "0", "1", "3"]
-    assert result.stdout.index(f"ci-shard: failed {nodes[2]}") < result.stdout.index("FAILURES")
+    line = f"ci-shard: failed {nodes[2]} [call] assert 2 != 2"
+    assert result.stdout.count(line) == 1
+    assert result.stdout.index(line) < result.stdout.index("FAILURES")
     data = json.loads(report.read_text())
     assert data["selected"] == data["executed"] == 5
     assert set(data["node_outcomes"]) == set(nodes)
     assert data["node_outcomes"][nodes[2]]["outcome"] == "failed"
+
+
+def test_shard_explains_failed_phases_before_the_next_test(tmp_path: Path) -> None:
+    (tmp_path / "conftest.py").write_text(
+        "def pytest_runtest_logstart(nodeid): print('starting', nodeid, flush=True)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_phases.py").write_text(
+        "import pytest\n"
+        "@pytest.fixture\n"
+        "def resource(request):\n"
+        "    if request.param == 'setup': raise LookupError('missing input')\n"
+        "    yield\n"
+        "    raise RuntimeError('cleanup failed')\n"
+        "@pytest.mark.parametrize('resource', ['setup', 'both'], indirect=True)\n"
+        "def test_case(resource): raise ValueError('wrong note\\n' + 'x' * 800)\n"
+        "def test_skip(): pytest.skip('optional')\n"
+        "def test_expected(): pytest.xfail('expected')\n"
+        "def test_last(): pass\n",
+        encoding="utf-8",
+    )
+    report = tmp_path / "report.json"
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", str(tmp_path / "test_phases.py"), f"--rootdir={tmp_path}",
+         "-p", "tests.utils.ci_shard_plugin", "-p", "no:cacheprovider", "-q", f"--ci-shard-report={report}"],
+        cwd=REPO_ROOT, env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    prefix = "test_phases.py::test_"
+    lines = [line for line in result.stdout.splitlines() if line.startswith("ci-shard: ")]
+    assert len(lines) == 3
+    assert lines[0] == f"ci-shard: error {prefix}case[setup] [setup] LookupError: missing input"
+    assert lines[1].startswith(f"ci-shard: failed {prefix}case[both] [call] ValueError: wrong note")
+    assert len(lines[1]) < 400
+    assert lines[2] == f"ci-shard: error {prefix}case[both] [teardown] RuntimeError: cleanup failed"
+    assert result.stdout.index(lines[0]) < result.stdout.index(f"starting {prefix}case[both]")
+    assert result.stdout.index(lines[2]) < result.stdout.index(f"starting {prefix}skip")
+    data = json.loads(report.read_text())
+    assert data["selected"] == data["executed"] == 5
+    assert data["node_outcomes"][prefix + "case[both]"]["outcome"] == "error"
+    assert data["node_outcomes"][prefix + "last"]["outcome"] == "passed"
 
 
 def test_ci_runs_every_browser_test_one_at_a_time() -> None:
@@ -1625,7 +1669,9 @@ def test_a_void_test_runs_once_more_by_itself(
         capture_output=True, text=True, check=False,
     )
     assert res.returncode == exit_code, res.stdout + res.stderr
-    assert f"ci-shard: failed {nodeids[0]}" not in res.stdout, "the first result was a certified void"
+    diagnostic = f"ci-shard: failed {nodeids[0]}"
+    assert diagnostic not in res.stdout.split("GATE_VOID ", 1)[0], "the first result was a certified void"
+    assert res.stdout.count(diagnostic) == int(second == "red" and reruns == 1)
     ran = (tmp_path / "runs").read_text(encoding="utf-8").split()
     assert ran[20:] == ["0"] * reruns, "only the void test runs again, once"
     if "red" not in first:
