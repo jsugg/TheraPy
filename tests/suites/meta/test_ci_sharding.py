@@ -1313,6 +1313,8 @@ def test_a_model_takes_its_name_only_whole(tmp_path: Path) -> None:
     ("index.html", "account voice layout"),
     ("ui/tokens.css", "layout"),
     ("ui/sheet.js", "layout"),
+    ("ui/signin.js", "registration"),
+    ("signin.html", "registration"),
 ])
 def test_single_client_change_prioritizes_regressions(tmp_path: Path, file: str, expected: str) -> None:
     out = tmp_path / "outputs"
@@ -1324,7 +1326,13 @@ def test_single_client_change_prioritizes_regressions(tmp_path: Path, file: str,
 
 def test_changed_paths_only_prioritize_the_browser_plan(tmp_path: Path) -> None:
     for path, expected in {
-        "src/therapy/accounts/routes.py": "account",
+        "src/therapy/accounts/routes.py": "account registration",
+        "tests/utils/password_policy.py": "registration",
+        "tests/suites/unit/test_password_policy.py": "registration",
+        "tests/suites/unit/password-policy.mjs": "registration",
+        "tests/suites/dom/test_signin_email_password.py": "registration",
+        "tests/suites/dom/test_signin_password_reset.py": "registration",
+        "tests/suites/dom/test_ui_polish_layout.py": "registration layout",
         "src/therapy/server/static/app.js": "account voice layout",
         "src/therapy/server/static/capture-v62/app.js": "account voice layout",
         "src/therapy/server/static/ui/account-gate.js": "account",
@@ -1381,12 +1389,17 @@ def test_dom_priorities_preserve_the_balanced_plan(tmp_path: Path) -> None:
         "tests/suites/dom/test_ui_polish_layout.py::test_the_desktop_menu_fits_without_scrolling",
         "tests/suites/dom/test_light_mode.py::test_everything_can_be_read_in_light_mode[check-ins]",
     }
-    targets.extend(ci_shard_tests.manifest_files([*selectors, watchdog, *sorted(layout)]))
+    registration = {
+        "tests/suites/dom/test_ui_polish_layout.py::test_registration_states_the_password_rule_up_front",
+        "tests/suites/dom/test_signin_email_password.py::test_creating_an_account_checks_the_password_before_sending",
+        "tests/suites/dom/test_signin_password_reset.py::test_a_new_password_is_checked_before_sending",
+    }
+    targets.extend(ci_shard_tests.manifest_files([*selectors, watchdog, *sorted(layout | registration)]))
     nodes = ci_shard_tests.collect_nodeids(targets)
     voice_nodes = {n for n in nodes if n in selectors or n.partition("::")[0] == selectors[-1]}
     assert set(selectors[:2]) < voice_nodes
     shards, _, _ = ci_shard_tests.build_shard_plan(nodes, 3)
-    for active in ("", "account", "voice", "watchdog", "layout", "account voice watchdog layout"):
+    for active in ("", "account", "registration", "voice", "watchdog", "layout", "account registration voice watchdog layout"):
         with patch.dict(os.environ, CI_DOM_PRIORITIES=active), patch.object(
             ci_shard_tests, "collect_nodeids", return_value=nodes,
         ):
@@ -1409,6 +1422,8 @@ def test_dom_priorities_preserve_the_balanced_plan(tmp_path: Path) -> None:
                 "chromium-v61-data-delete-/api/data-DELETE EVERYTHING-en",
             }
             expected.update(account)
+        if "registration" in active:
+            expected.update(registration)
         if "voice" in active:
             expected.update(voice_nodes)
         if "watchdog" in active:
@@ -1678,6 +1693,7 @@ def test_early_contracts_run_before_the_shard_plans() -> None:
         "$(PY)", "-m", "pytest", "-q", "-p", "no:cacheprovider",
         "tests/suites/dom/test_capture_native_source_marker.py::test_native_marker_graph",
         "tests/suites/unit/test_ordered_dispatch_http.py::test_ordered_dispatch_preserves_capture_mode_on_voice_upload",
+        "tests/suites/unit/test_password_policy.py",
         "tests/suites/unit/test_account_unlock.py::test_the_right_pin_unlocks_and_marks_the_unlock_time",
         "tests/suites/integration/test_route_policy.py::test_manifest_matches_every_fastapi_operation",
         "tests/suites/integration/test_static.py::test_every_locale_defines_every_string",
@@ -1687,7 +1703,9 @@ def test_early_contracts_run_before_the_shard_plans() -> None:
         hook = (REPO_ROOT / ".githooks/pre-push").read_text(encoding="utf-8").splitlines()
         clock = "uv run --locked python tests/suites/dom/test_capture_native_source_marker.py"
         dispatch = "uv run --locked python tests/suites/unit/test_ordered_dispatch_http.py"
-        assert hook.index("make lint") < hook.index(clock) < hook.index(dispatch) < hook.index("make typecheck-host")
+        password = "uv run --locked python -m tests.suites.unit.test_password_policy"
+        assert hook.index("make lint") < hook.index(clock) < hook.index(dispatch)
+        assert hook.index(dispatch) < hook.index(password) < hook.index("make typecheck-host")
     assert steps.index(check) < next(i for i, step in enumerate(steps) if step.get("id") == "changes")
     plans = [i for i, step in enumerate(steps) if "ci_shard_tests.py plan-all" in str(step.get("run", ""))]
     assert len(plans) == 2

@@ -212,6 +212,20 @@ _ACCOUNT_WORKSPACE_PATHS = {
     *(node.partition("::")[0] for node in _ACCOUNT_WORKSPACE_CASES),
 }
 
+_REGISTRATION_CASES = {
+    "tests/suites/dom/test_ui_polish_layout.py::test_registration_states_the_password_rule_up_front",
+    "tests/suites/dom/test_signin_email_password.py::test_creating_an_account_checks_the_password_before_sending",
+    "tests/suites/dom/test_signin_password_reset.py::test_a_new_password_is_checked_before_sending",
+}
+_REGISTRATION_PATHS = {
+    "src/therapy/accounts/routes.py",
+    "src/therapy/server/static/ui/signin.js",
+    "src/therapy/server/static/signin.html",
+    "tests/utils/password_policy.py",
+    "tests/suites/unit/test_password_policy.py",
+    "tests/suites/unit/password-policy.mjs",
+    *(node.partition("::")[0] for node in _REGISTRATION_CASES),
+}
 _CHECK_IN_PATHS = {
     "src/therapy/dialogue/outreach.py",
     "src/therapy/dialogue/proactive.py",
@@ -245,6 +259,8 @@ def _dom_priorities(changed: Sequence[str]) -> list[str]:
     groups: list[str] = []
     if any(path.startswith("src/therapy/accounts/") or path in _ACCOUNT_WORKSPACE_PATHS for path in changed):
         groups.append("account")
+    if _REGISTRATION_PATHS.intersection(changed):
+        groups.append("registration")
     if _CHECK_IN_PATHS.intersection(changed):
         groups.append("voice")
     if _WATCHDOG_PATHS.intersection(changed):
@@ -258,6 +274,8 @@ def _priority_nodes(nodeids: Sequence[str], groups: Sequence[str]) -> set[str]:
     priority: set[str] = set()
     if "account" in groups:
         priority.update(_ACCOUNT_WORKSPACE_CASES)
+    if "registration" in groups:
+        priority.update(_REGISTRATION_CASES)
     if "voice" in groups:
         # Share the exact cases and whole modules from make test-voice-regressions.
         selectors = (REPO_ROOT / "tests/voice-regressions.txt").read_text(encoding="utf-8").splitlines()

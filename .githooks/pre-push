@@ -71,4 +71,5 @@ fi
 make lint
 uv run --locked python tests/suites/dom/test_capture_native_source_marker.py
 uv run --locked python tests/suites/unit/test_ordered_dispatch_http.py
+uv run --locked python -m tests.suites.unit.test_password_policy
 make typecheck-host
