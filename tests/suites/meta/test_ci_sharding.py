@@ -1765,15 +1765,31 @@ def test_a_browser_shard_reports_its_whole_manifest_and_keeps_other_timings(tmp_
         aggregate()
 
 
-def test_pre_push_dispatch_runs_only_the_held_reconnect_case() -> None:
-    case = "a manual hold replayed on a replacement peer while still held stays live"
+def test_pre_push_requires_each_named_voice_regression() -> None:
+    cases = (
+        "a manual hold replayed on a replacement peer while still held stays live",
+        "a cold native hold recovers a leading 200 ms sourceGap that arrived before native-first-pcm",
+        "repeated synchronous send exceptions on turn_begin exhaust reconnect backoff instead of storming",
+    )
     runner = REPO_ROOT / "tests/suites/unit/test_ordered_dispatch_http.py"
     with patch.object(subprocess, "run") as run:
         run.return_value.returncode = 0
-        run.return_value.stdout = f"ok 1 - {case}\n"
+        passed = [f"ok {i} - {case}\n" for i, case in enumerate(cases, 1)]
+        run.return_value.stdout = "".join(passed)
         runpy.run_path(str(runner), run_name="__main__")
-    run.assert_called_once()
-    assert f"--test-name-pattern=^{case}$" in run.call_args.args[0]
+        run.assert_called_once()
+        command = run.call_args.args[0]
+        assert f"--test-name-pattern=^({'|'.join(cases)})$" in command
+        assert {Path(arg).name for arg in command if arg.endswith(".mjs")} == {
+            "ordered-dispatch.test.mjs", "capture_native_cold_opening.mjs", "voice-stream-transport.test.mjs",
+        }
+        for line in passed:
+            run.return_value.stdout = "".join(passed).replace(line, line.rstrip() + " # SKIP\n")
+            with pytest.raises(AssertionError):
+                runpy.run_path(str(runner), run_name="__main__")
+        run.return_value.stdout = passed[0]
+        runpy.run_path(str(runner))["test_ordered_dispatch_preserves_capture_mode_on_voice_upload"]()
+        assert not any(arg.startswith("--test-name-pattern") for arg in run.call_args.args[0])
 
 
 def test_smart_turn_smoke_requires_one_named_case_and_keeps_the_full_sweep() -> None:
@@ -1803,6 +1819,7 @@ def test_early_contracts_run_before_the_shard_plans() -> None:
     assert recipe.replace("\\\n", " ").split() == [
         "$(PY)", "-m", "pytest", "-q", "-p", "no:cacheprovider",
         "tests/suites/dom/test_capture_native_source_marker.py::test_native_marker_graph",
+        "tests/suites/unit/test_capture_navigation_anchor.py::test_native_reader_copy_to_anchor_matches_only_read_source",
         "tests/suites/dom/test_capture_clock_checkpoint_refresh.py::"
         "test_clock_proof_refreshes_unsafe_first_checkpoint_and_guards_edges",
         "tests/suites/unit/test_ordered_dispatch_http.py::test_ordered_dispatch_preserves_capture_mode_on_voice_upload",
