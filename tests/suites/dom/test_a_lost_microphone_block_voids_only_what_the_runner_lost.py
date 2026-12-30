@@ -9,12 +9,14 @@ import pytest
 
 from tests.suites.dom.harness import AppHarness
 from tests.suites.dom.ramp_microphone import (
+    MissingLiveAudio,
     go_live,
     hold,
     open_ramp_microphone,
     release,
     void_a_lost_block,
     wait_for_phase,
+    wire_turn_order,
     wire_turns,
 )
 from tests.utils.gate_void import declaration_of
@@ -94,12 +96,12 @@ def _a_hold_that_is_kept(
 def test_a_block_the_microphone_lost_voids_the_test(app: AppHarness, drops: bool) -> None:
     _a_hold_that_is_kept(app, microphone=True, page=False, drops=drops)
     with pytest.raises(pytest.fail.Exception, match="VOID_STIMULUS") as raised:
-        void_a_lost_block(app, AssertionError("the turn is not on the wire"))
+        void_a_lost_block(app, MissingLiveAudio("test-session", wire_turn_order(app)[0]))
     declaration = declaration_of(raised.value)
     assert declaration is not None
     hole = cast("dict[str, int]", declaration.evidence["hole"])
     assert (hole["next"] == hole["after"] + 1) is not drops, hole
-    assert declaration.evidence["failure"] == "the turn is not on the wire"
+    assert declaration.evidence["failure"] == "my captured voice message carried no recorded audio"
 
 
 @pytest.mark.parametrize("stalls_before", [False, True])
@@ -108,7 +110,7 @@ def test_a_block_the_page_lost_stays_red(app: AppHarness, stalls_before: bool) -
     _a_hold_that_is_kept(app, microphone=False, page=True, stalls_before=stalls_before)
     # When the runner stalls the microphone here too, the rule refuses the void aloud.
     with suppress(AssertionError):
-        void_a_lost_block(app, AssertionError("the turn is not on the wire"))
+        void_a_lost_block(app, MissingLiveAudio("test-session", wire_turn_order(app)[0]))
 
 
 @pytest.mark.parametrize("harm", ["pcm.splice(8_000, 160)", "pcm.fill(0, 8_000, 8_160)", "pcm.splice(0, 4_000)"])
@@ -116,4 +118,30 @@ def test_anything_else_the_page_lost_or_added_stays_red(app: AppHarness, harm: s
     _a_hold_that_is_kept(app, microphone=True, page=False)
     app.page.evaluate(f"() => {{ const [{{pcm}}] = window.__rampMic.kept; {harm}; }}")
     with pytest.raises(AssertionError, match="RED, not VOID_STIMULUS"):
-        void_a_lost_block(app, AssertionError("the turn is not on the wire"))
+        void_a_lost_block(app, MissingLiveAudio("test-session", wire_turn_order(app)[0]))
+
+
+@pytest.mark.parametrize("status", [422, 202])
+def test_only_an_accepted_upload_can_replace_the_released_recording(app: AppHarness, status: int) -> None:
+    _a_hold_that_is_kept(app, microphone=True, page=False)
+    (turn,) = wire_turn_order(app)
+    failure = MissingLiveAudio("test-session", turn)
+    app.page.evaluate("""() => {
+        const items = captureRecoveryStore.items();
+        captureRecoveryStore.items = () => items.map(entry => ({...entry, durable: false}));
+    }""")
+    with pytest.raises(AssertionError, match="the same recording was accepted or saved"):
+        void_a_lost_block(app, failure)
+    url = f"/api/sessions/test-session/voice-turns/{turn}"
+    app.page.route(f"**{url}", lambda route: route.fulfill(status=status))
+    app.page.evaluate("""async url => {
+        const [{pcm}] = __rampMic.kept;
+        captureRecoveryStore.items = () => [];
+        await fetch(url, {method: 'POST', body: new Int16Array(pcm)});
+    }""", url)
+    if status == 202:
+        with pytest.raises(pytest.fail.Exception, match="VOID_STIMULUS"):
+            void_a_lost_block(app, failure)
+    else:
+        with pytest.raises(AssertionError, match="RED, not VOID_STIMULUS"):
+            void_a_lost_block(app, failure)

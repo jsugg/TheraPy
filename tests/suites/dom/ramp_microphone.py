@@ -19,11 +19,12 @@ import math
 from base64 import b64decode
 from itertools import pairwise
 from typing import Any, Final, cast
+from urllib.parse import quote
 
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Route
 
-from tests.suites.dom.harness import PIN_WORKLET_CAPTURE, AppHarness
+from tests.suites.dom.harness import ORIGIN, PIN_WORKLET_CAPTURE, AppHarness
 from tests.utils.gate_void import declare_void
 
 WAIT_MS: Final = 8_000
@@ -93,7 +94,7 @@ RAMP_MICROPHONE: Final = """(() => {
     if (typeof captureRecoveryStore === "undefined" || !captureRecoveryStore?.retain) return;
     const retain = captureRecoveryStore.retain.bind(captureRecoveryStore);
     captureRecoveryStore.retain = (effect) => {
-      mic.kept.push({id: effect.id, disposition: effect.disposition ?? null, reason: effect.reason ?? null,
+      mic.kept.push({id: effect.id, session: effect.session, disposition: effect.disposition ?? null, reason: effect.reason ?? null,
         pcm: Array.from(effect.pcm ?? effect.raw?.pcm ?? [])});
       return retain(effect);
     };
@@ -609,9 +610,9 @@ _LOSS_EVIDENCE: Final = """() => window.__rampMic?.heard ? {
   kept: __rampMic.kept,
   speechBand: __rampMic.speechBand,
   gestures: __captureLedger.workers.flatMap(({commands}) => commands),
-  held: captureRecoveryStore.items().map(({record}) => record.id),
-  posted: performance.getEntriesByType("resource").flatMap(({name}) =>
-    new RegExp("/voice-turns/([^/?]+)").exec(name)?.[1] ?? []),
+  held: captureRecoveryStore.items().filter(entry => entry.durable).map(({record}) => ({
+    id: record.id, session: record.session, pcm: Array.from(record.effect.pcm ?? record.effect.raw?.pcm ?? []),
+  })),
 } : null"""
 
 
@@ -622,12 +623,28 @@ def _breaks(samples: list[int]) -> set[tuple[int, int]]:
     return {(before, after) for before, after in pairwise(indexes) if after != (before and before + 1)}
 
 
-def void_a_lost_block(app: AppHarness, failure: Exception) -> None:
-    """Void the failed test when the runner, not the page, lost a block of its microphone.
+class MissingLiveAudio(AssertionError):
+    def __init__(self, session: str, turn: str) -> None:
+        super().__init__("my captured voice message carried no recorded audio")
+        self.session = session
+        self.turn = turn
 
-    Returns, and so leaves the failure red, when nothing else heard the microphone or when what
-    did heard no hole inside a turn the page held back.
-    """
+
+def _accepted(app: AppHarness, failure: MissingLiveAudio, pcm: list[int]) -> bool:
+    url = f"{ORIGIN}api/sessions/{quote(failure.session, safe='')}/voice-turns/{quote(failure.turn, safe='')}"
+    body = array.array("h", pcm).tobytes()
+    return any(
+        request.method == "POST" and request.url.partition("?")[0] == url
+        and request.post_data_buffer == body
+        and (response := request.existing_response) is not None and response.ok
+        for request in app.page.requests()
+    )
+
+
+def void_a_lost_block(app: AppHarness, failure: Exception) -> None:
+    """Only a missing live chunk on this turn can be explained by a microphone gap."""
+    if not isinstance(failure, MissingLiveAudio) or not failure.session:
+        return
     try:
         evidence = cast("dict[str, Any] | None", app.page.evaluate(_LOSS_EVIDENCE))
         sent = wire_turns(app)
@@ -645,6 +662,8 @@ def void_a_lost_block(app: AppHarness, failure: Exception) -> None:
         else:
             ramps.append([start, end])
     for turn in evidence["kept"]:
+        if turn["id"] != failure.turn or turn["session"] != failure.session:
+            continue
         pcm = decode_speech_band(turn["pcm"]) if evidence["speechBand"] else turn["pcm"]
         first, last, _ = ramp_span(pcm)
         gestures = {gesture["type"]: gesture for gesture in evidence["gestures"] if gesture["id"] == turn["id"]}
@@ -663,6 +682,12 @@ def void_a_lost_block(app: AppHarness, failure: Exception) -> None:
         if "release" in gestures and starts <= gestures["release"]["rampIndex"] <= ends:
             ends = gestures["release"]["rampIndex"]
         released = "release" in gestures or turn["disposition"] == "unsent-incomplete"
+        try:
+            recovered = {
+                "id": failure.turn, "session": failure.session, "pcm": turn["pcm"],
+            } in evidence["held"] or _accepted(app, failure, turn["pcm"])
+        except PlaywrightError:
+            return
         declare_void(
             "stimulus",
             "the test microphone lost a block",
@@ -670,8 +695,7 @@ def void_a_lost_block(app: AppHarness, failure: Exception) -> None:
             pending={
                 "the turn is live": False,
                 "the turn is held back": turn["id"] not in sent,
-                "a released turn is posted or waits to be": not released
-                or turn["id"] in evidence["held"] + evidence["posted"],
+                "the same recording was accepted or saved": recovered,
                 "the page kept what was heard as it was heard": _breaks(pcm) <= {
                     (before[1], after[0]) for before, after in pairwise(runs)
                 },
