@@ -9765,7 +9765,7 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
     Object.hasOwn(row, "on") ? { ...row, toggle: () => window.ConversationSettings.flip(row.id, api) } : row]));
   const setting = (id, group) => (settings.has(id) ? [{ ...settings.get(id), group }] : []);
   const options = [
-    { id: "crisis", label: I18n.t("crisisResources"), description: I18n.t("crisisResourcesDesc"), group: "" },
+    { id: "memory", label: I18n.t("memories"), description: I18n.t("memoryDesc"), group: "" },
     { id: "reflections", label: I18n.t("reachingOut"), description: I18n.t("reflectionsDesc"), group: "" },
     {
       id: "notifications",
@@ -9780,7 +9780,7 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       }[push] || "notificationsDesc"),
       group: "",
     },
-    { id: "memory", label: I18n.t("memories"), description: I18n.t("memoryDesc"), group: "" },
+    { id: "crisis", label: I18n.t("crisisResources"), description: I18n.t("crisisResourcesDesc"), group: "" },
     {
       id: "language",
       label: I18n.t("replyLanguage"),

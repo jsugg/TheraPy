@@ -146,7 +146,7 @@ def test_the_menu_groups_each_setting_where_someone_would_look_for_it(
     assert [label for label, _ in groups] == labels
     rows = [[row for row in ids if row != "seasonal-portraits"] for _, ids in groups]
     assert rows == [
-        ["crisis", "reflections", "notifications", "memory"],
+        ["memory", "reflections", "notifications", "crisis"],
         ["language", "style", "memory-search"],
         ["interface", "appearance", "reading-comfort", "companion-animal"],
         ["voice-mode", "voice", "voice-speed", "sound", "haptic"],
@@ -412,7 +412,7 @@ def test_the_notifications_row_opens_a_screen_that_is_only_notifications(app: Ap
                 "Neste aparelho, as mensagens esperam você abrir o app."]),
     ],
 )
-def test_reflections_has_its_own_row_and_crisis_help_leads_the_menu(
+def test_reflections_has_its_own_row_and_memories_lead_the_menu(
     app: AppHarness, locale: str, words: list[str]
 ) -> None:
     page = app.page
@@ -428,7 +428,8 @@ def test_reflections_has_its_own_row_and_crisis_help_leads_the_menu(
 
     assert [rows["reflections"].locator(".ot").inner_text(), rows["reflections"].locator(".od").inner_text(),
             rows["notifications"].locator(".ot").inner_text(), rows["notifications"].locator(".od").inner_text()] == words
-    assert page.locator(f"{SHEET} .opt").first.get_attribute("data-id") == "crisis"
+    assert page.locator(f"{SHEET} .opt").first.get_attribute("data-id") == "memory"
+    assert page.locator(f"{SHEET} .opt").nth(3).get_attribute("data-id") == "crisis"
 
     rows["reflections"].click()
     expect(page.locator("#model-workspace .workspace-header h2")).to_have_text(words[0])
