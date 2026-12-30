@@ -10369,7 +10369,7 @@ async function confirmSheet(title, description, label) {
   return choice === "confirm";
 }
 
-function deferClaimMutation(kind, claim, action, body = {}, restore = null) {
+function deferClaimMutation(kind, claim, action, body = {}, restore = null, duplicate = null) {
   if (!MemorySurface.current(kind, claim)) return;
   const plural = kind === "node" ? "nodes" : "edges";
   const suffix = ["confirm", "reject", "review"].includes(action) ? `/${action}` : "";
@@ -10390,6 +10390,7 @@ function deferClaimMutation(kind, claim, action, body = {}, restore = null) {
     },
     onError: (error) => {
       restore?.();
+      if (error.code === "duplicate_claim" && duplicate) return duplicate();
       if (action !== "delete") return Toast.reportFailure(error);
       console.error("[memory forget failed]", error);
       Toast.show({ message: I18n.t("forgetFailed"), duration: 6000, noticeKey: "request-failed:forget" });
@@ -10510,9 +10511,19 @@ function renderClaim(claim, kind, nodeNames) {
       item.setAttribute("aria-expanded", "false");
       statement.textContent = value;
       item.inert = true;
+      const account = window.TherapyAccountGate?.accountId;
+      const locale = I18n.locale();
       deferClaimMutation(kind, claim, "edit", { statement: value }, () => {
         statement.textContent = MemorySurface.statement(claim);
         item.inert = false;
+      }, () => {
+        if (!item.isConnected || !MemorySurface.current(kind, claim) || I18n.locale() !== locale
+            || account !== window.TherapyAccountGate?.accountId || detail.querySelector("textarea")) return;
+        editor.querySelector("p").replaceWith(memoryText("p", "duplicateClaim"));
+        detail.replaceChildren(editor);
+        detail.hidden = false;
+        item.setAttribute("aria-expanded", "true");
+        input.focus();
       });
     }, "confirm");
     controls.append(save, cancel);
@@ -12051,6 +12062,7 @@ $("boundary-form").addEventListener("submit", async (event) => {
   const boundary = { kind: $("boundary-kind").value, value: $("boundary-value").value.trim() };
   if (!boundary.value) return;
   let destructiveTotal = 0;
+  let hasCleanup = false;
   let requestBody = { ...boundary };
   let savedResponse = null;
   try {
@@ -12061,18 +12073,21 @@ $("boundary-form").addEventListener("submit", async (event) => {
       })).preview || { total: 0, sample_statements: [] };
       for (let attempt = 0; attempt < 2; attempt += 1) {
         destructiveTotal = Number(preview.total || 0);
+        const cleanup = preview.cleanup;
+        hasCleanup = cleanup && Object.values(cleanup).some(count => count > 0);
         const docCount = Number(preview.research_documents || 0);
         const unverifiedCount = Number(preview.unverified_research_documents || 0);
         requestBody = {
           ...boundary,
           expected_total: destructiveTotal,
+          ...(cleanup ? { expected_cleanup: cleanup } : {}),
           expected_research_documents: docCount,
           expected_unverified_research_documents: unverifiedCount,
           ...(typeof preview.approval_token === "string" && preview.approval_token
             ? { expected_approval_token: preview.approval_token }
             : {}),
         };
-        if (destructiveTotal > 0 || unverifiedCount > 0) {
+        if (destructiveTotal > 0 || unverifiedCount > 0 || hasCleanup) {
           const sampleItems = (preview.sample_statements || []).slice(0, 3);
           const samplesText = sampleItems.length ? `\n\n${sampleItems.map((s) => `• ${s}`).join("\n")}` : "";
           const derivedCount = Math.max(0, destructiveTotal - docCount);
@@ -12126,6 +12141,12 @@ $("boundary-form").addEventListener("submit", async (event) => {
               { count: derivedCount, value: boundary.value, samples: samplesText },
             );
           }
+          if (hasCleanup) {
+            if (!destructiveTotal) titleText = I18n.t("cleanupTitle", { value: boundary.value });
+            const extra = [I18n.t("cleanupDetails", cleanup)];
+            if (cleanup.schedules) extra.push(I18n.t("cleanupSchedules", cleanup));
+            descText = [descText, ...extra].filter(Boolean).join("\n\n");
+          }
           if (Number(preview.html_documents || 0) > 0) {
             descText = `${descText}\n\n${I18n.t("neverStoreHtmlNote")}`;
           }
@@ -12140,7 +12161,7 @@ $("boundary-form").addEventListener("submit", async (event) => {
           const confirmed = await confirmSheet(
             titleText,
             descText,
-            I18n.t(destructiveTotal > 0 ? "neverStoreConfirmButton" : "neverStoreUnverifiedButton"),
+            I18n.t(destructiveTotal > 0 || hasCleanup ? "neverStoreConfirmButton" : "neverStoreUnverifiedButton"),
           );
           if (!confirmed) return;
         }
@@ -12166,7 +12187,7 @@ $("boundary-form").addEventListener("submit", async (event) => {
     }
     $("boundary-value").value = ""; await loadWorkspace();
     const created = savedResponse?.created !== false;
-    if (!created || (boundary.kind === "never_store" && destructiveTotal > 0)) {
+    if (!created || hasCleanup || (boundary.kind === "never_store" && destructiveTotal > 0)) {
       Toast.show({
         message: boundary.kind === "never_store" && destructiveTotal > 0
           ? I18n.t("neverStoreAdded")

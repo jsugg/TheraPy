@@ -1300,7 +1300,18 @@ def test_chosen_file_recovery_preserves_source_never_store_rules(tmp_path: Path)
     sovereignty = DataSovereignty(root)
     sovereignty.model.add_user_statement("person", "Private salary history")
     sovereignty.model.add_user_statement("person", "Alex is a friend.")
+    from datetime import UTC, datetime
+
+    outreach = sovereignty.proactivity
+    outreach.update_settings("check_in", enabled=True, timezone="UTC", quiet_start="00:00", quiet_end="00:00",
+                             schedule_time="12:00", schedule_day=1, frequency="daily", topic=None)
+    sovereignty.model.upsert_node("goal", "Return to painting", session_id="art")
+    now = datetime.now(UTC)
+    job = outreach.enqueue("check_in", now, idempotency_key="before-mute")
+    outreach.deliver(job, now=now)
+    assert outreach.in_app_messages(job_id=job)[0]["context"] == "Return to painting"
     archive.write_bytes(sovereignty.export_json())
+    outreach.suppress_topic("painting")
 
     # Owner adds never_store: "salary" AFTER exporting the chosen archive.
     sovereignty.model.add_boundary("never_store", "salary")
@@ -1317,5 +1328,7 @@ def test_chosen_file_recovery_preserves_source_never_store_rules(tmp_path: Path)
             ("salary",)
         ]
         assert db.execute("SELECT statement FROM nodes ORDER BY id").fetchall() == [
-            ("Alex is a friend.",)
+            ("Alex is a friend.",), ("Return to painting",)
         ]
+        assert db.execute("SELECT topic FROM outreach_topic_suppressions").fetchall() == [("painting",)]
+        assert db.execute("SELECT message FROM in_app_messages WHERE job_id=?", (job,)).fetchone() == ("",)

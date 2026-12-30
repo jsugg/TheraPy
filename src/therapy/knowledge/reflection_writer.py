@@ -63,6 +63,7 @@ class ReflectionPayload(TypedDict):
     quotes: list[ReflectionQuoteRef]
     related_edge_type: NotRequired[str | None]
     related_claim_id: NotRequired[int | None]
+    related_edge_id: NotRequired[int | None]
     rationale: NotRequired[str | None]
 
 
@@ -649,7 +650,9 @@ def build_deterministic_reflection(
     return payload if not validate_reflection_payload(payload, all_evidence) else None
 
 
-async def verify_reflection_with_llm(payload: ReflectionPayload, rendered: str) -> bool:
+async def verify_reflection_with_llm(
+    payload: ReflectionPayload, rendered: str, *, before_dispatch: Callable[[], None] | None = None,
+) -> bool:
     """Ask a lightweight model check whether companion segments overreach."""
     from therapy.knowledge.distill import (
         _parse_judge_verdict,  # pyright: ignore[reportPrivateUsage]
@@ -665,6 +668,7 @@ async def verify_reflection_with_llm(payload: ReflectionPayload, rendered: str) 
             body,
             max_tokens=128,
             operation=InteractionOperation.JUDGE,
+            before_dispatch=before_dispatch,
         )
     except (ProviderNotAdmitted, SessionLeaseRevokedError):
         raise
@@ -787,9 +791,12 @@ async def write_reflection_with_llm(
     all_evidence = [*evidence, *related_evidence]
     if validate_reflection_payload(payload, all_evidence):
         return None
-    check = verifier or verify_reflection_with_llm
     rendered = render_reflection(payload)
-    if not await check(payload, rendered):
+    if before_dispatch:
+        before_dispatch()
+    valid = (await verifier(payload, rendered) if verifier else
+             await verify_reflection_with_llm(payload, rendered, before_dispatch=before_dispatch))
+    if not valid:
         return None
     return payload
 

@@ -2414,13 +2414,13 @@ class DataOperations:
 
     def _read_source_privacy_state(
         self, source_db: Path
-    ) -> tuple[tuple[str, ...], tuple[dict[str, object], ...], bytes | None]:
+    ) -> tuple[tuple[str, ...], tuple[dict[str, object], ...], bytes | None, tuple[tuple[str, str], ...]]:
         """Read verified source account `never_store` rules and tombstones from a backup image."""
         from therapy.database import owner_key_directory
         from therapy.knowledge.schema import TOMBSTONE_KEY_FILE
 
         if not source_db.is_file():
-            return (), (), None
+            return (), (), None, ()
         with closing(
             sqlite3.connect(f"{source_db.resolve().as_uri()}?mode=ro", uri=True, timeout=30.0)
         ) as reader:
@@ -2454,7 +2454,12 @@ class DataOperations:
                 if "tombstones" in tables
                 else ()
             )
-        return never_store, tombstones, source_key
+            mutes = tuple(
+                (str(row[0]), str(row[1])) for row in reader.execute(
+                    "SELECT topic, created_at FROM outreach_topic_suppressions"
+                )
+            ) if "outreach_topic_suppressions" in tables else ()
+        return never_store, tombstones, source_key, mutes
 
     def _publish_chosen(self, request: RestoreChosenFile, ownership: DataDirOwnership, lease: _RecoveryLease,
                         identity: str) -> publication.RootPair:
@@ -2496,14 +2501,19 @@ class DataOperations:
                 auxiliary = stage / ".source-auxiliary"
                 backed_up = self._backup_database(backup, auxiliary)
                 publication.save_backup(self.root, backup, auxiliary)
-                source_never_store, source_tombstones, source_key = (
+                source_never_store, source_tombstones, source_key, mutes = (
                     self._read_source_privacy_state(backup)
                     if backed_up
-                    else ((), (), None)
+                    else ((), (), None, ())
                 )
                 if backup.exists():
                     backup.unlink()
 
+                if mutes:
+                    with closing(sqlite3.connect(database_path(stage))) as db, db:
+                        db.executemany(
+                            "INSERT OR IGNORE INTO outreach_topic_suppressions(topic,created_at) VALUES (?,?)", mutes,
+                        )
                 try:
                     sovereignty.restore_snapshot(
                         snapshot,

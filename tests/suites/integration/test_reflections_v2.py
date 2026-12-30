@@ -350,9 +350,14 @@ def test_session_deletion_removes_dependent_reflection_and_in_app_message(tmp_pa
     outreach.deliver(job_id)
     assert len(outreach.in_app_messages(consume=False)) == 1
 
-    # Deleting session 's3' (whose quote was used in the reflection) removes reflection & greeting row!
+    # The original card is unavailable, but synchronizing cannot recreate a new proposal.
     model.delete_session_evidence("s3", remove_derived=False)
     assert insights.get(insight_id) is None
+    assert insights.sync_proposals() == 0
+    [retained] = insights.list()
+    assert retained["id"] == insight_id
+    assert retained.get("note_payload") is None
+    assert insights.ensure_reflection_payloads() == 0
     assert outreach.in_app_messages(consume=False) == []
 
 

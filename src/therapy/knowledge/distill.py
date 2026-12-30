@@ -20,6 +20,7 @@ from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Literal, NotRequired, TypedDict, cast
 
 from therapy.dialogue.dispatch import (
@@ -1062,7 +1063,8 @@ async def extract_candidates(
 
 
 async def _judge_candidate_raw(
-    claim_kind: Literal["node", "edge"], claim: Mapping[str, object]
+    claim_kind: Literal["node", "edge"], claim: Mapping[str, object],
+    *, before_dispatch: Callable[[], None] | None = None,
 ) -> str:
     """Invoke the longitudinal judge LLM and return its raw completion text."""
     raw_quotes = claim.get("quotes")
@@ -1139,6 +1141,7 @@ async def _judge_candidate_raw(
         body,
         max_tokens=128,
         operation=InteractionOperation.JUDGE,
+        before_dispatch=before_dispatch,
     )
 
 
@@ -1209,9 +1212,17 @@ async def graduate(
     judge = judger or judge_candidate
     proposed_nodes: list[int] = []
     proposed_edges: list[int] = []
-    for claim_kind, claim, observed_evidence_ids in (
-        model.observation_claims_with_evidence()
-    ):
+    revision, candidates = await asyncio.to_thread(model.judgment_snapshot)
+
+    class Withdrawn(ProviderNotAdmitted):
+        pass
+
+    def admit() -> None:
+        with model._connect() as db:  # pyright: ignore[reportPrivateUsage]
+            if owner_memory_revision(db) != revision:
+                raise Withdrawn("Judgment evidence changed")
+
+    for claim_kind, claim, observed_evidence_ids in candidates:
         claim_id = int(claim["id"])
         if claim_kind == "node" and (
             str(claim.get("type", "")) in NON_REFLECTION_NODE_TYPES
@@ -1220,30 +1231,28 @@ async def graduate(
             continue
         if claim["status"] != "observation" or not model.is_eligible(claim):
             continue
-        if not model.judgment_needed(claim_kind, claim_id):
+        if not await asyncio.to_thread(model.judgment_needed, claim_kind, claim_id):
             continue
         observed_occurrences = int(claim["n_auditable_occurrences"])
         observed_sessions = int(claim["n_auditable_sessions"])
-        if judger is None:
-            verdict = _classify_judge_verdict(await _judge_candidate_raw(claim_kind, claim))
-            if verdict == "no_verdict":
-                continue
-            approved = verdict == "yes"
-        else:
-            approved = await judge(claim_kind, claim)
+        try:
+            await asyncio.to_thread(admit)
+            if judger is None:
+                raw = await _judge_candidate_raw(claim_kind, claim, before_dispatch=admit)
+                verdict = _classify_judge_verdict(raw)
+                if verdict == "no_verdict":
+                    continue
+                approved = verdict == "yes"
+            else:
+                approved = await judge(claim_kind, claim)
+        except Withdrawn:
+            break
         if approved:
-            proposed = (
-                model.propose(
-                    claim_id,
-                    lease=lease,
-                    expected_evidence_ids=observed_evidence_ids,
-                )
-                if claim_kind == "node"
-                else model.propose_edge(
-                    claim_id,
-                    lease=lease,
-                    expected_evidence_ids=observed_evidence_ids,
-                )
+            proposed = await asyncio.to_thread(
+                partial(model.propose if claim_kind == "node" else model.propose_edge, claim_id),
+                lease=lease,
+                expected_evidence_ids=observed_evidence_ids,
+                expected_revision=revision,
             )
             if proposed:
                 (proposed_nodes if claim_kind == "node" else proposed_edges).append(
@@ -1251,7 +1260,8 @@ async def graduate(
                 )
                 _record_candidates("proposed", 1)
         else:
-            deferred = model.defer_proposal(
+            deferred = await asyncio.to_thread(
+                model.defer_proposal,
                 claim_kind,
                 claim_id,
                 lease=lease,
@@ -1259,6 +1269,7 @@ async def graduate(
                 session_count=observed_sessions,
                 evidence_ids=observed_evidence_ids,
                 expected_evidence_ids=observed_evidence_ids,
+                expected_revision=revision,
             )
             if deferred:
                 _record_candidates("deferred", 1)

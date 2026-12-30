@@ -39,6 +39,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m therapy.memory")
     commands = parser.add_subparsers(dest="command", required=True)
 
+    commands.add_parser("recovery-inventory", help="count unresolved observations without processing them")
     export = commands.add_parser("export", help="export all owner data and corpus")
     export.add_argument("--output", type=Path)
 
@@ -368,6 +369,11 @@ def main(argv: list[str] | None = None) -> int:
         args = _parser().parse_args(arguments)
         data_dir = Path(os.environ.get("THERAPY_DATA_DIR", "data"))
         volume = require_data_marker(data_dir)
+        if args.command == "recovery-inventory":
+            from therapy.knowledge.recovery import inventory
+
+            _print_json(inventory(data_dir))
+            return 0
         if args.command == "export":
             output: Path | None = args.output
             if output is not None:

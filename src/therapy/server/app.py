@@ -4535,7 +4535,7 @@ async def translate_memory(body: MemoryTranslation) -> JSONResponse:
 def _client_reflection(
     record: Mapping[str, object],
     *,
-    store: MemoryStore | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> dict[str, object]:
     delivery_session_id: str | None = None
     delivery_turn_id: int | None = None
@@ -4543,26 +4543,25 @@ def _client_reflection(
     delivery_text: str | None = None
     raw_sid = record.get("delivery_session_id")
     raw_tid = record.get("delivery_turn_id")
-    if store is not None and isinstance(raw_sid, str) and raw_sid.strip():
+    if connection is not None and isinstance(raw_sid, str) and raw_sid.strip():
         turn_id_int = raw_tid if isinstance(raw_tid, int) and not isinstance(raw_tid, bool) else None
-        with store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
-            sess_row = conn.execute(
-                "SELECT id, persona FROM sessions WHERE id = ?", (raw_sid,)
-            ).fetchone()
-            if sess_row is not None:
-                delivery_session_id = str(sess_row["id"])
-                persona_val = sess_row["persona"]
-                delivery_persona = str(persona_val) if persona_val else None
-                if turn_id_int is not None:
-                    turn_row = conn.execute(
-                        "SELECT id, text FROM turns WHERE id = ? AND session_id = ?",
-                        (turn_id_int, delivery_session_id),
-                    ).fetchone()
-                    if turn_row is not None:
-                        delivery_turn_id = int(turn_row["id"])
-                        text_val = turn_row["text"]
-                        if isinstance(text_val, str) and text_val.strip():
-                            delivery_text = text_val.strip()
+        sess_row = connection.execute(
+            "SELECT id, persona FROM sessions WHERE id = ?", (raw_sid,)
+        ).fetchone()
+        if sess_row is not None:
+            delivery_session_id = str(sess_row["id"])
+            persona_val = sess_row["persona"]
+            delivery_persona = str(persona_val) if persona_val else None
+            if turn_id_int is not None:
+                turn_row = connection.execute(
+                    "SELECT id, text FROM turns WHERE id = ? AND session_id = ?",
+                    (turn_id_int, delivery_session_id),
+                ).fetchone()
+                if turn_row is not None:
+                    delivery_turn_id = int(turn_row["id"])
+                    text_val = turn_row["text"]
+                    if isinstance(text_val, str) and text_val.strip():
+                        delivery_text = text_val.strip()
     return {
         "id": record["id"],
         "claim_kind": record["claim_kind"],
@@ -4626,23 +4625,25 @@ def edge_detail(edge_id: int) -> dict[str, object]:
     }
 
 
-@app.patch("/api/graph/nodes/{node_id}", dependencies=[Depends(_memory_account)])
-def edit_node(node_id: int, body: GraphNodePatch) -> dict[str, object]:
+@app.patch("/api/graph/nodes/{node_id}", dependencies=[Depends(_memory_account)], response_model=None)
+def edit_node(node_id: int, body: GraphNodePatch) -> dict[str, object] | JSONResponse:
     """Edit a node's statement or its `never_initiate` flag (user sovereignty)."""
-    insights = _insights()
-    insights.sync_proposals()
-    ok = _model().edit_node(
-        node_id,
-        statement=body.statement,
-        never_initiate=body.never_initiate,
-        expected_last_seen=body.expected_last_seen,
-        expected_statement=body.expected_statement,
-    )
+    from therapy.knowledge.user_model import DuplicateClaimError
+
+    try:
+        ok = _model().edit_node(
+            node_id,
+            statement=body.statement,
+            never_initiate=body.never_initiate,
+            expected_last_seen=body.expected_last_seen,
+            expected_statement=body.expected_statement, dismiss_proposals=True,
+        )
+    except DuplicateClaimError:
+        return JSONResponse(status_code=409, content={"code": "duplicate_claim", "detail": "Claim already exists"})
     if not ok:
         if any(body.version):
             raise HTTPException(status_code=409, detail="Claim changed or unavailable")
         raise HTTPException(status_code=404, detail="Node not found")
-    insights.dismiss_claim("node", node_id)
     return {"node": _model().get_node(node_id)}
 
 
@@ -4710,19 +4711,22 @@ def delete_node(node_id: int, body: GraphVersion | None = None) -> dict[str, obj
         return {"deleted": node_id}
 
 
-@app.patch("/api/graph/edges/{edge_id}", dependencies=[Depends(_memory_account)])
-def edit_edge(edge_id: int, body: GraphEdgePatch) -> dict[str, object]:
+@app.patch("/api/graph/edges/{edge_id}", dependencies=[Depends(_memory_account)], response_model=None)
+def edit_edge(edge_id: int, body: GraphEdgePatch) -> dict[str, object] | JSONResponse:
     """Apply an authoritative owner edit to an edge statement."""
-    insights = _insights()
-    insights.sync_proposals()
-    if not _model().edit_edge(
-        edge_id, statement=body.statement, expected_last_seen=body.expected_last_seen,
-        expected_statement=body.expected_statement,
-    ):
+    from therapy.knowledge.user_model import DuplicateClaimError
+
+    try:
+        ok = _model().edit_edge(
+            edge_id, statement=body.statement, expected_last_seen=body.expected_last_seen,
+            expected_statement=body.expected_statement, dismiss_proposals=True,
+        )
+    except DuplicateClaimError:
+        return JSONResponse(status_code=409, content={"code": "duplicate_claim", "detail": "Claim already exists"})
+    if not ok:
         if any(body.version):
             raise HTTPException(status_code=409, detail="Claim changed or unavailable")
         raise HTTPException(status_code=404, detail="Edge not found")
-    insights.dismiss_claim("edge", edge_id)
     return {"edge": _model().get_edge(edge_id)}
 
 
@@ -4834,11 +4838,14 @@ def add_boundary(body: BoundaryRequest) -> dict[str, object]:
             expected_research_document_ids=body.expected_research_document_ids,
             expected_unverified_research_documents=body.expected_unverified_research_documents,
             expected_approval_token=body.expected_approval_token,
+            expected_cleanup=body.expected_cleanup,
             require_original_approval=True,
         )
     except BoundaryEvaluationUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except BoundaryPreviewMismatch as exc:
+        if body.expected_cleanup is None and any(exc.preview["cleanup"].values()):
+            raise HTTPException(status_code=409, detail="Refresh this page to review the additional changes.") from exc
         legacy_no_preview_client = (
             body.expected_total is None
             and body.expected_research_documents is None
@@ -4932,12 +4939,88 @@ def _natural_fallback_opening(topic: str, language: str) -> str:
     return f"Hey. I remembered what came up around {clean} — how has that been feeling lately?"
 
 
+class _Discussion:
+    """Pin a request across provider waits and validate it again inside each writer."""
+
+    def __init__(self, *, job_id: str | None = None, insight_id: str | None = None) -> None:
+        from therapy.database import owner_memory_revision
+        from therapy.dialogue.dispatch import resolve_background_dispatch
+
+        self.service = proactivity_service()
+        self.store = _store()
+        self.job_id = job_id
+        self.insight_id = insight_id
+        self.message: Mapping[str, object] | None = None
+        self.job: Mapping[str, object] | None = None
+        self.session_id: str | None = None
+        self.opening = ""
+        self.account = current_account.get()
+        self.owner = self.account.account_id if self.account else DEFAULT_ACCOUNT_ID
+        self.policy = resolve_background_dispatch(self.owner, None)
+        with self.store._connect() as db:  # pyright: ignore[reportPrivateUsage]
+            self.revision = owner_memory_revision(db)
+
+    def allowed(self, db: sqlite3.Connection) -> bool:
+        from therapy.database import owner_memory_revision
+        from therapy.memory.store import matches_never_store
+
+        if current_account.get() != self.account or owner_memory_revision(db) != self.revision:
+            return False
+        if self.session_id and not db.execute(
+            "SELECT 1 FROM sessions WHERE id=? AND NOT EXISTS (SELECT 1 FROM session_deletions WHERE id=?)",
+            (self.session_id, self.session_id),
+        ).fetchone():
+            return False
+        if self.opening and matches_never_store(db, self.opening):
+            return False
+        if self.insight_id and not self.service.reflection_allowed(db, self.insight_id):
+            return False
+        if self.job_id and self.message:
+            live = self.service.in_app_messages(job_id=self.job_id, transaction=db)
+            return bool(live) and all(
+                live[0].get(key) == self.message.get(key) for key in ("id", "about", "context", "message", "insight_id")
+            )
+        if self.job_id and self.job:
+            job = self.service.job_in_transaction(db, self.job_id, datetime.now(UTC))
+            return bool(job) and all(job.get(k) == self.job.get(k) for k in ("about", "message", "insight_id"))
+        return bool(self.insight_id)
+
+    def check(self) -> None:
+        from therapy.dialogue.dispatch import resolve_background_dispatch
+
+        with self.store._connect() as db, db:  # pyright: ignore[reportPrivateUsage]
+            db.execute("BEGIN")
+            if not self.allowed(db) or resolve_background_dispatch(self.owner, None) != self.policy:
+                raise HTTPException(status_code=404, detail="Discussion unavailable")
+
+    async def open(self, persona: str, language: str, text: str) -> tuple[str, dict[str, object]]:
+        self.opening = text
+        self.check()
+        if self.job_id and self.message and not self.insight_id:
+            claimed = self.store.open_check_in(self.job_id, persona, language, text, allowed=self.allowed)
+        else:
+            claimed = self.store.open_discussion(
+                self.job_id, self.insight_id, persona, language, text, allowed=self.allowed,
+            )
+        if claimed is None:
+            raise HTTPException(status_code=404, detail="Discussion unavailable")
+        session_id, turn_id, previous = claimed
+        self.session_id = session_id
+        if previous:
+            persona, language, self.opening = previous
+        self.check()
+        return await _voice_opening_result(
+            self.store, session_id, turn_id, self.opening, persona, language, self.owner, self,
+        )
+
+
 async def _author_spoken_opening(
     theme: str,
     *,
     persona: str,
     language: str,
     account_id: str,
+    before_dispatch: Callable[[], None],
     session_id: str | None = None,
 ) -> str:
     """Author a warm, spoken-ready companion opening via LLM, with a natural fallback."""
@@ -4964,6 +5047,7 @@ async def _author_spoken_opening(
                 max_tokens=160,
                 operation=InteractionOperation.SUMMARY,
                 session_id=session_id,
+                before_dispatch=before_dispatch,
                 account_id=account_id,
             ),
             timeout=10.0,
@@ -4971,6 +5055,8 @@ async def _author_spoken_opening(
         cleaned = " ".join(answer_body(raw).split()).strip()
         if cleaned and len(cleaned) <= 400 and not is_legacy_mechanical_opening(cleaned):
             return cleaned
+    except HTTPException:
+        raise
     except Exception:
         pass
     return fallback
@@ -4982,6 +5068,7 @@ async def _synthesize_opening_pcm(
     persona: str,
     language: str,
     account_id: str,
+    before_dispatch: Callable[[], None],
     data_dir: Path,
 ) -> tuple[bytes, int] | None:
     """Synthesize spoken opening PCM via the account's resolved TTS provider."""
@@ -5023,11 +5110,16 @@ async def _synthesize_opening_pcm(
             pass
 
     def _run_sync() -> bytes:
+        before_dispatch()
+        if resolve_tts(owner) != route:
+            raise HTTPException(status_code=404, detail="Voice route changed")
         with elevenlabs_usage(_on_usage if has_recorder else None):
             return provider.synthesize(text, voice=voice, language=language, speed=1.0)
 
     try:
         pcm = await asyncio.wait_for(asyncio.to_thread(_run_sync), timeout=15.0)
+    except HTTPException:
+        raise
     except Exception:
         return None
     finally:
@@ -5040,34 +5132,19 @@ async def _synthesize_opening_pcm(
     return pcm, provider.sample_rate
 
 
-async def _create_voice_opening_session(
-    store: MemoryStore,
-    *,
-    persona: str,
-    language: str,
-    opening_text: str,
-    account_id: str,
-) -> tuple[str, dict[str, object]]:
-    """Create a session with a voice opening turn and archived spoken WAV audio."""
-    session_id = store.create_session(persona=persona)
-    turn_id = store.add_turn(session_id, "assistant", "voice", language, opening_text)
-    return await _voice_opening_result(
-        store, session_id, turn_id, opening_text, persona, language, account_id,
-    )
-
-
 async def _voice_opening_result(
     store: MemoryStore, session_id: str, turn_id: int, opening_text: str,
-    persona: str, language: str, account_id: str,
+    persona: str, language: str, account_id: str, discussion: _Discussion,
 ) -> tuple[str, dict[str, object]]:
     if store.turn_audio_path(session_id, turn_id) is None:
         synthesized = await _synthesize_opening_pcm(
             opening_text, persona=persona, language=language,
-            account_id=account_id, data_dir=store.data_dir,
+            account_id=account_id, data_dir=store.data_dir, before_dispatch=discussion.check,
         )
+        discussion.check()
         if synthesized is not None:
             pcm, sample_rate = synthesized
-            store.set_turn_audio(session_id, turn_id, pcm, sample_rate=sample_rate)
+            store.set_turn_audio(session_id, turn_id, pcm, sample_rate=sample_rate, allowed=discussion.allowed)
     has_audio = store.turn_audio_path(session_id, turn_id) is not None
     audio_duration_ms, peaks = store.turn_audio_metadata(session_id, turn_id) if has_audio else (None, None)
     opening_turn: dict[str, object] = {
@@ -5083,6 +5160,7 @@ async def _voice_opening_result(
         opening_turn["audio_duration_ms"] = audio_duration_ms
     if peaks is not None:
         opening_turn["peaks"] = peaks
+    discussion.check()
     return session_id, opening_turn
 
 
@@ -5102,6 +5180,8 @@ async def discuss_insight(
 
     service = _insights()
     service.ensure_reflection_payloads()
+    discussion = _Discussion(insight_id=insight_id)
+    discussion.check()
     rec = service.get(insight_id)
     if rec is None:
         raise HTTPException(status_code=404, detail="Insight not found")
@@ -5123,17 +5203,12 @@ async def discuss_insight(
         rationale = str(payload.get("rationale", "")).strip() if isinstance(payload, dict) else ""
         theme = rationale or str(rec["statement_snapshot"]).strip()
         opening_text = await _author_spoken_opening(
-            theme, persona=persona, language=language, account_id=account_id
+            theme, persona=persona, language=language, account_id=account_id, before_dispatch=discussion.check,
         )
 
-    session_id, opening_turn = await _create_voice_opening_session(
-        store,
-        persona=persona,
-        language=language,
-        opening_text=opening_text,
-        account_id=account_id,
-    )
-    updated = service.record_discussion_started(insight_id, session_id)
+    session_id, opening_turn = await discussion.open(persona, language, opening_text)
+    updated = service.get(insight_id)
+    discussion.check()
     return {
         "session_id": session_id,
         "opening_turn": opening_turn,
@@ -5434,11 +5509,15 @@ def proactivity_jobs() -> dict[str, object]:
     store = _store()
     insights = _insights()
     insights.ensure_reflection_payloads()
-    reflections = [
-        _client_reflection(record, store=store)
-        for record in insights.list()
-        if record.get("state") in _REFLECTION_HISTORY_STATES and record.get("delivered_at")
-    ]
+    with store._connect() as db, db:  # pyright: ignore[reportPrivateUsage]
+        db.execute("BEGIN")
+        reflections: list[dict[str, object]] = []
+        for record in insights.list(transaction=db):
+            if record["state"] not in _REFLECTION_HISTORY_STATES or not record.get("delivered_at"):
+                continue
+            item = _client_reflection(record, connection=db)
+            if service.reflection_allowed(db, record["id"], delivery_text=str(item.get("delivery_text") or "")):
+                reflections.append(item)
     return {
         "jobs": service.jobs(),
         "reflections": reflections,
@@ -5478,10 +5557,15 @@ async def discuss_proactivity_job(
 ) -> dict[str, object]:
     """Open a new voice conversation grounded in a delivered check-in's topic/phrase."""
     service = proactivity_service()
+    discussion = _Discussion(job_id=job_id)
     job = service.get_job(job_id)
     if job is None or (job["channel"] != "check_in" and job["reach"] not in {"opened", "sent", "seen"}):
         raise HTTPException(status_code=404, detail="No sent check-in to discuss")
     message = check_in_message(job_id) if job["channel"] == "check_in" else None
+    discussion.job = job
+    discussion.message = message
+    discussion.insight_id = str(message["insight_id"]) if message and message.get("insight_id") else job.get("insight_id")
+    discussion.check()
     check_in = message is not None and not message.get("insight_id")
     if message is not None:
         from therapy.dialogue.outreach import clean_job_message
@@ -5503,38 +5587,16 @@ async def discuss_proactivity_job(
     if not message or not message.get("discussed_session_id"):
         if topic:
             opening_text = await _author_spoken_opening(
-                topic, persona=persona, language=language, account_id=account_id
+                topic, persona=persona, language=language, account_id=account_id, before_dispatch=discussion.check,
             )
-            if message is not None and not check_in:
-                latest = check_in_message(job_id)
-                if any(latest.get(k) != message.get(k) for k in ("id", "about", "context", "message")):
-                    raise HTTPException(status_code=404, detail="Check-in unavailable")
         else:
             opening_text = {
                 "es": "Hola. ¿Cómo estás hoy?",
                 "pt": "Oi. Como você está hoje?",
             }.get(language, "Hey. How are you doing today?")
-    if check_in and message is not None:
-        def allowed(connection: sqlite3.Connection) -> bool:
-            live = service.in_app_messages(job_id=job_id, transaction=connection)
-            return bool(live) and all(
-                live[0].get(key) == message.get(key) for key in ("id", "about", "context", "message")
-            )
-
-        claimed = store.open_check_in(job_id, persona, language, opening_text, allowed=allowed)
-        if claimed is None:
-            raise HTTPException(status_code=404, detail="Check-in unavailable")
-        session_id, turn_id, previous = claimed
-        if previous is not None:
-            persona, language, opening_text = previous
-        session_id, opening_turn = await _voice_opening_result(
-            store, session_id, turn_id, opening_text, persona, language, account_id,
-        )
-    else:
-        session_id, opening_turn = await _create_voice_opening_session(
-            store, persona=persona, language=language, opening_text=opening_text, account_id=account_id,
-        )
-    service.mark_opened(job_id)
+    session_id, opening_turn = await discussion.open(persona, language, opening_text)
+    service.mark_opened(job_id, allowed=discussion.allowed)
+    discussion.check()
     return {
         "session_id": session_id,
         "opening_turn": opening_turn,

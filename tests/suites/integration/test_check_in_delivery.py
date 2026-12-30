@@ -1236,12 +1236,31 @@ def test_next_scheduled_reports_upcoming_window_for_enabled_channels(
     assert shifted["about"] == "Morning walks"
 
 
+def _personal_payload(service: ProactivityService) -> str:
+    service.model.upsert_node("goal", "Saudade de voltar ao esporte", session_id="sport")
+    service.tick(now=DUE)
+    with sqlite3.connect(service.db_path) as db:
+        [payload] = db.execute("SELECT payload_json FROM proactivity_jobs").fetchone()
+        db.execute("DELETE FROM in_app_messages")
+        db.execute("DELETE FROM proactivity_jobs")
+    return payload
+
+
+def _reflection_source(db: sqlite3.Connection, node: int, statement: str, state: str) -> None:
+    db.execute(
+        "INSERT INTO nodes(id,type,statement,statement_key,status,first_seen,last_seen) "
+        "VALUES (?,'pattern',?,?,?,datetime('now'),datetime('now'))",
+        (node, statement, statement.casefold(), "confirmed" if state == "confirmed" else "proposed"),
+    )
+
+
 def test_discuss_proactivity_job_starts_localized_conversation_including_open_check_ins(
     client: HttpTestClient, data_dir: Path, push: _PushService
 ) -> None:
     """POST /api/proactivity/jobs/{id}/discuss starts a grounded session and marks opened."""
     service = ProactivityService(data_dir, push_sender=push)
     _configure(service, topic=None)
+    personal_payload = _personal_payload(service)
     delivered_ts = "2026-12-27T11:30:05.000000+00:00"
     push_result = json.dumps({"push_subscriptions": 1, "devices": ["d1"], "in_app": 1})
 
@@ -1252,7 +1271,7 @@ def test_discuss_proactivity_job_starts_localized_conversation_including_open_ch
             "VALUES ('job-grounded', 'check_in', ?, 'k-grounded', NULL, ?, 'delivered', 1, ?, ?, ?, ?, NULL)",
             (
                 delivered_ts,
-                json.dumps({"grounding": "Saudade de voltar ao esporte"}),
+                personal_payload,
                 push_result,
                 delivered_ts,
                 delivered_ts,
@@ -1338,6 +1357,7 @@ def test_proactivity_jobs_includes_offered_reflections_and_links_insight_id(
             ensure_ascii=False,
         )
         with sqlite3.connect(service.db_path) as db:
+            _reflection_source(db, node_id, statement, state)
             db.execute(
                 "INSERT INTO pending_insights ("
                 "id, claim_kind, claim_id, proposal_event_id, statement_snapshot, "
@@ -1450,6 +1470,8 @@ def test_proactivity_jobs_enriches_in_conversation_reflection_with_delivery_turn
         ensure_ascii=False,
     )
     with sqlite3.connect(service.db_path) as db:
+        _reflection_source(db, 4, "unstructured rest and guitar", "confirmed")
+        _reflection_source(db, 5, "morning walks", "confirmed")
         db.execute(
             "INSERT INTO pending_insights ("
             "id, claim_kind, claim_id, proposal_event_id, statement_snapshot, "
@@ -1499,6 +1521,7 @@ def test_discuss_endpoints_start_voice_conversation_with_natural_opening_and_aud
     UserModel(data_dir)
     service = ProactivityService(data_dir, push_sender=push)
     _configure(service, topic=None)
+    personal_payload = _personal_payload(service)
     delivered_ts = "2026-12-27T11:30:05.000000+00:00"
     push_result = json.dumps({"push_subscriptions": 1, "devices": ["d1"], "in_app": 1})
 
@@ -1544,13 +1567,14 @@ def test_discuss_endpoints_start_voice_conversation_with_natural_opening_and_aud
         ensure_ascii=False,
     )
     with sqlite3.connect(service.db_path) as db:
+        _reflection_source(db, 4, "unstructured rest and guitar", "shown")
         db.execute(
             "INSERT INTO proactivity_jobs (id, channel, due_at, idempotency_key, topic, "
             "payload_json, state, attempt_count, result_json, created_at, updated_at, delivered_at, opened_at) "
             "VALUES ('job-voice-1', 'check_in', ?, 'k-voice-1', NULL, ?, 'delivered', 1, ?, ?, ?, ?, NULL)",
             (
                 delivered_ts,
-                json.dumps({"grounding": "Saudade de voltar ao esporte"}),
+                personal_payload,
                 push_result,
                 delivered_ts,
                 delivered_ts,
@@ -1577,8 +1601,10 @@ def test_discuss_endpoints_start_voice_conversation_with_natural_opening_and_aud
     fake_pcm = b"\x10\x00\x20\x00" * 3000
 
     async def _fake_synth(
-        text: str, *, persona: str, language: str, account_id: str, data_dir: Path
+        text: str, *, persona: str, language: str, account_id: str, data_dir: Path,
+        before_dispatch: Callable[[], None],
     ) -> tuple[bytes, int]:
+        before_dispatch()
         assert text.strip()
         return fake_pcm, 24000
 
@@ -2041,3 +2067,228 @@ def test_discuss_uses_the_replacement_card(
         ).fetchall()
     assert "Evening walks" in text
     assert "Painting" not in text
+
+
+@pytest.mark.parametrize("decision", ["dismiss", "snooze"])
+def test_paused_pattern_cannot_supply_a_fallback(service: ProactivityService, decision: str) -> None:
+    from therapy.knowledge.insight import InsightService
+
+    _configure(service, topic=None)
+    _seed_waiting_reflection(service)
+    insights = InsightService(service.model)
+    insights.sync_proposals()
+    [item] = insights.list()
+    assert getattr(insights, decision)(item["id"])
+    service.tick(now=DUE)
+    [job] = service.jobs()
+    assert job["message"] is None
+    assert service.in_app_messages()[0]["context"] is None
+
+
+@pytest.mark.parametrize("decision", ["forget", "edit", "mute", "decline"])
+def test_withdrawn_personal_card_is_unavailable(service: ProactivityService, decision: str) -> None:
+    _configure(service, topic=None)
+    statement = "Return to painting"
+    node = service.model.upsert_node("goal", statement, session_id="s", evidence_key="paint")
+    assert node
+    service.tick(now=DUE)
+    [job] = service.jobs()
+    assert job["message"] == statement
+    if decision == "forget":
+        service.model.delete_node(node)
+    elif decision == "edit":
+        service.model.edit_node(node, statement="Read more")
+    elif decision == "mute":
+        service.model.edit_node(node, never_initiate=True)
+    else:
+        assert service.model.review_observation("node", node, "rejected", statement)
+    assert not service.in_app_messages(job_id=job["id"])
+    [hidden] = service.jobs()
+    assert hidden.get("message_id") is None
+    assert hidden["reach"] is None
+    assert statement not in str(hidden)
+    assert service.mark_opened(job["id"]) is None
+    assert service.jobs()[0]["opened_at"] is None
+
+
+def test_blocked_schedule_never_becomes_a_topic_free_send(service: ProactivityService) -> None:
+    _configure(service, topic="Painting")
+    service.model.add_boundary("never_store", "Painting")
+    settings = service.channel_settings("check_in")
+    assert not settings["enabled"]
+    assert settings["topic"] is None
+    service.tick(now=DUE)
+    assert not service.jobs()
+
+
+def test_dismissed_reflection_discussion_does_not_start(client: HttpTestClient, data_dir: Path) -> None:
+    from therapy.knowledge.insight import InsightService
+
+    service = ProactivityService(data_dir)
+    _seed_waiting_reflection(service)
+    insights = InsightService(service.model)
+    insights.sync_proposals()
+    [item] = insights.list()
+    assert insights.dismiss(item["id"])
+    assert client.post(f"/api/insights/{item['id']}/discuss").status_code == 404
+    with sqlite3.connect(service.db_path) as db:
+        assert not db.execute("SELECT 1 FROM sessions").fetchall()
+
+
+def test_title_of_never_raise_source_cannot_be_used(service: ProactivityService) -> None:
+    from therapy.memory.store import MemoryStore
+
+    store = MemoryStore(service.data_dir)
+    sid = store.create_session()
+    for text in ("I am worried", "My weekend is busy", "I feel stretched"):
+        store.add_turn(sid, "user", "voice", "en", text)
+    store.set_auto_title(sid, "Weekend pressure")
+    store.end_session(sid, summary="Work schedule.")
+    node = service.model.upsert_node("pattern", "Working weekends is stressful", session_id=sid)
+    assert node
+    assert service.model.edit_node(node, never_initiate=True)
+    _configure(service, topic=None)
+    service.tick(now=DUE)
+    assert service.jobs()[0]["message"] is None
+
+
+@pytest.mark.parametrize("tagged", [True, False])
+def test_unbound_personal_card_cannot_be_reassociated(service: ProactivityService, tagged: bool) -> None:
+    _configure(service, topic=None)
+    service.model.upsert_node("goal", "The user enjoys weekend work.", session_id="s")
+    service.tick(now=DUE)
+    [job] = service.jobs()
+    with sqlite3.connect(service.db_path) as db:
+        db.execute("UPDATE proactivity_jobs SET payload_json=?",
+                   (json.dumps({"grounding": "Weekend work"} if tagged else {}),))
+        db.execute("UPDATE in_app_messages SET message='Weekend work'")
+    assert service.in_app_messages(job_id=job["id"]) == []
+    assert "Weekend work" not in str(service.jobs())
+
+
+def test_unmute_does_not_restore_an_old_personal_card(service: ProactivityService) -> None:
+    _configure(service, topic=None)
+    service.model.upsert_node("goal", "Return to painting", session_id="s")
+    service.tick(now=DUE)
+    [job] = service.jobs()
+    service.suppress_topic("painting")
+    assert service.unsuppress_topic("painting")
+    assert not service.in_app_messages(job_id=job["id"])
+    service.tick(now=DUE + timedelta(days=1))
+    assert service.jobs()[-1]["message"] == "Return to painting"
+
+
+def test_withdrawal_during_reflection_authoring_cancels_opening(
+    client: HttpTestClient, data_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.knowledge.insight import InsightService
+    from therapy.server import app as app_mod
+
+    service = ProactivityService(data_dir)
+    _seed_waiting_reflection(service)
+    insights = InsightService(service.model)
+    insights.sync_proposals()
+    [item] = insights.list()
+
+    async def withdraw(theme: str, **kwargs: object) -> str:
+        assert insights.dismiss(item["id"])
+        return "Shall we talk?"
+
+    monkeypatch.setattr(app_mod, "_author_spoken_opening", withdraw)
+    assert client.post(f"/api/insights/{item['id']}/discuss").status_code == 404
+    with sqlite3.connect(service.db_path) as db:
+        assert db.execute("SELECT count(*) FROM sessions").fetchone() == (0,)
+
+
+def test_withdrawn_card_is_not_reactivated_by_archive(service: ProactivityService) -> None:
+    from therapy.data import DataSovereignty
+
+    _configure(service, topic=None)
+    service.model.upsert_node("goal", "Return to painting", session_id="s")
+    service.tick(now=DUE)
+    data = DataSovereignty(service.data_dir, model=service.model, proactivity=service)
+    archive = data.export_snapshot()
+    service.suppress_topic("painting")
+    data.restore_snapshot(archive)
+    assert service.unsuppress_topic("painting")
+    assert not service.in_app_messages()
+    assert service.jobs()[0]["message"] is None
+
+
+def test_unbound_wording_is_not_exported(service: ProactivityService) -> None:
+    from therapy.data import DataSovereignty
+
+    _configure(service, topic=None)
+    service.tick(now=DUE)
+    data = DataSovereignty(service.data_dir, model=service.model, proactivity=service)
+    with sqlite3.connect(service.db_path) as db:
+        db.execute("UPDATE proactivity_jobs SET payload_json=?", (json.dumps({"grounding": "Old phrase"}),))
+        db.execute("UPDATE in_app_messages SET message='Old phrase'")
+    assert "Old phrase" not in str(data.export_snapshot())
+    with sqlite3.connect(service.db_path) as db:
+        assert db.execute("SELECT message FROM in_app_messages").fetchone() == ("Old phrase",)
+
+
+def test_cannot_reenable_blocked_topic(service: ProactivityService) -> None:
+    _configure(service, topic="Painting")
+    service.model.add_boundary("never_store", "painting")
+    with pytest.raises(ValueError, match="Never Remember"):
+        _configure(service, topic="Return to painting")
+    assert not service.channel_settings("check_in")["enabled"]
+
+
+def test_secondary_source_withdrawal_retires_the_card_and_discussion(service: ProactivityService) -> None:
+    from therapy.knowledge.insight import InsightService
+
+    model = service.model
+    node = None
+    for i in range(3):
+        node = model.upsert_node("pattern", "Rest helps", session_id=f"s{i}",
+                                 quotes=[{"text": f"Break {i}", "language": "en"}])
+    assert node
+    assert model.propose(node)
+    goal = model.upsert_node("goal", "Improve my painting", session_id="art",
+                             quotes=[{"text": "A creative habit", "language": "en"}])
+    assert goal
+    edge = model.upsert_edge(node, goal, "supports", statement="Rest supports creativity", session_id="art")
+    assert edge
+    insights = InsightService(model)
+    insights.sync_proposals()
+    insights.ensure_reflection_payloads()
+    [item] = insights.list()
+    payload = item.get("note_payload")
+    assert payload
+    assert payload.get("related_claim_id") == goal
+    _configure(service, topic=None)
+    service.tick(now=DUE)
+    [job] = service.jobs()
+    assert job["insight_id"] == item["id"]
+    insights.record_discussion_started(item["id"], "abc")
+    assert insights.discussion_context("abc")
+    service.suppress_topic("painting")
+    assert not service.in_app_messages(job_id=job["id"])
+    assert not insights.discussion_context("abc")
+    assert service.unsuppress_topic("painting")
+    assert not service.in_app_messages(job_id=job["id"])
+
+
+def test_paused_edge_cannot_reach_check_in_through_an_endpoint(service: ProactivityService) -> None:
+    from therapy.knowledge.insight import InsightService
+
+    model = service.model
+    node = model.upsert_node("goal", "Return to painting", session_id="a")
+    other = model.upsert_node("value", "Time alone", session_id="b")
+    assert node
+    assert other
+    edge = None
+    for i in range(3):
+        edge = model.upsert_edge(node, other, "supports", statement="Painting helps me recharge", session_id=f"s{i}")
+    assert edge
+    assert model.propose_edge(edge)
+    insights = InsightService(model)
+    insights.sync_proposals()
+    [item] = insights.list()
+    assert insights.dismiss(item["id"])
+    _configure(service, topic=None)
+    service.tick(now=DUE)
+    assert service.jobs()[0]["message"] is None

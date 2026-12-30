@@ -2016,26 +2016,7 @@ class ContextAssembler:
         # Summaries have no sentence-level provenance. A disputed source cannot
         # override a later edit, rejection or pause via a paraphrased summary.
         with self._connect() as db:
-            rows = db.execute(
-                """WITH blocked(kind, id) AS (
-                       SELECT claim_kind, claim_id FROM pending_insights AS p
-                       WHERE (state='dismissed' OR (state='snoozed' AND snoozed_until > ?))
-                       AND proposal_event_id = (SELECT max(proposal_event_id) FROM pending_insights
-                           WHERE claim_kind=p.claim_kind AND claim_id=p.claim_id)
-                       UNION SELECT 'node', id FROM nodes WHERE user_edited=1
-                           OR status IN ('rejected','superseded','needs_revalidation')
-                       UNION SELECT 'edge', id FROM edges WHERE user_edited=1
-                           OR status IN ('rejected','superseded','needs_revalidation')
-                   )
-                   SELECT DISTINCT b.kind, b.id, e.source_session_id FROM blocked b
-                   LEFT JOIN claim_evidence e ON e.claim_kind=b.kind AND e.claim_id=b.id""",
-                (_utc_now(),),
-            ).fetchall()
-            forgotten = self.model.forgotten_sources(db)
-        return (
-            {(kind, claim) for kind, claim, _ in rows},
-            {sid for _, _, sid in rows if sid is not None} | forgotten,
-        )
+            return self.model.withdrawn_sources(db, _utc_now())
 
     def _uses_anisotropic_embedder(self) -> bool:
         """Return True when the active embedder uses multilingual-e5-small."""

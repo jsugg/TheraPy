@@ -986,6 +986,11 @@ class DataSovereignty:
                         }
                         for row_dict in rows
                     ]
+                from therapy.knowledge import derived
+
+                if tables["proactivity_jobs"]:
+                    self.proactivity.project_check_ins(connection, archive=tables)
+                derived.plan(tables, _archived_never_store_rules(tables["boundaries"]), inactive=True)
                 # Preserve any accepted user text turns whose observation write
                 # was still pending inside this exact snapshot (e.g. concurrent
                 # writer lock during drain or a turn committed between drain and
@@ -1988,11 +1993,14 @@ class DataSovereignty:
             drop_where("node_aliases", lambda r: r.get("node_id") in matched_node_ids)
         if matched_edge_ids:
             drop_where("edges", lambda r: r.get("id") in matched_edge_ids)
+        from therapy.knowledge import derived
+
+        derived.plan(filtered, active_patterns, inactive=True,
+                     removed={("node", i) for i in matched_node_ids} | {("edge", i) for i in matched_edge_ids})
         dropped_insight_ids: set[str] = {
             str(row.get("id"))
             for row in filtered["pending_insights"]
             if matches_any(row.get("statement_snapshot"))
-            or matches_any(row.get("note_payload_json"))
         }
         if matched_node_ids or matched_edge_ids:
             def matched_claim(r: dict[str, object]) -> bool:
@@ -2025,55 +2033,7 @@ class DataSovereignty:
                 lambda r: str(r.get("insight_id")) in dropped_insight_ids,
             )
 
-        # Filter stored outreach tables matching active `never_store` rules or dropped insights.
-        dropped_job_ids: set[str] = {
-            str(row.get("id"))
-            for row in filtered["proactivity_jobs"]
-            if matches_any(row.get("topic")) or matches_any(row.get("payload_json"))
-        }
-
-        def _digest_matches_never_store(row: dict[str, object]) -> bool:
-            if str(row.get("job_id") or "") in dropped_job_ids:
-                return True
-            if matches_any(row.get("content")):
-                return True
-            raw_ids = row.get("insight_ids_json")
-            if isinstance(raw_ids, str) and raw_ids.strip() and dropped_insight_ids:
-                try:
-                    loaded = cast(object, json.loads(raw_ids))
-                    if isinstance(loaded, list) and any(
-                        str(item) in dropped_insight_ids
-                        for item in cast(list[object], loaded)
-                    ):
-                        return True
-                except json.JSONDecodeError:
-                    pass
-            return False
-
-        drop_where("digests", _digest_matches_never_store)
-        surviving_digest_job_ids: set[str] = {
-            str(row.get("job_id") or "")
-            for row in filtered["digests"]
-            if row.get("job_id")
-        }
-        drop_where(
-            "in_app_messages",
-            lambda r: str(r.get("insight_id") or "") in dropped_insight_ids
-            or str(r.get("job_id") or "") in dropped_job_ids
-            or (
-                r.get("channel") == "digest"
-                and str(r.get("job_id") or "") not in surviving_digest_job_ids
-            )
-            or matches_any(r.get("message")),
-        )
-        if dropped_job_ids:
-            drop_where(
-                "proactivity_jobs",
-                lambda r: str(r.get("id") or "") in dropped_job_ids,
-            )
-        for row in filtered["proactivity_settings"]:
-            if matches_any(row.get("topic")):
-                row["topic"] = None
+        drop_where("in_app_messages", lambda r: str(r.get("insight_id") or "") in dropped_insight_ids)
 
         drop_where("observation_inbox", lambda r: matches_any(r.get("text")))
 
@@ -2653,6 +2613,8 @@ class DataSovereignty:
                 )
                 if effective_key is not None:
                     record_tombstone_key_identity(connection, effective_key)
+                self.model.repair_decisions(connection)
+                self.proactivity.project_check_ins(connection, tombstone_key=effective_key)
                 if observation_states:
                     stamp_observation_seal(
                         connection,
