@@ -16361,10 +16361,11 @@ class _HeldTurnVADGate(FrameProcessor):
 
 
 class _ReplayReleasingVADProcessor(VADProcessor):
-    """Release replay VAD holds after each marker has passed VAD serially.
+    """Release replay VAD holds after forwarding each marker in order.
 
-    Also owns the VAD param swap and the `voice.vad_at_release` probe. Its speech
-    verdict no longer gates intake; `_HeldTurnVADGate` brackets held turns.
+    Owns the VAD param swap and the `voice.vad_at_release` probe.
+    `_HeldTurnVADGate` brackets replay audio, so only live audio and synthetic
+    silence need VAD analysis here.
     """
 
     def __init__(
@@ -16386,21 +16387,15 @@ class _ReplayReleasingVADProcessor(VADProcessor):
         self._silero = self._verdict_witness.time_replays() if self._verdict_witness else None
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
-        pending_verdict: tuple[str, int, float] | None = None
-        # Held replay no longer needs VAD to bracket the segment, but keep the
-        # swap/forensics: it proves the old "did Silero fire?" question is now
-        # irrelevant because intake brackets synthetically.
         if isinstance(frame, _ReplayVADParamsUpdateFrame):
             if self._silero is not None:
                 self._silero.elapsed_s = 0.0
-            pending_verdict = (
+            verdict, windows, seconds = (
                 self._verdict_witness.snapshot()
                 if self._verdict_witness is not None
                 else ("unknown", 0, 0.0)
             )
             await super().process_frame(frame, direction)
-            assert pending_verdict is not None
-            verdict, windows, seconds = pending_verdict
             emit_event(
                 "voice.vad_params_applied",
                 component="voice",
@@ -16410,26 +16405,26 @@ class _ReplayReleasingVADProcessor(VADProcessor):
                 audio_seconds=round(seconds, 3),
             )
             return
-        await super().process_frame(frame, direction)
+        if not isinstance(frame, (_HeldTurnAudioFrame, _ReleaseAudioFrame)):
+            await super().process_frame(frame, direction)
+            return
+        await FrameProcessor.process_frame(self, frame, direction)
+        await self.push_frame(frame, direction)
         if isinstance(frame, _ReleaseAudioFrame):
-            if self._verdict_witness is not None:
-                verdict, windows, seconds = self._verdict_witness.snapshot()
-                elapsed = self._silero.elapsed_s if self._silero else None
-                if self._silero is not None:
-                    self._silero.elapsed_s = None
+            if self._silero is not None:
+                self._silero.elapsed_s = None
                 emit_event(
                     "voice.vad_at_release",
                     component="voice",
                     operation="vad",
-                    outcome=verdict,
+                    outcome="skipped",
                     turn_id=frame.client_turn_id,
-                    duration_ms=elapsed * 1000 if elapsed is not None else None,
-                    count=windows,
-                    audio_seconds=round(seconds, 3),
+                    duration_ms=0.0,
+                    count=0,
+                    audio_seconds=0.0,
                 )
             self._on_release()
             _report_held_turn_released(frame)
-            return
 
 
 class _DeterministicTestPassthrough(FrameProcessor):
