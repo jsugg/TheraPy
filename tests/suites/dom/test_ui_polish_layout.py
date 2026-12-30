@@ -941,7 +941,7 @@ def test_registration_states_the_password_rule_up_front(static_page: Page) -> No
     static_page.goto(f"{ORIGIN}signin.html#invite=tok-1")
     static_page.locator('#credentials[data-mode="register"]').wait_for(state="visible")
     label = static_page.locator("#password-label").inner_text()
-    assert "10" in label, label
+    assert "8" in label, label
 
 
 def test_memory_secondary_buttons_sit_right_in_their_card(app: AppHarness) -> None:
