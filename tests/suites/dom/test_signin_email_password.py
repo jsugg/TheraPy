@@ -13,6 +13,7 @@ import pytest
 from playwright.sync_api import Page, Request, Route
 
 from tests.suites.dom.harness import ORIGIN
+from tests.utils.password_policy import SHORTEST_PASSWORD, assert_password_minimum
 
 pytestmark = pytest.mark.dom
 
@@ -127,22 +128,22 @@ def test_creating_an_account_checks_the_password_before_sending(
     _open_invited(static_page)
     static_page.fill("#email", "friend@example.test")
 
-    static_page.fill("#password", "1234567")
-    static_page.fill("#confirm", "1234567")
+    static_page.fill("#password", SHORTEST_PASSWORD[:-1])
+    static_page.fill("#confirm", SHORTEST_PASSWORD[:-1])
     static_page.click("#submit")
     _error(static_page, "password_too_short")
-    assert "8" in static_page.locator('label[for="password"]').inner_text()
-    assert "8" in static_page.locator("#form-error").inner_text()
+    assert_password_minimum(static_page.locator('label[for="password"]').inner_text())
+    assert_password_minimum(static_page.locator("#form-error").inner_text())
 
-    static_page.fill("#password", "12345678")
-    static_page.fill("#confirm", "12345678!")
+    static_page.fill("#password", SHORTEST_PASSWORD)
+    static_page.fill("#confirm", SHORTEST_PASSWORD + "!")
     static_page.click("#submit")
     _error(static_page, "passwords_differ")
 
     assert posted == []
 
-    static_page.fill("#password", "12345678")
-    static_page.fill("#confirm", "12345678")
+    static_page.fill("#password", SHORTEST_PASSWORD)
+    static_page.fill("#confirm", SHORTEST_PASSWORD)
     static_page.click("#submit")
     static_page.wait_for_url(ORIGIN)
     assert len(posted) == 1

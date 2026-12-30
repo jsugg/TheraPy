@@ -15,7 +15,14 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from playwright.sync_api import Route
 
-from tests.suites.dom.harness import AppHarness
+from tests.suites.dom.harness import LANE_CAPTURE_KIND, AppHarness
+from tests.suites.dom.ramp_microphone import (
+    RAMP_IN_THE_CAPTURE_CONTEXT,
+    RATE,
+    ramp_span,
+    wire_turns,
+)
+from tests.suites.dom.scheduled_render_ramp import simulate_default_audio_rate
 from tests.suites.dom.test_voice_turn_terminal_disposition import (
     _capture_turn,  # pyright: ignore[reportPrivateUsage]
 )
@@ -138,6 +145,23 @@ def test_a_server_that_never_finishes_starting_is_told_all_the_same(app: AppHarn
     assert app.banner_visible
 
 
+def _capture_spoken_turn(app: AppHarness) -> str:
+    if LANE_CAPTURE_KIND == "worklet":
+        # Keep the sample-exact stimulus in the worklet's own clock, without device resampling.
+        simulate_default_audio_rate(app, RATE)
+        app.page.add_init_script(RAMP_IN_THE_CAPTURE_CONTEXT)
+        app.reopen()
+    turn_id = _capture_turn(app, session_id="session-durable")
+    # _capture_turn holds for 400 ms after the first sound. Check that much and continuity to the end.
+    first, last, unbroken = ramp_span(wire_turns(app)[turn_id])
+    assert first == 1, (first, last)
+    assert last >= RATE * 400 // 1_000, (first, last)
+    assert unbroken, (first, last)
+    return turn_id
+
+
+@pytest.mark.realtime_audio
+@pytest.mark.usefixtures("speaking_microphone")
 @pytest.mark.parametrize("words_first", [True, False], ids=["words-first", "together"])
 def test_a_reply_that_lands_while_i_have_no_place_is_shown(app: AppHarness, words_first: bool) -> None:
     """No channel brings it, so the page has to ask. The server recognises my message, and only
@@ -145,7 +169,7 @@ def test_a_reply_that_lands_while_i_have_no_place_is_shown(app: AppHarness, word
 
     Mutation: stop asking once the words are here -> RED, a message that is never answered.
     """
-    turn_id = _capture_turn(app, session_id="session-durable")
+    turn_id = _capture_spoken_turn(app)
     app.page.evaluate("""(turn) => {
         window.__reads = 0;
         window.__server = {words: false, reply: false};
@@ -187,6 +211,8 @@ def test_a_reply_that_lands_while_i_have_no_place_is_shown(app: AppHarness, word
     assert app.page.evaluate("() => window.__reads") == asked, "still asking after the answer"
 
 
+@pytest.mark.realtime_audio
+@pytest.mark.usefixtures("speaking_microphone")
 @pytest.mark.parametrize("older", ["voice", "text"])
 @pytest.mark.parametrize("server", ["lists-it", "does-not-list-it-yet", "has-its-words"])
 def test_my_waiting_message_stays_below_the_older_ones_when_i_come_back_to_it(
@@ -199,7 +225,7 @@ def test_my_waiting_message_stays_below_the_older_ones_when_i_come_back_to_it(
     Mutations: leave it where it was drawn before the older ones -> RED; take a stored message
     without a place for a later one -> RED with older typed messages.
     """
-    turn_id = _capture_turn(app, session_id="session-durable")
+    turn_id = _capture_spoken_turn(app)
     app.page.evaluate("""([turn, server, older]) => {
         const row = {session_id: "session-durable", modality: "voice", language: "en"};
         const intake = {session_id: "session-durable", revision: 1};

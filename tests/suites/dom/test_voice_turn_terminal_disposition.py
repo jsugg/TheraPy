@@ -27,6 +27,7 @@ from tests.suites.dom.harness import (
 from tests.suites.dom.ramp_microphone import (
     RAMP_MICROPHONE,
     RATE,
+    MissingLiveAudio,
     assert_whole_ramp,
     open_ramp_microphone,
     play,
@@ -139,9 +140,8 @@ def _capture_turn(app: AppHarness, *, session_id: str | None = None) -> str:
         "my held voice message had no id for the server to settle"
     )
     assert turn_id, "my held voice message had no id for the server to settle"
-    assert any(
-        message.get("phase") == "chunk" and message.get("pcm") for message in messages
-    ), "my captured voice message carried no recorded audio"
+    if not any(message.get("phase") == "chunk" and message.get("pcm") for message in messages):
+        raise MissingLiveAudio(str(app.api["/api/offer"]["session_id"]), turn_id)
     return turn_id
 
 
