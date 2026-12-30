@@ -294,6 +294,9 @@ export class RecoveryStore {
         await this.#withLocks(database, [stamp.id], async () => {
           const {id, owner, session, persona, accountId, releaseUs, createdAt, revision, onset, captureMode} = stamp;
           if (replaced.has(id) || this.#revoked.has(id) || this.#entries.has(id)) return;
+          // A released checkpoint and its staged recording share an id. Discarding the
+          // checkpoint from the draft outbox would revoke the recording waiting to send.
+          if (releaseUs !== null && pinned.has(id)) return;
           if (releaseUs === null && !pinned.has(id) && Date.now() - createdAt > PARTIAL_LIFETIME_MS) {
             obsolete.push(stamp);
             return;
@@ -652,6 +655,21 @@ export class RecoveryStore {
       this.#loseDatabase(database);
       return null;
     }
+  }
+
+  async canResumeReleased({id, owner, session, revision, digest}) {
+    const database = this.#database;
+    if (!database || this.#closed) return false;
+    return this.#withLocks(database, [id], () => transaction(database, "readonly",
+      async (_, revocations, checkpoints, _audio, publications) => {
+        const [stamp, current, revoked] = await Promise.all([
+          resultOf(checkpoints.get(id)), resultOf(publications.get(id)), resultOf(revocations.getKey(id)),
+        ]);
+        return revoked === undefined && !this.#revoked.has(id) && stamp?.granted === true
+          && Number.isFinite(stamp.releaseUs) && stamp.owner === owner && stamp.session === session
+          && current?.owner === owner && current.session === session && current.revision === revision
+          && current.digest === digest && !current.explicit && !current.manualOnly;
+      }), false);
   }
 
   async publicationWave(id) {

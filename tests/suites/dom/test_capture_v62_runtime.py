@@ -442,3 +442,50 @@ def test_an_abandoned_hold_whose_checkpoint_is_all_zero_keeps_nothing(
         outcome: effects.filter(e => e.id === 'Z' && e.type === 'not-recorded').map(e => e.reason)};
     """,
     ) == {"kept": [], "outcome": ["missing_worker_result"]}
+
+
+def test_a_released_turn_waiting_behind_an_unacknowledged_turn_survives_reload(static_page: Page) -> None:
+    assert run_capture_runtime(
+        static_page,
+        """
+      const {VoiceOutbox} = await import('/capture-v62/voice-outbox.js');
+      const first = await store.stagePublication({id:'A', owner:'owner', session:'S', ordinal:1,
+        revision:1, rate:16000, pcm:Int16Array.of(-1,-2)});
+      await store.markPublicationAttempted('A', first.revision, first.digest);
+      await store.checkpoint({type:'checkpoint', id:'B', epoch:'mic', owner:'owner', session:'S',
+        rate:16000, revision:1, pressUs:20, releaseUs:300, granted:true,
+        raw:{first:4, end:6, pcm:Int16Array.of(-5,-6)}});
+      await store.stagePublication({id:'B', owner:'owner', session:'S', ordinal:2,
+        revision:2, rate:16000, pcm:Int16Array.of(-5,-6,-7,-8)});
+      const route = () => ({owner:'owner', session:'S'});
+      const reload = async (settle) => {
+        const next = new RecoveryStore(STORE_OPTIONS);
+        const wire = [], restored = [];
+        const client = new CaptureRuntime({store:next, legacy:[], route, onEffect:e=>{
+          if (e.type === 'publication-restored') restored.push(e.id);
+        }});
+        const outbox = new VoiceOutbox({store:next, route, post:async()=> 'retry'});
+        await client.ready;
+        client.setPeer({lease:'two', ...route(), channel:{readyState:'open', bufferedAmount:0,
+          send:text=>wire.push(JSON.parse(text))}});
+        const ends = () => wire.filter(m=>m.phase==='end').map(m=>m.turn_id);
+        const before = ends();
+        if (settle) client.intake('S','A');
+        const after = ends();
+        const pcm = wire.filter(m=>m.turn_id==='B' && m.phase==='chunk')
+          .flatMap(m=>Array.from(new Int16Array(Uint8Array.from(atob(m.pcm),c=>c.charCodeAt(0)).buffer)));
+        await next.flush();
+        const pending = (await next.publications()).filter(r=>r.id==="B").map(r=>r.id);
+        const cards = next.items().map(item=>item.record.id);
+        outbox.close();client.close();next.close();
+        return {before,after,pcm,restored,pending,cards};
+      };
+      const other = await reload(false);
+      store.close();
+      return {other:other.restored, resumed:await reload(true)};
+    """,
+    ) == {
+        "other": ["A"],
+        "resumed": {"before": ["A"], "after": ["A", "B"], "pcm": [-5, -6, -7, -8],
+                    "restored": ["A", "B"], "pending": ["B"], "cards": []},
+    }

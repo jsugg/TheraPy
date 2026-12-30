@@ -124,6 +124,11 @@ export class CaptureRuntime {
       const [available, prior] = await Promise.all([this.#store.ready, legacy]);
       if (this.#closed) return false;
       const durable = available ? await this.#store.publications() : null;
+      for (const intent of durable ?? []) {
+        if (!intent.attempted && !intent.explicit && !intent.manualOnly) {
+          intent.resumeReleased = await this.#store.canResumeReleased(intent);
+        }
+      }
       const {storageState} = this.#store;
       if (this.#closed) return false;
       if (storageState === "lost") this.#dispatch.fenceAutomatic();
@@ -135,7 +140,7 @@ export class CaptureRuntime {
         ...intent, passed: intent.attempted && Date.now() - intent.firstRenderWallMs >= this.#resolutionBudgetMs,
       })) ?? null;
       if (Array.isArray(prior)) for (const intent of eligible ?? []) {
-        if (!intent.explicit && !intent.manualOnly && intent.attempted) {
+        if (!intent.explicit && !intent.manualOnly && (intent.attempted || intent.resumeReleased)) {
           const {id, owner, session, createdAt, firstRenderWallMs, failed, captureMode} = intent;
           this.#onEffect({type: "publication-restored", id, owner, session, createdAt, firstRenderWallMs, failed,
             captureMode});
