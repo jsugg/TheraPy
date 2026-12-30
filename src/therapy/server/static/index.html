@@ -23,7 +23,7 @@
       try { if (localStorage.getItem("appearance") === "light") apply("light"); } catch { /* Dark. */ }
     })();
   </script>
-  <meta name="therapy-shell-version" content="therapy-shell-v109">
+  <meta name="therapy-shell-version" content="therapy-shell-v112">
   <title>TheraPy</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
@@ -441,6 +441,10 @@
               <p id="push-test-status" class="push-test-status" role="status" aria-live="polite" hidden></p>
             </div>
             <div id="proactivity-channels"></div>
+            <div id="muted-topics-section" class="muted-topics-section" hidden>
+              <h4 id="muted-topics-heading" class="muted-topics-heading" data-i18n="mutedTopicsHeading">Muted topics</h4>
+              <div id="muted-topics" class="muted-topics" role="list" aria-labelledby="muted-topics-heading"></div>
+            </div>
           </section>
         </section>
 

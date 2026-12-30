@@ -355,6 +355,11 @@ def test_an_invited_account_sees_none_of_the_owners_data(
         },
     )
     assert owner_sub.status_code == 200, owner_sub.text
+    owner_mute = accounts.owner.post(
+        "/api/proactivity/topics/suppress",
+        json={"topic": f"{OWNER_MARK} topic"},
+    )
+    assert owner_mute.status_code == 200, owner_mute.text
     member = accounts.member
 
     for path in (
@@ -368,10 +373,20 @@ def test_an_invited_account_sees_none_of_the_owners_data(
         "/api/proactivity/jobs",
         "/api/proactivity/in-app",
         "/api/proactivity/digests",
+        "/api/proactivity/topics/suppressed",
     ):
         response = member.get(path)
         assert response.status_code == 200, (path, response.text)
         assert OWNER_MARK not in response.text, path
+    member_unmute = member.post(
+        "/api/proactivity/topics/unsuppress",
+        json={"topic": f"{OWNER_MARK} topic"},
+    )
+    assert member_unmute.status_code == 200, member_unmute.text
+    assert member_unmute.json()["removed"] is False
+    owner_suppressed = accounts.owner.get("/api/proactivity/topics/suppressed")
+    assert owner_suppressed.status_code == 200, owner_suppressed.text
+    assert f"{OWNER_MARK} topic" in owner_suppressed.json()["topics"]
     assert member.get("/api/sessions").json()["sessions"] == []
 
     session, turn, node, edge = (

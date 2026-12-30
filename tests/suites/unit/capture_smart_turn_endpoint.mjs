@@ -793,3 +793,123 @@ test('late circuit-open results refund probes even after speech resumes', async 
   const [turn] = await r.finish();
   assertLossless(r, turn);
 });
+
+function croppedWav(name) {
+  const raw = wav(name);
+  const [first, end] = audibleRange(raw, 0);
+  return raw.slice(first, end);
+}
+
+const failedVad = () => Promise.reject(new Error('wasm blocked'));
+const noAnswer = () => null;
+const unavailable = () => ({decision: 'commit', provenance: 'unavailable'});
+
+function fallbackGapPlayer() {
+  const speech1 = croppedWav('one_sentence_16k.wav');
+  const speech2 = croppedWav('dia-largo.wav');
+  return async (lead, gapMs, answer) => {
+    const r = rig(16000, {loadVad: failedVad, answer});
+    assert.equal(await r.ready(), 'failed');
+    const gapSamples = Math.round(16000 * gapMs / 1000);
+    const tailSamples = Math.round(16000 * 2.5);
+    const clip = new Int16Array(lead + speech1.length + gapSamples + speech2.length + tailSamples);
+    clip.set(speech1, lead);
+    clip.set(speech2, lead + speech1.length + gapSamples);
+    await r.feed(clip);
+    const turns = await r.finish();
+    const firstEnd = lead + speech1.length;
+    const secondStart = firstEnd + gapSamples;
+    return {r, turns, firstStart: lead, firstEnd, secondStart, secondEnd: secondStart + speech2.length};
+  };
+}
+
+test('Smart Turn fallback keeps both words through 1800 ms and splits at 2100 ms', async () => {
+  const playGap = fallbackGapPlayer();
+  for (const [lead, gapMs, answer, expected] of [
+    [7286, 1800, noAnswer, 1],
+    [7321, 1800, unavailable, 1],
+    [7286, 2100, noAnswer, 2],
+  ]) {
+    const {r, turns, firstStart, firstEnd, secondStart, secondEnd} = await playGap(lead, gapMs, answer);
+    assert.deepEqual(r.faults(), []);
+    assert.equal(turns.length, expected, `lead=${lead} gap=${gapMs}ms: turn lengths ${turns.map(t => t.pcm.length)}`);
+    assert.equal(r.checks.length, 2);
+    assert.ok(turns[0].first <= firstStart && turns[0].end >= firstEnd);
+    assert.ok(turns.at(-1).first <= secondStart && turns.at(-1).end >= secondEnd);
+    for (const turn of turns) assertLossless(r, turn);
+  }
+});
+
+test('16 kHz energy fallback keeps a 1.8 s pause in one turn across lead=7264..7328 and still splits >2.0 s silence', async () => {
+  const playGap = fallbackGapPlayer();
+  // Every single-sample phase across lead=7264..7328 must stay 1 lossless turn on 1.8 s gap
+  // when Smart Turn gives no answer, is unavailable, or extends.
+  const extendThenCommit = (_check, index) => (index === 0 ? {decision: 'extend', provenance: 'model'} : 'commit');
+
+  for (let lead = 7264; lead <= 7328; lead++) {
+    for (const [label, answer] of [['no-answer', noAnswer], ['unavailable', unavailable]]) {
+      const {r, turns, firstStart, secondEnd} = await playGap(lead, 1800, answer);
+      assert.deepEqual(r.faults(), [], `${label} lead=${lead}: unexpected faults`);
+      assert.equal(turns.length, 1,
+        `${label} lead=${lead}: split 1.8 s pause into ${turns.length} turns ` +
+        `(lengths=${JSON.stringify(turns.map(t => t.pcm.length))}, ` +
+        `checks=${JSON.stringify(r.checks.map(c => c.atSample))}, ` +
+        `edges=${JSON.stringify(r.detector('endpoint').map(e => [e.atSample, e.sample]))})`);
+      assert.equal(r.checks.length, 2, `${label} lead=${lead}: expected 2 pause checks`);
+      assert.ok(turns[0].first <= firstStart && turns[0].end >= secondEnd,
+        `${label} lead=${lead}: turn span [${turns[0].first}, ${turns[0].end}) missed [${firstStart}, ${secondEnd})`);
+      assertLossless(r, turns[0]);
+    }
+  }
+
+  for (const lead of [7264, 7285, 7286, 7300, 7321, 7322, 7328]) {
+    const {r, turns, firstStart, secondEnd} = await playGap(lead, 1800, extendThenCommit);
+    assert.equal(turns.length, 1, `extend lead=${lead}: expected 1 turn`);
+    assert.equal(r.checks.length, 2, `extend lead=${lead}: expected 2 checks`);
+    assert.ok(turns[0].first <= firstStart && turns[0].end >= secondEnd);
+    assertLossless(r, turns[0]);
+  }
+
+  // Real >2.0 s silence must still split into 2 lossless turns at the same boundary phases.
+  for (const lead of [7285, 7286, 7321, 7322]) {
+    for (const gapMs of [2100, 2800]) {
+      for (const [label, answer] of [['no-answer', noAnswer], ['unavailable', unavailable]]) {
+        const {r, turns} = await playGap(lead, gapMs, answer);
+        assert.equal(turns.length, 2, `${label} lead=${lead} gap=${gapMs}ms: expected 2 turns, got ${turns.length}`);
+        for (const turn of turns) assertLossless(r, turn);
+      }
+    }
+  }
+
+  // Raising active ZCR for 16 kHz fricatives must still let Nyquist hiss end an open turn at 16 kHz and 48 kHz,
+  // and keep 48 kHz rate-scaled below broadband white noise (~0.50 ZCR).
+  for (const rate of [16000, 48000]) {
+    const r = rig(rate, {loadVad: failedVad, smartTurn: false});
+    assert.equal(await r.ready(), 'failed');
+    await r.feed(silence(rate, 500));
+    await r.feed(tone(rate, 400));
+    const hiss = floatToPcm16(Float32Array.from({length: Math.round(rate * 1.6)}, (_, i) => (i % 2 ? 0.15 : -0.15)));
+    await r.feed(hiss);
+    const turns = await r.finish();
+    assert.equal(r.detector('endpoint').length, 1, `${rate} Hz: Nyquist hiss prevented turn endpoint`);
+    assert.equal(turns.length, 1);
+  }
+  {
+    const rate = 48000;
+    const r = rig(rate, {loadVad: failedVad, smartTurn: false});
+    assert.equal(await r.ready(), 'failed');
+    await r.feed(silence(rate, 500));
+    await r.feed(tone(rate, 400));
+    let state = 0x12345678;
+    const white = floatToPcm16(Float32Array.from({length: Math.round(rate * 1.6)}, () => {
+      state ^= state << 13;
+      state ^= state >>> 17;
+      state ^= state << 5;
+      return (((state >>> 0) / 0x100000000) * 2 - 1) * 0.2;
+    }));
+    await r.feed(white);
+    const turns = await r.finish();
+    assert.equal(r.detector('endpoint').length, 1, '48000 Hz: broadband white noise prevented turn endpoint');
+    assert.equal(turns.length, 1);
+  }
+});

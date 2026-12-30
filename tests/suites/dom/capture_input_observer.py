@@ -9,7 +9,7 @@ _STATIC = Path(__file__).parents[3] / "src/therapy/server/static/capture-v62"
 
 NATIVE_READER_COPY_TO_ANCHOR = (
     '          frame.copyTo(channel, {planeIndex: 0, format: "f32-planar"});\n'
-    "          lastReadAt.set(source, performance.now());"
+    "          if (!relay) lastReadAt.set(source, performance.now());"
 )
 
 

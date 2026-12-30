@@ -2,6 +2,14 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-30: The first reply played while the second recording was still sending
+
+On staging, after a 54-second manual press, the first reply became audible 5.0 seconds after release. The second recording closed at 11.0 seconds. Render padding kept resetting the stalled microphone’s idle timer, and the server gave up waiting for the recording after 2.5 seconds. A late stream opening could also take the floor back from a newer press.
+
+`capture_native_source_marker.mjs` separates padding from captured silence. `test_capture_v62_capture_mode.py` holds HTTP acceptance on both producers. `test_a_reply_waits_while_the_owner_holds_the_floor.py` checks that neither an empty stream close nor a delayed opening splits the two requests. The lease and ordered-dispatch tests cover cancellation, reconnect, stale messages and expiry.
+
+In review, release a second long press with the mic stalled, then with continuous input and a delayed upload. Check the saved audio, silence until acceptance and one audible reply to both messages. Cancel a silent press and drop a connection to check that neither leaves the first reply waiting.
+
 ## 2026-12-29: The schedule settings sat at the end of a tab whose lists keep growing
 
 On the menu polish branch, before release: Reflections folded its notification settings into one row placed after what waits, what is coming and what was sent. The owner saw it in the screenshots: "that list will be large". Every capture had been taken on an account with two reflections, seven messages and 22 sent items, where the row was 3.6 phone screens down; on a real account it moves further every week. A link at the top that jumped to the row hid the distance without removing it.

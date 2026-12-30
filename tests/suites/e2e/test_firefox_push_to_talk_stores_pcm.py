@@ -103,7 +103,7 @@ def _reference_pcm(samples: list[int], rate: int) -> NDArray[np.int16]:
     radius = 54
     offsets = np.arange(-radius, radius + 1)
     kernel = np.sinc(cutoff * offsets) * np.blackman(2 * radius + 1)
-    filtered = np.convolve(samples, kernel / kernel.sum(), mode="same")
+    filtered = cast(NDArray[np.float64], np.convolve(samples, kernel / kernel.sum(), mode="same"))
     count = round(len(samples) / 3)
     return np.clip(np.floor(filtered[: 3 * count : 3] + 0.5), -32768, 32767).astype(
         np.int16

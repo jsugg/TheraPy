@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+
+import pytest
 
 from tests.utils.type_contracts import HttpTestClient
 from therapy.dialogue.outreach import ProactivityService
@@ -75,6 +77,85 @@ def test_not_this_topic_mutes_it_and_cancels_its_jobs(
 def test_muting_an_empty_topic_is_rejected(client: HttpTestClient) -> None:
     response = client.post("/api/proactivity/topics/suppress", json={"topic": "   "})
     assert response.status_code == 422
+
+
+def test_suppressed_topics_lists_muted_topics_and_starts_empty(
+    client: HttpTestClient,
+) -> None:
+    empty = client.get("/api/proactivity/topics/suppressed")
+    assert empty.status_code == 200, empty.text
+    assert empty.json() == {"topics": []}
+
+    assert client.post(
+        "/api/proactivity/topics/suppress", json={"topic": "work stress"}
+    ).status_code == 200
+    assert client.post(
+        "/api/proactivity/topics/suppress", json={"topic": "family"}
+    ).status_code == 200
+
+    listed = client.get("/api/proactivity/topics/suppressed")
+    assert listed.status_code == 200, listed.text
+    assert listed.json() == {"topics": ["family", "work stress"]}
+
+
+def test_unsuppress_topic_removes_mute_and_allows_future_scheduling(
+    client: HttpTestClient, data_dir: Path
+) -> None:
+    _seed_pending_check_in(client, data_dir, topic="weekly planning")
+    assert client.post(
+        "/api/proactivity/topics/suppress", json={"topic": "weekly planning"}
+    ).status_code == 200
+
+    service = ProactivityService(data_dir)
+    next_day = _FUTURE + timedelta(days=1)
+    assert service.ensure_scheduled(next_day) == 0
+
+    removed = client.post(
+        "/api/proactivity/topics/unsuppress", json={"topic": "weekly planning"}
+    )
+    assert removed.status_code == 200, removed.text
+    assert removed.json() == {"topic": "weekly planning", "removed": True}
+    assert client.get("/api/proactivity/topics/suppressed").json() == {"topics": []}
+
+    # Repeat unsuppress is idempotent and reports nothing left to remove.
+    repeat = client.post(
+        "/api/proactivity/topics/unsuppress", json={"topic": "weekly planning"}
+    )
+    assert repeat.status_code == 200, repeat.text
+    assert repeat.json() == {"topic": "weekly planning", "removed": False}
+
+    # Future scheduling resumes once the topic is allowed again.
+    assert service.ensure_scheduled(next_day) == 1
+
+
+def test_unsuppress_topic_matches_case_without_overdeleting_similar_topics(
+    client: HttpTestClient,
+) -> None:
+    assert client.post(
+        "/api/proactivity/topics/suppress", json={"topic": "Work stress"}
+    ).status_code == 200
+    assert client.post(
+        "/api/proactivity/topics/suppress", json={"topic": "work"}
+    ).status_code == 200
+
+    removed = client.post(
+        "/api/proactivity/topics/unsuppress", json={"topic": "  WORK  "}
+    )
+    assert removed.status_code == 200, removed.text
+    assert removed.json() == {"topic": "WORK", "removed": True}
+    assert client.get("/api/proactivity/topics/suppressed").json() == {
+        "topics": ["Work stress"]
+    }
+
+
+def test_unsuppressing_an_empty_topic_is_rejected(
+    client: HttpTestClient, data_dir: Path
+) -> None:
+    response = client.post("/api/proactivity/topics/unsuppress", json={"topic": "   "})
+    assert response.status_code == 422
+
+    with pytest.raises(ValueError, match="topic is empty"):
+        ProactivityService(data_dir).unsuppress_topic("   ")
 
 
 def _seed_delivered_check_in(

@@ -249,3 +249,24 @@ def test_pilot_rechecks_after_reentrant_read_only_admission(
     assert recovery.inspect(model, 2) == source
     assert not model.nodes()
     assert pending_distillation_sources(db) == []
+
+
+@pytest.mark.parametrize("outcome", ["failed", "historical_success", "current_success", "boundaries"])
+def test_inventory_never_links_or_reprocesses(
+    legacy: tuple[UserModel, sqlite3.Connection], outcome: str,
+) -> None:
+    model, db = legacy
+    with db:
+        if outcome == "historical_success":
+            db.execute("UPDATE distillation_runs SET extractor_version='v2'")
+        elif outcome == "failed":
+            db.execute("UPDATE distillation_runs SET state='failed'")
+        elif outcome == "boundaries":
+            model.add_boundary("never_store", "unrelated")
+    before = list(db.iterdump())
+    counts = recovery.inventory(model.data_dir)
+    assert counts["unlinked"] == 1
+    assert counts[outcome] == 1
+    assert counts["sql_matches"] == int(outcome == "current_success")
+    assert pending_distillation_sources(db) == []
+    assert list(db.iterdump()) == before

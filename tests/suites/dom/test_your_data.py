@@ -1456,3 +1456,29 @@ def test_restore_confirmation_warns_forgotten_memories_may_return_at_mobile_widt
         }"""
     )
     assert overflow == {"missing": False, "dialogOverflow": False, "childOverflow": 0}
+
+
+@pytest.mark.parametrize("width", [320, 414, 1200])
+def test_explanation_only_cleanup_requires_confirmation(app: AppHarness, width: int) -> None:
+    app.page.set_viewport_size({"width": width, "height": 740})
+    _stub_workspace(app, claims=2, conversations=1)
+    cleanup = {"explanations": 3, "copies": 2, "schedules": 0}
+    app.api["/api/graph/boundaries/preview"] = {
+        "preview": {"total": 0, "approval_token": "token", "cleanup": cleanup}}
+    app.api["/api/graph/boundaries"] = {"created": True}
+    _open_data_panel(app)
+    app.page.select_option("#boundary-kind", "never_store")
+    app.page.fill("#boundary-value", "manager")
+    app.page.click("#boundary-form button[type='submit']")
+    sheet = app.page.locator(".sheet[role='dialog']").first
+    sheet.wait_for(state="visible", timeout=3000)
+    assert "3" in sheet.inner_text()
+    assert "2" in sheet.inner_text()
+    assert sheet.evaluate("el => el.scrollWidth <= el.clientWidth")
+    with app.page.expect_request("**/api/graph/boundaries") as request:
+        sheet.locator("button.danger-hard, button.opt").first.click()
+    body = request.value.post_data_json
+    assert body is not None
+    assert body["expected_cleanup"] == cleanup
+    app.page.locator(".toast.show").wait_for()
+    assert not app.page.locator(".toast button:visible").count()

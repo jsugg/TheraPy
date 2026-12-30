@@ -1505,6 +1505,51 @@ html[data-voice-debug="true"] .voice-status-dots { display: none; }
   font-size: 0.88rem;
 }
 
+.muted-topics-section {
+  border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+  margin-top: 1rem;
+  padding-top: 1rem;
+  min-width: 0;
+}
+.muted-topics-heading {
+  margin: 0 0 0.5rem;
+  color: var(--text-mid);
+  font-size: var(--t-meta);
+  font-weight: 600;
+}
+.muted-topics {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.muted-topic-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+  padding: 0.55rem 0;
+  min-width: 0;
+}
+.muted-topic-row:first-child { border-top: 0; padding-top: 0; }
+.muted-topic-row:last-child { padding-bottom: 0; }
+.muted-topic-name {
+  flex: 1 1 8rem;
+  min-width: 0;
+  color: var(--text-hi);
+  overflow-wrap: anywhere;
+}
+.muted-topic-allow {
+  flex: 0 0 auto;
+  min-height: 2.75rem;
+  min-width: 2.75rem;
+  max-width: 100%;
+  padding: 0.45rem 0.85rem;
+  white-space: normal;
+  text-align: center;
+}
+
 .lang-divider {
   align-self: center;
   margin: 0.55rem 0 0.35rem;

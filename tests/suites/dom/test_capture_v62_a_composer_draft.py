@@ -701,7 +701,7 @@ def test_a_composer_draft_whose_audio_stops_arriving_still_ends(
     composer_pcm_app: AppHarness,
 ) -> None:
     """The cut waits for what was said through the click; if it never arrives, the draft ends with
-    what had arrived: at the worklet source's end, or at the native release deadline (11 s)."""
+    what had arrived: at the worklet source's end, or at the native idle-drain timeout (2 s)."""
     app = composer_pcm_app
     turn_id = _hold_and_speak(app)
     kind = _kind(app)
@@ -742,7 +742,7 @@ def test_a_composer_draft_whose_audio_stops_arriving_still_ends(
     evidence |= _boundary(cast("list[int]", draft["pcm"]), opened_at, through)
     print(f"STALLED_BOUNDARY {json.dumps(evidence)}", flush=True)
     assert draft["id"] == turn_id
-    assert draft["reason"] == ("source_ended" if kind == "worklet" else "deadline"), evidence
+    assert draft["reason"] == ("source_ended" if kind == "worklet" else "idle-timeout"), evidence
     assert draft["disposition"] == "unsent-partial", evidence
     assert cast("dict[str, object]", evidence["located"])["mismatch"] is None, (
         "the draft lost audio that had arrived",

@@ -410,7 +410,10 @@ from therapy.observability.telemetry import (
     run_in_thread,
     run_model_load_in_thread,
 )
-from therapy.perception.ser_switch import emotion_enabled
+from therapy.perception.ser_switch import (
+    emotion_enabled,
+    emotion_prompt_notes_enabled,
+)
 from therapy.perception.stt import (
     DEFAULT_LANGUAGE,
     TranscriptQuality,
@@ -2764,7 +2767,8 @@ class UserFloorLease:
     A lease, never a latch (as `TurnHoldLease`): it lapses `ttl_s` after the page last
     renewed it. It is keyed by turn and message order, so a late release of one turn,
     or a stale renewal, never moves the floor another message holds. Released at the
-    end of speech, it waits `handoff_s` for that recording to reach the store."""
+    end of speech, it waits for the recording to reach the store. A manual
+    upload can renew that wait without taking the speaking floor again."""
 
     def __init__(
         self,
@@ -2780,7 +2784,7 @@ class UserFloorLease:
         self._key: tuple[str, int] | None = None
         self._until = 0.0
         self._since = 0.0
-        self._handoff: tuple[str, float] | None = None
+        self._handoff: tuple[str, float, int | None] | None = None
         self._stored: str | None = None
         self._execution = execution
         self._manual_turn: str | None = None
@@ -2852,21 +2856,49 @@ class UserFloorLease:
             if turn_id == self._manual_turn:
                 self._until = min(self._until, self._manual_until)
             self._trace("refresh", turn_id, "received")
+        elif self._handoff is not None:
+            self.sending(turn_id, None)
+
+    def sending(self, turn_id: str, seq: int | None) -> bool:
+        """Only the released press may renew its pending upload, up to the chain cap."""
+        pending = self._handoff
+        if (
+            pending is None or self.awaiting_handoff != turn_id or self._manual_turn != turn_id
+            or pending[2] is None or (seq is not None and seq <= pending[2])
+        ):
+            return False
+        until = min(self._now() + self._ttl_s, self.manual_ended_at + FLOOR_HOLD_CHAIN_CAP_S)
+        self._handoff = (turn_id, until, pending[2] if seq is None else seq)
+        self._trace("refresh", turn_id, "sending")
+        return True
 
     def release(
         self, turn_id: str, seq: int | None, reason: UserFloorRelease
     ) -> bool:
         """`turn_id` gave the floor up; False when it does not hold it."""
         if self._key is None or self._key[0] != turn_id:
+            # A silent press can settle after the endpoint. An empty transport close
+            # (no sequence here) can still be followed by a retained HTTP recording.
+            if (
+                reason == "cancelled" and seq is not None and self._handoff is not None
+                and self._manual_turn == turn_id and self.awaiting_handoff == turn_id
+                and self._handoff[2] is not None
+                and seq > self._handoff[2]
+            ):
+                self._handoff = None
+                return True
             return False
         if seq is not None and seq < self._key[1]:
             return False
+        handoff = self._handoff_s
         if self.manual and reason == "endpoint":
             self.manual_ended_at = self._now()
+            if seq is not None:
+                handoff = self._ttl_s
         self._trace("release", turn_id, reason)
         self._key = None
         self._handoff = (
-            (turn_id, self._now() + self._handoff_s)
+            (turn_id, self._now() + handoff, seq)
             if reason == "endpoint" and turn_id != self._stored
             else None
         )
@@ -9955,7 +9987,10 @@ class UserTurnAssembler(FrameProcessor):
         self._emotion = emotion
         #: Whether a reading may reach the reply as a note; it is claimed and
         #: stored either way. Asked per reply, since the style can change mid-call.
-        self._emotion_notes = emotion_notes or (lambda: True)
+        raw_emotion_notes = emotion_notes or (lambda: True)
+        self._emotion_notes = lambda: (
+            emotion_prompt_notes_enabled(os.environ) and raw_emotion_notes()
+        )
         #: The conversation these words were spoken in, carried out with them.
         #: A decode can finish after the owner has given up and started again,
         #: and what they said back there must not open the conversation they
@@ -16361,10 +16396,11 @@ class _HeldTurnVADGate(FrameProcessor):
 
 
 class _ReplayReleasingVADProcessor(VADProcessor):
-    """Release replay VAD holds after each marker has passed VAD serially.
+    """Release replay VAD holds after forwarding each marker in order.
 
-    Also owns the VAD param swap and the `voice.vad_at_release` probe. Its speech
-    verdict no longer gates intake; `_HeldTurnVADGate` brackets held turns.
+    Owns the VAD param swap and the `voice.vad_at_release` probe.
+    `_HeldTurnVADGate` brackets replay audio, so only live audio and synthetic
+    silence need VAD analysis here.
     """
 
     def __init__(
@@ -16386,21 +16422,15 @@ class _ReplayReleasingVADProcessor(VADProcessor):
         self._silero = self._verdict_witness.time_replays() if self._verdict_witness else None
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
-        pending_verdict: tuple[str, int, float] | None = None
-        # Held replay no longer needs VAD to bracket the segment, but keep the
-        # swap/forensics: it proves the old "did Silero fire?" question is now
-        # irrelevant because intake brackets synthetically.
         if isinstance(frame, _ReplayVADParamsUpdateFrame):
             if self._silero is not None:
                 self._silero.elapsed_s = 0.0
-            pending_verdict = (
+            verdict, windows, seconds = (
                 self._verdict_witness.snapshot()
                 if self._verdict_witness is not None
                 else ("unknown", 0, 0.0)
             )
             await super().process_frame(frame, direction)
-            assert pending_verdict is not None
-            verdict, windows, seconds = pending_verdict
             emit_event(
                 "voice.vad_params_applied",
                 component="voice",
@@ -16410,26 +16440,26 @@ class _ReplayReleasingVADProcessor(VADProcessor):
                 audio_seconds=round(seconds, 3),
             )
             return
-        await super().process_frame(frame, direction)
+        if not isinstance(frame, (_HeldTurnAudioFrame, _ReleaseAudioFrame)):
+            await super().process_frame(frame, direction)
+            return
+        await FrameProcessor.process_frame(self, frame, direction)
+        await self.push_frame(frame, direction)
         if isinstance(frame, _ReleaseAudioFrame):
-            if self._verdict_witness is not None:
-                verdict, windows, seconds = self._verdict_witness.snapshot()
-                elapsed = self._silero.elapsed_s if self._silero else None
-                if self._silero is not None:
-                    self._silero.elapsed_s = None
+            if self._silero is not None:
+                self._silero.elapsed_s = None
                 emit_event(
                     "voice.vad_at_release",
                     component="voice",
                     operation="vad",
-                    outcome=verdict,
+                    outcome="skipped",
                     turn_id=frame.client_turn_id,
-                    duration_ms=elapsed * 1000 if elapsed is not None else None,
-                    count=windows,
-                    audio_seconds=round(seconds, 3),
+                    duration_ms=0.0,
+                    count=0,
+                    audio_seconds=0.0,
                 )
             self._on_release()
             _report_held_turn_released(frame)
-            return
 
 
 class _DeterministicTestPassthrough(FrameProcessor):
@@ -29015,6 +29045,10 @@ async def run_bot(
             ):
                 _count_app_message("user_speaking", "rejected")
                 return
+            if message.get("active") is False and message.get("reason") == "sending":
+                renewed = user_floor.sending(speaking_turn, speaking_seq)
+                _count_app_message("user_speaking", "accepted" if renewed else "duplicate")
+                return
             if message.get("active") is True:
                 taken = user_floor.acquire(
                     speaking_turn, speaking_seq, manual=message.get("capture_mode") == "manual",
@@ -29136,6 +29170,11 @@ async def run_bot(
                         )
                 if isinstance(turn_ref, str):
                     _heard_of(turn_ref)
+                    # Ordered dispatch can admit an already announced press after
+                    # release or a newer onset. Only open its transport in that case.
+                    if a_new_turn and capture_modes.get(turn_ref) == "manual" and user_floor.turn_id != turn_ref:
+                        _count_app_message("audio_turn", "accepted")
+                        return
                     mode = message.get("capture_mode")
                     if (
                         mode in ("manual", "hands_free")

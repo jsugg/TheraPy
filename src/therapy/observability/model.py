@@ -369,7 +369,13 @@ HTTP_ROUTE_MANIFEST: list[RoutePolicy] = [
         "GET", "/api/proactivity/jobs/{job_id}/message", "check_in_message"
     ),
     RoutePolicy(
+        "GET", "/api/proactivity/topics/suppressed", "suppressed_proactivity_topics"
+    ),
+    RoutePolicy(
         "POST", "/api/proactivity/topics/suppress", "suppress_proactivity_topic"
+    ),
+    RoutePolicy(
+        "POST", "/api/proactivity/topics/unsuppress", "unsuppress_proactivity_topic"
     ),
     RoutePolicy("GET", "/api/push/public-key", "push_public_key"),
     RoutePolicy("POST", "/api/push/subscriptions", "add_push_subscription"),
@@ -525,6 +531,38 @@ LLM_BOUNDARY_MANIFEST: tuple[LLMBoundary, ...] = (
         name="knowledge_judgment",
         operation=InteractionOperation.JUDGE,
         module="therapy.knowledge.distill",
+        provider_path=ProviderPath.COMPLETION_CLIENT,
+        expected_evidence=_NON_REALTIME_EVIDENCE,
+        fail_policy=FailPolicy.FAIL_OPEN_WITH_GAP,
+    ),
+    LLMBoundary(
+        name="knowledge_resolution",
+        operation=InteractionOperation.DISTILL,
+        module="therapy.knowledge.distill",
+        provider_path=ProviderPath.COMPLETION_CLIENT,
+        expected_evidence=_NON_REALTIME_EVIDENCE,
+        fail_policy=FailPolicy.FAIL_OPEN_WITH_GAP,
+    ),
+    LLMBoundary(
+        name="reflection_writing",
+        operation=InteractionOperation.DISTILL,
+        module="therapy.knowledge.reflection_writer",
+        provider_path=ProviderPath.COMPLETION_CLIENT,
+        expected_evidence=_NON_REALTIME_EVIDENCE,
+        fail_policy=FailPolicy.FAIL_OPEN_WITH_GAP,
+    ),
+    LLMBoundary(
+        name="reflection_verification",
+        operation=InteractionOperation.JUDGE,
+        module="therapy.knowledge.reflection_writer",
+        provider_path=ProviderPath.COMPLETION_CLIENT,
+        expected_evidence=_NON_REALTIME_EVIDENCE,
+        fail_policy=FailPolicy.FAIL_OPEN_WITH_GAP,
+    ),
+    LLMBoundary(
+        name="discussion_opening",
+        operation=InteractionOperation.SUMMARY,
+        module="therapy.server.app",
         provider_path=ProviderPath.COMPLETION_CLIENT,
         expected_evidence=_NON_REALTIME_EVIDENCE,
         fail_policy=FailPolicy.FAIL_OPEN_WITH_GAP,

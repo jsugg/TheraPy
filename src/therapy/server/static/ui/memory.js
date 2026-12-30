@@ -29,6 +29,10 @@
       translateOnce: "Just this time", translateVisits: "Translate each time I open Memories",
       visitsNotice: "For this account and language on this device. Only new translations may use credits.",
       stopVisits: "Turn off automatic translation", preferenceFailed: "Couldn’t update the translation preference.",
+      duplicateClaim: "A memory with this wording already exists. Change the wording to save your edit.",
+      cleanupTitle: "Remove references to “{value}”?",
+      cleanupDetails: "Explanations to remove ({explanations}) · Saved copies to update ({copies}). This cannot be undone.",
+      cleanupSchedules: "Removing the topic will pause scheduled check-ins ({schedules}).",
       memoryChanged: "This memory changed. Reopen Memories to review the latest version.",
       pushSettings: "Settings", pushSetupFailed: "Couldn’t turn on notifications. Please try again.",
       pushPermissionGranted: "Your browser allows notifications. Turn them on here to finish setup.",
@@ -93,6 +97,10 @@
       translateOnce: "Só desta vez", translateVisits: "Traduzir sempre que eu abrir Memórias",
       visitsNotice: "Para esta conta e idioma neste dispositivo. Só novas traduções podem consumir créditos.",
       stopVisits: "Desativar tradução automática", preferenceFailed: "Não foi possível mudar a preferência de tradução.",
+      duplicateClaim: "Já existe uma memória com esse texto. Altere o texto para salvar.",
+      cleanupTitle: "Remover referências a “{value}”?",
+      cleanupDetails: "Explicações a remover ({explanations}) · Cópias salvas a atualizar ({copies}). Essa ação não pode ser desfeita.",
+      cleanupSchedules: "A remoção do tema vai pausar os agendamentos ({schedules}).",
       memoryChanged: "Esta memória mudou. Reabra Memórias para ver a versão atual.",
       pushSettings: "Ajustes", pushSetupFailed: "Não foi possível ativar as notificações. Tente de novo.",
       pushPermissionGranted: "O navegador permite notificações. Ative-as aqui para concluir a configuração.",
@@ -157,6 +165,10 @@
       translateOnce: "Solo esta vez", translateVisits: "Traducir cada vez que abra Recuerdos",
       visitsNotice: "Para esta cuenta e idioma en este dispositivo. Solo las traducciones nuevas pueden consumir créditos.",
       stopVisits: "Desactivar traducción automática", preferenceFailed: "No se pudo cambiar la preferencia de traducción.",
+      duplicateClaim: "Ya existe un recuerdo con ese texto. Cambia el texto para guardar.",
+      cleanupTitle: "¿Eliminar referencias a «{value}»?",
+      cleanupDetails: "Explicaciones para eliminar ({explanations}) · Copias guardadas para actualizar ({copies}). Esta acción no se puede deshacer.",
+      cleanupSchedules: "Al eliminar el tema, se pausarán los avisos programados ({schedules}).",
       memoryChanged: "Este recuerdo cambió. Vuelve a abrir Recuerdos para ver la versión actual.",
       pushSettings: "Ajustes", pushSetupFailed: "No se pudieron activar las notificaciones. Inténtalo de nuevo.",
       pushPermissionGranted: "Tu navegador permite las notificaciones. Actívalas aquí para terminar la configuración.",
@@ -297,7 +309,7 @@
         return options.onExpire();
       },
       onError: error => {
-        if (error.status !== 409) return options.onError(error);
+        if (error.status !== 409 || error.code === "duplicate_claim") return options.onError(error);
         options.onUndo?.();
         clearTranslations();
         Toast.show({ message: I18n.t("memoryChanged"), duration: 6000 });
@@ -754,15 +766,31 @@
         return;
       }
       if (action === "mute") {
+        const topic = message.about || message.context || message.rendered_text;
         await api("/api/proactivity/topics/suppress", {
           method: "POST", headers: { ...headers, "Content-Type": "application/json" },
-          body: JSON.stringify({ topic: message.about || message.context }),
+          body: JSON.stringify({ topic }),
         });
         if (account !== window.TherapyAccountGate?.accountId) return;
-        // A standing rule, set from a card: said as it is when set under Coming up.
-        window.Toast?.show({
-          message: I18n.t("topicMuted", { topic: message.about || message.context }), duration: 6000,
-        });
+        // A standing rule, set from a card: said as it is when set under Coming up, with Undo.
+        if (window.Toast) {
+          window.Toast.show({
+            message: I18n.t("topicMuted", { topic: topic }),
+            undoLabel: I18n.t("undo"),
+            duration: 6000,
+            onUndo: async () => {
+              if (account !== window.TherapyAccountGate?.accountId) return;
+              await api("/api/proactivity/topics/unsuppress", {
+                method: "POST", headers: { ...headers, "Content-Type": "application/json" },
+                body: JSON.stringify({ topic }),
+              });
+              if (account !== window.TherapyAccountGate?.accountId) return;
+              window.Toast.show({ message: I18n.t("topicUnmuted", { topic: topic }), duration: 5000 });
+              await reflectionHandlers.onDone?.();
+            },
+            onError: window.Toast.reportFailure,
+          });
+        }
       }
       if (message.id) {
         const path = action === "mute" ? "dismiss" : action;
@@ -1060,6 +1088,8 @@
       const card = inside?.closest(".notification-settings");
       if (!card) return;
       inside.toggleAttribute("data-load-failed", failed);
+      const section = inside?.closest(".muted-topics-section");
+      if (section && failed) section.hidden = false;
       if (failed && !card.hasAttribute("data-open")) card.setAttribute("data-open", "failed");
       else if (card.getAttribute("data-open") === "failed" && !card.querySelector("[data-load-failed]")) {
         card.removeAttribute("data-open");

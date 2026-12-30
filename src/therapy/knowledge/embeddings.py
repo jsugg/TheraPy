@@ -74,6 +74,14 @@ _RECALL_ENDS_AT: ContextVar[float | None] = ContextVar(
 RECALL_REQUEST_SHARE = 0.8
 
 
+def remaining_recall_deadline_s() -> float | None:
+    """Remaining seconds on the active `recall_deadline`, or None if unbounded."""
+    ends_at = _RECALL_ENDS_AT.get()
+    if ends_at is None:
+        return None
+    return max(0.0, ends_at - time.monotonic())
+
+
 @contextmanager
 def recall_deadline(seconds: float) -> Generator[None]:
     """Bound every recall request the block makes, threads included, to `seconds`.
@@ -320,6 +328,22 @@ class FastEmbedBackend:
             model = self._load()
             vector = next(iter(model.embed([f"query: {text}"])))
             return self._validated(vector)
+
+    def embed_queries(self, texts: list[str]) -> list[np.ndarray]:
+        """Embed a batch of queries with E5-required task prefix in one ONNX call."""
+        if not texts:
+            return []
+        if any(not text.strip() for text in texts):
+            raise ValueError("query text must not be empty")
+        cache: EmbeddingCache = "warm" if self.weights_in_hand() else "cold"
+        with _embedding_batch(
+            cache,
+            item_count=len(texts),
+            character_count=sum(map(len, texts)),
+        ):
+            model = self._load()
+            vectors = list(model.embed([f"query: {text}" for text in texts]))
+            return [self._validated(vector) for vector in vectors]
 
     def _validated(self, value: object) -> np.ndarray:
         return _unit_vector(value)
@@ -721,7 +745,14 @@ def prewarm_embeddings(data_dir: Path | None = None) -> None:
     Beside an inference service the weights are already read, by it; this
     asks it once, so a recall lane that cannot answer is known at startup.
     """
-    backend_for(data_dir).warm()
+    backend = backend_for(data_dir)
+    backend.warm()
+    try:
+        from therapy.knowledge.context import warm_semantic_anchors
+
+        warm_semantic_anchors(embedder=backend)
+    except Exception:
+        pass
 
 
 def cosine_similarity(left: np.ndarray, right: np.ndarray) -> float:
@@ -747,4 +778,5 @@ __all__ = [
     "prewarm_embeddings",
     "recall_deadline",
     "recall_priority",
+    "remaining_recall_deadline_s",
 ]

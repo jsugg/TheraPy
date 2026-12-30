@@ -20,10 +20,14 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import sqlite3
 import threading
 import time
+from collections.abc import Callable, Generator
+from contextlib import ExitStack, closing, contextmanager
+from copy import deepcopy
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from pipecat.frames.frames import EndFrame, Frame, LLMContextFrame
@@ -44,6 +48,7 @@ from tests.utils.voice_pipeline_scenario import finalizing_runner
 from therapy.inference.client import InferenceUnavailable
 from therapy.integrations.pipecat import pipeline
 from therapy.knowledge.context import MEMORY_MARKER
+from therapy.memory.store import MemoryStore
 
 _NOTE = f"{MEMORY_MARKER}\nThey were talking about the garden."
 #: How long the stand-in recall holds when nobody releases it.
@@ -97,14 +102,19 @@ class _HeldRecall:
             self.answered.set()
 
 
-def _first_reply_messages(monkeypatch: pytest.MonkeyPatch) -> list[list[object]]:
+def _first_reply_messages(
+    monkeypatch: pytest.MonkeyPatch,
+    observe: Callable[[LLMContextFrame], None] | None = None,
+) -> list[list[object]]:
     """Every context the stand-in model is asked to answer, as it was asked."""
     asked: list[list[object]] = []
 
     class _RecordingLLM(pipeline.DeterministicTestLLM):
         async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
             if isinstance(frame, LLMContextFrame):
-                asked.append(list(frame.context.get_messages()))
+                if observe is not None:
+                    observe(frame)
+                asked.append(deepcopy(list(frame.context.get_messages())))
             await super().process_frame(frame, direction)
 
     monkeypatch.setattr(pipeline, "DeterministicTestLLM", _RecordingLLM)
@@ -359,6 +369,8 @@ class _ScriptedRecall:
 
     def __init__(self, script: dict[str, str | BaseException | None]) -> None:
         self._script = script
+        self.turns: list[tuple[str, str]] = []
+        self.second_done = threading.Event()
         self.release = threading.Event()
 
     def build(self, *args: object, **kwargs: object) -> _ScriptedRecall:
@@ -369,38 +381,53 @@ class _ScriptedRecall:
         self, topic: str, session_id: str, *, require_stored_session: bool = False
     ) -> dict[str, object]:
         assert not topic or require_stored_session
-        del session_id
+        if topic:
+            self.turns.append((session_id, topic))
         answer = self._script.get(topic)
-        if isinstance(answer, BaseException):
-            raise answer
-        if answer == "hold":
-            self.release.wait(_HOLD_S)
-            answer = f"{MEMORY_MARKER}\nrecalled late for {topic}"
-        return {
-            "note": answer,
-            "graph": {},
-            "episodes": [],
-            "insight": None,
-            "resolution": None,
-            "research": "",
-        }
+        second = isinstance(answer, BaseException) or answer == "hold"
+        try:
+            if isinstance(answer, BaseException):
+                raise answer
+            if answer == "hold":
+                self.release.wait(_HOLD_S)
+                answer = f"{MEMORY_MARKER}\nrecalled late for {topic}"
+            return {
+                "note": answer,
+                "graph": {},
+                "episodes": [],
+                "insight": None,
+                "resolution": None,
+                "research": "",
+            }
+        finally:
+            if second:
+                self.second_done.set()
 
 
-@pytest.mark.parametrize("failure", ["timeout", "unavailable"])
+@pytest.mark.parametrize(
+    ("failure", "handoff"),
+    [
+        pytest.param("timeout", "settled", id="timeout"),
+        pytest.param("unavailable", "settled", id="unavailable"),
+        pytest.param("timeout", "held", id="timeout-still-running"),
+        pytest.param("timeout", "writer", id="busy-at-handoff"),
+    ],
+)
 def test_failed_turn_recall_answers_in_bound_without_carrying_over_a_previous_topic(
     monkeypatch: pytest.MonkeyPatch,
     data_dir: Path,
     broad_log: io.StringIO,
     failure: str,
+    handoff: str,
 ) -> None:
-    del data_dir
+    topics = ["Remember my garden?", "What is seven times eight?", "When is my piano lesson?"]
     first_note = f"{MEMORY_MARKER}\nThe garden needs weeding."
     fresh_note = f"{MEMORY_MARKER}\nTheir piano lesson is on Tuesday."
     recall = _ScriptedRecall(
         {
-            "Remember my garden?": first_note,
-            "When is my piano lesson?": fresh_note,
-            "What is seven times eight?": (
+            topics[0]: first_note,
+            topics[2]: fresh_note,
+            topics[1]: (
                 InferenceUnavailable("socket") if failure == "unavailable" else "hold"
             ),
         }
@@ -409,7 +436,51 @@ def test_failed_turn_recall_answers_in_bound_without_carrying_over_a_previous_to
     monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
     monkeypatch.setattr(pipeline, "ContextAssembler", recall.build)
     monkeypatch.setattr(pipeline, "_TURN_RECALL_DEADLINE_S", 0.3)
-    asked = _first_reply_messages(monkeypatch)
+    provider = pipeline._provider_request  # pyright: ignore[reportPrivateUsage]
+    guard = MemoryStore.hold_memory_revision_guard
+    requests: list[tuple[int, str, list[str]]] = []
+    guarded: list[tuple[int, tuple[str, int, int] | None]] = []
+    model: list[tuple[int, str]] = []
+    worker_done: list[bool] = []
+
+    def identity(frame: LLMContextFrame) -> tuple[int, str]:
+        turn = frame.metadata.get(pipeline._POLICY_USER_TURN)  # pyright: ignore[reportPrivateUsage]
+        if turn is None:
+            turn = pipeline._answered_turn(frame)  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(turn, int)
+        return turn, pipeline._newest_user_text(frame.context.get_messages())  # pyright: ignore[reportPrivateUsage]
+
+    def request(frame: LLMContextFrame, **kwargs: Any) -> LLMContextFrame:
+        result = provider(frame, **kwargs)
+        requests.append((*identity(result), _memory_notes(list(result.context.get_messages()))))
+        return result
+
+    @contextmanager
+    def at_handoff(store: MemoryStore) -> Generator[tuple[str, int, int] | None, None, None]:
+        turn, user, _ = requests[-1]
+        with ExitStack() as stack:
+            writer = None
+            if handoff == "writer" and user == topics[2]:
+                path = store.db_path.resolve(strict=True)
+                assert path.is_relative_to(data_dir.resolve())
+                writer = stack.enter_context(
+                    closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0.5))
+                )
+                writer.execute("BEGIN IMMEDIATE")
+            with guard(store) as revision:
+                guarded.append((turn, revision))
+                if writer is not None:
+                    assert writer.in_transaction
+                    writer.rollback()
+                yield revision
+
+    def observe(frame: LLMContextFrame) -> None:
+        model.append(identity(frame))
+        worker_done.append(recall.second_done.is_set())
+
+    monkeypatch.setattr(pipeline, "_provider_request", request)
+    monkeypatch.setattr(MemoryStore, "hold_memory_revision_guard", at_handoff)
+    asked = _first_reply_messages(monkeypatch, observe)
     waited: list[float] = []
 
     async def three_turns(handler: _AppMessageHandler, transport: object) -> None:
@@ -419,15 +490,18 @@ def test_failed_turn_recall_answers_in_bound_without_carrying_over_a_previous_to
             while len(asked) < count:
                 await asyncio.sleep(0.01)
 
-        await handler(transport, {"type": "user_text", "text": "Remember my garden?"}, "c")
-        await asyncio.wait_for(replies(1), 5.0)
-        sent = loop.time()
-        await handler(transport, {"type": "user_text", "text": "What is seven times eight?"}, "c")
-        await asyncio.wait_for(replies(2), 5.0)
-        waited.append(loop.time() - sent)
-        recall.release.set()
-        await handler(transport, {"type": "user_text", "text": "When is my piano lesson?"}, "c")
-        await asyncio.wait_for(replies(3), 5.0)
+        for count, topic in enumerate(topics, 1):
+            sent = loop.time()
+            await handler(transport, {"type": "user_text", "text": topic}, "c")
+            await asyncio.wait_for(replies(count), 5.0)
+            if count == 2:
+                waited.append(loop.time() - sent)
+            if count == (3 if handoff == "held" else 2):
+                recall.release.set()
+                assert await asyncio.to_thread(recall.second_done.wait, 1.0)
+            # Model entry precedes the assistant write, which can contend with the next guard.
+            session_id = recall.turns[0][0]
+            assert len(await _await_assistant_turns(session_id, count)) == count
 
     with finalizing_runner(5.0) as scenario_runner:
         try:
@@ -448,6 +522,9 @@ def test_failed_turn_recall_answers_in_bound_without_carrying_over_a_previous_to
                 "failure": failure,
                 "waited_s": [round(value, 3) for value in waited],
                 "second_reply_notes": second_notes,
+                "handoff": handoff,
+                "guarded": guarded,
+                "worker_done": worker_done,
                 "turn_recalls": turn_recalls,
             }
         ),
@@ -457,5 +534,26 @@ def test_failed_turn_recall_answers_in_bound_without_carrying_over_a_previous_to
     assert waited[0] < 0.3 + 1.0, "the reply waited past the recall bound"
     assert _memory_notes(asked[0]) == [first_note]
     assert second_notes == []
-    assert _memory_notes(asked[2]) == [fresh_note]
     assert [outcome for outcome, _ in turn_recalls] == ["success", failure, "success"]
+    session_id = recall.turns[0][0]
+    assert recall.turns == [(session_id, topic) for topic in topics]
+    turns = MemoryStore(data_dir).session_turns(session_id)
+    users = [(row["id"], row["text"]) for row in turns if row["role"] == "user"]
+    assert model == users == [(turn, user) for turn, user, _ in requests]
+    assert [user for _, user in model] == topics
+    assert [notes for _, _, notes in requests] == [[first_note], [], [fresh_note]]
+    assert worker_done[1:] == [failure == "unavailable", handoff != "held"]
+    assert [turn for turn, _ in guarded] == [model[0][0], model[2][0]]
+    assert guarded[0][1] is not None
+    if handoff == "writer":
+        assert guarded[1][1] is None
+        assert _memory_notes(asked[2]) == []
+    else:
+        assert guarded[1][1] == guarded[0][1]
+        assert _memory_notes(asked[2]) == [fresh_note]
+    for index, prompt in enumerate(asked):
+        assert "recalled late for" not in str(prompt)
+        if index != 0:
+            assert "The garden needs weeding." not in str(prompt)
+        if index != 2 or handoff == "writer":
+            assert "Their piano lesson is on Tuesday." not in str(prompt)

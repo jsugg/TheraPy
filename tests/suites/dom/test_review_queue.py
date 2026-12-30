@@ -439,3 +439,28 @@ def test_pending_and_queued_claim_changes_cancel_on_exit(
     assert not page.evaluate("() => Toast.hasPendingAction()")
     page.wait_for_timeout(5300)
     assert edits == []
+
+
+@pytest.mark.fake_clock
+@pytest.mark.parametrize(("locale", "notice"), [
+    ("en", "already exists"), ("es", "Ya existe"), ("pt", "Já existe"),
+])
+def test_duplicate_edit_keeps_the_draft(app: AppHarness, locale: str, notice: str) -> None:
+    page = app.page
+    page.set_viewport_size({"width": 320, "height": 740})
+    page.evaluate("locale => I18n.setLocale(locale)", locale)
+    _stub(app, nodes=[_claim("7", status="observation", source="conversation")])
+    _open_memories(app)
+    page.route("**/api/graph/nodes/7", lambda route: route.fulfill(
+        status=409, json={"code": "duplicate_claim", "detail": "Duplicate"}))
+    item = page.locator("#model-nodes .model-item").first
+    item.locator(".claim-more").click()
+    page.locator('.sheet.show .opt[data-id="edit"]').click()
+    item.locator("textarea").fill("Other wording")
+    item.locator('.claim-inline-editor button[data-i18n="save"]').click()
+    app.fast_forward(6)
+    expect(item.locator("textarea")).to_have_value("Other wording")
+    expect(item.locator("textarea")).to_be_focused()
+    expect(item.locator(".claim-statement")).to_have_text("Feels lighter after 7.")
+    expect(item).to_contain_text(notice)
+    assert item.locator(".claim-inline-editor").evaluate("el => el.scrollWidth <= el.clientWidth")

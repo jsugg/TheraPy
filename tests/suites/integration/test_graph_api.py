@@ -131,6 +131,24 @@ def test_graph_endpoint_filters_and_returns_exact_registries(
     assert client.get("/api/graph", params={"status": "invented"}).status_code == 422
 
 
+def test_graph_endpoint_accepts_ser_source_filter_and_returns_only_ser_claims(
+    data_dir: Path, client: HttpTestClient
+) -> None:
+    model = UserModel(data_dir)
+    model.add_user_statement("identity_fact", "Is a teacher.")
+    model.upsert_node("pattern", "Voice sounded tense during morning check-ins.", source="ser")
+    model.upsert_node("pattern", "Mentions afternoon slump.", source="conversation")
+
+    ser_response = client.get("/api/graph", params={"source": "ser"})
+    assert ser_response.status_code == 200
+    ser_nodes = ser_response.json()["nodes"]
+    assert [node["statement"] for node in ser_nodes] == [
+        "Voice sounded tense during morning check-ins."
+    ]
+    assert [node["source"] for node in ser_nodes] == ["ser"]
+    assert client.get("/api/graph", params={"source": "bogus"}).status_code == 422
+
+
 def test_observation_confirmation_conflicts_but_proposal_can_confirm_edit_and_delete(
     data_dir: Path, client: HttpTestClient
 ) -> None:
@@ -612,3 +630,237 @@ def test_pending_review_uses_the_displayed_snapshot(data_dir: Path, client: Http
     assert client.post(url, json={"expected_statement": "Different."}).status_code == 409
     assert client.get(f"/api/graph/nodes/{node}").json()["node"]["status"] == "proposed"
     assert client.post(url, json={"expected_statement": item["statement_snapshot"]}).status_code == 200
+
+
+@pytest.mark.parametrize("edge", [False, True])
+def test_duplicate_edit_leaves_no_queue_changes(data_dir: Path, client: HttpTestClient, edge: bool) -> None:
+    from therapy.knowledge.insight import InsightService
+
+    model = UserModel(data_dir)
+    if edge:
+        claim = _proposed_edge(model)
+        row = model.get_edge(claim)
+        assert row
+        model.upsert_edge(row["src"], row["dst"], "triggers", statement="Other wording", session_id="d")
+    else:
+        claim = _proposed_node(model)
+        model.upsert_node("pattern", "Other wording", session_id="d")
+    collection = "edges" if edge else "nodes"
+    url = f"/api/graph/{collection}/{claim}"
+    before = model.export_all()
+    stale = client.patch(url, json={"statement": "OTHER   wording", "expected_statement": "Old wording"})
+    assert stale.status_code == 409
+    assert stale.json().get("code") != "duplicate_claim"
+    result = client.patch(url, json={"statement": "OTHER   wording"})
+    assert result.status_code == 409
+    assert result.json()["code"] == "duplicate_claim"
+    assert not InsightService(model).list()
+    assert model.export_all() == before
+
+
+@pytest.mark.parametrize("edge", [False, True])
+@pytest.mark.parametrize("remove", [False, True])
+def test_decline_survives_source_loss(tmp_path: Path, edge: bool, remove: bool) -> None:
+    model = UserModel(tmp_path)
+    if edge:
+        claim = _proposed_edge(model)
+        assert model.reject_edge(claim)
+    else:
+        claim = _proposed_node(model)
+        assert model.reject_node(claim)
+    model.delete_session_evidence(("edge" if edge else "node") + "-session-0", remove_derived=remove)
+    result = model.get_edge(claim) if edge else model.get_node(claim)
+    assert result
+    assert result["status"] == "rejected"
+
+
+def test_explanation_requires_explicit_acknowledgement(data_dir: Path, client: HttpTestClient) -> None:
+    from therapy.knowledge.insight import InsightService
+
+    model = UserModel(data_dir)
+    claim = None
+    for i in range(3):
+        claim = model.upsert_node("pattern", "Running helps", session_id=f"s{i}",
+                                  quotes=[{"language": "en", "text": "I like running", "rationale": "My manager"}])
+    assert claim
+    assert model.propose(claim)
+    service = InsightService(model)
+    service.sync_proposals()
+    service.ensure_reflection_payloads()
+    [item] = service.list()
+    assert service.dismiss(item["id"])
+    boundary = {"kind": "never_store", "value": "manager"}
+    url = "/api/graph/boundaries"
+    preview = client.post(url + "/preview", json=boundary).json()["preview"]
+    assert preview["total"] == 0
+    body = {**boundary, "expected_total": 0, "expected_approval_token": preview["approval_token"]}
+    old = client.post(url, json=body)
+    assert old.status_code == 409
+    assert isinstance(old.json()["detail"], str)
+    assert model.never_store_topics() == []
+    assert preview["cleanup"]["explanations"] == 3
+    assert client.post(url, json={**body, "expected_cleanup": preview["cleanup"]}).status_code == 200
+    service.sync_proposals()
+    [remaining] = service.list()
+    assert remaining["state"] == "dismissed"
+    assert remaining["id"] == item["id"]
+    assert "manager" not in str(remaining).lower()
+    assert all(not row.get("rationale") and row["quote_text"] for row in model.evidence("node", claim))
+
+
+@pytest.mark.parametrize("before", [False, True])
+def test_explanation_cleared_without_losing_quote_or_memory(tmp_path: Path, before: bool) -> None:
+    model = UserModel(tmp_path)
+    if before:
+        model.add_boundary("never_store", "manager")
+    claim = model.upsert_node("goal", "Run more", session_id="s",
+                              quotes=[{"text": "Go running", "language": "en", "rationale": "My manager"}])
+    assert claim
+    if not before:
+        model.delete_session_evidence("s")
+    [row] = model.evidence("node", claim)
+    assert row.get("rationale") is None
+    assert row["quote_text"] == ("Go running" if before else None)
+
+
+def test_recovery_inventory_read_only(tmp_path: Path) -> None:
+    from therapy.knowledge import recovery
+
+    model = UserModel(tmp_path)
+    with model._connect() as db:  # pyright: ignore[reportPrivateUsage]
+        before = list(db.iterdump())
+        assert recovery.inventory(tmp_path)["unlinked"] == 0
+        assert list(db.iterdump()) == before
+
+
+def test_async_payload_cannot_publish_after_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from therapy.knowledge import insight
+
+    model = UserModel(tmp_path)
+    node = None
+    for i in range(3):
+        node = model.upsert_node("pattern", "I like exercise", session_id=f"s{i}",
+                                 quotes=[{"text": f"Run {i}", "language": "en", "rationale": "manager"}])
+    assert node
+    assert model.propose(node)
+    service = insight.InsightService(model)
+    service.sync_proposals()
+
+    async def interrupt(**kwargs: object) -> None:
+        model.add_boundary("never_store", "manager")
+
+    monkeypatch.setattr(insight, "write_reflection_with_llm", interrupt)
+    assert asyncio.run(service.ensure_reflection_payloads_async(use_llm=True)) == 0
+    assert "manager" not in str(service.list())
+
+
+def test_judgment_cannot_cross_a_rationale_purge(tmp_path: Path) -> None:
+    import asyncio
+    from collections.abc import Mapping
+
+    from therapy.knowledge.distill import graduate
+
+    model = UserModel(tmp_path)
+    for i in range(3):
+        model.upsert_node("pattern", "I like exercise", session_id=f"s{i}",
+                          quotes=[{"text": f"Run {i}", "language": "en", "rationale": "manager"}])
+
+    async def withdraw(kind: str, claim: Mapping[str, object]) -> bool:
+        model.add_boundary("never_store", "manager")
+        return True
+
+    assert asyncio.run(graduate(model, judger=withdraw)) == ([], [])
+
+
+@pytest.mark.parametrize("later", [False, True])
+def test_legacy_decisions_repaired_once_on_restore(tmp_path: Path, later: bool) -> None:
+    import sqlite3
+
+    from therapy.data import DataSovereignty
+
+    data = DataSovereignty(tmp_path)
+    node = _proposed_node(data.model)
+    assert data.model.reject_node(node)
+    with sqlite3.connect(data.db_path) as db:
+        db.execute("UPDATE nodes SET status='needs_revalidation' WHERE id=?", (node,))
+        db.execute("""INSERT INTO lifecycle_events(claim_kind,claim_id,from_status,to_status,event_type,created_at)
+                     VALUES('node',?,'rejected','needs_revalidation','source_deleted','2026-05-01')""", (node,))
+        if later:
+            db.execute("""INSERT INTO lifecycle_events(claim_kind,claim_id,from_status,to_status,event_type,created_at)
+                         VALUES('node',?,'confirmed','needs_revalidation','decay','2026-05-01')""", (node,))
+    archive = data.export_snapshot()
+    data.restore_snapshot(archive)
+    for model in (data.model, UserModel(tmp_path)):
+        record = model.get_node(node)
+        assert record
+        assert record["status"] == ("needs_revalidation" if later else "rejected")
+        with sqlite3.connect(data.db_path) as db:
+            assert db.execute("SELECT count(*) FROM lifecycle_events WHERE event_type='source_deletion_repaired'").fetchone() == (int(not later),)
+
+
+def test_payload_metadata_is_not_a_memory_match(tmp_path: Path) -> None:
+    from therapy.knowledge.insight import InsightService
+
+    model = UserModel(tmp_path)
+    claim = None
+    for i in range(3):
+        claim = model.upsert_node("pattern", "Walking helps", session_id=f"s{i}",
+                                  quotes=[{"text": f"Walking near park {i}", "language": "en"}])
+    assert claim
+    assert model.propose(claim)
+    service = InsightService(model)
+    service.sync_proposals()
+    assert service.ensure_reflection_payloads() == 1
+    assert model.preview_boundary("never_store", "node")["cleanup"]["copies"] == 0
+
+
+@pytest.mark.parametrize("action", ["delete", "restore", "upgrade"])
+def test_uncited_rationale_cannot_survive_in_a_saved_opening(tmp_path: Path, action: str) -> None:
+    import json
+    import sqlite3
+
+    from therapy.data import DataSovereignty
+    from therapy.knowledge.insight import InsightService
+
+    data = DataSovereignty(tmp_path)
+    model = data.model
+    node = None
+    for index in range(4):
+        node = model.upsert_node("pattern", "Running helps", session_id=f"s{index}", quotes=[{
+            "text": f"Morning run {index}", "language": "en",
+            "rationale": None if index else "Reunião secreta",
+        }])
+    assert node
+    assert model.propose(node)
+    service = InsightService(model)
+    service.sync_proposals()
+    assert service.ensure_reflection_payloads() == 1
+    [item] = service.list()
+    note = item.get("note_payload")
+    assert note
+    assert "Reunião" in note["opening_question"]
+    assert "Morning run 0" not in str(note["quotes"])
+    assert service.snooze(item["id"])
+    with sqlite3.connect(data.db_path) as db:
+        db.execute("UPDATE pending_insights SET note_payload_json=?", (json.dumps(note, ensure_ascii=True),))
+    if action == "delete":
+        model.delete_session_evidence("s0")
+    elif action == "restore":
+        archive = data.export_snapshot()
+        model.add_boundary("never_store", "reunião")
+        data.restore_snapshot(archive)
+    else:
+        with sqlite3.connect(data.db_path) as db:
+            db.execute("INSERT INTO boundaries(kind,value,created_at) VALUES ('never_store','reunião','now')")
+        UserModel(tmp_path)
+    service.sync_proposals()
+    [retained] = service.list()
+    assert retained["id"] == item["id"]
+    assert retained["state"] == "snoozed"
+    assert retained.get("note_payload") is None
+    assert service.ensure_reflection_payloads() == 1
+    assert "reunião" not in str(service.list()).casefold()
+    assert not any(row.get("rationale") for row in model.evidence("node", node))
+    assert len(model.evidence("node", node)) == 4

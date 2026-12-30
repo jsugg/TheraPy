@@ -813,6 +813,12 @@ class WorkerService:
             await client.close()
         durations_ms["inference"] = (time.monotonic() - started) * 1000
         self._checks["inference"] = "ready"
+        try:
+            from therapy.knowledge.context import warm_semantic_anchors
+
+            await asyncio.to_thread(warm_semantic_anchors)
+        except Exception:
+            pass
 
     async def _warm_process(self) -> None:
         durations_ms: dict[str, float] = {}

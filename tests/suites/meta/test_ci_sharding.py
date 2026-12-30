@@ -1309,7 +1309,16 @@ def test_a_model_takes_its_name_only_whole(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(("file", "expected"), [
     ("app.js", "account voice layout menu"),
-    ("capture-v62/app.js", "account voice layout menu"),
+    ("capture-v62/app.js", "account voice layout menu durability"),
+    ("capture-v62/capture-core.js", "durability"),
+    ("capture-v62/capture-graph.js", "durability"),
+    ("capture-v62/capture-runtime.js", "durability"),
+    ("capture-v62/capture-session.js", "durability"),
+    ("capture-v62/frame-clock.js", "durability"),
+    ("capture-v62/mic-capture-worker.js", "durability"),
+    ("capture-v62/native-frame-marker.js", "durability"),
+    ("capture-v62/recovery-store.js", "durability"),
+    ("capture-v62/turn-ledger.js", "durability"),
     ("index.html", "account voice layout menu"),
     ("ui/tokens.css", "layout menu"),
     ("ui/sheet.js", "layout menu"),
@@ -1336,7 +1345,11 @@ def test_changed_paths_only_prioritize_the_browser_plan(tmp_path: Path) -> None:
         "tests/suites/dom/test_signin_password_reset.py": "registration",
         "tests/suites/dom/test_ui_polish_layout.py": "registration layout",
         "src/therapy/server/static/app.js": "account voice layout menu",
-        "src/therapy/server/static/capture-v62/app.js": "account voice layout menu",
+        "src/therapy/server/static/capture-v62/app.js": "account voice layout menu durability",
+        "tests/suites/dom/test_capture_v62_a_hold_the_page_unloads_during_is_kept.py": "durability",
+        "tests/suites/dom/test_capture_clock_checkpoint_refresh.py": "durability",
+        "tests/suites/dom/capture_clock_checkpoint_refresh.mjs": "durability",
+        "tests/suites/dom/ramp_microphone.py": "durability",
         "src/therapy/server/static/ui/account-gate.js": "account menu",
         "src/therapy/server/static/ui/memory.js": "account voice layout",
         "tests/suites/dom/test_your_data.py": "account",
@@ -1416,11 +1429,20 @@ def test_dom_priorities_preserve_the_balanced_plan(tmp_path: Path) -> None:
     ]
     assert (REPO_ROOT / menu_file).read_text().splitlines() == menu
     targets.extend(ci_shard_tests.manifest_files([*selectors, watchdog, *menu, *sorted(layout | registration)]))
+    unload = "tests/suites/dom/test_capture_v62_a_hold_the_page_unloads_during_is_kept.py"
+    targets.append(unload)
+    durability = {
+        f"{unload}::test_a_hold_the_page_unloads_during_leaves_a_durable_draft[{ms}]"
+        for ms in (300, 2500)
+    } | {
+        f"{unload}::test_a_hold_whose_relay_clock_proves_around_first_checkpoint_ack_survives_short_unload[{order}]"
+        for order in ("after-ack", "before-ack")
+    }
     nodes = ci_shard_tests.collect_nodeids(targets)
     voice_nodes = {n for n in nodes if n in selectors or n.partition("::")[0] == selectors[-1]}
     assert set(selectors[:2]) < voice_nodes
     shards, _, _ = ci_shard_tests.build_shard_plan(nodes, 3)
-    groups = ("account", "registration", "voice", "watchdog", "layout", "menu")
+    groups = ("account", "registration", "voice", "watchdog", "layout", "menu", "durability")
     for active in ("", *groups, " ".join(groups)):
         with patch.dict(os.environ, CI_DOM_PRIORITIES=active), patch.object(
             ci_shard_tests, "collect_nodeids", return_value=nodes,
@@ -1454,6 +1476,8 @@ def test_dom_priorities_preserve_the_balanced_plan(tmp_path: Path) -> None:
             expected.update(layout)
         if "menu" in active:
             expected.update(menu)
+        if "durability" in active:
+            expected.update(durability)
         assert sorted(priorities) == sorted(expected)
 
 
@@ -1480,11 +1504,55 @@ def test_priority_cases_run_first_and_report_failures_without_stopping_the_shard
     )
     assert result.returncode == 1, result.stdout + result.stderr
     assert (tmp_path / "order").read_text().split() == ["2", "4", "0", "1", "3"]
-    assert result.stdout.index(f"ci-shard: failed {nodes[2]}") < result.stdout.index("FAILURES")
+    line = f"ci-shard: failed {nodes[2]} [call] assert 2 != 2"
+    assert result.stdout.count(line) == 1
+    assert result.stdout.index(line) < result.stdout.index("FAILURES")
     data = json.loads(report.read_text())
     assert data["selected"] == data["executed"] == 5
     assert set(data["node_outcomes"]) == set(nodes)
     assert data["node_outcomes"][nodes[2]]["outcome"] == "failed"
+
+
+def test_shard_explains_failed_phases_before_the_next_test(tmp_path: Path) -> None:
+    (tmp_path / "conftest.py").write_text(
+        "def pytest_runtest_logstart(nodeid): print('starting', nodeid, flush=True)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_phases.py").write_text(
+        "import pytest\n"
+        "@pytest.fixture\n"
+        "def resource(request):\n"
+        "    if request.param == 'setup': raise LookupError('missing input')\n"
+        "    yield\n"
+        "    raise RuntimeError('cleanup failed')\n"
+        "@pytest.mark.parametrize('resource', ['setup', 'both'], indirect=True)\n"
+        "def test_case(resource): raise ValueError('wrong note\\n' + 'x' * 800)\n"
+        "def test_skip(): pytest.skip('optional')\n"
+        "def test_expected(): pytest.xfail('expected')\n"
+        "def test_last(): pass\n",
+        encoding="utf-8",
+    )
+    report = tmp_path / "report.json"
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", str(tmp_path / "test_phases.py"), f"--rootdir={tmp_path}",
+         "-p", "tests.utils.ci_shard_plugin", "-p", "no:cacheprovider", "-q", f"--ci-shard-report={report}"],
+        cwd=REPO_ROOT, env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    prefix = "test_phases.py::test_"
+    lines = [line for line in result.stdout.splitlines() if line.startswith("ci-shard: ")]
+    assert len(lines) == 3
+    assert lines[0] == f"ci-shard: error {prefix}case[setup] [setup] LookupError: missing input"
+    assert lines[1].startswith(f"ci-shard: failed {prefix}case[both] [call] ValueError: wrong note")
+    assert len(lines[1]) < 400
+    assert lines[2] == f"ci-shard: error {prefix}case[both] [teardown] RuntimeError: cleanup failed"
+    assert result.stdout.index(lines[0]) < result.stdout.index(f"starting {prefix}case[both]")
+    assert result.stdout.index(lines[2]) < result.stdout.index(f"starting {prefix}skip")
+    data = json.loads(report.read_text())
+    assert data["selected"] == data["executed"] == 5
+    assert data["node_outcomes"][prefix + "case[both]"]["outcome"] == "error"
+    assert data["node_outcomes"][prefix + "last"]["outcome"] == "passed"
 
 
 def test_ci_runs_every_browser_test_one_at_a_time() -> None:
@@ -1625,7 +1693,10 @@ def test_a_void_test_runs_once_more_by_itself(
         capture_output=True, text=True, check=False,
     )
     assert res.returncode == exit_code, res.stdout + res.stderr
-    assert f"ci-shard: failed {nodeids[0]}" not in res.stdout, "the first result was a certified void"
+    diagnostic = f"ci-shard: failed {nodeids[0]}"
+    before_void = re.split(r"^GATE_VOID ", res.stdout, maxsplit=1, flags=re.MULTILINE)[0]
+    assert diagnostic not in before_void, "the first result was a certified void"
+    assert res.stdout.count(diagnostic) == int(second == "red" and reruns == 1)
     ran = (tmp_path / "runs").read_text(encoding="utf-8").split()
     assert ran[20:] == ["0"] * reruns, "only the void test runs again, once"
     if "red" not in first:
@@ -1705,6 +1776,22 @@ def test_pre_push_dispatch_runs_only_the_held_reconnect_case() -> None:
     assert f"--test-name-pattern=^{case}$" in run.call_args.args[0]
 
 
+def test_smart_turn_smoke_requires_one_named_case_and_keeps_the_full_sweep() -> None:
+    from tests.suites.unit import test_capture_smart_turn_endpoint as endpoint
+
+    case = "Smart Turn fallback keeps both words through 1800 ms and splits at 2100 ms"
+    with patch.object(subprocess, "run") as run:
+        run.return_value.returncode = 0
+        run.return_value.stdout = "ok 1 - capture_smart_turn_endpoint.mjs\n# pass 1\n"
+        with pytest.raises(AssertionError):
+            endpoint.test_smart_turn_fallback_smoke()
+        run.return_value.stdout = f"ok 1 - {case}\n# pass 1\n"
+        endpoint.test_smart_turn_fallback_smoke()
+        assert f"--test-name-pattern=^{case}$" in run.call_args.args[0]
+        endpoint.test_capture_smart_turn_endpoint()
+        assert not any(arg.startswith("--test-name-pattern") for arg in run.call_args.args[0])
+
+
 def test_early_contracts_run_before_the_shard_plans() -> None:
     steps = _ci_steps("static")
     check = _named_step("static", "Run smoke tests")
@@ -1716,7 +1803,11 @@ def test_early_contracts_run_before_the_shard_plans() -> None:
     assert recipe.replace("\\\n", " ").split() == [
         "$(PY)", "-m", "pytest", "-q", "-p", "no:cacheprovider",
         "tests/suites/dom/test_capture_native_source_marker.py::test_native_marker_graph",
+        "tests/suites/dom/test_capture_clock_checkpoint_refresh.py::"
+        "test_clock_proof_refreshes_unsafe_first_checkpoint_and_guards_edges",
         "tests/suites/unit/test_ordered_dispatch_http.py::test_ordered_dispatch_preserves_capture_mode_on_voice_upload",
+        "tests/suites/unit/test_capture_smart_turn_endpoint.py::test_smart_turn_fallback_smoke",
+        "tests/suites/unit/test_backup_reader.py::test_reader_export_preserves_every_source_byte_and_job",
         "tests/suites/unit/test_password_policy.py",
         "tests/suites/unit/test_account_unlock.py::test_the_right_pin_unlocks_and_marks_the_unlock_time",
         "tests/suites/integration/test_route_policy.py::test_manifest_matches_every_fastapi_operation",
@@ -1752,11 +1843,17 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
         assert "needs" not in jobs[job]
         assert "if" not in jobs[job]
         assert "continue-on-error" not in jobs[job]
-    for job, command in (
-        ("pyright", "uv run --locked pyright --warnings"),
-        ("sharding", "uv run --locked python -m pytest tests/suites/meta/test_ci_sharding.py -p no:cacheprovider -q"),
+    for job, name, command in (
+        ("pyright", "Strict Pyright", "uv run --locked pyright --warnings"),
+        (
+            "sharding",
+            "Verify CI sharding, test priorities and coverage gates",
+            "uv run --locked python -m pytest tests/suites/meta/test_ci_sharding.py "
+            "tests/suites/meta/test_ci_test_priorities.py -p no:cacheprovider -q",
+        ),
     ):
-        check = next(step for step in _ci_steps(job) if step.get("run") == command)
+        check = _named_step(job, name)
+        assert check["run"] == command
         assert "if" not in check
         assert "continue-on-error" not in check
 

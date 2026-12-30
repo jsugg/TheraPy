@@ -122,6 +122,7 @@ DEFAULT_API: dict[str, dict[str, object]] = {
     "/api/profile": {
         "name": "Ana", "birthday": "1990-05-17", "celebrate": True, "timezone": "UTC", "birthday_week": None,
     },
+    "/api/proactivity/topics/suppressed": {"topics": []},
     "/api/telemetry/client": {"accepted": 0},
 }
 

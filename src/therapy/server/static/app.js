@@ -8868,7 +8868,7 @@ async function confirmSheet(title, description, label) {
   return choice === "confirm";
 }
 
-function deferClaimMutation(kind, claim, action, body = {}, restore = null) {
+function deferClaimMutation(kind, claim, action, body = {}, restore = null, duplicate = null) {
   if (!MemorySurface.current(kind, claim)) return;
   const plural = kind === "node" ? "nodes" : "edges";
   const suffix = ["confirm", "reject", "review"].includes(action) ? `/${action}` : "";
@@ -8889,6 +8889,7 @@ function deferClaimMutation(kind, claim, action, body = {}, restore = null) {
     },
     onError: (error) => {
       restore?.();
+      if (error.code === "duplicate_claim" && duplicate) return duplicate();
       if (action !== "delete") return Toast.reportFailure(error);
       console.error("[memory forget failed]", error);
       Toast.show({ message: I18n.t("forgetFailed"), duration: 6000, noticeKey: "request-failed:forget" });
@@ -9009,9 +9010,19 @@ function renderClaim(claim, kind, nodeNames) {
       item.setAttribute("aria-expanded", "false");
       statement.textContent = value;
       item.inert = true;
+      const account = window.TherapyAccountGate?.accountId;
+      const locale = I18n.locale();
       deferClaimMutation(kind, claim, "edit", { statement: value }, () => {
         statement.textContent = MemorySurface.statement(claim);
         item.inert = false;
+      }, () => {
+        if (!item.isConnected || !MemorySurface.current(kind, claim) || I18n.locale() !== locale
+            || account !== window.TherapyAccountGate?.accountId || detail.querySelector("textarea")) return;
+        editor.querySelector("p").replaceWith(memoryText("p", "duplicateClaim"));
+        detail.replaceChildren(editor);
+        detail.hidden = false;
+        item.setAttribute("aria-expanded", "true");
+        input.focus();
       });
     }, "primary");
     controls.append(save, cancel);
@@ -9759,18 +9770,49 @@ function renderUpcoming(jobs, upcoming = null) {
   const actions = document.createElement("div"); actions.className = "upcoming-actions";
   const skip = textElement("button", I18n.t("skipThisOne"));
   skip.type = "button"; skip.className = "upcoming-skip";
-  skip.addEventListener("click", async () => {
-    await api(`/api/proactivity/jobs/${encodeURIComponent(pending.id)}/suppress`, { method: "POST" });
-    await loadProactivity();
-  });
   const mute = textElement("button", I18n.t("notThisTopic"));
   mute.type = "button"; mute.className = "upcoming-mute"; mute.disabled = !pending.topic;
-  mute.addEventListener("click", async () => {
-    await api("/api/proactivity/topics/suppress", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ topic: pending.topic }),
+  // One press at a time, and a request that fails says so and gives the buttons back.
+  const act = (button, send, done) => button.addEventListener("click", async () => {
+    const account = window.TherapyAccountGate?.accountId;
+    skip.disabled = mute.disabled = true;
+    try {
+      await send();
+      if (account !== window.TherapyAccountGate?.accountId) return;
+      done?.(account);
+      await loadProactivity();
+    } catch {
+      if (account !== window.TherapyAccountGate?.accountId) return;
+      Toast.show({ message: I18n.t("requestFailed"), duration: 6000, noticeKey: "request-failed" });
+      skip.disabled = false;
+      mute.disabled = !pending.topic;
+    }
+  });
+  act(skip, () => api(`/api/proactivity/jobs/${encodeURIComponent(pending.id)}/suppress`, {
+    method: "POST", headers: MemorySurface.accountHeaders(),
+  }));
+  const mutedTopic = pending.topic;
+  act(mute, () => api("/api/proactivity/topics/suppress", {
+    method: "POST", headers: { ...MemorySurface.accountHeaders(), "Content-Type": "application/json" },
+    body: JSON.stringify({ topic: mutedTopic }),
+  }), (account) => {
+    const headers = MemorySurface.accountHeaders();
+    Toast.show({
+      message: I18n.t("topicMuted", { topic: mutedTopic }),
+      undoLabel: I18n.t("undo"),
+      duration: 6000,
+      onUndo: async () => {
+        if (account !== window.TherapyAccountGate?.accountId) return;
+        await api("/api/proactivity/topics/unsuppress", {
+          method: "POST", headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify({ topic: mutedTopic }),
+        });
+        if (account !== window.TherapyAccountGate?.accountId) return;
+        Toast.show({ message: I18n.t("topicUnmuted", { topic: mutedTopic }), duration: 5000 });
+        await loadProactivity();
+      },
+      onError: Toast.reportFailure,
     });
-    await loadProactivity();
   });
   actions.append(skip, mute);
   root.appendChild(actions);
@@ -9863,23 +9905,69 @@ function reportOpened(jobId) {
   }).catch(() => {});
 }
 
+function renderMutedTopics(topics) {
+  const section = $("muted-topics-section");
+  const root = $("muted-topics");
+  if (!section || !root) return;
+  const list = Array.isArray(topics) ? topics : [];
+  root.replaceChildren();
+  section.hidden = list.length === 0;
+  list.forEach((topic, index) => {
+    const row = document.createElement("div");
+    row.className = "muted-topic-row";
+    row.setAttribute("role", "listitem");
+    const label = textElement("span", topic, "muted-topic-name");
+    label.id = `muted-topic-${index}`;
+    const allow = textElement("button", I18n.t("allowTopicAgain"), "muted-topic-allow");
+    allow.type = "button";
+    allow.dataset.i18n = "allowTopicAgain";
+    allow.setAttribute("aria-describedby", label.id);
+    allow.addEventListener("click", async () => {
+      const account = window.TherapyAccountGate?.accountId;
+      allow.disabled = true;
+      try {
+        await api("/api/proactivity/topics/unsuppress", {
+          method: "POST",
+          headers: { ...MemorySurface.accountHeaders(), "Content-Type": "application/json" },
+          body: JSON.stringify({ topic }),
+        });
+        if (account !== window.TherapyAccountGate?.accountId) return;
+        Toast.show({ message: I18n.t("topicUnmuted", { topic: topic }), duration: 5000 });
+        await loadProactivity();
+      } catch (error) {
+        if (account !== window.TherapyAccountGate?.accountId) return;
+        Toast.reportFailure(error);
+        allow.disabled = false;
+      }
+    });
+    row.append(label, allow);
+    root.appendChild(row);
+  });
+}
+
+let latestProactivityLoad = 0;
+
 async function loadProactivity(current = workspaceReadGuard()) {
-  if (!current()) return false;
+  const load = ++latestProactivityLoad;
+  const fresh = () => load === latestProactivityLoad && current();
+  if (!fresh()) return false;
   const results = await Promise.allSettled([
     loadSection(["proactivity-channels"], "/api/proactivity",
-      settings => renderProactivity(settings.channels || []), current),
-    loadWaiting(pendingCheckInJobId, current, jobId => {
-      if (!current() || pendingCheckInJobId !== jobId) return;
+      settings => renderProactivity(settings.channels || []), fresh),
+    loadSection(["muted-topics"], "/api/proactivity/topics/suppressed",
+      payload => renderMutedTopics(payload.topics || []), fresh),
+    loadWaiting(pendingCheckInJobId, fresh, jobId => {
+      if (!fresh() || pendingCheckInJobId !== jobId) return;
       pendingCheckInJobId = null;
       reportOpened(jobId);
     }),
-    loadSection(["digest-list"], "/api/proactivity/digests", renderDigests, current),
+    loadSection(["digest-list"], "/api/proactivity/digests", renderDigests, fresh),
     loadSection(["upcoming-check-in", "past-check-ins"], "/api/proactivity/jobs", ledger => {
       renderUpcoming(ledger.jobs || [], ledger.upcoming);
       renderPastCheckIns(ledger.jobs || [], { reflections: ledger.reflections, full: false, page: 1 });
       reportVisibleModel();
-    }, current),
-    renderPushState({ isCurrent: current }),
+    }, fresh),
+    renderPushState({ isCurrent: fresh }),
   ]);
   return results.every(result => result.status === "fulfilled" && result.value !== false);
 }
@@ -10066,7 +10154,9 @@ document.addEventListener("therapy:account-changed", () => {
   pastCheckInState = { jobs: [], reflections: [], full: false, page: 1 };
   for (const id of ["model-nodes", "model-edges", "pending-insights", "stored-counts", "model-graph",
                     "model-subtitle", "boundary-list", "past-check-ins", "research-documents",
-                    "proactivity-channels", "upcoming-check-in", "in-app-outreach", "digest-list"]) $(id).replaceChildren();
+                    "proactivity-channels", "muted-topics", "upcoming-check-in", "in-app-outreach", "digest-list"]) $(id).replaceChildren();
+  $("muted-topics-section").hidden = true;
+  $("muted-topics").removeAttribute("data-load-failed");
   delete $("stored-counts").dataset.conversationCount;
   collapseReviewQueue();
   $("review-queue-wrap").hidden = true;
@@ -10246,6 +10336,7 @@ $("boundary-form").addEventListener("submit", async (event) => {
   const boundary = { kind: $("boundary-kind").value, value: $("boundary-value").value.trim() };
   if (!boundary.value) return;
   let destructiveTotal = 0;
+  let hasCleanup = false;
   let requestBody = { ...boundary };
   let savedResponse = null;
   try {
@@ -10256,18 +10347,21 @@ $("boundary-form").addEventListener("submit", async (event) => {
       })).preview || { total: 0, sample_statements: [] };
       for (let attempt = 0; attempt < 2; attempt += 1) {
         destructiveTotal = Number(preview.total || 0);
+        const cleanup = preview.cleanup;
+        hasCleanup = cleanup && Object.values(cleanup).some(count => count > 0);
         const docCount = Number(preview.research_documents || 0);
         const unverifiedCount = Number(preview.unverified_research_documents || 0);
         requestBody = {
           ...boundary,
           expected_total: destructiveTotal,
+          ...(cleanup ? { expected_cleanup: cleanup } : {}),
           expected_research_documents: docCount,
           expected_unverified_research_documents: unverifiedCount,
           ...(typeof preview.approval_token === "string" && preview.approval_token
             ? { expected_approval_token: preview.approval_token }
             : {}),
         };
-        if (destructiveTotal > 0 || unverifiedCount > 0) {
+        if (destructiveTotal > 0 || unverifiedCount > 0 || hasCleanup) {
           const sampleItems = (preview.sample_statements || []).slice(0, 3);
           const samplesText = sampleItems.length ? `\n\n${sampleItems.map((s) => `• ${s}`).join("\n")}` : "";
           const derivedCount = Math.max(0, destructiveTotal - docCount);
@@ -10321,6 +10415,12 @@ $("boundary-form").addEventListener("submit", async (event) => {
               { count: derivedCount, value: boundary.value, samples: samplesText },
             );
           }
+          if (hasCleanup) {
+            if (!destructiveTotal) titleText = I18n.t("cleanupTitle", { value: boundary.value });
+            const extra = [I18n.t("cleanupDetails", cleanup)];
+            if (cleanup.schedules) extra.push(I18n.t("cleanupSchedules", cleanup));
+            descText = [descText, ...extra].filter(Boolean).join("\n\n");
+          }
           if (Number(preview.html_documents || 0) > 0) {
             descText = `${descText}\n\n${I18n.t("neverStoreHtmlNote")}`;
           }
@@ -10335,7 +10435,7 @@ $("boundary-form").addEventListener("submit", async (event) => {
           const confirmed = await confirmSheet(
             titleText,
             descText,
-            I18n.t(destructiveTotal > 0 ? "neverStoreConfirmButton" : "neverStoreUnverifiedButton"),
+            I18n.t(destructiveTotal > 0 || hasCleanup ? "neverStoreConfirmButton" : "neverStoreUnverifiedButton"),
           );
           if (!confirmed) return;
         }
@@ -10361,7 +10461,7 @@ $("boundary-form").addEventListener("submit", async (event) => {
     }
     $("boundary-value").value = ""; await loadWorkspace();
     const created = savedResponse?.created !== false;
-    if (!created || (boundary.kind === "never_store" && destructiveTotal > 0)) {
+    if (!created || hasCleanup || (boundary.kind === "never_store" && destructiveTotal > 0)) {
       Toast.show({
         message: boundary.kind === "never_store" && destructiveTotal > 0
           ? I18n.t("neverStoreAdded")

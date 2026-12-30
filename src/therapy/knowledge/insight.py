@@ -12,7 +12,7 @@ import re
 import sqlite3
 import unicodedata
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -25,7 +25,9 @@ from therapy.database import (
     bump_owner_memory_revision,
     open_database_path,
     owner_generation,
+    owner_memory_revision,
 )
+from therapy.knowledge import derived
 from therapy.knowledge.reflection_writer import (
     LINKABLE_EDGE_TYPES,
     ReflectionPayload,
@@ -57,6 +59,10 @@ from therapy.observability.model import InteractionOperation
 from therapy.server.data_marker import confined_sqlite_path
 from therapy.write_fence import FencedConnection
 
+type _ReflectionCandidate = tuple[
+    str, ClaimKind, int, str, list[dict[str, object]], str,
+    int | None, str | None, int | None, list[dict[str, object]], str | None,
+]
 type Recapper = Callable[[str], Awaitable[str]]
 type InsightState = Literal[
     "queued", "delivered", "shown", "snoozed", "confirmed", "rejected", "dismissed"
@@ -1785,6 +1791,87 @@ class InsightService:
 
         telemetry.record_metric("therapy_insight_queue_depth", int(row["count"]), {})
 
+    @staticmethod
+    def _materialize_tx(
+        connection: sqlite3.Connection, kind: ClaimKind, claim_id: int, event_id: int, now: str,
+    ) -> bool:
+        locked_event = connection.execute(
+            """
+            SELECT id, created_at FROM lifecycle_events
+            WHERE id = ? AND claim_kind = ? AND claim_id = ?
+              AND event_type = 'longitudinal_judgment'
+              AND to_status = 'proposed'
+            """,
+            (event_id, kind, claim_id),
+        ).fetchone()
+        if locked_event is None:
+            return False
+        table = "nodes" if kind == "node" else "edges"
+        locked_claim = connection.execute(
+            f"SELECT statement, status, n_auditable_occurrences, n_auditable_sessions "
+            f"FROM {table} WHERE id = ?",
+            (claim_id,),
+        ).fetchone()
+        if locked_claim is None or locked_claim["status"] != "proposed":
+            return False
+        locked_evidence = connection.execute(
+            """
+            SELECT id, source_state FROM claim_evidence
+            WHERE claim_kind = ? AND claim_id = ?
+            ORDER BY observed_at, id
+            """,
+            (kind, claim_id),
+        ).fetchall()
+        snapshot = {
+            "evidence_ids": [str(item["id"]) for item in locked_evidence],
+            "auditable_occurrences": int(
+                locked_claim["n_auditable_occurrences"]
+            ),
+            "auditable_sessions": int(locked_claim["n_auditable_sessions"]),
+            "source_states": [
+                str(item["source_state"]) for item in locked_evidence
+            ],
+        }
+        cursor = connection.execute(
+            """
+            INSERT OR IGNORE INTO pending_insights (
+                id, claim_kind, claim_id, proposal_event_id,
+                statement_snapshot, evidence_snapshot_json,
+                proposed_at, state, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+            """,
+            (
+                uuid4().hex,
+                kind,
+                claim_id,
+                event_id,
+                str(locked_claim["statement"]),
+                json.dumps(snapshot, separators=(",", ":")),
+                str(locked_event["created_at"]),
+                now,
+                now,
+            ),
+        )
+        return cursor.rowcount > 0
+
+    @classmethod
+    def dismiss_for_edit(cls, connection: sqlite3.Connection, kind: ClaimKind, claim_id: int) -> None:
+        """Snapshot outstanding proposals before replacing the statement, in the edit transaction."""
+        now = _utc_now()
+        for event in connection.execute(
+            """SELECT id FROM lifecycle_events WHERE claim_kind=? AND claim_id=?
+               AND event_type='longitudinal_judgment' AND to_status='proposed'
+               AND NOT EXISTS (SELECT 1 FROM pending_insights WHERE proposal_event_id=lifecycle_events.id)""",
+            (kind, claim_id),
+        ).fetchall():
+            cls._materialize_tx(connection, kind, claim_id, event["id"], now)
+        for row in connection.execute(
+            """UPDATE pending_insights SET state='dismissed', resolved_at=?, updated_at=?
+               WHERE claim_kind=? AND claim_id=? AND state IN ('queued','delivered','shown','snoozed')
+               RETURNING id""", (now, now, kind, claim_id),
+        ).fetchall():
+            cls._history(connection, row["id"], "dismissed", None)
+
     def sync_proposals(self, *, expected_generation: str | None = None) -> int:
         """Materialize unsynced graph proposal events into durable queue records."""
         effective_gen = (
@@ -1821,64 +1908,7 @@ class InsightService:
                     connection.execute("BEGIN IMMEDIATE")
                     if owner_generation(connection) != effective_gen:
                         return created
-                    locked_event = connection.execute(
-                        """
-                        SELECT id, created_at FROM lifecycle_events
-                        WHERE id = ? AND claim_kind = ? AND claim_id = ?
-                          AND event_type = 'longitudinal_judgment'
-                          AND to_status = 'proposed'
-                        """,
-                        (event_id, kind, claim_id),
-                    ).fetchone()
-                    if locked_event is None:
-                        continue
-                    table = "nodes" if kind == "node" else "edges"
-                    locked_claim = connection.execute(
-                        f"SELECT statement, status, n_auditable_occurrences, n_auditable_sessions "
-                        f"FROM {table} WHERE id = ?",
-                        (claim_id,),
-                    ).fetchone()
-                    if locked_claim is None or locked_claim["status"] != "proposed":
-                        continue
-                    locked_evidence = connection.execute(
-                        """
-                        SELECT id, source_state FROM claim_evidence
-                        WHERE claim_kind = ? AND claim_id = ?
-                        ORDER BY observed_at, id
-                        """,
-                        (kind, claim_id),
-                    ).fetchall()
-                    snapshot = {
-                        "evidence_ids": [str(item["id"]) for item in locked_evidence],
-                        "auditable_occurrences": int(
-                            locked_claim["n_auditable_occurrences"]
-                        ),
-                        "auditable_sessions": int(locked_claim["n_auditable_sessions"]),
-                        "source_states": [
-                            str(item["source_state"]) for item in locked_evidence
-                        ],
-                    }
-                    cursor = connection.execute(
-                        """
-                        INSERT OR IGNORE INTO pending_insights (
-                            id, claim_kind, claim_id, proposal_event_id,
-                            statement_snapshot, evidence_snapshot_json,
-                            proposed_at, state, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
-                        """,
-                        (
-                            uuid4().hex,
-                            kind,
-                            claim_id,
-                            event_id,
-                            str(locked_claim["statement"]),
-                            json.dumps(snapshot, separators=(",", ":")),
-                            str(locked_event["created_at"]),
-                            now,
-                            now,
-                        ),
-                    )
-                    inserted = cursor.rowcount > 0
+                    inserted = self._materialize_tx(connection, kind, claim_id, event_id, now)
                     created += int(inserted)
             if inserted:
                 _record_transition("proposed")
@@ -1891,6 +1921,7 @@ class InsightService:
         state: InsightState | None = None,
         offered_only: bool = False,
         now: datetime | None = None,
+        transaction: sqlite3.Connection | None = None,
     ) -> list[InsightRecord]:
         """Return queue records, oldest proposal first."""
         query = "SELECT * FROM pending_insights"
@@ -1906,15 +1937,20 @@ class InsightService:
         if clauses:
             query += " WHERE " + " AND ".join(clauses)
         query += " ORDER BY proposed_at, id"
-        with self._connect() as connection:
+        with (self._connect() if transaction is None else nullcontext(transaction)) as connection:
             rows = connection.execute(query, tuple(params)).fetchall()
         return [self._shape(row, now=now) for row in rows]
 
     def get(self, insight_id: str, *, now: datetime | None = None) -> InsightRecord | None:
-        """Return one queue record by id."""
+        """Keep the decision in the ledger while a withdrawn reflection is unavailable."""
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT * FROM pending_insights WHERE id = ?", (insight_id,)
+                """SELECT p.* FROM pending_insights p WHERE p.id=? AND NOT (
+                       p.state IN ('queued','delivered','shown') AND EXISTS (
+                           SELECT 1 FROM lifecycle_events e WHERE e.claim_id=p.claim_id
+                           AND e.claim_kind=p.claim_kind AND e.event_type='source_deleted'
+                           AND e.to_status='needs_revalidation' AND e.id>p.proposal_event_id
+                       ))""", (insight_id,)
             ).fetchone()
         return self._shape(row, now=now) if row is not None else None
 
@@ -2003,13 +2039,13 @@ class InsightService:
 
     def _related_claim_for(
         self, connection: sqlite3.Connection, claim_kind: ClaimKind, claim_id: int
-    ) -> tuple[str | None, int | None, list[dict[str, object]]]:
+    ) -> tuple[int | None, str | None, int | None, list[dict[str, object]]]:
         if claim_kind != "node":
-            return None, None, []
+            return None, None, None, []
         placeholders = ",".join("?" for _ in LINKABLE_EDGE_TYPES)
         edge = connection.execute(
             f"""
-            SELECT type, src, dst FROM edges
+            SELECT id, type, src, dst FROM edges
             WHERE status IN ('observation', 'proposed', 'confirmed')
               AND type IN ({placeholders})
               AND (src = ? OR dst = ?)
@@ -2018,7 +2054,7 @@ class InsightService:
             (*sorted(LINKABLE_EDGE_TYPES), claim_id, claim_id),
         ).fetchone()
         if edge is None:
-            return None, None, []
+            return None, None, None, []
         other_id = int(edge["dst"]) if int(edge["src"]) == claim_id else int(edge["src"])
         other = connection.execute(
             "SELECT id, type, status, never_initiate FROM nodes WHERE id = ?", (other_id,)
@@ -2029,7 +2065,14 @@ class InsightService:
             or bool(other["never_initiate"])
             or str(other["type"]) not in {"goal", "value", "strength", "strategy"}
         ):
-            return str(edge["type"]), None, []
+            return None, None, None, []
+        from therapy.dialogue.outreach import ProactivityService
+
+        note = {"related_claim_id": other_id, "related_edge_type": edge["type"], "related_edge_id": edge["id"]}
+        if not ProactivityService._related_allowed(  # pyright: ignore[reportPrivateUsage]
+            connection, claim_id, note, ProactivityService._blocked_terms(connection), datetime.now(UTC),  # pyright: ignore[reportPrivateUsage]
+        ):
+            return None, None, None, []
         ev_rows = [
             dict(r)
             for r in connection.execute(
@@ -2041,7 +2084,7 @@ class InsightService:
                 (other_id,),
             ).fetchall()
         ]
-        return str(edge["type"]), other_id, ev_rows
+        return edge["id"], str(edge["type"]), other_id, ev_rows
 
     def _build_payload_for_row(
         self, connection: sqlite3.Connection, row: sqlite3.Row
@@ -2050,7 +2093,7 @@ class InsightService:
         claim_id = int(row["claim_id"])
         table = "nodes" if kind == "node" else "edges"
         claim = connection.execute(
-            f"SELECT type, statement FROM {table} WHERE id = ?", (claim_id,)
+            f"SELECT type, statement FROM {table} WHERE id = ? AND status IN ('proposed','confirmed')", (claim_id,)
         ).fetchone()
         if claim is None:
             return None
@@ -2073,7 +2116,7 @@ class InsightService:
         ev_langs = [str(e.get("language") or "") for e in evidence if e.get("language") in {"en", "es", "pt"}]
         if ev_langs:
             language = max(set(ev_langs), key=ev_langs.count)
-        rel_edge_type, rel_claim_id, rel_ev = self._related_claim_for(connection, kind, claim_id)
+        rel_edge_id, rel_edge_type, rel_claim_id, rel_ev = self._related_claim_for(connection, kind, claim_id)
         rationale = next(
             (
                 str(e["rationale"]).strip()
@@ -2082,7 +2125,7 @@ class InsightService:
             ),
             None,
         )
-        return build_deterministic_reflection(
+        payload = build_deterministic_reflection(
             claim_kind=kind,
             claim_id=claim_id,
             node_type=node_type,
@@ -2095,10 +2138,20 @@ class InsightService:
             rationale=rationale,
         )
 
+        if payload and payload.get("related_claim_id") is not None:
+            payload["related_edge_id"] = rel_edge_id
+        return payload
+
     def ensure_reflection_payloads(self) -> int:
         """Build verified reflection payloads for queued/snoozed insights missing one."""
         updated = 0
         with self._connect() as connection, connection:
+            if not connection.execute(
+                "SELECT 1 FROM pending_insights WHERE state IN ('queued','delivered','shown','snoozed') "
+                "AND coalesce(note_payload_json,'')='' LIMIT 1"
+            ).fetchone():
+                return 0
+            connection.execute("BEGIN IMMEDIATE")
             rows = connection.execute(
                 """
                 SELECT * FROM pending_insights
@@ -2125,7 +2178,8 @@ class InsightService:
             return self.ensure_reflection_payloads()
         updated = 0
         with self._connect() as connection:
-            start_gen = owner_generation(connection)
+            connection.execute("BEGIN")
+            revision = owner_memory_revision(connection)
             rows = connection.execute(
                 """
                 SELECT * FROM pending_insights
@@ -2135,7 +2189,7 @@ class InsightService:
                 """
             ).fetchall()
             persona, default_lang = self._latest_session_persona_and_language(connection)
-            candidates: list[tuple[str, ClaimKind, int, str, list[dict[str, object]], str, str | None, int | None, list[dict[str, object]], str | None]] = []
+            candidates: list[_ReflectionCandidate] = []
             for row in rows:
                 kind = cast(ClaimKind, row["claim_kind"])
                 claim_id = int(row["claim_id"])
@@ -2158,7 +2212,7 @@ class InsightService:
                     continue
                 ev_langs = [str(e.get("language") or "") for e in evidence if e.get("language") in {"en", "es", "pt"}]
                 lang = max(set(ev_langs), key=ev_langs.count) if ev_langs else default_lang
-                rel_edge_type, rel_claim_id, rel_ev = self._related_claim_for(connection, kind, claim_id)
+                rel_edge_id, rel_edge_type, rel_claim_id, rel_ev = self._related_claim_for(connection, kind, claim_id)
                 rationale = next(
                     (
                         str(e["rationale"]).strip()
@@ -2168,21 +2222,64 @@ class InsightService:
                     None,
                 )
                 candidates.append(
-                    (str(row["id"]), kind, claim_id, str(claim["type"]), evidence, lang, rel_edge_type, rel_claim_id, rel_ev, rationale)
+                    (str(row["id"]), kind, claim_id, str(claim["type"]), evidence, lang, rel_edge_id, rel_edge_type, rel_claim_id, rel_ev, rationale)
                 )
-        for insight_id, kind, claim_id, node_type, evidence, lang, rel_edge_type, rel_claim_id, rel_ev, rationale in candidates:
-            payload = await write_reflection_with_llm(
-                claim_kind=kind,
-                claim_id=claim_id,
-                node_type=node_type,
-                evidence=evidence,
-                language=lang,
-                persona=persona,
-                related_edge_type=rel_edge_type,
-                related_claim_id=rel_claim_id,
-                related_evidence=rel_ev,
-                rationale=rationale,
-            )
+            versions = {r["id"]: (r["state"], r["updated_at"], r["proposal_event_id"]) for r in rows}
+
+        from therapy.dialogue.dispatch import (
+            ProviderNotAdmitted,
+            resolve_background_dispatch,
+        )
+
+        class Withdrawn(ProviderNotAdmitted):
+            pass
+
+        policy = resolve_background_dispatch(None, None)
+
+        async def write(candidate: _ReflectionCandidate) -> int:
+            insight_id, kind, claim_id, node_type, evidence, lang, rel_edge_id, rel_edge_type, rel_claim_id, rel_ev, rationale = candidate
+
+            def current(db: sqlite3.Connection) -> bool:
+                row = db.execute(
+                    "SELECT state,updated_at,proposal_event_id FROM pending_insights WHERE id=? "
+                    "AND coalesce(note_payload_json,'')=''", (insight_id,),
+                ).fetchone()
+                if not row or tuple(row) != versions[insight_id] or owner_memory_revision(db) != revision:
+                    return False
+                if not self._claim_valid_for_insight_tx(db, kind, claim_id):
+                    return False
+                live = [dict(r) for r in db.execute(
+                    "SELECT * FROM claim_evidence WHERE claim_kind=? AND claim_id=? AND source_state='active' "
+                    "ORDER BY observed_at DESC, id DESC", (kind, claim_id),
+                )]
+                return live == evidence and self._related_claim_for(db, kind, claim_id) == (
+                    rel_edge_id, rel_edge_type, rel_claim_id, rel_ev,
+                )
+
+            def admit() -> None:
+                with self._connect() as db:
+                    db.execute("BEGIN")
+                    if not current(db) or resolve_background_dispatch(None, None) != policy:
+                        raise Withdrawn("Reflection source changed")
+
+            try:
+                admit()
+                payload = await write_reflection_with_llm(
+                    claim_kind=kind,
+                    claim_id=claim_id,
+                    node_type=node_type,
+                    evidence=evidence,
+                    language=lang,
+                    persona=persona,
+                    related_edge_type=rel_edge_type,
+                    related_claim_id=rel_claim_id,
+                    related_evidence=rel_ev,
+                    rationale=rationale,
+                    before_dispatch=admit,
+                )
+                admit()
+            except Withdrawn:
+                return 0
             if payload is None:
                 payload = build_deterministic_reflection(
                     claim_kind=kind,
@@ -2197,11 +2294,13 @@ class InsightService:
                     rationale=rationale,
                 )
             if payload is None:
-                continue
+                return 0
+            if payload.get("related_claim_id") is not None:
+                payload["related_edge_id"] = rel_edge_id
             with self._connect() as connection, connection:
                 connection.execute("BEGIN IMMEDIATE")
-                if owner_generation(connection) != start_gen:
-                    return updated
+                if not current(connection):
+                    return 0
                 cursor = connection.execute(
                     """
                     UPDATE pending_insights SET note_payload_json = ?, updated_at = ?
@@ -2209,7 +2308,10 @@ class InsightService:
                     """,
                     (json.dumps(payload, ensure_ascii=False, separators=(",", ":")), _utc_now(), insight_id),
                 )
-                updated += int(cursor.rowcount > 0)
+                return int(cursor.rowcount > 0)
+
+        for candidate in candidates:
+            updated += await write(candidate)
         return updated
 
     def prioritized_eligible(self, *, readonly: bool = False) -> list[InsightRecord]:
@@ -2309,6 +2411,7 @@ class InsightService:
                 )
             except sqlite3.OperationalError:
                 pass
+            derived.withdraw(connection, insight=insight_id)
             bump_owner_memory_revision(connection)
             self._history(connection, insight_id, "never_raise", None)
             updated = connection.execute(
@@ -2328,29 +2431,36 @@ class InsightService:
             ).fetchone()
             if row is None:
                 return None
-            connection.execute(
-                """
-                UPDATE pending_insights
-                SET state = CASE WHEN state IN ('queued', 'delivered', 'snoozed') THEN 'shown' ELSE state END,
-                    delivered_at = COALESCE(delivered_at, ?),
-                    snoozed_until = NULL,
-                    updated_at = ?
-                WHERE id = ?
-                """,
-                (now, now, insight_id),
-            )
-            self._history(connection, insight_id, "discussion_started", session_id)
+            self.record_discussion_tx(connection, insight_id, session_id, now)
             updated = connection.execute(
                 "SELECT * FROM pending_insights WHERE id = ?", (insight_id,)
             ).fetchone()
         self._record_queue_depth()
         return self._shape(updated) if updated is not None else None
 
+    @staticmethod
+    def record_discussion_tx(connection: sqlite3.Connection, insight_id: str, session_id: str, now: str) -> None:
+        connection.execute(
+            """
+            UPDATE pending_insights
+            SET state = CASE WHEN state IN ('queued', 'delivered', 'snoozed') THEN 'shown' ELSE state END,
+                delivered_at = COALESCE(delivered_at, ?),
+                snoozed_until = NULL,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (now, now, insight_id),
+        )
+        InsightService._history(connection, insight_id, "discussion_started", session_id)
+
     def discussion_context(self, session_id: str) -> str | None:
         """Return exploration-only guidance when `session_id` was opened via 'let's talk about it'."""
         if not session_id:
             return None
+        from therapy.dialogue.outreach import ProactivityService
+
         with self._connect() as connection:
+            connection.execute("BEGIN")
             hist = connection.execute(
                 """
                 SELECT insight_id FROM insight_history
@@ -2359,7 +2469,7 @@ class InsightService:
                 """,
                 (session_id,),
             ).fetchone()
-            if hist is None:
+            if hist is None or not ProactivityService.reflection_allowed(connection, hist["insight_id"]):
                 return None
             row = connection.execute(
                 "SELECT * FROM pending_insights WHERE id = ?", (hist["insight_id"],)
@@ -2525,6 +2635,15 @@ class InsightService:
 
         def _insight_permitted(item: InsightRecord) -> bool:
             stmt = item["statement_snapshot"]
+            note = item.get("note_payload")
+            if note and any(not _text_allowed(text) for text in derived.strings(note)):
+                return False
+            if note and note.get("related_claim_id") is not None:
+                from therapy.dialogue.outreach import ProactivityService
+
+                with self._connect() as db:
+                    if not ProactivityService.reflection_allowed(db, item["id"]):
+                        return False
             if not _text_allowed(stmt):
                 return False
             if item["claim_kind"] == "node":
@@ -3085,6 +3204,7 @@ class InsightService:
                     if cursor.rowcount != 1:
                         raise _GenerationMismatch
                     if target == "snoozed":
+                        derived.withdraw(connection, insight=insight["id"])
                         bump_owner_memory_revision(connection)
                     self._history(connection, insight["id"], target, session_id)
                     updated = connection.execute(
@@ -3112,6 +3232,7 @@ class InsightService:
                     (until, _utc_now(), insight_id),
                 )
                 if cursor.rowcount:
+                    derived.withdraw(connection, insight=insight_id)
                     bump_owner_memory_revision(connection)
                     self._history(connection, insight_id, "snoozed", None)
         changed = cursor.rowcount > 0
@@ -3229,6 +3350,7 @@ class InsightService:
                     (now, now, insight_id),
                 )
                 if cursor.rowcount:
+                    derived.withdraw(connection, insight=insight_id)
                     bump_owner_memory_revision(connection)
                     self._history(connection, insight_id, "dismissed", None)
         changed = cursor.rowcount > 0

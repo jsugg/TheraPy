@@ -25,9 +25,11 @@ from therapy.control_format import check_compatibility
 from therapy.database import (
     open_database_path,
     owner_key_directory,
+    release_same_thread_handoff,
     sqlite_busy_timeout,
     sqlite_timeout,
 )
+from therapy.knowledge import derived
 from therapy.knowledge.research_ingest import SEARCHABLE_PROFILE_SEPARATOR
 from therapy.knowledge.schema import (
     CLAIM_STATUSES,
@@ -38,6 +40,7 @@ from therapy.knowledge.schema import (
     MAX_QUOTE_CHARS,
     NODE_TYPES,
     TOMBSTONE_KEY_FILE,
+    TombstoneKeyUnavailable,
     canonical_edge_type,
     canonical_node_type,
     compatible_resolution_types,
@@ -108,6 +111,7 @@ class BoundaryPreview(TypedDict):
     unverified_research_filenames: list[str]
     html_documents: int
     approval_token: str
+    cleanup: dict[str, int]
     matching_sessions_kept: int
     total: int
     sample_statements: list[str]
@@ -119,6 +123,10 @@ class UnverifiedResearchDocument(TypedDict):
 
 
 type _UnverifiedFingerprint = tuple[int, str, str, str]
+
+
+class DuplicateClaimError(sqlite3.IntegrityError):
+    """An owner edit would collide with another claim's normalized identity."""
 
 
 class BoundaryPreviewMismatch(RuntimeError):
@@ -884,6 +892,50 @@ class UserModel:
                 with connection:
                     prune_orphan_node_vectors(connection)
 
+            with connection:
+                connection.execute("BEGIN")
+                legacy = connection.execute(
+                    """SELECT 1 FROM lifecycle_events e WHERE event_type='source_deleted'
+                       AND from_status IN ('rejected','superseded') AND to_status='needs_revalidation'
+                       AND NOT EXISTS (SELECT 1 FROM lifecycle_events later WHERE later.claim_kind=e.claim_kind
+                           AND later.claim_id=e.claim_id AND later.id>e.id) LIMIT 1"""
+                ).fetchone()
+                patterns = [r[0] for r in connection.execute("SELECT value FROM boundaries WHERE kind='never_store'")]
+                cleanup = bool(patterns) or connection.execute(
+                    "SELECT 1 FROM claim_evidence WHERE source_state!='active' AND rationale IS NOT NULL LIMIT 1"
+                ).fetchone()
+                needed = legacy or (cleanup and derived.plan(connection, patterns, inactive=True).changes)
+            if needed:
+                with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    self.repair_decisions(connection)
+
+    def repair_decisions(self, connection: sqlite3.Connection) -> None:
+        """Run under the upgrade or restore writer, after installing the owner's rules."""
+        from therapy.database import bump_owner_memory_revision
+
+        patterns = [r[0] for r in connection.execute("SELECT value FROM boundaries WHERE kind='never_store'")]
+        plan = derived.plan(connection, patterns, inactive=True)
+        plan.apply(connection)
+        repaired = False
+        for event in connection.execute(
+            """SELECT * FROM lifecycle_events e WHERE event_type='source_deleted'
+               AND from_status IN ('rejected','superseded') AND to_status='needs_revalidation'
+               AND NOT EXISTS (SELECT 1 FROM lifecycle_events later WHERE later.claim_kind=e.claim_kind
+                               AND later.claim_id=e.claim_id AND later.id>e.id)"""
+        ).fetchall():
+            kind = event["claim_kind"]
+            table = "nodes" if kind == "node" else "edges"
+            if connection.execute(
+                f"UPDATE {table} SET status=? WHERE id=? AND status='needs_revalidation'",
+                (event["from_status"], event["claim_id"]),
+            ).rowcount:
+                self._record_event(connection, kind, event["claim_id"], "needs_revalidation",
+                                   event["from_status"], "source_deletion_repaired")
+                repaired = True
+        if repaired or plan.changes:
+            bump_owner_memory_revision(connection)
+
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
         """Yield a per-thread SQLite connection, reused across calls.
@@ -1024,12 +1076,40 @@ class UserModel:
         ).fetchall():
             self._tombstone(connection, claim_kind, _forgotten_source(str(session_id)))
 
-    def forgotten_sources(self, connection: sqlite3.Connection) -> set[str]:
+    @staticmethod
+    def withdrawn_sources(
+        data_dir: Path, db: sqlite3.Connection, now: str, *, outreach: bool = False, key: bytes | None = None,
+    ) -> tuple[set[tuple[str, int]], set[str]]:
+        rows = db.execute(
+            """WITH blocked(kind, id) AS (
+                   SELECT claim_kind, claim_id FROM pending_insights AS p
+                   WHERE (state='dismissed' OR (state='snoozed' AND snoozed_until > ?))
+                   AND proposal_event_id = (SELECT max(proposal_event_id) FROM pending_insights
+                       WHERE claim_kind=p.claim_kind AND claim_id=p.claim_id)
+                   UNION SELECT 'node', id FROM nodes WHERE user_edited=1
+                       OR status IN ('rejected','superseded','needs_revalidation')
+                       OR (? AND (never_initiate=1 OR sensitivity='crisis'))
+                   UNION SELECT 'edge', id FROM edges WHERE user_edited=1
+                       OR status IN ('rejected','superseded','needs_revalidation')
+               )
+               SELECT DISTINCT b.kind, b.id, e.source_session_id FROM blocked b
+               LEFT JOIN claim_evidence e ON e.claim_kind=b.kind AND e.claim_id=b.id""",
+            (now, outreach),
+        ).fetchall()
+        return (
+            {(kind, claim) for kind, claim, _ in rows},
+            {sid for _, _, sid in rows if sid is not None} | UserModel.forgotten_sources(data_dir, db, key=key),
+        )
+
+    @staticmethod
+    def forgotten_sources(data_dir: Path, connection: sqlite3.Connection, *, key: bytes | None = None) -> set[str]:
         """The conversations a claim the owner forgot was learned from."""
         digests = {str(row[0]) for row in connection.execute("SELECT digest FROM tombstones")}
         if not digests:
             return set()
-        key = self._require_tombstone_key(connection)
+        key = key or read_verified_tombstone_key(data_dir, connection)
+        if key is None:
+            raise TombstoneKeyUnavailable()
         return {
             str(session_id)
             for (session_id,) in connection.execute("SELECT id FROM sessions")
@@ -1364,6 +1444,9 @@ class UserModel:
         derived_count = graph_claims + inbox_rows + summaries
         from therapy.knowledge.research_ingest import ERASURE_TEXT_VERSION
 
+        cleanup = derived.plan(
+            connection, [value], removed={("node", i) for i in node_ids} | {("edge", i) for i in edge_ids},
+        ) if kind == "never_store" else derived.Cleanup()
         token_payload = json.dumps(
             {
                 "generation": owner_generation(connection),
@@ -1371,6 +1454,7 @@ class UserModel:
                 "kind": kind,
                 "value": value,
                 "derived": derived_count,
+                "cleanup": cleanup.changes,
                 "nodes": node_fingerprints,
                 "edges": edge_fingerprints,
                 "inbox": inbox_fingerprints,
@@ -1396,6 +1480,7 @@ class UserModel:
             "unverified_research_filenames": [doc[1] for doc in unverified_docs],
             "html_documents": html_documents,
             "approval_token": approval_token,
+            "cleanup": cleanup.counts,
             "matching_sessions_kept": matching_sessions_kept,
             "total": total,
             "sample_statements": samples,
@@ -1405,7 +1490,9 @@ class UserModel:
         """Read-only preview of what adding a boundary would match/purge."""
         valid_kind, cleaned = self._validate_boundary_inputs(kind, value)
         with self._connect() as connection:
-            return self._build_preview(connection, valid_kind, cleaned)
+            with connection:
+                connection.execute("BEGIN")
+                return self._build_preview(connection, valid_kind, cleaned)
 
     def add_boundary(
         self,
@@ -1442,6 +1529,7 @@ class UserModel:
         expected_research_document_ids: Sequence[int] | None = None,
         expected_unverified_research_documents: int | None = None,
         expected_approval_token: str | None = None,
+        expected_cleanup: dict[str, int] | None = None,
         require_original_approval: bool = False,
     ) -> tuple[dict[str, int], bool, list[UnverifiedResearchDocument]]:
         """Add the rule and report purged rows and originals that require manual review."""
@@ -1495,6 +1583,10 @@ class UserModel:
 
                             ensure_research_original_text_columns(connection)
                         live_preview = self._build_preview(connection, valid_kind, value)
+                        if require_original_approval and any(live_preview["cleanup"].values()) and (
+                            expected_cleanup != live_preview["cleanup"] or not expected_approval_token
+                        ):
+                            raise BoundaryPreviewMismatch(live_preview, "Review changes to explanations and scheduled topics.")
                         live_derived = (
                             live_preview["graph_claims"]
                             + live_preview["inbox_rows"]
@@ -1568,6 +1660,8 @@ class UserModel:
                         (valid_kind, value, _utc_now()),
                     )
                     created = cursor.rowcount > 0
+                    if valid_kind == "never_initiate":
+                        derived.withdraw(connection, topic=value)
                     counts = {
                         "graph_claims_removed": 0,
                         "inbox_rows_removed": 0,
@@ -1689,6 +1783,9 @@ class UserModel:
             _matching_sessions_kept,
             _samples,
         ) = self._scan_boundary_matches(connection, value, include_research=False)
+        derived.plan(
+            connection, [value], removed={("node", i) for i in node_ids} | {("edge", i) for i in edge_ids},
+        ).apply(connection)
         if connection.execute(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='memory_translations'"
         ).fetchone():
@@ -3090,6 +3187,8 @@ class UserModel:
         turn_id = quote.get("turn_id") if quote is not None else None
         raw_rationale = quote.get("rationale") if quote is not None else None
         rationale = raw_rationale.strip()[:1_000] if isinstance(raw_rationale, str) and raw_rationale.strip() else None
+        if rationale and self._is_never_store_tx(connection, rationale):
+            rationale = None
         # Missing dates on imported turns must not acquire the import date.
         observed_at = quote.get("observed_at") if quote is not None else None
         if observed_at is None:
@@ -4772,6 +4871,7 @@ class UserModel:
         never_initiate: bool | None = None,
         expected_last_seen: str | None = None,
         expected_statement: str | None = None,
+        dismiss_proposals: bool = False,
     ) -> bool:
         """Apply an owner edit and record its bounded mutation outcome."""
         try:
@@ -4780,7 +4880,7 @@ class UserModel:
                 statement=statement,
                 never_initiate=never_initiate,
                 expected_last_seen=expected_last_seen,
-                expected_statement=expected_statement,
+                expected_statement=expected_statement, dismiss_proposals=dismiss_proposals,
             )
         except (PermissionError, ValueError, sqlite3.IntegrityError):
             _record_graph_mutation("edit", "rejected")
@@ -4799,6 +4899,7 @@ class UserModel:
         never_initiate: bool | None = None,
         expected_last_seen: str | None = None,
         expected_statement: str | None = None,
+        dismiss_proposals: bool = False,
     ) -> bool:
         """Apply authoritative owner edit, tombstoning prior identity."""
         with self._connect() as connection:
@@ -4825,9 +4926,15 @@ class UserModel:
                         (row["type"], new_key, node_id),
                     ).fetchone()
                     if conflict is not None:
-                        raise sqlite3.IntegrityError(
+                        raise DuplicateClaimError(
                             "edited statement conflicts with existing node"
                         )
+                from therapy.knowledge.insight import InsightService
+
+                if dismiss_proposals:
+                    InsightService.dismiss_for_edit(connection, "node", node_id)
+                derived.withdraw(connection, claim=("node", node_id))
+                if statement is not None:
                     self._tombstone(
                         connection,
                         "node",
@@ -4903,12 +5010,13 @@ class UserModel:
     def edit_edge(
         self, edge_id: int, *, statement: str, expected_last_seen: str | None = None,
         expected_statement: str | None = None,
+        dismiss_proposals: bool = False,
     ) -> bool:
         """Apply an owner edge edit and record its bounded mutation outcome."""
         try:
             changed = self._edit_edge(
                 edge_id, statement=statement, expected_last_seen=expected_last_seen,
-                expected_statement=expected_statement,
+                expected_statement=expected_statement, dismiss_proposals=dismiss_proposals,
             )
         except (PermissionError, ValueError, sqlite3.IntegrityError):
             _record_graph_mutation("edit", "rejected")
@@ -4922,11 +5030,17 @@ class UserModel:
     def _edit_edge(
         self, edge_id: int, *, statement: str, expected_last_seen: str | None = None,
         expected_statement: str | None = None,
+        dismiss_proposals: bool = False,
     ) -> bool:
         """Apply authoritative owner edit to an edge claim."""
         with self._connect() as connection:
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute(
+                    "SELECT * FROM edges WHERE id = ?", (edge_id,)
+                ).fetchone()
+                if row is None or not _matches_card(row, (expected_statement, expected_last_seen)):
+                    return False
                 try:
                     new_statement = self._validate_content(statement, [])
                 except PermissionError:
@@ -4935,11 +5049,16 @@ class UserModel:
                 if self._is_never_store_tx(connection, new_statement):
                     _record_suppression("edge")
                     return False
-                row = connection.execute(
-                    "SELECT * FROM edges WHERE id = ?", (edge_id,)
-                ).fetchone()
-                if row is None or not _matches_card(row, (expected_statement, expected_last_seen)):
-                    return False
+                if connection.execute(
+                    "SELECT 1 FROM edges WHERE src=? AND dst=? AND type=? AND statement_key=? AND id!=?",
+                    (row["src"], row["dst"], row["type"], normalize_statement(new_statement), edge_id),
+                ).fetchone():
+                    raise DuplicateClaimError("edited statement conflicts with existing edge")
+                from therapy.knowledge.insight import InsightService
+
+                if dismiss_proposals:
+                    InsightService.dismiss_for_edit(connection, "edge", edge_id)
+                derived.withdraw(connection, claim=("edge", edge_id))
                 self._tombstone(
                     connection,
                     "edge",
@@ -5008,6 +5127,7 @@ class UserModel:
                 ).fetchone()
                 if row is None or not _matches_card(row, expected):
                     return False
+                derived.withdraw(connection, claim=("edge", edge_id))
                 self._tombstone(
                     connection,
                     "edge",
@@ -5070,6 +5190,7 @@ class UserModel:
                 ).fetchone()
                 if row is None or not _matches_card(row, expected):
                     return False
+                derived.withdraw(connection, claim=("node", node_id))
                 incident = connection.execute(
                     "SELECT * FROM edges WHERE src = ? OR dst = ?", (node_id, node_id)
                 ).fetchall()
@@ -5222,11 +5343,17 @@ class UserModel:
         self,
     ) -> list[tuple[ClaimKind, GraphNode | GraphEdge, list[str]]]:
         """Read observation claims and their active evidence IDs from one snapshot."""
+        return self.judgment_snapshot()[1]
+
+    def judgment_snapshot(
+        self,
+    ) -> tuple[tuple[str, int, int], list[tuple[ClaimKind, GraphNode | GraphEdge, list[str]]]]:
         self.revalidate_stale()
         results: list[tuple[ClaimKind, GraphNode | GraphEdge, list[str]]] = []
         with self._connect() as connection:
             connection.execute("BEGIN")
             try:
+                revision = owner_memory_revision(connection)
                 node_rows = connection.execute(
                     "SELECT * FROM nodes WHERE status = 'observation' ORDER BY id"
                 ).fetchall()
@@ -5263,7 +5390,7 @@ class UserModel:
                     )
             finally:
                 connection.rollback()
-        return results
+        return revision, results
 
     def _propose(
         self,
@@ -5272,12 +5399,15 @@ class UserModel:
         lease: SessionLease | None,
         *,
         expected_evidence_ids: Sequence[str] | None = None,
+        expected_revision: tuple[str, int, int] | None = None,
     ) -> bool:
         table = "nodes" if claim_kind == "node" else "edges"
         with self._connect() as connection:
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
                 self._require_lease(connection, lease)
+                if expected_revision is not None and owner_memory_revision(connection) != expected_revision:
+                    return False
                 row = connection.execute(
                     f"SELECT * FROM {table} WHERE id = ?", (claim_id,)
                 ).fetchone()
@@ -5417,6 +5547,7 @@ class UserModel:
         session_count: int | None = None,
         evidence_ids: Sequence[str] | None = None,
         expected_evidence_ids: Sequence[str] | None = None,
+        expected_revision: tuple[str, int, int] | None = None,
     ) -> bool:
         """Durably record negative longitudinal judgment for the observed evidence snapshot."""
         table = "nodes" if claim_kind == "node" else "edges"
@@ -5424,6 +5555,8 @@ class UserModel:
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
                 self._require_lease(connection, lease)
+                if expected_revision is not None and owner_memory_revision(connection) != expected_revision:
+                    return False
                 row = connection.execute(
                     f"SELECT * FROM {table} WHERE id = ?", (claim_id,)
                 ).fetchone()
@@ -5472,10 +5605,12 @@ class UserModel:
         *,
         lease: SessionLease | None = None,
         expected_evidence_ids: Sequence[str] | None = None,
+        expected_revision: tuple[str, int, int] | None = None,
     ) -> bool:
         """Compatibility alias for evidence-gated node proposal."""
         return self._propose(
-            "node", node_id, lease, expected_evidence_ids=expected_evidence_ids
+            "node", node_id, lease, expected_evidence_ids=expected_evidence_ids,
+            expected_revision=expected_revision,
         )
 
     def propose_edge(
@@ -5484,10 +5619,12 @@ class UserModel:
         *,
         lease: SessionLease | None = None,
         expected_evidence_ids: Sequence[str] | None = None,
+        expected_revision: tuple[str, int, int] | None = None,
     ) -> bool:
         """Propose eligible edge after explicit longitudinal judgment."""
         return self._propose(
-            "edge", edge_id, lease, expected_evidence_ids=expected_evidence_ids
+            "edge", edge_id, lease, expected_evidence_ids=expected_evidence_ids,
+            expected_revision=expected_revision,
         )
 
     def resolve_claim_tx(
@@ -5555,6 +5692,8 @@ class UserModel:
                 f"UPDATE {table} SET status = ?, last_seen = ?, revalidation_due_at = NULL WHERE id = ?",
                 (target, now, claim_id),
             )
+        if target == "rejected":
+            derived.withdraw(connection, claim=(claim_kind, claim_id))
         event_id = self._record_event(
             connection,
             claim_kind,
@@ -5606,6 +5745,7 @@ class UserModel:
         observation_statement: str | None = None,
         expected: ClaimVersion | None = None,
     ) -> bool:
+        release_same_thread_handoff()
         with self._connect() as connection:
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
@@ -5750,14 +5890,19 @@ class UserModel:
         current = now or datetime.now(UTC)
         changed = 0
         with self._connect() as connection:
+            due = ("revalidation_due_at <= ? AND status IN ('observation','proposed','confirmed')")
+            if not connection.execute(
+                f"SELECT 1 FROM nodes WHERE {due} UNION ALL SELECT 1 FROM edges WHERE {due} LIMIT 1",
+                (current.isoformat(), current.isoformat()),
+            ).fetchone():
+                return 0
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
                 for table, kind in (("nodes", "node"), ("edges", "edge")):
                     rows = connection.execute(
                         f"""
                         SELECT id, status FROM {table}
-                        WHERE revalidation_due_at IS NOT NULL
-                          AND revalidation_due_at <= ?
-                          AND status IN ('observation','proposed','confirmed')
+                        WHERE {due}
                         """,
                         (current.isoformat(),),
                     ).fetchall()
@@ -5797,10 +5942,11 @@ class UserModel:
                 rows = connection.execute(
                     """
                     SELECT id, claim_kind, claim_id, quote_text FROM claim_evidence
-                    WHERE source_session_id = ?
+                    WHERE source_session_id = ? AND (? OR source_state != 'deleted')
                     """,
-                    (session_id,),
+                    (session_id, remove_derived),
                 ).fetchall()
+                derived.withdraw(connection, session=session_id)
                 deleted_evidence_ids: set[str] = set()
                 for row in rows:
                     deleted_evidence_ids.add(str(row["id"]))
@@ -5821,7 +5967,7 @@ class UserModel:
                     else:
                         connection.execute(
                             """
-                            UPDATE claim_evidence SET quote_text = NULL,
+                            UPDATE claim_evidence SET quote_text = NULL, rationale = NULL,
                                 source_state = 'deleted', source_deleted_at = ?,
                                 source_marker = ? WHERE id = ?
                             """,
@@ -5833,6 +5979,8 @@ class UserModel:
                                 row["id"],
                             ),
                         )
+                if affected:
+                    derived.plan(connection, (), affected=affected, deleted_ids=deleted_evidence_ids).apply(connection)
                 removed_claims = 0
                 revalidation = 0
                 for kind, claim_id in affected:
@@ -5855,7 +6003,7 @@ class UserModel:
                         )
                         removed_claims += 1
                         continue
-                    if claim["status"] != "confirmed" and not self.is_eligible(
+                    if claim["status"] in {"observation", "proposed"} and not self.is_eligible(
                         dict(claim)
                     ):
                         connection.execute(
@@ -5897,52 +6045,6 @@ class UserModel:
                     "WHERE delivery_session_id = ?",
                     (session_id,),
                 )
-                if deleted_evidence_ids:
-                    stale_insight_ids: list[str] = []
-                    for ins_row in connection.execute(
-                        "SELECT id, note_payload_json FROM pending_insights WHERE note_payload_json IS NOT NULL"
-                    ).fetchall():
-                        ev_ids: set[str] = set()
-                        raw_note = ins_row["note_payload_json"]
-                        if raw_note:
-                            note_obj = cast(object, json.loads(str(raw_note)))
-                            if isinstance(note_obj, dict):
-                                note_ids = cast(dict[str, object], note_obj).get("evidence_ids")
-                                if isinstance(note_ids, list):
-                                    ev_ids.update(str(item) for item in cast(list[object], note_ids))
-                        if ev_ids & deleted_evidence_ids:
-                            stale_insight_ids.append(str(ins_row["id"]))
-                    if stale_insight_ids:
-                        ph = ",".join("?" for _ in stale_insight_ids)
-                        connection.execute(
-                            f"DELETE FROM pending_insights WHERE id IN ({ph})",
-                            tuple(stale_insight_ids),
-                        )
-                        try:
-                            connection.execute(
-                                f"DELETE FROM in_app_messages WHERE insight_id IN ({ph})",
-                                tuple(stale_insight_ids),
-                            )
-                        except sqlite3.OperationalError:
-                            pass
-                        try:
-                            for dig_row in connection.execute(
-                                "SELECT id, job_id, insight_ids_json FROM digests WHERE insight_ids_json IS NOT NULL"
-                            ).fetchall():
-                                dig_ids = cast(object, json.loads(str(dig_row["insight_ids_json"] or "[]")))
-                                if isinstance(dig_ids, list) and any(
-                                    str(item) in stale_insight_ids for item in cast(list[object], dig_ids)
-                                ):
-                                    connection.execute(
-                                        "DELETE FROM digests WHERE id = ?", (dig_row["id"],)
-                                    )
-                                    if dig_row["job_id"] is not None:
-                                        connection.execute(
-                                            "DELETE FROM in_app_messages WHERE job_id = ? AND channel = 'digest'",
-                                            (dig_row["job_id"],),
-                                        )
-                        except sqlite3.OperationalError:
-                            pass
                 connection.execute(
                     "DELETE FROM semantic_embeddings "
                     "WHERE (entity_kind = 'episode' AND entity_id = ?) "

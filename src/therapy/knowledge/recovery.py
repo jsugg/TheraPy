@@ -14,6 +14,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from hashlib import sha256
+from pathlib import Path
 
 from therapy.database import (
     bump_owner_memory_revision,
@@ -91,6 +92,55 @@ AND NOT EXISTS (SELECT 1 FROM tombstones)
 AND NOT EXISTS (SELECT 1 FROM privacy_purge_events)
 AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE name IN ('owner_restore_generation','tombstone_key_identity'))
 """
+
+
+def inventory(data_dir: Path) -> dict[str, int]:
+    """Count unlinked items on one read snapshot. A SQL match grants no processing authority."""
+    uri = confined_sqlite_path(database_path(data_dir)).absolute().as_uri() + "?mode=ro"
+    counts: dict[str, int] = dict.fromkeys((
+        "unlinked", "missing_source", "ambiguous", "missing_run", "failed", "running",
+        "historical_success", "current_success", "sql_matches", "ordinary_linked",
+    ), 0)
+    with closing(sqlite3.connect(uri, uri=True, timeout=sqlite_timeout(2))) as db:
+        db.execute("BEGIN")
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        linked = "EXISTS(SELECT 1 FROM observation_sources WHERE observation_id=i.id)"
+        ambiguous = "EXISTS(SELECT 1 FROM ambiguous_observations WHERE observation_id=i.id)"
+        sources = """(SELECT count(*) FROM turns t WHERE t.session_id=i.session_id AND t.role='user'
+                       AND t.client_turn_id=i.client_turn_id AND t.text=i.text AND t.language=i.language)"""
+        ready = {"turns", "sessions", "observation_sources", "ambiguous_observations",
+                 "ambiguous_observation_turns", "voice_intake", "session_deletions", "session_artifact_state"} <= tables
+        for table in ("boundaries", "tombstones", "privacy_purge_events"):
+            if table not in tables:
+                ready = False
+            counts[table] = int(table in tables and bool(db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()))
+        counts["restored"] = int(bool({"owner_restore_generation", "tombstone_key_identity"} & tables))
+        counts["schema_incomplete"] = int(not ready)
+        rows = db.execute(
+            f"""SELECT i.id, {linked if 'observation_sources' in tables else 0},
+                      {ambiguous if 'ambiguous_observations' in tables else 0},
+                      {sources if 'turns' in tables else 0},
+                      d.state, d.extractor_version
+               FROM observation_inbox i LEFT JOIN distillation_runs d ON d.id=(
+                   SELECT id FROM distillation_runs WHERE session_id=i.session_id
+                   ORDER BY coalesce(finished_at, started_at) DESC, id DESC LIMIT 1)
+               WHERE i.processed_at IS NULL AND i.distillation_run_id IS NULL"""
+        )
+        for item, linked, ambiguous, sources, state, version in rows:
+            if linked:
+                counts["ordinary_linked"] += 1
+                continue
+            counts["unlinked"] += 1
+            if ambiguous or sources > 1:
+                counts["ambiguous"] += 1
+            elif not sources:
+                counts["missing_source"] += 1
+            if state == "succeeded":
+                state = "current_success" if version == distill.EXTRACTOR_VERSION else "historical_success"
+            counts[state or "missing_run"] += 1
+            if ready and db.execute(_SOURCE, (distill.EXTRACTOR_VERSION, item)).fetchone():
+                counts["sql_matches"] += 1
+    return counts
 
 
 def _fingerprint(*values: object) -> str:

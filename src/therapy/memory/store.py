@@ -2707,22 +2707,53 @@ class MemoryStore:
         *, allowed: Callable[[sqlite3.Connection], bool],
     ) -> tuple[str, int, tuple[str, str, str] | None] | None:
         """Claim the delivered message and its opening together, before audio synthesis."""
+        def check(db: sqlite3.Connection) -> bool:
+            return bool(db.execute(
+                "SELECT 1 FROM in_app_messages WHERE job_id=? AND insight_id IS NULL "
+                "AND channel='check_in' AND disposition IS NOT 'dismissed'", (job_id,),
+            ).fetchone()) and allowed(db)
+
+        return self.open_discussion(job_id, None, persona, language, text, allowed=check)
+
+    def open_discussion(
+        self, job_id: str | None, insight_id: str | None, persona: str, language: str, text: str,
+        *, allowed: Callable[[sqlite3.Connection], bool],
+    ) -> tuple[str, int, tuple[str, str, str] | None] | None:
+        from therapy.knowledge.insight import InsightService
+
         with self._connect() as connection, _voice_write(connection, enforce_process=False):
-            row = connection.execute(
-                "SELECT discussed_session_id FROM in_app_messages "
-                "WHERE job_id = ? AND channel = 'check_in' AND insight_id IS NULL "
-                "AND disposition IS NOT 'dismissed'", (job_id,),
-            ).fetchone()
-            if row is None or not allowed(connection):
+            if not allowed(connection) or matches_never_store(connection, text):
                 return None
-            if session_id := row["discussed_session_id"]:
+            row = connection.execute(
+                "SELECT discussed_session_id FROM in_app_messages WHERE job_id=? AND disposition IS NOT 'dismissed' "
+                "AND insight_id IS ?", (job_id, insight_id),
+            ).fetchone() if job_id else None
+            if job_id and row is None and connection.execute(
+                "SELECT 1 FROM proactivity_jobs WHERE id=? AND channel='check_in'", (job_id,),
+            ).fetchone():
+                return None
+            if insight_id and not (row and row[0]):
+                row = connection.execute(
+                    """SELECT h.session_id FROM insight_history h JOIN sessions s ON s.id=h.session_id
+                       WHERE h.insight_id=? AND h.event_type='discussion_started' AND s.ended_at IS NULL
+                       ORDER BY h.id DESC LIMIT 1""", (insight_id,),
+                ).fetchone()
+            if row and row[0]:
+                session_id = str(row[0])
+                if _session_deleted(connection, session_id):
+                    return None
                 opening = connection.execute(
                     "SELECT t.id, t.language, t.text, s.persona FROM turns t "
                     "JOIN sessions s ON s.id = t.session_id WHERE s.id = ? ORDER BY t.id LIMIT 1",
                     (session_id,),
                 ).fetchone()
-                if opening is None:
+                if opening is None or matches_never_store(connection, opening["text"]):
                     return None
+                if job_id:
+                    connection.execute(
+                        "UPDATE in_app_messages SET disposition='acted',snoozed_until=NULL,discussed_session_id=? "
+                        "WHERE job_id=?", (session_id, job_id),
+                    )
                 return session_id, opening["id"], (opening["persona"], opening["language"], opening["text"])
 
             session_id = uuid.uuid4().hex
@@ -2744,6 +2775,8 @@ class MemoryStore:
                 "UPDATE in_app_messages SET disposition = 'acted', snoozed_until = NULL, "
                 "discussed_session_id = ? WHERE job_id = ?", (session_id, job_id),
             )
+            if insight_id:
+                InsightService.record_discussion_tx(connection, insight_id, session_id, now)
             return session_id, turn_id, None
 
     @_traced_storage("memory", "ensure_session")
@@ -6086,6 +6119,7 @@ class MemoryStore:
         audio: bytes,
         sample_rate: int = 16000,
         *,
+        allowed: Callable[[sqlite3.Connection], bool] | None = None,
         voice_intake_claim: str | None = None,
     ) -> bool:
         """Attach synthesized speech to an assistant turn already recorded as text.
@@ -6121,6 +6155,8 @@ class MemoryStore:
             ) as publish,
             _voice_write(connection),
         ):
+            if allowed and not allowed(connection):
+                return False
             row = connection.execute(
                 "SELECT role FROM turns WHERE id = ? AND session_id = ?",
                 (turn_id, session_id),

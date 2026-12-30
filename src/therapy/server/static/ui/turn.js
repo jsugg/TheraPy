@@ -84,7 +84,9 @@
       // A reply lands with its audio, seconds after its words; by then the
       // owner may be recording the next turn, which no reply can finish.
       if (state !== STATES.IDLE && state !== STATES.CAPTURING) {
+        const wasComplete = state === STATES.COMPLETE;
         settle(STATES.COMPLETE);
+        if (!wasComplete) document.dispatchEvent(new CustomEvent("therapy:turn-complete"));
       }
     },
 
