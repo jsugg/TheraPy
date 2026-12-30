@@ -1139,6 +1139,37 @@ test('an ended native relay does not wait for a missing final counter reply', as
   assert.equal(tail?.unknownRawRemainder, true);
 });
 
+for (const progress of ['padding', 'marked silence', 'raw silence']) {
+  test(`live manual release counts ${progress} correctly during the idle drain`, async t => {
+    const c = nativeRelay(t);
+    const relay = c.attach(1);
+    const raw = rawSignal(16 * 160);
+    for (let offset = 0; offset < raw.length; offset += 160) {
+      await feedPacket(c, relay, 16000, raw.subarray(offset, offset + 160), offset * 62.5);
+    }
+    nativeHold(c, relay, 160000, raw.length);
+    if (progress === 'marked silence') await relay.push(16000, zeros(160), 160000);
+    await c.advance(1000);
+    if (progress === 'marked silence') await relay.play();
+    if (progress === 'raw silence') await relay.push(16000, zeros(160), 160000);
+    await relay.render(zeros(128), zeros(128));
+    await c.advance(999);
+    await relay.render(zeros(128), zeros(128));
+    assert.equal(outcome(c, 'draft'), undefined);
+    await c.advance(1);
+    if (progress !== 'padding') {
+      assert.equal(outcome(c, 'draft'), undefined, 'real microphone silence extends the drain');
+      await c.advance(1000);
+    }
+    assert.equal(outcome(c, 'draft')?.disposition, 'unsent-incomplete', 'padding alone cannot defer the retained upload');
+    assert.equal(outcome(c, 'publication'), undefined);
+    assert.deepEqual(c.payload.slice(0, raw.length), offlinePcm(raw, 16000));
+    assert.ok(c.payload.slice(raw.length).every(sample => sample === 0));
+    assert.equal(c.payload.length, raw.length + (progress === 'padding' ? 0 : 160));
+    await relay.close();
+  });
+}
+
 for (const progresses of [true, false]) {
   test(`ended_native_relay_idle_is_based_on_raw_or_marked_pcm ${progresses ? 'progresses to the hard cap' : 'padding only'}`, async t => {
     const c = nativeRelay(t);

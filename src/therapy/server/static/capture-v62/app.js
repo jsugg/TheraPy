@@ -2431,6 +2431,7 @@ function releaseTurnHold() {
 // reply the server has not yet recorded waits for them (`UserFloorLease`). A lease:
 // unrenewed, the server lets it lapse.
 const USER_SPEAKING_HEARTBEAT_MS = 2000;
+const MANUAL_HANDOFF_LIMIT_MS = 45000; // Server FLOOR_HOLD_CHAIN_CAP_S after release.
 let userSpeaking = null;
 let activeLivePlayout = null;
 // The reply playing when the owner started speaking again is silenced. Not
@@ -2528,14 +2529,35 @@ function handleLivePlayout(message, connection, dataChannel) {
   }
 }
 
-function sendUserSpeaking(active, reason) {
-  if (!userSpeaking || !isActiveChannel()) return;
-  userSpeaking.seq += 1;
+function sendUserSpeaking(active, reason, press = userSpeaking) {
+  if (!press || !isActiveChannel()) return;
+  press.seq += 1;
   channel.send(JSON.stringify({
-    type: "user_speaking", active, turn_id: userSpeaking.turnId, seq: userSpeaking.seq, reason,
-    ...(userSpeaking.captureMode === "manual" ? {capture_mode: "manual"} : {}),
+    type: "user_speaking", active, turn_id: press.turnId, seq: press.seq, reason,
+    ...(press.captureMode === "manual" ? {capture_mode: "manual"} : {}),
     client_heard_ms: liveReplyStartedAt === null ? 0 : Math.round(performance.now() - liveReplyStartedAt),
   }));
+}
+
+// The press has ended, but its recording may still be draining or switching to HTTP.
+function renewManualHandoff(press) {
+  const {turnId, peer, owner} = press;
+  const until = performance.now() + MANUAL_HANDOFF_LIMIT_MS;
+  const current = () => isActiveChannel(peer) && owner === conversationOwnershipToken;
+  const timer = setInterval(() => {
+    const entry = audioTurnOutbox.get(turnId);
+    if (!current() || userSpeaking || performance.now() >= until
+      || !(nativeRows.has(turnId) || waitingAudioTurnBubbles.has(turnId) || entry && !entry.undelivered)) {
+      clearInterval(timer);
+      return;
+    }
+    sendUserSpeaking(false, "sending", press);
+  }, USER_SPEAKING_HEARTBEAT_MS);
+  const row = nativeRows.get(turnId);
+  if (row) row.cancelHandoff = () => {
+    clearInterval(timer);
+    if (current()) sendUserSpeaking(false, "cancelled", press);
+  };
 }
 
 function userSpeakingBegan(turnId, captureMode = "hands_free") {
@@ -2544,7 +2566,7 @@ function userSpeakingBegan(turnId, captureMode = "hands_free") {
   if (userSpeaking?.turnId === turnId) return;
   userSpeakingEnded(userSpeaking?.turnId, "cancelled");
   userSpeaking = {
-    turnId, captureMode, seq: 0,
+    turnId, captureMode, seq: 0, peer: channel, owner: conversationOwnershipToken,
     timer: setInterval(() => sendUserSpeaking(true, "heartbeat"), USER_SPEAKING_HEARTBEAT_MS),
   };
   sendUserSpeaking(true, "onset");
@@ -2567,6 +2589,7 @@ function userSpeakingEnded(turnId, reason) {
   clearInterval(userSpeaking.timer);
   sendUserSpeaking(false, reason);
   const manual = userSpeaking.captureMode === "manual";
+  if (manual && reason === "endpoint" && userSpeaking.peer) renewManualHandoff(userSpeaking);
   userSpeaking = null;
   if (!manual || reason !== "endpoint") restoreReplyAfterHandsFree();
   for (const [noticeTurnId, show] of voiceNoticesDeferred) {
@@ -13606,6 +13629,10 @@ async function admitNativeGesture(graph, {id, mode}) {
   return row.policyAdmitted;
 }
 
+function isReleasedDraft(effect) {
+  return effect.type === "draft" && ["unsent-incomplete", "unsent-complete"].includes(effect.disposition);
+}
+
 function applyGraphEffect(graph, effect) {
   if (effect.type === "detector" && effect.edge === "barge-candidate") {
     if (graph === captureGraph) {
@@ -13645,6 +13672,7 @@ function applyGraphEffect(graph, effect) {
         waitingAudioTurnBubbles.delete(id);
       }
       const row = nativeRows.get(id);
+      if (effect.type !== "sealed" && !isReleasedDraft(effect)) row?.cancelHandoff?.();
       row?.micReady?.();
       nativeRows.delete(id);
       if (nativeGesture === id) {
@@ -13731,7 +13759,7 @@ function applyCaptureEffect(effect) {
   }
   if (type === "diagnostic" && effect.name === "capture.successor_after_publish") return;
   if (["draft", "overlap", "not-recorded", "refused", "discarded"].includes(type)) {
-    const released = type === "draft" && ["unsent-incomplete", "unsent-complete"].includes(effect.disposition);
+    const released = isReleasedDraft(effect);
     for (const turnId of effect.ids ?? [id]) {
       // Released, it is still being sent: the outbox delivers it, and its bubble says so until then.
       if (released) {

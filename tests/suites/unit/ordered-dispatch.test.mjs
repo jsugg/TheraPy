@@ -647,3 +647,66 @@ test("turn checks back off after two failures, ignore aborts and admit one recov
   await probe();
   assert.equal(attempts, 9);
 });
+
+test("only a pending live manual recording renews the handoff on its original peer", t => {
+  t.mock.timers.enable({apis: ["setInterval", "setTimeout"]});
+  let elapsed = 0;
+  const tick = () => { elapsed += 2000; t.mock.timers.tick(2000); };
+  const sent = [];
+  const ctx = {
+    channel: {send: data => sent.push(JSON.parse(data))},
+    USER_SPEAKING_HEARTBEAT_MS: 2000, MANUAL_HANDOFF_LIMIT_MS: 45000,
+    conversationOwnershipToken: "owner", userSpeaking: null, liveReplyStartedAt: null, silencingTurnId: null,
+    nativeRows: new Map(), waitingAudioTurnBubbles: new Map(), audioTurnOutbox: new Map(),
+    voiceNoticesDeferred: new Map(), window: {}, document: {hidden: false},
+    performance: {now: () => elapsed}, setInterval, clearInterval, setTimeout, clearTimeout,
+    interruptLivePlayout() {}, restoreReplyAfterHandsFree() {}, cancelTtfaWait() {},
+    isActiveChannel: (candidate = ctx.channel) => candidate === ctx.channel,
+  };
+  const source = app.match(/^function (?:sendUserSpeaking|userSpeakingBegan|userSpeakingEnded|renewManualHandoff)\([\s\S]*?^\}/gm);
+  const {begin, end} = runInNewContext(source.join("\n") + "\n({begin:userSpeakingBegan,end:userSpeakingEnded})", ctx);
+  function release(id, mode = "manual") {
+    ctx.nativeRows.set(id, {});
+    begin(id, mode);
+    end(id, "endpoint");
+    ctx.waitingAudioTurnBubbles.set(id, {});
+  }
+  const renewals = () => sent.filter(m => m.reason === "sending");
+  release("held");
+  tick();
+  ctx.nativeRows.delete("held");
+  tick(); // Retained draft awaiting its HTTP POST.
+  ctx.waitingAudioTurnBubbles.delete("held");
+  ctx.audioTurnOutbox.set("held", {ledger:true});
+  tick(); // A published recording awaiting acceptance.
+  ctx.audioTurnOutbox.delete("held");
+  tick();
+  assert.deepEqual(renewals().map(m => [m.active, m.turn_id, m.seq]), [
+    [false, "held", 3], [false, "held", 4], [false, "held", 5],
+  ]);
+  release("auto", "hands_free");
+  tick();
+  release("old-peer");
+  ctx.channel = {...ctx.channel};
+  tick();
+  release("old-owner");
+  ctx.conversationOwnershipToken = "next";
+  tick();
+  release("failed");
+  ctx.nativeRows.delete("failed");
+  ctx.waitingAudioTurnBubbles.delete("failed");
+  ctx.audioTurnOutbox.set("failed", {undelivered:true});
+  tick();
+  assert.equal(renewals().length, 3);
+  release("silent");
+  ctx.nativeRows.get("silent").cancelHandoff();
+  tick();
+  assert.equal(sent.at(-1).reason, "cancelled");
+  assert.equal(renewals().length, 3);
+  release("abandoned");
+  for (let i = 0; i < 24; i++) tick();
+  const limit = renewals().length;
+  assert.equal(limit, 3 + 22, "a pending upload renews up to the 45 s server cap");
+  tick();
+  assert.equal(renewals().length, limit);
+});
