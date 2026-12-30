@@ -848,3 +848,51 @@ def test_zero_length_wal_without_shm_allows_checkpointed_snapshot(
     assert wal.stat().st_size == 0
     assert not path.with_name(path.name + "-shm").exists()
     assert tree_hashes(tmp_path) == before
+
+
+def test_reader_checks_session_cards_against_forgotten_sources_without_writes(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from therapy import backup_source
+    from therapy.knowledge import user_model
+
+    service = DataSovereignty(data_dir)
+    sid = service.store.create_session()
+    for text in ("A late shift", "Long hours", "I need a break"):
+        service.store.add_turn(sid, "user", "text", "en", text)
+    service.store.set_auto_title(sid, "Working weekends")
+    service.store.end_session(sid, summary="Discussed the weekend schedule.")
+    service.proactivity.update_settings(
+        "check_in", enabled=True, timezone="UTC", quiet_start="00:00", quiet_end="00:00",
+        schedule_time="18:00", schedule_day=2, frequency="daily", topic=None,
+    )
+    service.proactivity.tick(now=datetime.now(UTC).replace(hour=18, minute=1) + timedelta(days=1))
+    with sqlite3.connect(service.db_path) as db:
+        payload, message = db.execute(
+            "SELECT payload_json,message FROM proactivity_jobs JOIN in_app_messages ON job_id=proactivity_jobs.id"
+        ).fetchone()
+        assert json.loads(payload)["source"]["id"] == sid
+        assert message == "Working weekends"
+    assert json.loads(backup_source.reader_export(data_dir))["tables"]["in_app_messages"][0]["message"] == message
+
+    node = service.model.upsert_node("pattern", "Working late", session_id=sid)
+    assert node
+    assert service.model.delete_node(node)
+    with sqlite3.connect(service.db_path) as db:
+        # Simulate an older writer that kept a delivered card after Forget.
+        db.execute("UPDATE proactivity_jobs SET payload_json=?", (payload,))
+        db.execute("UPDATE in_app_messages SET message=?", (message,))
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("a read-only backup must not initialize services or create keys")
+
+    monkeypatch.setattr(user_model, "load_or_create_tombstone_key", forbidden)
+    monkeypatch.setattr(user_model.UserModel, "__init__", forbidden)
+    monkeypatch.setattr(type(service.proactivity), "__init__", forbidden)
+    before = tree_hashes(data_dir)
+    tables = json.loads(backup_source.reader_export(data_dir))["tables"]
+    assert tables["in_app_messages"][0]["message"] == ""
+    assert json.loads(tables["proactivity_jobs"][0]["payload_json"]) == {"revoked": True}
+    assert tree_hashes(data_dir) == before

@@ -989,7 +989,7 @@ class DataSovereignty:
                 from therapy.knowledge import derived
 
                 if tables["proactivity_jobs"]:
-                    self.proactivity.project_check_ins(connection, archive=tables)
+                    ProactivityService.project_check_ins(self.data_dir, connection, archive=tables)
                 derived.plan(tables, _archived_never_store_rules(tables["boundaries"]), inactive=True)
                 # Preserve any accepted user text turns whose observation write
                 # was still pending inside this exact snapshot (e.g. concurrent
@@ -2614,7 +2614,7 @@ class DataSovereignty:
                 if effective_key is not None:
                     record_tombstone_key_identity(connection, effective_key)
                 self.model.repair_decisions(connection)
-                self.proactivity.project_check_ins(connection, tombstone_key=effective_key)
+                ProactivityService.project_check_ins(self.data_dir, connection, tombstone_key=effective_key)
                 if observation_states:
                     stamp_observation_seal(
                         connection,

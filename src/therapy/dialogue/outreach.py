@@ -1461,7 +1461,7 @@ class ProactivityService:
         job = self._job(item)
         notified = _notified(job["result"])
         raw_topic = job["topic"]
-        grounding = self._bound_phrase(connection, job["payload"], blocked, now)
+        grounding = self._bound_phrase(self.data_dir, connection, job["payload"], blocked, now)
         bound = job["payload"].pop("source", None)
         unbound = _unbound_personal(raw_topic, msg_text, job["payload"])
         job["payload"].pop("grounding", None)
@@ -2232,7 +2232,7 @@ class ProactivityService:
                 return False
             if channel == CHECK_IN and not insight_id and not _about(topic):
                 if "source" in stored:
-                    return self._bound_phrase(connection, stored, blocked, now) is not None
+                    return self._bound_phrase(self.data_dir, connection, stored, blocked, now) is not None
                 if _unbound_personal(topic, message, stored):
                     return False
         if insight_id:
@@ -2611,8 +2611,9 @@ class ProactivityService:
             ),
         )
 
+    @staticmethod
     def _source(
-        self, db: sqlite3.Connection, kind: str, key: object, blocked: Sequence[str], now: datetime,
+        data_dir: Path, db: sqlite3.Connection, kind: str, key: object, blocked: Sequence[str], now: datetime,
         *, tombstone_key: bytes | None = None,
     ) -> tuple[str, dict[str, object]] | None:
         """Resolve original source values on this snapshot. Rotation and recency apply at selection only."""
@@ -2644,7 +2645,9 @@ class ProactivityService:
                    AND NOT EXISTS (SELECT 1 FROM session_deletions WHERE id=s.id)
                    AND NOT EXISTS (SELECT 1 FROM crisis_arcs WHERE session_id=s.id)""", (key,),
             ).fetchone()
-            if not row or key in self.model.withdrawn_sources(db, _iso(now), outreach=True, key=tombstone_key)[1]:
+            if not row or key in UserModel.withdrawn_sources(
+                data_dir, db, _iso(now), outreach=True, key=tombstone_key,
+            )[1]:
                 return None
             if any(_matches(str(part), blocked) for part in row[2:] if part):
                 return None
@@ -2666,15 +2669,18 @@ class ProactivityService:
         version = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
         return phrase, {"kind": kind, "id": key, "version": version}
 
+    @classmethod
     def _bound_phrase(
-        self, db: sqlite3.Connection, payload: Mapping[str, object], blocked: Sequence[str], now: datetime,
+        cls, data_dir: Path, db: sqlite3.Connection, payload: Mapping[str, object], blocked: Sequence[str], now: datetime,
         *, tombstone_key: bytes | None = None,
     ) -> str | None:
         binding = payload.get("source")
         if not isinstance(binding, dict):
             return None
         source = cast(dict[str, object], binding)
-        resolved = self._source(db, str(source.get("kind")), source.get("id"), blocked, now, tombstone_key=tombstone_key)
+        resolved = cls._source(
+            data_dir, db, str(source.get("kind")), source.get("id"), blocked, now, tombstone_key=tombstone_key,
+        )
         return resolved[0] if resolved and resolved[1] == source else None
 
     def _grounded_check_in_context(
@@ -2761,7 +2767,7 @@ class ProactivityService:
             if key in seen_node_phrases:
                 continue
             seen_node_phrases.add(key)
-            candidate = self._source(connection, "memory", row["id"], blocked, now)
+            candidate = self._source(self.data_dir, connection, "memory", row["id"], blocked, now)
             if candidate:
                 node_candidates.append(candidate)
 
@@ -2821,7 +2827,7 @@ class ProactivityService:
             if key in seen_session_phrases:
                 continue
             seen_session_phrases.add(key)
-            candidate = self._source(connection, "session", row["id"], blocked, now)
+            candidate = self._source(self.data_dir, connection, "session", row["id"], blocked, now)
             if candidate:
                 session_candidates.append(candidate)
 
@@ -3416,7 +3422,7 @@ class ProactivityService:
                     stored = json.loads(raw_job_payload or "{}")
                     if stored.get("revoked"):
                         continue
-                    item["context"] = self._bound_phrase(connection, stored, blocked, now_dt)
+                    item["context"] = self._bound_phrase(self.data_dir, connection, stored, blocked, now_dt)
                     if item["context"]:
                         item["message"] = item["context"]
                     item["notified"] = _notified(json.loads(result) if result else None)
@@ -3548,12 +3554,14 @@ class ProactivityService:
                 visible.append(item)
         return visible
 
+    @classmethod
     def project_check_ins(
-        self, db: sqlite3.Connection, *, archive: derived.Tables | None = None, tombstone_key: bytes | None = None,
+        cls, data_dir: Path, db: sqlite3.Connection, *,
+        archive: derived.Tables | None = None, tombstone_key: bytes | None = None,
     ) -> None:
         """Validate against the same snapshot being exported or installed."""
         now = _utc_now()
-        blocked = self._blocked_terms(db)
+        blocked = cls._blocked_terms(db)
         hidden: set[str] = set()
         for job, topic, raw, insight, message in db.execute(
             """SELECT j.id, j.topic, j.payload_json, m.insight_id, m.message
@@ -3562,10 +3570,10 @@ class ProactivityService:
         ):
             payload = json.loads(raw)
             if insight:
-                if not self.reflection_allowed(db, insight, delivery_text=message):
+                if not cls.reflection_allowed(db, insight, delivery_text=message):
                     hidden.add(job)
             elif "source" in payload:
-                phrase = self._bound_phrase(db, payload, blocked, now, tombstone_key=tombstone_key)
+                phrase = cls._bound_phrase(data_dir, db, payload, blocked, now, tombstone_key=tombstone_key)
                 if not phrase or phrase != message:
                     hidden.add(job)
             elif _unbound_personal(topic, message, payload):
@@ -3596,7 +3604,7 @@ class ProactivityService:
                 table: [dict(row) for row in connection.execute(f"SELECT * FROM {table}")]
                 for table in tables
             }
-            self.project_check_ins(connection, archive=archive)
+            self.project_check_ins(self.data_dir, connection, archive=archive)
             return dict(archive)
 
     def delete_all(self) -> None:

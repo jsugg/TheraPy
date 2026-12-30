@@ -457,7 +457,7 @@ def test_duplicate_edit_keeps_the_draft(app: AppHarness, locale: str, notice: st
     item.locator(".claim-more").click()
     page.locator('.sheet.show .opt[data-id="edit"]').click()
     item.locator("textarea").fill("Other wording")
-    item.locator(".claim-inline-editor button.primary").click()
+    item.locator('.claim-inline-editor button[data-i18n="save"]').click()
     app.fast_forward(6)
     expect(item.locator("textarea")).to_have_value("Other wording")
     expect(item.locator("textarea")).to_be_focused()

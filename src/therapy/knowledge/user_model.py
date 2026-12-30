@@ -40,6 +40,7 @@ from therapy.knowledge.schema import (
     MAX_QUOTE_CHARS,
     NODE_TYPES,
     TOMBSTONE_KEY_FILE,
+    TombstoneKeyUnavailable,
     canonical_edge_type,
     canonical_node_type,
     compatible_resolution_types,
@@ -1075,8 +1076,9 @@ class UserModel:
         ).fetchall():
             self._tombstone(connection, claim_kind, _forgotten_source(str(session_id)))
 
+    @staticmethod
     def withdrawn_sources(
-        self, db: sqlite3.Connection, now: str, *, outreach: bool = False, key: bytes | None = None,
+        data_dir: Path, db: sqlite3.Connection, now: str, *, outreach: bool = False, key: bytes | None = None,
     ) -> tuple[set[tuple[str, int]], set[str]]:
         rows = db.execute(
             """WITH blocked(kind, id) AS (
@@ -1096,15 +1098,18 @@ class UserModel:
         ).fetchall()
         return (
             {(kind, claim) for kind, claim, _ in rows},
-            {sid for _, _, sid in rows if sid is not None} | self.forgotten_sources(db, key=key),
+            {sid for _, _, sid in rows if sid is not None} | UserModel.forgotten_sources(data_dir, db, key=key),
         )
 
-    def forgotten_sources(self, connection: sqlite3.Connection, *, key: bytes | None = None) -> set[str]:
+    @staticmethod
+    def forgotten_sources(data_dir: Path, connection: sqlite3.Connection, *, key: bytes | None = None) -> set[str]:
         """The conversations a claim the owner forgot was learned from."""
         digests = {str(row[0]) for row in connection.execute("SELECT digest FROM tombstones")}
         if not digests:
             return set()
-        key = key or self._require_tombstone_key(connection)
+        key = key or read_verified_tombstone_key(data_dir, connection)
+        if key is None:
+            raise TombstoneKeyUnavailable()
         return {
             str(session_id)
             for (session_id,) in connection.execute("SELECT id FROM sessions")

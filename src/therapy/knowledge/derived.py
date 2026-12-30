@@ -83,11 +83,11 @@ def plan(
     from therapy.knowledge.user_model import boundary_matches
 
     def rows(table: str) -> Iterable[Row]:
-        if isinstance(source, sqlite3.Connection):
+        if isinstance(source, Mapping):
+            yield from source[table]
+        else:
             for record in source.execute(f"SELECT {_COLUMNS[table]} FROM {table} ORDER BY 1"):
                 yield dict(record)
-        else:
-            yield from source[table]
 
     def matches(value: object) -> bool:
         return any(boundary_matches(pattern, text) for text in strings(value) for pattern in patterns)

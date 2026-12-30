@@ -2016,7 +2016,7 @@ class ContextAssembler:
         # Summaries have no sentence-level provenance. A disputed source cannot
         # override a later edit, rejection or pause via a paraphrased summary.
         with self._connect() as db:
-            return self.model.withdrawn_sources(db, _utc_now())
+            return UserModel.withdrawn_sources(self.model.data_dir, db, _utc_now())
 
     def _uses_anisotropic_embedder(self) -> bool:
         """Return True when the active embedder uses multilingual-e5-small."""
