@@ -44,8 +44,10 @@
       node.textContent = label;
       delete node.dataset.armed;
     };
-    node.addEventListener("click", () => {
+    node.addEventListener("click", (event) => {
       if (armed) {
+        // The second click of a double-click belongs to the press that armed it.
+        if (event.detail > 1) return;
         rest();
         void run(node, onClick);
         return;
@@ -232,7 +234,7 @@
     }
     await refresh();
     // The pressed button went with its row.
-    dialog.querySelector(".owner-create").focus();
+    if (!dialog.contains(document.activeElement)) dialog.querySelector(".owner-create").focus();
   }
 
   function renderAccounts(rows) {
@@ -267,6 +269,7 @@
     await call("POST", `/api/auth/accounts/${encodeURIComponent(id)}/${action}`);
     await refresh();
     // The row was redrawn: its new button takes the place of the one that was pressed.
+    if (dialog.contains(document.activeElement)) return;
     dialog.querySelector(`[data-account-id="${CSS.escape(id)}"] .owner-action`)?.focus();
   }
 })();

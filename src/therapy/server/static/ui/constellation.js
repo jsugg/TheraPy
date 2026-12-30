@@ -227,7 +227,8 @@
     elementNode.addEventListener("keydown", (event) => {
       if (!["Enter", " "].includes(event.key)) return;
       event.preventDefault();
-      callback();
+      // As a click, so whoever listens for one on the map hears it too.
+      elementNode.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
   }
 

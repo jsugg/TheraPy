@@ -1056,8 +1056,14 @@
 
     // Reflections shows no settings, but a list of schedules that did not load is not a silent
     // failure: its card is shown there with its retry.
-    function showSettings(inside) {
-      inside?.closest(".notification-settings")?.setAttribute("data-open", "");
+    function showSettings(inside, failed = true) {
+      const card = inside?.closest(".notification-settings");
+      if (!card) return;
+      inside.toggleAttribute("data-load-failed", failed);
+      if (failed && !card.hasAttribute("data-open")) card.setAttribute("data-open", "failed");
+      else if (card.getAttribute("data-open") === "failed" && !card.querySelector("[data-load-failed]")) {
+        card.removeAttribute("data-open");
+      }
     }
 
     async function loadSection(ids, path, paint, current, reload) {
@@ -1069,6 +1075,7 @@
         const data = await api(path, { headers: accountHeaders() });
         if (!current()) return false;
         await paint(data);
+        for (const container of roots) showSettings(container, false);
         return true;
       } catch {
         if (!current()) return false;
@@ -1747,6 +1754,10 @@
     heading.textContent = I18n.t(heading.dataset.i18n);
     workspace.dataset.tab = value;
     workspace.dataset.view = view;
+    // Shown alone, with no tabs, that panel is a region under the screen's title.
+    const outreach = panels.find((panel) => panel.dataset.memoryPanel === "outreach");
+    outreach.setAttribute("role", view ? "region" : "tabpanel");
+    outreach.setAttribute("aria-labelledby", view ? "workspace-title" : "memory-tab-outreach");
     // The close button names what it closes.
     const close = document.getElementById("model-close");
     close.dataset.i18nAria = value === "memories" ? "closeMemory" : "close";

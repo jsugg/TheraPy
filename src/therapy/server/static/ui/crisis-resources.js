@@ -266,7 +266,8 @@
       }
       contacts.append(item);
     }
-    nameCountry(location);
+    // A deployment's own contacts are whoever it chose, not this country's.
+    nameCountry(configured ? null : location);
     setEmergencyGuidance(generic ? null : emergencyGuidance(data));
     fallback.hidden = !(generic || data.directory);
     deploymentText.textContent = contacts.childElementCount || !fallback.hidden ? "" : data.resources;

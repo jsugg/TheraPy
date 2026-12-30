@@ -24,6 +24,8 @@
   const supported = { voice_speed: true, memory_search: true };
   let revision = 0;
   const saveTurns = new Map();
+  // What the server last held for a setting whose saves are still out.
+  const settled = new Map();
 
   // Navigation stack and browser history controller for the More menu.
   // Depth 0 = chat, depth 1 = More sheet, depth 2 = sub-sheet, workspace, or dialog opened from More.
@@ -581,15 +583,25 @@
     const turn = (saveTurns.get(field) || 0) + 1;
     saveTurns.set(field, turn);
     const number = (value) => (field === "voice_speed" ? Number(value) : value);
+    if (!settled.has(field)) settled.set(field, number(current));
     accept({ [field]: number(choice) }, version);
+    const newest = () => saveTurns.get(field) === turn;
     void api("/api/preferences", {
       method: "PATCH", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ [field]: number(choice) }),
     }).then((data) => {
-      accept(data, version);
+      // An answer speaks for the setting it saved: its copy of the others may predate their own saves.
+      if (data && Object.hasOwn(data, field)) {
+        if (newest()) apply({ [field]: data[field] });
+        else if (settled.has(field)) settled.set(field, data[field]);
+      }
+      if (newest()) settled.delete(field);
       if (field === "voice_timing") document.dispatchEvent(new Event("therapy:voice-timing"));
     }, () => {
-      if (saveTurns.get(field) === turn) apply({ [field]: number(current) });
+      if (newest()) {
+        apply({ [field]: settled.get(field) });
+        settled.delete(field);
+      }
       Toast.show({ message: I18n.t("requestFailed"), duration: 6000, noticeKey: "request-failed" });
       const row = menuSheetOpen && document.querySelector(`.sheet.show .opt[data-id="${id}"]`);
       if (!row) return;

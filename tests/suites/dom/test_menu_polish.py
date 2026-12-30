@@ -1922,7 +1922,7 @@ def test_skipping_a_check_in_cannot_be_pressed_twice_and_a_failure_is_said(app: 
     expect(mute).to_be_enabled()
 
 
-def test_muting_a_topic_says_what_it_did_and_where_to_undo_it(app: AppHarness) -> None:
+def test_muting_a_topic_says_what_it_did_and_promises_no_undo_that_does_not_exist(app: AppHarness) -> None:
     """Not this topic changes a standing rule; it looked like skipping one message and said nothing."""
     _upcoming(app)
     app.api["/api/proactivity/topics/suppress"] = {"topic": "work stress", "cancelled": 1}
@@ -1930,7 +1930,7 @@ def test_muting_a_topic_says_what_it_did_and_where_to_undo_it(app: AppHarness) -
     app.page.locator(".upcoming-mute").click()
 
     expect(app.page.locator(".toast .msg")).to_have_text(
-        "Got it. I won't bring up “work stress” first. You can undo this in Your data, under Limits."
+        "Got it. I won't bring up “work stress” first."
     )
 
 
@@ -2265,8 +2265,8 @@ def test_the_schedules_say_that_they_save_by_themselves(app: AppHarness, locale:
 
 
 def test_muting_a_topic_from_a_waiting_message_says_what_it_did_too(app: AppHarness) -> None:
-    """Under Coming up the mute said what it did and where to undo it; on a message that waited,
-    the same standing rule was set without a word."""
+    """Under Coming up the mute said what it did; on a message that waited, the same standing rule
+    was set without a word."""
     _speak(app, "en", 390)
     stub_check_ins(app, messages=[_waiting(about="Running")])
     app.api["/api/proactivity/topics/suppress"] = {"cancelled": 1}
@@ -2276,7 +2276,7 @@ def test_muting_a_topic_from_a_waiting_message_says_what_it_did_too(app: AppHarn
     app.page.locator("#in-app-outreach .outreach-message").get_by_role("button", name="Not this topic").click()
 
     expect(app.page.locator(".toast .msg")).to_have_text(
-        "Got it. I won't bring up “Running” first. You can undo this in Your data, under Limits."
+        "Got it. I won't bring up “Running” first."
     )
 
 
@@ -2721,3 +2721,251 @@ def test_a_file_button_has_the_corners_of_the_buttons_beside_it(app: AppHarness)
         ".map((el) => getComputedStyle(el).borderTopLeftRadius)"
     )
     assert corners[0] == corners[1], corners
+
+
+def _deployment_contacts(value: str, location: str = "BR") -> dict[str, Any]:
+    return {
+        "country": location, "location": location, "countries": [location], "directory": None,
+        "contacts": [{"label": "Deployment support", "value": value}],
+        "resources": f"Deployment support: {value}", "editing": "environment-only",
+        "emergency_guidance": None, "detected_country": location, "country_override": None,
+    }
+
+
+def test_a_deployments_own_contacts_are_not_filed_under_the_visitors_country(app: AppHarness) -> None:
+    """A UK helpline set by whoever runs the server stood under "Country: Brazil" for a visitor in Brazil."""
+    page = app.page
+    app.api["/api/crisis-resources"] = _deployment_contacts("+44 555-0100")
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='crisis']").click()
+    expect(page.locator("#crisis-contacts li")).to_have_count(1)
+
+    expect(page.locator("#crisis-country-now")).to_have_text("")
+
+
+@pytest.mark.parametrize("width", [320, 390])
+def test_a_long_contact_that_cannot_be_dialled_wraps_inside_its_row(app: AppHarness, width: int) -> None:
+    """A configured contact may be an address of up to 300 characters; it was laid out as a pill that cannot shrink."""
+    page = app.page
+    page.set_viewport_size({"width": width, "height": 700})
+    app.api["/api/crisis-resources"] = _deployment_contacts(
+        "https://support.example.org/" + "find-someone-to-talk-to/" * 10, "CH",
+    )
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='crisis']").click()
+    expect(page.locator("#crisis-contacts .crisis-contact-number")).to_be_visible()
+
+    boxes = page.evaluate(
+        """() => {
+          const dialog = document.querySelector('#crisis-resources');
+          const row = dialog.querySelector('#crisis-contacts li').getBoundingClientRect();
+          const value = dialog.querySelector('.crisis-contact-number').getBoundingClientRect();
+          const name = dialog.querySelector('.crisis-contact-name').getBoundingClientRect();
+          const frame = dialog.getBoundingClientRect();
+          return { row: [row.left, row.right], value: [value.left, value.right], name: name.width,
+                   frame: [frame.left, frame.right], scroll: dialog.scrollWidth - dialog.clientWidth };
+        }"""
+    )
+    assert boxes["scroll"] <= 0, boxes
+    assert boxes["row"][1] <= boxes["frame"][1] + 0.5, boxes
+    assert boxes["row"][0] - 0.5 <= boxes["value"][0] and boxes["value"][1] <= boxes["row"][1] + 0.5, boxes
+    assert boxes["name"] >= 120, f"the contact's name is squeezed to {boxes['name']}px"
+
+
+def test_pressing_disable_twice_in_one_double_click_does_not_switch_the_account_off(app: AppHarness) -> None:
+    """The second press confirms the first; the two clicks of one double-click are a single gesture."""
+    from tests.suites.dom.test_owner_invites_and_accounts import _signed_in
+
+    server = _signed_in(app, owner=True)
+    page = app.page
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='owner-accounts']").click()
+    disable = page.locator("[data-account-id='acct_friend'] .owner-action")
+    expect(disable).to_be_visible()
+
+    disable.dblclick()
+    page.wait_for_timeout(200)
+
+    expect(disable).to_have_text("Press again to disable")
+    assert not [call for call in server.calls if call.endswith("/disable")], server.calls
+    disable.click()
+    expect(page.locator("[data-account-id='acct_friend'] .owner-action")).to_have_text("Enable")
+
+
+def test_an_account_action_that_finishes_does_not_pull_the_keyboard_from_where_it_went(app: AppHarness) -> None:
+    """Disable confirmed, then Tab to Close while it saved: the answer threw focus back to the row."""
+    from tests.suites.dom.test_owner_invites_and_accounts import _signed_in
+
+    _signed_in(app, owner=True)
+    page = app.page
+    held: list[Route] = []
+    page.route("**/api/auth/accounts/*/disable", lambda route: held.append(route))
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='owner-accounts']").click()
+    disable = page.locator("[data-account-id='acct_friend'] .owner-action")
+    disable.click()
+    disable.click()
+    for _ in range(40):
+        if held:
+            break
+        page.wait_for_timeout(50)
+    close = page.locator("#owner-accounts .owner-close")
+    close.focus()
+
+    held[0].fallback()
+
+    expect(page.locator("[data-account-id='acct_friend'] .owner-action")).to_have_text("Enable")
+    expect(close).to_be_focused()
+
+
+def test_enter_on_a_star_filters_as_a_tap_on_it_does(app: AppHarness) -> None:
+    """The stars take the keyboard, but Enter on one that was not yet chosen did nothing."""
+    _speak(app, "en", 390)
+    stub_check_ins(app)
+    app.api["/api/graph"] = {
+        **app.api["/api/graph"],
+        "nodes": [{"id": index, "type": kind, "statement": f"Memory {index}", "status": "observation",
+                   "confidence": 0.8, "last_seen": "2026-12-20T10:00:00+00:00", "evidence": []}
+                  for index, kind in enumerate(["goal", "goal", "person", "value"])],
+    }
+    page = app.page
+    page.evaluate("() => { setWorkspaceVisible(true); MemorySurface.select('memories'); }")
+    star = page.locator("#model-graph .graph-cluster[data-type='goal']")
+    expect(star).to_be_visible()
+
+    star.focus()
+    page.keyboard.press("Enter")
+
+    page.wait_for_function("() => document.querySelector('#graph-type-active .filter-chip')", timeout=3000)
+    expect(page.locator("#graph-type")).to_have_value("goal")
+
+
+def test_the_notifications_screen_is_named_notifications_to_a_screen_reader(app: AppHarness) -> None:
+    """It was announced as the panel of the Reflections tab, a tab that screen does not show."""
+    _speak(app, "en", 390)
+    stub_check_ins(app)
+    page = app.page
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='notifications']").click()
+    expect(page.locator("#push-panel")).to_be_visible()
+
+    panel = page.locator("#memory-panel-outreach")
+    expect(panel).to_have_role("region")
+    expect(panel).to_have_accessible_name("Notifications and schedule")
+    page.evaluate("() => MemorySurface.select('outreach')")
+    expect(panel).to_have_role("tabpanel")
+    expect(panel).to_have_accessible_name("Reflections")
+
+
+def _held_preferences(app: AppHarness) -> list[Route]:
+    app.api["/api/preferences"] = {
+        "voice_speed": 1, "reading_comfort": "normal", "memory_search": "off",
+        "tts_speed_supported": True, "memory_search_supported": True,
+    }
+    app.reopen()
+    held: list[Route] = []
+
+    def hold(route: Route) -> None:
+        if route.request.method == "PATCH":
+            held.append(route)
+        else:
+            route.fallback()
+
+    app.page.route("**/api/preferences", hold)
+    return held
+
+
+def _past_chats_on(page: Any) -> bool:
+    return bool(page.evaluate(
+        "() => ConversationSettings.rows('', { switches: true }).find((row) => row.id === 'memory-search').on"
+    ))
+
+
+def test_a_later_saves_answer_does_not_undo_a_setting_still_being_saved(app: AppHarness) -> None:
+    """Past chats switched on, then voice speed changed; the speed's answer came first, written
+    before the switch reached the server, and the menu took its "off" for the truth."""
+    held = _held_preferences(app)
+    page = app.page
+    page.locator("#more").click()
+    switch = page.locator(f"{SHEET} button[data-id='memory-search']")
+    switch.click()
+    page.locator(f"{SHEET} button[data-id='voice-speed']").click()
+    page.locator(f"{SHEET} button[data-id='1.15']").click()
+    expect(page.locator(f"{SHEET} button[data-id='voice-speed'] .ov")).to_have_text("Faster")
+    assert len(held) == 2
+    answer = {"reading_comfort": "normal", "tts_speed_supported": True, "memory_search_supported": True}
+
+    held[1].fulfill(json={**answer, "voice_speed": 1.15, "memory_search": "off"})
+    page.wait_for_timeout(150)
+    held[0].fulfill(json={**answer, "voice_speed": 1, "memory_search": "on"})
+    page.wait_for_timeout(150)
+
+    assert _past_chats_on(page) is True
+    expect(switch).to_have_attribute("aria-checked", "true")
+    expect(page.locator(f"{SHEET} button[data-id='voice-speed'] .ov")).to_have_text("Faster")
+
+
+def test_two_failed_presses_of_one_switch_leave_it_as_the_server_has_it(app: AppHarness) -> None:
+    """On, then off again, and neither save arrives: the switch went back to "on", a value never saved."""
+    held = _held_preferences(app)
+    page = app.page
+    page.locator("#more").click()
+    switch = page.locator(f"{SHEET} button[data-id='memory-search']")
+    switch.click()
+    switch.click()
+    assert len(held) == 2
+
+    for route in held:
+        route.fulfill(status=500, content_type="application/json", body="{}")
+    page.wait_for_timeout(200)
+
+    expect(switch).to_have_attribute("aria-checked", "false")
+    assert _past_chats_on(page) is False
+
+
+def test_the_birthday_switch_waits_for_its_save_before_it_takes_another_press(app: AppHarness) -> None:
+    """Two presses in a slow moment sent two saves that could land in either order."""
+    page = app.page
+    held: list[Route] = []
+    saved = {"name": "Ana", "birthday": "1990-05-17", "celebrate": True, "timezone": "UTC", "birthday_week": None}
+
+    def profile(route: Route) -> None:
+        if route.request.method == "PATCH":
+            held.append(route)
+        else:
+            route.fulfill(json=saved)
+
+    page.route("**/api/profile", profile)
+    app.reopen()
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='profile']").click()
+    switch = page.locator("#profile-dialog").get_by_role("switch", name="Birthday celebration")
+    switch.click()
+    expect(switch).to_have_attribute("aria-checked", "false")
+
+    switch.click()
+    page.wait_for_timeout(200)
+
+    assert len(held) == 1, [route.request.post_data_json for route in held]
+    expect(switch).to_have_attribute("aria-checked", "false")
+    held[0].fulfill(json={**saved, "celebrate": False})
+    expect(page.locator("#profile-dialog .profile-option [role='status']")).to_have_text("Saved")
+    switch.click()
+    expect(switch).to_have_attribute("aria-checked", "true")
+
+
+def test_settings_that_load_on_a_second_try_leave_reflections_again(app: AppHarness) -> None:
+    """The card shown for its retry stayed in Reflections after the retry worked, beside the control that opens it."""
+    _speak(app, "en", 390)
+    stub_check_ins(app)
+    app.break_endpoint("/api/proactivity", 500)
+    page = app.page
+    page.evaluate("() => { setWorkspaceVisible(true); MemorySurface.select('outreach'); }")
+    retry = page.locator("#proactivity-channels button")
+    expect(retry).to_have_text("Try again")
+
+    app.repair_endpoint("/api/proactivity")
+    retry.click()
+
+    expect(page.locator("#model-workspace .notification-settings")).to_be_hidden()
+    expect(page.locator("#reflections-schedule")).to_be_visible()

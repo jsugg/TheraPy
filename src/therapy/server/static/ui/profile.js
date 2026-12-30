@@ -338,7 +338,10 @@
     const failed = element("p", { class: "profile-option-error", role: "alert" });
     // This switch saves by itself, under a form that has a Save button: it says that it did.
     const kept = element("p", { class: "profile-option-saved", role: "status" });
+    let saving = false;
     toggle.addEventListener("click", async () => {
+      if (saving) return;
+      saving = true;
       const wanted = toggle.getAttribute("aria-checked") !== "true";
       toggle.setAttribute("aria-checked", String(wanted));
       failed.textContent = "";
@@ -350,6 +353,7 @@
         toggle.setAttribute("aria-checked", String(!wanted));
         failed.textContent = I18n.t("requestFailed");
       }
+      saving = false;
     });
     return element("div", { class: "profile-option" }, [
       toggle, element("p", { id: "profile-celebrate-desc", i18n: "birthdayCelebrationDesc" }), kept, failed,
