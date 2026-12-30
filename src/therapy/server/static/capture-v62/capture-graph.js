@@ -119,7 +119,15 @@ export class CaptureGraph {
           if (data?.type === "render-frame") {
             if (render.native) {
               const source = [...this.#sources.values()].find(source => source.nativeTrack);
-              if (!source || data.sourceEpoch !== null && data.sourceEpoch !== source.sourceEpoch) return;
+              if (!source || data.sourceEpoch !== null && data.sourceEpoch !== source.sourceEpoch) {
+                // A worker can retire the track before the worklet's queued block and mark arrive.
+                // Keep the clock proof for that mark without feeding a retired block to the worker.
+                if (data.sourceEpoch != null && [...render.marks.values()].some(entry =>
+                  entry.mapping.sourceEpoch === data.sourceEpoch)) {
+                  render.clock.observeBlock({...data, arrivedMs:performance.now()});
+                }
+                return;
+              }
               data = {...data,sourceEpoch:source.sourceEpoch};
               this.#session.input({type:"native-block",source:source.id,block:data});
             }
