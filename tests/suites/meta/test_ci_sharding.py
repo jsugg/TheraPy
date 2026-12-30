@@ -7,6 +7,7 @@ import itertools
 import json
 import os
 import re
+import runpy
 import shutil
 import signal
 import subprocess
@@ -1306,11 +1307,26 @@ def test_a_model_takes_its_name_only_whole(tmp_path: Path) -> None:
     assert {path.name: path.read_bytes() for path in model.parent.iterdir()} == {"model.onnx": b"weights"}
 
 
+@pytest.mark.parametrize(("file", "expected"), [
+    ("app.js", "account voice layout"),
+    ("capture-v62/app.js", "account voice layout"),
+    ("index.html", "account voice layout"),
+    ("ui/tokens.css", "layout"),
+    ("ui/sheet.js", "layout"),
+])
+def test_single_client_change_prioritizes_regressions(tmp_path: Path, file: str, expected: str) -> None:
+    out = tmp_path / "outputs"
+    paths = [f"src/therapy/server/static/{file}"]
+    with patch.object(ci_shard_tests, "detect_changed_files", return_value=(paths, "ok")):
+        assert ci_shard_tests.main(["changes", "--github-output", str(out)]) == 0
+    assert out.read_text().splitlines() == ["run_tests=true", f"dom_priorities={expected}"]
+
+
 def test_changed_paths_only_prioritize_the_browser_plan(tmp_path: Path) -> None:
     for path, expected in {
         "src/therapy/accounts/routes.py": "account",
-        "src/therapy/server/static/app.js": "account layout",
-        "src/therapy/server/static/capture-v62/app.js": "account layout",
+        "src/therapy/server/static/app.js": "account voice layout",
+        "src/therapy/server/static/capture-v62/app.js": "account voice layout",
         "src/therapy/server/static/ui/account-gate.js": "account",
         "src/therapy/server/static/ui/memory.js": "account voice layout",
         "tests/suites/dom/test_your_data.py": "account",
@@ -1637,6 +1653,17 @@ def test_a_browser_shard_reports_its_whole_manifest_and_keeps_other_timings(tmp_
     run_shard(nodeids[:-1])
     with pytest.raises(RuntimeError, match="missing from shard union"):
         aggregate()
+
+
+def test_pre_push_dispatch_runs_only_the_held_reconnect_case() -> None:
+    case = "a manual hold replayed on a replacement peer while still held stays live"
+    runner = REPO_ROOT / "tests/suites/unit/test_ordered_dispatch_http.py"
+    with patch.object(subprocess, "run") as run:
+        run.return_value.returncode = 0
+        run.return_value.stdout = f"ok 1 - {case}\n"
+        runpy.run_path(str(runner), run_name="__main__")
+    run.assert_called_once()
+    assert f"--test-name-pattern=^{case}$" in run.call_args.args[0]
 
 
 def test_early_contracts_run_before_the_shard_plans() -> None:

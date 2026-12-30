@@ -215,6 +215,9 @@ _ACCOUNT_WORKSPACE_PATHS = {
 _CHECK_IN_PATHS = {
     "src/therapy/dialogue/outreach.py",
     "src/therapy/dialogue/proactive.py",
+    "src/therapy/server/static/app.js",
+    "src/therapy/server/static/capture-v62/app.js",
+    "src/therapy/server/static/index.html",
     "src/therapy/server/static/ui/dates.js",
     "src/therapy/server/static/ui/memory.js",
     "tests/suites/dom/test_check_ins.py",
@@ -230,6 +233,8 @@ _LAYOUT_PATHS = {
     "src/therapy/server/static/app.js",
     "src/therapy/server/static/capture-v62/app.js",
     "src/therapy/server/static/ui/memory.js",
+    "src/therapy/server/static/ui/sheet.js",
+    "src/therapy/server/static/ui/tokens.css",
     "tests/suites/dom/test_check_ins.py",
     "tests/suites/dom/test_light_mode.py",
     "tests/suites/dom/test_ui_polish_layout.py",
