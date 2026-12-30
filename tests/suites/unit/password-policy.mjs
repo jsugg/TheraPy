@@ -48,8 +48,17 @@ async function check(language, mode) {
   return [label, error];
 }
 
+const expected = {
+  en: [`Password (at least ${minimum} characters)`, `Use at least ${minimum} characters for your password.`],
+  es: [`Contraseña (al menos ${minimum} caracteres)`, `Usa al menos ${minimum} caracteres en tu contraseña.`],
+  pt: [`Senha (pelo menos ${minimum} caracteres)`, `Use pelo menos ${minimum} caracteres na sua senha.`],
+};
 const messages = [];
-for (const lang of ["en", "es", "pt"]) {
-  for (const mode of ["register", "reset"]) messages.push(...await check(lang, mode));
+for (const [lang, copy] of Object.entries(expected)) {
+  for (const mode of ["register", "reset"]) {
+    const actual = await check(lang, mode);
+    assert.deepEqual(actual, copy, `${lang} ${mode} password label and error`);
+    messages.push(...actual);
+  }
 }
 console.log(JSON.stringify(messages));

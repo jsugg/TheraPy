@@ -35,3 +35,4 @@ def test_server_password_boundary() -> None:
 
 if __name__ == "__main__":
     test_new_password_forms()
+    test_server_password_boundary()
