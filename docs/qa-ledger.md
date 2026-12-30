@@ -11,6 +11,8 @@ Two voice defects surfaced during the live staging retest on Care `2d26c8fd` (Co
 
 Covered by `capture_native_cold_opening.mjs` (now wired into `test_capture_native_source_marker.py::test_native_cold_opening` for CI: full recovery, unrecovered reporting, later-grant trimming, late ticks-realm clock, cancel erasure, partial-ring recovery), `voice-stream-transport.test.mjs` (bounded 4-attempt transport backoff, 1-attempt `OrderedDispatch` exclusion, healthy-admission budget recovery), and real-Chromium Playwright regressions in `test_native_cold_opening_pcm.py` (`test_the_first_cold_hold_recovers_a_leading_200ms_source_gap_in_chromium` and `test_repeated_websocket_send_exceptions_bound_reconnect_and_fall_back_in_chromium`).
 
+A resumed socket could also reopen every 100 ms if the server kept acknowledging the same audio prefix. The transport tests now interrupt PCM, the final message and the socket itself. Check for one fallback after the 100, 300 and 900 ms retries. Advancing the acknowledged sample or accepting the recording restores the retry budget.
+
 In review, run a cold TrackProcessor hold where speech starts immediately at microphone grant and inspect sample 0 of the stored WAV against the source waveform (not only the middle of the clip), and inject synchronous `WebSocket.send()` exceptions on `turn_begin` while verifying reconnect count stays bounded and fallback delivery completes intact.
 
 ## 2026-12-30: The first reply played while the second recording was still sending

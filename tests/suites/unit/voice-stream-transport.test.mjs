@@ -830,3 +830,88 @@ test("repeated synchronous send exceptions on turn_begin exhaust reconnect backo
   assert.equal(transientSockets, 5);
   tTransport.stop();
 });
+
+for (const failure of ["pcm", "turn_end", "disconnect"]) {
+  test(`resuming without progress after ${failure} exhausts the retry budget`, async () => {
+    const h = await harness();
+    const data = pcm(1600);
+    const admit = socket => {
+      const send = socket.send.bind(socket);
+      socket.send = value => {
+        if ((typeof value === "string" ? JSON.parse(value).type : "pcm") === failure) throw Error(failure);
+        send(value);
+      };
+      socket.say(progress());
+      if (failure === "disconnect") socket.drop(1006);
+    };
+    const first = h.connect();
+    h.begin();
+    admit(first);
+    h.transport.append(meta.id, data);
+    if (failure === "turn_end") await h.publish(data);
+    for (const delay of [100, 300, 900]) {
+      const count = h.sockets.length;
+      h.advance(delay - 1);
+      assert.equal(h.sockets.length, count);
+      h.advance(1);
+      const socket = h.hello();
+      assert.equal(socket.sent.at(-1).type, "turn_resume");
+      admit(socket);
+    }
+    h.advance(54_000);
+    assert.equal(h.sockets.length, 4);
+    assert.deepEqual(h.result, [{type: "fallback"}]);
+  });
+}
+
+test("a resumed recording earns a new retry budget only when its acknowledged audio advances", async () => {
+  const h = await harness();
+  const first = h.connect();
+  h.begin();
+  first.say(progress());
+  const data = pcm(3200);
+  h.transport.append(meta.id, data);
+  first.say(progress(1600));
+  first.drop(1006);
+  h.advance(100);
+  const stalled = h.hello();
+  stalled.say(progress(1600));
+  stalled.drop(1006);
+  h.advance(299);
+  assert.equal(h.sockets.length, 2);
+  h.advance(1);
+  const moving = h.hello();
+  moving.say(progress(1600));
+  moving.say(progress(3200));
+  moving.drop(1006);
+  h.advance(100);
+  assert.equal(h.sockets.length, 4);
+  const last = h.hello();
+  last.say(progress(3200));
+  await h.publish(data);
+  assert.deepEqual(last.sent.map(m => m.type), ["hello", "turn_resume", "turn_end"]);
+  last.say(ack("accepted", {session_id: session, acceptance: "durable_audio"}));
+  assert.deepEqual(h.result, [{type: "accepted"}]);
+});
+
+test("durable acceptance on the last resume restores streaming for the next turn", async () => {
+  const h = await harness();
+  let socket = h.connect();
+  h.begin();
+  socket.say(progress());
+  await h.publish(pcm(1600));
+  for (const delay of [100, 300, 900]) {
+    socket.drop(1006);
+    h.advance(delay);
+    socket = h.hello();
+    if (delay < 900) socket.say(progress());
+  }
+  socket.say(ack("accepted", {session_id: session, acceptance: "durable_audio"}));
+  assert.deepEqual(h.result, [{type: "accepted"}]);
+  socket.drop(1006);
+  h.advance(100);
+  assert.equal(h.sockets.length, 5);
+  h.hello();
+  assert.equal(h.begin({...meta, id: "next"}), true);
+  h.transport.stop();
+});

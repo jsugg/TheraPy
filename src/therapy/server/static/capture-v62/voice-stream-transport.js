@@ -386,13 +386,15 @@ export class VoiceStreamTransport {
     }
     if (!turn.admitted && refused) return;
     const admittedNow = !turn.admitted;
-    if (admittedNow && !refused) {
+    // A resume can acknowledge the same prefix on every socket without accepting another sample.
+    const advanced = acked > (turn.acked ?? 0);
+    if (!refused && ((admittedNow && !turn.resuming) || advanced)) {
       this.#retry = 0;
       this.#sendFailed = false;
     }
     turn.admitted = true;
     turn.sentFrontier = Math.max(turn.sentFrontier, acked);
-    if (acked > (turn.acked ?? 0)) turn.repairs = 0;
+    if (advanced) turn.repairs = 0;
     turn.acked = acked;
     if (turn.closing) {
       this.#empty(turn);
@@ -416,6 +418,8 @@ export class VoiceStreamTransport {
       this.#finish(turn);
     } else if (reply.status === "accepted" && reply.acceptance === "durable_audio"
       && reply.session_id === turn.begin.session_id && (turn.endSent || turn.resuming)) {
+      this.#retry = 0;
+      this.#sendFailed = false;
       this.#finish(turn, {type: "accepted"});
     } else if (TERMINAL.has(reply.reason)) {
       this.#finish(turn, {type: "rejected", reason: reply.reason, quiet: reply.quiet});
