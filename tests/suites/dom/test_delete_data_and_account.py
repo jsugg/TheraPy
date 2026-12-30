@@ -169,7 +169,7 @@ def test_guest_confirms_data_wipe_or_account_removal(
     else:
         # The wrong words leave the sheet open and its action off, instead of closing as if done.
         expect(dialog.locator('[data-id="save"]')).to_have_attribute("aria-disabled", "true")
-        dialog.locator('[data-id="save"]').dispatch_event("click")
+        dialog.locator('[data-id="save"]').evaluate("el => el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))")
         page.wait_for_timeout(300)
         expect(dialog).to_be_visible()
         dialog.locator(".opt.ghost").click()

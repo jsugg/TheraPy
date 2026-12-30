@@ -758,7 +758,8 @@ def test_more_shows_what_each_setting_is_set_to(app: AppHarness) -> None:
         assert switch.get_attribute("role") == "switch", f"{name} does not show its state"
         assert switch.get_attribute("aria-checked") in {"true", "false"}, name
         track = switch.evaluate("el => { const s = getComputedStyle(el, '::after'); return [parseFloat(s.width), s.content]; }")
-        assert track[0] >= 40 and track[1] != "none", f"{name} has no visible switch: {track}"
+        assert track[0] >= 40, f"{name} has no visible switch: {track}"
+        assert track[1] != "none", f"{name} has no visible switch: {track}"
 
 
 def test_the_landing_portrait_sits_in_the_middle_of_the_free_space(

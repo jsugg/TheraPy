@@ -10,18 +10,28 @@ from playwright.sync_api import Route, expect
 
 from tests.suites.dom.harness import AppHarness
 from tests.suites.dom.test_check_ins import (
-    _fake_push_subscription,
-    _reflection,
-    _speak,
-    _waiting,
+    _SOON,  # pyright: ignore[reportPrivateUsage]
+    _channel,  # pyright: ignore[reportPrivateUsage]
+    _fake_push_subscription,  # pyright: ignore[reportPrivateUsage]
+    _job,  # pyright: ignore[reportPrivateUsage]
+    _reflection,  # pyright: ignore[reportPrivateUsage]
+    _speak,  # pyright: ignore[reportPrivateUsage]
+    _waiting,  # pyright: ignore[reportPrivateUsage]
     open_check_ins,
     stub_check_ins,
+)
+from tests.suites.dom.test_owner_invites_and_accounts import (
+    _signed_in,  # pyright: ignore[reportPrivateUsage]
+)
+from tests.suites.dom.test_your_data import (
+    _open_data_panel,  # pyright: ignore[reportPrivateUsage]
+    _stub_workspace,  # pyright: ignore[reportPrivateUsage]
 )
 
 pytestmark = pytest.mark.dom
 
 SHEET = ".sheet.show"
-_BRAZIL = {
+_BRAZIL: dict[str, object] = {
     "contacts": [
         {"label": "CVV crisis support", "value": "188"},
         {"label": "SAMU emergency ambulance (free, 24/7 where SAMU operates)", "value": "192"},
@@ -86,7 +96,8 @@ def test_a_choice_sheet_opens_at_its_top_on_a_small_phone(app: AppHarness) -> No
     )
     assert state["scrolls"], "the fixture no longer makes this sheet taller than a 568px phone"
     assert state["scrollTop"] == 0, f"the choice sheet opened scrolled: {state}"
-    assert state["back"] >= 0 and state["title"] >= 0, f"Back or the title starts above the sheet: {state}"
+    assert state["back"] >= 0, f"Back or the title starts above the sheet: {state}"
+    assert state["title"] >= 0, f"Back or the title starts above the sheet: {state}"
 
 
 @pytest.mark.parametrize("width", [320, 390, 414])
@@ -104,8 +115,10 @@ def test_a_crisis_number_is_a_target_a_shaking_hand_can_hit(app: AppHarness, wid
     for index in range(2):
         box = links.nth(index).bounding_box()
         assert box
-        assert box["height"] >= 44 and box["width"] >= 44, f"crisis number {index} is {box['width']}x{box['height']}"
-        assert box["x"] >= dialog["x"] and box["x"] + box["width"] <= dialog["x"] + dialog["width"] + 0.5
+        assert box["height"] >= 44, f"crisis number {index} is {box['width']}x{box['height']}"
+        assert box["width"] >= 44, f"crisis number {index} is {box['width']}x{box['height']}"
+        assert box["x"] >= dialog["x"]
+        assert box["x"] + box["width"] <= dialog["x"] + dialog["width"] + 0.5
     assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
 
 
@@ -119,8 +132,6 @@ _ROWS = """() => {
 
 
 def _signed_in_owner(app: AppHarness) -> None:
-    from tests.suites.dom.test_owner_invites_and_accounts import _signed_in
-
     _signed_in(app, owner=True)
     app.page.evaluate("() => { window.TherapyAccountGate.deviceUnlock = () => false; }")
 
@@ -287,9 +298,8 @@ def test_the_desktop_menu_stands_whole_groups_side_by_side(
     assert state["sideways"] <= 0, state
     assert all(len(group["lefts"]) == 1 for group in state["groups"]), f"a group is split across columns: {state}"
     assert len({group["lefts"][0] for group in state["groups"]}) == columns, state
-    assert state["strip"]["lefts"] >= 2 and state["strip"]["spans"] == state["strip"]["of"], (
-        f"the places do not lead the menu as a strip: {state}"
-    )
+    assert state["strip"]["lefts"] >= 2, f"the places do not lead the menu as a strip: {state}"
+    assert state["strip"]["spans"] == state["strip"]["of"], f"the places do not lead the menu as a strip: {state}"
     assert state["margin"] >= 8, f"the menu touches the edge of its space: {state}"
     assert state["offCentre"] == [], f"one-line rows whose title sits off the row's middle: {state}"
     assert len(state["tops"]) == 1, f"the columns' first blocks start at different heights: {state}"
@@ -396,7 +406,8 @@ def test_the_notifications_row_opens_a_screen_that_is_only_notifications(app: Ap
                  "#model-subtitle"):
         expect(page.locator(gone)).to_be_hidden()
     panel = page.locator("#push-panel").bounding_box()
-    assert panel and panel["y"] <= 260, f"the push settings are not at the top of their screen: {panel}"
+    assert panel, f"the push settings are not at the top of their screen: {panel}"
+    assert panel["y"] <= 260, f"the push settings are not at the top of their screen: {panel}"
     page.locator("#model-workspace [data-more-back]").click()
     expect(page.locator(f"{SHEET} button[data-id='notifications']")).to_be_focused()
 
@@ -439,8 +450,6 @@ def test_reflections_has_its_own_row_and_memories_lead_the_menu(
 
 
 def _busy_reflections(app: AppHarness, locale: str = "en") -> None:
-    from tests.suites.dom.test_check_ins import _job
-
     _speak(app, locale, 390)
     sent = [_job(id=f"sent-{n}", state="delivered", topic=f"Topic {n}", delivered_at=f"2026-12-{n + 1:02d}T12:00")
             for n in range(24)]
@@ -491,7 +500,10 @@ def test_the_digest_has_its_own_card_above_the_settings_with_dates_a_person_read
     card = page.locator("section.workspace-card:has(#digest-list)")
     expect(card.locator("h3")).to_have_text(heading)
     period = card.locator("#digest-list strong").inner_text()
-    assert "2026-12" not in period and "21" in period and "28" in period and month in period, period
+    assert "2026-12" not in period, period
+    assert "21" in period, period
+    assert "28" in period, period
+    assert month in period, period
     settings = page.locator("section.workspace-card:has(#push-panel)")
     assert card.bounding_box()["y"] < settings.bounding_box()["y"]  # type: ignore[index]
     expect(settings.locator("#digest-list")).to_have_count(0)
@@ -548,7 +560,8 @@ def test_your_data_speaks_the_app_language_all_the_way_down(
         native = page.locator(f"#{field}").bounding_box()
         assert native is None or native["width"] <= 1, f"the browser's own button still shows: {native}"
         box = label.locator(".file-button").bounding_box()
-        assert box and box["height"] >= 44, box
+        assert box, box
+        assert box["height"] >= 44, box
         words = label.locator(".file-button").evaluate(
             "el => { const range = document.createRange(); range.selectNodeContents(el);"
             " return range.getBoundingClientRect().width; }"
@@ -562,8 +575,6 @@ def test_your_data_speaks_the_app_language_all_the_way_down(
 
 
 def test_only_the_check_in_asks_for_a_check_in_topic(app: AppHarness) -> None:
-    from tests.suites.dom.test_check_ins import _channel
-
     _speak(app, "en", 390)
     stub_check_ins(app, channels=[
         _channel(channel=name, enabled=True, frequency="daily") for name in ("check_in", "greeting", "digest")
@@ -629,7 +640,8 @@ def test_a_long_sheet_keeps_its_title_and_back_in_reach_on_a_small_phone(
     state["line"] = page.evaluate("() => getComputedStyle(document.querySelector('.sheet.show .sheet-head')).boxShadow")
 
     assert state["scrolled"] > 0 or row == "language", f"the fixture no longer scrolls: {state}"
-    assert state["title"] and state["back"], f"the title or Back scrolled away: {state}"
+    assert state["title"], f"the title or Back scrolled away: {state}"
+    assert state["back"], f"the title or Back scrolled away: {state}"
     assert state["sliced"] == [], f"a group heading is cut by the sheet's top edge: {state}"
     assert resting == "none", f"a sheet at rest draws a line under its title: {resting}"
     if state["scrolled"] > 0:
@@ -676,8 +688,6 @@ def test_the_menu_itself_is_not_a_radio_group(app: AppHarness) -> None:
 
 @pytest.mark.parametrize("width", [320, 360, 390])
 def test_an_email_address_stays_whole_in_the_accounts_list(app: AppHarness, width: int) -> None:
-    from tests.suites.dom.test_owner_invites_and_accounts import _signed_in
-
     app.page.set_viewport_size({"width": width, "height": 700})
     server = _signed_in(app, owner=True)
     server.accounts = [
@@ -702,7 +712,8 @@ def test_an_email_address_stays_whole_in_the_accounts_list(app: AppHarness, widt
         }"""
     )
     assert shape["lines"] == 1, f"the address is broken across lines: {shape}"
-    assert shape["inside"] and shape["action"] >= 44, shape
+    assert shape["inside"], shape
+    assert shape["action"] >= 44, shape
     assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
 
 
@@ -717,7 +728,9 @@ def test_the_birth_month_field_wears_the_apps_arrow(app: AppHarness) -> None:
         "el => { const s = getComputedStyle(el); return [s.appearance, s.backgroundImage.includes('svg'),"
         " parseFloat(s.paddingInlineEnd)]; }"
     )
-    assert style[0] == "none" and style[1] and style[2] >= 28, style
+    assert style[0] == "none", style
+    assert style[1], style
+    assert style[2] >= 28, style
 
 
 @pytest.mark.parametrize(("locale", "word"), [("en", "Close"), ("es", "Cerrar"), ("pt", "Fechar")])
@@ -766,12 +779,12 @@ def test_lifting_a_muted_topic_can_be_undone_like_any_other_limit(app: AppHarnes
 def test_the_birthday_celebration_is_set_where_the_birthday_is(app: AppHarness) -> None:
     page = app.page
     patches: list[object] = []
-    saved = {"name": "Ana", "birthday": "1990-05-17", "celebrate": True, "timezone": "UTC", "birthday_week": None}
+    saved: dict[str, object] = {"name": "Ana", "birthday": "1990-05-17", "celebrate": True, "timezone": "UTC", "birthday_week": None}
 
     def profile(route: Route) -> None:
         if route.request.method == "PATCH":
             patches.append(route.request.post_data_json)
-            saved.update(route.request.post_data_json)
+            saved.update(route.request.post_data_json or {})
         route.fulfill(json=saved)
 
     page.route("**/api/profile", profile)
@@ -786,7 +799,8 @@ def test_the_birthday_celebration_is_set_where_the_birthday_is(app: AppHarness) 
     expect(switch).to_have_attribute("aria-checked", "true")
     expect(page.locator("#profile-dialog")).to_contain_text("Birthday hats that week")
     box = switch.bounding_box()
-    assert box and box["height"] >= 44, box
+    assert box, box
+    assert box["height"] >= 44, box
     switch.click()
     expect(switch).to_have_attribute("aria-checked", "false")
     for _ in range(40):
@@ -854,7 +868,8 @@ def test_a_muted_topic_and_its_remove_button_each_keep_their_shape(app: AppHarne
     )
     assert len(shapes) == 2
     for left, right, _ in shapes:
-        assert abs(left - right) <= 1 and left >= 12, f"a Remove label is pushed against its edge: {shapes}"
+        assert abs(left - right) <= 1, f"a Remove label is pushed against its edge: {shapes}"
+        assert left >= 12, f"a Remove label is pushed against its edge: {shapes}"
     assert shapes[0][2] == shapes[1][2], f"the two Remove buttons differ in width: {shapes}"
 
 
@@ -886,7 +901,9 @@ def test_crisis_numbers_say_which_country_they_are_for_before_the_numbers(
     country = page.locator("#crisis-country-now")
     expect(country).to_have_text(line)
     named, first = country.bounding_box(), page.locator("#crisis-contacts li").first.bounding_box()
-    assert named and first and named["y"] + named["height"] <= first["y"] + 0.5, (named, first)
+    assert named, (named, first)
+    assert first, (named, first)
+    assert named["y"] + named["height"] <= first["y"] + 0.5, (named, first)
     page.evaluate("() => I18n.setLocale('en')")
     expect(country).to_have_text("Country: Brazil")
 
@@ -938,7 +955,7 @@ def test_deleting_everything_asks_for_words_in_my_language_and_waits_for_them(
     expect(delete).to_have_attribute("aria-disabled", "true")
     expect(field).to_have_attribute("placeholder", phrase)
     field.fill("DELETE")
-    delete.dispatch_event("click")
+    delete.evaluate("el => el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))")
     page.wait_for_timeout(300)
     expect(sheet).to_be_visible()
     assert sent == []
@@ -951,8 +968,6 @@ def test_deleting_everything_asks_for_words_in_my_language_and_waits_for_them(
 
 
 def test_switching_an_account_off_or_revoking_a_link_takes_a_second_press(app: AppHarness) -> None:
-    from tests.suites.dom.test_owner_invites_and_accounts import _signed_in
-
     server = _signed_in(app, owner=True)
     page = app.page
     page.locator("#more").click()
@@ -1063,7 +1078,8 @@ def test_a_menu_that_scrolls_says_so_without_giving_up_its_height(
     assert cut["given"] <= 64, f"the menu gave up {cut['given']}px of a small screen: {cut}"
 
     # Its target stands on Close's edge and takes none of Close: a tap on the word still closes.
-    assert abs(cut["on"]) <= 1 and cut["close"], f"the mark's target is not just above Close: {cut}"
+    assert abs(cut["on"]) <= 1, f"the mark's target is not just above Close: {cut}"
+    assert cut["close"], f"the mark's target is not just above Close: {cut}"
     assert min(cut["size"]) >= 44, f"the mark is a small target: {cut}"
     # The mark is a control of its own: pressing it shows the next rows, and the menu stays open.
     page.locator(f"{SHEET} .sheet-more").click()
@@ -1092,7 +1108,10 @@ def test_reflections_holds_no_settings_and_one_control_opens_their_screen(
     expect(control).to_have_text(words)
     expect(control).to_be_in_viewport()
     box = control.bounding_box()
-    assert box and box["height"] >= 44 and box["x"] >= 0 and box["x"] + box["width"] <= 390, box
+    assert box, box
+    assert box["height"] >= 44, box
+    assert box["x"] >= 0, box
+    assert box["x"] + box["width"] <= 390, box
     expect(page.locator(".notification-settings")).to_be_hidden()
     expect(page.locator(".settings-toggle")).to_have_count(0)
 
@@ -1107,7 +1126,8 @@ def test_reflections_holds_no_settings_and_one_control_opens_their_screen(
     back = page.locator("#model-workspace .workspace-header #reflections-return")
     expect(back).to_be_visible()
     size = back.bounding_box()
-    assert size and size["height"] >= 44, size
+    assert size, size
+    assert size["height"] >= 44, size
     back.click()
     expect(title).to_have_text(tab)
     expect(page.locator("#memory-tab-outreach")).to_have_attribute("aria-selected", "true")
@@ -1136,8 +1156,6 @@ def test_from_the_menu_reflections_then_its_settings_back_steps_one_screen_at_a_
 
 def test_a_schedule_switched_off_on_its_screen_is_gone_from_coming_up_on_return(app: AppHarness) -> None:
     """The edit happens on another screen now: what it changes must be true when the person comes back."""
-    from tests.suites.dom.test_check_ins import _channel, _job
-
     _speak(app, "en", 390)
     soon = _job(id="soon", state="pending", topic="sleep", due_at="2026-12-30T16:00", delivered_at=None)
     stub_check_ins(app, channels=[_channel(channel="check_in", enabled=True, frequency="daily")], jobs=[soon])
@@ -1204,8 +1222,6 @@ def test_things_to_confirm_come_before_the_map_of_memories(app: AppHarness) -> N
 
 
 def test_each_channel_says_what_it_sends(app: AppHarness) -> None:
-    from tests.suites.dom.test_check_ins import _channel
-
     _speak(app, "en", 390)
     stub_check_ins(app, channels=[
         _channel(channel=name, enabled=True, frequency="daily") for name in ("check_in", "greeting", "digest")
@@ -1281,12 +1297,11 @@ def test_back_starts_where_the_sheets_title_starts(app: AppHarness) -> None:
                   Math.round(back.left - sheet.getBoundingClientRect().left), Math.round(back.height)]; }"""
     )
     assert abs(edges[0] - edges[1]) <= 2, f"Back's arrow is {edges[0] - edges[1]}px off the title's edge"
-    assert edges[2] >= 0 and edges[3] >= 44, f"Back left the sheet or shrank: {edges}"
+    assert edges[2] >= 0, f"Back left the sheet or shrank: {edges}"
+    assert edges[3] >= 44, f"Back left the sheet or shrank: {edges}"
 
 
 def test_a_sent_message_looks_like_something_to_open_and_is_ruled_straight(app: AppHarness) -> None:
-    from tests.suites.dom.test_check_ins import _job
-
     _speak(app, "en", 390)
     stub_check_ins(app, jobs=[
         _job(id=f"j{index}", state="delivered", session_id=f"s{index}", message=f"How did day {index} go?")
@@ -1302,7 +1317,8 @@ def test_a_sent_message_looks_like_something_to_open_and_is_ruled_straight(app: 
           return [after.content !== 'none' && parseFloat(after.width) >= 12, parseFloat(style.borderTopLeftRadius),
                   parseFloat(style.paddingRight) >= 24]; })"""
     )
-    assert looks and all(look == [True, 0, True] for look in looks), looks
+    assert looks, looks
+    assert all(look == [True, 0, True] for look in looks), looks
 
 
 def test_a_scrolled_sheet_is_scrolled_by_a_drag_on_its_rows_not_closed(app: AppHarness) -> None:
@@ -1352,8 +1368,6 @@ _EDGE_CONTRAST = """(selector) => {
 @pytest.mark.parametrize("theme", ["dark", "light"])
 def test_an_unchosen_chip_still_looks_like_something_to_press(app: AppHarness, theme: str) -> None:
     """Off and Weekly beside a filled Daily were outlined at 1.23:1 in the dark."""
-    from tests.suites.dom.test_check_ins import _channel
-
     _speak(app, "en", 390)
     stub_check_ins(app, channels=[_channel(channel="check_in", enabled=True, frequency="daily")])
     app.api["/api/graph"] = {
@@ -1365,10 +1379,12 @@ def test_an_unchosen_chip_still_looks_like_something_to_press(app: AppHarness, t
     open_check_ins(app)
 
     edges = app.page.evaluate(_EDGE_CONTRAST, "#proactivity-channels .filter-chip[aria-pressed='false']")
-    assert len(edges) == 2 and min(edges) >= 3, f"unchosen cadence outlines against their card: {edges}"
+    assert len(edges) == 2, f"unchosen cadence outlines against their card: {edges}"
+    assert min(edges) >= 3, f"unchosen cadence outlines against their card: {edges}"
     app.page.evaluate("() => MemorySurface.select('memories')")
     status = app.page.evaluate(_EDGE_CONTRAST, "#graph-status-chips .filter-chip[aria-pressed='false']")
-    assert status and min(status) >= 3, f"unchosen status outlines: {status}"
+    assert status, f"unchosen status outlines: {status}"
+    assert min(status) >= 3, f"unchosen status outlines: {status}"
 
 
 def test_the_chosen_answer_is_no_taller_than_the_others(app: AppHarness) -> None:
@@ -1384,8 +1400,6 @@ def test_the_chosen_answer_is_no_taller_than_the_others(app: AppHarness) -> None
 
 
 def test_account_actions_sit_in_the_same_place_whatever_the_address_length(app: AppHarness) -> None:
-    from tests.suites.dom.test_owner_invites_and_accounts import _signed_in
-
     app.page.set_viewport_size({"width": 390, "height": 800})
     server = _signed_in(app, owner=True)
     base = server.accounts[0]
@@ -1404,7 +1418,8 @@ def test_account_actions_sit_in_the_same_place_whatever_the_address_length(app: 
           const text = row.querySelector('.owner-text').getBoundingClientRect();
           return [Math.round(action.left - box.left), action.top >= text.bottom - 0.5, Math.round(action.height)]; })"""
     )
-    assert places[0][:2] == places[1][:2] and places[0][1], f"Disable moves with the address: {places}"
+    assert places[0][:2] == places[1][:2], f"Disable moves with the address: {places}"
+    assert places[0][1], f"Disable moves with the address: {places}"
     assert all(place[2] >= 44 for place in places), places
     assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
 
@@ -1427,13 +1442,16 @@ def test_memories_can_be_filtered_by_type_with_an_ordinary_control(app: AppHarne
     control = page.locator("#graph-type")
     expect(control).to_be_visible()
     expect(page.locator("label:has(#graph-type) > span")).to_have_text("Tipo")
-    assert control.get_attribute("aria-hidden") is None and control.get_attribute("tabindex") is None
+    assert control.get_attribute("aria-hidden") is None
+    assert control.get_attribute("tabindex") is None
     expect(control.locator("option").first).to_have_text("Todos los tipos")
     box = control.bounding_box()
-    assert box and box["height"] >= 44, box
+    assert box, box
+    assert box["height"] >= 44, box
     # On a phone it runs the width of its row, as the tabs and cards around it do.
     row = page.locator("label:has(#graph-type)").bounding_box()
-    assert row and abs(box["width"] - row["width"]) <= 1, (box, row)
+    assert row, (box, row)
+    assert abs(box["width"] - row["width"]) <= 1, (box, row)
 
     control.select_option("goal")
     page.wait_for_function("() => document.querySelector('#graph-type-active .filter-chip')")
@@ -1492,7 +1510,8 @@ def test_an_on_off_setting_is_switched_in_the_menu_itself(app: AppHarness, row: 
     expect(switch).to_have_attribute("aria-checked", "false")
     expect(switch.locator(".od")).to_contain_text(about)
     box = switch.bounding_box()
-    assert box and box["height"] >= 44, box
+    assert box, box
+    assert box["height"] >= 44, box
 
     switch.click()
     expect(switch).to_have_attribute("aria-checked", "true")
@@ -1568,7 +1587,8 @@ def test_a_quiet_button_in_a_card_still_has_an_edge_that_can_be_seen(app: AppHar
 
     for selector in ("#pending-insights .item-actions button:not(.confirm):not(.danger)", "#push-test", "#push-unsubscribe"):
         edges = app.page.evaluate(_EDGE_CONTRAST, selector)
-        assert edges and min(edges) >= 3, f"{selector} is outlined at {edges} against its card"
+        assert edges, f"{selector} is outlined at {edges} against its card"
+        assert min(edges) >= 3, f"{selector} is outlined at {edges} against its card"
 
 
 @pytest.mark.parametrize(
@@ -1602,8 +1622,6 @@ def test_the_first_card_of_reflections_is_not_a_third_reflections_heading(app: A
 
 
 def test_an_armed_account_action_is_said_aloud(app: AppHarness) -> None:
-    from tests.suites.dom.test_owner_invites_and_accounts import _signed_in
-
     _signed_in(app, owner=True)
     page = app.page
     page.locator("#more").click()
@@ -1617,7 +1635,9 @@ def test_an_armed_account_action_is_said_aloud(app: AppHarness) -> None:
     disable.click()
     expect(status).to_have_text("Press again to disable")
     after = disable.bounding_box()
-    assert before and after and abs(after["y"] - before["y"]) < 1, "arming the button moved it under the finger"
+    assert before, "arming the button moved it under the finger"
+    assert after, "arming the button moved it under the finger"
+    assert abs(after["y"] - before["y"]) < 1, "arming the button moved it under the finger"
     disable.blur()
     expect(status).to_have_text("")
 
@@ -1722,19 +1742,23 @@ def test_a_switch_that_is_off_is_an_empty_outline_not_a_dark_slab(app: AppHarnes
     switch.scroll_into_view_if_needed()
 
     off = page.evaluate(_SWITCH_PAINT, "sound")
-    assert off["fill"] == 0 and not off["heavy"], f"an off track is filled or its knob is text-coloured: {off}"
-    assert off["edge"] >= 3 and off["knob"] >= 3, f"an off switch cannot be made out: {off}"
+    assert off["fill"] == 0, f"an off track is filled or its knob is text-coloured: {off}"
+    assert not off["heavy"], f"an off track is filled or its knob is text-coloured: {off}"
+    assert off["edge"] >= 3, f"an off switch cannot be made out: {off}"
+    assert off["knob"] >= 3, f"an off switch cannot be made out: {off}"
     # Under a pointer the row lightens: the switch still has to be made out against it.
     switch.hover()
     page.wait_for_timeout(300)
     over = page.evaluate(_SWITCH_PAINT, "sound")
-    assert over["edge"] >= 3 and over["knob"] >= 3, f"an off switch fades under the pointer: {over}"
+    assert over["edge"] >= 3, f"an off switch fades under the pointer: {over}"
+    assert over["knob"] >= 3, f"an off switch fades under the pointer: {over}"
 
     switch.click()
     expect(switch).to_have_attribute("aria-checked", "true")
     page.wait_for_timeout(600)
     on = page.evaluate(_SWITCH_PAINT, "sound")
-    assert on["fill"] == 255 and on["edge"] >= 3, f"an on track is not filled: {on}"
+    assert on["fill"] == 255, f"an on track is not filled: {on}"
+    assert on["edge"] >= 3, f"an on track is not filled: {on}"
 
 
 @pytest.mark.parametrize("push", ["default", "denied"])
@@ -1792,8 +1816,6 @@ def test_using_past_chats_is_switched_in_its_row_and_a_failed_save_switches_it_b
 
 def test_a_schedule_that_did_not_save_offers_to_try_again_where_it_failed(app: AppHarness) -> None:
     """ "Not saved. Try again." named an action and offered nothing to press but the chip that just failed."""
-    from tests.suites.dom.test_check_ins import _channel
-
     _speak(app, "en", 320)
     stub_check_ins(app, channels=[_channel(channel="check_in", enabled=True, frequency="weekly")])
     page = app.page
@@ -1804,7 +1826,7 @@ def test_a_schedule_that_did_not_save_offers_to_try_again_where_it_failed(app: A
         if route.request.method != "PUT":
             route.fallback()
             return
-        puts.append(route.request.post_data_json["frequency"])
+        puts.append((route.request.post_data_json or {})["frequency"])
         if failing[0]:
             route.fulfill(status=500, json={})
         else:
@@ -1820,8 +1842,11 @@ def test_a_schedule_that_did_not_save_offers_to_try_again_where_it_failed(app: A
     expect(form.locator("[role='status']")).to_have_text("Not saved.")
     expect(retry).to_be_visible()
     box, card = retry.bounding_box(), form.bounding_box()
-    assert box and card and box["height"] >= 44, box
-    assert box["x"] >= card["x"] and box["x"] + box["width"] <= card["x"] + card["width"], (box, card)
+    assert box, box
+    assert card, box
+    assert box["height"] >= 44, box
+    assert box["x"] >= card["x"], (box, card)
+    assert box["x"] + box["width"] <= card["x"] + card["width"], (box, card)
 
     failing[0] = False
     retry.click()
@@ -1893,8 +1918,6 @@ def test_a_postponed_reflection_waits_below_the_ones_not_yet_answered(app: AppHa
 
 
 def _upcoming(app: AppHarness) -> None:
-    from tests.suites.dom.test_check_ins import _SOON, _channel, _job
-
     _speak(app, "en", 390)
     stub_check_ins(
         app,
@@ -1997,8 +2020,10 @@ def test_on_a_phone_back_stands_above_a_screens_title_as_it_does_on_a_sheet(
     page.wait_for_timeout(400)
 
     head = page.evaluate(_HEAD_ROWS)
-    assert head["above"] >= 0 and head["closeOnBackRow"], f"Back is not on a line above the title: {head}"
-    assert head["lines"] == 1 and head["startsLevel"], f"the title does not run the header's width: {head}"
+    assert head["above"] >= 0, f"Back is not on a line above the title: {head}"
+    assert head["closeOnBackRow"], f"Back is not on a line above the title: {head}"
+    assert head["lines"] == 1, f"the title does not run the header's width: {head}"
+    assert head["startsLevel"], f"the title does not run the header's width: {head}"
     assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
 
 
@@ -2041,7 +2066,8 @@ def test_invites_keeps_the_keyboard_inside_once_its_lists_have_loaded(app: AppHa
         "() => { const at = document.activeElement, dialog = document.querySelector('dialog[open]');"
         " return [dialog.contains(at), at.tagName, at.disabled === true]; }"
     )
-    assert where[0] and not where[2], f"the keyboard is at {where[1]}, outside the screen or on a dead control"
+    assert where[0], f"the keyboard is at {where[1]}, outside the screen or on a dead control"
+    assert not where[2], f"the keyboard is at {where[1]}, outside the screen or on a dead control"
 
 
 @pytest.mark.parametrize(
@@ -2060,8 +2086,6 @@ def test_the_three_answers_to_how_often_agree_with_each_other(app: AppHarness, l
 
 def test_on_a_phone_whats_stored_is_two_rows_that_start_together(app: AppHarness) -> None:
     """A two-line pill centred over a short one: the same kind of row, in two shapes."""
-    from tests.suites.dom.test_your_data import _open_data_panel, _stub_workspace
-
     _stub_workspace(app, claims=68, conversations=14)
     app.page.set_viewport_size({"width": 390, "height": 844})
     app.page.evaluate("() => I18n.setLocale('es')")
@@ -2146,7 +2170,8 @@ def test_many_waiting_messages_show_the_two_newest_and_say_once_why_they_waited(
     button = page.locator("#in-app-outreach .outreach-more")
     expect(button).to_have_text(more)
     box = button.bounding_box()
-    assert box and box["height"] >= 44, box
+    assert box, box
+    assert box["height"] >= 44, box
     # Every card keeps what it could do.
     assert all(count >= 3 for count in cards.evaluate_all("cards => cards.map((card) => card.querySelectorAll('button').length)"))
 
@@ -2199,13 +2224,13 @@ def test_a_menu_left_open_while_the_phone_is_turned_keeps_its_title_on_screen(ap
         " const title = document.querySelector('.sheet.show #sheet-title').getBoundingClientRect();"
         " return [Math.round(sheet.top), Math.round(title.top), Math.round(sheet.bottom), innerHeight]; }"
     )
-    assert box[0] >= 0 and box[1] >= 0 and box[2] <= box[3] + 1, f"sheet top, title top, sheet bottom, screen: {box}"
+    assert box[0] >= 0, f"sheet top, title top, sheet bottom, screen: {box}"
+    assert box[1] >= 0, f"sheet top, title top, sheet bottom, screen: {box}"
+    assert box[2] <= box[3] + 1, f"sheet top, title top, sheet bottom, screen: {box}"
 
 
 def test_the_note_that_nothing_is_sent_goes_once_something_is_scheduled(app: AppHarness) -> None:
     """ "Nothing is sent until you choose how often" stood above a check-in set to Daily."""
-    from tests.suites.dom.test_check_ins import _channel
-
     _speak(app, "en", 390)
     stub_check_ins(app, channels=[_channel(channel="check_in", enabled=False)])
     open_check_ins(app)
@@ -2242,7 +2267,8 @@ def test_skip_and_mute_are_called_the_same_on_a_waiting_card_and_under_coming_up
         " return ['checkInSkip', 'skipThisOne', 'checkInMute', 'notThisTopic'].map((key) => I18n.t(key)); }",
         locale,
     )
-    assert names[0] == names[1] and names[2] == names[3], names
+    assert names[0] == names[1], names
+    assert names[2] == names[3], names
 
 
 @pytest.mark.parametrize(
@@ -2255,8 +2281,6 @@ def test_skip_and_mute_are_called_the_same_on_a_waiting_card_and_under_coming_up
 )
 def test_the_schedules_say_that_they_save_by_themselves(app: AppHarness, locale: str, words: str) -> None:
     """No Save button and a "Saved" that fades in a second and a half: nothing said that an edit was kept."""
-    from tests.suites.dom.test_check_ins import _channel
-
     _speak(app, locale, 390)
     stub_check_ins(app, channels=[_channel(channel="check_in", enabled=True, frequency="daily")])
     open_check_ins(app)
@@ -2313,7 +2337,8 @@ def test_a_tab_that_is_not_chosen_still_has_an_edge(app: AppHarness, theme: str)
     open_check_ins(app)
 
     edges = app.page.evaluate(_EDGE_CONTRAST, ".memory-tabs button[aria-selected='false']")
-    assert len(edges) == 2 and min(edges) >= 3, f"unchosen tabs are outlined at {edges}"
+    assert len(edges) == 2, f"unchosen tabs are outlined at {edges}"
+    assert min(edges) >= 3, f"unchosen tabs are outlined at {edges}"
 
 
 @pytest.mark.parametrize(
@@ -2322,15 +2347,14 @@ def test_a_tab_that_is_not_chosen_still_has_an_edge(app: AppHarness, theme: str)
 def test_limits_names_the_list_of_chats_as_the_app_does(app: AppHarness, locale: str, word: str) -> None:
     """ "Past chats stay in History": no screen in the app is called History."""
     said = app.page.evaluate("locale => { I18n.setLocale(locale); return I18n.t('limitsDesc'); }", locale)
-    assert word in said and not any(old in said for old in ("History", "Historial", "Histórico")), said
+    assert word in said, said
+    assert not any(old in said for old in ("History", "Historial", "Histórico")), said
     # Nor does any other line send a person to a History that is not there.
     source = app.page.evaluate("() => fetch('/capture-v62/i18n.js').then((response) => response.text())")
     assert not any(old in source for old in ("in History", "el Historial", "no Histórico"))
 
 
 def test_the_two_stored_rows_end_in_arrows_of_one_size(app: AppHarness) -> None:
-    from tests.suites.dom.test_your_data import _open_data_panel, _stub_workspace
-
     _stub_workspace(app, claims=68, conversations=14)
     app.page.set_viewport_size({"width": 390, "height": 844})
     app.page.evaluate("() => I18n.setLocale('es')")
@@ -2341,7 +2365,8 @@ def test_the_two_stored_rows_end_in_arrows_of_one_size(app: AppHarness) -> None:
         "() => [...document.querySelectorAll('#stored-counts button')]"
         ".map((row) => Math.round(parseFloat(getComputedStyle(row, '::after').width)))"
     )
-    assert len(set(widths)) == 1 and widths[0] >= 12, widths
+    assert len(set(widths)) == 1, widths
+    assert widths[0] >= 12, widths
 
 
 @pytest.mark.parametrize("width", [320, 390, 414])
@@ -2370,7 +2395,8 @@ def test_on_a_small_phone_the_push_badge_sits_under_the_title_it_would_squeeze(
             level: Math.round(b.left - t.left), badge: badge.textContent }; }"""
     )
     assert place["lines"] == 1, f"the title is on {place['lines']} lines: {place}"
-    assert place["under"] >= 0 and place["level"] == 0, f"the badge is not under the title: {place}"
+    assert place["under"] >= 0, f"the badge is not under the title: {place}"
+    assert place["level"] == 0, f"the badge is not under the title: {place}"
     assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
 
 
@@ -2419,8 +2445,8 @@ def test_cats_or_dogs_is_chosen_looking_at_the_two_faces(app: AppHarness) -> Non
     expect(cats).to_be_visible()
     expect(dogs).to_be_visible()
 
-    assert cats.get_attribute("src").endswith("/portrait-sm.webp"), cats.get_attribute("src")
-    assert dogs.get_attribute("src").endswith("/portrait-sm-dog.webp"), dogs.get_attribute("src")
+    assert (cats.get_attribute("src") or "").endswith("/portrait-sm.webp"), cats.get_attribute("src")
+    assert (dogs.get_attribute("src") or "").endswith("/portrait-sm-dog.webp"), dogs.get_attribute("src")
     page.wait_for_function(
         "() => [...document.querySelectorAll('.sheet.show .opt img')].every((img) => img.complete && img.naturalWidth > 0)"
     )
@@ -2467,7 +2493,8 @@ def test_on_a_phone_no_star_wears_its_name_across_another(app: AppHarness, local
     page.wait_for_function("count => document.querySelectorAll('#model-graph .graph-cluster').length === count", arg=kinds)
 
     count, clashes = page.evaluate(_STAR_CLASHES)
-    assert count == kinds and clashes == [], clashes
+    assert count == kinds, clashes
+    assert clashes == [], clashes
 
 
 @pytest.mark.parametrize("theme", ["dark", "light"])
@@ -2481,7 +2508,8 @@ def test_revoke_and_disable_have_an_edge_that_can_be_seen(app: AppHarness, theme
     expect(page.locator("[data-account-id='acct_friend']")).to_be_visible()
 
     edges = page.evaluate(_EDGE_CONTRAST, ".owner-action")
-    assert edges and min(edges) >= 3, f"account actions are outlined at {edges}"
+    assert edges, f"account actions are outlined at {edges}"
+    assert min(edges) >= 3, f"account actions are outlined at {edges}"
 
 
 @pytest.mark.parametrize(("locale", "more"), [("en", "Show 3 more reflections"), ("es", "Mostrar 3 reflexiones más"), ("pt", "Mostrar mais 3 reflexões")])
@@ -2496,7 +2524,8 @@ def test_reflections_waiting_for_an_answer_show_two_and_fold_the_rest(app: AppHa
     button = page.locator("#pending-insights .reflections-more")
     expect(button).to_have_text(more)
     box = button.bounding_box()
-    assert box and box["height"] >= 44, box
+    assert box, box
+    assert box["height"] >= 44, box
 
     button.click()
     assert cards.evaluate_all("cards => cards.every((card) => card.offsetParent !== null)")
@@ -2710,8 +2739,6 @@ def test_push_on_or_off_is_said_of_this_device(app: AppHarness, locale: str, whe
 
 def test_a_file_button_has_the_corners_of_the_buttons_beside_it(app: AppHarness) -> None:
     """Choose a source file was a pill; Import locally, under it, a rounded rectangle."""
-    from tests.suites.dom.test_your_data import _open_data_panel, _stub_workspace
-
     _stub_workspace(app, claims=3, conversations=2)
     app.page.set_viewport_size({"width": 390, "height": 844})
     _open_data_panel(app)
@@ -2769,14 +2796,13 @@ def test_a_long_contact_that_cannot_be_dialled_wraps_inside_its_row(app: AppHarn
     )
     assert boxes["scroll"] <= 0, boxes
     assert boxes["row"][1] <= boxes["frame"][1] + 0.5, boxes
-    assert boxes["row"][0] - 0.5 <= boxes["value"][0] and boxes["value"][1] <= boxes["row"][1] + 0.5, boxes
+    assert boxes["row"][0] - 0.5 <= boxes["value"][0], boxes
+    assert boxes["value"][1] <= boxes["row"][1] + 0.5, boxes
     assert boxes["name"] >= 120, f"the contact's name is squeezed to {boxes['name']}px"
 
 
 def test_pressing_disable_twice_in_one_double_click_does_not_switch_the_account_off(app: AppHarness) -> None:
     """The second press confirms the first; the two clicks of one double-click are a single gesture."""
-    from tests.suites.dom.test_owner_invites_and_accounts import _signed_in
-
     server = _signed_in(app, owner=True)
     page = app.page
     page.locator("#more").click()
@@ -2795,8 +2821,6 @@ def test_pressing_disable_twice_in_one_double_click_does_not_switch_the_account_
 
 def test_an_account_action_that_finishes_does_not_pull_the_keyboard_from_where_it_went(app: AppHarness) -> None:
     """Disable confirmed, then Tab to Close while it saved: the answer threw focus back to the row."""
-    from tests.suites.dom.test_owner_invites_and_accounts import _signed_in
-
     _signed_in(app, owner=True)
     page = app.page
     held: list[Route] = []
