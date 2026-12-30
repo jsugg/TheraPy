@@ -56,6 +56,7 @@ class _ShardRecorder:
         self.coverage_core: dict[str, str | None] = {"configured": None, "tracer": None}
         self.phases: dict[str, dict[str, float]] = {}
         self.outcomes: dict[str, str] = {}
+        self._pending_failures: dict[str, list[str]] = {}
 
     def load_manifest(self) -> None:
         if self.shard_file is None:
@@ -134,11 +135,20 @@ class _ShardRecorder:
                         "xfailed" if getattr(report, "wasxfail", None) is not None else "skipped"
                     )
 
-            if nodeid in self.priority_nodeids and self.outcomes.get(nodeid) in {"failed", "error"}:
-                from tests.utils.gate_void import GATE_VOID_ATTR
+        # Only teardown can certify a runner fault, even when setup or the call failed.
+        if report.failed:
+            crash = getattr(report.longrepr, "reprcrash", None)
+            message = getattr(crash, "message", None) or str(report.longrepr or "no failure details")
+            reason = " ".join(message.split())[:300]
+            outcome = "failed" if report.when == "call" else "error"
+            self._pending_failures.setdefault(nodeid, []).append(f"{outcome} {nodeid} [{report.when}] {reason}")
+        if report.when == "teardown" and nodeid in self._pending_failures:
+            from tests.utils.gate_void import GATE_VOID_ATTR
 
-                if not any(key == GATE_VOID_ATTR for key, _ in report.user_properties):
-                    print(f"\nci-shard: {self.outcomes[nodeid]} {nodeid}", flush=True)
+            failures = self._pending_failures.pop(nodeid)
+            if not any(key == GATE_VOID_ATTR for key, _ in report.user_properties):
+                for failure in failures:
+                    print(f"\nci-shard: {failure}", flush=True)
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
