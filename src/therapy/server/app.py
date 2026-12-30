@@ -5541,11 +5541,27 @@ async def discuss_proactivity_job(
     }
 
 
+@app.get("/api/proactivity/topics/suppressed")
+def suppressed_proactivity_topics() -> dict[str, list[str]]:
+    """Return topics the owner has muted from proactive outreach."""
+    return {"topics": proactivity_service().suppressed_topics()}
+
+
 @app.post("/api/proactivity/topics/suppress")
 def suppress_proactivity_topic(body: TopicSuppressionRequest) -> dict[str, object]:
     """Mute a proactive topic and retire any upcoming jobs about it."""
     cancelled = proactivity_service().suppress_topic(body.topic)
     return {"topic": body.topic, "cancelled": cancelled}
+
+
+@app.post("/api/proactivity/topics/unsuppress")
+def unsuppress_proactivity_topic(body: TopicSuppressionRequest) -> dict[str, object]:
+    """Allow proactive outreach about a previously muted topic again."""
+    try:
+        removed = proactivity_service().unsuppress_topic(body.topic)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"topic": body.topic, "removed": removed}
 
 
 @app.get("/api/push/public-key")

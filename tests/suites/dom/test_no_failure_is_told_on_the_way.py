@@ -249,6 +249,9 @@ _CLIENTS: dict[str, tuple[str, str]] = {
     "expandClaim": (_OWN, "requestFailed"),
     "renderBoundaries": (_OWN, "removeBoundaryDesc reportFailure"),
     "renderPastCheckIns": (_OWN, "reportFailure"),
+    "act": (_OWN, "requestFailed"),
+    "renderUpcoming": (_OWN, "reportFailure"),
+    "renderMutedTopics": (_OWN, "reportFailure"),
     "reportResearchEditFailure": (_OWN, "reportFailure researchEditBoundary researchEditFailed"),
     "openResearchEditor": (_OWN, "reportResearchEditFailure reportResearchEditFailure"),
     "loadResearchDocuments": (_OWN, "reportFailure reportFailure"),
@@ -293,7 +296,6 @@ _FAULT_TEXTS: dict[str, dict[str, tuple[str, str]]] = {
         ),
         "chooseConversationStyle": (_OWN, "requestFailed"),
         "openMoreSheet": (_OWN, "notificationsBlockedDesc requestFailed"),
-        "act": (_OWN, "requestFailed"),
         # A never-remember rule and a muted topic are each removed with the same warning and undo.
         "renderBoundaries": (_OWN, "removeBoundaryDesc removeBoundaryDesc reportFailure reportFailure"),
     },
@@ -346,6 +348,7 @@ _FAULT_TEXTS: dict[str, dict[str, tuple[str, str]]] = {
         "celebration": (_OWN, "requestFailed"),
     },
     "ui/memory.js": {
+        "act": (_OWN, "reportFailure"),
         "actionButtons": (_OWN, "tryAgainNow"),
         "previewCheckIn": (_OWN, "tryAgainNow"),
         "loadSection": ("retry just the unavailable Reflections section", "tryAgainNow"),

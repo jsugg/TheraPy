@@ -754,15 +754,31 @@
         return;
       }
       if (action === "mute") {
+        const topic = message.about || message.context || message.rendered_text;
         await api("/api/proactivity/topics/suppress", {
           method: "POST", headers: { ...headers, "Content-Type": "application/json" },
-          body: JSON.stringify({ topic: message.about || message.context }),
+          body: JSON.stringify({ topic }),
         });
         if (account !== window.TherapyAccountGate?.accountId) return;
-        // A standing rule, set from a card: said as it is when set under Coming up.
-        window.Toast?.show({
-          message: I18n.t("topicMuted", { topic: message.about || message.context }), duration: 6000,
-        });
+        // A standing rule, set from a card: said as it is when set under Coming up, with Undo.
+        if (window.Toast) {
+          window.Toast.show({
+            message: I18n.t("topicMuted", { topic: topic }),
+            undoLabel: I18n.t("undo"),
+            duration: 6000,
+            onUndo: async () => {
+              if (account !== window.TherapyAccountGate?.accountId) return;
+              await api("/api/proactivity/topics/unsuppress", {
+                method: "POST", headers: { ...headers, "Content-Type": "application/json" },
+                body: JSON.stringify({ topic }),
+              });
+              if (account !== window.TherapyAccountGate?.accountId) return;
+              window.Toast.show({ message: I18n.t("topicUnmuted", { topic: topic }), duration: 5000 });
+              await reflectionHandlers.onDone?.();
+            },
+            onError: window.Toast.reportFailure,
+          });
+        }
       }
       if (message.id) {
         const path = action === "mute" ? "dismiss" : action;
@@ -1060,6 +1076,8 @@
       const card = inside?.closest(".notification-settings");
       if (!card) return;
       inside.toggleAttribute("data-load-failed", failed);
+      const section = inside?.closest(".muted-topics-section");
+      if (section && failed) section.hidden = false;
       if (failed && !card.hasAttribute("data-open")) card.setAttribute("data-open", "failed");
       else if (card.getAttribute("data-open") === "failed" && !card.querySelector("[data-load-failed]")) {
         card.removeAttribute("data-open");

@@ -369,7 +369,13 @@ HTTP_ROUTE_MANIFEST: list[RoutePolicy] = [
         "GET", "/api/proactivity/jobs/{job_id}/message", "check_in_message"
     ),
     RoutePolicy(
+        "GET", "/api/proactivity/topics/suppressed", "suppressed_proactivity_topics"
+    ),
+    RoutePolicy(
         "POST", "/api/proactivity/topics/suppress", "suppress_proactivity_topic"
+    ),
+    RoutePolicy(
+        "POST", "/api/proactivity/topics/unsuppress", "unsuppress_proactivity_topic"
     ),
     RoutePolicy("GET", "/api/push/public-key", "push_public_key"),
     RoutePolicy("POST", "/api/push/subscriptions", "add_push_subscription"),
