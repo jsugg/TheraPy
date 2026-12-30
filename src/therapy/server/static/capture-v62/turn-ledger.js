@@ -700,6 +700,29 @@ function silentUntilCut(row) {
   return cursor >= cut;
 }
 
+// A cold native hold's opening relay drop that is completely recovered from the raw tail
+// (covering every eligible post-grant sample before block 0) is exact raw microphone audio
+// and can join the clean publication prefix without degrading the hold into a draft.
+function recoveredColdPrefix(row, first, end, atUs) {
+  if (!Number.isSafeInteger(row.coldRawFirst) || first !== 0) return null;
+  const {source} = row;
+  const loss = source.renderLoss.find(entry => entry.leading && entry.at === 0 && entry.recovered && entry.undeliveredSamples > 0);
+  if (!loss) return null;
+  const block = source.blocks.find(entry => entry.first === 0 && entry.sourceGap === loss.undeliveredSamples);
+  if (block?.relayFirst === undefined) return null;
+  const {floor, recoveredCap} = nativeExclusion(row);
+  const gapLow = Math.max(floor, row.coldRawFirst, block.relayFirst - loss.undeliveredSamples);
+  const eligible = Math.max(0, Math.min(recoveredCap, block.relayFirst) - gapLow);
+  const parts = recoveredParts(row, first, end, atUs).filter(part => part.at === 0);
+  const restored = parts.reduce((sum, part) => sum + part.pcm.length, 0);
+  if (restored !== eligible) return null;
+  if (parts.length <= 1) return {loss, pcm: parts[0]?.pcm ?? new Int16Array(0)};
+  const pcm = new Int16Array(restored);
+  let offset = 0;
+  for (const part of parts) { pcm.set(part.pcm, offset); offset += part.pcm.length; }
+  return {loss, pcm};
+}
+
 function renderLossIn(row, first, end, losses = row.source.renderLoss) {
   return losses.some(loss => loss.unlocated
     || leadingLossIn(row, loss, first) && loss.at < end
@@ -1859,8 +1882,10 @@ export class TurnLedger {
     const {first, end} = assigned, {width} = range;
     const manual = a.pressSample === null;
     if (manual && !stopped && this.#barrierUs <= a.releaseUs + width) return;
+    const coldPrefix = recoveredColdPrefix(a, first, end, a.releaseUs);
     const problem = this.#renderProofFailure(a, {first, end, endMapping: a.endFrames,
-      endFrame: manual ? frameTarget(source, a.endFrames, a.releaseUs, nativeReadEnd(source, a.rawReleaseOrdinal))?.frame ?? Infinity : null}, stamp.state);
+      endFrame: manual ? frameTarget(source, a.endFrames, a.releaseUs, nativeReadEnd(source, a.rawReleaseOrdinal))?.frame ?? Infinity : null},
+      stamp.state, false, coldPrefix);
     if (problem) {
       this.#draft(a, a.releaseUs ?? a.interruptedUs, effects, problem === "unproved_capture" ? {}
         : {reason: problem, continuity: {continuity: "unconfirmed", gaps: 0, discardedFrames: null}});
@@ -1874,16 +1899,23 @@ export class TurnLedger {
       return;
     }
     if (a.proposal?.revision === this.#revision && a.proposal.first === first && a.proposal.end === end) return;
+    const prefixPcm = coldPrefix?.pcm ?? new Int16Array(0);
     // Only digital silence from the press on: the microphone never delivered sound to this turn.
-    if (!hasSound(source, first, end)) {
+    if (!hasSound(source, first, end) && !prefixPcm.some(sample => sample !== 0)) {
       this.#silent(a, end, effects);
       return;
     }
     const report = {continuity: "unverified", gaps: 0, discardedFrames: null};
     const {raw} = source;
-    const pcm = readRange(source, first, end);
+    const bodyPcm = readRange(source, first, end);
+    const pcm = prefixPcm.length ? new Int16Array(prefixPcm.length + bodyPcm.length) : bodyPcm;
+    if (prefixPcm.length) {
+      pcm.set(prefixPcm, 0);
+      pcm.set(bodyPcm, prefixPcm.length);
+    }
     const dropoutCount = source.nativeFrames ? 0 : countRenderDropouts(pcm, source.rate);
     a.proposal = {first, end, width, revision: this.#revision, discardedAtCut: null, report,
+      ...(prefixPcm.length ? {coldPrefixSamples: prefixPcm.length} : {}),
       ...(dropoutCount ? {dropoutCount} : {}),
       ...(raw ? {rawCapture:{rate:raw.rate, firstTimestampUs:raw.firstTimestampUs,
         lastTimestampUs:raw.lastTimestampUs, discardedFrames:raw.tail?.discardedFrames ?? raw.discardedFrames,
@@ -1895,15 +1927,11 @@ export class TurnLedger {
     effects.push({type: "publication", ...this.#identity(a), ...a.proposal, pcm});
   }
 
-  #renderProofFailure(row, {first, end, endMapping, endFrame}, stampState, provisional = false) {
+  #renderProofFailure(row, {first, end, endMapping, endFrame}, stampState, provisional = false, coldPrefix = null) {
     const {source} = row;
     if (source.raw && row.faultReason && row.faultReason !== "source_ended") return row.faultReason;
-    // A cold-start relay startup drop whose recovered opening is all digital silence leaves the
-    // spoken range intact; keeping it on the publication path avoids turning healthy cold holds
-    // into drafts when WebAudio's initial sink buffer discards leading silence.
-    const coldSilentOpening = Number.isSafeInteger(row.coldRawFirst) && first === 0;
     const recovered = provisional ? [] : recoveredParts(row, first, end, row.releaseUs);
-    if (recovered.some(part => !(coldSilentOpening && part.at === 0 && part.pcm.every(sample => sample === 0)))) {
+    if (recovered.some(part => !(coldPrefix && part.at === 0))) {
       return "producer_drop";
     }
     if (this.#openingMissing(row) || !(first >= source.frontier
@@ -1925,7 +1953,7 @@ export class TurnLedger {
         return "producer_drop";
       }
     }
-    const losses = coldSilentOpening ? soundingLosses(source) : source.renderLoss;
+    const losses = coldPrefix ? source.renderLoss.filter(loss => loss !== coldPrefix.loss) : source.renderLoss;
     return renderLossIn(row, first, end, losses) || rawLossIn(row, first, end) ? "producer_drop" : null;
   }
 
@@ -2411,8 +2439,15 @@ export class TurnLedger {
     this.#rows.delete(row.id);
     effects.push({type: "diagnostic", name: "capture.continuity", ...proposal.report});
     if (memoryOnly) {
+      const prefix = proposal.coldPrefixSamples ? recoveredColdPrefix(row, first, end, row.releaseUs)?.pcm : null;
+      const body = readRange(source, first, end);
+      const pcm = prefix?.length ? new Int16Array(prefix.length + body.length) : body;
+      if (prefix?.length) {
+        pcm.set(prefix, 0);
+        pcm.set(body, prefix.length);
+      }
       effects.push({type: "draft", ...this.#identity(row), first, end,
-        disposition: "unsent-complete", granted: true, memoryOnly: true, pcm: readRange(source, first, end)});
+        disposition: "unsent-complete", granted: true, memoryOnly: true, pcm});
     } else effects.push({type: "sealed", ...this.#identity(row), ...proposal});
   }
 

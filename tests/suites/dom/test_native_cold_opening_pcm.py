@@ -136,9 +136,11 @@ def test_the_first_cold_hold_recovers_a_leading_200ms_source_gap_in_chromium(app
                 if (!String(args[0]).includes('mic-capture-worker.js')) return worker;
                 worker.addEventListener('message', event => {
                     const eff = event.data?.effect;
-                    if (eff?.type === 'draft') {
+                    if (eff?.type === 'draft' || eff?.type === 'publication') {
                         window.__retainedDrafts.push({
-                            id: eff.id, reason: eff.reason, missingPcm: eff.missingPcm,
+                            type: eff.type, id: eff.id, reason: eff.reason ?? null,
+                            missingPcm: eff.missingPcm ?? null,
+                            coldPrefixSamples: eff.coldPrefixSamples ?? 0,
                         });
                     }
                 });
@@ -186,26 +188,26 @@ def test_the_first_cold_hold_recovers_a_leading_200ms_source_gap_in_chromium(app
         "() => window.__retainedDrafts.length >= 1",
         timeout=10_000,
     )
-    # Wait for VoiceOutbox to POST the retained producer_drop draft to /api/sessions/*/voice-turns/*.
+    # Wait for HTTP upload of the published cold turn (with full recovered 200 ms prefix).
     deadline_ms = 8_000
     waited = 0
     while not uploaded and waited < deadline_ms:
         page.wait_for_timeout(100)
         waited += 100
-    assert len(uploaded) == 1, f"expected 1 uploaded draft WAV/PCM, got {len(uploaded)}"
+    assert len(uploaded) == 1, f"expected 1 uploaded turn WAV/PCM, got {len(uploaded)}"
     raw_bytes = uploaded[0]
     pcm = list(struct.unpack(f"<{len(raw_bytes) // 2}h", raw_bytes))
-    # Samples 1..6400 started right at gUM resolution (inside the 200 ms dropped relay prefix).
+    # Samples 1..6400 started 30 ms after gUM resolution (inside the 200 ms dropped relay prefix).
     opening = locate_with_whole_buffer_inserts(pcm, [-index for index in range(1, 6_401)])
     second = locate_with_whole_buffer_inserts(pcm, [-index for index in range(6_401, 9_601)])
     print("Cold native hold with 200 ms leading sourceGap", len(pcm), opening, second)
     assert opening["mismatch"] is None, opening
     assert second["mismatch"] is None, second
     assert 0 <= opening["location"] < opening["location"] + 6_400 <= second["location"]
-    drafts = page.evaluate("() => window.__retainedDrafts")
-    assert drafts
-    assert drafts[0]["reason"] == "producer_drop", drafts
-    assert drafts[0]["missingPcm"] == [], drafts
+    outcomes = page.evaluate("() => window.__retainedDrafts")
+    assert outcomes
+    assert outcomes[0]["type"] == "publication", outcomes
+    assert outcomes[0]["coldPrefixSamples"] >= 2_400, outcomes
 
 
 def test_repeated_websocket_send_exceptions_bound_reconnect_and_fall_back_in_chromium(app: AppHarness) -> None:
