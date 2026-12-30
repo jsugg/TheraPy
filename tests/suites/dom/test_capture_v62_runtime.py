@@ -442,3 +442,86 @@ def test_an_abandoned_hold_whose_checkpoint_is_all_zero_keeps_nothing(
         outcome: effects.filter(e => e.id === 'Z' && e.type === 'not-recorded').map(e => e.reason)};
     """,
     ) == {"kept": [], "outcome": ["missing_worker_result"]}
+
+
+@pytest.mark.parametrize("checkpoint", ["released", "held", "absent"])
+def test_a_released_turn_waiting_behind_an_unacknowledged_turn_survives_reload(
+    static_page: Page, checkpoint: str
+) -> None:
+    assert static_page.evaluate("""async checkpoint => {
+      const {RecoveryStore} = await import('/capture-v62/recovery-store.js');
+      const store = new RecoveryStore();
+      await store.ready;
+      const route = {owner:'owner', session:'S', rate:16000};
+      const first = await store.stagePublication({...route, id:'A', ordinal:1,
+        revision:1, pcm:Int16Array.of(-1,-2)});
+      if (!await store.markPublicationAttempted('A', first.revision, first.digest)) return false;
+      if (checkpoint !== 'absent' && !await store.checkpoint({...route, type:'checkpoint', id:'B',
+        epoch:'mic', revision:1, pressUs:20, releaseUs:checkpoint === 'held' ? null : 300, granted:true,
+        raw:{first:4, end:6, pcm:Int16Array.of(-5,-6)}})) return false;
+      const saved = await store.stagePublication({...route, id:'B', ordinal:2,
+        revision:2, pcm:Int16Array.of(-5,-6,-7,-8)});
+      return saved?.attempted === false;
+    }""", checkpoint) is True
+
+    recover = """async settle => {
+      const {RecoveryStore} = await import('/capture-v62/recovery-store.js');
+      const {CaptureRuntime} = await import('/capture-v62/capture-runtime.js');
+      const {VoiceOutbox} = await import('/capture-v62/voice-outbox.js');
+      const route = () => ({owner:'owner', session:'S'});
+      const store = new RecoveryStore();
+      const wire = [], restored = [], posts = [];
+      const client = new CaptureRuntime({store, legacy:[], route, onEffect:e=>{
+        if (e.type === 'publication-restored') restored.push(e.id);
+      }});
+      const outbox = new VoiceOutbox({store, route, settled:m=>posts.push(m.outcome),
+        post:async m=>{posts.push(m.id);return 'retry';}});
+      await client.ready;
+      client.setPeer({lease:'two', ...route(), channel:{readyState:'open', bufferedAmount:0,
+        send:text=>wire.push(JSON.parse(text))}});
+      const ends = () => wire.filter(m=>m.phase==='end').map(m=>m.turn_id);
+      const before = ends();
+      if (settle) client.intake('S','A');
+      const after = ends();
+      const pcm = wire.filter(m=>m.turn_id==='B' && m.phase==='chunk')
+        .flatMap(m=>Array.from(new Int16Array(Uint8Array.from(atob(m.pcm),c=>c.charCodeAt(0)).buffer)));
+      await store.flush();
+      const pending = (await store.publications()).filter(r=>r.id==='B').map(r=>r.id);
+      const cards = store.items().map(item=>item.record.id);
+      outbox.close();client.close();store.close();
+      return {before,after,pcm,restored,pending,cards,posts};
+    }"""
+    assert static_page.evaluate(recover, False) == {
+        "before": ["A"], "after": ["A"], "pcm": [], "restored": ["A"], "pending": ["B"], "cards": [], "posts": [],
+    }
+    static_page.reload()
+    assert static_page.evaluate(recover, True) == {
+        "before": ["A"], "after": ["A", "B"], "pcm": [-5, -6, -7, -8],
+        "restored": ["A", "B"], "pending": ["B"], "cards": [], "posts": [],
+    }
+
+
+def test_a_released_recording_past_the_replay_window_stays_available_after_another_reload(static_page: Page) -> None:
+    assert run_capture_runtime(
+        static_page,
+        """
+      await store.checkpoint({type:'checkpoint', id:'B', epoch:'mic', owner:'owner', session:'S',
+        rate:16000, revision:1, pressUs:20, releaseUs:300, granted:true,
+        raw:{first:4, end:6, pcm:Int16Array.of(-5,-6)}});
+      await store.stagePublication({id:'B', owner:'owner', session:'S', ordinal:2,
+        createdAt:Date.now()-25*3600000, revision:2, rate:16000, pcm:Int16Array.of(-5,-6,-7,-8)});
+      store.close();
+      const reload = async () => {
+        const next = new RecoveryStore(STORE_OPTIONS);
+        const kept = [];
+        const client = new CaptureRuntime({store:next, legacy:[], route:()=>({owner:'owner',session:'S'}),
+          onEffect:e=>{if (e.type === 'publication-manual') kept.push(e.id);}});
+        await client.ready;
+        client.setPeer({lease:'two', owner:'owner', session:'S', channel});
+        const [saved] = await next.publications();
+        client.close();next.close();
+        return [kept,saved.manualOnly,Array.from(saved.pcm)];
+      };
+      return [await reload(),await reload(),sent];
+    """,
+    ) == [[["B"], True, [-5, -6, -7, -8]], [["B"], True, [-5, -6, -7, -8]], []]

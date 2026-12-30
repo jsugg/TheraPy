@@ -16,6 +16,14 @@ On staging, after a 54-second manual press, the first reply became audible 5.0 s
 
 In review, release a second long press with the mic stalled, then with continuous input and a delayed upload. Check the saved audio, silence until acceptance and one audible reply to both messages. Cancel a silent press and drop a connection to check that neither leaves the first reply waiting.
 
+## 2026-12-30 — Reload could erase a second released recording
+
+With the first recording awaiting acknowledgment, the second could already be saved but still waiting to send. On reload the draft outbox could discard its older checkpoint and revoke the complete recording under the same ID. With no checkpoint, the queue could stall indefinitely.
+
+`test_a_released_turn_waiting_behind_an_unacknowledged_turn_survives_reload` checks that another live page cannot take the queued recording and that recovery sends its complete audio once the first turn settles.
+
+In review, release two recordings in quick succession and reload before the first acknowledgment. Check both the track processor and AudioWorklet paths with a short second press and a long one. Verify both IDs, the full audio in order and no duplicate after reconnect.
+
 ## 2026-12-29: The schedule settings sat at the end of a tab whose lists keep growing
 
 On the menu polish branch, before release: Reflections folded its notification settings into one row placed after what waits, what is coming and what was sent. The owner saw it in the screenshots: "that list will be large". Every capture had been taken on an account with two reflections, seven messages and 22 sent items, where the row was 3.6 phone screens down; on a real account it moves further every week. A link at the top that jumped to the row hid the distance without removing it.

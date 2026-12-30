@@ -113,7 +113,7 @@ export class OrderedDispatch {
       row.failed = intent.failed === true;
       row.passed = intent.passed === true;
       row.recovered = true;
-      row.replay = row.attempted && !intent.explicit && !intent.manualOnly;
+      row.replay = (row.attempted || intent.resumeReleased === true) && !intent.explicit && !intent.manualOnly;
       this.#rows.set(row.id, row);
       this.#ordinal = Math.max(this.#ordinal, row.ordinal);
     }
@@ -699,7 +699,8 @@ export class OrderedDispatch {
   }
 
   #limitAutomaticReplay(restoring = false) {
-    const attempted = this.#ordered().filter(row => row.attempted && row.intent && !row.intent.explicit);
+    const attempted = this.#ordered().filter(row => row.intent && !row.intent.explicit
+      && (row.attempted || row.intent.resumeReleased));
     const auto = attempted.filter(row => !row.intent.manualOnly);
     const cutoff = Date.now() - REPLAY_AGE_MS;
     const retained = new Set(auto.filter(row => !(row.intent.createdAt < cutoff)).slice(-MAX_AUTO_REPLAYS));
