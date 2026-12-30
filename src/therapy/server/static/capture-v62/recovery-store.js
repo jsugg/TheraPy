@@ -301,7 +301,7 @@ export class RecoveryStore {
             obsolete.push(stamp);
             return;
           }
-          this.#entries.set(id, {durable: true, record: {id, owner, session, persona, accountId, ids: [id],
+          this.#entries.set(id, {durable: true, pinned: pinned.has(id), record: {id, owner, session, persona, accountId, ids: [id],
             createdAt, ...(onset ? {onset} : {}), ...(captureMode ? {captureMode} : {}),
             checkpointRevision: revision, checkpointProofVersion: stamp.checkpointProofVersion,
             effect: {type: "checkpoint-draft", canSend: !pinned.has(id) && !silentSafe.has(id) && Boolean(safeCheckpoint(stamp)),
@@ -459,6 +459,13 @@ export class RecoveryStore {
     if (this.#closed) return false;
     const entry = this.#entries.get(id) ?? this.items().find(({record}) => record.ids.includes(id));
     if (this.#attempted.has(entry?.record.intent?.turnId ?? id)) return false;
+    // The outbox drops unfinished holds. A checkpoint taken before release can
+    // still look unfinished after the complete recording has been staged.
+    if (entry?.pinned) {
+      this.#entries.delete(id);
+      this.#notify();
+      return true;
+    }
     const ids = entry?.record.ids ?? [id];
     const key = entry?.record.id ?? id;
     for (const original of ids) {
@@ -660,15 +667,15 @@ export class RecoveryStore {
   async canResumeReleased({id, owner, session, revision, digest, manualOnly}) {
     const database = this.#database;
     if (!database || this.#closed) return false;
+    // The ledger stages a normal publication only after release and grant.
+    // A short recording may finish before its first checkpoint.
     return this.#withLocks(database, [id], () => transaction(database, "readonly",
-      async (_, revocations, checkpoints, _audio, publications) => {
-        const [stamp, current, revoked] = await Promise.all([
-          resultOf(checkpoints.get(id)), resultOf(publications.get(id)), resultOf(revocations.getKey(id)),
-        ]);
-        return revoked === undefined && !this.#revoked.has(id) && stamp?.granted === true
-          && Number.isFinite(stamp.releaseUs) && stamp.owner === owner && stamp.session === session
-          && current?.owner === owner && current.session === session && current.revision === revision
-          && current.digest === digest && !current.explicit && current.manualOnly === manualOnly;
+      async (_, revocations, _checkpoints, _audio, publications) => {
+        const [current, revoked] = await Promise.all([resultOf(publications.get(id)), resultOf(revocations.getKey(id))]);
+        return revoked === undefined && !this.#revoked.has(id) && current?.owner === owner
+          && current.session === session && current.revision === revision && current.digest === digest
+          && !current.explicit && !current.recoveryId && current.manualOnly === manualOnly
+          && heard(current.pcm, current.rate);
       }), false);
   }
 
