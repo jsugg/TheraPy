@@ -1308,11 +1308,13 @@ def test_a_model_takes_its_name_only_whole(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(("file", "expected"), [
-    ("app.js", "account voice layout"),
-    ("capture-v62/app.js", "account voice layout"),
-    ("index.html", "account voice layout"),
-    ("ui/tokens.css", "layout"),
-    ("ui/sheet.js", "layout"),
+    ("app.js", "account voice layout menu"),
+    ("capture-v62/app.js", "account voice layout menu"),
+    ("index.html", "account voice layout menu"),
+    ("ui/tokens.css", "layout menu"),
+    ("ui/sheet.js", "layout menu"),
+    ("ui/i18n.js", "menu"),
+    ("capture-v62/i18n.js", "menu"),
     ("ui/signin.js", "registration"),
     ("signin.html", "registration"),
 ])
@@ -1333,9 +1335,9 @@ def test_changed_paths_only_prioritize_the_browser_plan(tmp_path: Path) -> None:
         "tests/suites/dom/test_signin_email_password.py": "registration",
         "tests/suites/dom/test_signin_password_reset.py": "registration",
         "tests/suites/dom/test_ui_polish_layout.py": "registration layout",
-        "src/therapy/server/static/app.js": "account voice layout",
-        "src/therapy/server/static/capture-v62/app.js": "account voice layout",
-        "src/therapy/server/static/ui/account-gate.js": "account",
+        "src/therapy/server/static/app.js": "account voice layout menu",
+        "src/therapy/server/static/capture-v62/app.js": "account voice layout menu",
+        "src/therapy/server/static/ui/account-gate.js": "account menu",
         "src/therapy/server/static/ui/memory.js": "account voice layout",
         "tests/suites/dom/test_your_data.py": "account",
         "tests/suites/dom/test_review_queue.py": "account",
@@ -1345,7 +1347,14 @@ def test_changed_paths_only_prioritize_the_browser_plan(tmp_path: Path) -> None:
         "src/therapy/server/static/ui/dates.js": "voice",
         "scripts/watchdog.py": "watchdog",
         "src/therapy/server/static/ui/reconnect.js": "watchdog",
-        "src/therapy/server/static/styles.css": "layout",
+        "src/therapy/server/static/styles.css": "layout menu",
+        "tests/suites/dom/test_a_notification_tap_reads_its_conversation.py": "menu",
+        "tests/suites/dom/test_device_unlock.py": "menu",
+        "tests/suites/dom/test_menu_polish.py": "menu",
+        "tests/suites/dom/test_more_menu_navigation_stack.py": "menu",
+        "tests/suites/dom/app_screens.py": "menu",
+        "tests/menu-regressions.txt": "menu",
+        "other/ui/sheet.js": "",
         "other/app.js": "",
     }.items():
         out = tmp_path / "outputs"
@@ -1394,12 +1403,25 @@ def test_dom_priorities_preserve_the_balanced_plan(tmp_path: Path) -> None:
         "tests/suites/dom/test_signin_email_password.py::test_creating_an_account_checks_the_password_before_sending",
         "tests/suites/dom/test_signin_password_reset.py::test_a_new_password_is_checked_before_sending",
     }
-    targets.extend(ci_shard_tests.manifest_files([*selectors, watchdog, *sorted(layout | registration)]))
+    menu_file = "tests/menu-regressions.txt"
+    assert f"-m pytest -n 0 -q @{menu_file}" in (REPO_ROOT / "Makefile").read_text()
+    notification = (
+        "tests/suites/dom/test_a_notification_tap_reads_its_conversation.py::"
+        "test_end_after_a_notification_can_only_finalize_the_routed_conversation"
+    )
+    menu = [
+        f"{notification}[startup_hash]",
+        f"{notification}[hash_while_probe_waits]",
+        "tests/suites/dom/test_device_unlock.py::test_a_computer_needs_no_mouse",
+    ]
+    assert (REPO_ROOT / menu_file).read_text().splitlines() == menu
+    targets.extend(ci_shard_tests.manifest_files([*selectors, watchdog, *menu, *sorted(layout | registration)]))
     nodes = ci_shard_tests.collect_nodeids(targets)
     voice_nodes = {n for n in nodes if n in selectors or n.partition("::")[0] == selectors[-1]}
     assert set(selectors[:2]) < voice_nodes
     shards, _, _ = ci_shard_tests.build_shard_plan(nodes, 3)
-    for active in ("", "account", "registration", "voice", "watchdog", "layout", "account registration voice watchdog layout"):
+    groups = ("account", "registration", "voice", "watchdog", "layout", "menu")
+    for active in ("", *groups, " ".join(groups)):
         with patch.dict(os.environ, CI_DOM_PRIORITIES=active), patch.object(
             ci_shard_tests, "collect_nodeids", return_value=nodes,
         ):
@@ -1430,6 +1452,8 @@ def test_dom_priorities_preserve_the_balanced_plan(tmp_path: Path) -> None:
             expected.add(watchdog)
         if "layout" in active:
             expected.update(layout)
+        if "menu" in active:
+            expected.update(menu)
         assert sorted(priorities) == sorted(expected)
 
 

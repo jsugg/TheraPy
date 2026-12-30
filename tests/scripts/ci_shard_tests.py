@@ -253,6 +253,23 @@ _LAYOUT_PATHS = {
     "tests/suites/dom/test_light_mode.py",
     "tests/suites/dom/test_ui_polish_layout.py",
 }
+_MENU_PATHS = {
+    "src/therapy/server/static/app.js",
+    "src/therapy/server/static/capture-v62/app.js",
+    "src/therapy/server/static/capture-v62/i18n.js",
+    "src/therapy/server/static/index.html",
+    "src/therapy/server/static/styles.css",
+    "src/therapy/server/static/ui/account-gate.js",
+    "src/therapy/server/static/ui/i18n.js",
+    "src/therapy/server/static/ui/sheet.js",
+    "src/therapy/server/static/ui/tokens.css",
+    "tests/menu-regressions.txt",
+    "tests/suites/dom/app_screens.py",
+    "tests/suites/dom/test_a_notification_tap_reads_its_conversation.py",
+    "tests/suites/dom/test_device_unlock.py",
+    "tests/suites/dom/test_menu_polish.py",
+    "tests/suites/dom/test_more_menu_navigation_stack.py",
+}
 
 
 def _dom_priorities(changed: Sequence[str]) -> list[str]:
@@ -267,6 +284,8 @@ def _dom_priorities(changed: Sequence[str]) -> list[str]:
         groups.append("watchdog")
     if _LAYOUT_PATHS.intersection(changed):
         groups.append("layout")
+    if _MENU_PATHS.intersection(changed):
+        groups.append("menu")
     return groups
 
 
@@ -290,6 +309,8 @@ def _priority_nodes(nodeids: Sequence[str], groups: Sequence[str]) -> set[str]:
             "tests/suites/dom/test_ui_polish_layout.py::test_the_desktop_menu_fits_without_scrolling",
             "tests/suites/dom/test_light_mode.py::test_everything_can_be_read_in_light_mode[check-ins]",
         })
+    if "menu" in groups:
+        priority.update((REPO_ROOT / "tests/menu-regressions.txt").read_text(encoding="utf-8").splitlines())
     return priority
 
 

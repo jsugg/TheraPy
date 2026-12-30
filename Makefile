@@ -308,6 +308,10 @@ test-smoke: ## Browser-free capture, password, PIN, route and client contracts
 test-voice-regressions: ## Check microphone startup, recovery and full-server replies in Chromium
 	$(PY) -m pytest -n 0 -q @tests/voice-regressions.txt $(ARGS)
 
+.PHONY: test-menu-regressions
+test-menu-regressions: ## Check notification routing and keyboard-only device unlock through the More menu
+	$(PY) -m pytest -n 0 -q @tests/menu-regressions.txt $(ARGS)
+
 .PHONY: test-device-unlock
 test-device-unlock: ## Check PINs and passkeys without a reader in Firefox and WebKit
 	$(PY) -m pytest -n 0 -q tests/suites/dom/test_device_unlock_without_a_reader.py $(ARGS)
