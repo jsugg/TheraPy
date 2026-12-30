@@ -627,6 +627,37 @@ def _is_profile_mismatch_error(api: Any, exc: BaseException) -> bool:
     )
 
 
+_OPTIONAL_STREAM_FIELDS: tuple[tuple[str, str], ...] = (
+    ("stream_frame_mode", "frame_mode"),
+    ("silence_rms_dbfs", "silence_rms_dbfs"),
+    ("phrase_pause_hops", "phrase_pause_hops"),
+    ("phrase_min_active_hops", "phrase_min_active_hops"),
+    ("phrase_max_hops", "phrase_max_hops"),
+)
+
+
+def _stream_config_kwargs(
+    config_cls: Any, common: Mapping[str, Any], options: Mapping[str, Any], *, limit: int
+) -> dict[str, Any]:
+    """Build StreamConfig kwargs, failing closed if an explicit v1.8 option is unsupported."""
+    kwargs: dict[str, Any] = {**common, "max_concurrent_streams": limit}
+    sig = inspect.signature(config_cls)
+    accepts_var_kw = any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+    )
+    for opt_key, cfg_key in _OPTIONAL_STREAM_FIELDS:
+        value = options.get(opt_key)
+        if value is None:
+            continue
+        if not accepts_var_kw and cfg_key not in sig.parameters:
+            raise ValueError(
+                f"Installed ser StreamConfig does not support {cfg_key!r}; "
+                "upgrade ser to feat/v18-stream-phrase-frames (56b20a42) or unset the option."
+            )
+        kwargs[cfg_key] = value
+    return kwargs
+
+
 def load_ser_analyzers(
     options: Mapping[str, Any], *, limit: int = 1
 ) -> tuple[StreamModel | None, BatchModel | None, Callable[[], None]]:
@@ -678,10 +709,9 @@ def load_ser_analyzers(
             "expected_sha256": os.environ.get("THERAPY_SER_MODEL_SHA256")
             or options.get("stream_expected_sha256"),
         }
+        stream_cfg = config(**_stream_config_kwargs(config, common, options, limit=limit))
         try:
-            analyzer = stream.load(
-                **stream_args, config=config(**common, max_concurrent_streams=limit)
-            )
+            analyzer = stream.load(**stream_args, config=stream_cfg)
         except Exception as exc:
             allow_fallback = (
                 not stream_configured

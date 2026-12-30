@@ -413,6 +413,33 @@ def _seconds(value: str | None, default: float) -> float | None:
     return number if math.isfinite(number) and number > 0 else None
 
 
+def _opt_count(value: str | None) -> tuple[bool, int | None]:
+    if not value or not value.strip():
+        return True, None
+    try:
+        number = int(value.strip())
+    except ValueError:
+        return False, None
+    return (True, number) if number >= 1 else (False, None)
+
+
+def _opt_dbfs(value: str | None) -> tuple[bool, float | None]:
+    if not value or not value.strip():
+        return True, None
+    try:
+        number = float(value.strip())
+    except ValueError:
+        return False, None
+    return (True, number) if math.isfinite(number) and number <= 0.0 else (False, None)
+
+
+def _opt_frame_mode(value: str | None) -> tuple[bool, str | None]:
+    if not value or not value.strip():
+        return True, None
+    mode = value.strip().lower()
+    return (True, mode) if mode in {"hop", "phrase"} else (False, None)
+
+
 def _inside(path: Path, root: Path) -> bool:
     return path == root or path.is_relative_to(root)
 
@@ -429,6 +456,11 @@ class AnalyserSettings:
     max_threads: int
     start_timeout_s: float
     cache_dir: str
+    stream_frame_mode: str | None = None
+    silence_rms_dbfs: float | None = None
+    phrase_pause_hops: int | None = None
+    phrase_min_active_hops: int | None = None
+    phrase_max_hops: int | None = None
 
 
 def analyser_settings(env: Mapping[str, str]) -> AnalyserSettings | None:
@@ -436,8 +468,25 @@ def analyser_settings(env: Mapping[str, str]) -> AnalyserSettings | None:
     min_s = _seconds(env.get("THERAPY_SER_MIN_S"), 0.3)
     max_s = _seconds(env.get("THERAPY_SER_MAX_S"), 120.0)
     start_timeout_s = _seconds(env.get("THERAPY_SER_START_TIMEOUT_S"), 120.0)
+    mode_ok, frame_mode = _opt_frame_mode(env.get("THERAPY_SER_FRAME_MODE"))
+    dbfs_ok, silence_rms_dbfs = _opt_dbfs(env.get("THERAPY_SER_SILENCE_RMS_DBFS"))
+    pause_ok, phrase_pause_hops = _opt_count(env.get("THERAPY_SER_PHRASE_PAUSE_HOPS"))
+    min_hops_ok, phrase_min_active_hops = _opt_count(
+        env.get("THERAPY_SER_PHRASE_MIN_ACTIVE_HOPS")
+    )
+    max_hops_ok, phrase_max_hops = _opt_count(env.get("THERAPY_SER_PHRASE_MAX_HOPS"))
     python = env.get("THERAPY_SER_PYTHON", "").strip()
-    if max_threads is None or min_s is None or max_s is None or start_timeout_s is None:
+    if (
+        max_threads is None
+        or min_s is None
+        or max_s is None
+        or start_timeout_s is None
+        or not (mode_ok and dbfs_ok and pause_ok and min_hops_ok and max_hops_ok)
+    ):
+        return None
+    eff_min_hops = phrase_min_active_hops if phrase_min_active_hops is not None else 4
+    eff_max_hops = phrase_max_hops if phrase_max_hops is not None else 20
+    if eff_max_hops < eff_min_hops:
         return None
     if not python or start_timeout_s > _MAX_WORKER_START_TIMEOUT_S:
         return None
@@ -462,6 +511,11 @@ def analyser_settings(env: Mapping[str, str]) -> AnalyserSettings | None:
         max_threads=max_threads,
         start_timeout_s=start_timeout_s,
         cache_dir=cache_dir,
+        stream_frame_mode=frame_mode,
+        silence_rms_dbfs=silence_rms_dbfs,
+        phrase_pause_hops=phrase_pause_hops,
+        phrase_min_active_hops=phrase_min_active_hops,
+        phrase_max_hops=phrase_max_hops,
     )
 
 

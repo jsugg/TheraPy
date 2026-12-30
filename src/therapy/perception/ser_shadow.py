@@ -1,0 +1,507 @@
+"""Read-only staging shadow harness comparing two streaming SER `.ser` artifacts.
+
+Evaluates a baseline (e.g. ``v1.7.0-nemotron``) and a drop-in candidate (e.g.
+``v1.8`` / ``v1.8.1``) side by side on archived mono WAV turns using the same
+streaming hop cadence and opt-in ``ser`` phrase-framing configuration, without
+mutating SQLite databases or injecting any voice-tone prompt notes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import inspect
+import json
+import sqlite3
+import time
+import wave
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal, cast
+
+import numpy as np
+import numpy.typing as npt
+
+from therapy.perception.ser_adapter import (
+    _status,  # pyright: ignore[reportPrivateUsage]
+)
+from therapy.perception.ser_wire import FIRST_HOP_BYTES, HOP_BYTES, RATE
+
+STEADY_LABELS: frozenset[str] = frozenset({"calm", "neutral"})
+SAD_FEAR_LABELS: frozenset[str] = frozenset({"sad", "fearful"})
+
+
+@dataclass(frozen=True, slots=True)
+class ShadowStreamConfig:
+    """Streaming SER parameters used by the staging shadow comparator."""
+
+    frame_mode: Literal["hop", "phrase"] = "phrase"
+    silence_rms_dbfs: float = -45.0
+    phrase_pause_hops: int = 2
+    phrase_min_active_hops: int = 4
+    phrase_max_hops: int = 20
+    max_threads: int = 2
+    min_duration_s: float = 0.3
+    max_duration_s: float = 120.0
+
+
+DEFAULT_SHADOW_STREAM_CONFIG = ShadowStreamConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class ShadowTurnInput:
+    """One archived user voice turn scheduled for read-only shadow scoring."""
+
+    turn_id: int
+    session_id: str
+    language: str | None
+    audio_path: Path
+
+
+def steady_bucket(label: str | None) -> str | None:
+    """Collapse ``calm`` and ``neutral`` into one ``steady`` baseline bucket."""
+    if label is None:
+        return None
+    normalized = label.strip().lower()
+    if not normalized:
+        return None
+    return "steady" if normalized in STEADY_LABELS else normalized
+
+
+def _top_label_from_scores(scores: object) -> tuple[str | None, float | None]:
+    if not isinstance(scores, Mapping) or not scores:
+        return None, None
+    best_label: str | None = None
+    best_score = -1.0
+    for key, raw_val in cast(Mapping[object, object], scores).items():
+        if not isinstance(key, str) or isinstance(raw_val, bool) or not isinstance(raw_val, int | float):
+            continue
+        score = float(raw_val)
+        if score > best_score:
+            best_label, best_score = key, score
+    return best_label, (round(best_score, 4) if best_label is not None else None)
+
+
+def summarize_record(record: Mapping[str, object]) -> dict[str, object]:
+    """Extract compact, content-free summary fields from one SER v2/v3 record."""
+    validated_status = _status(record)
+    raw_status = str(record.get("status") or "unknown")
+    raw_top = record.get("top_label")
+    top_label = raw_top if isinstance(raw_top, str) else None
+    raw_conf = record.get("confidence")
+    confidence = (
+        round(float(raw_conf), 4)
+        if isinstance(raw_conf, int | float) and not isinstance(raw_conf, bool)
+        else None
+    )
+
+    withheld = record.get("unaccepted_model_output")
+    withheld_top: str | None = None
+    withheld_conf: float | None = None
+    if isinstance(withheld, Mapping):
+        withheld_top, withheld_conf = _top_label_from_scores(
+            cast(Mapping[object, object], withheld).get("scores")
+        )
+
+    phrase_trajectory: list[str] = []
+    raw_frames = record.get("frames")
+    if isinstance(raw_frames, list):
+        for frame in cast(list[object], raw_frames):
+            if not isinstance(frame, Mapping):
+                continue
+            frame_top, _ = _top_label_from_scores(
+                cast(Mapping[object, object], frame).get("labels")
+            )
+            bucket = steady_bucket(frame_top)
+            if bucket is not None:
+                phrase_trajectory.append(bucket)
+
+    return {
+        "status": raw_status,
+        "validated_status": validated_status,
+        "top_label": top_label,
+        "steady_bucket": steady_bucket(top_label),
+        "confidence": confidence,
+        "withheld_top_label": withheld_top,
+        "withheld_bucket": steady_bucket(withheld_top),
+        "withheld_confidence": withheld_conf,
+        "phrase_count": len(phrase_trajectory),
+        "phrase_trajectory": phrase_trajectory,
+    }
+
+
+def read_turn_audio_manifest(
+    db_path: Path,
+    *,
+    data_dir: Path | None = None,
+    limit: int | None = None,
+) -> list[ShadowTurnInput]:
+    """Read archived user WAV turn paths strictly read-only (`?mode=ro`) from SQLite."""
+    root = (data_dir or db_path.parent).resolve()
+    uri = f"file:{db_path.resolve()}?mode=ro"
+    sql = (
+        "SELECT id, session_id, language, audio_path FROM turns "
+        "WHERE role = 'user' AND audio_path IS NOT NULL AND TRIM(audio_path) != '' "
+        "ORDER BY id ASC"
+    )
+    params: tuple[object, ...] = ()
+    if limit is not None:
+        if limit < 1:
+            raise ValueError("limit must be >= 1")
+        sql += " LIMIT ?"
+        params = (limit,)
+
+    entries: list[ShadowTurnInput] = []
+    with sqlite3.connect(uri, uri=True) as conn:
+        rows = conn.execute(sql, params).fetchall()
+    for turn_id, session_id, language, raw_path in rows:
+        candidate = Path(str(raw_path))
+        if not candidate.is_absolute():
+            candidate = (root / candidate).resolve()
+        if not candidate.is_file():
+            continue
+        lang = str(language).strip().lower() if isinstance(language, str) and language.strip() else None
+        entries.append(
+            ShadowTurnInput(
+                turn_id=int(turn_id),
+                session_id=str(session_id),
+                language=lang,
+                audio_path=candidate,
+            )
+        )
+    return entries
+
+
+def _load_wav_pcm16_16k(path: Path) -> bytes:
+    with wave.open(str(path), "rb") as handle:
+        channels = handle.getnchannels()
+        width = handle.getsampwidth()
+        rate = handle.getframerate()
+        raw = handle.readframes(handle.getnframes())
+    if width != 2:
+        raise ValueError(f"Expected 16-bit PCM WAV ({path}), got sample width {width}")
+    pcm = np.frombuffer(raw, dtype="<i2")
+    if channels > 1:
+        pcm = pcm.reshape(-1, channels).mean(axis=1).astype("<i2")
+    if rate != RATE:
+        # Linear resample fallback if an archive clip was stored at another rate.
+        target_len = max(1, int(round(pcm.size * RATE / float(rate))))
+        src_x = np.linspace(0.0, 1.0, num=pcm.size, endpoint=False)
+        dst_x = np.linspace(0.0, 1.0, num=target_len, endpoint=False)
+        pcm = np.interp(dst_x, src_x, pcm.astype(np.float32)).round().clip(-32768, 32767).astype("<i2")
+    return pcm.tobytes()
+
+
+def _stream_score_pcm(
+    analyzer: Any,
+    pcm: bytes,
+    *,
+    language: str | None,
+) -> tuple[dict[str, object], float]:
+    """Push 16 kHz PCM16 through StreamingAnalyzer in production hop sizes."""
+    started = time.perf_counter()
+    session = analyzer.open_stream(language=language)
+    try:
+        cursor = 0
+        size = FIRST_HOP_BYTES
+        while len(pcm) - cursor >= size:
+            chunk: npt.NDArray[np.float32] = (
+                np.frombuffer(pcm[cursor : cursor + size], dtype="<i2").astype(np.float32)
+                / np.float32(32768.0)
+            )
+            session.push_pcm(chunk, sample_rate_hz=RATE)
+            cursor += size
+            size = HOP_BYTES
+        if cursor < len(pcm):
+            tail: npt.NDArray[np.float32] = (
+                np.frombuffer(pcm[cursor:], dtype="<i2").astype(np.float32)
+                / np.float32(32768.0)
+            )
+            session.push_pcm(tail, sample_rate_hz=RATE)
+        finalize = session.finalize
+        if "language" in inspect.signature(finalize).parameters:
+            event = finalize(reset=False, language=language)
+        else:
+            event = finalize(reset=False)
+        record = cast(dict[str, object], event["record"])
+    finally:
+        session.close()
+    elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+    return record, elapsed_ms
+
+
+def _build_stream_config(api: Any, cfg: ShadowStreamConfig) -> object:
+    config_cls = api.StreamConfig
+    sig = inspect.signature(config_cls)
+    accepts_var_kw = any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+    )
+    desired: dict[str, object] = {
+        "min_duration_s": cfg.min_duration_s,
+        "max_duration_s": cfg.max_duration_s,
+        "silence_rms_dbfs": cfg.silence_rms_dbfs,
+        "max_concurrent_streams": 1,
+        "isolation": "inline",
+        "max_threads": cfg.max_threads,
+        "frame_mode": cfg.frame_mode,
+        "phrase_pause_hops": cfg.phrase_pause_hops,
+        "phrase_min_active_hops": cfg.phrase_min_active_hops,
+        "phrase_max_hops": cfg.phrase_max_hops,
+    }
+    if not accepts_var_kw and cfg.frame_mode == "phrase" and "frame_mode" not in sig.parameters:
+        raise ValueError(
+            "Installed ser StreamConfig does not support frame_mode='phrase'; "
+            "install ser @ 56b20a42a8f8e77e73eb5fed26c5f96f25fc934b."
+        )
+    filtered = {
+        k: v for k, v in desired.items() if accepts_var_kw or k in sig.parameters
+    }
+    return config_cls(**filtered)
+
+
+def _aggregate_model_summaries(
+    summaries: Sequence[Mapping[str, object]],
+    latencies_ms: Sequence[float],
+) -> dict[str, object]:
+    status_counts: Counter[str] = Counter()
+    label_counts: Counter[str] = Counter()
+    bucket_counts: Counter[str] = Counter()
+    phrase_counts: list[int] = []
+    ok_total = 0
+    sad_fear_total = 0
+
+    for item in summaries:
+        status = str(item["status"])
+        status_counts[status] += 1
+        top = item.get("top_label")
+        bucket = item.get("steady_bucket")
+        if status == "ok" and isinstance(top, str):
+            ok_total += 1
+            label_counts[top] += 1
+            if isinstance(bucket, str):
+                bucket_counts[bucket] += 1
+            if top in SAD_FEAR_LABELS:
+                sad_fear_total += 1
+        pcount = item.get("phrase_count")
+        if isinstance(pcount, int):
+            phrase_counts.append(pcount)
+
+    ordered_lat = sorted(latencies_ms)
+    p50_ms = ordered_lat[len(ordered_lat) // 2] if ordered_lat else 0.0
+    p95_idx = min(len(ordered_lat) - 1, int(round(0.95 * (len(ordered_lat) - 1)))) if ordered_lat else 0
+    p95_ms = ordered_lat[p95_idx] if ordered_lat else 0.0
+
+    return {
+        "status_counts": dict(status_counts),
+        "label_counts": dict(label_counts),
+        "steady_bucket_counts": dict(bucket_counts),
+        "ok_turns": ok_total,
+        "sad_fear_rate": round(sad_fear_total / ok_total, 4) if ok_total else 0.0,
+        "mean_phrases_per_turn": round(sum(phrase_counts) / len(phrase_counts), 2) if phrase_counts else 0.0,
+        "latency_ms_p50": round(p50_ms, 2),
+        "latency_ms_p95": round(p95_ms, 2),
+    }
+
+
+def compare_models_on_audio(
+    turns: Sequence[ShadowTurnInput],
+    *,
+    baseline_analyzer: Any,
+    candidate_analyzer: Any,
+    baseline_label: str,
+    candidate_label: str,
+    stream_config: ShadowStreamConfig = DEFAULT_SHADOW_STREAM_CONFIG,
+) -> dict[str, object]:
+    """Score every turn with both pre-loaded analyzers and compute shadow parity metrics."""
+    base_summaries: list[dict[str, object]] = []
+    cand_summaries: list[dict[str, object]] = []
+    base_latencies: list[float] = []
+    cand_latencies: list[float] = []
+    per_turn: list[dict[str, object]] = []
+
+    raw_agree = 0
+    bucket_agree = 0
+    both_ok = 0
+
+    for item in turns:
+        pcm = _load_wav_pcm16_16k(item.audio_path)
+        duration_s = round(len(pcm) / (2.0 * RATE), 2)
+        base_rec, base_ms = _stream_score_pcm(baseline_analyzer, pcm, language=item.language)
+        cand_rec, cand_ms = _stream_score_pcm(candidate_analyzer, pcm, language=item.language)
+        base_sum = summarize_record(base_rec)
+        cand_sum = summarize_record(cand_rec)
+        base_summaries.append(base_sum)
+        cand_summaries.append(cand_sum)
+        base_latencies.append(base_ms)
+        cand_latencies.append(cand_ms)
+
+        if base_sum["status"] == "ok" and cand_sum["status"] == "ok":
+            both_ok += 1
+            if base_sum["top_label"] == cand_sum["top_label"]:
+                raw_agree += 1
+            if base_sum["steady_bucket"] == cand_sum["steady_bucket"]:
+                bucket_agree += 1
+
+        per_turn.append(
+            {
+                "turn_id": item.turn_id,
+                "session_id": item.session_id,
+                "language": item.language,
+                "duration_s": duration_s,
+                "baseline_ms": base_ms,
+                "candidate_ms": cand_ms,
+                "baseline": base_sum,
+                "candidate": cand_sum,
+            }
+        )
+
+    return {
+        "mode": "staging_shadow_readonly",
+        "baseline_model": baseline_label,
+        "candidate_model": candidate_label,
+        "stream_config": {
+            "frame_mode": stream_config.frame_mode,
+            "silence_rms_dbfs": stream_config.silence_rms_dbfs,
+            "phrase_pause_hops": stream_config.phrase_pause_hops,
+            "phrase_min_active_hops": stream_config.phrase_min_active_hops,
+            "phrase_max_hops": stream_config.phrase_max_hops,
+            "max_threads": stream_config.max_threads,
+        },
+        "turns_evaluated": len(turns),
+        "baseline": _aggregate_model_summaries(base_summaries, base_latencies),
+        "candidate": _aggregate_model_summaries(cand_summaries, cand_latencies),
+        "agreement": {
+            "both_ok_turns": both_ok,
+            "raw_label_rate": round(raw_agree / both_ok, 4) if both_ok else 0.0,
+            "steady_bucket_rate": round(bucket_agree / both_ok, 4) if both_ok else 0.0,
+        },
+        "turns": per_turn,
+    }
+
+
+def run_shadow_comparison(
+    turns: Sequence[ShadowTurnInput],
+    *,
+    baseline_model: Path,
+    candidate_model: Path,
+    baseline_sha256: str | None = None,
+    candidate_sha256: str | None = None,
+    stream_config: ShadowStreamConfig = DEFAULT_SHADOW_STREAM_CONFIG,
+) -> dict[str, object]:
+    """Load baseline and candidate streaming models sequentially and return the shadow report."""
+    api = importlib.import_module("ser.api")
+    cfg = _build_stream_config(api, stream_config)
+    baseline = api.StreamingAnalyzer.load(
+        profile="medium",
+        model_path=str(baseline_model),
+        expected_sha256=baseline_sha256,
+        config=cfg,
+    )
+    try:
+        candidate = api.StreamingAnalyzer.load(
+            profile="medium",
+            model_path=str(candidate_model),
+            expected_sha256=candidate_sha256,
+            config=cfg,
+        )
+        try:
+            return compare_models_on_audio(
+                turns,
+                baseline_analyzer=baseline,
+                candidate_analyzer=candidate,
+                baseline_label=baseline_model.name,
+                candidate_label=candidate_model.name,
+                stream_config=stream_config,
+            )
+        finally:
+            candidate.close()
+    finally:
+        baseline.close()
+
+
+def format_shadow_report(report: Mapping[str, object]) -> str:
+    """Render a compact Markdown comparison summary suitable for staging sign-off."""
+    base = cast(Mapping[str, object], report["baseline"])
+    cand = cast(Mapping[str, object], report["candidate"])
+    agree = cast(Mapping[str, object], report["agreement"])
+    cfg = cast(Mapping[str, object], report["stream_config"])
+    lines = [
+        "# SER Staging Shadow Comparison (Read-Only)",
+        "",
+        f"- **Baseline:** `{report['baseline_model']}`",
+        f"- **Candidate:** `{report['candidate_model']}`",
+        (
+            f"- **StreamConfig:** `frame_mode={cfg['frame_mode']}`, "
+            f"`silence_rms_dbfs={cfg['silence_rms_dbfs']}`, "
+            f"`pause={cfg['phrase_pause_hops']}`, "
+            f"`min_active={cfg['phrase_min_active_hops']}`, "
+            f"`max_hops={cfg['phrase_max_hops']}`, "
+            f"`max_threads={cfg['max_threads']}`"
+        ),
+        f"- **Turns evaluated:** `{report['turns_evaluated']}` (`both_ok={agree['both_ok_turns']}`)",
+        "",
+        "| Metric | Baseline | Candidate |",
+        "|---|---:|---:|",
+        f"| `ok` turns | `{base['ok_turns']}` | `{cand['ok_turns']}` |",
+        f"| `sad + fearful` share (of `ok`) | `{base['sad_fear_rate']}` | `{cand['sad_fear_rate']}` |",
+        f"| Mean phrases / turn | `{base['mean_phrases_per_turn']}` | `{cand['mean_phrases_per_turn']}` |",
+        f"| Stream latency p50 / p95 (ms) | `{base['latency_ms_p50']} / {base['latency_ms_p95']}` | `{cand['latency_ms_p50']} / {cand['latency_ms_p95']}` |",
+        f"| Raw labels | `{base['label_counts']}` | `{cand['label_counts']}` |",
+        f"| Steady-bucket (`calm+neutral -> steady`) | `{base['steady_bucket_counts']}` | `{cand['steady_bucket_counts']}` |",
+        "",
+        (
+            f"- **Agreement (on `both_ok`):** raw `{agree['raw_label_rate']}`, "
+            f"steady-bucket `{agree['steady_bucket_rate']}`"
+        ),
+    ]
+    return "\n".join(lines)
+
+
+def _main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Read-only staging shadow comparison of two streaming SER .ser models."
+    )
+    parser.add_argument("--db", type=Path, required=True, help="Path to therapy-v2.db (opened read-only).")
+    parser.add_argument("--data-dir", type=Path, default=None, help="Base dir for relative audio_path rows.")
+    parser.add_argument("--baseline-model", type=Path, required=True, help="Baseline .ser artifact path.")
+    parser.add_argument("--baseline-sha256", default=None, help="Optional expected SHA-256 for baseline.")
+    parser.add_argument("--candidate-model", type=Path, required=True, help="Candidate .ser artifact path.")
+    parser.add_argument("--candidate-sha256", default=None, help="Optional expected SHA-256 for candidate.")
+    parser.add_argument("--frame-mode", choices=("hop", "phrase"), default="phrase")
+    parser.add_argument("--silence-rms-dbfs", type=float, default=-45.0)
+    parser.add_argument("--phrase-pause-hops", type=int, default=2)
+    parser.add_argument("--phrase-min-active-hops", type=int, default=4)
+    parser.add_argument("--phrase-max-hops", type=int, default=20)
+    parser.add_argument("--max-threads", type=int, default=2)
+    parser.add_argument("--limit", type=int, default=None, help="Max archived user turns to evaluate.")
+    parser.add_argument("--json-out", type=Path, default=None, help="Optional path to write JSON report.")
+    args = parser.parse_args(argv)
+
+    cfg = ShadowStreamConfig(
+        frame_mode=args.frame_mode,
+        silence_rms_dbfs=args.silence_rms_dbfs,
+        phrase_pause_hops=args.phrase_pause_hops,
+        phrase_min_active_hops=args.phrase_min_active_hops,
+        phrase_max_hops=args.phrase_max_hops,
+        max_threads=args.max_threads,
+    )
+    turns = read_turn_audio_manifest(args.db, data_dir=args.data_dir, limit=args.limit)
+    report = run_shadow_comparison(
+        turns,
+        baseline_model=args.baseline_model,
+        candidate_model=args.candidate_model,
+        baseline_sha256=args.baseline_sha256,
+        candidate_sha256=args.candidate_sha256,
+        stream_config=cfg,
+    )
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(format_shadow_report(report))
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(_main())
