@@ -19,7 +19,8 @@ _PAST = re.compile(
     r"costumava|sol[ií]a|gustaba|gostava)\b", re.I,
 )
 _POSSIBLE = re.compile(
-    r"\b(?:might|maybe|perhaps|possibly|may (?:be|have|enjoy|like|visit)|"
+    r"\b(?:might|maybe|perhaps|possibly|"
+    r"may (?:be|have|enjoy|like|visit|feel|need|want|prefer|struggle|worry|find|get|miss|tend|experience)|"
     r"talvez|tal vez|quiz[aá]s?|pode ser|puede que|possivelmente|posiblemente)\b", re.I,
 )
 _NEGATION = re.compile(
