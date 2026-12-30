@@ -60,7 +60,7 @@ def computer(engine: Browser, request: pytest.FixtureRequest) -> Iterator[Page]:
 
 def _open(page: Page, site: ServedApp) -> None:
     page.goto("about:blank")
-    page.goto(f"{site.url}/?launch=installed")
+    page.goto(f"{site.url}/?launch=installed", wait_until="domcontentloaded")
     page.wait_for_function("() => window.TherapyAccountGate?.settled === true")
 
 
