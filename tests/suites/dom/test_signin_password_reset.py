@@ -184,17 +184,25 @@ def test_a_new_password_is_checked_before_sending(static_page: Page) -> None:
     _open_reset_link(static_page)
     static_page.locator('#credentials[data-mode="reset"]').wait_for(state="visible")
 
-    static_page.fill("#password", "short")
-    static_page.fill("#confirm", "short")
+    static_page.fill("#password", "1234567")
+    static_page.fill("#confirm", "1234567")
     static_page.click("#submit")
     _error(static_page, "password_too_short")
+    assert "8" in static_page.locator('label[for="password"]').inner_text()
+    assert "8" in static_page.locator("#form-error").inner_text()
 
-    static_page.fill("#password", NEW_PASSWORD)
-    static_page.fill("#confirm", NEW_PASSWORD + "!")
+    static_page.fill("#password", "12345678")
+    static_page.fill("#confirm", "12345678!")
     static_page.click("#submit")
     _error(static_page, "passwords_differ")
 
     assert posted == []
+
+    static_page.fill("#password", "12345678")
+    static_page.fill("#confirm", "12345678")
+    static_page.click("#submit")
+    static_page.wait_for_url(ORIGIN)
+    assert len(posted) == 1
 
 
 def test_a_new_password_is_sent_with_the_token_and_signs_in(

@@ -43,7 +43,24 @@ def _live_with_the_sender_not_ready(app: AppHarness, producer: str) -> None:
     app.page.evaluate("() => { window.micInputPolicyReady = () => false; }")
 
 
-def _press(app: AppHarness, seconds: float) -> None:
+def _press(app: AppHarness, seconds: float, *, pointer_type: str = "mouse") -> None:
+    if pointer_type == "touch":
+        app.page.evaluate(
+            """async (ms) => {
+                const mic = document.getElementById("mic");
+                mic.dispatchEvent(new PointerEvent("pointerdown", {
+                    pointerId: 1, pointerType: "touch", isPrimary: true, button: 0, buttons: 1,
+                    clientY: 200, bubbles: true, cancelable: true,
+                }));
+                await new Promise(resolve => setTimeout(resolve, ms));
+                mic.dispatchEvent(new PointerEvent("pointerup", {
+                    pointerId: 1, pointerType: "touch", isPrimary: true, button: 0, buttons: 0,
+                    clientY: 200, bubbles: true, cancelable: true,
+                }));
+            }""",
+            int(seconds * 1000),
+        )
+        return
     box = app.page.locator("#mic").bounding_box()
     assert box is not None
     app.page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
@@ -75,10 +92,10 @@ def _banner(app: AppHarness) -> dict[str, object]:
 def test_a_quick_tap_that_records_nothing_says_nothing(
     app: AppHarness, producer: str, seconds: float
 ) -> None:
-    """Observation window: an 80 ms quick tap (cancels before hold) or a 300 ms brief hold
+    """Observation window: an 80 ms quick touch tap (cancels before hold) or a 300 ms brief hold
     (refused), through 500 ms after. Reds when either failure notice appears or the turn is left failed."""
     _live_with_the_sender_not_ready(app, producer)
-    _press(app, seconds)
+    _press(app, seconds, pointer_type="touch" if seconds < 0.2 else "mouse")
     if seconds >= 0.2:
         _refused(app)
     app.page.wait_for_timeout(500)

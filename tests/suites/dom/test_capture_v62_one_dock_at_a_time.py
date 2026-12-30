@@ -144,8 +144,18 @@ def test_tapping_to_start_and_stop_across_conversations_keeps_one_dock(
     app.page.wait_for_function("() => voiceCaptureWasLive && !pushToTalk")
     app.page.locator("#focus-exit").click()
     app.page.wait_for_function("() => pushToTalk && [...nativeRows.values()].every(row => row.ended)")
-    # A quick tap does not open a latched turn and keeps one dock.
-    app.page.locator("#mic").click()
+    # A quick touch tap does not open a latched turn and keeps one dock.
+    app.page.evaluate(
+        """() => {
+            const mic = document.getElementById("mic");
+            for (const [type, buttons] of [["pointerdown", 1], ["pointerup", 0]]) {
+                mic.dispatchEvent(new PointerEvent(type, {
+                    pointerId: 1, pointerType: "touch", isPrimary: true, button: 0, buttons,
+                    clientY: 200, bubbles: true, cancelable: true,
+                }));
+            }
+        }"""
+    )
     assert _listeners(app) == ONE_EACH, "after a warm quick tap"
     assert _open_turns(app) == 0, "a warm quick tap latched an open turn"
 
@@ -260,7 +270,12 @@ def test_a_press_cancelled_before_it_became_a_turn_leaves_one_dock(
     app.page.mouse.move(x, y)
     app.page.mouse.down()
     assert app.page.evaluate("() => pendingLedgerPress !== null"), "the press never reached the dock"
-    app.page.mouse.move(x, y - 80)
+    # On touch, an upward slide cancels before HOLD_MS; mouse upward drift does not cancel.
+    app.page.evaluate(
+        """() => document.getElementById("mic").dispatchEvent(
+            new PointerEvent("pointercancel", {pointerId: 1, isPrimary: true, bubbles: true})
+        )"""
+    )
     app.page.mouse.up()
 
     assert app.page.evaluate("() => pendingLedgerPress") is None

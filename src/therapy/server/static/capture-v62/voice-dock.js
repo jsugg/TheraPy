@@ -6,7 +6,8 @@ const ENDPOINT_TIMINGS = Object.freeze({quick: 700, normal: 1200, patient: 2500,
 const ENDPOINT_CAPS = Object.freeze({quick: 1800, normal: 3200, patient: 5000, extra_patient: 8000});
 
 export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
-  clearHoldTimer = clearTimeout, handsFree = false, held = null, onQuickTap = null}) {
+  clearHoldTimer = clearTimeout, handsFree = false, held = null, onQuickTap = null,
+  allowClickToRecord = true}) {
   const composer = doc.getElementById("composer");
   const mic = doc.getElementById("mic");
   const handsFreeButton = doc.getElementById("hands-free");
@@ -16,11 +17,16 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
   const events = new AbortController();
   let endpoint = readEndpoint();
   // A gesture another dock began and handed over: this dock carries it to its end.
-  let gesture = held ? {id: held.id, mode: held.mode} : null;
+  let gesture = held ? {id: held.id, mode: held.mode, latched: Boolean(held.latched)} : null;
   let contact = held?.contact ? {...held.contact, timer: null} : null;
+  let stoppingLatched = null;
 
   const nowUs = () => (performance.timeOrigin + performance.now()) * 1000;
   const occurrence = event => performance.timeOrigin * 1000 + event.timeStamp * 1000;
+  const isComputer = () => doc.defaultView?.matchMedia?.("(pointer: fine)")?.matches === true;
+  const allowsSlideCancel = pointerType => pointerType !== "mouse" && pointerType !== "pen";
+  const canClickToRecord = (kind, pointerType) => allowClickToRecord && !handsFree && isComputer()
+    && kind === "pointer" && (pointerType === "mouse" || pointerType === "pen");
 
   function listen(element, type, handler) {
     element?.addEventListener(type, handler, {signal: events.signal});
@@ -48,12 +54,19 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
   }
 
   function startContact(kind, token, event) {
+    if (stoppingLatched) return;
+    if (gesture?.latched) {
+      event.preventDefault();
+      stoppingLatched = {kind, token};
+      return;
+    }
     if (contact || gesture?.mode === "hands-free") return;
     event.preventDefault();
-    const pressed = {kind, token, startY: event.clientY, timer: null};
+    const pointerType = kind === "pointer" ? (event.pointerType ?? "") : "";
+    const pressed = {kind, token, startY: event.clientY, pointerType, timer: null};
     contact = pressed;
     const id = crypto.randomUUID();
-    gesture = {id, mode: null};
+    gesture = {id, mode: null, latched: false};
     input({type: "arm", id, mode: "manual", pressUs: occurrence(event), deliveredUs: nowUs(),
       input: kind === "key" ? "keyboard" : event.pointerType});
     scheduleHold(pressed, id);
@@ -69,18 +82,29 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
     if (!gesture) return;
     const {id} = gesture;
     gesture = null;
+    stoppingLatched = null;
     input({type, id, atUs});
     render();
   }
 
   function endContact(kind, token, event, cancelled = false) {
+    if (stoppingLatched?.kind === kind && stoppingLatched.token === token) {
+      event.preventDefault();
+      stoppingLatched = null;
+      if (gesture?.latched) endGesture("release", occurrence(event));
+      return;
+    }
     if (contact?.kind !== kind || contact.token !== token) return;
+    const {pointerType} = contact;
     event.preventDefault();
     clearContact();
     if (!gesture) return;
     if (cancelled) endGesture("cancel", occurrence(event));
     else if (gesture.mode === "hold") endGesture("release", occurrence(event));
-    else {
+    else if (canClickToRecord(kind, pointerType)) {
+      gesture.latched = true;
+      promote("hold");
+    } else {
       endGesture("cancel", occurrence(event));
       if (!handsFree) onQuickTap?.();
     }
@@ -94,6 +118,7 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
       detectorEdge(event);
     } else if (gesture?.id === event.id && ["refused", "discarded", "draft", "not-recorded"].includes(event.type)) {
       clearContact();
+      stoppingLatched = null;
       gesture = null;
       render();
     }
@@ -118,6 +143,7 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
 
   function endGestureForLifecycle(atUs = nowUs()) {
     clearContact();
+    stoppingLatched = null;
     gesture = null;
     input({type: "interrupt", atUs});
     render();
@@ -125,7 +151,7 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
 
   function preserveCancellation(cancel) {
     if (contact?.kind !== "pointer" || !gesture) return;
-    const {token, startY} = contact;
+    const {token, startY, pointerType} = contact;
     const {id} = gesture;
     const lease = new AbortController();
     const options = {signal: lease.signal};
@@ -135,7 +161,7 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
       if (cancelled) cancel(id, occurrence(event));
     };
     doc.addEventListener("pointermove", event => {
-      if (startY - event.clientY > CANCEL_DISTANCE_PX) finish(event, true);
+      if (allowsSlideCancel(pointerType) && startY - event.clientY > CANCEL_DISTANCE_PX) finish(event, true);
     }, options);
     doc.addEventListener("pointerup", event => finish(event, false), options);
     doc.addEventListener("pointercancel", event => finish(event, true), options);
@@ -220,15 +246,16 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
   listen(mic, "pointerdown", event => {
     if (!event.isPrimary || event.button !== 0) return;
     startContact("pointer", event.pointerId, event);
-    if (contact?.token === event.pointerId) {
+    if (contact?.token === event.pointerId || stoppingLatched?.token === event.pointerId) {
       try { mic.setPointerCapture(event.pointerId); } catch { /* Pointer already released. */ }
     }
   });
   listen(mic, "pointerup", event => endContact("pointer", event.pointerId, event));
   listen(mic, "pointercancel", event => endContact("pointer", event.pointerId, event, true));
-  listen(mic, "lostpointercapture", event => endContact("pointer", event.pointerId, event, true));
+  listen(mic, "lostpointercapture", event => endContact("pointer", event.pointerId, event, !gesture?.mode));
   listen(mic, "pointermove", event => {
     if (contact?.kind === "pointer" && contact.token === event.pointerId
+      && allowsSlideCancel(contact.pointerType)
       && contact.startY - event.clientY > CANCEL_DISTANCE_PX) {
       endContact("pointer", event.pointerId, event, true);
       if (window.Cues?.haptic === true && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
@@ -241,6 +268,11 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
   });
   listen(mic, "keyup", event => endContact("key", event.key, event));
   listen(mic, "blur", event => {
+    if (stoppingLatched?.kind === "key") {
+      stoppingLatched = null;
+      if (gesture?.latched) endGesture("release", occurrence(event));
+      return;
+    }
     if (contact?.kind !== "key") return;
     clearContact();
     // The window took the focus, so the key's release never comes: what was said is sent, as with the mouse.
@@ -294,7 +326,7 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
   }
   render();
   function openContact() {
-    return contact && {kind: contact.kind, token: contact.token, startY: contact.startY};
+    return contact && {kind: contact.kind, token: contact.token, startY: contact.startY, pointerType: contact.pointerType};
   }
 
   return {effect, endGestureForLifecycle, preserveCancellation, startTyping, endpoint: () => endpoint, setEndpoint, setHandsFree,

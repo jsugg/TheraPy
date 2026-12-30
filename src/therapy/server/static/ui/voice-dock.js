@@ -74,6 +74,7 @@
     if (!event.isPrimary || event.button !== 0 || state.phase !== "idle") return;
     prevent(event);
     state.pointerId = event.pointerId;
+    state.pointerType = event.pointerType ?? "";
     state.startY = event.clientY;
     beginContact();
     try { elements.halo.setPointerCapture(event.pointerId); } catch { /* no-op */ }
@@ -96,6 +97,7 @@
 
   function pointerMove(event) {
     if (event.pointerId !== state.pointerId) return;
+    if (state.pointerType === "mouse" || state.pointerType === "pen") return;
     if (state.startY - event.clientY <= CANCEL_DISTANCE_PX) return;
     if (state.phase === "held" || state.tapListening) emitStop(true);
     else dispatch("therapy:voice-disarm", {}); // armed, but never became a turn
@@ -178,7 +180,15 @@
   }
 
   function lostCapture(event) {
-    if (event.pointerId === state.pointerId && state.phase !== "idle") cancelGesture(event);
+    if (event.pointerId !== state.pointerId || state.phase === "idle") return;
+    if (state.phase === "held") {
+      clearGestureTimers();
+      emitStop(false);
+      resetGesture();
+      renderListening();
+      return;
+    }
+    cancelGesture(event);
   }
 
   function keyDown(event) {

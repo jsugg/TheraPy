@@ -24,7 +24,7 @@
       register_title: "Create your account",
       email: "Email",
       password: "Password",
-      new_password: "Password (at least 10 characters)",
+      new_password: "Password (at least 8 characters)",
       confirm: "Confirm password",
       sign_in: "Sign in",
       register: "Create account",
@@ -32,7 +32,7 @@
       reveal: "Show passwords",
       missing_fields: "Enter your email and password.",
       invalid_email: "Enter a valid email address.",
-      password_too_short: "Use at least 10 characters for your password.",
+      password_too_short: "Use at least 8 characters for your password.",
       password_too_long: "Use at most 128 characters for your password.",
       passwords_differ: "The two passwords do not match.",
       invalid_credentials: "Invalid email or password.",
@@ -72,7 +72,7 @@
       register_title: "Crea tu cuenta",
       email: "Correo electrónico",
       password: "Contraseña",
-      new_password: "Contraseña (al menos 10 caracteres)",
+      new_password: "Contraseña (al menos 8 caracteres)",
       confirm: "Repite la contraseña",
       sign_in: "Iniciar sesión",
       register: "Crear cuenta",
@@ -80,7 +80,7 @@
       reveal: "Mostrar contraseñas",
       missing_fields: "Escribe tu correo y tu contraseña.",
       invalid_email: "Escribe un correo electrónico válido.",
-      password_too_short: "Usa al menos 10 caracteres en tu contraseña.",
+      password_too_short: "Usa al menos 8 caracteres en tu contraseña.",
       password_too_long: "Usa como máximo 128 caracteres en tu contraseña.",
       passwords_differ: "Las dos contraseñas no coinciden.",
       invalid_credentials: "Correo o contraseña incorrectos.",
@@ -120,7 +120,7 @@
       register_title: "Crie sua conta",
       email: "E-mail",
       password: "Senha",
-      new_password: "Senha (pelo menos 10 caracteres)",
+      new_password: "Senha (pelo menos 8 caracteres)",
       confirm: "Confirme a senha",
       sign_in: "Entrar",
       register: "Criar conta",
@@ -128,7 +128,7 @@
       reveal: "Mostrar senhas",
       missing_fields: "Digite seu e-mail e sua senha.",
       invalid_email: "Digite um e-mail válido.",
-      password_too_short: "Use pelo menos 10 caracteres na sua senha.",
+      password_too_short: "Use pelo menos 8 caracteres na sua senha.",
       password_too_long: "Use no máximo 128 caracteres na sua senha.",
       passwords_differ: "As duas senhas não são iguais.",
       invalid_credentials: "E-mail ou senha inválidos.",
@@ -349,7 +349,7 @@
 
   function newPasswordProblem(password) {
     const length = [...password].length;
-    if (length < 10) return "password_too_short";
+    if (length < 8) return "password_too_short";
     if (length > 128) return "password_too_long";
     if (password !== fields.confirm.value) return "passwords_differ";
     return null;
