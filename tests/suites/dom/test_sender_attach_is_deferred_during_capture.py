@@ -779,7 +779,12 @@ def test_named_turn_waiting_for_a_delayed_source_is_eventually_fulfilled(
       captureGraph.worker.addEventListener('message', ({data}) => {
         const effect = data.effect;
         if (effect?.type === 'publication') {
-          window.__sentRanges[effect.id] = {source: effect.source, first: effect.first, end: effect.end};
+          window.__sentRanges[effect.id] = {
+            source: effect.source,
+            first: effect.first,
+            end: effect.end,
+            coldPrefixSamples: effect.coldPrefixSamples ?? 0,
+          };
         }
       });
     }""")
@@ -846,14 +851,42 @@ def test_named_turn_waiting_for_a_delayed_source_is_eventually_fulfilled(
     assert list(turns) == [turn_id], (audio_turns, ledger_reasons(app))
     sent = turns[turn_id]
     captured = app.page.evaluate("""async id => {
-      const {source, first, end} = window.__sentRanges[id];
+      const {source, first, end, coldPrefixSamples} = window.__sentRanges[id];
       const reads = window.__ledgerDiag.reads.filter(read => read.source === source);
       const input = new Int16Array(Math.max(...reads.map(read => read.first + read.n)));
       for (const read of reads) for (const [offset, value, count, step] of read.runs) {
         for (let i = 0; i < count; i++) input[read.first + offset + i] = value + i * step;
       }
+      let body = input.slice(first, end);
+      if (coldPrefixSamples > 0) {
+        if (first !== 0) {
+          throw new Error(`coldPrefixSamples=${coldPrefixSamples} requires first=0, got ${first}`);
+        }
+        const firstBlock = reads[0]?.frameBlocks?.[0];
+        if (!firstBlock || !(firstBlock.sourceGap >= coldPrefixSamples)) {
+          throw new Error(`coldPrefixSamples=${coldPrefixSamples} exceeds block 0 sourceGap=${firstBlock?.sourceGap}`);
+        }
+        const parts = reads.flatMap(read => read.recovered ?? []).filter(part => part.at === 0);
+        const total = parts.reduce((sum, part) => sum + part.n, 0);
+        if (total < coldPrefixSamples) {
+          throw new Error(`coldPrefixSamples=${coldPrefixSamples} exceeds recovered=${total}`);
+        }
+        const recovered = new Int16Array(total);
+        let pos = 0;
+        for (const part of parts) {
+          for (const [offset, value, count, step] of part.runs) {
+            for (let i = 0; i < count; i++) recovered[pos + offset + i] = value + i * step;
+          }
+          pos += part.n;
+        }
+        const prefix = recovered.slice(total - coldPrefixSamples);
+        const combined = new Int16Array(prefix.length + body.length);
+        combined.set(prefix, 0);
+        combined.set(body, prefix.length);
+        body = combined;
+      }
       const {normalizePcm} = await import('/capture-v62/capture-pcm.js');
-      return Array.from(normalizePcm(input.slice(first, end), reads[0].rate));
+      return Array.from(normalizePcm(body, reads[0].rate));
     }""", turn_id)
     assert any(sent), ledger_reasons(app)
     assert sent == captured, (len(sent), len(captured), ledger_reasons(app))
