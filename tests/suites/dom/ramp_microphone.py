@@ -18,6 +18,7 @@ import json
 import math
 from base64 import b64decode
 from itertools import pairwise
+from time import monotonic
 from typing import Any, Final, cast
 from urllib.parse import quote
 
@@ -610,10 +611,12 @@ _LOSS_EVIDENCE: Final = """() => window.__rampMic?.heard ? {
   kept: __rampMic.kept,
   speechBand: __rampMic.speechBand,
   gestures: __captureLedger.workers.flatMap(({commands}) => commands),
-  held: captureRecoveryStore.items().filter(entry => entry.durable).map(({record}) => ({
-    id: record.id, session: record.session, pcm: Array.from(record.effect.pcm ?? record.effect.raw?.pcm ?? []),
-  })),
 } : null"""
+
+_SAVED_RECORDINGS: Final = """id => captureRecoveryStore.items()
+  .filter(entry => entry.durable && entry.record.id === id).map(({record}) => ({
+    id: record.id, session: record.session, pcm: Array.from(record.effect.pcm ?? record.effect.raw?.pcm ?? []),
+  }))"""
 
 
 def _breaks(samples: list[int]) -> set[tuple[int, int]]:
@@ -647,7 +650,6 @@ def void_a_lost_block(app: AppHarness, failure: Exception) -> None:
         return
     try:
         evidence = cast("dict[str, Any] | None", app.page.evaluate(_LOSS_EVIDENCE))
-        sent = wire_turns(app)
     except PlaywrightError:
         return
     if evidence is None:
@@ -682,10 +684,19 @@ def void_a_lost_block(app: AppHarness, failure: Exception) -> None:
         if "release" in gestures and starts <= gestures["release"]["rampIndex"] <= ends:
             ends = gestures["release"]["rampIndex"]
         released = "release" in gestures or turn["disposition"] == "unsent-incomplete"
+        recording = {"id": failure.turn, "session": failure.session, "pcm": turn["pcm"]}
         try:
-            recovered = {
-                "id": failure.turn, "session": failure.session, "pcm": turn["pcm"],
-            } in evidence["held"] or _accepted(app, failure, turn["pcm"])
+            # The channel can close the turn before IndexedDB commits or the upload returns.
+            deadline = monotonic() + 1.0
+            recovered = False
+            for _ in range(21):
+                if recording in app.page.evaluate(_SAVED_RECORDINGS, failure.turn) or _accepted(app, failure, turn["pcm"]):
+                    recovered = True
+                    break
+                if monotonic() >= deadline:
+                    break
+                app.page.wait_for_timeout(50)
+            sent = wire_turns(app)
         except PlaywrightError:
             return
         declare_void(
