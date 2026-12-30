@@ -196,7 +196,8 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       const nativeRate = effect.rate;
       const pcm = normalizePcm(effect.pcm, nativeRate);
       const replyMarks = effect.type === "publication"
-        ? replyRangesFor(effect.source, effect.first, effect.end, nativeRate, effect.first, 0, pcm.length)
+        ? replyRangesFor(effect.source, effect.first, effect.end, nativeRate,
+            effect.first - (effect.coldPrefixSamples ?? 0), 0, pcm.length)
         : undefined;
       effect = {...effect, nativeRate, rate: CAPTURE_RATE, pcm, ...(replyMarks?.length ? {replyMarks} : {})};
     }
@@ -827,8 +828,8 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         for (const block of frameBlocks) {
           if (relay && block.sourceGap) {
             const first = block.relayFirst - block.sourceGap;
-            const pcm = cachedNativeHole(relay, first, block.relayFirst);
-            if (pcm) recoveredPcm.push({at:offset, first, pcm});
+            const hole = cachedNativeHole(relay, first, block.relayFirst);
+            if (hole) recoveredPcm.push({at:offset, first:hole.first, pcm:hole.pcm});
           }
           offset += block.length;
         }
@@ -980,20 +981,22 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
 
   function cachedNativeHole(relay, first, end) {
     const chunks = relay.tail?.chunks ?? [];
-    let cursor = first;
+    const start = chunks.length && chunks[0].first > first && chunks[0].first < end
+      && chunks[0].first <= (relay.tail?.idleFloor ?? 0) ? chunks[0].first : first;
+    let cursor = start;
     for (const chunk of chunks) {
       if (chunk.first + chunk.pcm.length <= cursor) continue;
       if (chunk.first > cursor) return null;
       cursor = Math.min(end, chunk.first + chunk.pcm.length);
       if (cursor === end) break;
     }
-    if (cursor !== end) return null;
-    const pcm = new Int16Array(end-first);
+    if (cursor !== end || !(end > start)) return null;
+    const pcm = new Int16Array(end - start);
     for (const chunk of chunks) {
-      const low = Math.max(first, chunk.first), high = Math.min(end, chunk.first+chunk.pcm.length);
-      if (low < high) pcm.set(chunk.pcm.subarray(low-chunk.first,high-chunk.first),low-first);
+      const low = Math.max(start, chunk.first), high = Math.min(end, chunk.first + chunk.pcm.length);
+      if (low < high) pcm.set(chunk.pcm.subarray(low - chunk.first, high - chunk.first), low - start);
     }
-    return pcm;
+    return {first: start, pcm};
   }
 
   function trimNativeTail(relay) {

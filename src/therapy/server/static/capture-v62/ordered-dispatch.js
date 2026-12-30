@@ -353,6 +353,8 @@ export class OrderedDispatch {
     if (row.streamActive) {
       row.streamStop = stop;
       row.streamCapture = JSON.stringify(capture);
+    } else {
+      row.streamExcluded = true;
     }
     return row.streamActive;
   }
