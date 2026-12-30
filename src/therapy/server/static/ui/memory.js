@@ -56,7 +56,8 @@
       waitedNotSent: "No notification was sent for this one. It waited for you here.",
       waitedNoDeviceMany: "No device has notifications on, so these waited for you here.",
       waitedNotSentMany: "No notification was sent for these. They waited for you here.",
-      showMoreWaiting: "Show {count} more",
+      showMoreWaiting_one: "Show {count} more message", showMoreWaiting_other: "Show {count} more messages",
+      showMoreReflections_one: "Show {count} more reflection", showMoreReflections_other: "Show {count} more reflections",
       checkInSeen: "Seen in the app",
       checkInsKept_one: "{count} message stayed in the app and was not sent to any device.",
       checkInsKept_other: "{count} messages stayed in the app and were not sent to any device.",
@@ -119,7 +120,8 @@
       waitedNotSent: "Nenhuma notificação foi enviada desta vez. A mensagem esperou por você aqui.",
       waitedNoDeviceMany: "Nenhum aparelho está com as notificações ativadas, então estas mensagens esperaram por você aqui.",
       waitedNotSentMany: "Nenhuma notificação foi enviada para estas mensagens. Elas esperaram por você aqui.",
-      showMoreWaiting: "Mostrar mais {count}",
+      showMoreWaiting_one: "Mostrar mais {count} mensagem", showMoreWaiting_other: "Mostrar mais {count} mensagens",
+      showMoreReflections_one: "Mostrar mais {count} reflexão", showMoreReflections_other: "Mostrar mais {count} reflexões",
       checkInSeen: "Visto no app",
       checkInsKept_one: "{count} mensagem ficou só no app e não foi enviada a nenhum aparelho.",
       checkInsKept_other: "{count} mensagens ficaram só no app e não foram enviadas a nenhum aparelho.",
@@ -182,7 +184,8 @@
       waitedNotSent: "Esta vez no se envió ninguna notificación. El mensaje te esperó aquí.",
       waitedNoDeviceMany: "Ningún dispositivo tiene activadas las notificaciones, así que estos mensajes te esperaron aquí.",
       waitedNotSentMany: "No se envió ninguna notificación para estos mensajes. Te esperaron aquí.",
-      showMoreWaiting: "Mostrar {count} más",
+      showMoreWaiting_one: "Mostrar {count} mensaje más", showMoreWaiting_other: "Mostrar {count} mensajes más",
+      showMoreReflections_one: "Mostrar {count} reflexión más", showMoreReflections_other: "Mostrar {count} reflexiones más",
       checkInSeen: "Visto en la app",
       checkInsKept_one: "{count} mensaje se quedó en la app y no se envió a ningún dispositivo.",
       checkInsKept_other: "{count} mensajes se quedaron en la app y no se enviaron a ningún dispositivo.",
@@ -1033,7 +1036,7 @@
         const more = document.createElement("button");
         more.type = "button";
         more.className = "outreach-more";
-        more.textContent = I18n.t("showMoreWaiting", { count: rest.length });
+        more.textContent = I18n.plural("showMoreWaiting", rest.length);
         more.addEventListener("click", () => {
           for (const card of rest) card.hidden = false;
           more.remove();

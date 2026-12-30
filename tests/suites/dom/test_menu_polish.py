@@ -2127,9 +2127,9 @@ def _five_waiting(app: AppHarness, locale: str = "en") -> None:
 @pytest.mark.parametrize(
     ("locale", "more", "why"),
     [
-        ("en", "Show 3 more", "No notification was sent for these. They waited for you here."),
-        ("es", "Mostrar 3 más", "No se envió ninguna notificación para estos mensajes. Te esperaron aquí."),
-        ("pt", "Mostrar mais 3", "Nenhuma notificação foi enviada para estas mensagens. Elas esperaram por você aqui."),
+        ("en", "Show 3 more messages", "No notification was sent for these. They waited for you here."),
+        ("es", "Mostrar 3 mensajes más", "No se envió ninguna notificación para estos mensajes. Te esperaron aquí."),
+        ("pt", "Mostrar mais 3 mensagens", "Nenhuma notificação foi enviada para estas mensagens. Elas esperaram por você aqui."),
     ],
 )
 def test_many_waiting_messages_show_the_two_newest_and_say_once_why_they_waited(
@@ -2483,7 +2483,7 @@ def test_revoke_and_disable_have_an_edge_that_can_be_seen(app: AppHarness, theme
     assert edges and min(edges) >= 3, f"account actions are outlined at {edges}"
 
 
-@pytest.mark.parametrize(("locale", "more"), [("en", "Show 3 more"), ("es", "Mostrar 3 más"), ("pt", "Mostrar mais 3")])
+@pytest.mark.parametrize(("locale", "more"), [("en", "Show 3 more reflections"), ("es", "Mostrar 3 reflexiones más"), ("pt", "Mostrar mais 3 reflexões")])
 def test_reflections_waiting_for_an_answer_show_two_and_fold_the_rest(app: AppHarness, locale: str, more: str) -> None:
     """Panel decision after the owner's "that list will be large": each card is a third of a phone
     screen, and this was the one list on the tab with no limit."""
@@ -2637,3 +2637,59 @@ def test_closing_the_settings_opened_from_reflections_leaves_nothing_behind_for_
     page.go_back()
     expect(page.locator(SHEET)).to_have_count(0)
     expect(page.locator("#model-workspace")).to_be_hidden()
+
+
+@pytest.mark.parametrize("row", ["crisis", "profile", "owner-accounts"])
+def test_on_desktop_a_dialog_opens_where_the_menu_did(app: AppHarness, row: str) -> None:
+    """The menu and its choice sheets centre on the conversation, beside the list of conversations;
+    Crisis, Profile and Invites centred on the window, 160px to the left of where the menu had been."""
+    _signed_in_owner(app)
+    page = app.page
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.locator("#more").click()
+    expect(page.locator(f"{SHEET} button[data-id='{row}']")).to_be_visible()
+    page.wait_for_timeout(400)
+    menu = page.evaluate("() => { const box = document.querySelector('.sheet.show').getBoundingClientRect();"
+                         " return Math.round(box.left + box.width / 2); }")
+    page.locator(f"{SHEET} button[data-id='{row}']").click()
+    page.wait_for_function("() => document.querySelector('dialog[open]')")
+    page.wait_for_timeout(400)
+
+    dialog = page.evaluate("() => { const box = document.querySelector('dialog[open]').getBoundingClientRect();"
+                           " return Math.round(box.left + box.width / 2); }")
+    assert abs(dialog - menu) <= 2, f"the dialog's middle is at {dialog}px, the menu's was at {menu}px"
+
+
+def test_the_arrow_that_shows_more_rows_does_not_glide_for_someone_who_asked_for_less_motion(app: AppHarness) -> None:
+    page = app.page
+    page.emulate_media(reduced_motion="reduce")
+    page.set_viewport_size({"width": 320, "height": 568})
+    page.locator("#more").click()
+    expect(page.locator(f"{SHEET} .sheet-more")).to_be_visible()
+    page.wait_for_timeout(400)
+
+    moved = page.evaluate(
+        "() => { const sheet = document.querySelector('.sheet.show'); sheet.querySelector('.sheet-more').click();"
+        " return sheet.scrollTop; }"
+    )
+    assert moved > 0, "the rows are still gliding into place"
+
+
+@pytest.mark.parametrize(
+    ("locale", "words"),
+    [("en", ["Show 3 more reflections", "Show 3 more messages"]),
+     ("es", ["Mostrar 3 reflexiones más", "Mostrar 3 mensajes más"]),
+     ("pt", ["Mostrar mais 3 reflexões", "Mostrar mais 3 mensagens"])],
+)
+def test_each_show_more_says_what_it_shows(app: AppHarness, locale: str, words: list[str]) -> None:
+    """Two buttons one above the other both said "Show 3 more"."""
+    _busy_reflections(app, locale)
+    page = app.page
+
+    expect(page.locator("#pending-insights .reflections-more")).to_have_text(words[0])
+    expect(page.locator("#in-app-outreach .outreach-more")).to_have_text(words[1])
+    assert page.evaluate("() => [I18n.plural('showMoreReflections', 1), I18n.plural('showMoreWaiting', 1)]") == {
+        "en": ["Show 1 more reflection", "Show 1 more message"],
+        "es": ["Mostrar 1 reflexión más", "Mostrar 1 mensaje más"],
+        "pt": ["Mostrar mais 1 reflexão", "Mostrar mais 1 mensagem"],
+    }[locale]

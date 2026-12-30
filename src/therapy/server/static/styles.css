@@ -2324,6 +2324,8 @@ html.sessions-open { overflow: hidden; }
     --measure: 46rem;
   }
   .sessions-docked .app-shell { padding-left: var(--rail); }
+  /* A dialog opened from the menu stands where the menu stood: over the conversation, not the window. */
+  .sessions-docked :is(#crisis-resources, dialog.owner-accounts):modal { left: var(--rail); }
   .sessions-docked .sessions-panel {
     inset: 0 auto 0 0;
     width: var(--rail);

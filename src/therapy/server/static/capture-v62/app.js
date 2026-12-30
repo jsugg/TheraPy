@@ -10727,7 +10727,7 @@ function renderInsights(insights) {
   const rest = [...root.querySelectorAll('.reflection-card:not([data-state="snoozed"])')].slice(2);
   if (rest.length) {
     for (const card of rest) card.hidden = true;
-    const more = textElement("button", I18n.t("showMoreWaiting", { count: rest.length }), "reflections-more");
+    const more = textElement("button", I18n.plural("showMoreReflections", rest.length), "reflections-more");
     more.type = "button";
     more.addEventListener("click", () => {
       for (const card of rest) card.hidden = false;
