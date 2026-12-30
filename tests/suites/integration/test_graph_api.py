@@ -131,6 +131,24 @@ def test_graph_endpoint_filters_and_returns_exact_registries(
     assert client.get("/api/graph", params={"status": "invented"}).status_code == 422
 
 
+def test_graph_endpoint_accepts_ser_source_filter_and_returns_only_ser_claims(
+    data_dir: Path, client: HttpTestClient
+) -> None:
+    model = UserModel(data_dir)
+    model.add_user_statement("identity_fact", "Is a teacher.")
+    model.upsert_node("pattern", "Voice sounded tense during morning check-ins.", source="ser")
+    model.upsert_node("pattern", "Mentions afternoon slump.", source="conversation")
+
+    ser_response = client.get("/api/graph", params={"source": "ser"})
+    assert ser_response.status_code == 200
+    ser_nodes = ser_response.json()["nodes"]
+    assert [node["statement"] for node in ser_nodes] == [
+        "Voice sounded tense during morning check-ins."
+    ]
+    assert [node["source"] for node in ser_nodes] == ["ser"]
+    assert client.get("/api/graph", params={"source": "bogus"}).status_code == 422
+
+
 def test_observation_confirmation_conflicts_but_proposal_can_confirm_edit_and_delete(
     data_dir: Path, client: HttpTestClient
 ) -> None:
