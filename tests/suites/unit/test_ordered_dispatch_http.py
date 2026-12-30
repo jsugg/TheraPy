@@ -20,12 +20,13 @@ def _run_dispatch(*, pre_push: bool = False) -> None:
         cases["a cold native hold recovers a leading 200 ms sourceGap that arrived before native-first-pcm"] = (
             runner.parent.parent / "dom/capture_native_cold_opening.mjs"
         )
-        cases["repeated synchronous send exceptions on turn_begin exhaust reconnect backoff instead of storming"] = (
-            runner.with_name("voice-stream-transport.test.mjs")
-        )
+        transport = runner.with_name("voice-stream-transport.test.mjs")
+        cases["repeated synchronous send exceptions on turn_begin exhaust reconnect backoff instead of storming"] = transport
+        for failure in ("pcm", "turn_end", "disconnect"):
+            cases[f"resuming without progress after {failure} exhausts the retry budget"] = transport
         options.append(f"--test-name-pattern=^({'|'.join(cases)})$")
     result = subprocess.run(
-        [node, "--test", "--test-reporter=tap", *options, *map(str, cases.values())],
+        [node, "--test", "--test-reporter=tap", *options, *map(str, dict.fromkeys(cases.values()))],
         cwd=runner.parents[3],
         capture_output=True,
         text=True,

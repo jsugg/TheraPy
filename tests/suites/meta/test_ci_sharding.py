@@ -1770,6 +1770,9 @@ def test_pre_push_requires_each_named_voice_regression() -> None:
         "a manual hold replayed on a replacement peer while still held stays live",
         "a cold native hold recovers a leading 200 ms sourceGap that arrived before native-first-pcm",
         "repeated synchronous send exceptions on turn_begin exhaust reconnect backoff instead of storming",
+        "resuming without progress after pcm exhausts the retry budget",
+        "resuming without progress after turn_end exhausts the retry budget",
+        "resuming without progress after disconnect exhausts the retry budget",
     )
     runner = REPO_ROOT / "tests/suites/unit/test_ordered_dispatch_http.py"
     with patch.object(subprocess, "run") as run:
@@ -1780,9 +1783,9 @@ def test_pre_push_requires_each_named_voice_regression() -> None:
         run.assert_called_once()
         command = run.call_args.args[0]
         assert f"--test-name-pattern=^({'|'.join(cases)})$" in command
-        assert {Path(arg).name for arg in command if arg.endswith(".mjs")} == {
-            "ordered-dispatch.test.mjs", "capture_native_cold_opening.mjs", "voice-stream-transport.test.mjs",
-        }
+        assert sorted(Path(arg).name for arg in command if arg.endswith(".mjs")) == [
+            "capture_native_cold_opening.mjs", "ordered-dispatch.test.mjs", "voice-stream-transport.test.mjs",
+        ]
         for line in passed:
             run.return_value.stdout = "".join(passed).replace(line, line.rstrip() + " # SKIP\n")
             with pytest.raises(AssertionError):
