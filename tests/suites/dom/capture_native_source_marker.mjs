@@ -238,6 +238,8 @@ test('the native graph renders the relayed microphone, not the raw clone',async 
     assert.equal(attached.sourceMarkers,true);
     assert.equal(attached.relayReadable,raw.readable);
     assert.equal(attached.relayWritable,generator.writable);
+    worker.emit({type:'native-eof', source:attached.source});
+    assert.deepEqual(worker.messages.at(-1), {type:'native-eof-ack', source:attached.source});
     assert.ok(worker.transfers[index].includes(raw.readable)&&worker.transfers[index].includes(generator.writable));
     const onset = {mode: 'auto', nativeUs: 200_000, source: attached.source,
       nativeOnsetBounds: {sourceEpoch: attached.sourceEpoch, frameEpoch: attached.frameEpoch,
@@ -380,8 +382,9 @@ function nativeRelay(t, {rejectWrite, gateWrite, counters = false, workerOffsetU
   };
   t.after(() => { globalThis.AudioData = savedAudioData; });
   const timeOriginUs = performance.timeOrigin * 1000 - workerOffsetUs;
-  const effects = [], payload = [];
+  const effects = [], payload = [], eofRequests = [];
   const core = createCaptureCore({host:workerOffsetUs ? 'worker' : 'test', post(message) {
+    if (message.type === 'native-eof') eofRequests.push(message.source);
     if (message.type === 'effect' || message.type === 'effect-start') effects.push(message.effect);
     if (message.type === 'pcm') {
       payload.push(...message.pcm);
@@ -459,7 +462,7 @@ function nativeRelay(t, {rejectWrite, gateWrite, counters = false, workerOffsetU
       eof:async (discards = discardedFrames) => { discardedFrames = discards; raw.close(); await settle(); await settle(); },
       close:async () => { input.close(); await settle(); await settle(); }};
   };
-  return {send, attach, advance, effects, payload, timeOriginUs};
+  return {send, attach, advance, effects, payload, eofRequests, timeOriginUs};
 }
 
 test('native_first_pcm_is_reported_once_per_source_epoch_after_padding', async t => {
@@ -1682,6 +1685,61 @@ for (const basis of ['TimeTicks', 'page-relative', 'worker-relative', 'unknown',
       assert.deepEqual(c.payload, offlinePcm(raw, 16000).slice(0, tailEnd(1600)));
       await relay.close();
     }
+  });
+}
+
+for (const order of ['cutoff first', 'EOF first', 'A sealed before EOF', 'unexpected EOF', 'unresponsive page']) {
+  test(`two released native turns at page cutoff: ${order}`, async t => {
+    const c = nativeRelay(t);
+    const relay = c.attach(1);
+    const mapping = (id, frame) => ({...mark(id, frame), sourceEpoch:relay.sourceEpoch});
+    const press = (id, packet) => {
+      const atUs = c.timeOriginUs + packet * 10000;
+      c.send({type:'arm', id, mode:'hold', owner:'o', session:'s', pressUs:atUs, deliveredUs:atUs,
+        frameMapping:mapping('arm'+id, packet * 160)});
+      c.send({type:'promote', id});
+      c.send({type:'policy', id, granted:true});
+    };
+    const release = (id, packet) => c.send({type:'release', id, atUs:c.timeOriginUs + packet * 10000,
+      frameMapping:mapping('release'+id, packet * 160)});
+    const publish = id => {
+      const proposal = c.effects.findLast(e => e.type === 'publication' && e.id === id);
+      assert.ok(proposal);
+      c.send({type:'published', id, revision:proposal.revision});
+    };
+    const pcm = rawSignal(80 * 160);
+    press('A', 0);
+    for (let i = 0; i < 80; i++) {
+      if (i === 20) release('A', i);
+      if (i === 40) press('B', i);
+      if (i === 60) release('B', i);
+      await feedPacket(c, relay, 16000, pcm.subarray(i * 160, (i + 1) * 160), i * 10000);
+    }
+    c.send({type:'input-barrier', atUs:c.timeOriginUs + 900000});
+    if (order === 'A sealed before EOF') publish('A');
+    await relay.render(zeros(128), zeros(128), false);
+    const cutoff = () => c.send({type:'source-cutoff', source:1, hardRelayCutoff:true,
+      frameMapping:mapping('cutoff', pcm.length)});
+    if (order === 'cutoff first') cutoff();
+    await relay.close();
+    assert.deepEqual(c.eofRequests, order === 'cutoff first' ? [] : [relay.source]);
+    if (order === 'unexpected EOF' || order === 'unresponsive page') {
+      if (order === 'unexpected EOF') c.send({type:'native-eof-ack', source:1});
+      else await c.advance(2000);
+      await settle();
+      assert.equal(c.effects.find(e => e.type === 'fault')?.reason, 'native_frame_marker');
+      assert.deepEqual(c.effects.filter(e => e.type === 'draft').map(e => e.id), ['A','B']);
+      assert.ok(!c.effects.some(e => e.type === 'sealed'));
+      return;
+    }
+    if (order !== 'cutoff first') cutoff();
+    await settle();
+    if (order !== 'A sealed before EOF') publish('A');
+    publish('B');
+    assert.deepEqual(c.effects.filter(e => e.type === 'sealed').map(e => e.id), ['A','B']);
+    assert.ok(!c.effects.some(e => e.type === 'draft' || e.type === 'fault'));
+    const expected = [...int16(pcm.slice(0, 4992)), ...int16(pcm.slice(6400, 11392))];
+    assert.deepEqual(c.payload, expected);
   });
 }
 

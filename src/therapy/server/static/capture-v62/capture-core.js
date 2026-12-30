@@ -854,12 +854,16 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
     const markedReader = adapter ? {adapter, reader, detached:false} : null;
     if (markedReader) nativeFrames.set(source, markedReader);
     if (relay) relay.adapter = adapter;
+    let checkCutoff = false;
     let previousDurationUs = 0;
     let stableDurationUs = 0;
     try {
       while (readers.get(source) === reader) {
         const {done, value: frame} = await reader.read();
-        if (done) break;
+        if (done) {
+          checkCutoff = relay && adapter?.pendingSamples && !relay.stopped && !relay.fault;
+          break;
+        }
         try {
           if (readers.get(source) !== reader) break;
           const rate = frame.sampleRate;
@@ -904,7 +908,23 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       postEffect({type: "fault", source, reason: "readable_error"});
     } finally {
       fenceRelayRead(relay);
-      try { adapter?.finish({allowUnmatchedSuffix:relay?.hardCutoff || markedReader?.detached}); } catch {
+      try {
+        // Drain the final partial quantum before checking for missing marker metadata.
+        adapter?.finish({allowUnmatchedSuffix:checkCutoff || relay?.hardCutoff || markedReader?.detached});
+        if (checkCutoff && adapter.pendingSamples) {
+          // Track EOF can overtake source-cutoff. The page's reply on the input channel
+          // follows any cutoff posted before the page stopped the tracks.
+          relay.finishClockWait?.("source-end");
+          relay.stop();
+          await new Promise(resolve => {
+            const timer = setTimeout(resolve, STOP_IDLE_MS);
+            relay.finishEof = () => { clearTimeout(timer); resolve(); };
+            post({type:"native-eof", source});
+          });
+          relay.finishEof = null;
+          adapter.finish({allowUnmatchedSuffix:relay.hardCutoff || markedReader.detached});
+        }
+      } catch {
         advance({type:"fault",source,reason:"native_frame_marker"});
         postEffect({type:"fault",source,reason:"native_frame_marker"});
       }
@@ -1677,11 +1697,16 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         if (relay) armRelayDrain(relay, event.atUs);
         return;
       }
+      if (event.type === "native-eof-ack") {
+        relays.get(event.source)?.finishEof?.();
+        return;
+      }
       if (event.type === "source-cutoff" && event.hardRelayCutoff) {
         const relay = relays.get(event.source);
         if (relay) {
           relay.finishClockWait?.("hide");
           relay.hardCutoff = true;
+          relay.finishEof?.();
           relay.stop();
         }
       }
@@ -1691,6 +1716,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         if (markedReader) markedReader.detached = true;
         const relay = relays.get(event.source);
         relays.delete(event.source);
+        relay?.finishEof?.();
         relay?.stop();
         if (readers.get(event.source) instanceof MessagePort) {
           endRender(event.source);

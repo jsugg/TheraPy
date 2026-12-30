@@ -171,6 +171,7 @@ export class CaptureSession {
   #receive = ({data: message}) => {
     try {
       switch (message.type) {
+        case "native-eof": this.#post({type:"native-eof-ack", source:message.source}); break;
         case "effect": this.#apply(message.effect); break;
         case "effect-start": this.#beginEffect(message); break;
         case "pcm": this.#receivePcm(message); break;
