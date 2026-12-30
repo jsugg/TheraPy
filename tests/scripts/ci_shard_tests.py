@@ -187,6 +187,32 @@ def detect_changed_files(
     return files, "ok"
 
 
+# The launch, account-change and data-panel regressions from #205.
+_ACCOUNT_WORKSPACE_CASES = frozenset({
+    "tests/suites/dom/test_landing_tail.py::"
+    "test_early_launch_waits_to_cache_until_the_same_account_is_uncovered[owner]",
+    "tests/suites/dom/test_review_queue.py::"
+    "test_pending_and_queued_claim_changes_cancel_on_exit[therapy:account-changed]",
+    "tests/suites/dom/test_memory_translations.py::"
+    "test_review_translated_reflection_checks_original_before_save[chromium-account]",
+    "tests/suites/dom/test_delete_data_and_account.py::"
+    "test_danger_zone_actions_fit_their_card[webkit-v62-en-owner]",
+    "tests/suites/dom/test_delete_data_and_account.py::"
+    "test_guest_confirms_data_wipe_or_account_removal[chromium-v61-data-delete-/api/data-DELETE EVERYTHING-en]",
+})
+_ACCOUNT_WORKSPACE_PATHS = {
+    "src/therapy/server/static/app.js",
+    "src/therapy/server/static/capture-v62/app.js",
+    "src/therapy/server/static/index.html",
+    "src/therapy/server/static/ui/account-gate.js",
+    "src/therapy/server/static/ui/owner-accounts.js",
+    "src/therapy/server/static/ui/memory.js",
+    "src/therapy/server/static/ui/transcript-cache.js",
+    "tests/suites/dom/test_your_data.py",
+    *(node.partition("::")[0] for node in _ACCOUNT_WORKSPACE_CASES),
+}
+
+
 def should_run_tests(
     base_sha: str | None,
     head_sha: str = "HEAD",
@@ -842,6 +868,7 @@ def _write_manifest(
     total_collected: int,
     estimated_s: float,
     nodeids: list[str],
+    priority_nodeids: Sequence[str] = (),
 ) -> list[str]:
     files = manifest_files(nodeids)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -854,6 +881,7 @@ def _write_manifest(
                 "estimated_s": round(estimated_s, 2),
                 "files": files,
                 "nodeids": nodeids,
+                **({"priority_nodeids": priority_nodeids} if priority_nodeids else {}),
             },
             indent=2,
         )
@@ -937,7 +965,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.command == "changes":
-        run_tests, reason, _files = should_run_tests(
+        run_tests, reason, changed = should_run_tests(
             args.base, args.head, diff_mode=args.diff_mode, cwd=args.cwd,
         )
         flag = "true" if run_tests else "false"
@@ -946,6 +974,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.github_output.parent.mkdir(parents=True, exist_ok=True)
             with args.github_output.open("a", encoding="utf-8") as handle:
                 handle.write(f"run_tests={flag}\n")
+                if any(
+                    path.startswith("src/therapy/accounts/") or path in _ACCOUNT_WORKSPACE_PATHS
+                    for path in changed
+                ):
+                    handle.write("account_workspace=true\n")
         return 0
     if args.command == "passing-run":
         run_id = passing_run(sys.stdin.read(), args.artifact)
@@ -1009,6 +1042,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"(timings={len(timings)}, node_split_files={len(split_files)})",
             flush=True,
         )
+        priority: frozenset[str] = (
+            _ACCOUNT_WORKSPACE_CASES if os.environ.get("CI_ACCOUNT_WORKSPACE_FIRST") == "true" else frozenset()
+        )
         for idx, shard_nodes in enumerate(shards, start=1):
             files = _write_manifest(
                 out_dir / f"manifest-{idx}.json",
@@ -1017,6 +1053,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 total_collected=len(nodeids),
                 estimated_s=loads[idx - 1],
                 nodeids=shard_nodes,
+                priority_nodeids=[node for node in shard_nodes if node in priority],
             )
             print(
                 f"  shard {idx}/{shard_total}: {len(shard_nodes)} nodes, "
