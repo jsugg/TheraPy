@@ -11,9 +11,11 @@ import subprocess
 import sys
 import threading
 import wave
+from collections.abc import Awaitable, Callable
 from itertools import groupby
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -518,16 +520,23 @@ def test_apology_after_muted_reply_has_no_muted_words(
     )
 
 
-def _courtesy_scan(monkeypatch: pytest.MonkeyPatch, sid: str) -> asyncio.Event:
+def _courtesy_scan(
+    monkeypatch: pytest.MonkeyPatch, sid: str, store: MemoryStore, question_id: int,
+) -> Callable[[], Awaitable[None]]:
     # The recorder wakes the scheduler independently of speech completion.
     committed = threading.Event()
     scan_finished = asyncio.Event()
+    scans: list[object] = []
     wake = pipeline.wake_assistant_commit
     original_thread = pipeline.run_in_thread
 
     def observe_commit(commit: AssistantTurnCommit) -> None:
         if commit.session_id == sid:
-            committed.set()
+            answer = store.reconnect_answer(sid, question_id)
+            if answer is not None and commit.turn_id == answer.turn_id:
+                committed.set()
+            else:
+                committed.clear()
         wake(commit)
 
     async def observe_scan(workload: Any, function: Any, *args: Any, **kw: Any) -> Any:
@@ -540,50 +549,86 @@ def _courtesy_scan(monkeypatch: pytest.MonkeyPatch, sid: str) -> asyncio.Event:
             and not args
             and not kw
         )
+        if not eligible:
+            return await original_thread(workload, function, *args, **kw)
+        scheduler = sys._getframe(1)
+        scans.append("pending")
         result = await original_thread(workload, function, *args, **kw)
-        if eligible and result is None:
-            asyncio.get_running_loop().call_soon(scan_finished.set)
+        scans[-1] = result
+        # The scheduler discards a stale lookup. A current empty lookup clears the
+        # obligation before yielding control back to the event loop.
+        state = scheduler.f_locals
+        if result is None and state["scan_epoch"] == state["reconnect_continuation_epoch"]:
+            def accepted() -> None:
+                if not scheduler.f_locals["reconnect_continuation_owed"]:
+                    scan_finished.set()
+
+            asyncio.get_running_loop().call_soon(accepted)
         return result
+
+    async def wait() -> None:
+        await scan_finished.wait()
+        assert scans == [None], f"courtesy scans: {scans}"
 
     monkeypatch.setattr(pipeline, "wake_assistant_commit", observe_commit)
     monkeypatch.setattr(pipeline, "run_in_thread", observe_scan)
-    return scan_finished
+    return wait
 
 
-def test_only_the_post_commit_scheduler_scan_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("case", ["valid", "wrong-turn", "stale", "discarded", "nonempty", "duplicate"])
+def test_only_the_post_commit_scheduler_scan_counts(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     sid = "courtesy"
     commits: list[AssistantTurnCommit] = []
     monkeypatch.setattr(pipeline, "wake_assistant_commit", commits.append)
-    finished = _courtesy_scan(monkeypatch, sid)
+    store = Mock(spec=MemoryStore)
+    store.reconnect_answer.return_value.turn_id = 2
+    wait = _courtesy_scan(monkeypatch, sid, store, 1)
 
     async def exercise() -> None:
         scheduler = f"voice-intake-scheduler-{sid}"
-        question: int | None = None
+        reconnect_continuation_epoch = 3
+        reconnect_continuation_owed = True
 
-        def owed_reconnect_reply(session: str = sid) -> int | None:
-            return question
+        async def scan(
+            result: int | None = None, *args: str, stale: bool = False, discard: bool = False,
+        ) -> None:
+            nonlocal reconnect_continuation_owed
+            reconnect_continuation_owed = True
+            scan_epoch = reconnect_continuation_epoch - int(stale)
 
-        async def scan(*args: str, name: str = scheduler) -> None:
-            await asyncio.create_task(
-                pipeline.run_in_thread(WorkloadClass.REALTIME, owed_reconnect_reply, *args),
-                name=name,
-            )
+            def owed_reconnect_reply(session: str = sid) -> int | None:
+                return result
 
-        await scan()
-        assert not finished.is_set()
-        pipeline.wake_assistant_commit(AssistantTurnCommit("local", "g", "other", 1))
-        await scan()
-        assert not finished.is_set()
-        pipeline.wake_assistant_commit(AssistantTurnCommit("local", "g", sid, 1))
-        assert [commit.session_id for commit in commits] == ["other", sid]
-        await scan(name="other")
-        await scan(sid)
-        question = 2
-        await scan()
-        assert not finished.is_set()
-        question = None
-        await scan()
-        assert finished.is_set(), "the empty scan can finish before speech"
+            answer = await pipeline.run_in_thread(WorkloadClass.REALTIME, owed_reconnect_reply, *args)
+            if scan_epoch == reconnect_continuation_epoch and answer is None and not discard:
+                reconnect_continuation_owed = False
+
+        async def observe() -> None:
+            nonlocal reconnect_continuation_owed
+            await scan()
+            pipeline.wake_assistant_commit(AssistantTurnCommit("local", "g", "other", 2))
+            await scan()
+            pipeline.wake_assistant_commit(AssistantTurnCommit("local", "g", sid, 3 if case == "wrong-turn" else 2))
+            assert [commit.session_id for commit in commits] == ["other", sid]
+            await asyncio.create_task(scan(), name="other")
+            await scan(None, sid)
+            if case in {"nonempty", "duplicate"}:
+                await scan(5 if case == "nonempty" else None)
+            await scan(stale=case == "stale", discard=case == "discarded")
+            if case == "stale":
+                # A later epoch clearing the flag cannot validate the discarded scan.
+                reconnect_continuation_owed = False
+
+        await asyncio.create_task(observe(), name=scheduler)
+        if case in {"wrong-turn", "stale", "discarded"}:
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(wait(), 0.05)
+        elif case in {"nonempty", "duplicate"}:
+            with pytest.raises(AssertionError, match="courtesy scans"):
+                await asyncio.wait_for(wait(), 1)
+        else:
+            await asyncio.wait_for(wait(), 1)
+            store.reconnect_answer.assert_called_with(sid, 1)
 
     asyncio.run(exercise())
 
@@ -593,13 +638,13 @@ def test_reconnect_courtesy_while_muted_does_not_leak(
     monkeypatch: pytest.MonkeyPatch, data_dir: Path
 ) -> None:
     conversation = Conversation(monkeypatch, [MUTED, AUDIBLE])
-    conversation.store.add_turn(
+    question_id = conversation.store.add_turn(
         conversation.sid, "user", "text", "en", "Please give the muted reply."
     )
     conversation.questions.append("Please give the muted reply.")
     monkeypatch.setattr(pipeline, "_REPLY_OBLIGATION_GRACE_S", 0.2)
 
-    scan_finished = _courtesy_scan(monkeypatch, conversation.sid)
+    wait_for_scan = _courtesy_scan(monkeypatch, conversation.sid, conversation.store, question_id)
 
     async def deliver(handler: Any, transport: Any) -> Any:
         await conversation.toggle(handler, transport, False)
@@ -612,7 +657,7 @@ def test_reconnect_courtesy_while_muted_does_not_leak(
         await scenario._until(
             lambda: len(conversation.landings.rows) == 1, "courtesy landed", 5
         )
-        await asyncio.wait_for(scan_finished.wait(), 5)
+        await asyncio.wait_for(wait_for_scan(), 5)
         conversation.before_unmute.extend(conversation.requests)
         await conversation.toggle(handler, transport, True)
         await conversation.ask(handler, transport, "Please give the audible reply.")
@@ -1288,10 +1333,10 @@ def test_unconfigured_courtesy_uses_the_recorded_speech_decision(
 ) -> None:
     c = Conversation(monkeypatch, [FIRST, AUDIBLE], tagged_audio=True)
     question = "Prior unanswered question."
-    c.store.add_turn(c.sid, "user", "text", "en", question)
+    question_id = c.store.add_turn(c.sid, "user", "text", "en", question)
     c.questions.append(question)
     reached, release = asyncio.Event(), asyncio.Event()
-    scan_finished = _courtesy_scan(monkeypatch, c.sid)
+    wait_for_scan = _courtesy_scan(monkeypatch, c.sid, c.store, question_id)
     record = pipeline.BotTextRelay._record
 
     async def hold(self: Any, text: str, end: LLMFullResponseEndFrame) -> Any:
@@ -1313,7 +1358,7 @@ def test_unconfigured_courtesy_uses_the_recorded_speech_decision(
         release.set()
         await _reply_settled(c, 1, stops_before=0 if speak else None)
         await _await_publication(c, FIRST)
-        await asyncio.wait_for(scan_finished.wait(), 6)
+        await asyncio.wait_for(wait_for_scan(), 6)
         first_requests.extend(c.requests)
         first_pcm_frames.append(len(transport.output_processor.tts_audio))
         stops_before = c.archive_stops
