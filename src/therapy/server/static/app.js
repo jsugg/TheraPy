@@ -1658,10 +1658,44 @@ async function readConversation(sessionId, { landing = null, again = false, focu
     startHistoryPaging(sessionId, detail);
     // What still waits was drawn first and is newer than what is read.
     const waiting = [...chat.querySelectorAll(":scope > .msg")];
+    const arrived = waiting.filter((row) => row.dataset.turnId);
+    const detailIds = new Set();
+    const moveRowWithAttachments = (row, useSeq = false) => {
+      const attached = [];
+      let sibling = row.nextElementSibling;
+      while (sibling && (sibling.classList.contains("chat-reflection-strip") || sibling.classList.contains("care-safety-strip"))) {
+        attached.push(sibling);
+        sibling = sibling.nextElementSibling;
+      }
+      chat.append(row);
+      if (useSeq && row.dataset.presentationSeq !== undefined) {
+        positionByPresentationSeq(row, Number(row.dataset.presentationSeq));
+      }
+      if (attached.length) row.after(...attached);
+    };
     for (const turn of detail.turns || []) {
+      const turnSession = turn?.session_id ?? sessionId;
+      if (arrived.length && turn?.id != null && turnSession) {
+        detailIds.add(String(turn.id));
+        const existing = messageForTurn(turnSession, turn.id);
+        if (existing) {
+          const settledTurn = turn.session_id ? turn : { ...turn, session_id: turnSession };
+          settleDrawnRow(existing, settledTurn);
+          if (existing.classList.contains("assistant") && settledTurn.reflection) {
+            attachReflectionControls(existing, settledTurn.reflection);
+          }
+          if (persona && !existing.dataset.persona) existing.dataset.persona = persona;
+          moveRowWithAttachments(existing, Number.isSafeInteger(turn.presentation_seq));
+          continue;
+        }
+      }
       addMessage(turn.role, turn.text, turn.language, turn, persona);
     }
+    for (const row of arrived) {
+      if (row.isConnected && !detailIds.has(row.dataset.turnId)) moveRowWithAttachments(row, true);
+    }
     chat.append(...waiting.filter((row) => row.isConnected && !row.dataset.turnId));
+    if (arrived.length) rederiveLanguageDividers();
     drawQueuedMessagesForOpenSession();
     reconcileDurableVoiceIntakeHistory(detail.voice_intakes || []);
     if (focusTurnId != null) {

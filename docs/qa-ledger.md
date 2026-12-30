@@ -2,6 +2,14 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-30: A safety follow-up arriving during a same-session refresh rendered twice
+
+When `readConversation(sessionId)` refreshed an already-open conversation in `capture-v62/app.js`, `resetTranscript(true)` restored `openSessionId` before `await readSessionTail(...)` resolved. Any background follow-up reconciled while that request was in flight (`reconcileCanonicalVoiceTurns`) was already in `#chat`, and `readConversation` appended every row in `detail.turns` unconditionally, leaving two visible copies of the safety message (and two attached support strips in Care).
+
+Fixed in both `src/therapy/server/static/capture-v62/app.js` and `src/therapy/server/static/app.js`: when `arrived` rows with `data-turn-id` are present before `detail.turns` is drawn, `readConversation` settles and repositions matching existing rows (with attached strips) in `detail.turns` order instead of calling `addMessage` again, preserves newer arrived rows not yet in `detail.turns` in `presentation_seq` order, and rederives language dividers. Covered by `tests/suites/dom/test_a_safety_followup_during_history.py::test_a_followup_arriving_during_refresh_appears_once_in_order` across `history-first`, `followup-first`, `older-history`, and `newer-turn`.
+
+In review, hold `/api/sessions/<id>` during a same-session refresh while a follow-up lands, then verify one visible bubble, one attached strip, and preserved ordering for both overlapping and newer turns.
+
 ## 2026-12-30: Cold-start TrackProcessor holds dropped their initial ~200 ms and synchronous WebSocket send errors stormed `turn_begin` reconnects
 
 Two voice defects surfaced during the live staging retest on Care `2d26c8fd` (Core `f82935ce`, shell `v112`):
