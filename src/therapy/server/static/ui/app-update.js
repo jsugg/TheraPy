@@ -238,6 +238,7 @@
       acceptVersion(response?.version);
     }
     if (registration?.waiting) await queryWaiting();
+    else if (navigator.serviceWorker?.controller === controller) return response?.version;
   }
 
   async function waitForLatestWorker(expectedShell) {
@@ -440,8 +441,9 @@
       ? config.isSafeToRefresh()
       : wake === foreground && (foreground.longAbsence || config.isEmptyHome()) && config.isSafeToAutoRefresh();
     const updateFailed = () => { if (manual) feedback("updateRetryNotice", "app-update-retry"); };
-    const ready = () => {
+    const ready = (serverShell) => {
       if (!visible() || blocked()) return false;
+      if (targetVersion === serverShell) target = serverShell;
       if (targetVersion !== target) {
         updateFailed();
         return false;
@@ -468,14 +470,28 @@
     try {
       const serverShell = await fetchServerShell();
       if (!serverShell || !config.hasNetwork()) return failed();
-      if (!ready()) return;
+      // The foreground install can overtake either the fetch or its worker version reply.
+      if (registration?.waiting && registration.waiting !== waitingWorker) await queryWaiting();
+      if (!ready(serverShell)) return;
       if (waitingWorker && registration?.waiting === waitingWorker && waitingVersion && serverShell !== waitingVersion) {
         await waitForLatestWorker(serverShell);
-        if (targetVersion && targetVersion !== pageShellVersion) target = targetVersion;
-        if (!ready()) return;
+        if (!ready(serverShell)) return;
       }
-      if (waitingWorker && registration?.waiting === waitingWorker) {
-        const outcome = await activateWaiting(waitingWorker);
+      if (registration?.waiting) {
+        const worker = registration.waiting;
+        if (worker !== waitingWorker) return updateFailed();
+        let outcome = await activateWaiting(worker);
+        if (outcome === "failed" && worker.state === "redundant") {
+          // Follow one replacement, only if it is the release the server just confirmed.
+          const activeVersion = await queryController();
+          if (registration.waiting && registration.waiting !== worker &&
+              registration.waiting === waitingWorker && waitingVersion === serverShell) {
+            if (!ready(serverShell)) return;
+            outcome = await activateWaiting(waitingWorker);
+          } else if (!registration.waiting && activeVersion === serverShell) {
+            outcome = "ok";
+          }
+        }
         if (outcome === "other_tabs") {
           if (manual) feedback("updateOtherTabsNotice", "app-update-other-tabs");
           return;
@@ -483,7 +499,7 @@
         if (outcome !== "ok") return updateFailed();
         waitingWorker = undefined;
         waitingVersion = null;
-        if (!ready()) return;
+        if (!ready(serverShell)) return;
       }
       if (!manual && !canAutoReload(target, true)) return;
       reloading = true;
