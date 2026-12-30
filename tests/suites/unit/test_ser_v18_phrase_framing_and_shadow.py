@@ -19,12 +19,16 @@ from tests.utils.fake_ser import ser_record
 from therapy.perception import ser_adapter, ser_streaming, ser_supervisor
 from therapy.perception.ser_shadow import (
     DEFAULT_SHADOW_STREAM_CONFIG,
+    ShadowTurnInput,
     compare_models_on_audio,
     format_shadow_report,
     read_turn_audio_manifest,
     run_shadow_comparison,
     steady_bucket,
     summarize_record,
+)
+from therapy.perception.ser_streaming import (
+    _final_record,  # pyright: ignore[reportPrivateUsage]
 )
 
 pytestmark = pytest.mark.unit
@@ -370,6 +374,7 @@ def test_shadow_harness_compares_baseline_and_candidate_side_by_side_with_steady
     assert candidate_agg["sad_fear_rate"] == 0.0
     assert agreement["steady_bucket_rate"] == 0.0
     assert len(turns) == 2
+    assert cast(dict[str, object], turns[0]["candidate"])["validated_status"] == "ok"
     assert cast(dict[str, object], turns[0]["candidate"])["phrase_count"] == 2
     assert cast(dict[str, object], turns[1]["candidate"])["phrase_trajectory"] == ["steady", "happy"]
 
@@ -409,4 +414,47 @@ def test_shadow_harness_compares_baseline_and_candidate_side_by_side_with_steady
     assert low_rec["top_label"] is None
     assert low_rec["withheld_top_label"] == "calm"
     assert low_rec["withheld_bucket"] == "steady"
-    assert compare_models_on_audio  # exported symbol check
+
+
+@pytest.mark.parametrize(
+    ("status", "language"), [("low_confidence", "en"), ("language_unproven", "es")]
+)
+def test_withheld_phrase_scores_survive_finalize_without_becoming_accepted_labels(
+    tmp_path: Path, status: str, language: str
+) -> None:
+    record: dict[str, Any] = ser_record(status, top_label="calm", confidence=0.75)
+    dims = {"valence": 0.2, "arousal": 0.0, "dominance": 0.1}
+    record.update(
+        schema_version="ser.utterance/v3",
+        confidence_floor=0.76,
+        dimensions=dims if status == "low_confidence" else None,
+        uncertainty=None,
+    )
+    record["unaccepted_model_output"]["dimensions"] = dims
+
+    def finalize_record(lang: str | None, _samples: int) -> dict[str, object]:
+        assert lang == language
+        return record
+
+    analyzer = _RecordingAnalyzer(DEFAULT_SHADOW_STREAM_CONFIG, finalize_record)
+    session = analyzer.open_stream(language=None)
+    assert _final_record(session, language, None) == record
+    wav = tmp_path / "turn.wav"
+    _write_wav(wav, np.ones(16_000, dtype=np.int16))
+    report = compare_models_on_audio(
+        [ShadowTurnInput(1, "s1", language, wav)],
+        baseline_analyzer=analyzer,
+        candidate_analyzer=analyzer,
+        baseline_label="baseline",
+        candidate_label="candidate",
+    )
+    turn = cast(list[dict[str, Any]], report["turns"])[0]
+    summary = turn["candidate"]
+    assert summary["validated_status"] == status
+    assert summary["top_label"] is None
+    assert summary["phrase_count"] == 0
+    assert summary["phrase_trajectory"] == []
+    assert summary["withheld_bucket"] == "steady"
+    assert summary["withheld_confidence"] == 0.75
+    assert cast(dict[str, object], report["candidate"])["label_counts"] == {}
+    assert cast(dict[str, object], report["agreement"])["both_ok_turns"] == 0
