@@ -2983,6 +2983,8 @@ html.sheet-open { overflow: hidden; }
 .sheet .opt.persona .ot,
 .sheet .opt.persona .od { grid-column: 2; }
 .sheet .opt.persona .check { grid-column: 3; grid-row: 1 / span 2; margin-inline-start: 0; }
+/* With no tagline under it, the name stands level with the portrait. */
+.sheet .opt.persona .ot:not(:has(~ .od)) { grid-row: 1 / span 2; align-self: center; }
 .sheet .opt.persona img {
   grid-row: 1 / span 2;
   width: 2.75rem;
@@ -4010,8 +4012,8 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
   font-weight: 600;
   white-space: nowrap;
 }
-/* On a small phone a badge beside the title takes the title's line from it: it sits under it. */
-@media (max-width: 22.5rem) {
+/* On a phone a badge beside the title takes the title's line from it: it sits under it. */
+@media (max-width: 30rem) {
   .sheet .opt-group .opt .ov.badge { grid-row: 2; grid-column: 1; justify-self: start; margin: .25rem 0 0; padding-inline-start: .625rem; }
 }
 .sheet .opt .ov.badge[data-badge="accent"] { background: var(--accent); color: var(--accent-ink); }

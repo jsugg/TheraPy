@@ -2343,15 +2343,19 @@ def test_the_two_stored_rows_end_in_arrows_of_one_size(app: AppHarness) -> None:
     assert len(set(widths)) == 1 and widths[0] >= 12, widths
 
 
+@pytest.mark.parametrize("width", [320, 390, 414])
 @pytest.mark.parametrize("locale", ["pt", "es", "en"])
-def test_on_a_small_phone_the_push_badge_sits_under_the_title_it_would_squeeze(app: AppHarness, locale: str) -> None:
-    """At 320px "Push bloqueado" beside "Notificações e horários" broke the title over two lines."""
+def test_on_a_small_phone_the_push_badge_sits_under_the_title_it_would_squeeze(
+    app: AppHarness, locale: str, width: int
+) -> None:
+    """At 320px "Push bloqueado" beside "Notificações e horários" broke the title over two lines;
+    at 390px "Notificaciones y horarios" still did. On a phone the badge has the line under the title."""
     page = app.page
     page.add_init_script(
         "Object.defineProperty(Notification, 'permission', { configurable: true, get: () => 'denied' });"
     )
     app.reopen()
-    page.set_viewport_size({"width": 320, "height": 568})
+    page.set_viewport_size({"width": width, "height": 844})
     page.evaluate("locale => I18n.setLocale(locale)", locale)
     page.locator("#more").click()
     row = page.locator(f"{SHEET} button[data-id='notifications']")
@@ -2550,3 +2554,86 @@ def test_a_failed_save_puts_its_switch_back_even_while_another_setting_is_saving
     expect(switch).to_have_attribute("aria-checked", "false")
     expect(page.locator(f"{SHEET} button[data-id='voice-speed'] .ov")).to_have_text("Faster")
     assert page.evaluate("() => ConversationSettings.rows('', { switches: true }).find((row) => row.id === 'memory-search').on") is False
+
+
+@pytest.mark.parametrize(
+    ("locale", "words"),
+    [
+        ("en", "Blocked in this browser, so messages wait until you open the app."),
+        ("es", "Bloqueado en este navegador, así que los mensajes esperan a que abras la app."),
+        ("pt", "Bloqueado neste navegador, então as mensagens esperam você abrir o app."),
+    ],
+)
+def test_the_line_under_push_blocked_agrees_with_its_badge(app: AppHarness, locale: str, words: str) -> None:
+    """Under "Push bloqueado" the line began "Bloqueadas…", agreeing with a noun that was not there."""
+    assert app.page.evaluate("locale => { I18n.setLocale(locale); return I18n.t('notificationsBlockedDesc'); }", locale) == words
+
+
+def test_cats_and_dogs_sit_level_with_their_faces(app: AppHarness) -> None:
+    """A persona row keeps room for a tagline; with none, the word sat above the middle of the portrait."""
+    page = app.page
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='companion-animal']").click()
+    expect(page.locator(f"{SHEET} button[data-id='cats'] img")).to_be_visible()
+
+    off = page.evaluate(
+        """() => [...document.querySelectorAll('.sheet.show .opt.persona')].map((row) => {
+          const word = row.querySelector('.ot').getBoundingClientRect(), face = row.querySelector('img').getBoundingClientRect();
+          return Math.round((word.top + word.height / 2) - (face.top + face.height / 2)); })"""
+    )
+    assert all(abs(gap) <= 2 for gap in off), off
+
+
+def _to_the_settings_from_reflections(app: AppHarness) -> None:
+    stub_check_ins(app)
+    page = app.page
+    page.locator("#more").click()
+    page.locator(f"{SHEET} button[data-id='reflections']").click()
+    page.locator("#reflections-schedule").click()
+    expect(page.locator("#push-panel")).to_be_visible()
+
+
+def test_the_phones_back_steps_from_the_settings_to_reflections_and_then_to_the_menu(app: AppHarness) -> None:
+    """The screen's own Back returned to Reflections; the phone's Back jumped past it to the menu."""
+    _to_the_settings_from_reflections(app)
+    page = app.page
+
+    page.go_back()
+    expect(page.locator("#pending-insights")).to_be_visible()
+    expect(page.locator(".notification-settings")).to_be_hidden()
+    expect(page.locator("#reflections-return")).to_have_count(0)
+    expect(page.locator("#reflections-schedule")).to_be_focused()
+
+    page.go_back()
+    expect(page.locator(f"{SHEET} #sheet-title")).to_have_text("More")
+    expect(page.locator("#model-workspace")).to_be_hidden()
+    page.go_back()
+    expect(page.locator(SHEET)).to_have_count(0)
+
+
+def test_after_the_screens_own_back_the_phones_back_goes_to_the_menu_once(app: AppHarness) -> None:
+    _to_the_settings_from_reflections(app)
+    page = app.page
+    page.locator("#reflections-return").click()
+    expect(page.locator("#pending-insights")).to_be_visible()
+
+    page.go_back()
+    expect(page.locator(f"{SHEET} #sheet-title")).to_have_text("More")
+    page.go_back()
+    expect(page.locator(SHEET)).to_have_count(0)
+    expect(page.locator("#model-workspace")).to_be_hidden()
+
+
+def test_closing_the_settings_opened_from_reflections_leaves_nothing_behind_for_back(app: AppHarness) -> None:
+    _to_the_settings_from_reflections(app)
+    page = app.page
+    page.locator("#model-close").click()
+    expect(page.locator("#model-workspace")).to_be_hidden()
+    expect(page.locator(SHEET)).to_have_count(0)
+
+    # The menu opens and closes as on a first visit: no step of the earlier one is left in history.
+    page.locator("#more").click()
+    expect(page.locator(f"{SHEET} #sheet-title")).to_have_text("More")
+    page.go_back()
+    expect(page.locator(SHEET)).to_have_count(0)
+    expect(page.locator("#model-workspace")).to_be_hidden()

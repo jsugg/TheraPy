@@ -44,6 +44,8 @@
   let activeSection = null;
   let returning = false;
   const popHandlers = { 1: null, 2: null };
+  // Depth 3: a screen opened from inside a section that More opened. Back leaves it first.
+  let inner = null;
 
   function makeNavState(depth) {
     const base = history.state && typeof history.state === "object" ? { ...history.state } : {};
@@ -54,7 +56,7 @@
   function readLandedDepth(state) {
     const tag = state && typeof state === "object" ? state[NAV_KEY] : null;
     if (!tag || tag.run !== navRun) return 0;
-    return tag.depth === 1 || tag.depth === 2 ? tag.depth : 0;
+    return tag.depth === 1 || tag.depth === 2 || tag.depth === 3 ? tag.depth : 0;
   }
 
   function syncHistory() {
@@ -86,13 +88,29 @@
     if (depth > 0 && desiredDepth === 0 && historyDepth === 0 && unwindingTo === null) {
       navRun += 1;
     }
+    if (depth < 3) inner = null;
     desiredDepth = depth;
     syncHistory();
   }
 
+  function pushInner(onBack) {
+    if (typeof onBack !== "function" || desiredDepth !== 2) return null;
+    setDesiredDepth(3);
+    inner = onBack;
+    // For the screen's own Back: the same step, taken without the browser's.
+    return () => { if (desiredDepth === 3) setDesiredDepth(2); };
+  }
+
   function handleUserBack(landedDepth) {
-    const previous = desiredDepth;
+    let previous = desiredDepth;
     desiredDepth = landedDepth;
+    if (previous === 3) {
+      const leave = inner;
+      inner = null;
+      leave?.();
+      if (landedDepth === 2) return;
+      previous = 2;
+    }
     if (previous === 2 && landedDepth === 1) {
       const handler = popHandlers[2];
       if (handler) handler({ fromPopstate: true, exitAll: false });
@@ -592,6 +610,7 @@
     openedFromMore,
     isFromMore: openedFromMore,
     pushLevel,
+    pushInner,
     returnToMore,
     attachBack,
     openSectionSheet,

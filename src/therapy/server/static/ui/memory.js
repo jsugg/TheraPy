@@ -1678,10 +1678,17 @@
       label.className = "more-back-label";
       label.textContent = I18n.t("back");
       back.append(icon, label);
-      back.addEventListener("click", () => {
+      const comeBack = () => {
+        if (workspace.dataset.return !== "outreach") return;
         select("outreach", { focus: false });
         workspace.scrollTop = from;
         schedule.focus({ preventScroll: true });
+      };
+      // The browser's Back takes the same step as the screen's own, when More's history is in play.
+      const leave = window.TherapyMore?.pushInner?.(comeBack);
+      back.addEventListener("click", () => {
+        comeBack();
+        leave?.();
       });
       const header = workspace.querySelector(".workspace-header");
       header.prepend(back);
