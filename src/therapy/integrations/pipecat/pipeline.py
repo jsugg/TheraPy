@@ -410,7 +410,10 @@ from therapy.observability.telemetry import (
     run_in_thread,
     run_model_load_in_thread,
 )
-from therapy.perception.ser_switch import emotion_enabled
+from therapy.perception.ser_switch import (
+    emotion_enabled,
+    emotion_prompt_notes_enabled,
+)
 from therapy.perception.stt import (
     DEFAULT_LANGUAGE,
     TranscriptQuality,
@@ -9955,7 +9958,10 @@ class UserTurnAssembler(FrameProcessor):
         self._emotion = emotion
         #: Whether a reading may reach the reply as a note; it is claimed and
         #: stored either way. Asked per reply, since the style can change mid-call.
-        self._emotion_notes = emotion_notes or (lambda: True)
+        raw_emotion_notes = emotion_notes or (lambda: True)
+        self._emotion_notes = lambda: (
+            emotion_prompt_notes_enabled(os.environ) and raw_emotion_notes()
+        )
         #: The conversation these words were spoken in, carried out with them.
         #: A decode can finish after the owner has given up and started again,
         #: and what they said back there must not open the conversation they
