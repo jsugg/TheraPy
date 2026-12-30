@@ -597,8 +597,16 @@ def test_a_computer_needs_no_mouse(device: DeviceFactory, site: ServedApp) -> No
     _ringed(page)
     keyboard.press("Enter")
     expect(page.locator('button.opt[data-id="on"]')).to_be_visible()
-    while page.evaluate("() => document.activeElement?.dataset.id") != "on":
+    # The answers are one stop for Tab; the arrow keys walk them.
+    for _ in range(30):
+        if page.evaluate("() => document.activeElement?.getAttribute('role')") == "radio":
+            break
         keyboard.press("Tab")
+    for _ in range(4):
+        if page.evaluate("() => document.activeElement?.dataset.id") == "on":
+            break
+        keyboard.press("ArrowDown")
+    assert page.evaluate("() => document.activeElement?.dataset.id") == "on"
     _ringed(page)
     keyboard.press("Enter")
     expect(page.locator(f"{ROW} .ov")).to_have_text("On")
