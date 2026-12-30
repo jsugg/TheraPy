@@ -1694,7 +1694,8 @@ def test_a_void_test_runs_once_more_by_itself(
     )
     assert res.returncode == exit_code, res.stdout + res.stderr
     diagnostic = f"ci-shard: failed {nodeids[0]}"
-    assert diagnostic not in res.stdout.split("GATE_VOID ", 1)[0], "the first result was a certified void"
+    before_void = re.split(r"^GATE_VOID ", res.stdout, maxsplit=1, flags=re.MULTILINE)[0]
+    assert diagnostic not in before_void, "the first result was a certified void"
     assert res.stdout.count(diagnostic) == int(second == "red" and reruns == 1)
     ran = (tmp_path / "runs").read_text(encoding="utf-8").split()
     assert ran[20:] == ["0"] * reruns, "only the void test runs again, once"

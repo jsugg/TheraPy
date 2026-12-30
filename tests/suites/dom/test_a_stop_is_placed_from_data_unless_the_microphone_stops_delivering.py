@@ -48,13 +48,9 @@ pytestmark = pytest.mark.dom
 
 # The producer's 100 ms boundary margin plus generous delivery slack.
 _PLACED_FROM_DATA_MS: Final = 400
-# The producer's 2 s confirmation timeout, plus its idle probe and slack.
+# The producer's 2 s idle-drain timeout (STOP_IDLE_MS), plus probe slack.
 _TIMEOUT_FROM_MS: Final = 2_000
 _TIMEOUT_TO_MS: Final = 2_600
-# The capture core's STOP_DEADLINE_MS, plus slack. With the track processor the worklet goes on
-# rendering, so the ledger goes on reading and its 2 s idle drain never applies.
-_DEADLINE_FROM_MS: Final = 11_000
-_DEADLINE_TO_MS: Final = 11_600
 _RAMP_SAMPLES: Final = 9_600  # 0.6 s at 16 kHz
 _SECOND_RAMP_BASE: Final = 20_000
 
@@ -275,7 +271,7 @@ def test_a_microphone_that_stops_delivering_waits_out_the_timeout_and_keeps_ever
             "gapMs": 0,
         },
     )
-    [report] = _stop_reports(app, 1, _DEADLINE_TO_MS + WAIT_MS)
+    [report] = _stop_reports(app, 1, _TIMEOUT_TO_MS + WAIT_MS)
     (turn_id,) = wire_turn_order(app)
     (draft,) = _retained_drafts(app)
     turn = cast("list[int]", draft["pcm"])
@@ -285,8 +281,9 @@ def test_a_microphone_that_stops_delivering_waits_out_the_timeout_and_keeps_ever
     print(f"STOP_WAITS_OUT_THE_TIMEOUT {evidence}", flush=True)
     done = cast("dict[str, object]", report["done"])
     assert done["tail"] == "unconfirmed", evidence
+    assert done["tailBy"] == "idle-timeout", evidence
     waited = cast("float", report["doneAfterStopMs"])
-    assert _DEADLINE_FROM_MS <= waited <= _DEADLINE_TO_MS, evidence
+    assert _TIMEOUT_FROM_MS <= waited <= _TIMEOUT_TO_MS, evidence
     assert_whole_ramp(turn, 0, _RAMP_SAMPLES)
     assert draft["id"] == turn_id, evidence
     assert draft["disposition"] == "unsent-incomplete", evidence
@@ -319,13 +316,13 @@ def test_a_turn_pressed_behind_a_stop_waiting_out_its_timeout_arrives_whole_afte
                         "samples": _RAMP_SAMPLES,
                         "base": _SECOND_RAMP_BASE,
                         # A frame read past turn 1's stop would confirm it from data.
-                        "leadMs": _DEADLINE_TO_MS,
+                        "leadMs": _TIMEOUT_TO_MS,
                     },
                 ],
                 "gapMs": 300,
             },
         )
-        reports = _stop_reports(app, 2, _DEADLINE_TO_MS + WAIT_MS)
+        reports = _stop_reports(app, 2, _TIMEOUT_TO_MS + WAIT_MS)
         order = wire_turn_order(app)
         kept = _retained_drafts(app)
         evidence = json.dumps(
@@ -339,9 +336,11 @@ def test_a_turn_pressed_behind_a_stop_waiting_out_its_timeout_arrives_whole_afte
         )
         print(f"TURN_BEHIND_A_WAITING_STOP {evidence}", flush=True)
         assert len(order) == 2, evidence
-        assert cast("float", reports[0]["doneAfterStopMs"]) >= _DEADLINE_FROM_MS, (
-            f"turn 1 did not wait out its deadline, so nothing was held behind it: {evidence}"
+        waited = cast("float", reports[0]["doneAfterStopMs"])
+        assert _TIMEOUT_FROM_MS <= waited <= _TIMEOUT_TO_MS, (
+            f"turn 1 did not wait out its idle timeout, so nothing was held behind it: {evidence}"
         )
+        assert cast("dict[str, object]", reports[0]["done"])["tailBy"] == "idle-timeout", evidence
         first, second = order
         events = app.page.evaluate("() => window.__captureOrder")
         first_run = cast("dict[str, object]", reports[0]["stop"])["run"]
