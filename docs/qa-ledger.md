@@ -15,6 +15,12 @@ A resumed socket could also reopen every 100 ms if the server kept acknowledging
 
 In review, run a cold TrackProcessor hold where speech starts immediately at microphone grant and inspect sample 0 of the stored WAV against the source waveform (not only the middle of the clip), and inject synchronous `WebSocket.send()` exceptions on `turn_begin` while verifying reconnect count stays bounded and fallback delivery completes intact.
 
+## 2026-12-30: Refresh asked the owner to reopen staging after unlock
+
+Refresh rejected the current release when it replaced a waiting worker during the version check. A worker replaced during activation also triggered the retry notice even when its successor was ready.
+
+In `test_manual_update_activation.py`, Chromium and WebKit install three releases across one unlock and exercise replacement before the version reply, during activation and after the new controller takes over. In review, tap Refresh once while the next install finishes. Check the loaded shell against `/api/version`, one reload and no second unlock. Repeat with a draft and another tab open to verify both still block the reload.
+
 ## 2026-12-30: The first reply played while the second recording was still sending
 
 On staging, after a 54-second manual press, the first reply became audible 5.0 seconds after release. The second recording closed at 11.0 seconds. Render padding kept resetting the stalled microphone’s idle timer, and the server gave up waiting for the recording after 2.5 seconds. A late stream opening could also take the floor back from a newer press.
