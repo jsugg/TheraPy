@@ -187,6 +187,133 @@ def detect_changed_files(
     return files, "ok"
 
 
+# The launch, account-change and data-panel regressions from #205.
+_ACCOUNT_WORKSPACE_CASES = frozenset({
+    "tests/suites/dom/test_landing_tail.py::"
+    "test_early_launch_waits_to_cache_until_the_same_account_is_uncovered[owner]",
+    "tests/suites/dom/test_review_queue.py::"
+    "test_pending_and_queued_claim_changes_cancel_on_exit[therapy:account-changed]",
+    "tests/suites/dom/test_memory_translations.py::"
+    "test_review_translated_reflection_checks_original_before_save[chromium-account]",
+    "tests/suites/dom/test_delete_data_and_account.py::"
+    "test_danger_zone_actions_fit_their_card[webkit-v62-en-owner]",
+    "tests/suites/dom/test_delete_data_and_account.py::"
+    "test_guest_confirms_data_wipe_or_account_removal[chromium-v61-data-delete-/api/data-DELETE EVERYTHING-en]",
+})
+_ACCOUNT_WORKSPACE_PATHS = {
+    "src/therapy/server/static/app.js",
+    "src/therapy/server/static/capture-v62/app.js",
+    "src/therapy/server/static/index.html",
+    "src/therapy/server/static/ui/account-gate.js",
+    "src/therapy/server/static/ui/owner-accounts.js",
+    "src/therapy/server/static/ui/memory.js",
+    "src/therapy/server/static/ui/transcript-cache.js",
+    "tests/suites/dom/test_your_data.py",
+    *(node.partition("::")[0] for node in _ACCOUNT_WORKSPACE_CASES),
+}
+
+_REGISTRATION_CASES = {
+    "tests/suites/dom/test_ui_polish_layout.py::test_registration_states_the_password_rule_up_front",
+    "tests/suites/dom/test_signin_email_password.py::test_creating_an_account_checks_the_password_before_sending",
+    "tests/suites/dom/test_signin_password_reset.py::test_a_new_password_is_checked_before_sending",
+}
+_REGISTRATION_PATHS = {
+    "src/therapy/accounts/routes.py",
+    "src/therapy/server/static/ui/signin.js",
+    "src/therapy/server/static/signin.html",
+    "tests/utils/password_policy.py",
+    "tests/suites/unit/test_password_policy.py",
+    "tests/suites/unit/password-policy.mjs",
+    *(node.partition("::")[0] for node in _REGISTRATION_CASES),
+}
+_CHECK_IN_PATHS = {
+    "src/therapy/dialogue/outreach.py",
+    "src/therapy/dialogue/proactive.py",
+    "src/therapy/server/static/app.js",
+    "src/therapy/server/static/capture-v62/app.js",
+    "src/therapy/server/static/index.html",
+    "src/therapy/server/static/ui/dates.js",
+    "src/therapy/server/static/ui/memory.js",
+    "tests/suites/dom/test_check_ins.py",
+}
+_WATCHDOG_PATHS = {
+    "scripts/watchdog.py",
+    "src/therapy/server/static/ui/reconnect.js",
+    "tests/suites/dom/test_the_app_speaks_only_once_it_gives_up.py",
+}
+_LAYOUT_PATHS = {
+    "src/therapy/server/static/styles.css",
+    "src/therapy/server/static/index.html",
+    "src/therapy/server/static/app.js",
+    "src/therapy/server/static/capture-v62/app.js",
+    "src/therapy/server/static/ui/memory.js",
+    "src/therapy/server/static/ui/sheet.js",
+    "src/therapy/server/static/ui/tokens.css",
+    "tests/suites/dom/test_check_ins.py",
+    "tests/suites/dom/test_light_mode.py",
+    "tests/suites/dom/test_ui_polish_layout.py",
+}
+_MENU_PATHS = {
+    "src/therapy/server/static/app.js",
+    "src/therapy/server/static/capture-v62/app.js",
+    "src/therapy/server/static/capture-v62/i18n.js",
+    "src/therapy/server/static/index.html",
+    "src/therapy/server/static/styles.css",
+    "src/therapy/server/static/ui/account-gate.js",
+    "src/therapy/server/static/ui/i18n.js",
+    "src/therapy/server/static/ui/sheet.js",
+    "src/therapy/server/static/ui/tokens.css",
+    "tests/menu-regressions.txt",
+    "tests/suites/dom/app_screens.py",
+    "tests/suites/dom/test_a_notification_tap_reads_its_conversation.py",
+    "tests/suites/dom/test_device_unlock.py",
+    "tests/suites/dom/test_menu_polish.py",
+    "tests/suites/dom/test_more_menu_navigation_stack.py",
+}
+
+
+def _dom_priorities(changed: Sequence[str]) -> list[str]:
+    groups: list[str] = []
+    if any(path.startswith("src/therapy/accounts/") or path in _ACCOUNT_WORKSPACE_PATHS for path in changed):
+        groups.append("account")
+    if _REGISTRATION_PATHS.intersection(changed):
+        groups.append("registration")
+    if _CHECK_IN_PATHS.intersection(changed):
+        groups.append("voice")
+    if _WATCHDOG_PATHS.intersection(changed):
+        groups.append("watchdog")
+    if _LAYOUT_PATHS.intersection(changed):
+        groups.append("layout")
+    if _MENU_PATHS.intersection(changed):
+        groups.append("menu")
+    return groups
+
+
+def _priority_nodes(nodeids: Sequence[str], groups: Sequence[str]) -> set[str]:
+    priority: set[str] = set()
+    if "account" in groups:
+        priority.update(_ACCOUNT_WORKSPACE_CASES)
+    if "registration" in groups:
+        priority.update(_REGISTRATION_CASES)
+    if "voice" in groups:
+        # Share the exact cases and whole modules from make test-voice-regressions.
+        selectors = (REPO_ROOT / "tests/voice-regressions.txt").read_text(encoding="utf-8").splitlines()
+        priority.update(n for n in nodeids if n in selectors or n.partition("::")[0] in selectors)
+    if "watchdog" in groups:
+        priority.add(
+            "tests/suites/dom/test_the_app_speaks_only_once_it_gives_up.py::"
+            "test_the_server_is_given_one_whole_repair_of_its_own"
+        )
+    if "layout" in groups:
+        priority.update({
+            "tests/suites/dom/test_ui_polish_layout.py::test_the_desktop_menu_fits_without_scrolling",
+            "tests/suites/dom/test_light_mode.py::test_everything_can_be_read_in_light_mode[check-ins]",
+        })
+    if "menu" in groups:
+        priority.update((REPO_ROOT / "tests/menu-regressions.txt").read_text(encoding="utf-8").splitlines())
+    return priority
+
+
 def should_run_tests(
     base_sha: str | None,
     head_sha: str = "HEAD",
@@ -842,6 +969,7 @@ def _write_manifest(
     total_collected: int,
     estimated_s: float,
     nodeids: list[str],
+    priority_nodeids: Sequence[str] = (),
 ) -> list[str]:
     files = manifest_files(nodeids)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -854,6 +982,7 @@ def _write_manifest(
                 "estimated_s": round(estimated_s, 2),
                 "files": files,
                 "nodeids": nodeids,
+                **({"priority_nodeids": priority_nodeids} if priority_nodeids else {}),
             },
             indent=2,
         )
@@ -937,7 +1066,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.command == "changes":
-        run_tests, reason, _files = should_run_tests(
+        run_tests, reason, changed = should_run_tests(
             args.base, args.head, diff_mode=args.diff_mode, cwd=args.cwd,
         )
         flag = "true" if run_tests else "false"
@@ -946,6 +1075,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.github_output.parent.mkdir(parents=True, exist_ok=True)
             with args.github_output.open("a", encoding="utf-8") as handle:
                 handle.write(f"run_tests={flag}\n")
+                if groups := _dom_priorities(changed):
+                    handle.write(f"dom_priorities={' '.join(groups)}\n")
         return 0
     if args.command == "passing-run":
         run_id = passing_run(sys.stdin.read(), args.artifact)
@@ -1009,6 +1140,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"(timings={len(timings)}, node_split_files={len(split_files)})",
             flush=True,
         )
+        priority = _priority_nodes(nodeids, os.environ.get("CI_DOM_PRIORITIES", "").split())
         for idx, shard_nodes in enumerate(shards, start=1):
             files = _write_manifest(
                 out_dir / f"manifest-{idx}.json",
@@ -1017,6 +1149,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 total_collected=len(nodeids),
                 estimated_s=loads[idx - 1],
                 nodeids=shard_nodes,
+                priority_nodeids=[node for node in shard_nodes if node in priority],
             )
             print(
                 f"  shard {idx}/{shard_total}: {len(shard_nodes)} nodes, "

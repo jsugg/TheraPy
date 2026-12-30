@@ -294,9 +294,11 @@ verify-lanes: ## Collect every lane, record counts, diff against the last run
 	$(PY) tests/scripts/verify_lanes.py $(ARGS)
 
 .PHONY: test-smoke
-test-smoke: ## Browser-free capture, PIN, route and client contracts
+test-smoke: ## Browser-free capture, password, PIN, route and client contracts
 	$(PY) -m pytest -q -p no:cacheprovider \
 		tests/suites/dom/test_capture_native_source_marker.py::test_native_marker_graph \
+		tests/suites/unit/test_ordered_dispatch_http.py::test_ordered_dispatch_preserves_capture_mode_on_voice_upload \
+		tests/suites/unit/test_password_policy.py \
 		tests/suites/unit/test_account_unlock.py::test_the_right_pin_unlocks_and_marks_the_unlock_time \
 		tests/suites/integration/test_route_policy.py::test_manifest_matches_every_fastapi_operation \
 		tests/suites/integration/test_static.py::test_every_locale_defines_every_string \
@@ -304,10 +306,11 @@ test-smoke: ## Browser-free capture, PIN, route and client contracts
 
 .PHONY: test-voice-regressions
 test-voice-regressions: ## Check microphone startup, recovery and full-server replies in Chromium
-	$(PY) -m pytest -n 0 -q \
-		tests/suites/dom/test_mic_capture_clock.py::test_the_clock_observer_records_failure_before_processor_construction \
-		tests/suites/dom/test_capture_v62_one_dock_at_a_time.py::test_a_hold_whose_graph_fails_before_promotion_and_cannot_be_rebuilt_ends_as_a_capture_failure \
-		tests/suites/dom/test_a_full_house_is_not_an_outage.py $(ARGS)
+	$(PY) -m pytest -n 0 -q @tests/voice-regressions.txt $(ARGS)
+
+.PHONY: test-menu-regressions
+test-menu-regressions: ## Check notification routing and keyboard-only device unlock through the More menu
+	$(PY) -m pytest -n 0 -q @tests/menu-regressions.txt $(ARGS)
 
 .PHONY: test-device-unlock
 test-device-unlock: ## Check PINs and passkeys without a reader in Firefox and WebKit
