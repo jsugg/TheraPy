@@ -69,6 +69,19 @@ def test_native_release_order() -> None:
 
 
 @pytest.mark.dom
+def test_native_cold_opening() -> None:
+    runner = Path(__file__).with_name("capture_native_cold_opening.mjs")
+    result = subprocess.run(
+        ["nice", "-n", "10", "node", "--test", str(runner)],
+        cwd=runner.parents[3],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.dom
 def test_native_marker_graph() -> None:
     runner = Path(__file__).with_name("capture_native_marker_graph.mjs")
     # The hook and CI share Playwright's locked Node, including its ES module support.

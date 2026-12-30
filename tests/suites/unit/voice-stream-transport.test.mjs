@@ -642,3 +642,191 @@ test("aborted and abandoned checks resolve without Promise.withResolvers or a se
   assert.deepEqual(await abandoned, {provenance: "unavailable"});
   h.transport.stop();
 });
+
+test("repeated synchronous send exceptions on turn_begin exhaust reconnect backoff instead of storming", async () => {
+  const {VoiceStreamTransport} = await import(transportModule);
+  const {OrderedDispatch} = await import("../../../src/therapy/server/static/capture-v62/ordered-dispatch.js");
+  let now = 0;
+  let serial = 0;
+  const scheduled = new Map();
+  const timers = {
+    start(callback, delay) {
+      const id = ++serial;
+      scheduled.set(id, {callback, at: now + delay});
+      return id;
+    },
+    clear: id => scheduled.delete(id),
+  };
+  const advance = ms => {
+    const end = now + ms;
+    for (;;) {
+      const next = [...scheduled.entries()]
+        .filter(([, entry]) => entry.at <= end)
+        .sort((a, b) => a[1].at - b[1].at || a[0] - b[0])[0];
+      if (!next) break;
+      scheduled.delete(next[0]);
+      now = next[1].at;
+      next[1].callback();
+    }
+    now = end;
+  };
+
+  // Case 1: transport-level — even if every onReady immediately calls begin() and send() throws
+  // synchronously after hello, #retry must NOT reset before onReady/turn admission so backoff
+  // is bounded at initial connect + 3 BACKOFF_MS retries = 4 attempts total.
+  let socketsCreated = 0;
+  let beginAttempts = 0;
+  let transport;
+  transport = new VoiceStreamTransport({
+    url: "ws://example.test/api/voice/stream",
+    timers,
+    now: () => now,
+    sha256: pcmDigest,
+    createSocket() {
+      socketsCreated++;
+      const s = {
+        readyState: 0,
+        bufferedAmount: 0,
+        send(data) {
+          if (typeof data === "string") {
+            const msg = JSON.parse(data);
+            if (msg.type === "turn_begin" || msg.type === "turn_resume") {
+              beginAttempts++;
+              throw new Error("injected synchronous send failure");
+            }
+          }
+        },
+        close() { s.readyState = 3; },
+      };
+      timers.start(() => {
+        if (s.readyState !== 0) return;
+        s.readyState = 1;
+        s.onopen?.();
+        timers.start(() => {
+          if (s.readyState !== 1) return;
+          s.onmessage?.({data: JSON.stringify({type: "hello", version: 1, capabilities: caps})});
+        }, 5);
+      }, 5);
+      return s;
+    },
+    onReady() {
+      transport.begin({...meta, id: `turn-${socketsCreated}`}, () => {});
+    },
+  });
+  transport.negotiate(caps);
+  advance(54_000);
+  assert.equal(socketsCreated, 4, `expected bounded reconnects (4), got ${socketsCreated}`);
+  assert.equal(beginAttempts, 4, `expected bounded turn_begin attempts (4), got ${beginAttempts}`);
+  assert.equal(transport.ready, false);
+
+  // Case 2: OrderedDispatch excludes a turn whose stream.begin() fails synchronously so the same turn
+  // never re-attempts provisional streaming on reconnects.
+  let dispatchBegins = 0;
+  let dispatchSockets = 0;
+  let dTransport;
+  let dDispatch;
+  dTransport = new VoiceStreamTransport({
+    url: "ws://example.test/api/voice/stream",
+    timers,
+    now: () => now,
+    sha256: pcmDigest,
+    createSocket() {
+      dispatchSockets++;
+      const s = {
+        readyState: 0,
+        bufferedAmount: 0,
+        send(data) {
+          if (typeof data === "string") {
+            const msg = JSON.parse(data);
+            if (msg.type === "turn_begin" || msg.type === "turn_resume") {
+              dispatchBegins++;
+              throw new Error("injected synchronous send failure");
+            }
+          }
+        },
+        close() { s.readyState = 3; },
+      };
+      timers.start(() => {
+        if (s.readyState !== 0) return;
+        s.readyState = 1;
+        s.onopen?.();
+        timers.start(() => {
+          if (s.readyState !== 1) return;
+          s.onmessage?.({data: JSON.stringify({type: "hello", version: 1, capabilities: caps})});
+        }, 5);
+      }, 5);
+      return s;
+    },
+    onReady() { dDispatch.pump(); },
+  });
+  const dcSent = [];
+  const dc = {lease: "dc-1", owner: "owner", session, channel: {readyState: "open", send: text => dcSent.push(JSON.parse(text))}};
+  dDispatch = new OrderedDispatch({stream: dTransport});
+  dDispatch.join({v62: [], legacy: []});
+  dDispatch.setPeer(dc);
+  dDispatch.allowStream(dc.lease, caps, true);
+  advance(20);
+  dDispatch.reserve({id: "live-turn", owner: "owner", session, captureMode: "manual", live: false});
+  dDispatch.admit("live-turn", "manual", () => {
+    dDispatch.provisional("live-turn", capture, () => {});
+  });
+  advance(54_000);
+  assert.equal(dispatchBegins, 1, `a live turn whose stream.begin() threw must be excluded after 1 attempt, got ${dispatchBegins}`);
+  assert.equal(dispatchSockets, 2, `after excluding the failed turn, transport should reconnect cleanly once without looping, got ${dispatchSockets}`);
+  dTransport.stop();
+
+  // Case 3: a single transient send failure followed by a healthy admitted turn restores retry budget.
+  let transientSockets = 0;
+  let activeSocket = null;
+  let failOnce = true;
+  const tTransport = new VoiceStreamTransport({
+    url: "ws://example.test/api/voice/stream",
+    timers,
+    now: () => now,
+    sha256: pcmDigest,
+    createSocket() {
+      transientSockets++;
+      const s = {
+        readyState: 0,
+        bufferedAmount: 0,
+        send(data) {
+          if (typeof data === "string") {
+            const msg = JSON.parse(data);
+            if (msg.type === "turn_begin" && failOnce) {
+              failOnce = false;
+              throw new Error("transient send failure");
+            }
+          }
+        },
+        close() { s.readyState = 3; },
+      };
+      activeSocket = s;
+      timers.start(() => {
+        if (s.readyState !== 0) return;
+        s.readyState = 1;
+        s.onopen?.();
+        timers.start(() => {
+          if (s.readyState !== 1) return;
+          s.onmessage?.({data: JSON.stringify({type: "hello", version: 1, capabilities: caps})});
+        }, 5);
+      }, 5);
+      return s;
+    },
+  });
+  tTransport.negotiate(caps);
+  advance(20);
+  assert.equal(tTransport.begin({...meta, id: "transient-1"}, () => {}), false);
+  advance(150);
+  assert.equal(tTransport.ready, true);
+  assert.equal(tTransport.begin({...meta, id: "healthy-2"}, () => {}), true);
+  activeSocket.onmessage({data: JSON.stringify({type: "turn_progress", turn_id: "healthy-2", acked_samples: 0})});
+  activeSocket.onmessage({data: JSON.stringify({type: "audio_turn_ack", turn_id: "healthy-2", session_id: session, status: "accepted", acceptance: "durable_audio"})});
+  // Drop idle socket 3 times later; retry budget was reset by healthy admission.
+  for (let i = 0; i < 3; i++) {
+    activeSocket.onclose({code: 1006});
+    advance(150);
+    assert.equal(tTransport.ready, true);
+  }
+  assert.equal(transientSockets, 5);
+  tTransport.stop();
+});

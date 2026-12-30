@@ -107,6 +107,255 @@ test('a source omission after the retained opening still drafts the turn', () =>
   assert.deepEqual(terminal.missingPcm,[{first:1888,end:1888,undeliveredSamples:160}]);
 });
 
+for (const recovered of [true, false]) {
+  test(`a cold native hold ${recovered ? 'recovers' : 'reports'} a leading 200 ms sourceGap that arrived before native-first-pcm`, () => {
+    const ledger = new TurnLedger(), effects = [];
+    const send = event => effects.push(...ledger.accept({source:1, id:'A', ...event}));
+    send({type:'attach', epoch:'e', timeKind:'render', nativeFrames:true, frameEpoch:'f', sourceEpoch:'s',
+      rate, tailUs:100000, atUs:20000, microphoneGrantedUs:10000, microphoneDeliveredUs:10000, relayTimeOriginUs:0});
+    const full = Int16Array.from({length:16000}, (_, i) => -i - 1);
+    const gap = 3200; // 200 ms at 16 kHz
+    for (let p = 0; p < 20; p++) {
+      const first = p * 160, end = first + 160, ts = 10000 + duration(first);
+      send({type:'native-raw-span', first, end, timestampUs:ts, clockEndUs:ts + duration(160),
+        rate, labelGapUs:0, losses:[], timestampRealm:'page', observedUs:10000 + duration(end),
+        readAtUs:10000 + duration(end), ordinal:p + 1, clockEpoch:0});
+    }
+    const firstBlockEnd = gap + 1536;
+    send({type:'native-raw-span', first:gap, end:firstBlockEnd,
+      timestampUs:10000 + duration(gap), clockEndUs:10000 + duration(firstBlockEnd),
+      rate, labelGapUs:0, losses:[], timestampRealm:'page', observedUs:10000 + duration(firstBlockEnd),
+      readAtUs:10000 + duration(firstBlockEnd), ordinal:21, clockEpoch:0});
+    send({type:'read', rate, frameEpoch:'f', sourceEpoch:'s', pcm:full.slice(gap, firstBlockEnd),
+      frameBlocks:Array.from({length:12}, (_, i) => ({
+        firstFrame:1024 + i * 128, rawFirstFrame:1024 + i * 128, length:128, present:true,
+        relayFirst:gap + i * 128, ...(i === 0 ? {sourceGap:gap} : {}),
+      })),
+      ...(recovered ? {recoveredPcm:[{at:0, first:0, pcm:full.slice(0, gap)}]} : {}),
+    });
+    const liveUs = 10000 + duration(firstBlockEnd) + 5000;
+    send({type:'arm', mode:'manual', owner:'o', session:'session', pressUs:liveUs, deliveredUs:liveUs,
+      frameMapping:mapping('arm', 1024 + 1536),
+      coldStart:{source:1, frameEpoch:'f', sourceEpoch:'s', pressUs:5000}});
+    send({type:'promote', mode:'hold'}); send({type:'policy', granted:true});
+    const restEnd = firstBlockEnd + 8192;
+    send({type:'native-raw-span', first:firstBlockEnd, end:restEnd,
+      timestampUs:10000 + duration(firstBlockEnd), clockEndUs:10000 + duration(restEnd),
+      rate, labelGapUs:0, losses:[], timestampRealm:'page', observedUs:10000 + duration(restEnd),
+      readAtUs:10000 + duration(restEnd), ordinal:22, clockEpoch:0});
+    send({type:'read', rate, frameEpoch:'f', sourceEpoch:'s', pcm:full.slice(firstBlockEnd, restEnd),
+      frameBlocks:Array.from({length:64}, (_, i) => ({
+        firstFrame:1024 + 1536 + i * 128, rawFirstFrame:1024 + 1536 + i * 128, length:128, present:true,
+        relayFirst:firstBlockEnd + i * 128,
+      }))});
+    send({type:'release', atUs:10000 + duration(10000), frameMapping:mapping('release', 1024 + 6800)});
+    send({type:'input-barrier', atUs:10000 + duration(13000)});
+    const terminal = effects.find(e => ['publication', 'draft', 'not-recorded'].includes(e.type));
+    assert.equal(terminal?.type, 'draft', 'a leading sourceGap cannot silently publish clipped audio');
+    assert.equal(terminal.reason, 'producer_drop');
+    if (recovered) {
+      assert.deepEqual(terminal.missingPcm, []);
+      assert.equal(terminal.pcm[0], full[0], 'the recovered leading 200 ms must stay at the start of the turn');
+      assert.deepEqual(terminal.pcm.slice(0, gap + 1536), full.slice(0, firstBlockEnd));
+    } else {
+      assert.deepEqual(terminal.missingPcm, [{first:0, end:0, undeliveredSamples:gap}]);
+    }
+  });
+}
+
+test('a cold native hold with a later grant trims recovered leading sourceGap to the grant floor', () => {
+  const ledger = new TurnLedger(), effects = [];
+  const send = event => effects.push(...ledger.accept({source:1, id:'A', ...event}));
+  // Grant at 60_000 us while span 0 starts at 10_000 us => first 50 ms (800 samples) pre-grant must stay excluded!
+  send({type:'attach', epoch:'e', timeKind:'render', nativeFrames:true, frameEpoch:'f', sourceEpoch:'s',
+    rate, tailUs:100000, atUs:70000, microphoneGrantedUs:60000, microphoneDeliveredUs:60000, relayTimeOriginUs:0});
+  const full = Int16Array.from({length:16000}, (_, i) => -i - 1);
+  const gap = 3200;
+  for (let p = 0; p < 20; p++) {
+    const first = p * 160, end = first + 160, ts = 10000 + duration(first);
+    send({type:'native-raw-span', first, end, timestampUs:ts, clockEndUs:ts + duration(160),
+      rate, labelGapUs:0, losses:[], timestampRealm:'page', observedUs:10000 + duration(end),
+      readAtUs:10000 + duration(end), ordinal:p + 1, clockEpoch:0});
+  }
+  const firstBlockEnd = gap + 1536;
+  send({type:'native-raw-span', first:gap, end:firstBlockEnd,
+    timestampUs:10000 + duration(gap), clockEndUs:10000 + duration(firstBlockEnd),
+    rate, labelGapUs:0, losses:[], timestampRealm:'page', observedUs:10000 + duration(firstBlockEnd),
+    readAtUs:10000 + duration(firstBlockEnd), ordinal:21, clockEpoch:0});
+  send({type:'read', rate, frameEpoch:'f', sourceEpoch:'s', pcm:full.slice(gap, firstBlockEnd),
+    frameBlocks:Array.from({length:12}, (_, i) => ({
+      firstFrame:1024 + i * 128, rawFirstFrame:1024 + i * 128, length:128, present:true,
+      relayFirst:gap + i * 128, ...(i === 0 ? {sourceGap:gap} : {}),
+    })),
+    recoveredPcm:[{at:0, first:0, pcm:full.slice(0, gap)}],
+  });
+  const liveUs = 10000 + duration(firstBlockEnd) + 5000;
+  send({type:'arm', mode:'manual', owner:'o', session:'session', pressUs:liveUs, deliveredUs:liveUs,
+    frameMapping:mapping('arm', 1024 + 1536),
+    coldStart:{source:1, frameEpoch:'f', sourceEpoch:'s', pressUs:50000}});
+  send({type:'promote', mode:'hold'}); send({type:'policy', granted:true});
+  const restEnd = firstBlockEnd + 8192;
+  send({type:'native-raw-span', first:firstBlockEnd, end:restEnd,
+    timestampUs:10000 + duration(firstBlockEnd), clockEndUs:10000 + duration(restEnd),
+    rate, labelGapUs:0, losses:[], timestampRealm:'page', observedUs:10000 + duration(restEnd),
+    readAtUs:10000 + duration(restEnd), ordinal:22, clockEpoch:0});
+  send({type:'read', rate, frameEpoch:'f', sourceEpoch:'s', pcm:full.slice(firstBlockEnd, restEnd),
+    frameBlocks:Array.from({length:64}, (_, i) => ({
+      firstFrame:1024 + 1536 + i * 128, rawFirstFrame:1024 + 1536 + i * 128, length:128, present:true,
+      relayFirst:firstBlockEnd + i * 128,
+    }))});
+  send({type:'release', atUs:10000 + duration(10000), frameMapping:mapping('release', 1024 + 6800)});
+  send({type:'input-barrier', atUs:10000 + duration(13000)});
+  const terminal = effects.find(e => ['publication', 'draft', 'not-recorded'].includes(e.type));
+  assert.equal(terminal?.type, 'draft');
+  assert.equal(terminal.reason, 'producer_drop');
+  assert.equal(terminal.pcm[0], full[800], 'pre-grant samples must be trimmed while post-grant recovered samples are kept');
+  assert.deepEqual(terminal.pcm.slice(0, gap - 800 + 1536), full.slice(800, firstBlockEnd));
+});
+
+test('a cold native hold in ticks realm with a late relay clock recovers a leading 200 ms sourceGap', () => {
+  const ledger = new TurnLedger(), effects = [];
+  const send = event => effects.push(...ledger.accept({source:1, id:'A', ...event}));
+  send({type:'attach', epoch:'e', timeKind:'render', nativeFrames:true, frameEpoch:'f', sourceEpoch:'s',
+    rate, tailUs:100000, atUs:20000, microphoneGrantedUs:10000, microphoneDeliveredUs:10000, relayTimeOriginUs:0});
+  const full = Int16Array.from({length:16000}, (_, i) => -i - 1);
+  const gap = 3200;
+  // Timestamps in ticks realm (shifted by -5000 us relative to page clock)
+  for (let p = 0; p < 20; p++) {
+    const first = p * 160, end = first + 160, ts = 15000 + duration(first);
+    send({type:'native-raw-span', first, end, timestampUs:ts, clockEndUs:ts + duration(160),
+      rate, labelGapUs:0, losses:[], timestampRealm:'ticks', observedUs:20000 + duration(end),
+      readAtUs:20000 + duration(end), ordinal:p + 1, clockEpoch:0});
+  }
+  const firstBlockEnd = gap + 1536;
+  send({type:'native-raw-span', first:gap, end:firstBlockEnd,
+    timestampUs:15000 + duration(gap), clockEndUs:15000 + duration(firstBlockEnd),
+    rate, labelGapUs:0, losses:[], timestampRealm:'ticks', observedUs:20000 + duration(firstBlockEnd),
+    readAtUs:20000 + duration(firstBlockEnd), ordinal:21, clockEpoch:0});
+  // Before first render block arrives, nativeRelayTailState keeps the existing 528 ms render-ring budget (8448 samples).
+  assert.equal(ledger.nativeRelayTailState(1).idleSamples, Math.ceil(16000 * 528_000 / 1_000_000));
+  send({type:'read', rate, frameEpoch:'f', sourceEpoch:'s', pcm:full.slice(gap, firstBlockEnd),
+    frameBlocks:Array.from({length:12}, (_, i) => ({
+      firstFrame:1024 + i * 128, rawFirstFrame:1024 + i * 128, length:128, present:true,
+      relayFirst:gap + i * 128, ...(i === 0 ? {sourceGap:gap} : {}),
+    })),
+    recoveredPcm:[{at:0, first:0, pcm:full.slice(0, gap)}],
+  });
+  const liveUs = 20000 + duration(firstBlockEnd) + 5000;
+  send({type:'arm', mode:'manual', owner:'o', session:'session', pressUs:liveUs, deliveredUs:liveUs,
+    frameMapping:mapping('arm', 1024 + 1536),
+    coldStart:{source:1, frameEpoch:'f', sourceEpoch:'s', pressUs:5000}});
+  send({type:'promote', mode:'hold'}); send({type:'policy', granted:true});
+  // Relay clock arrives AFTER arm
+  send({type:'native-relay-clock', lowerUs:-5000, upperUs:-4000});
+  const restEnd = firstBlockEnd + 8192;
+  send({type:'native-raw-span', first:firstBlockEnd, end:restEnd,
+    timestampUs:15000 + duration(firstBlockEnd), clockEndUs:15000 + duration(restEnd),
+    rate, labelGapUs:0, losses:[], timestampRealm:'ticks', observedUs:20000 + duration(restEnd),
+    readAtUs:20000 + duration(restEnd), ordinal:22, clockEpoch:0});
+  send({type:'read', rate, frameEpoch:'f', sourceEpoch:'s', pcm:full.slice(firstBlockEnd, restEnd),
+    frameBlocks:Array.from({length:64}, (_, i) => ({
+      firstFrame:1024 + 1536 + i * 128, rawFirstFrame:1024 + 1536 + i * 128, length:128, present:true,
+      relayFirst:firstBlockEnd + i * 128,
+    }))});
+  send({type:'release', atUs:20000 + duration(10000), frameMapping:mapping('release', 1024 + 6800)});
+  send({type:'input-barrier', atUs:20000 + duration(13000)});
+  const terminal = effects.find(e => ['publication', 'draft', 'not-recorded'].includes(e.type));
+  assert.equal(terminal?.type, 'draft');
+  assert.equal(terminal.reason, 'producer_drop');
+  assert.deepEqual(terminal.missingPcm, []);
+  assert.equal(terminal.pcm[0], full[0], 'late ticks-realm clock must still recover leading 200 ms');
+  assert.deepEqual(terminal.pcm.slice(0, gap + 1536), full.slice(0, firstBlockEnd));
+});
+
+test('cancelling a cold native hold with a recovered leading sourceGap erases the recovered opening', () => {
+  const ledger = new TurnLedger(), effects = [];
+  const send = event => effects.push(...ledger.accept({source:1, id:'A', ...event}));
+  send({type:'attach', epoch:'e', timeKind:'render', nativeFrames:true, frameEpoch:'f', sourceEpoch:'s',
+    rate, tailUs:100000, atUs:20000, microphoneGrantedUs:10000, microphoneDeliveredUs:10000, relayTimeOriginUs:0});
+  const full = Int16Array.from({length:16000}, (_, i) => -i - 1);
+  const gap = 3200;
+  const recovered = full.slice(0, gap);
+  for (let p = 0; p < 20; p++) {
+    const first = p * 160, end = first + 160, ts = 10000 + duration(first);
+    send({type:'native-raw-span', first, end, timestampUs:ts, clockEndUs:ts + duration(160),
+      rate, labelGapUs:0, losses:[], timestampRealm:'page', observedUs:10000 + duration(end),
+      readAtUs:10000 + duration(end), ordinal:p + 1, clockEpoch:0});
+  }
+  const firstBlockEnd = gap + 1536;
+  send({type:'native-raw-span', first:gap, end:firstBlockEnd,
+    timestampUs:10000 + duration(gap), clockEndUs:10000 + duration(firstBlockEnd),
+    rate, labelGapUs:0, losses:[], timestampRealm:'page', observedUs:10000 + duration(firstBlockEnd),
+    readAtUs:10000 + duration(firstBlockEnd), ordinal:21, clockEpoch:0});
+  send({type:'read', rate, frameEpoch:'f', sourceEpoch:'s', pcm:full.slice(gap, firstBlockEnd),
+    frameBlocks:Array.from({length:12}, (_, i) => ({
+      firstFrame:1024 + i * 128, rawFirstFrame:1024 + i * 128, length:128, present:true,
+      relayFirst:gap + i * 128, ...(i === 0 ? {sourceGap:gap} : {}),
+    })),
+    recoveredPcm:[{at:0, first:0, pcm:recovered}],
+  });
+  const liveUs = 10000 + duration(firstBlockEnd) + 5000;
+  send({type:'arm', mode:'manual', owner:'o', session:'session', pressUs:liveUs, deliveredUs:liveUs,
+    frameMapping:mapping('arm', 1024 + 1536),
+    coldStart:{source:1, frameEpoch:'f', sourceEpoch:'s', pressUs:5000}});
+  send({type:'promote', mode:'hold'}); send({type:'policy', granted:true});
+  // Trigger range calculation so coldRawFirst is resolved, then cancel
+  ledger.provisionalPcm('A');
+  send({type:'cancel', atUs:liveUs + 10000, frameMapping:mapping('cancel', 1024 + 1536)});
+  assert.ok(recovered.every(sample => sample === 0), 'cancelled cold hold must zero its recovered leading gap');
+});
+
+test('a cold native hold partially recovers a leading sourceGap that exceeded the idle ring and reports the unrecovered prefix at index 0', () => {
+  const ledger = new TurnLedger(), effects = [];
+  const send = event => effects.push(...ledger.accept({source:1, id:'A', ...event}));
+  send({type:'attach', epoch:'e', timeKind:'render', nativeFrames:true, frameEpoch:'f', sourceEpoch:'s',
+    rate, tailUs:100000, atUs:20000, microphoneGrantedUs:10000, microphoneDeliveredUs:10000, relayTimeOriginUs:0});
+  const full = Int16Array.from({length:20000}, (_, i) => -i - 1);
+  const gap = 9600; // 600 ms total gap, idle ring trimmed first 1152 samples -> tail starts at 1152
+  const trimmedPrefix = 1152;
+  for (let p = 0; p < 60; p++) {
+    const first = p * 160, end = first + 160, ts = 10000 + duration(first);
+    send({type:'native-raw-span', first, end, timestampUs:ts, clockEndUs:ts + duration(160),
+      rate, labelGapUs:0, losses:[], timestampRealm:'page', observedUs:10000 + duration(end),
+      readAtUs:10000 + duration(end), ordinal:p + 1, clockEpoch:0});
+  }
+  const firstBlockEnd = gap + 1536;
+  send({type:'native-raw-span', first:gap, end:firstBlockEnd,
+    timestampUs:10000 + duration(gap), clockEndUs:10000 + duration(firstBlockEnd),
+    rate, labelGapUs:0, losses:[], timestampRealm:'page', observedUs:10000 + duration(firstBlockEnd),
+    readAtUs:10000 + duration(firstBlockEnd), ordinal:61, clockEpoch:0});
+  send({type:'read', rate, frameEpoch:'f', sourceEpoch:'s', pcm:full.slice(gap, firstBlockEnd),
+    frameBlocks:Array.from({length:12}, (_, i) => ({
+      firstFrame:1024 + i * 128, rawFirstFrame:1024 + i * 128, length:128, present:true,
+      relayFirst:gap + i * 128, ...(i === 0 ? {sourceGap:gap} : {}),
+    })),
+    recoveredPcm:[{at:0, first:trimmedPrefix, pcm:full.slice(trimmedPrefix, gap)}],
+  });
+  const liveUs = 10000 + duration(firstBlockEnd) + 5000;
+  send({type:'arm', mode:'manual', owner:'o', session:'session', pressUs:liveUs, deliveredUs:liveUs,
+    frameMapping:mapping('arm', 1024 + 1536),
+    coldStart:{source:1, frameEpoch:'f', sourceEpoch:'s', pressUs:5000}});
+  send({type:'promote', mode:'hold'}); send({type:'policy', granted:true});
+  const restEnd = firstBlockEnd + 4096;
+  send({type:'native-raw-span', first:firstBlockEnd, end:restEnd,
+    timestampUs:10000 + duration(firstBlockEnd), clockEndUs:10000 + duration(restEnd),
+    rate, labelGapUs:0, losses:[], timestampRealm:'page', observedUs:10000 + duration(restEnd),
+    readAtUs:10000 + duration(restEnd), ordinal:62, clockEpoch:0});
+  send({type:'read', rate, frameEpoch:'f', sourceEpoch:'s', pcm:full.slice(firstBlockEnd, restEnd),
+    frameBlocks:Array.from({length:32}, (_, i) => ({
+      firstFrame:1024 + 1536 + i * 128, rawFirstFrame:1024 + 1536 + i * 128, length:128, present:true,
+      relayFirst:firstBlockEnd + i * 128,
+    }))});
+  send({type:'release', atUs:10000 + duration(13000), frameMapping:mapping('release', 1024 + 3400)});
+  send({type:'input-barrier', atUs:10000 + duration(16000)});
+  const terminal = effects.find(e => ['publication', 'draft', 'not-recorded'].includes(e.type));
+  assert.equal(terminal?.type, 'draft');
+  assert.equal(terminal.reason, 'producer_drop');
+  assert.equal(terminal.pcm[0], full[trimmedPrefix]);
+  assert.deepEqual(terminal.pcm.slice(0, gap - trimmedPrefix + 1536), full.slice(trimmedPrefix, firstBlockEnd));
+  assert.deepEqual(terminal.missingPcm, [{first:0, end:0, undeliveredSamples:trimmedPrefix}]);
+});
+
 class Port extends EventTarget {
   messages = [];
   postMessage(data) { data.port?.unref(); this.messages.push(data); }

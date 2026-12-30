@@ -63,6 +63,7 @@ export class VoiceStreamTransport {
   #retry = 0;
   #connectionTimer = null;
   #helloBy = 0;
+  #sendFailed = false;
 
   constructor({url, createSocket = address => new WebSocket(address), now = () => performance.now(),
     timers = {start: (fn, ms) => setTimeout(fn, ms), clear: id => clearTimeout(id)},
@@ -88,6 +89,7 @@ export class VoiceStreamTransport {
     this.#offered = true;
     this.#connected = false;
     this.#retry = 0;
+    this.#sendFailed = false;
     this.#connect();
   }
 
@@ -272,6 +274,7 @@ export class VoiceStreamTransport {
 
   stop() {
     this.#offered = false;
+    this.#sendFailed = false;
     for (const turn of this.#turns.values()) this.#abandon(turn, {type: "fallback"});
     this.#closeSocket();
     this.#dropTurns();
@@ -322,7 +325,7 @@ export class VoiceStreamTransport {
       this.#ready = true;
       this.#pauseCheck = message.capabilities.includes(PAUSE_CHECK_CAPABILITY);
       this.#connected = true;
-      if (!this.#turns.size) this.#retry = 0;
+      if (!this.#turns.size && !this.#sendFailed) this.#retry = 0;
       for (const turn of this.#turns.values()) {
         if (!turn.noResume) this.#openTurn(turn, true);
       }
@@ -383,7 +386,10 @@ export class VoiceStreamTransport {
     }
     if (!turn.admitted && refused) return;
     const admittedNow = !turn.admitted;
-    if (admittedNow && !refused) this.#retry = 0;
+    if (admittedNow && !refused) {
+      this.#retry = 0;
+      this.#sendFailed = false;
+    }
     turn.admitted = true;
     turn.sentFrontier = Math.max(turn.sentFrontier, acked);
     if (acked > (turn.acked ?? 0)) turn.repairs = 0;
@@ -524,6 +530,7 @@ export class VoiceStreamTransport {
       socket.send(data);
       return true;
     } catch {
+      this.#sendFailed = true;
       this.#loseSocket(socket);
       return false;
     }

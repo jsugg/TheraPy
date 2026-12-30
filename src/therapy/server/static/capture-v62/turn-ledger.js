@@ -234,7 +234,9 @@ function recoveredParts(row, first, end, atUs) {
   const {source} = row;
   const {floor, recoveredCap} = nativeExclusion(row);
   const cutUs = row.interruptedUs ?? atUs;
-  const low = Math.max(nativeReadEnd(source, row.rawPressOrdinal), floor);
+  const pressFloor = Number.isSafeInteger(row.coldRawFirst)
+    ? row.coldRawFirst : nativeReadEnd(source, row.rawPressOrdinal);
+  const low = Math.max(pressFloor, floor);
   const high = nativeReadEnd(source, row.rawReleaseOrdinal ?? nativeReadOrdinal(source, Number.isFinite(cutUs) ? cutUs : Infinity));
   const bounds = source.raw && Number.isFinite(row.releaseUs) ? rawClockBounds(source.raw) : null;
   // A busy worker reads what was said before the release only after it.
@@ -385,7 +387,8 @@ function renderRawCut(source, sample) {
 // A stalled relay may have neither read nor rendered the packets captured before a second press.
 // Only whole packets whose latest possible end precedes that press can advance its floor.
 function nativePressFloor(row) {
-  const {source, pressUs, pressSample} = row;
+  const {source, pressSample} = row;
+  const pressUs = Number.isFinite(row.coldCutoffUs) ? row.coldCutoffUs : row.pressUs;
   if (!source.raw || pressSample !== null || !Number.isFinite(pressUs)) return 0;
   const bounds = rawClockBounds(source.raw);
   if (!bounds) return 0;
@@ -543,20 +546,35 @@ function nativeColdOpening(row) {
     floor = Math.max(floor, frameCut(source, high));
   }
   floor = Math.max(floor, frameCut(source, row.cancelFloorFrame ?? 0));
+  let coldRawFirst = null;
+  for (const span of source.raw.spans) {
+    const spanBounds = span.clockEpoch === source.raw.clockEpoch ? bounds : source.raw.clockBounds;
+    if (!spanBounds || !Number.isFinite(span.clockEndUs)) continue;
+    // The earliest possible raw time must be after this contact's grant.
+    const rawFirst = Math.max(span.first, span.end - Math.floor(
+      (span.clockEndUs + spanBounds.lowerUs - cutoffUs) * source.rate / SECOND_US));
+    if (rawFirst < span.end) {
+      coldRawFirst = rawFirst;
+      break;
+    }
+  }
   for (const block of source.blocks) {
     if (!block.present || !Number.isSafeInteger(block.relayFirst)) continue;
     for (const span of source.raw.spans) {
-      if (!Number.isFinite(span.clockEndUs)) continue;
+      const spanBounds = span.clockEpoch === source.raw.clockEpoch ? bounds : source.raw.clockBounds;
+      if (!spanBounds || !Number.isFinite(span.clockEndUs)) continue;
       // The earliest possible raw time must be after this contact's grant.
       const rawFirst = Math.max(span.first, span.end - Math.floor(
-        (span.clockEndUs + bounds.lowerUs - cutoffUs) * source.rate / SECOND_US));
+        (span.clockEndUs + spanBounds.lowerUs - cutoffUs) * source.rate / SECOND_US));
       const first = Math.max(floor, block.first, block.first + rawFirst - block.relayFirst);
       const raw = block.relayFirst + first - block.first;
       if (first >= block.first + block.length || raw >= span.end) continue;
       const frame = block.firstFrame + first - block.first;
+      const gapFloor = first === block.first ? Math.max(0, block.relayFirst - (block.sourceGap ?? 0)) : raw;
       return {epoch:source.frameEpoch, sourceEpoch:source.sourceEpoch, markId:`cold:${row.id}`,
         rate:source.rate, frameLow:frame, frameHigh:frame, lowerKnown:true,
-        mappingPending:false, mappingValid:true, openingObserved:true};
+        mappingPending:false, mappingValid:true, openingObserved:true,
+        coldCutoffUs:cutoffUs, coldRawFirst:Math.max(gapFloor, coldRawFirst ?? raw)};
     }
   }
   return null;
@@ -580,8 +598,9 @@ function rawLossIn(row, first, end) {
   return source.raw.pendingLossFirst != null && source.raw.pendingLossFirst < high || source.raw.losses.some(loss => {
     if (loss.first < loss.end) return loss.first < high && low < loss.end;
     if (low < loss.first && loss.first < high) return true;
+    const pressUs = Number.isFinite(row.coldCutoffUs) ? row.coldCutoffUs : row.pressUs;
     return release !== null && bounds && Number.isFinite(loss.fromUs)
-      && loss.fromUs + bounds.lowerUs < release && row.pressUs < loss.untilUs + bounds.upperUs
+      && loss.fromUs + bounds.lowerUs < release && pressUs < loss.untilUs + bounds.upperUs
       && high >= loss.first && low <= loss.first;
   }) || release !== null && source.raw.spans.some(span => {
     const spanBounds = span.clockEpoch === source.raw.clockEpoch ? bounds : source.raw.clockBounds;
@@ -612,7 +631,8 @@ function leadingLossIn(row, loss, first) {
   const relayFirst = source.blocks.find(block => block.first === first)?.relayFirst;
   const span = raw?.spans.find(span => span.first <= relayFirst && relayFirst < span.end);
   const bounds = span && (span.clockEpoch === raw.clockEpoch ? rawClockBounds(raw) : raw.clockBounds);
-  return !bounds || row.pressUs < span.timestampUs + bounds.upperUs + (relayFirst - span.first) * SECOND_US / source.rate;
+  const openingUs = Number.isFinite(row.coldCutoffUs) ? row.coldCutoffUs : row.pressUs;
+  return !bounds || openingUs < span.timestampUs + bounds.upperUs + (relayFirst - span.first) * SECOND_US / source.rate;
 }
 
 function missingPcmRanges(row, first, end, recovered = []) {
@@ -622,18 +642,21 @@ function missingPcmRanges(row, first, end, recovered = []) {
   const offset = (at, inclusive = true) => at-first + recovered
     .filter(part => inclusive ? part.at <= at : part.at < at).reduce((sum, part) => sum+part.pcm.length, 0);
   for (const loss of source.renderLoss) {
-    const restored = loss.recovered ? recovered.filter(part => part.at === loss.at)
-      .reduce((sum, part) => sum+part.pcm.length, 0) : 0;
+    const partsAtLoss = loss.recovered ? recovered.filter(part => part.at === loss.at) : [];
+    const restored = partsAtLoss.reduce((sum, part) => sum+part.pcm.length, 0);
     let eligible = loss.undeliveredSamples ?? 0;
-    if (eligible && (floor || recoveredCap < Infinity)) {
-      const block = source.blocks.find(block => block.first === loss.at && block.sourceGap === eligible);
-      if (block?.relayFirst !== undefined) eligible = Math.max(0,
-        Math.min(recoveredCap, block.relayFirst) - Math.max(floor, block.relayFirst - eligible));
+    const lossFloor = loss.leading && first === loss.at && Number.isSafeInteger(row.coldRawFirst)
+      ? Math.max(floor, row.coldRawFirst) : floor;
+    const block = eligible ? source.blocks.find(block => block.first === loss.at && block.sourceGap === eligible) : null;
+    const gapLow = block?.relayFirst !== undefined ? Math.max(lossFloor, block.relayFirst - eligible) : null;
+    if (block?.relayFirst !== undefined && (lossFloor || recoveredCap < Infinity)) {
+      eligible = Math.max(0, Math.min(recoveredCap, block.relayFirst) - gapLow);
     }
     const undelivered = eligible-restored;
     if (loss.undeliveredSamples && undelivered <= 0) continue;
     if (undelivered > 0 && (first < loss.at || leadingLossIn(row, loss, first)) && loss.at < end) {
-      const at = offset(loss.at);
+      const beforePart = restored > 0 && gapLow !== null && partsAtLoss[0].first > gapLow;
+      const at = offset(loss.at, !beforePart);
       missing.push({first:at, end:at, undeliveredSamples:undelivered});
       continue;
     }
@@ -1469,8 +1492,9 @@ export class TurnLedger {
       }
       // Source samples the relay delivered that never reached the render input.
       if (block.sourceGap) {
-        const part = recoveredPcm.find(part => part.at === offset && part.first === block.relayFirst-block.sourceGap
-          && part.pcm instanceof Int16Array && part.pcm.length === block.sourceGap);
+        const gapFirst = block.relayFirst - block.sourceGap;
+        const part = recoveredPcm.find(part => part.at === offset && part.pcm instanceof Int16Array
+          && part.pcm.length > 0 && part.first >= gapFirst && part.first + part.pcm.length === block.relayFirst);
         if (part) recovered.push({at:first, first:part.first, pcm:part.pcm});
         source.renderLoss.push({at:first, first, end:first, frameLow:block.firstFrame, frameHigh:block.firstFrame,
           undeliveredSamples:block.sourceGap, leading:!previous, ...(part ? {recovered:true} : {})});
@@ -1734,7 +1758,10 @@ export class TurnLedger {
   #renderRange(row) {
     const opening = nativeColdOpening(row);
     if (opening) {
-      row.pressFrames = opening;
+      const {coldCutoffUs, coldRawFirst, ...pressFrames} = opening;
+      row.pressFrames = pressFrames;
+      row.coldCutoffUs = coldCutoffUs;
+      row.coldRawFirst = coldRawFirst;
       row.coldStart = null;
     }
     if (!nativeOpeningKnown(row)) return null;
@@ -1871,7 +1898,14 @@ export class TurnLedger {
   #renderProofFailure(row, {first, end, endMapping, endFrame}, stampState, provisional = false) {
     const {source} = row;
     if (source.raw && row.faultReason && row.faultReason !== "source_ended") return row.faultReason;
-    if (!provisional && recoveredParts(row, first, end, row.releaseUs).length) return "producer_drop";
+    // A cold-start relay startup drop whose recovered opening is all digital silence leaves the
+    // spoken range intact; keeping it on the publication path avoids turning healthy cold holds
+    // into drafts when WebAudio's initial sink buffer discards leading silence.
+    const coldSilentOpening = Number.isSafeInteger(row.coldRawFirst) && first === 0;
+    const recovered = provisional ? [] : recoveredParts(row, first, end, row.releaseUs);
+    if (recovered.some(part => !(coldSilentOpening && part.at === 0 && part.pcm.every(sample => sample === 0)))) {
+      return "producer_drop";
+    }
     if (this.#openingMissing(row) || !(first >= source.frontier
       && first >= (source.frames[0]?.first ?? source.count) && end > first && end <= source.count)) {
       return "unproved_capture";
@@ -1891,7 +1925,8 @@ export class TurnLedger {
         return "producer_drop";
       }
     }
-    return renderLossIn(row, first, end) || rawLossIn(row, first, end) ? "producer_drop" : null;
+    const losses = coldSilentOpening ? soundingLosses(source) : source.renderLoss;
+    return renderLossIn(row, first, end, losses) || rawLossIn(row, first, end) ? "producer_drop" : null;
   }
 
   #stampRange(row, diagnostics = false) {
@@ -2427,8 +2462,10 @@ export class TurnLedger {
     const {source} = row;
     if (source?.render) {
       const start = row.pressSample ?? renderPressCut(source, row.pressFrames) ?? (source.frames[0]?.first ?? 0);
+      const pressRawFirst = Number.isSafeInteger(row.coldRawFirst)
+        ? row.coldRawFirst : nativeReadEnd(source, row.rawPressOrdinal);
       const rawReadFirst = source.raw ? row.pressSample === null
-        ? nativeReadEnd(source, row.rawPressOrdinal) : nativeRawBoundary(row, start) ?? 0 : 0;
+        ? pressRawFirst : nativeRawBoundary(row, start) ?? 0 : 0;
       const endUs = atUs ?? source.raw?.tail?.readNow?.() ?? row.deliveredUs;
       const rawEndUs = Math.min(row.releaseUs ?? Infinity, row.interruptedUs ?? Infinity, endUs ?? Infinity);
       source.erasures.push({key:++this.#erasureSequence, pressUs:row.pressUs, first:start, next:start,
@@ -2804,7 +2841,11 @@ export class TurnLedger {
         source.missingBlocks = source.missingBlocks.filter(block => block.firstFrame + block.length >= physicalFirst);
         source.padding = source.padding.filter(block => block.firstFrame + block.length >= physicalFirst);
         if (source.raw) {
-          const relayFirst = source.blocks.find(block => block.relayFirst !== undefined)?.relayFirst ?? 0;
+          const firstBlock = source.blocks.find(block => block.relayFirst !== undefined);
+          const blockRawFirst = firstBlock ? Math.max(0, firstBlock.relayFirst - (firstBlock.sourceGap ?? 0)) : 0;
+          const recoveredRawFirst = source.frames[0]?.recovered?.[0]?.first;
+          const relayFirst = Number.isSafeInteger(recoveredRawFirst)
+            ? Math.min(blockRawFirst, recoveredRawFirst) : blockRawFirst;
           source.raw.spans = source.raw.spans.filter(span => span.end >= relayFirst);
           source.raw.losses = source.raw.losses.filter(loss => loss.end >= relayFirst);
         }
