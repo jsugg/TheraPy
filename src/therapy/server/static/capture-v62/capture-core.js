@@ -107,7 +107,11 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
   const IDLE_THRESHOLD_MIN = 0.055;
   const BARGE_IN_THRESHOLD_MIN = 0.11;
   const VOICED_MAX_ZCR = 0.38;
-  const ACTIVE_MAX_ZCR = 0.42;
+  // Scale active-turn ZCR by sample rate (~10 kHz, matching 0.42 at 48 kHz) and cap below
+  // Nyquist so 16 kHz trailing fricatives (/s/ at 4.5-6 kHz) are not dropped as silence
+  // while high-frequency hiss (~1.0 ZCR) still ends an open turn.
+  const ACTIVE_MAX_ZCR_HZ = 10_000;
+  const ACTIVE_MAX_ZCR_CAP = 0.78;
   const IDLE_ONSET_WINDOWS = 3;
   const BARGE_IN_ONSET_WINDOWS = 7;
   const MAX_DIP_WINDOWS = 1;
@@ -614,7 +618,8 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       }
       if (neural?.deciding) return;
       if (lastVoiceUs !== null) {
-        openTurn(speechLevel >= idleThreshold * 0.75 && zcr <= ACTIVE_MAX_ZCR, nativeUs, sampleAt(back), rate);
+        const activeMaxZcr = Math.min(ACTIVE_MAX_ZCR_CAP, (ACTIVE_MAX_ZCR_HZ * 2) / rate);
+        openTurn(speechLevel >= idleThreshold * 0.75 && zcr <= activeMaxZcr, nativeUs, sampleAt(back), rate);
         return;
       }
       advanceCandidate(voiced, nativeUs, sampleAt(back), replyPlaying ? BARGE_IN_ONSET_WINDOWS : IDLE_ONSET_WINDOWS, true);
