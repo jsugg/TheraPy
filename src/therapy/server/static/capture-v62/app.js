@@ -5572,6 +5572,7 @@ function mountRebuildDock() {
   const held = coldDockContact(pendingLedgerPress, pendingLedgerPress?.contact);
   rebuildDock = CaptureV62.mountVoiceDock({
     handsFree: !pushToTalk, input: holdDockInput, held, onQuickTap: showHoldToTalkHint,
+    allowClickToRecord: false,
   });
   window.VoiceDock = bindVoiceDock(rebuildDock);
 }

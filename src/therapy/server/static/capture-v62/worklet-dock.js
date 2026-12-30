@@ -7,6 +7,7 @@
   const ENDPOINT_TIMINGS = Object.freeze({ quick: 700, normal: 1200, patient: 2500, extra_patient: 4000 });
   const state = {
     pointerId: null,
+    pointerType: "",
     startY: 0,
     phase: "idle",
     pressAt: null,
@@ -21,6 +22,10 @@
     onQuickTap: null,
   };
   const elements = {};
+  const isComputer = () => window.matchMedia?.("(pointer: fine)")?.matches === true;
+  const allowsSlideCancel = pointerType => pointerType !== "mouse" && pointerType !== "pen";
+  const canClickToRecord = (kind, pointerType) => !state.handsFree && isComputer()
+    && kind === "pointer" && (pointerType === "mouse" || pointerType === "pen");
 
   window.VoiceDock = Object.freeze({
     init,
@@ -73,10 +78,19 @@
   }
 
   function pointerDown(event) {
-    if (!event.isPrimary || event.button !== 0 || state.pointerId !== null || state.handsFreeTurn) return;
+    if (!event.isPrimary || event.button !== 0 || state.handsFreeTurn) return;
+    if (state.phase === "latched") {
+      prevent(event);
+      state.pointerId = event.pointerId;
+      state.phase = "stopping-latched";
+      try { elements.halo.setPointerCapture(event.pointerId); } catch { /* no-op */ }
+      return;
+    }
+    if (state.pointerId !== null || state.phase !== "idle") return;
     prevent(event);
     state.contact += 1;
     state.pointerId = event.pointerId;
+    state.pointerType = event.pointerType ?? "";
     state.startY = event.clientY;
     state.phase = "pending";
     state.pressAt = performance.timeOrigin + performance.now();
@@ -91,6 +105,7 @@
 
   function pointerMove(event) {
     if (event.pointerId !== state.pointerId) return;
+    if (!allowsSlideCancel(state.pointerType)) return;
     if (state.startY - event.clientY <= CANCEL_DISTANCE_PX) return;
     if (state.phase === "held") emitStop(true);
     else dispatch("therapy:voice-disarm", {}); // armed, but never became a turn
@@ -106,16 +121,24 @@
     if (event.pointerId !== state.pointerId) return;
     prevent(event);
     const phase = state.phase;
+    const pointerType = state.pointerType;
     clearGestureTimers();
 
     if (phase === "cancelled") {
       dispatch("therapy:voice-disarm", {});
       return resetGesture();
     }
-    if (phase === "held") {
+    if (phase === "held" || phase === "stopping-latched") {
       emitStop(false);
       resetGesture();
       renderListening();
+      return;
+    }
+    if (phase === "pending" && canClickToRecord("pointer", pointerType)) {
+      state.pointerId = null;
+      state.pointerType = "";
+      state.phase = "latched";
+      emitStart("hold");
       return;
     }
 
@@ -133,7 +156,14 @@
 
   function cancelGesture(event) {
     if (event?.pointerId !== undefined && event.pointerId !== state.pointerId) return;
-    if (state.phase === "held") emitStop(true);
+    if (state.phase === "stopping-latched") {
+      clearGestureTimers();
+      emitStop(false);
+      resetGesture();
+      renderListening();
+      return;
+    }
+    if (state.phase === "held" || state.phase === "latched") emitStop(true);
     else if (["pending", "pending-key"].includes(state.phase)) {
       dispatch("therapy:voice-disarm", {});
     }
@@ -147,7 +177,7 @@
     // renders through exists: nothing wired is also nothing being held.
     if (!elements.halo) return;
     if (
-      ["held", "held-key"].includes(state.phase)
+      ["held", "held-key", "latched", "stopping-latched", "stopping-latched-key"].includes(state.phase)
       || state.handsFreeTurn
     ) emitStop(false, true);
     clearGestureTimers();
@@ -158,11 +188,25 @@
   }
 
   function lostCapture(event) {
-    if (event.pointerId === state.pointerId && state.phase !== "idle") cancelGesture(event);
+    if (event.pointerId !== state.pointerId || state.phase === "idle") return;
+    if (state.phase === "held" || state.phase === "stopping-latched") {
+      clearGestureTimers();
+      emitStop(false);
+      resetGesture();
+      renderListening();
+      return;
+    }
+    cancelGesture(event);
   }
 
   function keyDown(event) {
-    if (![' ', "Enter"].includes(event.key) || event.repeat || state.phase !== "idle" || state.handsFreeTurn) return;
+    if (![' ', "Enter"].includes(event.key) || event.repeat || state.handsFreeTurn) return;
+    if (state.phase === "latched") {
+      prevent(event);
+      state.phase = "stopping-latched-key";
+      return;
+    }
+    if (state.phase !== "idle") return;
     prevent(event);
     state.contact += 1;
     state.phase = "pending-key";
@@ -180,19 +224,29 @@
   function keyFocusLost() {
     if (state.phase === "held-key") {
       endGestureForLifecycle();
+    } else if (state.phase === "stopping-latched-key") {
+      clearGestureTimers();
+      emitStop(false);
+      resetGesture();
+      renderListening();
     } else if (state.phase === "pending-key") cancelGesture();
   }
 
   function keyUp(event) {
     if (![' ', "Enter"].includes(event.key)) return;
     prevent(event);
-    if (!["pending-key", "held-key"].includes(state.phase)) return;
-    const held = state.phase === "held-key";
+    if (!["pending-key", "held-key", "stopping-latched-key"].includes(state.phase)) return;
+    const phase = state.phase;
     clearGestureTimers();
-    if (held) {
+    if (phase === "held-key" || phase === "stopping-latched-key") {
       emitStop(false);
       resetGesture();
       renderListening();
+      return;
+    }
+    if (phase === "pending-key" && canClickToRecord("key", "")) {
+      state.phase = "latched";
+      emitStart("hold");
       return;
     }
     dispatch("therapy:voice-disarm", {});
@@ -219,6 +273,11 @@
    * the dock is the only thing that should be touching its own classes. */
   function startTyping({ focus = true } = {}) {
     if (!elements.dock || !elements.input) return;
+    if (["held", "held-key", "latched", "stopping-latched", "stopping-latched-key"].includes(state.phase)) {
+      endGestureForLifecycle();
+    } else if (["pending", "pending-key"].includes(state.phase)) {
+      cancelGesture();
+    }
     elements.dock.classList.add("typing");
     syncTypingToggle();
     if (focus) elements.input.focus();
@@ -281,7 +340,7 @@
       // Leaving either mode abandons whatever turn it had open — a held gesture
       // or a hands-free turn the voice detector had started.
       if (state.handsFreeTurn
-          || ["held", "held-key"].includes(state.phase)) emitStop(true);
+          || ["held", "held-key", "latched", "stopping-latched", "stopping-latched-key"].includes(state.phase)) emitStop(true);
       else if (["pending", "pending-key"].includes(state.phase)) {
         dispatch("therapy:voice-disarm", {});
       }
@@ -376,13 +435,14 @@
 
   function renderListening() {
     const listening = state.handsFree
-      || state.phase === "held" || state.phase === "held-key";
+      || ["held", "held-key", "latched", "stopping-latched", "stopping-latched-key"].includes(state.phase);
     elements.halo.setAttribute("aria-pressed", String(listening));
     elements.halo.classList.toggle("armed", listening);
   }
 
   function resetGesture() {
     state.pointerId = null;
+    state.pointerType = "";
     state.phase = "idle";
     state.pressAt = null;
     state.startY = 0;

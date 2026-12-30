@@ -387,7 +387,7 @@ def test_inspecting_unknown_tokens_waits(catalog: Catalog) -> None:
 @pytest.mark.parametrize(
     ("password", "detail"),
     [
-        ("x" * 9, "password_too_short"),
+        ("x" * 7, "password_too_short"),
         ("x" * 129, "password_too_long"),
         ("", "password_too_short"),
     ],
@@ -406,6 +406,23 @@ def test_a_new_password_outside_its_bounds_is_refused(
     if password:
         assert password not in refused.text
     assert _inspect(token).json() == {"state": "valid"}
+
+
+def test_the_shortest_new_password_is_accepted(
+    catalog: Catalog, outbox: list[EmailMessage]
+) -> None:
+    _register(catalog)
+    _request("friend@example.test")
+    token = _token(outbox[0])
+    shortest = "é" * 8
+
+    confirmed = _confirm(token, shortest)
+
+    assert confirmed.status_code == 200
+    assert _browser().post(
+        "/api/auth/sign-in",
+        json={"email": "friend@example.test", "password": shortest},
+    ).status_code == 200
 
 
 def test_a_confirmation_missing_its_fields_does_not_echo_them(catalog: Catalog) -> None:
