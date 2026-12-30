@@ -325,7 +325,7 @@ quote is a short conversational follow-up. Reply only YES or NO."""
 
 RESOLUTION_PROMPT = """Compare each new candidate claim against its shortlisted existing claims.
 Shortlisted experiential claims may carry a different compatible label (preference,
-thread, pattern, goal, or value) for the same underlying theme — match by meaning,
+thread, pattern, goal, value, or thought_record) for the same underlying theme — match by meaning,
 not label. For each candidate index, return:
 - "matches": list of shortlisted ids that state the SAME underlying theme, fact, or pattern
   (same subject, polarity, modality, and core meaning; if unsure, omit it).
@@ -368,6 +368,59 @@ class DistillResult:
         return self.proposed_nodes
 
 
+_FENCE_RE = re.compile(
+    r"^```(?:[A-Za-z0-9_-]+)?[ \t]*(?:\r?\n)?(.*?)(?:\r?\n)?```$",
+    re.DOTALL,
+)
+_CANDIDATE_WRAPPER_KEYS: frozenset[str] = frozenset(
+    {"candidates", "claims", "observations", "items"}
+)
+_RESOLUTION_WRAPPER_KEYS: frozenset[str] = frozenset(
+    {"results", "decisions", "resolutions", "items"}
+)
+
+
+def _strip_json_fence(raw: str, *, unterminated_error: str) -> str:
+    """Strip one surrounding Markdown code fence (1-line, 2-line, or multi-line) and UTF-8 BOM."""
+    text = raw.lstrip("\ufeff").strip()
+    if not text.startswith("```"):
+        return text
+    match = _FENCE_RE.match(text)
+    if match is None:
+        raise _MalformedJSON(unterminated_error)
+    inner = match.group(1).strip()
+    if "```" in inner:
+        raise _MalformedJSON(unterminated_error)
+    return inner
+
+
+def _unwrap_json_array(
+    text: str,
+    *,
+    wrapper_keys: frozenset[str],
+    require_bare_key: str | None = None,
+) -> list[object] | None:
+    """Unwrap a single container object (e.g. ``{"candidates": [...]}``) if strict match."""
+    if not text.startswith("{"):
+        return None
+    try:
+        loaded = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    mapping = cast(dict[object, object], loaded)
+    if len(mapping) == 1:
+        sole_key, sole_value = next(iter(mapping.items()))
+        if isinstance(sole_key, str) and sole_key in wrapper_keys:
+            if not isinstance(sole_value, list):
+                raise _MalformedJSON(f"{sole_key} wrapper must contain a JSON array")
+            return cast(list[object], sole_value)
+    if require_bare_key is not None and require_bare_key not in mapping:
+        raise _MalformedJSON(f"unexpected object without {require_bare_key!r}")
+    return None
+
+
 def _bare_objects(text: str) -> str:
     """Wrap a comma- or whitespace-separated run of JSON objects as one array."""
     decoder = json.JSONDecoder()
@@ -388,25 +441,25 @@ def _bare_objects(text: str) -> str:
 def parse_candidates(raw: str) -> list[dict[str, object]]:
     """Parse strict JSON array, allowing only one surrounding Markdown fence.
 
-    The local model sometimes leaves out the array brackets around its objects;
+    The local model sometimes leaves out the array brackets around its objects
+    or wraps the array in one standard container object (e.g. ``{"candidates": [...]}``);
     a run of bare objects with nothing else around them is read as that array.
     """
-    text = raw.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if len(lines) < 3 or lines[-1].strip() != "```":
-            raise _MalformedJSON("unterminated JSON fence")
-        text = "\n".join(lines[1:-1]).strip()
-    if text.startswith("{"):
-        text = _bare_objects(text)
-    if not text.startswith("[") or not text.endswith("]"):
-        raise _MalformedJSON("extractor must return only one JSON array")
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError as error:
-        raise _MalformedJSON(
-            f"invalid candidate JSON: {error.msg}"
-        ) from error
+    text = _strip_json_fence(raw, unterminated_error="unterminated JSON fence")
+    unwrapped = _unwrap_json_array(text, wrapper_keys=_CANDIDATE_WRAPPER_KEYS)
+    if unwrapped is not None:
+        parsed: object = unwrapped
+    else:
+        if text.startswith("{"):
+            text = _bare_objects(text)
+        if not text.startswith("[") or not text.endswith("]"):
+            raise _MalformedJSON("extractor must return only one JSON array")
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as error:
+            raise _MalformedJSON(
+                f"invalid candidate JSON: {error.msg}"
+            ) from error
     if not isinstance(parsed, list):
         raise CandidateValidationError("candidate root must be an array")
     parsed_items = cast(list[object], parsed)
@@ -1351,18 +1404,19 @@ async def _extract_sources(
 
 
 def _parse_resolution_output(raw: str) -> dict[int, dict[str, list[int]]]:
-    text = raw.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if len(lines) < 3 or lines[-1].strip() != "```":
-            raise _MalformedJSON("unterminated resolution JSON fence")
-        text = "\n".join(lines[1:-1]).strip()
-    if text.startswith("{"):
-        text = _bare_objects(text)
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError as error:
-        raise _MalformedJSON(f"invalid resolution JSON: {error.msg}") from error
+    text = _strip_json_fence(raw, unterminated_error="unterminated resolution JSON fence")
+    unwrapped = _unwrap_json_array(
+        text, wrapper_keys=_RESOLUTION_WRAPPER_KEYS, require_bare_key="index"
+    )
+    if unwrapped is not None:
+        parsed: object = unwrapped
+    else:
+        if text.startswith("{"):
+            text = _bare_objects(text)
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as error:
+            raise _MalformedJSON(f"invalid resolution JSON: {error.msg}") from error
     if not isinstance(parsed, list):
         raise _MalformedJSON("resolution root must be an array")
     out: dict[int, dict[str, list[int]]] = {}
