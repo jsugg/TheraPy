@@ -800,13 +800,15 @@ function croppedWav(name) {
   return raw.slice(first, end);
 }
 
-test('16 kHz energy fallback keeps a 1.8 s pause in one turn across lead=7264..7328 and still splits >2.0 s silence', async () => {
+const failedVad = () => Promise.reject(new Error('wasm blocked'));
+const noAnswer = () => null;
+const unavailable = () => ({decision: 'commit', provenance: 'unavailable'});
+
+function fallbackGapPlayer() {
   const speech1 = croppedWav('one_sentence_16k.wav');
   const speech2 = croppedWav('dia-largo.wav');
-  const failing = () => Promise.reject(new Error('wasm blocked'));
-
-  const playGap = async (lead, gapMs, answer) => {
-    const r = rig(16000, {loadVad: failing, answer});
+  return async (lead, gapMs, answer) => {
+    const r = rig(16000, {loadVad: failedVad, answer});
     assert.equal(await r.ready(), 'failed');
     const gapSamples = Math.round(16000 * gapMs / 1000);
     const tailSamples = Math.round(16000 * 2.5);
@@ -815,13 +817,33 @@ test('16 kHz energy fallback keeps a 1.8 s pause in one turn across lead=7264..7
     clip.set(speech2, lead + speech1.length + gapSamples);
     await r.feed(clip);
     const turns = await r.finish();
-    return {r, turns, firstStart: lead, firstEnd: lead + speech1.length, secondEnd: lead + speech1.length + gapSamples + speech2.length};
+    const firstEnd = lead + speech1.length;
+    const secondStart = firstEnd + gapSamples;
+    return {r, turns, firstStart: lead, firstEnd, secondStart, secondEnd: secondStart + speech2.length};
   };
+}
 
+test('Smart Turn fallback keeps both words through 1800 ms and splits at 2100 ms', async () => {
+  const playGap = fallbackGapPlayer();
+  for (const [lead, gapMs, answer, expected] of [
+    [7286, 1800, noAnswer, 1],
+    [7321, 1800, unavailable, 1],
+    [7286, 2100, noAnswer, 2],
+  ]) {
+    const {r, turns, firstStart, firstEnd, secondStart, secondEnd} = await playGap(lead, gapMs, answer);
+    assert.deepEqual(r.faults(), []);
+    assert.equal(turns.length, expected, `lead=${lead} gap=${gapMs}ms: turn lengths ${turns.map(t => t.pcm.length)}`);
+    assert.equal(r.checks.length, 2);
+    assert.ok(turns[0].first <= firstStart && turns[0].end >= firstEnd);
+    assert.ok(turns.at(-1).first <= secondStart && turns.at(-1).end >= secondEnd);
+    for (const turn of turns) assertLossless(r, turn);
+  }
+});
+
+test('16 kHz energy fallback keeps a 1.8 s pause in one turn across lead=7264..7328 and still splits >2.0 s silence', async () => {
+  const playGap = fallbackGapPlayer();
   // Every single-sample phase across lead=7264..7328 must stay 1 lossless turn on 1.8 s gap
   // when Smart Turn gives no answer, is unavailable, or extends.
-  const noAnswer = () => null;
-  const unavailable = () => ({decision: 'commit', provenance: 'unavailable'});
   const extendThenCommit = (_check, index) => (index === 0 ? {decision: 'extend', provenance: 'model'} : 'commit');
 
   for (let lead = 7264; lead <= 7328; lead++) {
@@ -862,7 +884,7 @@ test('16 kHz energy fallback keeps a 1.8 s pause in one turn across lead=7264..7
   // Raising active ZCR for 16 kHz fricatives must still let Nyquist hiss end an open turn at 16 kHz and 48 kHz,
   // and keep 48 kHz rate-scaled below broadband white noise (~0.50 ZCR).
   for (const rate of [16000, 48000]) {
-    const r = rig(rate, {loadVad: failing, smartTurn: false});
+    const r = rig(rate, {loadVad: failedVad, smartTurn: false});
     assert.equal(await r.ready(), 'failed');
     await r.feed(silence(rate, 500));
     await r.feed(tone(rate, 400));
@@ -874,7 +896,7 @@ test('16 kHz energy fallback keeps a 1.8 s pause in one turn across lead=7264..7
   }
   {
     const rate = 48000;
-    const r = rig(rate, {loadVad: failing, smartTurn: false});
+    const r = rig(rate, {loadVad: failedVad, smartTurn: false});
     assert.equal(await r.ready(), 'failed');
     await r.feed(silence(rate, 500));
     await r.feed(tone(rate, 400));
