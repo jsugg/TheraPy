@@ -148,7 +148,6 @@ def test_apply_registration_fault_does_not_strand_freeze(archive: Archive, monke
     assert not app_mod._destructive_freeze.held  # pyright: ignore[reportPrivateUsage]
 
 
-@unresolved("R57c stale admission after ambiguous completion", 11)
 @pytest.mark.parametrize("fault", ["commit_ack", "executor_completion", "prepared_return", "profiling_exit"])
 def test_postcommit_completion_keeps_stale_workers_out(archive: Archive, monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
     from therapy.observability import telemetry
@@ -215,8 +214,7 @@ def test_postcommit_completion_keeps_stale_workers_out(archive: Archive, monkeyp
         assert injected == [fault]
         async with _client(raise_app_exceptions=False) as client:
             offered = await client.post("/api/offer?new_session=1", json=_OFFER)
-        if offered.status_code == 200 and gateway.selected == [1]:
-            raise KnownRestoreFault("committed archive admitted worker incarnation 1")
+        assert gateway.selected != [1], "committed archive admitted worker incarnation 1"
         async with asyncio.timeout(1):
             while offered.status_code == 503:
                 await asyncio.sleep(0.005)

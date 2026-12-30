@@ -5900,15 +5900,28 @@ async def _run_destructive_operation[T](
         from therapy.observability.model import WorkloadClass
         from therapy.observability.telemetry import run_in_thread
 
+        started = False
+
+        @wraps(work)
+        def apply_restore() -> T:
+            nonlocal started
+            started = True
+            return work()
+
         try:
             try:
-                result = await run_in_thread(WorkloadClass.BACKGROUND, work)
+                result = await run_in_thread(WorkloadClass.BACKGROUND, apply_restore if restore else work)
             except RestoreCommittedError as exc:
                 await _recycle_after_destructive_operation(restore=restore)
                 raise HTTPException(
                     status_code=500,
                     detail="The archive committed and voice recovered after a key reload failure.",
                 ) from exc
+            except Exception:
+                # Once apply starts, a lost acknowledgement can hide a committed archive.
+                if started:
+                    await _recycle_after_destructive_operation(restore=True)
+                raise
             await _recycle_after_destructive_operation(restore=restore)
             return result
         finally:
