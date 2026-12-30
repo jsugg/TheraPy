@@ -147,6 +147,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
   const erasureDeadlines = new Map();
   const lastReadAt = new Map();
   const checkpoints = new Map();
+  const relayPendingCheckpoints = new Map();
   const streams = new Map();
   const transfers = [];
   let transferId = 0;
@@ -258,6 +259,21 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       if (effect.type === "sound" && checkpointsEnabled && armedIds.has(effect.id)) {
         scheduleCheckpoint(effect.id, FIRST_CHECKPOINT_DELAY_MS);
       }
+      if (effect.type === "checkpoint") {
+        if (
+          effect.safe === null &&
+          effect.releaseUs === null &&
+          ledger.nativeRelayCheckpointProofState(effect.id) === "pending"
+        ) {
+          relayPendingCheckpoints.set(effect.id, {
+            source: effect.source,
+            revision: effect.revision,
+            writing: true,
+          });
+        } else {
+          relayPendingCheckpoints.delete(effect.id);
+        }
+      }
       if (effect.type === "publication") {
         clearTimeout(proposalDeadlines.get(effect.id));
         proposalDeadlines.set(effect.id, setTimeout(() => {
@@ -268,6 +284,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       if (effect.type === "release-source") {
         lastReadAt.delete(effect.source);
         replySpans.delete(effect.source);
+        clearRelayPendingForSource(effect.source);
       }
       if (["sealed", "draft", "discarded", "overlap", "not-recorded"].includes(effect.type)) {
         for (const id of effect.ids ?? [effect.id]) {
@@ -276,6 +293,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
           proposalDeadlines.delete(id);
           clearTimeout(checkpoints.get(id));
           checkpoints.delete(id);
+          relayPendingCheckpoints.delete(id);
           streams.delete(id);
           armedIds.delete(id);
           handsFreeIds.delete(id);
@@ -337,6 +355,29 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       advance({type: "checkpoint", id, atUs: nowUs()});
       if (armedIds.has(id)) scheduleCheckpoint(id);
     }, delayMs));
+  }
+
+  function clearRelayPendingForSource(source) {
+    for (const [id, pending] of relayPendingCheckpoints) {
+      if (pending.source === source) relayPendingCheckpoints.delete(id);
+    }
+  }
+
+  function refreshRelayCheckpoints(source) {
+    if (!checkpointsEnabled) return;
+    for (const [id, pending] of [...relayPendingCheckpoints]) {
+      if (pending.source !== source || !armedIds.has(id)) continue;
+      const state = ledger.nativeRelayCheckpointProofState(id);
+      if (state === "proved" || state === "none") {
+        relayPendingCheckpoints.delete(id);
+        continue;
+      }
+      if (state !== "ready" || pending.writing) continue;
+      const refreshed = advance({type: "checkpoint", id, atUs: nowUs()});
+      if (armedIds.has(id) && refreshed.some(effect => effect.type === "checkpoint")) {
+        scheduleCheckpoint(id);
+      }
+    }
   }
 
   function deadline(id, released = false) {
@@ -1015,6 +1056,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
     function attest({through, count, losses = [], final = false, tailDiscarded = 0}) {
       advance({type:"native-raw-counter", source, through, discardedFrames:count, losses, final, tailDiscarded,
         pendingLossFirst:pendingLoss?.first ?? null});
+      refreshRelayCheckpoints(source);
     }
     if (counterPort) counterPort.onmessage = ({data}) => {
       const count = typeof data === "number" ? data : data?.count;
@@ -1097,6 +1139,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       relay.finishClockWait = null;
       if (outcome !== "accepted") {
         relay.clockRejected = true;
+        clearRelayPendingForSource(source);
         advance({type:"native-relay-clock-failed", source});
         if (outcome !== "retired") reportClockFault();
       }
@@ -1641,6 +1684,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         }
       }
       if (event.type === "detach") {
+        clearRelayPendingForSource(event.source);
         const markedReader = nativeFrames.get(event.source);
         if (markedReader) markedReader.detached = true;
         const relay = relays.get(event.source);
@@ -1659,14 +1703,20 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         const relay = relays.get(event.source);
         if (relay?.clockRejected) return;
         if (event.rejected || event.reason && event.reason !== "capture_clock_uncertain") {
+          clearRelayPendingForSource(event.source);
           relay?.finishClockWait?.("rejected");
           return;
         }
+        const wasPending = ledger.nativeRelayClockStatus(event.source) === "pending";
         advance(event);
         relay?.clockReply?.();
+        if (wasPending && ledger.nativeRelayClockStatus(event.source) === "proved") {
+          refreshRelayCheckpoints(event.source);
+        }
         return;
       }
       if (event.type === "fault" && event.reason === "clock_unavailable") {
+        clearRelayPendingForSource(event.source);
         relays.get(event.source)?.finishClockWait?.("rejected");
       }
       const cancelledHandsFreeSource = event.type === "cancel" && handsFreeIds.has(event.id)
@@ -1675,12 +1725,32 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       else if (["promote", "release", "cancel", "draft"].includes(event.type)) handsFreeIds.delete(event.id);
       if (event.type === "promote" && event.mode === "tap") tapIds.add(event.id);
       else if (["promote", "release", "cancel", "draft"].includes(event.type)) tapIds.delete(event.id);
-      if (event.type === "interrupt") streams.clear();
-      else if (["release", "cancel", "draft"].includes(event.type)) streams.delete(event.id);
+      if (event.type === "interrupt") {
+        streams.clear();
+        relayPendingCheckpoints.clear();
+      } else if (["release", "cancel", "draft"].includes(event.type)) {
+        streams.delete(event.id);
+        relayPendingCheckpoints.delete(event.id);
+      }
       if (cancelledHandsFreeSource !== null && !hasTap(cancelledHandsFreeSource)) {
         meters.get(cancelledHandsFreeSource)?.reset();
       }
       advance(event);
+      if (event.type === "checkpoint-ack") {
+        const pending = relayPendingCheckpoints.get(event.id);
+        if (pending && pending.revision === event.checkpointRevision) {
+          pending.writing = false;
+          const state = ledger.nativeRelayCheckpointProofState(event.id);
+          if (state === "proved" || state === "none") {
+            relayPendingCheckpoints.delete(event.id);
+          } else if (state === "ready" && checkpointsEnabled && armedIds.has(event.id)) {
+            const refreshed = advance({type: "checkpoint", id: event.id, atUs: nowUs()});
+            if (armedIds.has(event.id) && refreshed.some(effect => effect.type === "checkpoint")) {
+              scheduleCheckpoint(event.id);
+            }
+          }
+        }
+      }
       if (event.type === "release" || event.type === "draft") deadline(event.id, true);
       if (event.type === "interrupt") for (const id of armedIds) deadline(id);
     } catch {
