@@ -2767,7 +2767,8 @@ class UserFloorLease:
     A lease, never a latch (as `TurnHoldLease`): it lapses `ttl_s` after the page last
     renewed it. It is keyed by turn and message order, so a late release of one turn,
     or a stale renewal, never moves the floor another message holds. Released at the
-    end of speech, it waits `handoff_s` for that recording to reach the store."""
+    end of speech, it waits for the recording to reach the store. A manual
+    upload can renew that wait without taking the speaking floor again."""
 
     def __init__(
         self,
@@ -2783,7 +2784,7 @@ class UserFloorLease:
         self._key: tuple[str, int] | None = None
         self._until = 0.0
         self._since = 0.0
-        self._handoff: tuple[str, float] | None = None
+        self._handoff: tuple[str, float, int | None] | None = None
         self._stored: str | None = None
         self._execution = execution
         self._manual_turn: str | None = None
@@ -2855,21 +2856,49 @@ class UserFloorLease:
             if turn_id == self._manual_turn:
                 self._until = min(self._until, self._manual_until)
             self._trace("refresh", turn_id, "received")
+        elif self._handoff is not None:
+            self.sending(turn_id, None)
+
+    def sending(self, turn_id: str, seq: int | None) -> bool:
+        """Only the released press may renew its pending upload, up to the chain cap."""
+        pending = self._handoff
+        if (
+            pending is None or self.awaiting_handoff != turn_id or self._manual_turn != turn_id
+            or pending[2] is None or (seq is not None and seq <= pending[2])
+        ):
+            return False
+        until = min(self._now() + self._ttl_s, self.manual_ended_at + FLOOR_HOLD_CHAIN_CAP_S)
+        self._handoff = (turn_id, until, pending[2] if seq is None else seq)
+        self._trace("refresh", turn_id, "sending")
+        return True
 
     def release(
         self, turn_id: str, seq: int | None, reason: UserFloorRelease
     ) -> bool:
         """`turn_id` gave the floor up; False when it does not hold it."""
         if self._key is None or self._key[0] != turn_id:
+            # A silent press can settle after the endpoint. An empty transport close
+            # (no sequence here) can still be followed by a retained HTTP recording.
+            if (
+                reason == "cancelled" and seq is not None and self._handoff is not None
+                and self._manual_turn == turn_id and self.awaiting_handoff == turn_id
+                and self._handoff[2] is not None
+                and seq > self._handoff[2]
+            ):
+                self._handoff = None
+                return True
             return False
         if seq is not None and seq < self._key[1]:
             return False
+        handoff = self._handoff_s
         if self.manual and reason == "endpoint":
             self.manual_ended_at = self._now()
+            if seq is not None:
+                handoff = self._ttl_s
         self._trace("release", turn_id, reason)
         self._key = None
         self._handoff = (
-            (turn_id, self._now() + self._handoff_s)
+            (turn_id, self._now() + handoff, seq)
             if reason == "endpoint" and turn_id != self._stored
             else None
         )
@@ -29021,6 +29050,10 @@ async def run_bot(
             ):
                 _count_app_message("user_speaking", "rejected")
                 return
+            if message.get("active") is False and message.get("reason") == "sending":
+                renewed = user_floor.sending(speaking_turn, speaking_seq)
+                _count_app_message("user_speaking", "accepted" if renewed else "duplicate")
+                return
             if message.get("active") is True:
                 taken = user_floor.acquire(
                     speaking_turn, speaking_seq, manual=message.get("capture_mode") == "manual",
@@ -29142,6 +29175,11 @@ async def run_bot(
                         )
                 if isinstance(turn_ref, str):
                     _heard_of(turn_ref)
+                    # Ordered dispatch can admit an already announced press after
+                    # release or a newer onset. Only open its transport in that case.
+                    if a_new_turn and capture_modes.get(turn_ref) == "manual" and user_floor.turn_id != turn_ref:
+                        _count_app_message("audio_turn", "accepted")
+                        return
                     mode = message.get("capture_mode")
                     if (
                         mode in ("manual", "hands_free")

@@ -224,7 +224,7 @@ def _run(
             keep = {
                 k: v
                 for k, v in fields.items()
-                if k in {"turn_id", "outcome", "reason", "operation", "held_by"}
+                if k in {"turn_id", "outcome", "reason", "operation", "held_by", "stage"}
             }
             timeline.append(f"{time.monotonic() - started:7.3f} EVENT {event_name} {keep}")
 
@@ -833,3 +833,64 @@ def test_a_manual_http_posted_second_turn_keeps_the_floor_past_ttl_and_coalesces
     assert all(cap != "hands_free" for _, cap in observed_modes), observed_modes
     for event in ("floor_acquire", "floor_refresh", "floor_release", "tts_admit", "tts_first_bytes", "audio_dequeue"):
         assert any(f"voice.{event} " in line and scene.second in line for line in scene.timeline), scene.timeline
+
+
+@pytest.mark.parametrize("order", ["live", "delayed-begin", "previous-begin"])
+def test_a_manual_release_waits_through_the_empty_stream_close_and_delayed_http_upload(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, order: str,
+) -> None:
+    del data_dir
+
+    async def script(scene: _Scene) -> None:
+        async def onset(turn_id: str) -> None:
+            await scene.handler(scene.transport, {
+                "type": "user_speaking", "turn_id": turn_id, "seq": 0,
+                "reason": "onset", "capture_mode": "manual", "active": True,
+            }, "test-client")
+
+        async def begin(turn_id: str) -> None:
+            await scene.handler(scene.transport, {
+                "type": "audio_turn", "turn_id": turn_id, "phase": "begin",
+                "seq": 0, "rate": 16_000, "capture_mode": "manual", "live": True,
+            }, "test-client")
+
+        if order == "previous-begin":
+            await onset(scene.first)
+            await scene.speaking(scene.first, active=False, reason="endpoint")
+            await onset(scene.second)
+            await _say_a_held_turn(
+                scene.handler, scene.transport, scene.first, FIRST_CLOSE_PCM, capture_mode="manual",
+            )
+        else:
+            await scene.say(scene.first, FIRST_CLOSE_PCM)
+            await onset(scene.second)
+        if order == "live":
+            await begin(scene.second)
+        await scene.first_decoded()
+        await _until(lambda: scene.stored_user(scene.first), "first words parked", 15.0)
+        await scene.speaking(scene.second, active=False, reason="endpoint")
+        # A stalled source yields a retained draft. Its empty stream closes before HTTP acceptance.
+        await asyncio.sleep(2)
+        await scene.speaking(scene.second, active=False, reason="sending")
+        if order != "live":
+            await begin(scene.second)
+        await scene.audio_turn("end", scene.second, 1)
+        await asyncio.sleep(2)
+        await scene.speaking(scene.second, active=False, reason="sending")
+        await asyncio.sleep(1.4)
+        assert not scene.requests, "the first reply started while the second recording was sending"
+        assert not _replies(scene)
+        assert not any("first_pcm_sent" in line for line in scene.timeline)
+        intake = MemoryStore().voice_intake(scene.first, include_pcm=False)
+        assert intake is not None
+        MemoryStore().accept_voice_intake(
+            intake.session_id, scene.second, SECOND_CLOSE_PCM, 16_000, capture_mode="manual",
+        )
+        await _until_answered(scene, scene.first, scene.second)
+
+    scene = _run(monkeypatch, "manual-delayed-http", script, held=set())
+    assert scene.requests == [[FIRST_CLOSE_TEXT, SECOND_CLOSE_TEXT]]
+    assert scene.answered(scene.first) == scene.answered(scene.second)
+    assert _replies(scene) == [(scene.answered(scene.second), _answer(1))]
+    assert _covered_by(scene.first) == [(scene.answered(scene.second),)]
+    assert [m.get("reply_to_voice_turn_ids") for m in scene.shown()] == [[scene.first, scene.second]]

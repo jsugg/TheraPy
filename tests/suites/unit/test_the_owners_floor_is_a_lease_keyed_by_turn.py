@@ -169,3 +169,83 @@ def test_hands_free_reacquisition_preserves_the_original_chain_cap() -> None:
     assert park.chain_expired()
     assert floor.release("hands_free", 2, "endpoint")
     assert park.chain_expired()
+
+
+def test_only_fresh_progress_keeps_a_released_manual_recording_pending() -> None:
+    clock = _Clock()
+    floor = UserFloorLease(now=clock)
+    assert floor.acquire("a", 1, manual=True)
+    assert floor.release("a", 2, "endpoint")
+    clock.now += 2
+    assert floor.sending("a", 3)
+    clock.now += 4
+    assert floor.awaiting_handoff == "a"
+    assert not floor.active
+    assert not floor.sending("a", 3)
+    assert not floor.sending("a", 2)
+    assert not floor.sending("other", 4)
+    clock.now += 1
+    assert not floor.holds
+    assert not floor.sending("a", 4)
+    assert not floor.holds
+
+
+def test_upload_progress_never_retakes_a_stored_cancelled_or_replaced_floor() -> None:
+    clock = _Clock()
+    floor = UserFloorLease(now=clock)
+    for terminal in ("stored", "cancelled", "disconnected", "replaced"):
+        assert floor.acquire(terminal, 1, manual=True)
+        assert floor.release(terminal, 2, "endpoint")
+        if terminal == "stored":
+            floor.handoff_seen(terminal)
+        elif terminal == "cancelled":
+            assert floor.release(terminal, 3, "cancelled")
+        elif terminal == "disconnected":
+            floor.let_go()
+        else:
+            assert floor.acquire("next", 1)
+        assert not floor.sending(terminal, 4)
+        assert floor.awaiting_handoff is None
+    assert floor.turn_id == "next"
+    assert floor.release("next", 2, "endpoint")
+    assert not floor.sending("next", 3)
+    clock.now += pipeline.USER_FLOOR_HANDOFF_S
+    assert not floor.holds
+
+
+def test_progress_survives_the_capture_deadline_but_never_extends_the_chain_cap() -> None:
+    clock = _Clock()
+    floor = UserFloorLease(now=clock)
+    assert floor.acquire("b", 1, manual=True)
+    assert floor.release("b", 2, "endpoint")
+    for seq in range(3, 25):
+        clock.now += 2
+        assert floor.sending("b", seq)
+        assert floor.awaiting_handoff == "b"
+    clock.now += 1
+    assert not floor.holds
+    assert not floor.sending("b", 25)
+
+
+def test_late_chunks_can_renew_only_their_own_pending_manual_upload() -> None:
+    clock = _Clock()
+    floor = UserFloorLease(now=clock)
+    floor.acquire("manual", 1, manual=True)
+    assert floor.release("manual", 2, "endpoint")
+    clock.now += 4
+    assert not floor.release("manual", None, "cancelled")
+    assert not floor.release("manual", 2, "cancelled")
+    floor.refresh("manual")
+    clock.now += 4
+    assert floor.awaiting_handoff == "manual"
+    assert not floor.active
+    floor.refresh("other")
+    clock.now += 1
+    floor.refresh("manual")
+    assert not floor.holds
+    floor.acquire("auto", 1)
+    assert floor.release("auto", 2, "endpoint")
+    assert not floor.release("auto", 3, "cancelled")
+    floor.refresh("auto")
+    clock.now += pipeline.USER_FLOOR_HANDOFF_S
+    assert not floor.holds

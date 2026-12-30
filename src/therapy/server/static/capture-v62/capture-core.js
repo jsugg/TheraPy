@@ -360,10 +360,12 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
   function checkIdleDrain(id, drain) {
     const source = ledger.idleDrainSource(id);
     // A successor on a replacement source cannot keep this drain alive.
-    const started = Math.max(drain.startedAt, lastReadAt.get(source) ?? drain.startedAt);
+    // The relay also renders padding when the mic stalls. Only raw or marked PCM renews the drain.
+    const relay = relays.get(source);
+    const started = Math.max(drain.startedAt, relay?.lastProgressMs ?? lastReadAt.get(source) ?? drain.startedAt);
     const left = started + STOP_IDLE_MS - performance.now();
     if (source !== null && left <= 0) {
-      if (relays.get(source)?.stopTimer === undefined) advance({type: "idle-deadline", id, source, atUs: nowUs()});
+      if (relay?.stopTimer === undefined) advance({type: "idle-deadline", id, source, atUs: nowUs()});
     } else {
       drain.idle = setTimeout(() => checkIdleDrain(id, drain), source === null ? STOP_IDLE_MS : left);
     }
@@ -829,7 +831,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
           previousDurationUs = durationUs;
           const channel = new Float32Array(frame.numberOfFrames);
           frame.copyTo(channel, {planeIndex: 0, format: "f32-planar"});
-          lastReadAt.set(source, performance.now());
+          if (!relay) lastReadAt.set(source, performance.now());
           if (adapter) {
             if (rate !== metadata.rate || frame.numberOfChannels !== (metadata.sourceMarkers ? 3 : 2)) {
               throw new Error("native marker format");

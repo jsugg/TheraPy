@@ -10,10 +10,15 @@ from __future__ import annotations
 from typing import Any, cast
 
 import pytest
-from playwright.sync_api import Page
+from playwright.sync_api import Page, Route
 
 from tests.suites.dom.harness import CAPTURE_KIND_PARAMS, AppHarness
-from tests.suites.dom.ramp_microphone import go_live, open_ramp_microphone
+from tests.suites.dom.ramp_microphone import (
+    go_live,
+    open_ramp_microphone,
+    play,
+    wait_for_phase,
+)
 from tests.suites.dom.test_mobile_settings_and_crisis import dom_browser as dom_browser
 from therapy.integrations.pipecat import pipeline
 
@@ -555,3 +560,47 @@ def test_manual_ptt_hold_renews_user_speaking_floor_with_manual_capture_mode(
     assert any(m["active"] is True and m["reason"] == "heartbeat" and m.get("capture_mode") == "manual" for m in speaking), speaking
     assert speaking[-1]["active"] is False
     assert speaking[-1]["reason"] == "endpoint"
+
+
+@pytest.mark.parametrize("dom_browser", ["chromium"], indirect=True)
+@pytest.mark.parametrize("kind", CAPTURE_KIND_PARAMS)
+def test_released_manual_recording_renews_only_until_http_acceptance(app: AppHarness, kind: str) -> None:
+    open_ramp_microphone(app, kind)
+    go_live(app, kind)
+    app.receive({
+        "type": "session", "session_id": "test-session", "turns": [], "resumed": False,
+        "voice_intakes": [], "capabilities": ["voice_turn_upload_v1"],
+    })
+    uploads: list[Route] = []
+    app.page.route("**/api/sessions/*/voice-turns/*", lambda route: uploads.append(route))
+    app.page.locator("#mic").hover()
+    app.page.mouse.down()
+    wait_for_phase(app, "begin")
+    play(app, 8_000, 0)
+    app.page.mouse.up()
+    for _ in range(80):
+        if uploads:
+            break
+        app.page.wait_for_timeout(100)
+    assert len(uploads) == 1
+    upload = uploads[0]
+    assert any(upload.request.post_data_buffer or b"")
+    turn_id = upload.request.url.split("?")[0].split("/")[-1]
+
+    def messages() -> list[dict[str, object]]:
+        return [
+            m for m in app.sent_on_every_peer()
+            if m.get("type") == "user_speaking" and m.get("turn_id") == turn_id
+        ]
+
+    app.page.wait_for_timeout(5_200)
+    after_release = [m for m in messages() if m["active"] is False]
+    assert after_release[0]["reason"] == "endpoint"
+    assert len(after_release) >= 3, after_release
+    assert all(m["reason"] == "sending" and m["capture_mode"] == "manual" for m in after_release[1:])
+    assert [m["seq"] for m in messages()] == list(range(1, len(messages()) + 1))
+    upload.fulfill(status=202, json={})
+    app.page.wait_for_function("id => pendingDurableAudioTurns.has(id)", arg=turn_id, timeout=5_000)
+    settled = messages()
+    app.page.wait_for_timeout(2_300)
+    assert messages() == settled
