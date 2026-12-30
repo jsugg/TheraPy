@@ -1821,9 +1821,21 @@ def assert_check_in_card_layout(app: AppHarness, locale: str, actions: list[str]
     for width in [*_PHONES, 1280]:
         app.page.set_viewport_size({"width": width, "height": 844})
         _assert_each_part_fits(app, _CARDS, ".check-in-actions", "#in-app-outreach")
-        assert cards.locator("button").evaluate_all(
-            """buttons => buttons.every(b => b.offsetHeight >= 44 && b.offsetWidth >= 44)
-              && buttons[0].offsetWidth === buttons[0].parentElement.clientWidth"""
+        assert cards.first.evaluate(
+            """card => {
+              const text = card.querySelector('.reflection-text');
+              const buttons = [...card.querySelectorAll('.check-in-actions button')];
+              const textPx = parseFloat(getComputedStyle(text).fontSize);
+              const okTargets = buttons.every(
+                b => b.offsetHeight >= 44 && b.offsetWidth >= 44
+                  && parseFloat(getComputedStyle(b).fontSize) < textPx
+              );
+              const compactDesktop = window.innerWidth < 1000
+                || buttons.every(b => b.offsetWidth < b.parentElement.clientWidth * 0.5);
+              const outreach = document.getElementById('in-app-outreach');
+              const gapOk = parseFloat(getComputedStyle(outreach).marginTop) >= 12;
+              return okTargets && compactDesktop && gapOk;
+            }"""
         )
 
 

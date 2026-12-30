@@ -540,16 +540,85 @@ button.confirm:hover { border-color: var(--positive); }
 .channel-settings > .cadence-field + label { grid-column: 1 / -1; }
 .channel-settings .cadence-field .filter-chips { flex-wrap: wrap; overflow-x: visible; mask-image: none; }
 .channel-settings button { align-self: end; min-width: 0; }
-.outreach-message { background: var(--accent-soft); border-left: .25rem solid var(--accent); padding: .75rem; margin-bottom: .75rem; overflow-wrap: anywhere; }
-.outreach-message p { margin: 0; }
-.outreach-message.check-in-hero { border-radius: .75rem; box-shadow: inset 0 0 0 1px var(--accent); }
-.check-in-actions { display: grid; grid-template-columns: minmax(0, 1fr); gap: .4rem; margin-top: .75rem; }
-.check-in-actions button { min-height: 44px; white-space: normal; overflow-wrap: anywhere; }
-.check-in-actions button[data-action="dismiss"],
-.check-in-actions button[data-action="mute"] { background: transparent; border-color: transparent; box-shadow: none; }
-.outreach-message .outreach-note { margin-top: .35rem; font-size: .85rem; }
-/* What waited keeps the gap every card keeps; said once for all of them, why it waited leads the group. */
 #in-app-outreach:not(:empty) { margin-top: 1rem; }
+.outreach-message {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 1rem;
+  padding: 1rem 1.15rem;
+  margin-bottom: 0.75rem;
+  overflow-wrap: anywhere;
+}
+.outreach-message p { margin: 0; }
+.outreach-message .reflection-text {
+  margin: 0;
+  font-size: var(--t-lead, 1.0625rem);
+  line-height: 1.5;
+  color: var(--text-hi);
+}
+.outreach-message.check-in-hero {
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--border));
+}
+.check-in-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.6rem;
+  margin-top: 0.85rem;
+}
+.check-in-actions button,
+.check-in-actions button.primary {
+  width: auto;
+  max-width: 100%;
+  min-height: 44px;
+  padding: 0.45rem 0.95rem;
+  border-radius: 999px;
+  font-size: 0.875rem;
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.check-in-actions button.primary {
+  background: color-mix(in srgb, var(--accent) 18%, var(--ink-200));
+  color: var(--text-hi);
+  border: 1px solid color-mix(in srgb, var(--accent) 60%, transparent);
+}
+.check-in-actions button.primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 28%, var(--ink-200));
+  border-color: var(--accent);
+}
+:root[data-theme="light"] .check-in-actions button.primary {
+  background: color-mix(in srgb, var(--accent) 16%, var(--card));
+  color: var(--text-hi);
+  border-color: color-mix(in srgb, var(--accent) 65%, transparent);
+}
+.check-in-actions button[data-action="snooze"] {
+  background: transparent;
+  color: var(--text-hi);
+  border: 1px solid var(--field-edge);
+}
+.check-in-actions button[data-action="snooze"]:hover:not(:disabled) {
+  background: var(--ink-200);
+}
+.check-in-actions button[data-action="dismiss"],
+.check-in-actions button[data-action="mute"] {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--text-mid);
+  font-size: 0.82rem;
+  padding: 0.45rem 0.5rem;
+}
+.check-in-actions button[data-action="dismiss"]:hover:not(:disabled),
+.check-in-actions button[data-action="mute"]:hover:not(:disabled) {
+  color: var(--text-hi);
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+.outreach-message .outreach-note { margin-top: 0.5rem; font-size: 0.82rem; color: var(--text-mid); }
+/* Said once for all of them, why they waited leads the group. */
 #in-app-outreach > .outreach-note { margin: 0 0 .5rem; color: var(--text-mid); font-size: .85rem; }
 #in-app-outreach > .outreach-more {
   width: 100%;

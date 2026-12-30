@@ -1,9 +1,10 @@
-"""Quick `< 200 ms` taps on `#mic` cancel cleanly and show a brief `"Hold to talk"` hint.
+"""Quick `< 200 ms` taps on `#mic` cancel cleanly on touch/mobile (and keyboard) and show a brief `"Hold to talk"` hint.
 
-Press-and-hold (`#mic`, >= 200 ms) and hands-free (`#hands-free`) are the only two voice modes.
-A quick tap must never latch recording open; it cancels any pre-roll, leaves `#mic` idle,
-and surfaces a localized `"Hold to talk"` toast unless hands-free is on or `#microphone-notice`
-is already visible.
+On mobile/touch devices (`pointer: coarse` / `pointerType: "touch"`), press-and-hold (`#mic`, >= 200 ms)
+and hands-free (`#hands-free`) are the only two voice modes: a quick tap must never latch recording open;
+it cancels any pre-roll, leaves `#mic` idle, and surfaces a localized `"Hold to talk"` toast unless
+hands-free is on or `#microphone-notice` is already visible. (On computers with `pointer: fine`, a quick
+mouse/trackpad click is click-to-record / click-to-stop; see `test_turn_hold_release.py`.)
 """
 
 from __future__ import annotations
@@ -61,7 +62,19 @@ def _prepare_live(app: AppHarness, producer: str, *, with_ramp: bool = False) ->
 def _quick_tap_mic(app: AppHarness, trigger: str = "pointer") -> None:
     mic = app.page.locator("#mic")
     if trigger == "pointer":
-        mic.click()
+        app.page.evaluate(
+            """() => {
+              const mic = document.getElementById('mic');
+              mic.dispatchEvent(new PointerEvent('pointerdown', {
+                pointerId: 1, pointerType: 'touch', isPrimary: true, button: 0, buttons: 1,
+                clientY: 200, bubbles: true, cancelable: true,
+              }));
+              mic.dispatchEvent(new PointerEvent('pointerup', {
+                pointerId: 1, pointerType: 'touch', isPrimary: true, button: 0, buttons: 0,
+                clientY: 200, bubbles: true, cancelable: true,
+              }));
+            }"""
+        )
         return
     mic.focus()
     app.page.keyboard.down(trigger)

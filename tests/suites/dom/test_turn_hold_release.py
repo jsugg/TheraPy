@@ -175,7 +175,7 @@ def test_losing_focus_does_not_end_a_held_turn(app: AppHarness, kind: str) -> No
     _live(app)
     _press(app)
     _wait_for_phase(app, "begin")
-    turn_id, before_blur = wait_for_capture_progress(app)
+    turn_id, before_blur = wait_for_capture_progress(app, nonzero=True)
 
     app.page.evaluate("() => window.dispatchEvent(new Event('blur'))")
     wait_for_capture_progress(
@@ -308,3 +308,125 @@ def test_one_interruption_closes_a_held_turn_exactly_once(
     assert phases.count("end") <= 1, "one interruption closed the turn twice"
     assert "chunk" not in phases, "an interrupted hold shipped its audio"
     assert phases == _closed_without_audio(app), f"the interruption put more on the wire: {phases}"
+
+
+@pytest.mark.parametrize("kind", CAPTURE_KIND_PARAMS)
+def test_desktop_mouse_hold_with_upward_drift_still_sends_audio(
+    app: AppHarness, kind: str
+) -> None:
+    """Holding with a laptop mouse/trackpad and drifting upward must NEVER cancel the recording."""
+    use_capture_kind(app, kind)
+    _live(app)
+    app.page.evaluate(
+        """() => document.getElementById("mic").dispatchEvent(
+            new PointerEvent("pointerdown", {
+                pointerId: 1, pointerType: "mouse", isPrimary: true, button: 0, buttons: 1,
+                clientY: 260, bubbles: true, cancelable: true,
+            }),
+        )""",
+    )
+    _wait_for_phase(app, "begin")
+    wait_for_capture_progress(app, nonzero=True)
+
+    # Drift mouse 200 px upward while holding — must keep recording, never cancel.
+    app.page.evaluate(
+        """() => document.getElementById("mic").dispatchEvent(
+            new PointerEvent("pointermove", {
+                pointerId: 1, pointerType: "mouse", isPrimary: true, buttons: 1,
+                clientY: 60, bubbles: true, cancelable: true,
+            }),
+        )""",
+    )
+    app.page.wait_for_timeout(150)
+    assert app.page.locator("#mic").get_attribute("aria-pressed") == "true"
+    assert "end" not in _phases(app), "upward mouse drift cancelled the hold mid-recording"
+
+    app.page.evaluate(
+        """() => document.getElementById("mic").dispatchEvent(
+            new PointerEvent("pointerup", {
+                pointerId: 1, pointerType: "mouse", isPrimary: true, button: 0, buttons: 0,
+                clientY: 60, bubbles: true, cancelable: true,
+            }),
+        )""",
+    )
+    _wait_for_phase(app, "end")
+    assert "chunk" in _phases(app), "desktop hold with upward mouse drift lost its recorded audio"
+
+
+@pytest.mark.parametrize("kind", CAPTURE_KIND_PARAMS)
+def test_lost_pointer_capture_mid_hold_sends_recorded_audio(
+    app: AppHarness, kind: str
+) -> None:
+    """Unexpected lostpointercapture during an active hold sends what was recorded instead of deleting it."""
+    use_capture_kind(app, kind)
+    _live(app)
+    app.page.evaluate(
+        """() => document.getElementById("mic").dispatchEvent(
+            new PointerEvent("pointerdown", {
+                pointerId: 1, pointerType: "mouse", isPrimary: true, button: 0, buttons: 1,
+                clientY: 200, bubbles: true, cancelable: true,
+            }),
+        )""",
+    )
+    _wait_for_phase(app, "begin")
+    wait_for_capture_progress(app, nonzero=True)
+
+    app.page.evaluate(
+        """() => document.getElementById("mic").dispatchEvent(
+            new PointerEvent("lostpointercapture", {
+                pointerId: 1, pointerType: "mouse", isPrimary: true, bubbles: true,
+            }),
+        )""",
+    )
+    _wait_for_phase(app, "end")
+    assert "chunk" in _phases(app), "lostpointercapture during an active hold dropped its audio"
+
+
+@pytest.mark.parametrize("kind", CAPTURE_KIND_PARAMS)
+def test_computer_one_click_starts_recording_and_second_click_sends(
+    app: AppHarness, kind: str
+) -> None:
+    """On a computer (pointer: fine), one quick mouse click latches recording and a second click sends."""
+    use_capture_kind(app, kind)
+    _live(app)
+    mic = app.page.locator("#mic")
+
+    mic.click()
+    assert mic.get_attribute("aria-pressed") == "true"
+    _wait_for_phase(app, "begin")
+    wait_for_capture_progress(app, nonzero=True)
+    assert "end" not in _phases(app)
+
+    mic.click()
+    _wait_for_phase(app, "end")
+    assert mic.get_attribute("aria-pressed") == "false"
+    assert "chunk" in _phases(app), "computer click-to-record sent no audio on second click"
+
+
+@pytest.mark.parametrize("kind", CAPTURE_KIND_PARAMS)
+def test_mobile_quick_tap_does_not_latch_recording(
+    app: AppHarness, kind: str
+) -> None:
+    """On mobile (touch / coarse pointer), a quick tap never latches and shows the Hold to talk hint."""
+    use_capture_kind(app, kind)
+    _live(app)
+    app.page.evaluate(
+        """() => {
+            const real = window.matchMedia.bind(window);
+            window.matchMedia = query => query.includes("pointer: fine")
+              ? {matches: false, media: query, addEventListener() {}, removeEventListener() {}} : real(query);
+            const mic = document.getElementById("mic");
+            mic.dispatchEvent(new PointerEvent("pointerdown", {
+                pointerId: 7, pointerType: "touch", isPrimary: true, button: 0, buttons: 1,
+                clientY: 200, bubbles: true, cancelable: true,
+            }));
+            mic.dispatchEvent(new PointerEvent("pointerup", {
+                pointerId: 7, pointerType: "touch", isPrimary: true, button: 0, buttons: 0,
+                clientY: 200, bubbles: true, cancelable: true,
+            }));
+        }"""
+    )
+    app.page.wait_for_timeout(300)
+    assert app.page.locator("#mic").get_attribute("aria-pressed") == "false"
+    assert _phases(app) == []
+    assert app.page.locator('.toast.show[data-notice="hold-to-talk"]').is_visible()

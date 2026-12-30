@@ -59,7 +59,7 @@ SIGN_IN_COOKIE: Final = "__Host-therapy_signin"
 SIGN_IN_PAGE: Final = "/signin.html"
 DEFAULT_INVITATION_DAYS: Final = 7
 MAX_EMAIL: Final = 254
-MIN_PASSWORD: Final = 10
+MIN_PASSWORD: Final = 8
 MAX_PASSWORD: Final = 128
 _EMAIL: Final = re.compile(r"[^@\s]+@[^@\s.]+(\.[^@\s.]+)+")
 # Each password scrypt holds 32 MiB; past this many at once, answer 503.

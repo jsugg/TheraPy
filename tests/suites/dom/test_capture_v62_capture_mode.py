@@ -416,9 +416,19 @@ def test_capture_v62_page_shell_sends_capture_mode_for_ptt_and_hands_free(
     )
     app.page.wait_for_timeout(150)
 
-    # 2. Quick < 200 ms tap cancels cleanly with no begin frame, and keyboard hold emits manual.
+    # 2. Quick < 200 ms touch tap cancels cleanly with no begin frame, and keyboard hold emits manual.
     before_tap = cast(int, app.page.evaluate("() => window.__rtc.channel().sent.length"))
-    app.page.mouse.click(cx, cy)
+    app.page.evaluate(
+        """() => {
+            const mic = document.getElementById('mic');
+            for (const [type, buttons] of [['pointerdown', 1], ['pointerup', 0]]) {
+                mic.dispatchEvent(new PointerEvent(type, {
+                    pointerId: 1, pointerType: 'touch', isPrimary: true, button: 0, buttons,
+                    clientY: 200, bubbles: true, cancelable: true,
+                }));
+            }
+        }"""
+    )
     app.page.wait_for_timeout(300)
     assert not app.page.evaluate(
         """(offset) => window.__rtc.channel().sent.slice(offset)

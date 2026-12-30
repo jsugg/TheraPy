@@ -292,7 +292,7 @@ def test_a_successful_sign_in_clears_the_addresss_failures(catalog: Catalog) -> 
 
 @pytest.mark.parametrize(
     ("password", "detail"),
-    [("x" * 9, "password_too_short"), ("x" * 129, "password_too_long")],
+    [("x" * 7, "password_too_short"), ("x" * 129, "password_too_long")],
 )
 def test_a_password_outside_its_bounds_is_refused(
     catalog: Catalog, password: str, detail: str
@@ -307,6 +307,17 @@ def test_a_password_outside_its_bounds_is_refused(
     assert signed_in.status_code == 400
     assert signed_in.json() == {"detail": detail}
     assert catalog.inspect_invitation(invite) == "pending"
+
+
+def test_the_shortest_password_is_accepted(catalog: Catalog) -> None:
+    invite, _ = catalog.create_invitation(ttl_seconds=3600)
+    shortest = "é" * 8
+
+    assert (
+        _register(_browser(), "short@example.test", shortest, token=invite).status_code
+        == 200
+    )
+    assert _sign_in(_browser(), "short@example.test", shortest).status_code == 200
 
 
 def test_the_longest_password_is_accepted(catalog: Catalog) -> None:

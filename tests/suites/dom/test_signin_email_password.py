@@ -127,17 +127,25 @@ def test_creating_an_account_checks_the_password_before_sending(
     _open_invited(static_page)
     static_page.fill("#email", "friend@example.test")
 
-    static_page.fill("#password", "short")
-    static_page.fill("#confirm", "short")
+    static_page.fill("#password", "1234567")
+    static_page.fill("#confirm", "1234567")
     static_page.click("#submit")
     _error(static_page, "password_too_short")
+    assert "8" in static_page.locator('label[for="password"]').inner_text()
+    assert "8" in static_page.locator("#form-error").inner_text()
 
-    static_page.fill("#password", PASSWORD)
-    static_page.fill("#confirm", PASSWORD + "!")
+    static_page.fill("#password", "12345678")
+    static_page.fill("#confirm", "12345678!")
     static_page.click("#submit")
     _error(static_page, "passwords_differ")
 
     assert posted == []
+
+    static_page.fill("#password", "12345678")
+    static_page.fill("#confirm", "12345678")
+    static_page.click("#submit")
+    static_page.wait_for_url(ORIGIN)
+    assert len(posted) == 1
 
 
 def test_creating_an_account_sends_the_invitation_and_goes_back(
