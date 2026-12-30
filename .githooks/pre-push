@@ -1,5 +1,5 @@
 #!/bin/sh
-# TheraPy pre-push: attribution, lint and strict types. The tests, including the
+# TheraPy pre-push: attribution, lint, capture, dispatch and strict types. The tests, including the
 # browser lane and the coverage floor, run on every pull request in CI. Before a
 # push, run the tests your change touches. `make check` runs the container suite.
 # Bypass in emergencies: git push --no-verify
@@ -64,5 +64,12 @@ if [ "$fail" -ne 0 ]; then
   exit 1
 fi
 
+# GUI Git clients may start without uv's user install directory.
+if ! command -v uv >/dev/null && [ -x "$HOME/.local/bin/uv" ]; then
+  export PATH="$PATH:$HOME/.local/bin"
+fi
 make lint
+uv run --locked python tests/suites/dom/test_capture_native_source_marker.py
+uv run --locked python tests/suites/unit/test_ordered_dispatch_http.py
+uv run --locked python -m tests.suites.unit.test_password_policy
 make typecheck-host

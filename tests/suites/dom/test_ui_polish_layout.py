@@ -19,6 +19,7 @@ import pytest
 from playwright.sync_api import Page, Route, expect
 
 from tests.suites.dom.harness import HERE, ORIGIN, AppHarness, registered_here
+from tests.utils.password_policy import assert_password_minimum
 from tests.utils.type_contracts import CdpCommands
 
 pytestmark = pytest.mark.dom
@@ -947,7 +948,7 @@ def test_registration_states_the_password_rule_up_front(static_page: Page) -> No
     static_page.goto(f"{ORIGIN}signin.html#invite=tok-1")
     static_page.locator('#credentials[data-mode="register"]').wait_for(state="visible")
     label = static_page.locator("#password-label").inner_text()
-    assert "8" in label, label
+    assert_password_minimum(label)
 
 
 def test_memory_secondary_buttons_sit_right_in_their_card(app: AppHarness) -> None:
