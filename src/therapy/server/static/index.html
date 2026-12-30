@@ -347,7 +347,7 @@
     <div class="content-shell">
       <section id="model-workspace" class="workspace" data-i18n-aria="memory" hidden>
         <header class="workspace-header">
-          <h2 data-i18n="memory">Memory</h2>
+          <h2 id="workspace-title" tabindex="-1" data-i18n="memory">Memory</h2>
           <button id="model-close" class="icon-button" type="button" data-i18n-aria="closeMemory">
             <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
           </button>
@@ -371,13 +371,6 @@
               <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
             </button>
           </p>
-          <section class="constellation-card" aria-labelledby="graph-heading">
-            <h3 id="graph-heading" class="sr-only" data-i18n="sharedMemoryConstellation">Shared memory constellation</h3>
-            <svg id="model-graph" class="model-graph" viewBox="0 0 720 300"
-                 role="img" data-i18n-aria="sharedMemoryConstellation"></svg>
-            <p id="graph-hint" class="graph-hint" data-i18n="tapStarToFilter">Choose a type to filter</p>
-          </section>
-
           <!-- The page's highest-value action: expands in place to confirm or
                reject, instead of sending you off to re-filter the list. -->
           <div id="review-queue-wrap" class="review-queue-wrap" hidden>
@@ -386,8 +379,16 @@
             <div id="review-queue-list" class="review-queue-list" hidden></div>
           </div>
 
+          <section class="constellation-card" aria-labelledby="graph-heading">
+            <h3 id="graph-heading" class="sr-only" data-i18n="sharedMemoryConstellation">Shared memory constellation</h3>
+            <svg id="model-graph" class="model-graph" viewBox="0 0 720 300"
+                 role="group" data-i18n-aria="sharedMemoryConstellation"></svg>
+            <p id="graph-hint" class="graph-hint" data-i18n="tapStarToFilter">Choose a type to filter</p>
+          </section>
+
           <form id="graph-filters" class="filter-row" data-i18n-aria="memoryFilters">
-            <select id="graph-type" class="sr-only" aria-hidden="true" tabindex="-1"><option value="">All</option></select>
+            <label class="type-filter"><span data-i18n="type">Type</span>
+              <select id="graph-type"><option value="" data-i18n="allTypes">All types</option></select></label>
             <select id="graph-status" class="sr-only" aria-hidden="true" tabindex="-1"><option value="">All</option></select>
             <div id="graph-type-active" class="active-filter" hidden></div>
             <div id="graph-status-chips" class="filter-chips" role="group" data-i18n-aria="status"></div>
@@ -403,14 +404,28 @@
         <section id="memory-panel-outreach" class="memory-panel" role="tabpanel"
                  aria-labelledby="memory-tab-outreach" data-memory-panel="outreach" hidden>
           <p id="check-ins-intro" class="panel-intro" data-i18n="checkInsIntro">Sometimes the companion reaches out first. You decide when, and how often.</p>
+          <button type="button" id="reflections-schedule" data-i18n="proactiveReflections">Notifications and schedule</button>
           <section class="workspace-card" aria-labelledby="insights-heading">
             <h3 id="insights-heading" data-i18n="pendingReflections">Reflections</h3>
             <div id="pending-insights"></div>
           </section>
           <div id="in-app-outreach" aria-live="polite"></div>
-          <section class="workspace-card" aria-labelledby="proactivity-heading">
-            <h3 id="proactivity-heading" data-i18n="proactiveReflections">Proactive reflections</h3>
+          <section class="workspace-card" aria-labelledby="upcoming-check-in-heading">
+            <h3 id="upcoming-check-in-heading" data-i18n="upcomingCheckIn">Coming up</h3>
+            <div id="upcoming-check-in" aria-live="polite"></div>
+          </section>
+          <section class="workspace-card digest-card" aria-labelledby="digest-heading">
+            <h3 id="digest-heading" data-i18n="channel_digest">Digest</h3>
+            <div id="digest-list"></div>
+          </section>
+          <section class="workspace-card" aria-labelledby="past-check-ins-heading">
+            <h3 id="past-check-ins-heading" data-i18n="pastCheckIns">What's been sent</h3>
+            <div id="past-check-ins"></div>
+          </section>
+          <section class="workspace-card notification-settings" aria-labelledby="proactivity-heading">
+            <h3 id="proactivity-heading" data-i18n="proactiveReflections">Notifications and schedule</h3>
             <p data-i18n="proactivityPrivacy">Each channel stays off until you turn it on. Times use your saved timezone.</p>
+            <p class="autosave-hint" data-i18n="changesSaveThemselves">Changes here save as you make them.</p>
             <div id="push-panel" class="push-panel" data-state="off">
               <div class="push-head">
                 <h4 data-i18n="pushTitle">Push notifications</h4>
@@ -426,15 +441,6 @@
               <p id="push-test-status" class="push-test-status" role="status" aria-live="polite" hidden></p>
             </div>
             <div id="proactivity-channels"></div>
-            <div id="digest-list"></div>
-          </section>
-          <section class="workspace-card" aria-labelledby="upcoming-check-in-heading">
-            <h3 id="upcoming-check-in-heading" data-i18n="upcomingCheckIn">Coming up</h3>
-            <div id="upcoming-check-in" aria-live="polite"></div>
-          </section>
-          <section class="workspace-card" aria-labelledby="past-check-ins-heading">
-            <h3 id="past-check-ins-heading" data-i18n="pastCheckIns">What's been sent</h3>
-            <div id="past-check-ins"></div>
           </section>
         </section>
 
@@ -444,16 +450,6 @@
             <h3 id="stored-heading" data-i18n="whatsStored">What's stored</h3>
             <p data-i18n="whatsStoredDesc">A plain count of what's kept here. Open any of them to see it.</p>
             <div id="stored-counts" class="stored-counts"></div>
-          </section>
-
-          <section class="workspace-card" aria-labelledby="research-heading">
-            <h3 id="research-heading" data-i18n="researchCorpus">Research corpus</h3>
-            <form id="research-upload" class="filter-row">
-              <label><span data-i18n="localSource">Local source</span> <input id="research-file" type="file"
-                accept=".pdf,.png,.jpg,.jpeg,.webp,.html,.htm,.md,.txt" required></label>
-              <button type="submit" data-i18n="importLocally" disabled>Import locally</button>
-            </form>
-            <div id="research-documents"></div>
           </section>
 
           <section class="workspace-card" aria-labelledby="boundaries-heading">
@@ -482,10 +478,22 @@
             <p data-i18n="importDesc">Loads a previous export, replacing what's here now — it swaps your data, it does not merge. Memories you forgot after that backup may return, while active never-remember rules still apply.</p>
             <div class="filter-row">
               <label><span data-i18n="restoreCompleteExport">Restore a complete export</span>
+                <span class="file-button" data-i18n="chooseBackupFile">Choose a backup file</span>
                 <input id="data-restore-file" type="file" accept="application/json,.json">
               </label>
               <button id="data-restore" type="button" data-i18n="restoreEverything" disabled>Restore everything</button>
             </div>
+          </section>
+
+          <section class="workspace-card" aria-labelledby="research-heading">
+            <h3 id="research-heading" data-i18n="researchCorpus">Research corpus</h3>
+            <form id="research-upload" class="filter-row">
+              <label><span data-i18n="localSource">Local source</span>
+                <span class="file-button" data-i18n="chooseSourceFile">Choose a source file</span> <input id="research-file" type="file"
+                accept=".pdf,.png,.jpg,.jpeg,.webp,.html,.htm,.md,.txt" required></label>
+              <button type="submit" data-i18n="importLocally" disabled>Import locally</button>
+            </form>
+            <div id="research-documents"></div>
           </section>
 
           <section class="workspace-card danger-zone" id="delete-card" aria-labelledby="data-heading">
@@ -620,6 +628,7 @@
         </button>
       </form>
     </header>
+    <p id="crisis-country-now"></p>
     <ul id="crisis-contacts"></ul>
     <p id="crisis-deployment-text"></p>
     <div id="crisis-secondary-slot"></div>

@@ -155,6 +155,9 @@ def open_check_ins(app: AppHarness) -> None:
     app.page.evaluate("() => setWorkspaceVisible(true)")
     app.page.evaluate("() => window.MemorySurface.select('outreach')")
     app.page.wait_for_selector(f"{OUTREACH_PANEL}:not([hidden])")
+    # The settings have a screen of their own. These tests read the lists and the schedule
+    # forms together, so the card is shown in the tab, the way a failed load shows it.
+    app.page.evaluate("() => document.querySelector('.notification-settings')?.setAttribute('data-open', '')")
     # `state="attached"`: the model lists carry the signal but belong to another
     # tab, so on the check-ins tab they are present and hidden. The default
     # `state="visible"` waits for a visibility this panel never grants.
@@ -1105,9 +1108,9 @@ def test_greeting_and_digest_speak_the_app_language(app: AppHarness) -> None:
         "Uma observação espera a sua opinião: Reuniões tarde cansam.",
         "Seu resumo escrito está pronto, mais abaixo nesta página.",
     ])
-    expect(app.page.locator("#digest-list pre")).to_have_text(
-        "Resumo das reflexões\n• Reuniões tarde cansam.\n\nSugestões de leitura\n• Livro, p. 3"
-    )
+    digest = app.page.locator("#digest-list .digest-body")
+    expect(digest.locator("h4")).to_have_text(["Resumo das reflexões", "Sugestões de leitura"])
+    expect(digest.locator("li")).to_have_text(["Reuniões tarde cansam.", "Livro, p. 3"])
 
 
 @pytest.mark.parametrize("width", _PHONES)

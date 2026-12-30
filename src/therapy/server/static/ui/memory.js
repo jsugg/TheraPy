@@ -54,6 +54,10 @@
       digestWaiting: "Your written digest is ready, further down this page.",
       waitedNoDevice: "No device has notifications on, so this waited for you here.",
       waitedNotSent: "No notification was sent for this one. It waited for you here.",
+      waitedNoDeviceMany: "No device has notifications on, so these waited for you here.",
+      waitedNotSentMany: "No notification was sent for these. They waited for you here.",
+      showMoreWaiting_one: "Show {count} more message", showMoreWaiting_other: "Show {count} more messages",
+      showMoreReflections_one: "Show {count} more reflection", showMoreReflections_other: "Show {count} more reflections",
       checkInSeen: "Seen in the app",
       checkInsKept_one: "{count} message stayed in the app and was not sent to any device.",
       checkInsKept_other: "{count} messages stayed in the app and were not sent to any device.",
@@ -69,7 +73,10 @@
       reflectionConfirmedToast: "Good to know. I'll keep it in mind.",
       reflectionSeeHowNoted: "See how I noted it",
       reflectionSnoozedUntil: "Snoozed until {date}",
-      reflectionOfferedWhen: "Offered {when}",
+      reflectionOffered_today: "Offered today",
+      reflectionOffered_yesterday: "Offered yesterday",
+      reflectionOffered_thisWeek: "Offered this week",
+      reflectionOffered_earlier: "Offered earlier",
       reflectionOffered: "Offered",
       mutedThemeEntry: "Never raise first: {quotes}",
       mutedThemesHeading: "Muted reflection topics",
@@ -111,6 +118,10 @@
       digestWaiting: "Seu resumo escrito está pronto, mais abaixo nesta página.",
       waitedNoDevice: "Nenhum aparelho está com as notificações ativadas, então esta mensagem esperou por você aqui.",
       waitedNotSent: "Nenhuma notificação foi enviada desta vez. A mensagem esperou por você aqui.",
+      waitedNoDeviceMany: "Nenhum aparelho está com as notificações ativadas, então estas mensagens esperaram por você aqui.",
+      waitedNotSentMany: "Nenhuma notificação foi enviada para estas mensagens. Elas esperaram por você aqui.",
+      showMoreWaiting_one: "Mostrar mais {count} mensagem", showMoreWaiting_other: "Mostrar mais {count} mensagens",
+      showMoreReflections_one: "Mostrar mais {count} reflexão", showMoreReflections_other: "Mostrar mais {count} reflexões",
       checkInSeen: "Visto no app",
       checkInsKept_one: "{count} mensagem ficou só no app e não foi enviada a nenhum aparelho.",
       checkInsKept_other: "{count} mensagens ficaram só no app e não foram enviadas a nenhum aparelho.",
@@ -120,13 +131,16 @@
       reflectionDiscuss: "Não tenho certeza, vamos conversar",
       reflectionNeverRaise: "Nunca mais toque nesse assunto",
       neverRaiseTitle: "Nunca mais tocar nesse assunto?",
-      neverRaiseDesc: "Este tema entra na sua lista de tópicos que o companheiro nunca puxa primeiro. Você ainda pode trazê-lo quando quiser e remover da lista em Limites a qualquer momento.",
+      neverRaiseDesc: "Este tema entra na sua lista de tópicos que sua companhia nunca puxa primeiro. Você ainda pode trazê-lo quando quiser e remover da lista em Limites a qualquer momento.",
       neverRaiseConfirm: "Nunca mais tocar nisso",
       reflectionSnoozedToast: "Tudo bem. Vai ficar em Reflexões quando você quiser.",
       reflectionConfirmedToast: "Bom saber. Vou manter isso em mente.",
       reflectionSeeHowNoted: "Ver como anotei",
-      reflectionSnoozedUntil: "Adiado até {date}",
-      reflectionOfferedWhen: "Mostrada {when}",
+      reflectionSnoozedUntil: "Adiada até {date}",
+      reflectionOffered_today: "Mostrada hoje",
+      reflectionOffered_yesterday: "Mostrada ontem",
+      reflectionOffered_thisWeek: "Mostrada esta semana",
+      reflectionOffered_earlier: "Mostrada há algum tempo",
       reflectionOffered: "Mostrada",
       mutedThemeEntry: "Nunca puxar primeiro: {quotes}",
       mutedThemesHeading: "Temas silenciados",
@@ -168,6 +182,10 @@
       digestWaiting: "Tu resumen escrito está listo, más abajo en esta página.",
       waitedNoDevice: "Ningún dispositivo tiene activadas las notificaciones, así que este mensaje te esperó aquí.",
       waitedNotSent: "Esta vez no se envió ninguna notificación. El mensaje te esperó aquí.",
+      waitedNoDeviceMany: "Ningún dispositivo tiene activadas las notificaciones, así que estos mensajes te esperaron aquí.",
+      waitedNotSentMany: "No se envió ninguna notificación para estos mensajes. Te esperaron aquí.",
+      showMoreWaiting_one: "Mostrar {count} mensaje más", showMoreWaiting_other: "Mostrar {count} mensajes más",
+      showMoreReflections_one: "Mostrar {count} reflexión más", showMoreReflections_other: "Mostrar {count} reflexiones más",
       checkInSeen: "Visto en la app",
       checkInsKept_one: "{count} mensaje se quedó en la app y no se envió a ningún dispositivo.",
       checkInsKept_other: "{count} mensajes se quedaron en la app y no se enviaron a ningún dispositivo.",
@@ -177,13 +195,16 @@
       reflectionDiscuss: "No estoy seguro, hablemos de esto",
       reflectionNeverRaise: "No vuelvas a sacar este tema",
       neverRaiseTitle: "¿No volver a sacar este tema?",
-      neverRaiseDesc: "Este tema se agrega a tu lista de temas que tu acompañante nunca saca primero. Aún puedes mencionarlo tú y quitarlo de Límites en cualquier momento.",
+      neverRaiseDesc: "Este tema se agrega a tu lista de temas que tu compañía nunca saca primero. Aún puedes mencionarlo tú y quitarlo de Límites en cualquier momento.",
       neverRaiseConfirm: "No volver a sacarlo",
       reflectionSnoozedToast: "De acuerdo. Quedará en Reflexiones cuando quieras verlo.",
       reflectionConfirmedToast: "Gracias por decírmelo. Lo tendré en cuenta.",
       reflectionSeeHowNoted: "Ver cómo lo anoté",
-      reflectionSnoozedUntil: "Pospuesto hasta {date}",
-      reflectionOfferedWhen: "Mostrada {when}",
+      reflectionSnoozedUntil: "Pospuesta hasta {date}",
+      reflectionOffered_today: "Mostrada hoy",
+      reflectionOffered_yesterday: "Mostrada ayer",
+      reflectionOffered_thisWeek: "Mostrada esta semana",
+      reflectionOffered_earlier: "Mostrada hace un tiempo",
       reflectionOffered: "Mostrada",
       mutedThemeEntry: "No sacar primero: {quotes}",
       mutedThemesHeading: "Temas silenciados",
@@ -489,7 +510,7 @@
     }
     if (insight?.delivered_at) {
       const when = window.DateGroups?.group?.(insight.delivered_at);
-      if (when) return I18n.t("reflectionOfferedWhen", { when });
+      if (when) return I18n.t(`reflectionOffered_${when}`);
     }
     return I18n.t("reflectionOffered");
   }
@@ -738,6 +759,10 @@
           body: JSON.stringify({ topic: message.about || message.context }),
         });
         if (account !== window.TherapyAccountGate?.accountId) return;
+        // A standing rule, set from a card: said as it is when set under Coming up.
+        window.Toast?.show({
+          message: I18n.t("topicMuted", { topic: message.about || message.context }), duration: 6000,
+        });
       }
       if (message.id) {
         const path = action === "mute" ? "dismiss" : action;
@@ -942,6 +967,17 @@
       const previous = root.querySelector(".check-in-hero");
       clearWaiting();
       let target = null;
+      // Past two, the newest two show and the rest wait behind one button; when every one of them
+      // waited unsent, that is said once above them and not under each.
+      const waited = (message) => !message.notified && message.channel !== "greeting";
+      const many = messages.length > 2;
+      const sayOnce = many && messages.every(waited);
+      const ownNote = () => {
+        const note = document.createElement("p");
+        note.className = "outreach-note";
+        note.textContent = I18n.t(devices ? "waitedNotSent" : "waitedNoDevice");
+        return note;
+      };
       observer = new IntersectionObserver((entries, source) => {
         if (source !== observer) return;
         for (const entry of entries) {
@@ -952,6 +988,11 @@
       root.replaceChildren(...messages.map((message) => {
         if (message === selected && previous?.dataset.messageId === message.id) {
           target = previous;
+          // Kept as it stands, it may have lost its own line to a group that has since shrunk,
+          // or carry one written before the inbox said whether a device has notifications on.
+          previous.hidden = false;
+          previous.querySelector(".outreach-note")?.remove();
+          if (waited(message) && !sayOnce) previous.append(ownNote());
           observer.observe(previous);
           return previous;
         }
@@ -976,15 +1017,34 @@
           }, { api, ...reflectionHandlers }));
         }
         if (message.channel === "check_in" && !message.insight_id) card.append(actionButtons(message));
-        if (!message.notified && message.channel !== "greeting") {
-          const note = document.createElement("p");
-          note.className = "outreach-note";
-          note.textContent = I18n.t(devices ? "waitedNotSent" : "waitedNoDevice");
-          card.append(note);
-        }
+        if (waited(message) && !sayOnce) card.append(ownNote());
         observer.observe(card);
         return card;
       }));
+      if (sayOnce) {
+        // A card kept from the last paint may still carry its own.
+        for (const kept of root.querySelectorAll(".outreach-message .outreach-note")) kept.remove();
+        const note = document.createElement("p");
+        note.className = "outreach-note";
+        note.textContent = I18n.t(devices ? "waitedNotSentMany" : "waitedNoDeviceMany");
+        root.prepend(note);
+      }
+      if (many) {
+        const cards = [...root.querySelectorAll(".outreach-message")];
+        const rest = cards.slice(2).filter(card => card !== target);
+        for (const card of rest) card.hidden = true;
+        const more = document.createElement("button");
+        more.type = "button";
+        more.className = "outreach-more";
+        more.textContent = I18n.plural("showMoreWaiting", rest.length);
+        more.addEventListener("click", () => {
+          for (const card of rest) card.hidden = false;
+          more.remove();
+          rest[0].tabIndex = -1;
+          rest[0].focus();
+        });
+        if (rest.length) cards[1].after(more);
+      }
       if (jobId && !target) {
         const unavailable = document.createElement("p");
         unavailable.className = "check-in-unavailable";
@@ -992,6 +1052,18 @@
         root.prepend(unavailable);
       }
       return target;
+    }
+
+    // Reflections shows no settings, but a list of schedules that did not load is not a silent
+    // failure: its card is shown there with its retry.
+    function showSettings(inside, failed = true) {
+      const card = inside?.closest(".notification-settings");
+      if (!card) return;
+      inside.toggleAttribute("data-load-failed", failed);
+      if (failed && !card.hasAttribute("data-open")) card.setAttribute("data-open", "failed");
+      else if (card.getAttribute("data-open") === "failed" && !card.querySelector("[data-load-failed]")) {
+        card.removeAttribute("data-open");
+      }
     }
 
     async function loadSection(ids, path, paint, current, reload) {
@@ -1003,6 +1075,7 @@
         const data = await api(path, { headers: accountHeaders() });
         if (!current()) return false;
         await paint(data);
+        for (const container of roots) showSettings(container, false);
         return true;
       } catch {
         if (!current()) return false;
@@ -1014,6 +1087,7 @@
           retry.addEventListener("click", reload || (() => loadSection(ids, path, paint, current)));
           if (!container.querySelector(".check-in-unavailable")) container.replaceChildren();
           container.append(I18n.t("outreachLoadFailed") + " — ", retry);
+          showSettings(container);
         }
         return false;
       }
@@ -1087,6 +1161,8 @@
     function confirmPushTest() {
       resetTestState();
       setTestStatus("pushTestConfirmed", "ok");
+      // The result is said among the notification settings, which have a screen of their own.
+      select("outreach", { view: "notifications", focus: false });
     }
 
     function setTestStatus(key, tone = "") {
@@ -1575,7 +1651,11 @@
     });
 
     return {
-      renderPushState, syncPushIfGranted, confirmPushTest, knownPushState: () => browserProblem() || state, PUSH_STATE_KEYS,
+      renderPushState, syncPushIfGranted, confirmPushTest,
+      // Never asked means off: there is nothing to look up before saying so.
+      knownPushState: () => browserProblem()
+        || (state === "unknown" && Notification.permission === "default" ? "off" : state),
+      PUSH_STATE_KEYS,
     };
   }
 
@@ -1587,6 +1667,45 @@
       tab.addEventListener("click", () => select(tab.dataset.memoryTab));
       tab.addEventListener("keydown", onTabKeydown);
     }
+    // Reflections holds no settings: its one control opens their screen, and that screen's Back
+    // comes back to the tab, where the person was.
+    const schedule = document.getElementById("reflections-schedule");
+    schedule?.addEventListener("click", () => {
+      const workspace = document.getElementById("model-workspace");
+      const from = workspace.scrollTop;
+      select("outreach", { view: "notifications", focus: false });
+      const back = document.createElement("button");
+      back.type = "button";
+      back.id = "reflections-return";
+      back.className = "more-back-btn";
+      const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      icon.setAttribute("class", "icon");
+      icon.setAttribute("aria-hidden", "true");
+      const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+      use.setAttribute("href", "#i-back");
+      icon.append(use);
+      const label = document.createElement("span");
+      label.className = "more-back-label";
+      label.textContent = I18n.t("back");
+      back.append(icon, label);
+      const comeBack = () => {
+        if (workspace.dataset.return !== "outreach") return;
+        select("outreach", { focus: false });
+        workspace.scrollTop = from;
+        schedule.focus({ preventScroll: true });
+      };
+      // The browser's Back takes the same step as the screen's own, when More's history is in play.
+      const leave = window.TherapyMore?.pushInner?.(comeBack);
+      back.addEventListener("click", () => {
+        comeBack();
+        leave?.();
+      });
+      const header = workspace.querySelector(".workspace-header");
+      header.prepend(back);
+      workspace.dataset.return = "outreach";
+      workspace.scrollTop = 0;
+      header.querySelector("h2").focus({ preventScroll: true });
+    });
     controls.className = "memory-translation";
     controls.hidden = true;
     toggle.type = "button";
@@ -1623,6 +1742,26 @@
       tab.tabIndex = active ? 0 : -1;
     }
     for (const panel of panels) panel.hidden = panel.dataset.memoryPanel !== value;
+    const workspace = document.getElementById("model-workspace");
+    // A way back to Reflections belongs to the one visit that put it there.
+    document.getElementById("reflections-return")?.remove();
+    delete workspace.dataset.return;
+    const heading = workspace.querySelector(".workspace-header h2");
+    // Notifications is the Reflections tab shown as its settings alone, under its own name.
+    const view = options.view === "notifications" && value === "outreach" ? "notifications" : "";
+    heading.dataset.i18n = view ? "proactiveReflections"
+      : { memories: "memories", outreach: "reachingOut", data: "yourData" }[value];
+    heading.textContent = I18n.t(heading.dataset.i18n);
+    workspace.dataset.tab = value;
+    workspace.dataset.view = view;
+    // Shown alone, with no tabs, that panel is a region under the screen's title.
+    const outreach = panels.find((panel) => panel.dataset.memoryPanel === "outreach");
+    outreach.setAttribute("role", view ? "region" : "tabpanel");
+    outreach.setAttribute("aria-labelledby", view ? "workspace-title" : "memory-tab-outreach");
+    // The close button names what it closes.
+    const close = document.getElementById("model-close");
+    close.dataset.i18nAria = value === "memories" ? "closeMemory" : "close";
+    close.setAttribute("aria-label", I18n.t(close.dataset.i18nAria));
     if (value === "memories") translateVisit();
     if (options.focus !== false) selected.focus();
     document.dispatchEvent(new Event("therapy:memory-tab"));

@@ -125,7 +125,7 @@ def test_reflections_tab_lists_snoozed_with_wake_date_and_fits_320px_container(
         ],
     )
     app.page.locator("#more").click()
-    app.page.locator("[data-option='memory'], button:has-text('Memory')").first.click()
+    app.page.locator("[data-option='memory'], .sheet.show button:has-text('Memor')").first.click()
     app.page.locator("#memory-tab-outreach").click()
     expect(app.page.locator("#memory-tab-outreach")).to_have_text("Reflections")
     cards = app.page.locator("#pending-insights .reflection-card")

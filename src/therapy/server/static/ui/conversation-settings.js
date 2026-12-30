@@ -7,10 +7,12 @@
     reading_comfort: { normal: "voiceNormal", spacious: "readingSpacious" },
     memory_search: { off: "soundOff", on: "soundOn" },
   };
+  // The order a sheet lists them in. An object lists "1" before "0.85", and On comes first everywhere else.
+  const ORDER = { voice_speed: ["0.85", "1", "1.15"], memory_search: ["on", "off"] };
   const controls = [
     { id: "voice", field: "voice_timing", label: "voiceTiming", description: "voiceTimingDesc" },
     { id: "voice-speed", field: "voice_speed", label: "voiceSpeed" },
-    { id: "reading-comfort", field: "reading_comfort", label: "readingComfort" },
+    { id: "reading-comfort", field: "reading_comfort", label: "readingComfort", about: "readingComfortDesc" },
     { id: "memory-search", field: "memory_search", label: "memorySearch", description: "memorySearchDesc" },
   ];
   const FIXED = {
@@ -21,6 +23,9 @@
   let preferences = { voice_speed: 1, reading_comfort: "normal", memory_search: "off" };
   const supported = { voice_speed: true, memory_search: true };
   let revision = 0;
+  const saveTurns = new Map();
+  // What the server last held for a setting whose saves are still out.
+  const settled = new Map();
 
   // Navigation stack and browser history controller for the More menu.
   // Depth 0 = chat, depth 1 = More sheet, depth 2 = sub-sheet, workspace, or dialog opened from More.
@@ -41,6 +46,8 @@
   let activeSection = null;
   let returning = false;
   const popHandlers = { 1: null, 2: null };
+  // Depth 3: a screen opened from inside a section that More opened. Back leaves it first.
+  let inner = null;
 
   function makeNavState(depth) {
     const base = history.state && typeof history.state === "object" ? { ...history.state } : {};
@@ -51,7 +58,7 @@
   function readLandedDepth(state) {
     const tag = state && typeof state === "object" ? state[NAV_KEY] : null;
     if (!tag || tag.run !== navRun) return 0;
-    return tag.depth === 1 || tag.depth === 2 ? tag.depth : 0;
+    return tag.depth === 1 || tag.depth === 2 || tag.depth === 3 ? tag.depth : 0;
   }
 
   function syncHistory() {
@@ -83,13 +90,29 @@
     if (depth > 0 && desiredDepth === 0 && historyDepth === 0 && unwindingTo === null) {
       navRun += 1;
     }
+    if (depth < 3) inner = null;
     desiredDepth = depth;
     syncHistory();
   }
 
+  function pushInner(onBack) {
+    if (typeof onBack !== "function" || desiredDepth !== 2) return null;
+    setDesiredDepth(3);
+    inner = onBack;
+    // For the screen's own Back: the same step, taken without the browser's.
+    return () => { if (desiredDepth === 3) setDesiredDepth(2); };
+  }
+
   function handleUserBack(landedDepth) {
-    const previous = desiredDepth;
+    let previous = desiredDepth;
     desiredDepth = landedDepth;
+    if (previous === 3) {
+      const leave = inner;
+      inner = null;
+      leave?.();
+      if (landedDepth === 2) return;
+      previous = 2;
+    }
     if (previous === 2 && landedDepth === 1) {
       const handler = popHandlers[2];
       if (handler) handler({ fromPopstate: true, exitAll: false });
@@ -392,7 +415,9 @@
   async function openSectionSheet(config, options = {}) {
     const fromMore = openedFromMore();
     const sheetConfig = fromMore && !Object.hasOwn(config, "backLabel")
-      ? { ...config, backLabel: window.I18n?.t?.("back") || "Back", backId: window.Sheet?.BACK }
+      // Back goes up a level; the bottom button leaves, and says so as the menu's own does.
+      ? { ...config, backLabel: window.I18n?.t?.("back") || "Back", backId: window.Sheet?.BACK,
+        cancelLabel: window.I18n?.t?.("close") || config.cancelLabel }
       : config;
     const sheetOptions = fromMore && !Object.hasOwn(options, "focusReturn") && menuFocusReturn
       ? { ...options, focusReturn: menuFocusReturn }
@@ -456,6 +481,10 @@
 
   function accept(data, version = revision) {
     if (version !== revision || !data) return;
+    apply(data);
+  }
+
+  function apply(data) {
     for (const [field, labels] of Object.entries(LABELS)) {
       if (Object.hasOwn(labels, data[field])) preferences[field] = data[field];
     }
@@ -478,7 +507,7 @@
     return field === "voice_timing" ? window.VoiceDock?.endpoint() || "normal" : preferences[field];
   }
 
-  function rows(group) {
+  function rows(group, { switches = false } = {}) {
     return controls.map(({ id, field, label, description }) => {
       if (supported[field] === false) {
         return {
@@ -489,7 +518,10 @@
       return {
         id, group, label: I18n.t(label),
         ...(description ? { description: I18n.t(description) } : {}),
-        value: I18n.t(LABELS[field][selected(field)]),
+        // A choice of on or off is a switch in its row, for a caller that can draw one.
+        ...(switches && field === "memory_search"
+          ? { on: selected(field) === "on" }
+          : { value: I18n.t(LABELS[field][selected(field)]) }),
       };
     });
   }
@@ -523,13 +555,15 @@
     }
     const control = controls.find((entry) => entry.id === id);
     if (!control) return "cancel";
-    const { field, label, description } = control;
+    const { field, label } = control;
+    // `about` is said in the sheet only: the menu row has no line to spare for it.
+    const description = control.description || control.about;
     if (supported[field] === false) return "back";
     const current = String(selected(field));
     const { choice, outcome } = await openSectionSheet({
       title: I18n.t(label),
       ...(description ? { subtitle: I18n.t(description) } : {}),
-      options: Object.entries(LABELS[field]).map(([value, key]) => ({
+      options: (ORDER[field] || Object.keys(LABELS[field])).map((value) => [value, LABELS[field][value]]).map(([value, key]) => ({
         id: value, label: I18n.t(key), selected: value === current,
         ...(field === "voice_timing" ? { description: I18n.t(key + "Desc") } : {}),
       })),
@@ -538,19 +572,49 @@
     if (outcome !== "selected" || choice === null) return outcome;
     if (choice === current) return "selected";
     if (supported[field] === false) return "selected";
-    const version = ++revision;
-    try {
-      const value = field === "voice_speed" ? Number(choice) : choice;
-      const data = await api("/api/preferences", {
-        method: "PATCH", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ [field]: value }),
-      });
-      accept(data, version);
-      if (field === "voice_timing") document.dispatchEvent(new Event("therapy:voice-timing"));
-    } catch {
-      Toast.show({ message: I18n.t("requestFailed"), duration: 6000, noticeKey: "request-failed" });
-    }
+    save(id, field, choice, current, api);
     return "selected";
+  }
+
+  // The menu shows the new value at once; the save follows, and a failed one puts the old value back.
+  function save(id, field, choice, current, api) {
+    const version = ++revision;
+    // Which save of this one setting is the newest: its failure is undone whatever else is saving.
+    const turn = (saveTurns.get(field) || 0) + 1;
+    saveTurns.set(field, turn);
+    const number = (value) => (field === "voice_speed" ? Number(value) : value);
+    if (!settled.has(field)) settled.set(field, number(current));
+    accept({ [field]: number(choice) }, version);
+    const newest = () => saveTurns.get(field) === turn;
+    void api("/api/preferences", {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ [field]: number(choice) }),
+    }).then((data) => {
+      // An answer speaks for the setting it saved: its copy of the others may predate their own saves.
+      if (data && Object.hasOwn(data, field)) {
+        if (newest()) apply({ [field]: data[field] });
+        else if (settled.has(field)) settled.set(field, data[field]);
+      }
+      if (newest()) settled.delete(field);
+      if (field === "voice_timing") document.dispatchEvent(new Event("therapy:voice-timing"));
+    }, () => {
+      if (newest()) {
+        apply({ [field]: settled.get(field) });
+        settled.delete(field);
+      }
+      Toast.show({ message: I18n.t("requestFailed"), duration: 6000, noticeKey: "request-failed" });
+      const row = menuSheetOpen && document.querySelector(`.sheet.show .opt[data-id="${id}"]`);
+      if (!row) return;
+      if (row.getAttribute("role") === "switch") row.setAttribute("aria-checked", String(selected(field) === "on"));
+      else if (row.querySelector(".ov")) row.querySelector(".ov").textContent = I18n.t(LABELS[field][selected(field)]);
+    });
+  }
+
+  function flip(id, api) {
+    const { field } = controls.find((entry) => entry.id === id);
+    const current = selected(field);
+    save(id, field, current === "on" ? "off" : "on", current, api);
+    return selected(field) === "on";
   }
 
   window.TherapyMore = Object.freeze({
@@ -558,6 +622,7 @@
     openedFromMore,
     isFromMore: openedFromMore,
     pushLevel,
+    pushInner,
     returnToMore,
     attachBack,
     openSectionSheet,
@@ -569,6 +634,6 @@
     notifySectionClosed,
   });
   window.ConversationSettings = Object.freeze({
-    accept, load, rows, extensionRows, choose, isControl, revision: () => revision,
+    accept, load, rows, extensionRows, choose, flip, isControl, revision: () => revision,
   });
 })();

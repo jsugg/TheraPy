@@ -292,7 +292,10 @@ _FAULT_TEXTS: dict[str, dict[str, tuple[str, str]]] = {
             _PERSON, "settleRejectedAudioTurn showAudioTurnNoSoundNotice voiceCaptureMemoryOnly",
         ),
         "chooseConversationStyle": (_OWN, "requestFailed"),
-        "openMoreSheet": (_OWN, "requestFailed"),
+        "openMoreSheet": (_OWN, "notificationsBlockedDesc requestFailed"),
+        "act": (_OWN, "requestFailed"),
+        # A never-remember rule and a muted topic are each removed with the same warning and undo.
+        "renderBoundaries": (_OWN, "removeBoundaryDesc removeBoundaryDesc reportFailure reportFailure"),
     },
     "app.js": {
         **_CLIENTS,
@@ -340,7 +343,7 @@ _FAULT_TEXTS: dict[str, dict[str, tuple[str, str]]] = {
     "ui/profile.js": {
         "profileForm": (_OWN, "requestFailed"),
         "choose": (_OWN, "requestFailed"),
-        "openCelebration": (_OWN, "requestFailed"),
+        "celebration": (_OWN, "requestFailed"),
     },
     "ui/memory.js": {
         "actionButtons": (_OWN, "tryAgainNow"),
@@ -363,7 +366,7 @@ _FAULT_TEXTS: dict[str, dict[str, tuple[str, str]]] = {
     },
     "ui/conversation-settings.js": {
         "FIXED": (_NO_FAULT, "memorySearchUnavailable voiceSpeedUnavailable"),
-        "choose": (_OWN, "requestFailed"),
+        "save": (_OWN, "requestFailed"),
     },
     "ui/owner-accounts.js": {"run": (_OWN, "requestFailed")},
     "ui/toast.js": {

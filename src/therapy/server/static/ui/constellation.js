@@ -52,7 +52,7 @@
   }
 
   function clusterPosition(index, count) {
-    if (count < 10) {
+    if (count < 7) {
       const angle = -Math.PI / 2 + (2 * Math.PI * index) / count;
       return [CENTER_X + Math.cos(angle) * 230, CENTER_Y + Math.sin(angle) * 105];
     }
@@ -89,6 +89,14 @@
       );
     });
     svg.appendChild(orbit);
+    // A long name near an edge is moved in until all of it shows.
+    for (const label of orbit.querySelectorAll(".graph-label")) {
+      let box;
+      try { box = label.getBBox(); } catch { continue; }
+      if (!box.width) continue;
+      const shift = box.x < 6 ? 6 - box.x : Math.min(0, 714 - (box.x + box.width));
+      if (shift) label.setAttribute("x", Number(label.getAttribute("x")) + shift);
+    }
   }
 
   function renderClaims(svg, type, nodes) {
@@ -219,7 +227,8 @@
     elementNode.addEventListener("keydown", (event) => {
       if (!["Enter", " "].includes(event.key)) return;
       event.preventDefault();
-      callback();
+      // As a click, so whoever listens for one on the map hears it too.
+      elementNode.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
   }
 

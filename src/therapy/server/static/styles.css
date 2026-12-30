@@ -292,6 +292,8 @@ body {
 .memory-tabs button {
   min-width: 0;
   padding-inline: 0.65rem;
+  /* The unchosen chip's edge: a tab that is not chosen is still a tab. */
+  border-color: color-mix(in srgb, var(--text-low) 70%, var(--ink-100));
   background: transparent;
   color: var(--text-mid);
   box-shadow: var(--edge-1);
@@ -314,7 +316,8 @@ body {
 /* Buttons step up one surface from the card they sit on. */
 .workspace-card button:not(.danger-outline):not(.filter-chip):not(.confirm):not(.icon-button):not(.check-in-entry-action) {
   background: var(--quiet-button, var(--ink-200));
-  border-color: var(--ink-400);
+  /* The same edge as an unchosen chip: 3:1 against the card in both appearances. */
+  border-color: color-mix(in srgb, var(--text-low) 70%, var(--ink-100));
 }
 .filter-row { display: flex; align-items: end; flex-wrap: wrap; gap: .75rem; margin: 1rem 0; }
 .chip-filter { min-width: 100%; margin: 0; padding: 0; border: 0; }
@@ -328,11 +331,13 @@ body {
   scrollbar-width: none;
 }
 .filter-chips::-webkit-scrollbar { display: none; }
-.filter-chip { flex: 0 0 auto; min-height: 2.75rem; padding: .45rem .75rem; border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--text-hi); }
+/* An unchosen chip is still a control: its outline holds 3:1 against the card in the dark too. */
+.filter-chip { flex: 0 0 auto; min-height: 2.75rem; padding: .45rem .75rem; border: 1px solid color-mix(in srgb, var(--text-low) 70%, var(--ink-100)); border-radius: 999px; background: transparent; color: var(--text-hi); }
 :where(:root[data-theme="light"]) :is(.filter-chip, .memory-tabs button) { border-color: #777670; }
 /* Chosen reads as a raised, outlined chip: the page's one accent fill is its tab. */
 .filter-chip[aria-pressed="true"] { border-color: var(--text-hi); background: var(--ink-300); }
 .filter-row label { display: grid; gap: .3rem; min-width: 9rem; font-size: .84rem; }
+.filter-row .type-filter { flex: 1 1 100%; }
 .filter-row input, .filter-row select { max-width: 20rem; }
 /* Memory's forms use the app's field, not the browser's default control. */
 .workspace input:not([type="file"]):not([type="checkbox"]):not([type="radio"]):not(.sr-only),
@@ -431,6 +436,9 @@ button.confirm {
 }
 button.confirm:hover { border-color: var(--positive); }
 .boundary-row { border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent); padding: .55rem 0; }
+/* A long rule wraps; its Remove button keeps its shape. */
+.boundary-row > span { min-width: 0; overflow-wrap: anywhere; }
+.boundary-row > button { flex: none; }
 /* Graph surfaces follow the scheme tokens too — the fixed mint/white fills below
    were the other half of the dark-mode flashbang (audit C3). */
 /* A band, not a canvas. At 18rem tall the graph floated in a void and pushed
@@ -610,7 +618,19 @@ button.confirm:hover { border-color: var(--positive); }
   text-underline-offset: 0.2em;
 }
 .outreach-message .outreach-note { margin-top: 0.5rem; font-size: 0.82rem; color: var(--text-mid); }
+/* Said once for all of them, why they waited leads the group. */
+#in-app-outreach > .outreach-note { margin: 0 0 .5rem; color: var(--text-mid); font-size: .85rem; }
+#in-app-outreach > .outreach-more {
+  width: 100%;
+  margin-bottom: .75rem;
+  border-color: color-mix(in srgb, var(--text-low) 70%, var(--ink-100));
+  background: transparent;
+}
 #digest-list pre { white-space: pre-wrap; font: inherit; overflow-x: auto; }
+.digest-body h4 { margin: .875rem 0 .25rem; font-size: 1rem; font-weight: 600; }
+.digest-body ul { margin: 0; padding-inline-start: 1.25rem; }
+.digest-body li { margin-block: .25rem; overflow-wrap: anywhere; }
+.digest-body p { margin: .5rem 0 0; }
 #model-detail, #crisis-resources {
   width: min(42rem, calc(100% - 2rem)); max-height: 85vh; overflow: auto;
   border: 0; border-radius: 1rem;
@@ -685,8 +705,53 @@ button.confirm:hover { border-color: var(--positive); }
   text-decoration: none;
 }
 #crisis-country-status { color: var(--text-mid); font-size: var(--t-meta); }
-#crisis-contacts { padding-inline-start: 1.4rem; }
-#crisis-contacts li { margin-block: .4rem; overflow-wrap: anywhere; }
+#crisis-country-now { margin: 0 0 .5rem; color: var(--text-mid); font-size: var(--t-meta); }
+#crisis-country-now:empty { display: none; }
+#crisis-contacts { display: grid; gap: .5rem; margin-block: .25rem .875rem; padding: 0; list-style: none; }
+#crisis-contacts li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+  min-height: 3.5rem;
+  padding: .375rem .375rem .375rem .875rem;
+  border-radius: .875rem;
+  background: var(--ink-200);
+  box-shadow: var(--edge-1);
+  overflow-wrap: anywhere;
+}
+#crisis-contacts .crisis-contact-name { min-width: 0; font-weight: 500; line-height: 1.35; }
+#crisis-contacts :is(a, .crisis-contact-number) {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .375rem;
+  /* Sized by its padding, not a minimum: a number taken out of the layout must be able to reach zero. */
+  padding: .6875rem 1.25rem;
+  border-radius: 999px;
+  font-size: 1.0625rem;
+  line-height: 1.375rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+#crisis-contacts a { background: var(--accent); color: var(--accent-ink); text-decoration: none; }
+#crisis-contacts a::before {
+  content: "";
+  width: 1rem;
+  height: 1rem;
+  background: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+#crisis-contacts .crisis-contact-number { box-shadow: inset 0 0 0 1px var(--ink-400); }
+/* What cannot be dialled may be an address: it wraps, and takes a line of its own when it is long. */
+#crisis-contacts li:has(> .crisis-contact-number) { flex-wrap: wrap; }
+#crisis-contacts .crisis-contact-number {
+  flex: 0 1 auto;
+  min-width: 0;
+  border-radius: .875rem;
+  overflow-wrap: anywhere;
+}
 #crisis-resources :empty:not(svg) { margin-block: 0; }
 
 @media (max-width: 720px) {
@@ -694,6 +759,7 @@ button.confirm:hover { border-color: var(--positive); }
   .filter-row > label { flex: 1 1 9rem; }
   /* A select shows only its chosen line, so it takes the row rather than cut it. */
   .filter-row > label:has(> select) { flex-basis: 100%; }
+  .filter-row > label:has(> select) > select { max-width: none; }
   .channel-settings { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
@@ -1423,6 +1489,10 @@ html[data-voice-debug="true"] .voice-status-dots { display: none; }
   line-height: 1.5;
 }
 
+/* A card that holds one line saying it is empty ends where the line does. */
+:is(#pending-insights, #upcoming-check-in, #past-check-ins) > p:only-child:not([class]) { margin: .5rem 0 0; color: var(--text-mid); }
+#pending-insights .reflections-more { width: 100%; margin-top: .75rem; }
+.reflections-later { margin: 1rem 0 .5rem; color: var(--text-mid); font: 600 var(--t-meta)/1.3 var(--font-body); }
 .reflection-status {
   margin: 0 0 0.25rem;
   color: var(--text-mid);
@@ -1694,6 +1764,38 @@ button.toggle[aria-pressed="false"] { opacity: 0.44; }
 }
 
 .panel-intro { margin: 0 0 0.75rem; color: var(--text-hi); font-size: 0.95rem; }
+/* An off switch is an outline with a quiet knob: the weight belongs to on. It holds 3:1 against a
+   row at rest and against the lighter row under a pointer. */
+:root { --switch-off: var(--text-low); }
+/* Reflections holds no settings: this row, under the line that promises them, opens their screen. */
+#reflections-schedule {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+  width: 100%;
+  min-height: 2.75rem;
+  margin: 0 0 .25rem;
+  padding: .5rem .875rem;
+  border: 1px solid color-mix(in srgb, var(--text-low) 70%, var(--ink-100));
+  border-radius: .75rem;
+  background: transparent;
+  color: var(--text-hi);
+  font: inherit;
+  font-weight: 500;
+  text-align: start;
+  box-shadow: none;
+}
+#reflections-schedule::after {
+  content: "";
+  flex: none;
+  width: 1rem;
+  height: 1rem;
+  background: var(--text-mid);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 6 6 6-6 6'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+/* While that screen was opened from the tab, its Back is the one that returns there. */
+.workspace[data-return] .workspace-header [data-more-back] { display: none; }
 .consequence { margin: 0.5rem 0 0; color: var(--text-low); font-size: 0.85rem; }
 .check-in-group { margin-top: 0.75rem; }
 .check-in-group h4 { margin: 0 0 0.35rem; font-size: 0.8rem; color: var(--text-low); }
@@ -1706,14 +1808,29 @@ button.toggle[aria-pressed="false"] { opacity: 0.44; }
   width: 100%;
   min-height: 2.75rem;
   padding: 0.6rem 0.25rem;
+  position: relative;
+  padding-inline-end: 1.75rem;
   border: 0;
   border-top: 1px solid var(--ink-400);
-  border-radius: 0.4rem;
+  /* Square, so the rule above it runs straight to both ends. */
+  border-radius: 0;
   background: transparent;
   color: inherit;
   font: inherit;
   text-align: left;
   cursor: pointer;
+}
+/* Each entry opens its conversation. */
+.check-in-entry-action::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  right: .25rem;
+  width: 1rem;
+  height: 1rem;
+  transform: translateY(-50%);
+  background: var(--text-low);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 6 6 6-6 6'/%3E%3C/svg%3E") center / contain no-repeat;
 }
 .check-in-entry-action:hover,
 .check-in-entry-action:focus-visible {
@@ -1792,7 +1909,7 @@ button.toggle[aria-pressed="false"] { opacity: 0.44; }
 }
 .check-ins-kept { margin: 0.75rem 0 0; color: var(--text-low); font-size: 0.85rem; }
 
-.upcoming-when { margin: 0 0 0.6rem; }
+.upcoming-when { margin: 0.5rem 0 0.6rem; }
 .upcoming-channel { white-space: nowrap; }
 .upcoming-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
 .upcoming-actions button { min-width: 0; }
@@ -2284,6 +2401,8 @@ html.sessions-open { overflow: hidden; }
     --measure: 46rem;
   }
   .sessions-docked .app-shell { padding-left: var(--rail); }
+  /* A dialog opened from the menu stands where the menu stood: over the conversation, not the window. */
+  .sessions-docked :is(#crisis-resources, dialog.owner-accounts):modal { left: var(--rail); }
   .sessions-docked .sessions-panel {
     inset: 0 auto 0 0;
     width: var(--rail);
@@ -2334,8 +2453,8 @@ html.sessions-open { overflow: hidden; }
     top: 50%;
     bottom: auto;
     translate: 0 -50%;
-    max-height: min(calc(100dvh - 2rem), 48rem);
-    padding-block: 1.125rem;
+    max-height: min(calc(100dvh - 2rem), 52rem);
+    padding-block: 0 1.125rem;
     border-radius: 1.375rem;
     box-shadow: var(--edge-2), var(--shadow);
     opacity: 0;
@@ -2344,6 +2463,7 @@ html.sessions-open { overflow: hidden; }
   }
   .sessions-docked .sheet.show { opacity: 1; transform: none; }
   .sessions-docked .sheet .grab { display: none; }
+  .sessions-docked .sheet-head { padding-top: 1.125rem; }
   .sessions-docked .toast { left: calc(var(--rail) + 1rem); max-width: var(--measure); }
 }
 .sessions-head {
@@ -2778,7 +2898,7 @@ html.sheet-open { overflow: hidden; }
   z-index: 1001;
   max-height: min(88dvh, 48rem);
   overflow-y: auto;
-  padding: 0.625rem max(1.125rem, var(--safe-r)) calc(1.125rem + var(--safe-b))
+  padding: 0 max(1.125rem, var(--safe-r)) calc(1.125rem + var(--safe-b))
     max(1.125rem, var(--safe-l));
   border: 0;
   border-radius: 1.375rem 1.375rem 0 0;
@@ -2788,8 +2908,8 @@ html.sheet-open { overflow: hidden; }
   transform: translateY(102%);
   transition: transform var(--dur) var(--ease);
   touch-action: pan-y;
-  /* A row reached by keyboard scrolls clear of the pinned Cancel. */
-  scroll-padding-block-end: 3.5rem;
+  /* A row reached by keyboard scrolls clear of the pinned Cancel and the pinned title. */
+  scroll-padding-block: 7rem 4.25rem;
 }
 
 .sheet.show { transform: none; }
@@ -2801,7 +2921,7 @@ html.sheet-open { overflow: hidden; }
   height: 0.25rem;
   margin: 0.125rem auto 0.875rem;
   border-radius: 999px;
-  background: var(--ink-400);
+  background: color-mix(in srgb, var(--text-low) 70%, var(--ink-100));
 }
 .more-back-btn {
   display: inline-flex;
@@ -2830,6 +2950,15 @@ html.sheet-open { overflow: hidden; }
   line-height: 1.4;
   min-width: 0;
 }
+/* On a phone a screen opened from the menu puts Back on a line above its title, as a choice sheet does:
+   beside Back and the close button a title had half the width and broke in two. */
+@media (max-width: 30rem) {
+  header:has(> .more-back-btn) { flex-wrap: wrap; row-gap: .25rem; }
+  header:has(> .more-back-btn) > .more-back-btn { order: 1; margin-inline-end: auto; }
+  header:has(> .more-back-btn) > :is(button, form):not(.more-back-btn) { order: 2; }
+  /* As specific as the crisis dialog's own title rule, which would keep the title on Back's line. */
+  :is(header, #crisis-resources .dialog-head):has(> .more-back-btn) > h2 { order: 3; flex: 1 0 100%; }
+}
 @media (hover: hover) {
   .more-back-btn:hover:not(:disabled) {
     border-color: transparent;
@@ -2838,9 +2967,13 @@ html.sheet-open { overflow: hidden; }
     box-shadow: none;
   }
 }
+/* The arrow starts where the title starts, with the button still inside its head: the button gives up
+   its leading padding and the icon its own inset. */
 .sheet .sheet-back {
   margin: 0 0 0.25rem;
+  padding-inline-start: 0;
 }
+.sheet .sheet-back .icon { margin-inline-start: -0.375rem; }
 .sheet h3 {
   margin: 0 0 0.1875rem;
   font: 500 var(--t-title)/1.2 var(--font-display);
@@ -2848,7 +2981,20 @@ html.sheet-open { overflow: hidden; }
   word-break: break-word;
   max-width: 100%;
 }
-.sheet h3:has(+ .sub[hidden]) { margin-bottom: 0.875rem; }
+.sheet-head:has(+ .sub[hidden]) h3 { margin-bottom: 0.875rem; }
+/* The handle, Back and the title hold the top of a long sheet; rows pass under them. */
+.sheet-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flow-root;
+  padding-top: 0.625rem;
+  background: var(--ink-100);
+  /* The head is the handle: a drag that starts on it is the sheet's, not the browser's scroll. */
+  touch-action: none;
+}
+/* Once rows pass under it, the title ends on a hairline, as Cancel begins on one. */
+.sheet.scrolled .sheet-head { box-shadow: 0 1px 0 var(--ink-300); }
 .sheet .sub {
   margin: 0 0 0.875rem;
   color: var(--text-mid);
@@ -2890,7 +3036,7 @@ html.sheet-open { overflow: hidden; }
 .sheet .opt .od {
   grid-column: 1;
   margin-top: 0.1875rem;
-  color: var(--text-low);
+  color: var(--text-mid);
   font-size: var(--t-meta);
   line-height: 1.45;
   text-wrap: pretty;
@@ -2916,6 +3062,8 @@ html.sheet-open { overflow: hidden; }
 .sheet .opt.persona .ot,
 .sheet .opt.persona .od { grid-column: 2; }
 .sheet .opt.persona .check { grid-column: 3; grid-row: 1 / span 2; margin-inline-start: 0; }
+/* With no tagline under it, the name stands level with the portrait. */
+.sheet .opt.persona .ot:not(:has(~ .od)) { grid-row: 1 / span 2; align-self: center; }
 .sheet .opt.persona img {
   grid-row: 1 / span 2;
   width: 2.75rem;
@@ -2944,6 +3092,8 @@ html.sheet-open { overflow: hidden; }
 .sheet .opt[aria-checked="true"] .od { color: var(--text-mid); }
 .sheet .opt:focus-visible { outline-offset: -2px; }
 .sheet .opt .check {
+  /* Flex, so the mark adds no line of its own to the row it sits in. */
+  display: flex;
   grid-row: 1 / span 2;
   grid-column: 2;
   align-self: center;
@@ -3603,12 +3753,25 @@ html.focus-active {
   background: var(--ink-200);
   box-shadow: var(--edge-1);
 }
-.owner-text { display: grid; flex: 1 1 8rem; min-width: 0; gap: 0.125rem; }
-.owner-label { overflow-wrap: anywhere; }
+/* An address keeps its line: the action drops below it before the address breaks. */
+.owner-text { display: grid; flex: 1 1 auto; min-width: 0; gap: 0.125rem; }
+.owner-label { overflow-wrap: break-word; }
 .owner-meta { color: var(--text-mid); font-size: var(--t-meta); overflow-wrap: anywhere; }
 .owner-row[data-status="accountDisabled"] .owner-status,
 .owner-row[data-status="accountErasing"] .owner-status { color: var(--warn); }
-.owner-action { flex: none; max-width: 100%; background: var(--ink-100); color: var(--text-hi); }
+.owner-action {
+  flex: none;
+  max-width: 100%;
+  border-color: color-mix(in srgb, var(--text-low) 70%, var(--ink-100));
+  background: var(--ink-100);
+  color: var(--text-hi);
+}
+.owner-action[data-armed] { border-color: var(--danger); color: var(--danger); }
+/* On a phone the action always sits under its row's words, so it does not move with an address's length. */
+@media (max-width: 30rem) {
+  .owner-row { flex-direction: column; align-items: flex-start; }
+  .owner-row .owner-text { width: 100%; }
+}
 .owner-accounts button:disabled { opacity: 0.6; cursor: progress; }
 
 /* Name and birthday (ui/profile.js): the first opening and the Profile section. */
@@ -3638,16 +3801,68 @@ dialog .profile-form { display: grid; gap: 1.25rem; margin: 0; text-align: start
   box-shadow: none;
 }
 .profile-form select { padding-inline: 0.5rem; }
+/* The app's arrow, where the longest month still fits beside it. */
+@media (min-width: 22.5rem) {
+  .profile-form select {
+    appearance: none;
+    padding-inline: 0.5rem 1.875rem;
+    background: var(--ink-200) var(--select-arrow) no-repeat right .5rem center / 1.125rem;
+  }
+}
 .profile-form :is(input, select):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .profile-form [aria-invalid="true"] { border-color: var(--warn); }
 .profile-form .profile-message { margin: 0; color: var(--warn); font-size: var(--t-body); }
 .profile-form .profile-message:empty { display: none; }
+.profile-option {
+  display: grid;
+  gap: 0.25rem;
+  margin-top: 1.25rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--ink-300);
+  text-align: start;
+}
+.profile-option p { margin: 0; color: var(--text-mid); font-size: var(--t-meta); }
+.profile-option .profile-option-error { color: var(--warn); }
+.profile-option .profile-option-error:empty { display: none; }
+.profile-option .profile-option-saved { min-height: 1.2em; }
+.profile-switch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  width: 100%;
+  min-height: 2.75rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-hi);
+  font: 500 var(--t-body)/1.3 var(--font-body);
+  text-align: start;
+  box-shadow: none;
+  cursor: pointer;
+}
+/* The track and its knob: filled and to the right when on. */
+.profile-switch::after {
+  content: "";
+  flex: none;
+  width: 2.75rem;
+  height: 1.625rem;
+  border-radius: 999px;
+  box-sizing: border-box;
+  border: .09375rem solid var(--switch-off);
+  background: radial-gradient(circle at .8125rem 50%, var(--switch-off) .5rem, transparent .5625rem) border-box transparent;
+  transition: background-color var(--dur) var(--ease), border-color var(--dur) var(--ease);
+}
+.profile-switch[aria-checked="true"]::after {
+  border-color: var(--accent);
+  background: radial-gradient(circle at 1.9375rem 50%, var(--accent-ink) .5625rem, transparent .625rem) border-box var(--accent);
+}
 
 /* Push leads the check-ins card: its state in a pill, its one action under it. */
 .push-panel {
   display: grid;
   gap: .5rem;
-  margin: 1rem 0 .25rem;
+  margin: 1rem 0;
   padding: .875rem;
   border-radius: .875rem;
   background: var(--ink-200);
@@ -3830,23 +4045,45 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 }
 .sheet .opt-group .opt + .opt { border-top: 1px solid var(--ink-300); }
 @media (min-width: 60rem) {
-  .sheet .opt-group-label { margin: .625rem .25rem .25rem; }
-  /* Two columns, so the whole menu shows without scrolling. The gap draws the hairlines. */
-  .sheet:has(.opt-group) { max-width: 50rem; }
-  .sheet .opt-group {
+  /* The gap sits under each block, not over each heading, so every column starts level. */
+  .sheet .opt-group-label { margin: 0 .25rem .25rem; break-after: avoid; }
+  /* Whole groups stand side by side, so each one reads top to bottom. */
+  .sheet:has(.opt-group) { max-width: 46rem; }
+  .sessions-docked .sheet:has(.opt-group) { max-width: min(46rem, calc(100vw - var(--rail) - 2rem)); }
+  .sheet .opt-groups { columns: 2; column-gap: 1rem; margin-bottom: .75rem; }
+  .sheet .opt-group { margin-bottom: 1rem; break-inside: avoid; }
+  /* The places lead the menu as one strip across its top; the settings stand in columns below. */
+  .sheet .opt-groups > .opt-group:first-child {
+    column-span: all;
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 1px;
-    margin-bottom: .375rem;
-    background: var(--ink-300);
+    grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
+    margin-bottom: .625rem;
   }
-  .sheet .opt-group .opt { min-height: 2.75rem; padding-block: .375rem; }
-  .sheet .opt-group .opt + .opt { border-top: 0; }
-  .sheet .opt-group .opt:last-child:nth-child(odd) { grid-column: 1 / -1; }
+  .sheet .opt-groups > .opt-group:first-child .opt {
+    align-content: start;
+    padding-block: .625rem;
+    border-top: 0;
+    box-shadow: -1px 0 0 var(--ink-300), 0 -1px 0 var(--ink-300);
+  }
+  /* A strip's cell is narrow: its badge sits under the title, which keeps the width its words need. */
+  .sheet .opt-groups > .opt-group:first-child .opt .ov.badge {
+    grid-row: 2;
+    grid-column: 1;
+    justify-self: start;
+    margin: .25rem 0 0;
+  }
+  .sheet .opt-group .opt { min-height: 2.75rem; padding-block: .375rem; align-content: center; }
+}
+@media (min-width: 80rem) {
+  .sheet:has(.opt-group) { max-width: 66rem; }
+  .sessions-docked .sheet:has(.opt-group) { max-width: min(66rem, calc(100vw - var(--rail) - 2rem)); }
+  .sheet .opt-groups { columns: 3; }
 }
 
 /* A value that is also a call to act reads as a badge, not as grey text. */
 .sheet .opt .ov.badge {
+  /* Its own padding replaces the value's gutter, so the gutter is a margin here. */
+  margin-inline-start: .75rem;
   padding: .1875rem .625rem;
   border-radius: 999px;
   background: var(--ink-300);
@@ -3854,9 +4091,22 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
   font-weight: 600;
   white-space: nowrap;
 }
+/* On a phone a badge beside the title takes the title's line from it: it sits under it. */
+@media (max-width: 30rem) {
+  .sheet .opt-group .opt .ov.badge { grid-row: 2; grid-column: 1; justify-self: start; margin: .25rem 0 0; padding-inline-start: .625rem; }
+}
 .sheet .opt .ov.badge[data-badge="accent"] { background: var(--accent); color: var(--accent-ink); }
 .sheet .opt .ov.badge[data-badge="positive"] { background: var(--positive); color: var(--positive-ink); }
 .sheet .opt .ov.badge[data-badge="warn"] { background: color-mix(in srgb, var(--warn) 22%, var(--ink-200)); }
+/* A neutral state carries the same dot here as on the screen it opens. */
+.sheet .opt .ov.badge[data-badge="muted"] { display: inline-flex; align-items: center; gap: .375rem; }
+.sheet .opt .ov.badge[data-badge="muted"]::before {
+  content: "";
+  width: .4375rem;
+  height: .4375rem;
+  border-radius: 50%;
+  background: var(--text-low);
+}
 /* With the value on the title's line, a description takes the row's full width. */
 .sheet .opt:not(.persona, :has(.check)) .od { grid-column: 1 / -1; }
 
@@ -3904,6 +4154,23 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 /* A row that cannot change now opens nothing: no chevron, no hover, a quieter value. */
 .sheet .opt[aria-disabled="true"] { cursor: default; }
 .sheet .opt-group .opt[aria-disabled="true"]::after { display: none; }
+/* A switch row ends in its track and knob, where other rows end in a chevron. */
+.sheet .opt-group .opt.switch { padding-inline-end: 4.25rem; }
+.sheet .opt-group .opt.switch::after {
+  right: .875rem;
+  width: 2.75rem;
+  height: 1.625rem;
+  border-radius: 999px;
+  box-sizing: border-box;
+  border: .09375rem solid var(--switch-off);
+  background: radial-gradient(circle at .8125rem 50%, var(--switch-off) .5rem, transparent .5625rem) border-box transparent;
+  mask: none;
+  transition: background-color var(--dur) var(--ease), border-color var(--dur) var(--ease);
+}
+.sheet .opt-group .opt.switch[aria-checked="true"]::after {
+  border-color: var(--accent);
+  background: radial-gradient(circle at 1.9375rem 50%, var(--accent-ink) .5625rem, transparent .625rem) border-box var(--accent);
+}
 .sheet .opt-group .opt[aria-disabled="true"] .ov:not(.badge) { color: var(--text-mid); }
 @media (hover: hover) {
   .sheet .opt[aria-disabled="true"]:hover { background: var(--ink-200); }
@@ -3967,7 +4234,7 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
   flex: 0 1 auto;
   max-width: 100%;
   white-space: normal;
-  border-color: var(--ink-400);
+  border-color: color-mix(in srgb, var(--text-low) 70%, var(--ink-100));
   background: transparent;
   color: var(--text-hi);
   font-size: var(--t-meta);
@@ -3999,9 +4266,9 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 }
 
 /* Blocked has one way forward: check again once it is allowed. */
-.push-panel:is([data-state="blocked"], [data-state="unsupported"]) #push-subscribe { display: none; }
+.push-panel:is([data-state="on"], [data-state="blocked"], [data-state="unsupported"]) #push-subscribe { display: none; }
 .workspace-card .push-panel #push-recheck {
-  border-color: var(--ink-400);
+  border-color: color-mix(in srgb, var(--text-low) 70%, var(--ink-100));
   background: transparent;
   color: var(--text-hi);
   font-weight: 600;
@@ -4009,10 +4276,85 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 
 /* A scrolling sheet ends on a hairline above Cancel, not a fade. */
 .sheet.scrolls .opt.ghost { box-shadow: 0 -1px 0 var(--ink-300), 0 -.625rem .625rem -.25rem var(--ink-100); }
+/* While rows are left under Cancel, a small arrow on its edge says so; at the end it goes. It is a
+   control of its own, not part of Cancel: pressing it shows the next rows. */
+.sheet-more { display: none; }
+.sheet.scrolls:not(.at-end) .sheet-more {
+  display: block;
+  position: sticky;
+  bottom: var(--cancel-top, 4.1875rem);
+  z-index: 2;
+  width: 2.75rem;
+  /* It takes no room of its own (its height is given back as margin): a sheet that fits must not be
+     made to scroll by its own mark. */
+  height: 2.75rem;
+  min-height: 0;
+  margin: -2.75rem auto 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  cursor: pointer;
+}
+.sheet-more::before,
+.sheet-more::after {
+  content: "";
+  position: absolute;
+  /* The target stands on Cancel's edge and takes none of Cancel; only the disc sits across the line. */
+  bottom: -.6875rem;
+  left: 50%;
+  width: 1.375rem;
+  height: 1.375rem;
+  translate: -50% 0;
+  border-radius: 50%;
+}
+/* A disc of the sheet's own colour breaks the hairline; the arrow is drawn on it. */
+.sheet-more::before { background: var(--ink-100); box-shadow: 0 0 0 1px var(--ink-300); }
+.sheet-more::after {
+  background: var(--text-mid);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") center / 1rem no-repeat;
+}
 
 
-/* The picker shows the chosen file's name in the app's type, not the browser's "No file chosen". */
-.workspace input[type="file"] { color: transparent; }
+/* The picker shows the chosen file's name in the app's type, not the browser's "No file chosen",
+   and its button in the app's language, not the browser's. The input stays for the keyboard. */
+.workspace label:has(> input[type="file"]) { position: relative; }
+.workspace label > input[type="file"] { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.workspace .file-button {
+  display: inline-flex;
+  justify-self: start;
+  align-items: center;
+  min-height: 2.75rem;
+  margin-inline-end: .75rem;
+  padding: 0 1rem;
+  border: 1px solid var(--ink-400);
+  border-radius: 0.9rem;
+  background: var(--quiet-button, var(--ink-200));
+  color: var(--text-hi);
+  cursor: pointer;
+}
+.workspace label:has(> input[type="file"]:focus-visible) .file-button {
+  outline: 2px solid var(--accent-glow);
+  outline-offset: 2px;
+}
+/* A count of memories says nothing about reflections or data. */
+.workspace[data-tab]:not([data-tab="memories"]) #model-subtitle { display: none; }
+.digest-card:has(#digest-list:empty) { display: none; }
+/* In the Reflections tab the settings are not shown: they have a screen of their own. Their card
+   appears here only when its list of schedules failed to load, with its retry. */
+.workspace:not([data-view="notifications"]) .notification-settings:not([data-open]) { display: none; }
+.notification-settings h3 { margin: 0 0 .5rem; }
+/* Said while a schedule is on: there is no Save button, and "Saved" is gone in a second and a half. */
+.notification-settings > .autosave-hint { color: var(--text-mid); font-size: var(--t-meta); }
+.notification-settings:not(:has(.filter-chip[aria-pressed="true"]:not([data-cadence="off"]))) > .autosave-hint { display: none; }
+/* "Nothing is sent until you choose how often" is true only while every schedule is off. */
+.notification-settings:has(.filter-chip[aria-pressed="true"]:not([data-cadence="off"])) > p[data-i18n="proactivityPrivacy"] { display: none; }
+/* Off is said by the chosen chip; the heading does not say it again. */
+.channel-settings[data-cadence="off"] .channel-state { display: none; }
+.channel-settings .channel-about { grid-column: 1 / -1; margin: 0; color: var(--text-mid); font-size: var(--t-meta); }
+/* Notifications on its own: the settings card without the tabs or what arrived around it. */
+.workspace[data-view="notifications"] :is(#memory-tabs, #model-subtitle, #proactivity-heading, #reflections-schedule) { display: none; }
+.workspace[data-view="notifications"] [data-memory-panel="outreach"] > :not(.notification-settings) { display: none; }
 .workspace label:has(> input[type="file"])::after {
   content: attr(data-file);
   color: var(--text-mid);
@@ -4023,8 +4365,14 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 .workspace-card button:disabled:not(.filter-chip) { border-color: transparent; background: var(--ink-100); }
 
 .stored-count { display: inline-flex; align-items: center; gap: .375rem; }
+/* On a phone the counts are rows of one width that start together, each ending in its arrow. */
+@media (max-width: 520px) {
+  .stored-counts { flex-direction: column; }
+  .stored-counts .stored-count { justify-content: space-between; border-radius: .875rem; text-align: start; }
+}
 .stored-count::after {
   content: "";
+  flex: none;
   width: .875rem;
   height: .875rem;
   background: var(--text-low);

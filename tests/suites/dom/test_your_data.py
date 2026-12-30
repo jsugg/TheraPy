@@ -1434,7 +1434,8 @@ def test_restore_confirmation_warns_forgotten_memories_may_return_at_mobile_widt
     subtitle.wait_for(state="visible", timeout=3_000)
     subtitle_text = subtitle.inner_text()
     assert expected_snippet in subtitle_text
-    assert "RESTORE" in subtitle_text
+    # The word to type is in the person's language where the shell has one.
+    assert app.page.evaluate("() => I18n.t('phraseRestore')").replace("phraseRestore", "RESTORE") in subtitle_text
 
     # Mobile containment at 320 and 414 px: every visible dialog child stays inside the dialog.
     overflow = app.page.evaluate(

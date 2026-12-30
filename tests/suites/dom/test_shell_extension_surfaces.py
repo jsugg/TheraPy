@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from typing import cast
 
@@ -9,6 +10,8 @@ from tests.suites.dom.test_conversation_style_picker import (
     _overflow,  # pyright: ignore[reportPrivateUsage]
 )
 from tests.suites.dom.test_mobile_settings_and_crisis import dom_browser as dom_browser
+
+LEGACY = bool(os.getenv("THERAPY_DOM_CAPTURE_V61"))
 
 pytestmark = pytest.mark.dom
 STATIC = Path(__file__).resolve().parents[3] / "src/therapy/server/static"
@@ -354,18 +357,18 @@ def test_open_voice_speed_picker_does_not_save_after_speed_becomes_unavailable(a
 
 _PAST_CHATS = {
     "en": (
-        "Search past chats", "Off", "On",
+        "Use past chats", "Off", "On",
         "Lets your companion look through earlier chats on its own when you mention them.",
         "Searching past chats isn't available here.",
     ),
     "es": (
-        "Buscar en chats anteriores", "Desactivado", "Activado",
-        "Tu acompañante puede buscar por su cuenta en chats anteriores cuando los mencionas.",
+        "Usar chats anteriores", "Desactivado", "Activado",
+        "Tu compañía puede buscar por su cuenta en chats anteriores cuando los mencionas.",
         "La búsqueda en chats anteriores no está disponible aquí.",
     ),
     "pt": (
-        "Buscar em conversas anteriores", "Desligado", "Ligado",
-        "Permite que seu companheiro procure sozinho em conversas anteriores quando você as menciona.",
+        "Usar conversas anteriores", "Desligado", "Ligado",
+        "Permite que sua companhia procure sozinha em conversas anteriores quando você as menciona.",
         "A busca em conversas anteriores não está disponível aqui.",
     ),
 }
@@ -393,13 +396,22 @@ def test_searching_past_chats_is_switched_on_and_off_from_the_menu(
     page.locator("#more").click()
     row = page.locator('.sheet.show button[data-id="memory-search"]')
     expect(row.locator(".ot")).to_have_text(label)
-    expect(row.locator(".ov")).to_have_text(off)
     expect(row.locator(".od")).to_have_text(note)
     assert not _overflow(app, 'button[data-id="memory-search"]')
-    for choice, shown in (("on", on), ("off", off)):
-        row.click()
-        page.locator(f'.sheet.show button[data-id="{choice}"]').click()
-        expect(row.locator(".ov")).to_have_text(shown)
+    if LEGACY:
+        expect(row.locator(".ov")).to_have_text(off)
+        for choice, shown in (("on", on), ("off", off)):
+            row.click()
+            page.locator(f'.sheet.show button[data-id="{choice}"]').click()
+            expect(row.locator(".ov")).to_have_text(shown)
+    else:
+        # A choice of two is switched in its row: no sheet to open.
+        expect(row).to_have_attribute("role", "switch")
+        for checked in ("true", "false"):
+            row.click()
+            expect(row).to_have_attribute("aria-checked", checked)
+            expect(page.locator(".sheet.show .sheet-back")).to_be_hidden()
+        page.wait_for_timeout(200)
     assert sent == [{"memory_search": "on"}, {"memory_search": "off"}]
 
 

@@ -2211,6 +2211,7 @@ function setHistoryVisible(open) {
 
 let workspaceFromMore = false;
 
+let workspaceLoading = Promise.resolve();
 function setWorkspaceVisible(open, visit = true) {
   if (!open) flushSettingsAutosave();
   workspace.hidden = !open;
@@ -2237,7 +2238,7 @@ function setWorkspaceVisible(open, visit = true) {
   $("composer").hidden = open;
   if (open) {
     workspaceTries.stop();
-    void loadWorkspace(visit);
+    workspaceLoading = loadWorkspace(visit);
   }
 }
 
@@ -9703,6 +9704,12 @@ document.addEventListener("therapy:crisis-country", () => {
   window.CrisisResources?.announce?.(channel);
 });
 $("model-close").addEventListener("click", () => setWorkspaceVisible(false));
+// Escape leaves the screen as its close button does, once nothing opened over it is left to take the key.
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || event.defaultPrevented || workspace.hidden) return;
+  if (document.querySelector(".sheet.show, dialog[open]")) return;
+  $("model-close").click();
+});
 
 async function api(path, options = {}) {
   const send = path === "/api/turn" ? fetchWithCrisisCountry : fetch;
@@ -9750,32 +9757,35 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
   if (nav && !run) return;
   const push = knownPushState();
   const conversation = I18n.t("menuGroupConversation");
-  const app = I18n.t("menuGroupApp");
+  const voice = I18n.t("menuGroupVoice");
+  const look = I18n.t("menuGroupApp");
   const account = I18n.t("menuGroupAccount");
   const signedIn = window.TherapyAccountGate?.signedIn === true;
+  const settings = new Map(window.ConversationSettings.rows("", { switches: true }).map((row) => [row.id,
+    Object.hasOwn(row, "on") ? { ...row, toggle: () => window.ConversationSettings.flip(row.id, api) } : row]));
+  const setting = (id, group) => (settings.has(id) ? [{ ...settings.get(id), group }] : []);
   const options = [
+    { id: "memory", label: I18n.t("memories"), description: I18n.t("memoryDesc"), group: "" },
+    { id: "reflections", label: I18n.t("reachingOut"), description: I18n.t("reflectionsDesc"), group: "" },
     {
       id: "notifications",
-      label: I18n.t("notifications"),
-      value: I18n.t(push === "off" ? "pushTurnOn" : PUSH_STATE_KEYS[push]),
-      badge: { off: "accent", on: "positive", blocked: "warn", "home-screen": "accent" }[push] || "muted",
-      description: I18n.t("notificationsDesc"),
-      group: "",
-    },
-    {
-      id: "memory",
-      label: I18n.t("memory"),
+      label: I18n.t("proactiveReflections"),
+      // The row is notifications and their schedule; the badge is push on this device, and says so.
+      value: I18n.t({ on: "pushBadgeOn", off: "pushBadgeOff", blocked: "pushBadgeBlocked" }[push]
+        || PUSH_STATE_KEYS[push]),
+      badge: { on: "positive", blocked: "warn", "home-screen": "accent" }[push] || "muted",
+      // The badge is push on this device: the line under it says what that means for check-ins.
+      description: I18n.t({
+        on: "menuPushOn", off: "menuPushOff", blocked: "notificationsBlockedDesc",
+      }[push] || "notificationsDesc"),
       group: "",
     },
     { id: "crisis", label: I18n.t("crisisResources"), description: I18n.t("crisisResourcesDesc"), group: "" },
-    // Without accounts there is no Account group to hold it.
-    ...(signedIn ? [] : [window.TherapyProfile.row("profile", "")]),
     {
       id: "language",
       label: I18n.t("replyLanguage"),
-      // Named as the sheets name them, never as a bare code.
-      value: { es: I18n.t("spanish"), en: I18n.t("english"), pt: I18n.t("portuguese") }[langSelect.value]
-        || I18n.t("automatic"),
+      // Named as its sheet names them: each language in itself, never as a bare code.
+      value: { es: "Español", en: "English", pt: "Português" }[langSelect.value] || I18n.t("automatic"),
       group: conversation,
     },
     {
@@ -9786,63 +9796,96 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       description: I18n.t("conversationStyleDesc"),
       group: conversation,
     },
-    ...window.ConversationSettings.rows(conversation),
-    {
-      id: "voice-mode",
-      label: I18n.t("voiceMode"),
-      value: I18n.t(preferredVoiceMode() === "hands-free" ? "voiceModeHandsFree" : "voiceModeHold"),
+    ...setting("memory-search", conversation),
+    ...(peerConnectionId || resumableSessionId ? [{
+      id: "end",
+      label: I18n.t("endConversation"),
+      description: I18n.t("endConversationDesc"),
       group: conversation,
-    },
-    {
-      id: "sound",
-      label: I18n.t("recordingSound"),
-      value: I18n.t(window.Cues?.sound === true ? "soundOn" : "soundOff"),
-      group: conversation,
-    },
-    {
-      id: "haptic",
-      label: I18n.t("recordingHaptic"),
-      value: I18n.t(window.Cues?.haptic === true ? "soundOn" : "soundOff"),
-      group: conversation,
-    },
+    }] : []),
     {
       id: "interface",
       label: I18n.t("appLanguage"),
       value: { es: "Español", en: "English", pt: "Português" }[I18n.locale()],
-      group: app,
+      group: look,
     },
-    ...((window.TherapyAccountGate?.deviceUnlock?.() ?? null) !== null ? [{
-      id: "device-unlock",
-      label: I18n.t("deviceUnlock"),
-      value: I18n.t(window.TherapyAccountGate.deviceUnlock() ? "soundOn" : "soundOff"),
-      group: app,
-    }] : []),
     {
       id: "appearance",
       label: I18n.t("appearance"),
       value: I18n.t(window.Appearance.mode === "light" ? "appearanceLight" : "appearanceDark"),
-      group: app,
+      group: look,
     },
-    {
-      id: "debug",
-      label: I18n.t("debugNotices"),
-      value: I18n.t(voiceDebugOn() ? "soundOn" : "soundOff"),
-      group: app,
-    },
+    ...setting("reading-comfort", look),
     {
       id: "companion-animal",
       label: I18n.t("companionAnimal"),
       value: I18n.t(window.Companion?.companionAnimal?.() === "dogs" ? "companionDogs" : "companionCats"),
-      group: app,
+      group: look,
     },
     ...(window.Companion?.isHolidayWindow?.() ? [{
       id: "seasonal-portraits",
       label: I18n.t("seasonalPortraits"),
       value: I18n.t(window.Companion.seasonalPortraitsEnabled() ? "soundOn" : "soundOff"),
-      group: app,
+      group: look,
     }] : []),
-    window.TherapyProfile.row("birthday-celebration", app),
-    ...(signedIn ? [window.TherapyProfile.row("profile", account)] : []),
+    {
+      id: "voice-mode",
+      label: I18n.t("voiceMode"),
+      value: I18n.t(preferredVoiceMode() === "hands-free" ? "voiceModeHandsFree" : "voiceModeHold"),
+      group: voice,
+    },
+    ...setting("voice", voice),
+    ...setting("voice-speed", voice),
+    // On or off is switched here, in the row: no sheet to open for a choice of two.
+    {
+      id: "sound",
+      label: I18n.t("recordingSound"),
+      description: I18n.t("recordingSoundDesc"),
+      on: window.Cues?.sound === true,
+      toggle: () => (window.Cues.sound = !window.Cues.sound),
+      group: voice,
+    },
+    // Only where the browser can vibrate at all: elsewhere the switch would turn on and do nothing.
+    ...(typeof navigator.vibrate === "function" ? [{
+      id: "haptic",
+      label: I18n.t("recordingHaptic"),
+      description: I18n.t("recordingHapticDesc"),
+      on: window.Cues?.haptic === true,
+      toggle: () => {
+        window.Cues.haptic = !window.Cues.haptic;
+        // A preview, so the owner feels at once whether this phone can buzz.
+        if (window.Cues.haptic) window.Cues.buzzPreview();
+        return window.Cues.haptic;
+      },
+      group: voice,
+    }] : []),
+    window.TherapyProfile.row("profile", account),
+    ...((window.TherapyAccountGate?.deviceUnlock?.() ?? null) !== null ? [{
+      id: "device-unlock",
+      label: I18n.t("deviceUnlock"),
+      value: I18n.t(window.TherapyAccountGate.deviceUnlock() ? "soundOn" : "soundOff"),
+      group: account,
+    }] : []),
+    { id: "your-data", label: I18n.t("yourData"), description: I18n.t("yourDataDesc"), group: account },
+    ...(window.TherapyAccountGate?.owner === true && window.OwnerAccounts ? [{
+      id: "owner-accounts",
+      label: I18n.t("ownerAccounts"),
+      description: I18n.t("ownerAccountsDesc"),
+      group: account,
+    }] : []),
+    {
+      id: "debug",
+      label: I18n.t("debugNotices"),
+      description: I18n.t("debugNoticesDesc"),
+      on: voiceDebugOn(),
+      toggle: () => {
+        setVoiceDebugNotices(!voiceDebugOn());
+        return voiceDebugOn();
+      },
+      group: I18n.t("menuGroupAdvanced"),
+    },
+    // Leaving comes last, in a block of its own.
+    ...(signedIn ? [{ id: "sign-out", label: I18n.t("signOut"), group: "" }] : []),
   ];
   if (window.AppUpdate?.isAvailable()) {
     options.unshift({
@@ -9853,29 +9896,12 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       group: "",
     });
   }
-  if (peerConnectionId || resumableSessionId) {
-    options.push({
-      id: "end",
-      label: I18n.t("endConversation"),
-      description: I18n.t("endConversationDesc"),
-      group: account,
-    });
-  }
-  if (window.TherapyAccountGate?.owner === true && window.OwnerAccounts) {
-    options.push({
-      id: "owner-accounts",
-      label: I18n.t("ownerAccounts"),
-      description: I18n.t("ownerAccountsDesc"),
-      group: account,
-    });
-  }
-  if (window.TherapyAccountGate?.signedIn) options.push({ id: "sign-out", label: I18n.t("signOut"), group: account });
   options.push(...window.ConversationSettings.extensionRows());
   const choice = await sheet.open(
     {
       title: I18n.t("more"),
       options,
-      cancelLabel: I18n.t("cancel"),
+      cancelLabel: I18n.t("close"),
     },
     { focusReturn: moreButton, focusId },
   );
@@ -9910,14 +9936,16 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
   }
   const launch = (id, fn, opts) => (nav?.launchSection ? nav.launchSection(id, fn, opts) : fn());
   if (choice === "notifications") {
-    await launch("notifications", () => {
-      openPushSettings();
-      // Off and offerable: the tap that chose the row asks for permission at once.
-      if (push === "off") $("push-subscribe")?.click();
-    });
+    await launch("notifications", openPushSettings);
     return;
   }
-  if (choice === "memory") { await launch("memory", () => setWorkspaceVisible(true)); return; }
+  const openWorkspace = (tab) => () => {
+    setWorkspaceVisible(true);
+    window.MemorySurface?.select(tab);
+  };
+  if (choice === "reflections") { await launch("reflections", openWorkspace("outreach")); return; }
+  if (choice === "memory") { await launch("memory", openWorkspace("memories")); return; }
+  if (choice === "your-data") { await launch("your-data", openWorkspace("data")); return; }
   if (choice === "crisis") { await launch("crisis", () => openCrisisResources()); return; }
   if (choice === "owner-accounts") { await launch("owner-accounts", () => window.OwnerAccounts.open()); return; }
   if (choice === "language") { await launch("language", openLanguageSheet, { isSubSheet: true }); return; }
@@ -9925,10 +9953,7 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
   if (choice === "interface") { await launch("interface", openInterfaceLanguageSheet, { isSubSheet: true }); return; }
   if (choice === "appearance") { await launch("appearance", openAppearanceSheet, { isSubSheet: true }); return; }
   if (choice === "voice-mode") { await launch("voice-mode", openVoiceModeSheet, { isSubSheet: true }); return; }
-  if (choice === "sound") { await launch("sound", openRecordingSoundSheet, { isSubSheet: true }); return; }
-  if (choice === "haptic") { await launch("haptic", openRecordingHapticSheet, { isSubSheet: true }); return; }
   if (choice === "device-unlock") { await launch("device-unlock", openDeviceUnlockSheet, { isSubSheet: true }); return; }
-  if (choice === "debug") { await launch("debug", openDebugNoticesSheet, { isSubSheet: true }); return; }
   if (choice === "companion-animal") {
     await launch("companion-animal", openCompanionAnimalSheet, { isSubSheet: true });
     return;
@@ -10034,40 +10059,6 @@ async function openVoiceModeSheet() {
   return outcome;
 }
 
-async function openRecordingSoundSheet() {
-  const on = window.Cues?.sound === true;
-  const { choice, outcome } = await openMoreSubSheet({
-    title: I18n.t("recordingSound"),
-    subtitle: I18n.t("recordingSoundDesc"),
-    options: [
-      { id: "on", label: I18n.t("soundOn"), selected: on },
-      { id: "off", label: I18n.t("soundOff"), selected: !on },
-    ],
-    cancelLabel: I18n.t("cancel"),
-  });
-  if (outcome !== "selected" || choice === null || !window.Cues) return outcome;
-  window.Cues.sound = choice === "on";
-  return outcome;
-}
-
-async function openRecordingHapticSheet() {
-  const on = window.Cues?.haptic === true;
-  const { choice, outcome } = await openMoreSubSheet({
-    title: I18n.t("recordingHaptic"),
-    subtitle: I18n.t("recordingHapticDesc"),
-    options: [
-      { id: "on", label: I18n.t("soundOn"), selected: on },
-      { id: "off", label: I18n.t("soundOff"), selected: !on },
-    ],
-    cancelLabel: I18n.t("cancel"),
-  });
-  if (outcome !== "selected" || choice === null || !window.Cues) return outcome;
-  window.Cues.haptic = choice === "on";
-  // A preview, so the owner feels at once whether this phone can buzz.
-  if (choice === "on") window.Cues.buzzPreview();
-  return outcome;
-}
-
 async function openDeviceUnlockSheet() {
   const gate = window.TherapyAccountGate;
   const on = gate.deviceUnlock() === true;
@@ -10087,29 +10078,16 @@ async function openDeviceUnlockSheet() {
   return "cancel";
 }
 
-async function openDebugNoticesSheet() {
-  const on = voiceDebugOn();
-  const { choice, outcome } = await openMoreSubSheet({
-    title: I18n.t("debugNotices"),
-    subtitle: I18n.t("debugNoticesDesc"),
-    options: [
-      { id: "on", label: I18n.t("soundOn"), selected: on },
-      { id: "off", label: I18n.t("soundOff"), selected: !on },
-    ],
-    cancelLabel: I18n.t("cancel"),
-  });
-  if (outcome === "selected" && choice !== null) setVoiceDebugNotices(choice === "on");
-  return outcome;
-}
-
 async function openCompanionAnimalSheet() {
   if (!window.Companion?.setCompanionAnimal) return "cancel";
   const animal = window.Companion.companionAnimal();
   const { choice, outcome } = await openMoreSubSheet({
     title: I18n.t("companionAnimal"),
     options: [
-      { id: "cats", label: I18n.t("companionCats"), selected: animal === "cats" },
-      { id: "dogs", label: I18n.t("companionDogs"), selected: animal === "dogs" },
+      { id: "cats", label: I18n.t("companionCats"), selected: animal === "cats",
+        avatar: window.Companion.animalPortrait("cats") },
+      { id: "dogs", label: I18n.t("companionDogs"), selected: animal === "dogs",
+        avatar: window.Companion.animalPortrait("dogs") },
     ],
     cancelLabel: I18n.t("cancel"),
   });
@@ -10147,11 +10125,12 @@ async function openConversationStyleSheet() {
 }
 
 async function openLanguageSheet() {
+  // Each language in its own name, as the app-language sheet lists them.
   const choices = [
     ["", I18n.t("automatic")],
-    ["es", I18n.t("spanish")],
-    ["en", I18n.t("english")],
-    ["pt", I18n.t("portuguese")],
+    ["es", "Español"],
+    ["en", "English"],
+    ["pt", "Português"],
   ];
   const { choice, outcome } = await openMoreSubSheet({
     title: I18n.t("replyLanguage"),
@@ -10159,6 +10138,7 @@ async function openLanguageSheet() {
     options: choices.map(([id, label]) => ({
       id: id || "auto",
       label,
+      ...(id ? {} : { description: I18n.t("replyAutoDesc") }),
       selected: langSelect.value === id,
     })),
     cancelLabel: I18n.t("cancel"),
@@ -10715,9 +10695,14 @@ function renderInsights(insights) {
   const pending = insights.filter((item) =>
     ["delivered", "shown", "snoozed"].includes(item.state)
     && (item.delivered_at || item.state === "snoozed")
-  );
+  // What was put off waits below what has not been answered, under its own small heading.
+  ).sort((a, b) => (a.state === "snoozed") - (b.state === "snoozed"));
   for (const insight of pending) {
+    if (insight.state === "snoozed" && !root.querySelector(".reflections-later")) {
+      root.appendChild(textElement("h4", I18n.t("reflectionsLater"), "reflections-later"));
+    }
     const item = document.createElement("article"); item.className = "model-item reflection-card";
+    item.dataset.state = insight.state;
     const status = textElement("p", MemorySurface.formatReflectionStatus(insight), "meta reflection-status");
     item.append(status);
     const candidates = insight.claim_kind === "node" ? graphPayload.nodes : graphPayload.edges;
@@ -10738,6 +10723,21 @@ function renderInsights(insights) {
     item.appendChild(controls); root.appendChild(item);
   }
   if (!pending.length) root.appendChild(memoryText("p", "noReflections"));
+  // Past two, the reflections not yet answered wait behind one button, as waiting messages do:
+  // each card is a third of a phone screen, and the list grows.
+  const rest = [...root.querySelectorAll('.reflection-card:not([data-state="snoozed"])')].slice(2);
+  if (rest.length) {
+    for (const card of rest) card.hidden = true;
+    const more = textElement("button", I18n.plural("showMoreReflections", rest.length), "reflections-more");
+    more.type = "button";
+    more.addEventListener("click", () => {
+      for (const card of rest) card.hidden = false;
+      more.remove();
+      rest[0].tabIndex = -1;
+      rest[0].focus();
+    });
+    rest[0].before(more);
+  }
 }
 
 // The stored kind is unchanged; only how it reads. Someone setting a limit about
@@ -10778,11 +10778,18 @@ function renderBoundaries(boundaries, mutedThemes = []) {
         : String(theme.statement || "");
       row.append(textElement("span", I18n.t("mutedThemeEntry", { quotes: quoteLabel })));
       row.append(actionButton(I18n.t("remove"), async () => {
-        await api(
-          `/api/graph/never-initiate/${encodeURIComponent(theme.claim_kind || "node")}/${encodeURIComponent(String(theme.claim_id))}`,
-          { method: "DELETE" },
-        );
-        await loadWorkspace();
+        if (!await confirmSheet(I18n.t("removeBoundaryQuestion"), I18n.t("removeBoundaryDesc"), I18n.t("remove"))) return;
+        Toast.show({
+          message: I18n.t("changePending"), undoLabel: I18n.t("undo"), duration: 5000,
+          onExpire: async () => {
+            await api(
+              `/api/graph/never-initiate/${encodeURIComponent(theme.claim_kind || "node")}/${encodeURIComponent(String(theme.claim_id))}`,
+              { method: "DELETE" },
+            );
+            await loadWorkspace();
+          },
+          onError: Toast.reportFailure,
+        });
       }, "danger"));
       root.appendChild(row);
     }
@@ -10931,7 +10938,9 @@ async function loadResearchDocuments(current = workspaceReadGuard()) {
   for (const source of payload.documents || []) {
     const item = document.createElement("article"); item.className = "model-item";
     item.append(textElement("strong", source.title || source.filename || source.ref));
-    item.append(textElement("p", `${source.format || "text"} · ${source.status || "indexed"} · ${I18n.plural("reviews", source.review_count || 0)}`, "meta"));
+    const format = source.format || "text";
+    const formatLabel = { pdf: "PDF", html: "HTML", markdown: "Markdown" }[format] || I18n.t(`sourceFormat_${format}`);
+    item.append(textElement("p", `${formatLabel} · ${I18n.t(`sourceStatus_${source.status || "indexed"}`)} · ${I18n.plural("reviews", source.review_count || 0)}`, "meta"));
     const actions = document.createElement("div"); actions.className = "item-actions";
     actions.append(actionButton(I18n.t("previewCorrect"), async () => {
       const detail = (await api(`/api/research/${source.id}`)).document;
@@ -11282,19 +11291,27 @@ function renderUpcoming(jobs, upcoming = null) {
   const actions = document.createElement("div"); actions.className = "upcoming-actions";
   const skip = textElement("button", I18n.t("skipThisOne"));
   skip.type = "button"; skip.className = "upcoming-skip";
-  skip.addEventListener("click", async () => {
-    await api(`/api/proactivity/jobs/${encodeURIComponent(pending.id)}/suppress`, { method: "POST" });
-    await loadProactivity();
-  });
   const mute = textElement("button", I18n.t("notThisTopic"));
   mute.type = "button"; mute.className = "upcoming-mute"; mute.disabled = !pending.topic;
-  mute.addEventListener("click", async () => {
-    await api("/api/proactivity/topics/suppress", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ topic: pending.topic }),
-    });
-    await loadProactivity();
+  // One press at a time, and a request that fails says so and gives the buttons back.
+  const act = (button, send, done) => button.addEventListener("click", async () => {
+    skip.disabled = mute.disabled = true;
+    try {
+      await send();
+      done?.();
+      await loadProactivity();
+    } catch {
+      Toast.show({ message: I18n.t("requestFailed"), duration: 6000, noticeKey: "request-failed" });
+      skip.disabled = false;
+      mute.disabled = !pending.topic;
+    }
   });
+  act(skip, () => api(`/api/proactivity/jobs/${encodeURIComponent(pending.id)}/suppress`, { method: "POST" }));
+  // Muting a topic is a standing rule, not one skipped message: it says so, and where to undo it.
+  act(mute, () => api("/api/proactivity/topics/suppress", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ topic: pending.topic }),
+  }), () => Toast.show({ message: I18n.t("topicMuted", { topic: pending.topic }), duration: 6000 }));
   actions.append(skip, mute);
   root.appendChild(actions);
 }
@@ -11305,10 +11322,22 @@ const { loadWaiting, loadSection, previewCheckIn, previewDuringCall } = MemorySu
 // Push lives at the top of check-ins; the menu row goes straight to it.
 function openPushSettings() {
   setWorkspaceVisible(true);
-  window.MemorySurface?.select("outreach", { focus: false });
-  const panel = $("push-panel");
-  panel?.scrollIntoView({ block: "start" });
-  $("push-subscribe")?.focus({ preventScroll: true });
+  window.MemorySurface?.select("outreach", { focus: false, view: "notifications" });
+  const title = workspace.querySelector(".workspace-header h2");
+  // Turn on when it can be pressed; the screen's name when push is already on, blocked or still loading.
+  const land = () => {
+    title.scrollIntoView({ block: "start" });
+    const button = $("push-subscribe");
+    (button.disabled || !button.offsetParent ? title : button).focus({ preventScroll: true });
+  };
+  land();
+  // The push state arrives with the page: the right control is found again once it has.
+  void workspaceLoading.finally(() => {
+    const focused = document.activeElement;
+    if (workspace.hidden || workspace.dataset.view !== "notifications") return;
+    // Only if the person has not moved on from where they were put.
+    if (focused === document.body || focused === title || focused === $("push-subscribe")) land();
+  });
 }
 
 // Cadence is one control with three states, not an on/off switch beside a
@@ -11384,8 +11413,14 @@ document.addEventListener("visibilitychange", () => {
 
 function settingsAutosave(save, status) {
   let inFlight = false, queued = false, timer = 0, fade = 0;
+  // A save that failed offers itself again, beside the words that say so.
+  const retry = textElement("button", I18n.t("retry"), "autosave-retry");
+  retry.type = "button";
+  retry.addEventListener("click", () => { void run(); });
   const show = (state, key) => {
     clearTimeout(fade);
+    if (state === "error") status.after(retry);
+    else retry.remove();
     status.dataset.state = state;
     status.textContent = I18n.t(key);
     if (state === "saved") fade = setTimeout(() => { status.dataset.state = ""; }, 1500);
@@ -11436,6 +11471,9 @@ function renderProactivity(channels) {
     title.append(textElement("h4", channelLabel(channel.channel)), state);
     head.append(title, status);
     form.appendChild(head);
+    // What the channel sends, for the three a person schedules here.
+    const about = { check_in: "channelAbout_check_in", greeting: "channelAbout_greeting", digest: "channelAbout_digest" }[channel.channel];
+    if (about) form.appendChild(textElement("p", I18n.t(about), "channel-about"));
     const cadence = cadenceControl(channel);
     const timezone = timezoneSelect(channel.timezone);
     const quietStart = document.createElement("input"); quietStart.type = "time"; quietStart.value = channel.quiet_start;
@@ -11448,7 +11486,7 @@ function renderProactivity(channels) {
     const dayField = settingField(I18n.t("day"), day);
     dayField.className = "day-field";
     dayField.dataset.daily = I18n.t("everyDay");
-    const topic = document.createElement("input"); topic.maxLength = 500; topic.value = channel.topic || ""; topic.placeholder = I18n.t("optionalTopic");
+    const topic = document.createElement("input"); topic.maxLength = 500; topic.value = channel.topic || ""; topic.placeholder = I18n.t(channel.channel === "check_in" ? "optionalTopic" : "optionalTopicAny");
     // A label around three buttons hands any click on its caption to Off.
     const cadenceField = document.createElement("fieldset"); cadenceField.className = "cadence-field";
     cadenceField.append(textElement("legend", I18n.t("cadence")), cadence);
@@ -11508,6 +11546,34 @@ function renderProactivity(channels) {
   }
 }
 
+// "2026-12-21" is a calendar day, not midnight UTC: read as local it stays the same day everywhere.
+function digestPeriod(digest) {
+  const day = (iso) => new Date(...iso.split("-").map((part, index) => Number(part) - (index === 1 ? 1 : 0)));
+  const [start, end] = [day(digest.period_start), day(digest.period_end)];
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+    return `${digest.period_start} – ${digest.period_end}`;
+  }
+  return new Intl.DateTimeFormat(I18n.locale(), { dateStyle: "medium" }).formatRange(start, end);
+}
+
+// The server writes the digest as plain lines: a heading, then "• " bullets. Shown as headings and
+// lists, so a wrapped line hangs under its own words.
+function digestBody(text) {
+  const body = document.createElement("div"); body.className = "digest-body";
+  const headings = new Set([I18n.t("digestHeading"), I18n.t("digestReading")]);
+  let list = null;
+  for (const line of text.split("\n").map((part) => part.trim()).filter(Boolean)) {
+    if (line.startsWith("•")) {
+      if (!list) { list = document.createElement("ul"); body.append(list); }
+      list.append(textElement("li", line.slice(1).trim()));
+      continue;
+    }
+    list = null;
+    body.append(textElement(headings.has(line) ? "h4" : "p", line));
+  }
+  return body;
+}
+
 function reportOpened(jobId) {
   void api(`/api/proactivity/jobs/${encodeURIComponent(jobId)}/opened`, {
     method: "POST", headers: MemorySurface.accountHeaders(),
@@ -11539,8 +11605,8 @@ function renderDigests(digests) {
   const digestRoot = $("digest-list"); digestRoot.replaceChildren();
   for (const digest of digests.digests || []) {
     const article = document.createElement("article"); article.className = "model-item";
-    article.append(textElement("strong", `${digest.period_start} – ${digest.period_end}`));
-    const content = textElement("pre", MemorySurface.digestText(digest.content)); article.appendChild(content);
+    article.append(textElement("strong", digestPeriod(digest)));
+    article.appendChild(digestBody(MemorySurface.digestText(digest.content)));
     digestRoot.appendChild(article);
   }
 }
@@ -11866,6 +11932,11 @@ for (const type of [...NODE_TYPES, ...EDGE_TYPES]) {
   option.value = type;
   $("graph-type").appendChild(option);
 }
+// The same filter as tapping a star, for anyone the map is only a picture to.
+$("graph-type").addEventListener("change", () => {
+  setTypeFilter($("graph-type").value);
+  void loadWorkspace();
+});
 // The status select is sr-only — the visible control is the chip row below — so
 // its options only need a valid value to hold; the label reads in words too.
 for (const status of CLAIM_STATUSES) {
@@ -12096,8 +12167,9 @@ $("data-restore").addEventListener("click", async () => {
     label: I18n.t("confirmation"),
     saveLabel: I18n.t("continue"),
     cancelLabel: I18n.t("cancel"),
+    expect: I18n.t("phraseRestore"),
   });
-  if (confirmation !== "RESTORE") return;
+  if (confirmation === null) return;
   clearDestructiveError("data-restore");
   const body = new FormData(); body.append("file", file);
   try {
@@ -12110,16 +12182,18 @@ $("data-restore").addEventListener("click", async () => {
   syncRestoreButton();
   location.reload();
 });
-function confirmDeletion(buttonId, title, subtitle, path, phrase, onDeleted) {
+// The person types the words in their language; the server is sent its own.
+function confirmDeletion(buttonId, title, subtitle, path, typed, confirmation, onDeleted) {
   $(buttonId)?.addEventListener("click", async () => {
-    const confirmation = await Sheet.text({
+    const answer = await Sheet.text({
       title: I18n.t(title),
       subtitle: I18n.t(subtitle),
       label: I18n.t("confirmation"),
       saveLabel: I18n.t("delete"),
       cancelLabel: I18n.t("cancel"),
+      expect: I18n.t(typed),
     });
-    if (confirmation !== phrase) return;
+    if (answer === null) return;
     clearDestructiveError(buttonId);
     try {
       await afterVoiceStops(path, {
@@ -12135,9 +12209,9 @@ function confirmDeletion(buttonId, title, subtitle, path, phrase, onDeleted) {
   });
 }
 confirmDeletion("data-delete", "deleteAllQuestion", "deleteAllDesc",
-  "/api/data", "DELETE EVERYTHING", () => location.reload());
+  "/api/data", "phraseDeleteAll", "DELETE EVERYTHING", () => location.reload());
 confirmDeletion("account-delete", "deleteAccountQuestion", "deleteAccountDesc",
-  "/api/auth/account", "DELETE MY ACCOUNT", () => location.replace("/signin.html"));
+  "/api/auth/account", "phraseDeleteAccount", "DELETE MY ACCOUNT", () => location.replace("/signin.html"));
 
 $("speaker").addEventListener("click", () => {
   speakerOverride = !speakerOverride;

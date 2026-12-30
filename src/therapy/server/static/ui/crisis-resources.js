@@ -23,6 +23,7 @@
   const dialog = document.getElementById("crisis-resources");
   const picker = document.getElementById("crisis-country");
   const contacts = document.getElementById("crisis-contacts");
+  const countryNow = document.getElementById("crisis-country-now");
   const fallback = document.getElementById("crisis-fallback");
   const localEmergency = document.getElementById("crisis-local-emergency");
   const regionalEmergency = document.getElementById("crisis-regional-emergency");
@@ -106,6 +107,21 @@
     status.textContent = key ? I18n.t(key) : "";
   }
 
+  // Whose numbers these are, said before the numbers themselves.
+  let namedLocation = null;
+  function nameCountry(location = namedLocation) {
+    namedLocation = location;
+    if (!countryNow) return;
+    let place = "";
+    if (location && contacts.childElementCount) {
+      try {
+        place = location === "CA-NU" ? I18n.t("crisisNunavut")
+          : new Intl.DisplayNames([I18n.locale()], { type: "region" }).of(location);
+      } catch { place = location; }
+    }
+    countryNow.textContent = place ? I18n.t("crisisCountryNow", { country: place }) : "";
+  }
+
   function setEmergencyGuidance(guidance) {
     if (localEmergency) localEmergency.hidden = Boolean(guidance);
     if (regionalEmergency) regionalEmergency.textContent = guidance || "";
@@ -116,6 +132,7 @@
     if (!usingOffline && (displayedSnapshot && snapshotLocation(displayedSnapshot)) !== country) {
       displayedSnapshot = undefined;
       contacts.replaceChildren();
+      nameCountry(null);
       deploymentText.textContent = "";
       setEmergencyGuidance(null);
       fallback.hidden = false;
@@ -193,6 +210,20 @@
     return data.translations?.[I18n.locale()]?.labels?.[contact.value] || contact.label;
   }
 
+  // A row per contact: its name, then the number as the thing to press. The
+  // separator stays in the text for anyone reading it aloud or copying it.
+  function contactRow(label) {
+    const item = document.createElement("li");
+    const name = document.createElement("span");
+    name.className = "crisis-contact-name";
+    name.textContent = label;
+    const separator = document.createElement("span");
+    separator.className = "sr-only";
+    separator.textContent = " · ";
+    item.append(name, separator);
+    return item;
+  }
+
   function emergencyGuidance(data) {
     return data.translations?.[I18n.locale()]?.emergency_guidance ?? data.emergency_guidance;
   }
@@ -215,19 +246,28 @@
     contacts.replaceChildren();
     for (const contact of generic ? [] : data.contacts) {
       const { value } = contact;
-      const item = document.createElement("li");
-      item.textContent = contactLabel(data, contact) + " · ";
+      const label = contactLabel(data, contact);
+      const item = contactRow(label);
       const dial = vettedDialNumber(vetted, value) ?? (configuredDialable ? normalizeDialNumber(value) : null);
       if (dial) {
         const number = document.createElement("a");
         number.href = "tel:" + dial;
         number.textContent = value;
+        // Its name stays the number; whom it calls is said with it, as its description.
+        const name = item.querySelector(".crisis-contact-name");
+        name.id = `crisis-contact-${contacts.children.length}`;
+        number.setAttribute("aria-describedby", name.id);
         item.append(number);
       } else {
-        item.append(value);
+        const number = document.createElement("span");
+        number.className = "crisis-contact-number";
+        number.textContent = value;
+        item.append(number);
       }
       contacts.append(item);
     }
+    // A deployment's own contacts are whoever it chose, not this country's.
+    nameCountry(configured ? null : location);
     setEmergencyGuidance(generic ? null : emergencyGuidance(data));
     fallback.hidden = !(generic || data.directory);
     deploymentText.textContent = contacts.childElementCount || !fallback.hidden ? "" : data.resources;
@@ -271,15 +311,15 @@
     offlinePicker.replaceChildren(new Option(I18n.t("crisisCountryChoose"), ""), ...locations);
     offlinePicker.value = location || "";
     for (const entry of bundle?.contacts[location] ?? []) {
-      const item = document.createElement("li");
       const label = language === "en" ? entry.label : entry["label_" + language];
-      item.textContent = (label || entry.label) + " · ";
+      const item = contactRow(label || entry.label);
       const link = document.createElement("a");
       link.href = "tel:" + normalizeDialNumber(entry.value);
       link.textContent = entry.value;
       item.append(link);
       contacts.append(item);
     }
+    nameCountry(location);
     setEmergencyGuidance(location === "CA-NU" ? bundle.nunavutGuidance[language] : null);
     fallback.hidden = contacts.childElementCount > 0 && location !== "CA-NU";
   }
@@ -318,8 +358,9 @@
     if (data) {
       renderCountryOptions(data, picker.value);
       Array.from(contacts.children).forEach((item, index) => {
-        item.firstChild.textContent = contactLabel(data, data.contacts[index]) + " · ";
+        item.firstChild.textContent = contactLabel(data, data.contacts[index]);
       });
+      nameCountry();
       if (regionalEmergency?.textContent) setEmergencyGuidance(emergencyGuidance(data));
     }
     showStatus(statusMessage);

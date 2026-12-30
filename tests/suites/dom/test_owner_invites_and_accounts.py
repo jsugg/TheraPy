@@ -241,7 +241,10 @@ def test_a_new_invite_shows_its_link_to_copy_and_revoking_removes_it(
     new_row = sheet.locator("[data-invitation-id='inv-new-1']")
     expect(new_row).to_contain_text("Expires")
 
+    # Ending a link already sent takes a second press that says what it does.
     new_row.get_by_role("button", name="Revoke").click()
+    expect(new_row).to_be_visible()
+    new_row.get_by_role("button", name="Press again to revoke").click()
 
     expect(new_row).to_have_count(0)
     expect(link).to_be_hidden()
@@ -288,7 +291,11 @@ def test_the_owner_disables_and_enables_an_invited_account(app: AppHarness) -> N
     expect(friend).to_contain_text(_LONG_EMAIL)
     expect(friend.locator(".owner-status")).to_have_text("Active")
 
+    # Switching someone off takes a second press that says what it does.
     friend.get_by_role("button", name="Disable").click()
+    expect(friend.locator(".owner-status")).to_have_text("Active")
+    assert "POST /api/auth/accounts/acct_friend/disable" not in server.calls
+    friend.get_by_role("button", name="Press again to disable").click()
 
     expect(friend.locator(".owner-status")).to_have_text("Disabled")
     assert "POST /api/auth/accounts/acct_friend/disable" in server.calls

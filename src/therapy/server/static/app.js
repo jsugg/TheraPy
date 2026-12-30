@@ -8418,7 +8418,6 @@ async function openMoreSheet({ focusId = null, returning = false } = {}) {
       label: I18n.t("seasonalPortraits"),
       value: I18n.t(window.Companion.seasonalPortraitsEnabled() ? "soundOn" : "soundOff"),
     }] : []),
-    window.TherapyProfile.row("birthday-celebration"),
     window.TherapyProfile.row("profile"),
   ];
   if (window.AppUpdate?.isAvailable()) {
@@ -10200,6 +10199,11 @@ for (const type of [...NODE_TYPES, ...EDGE_TYPES]) {
   option.value = type;
   $("graph-type").appendChild(option);
 }
+// The same filter as tapping a star, for anyone the map is only a picture to.
+$("graph-type").addEventListener("change", () => {
+  setTypeFilter($("graph-type").value);
+  void loadWorkspace();
+});
 // The status select is sr-only — the visible control is the chip row below — so
 // its options only need a valid value to hold; the label reads in words too.
 for (const status of CLAIM_STATUSES) {

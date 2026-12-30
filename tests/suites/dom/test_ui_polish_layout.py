@@ -746,14 +746,20 @@ def test_more_shows_what_each_setting_is_set_to(app: AppHarness) -> None:
     for name in (
         "Reply language",
         "App language",
-        "Voice timing",
-        "Recording sound",
-        "Haptic feedback",
+        "Pause before sending",
     ):
         row = next(row for row in rows if row[0] == name)
         assert row[1], f"{name} hides its current value: {rows}"
         assert row[2] >= -1, f"{name}'s value is not in its own column: {rows}"
         assert row[3] <= 8, f"{name}'s value is not on its title's line: {rows}"
+    # An on/off setting shows what it is set to as the switch it is thrown with.
+    for name in ("Recording sound", "Recording vibration"):
+        switch = page.locator(".sheet .opt", has=page.locator(".ot", has_text=name))
+        assert switch.get_attribute("role") == "switch", f"{name} does not show its state"
+        assert switch.get_attribute("aria-checked") in {"true", "false"}, name
+        track = switch.evaluate("el => { const s = getComputedStyle(el, '::after'); return [parseFloat(s.width), s.content]; }")
+        assert track[0] >= 40, f"{name} has no visible switch: {track}"
+        assert track[1] != "none", f"{name} has no visible switch: {track}"
 
 
 def test_the_landing_portrait_sits_in_the_middle_of_the_free_space(
@@ -1091,6 +1097,8 @@ def test_memory_forms_draw_app_fields_not_browser_controls(app: AppHarness) -> N
     app.api["/api/proactivity/jobs"] = {"jobs": []}
     page = _open_memory(app, 360)
     page.click("#memory-tab-outreach")
+    # The settings have a screen of their own; shown in the tab here, the way a failed load shows them.
+    page.evaluate("() => document.querySelector('.notification-settings').setAttribute('data-open', '')")
     page.wait_for_selector(".channel-settings select")
     fields = page.evaluate(
         """() => [...document.querySelectorAll(
@@ -1493,6 +1501,8 @@ def test_selects_draw_the_apps_chevron(app: AppHarness) -> None:
     app.api["/api/proactivity/jobs"] = {"jobs": []}
     page = _open_memory(app, 360)
     page.click("#memory-tab-outreach")
+    # The settings have a screen of their own; shown in the tab here, the way a failed load shows them.
+    page.evaluate("() => document.querySelector('.notification-settings').setAttribute('data-open', '')")
     page.wait_for_selector(".channel-settings select")
     look = page.evaluate(
         "() => { const s = getComputedStyle(document.querySelector('.channel-settings select'));"
@@ -1789,7 +1799,8 @@ def test_the_lock_offer_promises_only_what_it_offers(
 
 @pytest.mark.parametrize(
     ("locale", "reply", "app_name"),
-    [("en", "English", "English"), ("es", "Inglés", "Español")],
+    # The reply-language sheet names each language in itself, so its row does too.
+    [("en", "English", "English"), ("es", "English", "Español")],
 )
 def test_more_names_languages_as_its_sheets_do(
     app: AppHarness, locale: str, reply: str, app_name: str
@@ -2109,9 +2120,11 @@ def test_a_desktop_menu_opens_as_a_dialog_and_a_phone_menu_as_a_sheet(
         )
         assert found["corner"] > 0, found
         assert found["grab"] == "none", found
+        # The room above the title and beside it, wherever the padding is declared.
         pads = page.evaluate(
-            """() => { const s = getComputedStyle(document.querySelector('.sheet'));
-              return [parseFloat(s.paddingTop), parseFloat(s.paddingLeft)]; }"""
+            """() => { const s = document.querySelector('.sheet').getBoundingClientRect();
+              const t = document.querySelector('.sheet h3').getBoundingClientRect();
+              return [Math.round(t.top - s.top), Math.round(t.left - s.left)]; }"""
         )
         assert pads[0] >= pads[1], f"the dialog's top is tighter than its sides: {pads}"
     else:
@@ -2286,7 +2299,7 @@ def test_the_talk_hint_names_no_single_device(
 def test_the_spanish_vibration_setting_says_presionar(app: AppHarness) -> None:
     app.page.evaluate("window.I18n.setLocale('es')")
     assert app.page.evaluate("() => I18n.t('recordingHapticDesc')") == (
-        "Una vibración breve al presionar y al soltar para hablar. Desactivada por defecto."
+        "Una vibración breve al presionar y al soltar para hablar."
     )
 
 

@@ -33,6 +33,35 @@
     return node;
   }
 
+  // Switching someone off, or ending a link already sent, takes a second press that says so.
+  function guarded(label, again, onClick, className) {
+    const node = element("button", { type: "button", class: className, text: label });
+    let armed = 0;
+    const rest = () => {
+      if (armed) aloud("");
+      clearTimeout(armed);
+      armed = 0;
+      node.textContent = label;
+      delete node.dataset.armed;
+    };
+    node.addEventListener("click", (event) => {
+      if (armed) {
+        // The second click of a double-click belongs to the press that armed it.
+        if (event.detail > 1) return;
+        rest();
+        void run(node, onClick);
+        return;
+      }
+      node.textContent = again;
+      node.dataset.armed = "";
+      // Said aloud too: the changed words on a focused button are not always announced.
+      aloud(again);
+      armed = setTimeout(rest, 5000);
+    });
+    node.addEventListener("blur", rest);
+    return node;
+  }
+
   function button(label, onClick, className = "") {
     const node = element("button", { type: "button", class: className, text: label });
     node.addEventListener("click", () => { void run(node, onClick); });
@@ -56,6 +85,11 @@
     dialog?.querySelector(".owner-message")?.replaceChildren(text);
   }
 
+  // For a screen reader only: nothing on screen moves under a finger about to press again.
+  function aloud(text) {
+    dialog?.querySelector(".owner-live")?.replaceChildren(text);
+  }
+
   function day(iso) {
     return new Intl.DateTimeFormat(window.I18n.locale(), { dateStyle: "medium" }).format(new Date(iso));
   }
@@ -77,6 +111,7 @@
       create,
       element("div", { class: "owner-invite", hidden: "" }),
       element("p", { class: "owner-message", role: "status" }),
+      element("p", { class: "owner-live sr-only", role: "status" }),
       element("section", { "aria-labelledby": "owner-invites-title" }, [
         element("h3", { id: "owner-invites-title", text: I18n.t("pendingInvites") }),
         element("ul", { class: "owner-list owner-invites" }),
@@ -94,7 +129,10 @@
     window.TherapyMore?.attachBack?.(dialog, { header: head });
     dialog.showModal();
     create.focus();
-    void run(create, refresh);
+    // The button is off while the lists load, and a browser may blur it: the keyboard goes back in after.
+    void run(create, refresh).then(() => {
+      if (dialog?.open && !dialog.contains(document.activeElement)) create.focus();
+    });
   }
 
   function icon(href) {
@@ -184,7 +222,7 @@
         element("span", { class: "owner-label", text: I18n.t("inviteExpires", { date: day(row.expires_at) }) }),
         element("span", { class: "owner-meta", text: I18n.t("inviteCreated", { date: day(row.created_at) }) }),
       ]),
-      button(I18n.t("revokeInvite"), () => revoke(row.id), "owner-action"),
+      guarded(I18n.t("revokeInvite"), I18n.t("revokeInviteAgain"), () => revoke(row.id), "owner-action"),
     ])));
   }
 
@@ -195,6 +233,8 @@
       renderLatest();
     }
     await refresh();
+    // The pressed button went with its row.
+    if (!dialog.contains(document.activeElement)) dialog.querySelector(".owner-create").focus();
   }
 
   function renderAccounts(rows) {
@@ -216,11 +256,10 @@
       ]);
       if (!row.erase) {
         const action = row.disabled ? "enable" : "disable";
-        item.append(button(
-          I18n.t(row.disabled ? "enableAccount" : "disableAccount"),
-          () => switchAccount(row.id, action),
-          "owner-action",
-        ));
+        const flip = () => switchAccount(row.id, action);
+        item.append(row.disabled
+          ? button(I18n.t("enableAccount"), flip, "owner-action")
+          : guarded(I18n.t("disableAccount"), I18n.t("disableAccountAgain"), flip, "owner-action"));
       }
       return item;
     }));
@@ -229,5 +268,8 @@
   async function switchAccount(id, action) {
     await call("POST", `/api/auth/accounts/${encodeURIComponent(id)}/${action}`);
     await refresh();
+    // The row was redrawn: its new button takes the place of the one that was pressed.
+    if (dialog.contains(document.activeElement)) return;
+    dialog.querySelector(`[data-account-id="${CSS.escape(id)}"] .owner-action`)?.focus();
   }
 })();

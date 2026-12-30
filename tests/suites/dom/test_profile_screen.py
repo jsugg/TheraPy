@@ -319,7 +319,6 @@ def test_the_menu_edits_the_answers_and_turns_the_celebration_off(
 
     page.locator("#more").click()
     _menu_row(page, "profile")("Ana")
-    _menu_row(page, "birthday-celebration")("On")
     page.locator('.sheet.show [data-id="profile"]').click()
     form = page.locator("#profile-dialog .profile-form")
     assert form.locator("[name=name]").input_value() == "Ana"
@@ -330,13 +329,16 @@ def test_the_menu_edits_the_answers_and_turns_the_celebration_off(
     _menu_row(page, "profile")("Nita")
     assert person.patches == [{"name": "Nita", "birthday": "1991-06-18"}]
 
-    page.locator('.sheet.show [data-id="birthday-celebration"]').click()
-    expect(page.locator(".sheet.show .sub")).to_contain_text("On by default")
+    # The celebration is switched where the birthday is, and saves by itself.
+    page.locator('.sheet.show [data-id="profile"]').click()
+    celebration = page.locator("#profile-dialog").get_by_role("switch", name=COPY["en"]["option"])
+    expect(celebration).to_have_attribute("aria-checked", "true")
+    expect(page.locator("#profile-dialog .profile-option")).to_contain_text("On by default")
     person.saved["birthday_week"] = None
-    page.locator('.sheet.show [data-id="off"]').click()
-    _menu_row(page, "birthday-celebration")("Off")
+    celebration.click()
+    expect(celebration).to_have_attribute("aria-checked", "false")
+    page.wait_for_function("!Companion.avatarSmUrl().includes('-birthday')")
     assert person.patches[-1] == {"celebrate": False}
-    assert "-birthday" not in page.evaluate("Companion.avatarSmUrl()")
 
 
 def test_a_failed_edit_says_so_and_keeps_the_words(phone: BrowserContext, origin: Origin, person: Person) -> None:

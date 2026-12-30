@@ -110,7 +110,7 @@ def test_end_after_a_notification_can_only_finalize_the_routed_conversation(
     expect(end).to_have_count(0)
     assert app.page.evaluate("() => resumableSessionId") is None
 
-    sheet.get_by_role("button", name="Cancel", exact=True).click()
+    sheet.get_by_role("button", name="Close", exact=True).click()
     app.answer_once("/api/resumable", {"session_id": _TARGET})
     app.page.evaluate("() => refreshConnectLabel()")
     app.page.locator("#more").click()
