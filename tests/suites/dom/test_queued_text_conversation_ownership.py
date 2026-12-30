@@ -453,8 +453,6 @@ def test_queued_bubble_is_not_duplicated_across_reset_transcript_and_history_ren
     app: AppHarness,
 ) -> None:
     """resetTranscript followed by readConversation or renderHistoryOnce draws each waiting bubble once."""
-    detail_b = _session_detail(SESSION_B, "Welcome back to B")
-    app.api[f"/api/sessions/{SESSION_B}"] = detail_b
     _live_conversation(app, SESSION_B, "Welcome back to B")
 
     app.break_endpoint("/api/offer")
@@ -463,17 +461,16 @@ def test_queued_bubble_is_not_duplicated_across_reset_transcript_and_history_ren
     _submit(app, "once only")
     app.await_connection_attempt()
 
-    # Step 1: readConversation calls resetTranscript() then renders history for B.
+    # A same-session read restores the open ID before it renders the fetched transcript.
+    app.api[f"/api/sessions/{SESSION_B}"] = _session_detail(SESSION_B, "Reopened B")
     _open_from_list(app, SESSION_B)
-    after_read = app.page.evaluate(
-        """() => [...document.querySelectorAll('#chat .msg.user[data-queued]')]
-            .map((el) => el.textContent)"""
-    )
+    replies = app.page.locator("#chat:not([aria-busy]) .msg.assistant")
+    replies.filter(has_text="Reopened B").wait_for(timeout=8000)
+    after_read = _waiting_texts(app)
     assert after_read == ["once only"], (
         f"expected 1 queued bubble after readConversation, got {after_read}"
     )
 
-    # Step 2: renderHistoryOnce rebuilding B draws the waiting bubble once.
     app.repair_endpoint("/api/offer")
     app.api["/api/offer"] = {
         **app.api["/api/offer"],
@@ -481,15 +478,13 @@ def test_queued_bubble_is_not_duplicated_across_reset_transcript_and_history_ren
         "session_id": SESSION_B,
         "resumed": True,
         "turns": [
-            {"role": "assistant", "text": "Welcome back to B", "language": "en", "modality": "voice"},
+            {"role": "assistant", "text": "Reopened B", "language": "en", "modality": "voice"},
             {"role": "assistant", "text": "Second turn in B", "language": "en", "modality": "voice"},
         ],
     }
     app.start_conversation()
-    after_history = app.page.evaluate(
-        """() => [...document.querySelectorAll('#chat .msg.user[data-queued]')]
-            .map((el) => el.textContent)"""
-    )
+    replies.filter(has_text="Second turn in B").wait_for(timeout=8000)
+    after_history = _waiting_texts(app)
     assert after_history == ["once only"], (
         f"expected 1 queued bubble after resetTranscript + renderHistoryOnce, got {after_history}"
     )

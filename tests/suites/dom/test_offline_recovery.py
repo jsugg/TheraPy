@@ -288,28 +288,33 @@ def _fresh_pause(app: AppHarness, wait_until: WaitUntil) -> int:
 
 
 def _tap_open_microphone(app: AppHarness, *, pending: bool) -> str:
+    before = app.page.evaluate_handle(
+        "pending => ({pending, attempt: connectionAttempt, peer: pc, scheduled: Reconnect.attempts})", pending,
+    )
     # A failed attempt releases an idle track. Reopen only the microphone, without asking for a peer.
     assert app.page.evaluate("() => requestVoiceMicrophone()")
-    app.page.wait_for_function(
-        """() => micTrack?.readyState === 'live' && captureGraph?.source?.track === micTrack
-            && micInputPolicyReady() && !nativeGesture && captureRuntime.hydrated
-            && captureGraph.ledger?.renderNode
-            && (captureGraph.kind === 'worklet' || typeof MediaStreamTrackGenerator !== 'function'
-                || NativeCaptureClock.forPage().status === 'ready')""",
-        timeout=4000,
-    )
-    turn = app.page.evaluate(
-        """pending => {
-            if (!Reconnect.recovering || (connectionAttempt !== null) !== pending) return null;
-            if (micTrack?.readyState !== 'live' || captureGraph?.source?.track !== micTrack) return null;
+    # A relay fallback can retire the ready graph between page calls. Only poll before the tap.
+    result = app.page.wait_for_function(
+        """({pending, attempt, peer, scheduled}) => {
+            const sameRetry = () => Reconnect.recovering && Reconnect.attempts === scheduled
+                && (connectionAttempt !== null) === pending && connectionAttempt === attempt && pc === peer;
+            if (!sameRetry()) return {error: 'retry changed before tap'};
+            const ready = micTrack?.readyState === 'live' && captureGraph?.source?.track === micTrack
+                && micInputPolicyReady() && !nativeGesture && captureRuntime.hydrated
+                && captureGraph.ledger?.renderNode
+                && (captureGraph.kind === 'worklet' || typeof MediaStreamTrackGenerator !== 'function'
+                    || NativeCaptureClock.forPage().status === 'ready');
+            if (!ready) return false;
             const detail = {mode: 'tap'};
             document.dispatchEvent(new CustomEvent('therapy:voice-start', {detail}));
-            return detail.admission === true && Turn.state === 'capturing' && nativeGesture;
+            if (pending && !sameRetry()) return {error: 'offer replaced at tap'};
+            return {turn: detail.admission === true && Turn.state === 'capturing' && nativeGesture};
         }""",
-        pending,
-    )
-    assert turn, "the live microphone tap was not admitted in the expected retry state"
-    return turn
+        arg=before, timeout=4000,
+    ).json_value()
+    assert "error" not in result, result
+    assert result["turn"], "the live microphone tap was not admitted in the expected retry state"
+    return result["turn"]
 
 
 @pytest.mark.fake_clock
@@ -359,6 +364,8 @@ def test_a_sign_that_it_may_work_now_is_acted_on_at_once(
     assert _retry_lands(app, tried), f"{sign}: nothing was tried until the pause was over"
     if sign != "network":
         assert app.page.evaluate("Date.now()") < earliest, f"{sign}: waited for the ordinary retry"
+    if sign == "open-microphone":
+        assert _attempts(app) == tried + 1, "one tap started multiple retries"
 
 
 @pytest.mark.fake_clock
