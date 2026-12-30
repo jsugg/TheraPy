@@ -16,10 +16,12 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 from pipecat.frames.frames import (
+    Frame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
+    SpeechControlParamsFrame,
     TTSAudioRawFrame,
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -413,15 +415,69 @@ def test_reply_timing_rejects_content_in_branch_and_stage(events: Any) -> None:
     assert "path" not in vars(record)
 
 
-def test_silero_onnx_time_excludes_forwarding_and_resets_at_release(
+def test_held_replay_bypasses_silero_and_releases_after_forwarding(
     monkeypatch: pytest.MonkeyPatch, events: Any,
+) -> None:
+    analyzer = pipeline._VerdictVADAnalyzer(params=pipeline.vad_params())
+    analyzer.set_sample_rate(16_000)
+    session = cast(Any, analyzer)._model.session
+    infer = Mock(wraps=session.run)
+    monkeypatch.setattr(session, "run", infer)
+    forwarded: list[tuple[int, FrameDirection] | None] = []
+    processor = pipeline._ReplayReleasingVADProcessor(
+        analyzer, lambda: forwarded.append(None)
+    )
+
+    async def forward(frame: Frame, direction: FrameDirection = DOWN) -> None:
+        if not isinstance(frame, SpeechControlParamsFrame):
+            forwarded.append((id(frame), direction))
+
+    monkeypatch.setattr(processor, "push_frame", forward)
+    params = pipeline.vad_params()
+    params.stop_secs += 1.0
+    audio = bytes(1024), 16_000, 1
+    live = pipeline.InputAudioRawFrame(*audio)
+    update = pipeline._ReplayVADParamsUpdateFrame(params=params)
+    held = [pipeline._HeldTurnAudioFrame(*audio, client_turn_id=TURN) for _ in range(3)]
+    release = pipeline._ReleaseAudioFrame(*audio, client_turn_id=TURN)
+
+    async def run() -> None:
+        await processor.process_frame(live, DOWN)
+        infer.assert_called_once()
+        infer.reset_mock()
+        for frame in (update, *held, release):
+            await processor.process_frame(frame, DOWN)
+
+    asyncio.run(run())
+    assert infer.call_count == 0
+    expected_frames = [(id(frame), DOWN) for frame in (live, update, *held, release)]
+    assert forwarded == [*expected_frames, None]
+    assert analyzer.params == params
+    assert processor._silero is not None
+    assert processor._silero.elapsed_s is None
+
+    [applied] = events("voice.vad_params_applied")
+    assert (applied["operation"], applied["outcome"], applied["count"], applied["audio_seconds"]) == (
+        "acquire_for_replay", "quiet", 1, 0.032,
+    )
+    [skipped] = events("voice.vad_at_release")
+    assert (skipped["turn_id"], skipped["outcome"], skipped["duration_ms"]) == (
+        TURN, "skipped", 0.0,
+    )
+    assert (skipped["count"], skipped["audio_seconds"]) == (0, 0.0)
+    [released] = events("voice.held_turn_released")
+    assert (released["turn_id"], released["outcome"]) == (TURN, "released")
+
+
+def test_live_silero_onnx_time_excludes_forwarding_and_resets_at_release(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     now = 10.0
     monkeypatch.setattr(pipeline, "time", SimpleNamespace(monotonic=lambda: now))
     analyzer = pipeline._VerdictVADAnalyzer(params=pipeline.vad_params())
     analyzer.set_sample_rate(16_000)
     session = cast(Any, analyzer)._model.session
-    infer = session.run
+    infer = Mock(wraps=session.run)
 
     def measured(*args: Any) -> Any:
         nonlocal now
@@ -435,19 +491,30 @@ def test_silero_onnx_time_excludes_forwarding_and_resets_at_release(
     monkeypatch.setattr(session, "run", measured)
     processor = pipeline._ReplayReleasingVADProcessor(analyzer, lambda: None)
     monkeypatch.setattr(processor, "push_frame", forward)
+    timer = processor._silero
+    assert timer is not None
 
     async def run() -> None:
         audio = bytes(1024), 16_000, 1
-        for turn, windows in [(TURN, 2), (OTHER, 1)]:
-            await processor.process_frame(pipeline._ReplayVADParamsUpdateFrame(params=pipeline.vad_params()), DOWN)
+        for turn, windows in [(TURN, 3), (OTHER, 2)]:
+            infer.reset_mock()
+            await processor.process_frame(
+                pipeline._ReplayVADParamsUpdateFrame(params=pipeline.vad_params()), DOWN
+            )
             for _ in range(windows):
-                await processor.process_frame(pipeline._HeldTurnAudioFrame(*audio, client_turn_id=turn), DOWN)
-            await processor.process_frame(pipeline._ReleaseAudioFrame(*audio, client_turn_id=turn), DOWN)
+                await processor.process_frame(pipeline.InputAudioRawFrame(*audio), DOWN)
+            assert infer.call_count == windows
+            elapsed = timer.elapsed_s
+            assert elapsed is not None
+            assert abs(elapsed - windows * 0.003) < 1e-9
+            await processor.process_frame(
+                pipeline._ReleaseAudioFrame(*audio, client_turn_id=turn), DOWN
+            )
+            assert timer.elapsed_s is None
             await processor.process_frame(pipeline.InputAudioRawFrame(*audio), DOWN)
+            assert timer.elapsed_s is None
 
     asyncio.run(run())
-    rows = events("voice.vad_at_release")
-    assert [(r["turn_id"], r.get("duration_ms")) for r in rows] == [(TURN, 9), (OTHER, 6)]
 
 
 def test_ttfa_uses_a_20_ms_timer_for_both_initial_and_repeat_polls() -> None:

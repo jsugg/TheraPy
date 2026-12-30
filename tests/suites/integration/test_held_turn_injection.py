@@ -675,8 +675,8 @@ def test_coalesced_silence_is_equivalent_through_real_turn_detection(
             Pipeline(
                 [
                     vad,
-                    _VADTrace(),
                     pipeline._HeldTurnVADGate(),  # pyright: ignore[reportPrivateUsage]
+                    _VADTrace(),
                     stt,
                     _STTTrace(),
                     relay,
@@ -717,8 +717,7 @@ def test_coalesced_silence_is_equivalent_through_real_turn_detection(
     transitions, segments, identities, persisted_turns, model_trace, boundaries = (
         coalesced
     )
-    if not whole_turn_chunk:
-        assert transitions, "the real Silero path emitted no speech transitions"
+    assert transitions, "the held-turn VAD gate emitted no speech transitions"
     assert segments == [_pcm(0.4, 0) + pcm]
     assert identities == [(turn_id, provenance)]
     assert persisted_turns == [(_pcm(0.4, 0) + pcm, turn_id)]
