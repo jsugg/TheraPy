@@ -1842,11 +1842,17 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
         assert "needs" not in jobs[job]
         assert "if" not in jobs[job]
         assert "continue-on-error" not in jobs[job]
-    for job, command in (
-        ("pyright", "uv run --locked pyright --warnings"),
-        ("sharding", "uv run --locked python -m pytest tests/suites/meta/test_ci_sharding.py -p no:cacheprovider -q"),
+    for job, name, command in (
+        ("pyright", "Strict Pyright", "uv run --locked pyright --warnings"),
+        (
+            "sharding",
+            "Verify CI sharding, test priorities and coverage gates",
+            "uv run --locked python -m pytest tests/suites/meta/test_ci_sharding.py "
+            "tests/suites/meta/test_ci_test_priorities.py -p no:cacheprovider -q",
+        ),
     ):
-        check = next(step for step in _ci_steps(job) if step.get("run") == command)
+        check = _named_step(job, name)
+        assert check["run"] == command
         assert "if" not in check
         assert "continue-on-error" not in check
 
