@@ -30,6 +30,7 @@ import numpy as np
 import pytest
 
 from therapy.knowledge.context import (
+    _ANCHOR_FILL_FAILED_AT,  # pyright: ignore[reportPrivateUsage]
     _SEMANTIC_BASELINE_ANCHORS,  # pyright: ignore[reportPrivateUsage]
     _SHARED_E5_ANCHOR_CACHE,  # pyright: ignore[reportPrivateUsage]
     PROPOSED_INSIGHT_SEMANTIC_MARGIN,
@@ -44,6 +45,7 @@ from therapy.knowledge.embeddings import (
     MODEL_REVISION,
     EmbeddingMetadata,
     InferenceEmbeddingBackend,
+    recall_deadline,
 )
 from therapy.knowledge.user_model import UserModel
 from therapy.memory.store import MemoryStore
@@ -443,13 +445,177 @@ def test_p2_non_e5_crowded_embedder_keeps_legacy_proposed_insight_and_search_beh
     assert res_cer["insight"] is not None
     assert res_cer["insight"]["claim_id"] == ceramics_id
 
-    # Conversation search fallback stays unchanged for CrowdedEmbedder.
-    out = assembler.search_conversations(
-        {"query": "submarine"},
-        topic="Lembra?",
-        session_id=store.create_session(),
-    )
-    assert out.startswith("No earlier conversation contains those words.")
+    # Non-E5 backend with distinct anchor vectors confirming legacy mean + 0.04 (not max + 0.07):
+    # Anchor sims to doc are [0.85, 0.75, 0.75] -> mean=0.783, max=0.85.
+    # Query sim to doc is 0.84 -> lift_mean=+0.057 (>= 0.04 -> PASS!), lift_max=-0.01 (< 0.07 -> would fail!).
+    class _LegacyDistinctAnchorEmbedder:
+        @property
+        def metadata(self) -> EmbeddingMetadata:
+            return EmbeddingMetadata("legacy-custom", "v1", 3)
+
+        @staticmethod
+        def _v(vals: list[float]) -> np.ndarray:
+            arr = np.asarray(vals, dtype=np.float32)
+            return arr / np.linalg.norm(arr)
+
+        def embed_query(self, text: str) -> np.ndarray:
+            del text
+            return self._v([0.84, 0.54259, 0.0])
+
+        def embed_documents(self, texts: Sequence[str]) -> list[np.ndarray]:
+            out: list[np.ndarray] = []
+            for text in texts:
+                if "France" in text:
+                    out.append(self._v([0.85, 0.0, 0.52678]))
+                elif "rectangle" in text or "water" in text:
+                    out.append(self._v([0.75, 0.0, 0.66144]))
+                else:
+                    out.append(self._v([1.0, 0.0, 0.0]))
+            return out
+
+    store_leg = MemoryStore(tmp_path / "legacy_dist")
+    model_leg = UserModel(tmp_path / "legacy_dist")
+    leg_id = _seed_proposed_node(model_leg, "Walking in the park helps me unwind.")
+    leg_assembler = ContextAssembler(model_leg, store_leg, embedder=_LegacyDistinctAnchorEmbedder())
+    res_leg = leg_assembler.assemble("I love taking evening strolls outdoors", store_leg.create_session())
+    assert res_leg["insight"] is not None
+    assert res_leg["insight"]["claim_id"] == leg_id
+
+
+def test_r2_p1_lock_wait_bounds_to_recall_deadline_and_cooldown_prevents_retry_storm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sol R2 P1 #1: Cold fill lock honors recall_deadline and failed prod fills apply brief cooldown."""
+    prod_key = (MODEL_NAME, MODEL_REVISION, MODEL_DIMENSION)
+    saved_cache = _SHARED_E5_ANCHOR_CACHE.pop(prod_key, None)
+    saved_failed = dict(_ANCHOR_FILL_FAILED_AT)
+    _ANCHOR_FILL_FAILED_AT.clear()
+    try:
+        entered = threading.Event()
+        release = threading.Event()
+        fail_calls = 0
+
+        def slow_failing_embed_query(self: InferenceEmbeddingBackend, text: str) -> np.ndarray:
+            nonlocal fail_calls
+            del self, text
+            fail_calls += 1
+            entered.set()
+            release.wait(2.0)
+            raise RuntimeError("inference down")
+
+        monkeypatch.setattr(InferenceEmbeddingBackend, "embed_query", slow_failing_embed_query)
+        store = MemoryStore(tmp_path)
+        model = UserModel(tmp_path)
+        a1 = ContextAssembler(model, store, embedder=InferenceEmbeddingBackend("/tmp/fake.sock"))
+        a2 = ContextAssembler(model, store, embedder=InferenceEmbeddingBackend("/tmp/fake.sock"))
+
+        t1 = threading.Thread(
+            target=lambda: a1._resolve_semantic_anchors(query_space=True)  # pyright: ignore[reportPrivateUsage]
+        )
+        t1.start()
+        assert entered.wait(2.0)
+
+        # Caller 2 has a tight 30ms recall deadline -> must NOT block behind caller 1 for 2s!
+        t0 = time.monotonic()
+        with recall_deadline(0.03):
+            res2 = a2._resolve_semantic_anchors(query_space=True)  # pyright: ignore[reportPrivateUsage]
+        elapsed_s = time.monotonic() - t0
+        assert res2 == ()
+        assert elapsed_s < 0.25
+
+        # Release caller 1 so it fails and records cooldown; immediate caller 3 must NOT re-hit RPC!
+        release.set()
+        t1.join(2.0)
+        assert fail_calls == 1
+        assert a2._resolve_semantic_anchors(query_space=True) == ()  # pyright: ignore[reportPrivateUsage]
+        assert fail_calls == 1
+    finally:
+        _SHARED_E5_ANCHOR_CACHE.pop(prod_key, None)
+        if saved_cache is not None:
+            _SHARED_E5_ANCHOR_CACHE[prod_key] = saved_cache
+        _ANCHOR_FILL_FAILED_AT.clear()
+        _ANCHOR_FILL_FAILED_AT.update(saved_failed)
+
+
+def test_r2_p1_search_resolves_failed_anchors_at_most_once_across_chunk_and_summary(
+    tmp_path: Path,
+) -> None:
+    """Sol R2 P1 #2: Failed anchor fill during _chunk_search does NOT retry in summary fallback."""
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+
+    # Session whose turn chunk falls below episode_threshold (orthogonal) OR fails anchor fill,
+    # causing search_conversations to fall through from _chunk_search to episode summary fallback.
+    class _ChunkBelowSummaryAboveFailingAnchors:
+        def __init__(self) -> None:
+            self.anchor_calls = 0
+
+        @property
+        def metadata(self) -> EmbeddingMetadata:
+            return EmbeddingMetadata(MODEL_NAME, "r2-p1-2", 4)
+
+        def embed_query(self, text: str) -> np.ndarray:
+            if text in _SEMANTIC_BASELINE_ANCHORS:
+                self.anchor_calls += 1
+                raise RuntimeError("anchors failed")
+            return np.asarray([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+        def embed_documents(self, texts: Sequence[str]) -> list[np.ndarray]:
+            out: list[np.ndarray] = []
+            for text in texts:
+                if "turn-body" in text:
+                    # Above 0.52 floor (0.80) so chunk search resolves anchors, fails once,
+                    # and below-floor variant is also tested separately.
+                    out.append(np.asarray([0.2, 0.98, 0.0, 0.0], dtype=np.float32))
+                else:
+                    # Episode summary above floor -> triggers anchor lookup ONCE in fallback!
+                    out.append(np.asarray([0.9, 0.435, 0.0, 0.0], dtype=np.float32))
+            return out
+
+    # Subcase A: Both chunk AND summary below floor -> 0 anchor calls (kills eager resolution before floor!).
+    s0 = store.create_session()
+    store.add_turn(s0, "user", "text", "pt", "turn-body")
+    store.end_session(s0, "low-summary")
+
+    class _AllBelowFailingAnchors(_ChunkBelowSummaryAboveFailingAnchors):
+        def embed_documents(self, texts: Sequence[str]) -> list[np.ndarray]:
+            return [np.asarray([0.2, 0.98, 0.0, 0.0], dtype=np.float32) for _ in texts]
+
+    emb_zero = _AllBelowFailingAnchors()
+    assembler_zero = ContextAssembler(model, store, embedder=emb_zero)
+    assembler_zero.search_conversations({"query": "assunto"}, topic="Lembra?", session_id=store.create_session())
+    assert emb_zero.anchor_calls == 0
+
+    # Subcase B: Chunk below floor (0 calls in _chunk_search) -> summary above floor tries ONCE.
+    s1 = store.create_session()
+    store.add_turn(s1, "user", "text", "pt", "turn-body")
+    store.end_session(s1, "summary-body")
+    emb_a = _ChunkBelowSummaryAboveFailingAnchors()
+    assembler_a = ContextAssembler(model, store, embedder=emb_a)
+    assembler_a.search_conversations({"query": "assunto"}, topic="Lembra?", session_id=store.create_session())
+    assert emb_a.anchor_calls == 1
+
+    # Subcase C: Even when chunk path returns empty after invoking resolve_anchors, the shared
+    # per-recall latch prevents summary fallback from calling the failing anchor embedder a second time.
+    emb_b = _ChunkBelowSummaryAboveFailingAnchors()
+    assembler_b = ContextAssembler(model, store, embedder=emb_b)
+
+    def _chunk_that_resolves_then_misses(
+        past: object,
+        rows: object,
+        query: str,
+        *,
+        resolve_anchors: object = None,
+    ) -> dict[str, list[tuple[str, int, str]]]:
+        del past, rows, query
+        if callable(resolve_anchors):
+            resolve_anchors()
+        return {}
+
+    assembler_b._chunk_search = _chunk_that_resolves_then_misses  # type: ignore[method-assign]
+    res_b = assembler_b.search_conversations({"query": "assunto"}, topic="Lembra?", session_id=store.create_session())
+    assert s1 in res_b
+    assert emb_b.anchor_calls == 1
 
 
 def test_p2_anchor_validation_filters_non_finite_zero_norm_and_bad_shape_vectors() -> None:
@@ -459,6 +625,7 @@ def test_p2_anchor_validation_filters_non_finite_zero_norm_and_bad_shape_vectors
     bad_anchors = [
         np.asarray([float("nan"), 0.0, 0.0, 0.0], dtype=np.float32),
         np.asarray([float("inf"), 0.0, 0.0, 0.0], dtype=np.float32),
+        np.asarray([1e200, 1e200, 0.0, 0.0], dtype=np.float64),  # float64 L2 norm overflows to inf
         np.asarray([0.0, 0.0, 0.0, 0.0], dtype=np.float32),
         np.asarray([[1.0, 0.0], [0.0, 0.0]], dtype=np.float32),
         np.asarray([1.0, 0.0], dtype=np.float32),

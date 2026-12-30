@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
 import threading
+import time
 import weakref
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
@@ -38,6 +40,7 @@ from therapy.knowledge.embeddings import (
     cosine_similarity,
     recall_deadline,
     recall_priority,
+    remaining_recall_deadline_s,
 )
 from therapy.knowledge.insight import DeliveredInsight, InsightRecord, InsightService
 from therapy.knowledge.relevance import RecallCue
@@ -237,6 +240,10 @@ _INSTANCE_ANCHOR_CACHE: weakref.WeakKeyDictionary[
     object, dict[bool, tuple[np.ndarray, ...]]
 ] = weakref.WeakKeyDictionary()
 _ANCHOR_FILL_LOCKS: dict[object, threading.Lock] = {}
+_ANCHOR_FILL_FAILED_AT: dict[object, float] = {}
+#: Brief per-process cooldown after a failed production anchor fill so concurrent
+#: or immediately-following live turns fail open instead of piling serial RPCs.
+_ANCHOR_FILL_RETRY_COOLDOWN_S = 1.0
 
 
 def _is_valid_vector(vec: object, dim: int | None = None) -> bool:
@@ -249,7 +256,8 @@ def _is_valid_vector(vec: object, dim: int | None = None) -> bool:
         return False
     if not bool(np.isfinite(arr).all()):
         return False
-    return float(np.linalg.norm(arr)) > 0.0
+    norm = float(np.linalg.norm(arr.astype(np.float64, copy=False)))
+    return math.isfinite(norm) and norm > 0.0
 
 
 def _valid_anchor_vectors(
@@ -313,14 +321,18 @@ def _write_cached_anchors(
         per_instance[query_space] = vectors
 
 
-def _fill_lock_for(embedder: EmbeddingBackend, *, query_space: bool) -> threading.Lock:
+def _fill_lock_key(embedder: EmbeddingBackend, *, query_space: bool) -> object:
     prod_key = _production_anchor_key(embedder) if query_space else None
-    lock_key: object = ("prod", prod_key) if prod_key is not None else ("inst", id(embedder), query_space)
+    return ("prod", prod_key) if prod_key is not None else ("inst", id(embedder), query_space)
+
+
+def _fill_lock_for(lock_key: object) -> threading.Lock:
     with _ANCHOR_CACHE_LOCK:
         lock = _ANCHOR_FILL_LOCKS.get(lock_key)
         if lock is None:
             if len(_ANCHOR_FILL_LOCKS) > 512:
                 _ANCHOR_FILL_LOCKS.clear()
+                _ANCHOR_FILL_FAILED_AT.clear()
             lock = threading.Lock()
             _ANCHOR_FILL_LOCKS[lock_key] = lock
         return lock
@@ -349,19 +361,50 @@ def _get_or_fill_anchors(
     cached = _read_cached_anchors(embedder, query_space=query_space)
     if cached is not None:
         return cached
-    fill_lock = _fill_lock_for(embedder, query_space=query_space)
-    with fill_lock:
+    lock_key = _fill_lock_key(embedder, query_space=query_space)
+    is_prod = query_space and _production_anchor_key(embedder) is not None
+    if is_prod:
+        with _ANCHOR_CACHE_LOCK:
+            failed_at = _ANCHOR_FILL_FAILED_AT.get(lock_key)
+        if failed_at is not None and (time.monotonic() - failed_at) < _ANCHOR_FILL_RETRY_COOLDOWN_S:
+            return ()
+    fill_lock = _fill_lock_for(lock_key)
+    rem_s = remaining_recall_deadline_s()
+    if rem_s is not None:
+        if rem_s <= 0.0 or not fill_lock.acquire(timeout=rem_s):
+            return ()
+    else:
+        fill_lock.acquire()
+    try:
         cached = _read_cached_anchors(embedder, query_space=query_space)
         if cached is not None:
             return cached
+        if is_prod:
+            with _ANCHOR_CACHE_LOCK:
+                failed_at = _ANCHOR_FILL_FAILED_AT.get(lock_key)
+            if (
+                failed_at is not None
+                and (time.monotonic() - failed_at) < _ANCHOR_FILL_RETRY_COOLDOWN_S
+            ):
+                return ()
         try:
             vectors = _embed_anchors(embedder, query_space=query_space)
         except Exception:
+            if is_prod:
+                with _ANCHOR_CACHE_LOCK:
+                    _ANCHOR_FILL_FAILED_AT[lock_key] = time.monotonic()
             return ()
         if not vectors:
+            if is_prod:
+                with _ANCHOR_CACHE_LOCK:
+                    _ANCHOR_FILL_FAILED_AT[lock_key] = time.monotonic()
             return ()
         _write_cached_anchors(embedder, query_space=query_space, vectors=vectors)
+        with _ANCHOR_CACHE_LOCK:
+            _ANCHOR_FILL_FAILED_AT.pop(lock_key, None)
         return vectors
+    finally:
+        fill_lock.release()
 
 
 def warm_semantic_anchors(
@@ -1716,6 +1759,8 @@ class ContextAssembler:
         past: _PastConversations,
         rows: Mapping[str, sqlite3.Row],
         query: str,
+        *,
+        resolve_anchors: Callable[[], tuple[np.ndarray, ...]] | None = None,
     ) -> dict[str, list[tuple[str, int, str]]]:
         """Semantic search over overlapping 4-turn (user+companion) exchange chunks."""
         from therapy.inference.client import InferenceUnavailable
@@ -1773,9 +1818,15 @@ class ContextAssembler:
         )
         hits: dict[str, list[tuple[str, int, str]]] = {}
         apply_contrastive = self._uses_anisotropic_embedder()
-        anchor_vecs = (
-            self._resolve_semantic_anchors(query_space=True) if apply_contrastive else ()
-        )
+        has_candidates = bool(scored and scored[0][0] >= self.budget.episode_threshold)
+        if apply_contrastive and has_candidates:
+            anchor_vecs = (
+                resolve_anchors()
+                if resolve_anchors is not None
+                else self._resolve_semantic_anchors(query_space=True)
+            )
+        else:
+            anchor_vecs = ()
         for score, cid, sid, group in scored:
             if score < self.budget.episode_threshold:
                 break
@@ -1853,7 +1904,18 @@ class ContextAssembler:
             elif not ranked:
                 # Unrelated sentences also score high, so nearness alone is only a suggestion.
                 intro = "No earlier conversation contains those words. The nearest ones, possibly unrelated:"
-                chunk_hits = self._chunk_search(past, rows, query)
+                resolved_anchors: list[tuple[np.ndarray, ...]] = []
+
+                def _recall_anchors() -> tuple[np.ndarray, ...]:
+                    if not resolved_anchors:
+                        resolved_anchors.append(
+                            self._resolve_semantic_anchors(query_space=True)
+                        )
+                    return resolved_anchors[0]
+
+                chunk_hits = self._chunk_search(
+                    past, rows, query, resolve_anchors=_recall_anchors
+                )
                 if chunk_hits:
                     for csid, csnips in chunk_hits.items():
                         quotes.setdefault(csid, []).extend(csnips)
@@ -1870,26 +1932,26 @@ class ContextAssembler:
                         vectors = {}
                         near = {}
                     apply_contrastive = self._uses_anisotropic_embedder()
+                    above_floor = [
+                        (sid, score)
+                        for sid, score in near.items()
+                        if score >= self.budget.episode_threshold
+                    ]
                     anchor_vecs = (
-                        self._resolve_semantic_anchors(query_space=True)
-                        if apply_contrastive and near
-                        else ()
+                        _recall_anchors() if apply_contrastive and above_floor else ()
                     )
                     ranked = sorted(
                         (
                             sid
-                            for sid, score in near.items()
-                            if score >= self.budget.episode_threshold
-                            and (
-                                not apply_contrastive
-                                or self._passes_contrastive_lift(
-                                    score,
-                                    vectors[sid],
-                                    query_vector=target,
-                                    anchor_vecs=anchor_vecs,
-                                    margin=self.budget.contrastive_margin,
-                                    use_max=True,
-                                )
+                            for sid, score in above_floor
+                            if not apply_contrastive
+                            or self._passes_contrastive_lift(
+                                score,
+                                vectors[sid],
+                                query_vector=target,
+                                anchor_vecs=anchor_vecs,
+                                margin=self.budget.contrastive_margin,
+                                use_max=True,
                             )
                         ),
                         key=lambda sid: -near[sid],

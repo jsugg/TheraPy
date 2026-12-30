@@ -74,6 +74,14 @@ _RECALL_ENDS_AT: ContextVar[float | None] = ContextVar(
 RECALL_REQUEST_SHARE = 0.8
 
 
+def remaining_recall_deadline_s() -> float | None:
+    """Remaining seconds on the active `recall_deadline`, or None if unbounded."""
+    ends_at = _RECALL_ENDS_AT.get()
+    if ends_at is None:
+        return None
+    return max(0.0, ends_at - time.monotonic())
+
+
 @contextmanager
 def recall_deadline(seconds: float) -> Generator[None]:
     """Bound every recall request the block makes, threads included, to `seconds`.
@@ -770,4 +778,5 @@ __all__ = [
     "prewarm_embeddings",
     "recall_deadline",
     "recall_priority",
+    "remaining_recall_deadline_s",
 ]
