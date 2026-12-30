@@ -1681,6 +1681,7 @@ INSTRUMENTS: tuple[InstrumentSpec, ...] = (
                 "exact",
                 "merged",
                 "new",
+                "rejected_quote_gate",
                 "dropped_rejected",
                 "dropped_changed",
                 "embedder_unavailable",
