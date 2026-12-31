@@ -7,10 +7,10 @@ from tests.suites.dom.harness import wait_for_client
 from tests.suites.dom.test_holiday_portraits import dom_browser as dom_browser
 from tests.suites.dom.test_one_unlock_per_launch import (
     UPDATE,
-    WAITING,
     Origin,
     _open,  # pyright: ignore[reportPrivateUsage]
     _unlock,  # pyright: ignore[reportPrivateUsage]
+    wait_for_installed_update,
 )
 from tests.suites.dom.test_one_unlock_per_launch import origin as origin
 from tests.suites.dom.test_one_unlock_per_launch import phone as phone
@@ -37,7 +37,7 @@ def test_launch_announces_a_new_release_once(phone: BrowserContext, origin: Orig
         "content", origin.releases[0].cache_name,
     )
     origin.worker_ready.set()
-    page.wait_for_function(WAITING, timeout=20000)
+    wait_for_installed_update(page)
     _unlock(page)
     expect(page.locator(UPDATE + " .msg")).to_be_visible()
     expect(page.locator(UPDATE + " .msg")).to_have_text("Update ready")
@@ -46,7 +46,9 @@ def test_launch_announces_a_new_release_once(phone: BrowserContext, origin: Orig
     expect(page.locator('.sheet [data-id="update"]')).to_be_visible()
 
     # Closing the last client lets the browser activate without a Refresh tap.
+    origin.worker_activated.clear()
     page.close()
+    assert origin.worker_activated.wait(20), "the waiting worker did not activate after the last window closed"
     page = _open(phone, origin)
     expect(page.locator('meta[name="therapy-shell-version"]')).to_have_attribute("content", origin.shell.cache_name)
     expect(page.locator(UPDATED)).to_have_count(0)

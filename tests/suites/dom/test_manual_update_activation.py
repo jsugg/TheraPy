@@ -6,10 +6,10 @@ from playwright.sync_api import BrowserContext, expect
 from tests.suites.dom.harness import AppHarness, wait_for_client
 from tests.suites.dom.test_holiday_portraits import dom_browser as dom_browser
 from tests.suites.dom.test_one_unlock_per_launch import (
-    WAITING,
     Origin,
     _open,  # pyright: ignore[reportPrivateUsage]
     _unlock,  # pyright: ignore[reportPrivateUsage]
+    wait_for_installed_update,
 )
 from tests.suites.dom.test_one_unlock_per_launch import origin as origin
 from tests.suites.dom.test_one_unlock_per_launch import phone as phone
@@ -237,7 +237,7 @@ def test_refresh_after_unlock_follows_install_during_version_check(
     _unlock(page)
     origin.current = 1
     page.evaluate("async () => { await (await navigator.serviceWorker.getRegistration()).update(); }")
-    page.wait_for_function(WAITING, timeout=20000)
+    wait_for_installed_update(page)
     expect(page.locator(UPDATE)).to_be_visible()
     root = tmp_path / "static"
     styles = root / "styles.css"

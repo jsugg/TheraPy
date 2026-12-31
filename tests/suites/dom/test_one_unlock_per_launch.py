@@ -31,7 +31,13 @@ pytestmark = pytest.mark.dom
 
 INSTALLED = "@media (display-mode: standalone), (display-mode: fullscreen), (display-mode: minimal-ui)"
 UPDATE = '.toast.show[data-notice="app-update"]'
-WAITING = "async () => Boolean((await navigator.serviceWorker.getRegistration())?.waiting)"
+_SW_ACTIVATED_TELEMETRY = {"schema_version": 1, "events": [{"name": "sw_lifecycle", "outcome": "activated"}]}
+
+
+def wait_for_installed_update(page: Page) -> None:
+    # An async predicate returns a truthy Promise even while the worker is still installing.
+    registration = page.evaluate_handle("navigator.serviceWorker.ready")
+    page.wait_for_function("r => r.waiting?.state === 'installed'", arg=registration, timeout=20000)
 
 
 def _releases(root: Path, shell: str) -> tuple[ShellManifest, ShellManifest]:
@@ -68,6 +74,7 @@ class Origin:
     relocks: int = 0
     documents: list[str] = field(default_factory=list[str])
     worker_ready: Event = field(default_factory=Event)
+    worker_activated: Event = field(default_factory=Event)
 
     @property
     def shell(self) -> ShellManifest:
@@ -100,9 +107,18 @@ def origin(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Origin]:
             pass
 
         def do_GET(self) -> None:  # noqa: N802
-            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
             path = urlsplit(self.path).path
             shell = state.shell
+            activated_post = False
+            if (
+                self.command == "POST"
+                and path == "/api/telemetry/client"
+                and raw
+                and "traceparent" not in {name.lower() for name in self.headers}
+            ):
+                with suppress(UnicodeDecodeError, json.JSONDecodeError):
+                    activated_post = json.loads(raw.decode("utf-8")) == _SW_ACTIVATED_TELEMETRY
             if path.startswith("/api/"):
                 body, mime = json.dumps(state.api(self.command, path)).encode(), "application/json"
             else:
@@ -123,6 +139,8 @@ def origin(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Origin]:
                 self.send_header(MANIFEST_HEADER, shell.version)
                 self.end_headers()
                 self.wfile.write(body)
+            if activated_post:
+                state.worker_activated.set()
 
         do_POST = do_GET  # noqa: N815
 
@@ -179,12 +197,12 @@ def test_one_unlock_opens_the_chat_and_keeps_it_open(
     page = _open(phone, origin, width)
     wait_for_client(page)
     if update == "before PIN":
-        page.wait_for_function(WAITING, timeout=20000)
+        wait_for_installed_update(page)
     _unlock(page)
     if update == "after PIN":
         page.wait_for_timeout(1000)
         origin.worker_ready.set()
-        page.wait_for_function(WAITING, timeout=20000)
+        wait_for_installed_update(page)
     page.wait_for_timeout(10_000)
 
     assert len(origin.documents) == 1, "The page reloaded after the unlock"
@@ -195,7 +213,9 @@ def test_one_unlock_opens_the_chat_and_keeps_it_open(
         return
 
     assert page.evaluate("AppUpdate.isAvailable()")
+    origin.worker_activated.clear()
     page.close()
+    assert origin.worker_activated.wait(20), "the waiting worker did not activate after the last window closed"
     page = _open(phone, origin, width)
     assert page.locator('meta[name="therapy-shell-version"]').get_attribute("content") == origin.shell.cache_name
     _unlock(page)
@@ -210,7 +230,7 @@ def test_an_update_waits_while_the_app_comes_back_within_its_grace(
     wait_for_client(page)
     origin.current = 1
     page.evaluate("async () => { await (await navigator.serviceWorker.getRegistration()).update(); }")
-    page.wait_for_function(WAITING, timeout=20000)
+    wait_for_installed_update(page)
     page.evaluate("""() => {
       const now = Date.now.bind(Date);
       Object.defineProperty(document, "visibilityState", {value: "hidden", configurable: true});
@@ -230,7 +250,7 @@ def test_a_real_relock_still_asks(phone: BrowserContext, origin: Origin) -> None
     origin.current = 1
     page = _open(phone, origin)
     wait_for_client(page)
-    page.wait_for_function(WAITING, timeout=20000)
+    wait_for_installed_update(page)
     _unlock(page)
     origin.locked = True
     page.evaluate("""() => {
@@ -251,7 +271,7 @@ def _ready_to_refresh(phone: BrowserContext, origin: Origin) -> Page:
     origin.current = 1
     page = _open(phone, origin)
     wait_for_client(page)
-    page.wait_for_function(WAITING, timeout=20000)
+    wait_for_installed_update(page)
     _unlock(page)
     expect(page.locator(UPDATE)).to_be_visible()
     return page
