@@ -73,7 +73,7 @@ export class VoiceOutbox {
       for (const {record, durable, sending} of this.#store.items()) {
         if (belongs(record)) kept.push({
           key: `record:${record.id}`, message: record,
-          ready: !sending && (durable || memory) && !this.#blocked(record.id),
+          ready: !sending && (durable || memory) && !this.#blocked(record.id, record),
           send: () => this.#sendRecord(record, current, signal),
         });
       }

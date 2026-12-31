@@ -573,9 +573,15 @@ export class OrderedDispatch {
     return true;
   }
 
-  blocksRecovery(id) {
+  blocksRecovery(id, draft, waitingForReplay) {
     const row = this.#rows.get(id);
-    return Boolean(row?.handedOver && this.#eligible(row) && this.#hasPrior(row, true));
+    if (row?.handedOver && this.#eligible(row)) return this.#hasPrior(row, true);
+    // A restored draft has no live ordinal. Once both messages go by HTTP the outbox orders them.
+    const session = draft?.intent?.session ?? draft?.session;
+    return Boolean(session && [...this.#rows.values()].some(prior =>
+      prior.id !== id && prior.session === session && prior.intent && !prior.intent.manualOnly
+      && !prior.failed && !prior.passed && prior.intent.createdAt <= draft.createdAt
+      && waitingForReplay(prior.id)));
   }
 
   blockedByPrior({id}) {

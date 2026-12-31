@@ -555,6 +555,8 @@ def test_released_draft_waits_for_the_prior_live_upload(static_page: Page, settl
         await wait(()=>effects.some(e=>e.type==='draft'&&e.id==='B'));
         await store.flush();
         await wait(()=>checked || posted.length);
+        const [first] = await store.publications();
+        const captureTimeKept = first.createdAt === Math.floor((origin + 800000) / 1000);
         const early = [...posted];
         if (settle === 'ack') runtime.ack({type:'audio_turn_ack',status:'accepted',turn_id:'A',
           acceptance:'durable_audio',session_id:'S'}, 'one');
@@ -562,8 +564,8 @@ def test_released_draft_waits_for_the_prior_live_upload(static_page: Page, settl
         if (settle === 'pass') runtime.letOthersPass('A');
         outbox.pump();
         await wait(()=>posted.length);
-        return {early,posted};
+        return {early,posted,captureTimeKept};
       } finally {outbox.close();}
     """,
     )
-    assert result == {"early": [], "posted": [["B", 2840, -19681, -23520]]}
+    assert result == {"early": [], "posted": [["B", 2840, -19681, -23520]], "captureTimeKept": True}

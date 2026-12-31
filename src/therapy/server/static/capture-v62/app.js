@@ -2027,7 +2027,14 @@ function needsVoiceUpload(entry) {
   return !openSessionId || entry.undelivered || entry.postOwed === true;
 }
 
+function waitingForVoiceReplay(id) {
+  const entry = audioTurnOutbox.get(id);
+  return entry?.ledger && !needsVoiceUpload(entry);
+}
+
 async function keptPublications() {
+  // The store can announce drafts before the runtime has restored earlier publications.
+  if (!captureRuntime.hydrated) await captureRuntime.ready;
   if (!captureRecoveryStore || !([...audioTurnOutbox.values()].some(needsVoiceUpload)
     || [...unsentAudioTurnDrafts.values()].some(({record}) => record.nativePublication))) return [];
   const rows = await captureRecoveryStore.publications() ?? [];
@@ -13490,7 +13497,7 @@ function initializeCaptureRuntime() {
     post: postKeptRecording,
     settled: keptRecordingSettled,
     publications: keptPublications,
-    blocked: id => captureRuntime.blocksRecovery(id),
+    blocked: (id, record) => captureRuntime.blocksRecovery(id, record, waitingForVoiceReplay),
     accountId: voiceAccountId,
   });
   setTimeout(releaseVoiceReconnectWait, AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS);

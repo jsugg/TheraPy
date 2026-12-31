@@ -28,6 +28,8 @@ from typing import Any, Final, cast
 
 import pytest
 from playwright.sync_api import (
+    Browser,
+    BrowserType,
     Page,
     Playwright,
     Request,
@@ -535,6 +537,21 @@ def _assert_ws_stream_turn(
     assert dc_turns.get(turn_id, {}).get("chunks", []) == [], (turn_id, dc_turns)
 
 
+def _launch_parity_browser(kind: BrowserType) -> Browser:
+    if kind.name == "chromium":
+        return kind.launch(
+            args=[
+                "--autoplay-policy=no-user-gesture-required",
+                "--disable-dev-shm-usage",
+                "--use-fake-ui-for-media-stream",
+                "--use-fake-device-for-media-stream",
+                "--disable-audio-output",
+                "--disable-features=AudioServiceOutOfProcess",
+            ]
+        )
+    return _launch(kind)
+
+
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 @pytest.mark.parametrize("stream", ["0", "1"])
 def test_authenticated_real_transport_voice_parity(
@@ -559,7 +576,7 @@ def test_authenticated_real_transport_voice_parity(
         )
         cleanup.callback(server.close)
         browser_type = playwright.chromium if engine == "chromium" else playwright.webkit
-        browser = _launch(browser_type)
+        browser = _launch_parity_browser(browser_type)
         cleanup.callback(browser.close)
         assert browser.browser_type.name == engine
         held_routes: list[Route] = []
@@ -679,12 +696,20 @@ def test_authenticated_real_transport_voice_parity(
             while not held_routes:
                 assert time.monotonic() < deadline, ("hands-free Turn 2 POST never arrived", http_posts)
                 session.tick(100)
+            held_url = urllib.parse.urlsplit(held_routes[0].request.url)
+            held_query = urllib.parse.parse_qs(held_url.query)
+            assert held_query.get("existing") == ["1"], (
+                "Turn 2 POST was not a live postReleasedTurn upload (e.g. retained draft)",
+                held_routes[0].request.url,
+                page.evaluate("() => window.__staged_turns"),
+            )
+            assert held_query.get("capture_mode") == ["hands_free"], held_routes[0].request.url
             session.exit_hands_free()
             session.say("after")
             page.wait_for_function("() => window.__staged_turns.length === 3", timeout=15_000)
             assert len(held_routes) == 1
             # Turn 3 must still be waiting behind the in-flight hands-free Turn 2 POST.
-            held_turn_id = _VOICE_TURN_PATH.search(urllib.parse.urlsplit(held_routes[0].request.url).path)
+            held_turn_id = _VOICE_TURN_PATH.search(held_url.path)
             assert held_turn_id is not None
             assert not any(
                 p["turn_id"] != held_turn_id.group(2) and p["capture_mode"] == "manual"

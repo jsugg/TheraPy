@@ -816,3 +816,22 @@ test("a released draft waits for the same conversation's streaming receipt", asy
     assert.equal(h.dispatch.blocksRecovery("B"), false);
   } finally { h.stop(); }
 });
+
+test("after reopen only an earlier pending replay holds a recovered draft", () => {
+  const createdAt = Date.now();
+  const draft = {...route, id: "draft", createdAt};
+  const waiting = id => id === "turn";
+  const dispatch = new OrderedDispatch();
+  dispatch.join({v62: [{...intent("hands_free"), ordinal: 1, attempted: true, createdAt}], legacy: []});
+  dispatch.setPeer(peer("replacement"));
+  const blocked = (record = draft) => dispatch.blocksRecovery(record.id, record, waiting);
+  assert.equal(blocked(), true);
+  assert.equal(blocked({...draft, createdAt: createdAt - 1}), false);
+  assert.equal(blocked({...draft, session: "other"}), false);
+  assert.equal(blocked({...draft, id: "turn"}), false);
+  dispatch.setPeer(null);
+  assert.equal(blocked(), true);
+  assert.equal(dispatch.blocksRecovery(draft.id, draft, () => false), false);
+  assert.equal(dispatch.letOthersPass("turn"), true);
+  assert.equal(blocked(), false);
+});
