@@ -749,7 +749,11 @@ function rehomeQueuedMessages(fromSessionId, toSessionId, replacementPeerId = nu
 function setOpenSession(sessionId) {
   const nextSessionId = sessionId || null;
   if (openSessionId !== nextSessionId) {
-    if (openSessionId !== null) window.Companion?.releasePlayback?.();
+    if (openSessionId !== null) {
+      window.Companion?.releasePlayback?.();
+      owedArchivedReplyQueue.length = 0;
+      queuedArchivedReplyKeys.clear();
+    }
     if (openSessionId !== null) clearTransientLiveSpeaking();
     for (const turnId of durableVoiceNotices.keys()) clearDurableVoiceNotice(turnId);
     if (openSessionId !== null) {
@@ -1408,6 +1412,7 @@ function handleReplySpeaking(msg) {
     return;
   }
   if (msg.phase === "sounding") {
+    noteLiveSpeakingSounding(msg);
     const bubble = (turnId && sessionId && messageForTurn(sessionId, msg.id))
       || [...chat.querySelectorAll(".msg.assistant")].find((el) => (
         el.dataset.liveExecutionId === executionId
@@ -2289,12 +2294,14 @@ function restoreRepliesAfterTalk() {
   const onMic = (event) => event.target instanceof Node && mic.contains(event.target);
   document.addEventListener("pointerdown", (event) => {
     if (onMic(event) && event.isPrimary && event.button === 0) {
+      primePlaybackElements();
       micNoticeVisibleAtPress = isMicrophoneNoticeVisible();
       silenceRepliesForTalk(event.pointerId);
     }
   }, true);
   document.addEventListener("keydown", (event) => {
     if (onMic(event) && !event.repeat && (event.key === "Enter" || event.key === " ")) {
+      primePlaybackElements();
       micNoticeVisibleAtPress = isMicrophoneNoticeVisible();
       silenceRepliesForTalk(event.key);
     }
@@ -2372,24 +2379,135 @@ let replyDuckRamp = null;
 // A confirmed barge-in keeps the reply lowered until it ends; only a candidate that fails restores it.
 let bargeInConfirmed = false;
 
+const SILENT_BOT_PRIME_WAV = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+let botAudioPrimed = false;
+let botAudioPrimeToken = null;
+const appMediaSession = typeof CaptureV62?.createMediaSession === "function"
+  ? CaptureV62.createMediaSession()
+  : null;
+
+function primePlaybackElements() {
+  window.Companion?.primePlaybackAudio?.();
+  if (botAudioPrimed || botAudio.srcObject) return;
+  const token = {};
+  botAudioPrimeToken = token;
+  botAudio.dataset.priming = "true";
+  const wasMuted = botAudio.muted;
+  botAudio.muted = true;
+  botAudio.src = SILENT_BOT_PRIME_WAV;
+  const started = botAudio.play();
+  if (started && typeof started.then === "function") {
+    started.then(() => {
+      if (botAudioPrimeToken !== token || botAudio.srcObject) return;
+      botAudioPrimed = true;
+      botAudio.pause();
+      botAudio.removeAttribute("src");
+      delete botAudio.dataset.priming;
+      botAudio.muted = wasMuted;
+      applySpeaker();
+    }, () => {
+      if (botAudioPrimeToken !== token || botAudio.srcObject) return;
+      botAudio.removeAttribute("src");
+      delete botAudio.dataset.priming;
+      botAudio.muted = wasMuted;
+      applySpeaker();
+    });
+  } else {
+    delete botAudio.dataset.priming;
+    botAudio.muted = wasMuted;
+    applySpeaker();
+  }
+}
+
+function syncAudioSessionType() {
+  const session = navigator.audioSession;
+  if (!session || typeof session !== "object") return;
+  let desired = "auto";
+  if (!isHardLocked() && (pc || peerConnectionId || connectionAttempt || replyPlaying || window.Companion?.isPlayingArchived?.())) {
+    const capturing = Boolean(
+      micTrack?.readyState === "live"
+      && (!pushToTalk || window.VoiceDock?.isLatched?.() || nativeGesture !== null || captureActive)
+    );
+    desired = capturing ? "play-and-record" : "playback";
+  }
+  try {
+    if (session.type !== desired) session.type = desired;
+  } catch { /* Unsupported AudioSession type on this platform. */ }
+}
+
+function syncMediaSessionState() {
+  syncAudioSessionType();
+  if (!appMediaSession) return;
+  const active = Boolean(pc || peerConnectionId || replyPlaying || window.Companion?.isPlayingArchived?.());
+  if (!active || isHardLocked()) {
+    appMediaSession.clear();
+    return;
+  }
+  const companionName = window.Companion?.displayName?.() || "TheraPy";
+  appMediaSession.sync(
+    {
+      title: companionName,
+      artist: "TheraPy",
+      artwork: [
+        { src: "/icon-192.png", sizes: "192x192", type: "image/png" },
+        { src: "/icon-512.png", sizes: "512x512", type: "image/png" },
+      ],
+    },
+    {
+      play: () => {
+        if (!speakerOverride) {
+          speakerOverride = true;
+          applySpeaker();
+          sendSpeakerOverride();
+        }
+        playLiveReplies();
+        void drainOwedArchivedReplies();
+      },
+      pause: () => {
+        window.Companion?.stopPlayback?.();
+        pauseSilencesReply = true;
+        applySpeaker();
+      },
+      stop: () => {
+        window.Companion?.stopPlayback?.();
+        pauseSilencesReply = true;
+        applySpeaker();
+      },
+    },
+  );
+  const playingNow = Boolean(
+    replyPlaying
+    || window.Companion?.isPlayingArchived?.()
+    || (botAudio.srcObject && !botAudio.paused && !botAudio.muted && Turn.state === Turn.STATES.ANSWERING)
+  );
+  appMediaSession.setPlaybackState(playingNow ? "playing" : "paused");
+}
+
 function syncReplyPlaying() {
   const silentPeer = Boolean(botAudio.srcObject && !botAudioIsAudible());
   const playing = Boolean(speakerOverride && !botAudio.muted
     && (Turn.state === Turn.STATES.ANSWERING || window.Companion?.isPlaying?.({ silentPeer })));
-  if (playing === replyPlaying) return;
-  replyPlaying = playing;
-  bargeInConfirmed = false;
-  if (!playing) duckReply(false);
-  captureRuntime?.meterPolicy({replyPlaying});
+  if (playing !== replyPlaying) {
+    replyPlaying = playing;
+    bargeInConfirmed = false;
+    if (!playing) duckReply(false);
+    captureRuntime?.meterPolicy({replyPlaying});
+    if (playing && document.hidden) window.TherapyAccountGate?.noteBackgroundActivity?.();
+    if (!playing) void drainOwedArchivedReplies();
+  }
+  syncMediaSessionState();
 }
 
 // An iPhone refuses to start sound outside a touch unless the microphone is on, and stops it while
 // the app is away. Asked once, as the call connects, a refused player left every reply silent.
+// Background tabs keep live replies audible without gating on visibilityState === "visible".
 function playLiveReplies() {
-  if (!botAudio.srcObject || !botAudio.paused || document.visibilityState !== "visible") return;
+  if (!botAudio.srcObject || !botAudio.paused || botAudio.dataset.priming === "true" || isHardLocked()) return;
   const started = botAudio.play();
   window.Companion?.liveRepliesRestarting?.(started);
-  started?.catch(() => { /* the next touch asks again */ });
+  started?.catch(() => {
+    markAllActiveLivePlayoutsInaudible();
+  });
 }
 
 function duckReply(ducked) {
@@ -2443,7 +2561,6 @@ function releaseTurnHold() {
 const USER_SPEAKING_HEARTBEAT_MS = 2000;
 const MANUAL_HANDOFF_LIMIT_MS = 45000; // Server FLOOR_HOLD_CHAIN_CAP_S after release.
 let userSpeaking = null;
-let activeLivePlayout = null;
 // The reply playing when the owner started speaking again is silenced. Not
 // `talkSilencesReplies`: in hands-free the mic stays pressed, so that one would
 // never be restored.
@@ -2453,22 +2570,56 @@ let liveReplyStartedAt = null;
 // Durable voice notices that came due while the owner was speaking again.
 const voiceNoticesDeferred = new Map();
 
+// Multi-slot live playout tracking, audible-start/completion proofs, and owed-turn archived fallback.
+const activeLivePlayouts = new Map();
+const liveAudibleStarted = new Set();
+const liveAudibleCompleted = new Set();
+const streamIdToPlayoutKey = new Map();
+const thisPageOwedClientTurnIds = new Set();
+const thisPageOwedUserRowIds = new Set();
+const owedArchivedReplyQueue = [];
+const queuedArchivedReplyKeys = new Set();
+let drainingArchivedReplies = false;
+
+function rememberBounded(set, value, max = 256) {
+  if (!value) return;
+  set.add(value);
+  if (set.size > max) set.delete(set.values().next().value);
+}
+
+function playoutTurnKey(sessionId, ownerGeneration, answerTurnId) {
+  if (!sessionId || !Number.isSafeInteger(Number(answerTurnId)) || Number(answerTurnId) <= 0) return null;
+  return `${sessionId}:${ownerGeneration || ""}:${Number(answerTurnId)}`;
+}
+
 function livePlayoutInaudible() {
   return !speakerOverride || talkSilencesReplies || pauseSilencesReply || silencingTurnId !== null
-    || botAudio.muted || botAudio.volume === 0 || botAudio.paused
+    || botAudio.muted || botAudio.volume === 0 || botAudio.paused || botAudio.dataset.priming === "true"
     || botAudio.srcObject?.getAudioTracks().some(track => track.muted);
 }
 
+function markAllActiveLivePlayoutsInaudible() {
+  for (const playout of activeLivePlayouts.values()) {
+    playout.wasInaudible = true;
+  }
+}
+
 function markLivePlayoutInaudible() {
-  if (activeLivePlayout && livePlayoutInaudible()) activeLivePlayout.wasInaudible = true;
+  if (botAudio.dataset.priming === "true") return;
+  if (livePlayoutInaudible()) markAllActiveLivePlayoutsInaudible();
 }
 
 function noteLivePlayoutStopped() {
-  if (activeLivePlayout) activeLivePlayout.wasInaudible = true;
+  if (botAudio.dataset.priming === "true") return;
+  markAllActiveLivePlayoutsInaudible();
+  // An OS pause/mute mid-sentence leaves the reply eligible for archived recovery.
+  void drainOwedArchivedReplies();
 }
 
 function interruptLivePlayout(connection = pc) {
-  if (activeLivePlayout?.connection === connection) activeLivePlayout.wasInterrupted = true;
+  for (const playout of activeLivePlayouts.values()) {
+    if (playout.connection === connection) playout.wasInterrupted = true;
+  }
 }
 
 botAudio.addEventListener("volumechange", markLivePlayoutInaudible);
@@ -2491,52 +2642,346 @@ async function inboundAudioSamples(connection) {
   }
 }
 
+function samplesShowAudibleProgress(start, current) {
+  if (!start || !current || current.id !== start.id || current.codecId !== start.codecId
+    || current.rate !== start.rate) return false;
+  const received = current.received - start.received;
+  const concealed = current.concealed - start.concealed;
+  if (received <= 0 || concealed < 0 || received <= concealed) return false;
+  if (Number.isFinite(start.energy) && Number.isFinite(current.energy) && current.energy <= start.energy) {
+    return false;
+  }
+  return true;
+}
+
+function recordAudibleStart(playout) {
+  if (!playout || playout.wasInaudible || livePlayoutInaudible()) return false;
+  playout.audibleStarted = true;
+  const key = playoutTurnKey(playout.sessionId, playout.ownerGeneration, playout.answerTurnId);
+  if (key) rememberBounded(liveAudibleStarted, key);
+  return true;
+}
+
+function bindPlayoutTurnId(streamId, executionId, sessionId, answerTurnId, ownerGeneration) {
+  const key = (executionId && activeLivePlayouts.has(executionId) ? executionId : null)
+    || (streamId && streamIdToPlayoutKey.get(streamId))
+    || null;
+  if (!key) return;
+  const playout = activeLivePlayouts.get(key);
+  if (!playout || (sessionId && playout.sessionId !== sessionId)) return;
+  if (Number.isSafeInteger(answerTurnId) && answerTurnId > 0) {
+    playout.answerTurnId = answerTurnId;
+    if (ownerGeneration && !playout.ownerGeneration) playout.ownerGeneration = ownerGeneration;
+    const turnKey = playoutTurnKey(playout.sessionId, playout.ownerGeneration, answerTurnId);
+    if (turnKey && playout.audibleStarted) rememberBounded(liveAudibleStarted, turnKey);
+    if (turnKey && playout.audibleCompleted) rememberBounded(liveAudibleCompleted, turnKey);
+  }
+}
+
+function noteLiveSpeakingSounding(msg) {
+  const sessionId = typeof msg.session_id === "string" && msg.session_id ? msg.session_id : openSessionId;
+  const executionId = typeof msg.execution_id === "string" && msg.execution_id ? msg.execution_id : null;
+  const streamId = typeof msg.stream_id === "string" && msg.stream_id ? msg.stream_id : null;
+  const turnId = Number.isSafeInteger(msg.id) && msg.id > 0 ? msg.id : null;
+  const key = executionId || streamId || (turnId ? `turn:${turnId}` : null);
+  if (!key || !sessionId || !pc || !channel) return;
+  let playout = activeLivePlayouts.get(key);
+  if (!playout) {
+    playout = {
+      key,
+      sessionId,
+      answerTurnId: turnId,
+      ownerGeneration: activeTranscriptGeneration || "",
+      executionId,
+      streamId,
+      connection: pc,
+      dataChannel: channel,
+      startedMonoMs: performance.now(),
+      wasInaudible: Boolean(livePlayoutInaudible()),
+      wasInterrupted: Boolean(userSpeaking || pc.connectionState !== "connected" || isHardLocked()),
+      samplesAtStart: inboundAudioSamples(pc),
+      ending: false,
+      sounding: true,
+      audibleStarted: false,
+      audibleCompleted: false,
+    };
+    activeLivePlayouts.set(key, playout);
+    if (activeLivePlayouts.size > 16) activeLivePlayouts.delete(activeLivePlayouts.keys().next().value);
+  } else {
+    playout.sounding = true;
+    if (turnId && !playout.answerTurnId) playout.answerTurnId = turnId;
+  }
+  if (streamId) streamIdToPlayoutKey.set(streamId, key);
+  if (!livePlayoutInaudible() && botAudioIsAudible()) recordAudibleStart(playout);
+}
+
 async function finishLivePlayout(playout, minimumMs) {
-  const { connection, dataChannel, samplesAtStart, sessionId, answerTurnId, ownerGeneration } = playout;
+  const { connection, dataChannel, samplesAtStart, sessionId, answerTurnId, ownerGeneration, key } = playout;
   const [start, end] = await Promise.all([samplesAtStart, inboundAudioSamples(connection)]);
-  if (activeLivePlayout !== playout) return;
-  activeLivePlayout = null;
+  activeLivePlayouts.delete(key);
+  if (playout.streamId && streamIdToPlayoutKey.get(playout.streamId) === key) {
+    streamIdToPlayoutKey.delete(playout.streamId);
+  }
   if (playout.wasInaudible || playout.wasInterrupted || livePlayoutInaudible()
     || connection !== pc || !isActiveChannel(dataChannel) || connection.connectionState !== "connected"
-    || sessionId !== openSessionId || (activeTranscriptGeneration && ownerGeneration !== activeTranscriptGeneration)
-    || !start || !end || end.id !== start.id || end.codecId !== start.codecId || end.rate !== start.rate) return;
+    || sessionId !== openSessionId || (activeTranscriptGeneration && ownerGeneration && ownerGeneration !== activeTranscriptGeneration)
+    || !start || !end || end.id !== start.id || end.codecId !== start.codecId || end.rate !== start.rate) {
+    void drainOwedArchivedReplies();
+    return;
+  }
   const received = end.received - start.received;
   const concealed = end.concealed - start.concealed;
-  if (received < minimumMs * end.rate / 1000 || concealed < 0 || received <= concealed) return;
+  if (received < minimumMs * end.rate / 1000 || concealed < 0 || received <= concealed) {
+    void drainOwedArchivedReplies();
+    return;
+  }
   // A live track can keep receiving silence between answers.
-  if (Number.isFinite(start.energy) && Number.isFinite(end.energy) && end.energy <= start.energy) return;
-  window.PresentationReceipts.liveAudioCompleted({ sessionId, answerTurnId, ownerGeneration });
+  if (Number.isFinite(start.energy) && Number.isFinite(end.energy) && end.energy <= start.energy) {
+    void drainOwedArchivedReplies();
+    return;
+  }
+  playout.audibleStarted = true;
+  playout.audibleCompleted = true;
+  const turnKey = playoutTurnKey(sessionId, ownerGeneration || activeTranscriptGeneration, answerTurnId);
+  if (turnKey) {
+    rememberBounded(liveAudibleStarted, turnKey);
+    rememberBounded(liveAudibleCompleted, turnKey);
+  }
+  if (window.PresentationReceipts?.enabled && Number.isSafeInteger(answerTurnId) && answerTurnId > 0) {
+    window.PresentationReceipts.liveAudioCompleted({ sessionId, answerTurnId, ownerGeneration });
+  }
+  void drainOwedArchivedReplies();
 }
 
 function handleLivePlayout(message, connection, dataChannel) {
-  const { session_id: sessionId, answer_turn_id: answerTurnId, owner_generation: ownerGeneration } = message;
-  if (!window.PresentationReceipts.enabled || sessionId !== openSessionId || !sessionId
+  const {
+    session_id: sessionId,
+    answer_turn_id: rawTurnId,
+    owner_generation: ownerGeneration,
+    execution_id: rawExecutionId,
+    stream_id: rawStreamId,
+  } = message;
+  const answerTurnId = Number.isSafeInteger(rawTurnId) && rawTurnId > 0 ? rawTurnId : null;
+  const executionId = typeof rawExecutionId === "string" && rawExecutionId ? rawExecutionId : null;
+  const streamId = typeof rawStreamId === "string" && rawStreamId ? rawStreamId : null;
+  if (sessionId !== openSessionId || !sessionId
     || typeof ownerGeneration !== "string" || !ownerGeneration || !acceptsTranscriptEvent(message)
-    || !Number.isSafeInteger(answerTurnId) || answerTurnId <= 0 || !isActiveChannel(dataChannel)) return;
-  const playout = activeLivePlayout;
-  const samePeer = playout?.connection === connection && playout.dataChannel === dataChannel;
-  const sameAnswer = samePeer && playout.sessionId === sessionId && playout.answerTurnId === answerTurnId
-    && playout.ownerGeneration === ownerGeneration;
+    || !isActiveChannel(dataChannel)) return;
+  if (message.phase === "start" && answerTurnId === null && !executionId && !streamId) return;
+  const key = executionId
+    || (streamId && streamIdToPlayoutKey.get(streamId))
+    || streamId
+    || (answerTurnId !== null ? `turn:${answerTurnId}` : null);
+  if (!key) return;
+  const existing = activeLivePlayouts.get(key);
+  const samePeer = existing?.connection === connection && existing.dataChannel === dataChannel;
+  const sameAnswer = samePeer && existing.sessionId === sessionId
+    && (!existing.ownerGeneration || existing.ownerGeneration === ownerGeneration);
   if (message.phase === "start") {
-    if (sameAnswer) return;
-    activeLivePlayout = {
-      sessionId, answerTurnId, ownerGeneration, connection, dataChannel,
-      startedMonoMs: performance.now(), wasInaudible: Boolean(livePlayoutInaudible()),
-      wasInterrupted: Boolean((samePeer && !playout.ending) || userSpeaking
-        || connection.connectionState !== "connected" || document.visibilityState !== "visible"
-        || document.documentElement.classList.contains("therapy-covered")),
-      samplesAtStart: inboundAudioSamples(connection), ending: false,
-    };
-  } else if (message.phase === "end" && sameAnswer && !playout.ending) {
-    const minimumMs = message.audio_ms * 0.85;
-    if (message.completed !== true || !Number.isSafeInteger(message.audio_ms) || message.audio_ms <= 0
-      || performance.now() - playout.startedMonoMs < minimumMs) {
-      activeLivePlayout = null;
+    if (sameAnswer && !existing.ending) {
+      if (answerTurnId && !existing.answerTurnId) existing.answerTurnId = answerTurnId;
+      existing.ownerGeneration = ownerGeneration;
       return;
     }
-    playout.ending = true;
-    void finishLivePlayout(playout, minimumMs);
+    const overlapActive = [...activeLivePlayouts.values()].some(
+      (other) => other.connection === connection && other.dataChannel === dataChannel && !other.ending,
+    );
+    const entry = {
+      key,
+      sessionId,
+      answerTurnId,
+      ownerGeneration,
+      executionId,
+      streamId,
+      connection,
+      dataChannel,
+      startedMonoMs: performance.now(),
+      wasInaudible: Boolean(livePlayoutInaudible()),
+      wasInterrupted: Boolean(overlapActive || userSpeaking
+        || connection.connectionState !== "connected" || isHardLocked()),
+      samplesAtStart: inboundAudioSamples(connection),
+      ending: false,
+      sounding: false,
+      audibleStarted: false,
+      audibleCompleted: false,
+    };
+    activeLivePlayouts.set(key, entry);
+    if (streamId) streamIdToPlayoutKey.set(streamId, key);
+    if (activeLivePlayouts.size > 16) activeLivePlayouts.delete(activeLivePlayouts.keys().next().value);
+  } else if (message.phase === "end" && sameAnswer && !existing.ending) {
+    if (answerTurnId && !existing.answerTurnId) existing.answerTurnId = answerTurnId;
+    existing.ownerGeneration = ownerGeneration;
+    const minimumMs = message.audio_ms * 0.85;
+    if (message.completed !== true || !Number.isSafeInteger(message.audio_ms) || message.audio_ms <= 0
+      || performance.now() - existing.startedMonoMs < minimumMs) {
+      activeLivePlayouts.delete(key);
+      if (streamId && streamIdToPlayoutKey.get(streamId) === key) streamIdToPlayoutKey.delete(streamId);
+      void drainOwedArchivedReplies();
+      return;
+    }
+    existing.ending = true;
+    void finishLivePlayout(existing, minimumMs);
   }
+}
+
+function findActivePlayoutForTurn(sessionId, turnId) {
+  const numeric = Number(turnId);
+  for (const playout of activeLivePlayouts.values()) {
+    if (playout.sessionId === sessionId && playout.answerTurnId === numeric) return playout;
+  }
+  return null;
+}
+
+async function verifyHiddenLiveAudibleStart(sessionId, turnIds, askedOn, viewGeneration) {
+  const gen = activeTranscriptGeneration || "";
+  const deadline = performance.now() + 1800;
+  while (performance.now() < deadline) {
+    if (channel !== askedOn || askedOn.readyState !== "open" || conversationViewGeneration !== viewGeneration
+      || isHardLocked() || !speakerOverride) {
+      return false;
+    }
+    let allStarted = true;
+    for (const tid of turnIds) {
+      const tKey = playoutTurnKey(sessionId, gen, tid);
+      if (tKey && (liveAudibleStarted.has(tKey) || liveAudibleCompleted.has(tKey))) continue;
+      const playout = findActivePlayoutForTurn(sessionId, tid);
+      if (!playout || playout.wasInaudible || livePlayoutInaudible()) {
+        allStarted = false;
+        continue;
+      }
+      if (botAudioIsAudible()) {
+        recordAudibleStart(playout);
+        continue;
+      }
+      const [start, current] = await Promise.all([playout.samplesAtStart, inboundAudioSamples(playout.connection)]);
+      if (samplesShowAudibleProgress(start, current) && !livePlayoutInaudible()) {
+        recordAudibleStart(playout);
+        continue;
+      }
+      allStarted = false;
+    }
+    if (allStarted) return true;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  return false;
+}
+
+function landingIsOwedByThisPage(landing) {
+  for (const cid of landing.clientTurnIds || []) {
+    if (thisPageOwedClientTurnIds.has(cid)) return true;
+  }
+  return false;
+}
+
+function isOwedAssistantTurn(msg) {
+  if (!msg || msg.role !== "assistant") return false;
+  if (Array.isArray(msg.reply_to_voice_turn_ids)
+    && msg.reply_to_voice_turn_ids.some((cid) => thisPageOwedClientTurnIds.has(cid))) {
+    return true;
+  }
+  if (Number.isSafeInteger(msg.answers_turn_id) && thisPageOwedUserRowIds.has(msg.answers_turn_id)) {
+    return true;
+  }
+  return false;
+}
+
+function liveReplySoundingForTurn(sessionId, turnId) {
+  const playout = findActivePlayoutForTurn(sessionId, turnId);
+  if (playout && !playout.ending && !playout.wasInaudible && !livePlayoutInaudible()) return true;
+  return Boolean(window.Companion?.hasActiveLiveSpeaking?.() && !livePlayoutInaudible());
+}
+
+function noteDurableAssistantTurn(msg) {
+  if (!msg || msg.role !== "assistant" || !Number.isSafeInteger(msg.id)) return;
+  if (msg.stream_id) {
+    bindPlayoutTurnId(msg.stream_id, null, msg.session_id, msg.id, msg.owner_generation);
+  }
+  if (!msg.has_audio || msg.session_id !== openSessionId) return;
+  const turnKey = playoutTurnKey(msg.session_id, msg.owner_generation || activeTranscriptGeneration, msg.id);
+  if (!turnKey || liveAudibleCompleted.has(turnKey)) return;
+  if (!isOwedAssistantTurn(msg)) return;
+  if (queuedArchivedReplyKeys.has(turnKey)) return;
+  queuedArchivedReplyKeys.add(turnKey);
+  owedArchivedReplyQueue.push({
+    key: turnKey,
+    sessionId: msg.session_id,
+    turnId: String(msg.id),
+    ownerGeneration: msg.owner_generation || activeTranscriptGeneration || "",
+  });
+  if (owedArchivedReplyQueue.length > 16) owedArchivedReplyQueue.shift();
+  if (!liveReplySoundingForTurn(msg.session_id, msg.id)) {
+    void drainOwedArchivedReplies();
+  }
+}
+
+async function drainOwedArchivedReplies() {
+  if (drainingArchivedReplies || !speakerOverride || isHardLocked()) return;
+  if (userSpeaking || window.VoiceDock?.isLatched?.() || nativeGesture !== null || captureActive) return;
+  if (window.Companion?.isPlayingArchived?.() || window.Companion?.hasActiveLiveSpeaking?.()) return;
+  drainingArchivedReplies = true;
+  try {
+    while (owedArchivedReplyQueue.length > 0) {
+      if (!speakerOverride || isHardLocked() || userSpeaking || window.VoiceDock?.isLatched?.()
+        || nativeGesture !== null || captureActive) break;
+      const item = owedArchivedReplyQueue[0];
+      if (item.sessionId !== openSessionId || liveAudibleCompleted.has(item.key)) {
+        owedArchivedReplyQueue.shift();
+        continue;
+      }
+      if (liveReplySoundingForTurn(item.sessionId, Number(item.turnId))) break;
+      const bubble = messageForTurn(item.sessionId, item.turnId);
+      if (!bubble?.dataset.audioUrl) break;
+      owedArchivedReplyQueue.shift();
+      const started = await (
+        window.Companion?.playMessage?.(bubble, { autoAdvanceEnabled: false })
+        ?? Promise.resolve(false)
+      );
+      if (!started) break;
+      if (document.hidden) window.TherapyAccountGate?.noteBackgroundActivity?.();
+      break;
+    }
+  } finally {
+    drainingArchivedReplies = false;
+  }
+}
+
+async function acknowledgeHiddenLandingIfAudible(landing, askedOn, viewGeneration, reading) {
+  if (isHardLocked() || !speakerOverride || !landing.assistantTurnIds.length) return;
+  // 1) Try verified live audible start (covers streamed & buffered WebRTC downlink).
+  const liveAudible = await verifyHiddenLiveAudibleStart(
+    landing.sessionId, landing.assistantTurnIds, askedOn, viewGeneration,
+  );
+  if (liveAudible) {
+    if (!landingsAwaitingView.delete(landing.landingId)) return;
+    if (landingAckSuperseded(landing, askedOn, viewGeneration)) return;
+    askedOn.send(JSON.stringify({ type: "answer_shown", landing_id: landing.landingId }));
+    noteLanding(landing, "heard-hidden-live");
+    return;
+  }
+  // 2) If not playing live and owned by this page (e.g. cross_slot / post-reconnect), try archived WAV.
+  if (!landingIsOwedByThisPage(landing)) return;
+  if (userSpeaking || window.VoiceDock?.isLatched?.() || nativeGesture !== null) return;
+  if (landingAckSuperseded(landing, askedOn, viewGeneration)) return;
+  let reply = landingReply(landing);
+  if (!reply?.dataset.audioUrl) {
+    if (await (reading ?? readLanding(landing, askedOn, viewGeneration))) {
+      reply = landingReply(landing);
+    }
+    if (landingAckSuperseded(landing, askedOn, viewGeneration)) return;
+  }
+  if (!reply?.dataset.audioUrl || !speakerOverride || isHardLocked()) return;
+  const heard = await (
+    window.Companion?.playMessage?.(reply, { autoAdvanceEnabled: false })
+    ?? Promise.resolve(false)
+  );
+  if (!heard) {
+    noteLanding(landing, "hidden-not-heard");
+    return;
+  }
+  if (!landingsAwaitingView.delete(landing.landingId)) return;
+  if (landingAckSuperseded(landing, askedOn, viewGeneration)) return;
+  askedOn.send(JSON.stringify({ type: "answer_shown", landing_id: landing.landingId }));
+  noteLanding(landing, "heard-hidden-archived");
 }
 
 function sendUserSpeaking(active, reason, press = userSpeaking, sampleOffset = null) {
@@ -2603,6 +3048,7 @@ function userSpeakingEnded(turnId, reason) {
   if (manual && reason === "endpoint" && userSpeaking.peer) renewManualHandoff(userSpeaking);
   userSpeaking = null;
   if (!manual || reason !== "endpoint") restoreReplyAfterHandsFree();
+  if (!manual || reason === "cancelled") void drainOwedArchivedReplies();
   for (const [noticeTurnId, show] of voiceNoticesDeferred) {
     voiceNoticesDeferred.delete(noticeTurnId);
     const notice = durableVoiceNotices.get(noticeTurnId);
@@ -5913,6 +6359,7 @@ function replaceStoppedCaptureEngine() {
 for (const type of ["pointerup", "touchend", "keyup"]) {
   document.addEventListener(type, () => {
     playLiveReplies();
+    void drainOwedArchivedReplies();
     captureGraph?.resume?.();
     captureStandbyGraph?.resume?.();
   }, {capture: true, passive: true});
@@ -8655,6 +9102,13 @@ async function connect(
         }
       }
       if (msg.type === "transcript" && msg.text) {
+        if (msg.role === "user") {
+          const cid = msg.client_turn_id || msg.turn_id;
+          const rowId = Number.isSafeInteger(msg.id) ? msg.id : (Number.isSafeInteger(msg.row_id) ? msg.row_id : null);
+          if (cid && rowId !== null && thisPageOwedClientTurnIds.has(cid)) {
+            rememberBounded(thisPageOwedUserRowIds, rowId);
+          }
+        }
         if (msg.role === "user" && !msg.turn_id) captureRuntime.noteStored(msg.session_id ?? openSessionId);
         // Keep the pending voice placeholder as the live send-order anchor even
         // when the settled voice transcript carries presentation_seq, because a
@@ -8768,7 +9222,9 @@ async function connect(
       Transport.observe({ channel: dataChannel.readyState });
     };
     dataChannel.onclose = () => {
-      if (activeLivePlayout?.dataChannel === dataChannel) interruptLivePlayout(connection);
+      for (const playout of activeLivePlayouts.values()) {
+        if (playout.dataChannel === dataChannel) playout.wasInterrupted = true;
+      }
       clearAudioTurnAckDeadlinesForChannel(dataChannel);
       telemetry.enqueue({ name: "data_channel_state", outcome: "disconnected" });
       queueMicrotask(observeChannel);
@@ -8793,7 +9249,11 @@ async function connect(
 
     connection.ontrack = (event) => {
       if (pc !== connection) return;
+      botAudioPrimeToken = null;
+      delete botAudio.dataset.priming;
+      botAudio.removeAttribute("src");
       botAudio.srcObject = event.streams[0];
+      applySpeaker();
       if (event.track?.kind === "audio") {
         event.track.addEventListener("mute", () => {
           if (pc === connection && botAudio.srcObject === event.streams[0]) noteLivePlayoutStopped();
@@ -9240,15 +9700,24 @@ function handleTurnWaiting(msg) {
   syncWaitingVoiceIndicator();
 }
 
-function sendText(value = $("text").value, waiting = null) {
+function makeTextClientTurnId() {
+  return typeof crypto?.randomUUID === "function"
+    ? `webrtc-text:${crypto.randomUUID().replace(/-/g, "")}`
+    : `webrtc-text:${Date.now().toString(16)}${Math.random().toString(16).slice(2)}`;
+}
+
+function sendText(value = $("text").value, waiting = null, existingClientTurnId = null) {
   const text = typeof value === "string" ? value.trim() : "";
   if (!text || !isActiveChannel()) return;
+  const clientTurnId = existingClientTurnId || makeTextClientTurnId();
+  rememberBounded(thisPageOwedClientTurnIds, clientTurnId);
   const pendingUploads = !waiting ? matchingInFlightVoiceUploads() : [];
   if (!waiting && pendingUploads.length > 0) {
     const queued = drawQueuedMessage(text);
     $("text").value = "";
     const entry = {
       text,
+      clientTurnId,
       sessionId: openSessionId,
       ownershipToken: conversationOwnershipToken,
       rehomedFrom: openSessionId === null ? pendingReplacementSessionId : null,
@@ -9277,9 +9746,6 @@ function sendText(value = $("text").value, waiting = null) {
   // Typed input must not silently mute the reply. Pin the server to the
   // speaker control's current state before the ordered user_text message.
   sendSpeakerOverride();
-  const clientTurnId = typeof crypto?.randomUUID === "function"
-    ? `webrtc-text:${crypto.randomUUID().replace(/-/g, "")}`
-    : `webrtc-text:${Date.now().toString(16)}${Math.random().toString(16).slice(2)}`;
   channel.send(JSON.stringify({ type: "user_text", text, client_turn_id: clientTurnId }));
   Turn.send(); // typed turns skip capture: the text exists, then it is away
   // A message that waited already has its place in the transcript; drawing a
@@ -9332,11 +9798,14 @@ function drawQueuedMessage(text) {
  * as waiting, because a message that vanishes on submit reads as one that was
  * lost.
  */
-function queueMessage(value) {
+function queueMessage(value, existingClientTurnId = null) {
   const text = typeof value === "string" ? value.trim() : "";
   if (!text) return false;
+  const clientTurnId = existingClientTurnId || makeTextClientTurnId();
+  rememberBounded(thisPageOwedClientTurnIds, clientTurnId);
   queuedMessages.push({
     text,
+    clientTurnId,
     sessionId: openSessionId,
     ownershipToken: conversationOwnershipToken,
     rehomedFrom: openSessionId === null ? pendingReplacementSessionId : null,
@@ -9374,7 +9843,7 @@ function flushQueuedMessages() {
     const bubble = entry.bubble?.isConnected && entry.bubble.hasAttribute("data-queued")
       ? entry.bubble
       : null;
-    sendText(entry.text, bubble);
+    sendText(entry.text, bubble, entry.clientTurnId || null);
   }
 }
 
@@ -9798,9 +10267,14 @@ $("connect").addEventListener("click", () => {
   void startConversation().catch(observeConnectionRejection);
 });
 document.addEventListener("therapy:text-submit", (event) => {
+  primePlaybackElements();
   const text = event.detail?.text;
-  if (sendText(text)) return;
-  if (!queueMessage(text)) return;
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  if (!trimmed) return;
+  const clientTurnId = makeTextClientTurnId();
+  rememberBounded(thisPageOwedClientTurnIds, clientTurnId);
+  if (sendText(trimmed, null, clientTurnId)) return;
+  if (!queueMessage(trimmed, clientTurnId)) return;
   connectUnlessChannelIsOpening();
 });
 $("history").addEventListener("click", () => setHistoryVisible(true));
@@ -12417,6 +12891,14 @@ confirmDeletion("account-delete", "deleteAccountQuestion", "deleteAccountDesc",
 
 $("speaker").addEventListener("click", () => {
   speakerOverride = !speakerOverride;
+  if (speakerOverride) {
+    primePlaybackElements();
+    playLiveReplies();
+    void drainOwedArchivedReplies();
+  } else {
+    owedArchivedReplyQueue.length = 0;
+    queuedArchivedReplyKeys.clear();
+  }
   applySpeaker();
   sendSpeakerOverride();
 });
@@ -12652,6 +13134,7 @@ if (window.Companion) {
     }
     voiceInputRequested = !pushToTalk;
     if (!pushToTalk && userChanged) {
+      primePlaybackElements();
       window.Companion?.setMicrophoneNotice?.(null, "microphone_unavailable");
       window.Companion?.setMicrophoneNotice?.(null, "not-ready");
       void startVoiceInput();
@@ -13215,6 +13698,8 @@ window.addEventListener("pagehide", () => userSpeakingEnded(userSpeaking?.turnId
 document.addEventListener("therapy:covered", (event) => {
   if (event?.detail?.visualOnly === true) return;
   stopBackgroundIdleMonitor();
+  owedArchivedReplyQueue.length = 0;
+  queuedArchivedReplyKeys.clear();
   interruptLivePlayout();
   revokeVoiceInput();
   const reached = ledgerCapture(captureGraph) && (captureGraph.source
@@ -13303,6 +13788,7 @@ document.addEventListener("visibilitychange", () => {
     void requestVoiceMicrophone();
   }
   playLiveReplies();
+  void drainOwedArchivedReplies();
   for (const [turnId, pending] of pendingDurableAudioTurns) {
     if (pending.sessionId === openSessionId) void refreshDurableVoiceStatus(turnId);
   }
@@ -13905,6 +14391,7 @@ function applyNativeInput(graph, event) {
       row.ended = true;
       row.released = type === "release" && !blocked;
       if (type === "release") {
+        if (!blocked) rememberBounded(thisPageOwedClientTurnIds, id);
         row.releaseUs = event.atUs ?? captureClockUs();
         row.unheard = !graph.source;
       }

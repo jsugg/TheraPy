@@ -2,7 +2,7 @@
  * conversation (WebRTC, /api/*) is never cached. Shell fetches carry a
  * timeout: a hung server (wedged Docker VM) must degrade to the cached
  * shell in seconds, not spin forever. */
-const CACHE = "therapy-shell-v113";
+const CACHE = "therapy-shell-v114";
 const MANIFEST_VERSION = CACHE.slice("therapy-shell-".length);
 const MANIFEST_HEADER = "X-Therapy-Shell-Manifest";
 const ASSET_DIGESTS = null;
@@ -19,6 +19,7 @@ const SHELL = [
   "/ui/constellation.js",
   "/ui/voice-dock.js", "/ui/voice-wave.js",
   "/ui/profile.js", "/ui/answer-ownership.js", "/ui/transcript-cache.js", "/ui/voice-storage.js",
+  "/ui/media-session.js",
   "/ui/crisis-contacts-bundle.js", "/ui/crisis-resources.js",
   "/app.js", "/companion.js", "/mic-capture-worklet.js", "/mic-capture-worker.js",
   "/mic-capture-boundaries.js", "/mic-capture-pcm.js", "/mic-capture-clock.js", "/manifest.webmanifest",

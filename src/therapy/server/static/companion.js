@@ -157,8 +157,12 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     cancelLiveSpeaking,
     addPlayButton,
     playMessage,
+    primePlaybackAudio,
     stopPlayback,
     releasePlayback,
+    isPlayingArchived: () => Boolean(
+      state.playbackAudio && !state.playbackAudio.paused && !state.playbackAudio.ended && !state.playbackAudio.error
+    ),
     // Until `started` settles, the live player's start is no reply: it must not stop the message
     // the same touch plays.
     liveRepliesRestarting(started) {
@@ -1693,6 +1697,9 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     const resumeAt = fromAutoAdvance ? 0 : Number(button.dataset.resumeAt);
     if (fromAutoAdvance) delete button.dataset.resumeAt;
     if (!resume) {
+      state.playbackPrimeToken = null;
+      delete audio.dataset.priming;
+      audio.muted = false;
       if (state.playbackSelection) state.playbackSelection.intendedToPlay = false;
       state.clearPendingSeekListeners?.();
       audio.pause();
@@ -2208,13 +2215,50 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     });
   }
 
+  // Minimal valid 1-sample silent PCM WAV data URI for one-time user-gesture autoplay unlock.
+  const SILENT_PRIME_WAV = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+  let playbackAudioPrimed = false;
+
+  function primePlaybackAudio() {
+    if (playbackAudioPrimed || state.playbackSelection) return;
+    const audio = sharedPlaybackAudio();
+    if (!audio || audio.currentSrc || audio.src) {
+      playbackAudioPrimed = true;
+      return;
+    }
+    const primeToken = {};
+    state.playbackPrimeToken = primeToken;
+    audio.dataset.priming = "true";
+    audio.muted = true;
+    audio.src = SILENT_PRIME_WAV;
+    const played = audio.play();
+    if (played && typeof played.then === "function") {
+      played.then(() => {
+        if (state.playbackPrimeToken !== primeToken || state.playbackSelection) return;
+        playbackAudioPrimed = true;
+        audio.pause();
+        audio.removeAttribute("src");
+        audio.muted = false;
+        delete audio.dataset.priming;
+      }, () => {
+        if (state.playbackPrimeToken !== primeToken || state.playbackSelection) return;
+        audio.removeAttribute("src");
+        audio.muted = false;
+        delete audio.dataset.priming;
+      });
+    } else {
+      delete audio.dataset.priming;
+      audio.muted = false;
+    }
+  }
+
   function sharedPlaybackAudio() {
     if (state.playbackAudio) return state.playbackAudio;
     const audio = document.createElement("audio");
     audio.preload = "auto";
     audio.hidden = true;
     audio.addEventListener("ended", () => {
-      if (!audio.ended) return;
+      if (audio.dataset.priming === "true" || !audio.ended) return;
       const selection = state.playbackSelection;
       const wasIntended = selection?.intendedToPlay === true;
       const finishedButton = state.activePlayButton || selection?.button || null;
@@ -2234,12 +2278,14 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     };
     audio.addEventListener("volumechange", noteInaudible);
     audio.addEventListener("play", () => {
+      if (audio.dataset.priming === "true") return;
       if (state.playbackSelection?.url === audio.currentSrc) {
         state.playbackSelection.intendedToPlay = true;
       }
       noteInaudible();
     });
     audio.addEventListener("pause", () => {
+      if (audio.dataset.priming === "true") return;
       if (audio.paused && !audio.ended && state.playbackSelection?.url === audio.currentSrc) {
         state.playbackSelection.intendedToPlay = false;
       }
@@ -2248,6 +2294,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       }
     });
     audio.addEventListener("error", () => {
+      if (audio.dataset.priming === "true") return;
       if (audio.error) {
         state.clearPendingSeekListeners?.();
         if (state.playbackSelection) {
@@ -2313,21 +2360,22 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       }
     };
     audio.addEventListener("playing", () => {
-      if (state.liveRestart) return;
+      if (audio.dataset.priming === "true" || state.liveRestart) return;
       cancelIfAudibleDownlink();
       setPresence("speaking");
     });
     audio.addEventListener("play", () => {
-      if (state.liveRestart) return;
+      if (audio.dataset.priming === "true" || state.liveRestart) return;
       cancelIfAudibleDownlink();
       setPresence("speaking");
     });
     audio.addEventListener("volumechange", () => {
+      if (audio.dataset.priming === "true") return;
       if (!audio.paused && !audio.ended) cancelIfAudibleDownlink();
     });
-    audio.addEventListener("pause", () => setPresence(baseConnectedPresence()));
-    audio.addEventListener("ended", () => setPresence(baseConnectedPresence()));
-    audio.addEventListener("emptied", () => setPresence(baseConnectedPresence()));
+    audio.addEventListener("pause", () => { if (audio.dataset.priming !== "true") setPresence(baseConnectedPresence()); });
+    audio.addEventListener("ended", () => { if (audio.dataset.priming !== "true") setPresence(baseConnectedPresence()); });
+    audio.addEventListener("emptied", () => { if (audio.dataset.priming !== "true") setPresence(baseConnectedPresence()); });
   }
 
   function baseConnectedPresence() {

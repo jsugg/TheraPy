@@ -261,6 +261,9 @@ function applyDurableAssistantEvent(message, channel) {
   if (!transcriptEventInSnapshot(merged) && !upgradePersistedMessage(merged.role, merged.text, merged)) {
     addMessage(merged.role, merged.text, merged.language, merged);
   }
+  if (typeof noteDurableAssistantTurn === "function") {
+    noteDurableAssistantTurn(merged, attachment);
+  }
   if (attachment) return;
   if (sessionId === openSessionId && typeof message.display_token === "string"
       && channel.readyState === "open") {
@@ -1051,6 +1054,10 @@ function acknowledgeLandingInView(landing, askedOn, viewGeneration, reading = nu
   }
   if (!transcriptInView()) {
     awaitLandingView(landing, askedOn, viewGeneration);
+    if (document.visibilityState === "hidden" && typeof acknowledgeHiddenLandingIfAudible === "function") {
+      void acknowledgeHiddenLandingIfAudible(landing, askedOn, viewGeneration, reading);
+      return;
+    }
     noteLanding(
       landing,
       document.visibilityState === "visible" ? "transcript covered" : "out of view",
@@ -1109,7 +1116,7 @@ function holdRefusedTypedText(text, sourceChannel) {
     (pending) => pending.text === text && pending.channel === sourceChannel,
   );
   if (index < 0) return false;
-  const [{ element, timer, sessionId, ownershipToken }] = pendingTypedEchoes.splice(index, 1);
+  const [{ element, timer, sessionId, ownershipToken, clientTurnId }] = pendingTypedEchoes.splice(index, 1);
   clearTimeout(timer);
   element.removeAttribute("data-awaiting-echo");
   const targetSessionId = sessionId ?? null;
@@ -1121,6 +1128,7 @@ function holdRefusedTypedText(text, sourceChannel) {
   element.dataset.queued = "true";
   queuedMessages.push({
     text,
+    clientTurnId,
     sessionId: targetSessionId,
     ownershipToken,
     bubble: element,
