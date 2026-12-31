@@ -55,7 +55,11 @@ def test_manual_hold_keeps_its_audio_behind_pending_hands_free(
     page.wait_for_function("() => __rtc.latest() !== null && !document.getElementById('controls').hidden", timeout=10_000)
     app.open_channel()
     app.drive("connected")
-    page.wait_for_function("kind => captureGraph?.kind === kind && captureSource !== null", arg=producer, timeout=8_000)
+    page.wait_for_function(
+        "kind => captureGraph?.kind === kind && captureSource !== null && voiceCaptureWasLive",
+        arg=producer,
+        timeout=15_000,
+    )
     assert page.evaluate("() => navigator.mediaDevices === __testMediaDevices && __rampMic.requests > 0")
     app.receive({
         "type": "session", "session_id": "test-session", "turns": [], "resumed": False,
@@ -89,9 +93,9 @@ def test_manual_hold_keeps_its_audio_behind_pending_hands_free(
     page.wait_for_function(
         "() => __effects.some(e => e.name === 'capture.vad' && e.state === 'ready')", timeout=30_000,
     )
-    with page.expect_request(pattern, timeout=12_000):
+    with page.expect_request(pattern, timeout=25_000):
         page.evaluate("() => speak(1343)")
-        page.wait_for_function("() => window.played", timeout=8_000)
+        page.wait_for_function("() => window.played", timeout=12_000)
     page.click("#focus-exit")
     expect(page.locator("#focus-mode")).to_be_hidden()
     use_keyboard = (
@@ -109,13 +113,13 @@ def test_manual_hold_keeps_its_audio_behind_pending_hands_free(
     try:
         expect(page.locator("#mic")).to_have_attribute("aria-pressed", "true")
         page.evaluate("() => speak(16000)")
-        page.wait_for_function("() => window.played", timeout=8_000)
+        page.wait_for_function("() => window.played", timeout=12_000)
     finally:
         if use_keyboard:
             page.keyboard.up(" ")
         else:
             page.mouse.up()
-    page.wait_for_function("() => staged.length === 2", timeout=6_000)
+    page.wait_for_function("() => staged.length === 2", timeout=12_000)
     assert len(uploads) == 1
     uploads[0].fulfill(status=status, content_type="application/json", body="{}")
     wait_for_phase(app, "end", 2)

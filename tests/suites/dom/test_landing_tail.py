@@ -8,6 +8,7 @@ import pytest
 from playwright.sync_api import Request, Route, expect
 
 from tests.suites.dom.harness import ORIGIN, AppHarness
+from tests.utils.page_waits import wait_for_async_predicate
 
 pytestmark = pytest.mark.dom
 
@@ -267,12 +268,15 @@ def test_reopen_after_pin_reuses_the_confirmed_tail_unless_the_key_stalls(
         expect(page.locator("#chat .msg")).to_have_count(40, timeout=3000)
         assert page.locator("#chat .msg").last.text_content() == "arrival line 80"
         if not reopened:
-            page.wait_for_function("""() => new Promise(resolve => {
+            wait_for_async_predicate(page, """() => new Promise((resolve, reject) => {
               const open = indexedDB.open("therapy-transcript-cache");
+              open.onerror = () => reject(open.error);
               open.onsuccess = () => {
                 const db = open.result;
                 const req = db.transaction("view").objectStore("view").get("encrypted");
-                req.onsuccess = () => { db.close(); resolve(!!req.result); };
+                req.onerror = () => reject(req.error);
+                req.onsuccess = () => resolve(!!req.result);
+                db.close();
               };
             })""", timeout=4000)
     assert sorted(reads) == sorted(["key", "1" if stalled else "a" * 64])

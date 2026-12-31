@@ -282,3 +282,37 @@ test("parts of a conversation that never got a name go to one conversation, whic
   assert.match(went.elsewhere, /^[0-9a-f]{32}$/);
   assert.notEqual(went.elsewhere, went.first);
 });
+
+test("an unreleased partial draft is still discarded when a prior live upload blocks its conversation", async () => {
+  let blocked = true;
+  const discarded = [];
+  const posted = [];
+  const keptRecords = new Map([
+    ["partial", {record: {...part("partial", 1), effect: {...draft({id: "partial"}), disposition: "unsent-partial"}}, durable: true}],
+    ["released", {record: {...part("released", 2), effect: draft({id: "released"})}, durable: true}],
+  ]);
+  const outbox = new VoiceOutbox({
+    accountId: () => "acct_a",
+    store: {
+      storageState: "durable",
+      subscribe: () => () => {},
+      items: () => [...keptRecords.values()],
+      prepareDelivery: async (id, session) => ({...keptRecords.get(id).record, session, turnId: id}),
+      discard: id => { discarded.push(id); keptRecords.delete(id); },
+    },
+    blocked: () => blocked,
+    route: () => ({session: "conversation-a"}),
+    post: async ({id}) => { posted.push(id); return "accepted"; },
+  });
+  try {
+    await wait(30);
+    assert.deepEqual(discarded, ["partial"]);
+    assert.deepEqual(posted, []);
+    blocked = false;
+    outbox.pump();
+    await wait(30);
+    assert.deepEqual(posted, ["released"]);
+  } finally {
+    outbox.close();
+  }
+});
