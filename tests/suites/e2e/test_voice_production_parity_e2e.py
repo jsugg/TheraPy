@@ -38,6 +38,9 @@ from playwright.sync_api import (
     WebSocket,
     expect,
 )
+from playwright.sync_api import (
+    TimeoutError as PlaywrightTimeoutError,
+)
 
 from tests.suites.e2e.outage_server import OutageServer
 from tests.suites.e2e.outage_speech import PHRASES
@@ -159,7 +162,9 @@ class _LocalTlsProxy:
                 continue
             except OSError:
                 break
-            threading.Thread(target=self._serve_connection, args=(client,), daemon=True).start()
+            threading.Thread(
+                target=self._serve_connection, args=(client,), daemon=True
+            ).start()
 
     def _serve_connection(self, raw_client: socket.socket) -> None:
         tls_client: ssl.SSLSocket | None = None
@@ -168,7 +173,9 @@ class _LocalTlsProxy:
             raw_client.settimeout(10.0)
             tls_client = self._ctx.wrap_socket(raw_client, server_side=True)
             tls_client.settimeout(None)
-            upstream = socket.create_connection(("127.0.0.1", self._backend_port), timeout=10.0)
+            upstream = socket.create_connection(
+                ("127.0.0.1", self._backend_port), timeout=10.0
+            )
             upstream.settimeout(None)
             self._track(tls_client)
             self._track(upstream)
@@ -232,21 +239,32 @@ class _ParitySession:
     """One authenticated browser page exercising real microphone + WebRTC + HTTP/WS/DC delivery."""
 
     def __init__(
-        self, page: Page, server: OutageServer, origin: str, invited_as: str, *, engine: str
+        self,
+        page: Page,
+        server: OutageServer,
+        origin: str,
+        invited_as: str,
+        *,
+        engine: str,
     ) -> None:
         self.page = page
         self.server = server
         self.engine = engine
         self.console: list[str] = []
         self.started = time.time()
-        page.on("console", lambda message: self.console.append(
-            f"{time.time() - self.started:7.2f} {message.text[:240]}"
-        ))
+        page.on(
+            "console",
+            lambda message: self.console.append(
+                f"{time.time() - self.started:7.2f} {message.text[:240]}"
+            ),
+        )
         page.add_init_script(_MICROPHONE_JS)
         page.add_init_script(_FRAMES_JS)
         page.add_init_script(_WIRE_OBSERVER_JS)
 
-        invitation, _ = Catalog(server.data / "data").create_invitation(ttl_seconds=3600)
+        invitation, _ = Catalog(server.data / "data").create_invitation(
+            ttl_seconds=3600
+        )
         page.goto(f"{origin}/signin.html#invite={invitation}")
         page.locator("#email").fill(f"{invited_as}@example.test")
         for field in ("#password", "#confirm"):
@@ -305,7 +323,9 @@ class _ParitySession:
         # live `existing=1 -> 404 -> DataChannel PCM fallback` path across both engines,
         # and ensure the microphone capture graph is warm before Turn 1 starts so cold-start
         # AudioContext / worklet warmup cannot turn Turn 1 into a `late_source` draft.
-        page.evaluate("() => document.dispatchEvent(new CustomEvent('therapy:session-new'))")
+        page.evaluate(
+            "() => document.dispatchEvent(new CustomEvent('therapy:session-new'))"
+        )
         page.wait_for_function(
             "() => Transport.state === 'connected' && channel?.readyState === 'open' "
             "&& Boolean(openSessionId)",
@@ -352,7 +372,9 @@ class _ParitySession:
         else:
             box = self.page.locator("#mic").bounding_box()
             assert box is not None
-            self.page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+            self.page.mouse.move(
+                box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+            )
             self.page.mouse.down()
         self.page.wait_for_function(
             "() => Turn.state === 'capturing' && micTrack?.readyState === 'live'",
@@ -380,9 +402,12 @@ class _ParitySession:
 
     def wait_answered(self, phrase: str) -> None:
         deadline = time.monotonic() + _ANSWERED_WITHIN_S
-        while not any(kind == "assistant" and phrase in _named(text) for kind, text in self.rows()):
+        while not any(
+            kind == "assistant" and phrase in _named(text) for kind, text in self.rows()
+        ):
             assert time.monotonic() < deadline, (
-                f"{phrase!r} was never answered: {self.rows()}\n" + "\n".join(self.console[-60:])
+                f"{phrase!r} was never answered: {self.rows()}\n"
+                + "\n".join(self.console[-60:])
             )
             self.tick()
         self.wait_not_speaking()
@@ -391,10 +416,14 @@ class _ParitySession:
         return cast("list[dict[str, Any]]", self.page.evaluate("() => window.__frames"))
 
     def dc_turns(self) -> dict[str, dict[str, Any]]:
-        return cast("dict[str, dict[str, Any]]", self.page.evaluate("() => window.__dc_turns"))
+        return cast(
+            "dict[str, dict[str, Any]]", self.page.evaluate("() => window.__dc_turns")
+        )
 
     def dc_acks(self) -> list[dict[str, Any]]:
-        return cast("list[dict[str, Any]]", self.page.evaluate("() => window.__dc_acks"))
+        return cast(
+            "list[dict[str, Any]]", self.page.evaluate("() => window.__dc_acks")
+        )
 
 
 def _invited_account_root(server: OutageServer) -> Path:
@@ -405,7 +434,9 @@ def _invited_account_root(server: OutageServer) -> Path:
     return catalog.active_account_root(accounts[0]) or data_root
 
 
-def _assert_quiet_and_ordered_transcript(session: _ParitySession, phrases: list[str]) -> None:
+def _assert_quiet_and_ordered_transcript(
+    session: _ParitySession, phrases: list[str]
+) -> None:
     session.tick(1500)
     told: list[dict[str, object]] = []
     most_user_rows = 0
@@ -418,13 +449,20 @@ def _assert_quiet_and_ordered_transcript(session: _ParitySession, phrases: list[
             name: value
             for name, value in (
                 ("banner", frame["banner"]),
-                ("turn", frame["turn"] if frame["turn"] != "Starting microphone…" else ""),
+                (
+                    "turn",
+                    frame["turn"] if frame["turn"] != "Starting microphone…" else "",
+                ),
                 ("microphone", frame["microphone"]),
                 ("toast", frame["toast"]),
                 ("buttons", buttons),
                 (
                     "words",
-                    [row["text"] for row in frame["chat"] if row["text"].startswith("Voice message")],
+                    [
+                        row["text"]
+                        for row in frame["chat"]
+                        if row["text"].startswith("Voice message")
+                    ],
                 ),
             )
             if value
@@ -438,7 +476,9 @@ def _assert_quiet_and_ordered_transcript(session: _ParitySession, phrases: list[
                 user_items += _named(row["text"]) or ["..."]
         known_users = [name for name in user_items if name != "..."]
         if len(user_items) < most_user_rows:
-            faults.append(f"user count shrank from {most_user_rows} to {len(user_items)}")
+            faults.append(
+                f"user count shrank from {most_user_rows} to {len(user_items)}"
+            )
         most_user_rows = max(most_user_rows, len(user_items))
         if len(set(known_users)) != len(known_users):
             faults.append(f"duplicate user phrase: {known_users}")
@@ -446,9 +486,7 @@ def _assert_quiet_and_ordered_transcript(session: _ParitySession, phrases: list[
             faults.append(f"user phrases out of order: {known_users}")
 
         order = [
-            (row["kind"], name)
-            for row in frame["chat"]
-            for name in _named(row["text"])
+            (row["kind"], name) for row in frame["chat"] for name in _named(row["text"])
         ]
         if [item for item in previous_order if item in order] != [
             item for item in order if item in previous_order
@@ -456,12 +494,16 @@ def _assert_quiet_and_ordered_transcript(session: _ParitySession, phrases: list[
             faults.append(f"transcript reordered from {previous_order} to {order}")
         previous_order = order
 
-    assert not told, f"unexpected failure notice during self-repaired parity flow: {told[:4]}"
+    assert not told, (
+        f"unexpected failure notice during self-repaired parity flow: {told[:4]}"
+    )
     assert not faults, f"transcript moved or duplicated: {faults[:6]}"
 
     rows = session.rows()
     said = [name for kind, text in rows if kind == "user" for name in _named(text)]
-    answered = [name for kind, text in rows if kind == "assistant" for name in _named(text)]
+    answered = [
+        name for kind, text in rows if kind == "assistant" for name in _named(text)
+    ]
     assert said == phrases, f"spoken {phrases}, on screen {rows}"
     assert answered == phrases, f"expected ordered replies {phrases}, on screen {rows}"
 
@@ -485,7 +527,10 @@ def _assert_dc_pcm_fallback(
     assert [c["seq"] for c in chunks] == expected_seqs, (turn_id, chunks)
     assert all(cast(int, c["pcm_bytes"]) > 0 for c in chunks), (turn_id, chunks)
     wire_pcm = b"".join(base64.b64decode(cast(str, c["pcm_b64"])) for c in chunks)
-    assert hashlib.sha256(wire_pcm).hexdigest() == expected_sha256, (turn_id, expected_sha256)
+    assert hashlib.sha256(wire_pcm).hexdigest() == expected_sha256, (
+        turn_id,
+        expected_sha256,
+    )
     ends = [e for e in events if e["phase"] == "end"]
     assert ends, (turn_id, events)
     end = ends[-1]
@@ -529,7 +574,11 @@ def _assert_ws_stream_turn(
         if msg.get("type") == "turn_end" and msg.get("turn_id") == turn_id
     ]
     assert ends, (turn_id, ws_sent_text)
-    assert ends[-1].get("sha256") == expected_sha256, (turn_id, ends[-1], expected_sha256)
+    assert ends[-1].get("sha256") == expected_sha256, (
+        turn_id,
+        ends[-1],
+        expected_sha256,
+    )
     first_sample = ends[-1].get("first_sample")
     end_sample = ends[-1].get("end_sample")
     assert isinstance(first_sample, int)
@@ -588,7 +637,9 @@ def test_authenticated_real_transport_voice_parity(
             },
         )
         cleanup.callback(server.close)
-        browser_type = playwright.chromium if engine == "chromium" else playwright.webkit
+        browser_type = (
+            playwright.chromium if engine == "chromium" else playwright.webkit
+        )
         browser = _launch_parity_browser(browser_type)
         cleanup.callback(browser.close)
         assert browser.browser_type.name == engine
@@ -630,15 +681,17 @@ def test_authenticated_real_transport_voice_parity(
                 return
             query = urllib.parse.parse_qs(parsed.query)
             raw_body = response.request.post_data_buffer or b""
-            http_posts.append({
-                "status": response.status,
-                "session_id": match.group(1),
-                "turn_id": match.group(2),
-                "existing": query.get("existing", [""])[0],
-                "capture_mode": query.get("capture_mode", [""])[0],
-                "body_sha256": hashlib.sha256(raw_body).hexdigest(),
-                "body_len": len(raw_body),
-            })
+            http_posts.append(
+                {
+                    "status": response.status,
+                    "session_id": match.group(1),
+                    "turn_id": match.group(2),
+                    "existing": query.get("existing", [""])[0],
+                    "capture_mode": query.get("capture_mode", [""])[0],
+                    "body_sha256": hashlib.sha256(raw_body).hexdigest(),
+                    "body_len": len(raw_body),
+                }
+            )
 
         def on_websocket(ws: WebSocket) -> None:
             if "/api/voice/stream" not in ws.url:
@@ -707,7 +760,10 @@ def test_authenticated_real_transport_voice_parity(
             session.play_phrase("during")
             deadline = time.monotonic() + 20.0
             while not held_routes:
-                assert time.monotonic() < deadline, ("hands-free Turn 2 POST never arrived", http_posts)
+                assert time.monotonic() < deadline, (
+                    "hands-free Turn 2 POST never arrived",
+                    http_posts,
+                )
                 session.tick(100)
             held_url = urllib.parse.urlsplit(held_routes[0].request.url)
             held_query = urllib.parse.parse_qs(held_url.query)
@@ -717,10 +773,24 @@ def test_authenticated_real_transport_voice_parity(
                 page.evaluate("() => window.__staged_turns"),
                 page.evaluate("() => window.__parityDrafts"),
             )
-            assert held_query.get("capture_mode") == ["hands_free"], held_routes[0].request.url
+            assert held_query.get("capture_mode") == ["hands_free"], held_routes[
+                0
+            ].request.url
             session.exit_hands_free()
             session.say("after")
-            page.wait_for_function("() => window.__staged_turns.length === 3", timeout=15_000)
+            try:
+                page.wait_for_function(
+                    "() => window.__staged_turns.length === 3", timeout=15_000
+                )
+            except PlaywrightTimeoutError as exc:
+                exc.add_note(
+                    str(
+                        page.evaluate(
+                            "() => ({staged: window.__staged_turns, drafts: window.__parityDrafts})"
+                        )
+                    )
+                )
+                raise
             assert len(held_routes) == 1
             # Turn 3 must still be waiting behind the in-flight hands-free Turn 2 POST.
             held_turn_id = _VOICE_TURN_PATH.search(held_url.path)
@@ -800,7 +870,11 @@ def test_authenticated_real_transport_voice_parity(
                     assert archived.getsampwidth() == 2
                     assert archived.getframerate() == 16_000
                     pcm_bytes = archived.readframes(archived.getnframes())
-                assert len(pcm_bytes) == sample_count * 2, (turn_id, len(pcm_bytes), sample_count)
+                assert len(pcm_bytes) == sample_count * 2, (
+                    turn_id,
+                    len(pcm_bytes),
+                    sample_count,
+                )
                 assert hashlib.sha256(pcm_bytes).hexdigest() == intake_sha256, (
                     turn_id,
                     intake_sha256,
@@ -811,7 +885,10 @@ def test_authenticated_real_transport_voice_parity(
                     (assistant_turn_id, session_id),
                 ).fetchone()
                 assert assistant_row is not None, (session_id, assistant_turn_id)
-                assert PHRASES[phrase][1] in cast(str, assistant_row[0]), (phrase, assistant_row)
+                assert PHRASES[phrase][1] in cast(str, assistant_row[0]), (
+                    phrase,
+                    assistant_row,
+                )
 
         assert len(set(turn_ids)) == 3, turn_ids
         assert len(set(intake_sha_by_turn.values())) == 3, intake_sha_by_turn
@@ -824,12 +901,23 @@ def test_authenticated_real_transport_voice_parity(
         turn_1, turn_2, turn_3 = turn_ids
         turn_1_posts = [p for p in http_posts if p["turn_id"] == turn_1]
         assert any(
-            p["status"] == 404 and p["existing"] == "1" and p["capture_mode"] == "manual"
+            p["status"] == 404
+            and p["existing"] == "1"
+            and p["capture_mode"] == "manual"
             for p in turn_1_posts
         ), (engine, stream, turn_1, http_posts)
-        assert not any(p["status"] == 202 for p in turn_1_posts), (engine, stream, turn_1_posts)
+        assert not any(p["status"] == 202 for p in turn_1_posts), (
+            engine,
+            stream,
+            turn_1_posts,
+        )
         _assert_dc_pcm_fallback(
-            turn_1, only_session_id, intake_sha_by_turn[turn_1], "manual", dc_turns, dc_acks
+            turn_1,
+            only_session_id,
+            intake_sha_by_turn[turn_1],
+            "manual",
+            dc_turns,
+            dc_acks,
         )
 
         turn_2_posts = [p for p in http_posts if p["turn_id"] == turn_2]
@@ -861,13 +949,24 @@ def test_authenticated_real_transport_voice_parity(
                 and p["body_sha256"] == intake_sha_by_turn[turn_3]
                 for p in turn_3_posts
             ), (engine, turn_3, http_posts)
-            assert not any(p["status"] == 202 for p in turn_3_posts), (engine, turn_3_posts)
+            assert not any(p["status"] == 202 for p in turn_3_posts), (
+                engine,
+                turn_3_posts,
+            )
             _assert_dc_pcm_fallback(
-                turn_3, only_session_id, intake_sha_by_turn[turn_3], "manual", dc_turns, dc_acks
+                turn_3,
+                only_session_id,
+                intake_sha_by_turn[turn_3],
+                "manual",
+                dc_turns,
+                dc_acks,
             )
         else:
             assert ws_errors == [], (engine, ws_errors)
-            assert ws_stream_urls, (engine, "expected /api/voice/stream WebSocket under V2=1")
+            assert ws_stream_urls, (
+                engine,
+                "expected /api/voice/stream WebSocket under V2=1",
+            )
             assert turn_2_posts == [], (
                 engine,
                 "V2=1 hands-free turn must use WS",
