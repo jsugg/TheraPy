@@ -525,3 +525,47 @@ def test_a_released_recording_past_the_replay_window_stays_available_after_anoth
       return [await reload(),await reload(),sent];
     """,
     ) == [[["B"], True, [-5, -6, -7, -8]], [["B"], True, [-5, -6, -7, -8]], []]
+
+
+@pytest.mark.parametrize("settle", ["ack", "expire", "pass"])
+def test_released_draft_waits_for_the_prior_live_upload(static_page: Page, settle: str) -> None:
+    result = run_capture_runtime(
+        static_page,
+        f"const settle = '{settle}';" + """
+      const {VoiceOutbox} = await import('/capture-v62/voice-outbox.js');
+      const posted = [];
+      let checked = false;
+      const outbox = new VoiceOutbox({store,route:()=>({owner:'owner',session:'S'}),
+        blocked: id => {
+          const blocked = runtime.blocksRecovery(id);
+          checked = blocked;
+          wake();
+          return blocked;
+        },
+        post: async intent => {
+          posted.push([intent.id, intent.pcm.length, intent.pcm[0], intent.pcm.at(-1)]);
+          wake();
+          return 'accepted';
+        }});
+      try {
+        arm('A',800);read(0,18000);release('A',1000);frame(1100);
+        await wait(()=>sent.some(m=>m.turn_id==='A'&&m.phase==='end'));
+        // The gap sends B through recovery while A still awaits its receipt.
+        arm('B',1250);read(18000,21300);read(22300,26000);release('B',1450);frame(1510);
+        await wait(()=>effects.some(e=>e.type==='draft'&&e.id==='B'));
+        await store.flush();
+        await wait(()=>checked || posted.length);
+        const [first] = await store.publications();
+        const captureTimeKept = first.createdAt === Math.floor((origin + 800000) / 1000);
+        const early = [...posted];
+        if (settle === 'ack') runtime.ack({type:'audio_turn_ack',status:'accepted',turn_id:'A',
+          acceptance:'durable_audio',session_id:'S'}, 'one');
+        if (settle === 'expire') runtime.expire('A');
+        if (settle === 'pass') runtime.letOthersPass('A');
+        outbox.pump();
+        await wait(()=>posted.length);
+        return {early,posted,captureTimeKept};
+      } finally {outbox.close();}
+    """,
+    )
+    assert result == {"early": [], "posted": [["B", 2840, -19681, -23520]], "captureTimeKept": True}

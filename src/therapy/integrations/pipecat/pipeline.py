@@ -17209,6 +17209,7 @@ class HeldTurnBuffer:
         self._first_chunk_ts: float | None = None
         self._last_chunk_ts: float | None = None
         self._session_id: str | None = None
+        self._turn_id: str | None = None
 
     @property
     def refused(self) -> str | None:
@@ -17251,12 +17252,24 @@ class HeldTurnBuffer:
             return
         self._next_seq = seq + 1
 
+    def _note_turn_id(self, turn_id: object) -> None:
+        """Refuse mismatched turn ids rather than binding one turn's PCM to another."""
+        if (
+            self._turn_id is not None
+            and isinstance(turn_id, str)
+            and turn_id != self._turn_id
+        ):
+            self._refused = "incomplete"
+            self._chunks = []
+            self._held_bytes = 0
+
     def begin(
         self,
         rate: object = None,
         seq: object = None,
         *,
         session_id: str | None = None,
+        turn_id: object = None,
     ) -> None:
         self._chunks = []
         self._held_bytes = 0
@@ -17265,6 +17278,7 @@ class HeldTurnBuffer:
         self._first_chunk_ts = None
         self._last_chunk_ts = None
         self._session_id = session_id
+        self._turn_id = turn_id if isinstance(turn_id, str) else None
         # We replay every held turn at our own rate, so audio recorded at
         # another one would come back sped up or slowed down. Saying so is
         # kinder than answering a chipmunk.
@@ -17273,7 +17287,12 @@ class HeldTurnBuffer:
         )
         self._note_seq(seq)
 
-    def add_chunk(self, pcm: bytes, seq: object = None) -> None:
+    def add_chunk(
+        self, pcm: bytes, seq: object = None, *, turn_id: object = None
+    ) -> None:
+        if self._refused is not None:
+            return
+        self._note_turn_id(turn_id)
         if self._refused is not None:
             return
         self._note_seq(seq)
@@ -17291,8 +17310,11 @@ class HeldTurnBuffer:
             self._first_chunk_ts = now
         self._last_chunk_ts = now
 
-    def note_end_seq(self, seq: object) -> None:
-        """Check the closing piece's number without disturbing a refusal."""
+    def note_end_seq(self, seq: object, *, turn_id: object = None) -> None:
+        """Check the closing piece's number and turn id without disturbing a refusal."""
+        if self._refused is not None:
+            return
+        self._note_turn_id(turn_id)
         if self._refused is not None:
             return
         self._note_seq(seq)
@@ -17311,6 +17333,7 @@ class HeldTurnBuffer:
         )
         completed._last_chunk_ts, self._last_chunk_ts = self._last_chunk_ts, None
         completed._session_id, self._session_id = self._session_id, None
+        completed._turn_id, self._turn_id = self._turn_id, None
         return completed
 
     def end(
@@ -27186,8 +27209,12 @@ async def run_bot(
     )
 
     # One held-turn buffer per connection: audio_turn chunks accumulate here and
-    # replay into the pipeline whole when the turn ends.
+    # replay into the pipeline whole when the turn ends. Pipecat dispatches each
+    # `on_app_message` in its own concurrent task, so `app_message_ingress_lock`
+    # preserves exact FIFO DataChannel arrival order across admission awaits and
+    # `held_turn` mutations while releasing before post-detach DB/ACK awaits.
     held_turn = HeldTurnBuffer()
+    app_message_ingress_lock = asyncio.Lock()
     durable_acceptance_negotiated = False
     if resumed_turns and not recovering and resumed_turns[-1]["role"] == "user":
         last_turn = resumed_turns[-1].get("client_turn_id")
@@ -28860,10 +28887,27 @@ async def run_bot(
         # would cover only the messages that matched — and the message a reader
         # is chasing, the setting that vanished, is the one that matched none.
         del transport_instance, sender
-        with broad_span(
-            "voice.data_channel", component="voice", operation="app_message"
-        ):
-            await _dispatch_app_message(message_value)
+        parsed = _object_mapping(_runtime_value(message_value))
+        ingress_locked = False
+        if parsed is not None and parsed.get("type") in {"client_ready", "audio_turn"}:
+            await app_message_ingress_lock.acquire()
+            ingress_locked = True
+
+        def release_ingress() -> None:
+            nonlocal ingress_locked
+            if ingress_locked:
+                ingress_locked = False
+                app_message_ingress_lock.release()
+
+        try:
+            with broad_span(
+                "voice.data_channel", component="voice", operation="app_message"
+            ):
+                await _dispatch_app_message(
+                    message_value, release_ingress=release_ingress
+                )
+        finally:
+            release_ingress()
 
     start.resources.callback(transport.remove_event_handler, "on_app_message", _on_app_message)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
 
@@ -28909,7 +28953,11 @@ async def run_bot(
             stop_voice()
             await worker.queue_frames([barge])
 
-    async def _dispatch_app_message(message_value: object) -> None:
+    async def _dispatch_app_message(
+        message_value: object,
+        *,
+        release_ingress: Callable[[], None] = lambda: None,
+    ) -> None:
         nonlocal crisis_country, durable_acceptance_negotiated, display_receipts_negotiated
         nonlocal active_style, active_style_user_set
         message = _object_mapping(_runtime_value(message_value))
@@ -28936,7 +28984,11 @@ async def run_bot(
                 held_turn.refuse("locked")
             else:
                 if kind == "audio_turn":
-                    held_turn.begin(message.get("rate"), message.get("seq"))
+                    held_turn.begin(
+                        message.get("rate"),
+                        message.get("seq"),
+                        turn_id=message.get("turn_id"),
+                    )
                     held_turn.refuse("locked")
                     _count_app_message("audio_turn", "rejected")
                 elif kind == "client_ready":
@@ -28956,6 +29008,7 @@ async def run_bot(
             display_receipts_negotiated = (
                 isinstance(capabilities, list) and "ordered_reply_receipts_v1" in capabilities
             )
+            release_ingress()
             voice_intakes = await run_in_thread(
                 WorkloadClass.REALTIME,
                 store.session_voice_intakes,
@@ -29125,14 +29178,15 @@ async def run_bot(
                     if names_session
                     else None
                 )
+                turn_ref = message.get("turn_id")
                 held_turn.begin(
                     message.get("rate"),
                     message.get("seq"),
                     session_id=named_session_id,
+                    turn_id=turn_ref,
                 )
                 if names_session and named_session_id is None:
                     held_turn.refuse("invalid_session")
-                turn_ref = message.get("turn_id")
                 a_new_turn = (
                     isinstance(turn_ref, str)
                     and claim_scope.allows(turn_ref)
@@ -29184,6 +29238,7 @@ async def run_bot(
                         and (a_new_turn or turn_ref not in capture_modes)
                     ):
                         _remember_capture_mode(turn_ref, mode)
+                manual_floor = False
                 if a_new_turn and message.get("live") is not False:
                     assert isinstance(turn_ref, str)
                     if user_floor.turn_id == turn_ref:
@@ -29192,10 +29247,13 @@ async def run_bot(
                         user_floor.acquire(turn_ref, 0, manual=message.get("capture_mode") == "manual")
                     _watch_the_floor()
                     bot_text_relay.cancel_pending_reservation()
-                    if user_floor.manual:
-                        await _manual_floor_taken(turn_ref, None)
-                        _count_app_message("audio_turn", "accepted")
-                        return
+                    manual_floor = user_floor.manual
+                release_ingress()
+                if manual_floor:
+                    assert isinstance(turn_ref, str)
+                    await _manual_floor_taken(turn_ref, None)
+                    _count_app_message("audio_turn", "accepted")
+                    return
                 held_for_the_floor = False
                 if (
                     a_new_turn
@@ -29230,9 +29288,10 @@ async def run_bot(
                 else:
                     if message.get("seq") == 1:
                         _log_audio_turn_arrival(message, "first_chunk", len(pcm))
-                    if isinstance(chunk_turn := message.get("turn_id"), str):
+                    chunk_turn = message.get("turn_id")
+                    if isinstance(chunk_turn, str):
                         user_floor.refresh(chunk_turn)
-                    held_turn.add_chunk(pcm, message.get("seq"))
+                    held_turn.add_chunk(pcm, message.get("seq"), turn_id=chunk_turn)
                     _count_app_message("audio_turn", "queued")
             elif phase == "end":
                 released_at = time.monotonic()
@@ -29244,7 +29303,7 @@ async def run_bot(
                     turn_end_received_at.setdefault(client_turn_id, released_at)
                 # The closing piece is numbered too, so a chunk lost right
                 # before it is still a hole and still refuses the turn.
-                held_turn.note_end_seq(message.get("seq"))
+                held_turn.note_end_seq(message.get("seq"), turn_id=client_turn_id)
                 completed_turn = held_turn.detach()
                 refused = completed_turn.refused
                 raw_pcm = completed_turn.pcm
@@ -29260,6 +29319,7 @@ async def run_bot(
                     ) and arrived:
                         floor_hold.go_on()
                     _watch_the_floor()
+                release_ingress()
                 if not raw_pcm:
                     completed_turn.discard()
                     if isinstance(turn_ref, str):

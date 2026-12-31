@@ -2027,7 +2027,14 @@ function needsVoiceUpload(entry) {
   return !openSessionId || entry.undelivered || entry.postOwed === true;
 }
 
+function waitingForVoiceReplay(id) {
+  const entry = audioTurnOutbox.get(id);
+  return entry?.ledger && !needsVoiceUpload(entry);
+}
+
 async function keptPublications() {
+  // The store can announce drafts before the runtime has restored earlier publications.
+  if (!captureRuntime.hydrated) await captureRuntime.ready;
   if (!captureRecoveryStore || !([...audioTurnOutbox.values()].some(needsVoiceUpload)
     || [...unsentAudioTurnDrafts.values()].some(({record}) => record.nativePublication))) return [];
   const rows = await captureRecoveryStore.publications() ?? [];
@@ -3128,6 +3135,7 @@ function disconnectConversation(
   captureRuntime?.setPeer(null);
   activeChannel = null;
   channel = null;
+  renderKeptPublications();
   turnHoldActive = false; // a fresh peer never inherits a hold
   // Nor a turn it never carried, unless a released turn still waits for a channel.
   if (!hasNativeReleasedTurn()) Turn.reset();
@@ -6641,6 +6649,7 @@ function sendAudioTurnAgain(entry) {
   } else if (entry.ledger) {
     captureRuntime.letOthersPass(turnId);
     captureRuntime.retry(turnId, entry.undelivered);
+    renderKeptPublications();
   } else if (!queuedAudioTurns.some((message) => message.turn_id === turnId)) {
     queuedAudioTurns.push(...entry.messages);
     flushQueuedAudioTurns();
@@ -13488,6 +13497,7 @@ function initializeCaptureRuntime() {
     post: postKeptRecording,
     settled: keptRecordingSettled,
     publications: keptPublications,
+    blocked: (id, record) => captureRuntime.blocksRecovery(id, record, waitingForVoiceReplay),
     accountId: voiceAccountId,
   });
   setTimeout(releaseVoiceReconnectWait, AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS);
@@ -13909,7 +13919,7 @@ function applyCaptureEffect(effect) {
   } else if (type === "rejected") {
     settleRejectedAudioTurn(id, effect.reason, effect.quiet === true);
   }
-  if (["publication-restored", "publication-manual", "accepted", "rejected"].includes(type)) renderKeptPublications();
+  if (["publication-restored", "publication-manual", "publication-failed", "accepted", "rejected", "omitted"].includes(type)) renderKeptPublications();
 }
 
 function armExternalNativeGesture(atUs = captureClockUs(), replayed = false) {

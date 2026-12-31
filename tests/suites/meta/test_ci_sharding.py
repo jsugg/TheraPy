@@ -1158,10 +1158,21 @@ def test_a_push_reuses_only_a_pass_of_the_same_tree_from_this_repository(tmp_pat
         cast(dict[str, object], changes["env"])["PASSED_RUN_ID"]
         == "${{ steps.passed.outputs.run_id }}"
     )
-    tree = subprocess.run(
-        ["git", "rev-parse", "HEAD^{tree}"],
-        cwd=REPO_ROOT, capture_output=True, text=True, check=True,
-    ).stdout.strip()
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+            cwd=tmp_path, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+
+    git("init", "-q")
+    git("commit", "--allow-empty", "-qm", "Base")
+    base = git("rev-parse", "HEAD")
+    script = Path("tests/scripts/ci_shard_tests.py")
+    (tmp_path / script.parent).mkdir(parents=True)
+    shutil.copyfile(REPO_ROOT / script, tmp_path / script)
+    git("add", str(script))
+    git("commit", "-qm", "Add shard planner")
+    tree = git("rev-parse", "HEAD^{tree}")
 
     shims = tmp_path / "bin"
     shims.mkdir()
@@ -1178,12 +1189,12 @@ def test_a_push_reuses_only_a_pass_of_the_same_tree_from_this_repository(tmp_pat
         answer_file, call_file = tmp_path / "answer.json", tmp_path / "call.txt"
         answer_file.write_text(answer, encoding="utf-8")
         outputs: dict[str, str] = {}
-        for step, extra in ((lookup, {}), (changes, {"EVENT_NAME": "push", "PUSH_BEFORE_SHA": ""})):
+        for step, extra in ((lookup, {}), (changes, {"EVENT_NAME": "push", "PUSH_BEFORE_SHA": base})):
             output_file = tmp_path / "github-output"
             output_file.write_text("", encoding="utf-8")
             subprocess.run(
                 ["bash", "-e", "-c", str(step["run"])],
-                cwd=REPO_ROOT,
+                cwd=tmp_path,
                 env={
                     **os.environ,
                     **extra,
@@ -1216,6 +1227,7 @@ def test_a_push_reuses_only_a_pass_of_the_same_tree_from_this_repository(tmp_pat
 
     assert decide(listing()) == ("42", "false")
     for refused in (
+        listing(name="ci-passed-" + git("rev-parse", "HEAD~1^{tree}")),
         listing(expired=True),
         listing(head_repository_id=8),
         listing(head_repository_id=None),
@@ -1766,14 +1778,19 @@ def test_a_browser_shard_reports_its_whole_manifest_and_keeps_other_timings(tmp_
 
 
 def test_pre_push_dispatch_runs_only_the_held_reconnect_case() -> None:
-    case = "a manual hold replayed on a replacement peer while still held stays live"
+    cases = (
+        "a manual hold replayed on a replacement peer while still held stays live",
+        "rejected/incomplete on an awaiting-empty POST closure releases the slot for the next turn",
+        "same-lease retry after incomplete PCM and 503 fallback recovers both turns byte-exact",
+    )
     runner = REPO_ROOT / "tests/suites/unit/test_ordered_dispatch_http.py"
     with patch.object(subprocess, "run") as run:
         run.return_value.returncode = 0
-        run.return_value.stdout = f"ok 1 - {case}\n"
+        run.return_value.stdout = "".join(f"ok {i} - {case}\n" for i, case in enumerate(cases, 1))
         runpy.run_path(str(runner), run_name="__main__")
     run.assert_called_once()
-    assert f"--test-name-pattern=^{case}$" in run.call_args.args[0]
+    pattern = "|".join(re.escape(case) for case in cases)
+    assert f"--test-name-pattern=^({pattern})$" in run.call_args.args[0]
 
 
 def test_smart_turn_smoke_requires_one_named_case_and_keeps_the_full_sweep() -> None:
@@ -1849,7 +1866,8 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
             "sharding",
             "Verify CI sharding, test priorities and coverage gates",
             "uv run --locked python -m pytest tests/suites/meta/test_ci_sharding.py "
-            "tests/suites/meta/test_ci_test_priorities.py -p no:cacheprovider -q",
+            "tests/suites/meta/test_ci_test_priorities.py "
+            "tests/suites/meta/test_pre_push_paths.py -p no:cacheprovider -q",
         ),
     ):
         check = _named_step(job, name)
@@ -2039,7 +2057,7 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
     )
     services = cast(dict[str, dict[str, object]], compose_data["services"])
     volumes = [str(v) for v in cast(list[object], services["therapy"]["volumes"])]
-    required_mounts = ("compose.yaml", "Makefile", ".github/workflows/ci.yml")
+    required_mounts = ("compose.yaml", "Makefile", ".githooks", ".github/workflows/ci.yml")
     for rel_path in required_mounts:
         assert f"./{rel_path}:/app/{rel_path}:ro" in volumes
 
@@ -2630,3 +2648,38 @@ def test_the_run_command_hands_what_follows_the_dashes_to_the_failover(
     assert seen == [(["bash", "-euo", "pipefail", "-c", "a b"], 150)]
     with pytest.raises(SystemExit):
         ci_apt.main(["run", "--per-attempt-timeout", "150", "--"])
+
+
+def test_installed_update_smoke_requires_both_engines_before_the_browser_plan(tmp_path: Path) -> None:
+    steps = _ci_steps("dom")
+    smoke = _named_step("dom", "Smoke test the installed app update notice")
+    assert not smoke.get("continue-on-error")
+    assert smoke["if"] == "matrix.shard == 1 || matrix.shard == 2"
+    assert smoke["env"] == {"ENGINE": "${{ matrix.shard == 1 && 'chromium' || 'webkit' }}"}
+    install = _named_step("dom", "Install browsers and a silent audio output")
+    download = _named_step("dom", "Download shard plan")
+    assert steps.index(install) < steps.index(smoke) < steps.index(download)
+
+    target = "tests/suites/dom/test_pwa_launch_notice.py::test_launch_announces_a_new_release_once"
+    report = tmp_path / "launch.xml"
+    stub = 'uv() { printf "%s\\n" "$@"; return "$UV_RC"; }\n'
+    for engine, cases, status in (
+        ("chromium", "<testcase/>", 0),
+        ("webkit", "<testcase/>", 0),
+        ("webkit", "<testcase><skipped/></testcase>", 0),
+        ("chromium", "", 0),
+        ("webkit", "<testcase/><testcase/>", 0),
+        ("chromium", "<testcase/>", 1),
+    ):
+        report.write_text(f"<testsuite>{cases}</testsuite>")
+        result = subprocess.run(
+            ["bash", "-eo", "pipefail", "-c", stub + str(smoke["run"])],
+            cwd=tmp_path,
+            env={**os.environ, "ENGINE": engine, "RUNNER_TEMP": str(tmp_path), "UV_RC": str(status)},
+            capture_output=True, text=True, check=False,
+        )
+        args = result.stdout.splitlines()
+        assert args[:5] == ["run", "--locked", "python", "-m", "pytest"]
+        assert f"--junitxml={report}" in args
+        assert args[-1] == f"{target}[{engine}-v62]"
+        assert (result.returncode == 0) == (status == 0 and cases == "<testcase/>"), result.stderr
