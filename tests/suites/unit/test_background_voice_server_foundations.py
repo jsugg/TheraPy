@@ -381,6 +381,138 @@ def test_decode_audio_windows_recordings_at_pause_valleys_and_renews_claims() ->
     assert result.segments == 6
     assert result.quality == "high"
 
+    # Forced-language redecode (billing_turn_id only, turn_id=None) also renews claims
+    # and preserves billing_turn_id across every sub-window!
+    renewals.clear()
+    seen_billing: list[str | None] = []
+
+    async def _fake_redecode(
+        pcm_int16: bytes,
+        samples: object,
+        no_speech: float,
+        *,
+        remote: bool,
+        claim: str | None,
+        language: str | None = None,
+        turn_id: str | None = None,
+        billing_turn_id: str | None = None,
+        redecode: bool = False,
+    ) -> DecodedUtterance:
+        del pcm_int16, samples, no_speech, remote, claim, redecode
+        assert turn_id is None
+        seen_billing.append(billing_turn_id)
+        return DecodedUtterance(
+            text="ok",
+            language=language or "es",
+            language_probability=0.9,
+            segments=1,
+            implausible=0,
+            rejected=False,
+            quality="high",
+            recognizer="whisper",
+        )
+
+    stt._decode_audio_single = _fake_redecode  # type: ignore[method-assign]
+    asyncio.run(
+        stt._decode_audio(
+            eleven_minutes, None, 0.6, remote=True, claim="c2", language="es",
+            turn_id=None, billing_turn_id="t-bill", redecode=True,
+        )
+    )
+    assert renewals == [("t-bill", "c2"), ("t-bill", "c2")]
+    assert seen_billing == ["t-bill", "t-bill", "t-bill"]
+
+
+def test_queued_second_synthesis_does_not_abort_first_sounding_playout() -> None:
+    from pipecat.frames.frames import (
+        BotStoppedSpeakingFrame,
+        OutputTransportMessageUrgentFrame,
+        TTSAudioRawFrame,
+        TTSStartedFrame,
+        TTSStoppedFrame,
+    )
+    from pipecat.processors.frame_processor import FrameDirection
+
+    async def _run() -> list[dict[str, object]]:
+        emitted: list[dict[str, object]] = []
+        archiver = AssistantVoiceArchiver(persist=lambda *_args: True)
+
+        async def _capture_push(frame: object, direction: FrameDirection = FrameDirection.DOWNSTREAM) -> None:
+            del direction
+            if isinstance(frame, OutputTransportMessageUrgentFrame):
+                emitted.append(dict(frame.message))
+
+        archiver.push_frame = _capture_push  # type: ignore[method-assign]
+        archiver._playout_generation = lambda: "gen-1"  # type: ignore[attr-defined]
+
+        # Reply A starts synthesis and transport output.
+        exec_a = _SynthesisExecutionFrame(
+            turn_id=10, claim_token="ca", execution_id="exec-a", stream_id="stream-a", session_id="a" * 32
+        )
+        exec_b = _SynthesisExecutionFrame(
+            turn_id=11, claim_token="cb", execution_id="exec-b", stream_id="stream-b", session_id="a" * 32
+        )
+        await archiver.process_frame(exec_a, FrameDirection.DOWNSTREAM)
+        start_a = TTSStartedFrame(context_id="ctx-a")
+        audio_a = TTSAudioRawFrame(audio=b"\x01\x00" * 2400, sample_rate=24_000, num_channels=1)
+        audio_a.context_id = "ctx-a"
+        stop_a = TTSStoppedFrame(context_id="ctx-a")
+        bot_stop_a = BotStoppedSpeakingFrame()
+        bot_stop_a.broadcast_sibling_id = "sib-a"
+
+        await archiver.process_frame(start_a, FrameDirection.DOWNSTREAM)
+        await archiver.process_frame(audio_a, FrameDirection.DOWNSTREAM)
+        await archiver.process_frame(stop_a, FrameDirection.DOWNSTREAM)
+
+        # Transport starts playing A, while synthesis B already begins chunk 0 upstream!
+        await archiver._observe_transport_playout(archiver, start_a)
+        await archiver._observe_transport_playout(archiver, audio_a)
+
+        await archiver.process_frame(exec_b, FrameDirection.DOWNSTREAM)
+        start_b = TTSStartedFrame(context_id="ctx-b")
+        audio_b = TTSAudioRawFrame(audio=b"\x02\x00" * 2400, sample_rate=24_000, num_channels=1)
+        audio_b.context_id = "ctx-b"
+        await archiver.process_frame(start_b, FrameDirection.DOWNSTREAM)
+        await archiver.process_frame(audio_b, FrameDirection.DOWNSTREAM)
+
+        # A must NOT have been aborted by B's start; when A completes on transport, A ends completed=True!
+        await archiver._observe_transport_playout(archiver, bot_stop_a)
+        await archiver._observe_transport_playout(archiver, stop_a)
+        return [m for m in emitted if m.get("type") == "answer_playout"]
+
+    playouts = asyncio.run(_run())
+    ends_a = [m for m in playouts if m.get("phase") == "end" and m.get("answer_turn_id") == 10]
+    assert len(ends_a) == 1
+    assert ends_a[0]["completed"] is True
+
+
+def test_corrupted_staged_segment_is_unlinked_on_409_so_retry_succeeds(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+    session_id = uuid.uuid4().hex
+    group_id = f"repair-{uuid.uuid4().hex}"
+    seg0 = b"\x05\x00" * 800
+    bad_seg0 = b"\x09\x00" * 800
+    store.stage_voice_segment(session_id, group_id, 0, bad_seg0)
+
+    # Finalize expects real seg0 digest -> returns missing_segments=[0] AND unlinks bad_seg0!
+    with pytest.raises(VoiceSegmentsMissingError) as exc_info:
+        store.finalize_voice_segments(
+            session_id,
+            group_id,
+            total_segments=1,
+            segment_sha256s=[hashlib.sha256(seg0).hexdigest()],
+        )
+    assert exc_info.value.missing_segments == (0,)
+    # Re-staging clean seg0 now succeeds instead of failing with a conflict!
+    store.stage_voice_segment(session_id, group_id, 0, seg0)
+    record = store.finalize_voice_segments(
+        session_id,
+        group_id,
+        total_segments=1,
+        segment_sha256s=[hashlib.sha256(seg0).hexdigest()],
+    )
+    assert record.pcm == seg0
+
 
 def test_voice_segments_http_routes_roundtrip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

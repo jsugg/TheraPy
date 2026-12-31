@@ -606,6 +606,13 @@ function showVoiceRecovery(intake) {
 
 function reconcileCanonicalVoiceTurns(turns) {
   for (const turn of turns || []) {
+    if (
+      turn?.role === "user" && turn.id != null
+      && typeof turn.client_turn_id === "string" && turn.client_turn_id
+      && typeof noteOwedUserRowId === "function"
+    ) {
+      noteOwedUserRowId(turn.client_turn_id, turn.id);
+    }
     // Match already-rendered durable turns by (session_id, id) FIRST across both
     // voice and text turns so an echoed typed turn carrying a webrtc-text:*
     // client_turn_id is settled in place rather than treated as a new recording.
@@ -613,6 +620,9 @@ function reconcileCanonicalVoiceTurns(turns) {
       const drawn = messageForTurn(turn.session_id, turn.id);
       if (drawn) {
         settleDrawnRow(drawn, turn);
+        if (turn.role === "assistant" && typeof noteDurableAssistantTurn === "function") {
+          noteDurableAssistantTurn(turn);
+        }
         if (typeof turn.client_turn_id === "string" && turn.client_turn_id) {
           if (!durableVoiceNotices.has(turn.client_turn_id)) {
             forgetAudioTurnFirstRender(turn.client_turn_id);
@@ -705,6 +715,9 @@ function reconcileCanonicalVoiceTurns(turns) {
       }
     }
     addMessage(turn.role, turn.text, turn.language, turn);
+    if (turn.role === "assistant" && typeof noteDurableAssistantTurn === "function") {
+      noteDurableAssistantTurn(turn);
+    }
   }
 }
 
@@ -1087,6 +1100,11 @@ async function hearLandingThenAcknowledge(landing, askedOn, viewGeneration, read
       reply = landingReply(landing);
     }
     if (landingAckSuperseded(landing, askedOn, viewGeneration)) return;
+  }
+  if ((typeof speakerOverride !== "undefined" && !speakerOverride)
+    || (typeof isHardLocked === "function" && isHardLocked())) {
+    noteLanding(landing, "not heard");
+    return;
   }
   noteLanding(landing, "playing");
   let heard = false;

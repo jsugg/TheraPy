@@ -164,6 +164,21 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     isPlayingArchived: () => Boolean(
       state.playbackAudio && !state.playbackAudio.paused && !state.playbackAudio.ended && !state.playbackAudio.error
     ),
+    isPlayingArchivedAudibly: (msgEl = null) => {
+      const audio = state.playbackAudio;
+      if (!audio || audio.paused || audio.ended || audio.error || audio.muted || audio.volume <= 0) {
+        return false;
+      }
+      if (msgEl?.dataset?.audioUrl) {
+        try {
+          const expected = new URL(msgEl.dataset.audioUrl, document.baseURI).href;
+          if (audio.currentSrc !== expected && audio.src !== expected) return false;
+        } catch {
+          return false;
+        }
+      }
+      return true;
+    },
     // Until `started` settles, the live player's start is no reply: it must not stop the message
     // the same touch plays.
     liveRepliesRestarting(started) {

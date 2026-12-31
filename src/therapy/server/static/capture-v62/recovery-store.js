@@ -74,7 +74,7 @@ function validPublication(intent) {
     && Number.isSafeInteger(intent.ordinal) && intent.ordinal > 0
     && Number.isSafeInteger(intent.revision) && intent.revision >= 0
     && intent.rate === CAPTURE_RATE && intent.pcm instanceof Int16Array
-    && intent.pcm.length > 0 && intent.pcm.length <= CAPTURE_RATE * 600;
+    && (intent.pcm.length > 0 || intent.segmentCount > 0) && intent.pcm.length <= CAPTURE_RATE * 600;
 }
 
 function safeCheckpoint(stamp) {
@@ -186,6 +186,32 @@ function resendableDraft(record) {
 }
 
 const SEGMENT_KEY_PREFIX = "seg:";
+const SEGPUB_KEY_PREFIX = "segpub:";
+
+async function getPublicationRecord(id, audio, publications) {
+  const direct = await resultOf(publications.get(id));
+  if (direct) return direct;
+  const wrapped = await resultOf(audio.get([SEGPUB_KEY_PREFIX + id, -1]));
+  return wrapped?.publication ?? null;
+}
+
+function putPublicationRecord(candidate, audio, publications) {
+  // Fence segmented publications from pre-v114 clients: v113 reads `publications`
+  // blindly and would upload only the final fragment under the full turn id.
+  // Storing segmented publications in `checkpoint-pcm` under `segpub:` keeps them
+  // invisible to v113 while preserving full durability across v114 reloads.
+  if (candidate.segmentCount > 0) {
+    publications.delete(candidate.id);
+    audio.put({id: SEGPUB_KEY_PREFIX + candidate.id, first: -1, publication: candidate});
+  } else {
+    publications.put(candidate);
+  }
+}
+
+function deletePublicationRecord(id, audio, publications) {
+  publications.delete(id);
+  audio.delete([SEGPUB_KEY_PREFIX + id, -1]);
+}
 
 async function removeCheckpoint(id, checkpoints, audio) {
   const keys = await resultOf(audio.index("turn").getAllKeys(id));
@@ -262,10 +288,17 @@ export class RecoveryStore {
           resultOf(checkpoints.getAll()), resultOf(audio.getAll()),
         ]));
       if (this.#closed) { database.close();return false; }
-      for (const chunk of chunks) this.#checkpointBytes.set(chunk.id,
-        (this.#checkpointBytes.get(chunk.id) ?? 0) + (chunk.pcm?.byteLength ?? 0));
-      for (const intent of publications) this.#publicationBytes.set(intent.id, intent.pcm?.byteLength ?? 0);
-      for (const intent of publications) if (intent.attempted) this.#attempted.add(intent.id);
+      const segPubs = chunks
+        .filter(chunk => typeof chunk.id === "string" && chunk.id.startsWith(SEGPUB_KEY_PREFIX) && chunk.publication)
+        .map(chunk => chunk.publication);
+      const allPublications = [...publications, ...segPubs];
+      for (const chunk of chunks) {
+        if (typeof chunk.id === "string" && chunk.id.startsWith(SEGPUB_KEY_PREFIX)) continue;
+        this.#checkpointBytes.set(chunk.id,
+          (this.#checkpointBytes.get(chunk.id) ?? 0) + (chunk.pcm?.byteLength ?? 0));
+      }
+      for (const intent of allPublications) this.#publicationBytes.set(intent.id, intent.pcm?.byteLength ?? 0);
+      for (const intent of allPublications) if (intent.attempted) this.#attempted.add(intent.id);
       for (const id of tombstones) this.#revoked.add(id);
       for (let record of records) {
         if (record.ids.some(id => this.#revoked.has(id))) continue;
@@ -279,9 +312,9 @@ export class RecoveryStore {
       }
       const replaced = new Set([
         ...records.flatMap(record => record.ids),
-        ...publications.filter(intent => intent.attempted).map(intent => intent.id),
+        ...allPublications.filter(intent => intent.attempted).map(intent => intent.id),
       ]);
-      const pinned = new Set(publications.map(intent => intent.id));
+      const pinned = new Set(allPublications.map(intent => intent.id));
       // A checkpoint an older page wrote while its hold was silent is discarded, not offered. One
       // whose samples are missing is not silence and stays as it was.
       const obsolete = [];
@@ -410,6 +443,7 @@ export class RecoveryStore {
   #forgetBytes(ids) {
     for (const id of ids) {
       this.#checkpointBytes.delete(id);
+      this.#checkpointBytes.delete(SEGMENT_KEY_PREFIX + id);
       this.#publicationBytes.delete(id);
     }
   }
@@ -513,22 +547,30 @@ export class RecoveryStore {
         async (records, revocations, checkpoints, audio, publications) => {
         const [revoked, terminal, previous, published] = await Promise.all([
           resultOf(revocations.getKey(id)), resultOf(records.index("originals").getKey(id)), resultOf(checkpoints.get(id)),
-          resultOf(publications.get(id)),
+          getPublicationRecord(id, audio, publications),
         ]);
         if (revoked !== undefined || terminal !== undefined || published?.attempted || this.#revoked.has(id)) return false;
-        if (previous && (previous.owner !== stamp.owner || previous.epoch !== stamp.epoch || previous.rate !== stamp.rate
-          || previous.session && previous.session !== stamp.session || previous.revision >= stamp.revision
-          || previous.end !== raw.first)) return false;
+        let base = previous;
+        if (base && (stamp.rolloverReset === true || (stamp.segmentCount > 0 && base.end !== raw.first))) {
+          if (base.owner !== stamp.owner || base.epoch !== stamp.epoch || base.rate !== stamp.rate
+            || base.session && base.session !== stamp.session || base.revision >= stamp.revision) return false;
+          // Rollover moved the frontier forward: replace pre-rollover tail chunks while keeping `seg:` rows.
+          await removeCheckpoint(id, checkpoints, audio);
+          base = null;
+        }
+        if (base && (base.owner !== stamp.owner || base.epoch !== stamp.epoch || base.rate !== stamp.rate
+          || base.session && base.session !== stamp.session || base.revision >= stamp.revision
+          || base.end !== raw.first)) return false;
         // The first checkpoint of a hold that starts silent reaches its first sound (R39 4), so it
         // may be longer than one row.
         for (let offset = 0; offset < raw.pcm.length; offset += PCM_TRANSFER_SAMPLES) {
           audio.add({id, first: raw.first + offset, pcm: raw.pcm.slice(offset, offset + PCM_TRANSFER_SAMPLES)});
         }
         const next = {id, ...stamp, checkpointProofVersion: CHECKPOINT_PROOF_VERSION,
-          first: previous?.first ?? raw.first, end: raw.end,
-          createdAt: previous?.createdAt ?? (Number.isFinite(stamp.createdAt) ? stamp.createdAt : Date.now())};
+          first: base?.first ?? raw.first, end: raw.end,
+          createdAt: base?.createdAt ?? (Number.isFinite(stamp.createdAt) ? stamp.createdAt : Date.now())};
         checkpoints.put(next);
-        const proof = published ? null : await this.#checkpointProof(next, previous, raw, audio);
+        const proof = published ? null : await this.#checkpointProof(next, base, raw, audio);
         return {proof, bytes: (next.end - next.first) * 2};
       });
       committed = Boolean(saved);
@@ -572,7 +614,7 @@ export class RecoveryStore {
         const [revoked, terminal, stamp, chunks, published] = await Promise.all([
           resultOf(revocations.getKey(id)), resultOf(records.index("originals").getKey(id)),
           resultOf(checkpoints.get(id)), resultOf(audio.index("turn").getAll(id)),
-          resultOf(publications.get(id)),
+          getPublicationRecord(id, audio, publications),
         ]);
         if (revoked !== undefined || terminal !== undefined || published || !stamp || this.#revoked.has(id)) return null;
         const pcm = new Int16Array(stamp.end - stamp.first);
@@ -583,13 +625,14 @@ export class RecoveryStore {
           coveredThrough += chunk.pcm.length;
         }
         if (coveredThrough !== stamp.end) return null;
-        if (!heard(pcm, stamp.rate)) return {silent: true};
+        if (!(stamp.segmentCount > 0) && !heard(pcm, stamp.rate)) return {silent: true};
         const proved = safeCheckpoint(stamp) ? stamp.safe : null;
         // A silent safe slice is nothing to listen to or send; the sounded raw stays discard-only.
-        const safe = proved && heard(pcm.slice(proved.first - stamp.first, proved.end - stamp.first), stamp.rate)
+        const safe = proved && (stamp.segmentCount > 0 || heard(pcm.slice(proved.first - stamp.first, proved.end - stamp.first), stamp.rate))
           ? proved : null;
         return {type: "draft", id, owner: stamp.owner, session: stamp.session, rate: stamp.rate,
           createdAt: stamp.createdAt, persona: stamp.persona, accountId: stamp.accountId,
+          ...(stamp.segmentCount > 0 ? {segmentCount: stamp.segmentCount} : {}),
           ...(stamp.onset ? {onset: stamp.onset} : {}),
           ...(stamp.captureMode ? {captureMode: stamp.captureMode} : {}),
           disposition: stamp.releaseUs === null ? "unsent-partial" : "unsent-incomplete",
@@ -618,9 +661,9 @@ export class RecoveryStore {
       const pcm = intent.pcm.slice();
       const digest = await pcmDigest(pcm);
       if (this.#database !== database || this.#closed) return null;
-      const result = await transaction(database, "readwrite", async (records, revocations, _, _audio, publications) => {
+      const result = await transaction(database, "readwrite", async (records, revocations, _, audio, publications) => {
         const [revoked, current, terminal] = await Promise.all([
-          resultOf(revocations.getKey(id)), resultOf(publications.get(id)), resultOf(records.index("originals").getKey(id)),
+          resultOf(revocations.getKey(id)), getPublicationRecord(id, audio, publications), resultOf(records.index("originals").getKey(id)),
         ]);
         if (revoked !== undefined || terminal !== undefined || this.#revoked.has(id)) return null;
         if (recoveryId) {
@@ -636,7 +679,7 @@ export class RecoveryStore {
         }
         const candidate = {...intent, pcm, digest, attempted: false,
           createdAt: current?.createdAt ?? intent.createdAt, firstRenderWallMs: current?.firstRenderWallMs};
-        publications.put(candidate);
+        putPublicationRecord(candidate, audio, publications);
         return candidate;
       });
       committed = Boolean(result);
@@ -658,10 +701,15 @@ export class RecoveryStore {
     const database = this.#database;
     if (!database || this.#closed) return null;
     try {
-      return await transaction(database, "readonly", async (_, revocations, _checkpoints, _audio, publications) => {
-        const [rows, revoked] = await Promise.all([resultOf(publications.getAll()), resultOf(revocations.getAllKeys())]);
+      return await transaction(database, "readonly", async (_, revocations, _checkpoints, audio, publications) => {
+        const [rows, chunks, revoked] = await Promise.all([
+          resultOf(publications.getAll()), resultOf(audio.getAll()), resultOf(revocations.getAllKeys()),
+        ]);
+        const segRows = chunks
+          .filter(chunk => typeof chunk.id === "string" && chunk.id.startsWith(SEGPUB_KEY_PREFIX) && chunk.publication)
+          .map(chunk => chunk.publication);
         const excluded = new Set(revoked);
-        return rows.filter(row => !excluded.has(row.id)).map(row => {
+        return [...rows, ...segRows].filter(row => !excluded.has(row.id)).map(row => {
           const recovery = row.recoveryId && this.#entries.get(row.recoveryId)?.record;
           return recovery && !currentRetryEvidence(recovery) ? {...row, failed: true} : row;
         }).sort((a, b) => a.ordinal - b.ordinal);
@@ -678,12 +726,14 @@ export class RecoveryStore {
     // The ledger stages a normal publication only after release and grant.
     // A short recording may finish before its first checkpoint.
     return this.#withLocks(database, [id], () => transaction(database, "readonly",
-      async (_, revocations, _checkpoints, _audio, publications) => {
-        const [current, revoked] = await Promise.all([resultOf(publications.get(id)), resultOf(revocations.getKey(id))]);
+      async (_, revocations, _checkpoints, audio, publications) => {
+        const [current, revoked] = await Promise.all([
+          getPublicationRecord(id, audio, publications), resultOf(revocations.getKey(id)),
+        ]);
         return revoked === undefined && !this.#revoked.has(id) && current?.owner === owner
           && current.session === session && current.revision === revision && current.digest === digest
           && !current.explicit && !current.recoveryId && current.manualOnly === manualOnly
-          && heard(current.pcm, current.rate);
+          && (current.segmentCount > 0 || heard(current.pcm, current.rate));
       }), false);
   }
 
@@ -710,10 +760,10 @@ export class RecoveryStore {
     const database = this.#database;
     if (!database || this.#closed) return false;
     try {
-      return await transaction(database, "readwrite", async (_, _revocations, _checkpoints, _audio, publications) => {
-        const current = await resultOf(publications.get(id));
+      return await transaction(database, "readwrite", async (_, _revocations, _checkpoints, audio, publications) => {
+        const current = await getPublicationRecord(id, audio, publications);
         if (!current || current.session !== session) return false;
-        publications.put(update(current));
+        putPublicationRecord(update(current), audio, publications);
         return true;
       });
     } catch {
@@ -726,7 +776,7 @@ export class RecoveryStore {
     if (!database || this.#closed) return false;
     try {
       const deleted = await transaction(database, "readwrite", async (records, revocations, checkpoints, audio, publications) => {
-        const current = await resultOf(publications.get(id));
+        const current = await getPublicationRecord(id, audio, publications);
         if (!current || current.session !== session || !current.failed) return false;
         const recovery = current.recoveryId && await resultOf(records.get(current.recoveryId));
         const originals = recovery?.intent?.turnId === id ? recovery.ids : [];
@@ -735,7 +785,7 @@ export class RecoveryStore {
           for (const original of originals) revocations.put({id: original, revokedAt: Date.now()});
           await Promise.all(originals.map(original => removeCheckpoint(original, checkpoints, audio)));
         }
-        publications.delete(id);
+        deletePublicationRecord(id, audio, publications);
         revocations.put({id, revokedAt: Date.now()});
         await removeCheckpoint(id, checkpoints, audio);
         await removeStagedSegments(id, audio);
@@ -764,10 +814,12 @@ export class RecoveryStore {
     this.#committedCheckpoints.delete(id);
     try {
       const saved = await transaction(this.#database, "readwrite", async (_, revocations, checkpoints, audio, publications) => {
-        const [current, revoked] = await Promise.all([resultOf(publications.get(id)), resultOf(revocations.getKey(id))]);
+        const [current, revoked] = await Promise.all([
+          getPublicationRecord(id, audio, publications), resultOf(revocations.getKey(id)),
+        ]);
         if (revoked !== undefined) return "revoked";
         if (!current || current.revision !== revision || current.digest !== digest) return false;
-        publications.put({...current, attempted: true});
+        putPublicationRecord({...current, attempted: true}, audio, publications);
         await removeCheckpoint(id, checkpoints, audio);
         return true;
       });
@@ -784,7 +836,9 @@ export class RecoveryStore {
     try {
       const accepted = await transaction(this.#database, "readwrite",
         async (records, revocations, checkpoints, audio, publications) => {
-        const [current, revoked] = await Promise.all([resultOf(publications.get(id)), resultOf(revocations.getKey(id))]);
+        const [current, revoked] = await Promise.all([
+          getPublicationRecord(id, audio, publications), resultOf(revocations.getKey(id)),
+        ]);
         if (!current && revoked !== undefined) return "revoked";
         if (!current || current.session !== session || current.digest !== digest) return false;
         const recovery = current.recoveryId && await resultOf(records.get(current.recoveryId));
@@ -793,7 +847,7 @@ export class RecoveryStore {
           for (const original of recovery.ids) revocations.put({id: original, revokedAt: Date.now()});
           await Promise.all(recovery.ids.map(original => removeCheckpoint(original, checkpoints, audio)));
         }
-        publications.delete(id);
+        deletePublicationRecord(id, audio, publications);
         revocations.put({id, revokedAt: Date.now()});
         await removeCheckpoint(id, checkpoints, audio);
         await removeStagedSegments(id, audio);
@@ -876,17 +930,18 @@ export class RecoveryStore {
       const savedPcm = delivery ? saved?.pcm ?? saved?.raw?.pcm : saved?.pcm;
       if (checkpoint && !savedPcm) return null;
       if (checkpoint && saved.revision !== record.checkpointRevision) return later();
-      const pcm = saved ? normalizePcm(savedPcm, saved.rate) : select(record.effect);
-      if (!pcm?.length) return null;
-      // A backstop: an all-zero payload is never sent, and an all-zero checkpoint is not kept.
-      if (!pcm.some(sample => sample !== 0)) {
+      const segmentCount = record.ids.length === 1 && record.effect.segmentCount > 0 ? record.effect.segmentCount : undefined;
+      const rawPcm = saved ? normalizePcm(savedPcm, saved.rate) : select(record.effect);
+      const pcm = rawPcm ?? (segmentCount ? new Int16Array(0) : null);
+      if (!pcm || (!segmentCount && !pcm.length)) return null;
+      // A backstop: an all-zero payload is never sent, unless prior staged segments already carry speech.
+      if (!segmentCount && !pcm.some(sample => sample !== 0)) {
         if (checkpoint && !saved.raw.pcm.some(sample => sample !== 0)) this.discard(id);
         return null;
       }
       const ownId = delivery && record.ids.length === 1 ? record.id : null;
       const onset = ownId ? record.onset ?? record.effect.onset ?? saved?.onset : undefined;
       const captureMode = record.ids.length === 1 ? record.captureMode ?? record.effect.captureMode ?? saved?.captureMode : undefined;
-      const segmentCount = record.ids.length === 1 && record.effect.segmentCount > 0 ? record.effect.segmentCount : undefined;
       const digest = await pcmDigest(pcm);
       if (this.#closed || record.ids.some(id => this.#revoked.has(id))) return null;
       if (memoryOnly) {
@@ -1011,10 +1066,10 @@ export class RecoveryStore {
     if (evidence.some(key => key !== undefined)) return null;
     const existing = await resultOf(records.get(record.id));
     if (existing) return existing;
-    const intents = await Promise.all(record.ids.map(id => resultOf(publications.get(id))));
+    const intents = await Promise.all(record.ids.map(id => getPublicationRecord(id, audio, publications)));
     if (intents.some(intent => intent?.attempted)) throw new Error("capture disposition conflicts with attempted PCM");
     records.add(record);
-    for (const id of record.ids) publications.delete(id);
+    for (const id of record.ids) deletePublicationRecord(id, audio, publications);
     await Promise.all(record.ids.map(id => removeCheckpoint(id, checkpoints, audio)));
     return record;
   }
@@ -1024,10 +1079,11 @@ export class RecoveryStore {
       // A newer checkpoint, completed draft or prepared upload supersedes the cleanup snapshot.
       const {id, revision, epoch} = ifUnchanged;
       const [stamp, record, intent] = await Promise.all([
-        resultOf(checkpoints.get(id)), resultOf(records.index("originals").getKey(id)), resultOf(publications.getKey(id)),
+        resultOf(checkpoints.get(id)), resultOf(records.index("originals").getKey(id)),
+        getPublicationRecord(id, audio, publications),
       ]);
       if (!stamp || stamp.revision !== revision || stamp.epoch !== epoch
-        || record !== undefined || intent !== undefined) return "stale";
+        || record !== undefined || intent !== null) return "stale";
     }
     const index = records.index("originals");
     const matches = await Promise.all(ids.map(id => resultOf(index.getAll(id))));
@@ -1036,7 +1092,7 @@ export class RecoveryStore {
       for (const id of record.ids) affected.add(id);
       if (record.intent) affected.add(record.intent.turnId);
     }
-    const staged = await Promise.all([...affected].map(id => resultOf(publications.get(id))));
+    const staged = await Promise.all([...affected].map(id => getPublicationRecord(id, audio, publications)));
     if (staged.some(intent => intent?.attempted)) return false;
     for (const record of matches.flat()) {
       records.delete(record.id);
@@ -1044,7 +1100,7 @@ export class RecoveryStore {
     for (const id of affected) {
       this.#revoked.add(id);
       revocations.put({id, revokedAt: Date.now()});
-      publications.delete(id);
+      deletePublicationRecord(id, audio, publications);
     }
     await Promise.all([...affected].map(async id => {
       await removeCheckpoint(id, checkpoints, audio);
@@ -1056,17 +1112,23 @@ export class RecoveryStore {
   async stageSegment(groupId, segmentIndex, pcm, sha256) {
     const database = this.#database;
     if (!database || this.#closed || typeof groupId !== "string" || !groupId
-      || !Number.isSafeInteger(segmentIndex) || segmentIndex < 0) return false;
+      || !Number.isSafeInteger(segmentIndex) || segmentIndex < 0 || this.#revoked.has(groupId)) return false;
     try {
-      await transaction(database, "readwrite", async (_records, _revocations, _checkpoints, audio) => {
+      const storedBytes = await transaction(database, "readwrite", async (_records, revocations, _checkpoints, audio) => {
+        if (await resultOf(revocations.getKey(groupId)) !== undefined) return -1;
+        const copy = pcm instanceof Int16Array ? pcm.slice() : null;
         audio.put({
           id: SEGMENT_KEY_PREFIX + groupId,
           first: segmentIndex,
-          pcm: pcm instanceof Int16Array ? pcm.slice() : null,
+          pcm: copy,
           sha256,
           uploaded: false,
         });
+        const all = await resultOf(audio.index("turn").getAll(SEGMENT_KEY_PREFIX + groupId));
+        return all.reduce((sum, row) => sum + (row.pcm?.byteLength ?? 0), 0);
       });
+      if (storedBytes < 0) return false;
+      if (this.#database === database) this.#checkpointBytes.set(SEGMENT_KEY_PREFIX + groupId, storedBytes);
       return true;
     } catch {
       return false;
@@ -1075,9 +1137,10 @@ export class RecoveryStore {
 
   async markSegmentUploaded(groupId, segmentIndex, sha256) {
     const database = this.#database;
-    if (!database || this.#closed || typeof groupId !== "string" || !groupId) return false;
+    if (!database || this.#closed || typeof groupId !== "string" || !groupId || this.#revoked.has(groupId)) return false;
     try {
-      await transaction(database, "readwrite", async (_records, _revocations, _checkpoints, audio) => {
+      return await transaction(database, "readwrite", async (_records, revocations, _checkpoints, audio) => {
+        if (await resultOf(revocations.getKey(groupId)) !== undefined) return false;
         const existing = await resultOf(audio.get([SEGMENT_KEY_PREFIX + groupId, segmentIndex]));
         audio.put({
           id: SEGMENT_KEY_PREFIX + groupId,
@@ -1086,8 +1149,8 @@ export class RecoveryStore {
           sha256,
           uploaded: true,
         });
+        return true;
       });
-      return true;
     } catch {
       return false;
     }
@@ -1095,7 +1158,7 @@ export class RecoveryStore {
 
   async readStagedSegments(groupId) {
     const database = this.#database;
-    if (!database || this.#closed || typeof groupId !== "string" || !groupId) return [];
+    if (!database || this.#closed || typeof groupId !== "string" || !groupId) return null;
     try {
       const rows = await transaction(database, "readonly", async (_records, _revocations, _checkpoints, audio) =>
         resultOf(audio.index("turn").getAll(SEGMENT_KEY_PREFIX + groupId)),
@@ -1109,7 +1172,7 @@ export class RecoveryStore {
         }))
         .sort((a, b) => a.segmentIndex - b.segmentIndex);
     } catch {
-      return [];
+      return null;
     }
   }
 
@@ -1120,6 +1183,7 @@ export class RecoveryStore {
       await transaction(database, "readwrite", async (_records, _revocations, _checkpoints, audio) => {
         await removeStagedSegments(groupId, audio);
       });
+      this.#checkpointBytes.delete(SEGMENT_KEY_PREFIX + groupId);
       return true;
     } catch {
       return false;

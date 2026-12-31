@@ -4620,6 +4620,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
     ) -> DecodedUtterance:
         parts: list[DecodedUtterance] = []
         window_size = self._STT_WINDOW_BYTES
+        effective_turn_id = turn_id or billing_turn_id
         offset = 0
         window_idx = 0
         while offset < len(pcm_int16):
@@ -4630,13 +4631,13 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                 continue
             if window_idx > 0:
                 # Renew claim hold and ingress dependency on actual multi-window progress
-                # so long recordings (>10 min) never lose ownership mid-pass.
+                # (including forced-language redecodes that carry billing_turn_id).
                 if self._on_decode_started is not None:
-                    self._on_decode_started(turn_id, claim)
+                    self._on_decode_started(effective_turn_id, claim)
                 now_mono = time.monotonic()
                 extra_s = _decode_deadline_s()
                 for dep in self._decode_dependencies.values():
-                    if dep.claim == claim and dep.turn_id == turn_id:
+                    if dep.claim == claim and dep.turn_id == effective_turn_id:
                         dep.deadline_at = max(dep.deadline_at, now_mono + extra_s)
             part = await self._decode_audio_single(
                 chunk,
@@ -4646,7 +4647,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                 claim=claim,
                 language=language,
                 turn_id=None,
-                billing_turn_id=billing_turn_id,
+                billing_turn_id=effective_turn_id,
                 redecode=redecode,
             )
             parts.append(part)
@@ -18370,7 +18371,9 @@ class AssistantVoiceArchiver(FrameProcessor):
         #: A reply handed on upstream whose transcript has not reached me yet.
         self._expected = False
         self._playout_generation: Callable[[], str] | None = None
-        self._playout: _LiveAnswerPlayout | None = None
+        #: Playouts indexed by `context.start_frame_id` so queued synthesis B never
+        #: prematurely invalidates sounding reply A while A finishes on transport output.
+        self._playouts: OrderedDict[int, _LiveAnswerPlayout] = OrderedDict()
         self._live_speaking_active: dict[str, dict[str, object]] = {}
         #: Who each voice still to be heard belongs to, by the frame that starts it, and the
         #: start the output has reached.
@@ -18410,11 +18413,9 @@ class AssistantVoiceArchiver(FrameProcessor):
         generation = self._playout_generation
         if generation is None or not frame.audio or context.playout_truncated:
             return
-        live = self._playout
-        if live is not None and live.context is not context:
-            await self._finish_playout(completed=False)
+        start_id = context.start_frame_id
         if frame.sample_rate <= 0 or frame.num_channels != 1 or len(frame.audio) % 2:
-            await self._finish_playout(completed=False)
+            await self._finish_playout(start_id, completed=False)
             return
         if not context.chunks:
             execution = context.execution
@@ -18436,13 +18437,15 @@ class AssistantVoiceArchiver(FrameProcessor):
                     execution_id=execution.execution_id,
                     stream_id=execution.stream_id,
                 )
-                self._playout = live
+                self._playouts[start_id] = live
+                while len(self._playouts) > _STREAM_PLAYOUTS_KEPT:
+                    self._playouts.popitem(last=False)
                 await self.push_frame(OutputTransportMessageUrgentFrame(message=live.message("start")))
-        live = self._playout
+        live = self._playouts.get(start_id)
         if live is None or live.context is not context:
             return
         if frame.sample_rate != live.sample_rate:
-            await self._finish_playout(completed=False)
+            await self._finish_playout(start_id, completed=False)
         else:
             live.source_samples += len(frame.audio) // 2
 
@@ -18564,8 +18567,8 @@ class AssistantVoiceArchiver(FrameProcessor):
 
     async def _observe_transport_playout(self, _output: FrameProcessor, frame: Frame) -> None:
         """The output pushes its rechunked PCM onward only after a successful write."""
-        live = self._playout
         start = self._transport_tts_start
+        live = None if start is None else self._playouts.get(start.id)
         owns_output = (
             live is not None and start is not None
             and start.id == live.context.start_frame_id and not self._transport_tts_overlap
@@ -18583,7 +18586,7 @@ class AssistantVoiceArchiver(FrameProcessor):
                 frame.sample_rate <= 0 or frame.num_channels != 1 or len(frame.audio) % 2
                 or live.output_rate not in (0, frame.sample_rate)
             ):
-                await self._finish_playout(completed=False)
+                await self._finish_playout(live.context.start_frame_id, completed=False)
             else:
                 live.output_rate = frame.sample_rate
                 live.output_samples += len(frame.audio) // 2
@@ -18593,17 +18596,25 @@ class AssistantVoiceArchiver(FrameProcessor):
             self._transport_tts_start = None
             self._transport_tts_overlap = False
             if owns_output and live is not None and live.stop_frame_id is None:
-                await self._finish_playout(completed=False)
+                await self._finish_playout(live.context.start_frame_id, completed=False)
         elif isinstance(frame, TTSStoppedFrame):
             if start is not None and start.context_id == frame.context_id:
                 self._transport_tts_start = None
                 self._transport_tts_overlap = False
-            if live is not None and live.stop_frame_id == frame.id:
+            stopped_live = next(
+                (entry for entry in self._playouts.values() if entry.stop_frame_id == frame.id),
+                None,
+            )
+            if stopped_live is not None:
                 all_samples = (
-                    live.output_samples > 0
-                    and live.output_samples * live.sample_rate == live.source_samples * live.output_rate
+                    stopped_live.output_samples > 0
+                    and stopped_live.output_samples * stopped_live.sample_rate
+                    == stopped_live.source_samples * stopped_live.output_rate
                 )
-                await self._finish_playout(completed=live.output_stopped and all_samples)
+                await self._finish_playout(
+                    stopped_live.context.start_frame_id,
+                    completed=stopped_live.output_stopped and all_samples,
+                )
         elif isinstance(frame, (InterruptionFrame, CancelFrame, EndFrame)):
             self._transport_tts_start = None
             self._transport_tts_overlap = False
@@ -18657,19 +18668,33 @@ class AssistantVoiceArchiver(FrameProcessor):
                 return playout.heard(time.monotonic())
         return None
 
-    async def _finish_playout(self, *, completed: bool) -> None:
-        live = self._playout
-        if live is None:
-            return
-        self._playout = None
+    async def _finish_playout(
+        self, start_frame_id: int | None = None, *, completed: bool
+    ) -> None:
+        if start_frame_id is None:
+            entries = list(self._playouts.values())
+            self._playouts.clear()
+        else:
+            entry = self._playouts.pop(start_frame_id, None)
+            entries = [] if entry is None else [entry]
         # Always emit `answer_playout:end` at the true transport boundary so the client
         # samples RTP stats immediately (even if a streamed reply's turn_id binds slightly
         # later via `_bind()` + `transcript` carrying the same `stream_id`/`execution_id`).
-        await self.push_frame(OutputTransportMessageUrgentFrame(message={
-            **live.message("end"),
-            "completed": completed,
-            "audio_ms": round(live.source_samples * 1_000 / live.sample_rate),
-        }))
+        for entry in entries:
+            await self.push_frame(OutputTransportMessageUrgentFrame(message={
+                **entry.message("end"),
+                "completed": completed,
+                "audio_ms": round(entry.source_samples * 1_000 / entry.sample_rate),
+            }))
+
+    async def _finish_playout_for_execution(self, execution_id: str, *, completed: bool) -> None:
+        matching = [
+            key
+            for key, entry in self._playouts.items()
+            if entry.execution_id == execution_id or entry.context.execution.execution_id == execution_id
+        ]
+        for key in matching:
+            await self._finish_playout(key, completed=completed)
 
     def _stored_words(self, execution_id: str) -> tuple[int, str] | None:
         transcript = self._pending_transcripts.get(execution_id)
@@ -18688,7 +18713,7 @@ class AssistantVoiceArchiver(FrameProcessor):
     def playout_in_progress(self) -> bool:
         """True only while synthesized reply audio is actively playing on transport output."""
         return bool(
-            self._playout is not None
+            self._playouts
             or self._transport_tts_start is not None
             or self._playing_stream is not None
         )
@@ -18794,8 +18819,9 @@ class AssistantVoiceArchiver(FrameProcessor):
             playout.turn_id = frame.turn_id
         if (live_identity := self._live_speaking_active.get(frame.execution_id)) is not None:
             live_identity["id"] = frame.turn_id
-        if self._playout is not None and self._playout.execution_id == frame.execution_id:
-            self._playout.turn_id = frame.turn_id
+        for entry in self._playouts.values():
+            if entry.execution_id == frame.execution_id:
+                entry.turn_id = frame.turn_id
         for execution in executions:
             if execution.execution_id != frame.execution_id:
                 continue
@@ -18815,8 +18841,7 @@ class AssistantVoiceArchiver(FrameProcessor):
                 if context.execution.execution_id != frame.execution_id:
                     continue
                 del self._contexts[context_id]
-                if self._playout is not None and self._playout.context is context:
-                    await self._finish_playout(completed=False)
+                await self._finish_playout(context.start_frame_id, completed=False)
                 waiting = waiting or (context, FrameDirection.DOWNSTREAM)
             if waiting is not None:
                 waiting[0].playout_truncated = True
@@ -18874,25 +18899,20 @@ class AssistantVoiceArchiver(FrameProcessor):
                     )
                     context.playout_truncated = True
                     context.text_only = context.text_only or frame.text_only
-                    if self._playout is not None and self._playout.context is context:
-                        await self._finish_playout(completed=False)
+                    await self._finish_playout(context.start_frame_id, completed=False)
                 return
             if isinstance(frame, _SynthesisOutageFrame):
                 # Only a claimed reply is tried again; an unclaimed one keeps what
                 # it voiced, stored at its stop.
                 context = self._contexts.get(frame.context_id)
-                if self._playout is not None and self._playout.context is context:
-                    await self._finish_playout(completed=False)
+                if context is not None:
+                    await self._finish_playout(context.start_frame_id, completed=False)
                 if context is not None and context.execution.claim_token is not None:
                     del self._contexts[frame.context_id]
                     await self._discard_live_speaking(context.execution.execution_id, direction)
                 return
             if isinstance(frame, _CancelSynthesisFrame):
-                if (
-                    self._playout is not None
-                    and self._playout.context.execution.execution_id == frame.execution_id
-                ):
-                    await self._finish_playout(completed=False)
+                await self._finish_playout_for_execution(frame.execution_id, completed=False)
                 self._cancelled_executions.add(frame.execution_id)
                 await self._cancel_execution(frame.execution_id, direction)
                 await self.push_frame(frame, direction)
@@ -19003,8 +19023,8 @@ class AssistantVoiceArchiver(FrameProcessor):
                     context.execution
                 ):
                     return
-                if self._playout is not None and self._playout.context is context:
-                    self._playout.stop_frame_id = frame.id
+                if (live := self._playouts.get(context.start_frame_id)) is not None:
+                    live.stop_frame_id = frame.id
                 execution = context.execution
                 if execution.stream_id is not None and execution.turn_id is None:
                     self._awaiting_bind[execution.execution_id] = (context, direction)
@@ -19043,8 +19063,7 @@ class AssistantVoiceArchiver(FrameProcessor):
         if awaiting is not None:
             awaiting[0].chunks.clear()
             cancelled = cancelled or awaiting[0].execution
-        if self._playout is not None and self._playout.execution_id == execution_id:
-            await self._finish_playout(completed=False)
+        await self._finish_playout_for_execution(execution_id, completed=False)
         if (
             execution_id in self._pending_transcripts
             and execution_id not in self._flush_tasks

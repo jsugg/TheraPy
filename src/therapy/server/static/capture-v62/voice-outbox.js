@@ -69,6 +69,11 @@ export class VoiceOutbox {
       // Only once saved, or where nothing can be saved: the store pins only what it holds.
       const memory = ["never-opened", "lost"].includes(this.#store.storageState);
       for (const {record, durable, sending} of this.#store.items()) {
+        // Keep interrupted latched/segmented drafts and continuity-faulted recordings
+        // outside automatic delivery/discard so the owner explicitly reviews, sends, or discards them.
+        if (record.effect?.segmentFault || (!wasReleased(record) && (record.effect?.latched === true || record.effect?.segmentCount > 0))) {
+          continue;
+        }
         if (belongs(record)) kept.push({
           key: `record:${record.id}`, message: record, ready: !sending && (durable || memory),
           send: () => this.#sendRecord(record, current, signal),

@@ -194,15 +194,21 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
 
   const segmentResamplers = new Map();
 
-  function resampleContinuous(id, inputPcm, nativeRate, {flush = false} = {}) {
-    if (nativeRate === CAPTURE_RATE) {
-      if (flush) segmentResamplers.delete(id);
-      return inputPcm;
-    }
+  function resampleContinuous(id, inputPcm, nativeRate, {preview = false} = {}) {
+    if (nativeRate === CAPTURE_RATE) return inputPcm;
     let resampler = segmentResamplers.get(id);
     if (!resampler) {
       resampler = new PcmResampler(nativeRate, CAPTURE_RATE);
       segmentResamplers.set(id, resampler);
+    }
+    if (preview) {
+      // Non-destructive tail preview: preserves converter state across revised proposals
+      // or drafts without dropping withheld FIR samples until terminal settlement.
+      const slices = [];
+      for (let offset = 0; offset < inputPcm.length; offset += PCM_TRANSFER_SAMPLES) {
+        slices.push(inputPcm.subarray(offset, offset + PCM_TRANSFER_SAMPLES));
+      }
+      return resampler.previewTail(slices);
     }
     const chunks = [];
     let total = 0;
@@ -211,14 +217,6 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       if (piece.length) {
         chunks.push(piece);
         total += piece.length;
-      }
-    }
-    if (flush) {
-      segmentResamplers.delete(id);
-      const tail = resampler.flush();
-      if (tail.length) {
-        chunks.push(tail);
-        total += tail.length;
       }
     }
     const out = new Int16Array(total);
@@ -236,9 +234,9 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       || effect.type === "draft" && !effect.missingPcm?.length)) {
       const nativeRate = effect.rate;
       const pcm = effect.type === "segment-ready"
-        ? resampleContinuous(effect.id, effect.pcm, nativeRate, {flush: false})
-        : effect.type === "publication" && effect.segmentCount > 0 && segmentResamplers.has(effect.id)
-          ? resampleContinuous(effect.id, effect.pcm, nativeRate, {flush: true})
+        ? resampleContinuous(effect.id, effect.pcm, nativeRate, {preview: false})
+        : (effect.type === "publication" || effect.type === "draft") && effect.segmentCount > 0 && segmentResamplers.has(effect.id)
+          ? resampleContinuous(effect.id, effect.pcm, nativeRate, {preview: true})
           : normalizePcm(effect.pcm, nativeRate);
       const replyMarks = effect.type === "publication"
         ? replyRangesFor(effect.source, effect.first, effect.end, nativeRate,
@@ -357,7 +355,8 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         replySpans.delete(effect.source);
         clearRelayPendingForSource(effect.source);
       }
-      if (["sealed", "draft", "discarded", "overlap", "not-recorded"].includes(effect.type)) {
+      const terminalEffect = ["sealed", "draft", "discarded", "overlap", "not-recorded"].includes(effect.type);
+      if (terminalEffect) {
         for (const id of effect.ids ?? [effect.id]) {
           clearDeadline(id);
           clearTimeout(proposalDeadlines.get(id));
@@ -370,10 +369,13 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
           handsFreeIds.delete(id);
           tapIds.delete(id);
           floorBeatSent.delete(id);
-          segmentResamplers.delete(id);
         }
       }
       postEffect(effect);
+      // Release continuous resampler state only AFTER postEffect has consumed it (e.g., for drafts).
+      if (terminalEffect) {
+        for (const id of effect.ids ?? [effect.id]) segmentResamplers.delete(id);
+      }
     }
     if (event.type === "read" && !effects.some(effect => effect.type === "fault")) {
       observeCaptureProgress(event.source);

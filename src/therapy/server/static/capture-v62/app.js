@@ -2466,9 +2466,11 @@ function syncMediaSessionState() {
         syncMediaSessionState();
       },
       stop: () => {
+        suppressActiveLiveRepliesByUser();
         window.Companion?.releasePlayback?.();
         owedArchivedReplyQueue.length = 0;
         queuedArchivedReplyKeys.clear();
+        currentlyPlayingArchivedKey = null;
         pauseSilencesReply = true;
         applySpeaker();
         syncMediaSessionState();
@@ -2576,16 +2578,37 @@ const liveAudibleStarted = new Set();
 const liveAudibleCompleted = new Set();
 const archivedAudibleStarted = new Set();
 const archivedAudibleCompleted = new Set();
+const userSuppressedReplyKeys = new Set();
 const streamIdToPlayoutKey = new Map();
 const executionIdToPlayoutKey = new Map();
 const completedUnboundPlayouts = new Map();
 let currentSoundingPlayoutKey = null;
 const thisPageOwedClientTurnIds = new Set();
 const thisPageOwedUserRowIds = new Set();
+const thisPageOwedAssistantTurnIds = new Set();
 const owedArchivedReplyQueue = [];
 const queuedArchivedReplyKeys = new Set();
 const pendingHiddenLandingWaiters = new Map();
+let currentlyPlayingArchivedKey = null;
 let drainingArchivedReplies = false;
+
+function noteOwedUserRowId(clientTurnId, rowId) {
+  if (!clientTurnId || !Number.isSafeInteger(Number(rowId))) return;
+  if (thisPageOwedClientTurnIds.has(clientTurnId)) {
+    rememberBounded(thisPageOwedUserRowIds, Number(rowId));
+  }
+}
+
+function suppressActiveLiveRepliesByUser() {
+  for (const playout of activeLivePlayouts.values()) {
+    const key = playoutTurnKey(
+      playout.sessionId,
+      playout.ownerGeneration || activeTranscriptGeneration,
+      playout.answerTurnId,
+    );
+    if (key) rememberBounded(userSuppressedReplyKeys, key);
+  }
+}
 
 function rememberBounded(set, value, max = 256) {
   if (!value) return;
@@ -2719,7 +2742,7 @@ function bindPlayoutTurnId(streamId, executionId, sessionId, answerTurnId, owner
     const gen = unbound.ownerGeneration || ownerGeneration || activeTranscriptGeneration || "";
     const turnKey = playoutTurnKey(unbound.sessionId, gen, answerTurnId);
     if (turnKey) {
-      rememberBounded(liveAudibleStarted, turnKey);
+      if (unbound.audibleStarted) rememberBounded(liveAudibleStarted, turnKey);
       rememberBounded(liveAudibleCompleted, turnKey);
     }
     if (window.PresentationReceipts?.enabled) {
@@ -2803,9 +2826,6 @@ function noteLiveSpeakingSounding(msg) {
   currentSoundingPlayoutKey = playout.key;
   if (streamId) streamIdToPlayoutKey.set(streamId, playout.key);
   if (executionId) executionIdToPlayoutKey.set(executionId, playout.key);
-  if (!livePlayoutInaudible() && botAudioIsAudible()) {
-    if (recordAudibleStart(playout)) notifyHiddenLandingWaiters();
-  }
 }
 
 async function finishLivePlayout(playout, minimumMs) {
@@ -2825,17 +2845,21 @@ async function finishLivePlayout(playout, minimumMs) {
     void drainOwedArchivedReplies();
     return;
   }
-  // A live track can keep receiving silence between answers.
+  // A live track can keep receiving silence between answers; require positive energy growth.
+  const positiveEnergy = Number.isFinite(start.energy) && Number.isFinite(end.energy) && end.energy > start.energy;
   if (Number.isFinite(start.energy) && Number.isFinite(end.energy) && end.energy <= start.energy) {
     void drainOwedArchivedReplies();
     return;
   }
-  playout.audibleStarted = true;
+  // Only promote into hidden Push-suppression `liveAudibleStarted` when this exact reply
+  // reached `sounding` on transport output AND produced positive energy growth.
+  const verifiedHiddenAudible = playout.sounding === true && positiveEnergy;
+  if (verifiedHiddenAudible) playout.audibleStarted = true;
   playout.audibleCompleted = true;
   const gen = ownerGeneration || activeTranscriptGeneration || "";
   const turnKey = playoutTurnKey(sessionId, gen, playout.answerTurnId ?? answerTurnId);
   if (turnKey) {
-    rememberBounded(liveAudibleStarted, turnKey);
+    if (verifiedHiddenAudible) rememberBounded(liveAudibleStarted, turnKey);
     rememberBounded(liveAudibleCompleted, turnKey);
     if (window.PresentationReceipts?.enabled) {
       window.PresentationReceipts.liveAudioCompleted({
@@ -2852,6 +2876,7 @@ async function finishLivePlayout(playout, minimumMs) {
       ownerGeneration: gen,
       streamId: playout.streamId,
       executionId: playout.executionId,
+      audibleStarted: verifiedHiddenAudible,
     };
     if (playout.streamId) completedUnboundPlayouts.set(playout.streamId, record);
     if (playout.executionId) completedUnboundPlayouts.set(playout.executionId, record);
@@ -2953,13 +2978,13 @@ function findActivePlayoutForTurn(sessionId, turnId) {
 function turnHeardAudibly(sessionId, gen, tid) {
   const tKey = playoutTurnKey(sessionId, gen, tid);
   if (!tKey) return false;
-  return liveAudibleStarted.has(tKey) || liveAudibleCompleted.has(tKey)
-    || archivedAudibleStarted.has(tKey) || archivedAudibleCompleted.has(tKey);
+  return liveAudibleStarted.has(tKey) || archivedAudibleStarted.has(tKey)
+    || archivedAudibleCompleted.has(tKey);
 }
 
-async function verifyHiddenLiveAudibleStart(sessionId, turnIds, askedOn, viewGeneration) {
+async function verifyHiddenLiveAudibleStart(sessionId, turnIds, askedOn, viewGeneration, maxWaitMs = 1400) {
   const gen = activeTranscriptGeneration || "";
-  const deadline = performance.now() + 1800;
+  const deadline = performance.now() + Math.max(0, maxWaitMs);
   let checkedOnce = false;
   while (performance.now() < deadline) {
     if (channel !== askedOn || askedOn.readyState !== "open" || conversationViewGeneration !== viewGeneration
@@ -2969,17 +2994,13 @@ async function verifyHiddenLiveAudibleStart(sessionId, turnIds, askedOn, viewGen
     let allStarted = true;
     for (const tid of turnIds) {
       const tKey = playoutTurnKey(sessionId, gen, tid);
-      if (tKey && (liveAudibleStarted.has(tKey) || liveAudibleCompleted.has(tKey))) continue;
+      if (tKey && liveAudibleStarted.has(tKey)) continue;
       const playout = findActivePlayoutForTurn(sessionId, tid);
-      // Require this exact reply to be the one currently sounding on transport output
-      // so a still-playing preceding reply can never satisfy the check for a queued reply.
+      // Require this exact reply to be currently sounding on transport output AND show
+      // advancing non-concealed samples with positive audio energy after sounding onset.
       if (!playout || !playout.sounding || currentSoundingPlayoutKey !== playout.key
         || playout.wasInaudible || playout.wasInterrupted || livePlayoutInaudible()) {
         allStarted = false;
-        continue;
-      }
-      if (botAudioIsAudible()) {
-        if (!recordAudibleStart(playout)) allStarted = false;
         continue;
       }
       const baseline = playout.soundingSamplesAtStart || playout.samplesAtStart;
@@ -2998,25 +3019,46 @@ async function verifyHiddenLiveAudibleStart(sessionId, turnIds, askedOn, viewGen
       return false;
     }
     checkedOnce = true;
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await new Promise((resolve) => setTimeout(resolve, 120));
   }
   return false;
 }
 
 function landingIsOwedByThisPage(landing) {
+  let owed = false;
   for (const cid of landing.clientTurnIds || []) {
-    if (thisPageOwedClientTurnIds.has(cid)) return true;
+    if (thisPageOwedClientTurnIds.has(cid)) {
+      owed = true;
+      break;
+    }
   }
-  for (const tid of landing.assistantTurnIds || []) {
-    const bubble = messageForTurn(landing.sessionId, tid);
-    const answersRow = Number(bubble?.dataset?.answersTurnId);
-    if (Number.isSafeInteger(answersRow) && thisPageOwedUserRowIds.has(answersRow)) return true;
+  if (!owed) {
+    for (const tid of landing.assistantTurnIds || []) {
+      const numTid = Number(tid);
+      if (Number.isSafeInteger(numTid) && thisPageOwedAssistantTurnIds.has(numTid)) {
+        owed = true;
+        break;
+      }
+      const bubble = messageForTurn(landing.sessionId, tid);
+      const answersRow = Number(bubble?.dataset?.answersTurnId);
+      if (Number.isSafeInteger(answersRow) && thisPageOwedUserRowIds.has(answersRow)) {
+        owed = true;
+        break;
+      }
+    }
   }
-  return false;
+  if (owed) {
+    for (const tid of landing.assistantTurnIds || []) {
+      const numTid = Number(tid);
+      if (Number.isSafeInteger(numTid)) rememberBounded(thisPageOwedAssistantTurnIds, numTid);
+    }
+  }
+  return owed;
 }
 
 function isOwedAssistantTurn(msg) {
   if (!msg || msg.role !== "assistant") return false;
+  if (Number.isSafeInteger(msg.id) && thisPageOwedAssistantTurnIds.has(msg.id)) return true;
   if (Array.isArray(msg.reply_to_voice_turn_ids)
     && msg.reply_to_voice_turn_ids.some((cid) => thisPageOwedClientTurnIds.has(cid))) {
     return true;
@@ -3029,15 +3071,17 @@ function isOwedAssistantTurn(msg) {
 
 function liveReplySoundingForTurn(sessionId, turnId) {
   const playout = findActivePlayoutForTurn(sessionId, turnId);
-  if (playout && !playout.ending && !playout.wasInaudible && !playout.wasInterrupted && !livePlayoutInaudible()) return true;
+  // Also wait while `playout.ending` settles its async completion proof so archived
+  // fallback never races a live reply that just finished cleanly.
+  if (playout && !playout.wasInaudible && !playout.wasInterrupted && !livePlayoutInaudible()) return true;
   return Boolean(window.Companion?.hasActiveLiveSpeaking?.() && !livePlayoutInaudible());
 }
 
 function enqueueOwedArchivedReply(sessionId, turnId, ownerGeneration) {
   const turnKey = playoutTurnKey(sessionId, ownerGeneration || activeTranscriptGeneration, turnId);
   if (!turnKey) return false;
-  if (liveAudibleCompleted.has(turnKey) || archivedAudibleStarted.has(turnKey)
-    || archivedAudibleCompleted.has(turnKey)) {
+  if (userSuppressedReplyKeys.has(turnKey) || liveAudibleCompleted.has(turnKey)
+    || archivedAudibleCompleted.has(turnKey) || currentlyPlayingArchivedKey === turnKey) {
     return false;
   }
   if (queuedArchivedReplyKeys.has(turnKey)) return true;
@@ -3048,7 +3092,10 @@ function enqueueOwedArchivedReply(sessionId, turnId, ownerGeneration) {
     turnId: String(turnId),
     ownerGeneration: ownerGeneration || activeTranscriptGeneration || "",
   });
-  if (owedArchivedReplyQueue.length > 16) owedArchivedReplyQueue.shift();
+  if (owedArchivedReplyQueue.length > 16) {
+    const evicted = owedArchivedReplyQueue.shift();
+    if (evicted) queuedArchivedReplyKeys.delete(evicted.key);
+  }
   return true;
 }
 
@@ -3088,11 +3135,13 @@ function notifyHiddenLandingWaiters() {
 
 document.addEventListener("therapy:archived-playback-ended", (event) => {
   const { sessionId, turnId, audible } = event.detail || {};
+  currentlyPlayingArchivedKey = null;
   if (audible && sessionId && turnId) {
     const key = playoutTurnKey(sessionId, activeTranscriptGeneration || "", turnId);
     if (key) {
       rememberBounded(archivedAudibleStarted, key);
       rememberBounded(archivedAudibleCompleted, key);
+      queuedArchivedReplyKeys.delete(key);
       notifyHiddenLandingWaiters();
     }
   }
@@ -3110,20 +3159,25 @@ async function drainOwedArchivedReplies() {
         || nativeGesture !== null || captureActive
         || window.Companion?.isPlayingArchived?.() || window.Companion?.hasActiveLiveSpeaking?.()) break;
       const item = owedArchivedReplyQueue[0];
-      if (item.sessionId !== openSessionId || liveAudibleCompleted.has(item.key)
-        || archivedAudibleStarted.has(item.key) || archivedAudibleCompleted.has(item.key)) {
+      if (item.sessionId !== openSessionId || userSuppressedReplyKeys.has(item.key)
+        || liveAudibleCompleted.has(item.key) || archivedAudibleCompleted.has(item.key)
+        || currentlyPlayingArchivedKey === item.key) {
         owedArchivedReplyQueue.shift();
+        queuedArchivedReplyKeys.delete(item.key);
         continue;
       }
       if (liveReplySoundingForTurn(item.sessionId, Number(item.turnId))) break;
       const bubble = messageForTurn(item.sessionId, item.turnId);
       if (!bubble?.dataset.audioUrl) break;
-      owedArchivedReplyQueue.shift();
+      // Peek until playback starts audibly so blocked autoplay keeps the item queued for retry.
       const started = await (
         window.Companion?.playMessage?.(bubble, { autoAdvanceEnabled: false })
         ?? Promise.resolve(false)
       );
-      if (!started) break;
+      if (!started || !window.Companion?.isPlayingArchivedAudibly?.(bubble)) break;
+      if (owedArchivedReplyQueue[0] === item) owedArchivedReplyQueue.shift();
+      queuedArchivedReplyKeys.delete(item.key);
+      currentlyPlayingArchivedKey = item.key;
       rememberBounded(archivedAudibleStarted, item.key);
       notifyHiddenLandingWaiters();
       if (document.hidden) window.TherapyAccountGate?.noteBackgroundActivity?.();
@@ -3145,9 +3199,12 @@ async function acknowledgeHiddenLandingIfAudible(landing, askedOn, viewGeneratio
     noteOutOfView();
     return;
   }
+  // Single shared deadline well inside T_SHOW_S = 3 s across both live and archived proof paths.
+  const landingDeadline = performance.now() + 2400;
   // 1) Try verified live audible start (covers streamed & buffered WebRTC downlink).
+  const liveBudget = Math.min(1400, Math.max(0, landingDeadline - performance.now()));
   const liveAudible = await verifyHiddenLiveAudibleStart(
-    landing.sessionId, landing.assistantTurnIds, askedOn, viewGeneration,
+    landing.sessionId, landing.assistantTurnIds, askedOn, viewGeneration, liveBudget,
   );
   if (liveAudible) {
     if (isHardLocked() || !speakerOverride || livePlayoutInaudible()) {
@@ -3192,7 +3249,8 @@ async function acknowledgeHiddenLandingIfAudible(landing, askedOn, viewGeneratio
   }
   const alreadyAllHeard = landing.assistantTurnIds.every((tid) => turnHeardAudibly(landing.sessionId, gen, tid));
   let heardAll = alreadyAllHeard;
-  if (!heardAll) {
+  const archiveBudget = Math.max(0, landingDeadline - performance.now());
+  if (!heardAll && archiveBudget > 0) {
     const waiterPromise = new Promise((resolve) => {
       pendingHiddenLandingWaiters.set(landing.landingId, { landing, askedOn, viewGeneration, resolve });
     });
@@ -3200,7 +3258,7 @@ async function acknowledgeHiddenLandingIfAudible(landing, askedOn, viewGeneratio
     let timer;
     heardAll = await Promise.race([
       waiterPromise,
-      new Promise((resolve) => { timer = setTimeout(() => resolve(false), 1800); }),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(false), archiveBudget); }),
     ]);
     clearTimeout(timer);
     pendingHiddenLandingWaiters.delete(landing.landingId);
@@ -3249,6 +3307,7 @@ function renewManualHandoff(press) {
 }
 
 function userSpeakingBegan(turnId, captureMode = "hands_free") {
+  if (typeof suppressActiveLiveRepliesByUser === "function") suppressActiveLiveRepliesByUser();
   interruptLivePlayout();
   window.Companion?.stopPlayback?.();
   if (userSpeaking?.turnId === turnId) return;
@@ -5000,9 +5059,11 @@ async function discardUnsentAudioTurnDraft(turnId) {
   bubble?.setAttribute("data-voice-unsent-discard-pending", "true");
   bubble?.querySelector("[data-voice-unsent-discard-error]")?.remove();
   const protectedDraft = draft.record.capture_unconfirmed === true;
-  const deleted = draft.record.nativePublication
-    ? await captureRuntime.discardPublication(turnId, draft.record.session_id)
-    : await deletePersistedAudioTurn(turnId, null, { protectedDraft });
+  const deleted = draft.record.nativeRecoveryDraft
+    ? (captureRecoveryStore?.discard(turnId) ?? true)
+    : draft.record.nativePublication
+      ? await captureRuntime.discardPublication(turnId, draft.record.session_id)
+      : await deletePersistedAudioTurn(turnId, null, { protectedDraft });
   if (deleted) {
     if (stagedRecordingSegments.has(turnId)) discardStagedSegments(turnId, draft.record.session_id);
     if (unsentAudioTurnDrafts.get(turnId) === draft) forgetUnsentAudioTurnDraft(turnId);
@@ -5088,6 +5149,43 @@ function ensureUnsentAudioTurnDraftBubbles() {
 function sendUnsentAudioTurnDraft(turnId) {
   const draft = unsentAudioTurnDrafts.get(turnId);
   if (!draft || draft.discarding) return;
+  if (draft.record.nativeRecoveryDraft) {
+    const destination = draft.record.session_id || openSessionId;
+    if (!destination) return;
+    draft.discarding = true;
+    void (async () => {
+      try {
+        const intent = await captureRecoveryStore?.prepareDelivery?.(turnId, destination);
+        if (!intent) {
+          draft.discarding = false;
+          return;
+        }
+        const outcome = await postKeptRecording({
+          id: intent.turnId,
+          session: intent.session,
+          pcm: intent.pcm,
+          persona: intent.persona,
+          accountId: intent.accountId,
+          onset: intent.onset,
+          captureMode: intent.captureMode,
+          ...(intent.segmentCount > 0 ? {segmentCount: intent.segmentCount} : {}),
+        });
+        if (outcome === "accepted") {
+          captureRecoveryStore?.discard(turnId);
+          forgetUnsentAudioTurnDraft(turnId);
+          keptRecordingSettled({
+            id: intent.turnId,
+            session: intent.session,
+            outcome: "accepted",
+            captureMode: intent.captureMode,
+          });
+          return;
+        }
+      } catch { /* Leave draft on screen for retry. */ }
+      draft.discarding = false;
+    })();
+    return;
+  }
   if (draft.record.nativePublication) {
     const {session_id: session, ownership_token: owner, createdAt} = draft.record;
     if (session !== openSessionId) return;
@@ -8388,6 +8486,8 @@ function notifyOwnerLeftServer(ownerPeer, pendingTurnIds = [], sequence = connec
   }).catch(() => {});
 }
 
+let lastHardDepartOwnerLeftKey = null;
+
 function disconnectConversationForHiddenPage(event) {
   captureRuntime?.stopPosting();
   if (peerConnectionId || connectionAttempt || Reconnect.recovering) conversationInterruptedByHide = true;
@@ -8400,6 +8500,7 @@ function disconnectConversationForHiddenPage(event) {
   const sendingChannel = channel;
   const ownerPeer = peerConnectionId;
   const ownerSequence = connectionAttemptSequence;
+  const ownerLeftKey = `${ownerPeer ?? ""}:${ownerSequence}`;
   const deadline = performance.now() + AUDIO_TURN_ACK_DEADLINE_MS;
   const waitingForNativeCut = hasNativeReleasedTurn();
   // The synchronous release puts every already-delivered chunk and the closing
@@ -8423,7 +8524,9 @@ function disconnectConversationForHiddenPage(event) {
     }
     if (channel === sendingChannel) flushQueuedAudioTurns();
     const completedTurnIds = unacknowledgedCompletedTurnIds(sendingChannel);
-    notifyOwnerLeftServer(ownerPeer, completedTurnIds, ownerSequence);
+    if (lastHardDepartOwnerLeftKey !== ownerLeftKey) {
+      notifyOwnerLeftServer(ownerPeer, completedTurnIds, ownerSequence);
+    }
     const remaining = Math.max(deadline - performance.now(), 0);
     await Promise.all(completedTurnIds.map(turnId => waitForAudioTurnAcknowledgement(turnId, sendingChannel, remaining)));
     if (channel === sendingChannel && peerConnectionId === ownerPeer && connectionAttemptSequence === ownerSequence) {
@@ -8446,6 +8549,16 @@ function disconnectConversationForHiddenPage(event) {
 }
 
 function hardDepartPage(event) {
+  // Send `owner_left=true` synchronously while the pagehide/freeze handler is still
+  // on the stack so BFCache or OS freeze cannot suspend before the keepalive POST fires.
+  const ownerPeer = peerConnectionId;
+  const ownerSequence = connectionAttemptSequence;
+  const ownerLeftKey = `${ownerPeer ?? ""}:${ownerSequence}`;
+  if (lastHardDepartOwnerLeftKey !== ownerLeftKey) {
+    lastHardDepartOwnerLeftKey = ownerLeftKey;
+    notifyOwnerLeftServer(ownerPeer, unacknowledgedCompletedTurnIds(channel), ownerSequence);
+  }
+  cancelConnectionAttempt();
   // Start fallback writes while the pagehide/freeze handler is still on the stack.
   // The ACK wait's finalizer may never run once the page is frozen or killed.
   void disconnectConversationForHiddenPage(event);
@@ -10236,7 +10349,15 @@ function requestVoiceMicrophone(admission = null, {quiet = false} = {}) {
       // A headset pulled out ends its microphone: the one that is left takes its place.
       track.addEventListener("ended", () => { if (micTrack === track) dropSilentMicrophone(); }, {once: true});
       track.addEventListener("mute", () => {
-        if (micTrack === track && document.hidden) backgroundMicInterrupted = true;
+        if (micTrack === track && document.hidden) {
+          backgroundMicInterrupted = true;
+          // If the OS mutes the microphone mid-recording in the background, cut the
+          // affected capture cleanly into a draft instead of silently splicing on unmute.
+          if (window.VoiceDock?.isLatched?.() || nativeGesture !== null) {
+            window.VoiceDock?.endGestureForLifecycle?.();
+            retireNativeCapture({failed: false});
+          }
+        }
       });
       track.addEventListener("unmute", () => {
         if (micTrack === track) backgroundMicInterrupted = false;
@@ -13145,8 +13266,10 @@ $("speaker").addEventListener("click", () => {
     playLiveReplies();
     void drainOwedArchivedReplies();
   } else {
+    window.Companion?.stopPlayback?.();
     owedArchivedReplyQueue.length = 0;
     queuedArchivedReplyKeys.clear();
+    currentlyPlayingArchivedKey = null;
   }
   applySpeaker();
   sendSpeakerOverride();
@@ -13827,7 +13950,16 @@ let backgroundIdleTimer = null;
 let backgroundIdleDeparted = false;
 let backgroundLockNoticePending = false;
 let backgroundMicInterrupted = false;
-let backgroundInterruptedLatchNotice = false;
+let backgroundInterruptedLatchDraftId = null;
+let lastBackgroundCaptureProgressAt = 0;
+let lastTurnStateObserved = Turn.state;
+let lastTurnStateChangeAt = performance.now();
+Turn.subscribe(() => {
+  if (Turn.state !== lastTurnStateObserved) {
+    lastTurnStateObserved = Turn.state;
+    lastTurnStateChangeAt = performance.now();
+  }
+});
 
 function backgroundCapturePermitted() {
   return Boolean(
@@ -13838,23 +13970,40 @@ function backgroundCapturePermitted() {
   );
 }
 
-function hasPendingBackgroundWork() {
-  return Boolean(
-    userSpeaking
-    || window.VoiceDock?.isLatched?.()
-    || Turn.state === Turn.STATES.SENDING
+// Genuine demonstrated background activity (advancing capture, active uploads, active
+// turn within bounded wait, or active playback). Stale undelivered outbox entries,
+// stalled latches, or queued archives never defeat the app-lock timeout.
+function hasActiveBackgroundProgress() {
+  const now = performance.now();
+  const activeTurnFresh = (
+    Turn.state === Turn.STATES.SENDING
     || Turn.state === Turn.STATES.RECEIVED
     || Turn.state === Turn.STATES.TRANSCRIBING
     || Turn.state === Turn.STATES.ANSWERING
-    || queuedMessages.length > 0
+  ) && (now - lastTurnStateChangeAt < 90_000);
+  const advancingLatch = Boolean(
+    window.VoiceDock?.isLatched?.() && now - lastBackgroundCaptureProgressAt < 60_000
+  );
+  return Boolean(
+    userSpeaking
+    || advancingLatch
+    || activeTurnFresh
+    || inFlightVoiceUploads.size > 0
     || pendingTypedEchoes.length > 0
+    || replyPlaying
+    || window.Companion?.isPlayingArchived?.()
+    || window.Companion?.hasActiveLiveSpeaking?.()
+  );
+}
+
+function hasPendingBackgroundWork() {
+  return Boolean(
+    hasActiveBackgroundProgress()
+    || queuedMessages.length > 0
     || audioTurnOutbox.size > 0
     || pendingDurableAudioTurns.size > 0
     || waitingAudioTurnBubbles.size > 0
-    || replyPlaying
     || owedArchivedReplyQueue.length > 0
-    || window.Companion?.isPlayingArchived?.()
-    || window.Companion?.hasActiveLiveSpeaking?.()
   );
 }
 
@@ -13909,7 +14058,7 @@ function checkBackgroundIdle() {
     stopBackgroundIdleMonitor();
     return;
   }
-  if (hasPendingBackgroundWork()) {
+  if (hasActiveBackgroundProgress()) {
     backgroundIdleSince = null;
     window.TherapyAccountGate?.noteBackgroundActivity?.();
     return;
@@ -13930,7 +14079,7 @@ function checkBackgroundIdle() {
 function startBackgroundIdleMonitor() {
   stopBackgroundIdleMonitor();
   backgroundIdleDeparted = false;
-  if (hasPendingBackgroundWork()) {
+  if (hasActiveBackgroundProgress()) {
     window.TherapyAccountGate?.noteBackgroundActivity?.();
   } else {
     backgroundIdleSince = Date.now();
@@ -14072,13 +14221,18 @@ document.addEventListener("visibilitychange", (event) => {
   const interrupted = conversationInterruptedByHide || backgroundIdleDeparted;
   conversationInterruptedByHide = false;
   backgroundIdleDeparted = false;
-  if (backgroundInterruptedLatchNotice) {
-    backgroundInterruptedLatchNotice = false;
-    window.Toast?.show?.({
-      message: I18n.t("voiceRecordingInterruptedDraft"),
-      duration: 6000,
-      noticeKey: "recording-interrupted-draft",
-    });
+  if (backgroundInterruptedLatchDraftId) {
+    const draftId = backgroundInterruptedLatchDraftId;
+    backgroundInterruptedLatchDraftId = null;
+    const retained = unsentAudioTurnDrafts.has(draftId)
+      || captureRecoveryStore?.items?.().some(({record}) => record.id === draftId);
+    if (retained) {
+      window.Toast?.show?.({
+        message: I18n.t("voiceRecordingInterruptedDraft"),
+        duration: 6000,
+        noticeKey: "recording-interrupted-draft",
+      });
+    }
   }
   if (backgroundLockNoticePending) {
     backgroundLockNoticePending = false;
@@ -14387,6 +14541,28 @@ async function postKeptRecording(intent) {
 // Multi-segment stitched recording staging for click-to-talk turns > 9 minutes.
 const stagedRecordingSegments = new Map();
 const discardedSegmentGroups = new Set();
+const segmentedUploadBarriers = new Map();
+
+function beginSegmentedUploadBarrier(groupId, sessionId = openSessionId) {
+  if (!groupId || segmentedUploadBarriers.has(groupId)) return;
+  let resolveBarrier;
+  const promise = new Promise((resolve) => { resolveBarrier = resolve; });
+  const uploadEntry = {
+    sessionId: sessionId || null,
+    ownershipToken: sessionId ? null : conversationOwnershipToken,
+    promise,
+  };
+  inFlightVoiceUploads.add(uploadEntry);
+  segmentedUploadBarriers.set(groupId, { uploadEntry, resolve: resolveBarrier });
+}
+
+function endSegmentedUploadBarrier(groupId) {
+  const barrier = segmentedUploadBarriers.get(groupId);
+  if (!barrier) return;
+  segmentedUploadBarriers.delete(groupId);
+  inFlightVoiceUploads.delete(barrier.uploadEntry);
+  barrier.resolve();
+}
 
 function voiceUploadHeaders(accountId = null) {
   return {
@@ -14408,9 +14584,11 @@ function sendDiscardSegmentsRequest(session, groupId, accountId = null) {
 }
 
 async function uploadVoiceSegment(session, groupId, segmentIndex, entry, accountId = null, signal = undefined) {
-  if (discardedSegmentGroups.has(groupId)) return false;
-  if (entry.uploaded) return true;
-  if (!session || !navigator.onLine || voiceAccountId() !== accountId || !entry.pcm) return false;
+  if (discardedSegmentGroups.has(groupId)) return {ok: false, status: 0};
+  if (entry.uploaded) return {ok: true, status: 202};
+  if (!session || !navigator.onLine || voiceAccountId() !== accountId || !entry.pcm) {
+    return {ok: false, status: 0};
+  }
   if (entry.promise) return entry.promise;
   const group = stagedRecordingSegments.get(groupId);
   const groupSignal = group?.abort?.signal;
@@ -14430,17 +14608,24 @@ async function uploadVoiceSegment(session, groupId, segmentIndex, entry, account
       );
       if (discardedSegmentGroups.has(groupId) || group?.discarded) {
         if (response.ok) sendDiscardSegmentsRequest(session, groupId, accountId);
-        return false;
+        return {ok: false, status: response.status};
       }
       if (response.ok) {
         entry.uploaded = true;
-        entry.pcm = null; // Free browser RAM once durably staged on server (IDB holds fallback copy).
+        // Free JS heap PCM ONLY if a durable fallback copy succeeded in IndexedDB;
+        // otherwise keep RAM copy as the last recoverable copy until finalize commits.
+        if (entry.persisted === true) entry.pcm = null;
         void captureRecoveryStore?.markSegmentUploaded?.(groupId, segmentIndex, entry.sha256);
-        return true;
+        return {ok: true, status: response.status};
       }
-      return false;
+      if (response.status === 413 || response.status === 507) {
+        // Server segment capacity reached: stop rolling further segments and warn clearly.
+        captureRuntime?.setSegmentUploadEnabled?.(false);
+        showAudioTurnStorageFullNotice();
+      }
+      return {ok: false, status: response.status};
     } catch {
-      return false;
+      return {ok: false, status: 0};
     } finally {
       entry.promise = null;
     }
@@ -14468,9 +14653,13 @@ async function stageRolledSegment(effect) {
   if (discardedSegmentGroups.has(groupId) || group.discarded || stagedRecordingSegments.get(groupId) !== group) {
     return;
   }
-  const entry = {pcm, sha256, uploaded: false, promise: null};
+  const entry = {pcm, sha256, uploaded: false, persisted: false, promise: null};
   group.segments.set(segmentIndex, entry);
-  void captureRecoveryStore?.stageSegment?.(groupId, segmentIndex, pcm, sha256);
+  entry.persisted = await (captureRecoveryStore?.stageSegment?.(groupId, segmentIndex, pcm, sha256)
+    ?? Promise.resolve(false));
+  if (discardedSegmentGroups.has(groupId) || group.discarded || stagedRecordingSegments.get(groupId) !== group) {
+    return;
+  }
   if (group.session) {
     void uploadVoiceSegment(group.session, groupId, segmentIndex, entry, accountId);
   }
@@ -14492,6 +14681,7 @@ function flushStagedSegmentsForSession(sessionId) {
 
 function discardStagedSegments(groupId, sessionId = null) {
   rememberBounded(discardedSegmentGroups, groupId, 128);
+  endSegmentedUploadBarrier(groupId);
   const group = stagedRecordingSegments.get(groupId);
   stagedRecordingSegments.delete(groupId);
   if (group) {
@@ -14507,8 +14697,12 @@ function discardStagedSegments(groupId, sessionId = null) {
 async function hydrateStagedGroup(groupId, session, accountId) {
   let group = stagedRecordingSegments.get(groupId);
   if (!group) {
-    const persisted = await (captureRecoveryStore?.readStagedSegments?.(groupId) ?? Promise.resolve([]));
-    if (!persisted.length) return null;
+    if (captureRecoveryStore && captureRecoveryStore.storageState === "opening") {
+      await captureRecoveryStore.ready;
+    }
+    const persisted = await (captureRecoveryStore?.readStagedSegments?.(groupId) ?? Promise.resolve(null));
+    if (persisted === null) return {unavailable: true, group: null};
+    if (!persisted.length) return {unavailable: false, group: null};
     group = {
       session,
       accountId,
@@ -14521,44 +14715,58 @@ async function hydrateStagedGroup(groupId, session, accountId) {
         pcm: row.pcm,
         sha256: row.sha256,
         uploaded: row.uploaded === true,
+        persisted: row.pcm !== null,
         promise: null,
       });
     }
     stagedRecordingSegments.set(groupId, group);
   }
-  return group;
+  return {unavailable: false, group};
 }
 
 async function postStitchedRecordingStatus(intent) {
   const {id, session, pcm, persona, accountId = null, signal, onset, captureMode, segmentCount} = intent;
   if (!session || !navigator.onLine || voiceAccountId() !== accountId) return "retry";
+  beginSegmentedUploadBarrier(id, session);
   const run = (async () => {
-    const group = await hydrateStagedGroup(id, session, accountId);
+    const {unavailable, group} = await hydrateStagedGroup(id, session, accountId);
+    if (unavailable) return "retry";
     if (!group) return "gone";
     group.session = session;
     const count = Number.isSafeInteger(segmentCount) && segmentCount > 0 ? segmentCount : group.segments.size;
+    const hasFinalTail = pcm instanceof Int16Array && pcm.length > 0;
     const finalIndex = count;
-    const finalSha = await CaptureV62.pcmDigest(pcm);
-    const existingFinal = group.segments.get(finalIndex);
-    if (!existingFinal || (!existingFinal.uploaded && existingFinal.sha256 !== finalSha)) {
-      group.segments.set(finalIndex, {pcm, sha256: finalSha, uploaded: false, promise: null});
-      void captureRecoveryStore?.stageSegment?.(id, finalIndex, pcm, finalSha);
+    if (hasFinalTail) {
+      const finalSha = await CaptureV62.pcmDigest(pcm);
+      const existingFinal = group.segments.get(finalIndex);
+      if (!existingFinal || (!existingFinal.uploaded && existingFinal.sha256 !== finalSha)) {
+        const finalEntry = {pcm, sha256: finalSha, uploaded: false, persisted: false, promise: null};
+        group.segments.set(finalIndex, finalEntry);
+        finalEntry.persisted = await (captureRecoveryStore?.stageSegment?.(id, finalIndex, pcm, finalSha)
+          ?? Promise.resolve(false));
+      }
     }
 
-    const totalSegments = count + 1;
+    const totalSegments = hasFinalTail ? count + 1 : count;
+    if (totalSegments <= 0) return "gone";
     const shaList = [];
     for (let i = 0; i < totalSegments; i += 1) {
       const seg = group.segments.get(i);
       if (!seg) return "gone";
       if (!seg.uploaded) {
         if (!seg.pcm) {
-          const persisted = await (captureRecoveryStore?.readStagedSegments?.(id) ?? Promise.resolve([]));
+          const persisted = await (captureRecoveryStore?.readStagedSegments?.(id) ?? Promise.resolve(null));
+          if (persisted === null) return "retry";
           const match = persisted.find((row) => row.segmentIndex === i && row.pcm);
           if (match) seg.pcm = match.pcm;
         }
         if (!seg.pcm) return "gone";
-        const ok = await uploadVoiceSegment(session, id, i, seg, accountId, signal);
-        if (!ok) return "retry";
+        const res = await uploadVoiceSegment(session, id, i, seg, accountId, signal);
+        if (!res.ok) {
+          if ([410, 412, 422].includes(res.status)) return "gone";
+          if ([413, 507].includes(res.status)) return "refused";
+          return "retry";
+        }
       }
       shaList.push(seg.sha256);
     }
@@ -14582,6 +14790,7 @@ async function postStitchedRecordingStatus(intent) {
     );
     if (response.ok) {
       stagedRecordingSegments.delete(id);
+      endSegmentedUploadBarrier(id);
       void captureRecoveryStore?.clearStagedSegments?.(id);
       return "accepted";
     }
@@ -14589,12 +14798,13 @@ async function postStitchedRecordingStatus(intent) {
       const payload = await response.json().catch(() => null);
       const missing = Array.isArray(payload?.missing_segments) ? payload.missing_segments : null;
       if (missing?.length) {
-        const persisted = await (captureRecoveryStore?.readStagedSegments?.(id) ?? Promise.resolve([]));
+        const persisted = await (captureRecoveryStore?.readStagedSegments?.(id) ?? Promise.resolve(null));
+        if (persisted === null) return "retry";
         const byIndex = new Map(persisted.map((row) => [row.segmentIndex, row]));
         let allRecoverable = true;
         for (const idx of missing) {
           const seg = group.segments.get(idx);
-          const restoredPcm = seg?.pcm || byIndex.get(idx)?.pcm || (idx === finalIndex ? pcm : null);
+          const restoredPcm = seg?.pcm || byIndex.get(idx)?.pcm || (hasFinalTail && idx === finalIndex ? pcm : null);
           if (!seg || !restoredPcm) {
             allRecoverable = false;
             break;
@@ -14605,27 +14815,18 @@ async function postStitchedRecordingStatus(intent) {
         if (allRecoverable) return "retry";
       }
       stagedRecordingSegments.delete(id);
+      endSegmentedUploadBarrier(id);
       void captureRecoveryStore?.clearStagedSegments?.(id);
       return "gone";
     }
     if ([410, 412, 413, 422].includes(response.status)) {
       stagedRecordingSegments.delete(id);
+      endSegmentedUploadBarrier(id);
       void captureRecoveryStore?.clearStagedSegments?.(id);
       return "gone";
     }
     return [401, 423, 429, 502, 503, 504].includes(response.status) ? "retry" : "refused";
   })();
-  // Register finalize with the typed-send barrier so text sent right after Stop
-  // cannot overtake the stitched voice turn in session presentation order.
-  const uploadEntry = {
-    sessionId: session || null,
-    ownershipToken: session ? null : conversationOwnershipToken,
-    promise: null,
-  };
-  uploadEntry.promise = run
-    .catch(() => {})
-    .finally(() => inFlightVoiceUploads.delete(uploadEntry));
-  inFlightVoiceUploads.add(uploadEntry);
   return run;
 }
 
@@ -14852,7 +15053,10 @@ function applyNativeInput(graph, event) {
       row.ended = true;
       row.released = type === "release" && !blocked;
       if (type === "release") {
-        if (!blocked) rememberBounded(thisPageOwedClientTurnIds, id);
+        if (!blocked) {
+          rememberBounded(thisPageOwedClientTurnIds, id);
+          if (stagedRecordingSegments.has(id)) beginSegmentedUploadBarrier(id, openSessionId);
+        }
         row.releaseUs = event.atUs ?? captureClockUs();
         row.unheard = !graph.source;
       }
@@ -14948,6 +15152,7 @@ function isReleasedDraft(effect) {
 
 function applyGraphEffect(graph, effect) {
   if (effect.type === "floor-heartbeat") {
+    lastBackgroundCaptureProgressAt = performance.now();
     if (userSpeaking?.turnId === effect.id) {
       sendUserSpeaking(true, "heartbeat", userSpeaking, effect.sampleOffset);
     }
@@ -14955,12 +15160,29 @@ function applyGraphEffect(graph, effect) {
     return;
   }
   if (effect.type === "segment-ready") {
+    lastBackgroundCaptureProgressAt = performance.now();
     if (document.hidden) window.TherapyAccountGate?.noteBackgroundActivity?.();
     void stageRolledSegment(effect);
     return;
   }
-  if (effect.type === "draft" && document.hidden && nativeRows.get(effect.id)?.latched) {
-    backgroundInterruptedLatchNotice = true;
+  if (effect.type === "draft") {
+    const manualReviewDraft = Boolean(
+      effect.segmentFault
+      || (effect.disposition === "unsent-partial" && (effect.latched === true || effect.segmentCount > 0 || nativeRows.get(effect.id)?.latched))
+    );
+    if (manualReviewDraft) {
+      rememberUnsentAudioTurnDraft({
+        turn_id: effect.id,
+        session_id: effect.session ?? openSessionId,
+        ownership_token: effect.owner ?? conversationOwnershipToken,
+        created_at: Date.now(),
+        createdAt: Date.now(),
+        nativeRecoveryDraft: true,
+        segmentCount: effect.segmentCount ?? 0,
+        capture_unconfirmed: Boolean(effect.segmentFault),
+      });
+      if (document.hidden) backgroundInterruptedLatchDraftId = effect.id;
+    }
   }
   if (effect.type === "discarded" || effect.type === "not-recorded" || effect.type === "refused") {
     for (const id of effect.ids ?? [effect.id]) {

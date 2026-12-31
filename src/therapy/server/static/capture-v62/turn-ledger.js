@@ -1707,7 +1707,7 @@ export class TurnLedger {
       pressSample: Number.isSafeInteger(event.pressSample) ? event.pressSample : null, releaseSample: null,
       replayed: event.replayed === true, renderEnabledAtPress: event.renderEnabledAtPress === true,
       promoted: false, latched: event.latched === true, granted: null, releaseUs: null, nativeReleaseUs: null, interruptedUs: null, proposal: null,
-      segmentStart: null, segmentCount: 0, totalSegmentSamples: 0, segmentFault: null,
+      segmentStart: null, segmentCount: 0, totalSegmentSamples: 0, segmentFault: null, checkpointReset: false,
       checkpointRevision: 0, checkpoint: null, writing: null,
     };
     if (source?.render) {
@@ -1966,7 +1966,8 @@ export class TurnLedger {
       return "producer_drop";
     }
     if (this.#openingMissing(row) || !(first >= source.frontier
-      && first >= (source.frames[0]?.first ?? source.count) && end > first && end <= source.count)) {
+      && first >= (source.frames[0]?.first ?? source.count)
+      && (row.segmentCount > 0 ? end >= first : end > first) && end <= source.count)) {
       return "unproved_capture";
     }
     if (stampState !== "none") return stampState === "failed" ? "frame_stamp_no_catchup" : "frame_stamp_unresolved";
@@ -2280,7 +2281,7 @@ export class TurnLedger {
   // sample its press may map to, so the erased span ends there.
   #covered(source, first, end, row = null) {
     return first >= source.frontier && first >= (source.frames[0]?.first ?? source.count)
-      && end > first && end <= source.count
+      && (row?.segmentCount > 0 ? end >= first : end > first) && end <= source.count
       && !source.omissions.some(gap => {
         if (!this.#clock) return true;
         const {lower, upper} = this.#clock;
@@ -2368,9 +2369,13 @@ export class TurnLedger {
       && checkpoint.safe?.first === safe?.first && checkpoint.safe?.end === safe?.end) return;
     if (!checkpoint && end === first) return;
     const checkpointRevision = ++row.checkpointRevision;
+    const rolloverReset = row.checkpointReset === true;
+    row.checkpointReset = false;
     row.writing = {checkpointRevision, first: checkpoint?.first ?? first, end, releaseUs,
       session: row.session, granted: row.granted, safe};
     effects.push({type: "checkpoint", ...this.#identity(row), epoch: source.epoch, revision: checkpointRevision,
+      ...(row.segmentCount > 0 ? {segmentCount: row.segmentCount} : {}),
+      ...(rolloverReset ? {rolloverReset: true} : {}),
       pressUs: row.pressUs, nativePressUs: row.nativePressUs, nativeReleaseUs: row.nativeReleaseUs, granted: row.granted, safe,
       retryProved: safe !== null, raw: {first, end, pcm: readRange(source, first, end)}});
   }
@@ -2626,6 +2631,15 @@ export class TurnLedger {
     const disposition = released(row) && !row.draftAtCut ? "unsent-incomplete" : "unsent-partial";
     if (!source?.frames.length && !source?.raw?.tail) {
       this.#rows.delete(row.id);
+      if (row.segmentCount > 0) {
+        effects.push({type: "draft", ...this.#identity(row), first: row.segmentStart ?? 0, end: row.segmentStart ?? 0,
+          granted: row.granted === true, disposition, reason, continuity: continuity?.continuity ?? "unverified",
+          segmentCount: row.segmentCount,
+          ...(row.latched ? {latched: true} : {}),
+          ...(row.segmentFault ? {segmentFault: row.segmentFault} : {}),
+          pcm: new Int16Array(0)});
+        return;
+      }
       effects.push({type: "not-recorded", ...this.#identity(row), reason: "unproved_capture"});
       return;
     }
@@ -2718,6 +2732,8 @@ export class TurnLedger {
           : source.raw && pcm.length && source.raw.cancelledThrough === relayIndexAt(source, first) ? source.raw.cancelledThrough : first;
         effects.push({type: "draft", ...this.#identity(row), first:keptFirst, end:keptFirst + kept.length, granted: row.granted === true,
           ...(row.segmentCount > 0 ? {segmentCount: row.segmentCount} : {}),
+          ...(row.latched ? {latched: true} : {}),
+          ...(row.segmentFault ? {segmentFault: row.segmentFault} : {}),
           frameClock:stamp.frameClock,
           ...renderEnableReport(range?.enableOpening, source.rate),
           reason: reason ?? (manual && !validMapping(source, row.pressFrames) || !validMapping(source, mapping) ? "frame_mapping_unknown" : null),
@@ -2802,6 +2818,8 @@ export class TurnLedger {
         ? {overrunBoundUs: clock.width + PROCESSOR_END_LATENCY_US} : {};
       effects.push({type: "draft", ...this.#identity(row), first, end: kept, granted: row.granted === true, reason,
         ...(row.segmentCount > 0 ? {segmentCount: row.segmentCount} : {}),
+        ...(row.latched ? {latched: true} : {}),
+        ...(row.segmentFault ? {segmentFault: row.segmentFault} : {}),
         disposition, continuity: continuity?.continuity, ...overrun, pcm: readRange(source, first, kept)});
       source.frontier = kept;
     } else effects.push({type: "not-recorded", ...this.#identity(row), reason: "unproved_capture"});
@@ -2981,6 +2999,7 @@ export class TurnLedger {
     row.coldRenderOpening = null;
     row.checkpoint = null;
     row.writing = null;
+    row.checkpointReset = true;
     source.frontier = Math.max(source.frontier, cutEnd);
     this.#pruneBefore(source, cutEnd);
     return {

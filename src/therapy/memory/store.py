@@ -875,7 +875,10 @@ def _voice_write(connection: sqlite3.Connection, *, enforce_process: bool = True
     if committed:
         for marker in post_commit:
             with suppress(OSError):
-                marker.unlink(missing_ok=True)
+                if marker.is_dir():
+                    shutil.rmtree(marker, ignore_errors=True)
+                else:
+                    marker.unlink(missing_ok=True)
 
 
 
@@ -3206,6 +3209,9 @@ class MemoryStore:
                         or len(chunk) % 2
                         or hashlib.sha256(chunk).hexdigest() != expected_manifest[index]
                     ):
+                        # Remove corrupted/conflicting staged file so the client's 409 retry
+                        # can cleanly replace it instead of hitting a stale-conflict error.
+                        segment_path.unlink(missing_ok=True)
                         missing.append(index)
                         continue
                     total_bytes += len(chunk)
@@ -3232,7 +3238,8 @@ class MemoryStore:
                     capture_mode=capture_mode,
                     segment_sha256s=expected_manifest,
                 )
-                shutil.rmtree(group_dir, ignore_errors=True)
+                # Defer deleting staged files until SQLite commits durably.
+                _schedule_post_commit_unlink(group_dir)
                 return record
 
     def discard_voice_segments(self, session_id: str, group_id: str) -> bool:

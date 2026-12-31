@@ -18,7 +18,7 @@ function validIntent(intent) {
     && typeof intent.session === "string" && Boolean(intent.session)
     && typeof intent.digest === "string" && intent.digest.length > 0
     && intent.rate === CAPTURE_RATE && intent.pcm instanceof Int16Array
-    && intent.pcm.length > 0 && intent.pcm.length <= MAX_SAMPLES;
+    && (intent.pcm.length > 0 || intent.segmentCount > 0) && intent.pcm.length <= MAX_SAMPLES;
 }
 
 function samePayload(a, b) {
@@ -249,8 +249,9 @@ export class OrderedDispatch {
       this.#slot = null;
       this.#expiredClosures.clear();
       for (const row of this.#rows.values()) {
-        // A post in flight is not waited on: the new channel carries the turn now.
-        const posting = this.#abortPost(row) && !row.failed;
+        // A post in flight or backed off is not waited on: the new peer retries it now.
+        const hadRetry = Boolean(row.postRetryTimer);
+        const posting = (this.#abortPost(row) || hadRetry) && !row.failed;
         row.postRetries = 0;
         row.liveManual = false;
         if (row.streamLease) row.streamLease = null;
@@ -725,6 +726,8 @@ export class OrderedDispatch {
       row.intent.manualOnly = true;
       row.replay = false;
       row.failed = true;
+      this.#abortPost(row);
+      if (this.#slot?.row === row && this.#slot.phase === "metadata") this.closeOpening(row.id);
     }
     for (const row of restoring ? attempted.filter(row => row.intent.manualOnly) : demoted) {
       row.failed = true;
