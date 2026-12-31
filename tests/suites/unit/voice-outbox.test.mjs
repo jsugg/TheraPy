@@ -200,22 +200,26 @@ function orderedOutbox({records = [], published = [], route, post}) {
 
 test("one conversation's kept recordings are posted in the order they were spoken, one after another", async () => {
   const arrived = [];
-  let sending = 0;
-  const delays = {first: 30, second: 1, third: 15};
+  const pending = [];
   const outbox = orderedOutbox({
     records: [part("third", 3), part("first", 1)],
     published: [part("second", 2)],
     post: async ({id, captureMode}) => {
-      sending += 1;
-      assert.equal(sending, 1, `${id} was sent beside another`);
-      await wait(delays[id]);
-      sending -= 1;
+      const gate = Promise.withResolvers();
+      pending.push({id, finish: gate.resolve});
+      await gate.promise;
       arrived.push([id, captureMode]);
       return "accepted";
     },
   });
   try {
-    await wait(120);
+    for (const expected of ["first", "second", "third"]) {
+      await tick();
+      assert.deepEqual(pending.map(post => post.id), [expected]);
+      pending.shift().finish();
+    }
+    await tick();
+    assert.deepEqual(pending, []);
     assert.deepEqual(arrived, [["first", "hands_free"], ["second", "hands_free"], ["third", "hands_free"]]);
   } finally {
     outbox.close();

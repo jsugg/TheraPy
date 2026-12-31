@@ -344,6 +344,24 @@ def test_readiness_follows_a_frozen_child_until_its_replacement_is_warm(
     ):
         monkeypatch.setattr(app_mod, name, ready)
 
+    unresponsive_seen = threading.Event()
+    restarting_seen = threading.Event()
+
+    class ObservedSupervisor(InferenceSupervisor):
+        # Let the real /ready request finish before the next probe or spawn can change its answer.
+        async def _ask(self, client: InferenceClient, exited: asyncio.Future[int]) -> str | None:
+            if self.health == "unresponsive":
+                await _until(unresponsive_seen.is_set, "readiness missed the frozen child")
+            return await super()._ask(client, exited)
+
+        async def _spawn(self) -> asyncio.subprocess.Process:
+            if self.ever_warm:
+                await _until(restarting_seen.is_set, "readiness missed the replacement")
+            return await super()._spawn()
+
+    monkeypatch.setattr(supervisor_module, "InferenceSupervisor", ObservedSupervisor)
+    monkeypatch.setenv("THERAPY_TURN_PROBE_HOST", "127.0.0.1")
+
     warm = ("ready", "ready", "ready")
     seen: list[tuple[str, str, str]] = []
     with TestClient(app_mod.app) as started:
@@ -360,6 +378,10 @@ def test_readiness_follows_a_frozen_child_until_its_replacement_is_warm(
             line = _ready_line(client)
             if line != seen[-1]:
                 seen.append(line)
+            if line[0] == "unresponsive":
+                unresponsive_seen.set()
+            elif line[0] == "restarting":
+                restarting_seen.set()
             if line == warm and _pid(pid_path) != first:
                 break
             assert time.monotonic() < deadline, f"readiness stalled at {seen}"
