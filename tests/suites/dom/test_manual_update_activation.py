@@ -27,7 +27,13 @@ def waiting_update(app: UpdateApp, scenario: str) -> None:
       const worker = updateFixture.registration.waiting;
       const original = worker.postMessage;
       worker.postMessage = (message, ports) => {
+        if (scenario === 'slow-version' && message.type === 'sw_version') {
+          return setTimeout(() => original(message, ports), 650);
+        }
         if (message.type !== 'SKIP_WAITING') return original(message, ports);
+        if (scenario === 'slow-other-tabs') {
+          return setTimeout(() => ports[0].postMessage({accepted: false, reason: 'other_tabs'}), 3400);
+        }
         const finish = () => {
           worker.state = scenario === 'replaced' ? 'redundant' : 'activated';
           worker.dispatchEvent(new Event('statechange'));
@@ -38,6 +44,26 @@ def waiting_update(app: UpdateApp, scenario: str) -> None:
       };
     }""", [NEXT, scenario])
     expect(app.page.locator(UPDATE)).to_be_visible()
+
+
+def test_slow_waiting_worker_still_offers_refresh(update_app: UpdateApp) -> None:
+    waiting_update(update_app, "slow-version")
+    page = update_app.page
+    expect(page.locator(UPDATE + " .msg")).to_have_text("Update ready")
+    expect(page.locator(UPDATE + " .undo")).to_be_visible()
+    page.locator("#more").click()
+    expect(page.locator(ROW)).to_be_visible()
+    update_app.idle()
+
+
+def test_late_other_tabs_reply_explains_why_refresh_stopped(update_app: UpdateApp) -> None:
+    waiting_update(update_app, "slow-other-tabs")
+    page = update_app.page
+    page.locator(UPDATE + " .undo").click()
+    expect(page.locator(".toast.show .msg")).to_have_text(
+        "Close other TheraPy tabs to finish updating.", timeout=7500,
+    )
+    update_app.idle()
 
 
 @pytest.mark.parametrize("scenario", ["slow", "lost-reply"])

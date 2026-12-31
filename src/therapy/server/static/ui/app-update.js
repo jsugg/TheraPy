@@ -207,7 +207,7 @@
   async function queryWaiting() {
     const worker = registration?.waiting;
     if (!worker || !hadController) return;
-    const response = await queryWorker(worker, { type: "sw_version" });
+    const response = await queryWorker(worker, { type: "sw_version" }, SERVER_TIMEOUT_MS);
     if (registration.waiting !== worker || typeof response?.version !== "string") return;
     const newlyWaiting = waitingWorker !== worker;
     waitingWorker = worker;
@@ -300,7 +300,7 @@
       };
       const timeout = setTimeout(() => done("failed"), ACTIVATION_TIMEOUT_MS);
       worker.addEventListener?.("statechange", check);
-      void queryWorker(worker, { type: "SKIP_WAITING" }, SERVER_TIMEOUT_MS).then((response) => {
+      void queryWorker(worker, { type: "SKIP_WAITING" }, ACTIVATION_TIMEOUT_MS).then((response) => {
         if (response?.reason === "other_tabs") return done("other_tabs");
         if (response?.accepted === false) return done("failed");
         check();
